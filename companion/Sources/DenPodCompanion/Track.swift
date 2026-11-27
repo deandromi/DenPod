@@ -32,14 +32,20 @@ public struct Track: Hashable, Sendable {
     public let sampleRate: UInt32
     public let bitDepth: UInt16
 
+    /// Which of §7.6's kinds this is. Music unless the caller says otherwise;
+    /// podcasts and audiobooks are planned by the same arithmetic.
+    public let kind: LibraryKind
+
     public init(contentHash: ContentHash, path: String, bytes: UInt64,
-                format: AudioFormat, sampleRate: UInt32, bitDepth: UInt16) {
+                format: AudioFormat, sampleRate: UInt32, bitDepth: UInt16,
+                kind: LibraryKind = .music) {
         self.contentHash = contentHash
         self.path = path
         self.bytes = bytes
         self.format = format
         self.sampleRate = sampleRate
         self.bitDepth = bitDepth
+        self.kind = kind
     }
 
     /// What the device needs done to this file before it will play, if anything.
@@ -72,10 +78,16 @@ public struct DeviceEntry: Hashable, Sendable {
     /// The size it occupies on the device, after any transformation.
     public let bytes: UInt64
 
-    public init(sourceHash: ContentHash, path: String, bytes: UInt64) {
+    /// Which kind the file on the device is, so a removal is counted in the
+    /// corner under the right heading (§7.6).
+    public let kind: LibraryKind
+
+    public init(sourceHash: ContentHash, path: String, bytes: UInt64,
+                kind: LibraryKind = .music) {
         self.sourceHash = sourceHash
         self.path = path
         self.bytes = bytes
+        self.kind = kind
     }
 }
 

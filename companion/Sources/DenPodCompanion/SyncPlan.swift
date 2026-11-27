@@ -51,12 +51,19 @@ public struct PlanItem: Equatable, Sendable {
     /// person at the exact moment they are deciding whether to press the button.
     public let bytes: UInt64?
 
+    /// Which of §7.6's five kinds this line belongs to. It exists for the count,
+    /// not for the transfer: the same line moves the same bytes either way, but
+    /// the corner's number has to answer for everything that is waiting, and a
+    /// breakdown that cannot be summed back to that number is a second truth.
+    public let kind: LibraryKind
+
     public init(action: Action, sourceHash: ContentHash, path: String,
-                bytes: UInt64?) {
+                bytes: UInt64?, kind: LibraryKind = .music) {
         self.action = action
         self.sourceHash = sourceHash
         self.path = path
         self.bytes = bytes
+        self.kind = kind
     }
 
     /// Does this line move data onto the device?
@@ -113,9 +120,27 @@ public struct SyncPlan: Sendable {
         self.freeBytes = freeBytes
     }
 
-    /// §7.6's one number in the corner: everything pending, summed across
-    /// whatever kinds of thing this plan covers.
+    /// §7.6's one number in the corner: everything pending, summed across the
+    /// five kinds. A removal is pending work too — the press performs it — so it
+    /// is counted; a number that left removals out would disagree with the queue
+    /// the person is about to run.
     public var pendingCount: Int { items.count }
+
+    /// The same number, for one kind. The parts must sum back to the whole, and
+    /// the suite says so.
+    public func pendingCount(of kind: LibraryKind) -> Int {
+        items.reduce(0) { $0 + ($1.kind == kind ? 1 : 0) }
+    }
+
+    /// The count per kind, in §7.6's order, with the kinds that have nothing
+    /// pending omitted — so an empty breakdown is an empty list and not five
+    /// zeroes.
+    public var pendingByKind: [(kind: LibraryKind, count: Int)] {
+        LibraryKind.designOrder.compactMap { kind in
+            let count = pendingCount(of: kind)
+            return count == 0 ? nil : (kind, count)
+        }
+    }
 
     public var transfers: [PlanItem] { items.filter(\.transfers) }
 

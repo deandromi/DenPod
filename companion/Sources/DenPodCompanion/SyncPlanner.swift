@@ -52,7 +52,8 @@ public enum SyncPlanner {
                 if held.path != track.path {
                     renames.append(PlanItem(action: .rename(from: held.path),
                                              sourceHash: track.contentHash,
-                                             path: track.path, bytes: nil))
+                                             path: track.path, bytes: nil,
+                                             kind: track.kind))
                 }
                 continue
             }
@@ -61,13 +62,15 @@ public enum SyncPlanner {
             case .none:
                 copies.append(PlanItem(action: .copy,
                                        sourceHash: track.contentHash,
-                                       path: track.path, bytes: track.bytes))
+                                       path: track.path, bytes: track.bytes,
+                                       kind: track.kind))
             case let .reduce(rate, depth):
                 reductions.append(PlanItem(action: .reduce(rate: rate,
                                                            depth: depth),
                                             sourceHash: track.contentHash,
                                             path: track.path,
-                                            bytes: transformedBytes[track.contentHash]))
+                                            bytes: transformedBytes[track.contentHash],
+                                            kind: track.kind))
             case let .convert(target):
                 conversions.append(PlanItem(action: .convert(to: target),
                                              sourceHash: track.contentHash,
@@ -82,7 +85,8 @@ public enum SyncPlanner {
         var freed: UInt64 = 0
         for entry in bySource.values.sorted(by: { $0.path < $1.path }) + duplicates {
             removals.append(PlanItem(action: .remove, sourceHash: entry.sourceHash,
-                                      path: entry.path, bytes: 0))
+                                      path: entry.path, bytes: 0,
+                                      kind: entry.kind))
             freed += entry.bytes
         }
 
