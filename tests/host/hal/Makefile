@@ -75,6 +75,16 @@ CORE_SHARED = $(wildcard ../../../shared/core/*.c) \
 # curve (den_wheel.h says so, on purpose).
 INPUT_SHARED = ../../../shared/services/input/den_input.c
 
+# The clock: §10.8's first item, and the one module whose read the firmware
+# depends on before it has initialised anything. den_timer.c addresses timer E
+# directly on the device; the host build compiles the same source with
+# -DDEN_TIMER_HOST, which routes that access through den_hw.h because a Mac
+# cannot dereference 0x3c7000b4. den_fake_timer.c is this suite's den_hw body
+# and models the timer alone, so the binary does not link den_hw_host.c.
+TIMER_SHARED = ../../../shared/hal/den_timer.c
+TIMER_FAKES  = den_fake_timer.c
+TIMER_TESTS  = $(BUILD)/den_test_timer
+
 DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c \
                 ../fake/den_fake_i2c.c
 
@@ -90,7 +100,8 @@ ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
            $(ARMBUILD)/den_wheel.o $(ARMBUILD)/den_wheel_bar.o \
            $(ARMBUILD)/den_i2c.o $(ARMBUILD)/den_pmu.o \
-           $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o
+           $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o \
+           $(ARMBUILD)/den_timer.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
@@ -137,11 +148,20 @@ $(BUILD)/den_test_input: den_test_input.c $(INPUT_SHARED) $(CORE_SHARED) \
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_input.c $(INPUT_SHARED) \
 	  $(CORE_SHARED) $(CORE_FAKES)
 
+# --- the clock --------------------------------------------------------------
+
+$(BUILD)/den_test_timer: den_test_timer.c $(TIMER_SHARED) $(TIMER_FAKES) \
+                         $(HEADERS) ../den_test.h den_check.h den_fake_timer.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -DDEN_TIMER_HOST -o $@ den_test_timer.c \
+	  $(TIMER_SHARED) $(TIMER_FAKES)
+
 # --- the targets -----------------------------------------------------------
 
-test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) $(INPUT_TESTS)
+test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) \
+      $(INPUT_TESTS) $(TIMER_TESTS)
 	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c \
-	  $(CORE_TESTS) $(INPUT_TESTS); do \
+	  $(CORE_TESTS) $(INPUT_TESTS) $(TIMER_TESTS); do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns
@@ -186,6 +206,7 @@ LANE_SRC = $(DISPLAY_SHARED) $(I2C_SHARED) \
            ../../../shared/hal/den_wheel.c \
            ../../../shared/hal/den_wheel_bar.c \
            ../../../shared/hal/den_hw_device.c \
+           ../../../shared/hal/den_timer.c \
            ../../../shared/services/input/den_input.c
 
 checks: $(ARM_OBJS)
