@@ -42,18 +42,35 @@ the rule that a claim and its evidence live in the same file.
 
 ## 3. Branch and GitHub etiquette (mandatory)
 
-- **Never commit to `main`.** Fetch, branch from an up-to-date `main`, and open a PR.
-- **One short-lived branch per task**, named `<area>/<slug>` after §12.2's layers:
+- **Never commit on `main`; merge into it.** Work on one short-lived branch, finish
+  it as usual, and then integrate it yourself. There is no pull request and no
+  second pair of eyes; you are the reviewer. The steps are fixed:
+  1. `git fetch origin && git rebase origin/main`
+  2. run the checks your lane owns — a red check means you are not finished
+  3. `git checkout main && git merge --ff-only <branch>`
+  4. `git push origin main`
+  5. delete the branch, locally and on the remote
+- **`--ff-only` is the whole guarantee.** It refuses to invent a merge commit, so
+  `main` stays linear and every commit on it is one that was tested on a branch.
+  If it refuses, you rebase. You do not reach for `--no-ff`, and you never force.
+- **If the push is rejected, someone merged first.** Fetch, rebase your branch on
+  the new `main`, re-run the checks, and try again. That is the normal case, not an
+  error, and it is why the checks are run *after* the rebase and not before it.
+- **If you break `main`, you fix it or revert it immediately.** The rule that
+  replaced review is this: `main` builds at every commit you leave on it.
+- **One branch per task**, named `<area>/<slug>` after §12.2's layers:
   `hal/ata-timeouts`, `audio/flac-port`, `companion/sync-arithmetic`,
   `formats/index-cache`. Never stack one task on another agent's branch.
+- **One branch per lane at a time.** If a branch for your lane already exists on the
+  remote, finish and merge that one before you open a second. Two branches in one
+  lane are two agents editing one layer, which is the shared-budget conflict of
+  §12.10 with no diff to show it.
 - **Push the branch early** with `git push -u origin <branch>`. Work that exists on
   one machine is not handed off.
 - **Create your worktree outside the checkout** when two agents work at once, so
   neither sees the other's dirty files.
-- **Integrate by reviewed PR only**, never by cherry-picking into `main` and never by
-  a direct merge you did not open.
-- **Never force-push and never rewrite history.** If your branch diverged, rebase
-  deliberately and say so in the PR.
+- **Never force-push and never rewrite published history.** Rebase your own branch
+  as often as you like; `main` is append-only.
 - **One agent per area (§12.2).** Two agents in one layer produce a shared budget
   conflict that no diff shows — see §12.10 on arenas.
 - **Commit messages state the claim, not the activity.** "audio: the buffer is sized
