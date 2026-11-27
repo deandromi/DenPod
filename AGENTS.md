@@ -67,8 +67,20 @@ the rule that a claim and its evidence live in the same file.
   §12.10 with no diff to show it.
 - **Push the branch early** with `git push -u origin <branch>`. Work that exists on
   one machine is not handed off.
-- **Create your worktree outside the checkout** when two agents work at once, so
-  neither sees the other's dirty files.
+- **There is one checkout, and you do not make a second one.** No `git worktree`,
+  no `cp -r` of the repository, no directory per branch, no `DenPod-wt-<lane>` next
+  to `DenPod`. The owner's `~/Projects` holds one `DenPod`, and a second folder
+  there is not a build detail — it looks like another project, it survives the
+  session that made it, and it was found months later holding half a branch.
+
+  Parallel lanes do not need one. A lane owns disjoint paths (§3.1), so two agents
+  in one checkout touch different files. What a worktree appeared to buy was relief
+  from a dirty tree — and the cure for a dirty tree is not a second directory, it
+  is **commit and push your branch**, which is already required above. If a build
+  needs its own output directory, pass `BUILD=` and keep the checkout.
+
+  If you believe you cannot work without one, that is a blocker to report, not a
+  directory to create.
 - **Never force-push and never rewrite published history.** Rebase your own branch
   as often as you like; `main` is append-only.
 - **One agent per area (§12.2).** Two agents in one layer produce a shared budget
@@ -257,6 +269,8 @@ Stop and report; do not try one more write:
 - the only evidence is "it boots";
 - a change would need a legal decision the owner has not made — the name clearance
   (§15.12) blocks publication, not code;
+- you are about to create a worktree or a second copy of this repository anywhere on
+  the machine (§3);
 - you are about to mark a section `SETTLED`, push to `main`, or force-push.
 
 ## 8. Status today
