@@ -15,12 +15,13 @@
 # CHECK_TARGETS and `tools-test` is in TEST_TARGETS, so `make checks` and `make test`
 # run them without anyone remembering to.
 #
-# **What `make checks` still cannot do.** It will exit non-zero while any lane's
-# `checks` target is red, and `boot-checks` runs den_check.py in repo-wide mode, so
-# the five layer refusals of §8 fail it. That is the owner's open question and not
-# a reason to weaken anything here. The verdict line is the part that answers §3.1.4
-# step 4: when it says "0 new", the tree is the tree everyone agreed it was, and
-# it is printed last because mk/tools.mk is included last ($(sort) on mk/*.mk).
+# **What `make checks` still cannot do.** It exits non-zero while any lane's
+# `checks` target is red. The layer rule no longer contributes: AGENTS.md §8
+# decided the layer is the unit (2026-11-27), the checker was loosened to match,
+# and tools/checks/expected.txt now records no finding. The verdict line is the
+# part that answers §3.1.4 step 4: when it says "0 new", the tree is the tree
+# everyone agreed it was, and it is printed last because mk/tools.mk is included
+# last ($(sort) on mk/*.mk).
 
 TOOLS_PYTHON ?= python3
 TOOLS_CHECKS := tools/checks

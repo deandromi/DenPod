@@ -4,12 +4,13 @@
 A rule that is only in a document is a rule that will be broken by someone who
 has not read it, so each of these refuses a build:
 
-    layers    §12.2   a layer reaching past the one below it
-    float     §13.8   floating point in any image (§11.4)
-    divide    §13.9   a divide helper, and which objects ask for one
-    size      §1.4    an image over 129,024 bytes
-    headers   §13.14  a module without a public contract
-    asm       §13.4   assembly outside the closed list
+    layers     §12.2   a layer reaching past the one below it
+    duplicates §3.1.2  two headers with one name under shared/
+    float      §13.8   floating point in any image (§11.4)
+    divide     §13.9   a divide helper, and which objects ask for one
+    size       §1.4    an image over 129,024 bytes
+    headers    §13.14  a module without a public contract
+    asm        §13.4   assembly outside the closed list
 
 `selftest` is the part that makes the rest worth having: every check is run
 against a fixture it must refuse, so a check that has quietly stopped working
@@ -31,9 +32,14 @@ DEVICE_DIRS = ("bootloader", "firmware", "shared")
 SOURCE_SUFFIXES = (".c", ".h", ".S")
 
 # --- §12.2: six layers, and the boot chain as a smaller program -------------
-# A file in layer N may include layers strictly below N. A header in the same
-# directory and the same layer is that layer's private business, which is how
-# shared/hal/den_regs_s5l8702.h stays inside the HAL.
+# A file in layer N may include layers N and below. For N, the root matters: the
+# shared library is one root and each program is its own, so shared/board/6g may
+# include shared/hal/den_hw.h and shared/services/state may include
+# shared/services/storage/den_block.h (same layer, same root), while bootloader/
+# may not include shared/formats/ just because both carry the number 4. The layer
+# is the unit, not the directory (decided 2026-11-27, AGENTS.md §8).
+ROOT_DIRS = ("bootloader", "firmware", "shared")
+
 LAYER_OF_PREFIX = (
     ("shared/core", 1),
     # §12.2's table has no board row, and the board is the register map of one
@@ -146,11 +152,20 @@ def layer_of(path, root):
     return None
 
 
+def root_of(path, root):
+    """The §12.2 root a path belongs to: the shared library, or one program."""
+    relative = os.path.relpath(path, root)
+    for directory in ROOT_DIRS:
+        if relative == directory or relative.startswith(directory + os.sep):
+            return directory
+    return None
+
+
 # --- the checks ------------------------------------------------------------
 
 
 def check_layers(root, headers=None):
-    """A layer may include headers of layers below it, and its own."""
+    """A layer may include headers of layers below it, and its own layer's."""
     if headers is None:
         headers = {}
         for path in walk_sources(root):
@@ -177,8 +192,9 @@ def check_layers(root, headers=None):
             target_layer = layer_of(target, root)
             if target_layer is None:
                 continue
-            same_directory = os.path.dirname(target) == os.path.dirname(path)
-            if same_directory and target_layer == layer:
+            same_layer = target_layer == layer
+            same_root = root_of(path, root) == root_of(target, root)
+            if same_layer and same_root:
                 continue
             if target_layer >= layer:
                 offences.append(
@@ -186,6 +202,39 @@ def check_layers(root, headers=None):
                                   "allows only the layers below"
                             % (layer, target_layer,
                                os.path.relpath(target, root))))
+    return offences
+
+
+def check_duplicates(root):
+    """One header name is one module: duplicate basenames under shared/ refuse.
+
+    The layer check resolves an include by basename, so with two `den_crc32c.h`
+    in the tree it cannot tell which one a file meant — which is how §3.1.2's
+    duplicate survived. `shared/` is one library, so a name may appear once.
+
+    bootloader/ and firmware/ are the two programs of §12.2, each its own root:
+    their same-named entry headers (main.h) are by design, not duplicates, which
+    is why this check reads shared/ and nothing else.
+    """
+    by_name = {}
+    for directory, _, names in os.walk(os.path.join(root, "shared")):
+        for name in sorted(names):
+            if name.endswith(".h"):
+                by_name.setdefault(name, []).append(
+                    os.path.join(directory, name))
+
+    offences = []
+    for name in sorted(by_name):
+        paths = sorted(by_name[name])
+        if len(paths) < 2:
+            continue
+        relatives = [os.path.relpath(path, root) for path in paths]
+        for path, relative in zip(paths, relatives):
+            others = ", ".join(other for other in relatives
+                               if other != relative)
+            offences.append(
+                Offence(path, "shares its basename %s with %s: one module, one "
+                              "implementation (§3.1.2)" % (name, others)))
     return offences
 
 
@@ -418,25 +467,62 @@ def selftest(cc_command, nm):
                      "int den_fixture(void) { return 0; }\n")
     expect("headers", check_headers(directory), should_refuse=False)
 
-    # layers: a services file reaching into the screens, and then one that
-    # only reaches down.
+    # layers: a services file reaching into the screens (refused), one that
+    # only reaches down (allowed), and one that reaches sideways into another
+    # directory of its own layer (allowed: the layer is the unit, §8).
     os.makedirs(os.path.join(directory, "shared", "ui"))
     os.makedirs(os.path.join(directory, "shared", "services"))
+    os.makedirs(os.path.join(directory, "shared", "services", "other"))
     os.makedirs(os.path.join(directory, "shared", "core"))
     with open(os.path.join(directory, "shared", "ui", "den_ui.h"), "w") as h:
         h.write("#ifndef DEN_UI_H\n#define DEN_UI_H\n#endif\n")
     with open(os.path.join(directory, "shared", "core", "den_core.h"), "w") as h:
         h.write("#ifndef DEN_CORE_H\n#define DEN_CORE_H\n#endif\n")
+    with open(os.path.join(directory, "shared", "services", "other",
+                           "den_peer.h"), "w") as h:
+        h.write("#ifndef DEN_PEER_H\n#define DEN_PEER_H\n#endif\n")
     client = os.path.join(directory, "shared", "services", "den_client.c")
     with open(os.path.join(directory, "shared", "services", "den_client.h"),
               "w") as h:
         h.write("#ifndef DEN_CLIENT_H\n#define DEN_CLIENT_H\n#endif\n")
     with open(client, "w") as handle:
-        handle.write('#include "den_client.h"\n#include "den_core.h"\n')
+        handle.write('#include "den_client.h"\n#include "den_core.h"\n'
+                     '#include "den_peer.h"\n')
     expect("layers", check_layers(directory), should_refuse=False)
     with open(client, "w") as handle:
-        handle.write('#include "den_client.h"\n#include "den_ui.h"\n')
+        handle.write('#include "den_client.h"\n#include "den_peer.h"\n'
+                     '#include "den_ui.h"\n')
     expect("layers", check_layers(directory))
+
+    # layers across roots: bootloader/ and shared/formats/ both carry the number
+    # 4 in the one-way arrow, but §12.2 links the boot chain 1-3 only, so a
+    # format header is refused (the layer is the unit, not the number alone).
+    os.makedirs(os.path.join(directory, "shared", "formats", "index"))
+    with open(os.path.join(directory, "shared", "formats", "index",
+                           "den_index.h"), "w") as h:
+        h.write("#ifndef DEN_INDEX_H\n#define DEN_INDEX_H\n#endif\n")
+    with open(os.path.join(directory, "bootloader", "den_boot_client.c"),
+              "w") as handle:
+        handle.write('#include "den_index.h"\n')
+    expect("layers", check_layers(directory))
+
+    # duplicates: one header name twice under shared/ is §3.1.2's failure; the
+    # same name under bootloader/ and firmware/ is each program's own main.h and
+    # is by design, which is why only shared/ is read.
+    twins = []
+    for where in ("shared/services", "shared/core"):
+        twin = os.path.join(directory, *where.split("/"), "den_twin.h")
+        with open(twin, "w") as handle:
+            handle.write("#ifndef DEN_TWIN_H\n#define DEN_TWIN_H\n#endif\n")
+        twins.append(twin)
+    expect("duplicates", check_duplicates(directory))
+    os.unlink(twins[0])
+    expect("duplicates", check_duplicates(directory), should_refuse=False)
+    os.makedirs(os.path.join(directory, "firmware"))
+    for program in ("bootloader", "firmware"):
+        with open(os.path.join(directory, program, "main.h"), "w") as handle:
+            handle.write("#ifndef MAIN_H\n#define MAIN_H\n#endif\n")
+    expect("duplicates", check_duplicates(directory), should_refuse=False)
 
     for root, _, files in os.walk(directory, topdown=False):
         for name in files:
@@ -480,7 +566,8 @@ def main():
         failures = selftest(args.cc, args.nm)
         return 1 if failures else 0
 
-    wanted = ["layers", "float", "divide", "size", "headers", "asm"]
+    wanted = ["layers", "duplicates", "float", "divide", "size", "headers",
+              "asm"]
     if args.check != "all":
         if args.check not in wanted:
             parser.error("unknown check %r" % args.check)
@@ -491,6 +578,8 @@ def main():
         print("== %s" % name)
         if name == "layers":
             result = check_layers(args.repo)
+        elif name == "duplicates":
+            result = check_duplicates(args.repo)
         elif name == "float":
             result = check_float(args.elf, args.nm, args.objdump)
         elif name == "divide":

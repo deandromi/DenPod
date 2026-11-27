@@ -12,9 +12,13 @@ that could answer them:
             survives until a merge — which is how den_wheel_bar.c cost two lanes a
             day (§5). On the first run this gate found seven sources that had never
             been compiled for the device at all.
-  layers    §12.2's layer rule over the whole tree, reused from den_check.py rather
-  headers   than reimplemented (§3.1.2: one module, one implementation), together
-  asm       with §13.14's header rule and §13.4's closed assembly list.
+  layers      §12.2's layer rule over the whole tree, reused from den_check.py
+              rather than reimplemented (§3.1.2: one module, one implementation).
+  duplicates  §3.1.2's refusal: two headers with one name under shared/ are one
+              module with two bodies, and the layer check, which resolves an
+              include by basename, cannot tell them apart.
+  headers     §13.14's one-header rule.
+  asm         §13.4's closed assembly list.
 
 The second job is the one that makes §3.1.4 usable. Step 4 says `make checks` "is
 expected red right now … if that count rises, you added one", which leaves a person
@@ -180,9 +184,10 @@ def compile_pinned(repo, cc, outdir):
 
 
 def static_gates(repo):
-    """The three repo-wide invariants that need no build, from den_check.py."""
+    """The four repo-wide invariants that need no build, from den_check.py."""
     findings = []
     for gate, offences in (("layers", den_check.check_layers(repo)),
+                           ("duplicates", den_check.check_duplicates(repo)),
                            ("headers", den_check.check_headers(repo)),
                            ("asm", den_check.check_asm(repo))):
         for offence in offences:
@@ -325,7 +330,7 @@ def main():
         print("  NOTE: the directory, not a commit — there is no git history here to "
               "judge, so anything uncommitted in it counts.")
     report("pinned", [f for f in findings if f.gate == "pinned"])
-    for gate in ("layers", "headers", "asm"):
+    for gate in ("layers", "duplicates", "headers", "asm"):
         report(gate, [f for f in findings if f.gate == gate])
     if compiled:
         print("  pinned: %d device sources compiled with arm-elf-eabi-gcc %s"

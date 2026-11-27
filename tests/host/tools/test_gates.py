@@ -22,7 +22,15 @@ What is proven:
      shared checkout needs — three lanes saving into one tree made the findings
      change between two runs of the same command;
   8. the exit code `make checks` reads is the one the verdict describes, proven by
-     running the script as a process and reading `$?`.
+     running the script as a process and reading `$?`;
+  9. §12.2 after the 2026-11-27 decision: a same-layer include is allowed across
+     directories of one root (the shared/board <-> shared/hal shape), while a
+     layer-up include still refuses, a layer-below include is still allowed, and
+     the boot chain may not take a formats header just because both are layer 4;
+ 10. §3.1.2's duplicate-basename refusal: two headers with one name under shared/
+     are refused, one per name is allowed, and bootloader/main.h with
+     firmware/main.h is not a duplicate because each program is its own root.
+     The gates report it, so `make checks` sees it.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -38,6 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKS = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools", "checks"))
 sys.path.insert(0, CHECKS)
 
+import den_check  # noqa: E402
 import den_gates  # noqa: E402
 
 
@@ -222,6 +231,98 @@ class Export(unittest.TestCase):
                          den_gates.commit_of(os.path.join(self.directory, "nope"), "HEAD"))
 
 
+class Fixture(unittest.TestCase):
+    """A temporary tree that den_check.py's own functions read directly."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.tree = os.path.join(self.directory, "tree")
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    def write(self, name, text="#"):
+        path = os.path.join(self.tree, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+
+class Layers(Fixture):
+    """§12.2 after the 2026-11-27 decision: the layer is the unit."""
+
+    def test_a_same_layer_include_is_allowed_across_directories(self):
+        # Exactly the shapes §8's decision legalizes: shared/board <-> shared/hal,
+        # and the state log's den_block.h beside it in shared/services/storage.
+        self.write("shared/hal/den_hw.h")
+        self.write("shared/board/6g/den_board.c",
+                   '#include "den_hw.h"\n')
+        self.write("shared/services/storage/den_block.h")
+        self.write("shared/services/state/den_state_log.c",
+                   '#include "den_block.h"\n')
+        self.assertEqual([], den_check.check_layers(self.tree))
+
+    def test_a_layer_up_include_is_still_refused(self):
+        self.write("shared/ui/den_ui.h")
+        self.write("shared/services/den_client.c",
+                   '#include "den_ui.h"\n')
+        offences = den_check.check_layers(self.tree)
+        self.assertEqual(1, len(offences))
+        self.assertIn("layer 3 includes layer 6", offences[0].message)
+        self.assertIn("shared/ui/den_ui.h", offences[0].message)
+
+    def test_a_layer_below_is_still_allowed(self):
+        self.write("shared/core/den_core.h")
+        self.write("shared/hal/den_hw.c",
+                   '#include "den_core.h"\n')
+        self.assertEqual([], den_check.check_layers(self.tree))
+
+    def test_the_bootloader_may_not_take_a_formats_header(self):
+        # bootloader/ and shared/formats/ both carry the number 4 in the one-way
+        # arrow, but §12.2 links the boot chain 1-3 only.
+        self.write("shared/formats/index/den_index.h")
+        self.write("bootloader/den_boot_client.c",
+                   '#include "den_index.h"\n')
+        offences = den_check.check_layers(self.tree)
+        self.assertEqual(1, len(offences))
+        self.assertIn("layer 4 includes layer 4", offences[0].message)
+        self.assertIn("shared/formats/index/den_index.h", offences[0].message)
+
+
+class Duplicates(Fixture):
+    """§3.1.2: shared/ is one library, so one header name is one module."""
+
+    def test_two_headers_with_one_name_under_shared_are_refused(self):
+        first = self.write("shared/services/state/den_crc32c.h")
+        second = self.write("shared/services/storage/den_crc32c.h")
+        offences = den_check.check_duplicates(self.tree)
+        self.assertEqual(2, len(offences))
+        messages = {os.path.relpath(item.where, self.tree): item.message
+                    for item in offences}
+        self.assertIn("den_crc32c.h",
+                      messages["shared/services/state/den_crc32c.h"])
+        self.assertIn("shared/services/storage/den_crc32c.h",
+                      messages["shared/services/state/den_crc32c.h"])
+        self.assertIn("shared/services/state/den_crc32c.h",
+                      messages["shared/services/storage/den_crc32c.h"])
+        self.assertEqual(
+            [first, second],
+            sorted(item.where for item in offences))
+
+    def test_one_header_per_name_under_shared_is_allowed(self):
+        self.write("shared/core/den_err.h")
+        self.write("shared/services/state/den_state_log.h")
+        self.assertEqual([], den_check.check_duplicates(self.tree))
+
+    def test_the_two_programs_entry_header_is_not_a_duplicate(self):
+        # bootloader/ and firmware/ are the two programs of §12.2, each its own
+        # root. Their main.h is by design; the check reads shared/ only.
+        self.write("bootloader/main.h")
+        self.write("firmware/main.h")
+        self.assertEqual([], den_check.check_duplicates(self.tree))
+
+
 class Process(unittest.TestCase):
     """The number `make checks` reads, read from a shell and not from a function.
 
@@ -230,20 +331,20 @@ class Process(unittest.TestCase):
     consumes it — run the script, read `$?`.
     """
 
-    LAYER = ("layers|shared/board/6g/den_board_6g.c|layer 2 includes layer 2 "
-             "(shared/hal/den_hw.h): §12.2 allows only the layers below"
+    LAYER = ("layers|shared/services/den_client.c|layer 3 includes layer 6 "
+             "(shared/ui/den_ui.h): §12.2 allows only the layers below"
              "|owner|the fixture, and nothing in the tree\n")
 
     def setUp(self):
         self.directory = tempfile.mkdtemp()
         self.tree = os.path.join(self.directory, "tree")
-        for path in ("shared/hal", "shared/board/6g"):
+        for path in ("shared/hal", "shared/services", "shared/ui"):
             os.makedirs(os.path.join(self.tree, path))
-        self.write("shared/hal/den_hw.h", "\n")
-        self.write("shared/board/6g/den_board_6g.h", "\n")
-        self.write("shared/board/6g/den_board_6g.c",
-                   '#include "den_board_6g.h"\n'
-                   '#include "den_hw.h"\n'
+        self.write("shared/ui/den_ui.h", "\n")
+        self.write("shared/services/den_client.h", "\n")
+        self.write("shared/services/den_client.c",
+                   '#include "den_client.h"\n'
+                   '#include "den_ui.h"\n'
                    "unsigned den_probe(void) { return 1u; }\n")
         self.expected = os.path.join(self.directory, "expected.txt")
 
@@ -269,7 +370,7 @@ class Process(unittest.TestCase):
         result = self.gates("# nothing recorded\n")
         self.assertEqual(1, result.returncode)
         self.assertIn(b"NEW", result.stdout)
-        self.assertIn(b"den_board_6g.c", result.stdout)
+        self.assertIn(b"den_client.c", result.stdout)
 
     def test_a_recorded_finding_is_green(self):
         result = self.gates(self.LAYER)
@@ -277,8 +378,20 @@ class Process(unittest.TestCase):
         self.assertIn(b"gates: 1 known finding(s), 0 new, 0 fixed",
                       result.stdout)
 
+    def test_a_duplicate_basename_reaches_the_gates_verdict(self):
+        # §3.1.2's refusal has to be wired into the gates, not only into
+        # den_check.py, or `make checks` would never see it.
+        self.write("shared/hal/den_twin.h", "\n")
+        self.write("shared/services/den_twin.h", "\n")
+        result = self.gates(self.LAYER)
+        self.assertEqual(1, result.returncode)
+        self.assertIn(b"NEW", result.stdout)
+        self.assertIn(b"duplicates", result.stdout)
+        self.assertIn(b"shared/hal/den_twin.h", result.stdout)
+        self.assertIn(b"shared/services/den_twin.h", result.stdout)
+
     def test_a_fixed_entry_is_green_with_a_nag_rather_than_red(self):
-        ghost = self.LAYER.replace("den_board_6g.c", "den_ghost.c")
+        ghost = self.LAYER.replace("den_client.c", "den_ghost.c")
         result = self.gates(self.LAYER, ghost)
         self.assertEqual(0, result.returncode)
         self.assertIn(b"FIXED", result.stdout)

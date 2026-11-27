@@ -21,19 +21,14 @@
 # changes shape is caught instead of absorbed. Paths are repo-relative and carry no
 # line numbers, so an expectation survives a file being edited above the fault.
 #
-# The gate judges committed paths only (git ls-files). A file another lane has not
-# committed yet is that lane's draft, and an expectation written against a draft
-# goes stale the moment they save again; the gate names such a file and skips it.
+# The gate judges a commit, not the folder: den_gates.py exports a ref with
+# `git archive`, so a file another lane has not committed yet is that lane's draft
+# and is not in what the gate reads.
 #
-# --- §12.2's layer rule: the owner's open question -----------------------------
-# AGENTS.md §8: layer 2 is split across shared/hal/ and shared/board/ and they
-# include each other in both directions; layer 3's state log includes layer 3's
-# CRC-32C across two directories. The checker allows a same-layer include only
-# inside one directory. Either the layer is the unit and the rule loosens, or
-# shared/board/ folds into shared/hal/. That is the owner's call and it is open.
-# These five are red by decision, not by neglect.
-layers|shared/board/6g/den_board_6g.c|layer 2 includes layer 2 (shared/hal/den_hw.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
-layers|shared/board/6g/den_board_6g.h|layer 2 includes layer 2 (shared/hal/den_lcd.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
-layers|shared/hal/den_mmu.c|layer 2 includes layer 2 (shared/board/6g/den_board.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
-layers|shared/hal/den_timer.c|layer 2 includes layer 2 (shared/board/6g/den_board.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
-layers|shared/services/state/den_state_log.c|layer 3 includes layer 3 (shared/services/storage/den_crc32c.h): §12.2 allows only the layers below|owner|§8's open question: which den_crc32c/den_state_log pair is the real one
+# --- §12.2's layer rule: closed, and nothing is recorded -----------------------
+# AGENTS.md §8 decided on 2026-11-27 that the layer is the unit: a same-layer
+# include is allowed across directories, and a layer-up include still refuses.
+# The four shared/board <-> shared/hal edges and the state log's den_block.h
+# include are that shape, so the five entries that used to stand here are gone.
+# No finding is recorded today. A red run means the tree moved: record what you
+# meant to add with an owner and a reason, and fix what you did not.
