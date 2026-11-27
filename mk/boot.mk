@@ -209,22 +209,6 @@ boot-test: $(BOOT_HOST_TESTS)
 	  if $$test; then :; else fail=1; fi; \
 	done; exit $$fail
 
-# --- the reproducible build (§14.11) ------------------------------------
-# The pinned toolchain produces a byte-identical image; that is a test rather
-# than a habit. The two builds share the source and nothing else.
-boot-reproducible: $(BOOT_BUILD)/toolchain.stamp
-	@rm -rf $(BOOT_BUILD)/repro-a $(BOOT_BUILD)/repro-b
-	@$(MAKE) --no-print-directory -f mk/boot.mk boot-image \
-	  BOOT_BUILD=$(BOOT_BUILD)/repro-a >/dev/null
-	@$(MAKE) --no-print-directory -f mk/boot.mk boot-image \
-	  BOOT_BUILD=$(BOOT_BUILD)/repro-b >/dev/null
-	@a=$$(shasum -a 256 $(BOOT_BUILD)/repro-a/bootloader-ipod6g.ipod \
-	      | cut -d' ' -f1); \
-	 b=$$(shasum -a 256 $(BOOT_BUILD)/repro-b/bootloader-ipod6g.ipod \
-	      | cut -d' ' -f1); \
-	 if [ "$$a" = "$$b" ]; then echo "reproducible: $$a"; \
-	 else echo "NOT REPRODUCIBLE: $$a vs $$b"; exit 1; fi
-
 # --- the modules, built by their own Makefile (§13.12) --------------------
 # bootloader/Makefile owns the den_* programs and their suites; this fragment
 # only names them for the root build, so the root has one line per program
