@@ -71,7 +71,8 @@ BOOT_LDFLAGS := -nostdlib -Wl,--gc-sections \
 # a build that changes when somebody saves a draft.
 BOOT_IMAGE_C := bootloader/main.c \
                 shared/hal/den_mmu.c \
-                shared/hal/den_timer.c
+                shared/hal/den_timer.c \
+                shared/hal/den_power.c
 
 BOOT_IMAGE_S := bootloader/entry.S
 
@@ -149,9 +150,30 @@ boot-checks: boot-image $(patsubst %.c,$(BOOT_BUILD)/obj/%.o,$(BOOT_DEVICE_C))
 	  --cc "$(BOOT_CC) $(BOOT_CFLAGS)" \
 	  all
 
+# The link is the second guard on §1.4's ceiling: the MOVE region *is* the
+# window the first stage leaves, so an image that does not fit cannot be
+# linked, let alone flashed. This proves it refuses, because a limit nobody has
+# seen refuse is a comment. --no-gc-sections is what makes the fixture reach
+# the region: without it the unused array is discarded and the probe proves
+# nothing, which is exactly what the first attempt at this test did.
+boot-selftest-link: $(BOOT_OBJS) $(BOOT_BUILD)/toolchain.stamp
+	@tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	printf 'const unsigned char den_toobig[100000] = {1};\n' > "$$tmp/toobig.c"; \
+	$(BOOT_CC) $(BOOT_CFLAGS) -c "$$tmp/toobig.c" -o "$$tmp/toobig.o"; \
+	if $(BOOT_CC) $(BOOT_CFLAGS) -nostdlib -Wl,--no-gc-sections \
+	     -Wl,-T,bootloader/bootloader.ld -o "$$tmp/toobig.elf" \
+	     $(BOOT_OBJS) "$$tmp/toobig.o" > "$$tmp/log" 2>&1; then \
+	  echo "  selftest link      DID NOT REFUSE an image over §1.4"; exit 1; \
+	elif grep -q overflow "$$tmp/log"; then \
+	  echo "  selftest link      refused, as required"; \
+	else \
+	  echo "  selftest link      failed for another reason:"; cat "$$tmp/log"; exit 1; \
+	fi
+
 # Each check against a fixture it must refuse, and one it must allow. A check
 # that has never failed is a check nobody has seen work.
-boot-selftest: $(BOOT_BUILD)/toolchain.stamp
+boot-selftest: boot-selftest-link $(BOOT_BUILD)/toolchain.stamp
 	$(BOOT_PYTHON) tools/checks/den_check.py --repo . \
 	  --elf $(BOOT_ELF) --ipod $(BOOT_IPOD) --objects $(BOOT_BUILD)/obj \
 	  --nm $(BOOT_NM) --objdump $(BOOT_OBJDUMP) \

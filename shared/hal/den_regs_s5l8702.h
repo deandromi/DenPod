@@ -36,6 +36,15 @@
 #define DEN_PLLMODE (DEN_REG32(0x3c500044u))
 #define DEN_PLLMODE_OSCSEL_BIT (1u << 8)
 
+/* --- The watchdog, used as the SoC's reset ------------------------------ */
+
+/* WDTCON, and the value that resets the chip. Source: `s5l87xx.h` WDT_BASE
+ * 0x3C800000 and the donor's `system_reboot()`, which is the code that runs
+ * every time this device reboots under Rockbox. The bit's meaning is not
+ * documented anywhere we have; the write is, and it is proven by use. */
+#define DEN_WDTCON (DEN_REG32(0x3c800000u))
+#define DEN_WDTCON_RESET 0x00100000u
+
 /* --- Timer E: the free-running 1 MHz counter ---------------------------- */
 
 #define DEN_TECON (DEN_REG32(0x3c7000a0u))
