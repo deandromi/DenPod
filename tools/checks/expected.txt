@@ -37,12 +37,3 @@ layers|shared/board/6g/den_board_6g.h|layer 2 includes layer 2 (shared/hal/den_l
 layers|shared/hal/den_mmu.c|layer 2 includes layer 2 (shared/board/6g/den_board.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
 layers|shared/hal/den_timer.c|layer 2 includes layer 2 (shared/board/6g/den_board.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
 layers|shared/services/state/den_state_log.c|layer 3 includes layer 3 (shared/services/storage/den_crc32c.h): §12.2 allows only the layers below|owner|§8's open question: which den_crc32c/den_state_log pair is the real one
-
-# --- the pinned compiler on sources only ever built on clang --------------------
-# AGENTS.md §5 and §13.11: a host build with clang has not compiled your code until
-# the pinned one has. These six have never been compiled for the device: they
-# include <string.h>, which -nostdinc (§13.8's fixed set) does not provide. They are
-# not wrong on a Mac — the host suites pass — and they cannot be in an image as they
-# stand. §12.18 permits "the memory and string functions", so a freestanding build
-# has to say where they come from; that is a decision about §12.18 and it belongs to
-# the lane that owns the files.
