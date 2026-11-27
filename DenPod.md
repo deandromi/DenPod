@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 35 · d0fb109 · 2026-11-28
+> Revision: 36 · 41933a8 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1760,6 +1760,11 @@ That last point is worth its own line. Sorting 250,000 items by artist and then
 release year, with *The*, *A* and *An* ignored, is work the companion can do once
 and the device should never do at all. The device's job is to find an offset and
 draw.
+
+The anchor table is a contract the reader enforces: the A–Z first values are
+non-decreasing from A to Z, the reader refuses a table that goes backwards, and
+the non-letter bucket carries no ladder order and is exempt on purpose (§6.2
+gives it no letter).
 
 `Unknown//Unsorted` is an ordinary entry in that file, carrying a flag that sorts
 it last everywhere, rather than a special case in the reader.
