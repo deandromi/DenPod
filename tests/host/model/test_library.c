@@ -95,6 +95,50 @@ static int ensure_library(void)
     return 0;
 }
 
+/*
+ * A second, smaller index for the edge cases. It has its own cache storage so
+ * a page cached from the shared fixture can never answer for this file: the
+ * cache's tag is a page number, not a file identity (den_index_cache.h).
+ */
+#define LOCAL_SLOTS 8u
+
+static uint8_t local_pages[LOCAL_SLOTS * DEN_INDEX_PAGE_BYTES];
+static uint32_t local_tags[LOCAL_SLOTS];
+static struct den_index_cache local_cache;
+
+static void store32(uint8_t *bytes, uint32_t value)
+{
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+}
+
+static int reopen_local(struct den_model_library *local_library,
+                        struct memory_file *local_file)
+{
+    if (den_index_cache_init(&local_cache, local_pages, local_tags,
+                             LOCAL_SLOTS) != DEN_INDEX_OK)
+        return -1;
+    if (den_model_library_open(local_library, memory_read, local_file,
+                               (uint64_t)local_file->size,
+                               &local_cache) != DEN_MODEL_LIBRARY_OK)
+        return -1;
+    return 0;
+}
+
+static int open_local(struct den_model_library *local_library,
+                      struct index_fixture *local,
+                      struct memory_file *local_file, uint32_t records)
+{
+    if (index_fixture_build(local, records, 0u, 0u) != 0)
+        return -1;
+    local_file->bytes = local->bytes;
+    local_file->size = local->size;
+    local_file->reads = 0;
+    return reopen_local(local_library, local_file);
+}
+
 static int test_open_counts_the_kinds(void)
 {
     struct den_model_library_counts counts;
@@ -562,6 +606,410 @@ static int test_null_and_bad_vocabulary_are_refusals(void)
     return 0;
 }
 
+static int test_the_ladder_answers_each_letter(void)
+{
+    struct den_model_library_view view;
+    struct den_model_library_entry entry;
+    uint32_t answer = 0;
+    uint32_t letter;
+    uint32_t skipped;
+
+    CHECK(ensure_library() == 0);
+
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    {
+        CHECK_EQ(den_model_library_letter_entry(&library,
+                                                (char)('A' + letter), &answer),
+                 DEN_MODEL_LIBRARY_OK);
+
+        /* The fixture is one artist per letter, A..Z, in the order the
+         * companion wrote; the answer is that artist's entry index. */
+        CHECK_EQ(answer, letter);
+
+        /* And it is an entry index, not a record position: walking from begin
+         * to entry `answer` lands on the artist the letter names. */
+        CHECK_EQ(den_model_library_begin(&library, DEN_MODEL_LIBRARY_ARTISTS,
+                                         &view),
+                 DEN_MODEL_LIBRARY_OK);
+        for (skipped = 0; skipped <= answer; ++skipped)
+            CHECK_EQ(den_model_library_next(&library, &view, &entry), 1);
+        CHECK_EQ(entry.id, letter);
+    }
+    return 0;
+}
+
+static int test_the_ladder_refuses_what_is_not_a_letter(void)
+{
+    static const char refused[] = { '0', '9', '#', 'a', 'z', '@', '[', '{',
+                                    ' ' };
+    uint32_t answer;
+    size_t i;
+
+    CHECK(ensure_library() == 0);
+
+    /* §6.2: "Only A-Z get anchors." Lower case is outside the vocabulary too;
+     * the ladder generates its own letters and never needs a case fold. */
+    for (i = 0; i < sizeof(refused); ++i)
+    {
+        answer = 0xabcdefu;
+        CHECK_EQ(den_model_library_letter_entry(&library, refused[i], &answer),
+                 DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+        CHECK_EQ(answer, 0xabcdefu);
+    }
+
+    CHECK_EQ(den_model_library_letter_entry(NULL, 'A', &answer),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(answer, 0xabcdefu);
+    CHECK_EQ(den_model_library_letter_entry(&library, 'A', NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_the_ladder_clamps_at_the_end_of_the_list(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_model_library small;
+    uint32_t answer = 0;
+
+    /* 25 records: artists A..Y, one track each; nothing starts with Z. */
+    CHECK(open_local(&small, &local, &local_file, 25u) == 0);
+    CHECK_EQ(small.counts.artists, 25u);
+
+    CHECK_EQ(den_model_library_letter_entry(&small, 'A', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 0u);
+    CHECK_EQ(den_model_library_letter_entry(&small, 'Y', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 24u);
+
+    /* No artist is at or after Z, so the ladder answers with the last entry;
+     * an indicator never points past the list (§6.2). */
+    CHECK_EQ(den_model_library_letter_entry(&small, 'Z', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 24u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_the_ladder_refuses_an_empty_artist_list(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_model_library empty;
+    uint32_t answer = 0xabcdefu;
+
+    CHECK(index_fixture_build(&local, 25u, 0u, 0u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+
+    /* An empty index is still a valid file: no records, no order region, and
+     * 27 empty anchors. Everything else stays where the fixture put it. */
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+    store32(local.bytes + 20, 0u);  /* records */
+    store32(local.bytes + 80, 0u);  /* records_bytes */
+    store32(local.bytes + 96, 0u);  /* orders_bytes */
+    memset(local.bytes + probe.header.anchors_offset, 0,
+           DEN_INDEX_ANCHOR_COUNT * 8u);
+
+    CHECK(reopen_local(&empty, &local_file) == 0);
+    CHECK_EQ(empty.counts.tracks, 0u);
+    CHECK_EQ(empty.counts.artists, 0u);
+
+    /* There is no entry to scroll to, and the answer keeps its old value. */
+    CHECK_EQ(den_model_library_letter_entry(&empty, 'A', &answer),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(answer, 0xabcdefu);
+    CHECK_EQ(den_model_library_letter_entry(&empty, 'Z', &answer),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(answer, 0xabcdefu);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_the_ladder_starts_where_the_a_anchor_starts(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_model_library shifted;
+    uint8_t *anchors;
+    uint32_t answer = 0;
+    uint32_t letter;
+
+    /* 26 records, one artist per letter. The companion's table is the
+     * authority, not the names: this one declares two non-letter artists above
+     * the A (§6.2's digit rule), so A starts at record 2 and Y/Z have nothing.
+     * A ladder that answered "letter minus A" would pass the shared fixture and
+     * fail here. */
+    CHECK(index_fixture_build(&local, 26u, 0u, 0u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+
+    anchors = local.bytes + probe.header.anchors_offset;
+    memset(anchors, 0, DEN_INDEX_ANCHOR_COUNT * 8u);
+    store32(anchors + 26u * 8u, 0u);      /* non-letter bucket: 0-1 */
+    store32(anchors + 26u * 8u + 4u, 2u);
+    for (letter = 0; letter < 24u; ++letter) /* A..X at records 2..25 */
+    {
+        store32(anchors + letter * 8u, 2u + letter);
+        store32(anchors + letter * 8u + 4u, 1u);
+    }
+    store32(anchors + 24u * 8u, 26u);     /* Y: empty, past the last record */
+    store32(anchors + 25u * 8u, 26u);     /* Z: empty */
+
+    CHECK(reopen_local(&shifted, &local_file) == 0);
+    CHECK_EQ(shifted.counts.artists, 26u);
+
+    CHECK_EQ(den_model_library_letter_entry(&shifted, 'A', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 2u);
+    CHECK_EQ(den_model_library_letter_entry(&shifted, 'B', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 3u);
+    CHECK_EQ(den_model_library_letter_entry(&shifted, 'X', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 25u);
+    CHECK_EQ(den_model_library_letter_entry(&shifted, 'Y', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 25u);
+    CHECK_EQ(den_model_library_letter_entry(&shifted, 'Z', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 25u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_the_ladder_clamps_letters_before_the_first_artist(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_model_library leading;
+    uint8_t *anchors;
+    uint32_t answer = 0xabcdefu;
+    uint32_t letter;
+
+    /* The fixture cannot name a first artist other than A, so this case
+     * rewrites only the companion's anchor table: A..L are empty and the M run
+     * starts at record 0 — a library whose first artist is M. §9.9 makes the
+     * device read the table, not the names; §6.2 makes a letter before the
+     * first artist answer entry 0, and N..Z past the last answer entry 1. */
+    CHECK(index_fixture_build(&local, 2u, 0u, 0u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+
+    anchors = local.bytes + probe.header.anchors_offset;
+    memset(anchors, 0, DEN_INDEX_ANCHOR_COUNT * 8u);
+    store32(anchors + 12u * 8u, 0u);      /* M: the two records */
+    store32(anchors + 12u * 8u + 4u, 2u);
+    for (letter = 13u; letter < 26u; ++letter)
+        store32(anchors + letter * 8u, 2u); /* N..Z: empty, past the last */
+
+    CHECK(reopen_local(&leading, &local_file) == 0);
+    CHECK_EQ(leading.counts.artists, 2u);
+
+    CHECK_EQ(den_model_library_letter_entry(&leading, 'A', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 0u);
+    CHECK_EQ(den_model_library_letter_entry(&leading, 'L', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 0u);
+    CHECK_EQ(den_model_library_letter_entry(&leading, 'M', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 0u);
+    CHECK_EQ(den_model_library_letter_entry(&leading, 'N', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 1u);
+    CHECK_EQ(den_model_library_letter_entry(&leading, 'Z', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 1u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_an_artists_albums_are_the_filtered_album_walk(void)
+{
+    struct den_model_library_view artists;
+    struct den_model_library_entry artist;
+    struct den_model_library_artist_albums cursor;
+    struct den_model_library_entry album;
+    struct den_model_library_track_info info;
+    den_model_track any;
+    uint32_t step;
+    uint32_t expected;
+    uint32_t seen = 0;
+
+    CHECK(ensure_library() == 0);
+
+    /* Artist 12 is the 13th entry of the artist walk: the fixture is one artist
+     * per letter, A..Z. */
+    CHECK_EQ(den_model_library_begin(&library, DEN_MODEL_LIBRARY_ARTISTS,
+                                     &artists),
+             DEN_MODEL_LIBRARY_OK);
+    for (step = 0; step <= 12u; ++step)
+        CHECK_EQ(den_model_library_next(&library, &artists, &artist), 1);
+    CHECK_EQ(artist.id, 12u);
+
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, artist.track,
+                                                   &cursor),
+             DEN_MODEL_LIBRARY_OK);
+
+    /* Album k's first record is 10k, whose artist is 10k mod 26. For artist 12
+     * that is k = 9 (mod 13), and the album order runs 399 down to 0, so the
+     * filter yields 399, 386, ..., 9: 31 albums of ten tracks each. */
+    for (step = 0; step < 31u; ++step)
+    {
+        expected = 399u - step * 13u;
+        CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor,
+                                                      &album),
+                 1);
+        CHECK_EQ(album.id, expected);
+        CHECK_EQ(album.tracks, 10u);
+        CHECK_EQ(den_model_library_track(&library, album.track, &info),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(info.artist_id, 12u);
+        ++seen;
+    }
+    CHECK_EQ(seen, 31u);
+
+    /* The end is an answer, not an error, and it writes nothing. */
+    album.id = 0xabcdefu;
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor,
+                                                  &album),
+             0);
+    CHECK_EQ(album.id, 0xabcdefu);
+
+    /* Any reference of the artist filters the same list; record 12 also carries
+     * artist_id 12, and the first album is the same one. */
+    CHECK_EQ(den_model_library_reference(&library, 12u, &any),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, any, &cursor),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor, &album),
+             1);
+    CHECK_EQ(album.id, 399u);
+
+    /* Artist 1 never starts an album (10k is even), so its list is empty — even
+     * though album 13 does contain a track by artist 1. The filter reads the
+     * album's first record and not every track; that is what keeps it O(albums)
+     * and why the header names the first record as the album's artist. */
+    CHECK_EQ(den_model_library_begin(&library, DEN_MODEL_LIBRARY_ARTISTS,
+                                     &artists),
+             DEN_MODEL_LIBRARY_OK);
+    for (step = 0; step <= 1u; ++step)
+        CHECK_EQ(den_model_library_next(&library, &artists, &artist), 1);
+    CHECK_EQ(artist.id, 1u);
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, artist.track,
+                                                   &cursor),
+             DEN_MODEL_LIBRARY_OK);
+    memset(&album, 0xaa, sizeof(album));
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor,
+                                                  &album),
+             0);
+    CHECK_EQ(album.id, 0xaaaaaaaau);
+
+    CHECK_EQ(den_model_library_reference(&library, 131u, &any),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_track(&library, any, &info),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(info.artist_id, 1u);
+    return 0;
+}
+
+static int test_artist_album_refusals_leave_outputs_untouched(void)
+{
+    struct den_model_library_artist_albums cursor;
+    struct den_model_library_artist_albums before;
+    struct den_model_library_entry entry;
+    den_model_track first;
+
+    CHECK(ensure_library() == 0);
+    CHECK_EQ(den_model_library_reference(&library, 0u, &first),
+             DEN_MODEL_LIBRARY_OK);
+
+    memset(&cursor, 0xaa, sizeof(cursor));
+    before = cursor;
+
+    /* 0, before the records, misaligned inside them, past their end, and the
+     * top of the type: the same stale-reference shapes the track reads refuse,
+     * and the cursor keeps every byte. */
+    CHECK_EQ(den_model_library_artist_albums_begin(&library,
+                                                   DEN_MODEL_TRACK_NONE,
+                                                   &cursor),
+             DEN_MODEL_LIBRARY_ERR_NO_TRACK);
+    CHECK_EQ(den_model_library_artist_albums_begin(&library,
+                                                   (den_model_track)1u,
+                                                   &cursor),
+             DEN_MODEL_LIBRARY_ERR_NO_TRACK);
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, first + 1u,
+                                                   &cursor),
+             DEN_MODEL_LIBRARY_ERR_NO_TRACK);
+    CHECK_EQ(den_model_library_artist_albums_begin(
+                 &library, first + (uint64_t)RECORDS * DEN_INDEX_RECORD_BYTES,
+                 &cursor),
+             DEN_MODEL_LIBRARY_ERR_NO_TRACK);
+    CHECK_EQ(den_model_library_artist_albums_begin(
+                 &library, (den_model_track)~0ull, &cursor),
+             DEN_MODEL_LIBRARY_ERR_NO_TRACK);
+    CHECK_EQ(memcmp(&cursor, &before, sizeof(cursor)), 0);
+
+    CHECK_EQ(den_model_library_artist_albums_begin(NULL, first, &cursor),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, first, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+
+    /* A cursor that did not come from begin is refused, not walked. */
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, first, &cursor),
+             DEN_MODEL_LIBRARY_OK);
+    memset(&entry, 0xaa, sizeof(entry));
+    cursor.order = DEN_INDEX_ORDER_ARTIST;
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(entry.id, 0xaaaaaaaau);
+
+    /* A position past the records is a range refusal. */
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, first, &cursor),
+             DEN_MODEL_LIBRARY_OK);
+    cursor.position = RECORDS + 1u;
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor, &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+
+    /* The end of the walk is an answer, not an error, and writes nothing. */
+    CHECK_EQ(den_model_library_artist_albums_begin(&library, first, &cursor),
+             DEN_MODEL_LIBRARY_OK);
+    cursor.position = RECORDS;
+    memset(&entry, 0xaa, sizeof(entry));
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor,
+                                                  &entry),
+             0);
+    CHECK_EQ(entry.id, 0xaaaaaaaau);
+
+    CHECK_EQ(den_model_library_artist_albums_next(NULL, &cursor, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_albums_next(&library, NULL, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_albums_next(&library, &cursor, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -586,6 +1034,22 @@ int main(void)
           test_a_malformed_order_is_a_named_refusal },
         { "null and bad vocabulary are refusals",
           test_null_and_bad_vocabulary_are_refusals },
+        { "the ladder answers each letter",
+          test_the_ladder_answers_each_letter },
+        { "the ladder refuses what is not a letter",
+          test_the_ladder_refuses_what_is_not_a_letter },
+        { "the ladder clamps at the end of the list",
+          test_the_ladder_clamps_at_the_end_of_the_list },
+        { "the ladder refuses an empty artist list",
+          test_the_ladder_refuses_an_empty_artist_list },
+        { "the ladder starts where the A anchor starts",
+          test_the_ladder_starts_where_the_a_anchor_starts },
+        { "the ladder clamps letters before the first artist",
+          test_the_ladder_clamps_letters_before_the_first_artist },
+        { "an artist's albums are the filtered album walk",
+          test_an_artists_albums_are_the_filtered_album_walk },
+        { "artist album refusals leave outputs untouched",
+          test_artist_album_refusals_leave_outputs_untouched },
     };
 
     return den_test_run("model library", cases,

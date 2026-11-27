@@ -2,15 +2,18 @@
 /*
  * den_model_library.c — §12.2's library over the index of §9.9.
  *
- * What this file adds to the index reader is one decision and three walks:
- *
+ * What this file adds to the index reader is one decision and the walks and
+ * questions around it:
  *  - the reference encoding (record file offset + 1, so 0 stays "no track"),
  *  - the counts, built at open by walking the artist order and the album order
  *    once each, because the format carries no artist, album or format count,
- *  - and the grouped lists, which collapse a run of equal ids in an order into
+ *  - the grouped lists, which collapse a run of equal ids in an order into
  *    one entry. The library never compares two names and never sorts: §9.9
  *    says the companion has already done that, and the order array is the
- *    answer.
+ *    answer,
+ *  - the ladder's letter-to-entry mapping, resolved during the artist walk the
+ *    counts already make, and the Artist screen's album filter, which walks
+ *    the album order and reads one record per entry.
  *
  * No floating point, no divide, no allocation, no recursion, no state outside
  * the caller's struct (§12.10, §13). The only arithmetic that could become a
@@ -29,6 +32,16 @@
  */
 typedef char den_model_library_record_bytes_must_be_64[
     (DEN_INDEX_RECORD_BYTES == 64u) ? 1 : -1];
+
+/*
+ * The ladder array is indexed by letter and the index's first 26 anchors are
+ * A-Z; the 27th is the non-letter bucket. If the alphabet or the format's
+ * anchor count ever changes, this refuses to compile rather than answering one
+ * bucket off.
+ */
+typedef char den_model_library_ladder_must_be_a_to_z[
+    (DEN_MODEL_LIBRARY_LADDER_LETTERS == (unsigned int)('Z' - 'A' + 1) &&
+     DEN_INDEX_ANCHOR_COUNT == DEN_MODEL_LIBRARY_LADDER_LETTERS + 1u) ? 1 : -1];
 
 /* Which text field a text accessor wants. Internal: the four public functions
  * differ only here. */
@@ -177,15 +190,25 @@ static int read_position(struct den_model_library *library, unsigned int order,
  * the open cost the header documents. The format tally rides the artist walk
  * because that walk already sees every record and §9.9 guarantees its order is
  * a permutation of them.
+ *
+ * The ladder rides that same walk. Anchors are record positions, and the screen
+ * scrolls to entry indices of the grouped artist list, so when a new artist
+ * entry starts at `position` it answers every letter whose anchor run starts at
+ * or before that position and has not been answered. An empty bucket's first
+ * position is the next run's start, so a letter with no artist gets the first
+ * artist after it; a letter whose anchor is past the last record stays
+ * unanswered here and is clamped to the last entry below.
  */
 static int count_kinds(struct den_model_library *library,
-                       struct den_model_library_counts *counts)
+                       struct den_model_library_counts *counts,
+                       uint32_t *ladder)
 {
     struct den_index_record record;
     uint32_t records = library->index.header.records;
     uint32_t position;
     uint32_t previous = 0;
     uint32_t groups = 0;
+    uint32_t letter;
     unsigned int format;
     int have = 0;
     int rc;
@@ -193,6 +216,9 @@ static int count_kinds(struct den_model_library *library,
     counts->tracks = records;
     for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
         counts->formats[format] = 0;
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+        ladder[letter] = 0;
+    letter = 0; /* the loop ends at the bound; the walk below starts at A */
 
     for (position = 0; position < records; ++position)
     {
@@ -203,6 +229,12 @@ static int count_kinds(struct den_model_library *library,
 
         if (!have || record.artist_id != previous)
         {
+            while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS &&
+                   library->index.anchors[letter].first <= position)
+            {
+                ladder[letter] = groups;
+                ++letter;
+            }
             ++groups;
             previous = record.artist_id;
             have = 1;
@@ -211,6 +243,15 @@ static int count_kinds(struct den_model_library *library,
             ++counts->formats[record.format];
     }
     counts->artists = groups;
+
+    /* A letter with no artist at or after it answers with the last entry, so
+     * the ladder never names a position past the list. The value is unused for
+     * an empty list, which letter_entry refuses before reading it. */
+    while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS)
+    {
+        ladder[letter] = groups == 0u ? 0u : groups - 1u;
+        ++letter;
+    }
 
     groups = 0;
     previous = 0;
@@ -238,6 +279,8 @@ int den_model_library_open(struct den_model_library *library,
                            uint64_t length, struct den_index_cache *cache)
 {
     struct den_model_library_counts counts;
+    uint32_t ladder[DEN_MODEL_LIBRARY_LADDER_LETTERS];
+    uint32_t letter;
     int rc;
 
     if (library == NULL || read == NULL || cache == NULL || cache->pages == NULL ||
@@ -254,11 +297,13 @@ int den_model_library_open(struct den_model_library *library,
         return DEN_MODEL_LIBRARY_ERR_INDEX_OPEN;
     }
 
-    rc = count_kinds(library, &counts);
+    rc = count_kinds(library, &counts, ladder);
     if (rc != DEN_MODEL_LIBRARY_OK)
         return rc;
 
     library->counts = counts;
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+        library->ladder[letter] = ladder[letter];
     return DEN_MODEL_LIBRARY_OK;
 }
 
@@ -552,4 +597,99 @@ int den_model_library_next(struct den_model_library *library,
     entry->track = first;
     ++view->index;
     return 1;
+}
+
+int den_model_library_letter_entry(const struct den_model_library *library,
+                                   char letter, uint32_t *entry)
+{
+    if (library == NULL || entry == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (letter < 'A' || letter > 'Z')
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (library->counts.artists == 0u)
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+    *entry = library->ladder[(uint32_t)(letter - 'A')];
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_artist_albums_begin(
+    struct den_model_library *library, den_model_track artist,
+    struct den_model_library_artist_albums *cursor)
+{
+    struct den_index_record record;
+    uint32_t number = 0;
+    int rc;
+
+    if (library == NULL || cursor == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    rc = number_for_ref(library, artist, &number);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    rc = den_index_record(&library->index, library->cache, number, &record);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    cursor->order = (uint32_t)DEN_INDEX_ORDER_ALBUM;
+    cursor->artist_id = record.artist_id;
+    cursor->position = 0;
+    cursor->index = 0;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_artist_albums_next(
+    struct den_model_library *library,
+    struct den_model_library_artist_albums *cursor,
+    struct den_model_library_entry *entry)
+{
+    struct den_model_library_view view;
+    struct den_model_library_entry candidate;
+    struct den_index_record record;
+    uint32_t records;
+    uint32_t number = 0;
+    int rc;
+
+    if (library == NULL || cursor == NULL || entry == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (cursor->order != (uint32_t)DEN_INDEX_ORDER_ALBUM)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    records = library->index.header.records;
+    if (cursor->position > records)
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+    while (cursor->position < records)
+    {
+        /* One album entry of the ordinary walk; the filter only decides which
+         * ones the caller sees. The grouping stays in one place (§3.1.2). */
+        view.kind = DEN_MODEL_LIBRARY_ALBUMS;
+        view.order = (uint32_t)DEN_INDEX_ORDER_ALBUM;
+        view.position = cursor->position;
+        view.index = cursor->index;
+
+        rc = den_model_library_next(library, &view, &candidate);
+        if (rc != 1)
+            return rc;
+        cursor->position = view.position;
+
+        /* The album's artist is its first record's artist_id, as the header
+         * documents; the entry's own reference names that record. */
+        rc = number_for_ref(library, candidate.track, &number);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+
+        rc = den_index_record(&library->index, library->cache, number, &record);
+        if (rc != DEN_INDEX_OK)
+            return library_error(library, rc);
+
+        if (record.artist_id == cursor->artist_id)
+        {
+            *entry = candidate;
+            ++cursor->index;
+            return 1;
+        }
+    }
+    return 0;
 }

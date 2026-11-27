@@ -45,12 +45,33 @@
  *     that needs a track list at that grain should not have to reach past
  *     layer 5 for it.
  *
+ * The album entry's artist, for the filter below, is its first record's
+ * artist_id. The format carries one artist id per record, so a writer that
+ * files an album under one artist (§4.9) gives the album's records that id, and
+ * the first record then speaks for the album. The filter reads no other track.
+ *
  * COUNTS. The index header carries the track count and nothing about artists,
  * albums or formats, so opening the library reads every record twice — once in
  * artist order, once in album order — and keeps three counts and one count per
  * format. That is the library's open cost, not the index's: den_index_open
  * still reads only the header and the anchors (§12.13). The library is opened
- * when browsing starts, not at boot.
+ * when browsing starts, not at boot. The ladder's 26 entry indices ride the
+ * same artist walk, so they add no read to that cost.
+ *
+ * THE LADDER. §6.2's A-Z anchors are the writer's, precomputed into the index
+ * (§9.9), and each is a record position in the artist order. A screen scrolls
+ * to an entry of the grouped walk, not to a record position, so the library
+ * resolves every letter to that entry index once, during the artist walk the
+ * counts already need; den_model_library_letter_entry then answers with no read
+ * at all. The A anchor is not necessarily entry 0 — §6.2 sorts the digit bucket
+ * above the A — and the mapping is the anchor's, not "letter minus A": the
+ * device trusts the companion's table, as §9.9 asks it to.
+ *
+ * THE ARTIST'S ALBUMS. §4.3's Artist screen holds "that artist's albums", and
+ * the format has no per-artist album index to ask. The answer is a documented
+ * filter over the album walk — O(albums) entry steps, one record read per
+ * album, the §4.9 order unchanged — and it is named a filter so nobody mistakes
+ * it for an index.
  *
  * MEMORY. None is allocated (§12.10). The caller owns the struct and the page
  * cache's pages and tags; the library borrows both for the life of the struct.
@@ -84,6 +105,11 @@ typedef int (*den_model_library_read_fn)(void *context, uint64_t offset,
  * the track count; the field is the writer's, and this module does not pretend
  * a byte is a kind it knows. */
 #define DEN_MODEL_LIBRARY_FORMAT_COUNT (DEN_INDEX_FORMAT_AAC + 1u)
+
+/* §6.2's ladder alphabet: the 26 anchored letters, A-Z. The index's 27th
+ * anchor bucket is "everything that is not a letter", which §6.2 sorts above
+ * the A and gives no ladder letter; the ladder never asks about it. */
+#define DEN_MODEL_LIBRARY_LADDER_LETTERS 26u
 
 /* The kinds the library holds. TRACKS has no grouped list — an album's tracks
  * are a run of the album order — so begin accepts ARTISTS and ALBUMS only. */
@@ -179,6 +205,20 @@ struct den_model_library_view
 };
 
 /*
+ * A caller-owned cursor over one artist's albums (§4.3). Treat it as opaque:
+ * begin fills it, next advances it, and editing it is how a caller asks for a
+ * refusal. `order` is DEN_INDEX_ORDER_ALBUM while the cursor is live, so a
+ * zeroed cursor — or one from somewhere else — is refused instead of walking.
+ */
+struct den_model_library_artist_albums
+{
+    uint32_t order;     /* DEN_INDEX_ORDER_ALBUM while the cursor is live */
+    uint32_t artist_id; /* the filter's key, from the artist reference */
+    uint32_t position;  /* next album-order position to read */
+    uint32_t index;     /* albums handed out so far */
+};
+
+/*
  * The library. The struct embeds the index reader's state so the caller owns
  * one object; the cache it points at is the caller's storage, not this
  * module's. A struct whose open was refused must not be queried — call open
@@ -189,6 +229,9 @@ struct den_model_library
     struct den_index index;
     struct den_index_cache *cache;
     struct den_model_library_counts counts;
+    /* §6.2's ladder, resolved at open: the artist-entry index for 'A' + i.
+     * The index's 27th anchor bucket is not a letter and has no entry here. */
+    uint32_t ladder[DEN_MODEL_LIBRARY_LADDER_LETTERS];
     int index_error;
 };
 
@@ -201,8 +244,8 @@ struct den_model_library
  * as the note above says. Returns DEN_MODEL_LIBRARY_OK, or
  * DEN_MODEL_LIBRARY_ERR_ARGUMENT for a null or uninitialised argument, or
  * DEN_MODEL_LIBRARY_ERR_INDEX_OPEN / _READ / _FORMAT when the index refuses.
- * The counts are written only on success, so a refused open leaves them as they
- * were.
+ * The counts and the ladder are written only on success, so a refused open
+ * leaves them as they were.
  */
 int den_model_library_open(struct den_model_library *library,
                            den_model_library_read_fn read, void *context,
@@ -291,5 +334,57 @@ int den_model_library_begin(struct den_model_library *library,
 int den_model_library_next(struct den_model_library *library,
                            struct den_model_library_view *view,
                            struct den_model_library_entry *entry);
+
+/*
+ * §6.2's letter ladder: the entry index of the first artist-list entry whose
+ * display name is at or after `letter`, for `letter` in 'A'..'Z'.
+ *
+ * The edge semantics are §6.2's own. "Anything starting with a digit sorts
+ * above the A", so the A answer is the first artist filed under A, not
+ * necessarily entry 0. A letter whose run is empty answers with the first
+ * artist after it — an empty bucket's anchor starts the next run — so a letter
+ * before the first artist answers entry 0. A letter past the last artist
+ * answers with the last entry: the ladder is an indicator over a moving list
+ * (§6.2), and every turn lands on an entry that exists. "Only A-Z get anchors",
+ * so any other byte, lower case included, is not a ladder question and is
+ * refused with ARGUMENT. An empty artist list has no entry to answer with and
+ * is refused with RANGE.
+ *
+ * `entry` is untouched on every refusal. No read happens here: the mapping was
+ * resolved at open, during the artist walk the counts already make.
+ */
+int den_model_library_letter_entry(const struct den_model_library *library,
+                                   char letter, uint32_t *entry);
+
+/*
+ * Begin an artist's album list. `artist` is any track reference of the artist
+ * — an Artists list entry carries its run's first track — and the record's
+ * artist_id becomes the filter's key. Refused with ARGUMENT for a null pointer,
+ * NO_TRACK for a reference that is 0, outside this index's records, or not
+ * 64-byte aligned (the same decode as every other reference), or INDEX_READ /
+ * INDEX_FORMAT when the record cannot be read; the cursor is untouched then.
+ */
+int den_model_library_artist_albums_begin(
+    struct den_model_library *library, den_model_track artist,
+    struct den_model_library_artist_albums *cursor);
+
+/*
+ * The next album of the artist begun in `cursor`, in the album order §4.9 gave
+ * the writer: an album entry whose first record carries the cursor's artist_id.
+ * Returns 1 and fills `entry`, 0 at the end of the album walk, or a negative
+ * refusal: ARGUMENT for a null pointer or a cursor that did not come from
+ * begin, RANGE for a cursor whose position is past the records, or INDEX_READ /
+ * INDEX_FORMAT. `entry` is untouched on 0 and on every refusal; a refused call
+ * may leave the cursor at the album it was reading, and begin restarts it.
+ *
+ * This is a filter, not an index: every call reads album entries, so walking
+ * one artist's list to its end costs O(albums) entry steps and one record read
+ * per album. The format carries no per-artist album index (§9.9), and inventing
+ * one here would be a second truth to keep in sync.
+ */
+int den_model_library_artist_albums_next(
+    struct den_model_library *library,
+    struct den_model_library_artist_albums *cursor,
+    struct den_model_library_entry *entry);
 
 #endif /* DEN_MODEL_LIBRARY_H */
