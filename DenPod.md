@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 32 · 9ee16a7 · 2026-11-27
+> Revision: 33 · f575a58 · 2026-11-27
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1327,7 +1327,9 @@ a **content hash**, so a renamed file is not a new transfer.
 **Everything is calculated before anything starts.** What will fit, what will be
 reduced in quality, what the device already has, and what will be converted. If
 it does not fit, the app says so before the transfer with a number — *"this is
-14 GB too much"* — and never discovers it halfway through.
+14 GB too much"* — and never discovers it halfway through. The plan runs its
+removals before the transfers, so the space the arithmetic counts is free on
+the disk when a transfer spends it.
 
 **Conversion happens during a sync only for files the device cannot play.**
 Playable files go first; the queue is then topped up as conversions finish.
@@ -1673,6 +1675,10 @@ format, and in exchange:
 this volume, the device presents the **music volume alone** as a mass-storage LUN
 while it is connected. Not the disk — a host that could see the state partition
 could corrupt the record that explains a failure.
+
+One consequence the plan carries: the volume is case-insensitive by default, so
+a rename that differs from the device's path only in case is refused at plan
+time, because the volume resolves the two as one file.
 
 The price is a second format. It is a few hundred lines with a checksum, and it
 replaces several thousand lines of the alternative.
