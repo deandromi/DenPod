@@ -1,239 +1,564 @@
-/* DenPod services — the append-only log of §9.5. See den_state_log.h. */
-#include <stdint.h>
-
-#include "den_crc32c.h"
-#include "den_error.h"
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * The append-only state log. See den_state_log.h for the three promises.
+ *
+ * Layout of one bank: a 20-byte header at offset 0, records from offset 512.
+ * The header's `used` field is a hint refreshed by compaction; `open` never
+ * trusts it, because a cut append leaves it stale by design and the scan is what
+ * makes the promise true.
+ */
 #include "den_state_log.h"
 
-#define DEN_STATE_KIND_MIN 1u
-#define DEN_STATE_KIND_MAX 255u
-#define DEN_LENGTH_BYTES 2u
-#define DEN_SEQUENCE_BYTES 4u
+#include <stddef.h>
 
-/* Little-endian field access, written out rather than memcpy'd: §12.18 allows
- * the memory functions and this build links no libc at all, so the four bytes
- * are cheaper than a dependency. */
-static void den_put_u16(uint8_t *at, uint16_t value)
+#include "den_crc32c.h"
+
+#define DEN_BANK_MAGIC 0x444e4231u /* "DNB1" */
+#define DEN_FRAME_MAGIC 0x444e5331u /* "DNS1" */
+#define DEN_BANK_VERSION 1u
+#define DEN_HEADER_CRC_BYTES 16u
+#define DEN_FRAME_HEADER_BYTES 20u
+#define DEN_FRAME_CRC_BYTES 16u
+#define DEN_STREAM_CHUNK 128u
+
+struct den_bank_header {
+    uint32_t sequence;
+    uint32_t used;
+};
+
+struct den_index_entry {
+    uint32_t offset;
+    uint32_t key;
+    uint16_t type;
+    uint16_t used;
+};
+
+static uint16_t den_le16(const uint8_t *p)
 {
-    at[0] = (uint8_t)(value & 0xffu);
-    at[1] = (uint8_t)((value >> 8) & 0xffu);
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static uint16_t den_get_u16(const uint8_t *at)
+static uint32_t den_le32(const uint8_t *p)
 {
-    return (uint16_t)((uint16_t)at[0] | (uint16_t)((uint16_t)at[1] << 8));
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
 }
 
-static void den_put_u32(uint8_t *at, uint32_t value)
+static void den_put_le16(uint8_t *p, uint16_t value)
 {
-    at[0] = (uint8_t)(value & 0xffu);
-    at[1] = (uint8_t)((value >> 8) & 0xffu);
-    at[2] = (uint8_t)((value >> 16) & 0xffu);
-    at[3] = (uint8_t)((value >> 24) & 0xffu);
+    p[0] = (uint8_t)(value & 0xffu);
+    p[1] = (uint8_t)(value >> 8);
 }
 
-static uint32_t den_get_u32(const uint8_t *at)
+static void den_put_le32(uint8_t *p, uint32_t value)
 {
-    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) | ((uint32_t)at[2] << 16) |
-           ((uint32_t)at[3] << 24);
+    p[0] = (uint8_t)(value & 0xffu);
+    p[1] = (uint8_t)((value >> 8) & 0xffu);
+    p[2] = (uint8_t)((value >> 16) & 0xffu);
+    p[3] = (uint8_t)(value >> 24);
 }
 
-/* The checksum covers the length, the kind, the reserved byte and the
- * sequence, and then the payload: everything after the checksum itself, so a
- * flipped bit anywhere in the record is caught by the record. */
-static uint32_t den_record_crc(const uint8_t *header, const uint8_t *payload,
-                               uint32_t length)
+static den_state_status den_media_read(const struct den_state_media *media,
+                                       den_offset_t offset, void *buffer,
+                                       uint32_t length)
 {
-    uint32_t stream = den_crc32c_begin();
-
-    stream = den_crc32c_update(stream, header + 4u, DEN_STATE_HEADER_BYTES - 4u);
-    stream = den_crc32c_update(stream, payload, length);
-    return den_crc32c_end(stream);
+    if (media->read(media->context, offset, buffer, length) != 0)
+        return DEN_STATE_IO;
+    return DEN_STATE_OK;
 }
 
-den_error den_state_open(den_state *log, const den_state_io *io, void *medium)
+static den_state_status den_media_write(const struct den_state_media *media,
+                                        den_offset_t offset, const void *data,
+                                        uint32_t length)
 {
-    uint8_t header[DEN_STATE_HEADER_BYTES];
-    uint32_t offset = 0u;
-    uint32_t sequence = 1u;
+    int32_t written = media->write(media->context, offset, data, length);
 
-    if (log == 0 || io == 0 || io->read == 0 || io->write == 0 ||
-        io->capacity < DEN_STATE_HEADER_BYTES) {
-        return DEN_ERR_ARGUMENT;
-    }
+    /* A short write is a power cut, and it is not retried (§9.5). */
+    if (written < 0 || (uint32_t)written != length)
+        return DEN_STATE_IO;
+    return DEN_STATE_OK;
+}
 
-    /* Walk the valid prefix once. A log without a corrupt record costs a
-     * header read per record; §9.5 accepts that in exchange for never having
-     * to trust a length field that was not checksummed. */
-    while ((offset + DEN_STATE_HEADER_BYTES) <= io->capacity) {
-        den_error rc = io->read(medium, offset, header, DEN_STATE_HEADER_BYTES);
+static den_offset_t den_bank_offset(uint32_t bank, uint32_t inside)
+{
+    return (den_offset_t)bank + (den_offset_t)inside;
+}
+
+static den_state_status den_header_read(const struct den_state_media *media,
+                                        uint32_t bank,
+                                        struct den_bank_header *out,
+                                        uint8_t *valid)
+{
+    uint8_t header[DEN_FRAME_HEADER_BYTES];
+    den_state_status result;
+
+    *valid = 0u;
+    result = den_media_read(media, den_bank_offset(bank, 0u), header,
+                            DEN_FRAME_HEADER_BYTES);
+    if (result != DEN_STATE_OK)
+        return result;
+    if (den_le32(header) != DEN_BANK_MAGIC)
+        return DEN_STATE_OK;
+    if (den_le16(header + 4u) != DEN_BANK_VERSION)
+        return DEN_STATE_OK;
+    if (den_le32(header + 16u) != den_crc32c(0u, header, DEN_HEADER_CRC_BYTES))
+        return DEN_STATE_OK;
+
+    out->sequence = den_le32(header + 8u);
+    out->used = den_le32(header + 12u);
+    if (out->used < DEN_STATE_HEADER_BYTES || out->used > DEN_STATE_BANK_BYTES)
+        return DEN_STATE_OK;
+    *valid = 1u;
+    return DEN_STATE_OK;
+}
+
+static den_state_status den_header_write(const struct den_state_media *media,
+                                         uint32_t bank,
+                                         struct den_bank_header header)
+{
+    uint8_t bytes[DEN_FRAME_HEADER_BYTES];
+    size_t i;
+
+    for (i = 0; i < sizeof(bytes); ++i)
+        bytes[i] = 0;
+    den_put_le32(bytes, DEN_BANK_MAGIC);
+    den_put_le16(bytes + 4u, DEN_BANK_VERSION);
+    den_put_le32(bytes + 8u, header.sequence);
+    den_put_le32(bytes + 12u, header.used);
+    den_put_le32(bytes + 16u, den_crc32c(0u, bytes, DEN_HEADER_CRC_BYTES));
+    return den_media_write(media, den_bank_offset(bank, 0u), bytes,
+                           (uint32_t)sizeof(bytes));
+}
+
+/*
+ * Walk the bank until a record fails its checks, and report where the valid
+ * prefix ends. This is the function that makes a torn tail harmless.
+ */
+static den_state_status den_scan(const struct den_state_media *media,
+                                 uint32_t bank, uint32_t *used_out)
+{
+    uint8_t header[DEN_FRAME_HEADER_BYTES];
+    uint8_t chunk[DEN_STREAM_CHUNK];
+    uint32_t offset = DEN_STATE_HEADER_BYTES;
+
+    for (;;) {
         uint32_t length;
         uint32_t crc;
-        uint32_t stream;
+        uint32_t remaining;
+        uint32_t position;
+        den_state_status result;
 
-        if (rc != DEN_OK) {
-            return rc;
-        }
-
-        length = (uint32_t)den_get_u16(header + 4u);
-        crc = den_get_u32(header);
-        if (length > DEN_STATE_PAYLOAD_MAX || header[6] < DEN_STATE_KIND_MIN ||
-            header[7] != 0u) {
+        if (offset > DEN_STATE_BANK_BYTES - DEN_FRAME_HEADER_BYTES)
             break;
-        }
-        if (((offset + DEN_STATE_HEADER_BYTES) + length) > io->capacity) {
+        result = den_media_read(media, den_bank_offset(bank, offset), header,
+                                DEN_FRAME_HEADER_BYTES);
+        if (result != DEN_STATE_OK)
+            return result;
+        if (den_le32(header) != DEN_FRAME_MAGIC)
             break;
-        }
+        length = den_le32(header + 12u);
+        if (length > DEN_STATE_MAX_PAYLOAD)
+            break;
+        if (length > DEN_STATE_BANK_BYTES - offset - DEN_FRAME_HEADER_BYTES)
+            break;
 
-        /* Checksumming in place would need the payload in memory; instead
-         * fold it in through the same medium one chunk at a time. */
-        stream = den_crc32c_update(den_crc32c_begin(), header + 4u,
-                                   DEN_STATE_HEADER_BYTES - 4u);
-        {
-            uint8_t chunk[DEN_STATE_PAYLOAD_MAX];
-            uint32_t done = 0u;
-            while (done < length) {
-                uint32_t step = length - done;
-                if (step > sizeof(chunk)) {
-                    step = (uint32_t)sizeof(chunk);
-                }
-                rc = io->read(medium, (offset + DEN_STATE_HEADER_BYTES) + done,
-                              chunk, step);
-                if (rc != DEN_OK) {
-                    return rc;
-                }
-                stream = den_crc32c_update(stream, chunk, step);
-                done += step;
+        crc = den_crc32c(0u, header, DEN_FRAME_CRC_BYTES);
+        remaining = length;
+        position = offset + DEN_FRAME_HEADER_BYTES;
+        while (remaining > 0u) {
+            uint32_t take = remaining < DEN_STREAM_CHUNK ? remaining
+                                                         : DEN_STREAM_CHUNK;
+            result = den_media_read(media, den_bank_offset(bank, position),
+                                     chunk, take);
+            if (result != DEN_STATE_OK)
+                return result;
+            crc = den_crc32c(crc, chunk, take);
+            position += take;
+            remaining -= take;
+        }
+        if (crc != den_le32(header + 16u))
+            break;
+        offset += DEN_FRAME_HEADER_BYTES + length;
+    }
+    *used_out = offset;
+    return DEN_STATE_OK;
+}
+
+den_state_status den_state_log_format(struct den_state_log *log,
+                                      const struct den_state_media *media)
+{
+    struct den_bank_header empty;
+    den_state_status result;
+    uint32_t bank;
+
+    if (log == NULL || media == NULL || media->read == NULL ||
+        media->write == NULL || media->flush == NULL)
+        return DEN_STATE_PARAM;
+
+    empty.sequence = 0u;
+    empty.used = DEN_STATE_HEADER_BYTES;
+    for (bank = 0u; bank < DEN_STATE_BANKS; ++bank) {
+        result = den_header_write(media, bank * DEN_STATE_BANK_BYTES, empty);
+        if (result != DEN_STATE_OK)
+            return result;
+    }
+    if (media->flush(media->context) != 0)
+        return DEN_STATE_IO;
+
+    log->media = *media;
+    log->index = NULL;
+    log->index_bytes = 0u;
+    log->bank = 0u;
+    log->used = DEN_STATE_HEADER_BYTES;
+    log->sequence = 0u;
+    log->open = 1u;
+    return DEN_STATE_OK;
+}
+
+den_state_status den_state_log_open(struct den_state_log *log,
+                                    const struct den_state_media *media,
+                                    void *index, uint32_t index_bytes)
+{
+    struct den_bank_header header[DEN_STATE_BANKS];
+    uint8_t valid[DEN_STATE_BANKS];
+    den_state_status result;
+    uint32_t bank;
+    uint32_t chosen = DEN_STATE_BANKS;
+    uint32_t used = 0u;
+
+    if (log == NULL || media == NULL || media->read == NULL ||
+        media->write == NULL || media->flush == NULL)
+        return DEN_STATE_PARAM;
+
+    for (bank = 0u; bank < DEN_STATE_BANKS; ++bank) {
+        result = den_header_read(media, bank * DEN_STATE_BANK_BYTES,
+                                 &header[bank], &valid[bank]);
+        if (result != DEN_STATE_OK)
+            return result;
+        if (valid[bank] == 0u)
+            continue;
+        if (chosen == DEN_STATE_BANKS ||
+            header[bank].sequence > header[chosen].sequence)
+            chosen = bank;
+    }
+    if (chosen == DEN_STATE_BANKS)
+        return DEN_STATE_CORRUPT;
+
+    result = den_scan(media, chosen * DEN_STATE_BANK_BYTES, &used);
+    if (result != DEN_STATE_OK)
+        return result;
+
+    log->media = *media;
+    log->index = index;
+    log->index_bytes = index_bytes;
+    log->bank = chosen * DEN_STATE_BANK_BYTES;
+    log->used = used;
+    log->sequence = header[chosen].sequence;
+    log->open = 1u;
+    return DEN_STATE_OK;
+}
+
+den_state_status den_state_log_append(struct den_state_log *log, uint16_t type,
+                                      uint32_t key, const void *payload,
+                                      uint32_t length)
+{
+    uint8_t header[DEN_FRAME_HEADER_BYTES];
+    uint32_t crc;
+    den_state_status result;
+    uint32_t need;
+    size_t i;
+
+    if (log == NULL || log->open == 0u)
+        return DEN_STATE_PARAM;
+    if (length > DEN_STATE_MAX_PAYLOAD)
+        return DEN_STATE_PARAM;
+    if (payload == NULL && length > 0u)
+        return DEN_STATE_PARAM;
+
+    need = DEN_FRAME_HEADER_BYTES + length;
+    if (log->used > DEN_STATE_BANK_BYTES || need > DEN_STATE_BANK_BYTES - log->used)
+        return DEN_STATE_FULL;
+
+    for (i = 0; i < sizeof(header); ++i)
+        header[i] = 0;
+    den_put_le32(header, DEN_FRAME_MAGIC);
+    den_put_le16(header + 4u, type);
+    den_put_le32(header + 8u, key);
+    den_put_le32(header + 12u, length);
+    crc = den_crc32c(0u, header, DEN_FRAME_CRC_BYTES);
+    if (length > 0u)
+        crc = den_crc32c(crc, payload, length);
+    den_put_le32(header + 16u, crc);
+
+    result = den_media_write(&log->media,
+                             den_bank_offset(log->bank, log->used), header,
+                             (uint32_t)sizeof(header));
+    if (result != DEN_STATE_OK)
+        return result;
+    if (length > 0u) {
+        result = den_media_write(&log->media,
+                                 den_bank_offset(log->bank,
+                                                 log->used + DEN_FRAME_HEADER_BYTES),
+                                 payload, length);
+        if (result != DEN_STATE_OK)
+            return result;
+    }
+    if (log->media.flush(log->media.context) != 0)
+        return DEN_STATE_IO;
+
+    log->used += need;
+    return DEN_STATE_OK;
+}
+
+den_state_status den_state_log_read(struct den_state_log *log, void *scratch,
+                                    uint32_t scratch_bytes,
+                                    den_state_visit visit, void *context)
+{
+    uint8_t header[DEN_FRAME_HEADER_BYTES];
+    uint8_t *payload = (uint8_t *)scratch;
+    uint32_t offset = DEN_STATE_HEADER_BYTES;
+
+    if (log == NULL || log->open == 0u || visit == NULL)
+        return DEN_STATE_PARAM;
+
+    while (offset <= log->used - DEN_FRAME_HEADER_BYTES) {
+        uint32_t length;
+        uint32_t crc;
+        den_state_status result;
+        den_state_status visited;
+
+        result = den_media_read(&log->media,
+                                den_bank_offset(log->bank, offset), header,
+                                DEN_FRAME_HEADER_BYTES);
+        if (result != DEN_STATE_OK)
+            return result;
+        if (den_le32(header) != DEN_FRAME_MAGIC)
+            break;
+        length = den_le32(header + 12u);
+        if (length > DEN_STATE_MAX_PAYLOAD)
+            break;
+        if (length > log->used - offset - DEN_FRAME_HEADER_BYTES)
+            break;
+        if (length > scratch_bytes || (length > 0u && payload == NULL))
+            return DEN_STATE_NO_SCRATCH;
+
+        if (length > 0u) {
+            result = den_media_read(&log->media,
+                                    den_bank_offset(log->bank,
+                                                    offset + DEN_FRAME_HEADER_BYTES),
+                                    payload, length);
+            if (result != DEN_STATE_OK)
+                return result;
+        }
+        crc = den_crc32c(0u, header, DEN_FRAME_CRC_BYTES);
+        if (length > 0u)
+            crc = den_crc32c(crc, payload, length);
+        if (crc != den_le32(header + 16u))
+            break;
+
+        visited = visit(context, den_le16(header + 4u), den_le32(header + 8u),
+                        payload, length);
+        if (visited != DEN_STATE_OK)
+            return visited;
+        offset += DEN_FRAME_HEADER_BYTES + length;
+    }
+    return DEN_STATE_OK;
+}
+
+static uint32_t den_index_capacity(uint32_t index_bytes)
+{
+    uint32_t slots = index_bytes / (uint32_t)sizeof(struct den_index_entry);
+    uint32_t capacity = 1u;
+
+    while (capacity * 2u <= slots)
+        capacity *= 2u;
+    return slots == 0u ? 0u : capacity;
+}
+
+static uint32_t den_index_hash(uint16_t type, uint32_t key, uint32_t mask)
+{
+    uint32_t value = key ^ ((uint32_t)type << 24);
+
+    value ^= value >> 16;
+    value *= 0x7feb352du;
+    value ^= value >> 15;
+    return value & mask;
+}
+
+static struct den_index_entry *den_index_slot(struct den_index_entry *table,
+                                              uint32_t capacity, uint16_t type,
+                                              uint32_t key)
+{
+    uint32_t mask = capacity - 1u;
+    uint32_t index = den_index_hash(type, key, mask);
+    uint32_t probes = 0u;
+
+    while (probes < capacity) {
+        struct den_index_entry *entry = &table[index];
+        if (entry->used == 0u || (entry->type == type && entry->key == key))
+            return entry;
+        index = (index + 1u) & mask;
+        ++probes;
+    }
+    return NULL;
+}
+
+/*
+ * Two passes over the log: the first fills the live-set index, the second copies
+ * the records the index points at, in log order, so replay after a compaction
+ * sees the same sequence the old log would have given it.
+ */
+den_state_status den_state_log_compact(struct den_state_log *log, void *scratch,
+                                       uint32_t scratch_bytes)
+{
+    struct den_index_entry *table;
+    uint32_t capacity;
+    uint32_t target;
+    uint32_t target_used = DEN_STATE_HEADER_BYTES;
+    uint32_t offset = DEN_STATE_HEADER_BYTES;
+    uint8_t header[DEN_FRAME_HEADER_BYTES];
+    uint8_t *payload = (uint8_t *)scratch;
+    struct den_bank_header next;
+    den_state_status result;
+    uint32_t i;
+    int pass;
+
+    if (log == NULL || log->open == 0u)
+        return DEN_STATE_PARAM;
+    capacity = den_index_capacity(log->index_bytes);
+    if (log->index == NULL || capacity == 0u)
+        return DEN_STATE_NO_ARENA;
+    table = (struct den_index_entry *)log->index;
+    for (i = 0; i < capacity; ++i)
+        table[i] = (struct den_index_entry){ 0 };
+
+    target = log->bank == 0u ? DEN_STATE_BANK_BYTES : 0u;
+
+    for (pass = 0; pass < 2; ++pass) {
+        offset = DEN_STATE_HEADER_BYTES;
+        while (offset <= log->used - DEN_FRAME_HEADER_BYTES) {
+            uint32_t length;
+            uint32_t crc;
+            struct den_index_entry *entry;
+
+            result = den_media_read(&log->media,
+                                    den_bank_offset(log->bank, offset), header,
+                                    DEN_FRAME_HEADER_BYTES);
+            if (result != DEN_STATE_OK)
+                return result;
+            if (den_le32(header) != DEN_FRAME_MAGIC)
+                break;
+            length = den_le32(header + 12u);
+            if (length > DEN_STATE_MAX_PAYLOAD)
+                break;
+            if (length > log->used - offset - DEN_FRAME_HEADER_BYTES)
+                break;
+            if (length > scratch_bytes || (length > 0u && payload == NULL))
+                return DEN_STATE_NO_SCRATCH;
+
+            if (length > 0u) {
+                result = den_media_read(
+                    &log->media,
+                    den_bank_offset(log->bank, offset + DEN_FRAME_HEADER_BYTES),
+                    payload, length);
+                if (result != DEN_STATE_OK)
+                    return result;
             }
-        }
+            crc = den_crc32c(0u, header, DEN_FRAME_CRC_BYTES);
+            if (length > 0u)
+                crc = den_crc32c(crc, payload, length);
+            if (crc != den_le32(header + 16u))
+                break;
 
-        if (den_crc32c_end(stream) != crc) {
-            break;
-        }
+            entry = den_index_slot(table, capacity, den_le16(header + 4u),
+                                   den_le32(header + 8u));
+            if (entry == NULL)
+                return DEN_STATE_NO_ARENA; /* nothing written: the old bank stands */
 
-        sequence = den_get_u32(header + 8u) + 1u;
-        offset += DEN_STATE_HEADER_BYTES + length;
+            if (pass == 0) {
+                entry->offset = offset;
+                entry->key = den_le32(header + 8u);
+                entry->type = den_le16(header + 4u);
+                entry->used = 1u;
+            } else if (entry->offset == offset) {
+                if (target_used > DEN_STATE_BANK_BYTES - DEN_FRAME_HEADER_BYTES -
+                                      length)
+                    return DEN_STATE_FULL;
+                result = den_media_write(
+                    &log->media, den_bank_offset(target, target_used), header,
+                    DEN_FRAME_HEADER_BYTES);
+                if (result != DEN_STATE_OK)
+                    return result;
+                if (length > 0u) {
+                    result = den_media_write(
+                        &log->media,
+                        den_bank_offset(target,
+                                        target_used + DEN_FRAME_HEADER_BYTES),
+                        payload, length);
+                    if (result != DEN_STATE_OK)
+                        return result;
+                }
+                target_used += DEN_FRAME_HEADER_BYTES + length;
+            }
+            offset += DEN_FRAME_HEADER_BYTES + length;
+        }
     }
 
-    log->io = io;
-    log->medium = medium;
-    log->end = offset;
-    log->sequence = sequence;
-    return DEN_OK;
+    /*
+     * The commit: the new bank's header, flushed, and only then the old one
+     * cleared. A cut before this line leaves the old log in place (§9.5).
+     */
+    /*
+     * The sequence is compared as a plain u32, so a wrap would make the older
+     * bank win. At one compaction a month that is 333 million years; if it ever
+     * matters, the fix is a wider counter in a format version, not a comparison
+     * nobody can reason about.
+     */
+    next.sequence = log->sequence + 1u;
+    next.used = target_used;
+    result = den_header_write(&log->media, target, next);
+    if (result != DEN_STATE_OK)
+        return result;
+    if (log->media.flush(log->media.context) != 0)
+        return DEN_STATE_IO;
+
+    /*
+     * Clearing the old header is housekeeping, not part of the commit: if it
+     * fails, both banks are valid and the newer sequence still wins. So its
+     * failure is not the caller's, and reporting it here would say "the
+     * compaction failed" about a log that is already the new one.
+     */
+    {
+        static const uint8_t zeros[DEN_FRAME_HEADER_BYTES] = { 0u };
+
+        (void)den_media_write(&log->media, den_bank_offset(log->bank, 0u),
+                              zeros, DEN_FRAME_HEADER_BYTES);
+        (void)log->media.flush(log->media.context);
+    }
+
+    log->bank = target;
+    log->used = target_used;
+    log->sequence = next.sequence;
+    return DEN_STATE_OK;
 }
 
-den_error den_state_append(den_state *log, uint8_t kind,
-                           const uint8_t *payload, uint32_t length)
+const char *den_state_strerror(den_state_status status)
 {
-    uint8_t header[DEN_STATE_HEADER_BYTES];
-    uint32_t needed;
-    den_error rc;
-
-    if (log == 0 || log->io == 0) {
-        return DEN_ERR_ARGUMENT;
+    switch (status) {
+    case DEN_STATE_OK:
+        return "ok";
+    case DEN_STATE_IO:
+        return "the medium refused or answered short";
+    case DEN_STATE_PARAM:
+        return "impossible request";
+    case DEN_STATE_FULL:
+        return "the bank is full: compaction is due";
+    case DEN_STATE_CORRUPT:
+        return "neither bank header is valid";
+    case DEN_STATE_NO_ARENA:
+        return "the live-set index is too small";
+    case DEN_STATE_NO_SCRATCH:
+        return "the buffer cannot hold a record";
     }
-    if ((uint32_t)kind < DEN_STATE_KIND_MIN || length > DEN_STATE_PAYLOAD_MAX) {
-        return DEN_ERR_ARGUMENT;
-    }
-    if (length != 0u && payload == 0) {
-        return DEN_ERR_ARGUMENT;
-    }
-
-    needed = DEN_STATE_HEADER_BYTES + length;
-    if ((log->end + needed) > log->io->capacity) {
-        return DEN_ERR_FULL;
-    }
-
-    den_put_u16(header + 4u, (uint16_t)length);
-    header[6] = kind;
-    header[7] = 0u;
-    den_put_u32(header + 8u, log->sequence);
-    den_put_u32(header, den_record_crc(header, payload, length));
-
-    /* The header and the payload are two writes and the log is still valid
-     * until the header lands: a payload written ahead of its header is
-     * unreachable because nothing reads past `end`, and a header whose
-     * payload did not land fails its checksum and ends the log one record
-     * early. */
-    if (length != 0u) {
-        rc = log->io->write(log->medium, log->end + DEN_STATE_HEADER_BYTES,
-                            payload, length);
-        if (rc != DEN_OK) {
-            return rc;
-        }
-    }
-    rc = log->io->write(log->medium, log->end, header, DEN_STATE_HEADER_BYTES);
-    if (rc != DEN_OK) {
-        return rc;
-    }
-
-    log->end += needed;
-    log->sequence += 1u;
-    return DEN_OK;
-}
-
-den_error den_state_rewind(const den_state *log, den_state_iter *iter)
-{
-    if (log == 0 || iter == 0 || log->io == 0) {
-        return DEN_ERR_ARGUMENT;
-    }
-
-    iter->io = log->io;
-    iter->medium = log->medium;
-    iter->offset = 0u;
-    iter->end = log->end;
-    return DEN_OK;
-}
-
-den_error den_state_next(den_state_iter *iter, den_state_record *record,
-                         uint8_t *buffer, uint32_t buffer_size)
-{
-    uint8_t header[DEN_STATE_HEADER_BYTES];
-    uint32_t length;
-    den_error rc;
-
-    if (iter == 0 || record == 0 || iter->io == 0) {
-        return DEN_ERR_ARGUMENT;
-    }
-    if ((iter->offset + DEN_STATE_HEADER_BYTES) > iter->end) {
-        return DEN_END;
-    }
-
-    rc = iter->io->read(iter->medium, iter->offset, header,
-                        DEN_STATE_HEADER_BYTES);
-    if (rc != DEN_OK) {
-        return rc;
-    }
-
-    length = (uint32_t)den_get_u16(header + 4u);
-    if (length > buffer_size) {
-        return DEN_ERR_FULL;
-    }
-    if (length != 0u) {
-        if (buffer == 0) {
-            return DEN_ERR_ARGUMENT;
-        }
-        rc = iter->io->read(iter->medium,
-                            iter->offset + DEN_STATE_HEADER_BYTES, buffer,
-                            length);
-        if (rc != DEN_OK) {
-            return rc;
-        }
-    }
-
-    record->kind = header[6];
-    record->sequence = den_get_u32(header + 8u);
-    record->payload = buffer;
-    record->length = length;
-
-    iter->offset += DEN_STATE_HEADER_BYTES + length;
-    return DEN_OK;
-}
-
-uint32_t den_state_bytes(const den_state *log)
-{
-    if (log == 0) {
-        return 0u;
-    }
-    return log->end;
+    return "unknown";
 }

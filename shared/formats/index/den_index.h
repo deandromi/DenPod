@@ -16,8 +16,8 @@
  *    an ARM core; a portable format would buy nothing and cost a byte-swap in
  *    every record access on the one machine that matters.
  *
- *  - **No checksum.** §9.9 does not ask for one and §3.1.2 forbids a third
- *    caller of the disputed `den_crc32c`; the file is written once by the
+ *  - **No checksum.** §9.9 does not ask for one and §3.1.2 forbids a second
+ *    caller of `den_crc32c`; the file is written once by the
  *    companion and the volume's own journal is what protects it (§9.3).
  *
  *  - **Everything is an offset, nothing is a pointer and nothing is aligned

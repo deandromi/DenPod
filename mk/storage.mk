@@ -12,14 +12,20 @@
 # also guard the tests, so there is no -Wno-conversion in this file (§13.8 names
 # that as the trap: one exemption is a smell).
 
+# The lane owns two directories (AGENTS.md §3.1): storage/, and state/, which
+# holds §9.5's log and its CRC — one module, one implementation, homed there by
+# the merge of 2026-11-27. The log's header includes den_block.h for
+# den_offset_t, so both directories stay on every include path below.
 STORAGE_DIR = shared/services/storage
+STATE_DIR = shared/services/state
 INDEX_DIR = shared/formats/index
 STORAGE_TESTS = tests/host/storage
 STORAGE_OUT = build/host/storage
 
 STORAGE_CFLAGS = -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion -Wshadow \
                  -Wundef -Wpointer-arith -fwrapv -fno-strict-aliasing
-STORAGE_CPPFLAGS = -I$(STORAGE_TESTS) -I$(STORAGE_DIR) -I$(INDEX_DIR)
+STORAGE_CPPFLAGS = -I$(STORAGE_TESTS) -I$(STORAGE_DIR) -I$(STATE_DIR) \
+                   -I$(INDEX_DIR)
 
 # The headers are prerequisites so a change to a contract rebuilds what uses it.
 # They are filtered out of $^ in every rule below: only .c files are compiled.
@@ -88,10 +94,10 @@ $(STORAGE_OUT)/test_block_arith: $(STORAGE_TESTS)/test_block_arith.c \
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
 $(STORAGE_OUT)/test_state_log: $(STORAGE_TESTS)/test_state_log.c \
-                               $(STORAGE_DIR)/den_state_log.c \
-                               $(STORAGE_DIR)/den_crc32c.c $(STORAGE_HEADERS) \
-                               $(STORAGE_DIR)/den_state_log.h \
-                               $(STORAGE_DIR)/den_crc32c.h \
+                               $(STATE_DIR)/den_state_log.c \
+                               $(STATE_DIR)/den_crc32c.c $(STORAGE_HEADERS) \
+                               $(STATE_DIR)/den_state_log.h \
+                               $(STATE_DIR)/den_crc32c.h \
                                $(STORAGE_DIR)/den_block.h | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
@@ -139,8 +145,8 @@ STORAGE_GCC_INCLUDE := $(shell $(STORAGE_CC) -print-file-name=include 2>/dev/nul
 STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
                    $(STORAGE_DIR)/den_disk.c \
                    $(STORAGE_DIR)/den_ata.c \
-                   $(STORAGE_DIR)/den_crc32c.c \
-                   $(STORAGE_DIR)/den_state_log.c \
+                   $(STATE_DIR)/den_crc32c.c \
+                   $(STATE_DIR)/den_state_log.c \
                    $(STORAGE_HFS)/den_hfs_volume.c \
                    $(STORAGE_HFS)/den_hfs_btree.c \
                    $(STORAGE_HFS)/den_hfs_extents.c \
@@ -157,7 +163,8 @@ STORAGE_ARM_CFLAGS = -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
                      -fno-asynchronous-unwind-tables -fwrapv \
                      -fno-strict-aliasing -mcpu=arm926ej-s -marm \
                      -mno-thumb-interwork -mfloat-abi=soft \
-                     -I$(STORAGE_DIR) -I$(STORAGE_HFS) -Ishared/core
+                     -I$(STORAGE_DIR) -I$(STATE_DIR) -I$(STORAGE_HFS) \
+                     -Ishared/core
 
 CHECK_TARGETS += storage-device-check
 

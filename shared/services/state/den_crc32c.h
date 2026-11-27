@@ -1,40 +1,19 @@
-/* DenPod services — CRC-32C, the checksum of §9.5's state log.
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * CRC-32C (Castagnoli), the checksum §9.5 puts on every state record.
  *
- * CRC-32C is the Castagnoli polynomial, reflected: 0x82F63B78. It is chosen
- * over zlib's polynomial because it is the one whose implementation can be
- * checked against a published value in one line:
- *
- *   den_crc32c(0, "123456789", 9) == 0xE3069283
- *
- * It is computed here eight shifts per byte, with no table. A 256-word table
- * would be 1 KiB of .rodata and about eight times faster, and §12.7 is
- * explicit that a speed trade needs a measurement before it becomes a
- * number: a 30-byte record is 240 shifts, which is nothing next to the disk
- * write that follows it. The table arrives when §14.10 has a counter that
- * says it should.
- *
- * The three-part form exists because a record's checksum covers a header
- * that is not adjacent in memory to its payload, so the update has to be
- * streamable and the init and final xor have to be explicit.
+ * Bitwise and table-free on purpose: a table is 1 KiB of constant data and a
+ * second thing that can be wrong (§13.6's spirit — no generated data unless it
+ * is measured). The cost is cycles on a 64 MB partition scanned once at boot,
+ * which is why the scan streams in chunks rather than hashing the whole bank.
  */
 #ifndef DEN_CRC32C_H
 #define DEN_CRC32C_H
 
+#include <stddef.h>
 #include <stdint.h>
 
-/* The value to start a stream with. */
-uint32_t den_crc32c_begin(void);
+/* `seed` is the previous result, or 0 for the first chunk. */
+uint32_t den_crc32c(uint32_t seed, const void *data, size_t length);
 
-/* Fold `length` bytes into a stream. `data` may be null when `length` is
- * zero, in which case the stream is returned unchanged. */
-uint32_t den_crc32c_update(uint32_t stream, const uint8_t *data,
-                           uint32_t length);
-
-/* The checksum of everything folded in so far. `den_crc32c_update()` must
- * not be called with a value returned by this function. */
-uint32_t den_crc32c_end(uint32_t stream);
-
-/* The checksum of one contiguous buffer: begin, update, end. */
-uint32_t den_crc32c(const uint8_t *data, uint32_t length);
-
-#endif /* DEN_CRC32C_H */
+#endif

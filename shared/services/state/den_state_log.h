@@ -1,126 +1,137 @@
-/* DenPod services — the append-only log of §9.5, in its own partition, in its
- * own format, with a CRC-32C on every record.
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * The state partition: an append-only log of records, each with a CRC-32C
+ * (§9.5).
  *
- * Why a log and not a file: §9.5 gives three reasons and they are the whole
- * design.
+ * Three promises, and every function below is written to keep them:
  *
- *   Every write is an append. Losing power halfway costs the last record.
- *   Any prefix of the log is readable, so a torn tail is harmless by
- *   construction: the record whose checksum fails is where the log ends.
- *   Compaction is idempotent, so being interrupted during one leaves the old
- *   log in place.
+ *  1. Every write is an append. Power lost halfway through one costs the last
+ *     record and nothing else.
+ *  2. Any prefix of the log is readable. A record whose CRC fails is discarded
+ *     on read, and the scan stops there, so a torn tail is harmless.
+ *  3. Compaction is idempotent: it rewrites the live set into the other bank and
+ *     only then moves the bank's header. Interrupted, the old bank is still the
+ *     one that wins.
  *
- * What this module deliberately does not decide is what a record *means*.
- * §9.4 names the four kinds of thing the device keeps (history, positions,
- * the queue, the failure records of §8.5) and none of them has a layout yet;
- * inventing one here would put a schema in a module that is supposed to be a
- * format. So a record carries a caller-chosen kind and an opaque payload, and
- * the first real user comes with the first real record.
+ * The live set is the last record for each (type, key) pair. This module does
+ * not know what a record means — the model does — which is why compaction asks
+ * only for memory and never for a schema.
  *
- * Nor does it compact. Compaction (§9.5) is "rewrite the live set", and the
- * live set is "the newest record per key" — a rule that needs the record
- * vocabulary to exist first. Until then a full log refuses with DEN_ERR_FULL
- * rather than overwriting, because overwriting a record to make room is
- * exactly the loss the log exists to prevent.
+ * Memory: no allocation (§12.10). `open` and `read` stream payloads through the
+ * caller's scratch buffer; `compact` needs an index of the live set, sized by
+ * the caller, and refuses rather than guessing.
  *
- * The medium is a pair of callbacks and a capacity. That is the §12.17 seam:
- * on a device they are the block layer, on a Mac they are a file, and this
- * module cannot tell the difference.
+ * The layout, because the companion reads this partition on sync and a number
+ * written down here is a compatibility promise that §9.5 already made:
  *
- * On-medium layout, little endian, no padding, no version field:
+ *   partition 64 MB, two banks of 32 MB, the label `denpod-state` (§15.5)
+ *   bank header 20 bytes at bank + 0, little-endian:
+ *     0 magic "DNB1" · 4 version u16 (=1) · 6 reserved
+ *     8 sequence u32 · 12 used u32 (a hint; open scans) · 16 crc32c over 0..15
+ *   record frame 20 bytes, then the payload, from bank + 512:
+ *     0 magic "DNS1" · 4 type u16 · 6 flags u16 (zero)
+ *     8 key u32 · 12 length u32 · 16 crc32c over 0..15 then the payload
  *
- *   0   u32   CRC-32C over bytes 4 .. 12+length
- *   4   u16   payload length, 0 .. DEN_STATE_PAYLOAD_MAX
- *   6   u8    kind, 1 .. 255
- *   7   u8    reserved, written 0 and required 0
- *   8   u32   sequence, increasing by one per record
- *   12  ..    payload
- *
- * There is no magic and no version at the head of the log on purpose: a magic
- * number is a field that can be wrong, and every record validates itself with
- * a checksum that covers its own length, kind and sequence. A log written by
- * a different version is a log whose records fail their check, which is the
- * same answer as a torn tail.
+ * All integers are little-endian, and the CRC is §9.5's CRC-32C.
  */
 #ifndef DEN_STATE_LOG_H
 #define DEN_STATE_LOG_H
 
 #include <stdint.h>
 
-#include "den_error.h"
+#include "den_block.h"
 
-#define DEN_STATE_HEADER_BYTES 12u
+/* The width is stated because this crosses an interface (§13.7). */
+typedef uint8_t den_state_status;
+enum {
+    DEN_STATE_OK = 0,
+    DEN_STATE_IO = 1,        /* the medium refused, or answered short */
+    DEN_STATE_PARAM = 2,
+    DEN_STATE_FULL = 3,      /* the active bank has no room: compaction is due */
+    DEN_STATE_CORRUPT = 4,   /* neither bank header is valid */
+    DEN_STATE_NO_ARENA = 5,  /* the index given to compact() is too small */
+    DEN_STATE_NO_SCRATCH = 6 /* the buffer given to read() cannot hold a record */
+};
 
-/* Provisional, and labelled as such: §9.4 sizes an object at sixteen to
- * thirty bytes and §8.5's failure record is one sentence. A record larger
- * than this is a different design, not a bigger buffer. */
-#define DEN_STATE_PAYLOAD_MAX 256u
-
-/* The partition of §9.5. Not this module's business except as a comment. */
+/* §9.5: 64 MB, two banks, so a compaction has somewhere to write. */
 #define DEN_STATE_PARTITION_BYTES (64u * 1024u * 1024u)
+#define DEN_STATE_BANKS 2u
+#define DEN_STATE_BANK_BYTES (DEN_STATE_PARTITION_BYTES / DEN_STATE_BANKS)
+#define DEN_STATE_HEADER_BYTES 512u
 
-/* Where the bytes are. `capacity` is what the log may use, in bytes. */
-typedef struct den_state_io {
-    den_error (*read)(void *medium, uint32_t offset, uint8_t *buffer,
-                      uint32_t length);
-    den_error (*write)(void *medium, uint32_t offset, const uint8_t *data,
-                       uint32_t length);
-    uint32_t capacity;
-} den_state_io;
+/*
+ * A record is 16 to 30 bytes of state plus its key (§9.5), so this ceiling is
+ * generous by an order of magnitude and still states the worst case a caller
+ * can hand us (§12.10).
+ */
+#define DEN_STATE_MAX_PAYLOAD 1024u
 
-typedef struct den_state {
-    const den_state_io *io;
-    void *medium;
-    uint32_t end;      /* the first byte after the last valid record */
-    uint32_t sequence; /* what the next record will carry */
-} den_state;
+struct den_state_media {
+    void *context;
+    /* Read exactly `length` bytes at `offset`: 0 on success, negative on error. */
+    int32_t (*read)(void *context, den_offset_t offset, void *buffer,
+                    uint32_t length);
+    /* Returns the bytes written: `length`, or fewer after a power cut. */
+    int32_t (*write)(void *context, den_offset_t offset, const void *data,
+                     uint32_t length);
+    int32_t (*flush)(void *context);
+};
 
-typedef struct den_state_record {
-    uint8_t kind;
-    uint32_t sequence;
-    const uint8_t *payload; /* borrowed from the buffer the caller passed */
-    uint32_t length;
-} den_state_record;
+struct den_state_log {
+    struct den_state_media media;
+    void *index;          /* the live-set index, owned by the caller */
+    uint32_t index_bytes;
+    uint32_t bank;        /* 0 or DEN_STATE_BANK_BYTES: the active bank */
+    uint32_t used;        /* end of the valid prefix, relative to the bank */
+    uint32_t sequence;    /* the active bank's generation */
+    uint8_t open;
+};
 
-typedef struct den_state_iter {
-    const den_state_io *io;
-    void *medium;
-    uint32_t offset;
-    uint32_t end;
-} den_state_iter;
+/* Called once per record, in log order. Return DEN_STATE_OK to continue. */
+typedef den_state_status (*den_state_visit)(void *context, uint16_t type,
+                                            uint32_t key, const void *payload,
+                                            uint32_t length);
 
-/* Read the log's valid prefix and remember where it ends.
+/*
+ * Write both bank headers at sequence 0 with an empty prefix. This is the only
+ * function that writes a header without having appended to that bank, and it is
+ * explicit because §9.4's rule is that nothing is written by surprise.
+ */
+den_state_status den_state_log_format(struct den_state_log *log,
+                                      const struct den_state_media *media);
+
+/*
+ * Find the active bank and the end of its valid prefix. A partition that was
+ * never formatted is DEN_STATE_CORRUPT rather than silently formatted here.
+ */
+den_state_status den_state_log_open(struct den_state_log *log,
+                                    const struct den_state_media *media,
+                                    void *index, uint32_t index_bytes);
+
+/*
+ * Append one record. A short write leaves the tail invalid and `used` unmoved,
+ * so the next append overwrites it; the log never grows a hole.
+ */
+den_state_status den_state_log_append(struct den_state_log *log, uint16_t type,
+                                      uint32_t key, const void *payload,
+                                      uint32_t length);
+
+/* Stream every valid record of the active bank through `visit`, in order. */
+den_state_status den_state_log_read(struct den_state_log *log, void *scratch,
+                                    uint32_t scratch_bytes,
+                                    den_state_visit visit, void *context);
+
+/*
+ * Rewrite the live set into the other bank and make it active. Idempotent, and
+ * safe to interrupt: the header of the target bank is written last and flushed,
+ * and only then is the old header cleared.
  *
- * Returns DEN_OK even when the log ends in a torn or corrupt record, because
- * that is the normal state after a power cut (§9.5); the records before it
- * are intact and are what the caller came for. Returns DEN_ERR_ARGUMENT for a
- * null pointer or a medium without read and write, and whatever the medium
- * returned if it cannot be read at all.
+ * `scratch` must hold DEN_STATE_MAX_PAYLOAD bytes; `log->index` must hold the
+ * live set, and a log whose index cannot is refused before anything is written.
  */
-den_error den_state_open(den_state *log, const den_state_io *io,
-                         void *medium);
+den_state_status den_state_log_compact(struct den_state_log *log, void *scratch,
+                                       uint32_t scratch_bytes);
 
-/* Append one record. Returns DEN_OK, DEN_ERR_ARGUMENT for kind 0 or a payload
- * over DEN_STATE_PAYLOAD_MAX, DEN_ERR_FULL when the record does not fit, or
- * whatever the medium returned. On any failure `end` is unchanged: a record
- * that was not written is not part of the log.
- */
-den_error den_state_append(den_state *log, uint8_t kind,
-                           const uint8_t *payload, uint32_t length);
+const char *den_state_strerror(den_state_status status);
 
-/* Start walking the log from its first record. */
-den_error den_state_rewind(const den_state *log, den_state_iter *iter);
-
-/* Read the next record into `record`, copying its payload into `buffer`.
- *
- * Returns DEN_OK with one record, DEN_END at the end of the log, DEN_ERR_FULL
- * if the payload does not fit `buffer_size` (and does not advance, so the
- * caller may retry with a larger buffer), or whatever the medium returned.
- */
-den_error den_state_next(den_state_iter *iter, den_state_record *record,
-                         uint8_t *buffer, uint32_t buffer_size);
-
-/* How many bytes the valid prefix occupies. */
-uint32_t den_state_bytes(const den_state *log);
-
-#endif /* DEN_STATE_LOG_H */
+#endif
