@@ -27,7 +27,8 @@ enum {
     DEN_ATA_TIMEOUT = 2,    /* §10.9's limit expired: refuse, do not wait longer */
     DEN_ATA_PARAM = 3,      /* the caller asked for something impossible */
     DEN_ATA_NO_DRIVE = 4,   /* nothing answered, or it is not a plain ATA device */
-    DEN_ATA_UNSUPPORTED = 5 /* a 4Kn drive, which §9.8's arithmetic does not cover */
+    DEN_ATA_UNSUPPORTED = 5, /* a 4Kn drive, which §9.8's arithmetic does not cover */
+    DEN_ATA_BUSY = 6        /* the request is in flight: poll again, do not spin */
 };
 
 /* Task-file registers. Only the HAL may map these to addresses (§12.3). */
@@ -77,6 +78,22 @@ struct den_ata_ident {
 };
 
 /*
+ * One read in flight. §12.12 refuses a spin-wait on hardware, so a disk request
+ * is a state machine driven from the yield loop: begin() issues the command and
+ * poll() moves at most one sector before returning. The screen keeps drawing
+ * between two polls, which a `while (BSY)` never could.
+ *
+ * The fields are private; a caller only ever hands the struct back.
+ */
+struct den_ata_request {
+    uint8_t *buffer;
+    uint32_t count;
+    uint32_t done;
+    uint32_t start_ms;
+    uint8_t phase;
+};
+
+/*
  * Ask the drive who it is. Returns DEN_ATA_NO_DRIVE when the bus floats or the
  * signature says ATAPI, DEN_ATA_TIMEOUT when the deadline expires first, and
  * DEN_ATA_IO when the drive reports an error.
@@ -85,10 +102,28 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
                                 struct den_ata_ident *out);
 
 /*
- * Read `count` sectors (1..256) from `sector` into `buffer`. Every wait is
- * bounded by ata->limit_ms: on expiry this returns DEN_ATA_TIMEOUT, which is a
- * refusal — the caller shows the room (§8.3, §10.9) and does not retry in a
- * loop. A range outside the drive is DEN_ATA_PARAM and touches no register.
+ * Start a read of `count` sectors (1..256) from `sector` into `buffer`: the
+ * command is issued, nothing is transferred. A range outside the drive is
+ * DEN_ATA_PARAM and touches no register.
+ */
+den_ata_status den_ata_begin(struct den_ata_request *request,
+                             const struct den_ata *ata,
+                             const struct den_ata_ident *ident, den_lba_t sector,
+                             uint32_t count, void *buffer);
+
+/*
+ * Move the request forward and return. DEN_ATA_BUSY means "still working, come
+ * back"; DEN_ATA_OK means every sector is in the buffer. Every wait is bounded
+ * by ata->limit_ms, and reaching it is DEN_ATA_TIMEOUT — a refusal (§10.9), not
+ * a longer wait.
+ */
+den_ata_status den_ata_poll(struct den_ata_request *request,
+                            const struct den_ata *ata);
+
+/*
+ * The same read, blocking, for the boot chain — which has nothing else to do
+ * while it waits and no screen to keep alive. Everything above the boot chain
+ * uses begin() and poll() (§12.12).
  */
 den_ata_status den_ata_read(const struct den_ata *ata,
                             const struct den_ata_ident *ident,

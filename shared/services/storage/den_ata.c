@@ -25,6 +25,13 @@
 #define DEN_ATA_DEVICE_LBA 0x40u
 
 #define DEN_ATA_IDENTIFY_BYTES 512u
+
+/* The request's phases (§12.12): issued, waiting, moving, confirming. */
+#define DEN_ATA_PHASE_IDLE 0u
+#define DEN_ATA_PHASE_READY 1u
+#define DEN_ATA_PHASE_SECTOR 2u
+#define DEN_ATA_PHASE_FINISH 3u
+#define DEN_ATA_PHASE_DONE 4u
 #define DEN_ATA_SECTOR_BYTES 512u
 
 /* The 28-bit ceiling, where the old command cannot reach (§9.8). */
@@ -270,18 +277,12 @@ static void den_ata_write_lba28(const struct den_ata *ata, den_lba_t sector,
     den_ata_out(ata, DEN_ATA_REG_STATUS, DEN_ATA_COMMAND_READ);
 }
 
-den_ata_status den_ata_read(const struct den_ata *ata,
-                            const struct den_ata_ident *ident,
-                            den_lba_t sector, uint32_t count, void *buffer)
+den_ata_status den_ata_begin(struct den_ata_request *request,
+                             const struct den_ata *ata,
+                             const struct den_ata_ident *ident, den_lba_t sector,
+                             uint32_t count, void *buffer)
 {
-    uint8_t *out = (uint8_t *)buffer;
-    uint8_t status = 0;
-    den_ata_status result;
-    uint32_t start;
-    uint32_t sector_index;
-    uint32_t byte_index;
-
-    if (ata == NULL || ident == NULL || buffer == NULL)
+    if (request == NULL || ata == NULL || ident == NULL || buffer == NULL)
         return DEN_ATA_PARAM;
     if (count == 0u || count > DEN_BLOCK_MAX_SECTORS)
         return DEN_ATA_PARAM;
@@ -292,39 +293,101 @@ den_ata_status den_ata_read(const struct den_ata *ata,
     if (ident->lba48 == 0u && sector >= DEN_ATA_LBA28_LIMIT)
         return DEN_ATA_PARAM;
 
-    start = ata->clock(ata->clock_context);
+    request->buffer = (uint8_t *)buffer;
+    request->count = count;
+    request->done = 0u;
+    request->phase = DEN_ATA_PHASE_READY;
+    request->start_ms = ata->clock(ata->clock_context);
 
     den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
     den_ata_settle(ata);
-
     if (ident->lba48 != 0u)
         den_ata_write_lba48(ata, sector, count);
     else
         den_ata_write_lba28(ata, sector, count);
     den_ata_settle(ata);
+    return DEN_ATA_OK;
+}
 
-    result = den_ata_wait_idle(ata, start, &status);
-    if (result != DEN_ATA_OK)
-        return result;
-    if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
-        return DEN_ATA_IO;
+/*
+ * One step of §12.12's state machine. Every branch that does not finish returns
+ * DEN_ATA_BUSY so the yield loop can draw, and every wait consults the deadline
+ * before deciding to keep waiting (§10.9).
+ */
+den_ata_status den_ata_poll(struct den_ata_request *request,
+                            const struct den_ata *ata)
+{
+    uint8_t status;
+    uint32_t byte_index;
+    uint8_t *target;
 
-    for (sector_index = 0; sector_index < count; ++sector_index) {
-        result = den_ata_wait_data(ata, start, &status);
-        if (result != DEN_ATA_OK)
-            return result;
-        for (byte_index = 0; byte_index < DEN_ATA_SECTOR_BYTES; ++byte_index)
-            out[(unsigned long)sector_index * DEN_ATA_SECTOR_BYTES + byte_index] =
-                den_ata_in(ata, DEN_ATA_REG_DATA);
+    if (request == NULL || ata == NULL)
+        return DEN_ATA_PARAM;
+    if (request->phase == DEN_ATA_PHASE_DONE)
+        return DEN_ATA_OK;
+    if (request->phase == DEN_ATA_PHASE_IDLE)
+        return DEN_ATA_PARAM;
+
+    status = den_ata_status_now(ata);
+    if ((status & DEN_ATA_STATUS_BSY) != 0)
+        return den_ata_expired(ata, request->start_ms) != 0u ? DEN_ATA_TIMEOUT
+                                                             : DEN_ATA_BUSY;
+
+    if (request->phase == DEN_ATA_PHASE_READY) {
+        if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+            return DEN_ATA_IO;
+        request->phase = DEN_ATA_PHASE_SECTOR;
+        return DEN_ATA_BUSY; /* the data is wanted, but not in this slice */
     }
 
-    /* A drive can report the failure on the last sector, after the data. */
-    result = den_ata_wait_idle(ata, start, &status);
-    if (result != DEN_ATA_OK)
-        return result;
+    if (request->phase == DEN_ATA_PHASE_FINISH) {
+        if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+            return DEN_ATA_IO;
+        request->phase = DEN_ATA_PHASE_DONE;
+        return DEN_ATA_OK;
+    }
+
     if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
         return DEN_ATA_IO;
-    return DEN_ATA_OK;
+    if ((status & DEN_ATA_STATUS_DRQ) == 0u)
+        return den_ata_expired(ata, request->start_ms) != 0u ? DEN_ATA_TIMEOUT
+                                                             : DEN_ATA_BUSY;
+
+    target = request->buffer +
+             (unsigned long)request->done * (unsigned long)DEN_ATA_SECTOR_BYTES;
+    for (byte_index = 0; byte_index < DEN_ATA_SECTOR_BYTES; ++byte_index)
+        target[byte_index] = den_ata_in(ata, DEN_ATA_REG_DATA);
+
+    ++request->done;
+    if (request->done == request->count) {
+        request->phase = DEN_ATA_PHASE_FINISH;
+        return DEN_ATA_BUSY; /* the drive may still report a late failure */
+    }
+    return DEN_ATA_BUSY;
+}
+
+den_ata_status den_ata_read(const struct den_ata *ata,
+                            const struct den_ata_ident *ident,
+                            den_lba_t sector, uint32_t count, void *buffer)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    request.buffer = NULL;
+    request.count = 0u;
+    request.done = 0u;
+    request.start_ms = 0u;
+    request.phase = DEN_ATA_PHASE_IDLE;
+
+    status = den_ata_begin(&request, ata, ident, sector, count, buffer);
+    if (status != DEN_ATA_OK)
+        return status;
+
+    do {
+        status = den_ata_poll(&request, ata);
+    } while (status == DEN_ATA_BUSY);
+
+    return status;
 }
 
 const char *den_ata_strerror(den_ata_status status)
@@ -342,6 +405,8 @@ const char *den_ata_strerror(den_ata_status status)
         return "no ATA drive answered";
     case DEN_ATA_UNSUPPORTED:
         return "unsupported: a drive §9.8's arithmetic does not cover";
+    case DEN_ATA_BUSY:
+        return "in flight: poll again";
     }
     return "unknown";
 }

@@ -239,6 +239,80 @@ static int test_read_refuses_4kn(void)
     return 0;
 }
 
+/* The drive is never asked to finish in one call: §12.12's machine, stepped. */
+static int test_poll_moves_one_step_at_a_time(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+    uint32_t polls = 0;
+    unsigned int i;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 2u, buffer) == DEN_ATA_OK);
+    CHECK_U64(request.count, 2);
+    CHECK_U64(request.done, 0);
+
+    do {
+        status = den_ata_poll(&request, &ata);
+        ++polls;
+        CHECK(polls < 64u);
+    } while (status == DEN_ATA_BUSY);
+
+    CHECK(status == DEN_ATA_OK);
+    CHECK(polls >= 3u); /* issued, one sector, confirmed — never one step */
+    CHECK_U64(request.done, 2);
+    for (i = 0; i < 1024u; ++i) {
+        if (buffer[i] != den_fake_ata_pattern((den_offset_t)i))
+            CHECK_U64(buffer[i], den_fake_ata_pattern((den_offset_t)i));
+    }
+    /* A finished request stays finished. */
+    CHECK(den_ata_poll(&request, &ata) == DEN_ATA_OK);
+    return 0;
+}
+
+static int test_poll_waits_rather_than_spinning(void)
+{
+    struct den_ata_request request;
+    uint32_t start;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 1u, buffer) == DEN_ATA_OK);
+
+    start = fake.clock_ms;
+    fake.busy_stuck = 1u;
+    /* The first poll says "come back", not "wait here". */
+    CHECK(den_ata_poll(&request, &ata) == DEN_ATA_BUSY);
+    CHECK(fake.clock_ms < start + DEN_ATA_ANSWER_MS);
+    for (;;) {
+        den_ata_status status = den_ata_poll(&request, &ata);
+        if (status != DEN_ATA_BUSY) {
+            CHECK(status == DEN_ATA_TIMEOUT);
+            break;
+        }
+        /* Every BUSY is under the limit: nothing here waits past §10.9. */
+        CHECK(fake.clock_ms < start + DEN_ATA_ANSWER_MS);
+    }
+    return 0;
+}
+
+static int test_begin_touches_nothing_outside_the_drive(void)
+{
+    struct den_ata_request request;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.accesses = 0;
+    CHECK(den_ata_begin(&request, &ata, &ident, DEN_BLOCK_4TB_SECTORS, 1u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 0u, buffer) == DEN_ATA_PARAM);
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 1u, NULL) == DEN_ATA_PARAM);
+    CHECK(den_ata_begin(NULL, &ata, &ident, 0ull, 1u, buffer) == DEN_ATA_PARAM);
+    return 0;
+}
+
 static int test_identify_param(void)
 {
     setup();
@@ -272,6 +346,9 @@ int main(void)
         { "read: drive error", test_read_error },
         { "read: 28-bit ceiling", test_read_28_bit_drive_refuses_above_its_ceiling },
         { "read: 4Kn refused", test_read_refuses_4kn },
+        { "poll: one step at a time", test_poll_moves_one_step_at_a_time },
+        { "poll: waits rather than spinning", test_poll_waits_rather_than_spinning },
+        { "begin: outside the drive", test_begin_touches_nothing_outside_the_drive },
     };
     return storage_run("ata", cases, (int)(sizeof(cases) / sizeof(cases[0])));
 }
