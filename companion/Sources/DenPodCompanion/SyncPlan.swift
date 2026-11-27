@@ -116,6 +116,36 @@ public enum PlanRefusal: Equatable, Sendable {
     ///
     /// `heldPath` is what the device holds; `path` is what the library asks for.
     case caseOnlyRename(heldPath: String, path: String)
+
+    /// A transfer whose destination the volume resolves onto a path this plan
+    /// still holds when the transfer would run.
+    ///
+    /// The plan runs every transfer before every rename (`items`), so the file a
+    /// rename is about to move is still on the volume while the copies, reductions
+    /// and conversions write. The music volume is HFS+ (§9.4) and resolves paths
+    /// case-insensitively, so a copy to `Music/a.flac` writes the file held at
+    /// `Music/A.flac`: it truncates the file the rename is about to move, and the
+    /// rename then reads content that is not the track it was told to move. The
+    /// truncation itself was a successful write, so the loss is silent until the
+    /// rename fails its hash check, and by then the original bytes are gone.
+    ///
+    /// The line is refused, not reordered. The plan's order is what makes `fit` a
+    /// true running balance (§7.7's removals-first arithmetic), so the later line
+    /// gives way by name and the rest of the plan runs. Unlike `caseOnlyRename`,
+    /// this costs one sync and not the line: once the rename has moved the held
+    /// file, the path is free and the next plan sends it.
+    ///
+    /// The same reason covers the other shape of a folded destination: two
+    /// transfers whose paths the volume resolves as one file cannot both exist,
+    /// and the later one would truncate what the earlier one wrote. The earlier
+    /// line keeps the path; the later one is refused.
+    ///
+    /// `heldPath` is the path the plan holds — a device file a library track
+    /// keeps, a rename's source, or the destination of an earlier transfer;
+    /// `path` is what the refused line asked for. A removal is not in this set:
+    /// removals run first and vacate their paths, which is why the plan keeps
+    /// them in front.
+    case transferOntoHeldPath(heldPath: String, path: String)
 }
 
 /// A whole sync, decided in one go.

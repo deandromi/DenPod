@@ -324,6 +324,56 @@ final class ExecutorTests: XCTestCase {
         ])
     }
 
+    /// The reported corner, on a real volume: the plan runs copies before renames
+    /// and §9.4's volume folds case, so a copy to a case-variant of the rename's
+    /// source would truncate the file before the rename moved it. The planner
+    /// refuses that line; the rename still runs, the held bytes survive intact at
+    /// the new name, and the refusal arrives in the report beside the failures
+    /// rather than among them. Without the refusal this is the silent-loss case:
+    /// the copy writes over the held file, the rename then fails its hash check,
+    /// and the original bytes are gone.
+    func testACopyOntoARenameHeldPathIsRefusedAndTheRenameStillRuns() throws {
+        let heldBytes = Data("held content".utf8)
+        let held = try addTrack("held.flac", bytes: heldBytes,
+                                devicePath: "Music/A.flac")
+        _ = try write(heldBytes, to: "Music/A.flac")
+        let fresh = try addTrack("fresh.flac", bytes: Data("fresh content".utf8),
+                                 devicePath: "Music/a.flac")
+        let moved = Track(contentHash: held.track.contentHash,
+                          path: "Music/moved.flac", bytes: held.track.bytes,
+                          format: held.track.format,
+                          sampleRate: held.track.sampleRate,
+                          bitDepth: held.track.bitDepth)
+        let device = DeviceSnapshot(entries: [
+            DeviceEntry(sourceHash: held.track.contentHash, path: "Music/A.flac",
+                        bytes: held.track.bytes),
+        ], freeBytes: 1_000_000)
+
+        let plan = SyncPlanner.plan(library: [moved, fresh.track], device: device)
+        let refusal = PlanRefusal.transferOntoHeldPath(heldPath: "Music/A.flac",
+                                                       path: "Music/a.flac")
+        XCTAssertEqual(plan.refusals, [refusal])
+        XCTAssertEqual(plan.items.map(\.action), [.rename(from: "Music/A.flac")])
+
+        let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            fresh.track.contentHash: fresh.upload,
+        ])).execute(plan)
+
+        XCTAssertTrue(report.ran)
+        XCTAssertEqual(report.planRefusals, [refusal])
+        XCTAssertEqual(report.entries.map(\.result), [
+            .renamed(from: "Music/A.flac", bytes: UInt64(heldBytes.count)),
+        ])
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertTrue(report.isComplete)
+        // The file the rename moved is the file that was there, byte for byte,
+        // and the refused copy wrote nothing anywhere.
+        XCTAssertEqual(try bytes(at: "Music/moved.flac"), heldBytes)
+        XCTAssertEqual(try inventory(), [
+            "Music/moved.flac": held.track.contentHash,
+        ])
+    }
+
     /// A plan that refused nothing reports nothing, as an empty list and not a nil
     /// that could also mean "not carried". The second case pins where the list
     /// comes from: a plan the executor refuses outright still carries the lines the

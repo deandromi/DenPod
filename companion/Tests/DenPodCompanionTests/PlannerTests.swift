@@ -163,6 +163,169 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(second.refusals, first.refusals)
     }
 
+    // MARK: - a write the volume would fold onto a path the plan holds
+
+    /// §7.7's order runs every transfer before every rename, so the device file a
+    /// rename is about to move is still there when the copies write. §9.4's volume
+    /// folds case, so a copy to `Music/a.flac` writes the file held at
+    /// `Music/A.flac` and truncates it; the rename then reads content that is not
+    /// the track it was told to move. The truncation was a successful write, so
+    /// nothing fails until afterwards, by which time the bytes are gone. The copy
+    /// is refused, by name, and the rest of the plan is untouched.
+    func testACopyOntoACaseVariantOfARenameHeldPathIsRefused() {
+        let library = [track(1, path: "Music/moved.flac"),
+                       track(2, path: "Music/a.flac", bytes: 2_000)]
+        let device = snapshot([entry(1, path: "Music/A.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .transferOntoHeldPath(heldPath: "Music/A.flac",
+                                  path: "Music/a.flac"),
+        ])
+        // The content the rename carries is still moved, and the refused copy is
+        // not work: one refused line is not a refused plan.
+        XCTAssertEqual(plan.items.map(\.action), [.rename(from: "Music/A.flac")])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/moved.flac"])
+        XCTAssertEqual(plan.pendingCount, 1)
+        XCTAssertEqual(plan.requiredBytes, 0)
+    }
+
+    func testARefusedCopyDoesNotStopTheRestOfThePlan() {
+        let library = [track(1, path: "Music/moved.flac"),
+                       track(2, path: "Music/a.flac", bytes: 2_000),
+                       track(3, path: "Music/b.flac", bytes: 500)]
+        let device = snapshot([entry(1, path: "Music/A.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.items.map(\.action), [
+            .copy,
+            .rename(from: "Music/A.flac"),
+        ])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/b.flac", "Music/moved.flac"])
+        XCTAssertEqual(plan.refusals.count, 1)
+        XCTAssertEqual(plan.pendingCount, 2)
+        XCTAssertEqual(plan.requiredBytes, 500)
+    }
+
+    /// A conversion's destination is a write like a copy's, so the same fold
+    /// refuses it. Its output size is not known yet, and the refusal keeps that
+    /// unknown out of the fit: the line is not work, so it is not a number.
+    func testAConversionOntoACaseVariantOfARenameHeldPathIsRefused() {
+        let library = [track(1, path: "Music/moved.wma"),
+                       track(2, path: "Music/track.wma", format: .wma)]
+        let device = snapshot([entry(1, path: "Music/Track.wma")])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .transferOntoHeldPath(heldPath: "Music/Track.wma",
+                                  path: "Music/track.wma"),
+        ])
+        XCTAssertEqual(plan.items.map(\.action), [.rename(from: "Music/Track.wma")])
+        XCTAssertEqual(plan.unknownSizes, 0)
+        XCTAssertEqual(plan.pendingCount, 1)
+    }
+
+    /// The fold does not have to change anything. A person can move the old file
+    /// to a new name and put different content at the same path; the copy would
+    /// truncate exactly the file the rename is about to move.
+    func testACopyOntoTheRenameHeldPathItselfIsRefused() {
+        let library = [track(1, path: "Music/moved.flac"),
+                       track(2, path: "Music/A.flac", bytes: 2_000)]
+        let device = snapshot([entry(1, path: "Music/A.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .transferOntoHeldPath(heldPath: "Music/A.flac",
+                                  path: "Music/A.flac"),
+        ])
+        XCTAssertEqual(plan.items.map(\.action), [.rename(from: "Music/A.flac")])
+    }
+
+    /// The rule is about what the plan holds, not about the word "rename": an
+    /// entry a library track keeps at its own spelling is held just as firmly, and
+    /// a copy the volume folds onto it would truncate it. Two library paths that
+    /// fold together need a case-sensitive Mac volume to exist at all, which is
+    /// why the rename corner is the reachable one; this case pins the rule all the
+    /// same.
+    func testACopyOntoACaseVariantOfAKeptEntryIsRefused() {
+        let library = [track(1, path: "Music/Album/A.flac"),
+                       track(2, path: "Music/album/a.flac", bytes: 2_000)]
+        let device = snapshot([entry(1, path: "Music/Album/A.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .transferOntoHeldPath(heldPath: "Music/Album/A.flac",
+                                  path: "Music/album/a.flac"),
+        ])
+        XCTAssertTrue(plan.items.isEmpty)
+        XCTAssertEqual(plan.pendingCount, 0)
+    }
+
+    /// The rule is about the order, not about the fold. A removal runs before the
+    /// transfers and vacates its path, so a copy onto a case-variant of a removal's
+    /// path is safe and stays in the plan: that order is what frees the space the
+    /// copy then spends (§7.7).
+    func testACopyOntoACaseVariantOfARemovalsPathIsAllowed() {
+        let library = [track(2, path: "Music/a.flac", bytes: 400)]
+        let device = snapshot([entry(9, path: "Music/A.flac", bytes: 1_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertTrue(plan.refusals.isEmpty)
+        XCTAssertEqual(plan.items.map(\.action), [.remove, .copy])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/A.flac", "Music/a.flac"])
+        XCTAssertEqual(plan.freedBytes, 1_000)
+        XCTAssertEqual(plan.requiredBytes, 400)
+        XCTAssertEqual(plan.fit, .fits(spareBytes: 1_000_600))
+    }
+
+    /// Two copies whose destinations the volume resolves as one file cannot both
+    /// exist: the later one truncates what the earlier one wrote, and the report
+    /// would claim both. The earlier line keeps the path and the later one is
+    /// refused, because the order is what it is and a refusal is named.
+    func testTwoCopiesOntoOneFoldedDestinationRefuseTheLater() {
+        let library = [track(1, path: "Music/a.flac", bytes: 1_000),
+                       track(2, path: "Music/A.flac", bytes: 2_000)]
+        let device = snapshot([])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .transferOntoHeldPath(heldPath: "Music/a.flac",
+                                  path: "Music/A.flac"),
+        ])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/a.flac"])
+        XCTAssertEqual(plan.pendingCount, 1)
+        XCTAssertEqual(plan.requiredBytes, 1_000)
+    }
+
+    /// The refusal costs one sync, not the line: unlike a case-only rename, the
+    /// obstacle is a file this plan moves away. Once the rename has run, the held
+    /// path is free and the next plan sends the copy it refused.
+    func testTheRefusedCopyIsSentOnceTheRenameHasMovedTheHeldFile() {
+        let library = [track(1, path: "Music/moved.flac"),
+                       track(2, path: "Music/a.flac", bytes: 2_000)]
+        let first = SyncPlanner.plan(
+            library: library,
+            device: snapshot([entry(1, path: "Music/A.flac")]))
+
+        XCTAssertEqual(first.refusals.count, 1)
+
+        // The device after that plan ran: the rename happened, the copy did not,
+        // so nothing is at the old spelling.
+        let after = snapshot([entry(1, path: "Music/moved.flac", bytes: 1_000)])
+        let second = SyncPlanner.plan(library: library, device: after)
+
+        XCTAssertTrue(second.refusals.isEmpty)
+        XCTAssertEqual(second.items.map(\.action), [.copy])
+        XCTAssertEqual(second.items.map(\.path), ["Music/a.flac"])
+    }
+
     func testTrackTheLibraryLostIsRemovedAndGivesItsSpaceBack() {
         let device = snapshot([entry(7, path: "Music/old.flac", bytes: 5_000)],
                               free: 100)

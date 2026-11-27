@@ -3,7 +3,8 @@
 // Everything the sync decides comes out of here: what is already there, what is
 // sent as it is, what is reduced, what is converted, what is removed, what a
 // rename costs (nothing), which rename the volume refuses to recognise at all,
-// how much room the plan needs, and the count §7.6 puts in the corner. Nothing in
+// which write would truncate a file the plan still holds, how much room the plan
+// needs, and the count §7.6 puts in the corner. Nothing in
 // this file touches a disk, a window or a GPU, which is what makes it testable and
 // what makes "everything is calculated before anything starts" a fact of the type
 // rather than a promise about the code.
@@ -47,8 +48,17 @@ public enum SyncPlanner {
         var renames: [PlanItem] = []
         var refusals: [PlanRefusal] = []
 
+        // The paths this plan keeps at the spelling the device has. A matched
+        // entry stays there until the renames run, and every transfer runs before
+        // them, so a write that the volume resolves onto one of these would
+        // truncate a file the plan still needs. A removal's path is absent on
+        // purpose: removals run first and vacate theirs.
+        var heldPaths: [String] = []
+
         for track in library {
             if let held = bySource.removeValue(forKey: track.contentHash) {
+                heldPaths.append(held.path)
+
                 // §7.7: the content is what identifies a track, so a different
                 // path is a move and not a transfer.
                 if held.path != track.path {
@@ -93,6 +103,21 @@ public enum SyncPlanner {
             }
         }
 
+        // Every transfer runs before every rename, so the paths above are still
+        // occupied when the writes happen — and §9.4's volume folds case, so a
+        // write to a folded spelling of one of them truncates the file. Refuse
+        // that line by name; the plan's order is load-bearing for `fit` (§7.7),
+        // so the later line is what gives way. The same pass refuses the second of
+        // two transfers that resolve to one file, because the earlier one's bytes
+        // would be truncated before the sync could report either. See
+        // `PlanRefusal.transferOntoHeldPath`.
+        var occupied = heldPaths
+        copies = admitted(copies, occupied: &occupied, refusals: &refusals)
+        reductions = admitted(reductions, occupied: &occupied,
+                              refusals: &refusals)
+        conversions = admitted(conversions, occupied: &occupied,
+                               refusals: &refusals)
+
         // Whatever the device still holds was not consumed by a library track:
         // the library does not have it any more, or it is a duplicate.
         var removals: [PlanItem] = []
@@ -131,6 +156,33 @@ public enum SyncPlanner {
                         refusals: refusals)
     }
 
+    /// Keep the transfers whose destination the volume does not resolve onto a
+    /// path the plan already holds, and refuse the rest by name.
+    ///
+    /// `occupied` begins with the paths the device keeps and grows with each
+    /// admitted transfer, because the plan runs one write after another: the
+    /// second of two writes to a folded spelling would truncate the first one's
+    /// bytes before either could be reported.
+    private static func admitted(_ group: [PlanItem],
+                                 occupied: inout [String],
+                                 refusals: inout [PlanRefusal]) -> [PlanItem]
+    {
+        var kept: [PlanItem] = []
+        kept.reserveCapacity(group.count)
+        for item in group {
+            if let heldPath = occupied.first(where: {
+                volumeTreatsAsOnePath($0, item.path)
+            }) {
+                refusals.append(.transferOntoHeldPath(heldPath: heldPath,
+                                                      path: item.path))
+            } else {
+                kept.append(item)
+                occupied.append(item.path)
+            }
+        }
+        return kept
+    }
+
     /// Does the music volume consider these two spellings one file?
     ///
     /// §9.4's volume is HFS+, whose lookups fold case. Swift's `==` already folds
@@ -146,11 +198,13 @@ public enum SyncPlanner {
     /// (`SortOrder`).
     ///
     /// The two ways this can be wrong are not equal. A false positive refuses a
-    /// real rename: the content is still on the device, at a spelling the library
-    /// does not use, and the app can say so — cosmetic, and nothing is lost. A
-    /// false negative is a rename the executor then refuses as
-    /// `destinationOccupied`, which is the state this exists to remove. So the
-    /// comparison is allowed to be slightly too strict and not too loose.
+    /// real rename (the content is still on the device, at a spelling the library
+    /// does not use) or a real transfer (the line is refused instead of sent, and
+    /// the next plan asks again): both are visible by name and neither loses
+    /// content. A false negative is a rename the executor refuses as
+    /// `destinationOccupied`, or — worse — a write that truncates a file the plan
+    /// still holds. So the comparison is allowed to be slightly too strict and not
+    /// too loose.
     private static func volumeTreatsAsOnePath(_ held: String,
                                               _ asked: String) -> Bool
     {

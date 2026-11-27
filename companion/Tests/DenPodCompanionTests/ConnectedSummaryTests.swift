@@ -109,6 +109,24 @@ final class ConnectedSummaryTests: XCTestCase {
                       "nothing is waiting; the refusal says why one thing is not")
     }
 
+    /// The refusal is a vocabulary, not one case: the summary carries every
+    /// reason the plan kept, in the plan's order, and still counts only the work
+    /// the press would perform. A second reason kind is a second fact beside the
+    /// number, not a reason to change the number.
+    func testASecondReasonKindIsCarriedBesideTheCountAndNotCounted() {
+        let copy = PlanRefusal.transferOntoHeldPath(heldPath: "Music/Held.flac",
+                                                    path: "Music/held.flac")
+        let rename = PlanRefusal.caseOnlyRename(heldPath: "Music/A.flac",
+                                                path: "Music/a.flac")
+        let plan = plan([line(1, kind: .music)], refusals: [copy, rename])
+
+        let summary = ConnectedSummary(plan: plan)
+
+        XCTAssertEqual(summary.pendingCount, 1)
+        XCTAssertEqual(summary.refusals, [copy, rename])
+        XCTAssertEqual(summary.refusals, plan.refusals)
+    }
+
     // MARK: - a second plan, a second summary
 
     func testASecondChangedPlanRecomputesItsOwnCountAndRefusals() {
