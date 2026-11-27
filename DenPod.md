@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 31 · d44851f · 2026-11-25
+> Revision: 32 · 9ee16a7 · 2026-11-27
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3106,6 +3106,12 @@ nowhere.
 
 **The pinned toolchain produces a byte-identical image**, and that is a test rather
 than a habit: build twice, compare hashes.
+
+Measured on 2026-11-27: `make -f mk/tools.mk tools-repro` builds the image twice
+and compares it as bytes — sha256
+`0f4e38a1fe831df21d342c38552898d14028a5512dfcaeb5e766b26d4da224a8`, 712 bytes.
+The hash is the day's evidence, not the claim: it changes with the image, and the
+comparison does not.
 
 Without it, every size in this document is a size somebody once saw, and §14.6's
 image hashes mean nothing because two people would produce two different ones.

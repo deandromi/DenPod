@@ -126,9 +126,11 @@ other. Two rules make that work: **lanes** and **trust**.
 |---|---|---|
 | tools | `tools/` | `tools/`, the root `Makefile`, `.gitignore` |
 | boot | `boot/` | `bootloader/` — the small program of §12.2, and nothing else |
-| hal | `hal/` | `shared/core/`, `shared/hal/`, `shared/board/`, `shared/services/display/` |
+| hal | `hal/` | `shared/core/`, `shared/hal/`, `shared/board/`, `shared/services/display/`, `shared/services/input/` |
 | storage | `storage/` | `shared/services/storage/`, `shared/services/state/`, `shared/formats/hfsplus/`, `shared/formats/index/` |
 | audio | `audio/` | `shared/services/audio/`, `shared/formats/decoders/` |
+| model | `model/` | `shared/model/` — layer 5 of §12.2: the library, the queue, what is playing |
+| firmware | `firmware/` | `firmware/` — the main program and the handshake from §10 |
 | companion | `companion/` | `companion/` |
 | **integrator** | `main` | `DenPod.md`, `AGENTS.md`, `README.md`, `LICENSE`, `shared/` root headers |
 
@@ -354,13 +356,28 @@ refusals, all from the layer rule of §12.2. Layer 2 is split across
 `shared/hal/` and `shared/board/` and the two include each other in both
 directions; layer 3's state log includes layer 3's CRC-32C across two directories.
 The checker allows a same-layer include only inside one directory. Either the layer
-is the unit and the rule loosens, or `shared/board/` folds into `shared/hal/`. That
-is the owner's call and it is open.
+is the unit and the rule loosens, or `shared/board/` folds into `shared/hal/`.
+
+**Decided on 2026-11-27, under the owner's explicit delegation: the layer is the
+unit** — §12.2's table constrains layers, not directories — **and the checker gains
+a duplicate-basename refusal**, because it resolves includes by basename and can
+therefore not tell two implementations of one module apart, which is how the
+duplicate below survived. The four layer-2 refusals clear when the tools lane lands
+the checker change; the fifth clears with the merge below. `shared/board/` stays
+where it is, and §12.3's seam with it.
 
 **The duplicate that proves §3.1.2:** `shared/services/state/` and
 `shared/services/storage/` each hold a `den_crc32c` and a `den_state_log`, written
 by two lanes that both needed them. Both pass their own suites. They are one module
 with two APIs and they must become one; until then, do not add a third caller.
+
+**Decided on 2026-11-27, under the owner's explicit delegation: the storage copy's
+behaviour survives** — §9.5 requires compaction and only it has it — **homed in
+`shared/services/state/`**, keeping its `den_state_status` vocabulary, its
+1024-byte payload and its two-bank `DNB1` format as the §9.5 partition contract.
+The merge is the storage lane's; the boot lane's files that call the old API follow
+it. The same decision removes the boot lane's unreferenced `boot-reproducible`, a
+second implementation of §14.11's check: `tools-repro` is the one.
 
 **The repository you are starting from:** `origin` has exactly one branch, `main`.
 There is one checkout and no worktrees. If you find a second directory named after
@@ -372,6 +389,8 @@ branches were checked out in worktrees that would have had to be rebased under t
 agents using them. From here §3 holds as written: rebase, `--ff-only`, linear. The
 history that exists is published and is not rewound (§3).
 
-**What can start today:** the audio lane, the companion lane and the tools lane
-touch nothing that is in dispute. The hal and storage lanes wait for the two
-decisions above, because both are about where their files end.
+**What can start today:** the two decisions above landed on 2026-11-27 under the
+owner's delegation, and the same delegation added the model and firmware lanes plus
+`shared/services/input/` to the hal lane. Every lane may start: audio, companion,
+tools, boot, hal, storage, model, firmware. One writer per lane at a time, and the
+branch list is still the lock.
