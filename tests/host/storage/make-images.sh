@@ -16,14 +16,25 @@ OUT=${1:-build/host-images}
 mkdir -p "$OUT"
 # Physical path: /tmp is a symlink on macOS and mount prints the resolved one.
 OUT=$(cd "$OUT" && pwd -P)
-MOUNT="$OUT/mnt"
+# One work directory per process, and one mount point inside it: two builds of
+# this suite in one checkout used to share `$OUT/mnt`, so one run's detach
+# unmounted the other's volume mid-write and the filler files vanished.
+WORK="$OUT/.work.$$"
+MOUNT="$WORK/mnt"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+
+cleanup() {
+    detach
+    rm -rf "$WORK"
+}
 
 detach() {
     if mount | grep -q "on $MOUNT \|on ${MOUNT#/private} "; then
         hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach -force "$MOUNT" >/dev/null 2>&1 || true
     fi
 }
-trap detach EXIT
+trap cleanup EXIT
 
 wait_for_mount() {
     i=0
@@ -68,8 +79,8 @@ attach() {
 # One volume with a music tree, a Unicode name, an empty directory, and a file
 # forced past the eight inline extents by writing it into holes that deleting
 # every second filler file left behind.
-new_image "$OUT/good.hfs" 12m HFS+ DenPodTest
-attach "$OUT/good.hfs"
+new_image "$WORK/good.hfs" 12m HFS+ DenPodTest
+attach "$WORK/good.hfs"
 mkdir -p "$MOUNT/Music/Album 01" "$MOUNT/Music/Album 02" "$MOUNT/Empty" \
          "$MOUNT/Fragment" "$MOUNT/Notes"
 
@@ -92,7 +103,7 @@ while [ $i -lt 200 ]; do
     file_content "$MOUNT/Fragment/filler-$i.bin" 131072
     i=$((i + 1))
 done
-printf '%s fillers\n' "$i" > "$OUT/fillers.txt"
+printf '%s fillers\n' "$i" > "$WORK/fillers.txt"
 i=0
 while [ $i -lt 200 ]; do
     if [ -f "$MOUNT/Fragment/filler-$i.bin" ]; then
@@ -109,15 +120,15 @@ sleep 0.2
 #
 # The same tree on a journaled volume, which is what the companion writes
 # (§9.3 keeps the journal on).
-new_image "$OUT/good-journaled.hfs" 16m HFS+J DenPodJournaled
-attach "$OUT/good-journaled.hfs"
+new_image "$WORK/good-journaled.hfs" 16m HFS+J DenPodJournaled
+attach "$WORK/good-journaled.hfs"
 mkdir -p "$MOUNT/Music"
 file_content "$MOUNT/Music/journaled.flac" 3000
 detach
 sleep 0.2
 
 # ------------------------------------------------------------ the mutations
-python3 - "$OUT" <<'PY'
+python3 - "$WORK" <<'PY'
 import os
 import shutil
 import struct
@@ -224,8 +235,16 @@ check_volume() {
 }
 
 if command -v fsck_hfs >/dev/null 2>&1; then
-    check_volume "$OUT/good.hfs" "$OUT/fsck-good.txt"
-    check_volume "$OUT/good-journaled.hfs" "$OUT/fsck-journaled.txt"
+    check_volume "$WORK/good.hfs" "$WORK/fsck-good.txt"
+    check_volume "$WORK/good-journaled.hfs" "$WORK/fsck-journaled.txt"
 fi
+
+# Each file arrives complete: a reader sees the old set or the new one, never a
+# half-written image, because mv is a rename inside one directory.
+for artefact in "$WORK"/*; do
+    if [ -f "$artefact" ]; then
+        mv -f "$artefact" "$OUT/$(basename "$artefact")"
+    fi
+done
 
 echo "$OUT"
