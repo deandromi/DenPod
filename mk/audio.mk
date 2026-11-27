@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# mk/audio.mk — the audio lane's fragment for the root Makefile.
+#
+# AGENTS.md §3.1.1: the root Makefile includes mk/*.mk, each lane owns
+# mk/<lane>.mk, and a fragment contributes to the root aggregate or the root
+# never runs this lane's work. This one contributes all three.
+#
+# It is complete on its own, which is how a lane works before the root build is
+# ready for it:
+#
+#     make -f mk/audio.mk audio-test      the host suites
+#     make -f mk/audio.mk audio-checks    the pinned compiler, and the symbols
+#     make -f mk/audio.mk audio-size      what the objects cost
+#
+# Two wheels turn here because they catch different mistakes:
+#
+#   clang, host          the arithmetic and the rules: exhaustive over every
+#                        int16 where a property is claimed for every sample.
+#   the pinned compiler  §13.11. A host build with clang has not compiled the
+#                        code until the pinned one has, and this lane's first
+#                        duty is to not repeat den_wheel_bar.c, which built
+#                        clean on clang and was refused by arm-elf-eabi-gcc on
+#                        its first division. So `audio-checks` compiles the
+#                        modules for arm926ej-s and then refuses the object if it
+#                        carries a floating-point or divide helper.
+#
+# The flags are §13.8's set. The host build drops the ones that describe the
+# target rather than the language (-ffreestanding, -nostdinc, the ARM
+# selection); nothing is dropped from the warnings, and there is no
+# -Wno-conversion anywhere (§13.8 names that exemption as the trap).
+
+AUDIO_DIR    := shared/services/audio
+AUDIO_TESTS  := tests/host/audio
+AUDIO_BUILD  := build/audio
+
+# Explicit lists, not wildcards: a build that silently picks up a new file is a
+# build that changes when somebody saves a draft.
+AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c
+AUDIO_UNITS  := den_audio_fixed den_audio_gain
+AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h
+
+AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c
+AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
+
+# --- what this fragment contributes to the root build ---------------------
+ALL_TARGETS   += audio-all
+CHECK_TARGETS += audio-checks
+TEST_TARGETS  += audio-test
+
+.PHONY: audio-all audio audio-test audio-checks audio-size audio-clean
+
+audio-all: audio-checks audio-test
+
+audio: audio-all
+
+# --- the host suite -------------------------------------------------------
+# -Wno-unused-function is for tests/host/den_test.h, whose static string helper
+# is unused by every suite that does not check a string. It is the same one
+# exemption mk/boot.mk and tests/host/hal/Makefile carry, with the same reason;
+# it applies to the suite's translation unit and not to the modules.
+AUDIO_HOST_CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion \
+                     -Wshadow -Wundef -Wpointer-arith \
+                     -Wno-unused-function \
+                     -fwrapv -fno-strict-aliasing
+AUDIO_HOST_INCLUDES := -Itests/host -I$(AUDIO_DIR)
+
+audio-test: $(AUDIO_TESTS_BIN)
+	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
+
+$(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
+                   tests/host/den_test.h
+	@mkdir -p $(AUDIO_BUILD)
+	$(CC) $(AUDIO_HOST_CFLAGS) $(AUDIO_HOST_INCLUDES) $(filter %.c,$^) -o $@
+
+# --- the pinned compiler (§13.11), and the helpers it must not carry ------
+# -nostdinc is part of §13.8's fixed set, so the compiler's own freestanding
+# headers are added back explicitly: stdint.h is the pinned compiler's and no
+# libc of any kind is on the include path.
+AUDIO_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
+AUDIO_CROSS     := $(AUDIO_TOOLCHAIN)/arm-elf-eabi-
+AUDIO_CC        := $(AUDIO_CROSS)gcc
+AUDIO_NM        := $(AUDIO_CROSS)nm
+AUDIO_SIZE      := $(AUDIO_CROSS)size
+AUDIO_PINNED    := 9.5.0
+
+AUDIO_GCC_INCLUDE := $(shell $(AUDIO_CC) -print-file-name=include)
+
+AUDIO_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
+
+AUDIO_DEVICE_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
+                       -isystem $(AUDIO_GCC_INCLUDE) \
+                       -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
+                       -Wpointer-arith \
+                       -ffunction-sections -fdata-sections -fno-common \
+                       -fno-stack-protector -fno-unwind-tables \
+                       -fno-asynchronous-unwind-tables \
+                       -fwrapv -fno-strict-aliasing \
+                       $(AUDIO_ARCH) -I$(AUDIO_DIR)
+
+AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
+
+# The helpers that must not appear in an audio object.
+#
+#   f*, d*, sf, df   floating point of any width, and its conversions. §11.4 and
+#                    §13.9's "no soft-float helpers in the map" are the same
+#                    rule seen from two directions.
+#   idiv, ldiv, uidiv, uldiv, and the mod pairs
+#                    a divide. §1.2: this core has no divide instruction, so
+#                    each one is a library call inside the sample loop.
+#
+# __aeabi_lmul is allowed on purpose even though nothing needs it today. It is
+# not a floating-point helper and not a divide: it is what a 64-bit multiply
+# becomes if the compiler declines to inline it. What the pinned compiler does
+# today, measured on this branch: both objects together are 968 bytes of .text
+# (760 + 208), carry *no* undefined symbols and exactly one call, which is
+# den_audio_gain.o calling den_audio_apply_q30. The 64-bit products are SMULL,
+# because ARMv5TE has a 32x32->64 multiply — so §11.4's "64-bit accumulation" is
+# free on this core and it is the divide that is not.
+
+# One line, because make passes it to grep -E verbatim and a backslash-newline
+# inside a pattern is a pattern nobody can read.
+AUDIO_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3
+
+audio-checks: $(AUDIO_OBJS)
+	@echo "audio: pinned compiler identity"
+	@$(AUDIO_CC) --version | sed -n 1p | grep -q '$(AUDIO_PINNED)' || \
+	  { echo "audio: compiler is not pinned $(AUDIO_PINNED) (§13.11)"; exit 1; }
+	@echo "audio: symbols that must not be in an audio object"
+	@set -e; for object in $(AUDIO_OBJS); do \
+	  if $(AUDIO_NM) -u "$$object" | grep -Eq '$(AUDIO_FORBIDDEN)'; then \
+	    echo "audio: $$object carries a floating-point or divide helper:"; \
+	    $(AUDIO_NM) -u "$$object" | grep -E '$(AUDIO_FORBIDDEN)'; \
+	    exit 1; \
+	  fi; \
+	  echo "  ok $$(basename $$object)"; \
+	done
+
+$(AUDIO_BUILD)/obj/%.o: $(AUDIO_DIR)/%.c $(AUDIO_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+audio-size: $(AUDIO_OBJS)
+	$(AUDIO_SIZE) $(AUDIO_OBJS)
+
+audio-clean:
+	rm -rf $(AUDIO_BUILD)
