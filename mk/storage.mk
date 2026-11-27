@@ -28,6 +28,10 @@ STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
                    $(STORAGE_OUT)/test_ata
 
+# AGENTS.md §3.1.1: a fragment contributes to the root aggregate, or the root
+# build never runs this lane's suites and the fragment is worse than none.
+TEST_TARGETS += storage-test
+
 .PHONY: storage-test storage-clean
 
 storage-test: $(STORAGE_BINARIES)
