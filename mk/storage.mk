@@ -28,17 +28,37 @@ STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
                    $(STORAGE_OUT)/test_ata
 
+# The HFS+ suite reads volumes macOS made (§14.9), so it needs fixtures before it
+# needs a compiler. They are generated once and stamped; a missing fixture is a
+# failure, never a skip, because a disk suite with no disk would report the
+# reader correct without reading anything.
+STORAGE_IMAGES = build/host-images
+STORAGE_IMAGE_STAMP = $(STORAGE_IMAGES)/.images
+
 # AGENTS.md §3.1.1: a fragment contributes to the root aggregate, or the root
 # build never runs this lane's suites and the fragment is worse than none.
 TEST_TARGETS += storage-test
 
-.PHONY: storage-test storage-clean
+.PHONY: storage-test storage-hfs-test storage-images storage-clean
 
-storage-test: $(STORAGE_BINARIES)
+storage-test: $(STORAGE_BINARIES) storage-hfs-test
 	@set -e; for binary in $(STORAGE_BINARIES); do ./$$binary; done
 
+$(STORAGE_IMAGE_STAMP): $(STORAGE_TESTS)/make-images.sh
+	$(STORAGE_TESTS)/make-images.sh $(STORAGE_IMAGES)
+	@touch $@
+
+storage-images: $(STORAGE_IMAGE_STAMP)
+
+# The HFS+ suite keeps its own Makefile: it owns its sources, its fixture
+# argument and its read-only proof. This fragment only puts it in the aggregate,
+# which is what §3.1.1 asks for and what the root build was missing.
+storage-hfs-test: $(STORAGE_IMAGE_STAMP)
+	$(MAKE) -C $(STORAGE_TESTS) IMAGES=$(abspath $(STORAGE_IMAGES)) test
+
 storage-clean:
-	rm -rf $(STORAGE_OUT)
+	rm -rf $(STORAGE_OUT) $(STORAGE_IMAGES)
+	$(MAKE) -C $(STORAGE_TESTS) clean
 
 $(STORAGE_OUT):
 	@mkdir -p $(STORAGE_OUT)

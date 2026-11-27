@@ -2,8 +2,9 @@
 #
 # The disk suite of §14.9, host half. It builds against the reader in
 # shared/formats/hfsplus and the images make-images.sh produced with macOS, and
-# it is deliberately not wired into the root Makefile: that file belongs to the
-# tools lane (§3.1).
+# it is wired into the root build by mk/storage.mk, which is this lane's fragment
+# (§3.1.1): the root Makefile belongs to the tools lane, and this file stays the
+# owner of its own rules.
 #
 #   make images   create the fixtures (needs macOS, hdiutil)
 #   make test     build and run every case
@@ -45,7 +46,13 @@ images:
 	./make-images.sh $(IMAGES)
 
 test: all
-	@before=$$(shasum -a 256 $(IMAGES)/good.hfs | cut -d' ' -f1); \
+	@for fixture in good.hfs good.pristine; do \
+	  if [ ! -f "$(IMAGES)/$$fixture" ]; then \
+	    echo "FAIL: $(IMAGES)/$$fixture is missing; run 'make images'" >&2; \
+	    exit 1; \
+	  fi; \
+	done; \
+	before=$$(shasum -a 256 $(IMAGES)/good.hfs | cut -d' ' -f1); \
 	status=0; \
 	for t in $(TESTS); do \
 	  if [ "$$t" = "test_unicode" ]; then ./$$t || status=1; \
