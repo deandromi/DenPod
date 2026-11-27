@@ -36,13 +36,13 @@ AUDIO_BUILD  := build/audio
 # Explicit lists, not wildcards: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
-                $(AUDIO_DIR)/den_audio_trim.c
-AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim
+                $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c
+AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
-                $(AUDIO_DIR)/den_audio_trim.h
+                $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
-                 $(AUDIO_TESTS)/test_trim.c
+                 $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
