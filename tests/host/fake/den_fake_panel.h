@@ -10,7 +10,10 @@
  *   - the window cursor, so a dirty-row band lands on the rows it names;
  *   - the PL080 descriptor walk, so descriptor counts are the driver's own;
  *   - the panel's sleep and power-off behaviour, including the loss of GRAM
- *     when the sleep sequence cuts the supply.
+ *     when the sleep sequence cuts the supply;
+ *   - the backlight, because what a person sees is the glass **and** its light:
+ *     a light switched on over an empty panel is the white flash §10.7 forbids,
+ *     and a panel put to sleep while lit shows its sleep sequence.
  *
  * What it does not model, and this is the honest part: scan-out, so it says
  * nothing about tearing; and time, so it says nothing about the fill time. Both
@@ -54,6 +57,8 @@ typedef struct fp_state
     uint32_t faults_lit_without_frame;  /* display on with rows never written */
     uint32_t faults_gram_while_asleep;  /* the panel was talked to while asleep */
     uint32_t faults_alignment;          /* a window the panel cannot show */
+    uint32_t faults_light_before_picture; /* the backlight came on too early */
+    uint32_t faults_slept_lit;          /* the panel slept with its light on */
 
     uint32_t pixels_written;
     uint32_t windows;
@@ -69,6 +74,7 @@ typedef struct fp_state
     uint32_t cache_lines;               /* lines the driver asked to be cleaned */
 
     uint8_t display_on;
+    uint8_t light_on;                   /* the backlight, as the PMU reports it */
     uint8_t asleep;
     uint8_t powered;                    /* the panel's supply */
     uint8_t rows_covered;               /* 0..240 */
@@ -94,6 +100,11 @@ void fp_write(uint32_t addr, uint32_t value);
 /* Cache maintenance and waits arrive here so the counters are the driver's. */
 void fp_note_cache_clean(uint32_t bytes);
 void fp_note_wait_us(uint32_t us);
+
+/* The backlight, reported by the PMU model when its register 0x29 changes.
+ * The judge lives here because visibility is one fact, not two: the panel and
+ * its light are what a person sees, and §10.7 is about the light. */
+void fp_note_light(uint8_t on);
 
 const fp_state *fp_get(void);
 uint16_t fp_pixel(uint16_t x, uint16_t y);

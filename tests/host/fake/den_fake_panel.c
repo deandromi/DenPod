@@ -280,6 +280,22 @@ static void light_on(void)
     log_event(FP_EV_DISPLAY_ON, (uint16_t)covered);
 }
 
+/* A PMU write to the backlight's on/off register, reported by the I2C model.
+ * Two ways for the light to be wrong, and both are visible to a person: on
+ * before the glass shows a frame (the white flash), or still on while the panel
+ * runs its sleep sequence (a dark screen that is briefly not dark). */
+void fp_note_light(uint8_t on)
+{
+    if (on != 0u)
+    {
+        if ((m.st.display_on == 0u) || (rows_covered() < (uint32_t)m.h))
+        {
+            m.st.faults_light_before_picture++;
+        }
+    }
+    m.st.light_on = (on != 0u) ? 1u : 0u;
+}
+
 static void light_off(void)
 {
     m.st.display_on = 0u;
@@ -291,6 +307,9 @@ static void panel_power_off(void)
     uint32_t y;
     uint32_t x;
 
+    if (m.st.light_on != 0u) {
+        m.st.faults_slept_lit++;
+    }
     m.st.powered = 0u;
     m.st.display_on = 0u;
     m.st.asleep = 1u;
@@ -378,6 +397,9 @@ static void apply_command8(void)
             break;
 
         case 0x10u:
+            if (m.st.light_on != 0u) {
+                m.st.faults_slept_lit++;
+            }
             m.st.asleep = 1u;
             log_event(FP_EV_SLEEP_IN, 0u);
             break;

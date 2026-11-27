@@ -28,12 +28,14 @@ den_err den_bringup_flush(den_bringup *b)
     return bringup_flush_into(b, DEN_BRINGUP_MAX_FLUSH_STEPS);
 }
 
-den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel)
+den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
+                         den_backlight *light)
 {
     den_err err;
 
     den_selftest_init(&b->report);
     b->panel_gram_lost = 0u;
+    b->light = light;
     den_bar_init(&b->bar, 0u, 8u);
 
     /* §12.8's working set, bound rather than allocated. */
@@ -91,6 +93,21 @@ den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel)
     }
     den_selftest_set(&b->report, DEN_SELFTEST_DISPLAY_ON, DEN_STEP_PASS);
 
+    /* The light, last, and only here. There is no other call to
+     * den_backlight_on in the boot path: §10.7's rule is a line of code that
+     * exists once, after the picture, rather than a comment that asks every
+     * caller to remember it. */
+    if (b->light != NULL)
+    {
+        err = den_backlight_on(b->light);
+        if (err != DEN_OK)
+        {
+            den_selftest_set(&b->report, DEN_SELFTEST_BACKLIGHT, DEN_STEP_FAIL);
+            return err;
+        }
+        den_selftest_set(&b->report, DEN_SELFTEST_BACKLIGHT, DEN_STEP_PASS);
+    }
+
     return DEN_OK;
 }
 
@@ -118,13 +135,25 @@ den_err den_bringup_bar_step(den_bringup *b)
 
 den_err den_bringup_sleep(den_bringup *b)
 {
-    den_err err = den_lcd_sleep(&b->lcd);
+    den_err light_err = DEN_OK;
+    den_err err;
 
+    /* The light goes off first. §6.6 asks for a sleep that is invisible in both
+     * directions, and a panel running its sleep sequence behind a lit backlight
+     * is the one part of it a person would see. Its error is kept but does not
+     * stop the panel from sleeping: a dark screen with a stuck light is wrong,
+     * a lit screen with a sleeping panel is worse. */
+    if (b->light != NULL)
+    {
+        light_err = den_backlight_off(b->light);
+    }
+
+    err = den_lcd_sleep(&b->lcd);
     if (err == DEN_OK)
     {
         b->panel_gram_lost = b->lcd.panel->sleep_powers_off;
     }
-    return err;
+    return (err != DEN_OK) ? err : light_err;
 }
 
 den_err den_bringup_wake(den_bringup *b)
@@ -154,7 +183,17 @@ den_err den_bringup_wake(den_bringup *b)
         b->panel_gram_lost = 0u;
     }
 
-    return den_lcd_display_on(&b->lcd);
+    err = den_lcd_display_on(&b->lcd);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    if (b->light != NULL)
+    {
+        return den_backlight_on(b->light);
+    }
+    return DEN_OK;
 }
 
 den_err den_bringup_selftest_page(den_bringup *b)

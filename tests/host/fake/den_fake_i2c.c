@@ -1,0 +1,243 @@
+/* den_fake_i2c.c — see den_fake_i2c.h. */
+#include <string.h>
+
+#include "den_fake_i2c.h"
+#include "den_fake_panel.h"
+
+/* The controller, bus 0. Source: `s5l87xx.h` IIC_BASE 0x3C600000, which is the
+ * same address den_i2c.c uses — the model keeps its own copy on purpose, so a
+ * wrong address in the driver is a failing test instead of two files agreeing
+ * with each other and not with the chip. */
+#define R_IIC_BASE 0x3C600000u
+#define R_IIC_CON 0x00u
+#define R_IIC_STAT 0x04u
+#define R_IIC_DS 0x0Cu
+#define R_IIC_READY 0x10u
+#define R_IIC_STA2 0x20u
+
+#define IIC_STAT_NAK 0x01u
+#define IIC_STAT_START 0x20u
+#define IIC_MODE_READ 0x80u
+
+#define PMU_ADDRESS 0xE6u
+
+typedef enum phase
+{
+    PHASE_IDLE = 0,
+    PHASE_ADDRESS,
+    PHASE_WRITE_DATA,
+    PHASE_READ_DATA
+} phase;
+
+typedef struct fp_i2c_model
+{
+    uint32_t stat;      /* the value the driver last wrote */
+    uint32_t data;      /* IICDS */
+    uint32_t con;
+    uint32_t stuck;     /* remaining ready-bit reads that report busy */
+    uint32_t nack_all;
+
+    phase    ph;
+    uint8_t  data_pending; /* an IICDS byte waiting for its release write */
+    uint8_t  data_index;   /* bytes since the address phase: 0 is the register */
+    uint8_t  selected;  /* the slave answered the address phase */
+    uint8_t  reg;       /* the PMU register the next data byte touches */
+    uint8_t  regs[FP_I2C_REGS];
+
+    fp_i2c_state st;
+} fp_i2c_model;
+
+static fp_i2c_model m;
+
+static int in_block(uint32_t addr)
+{
+    return (addr >= R_IIC_BASE) && (addr < (R_IIC_BASE + 0x100u));
+}
+
+void fp_i2c_reset(void)
+{
+    memset(&m, 0, sizeof m);
+    m.st.addressed = 0u;
+}
+
+void fp_i2c_set_nack(uint8_t on)
+{
+    m.nack_all = (on != 0u) ? 1u : 0u;
+}
+
+void fp_i2c_set_stuck(uint32_t polls)
+{
+    m.stuck = polls;
+}
+
+uint8_t fp_i2c_register(uint8_t reg)
+{
+    return m.regs[reg];
+}
+
+void fp_i2c_set_register(uint8_t reg, uint8_t value)
+{
+    m.regs[reg] = value;
+}
+
+const fp_i2c_state *fp_i2c_get(void)
+{
+    return &m.st;
+}
+
+/* The address byte: 0xE6 for a write, 0xE7 for a read. Anything else is a chip
+ * that is not on this board, which is the NAK the driver must report. */
+static void address_phase(uint32_t byte)
+{
+    uint8_t slave = (uint8_t)(byte & 0xFEu);
+
+    m.st.starts++;
+    m.st.addressed = 1u;
+    m.st.reading = (uint8_t)((byte & 0x01u) != 0u);
+    m.selected = 0u;
+    m.st.nacked = 0u;
+    m.data_index = 0u;
+
+    if ((m.nack_all == 0u) && (slave == PMU_ADDRESS)) {
+        m.selected = 1u;
+        m.ph = (m.st.reading != 0u) ? PHASE_READ_DATA : PHASE_WRITE_DATA;
+    } else {
+        m.st.nacked = 1u;
+        m.ph = PHASE_IDLE;
+    }
+}
+
+/* A data byte the driver put on the bus. The first one after the address phase
+ * is the PMU's register number; the rest are values, auto-incremented the way
+ * the chip does. */
+static void data_write(uint32_t byte)
+{
+    if (m.selected == 0u) {
+        m.st.nacked = 1u;
+        return;
+    }
+
+    if (m.ph == PHASE_WRITE_DATA) {
+        if (m.data_index == 0u) {
+            m.reg = (uint8_t)(byte & 0xFFu);
+        } else {
+            m.regs[m.reg] = (uint8_t)(byte & 0xFFu);
+            /* Register 0x29 is the light. The panel model judges whether it
+             * was allowed to come on, so the cable between the two models is
+             * one call and the rule stays in one place. */
+            if (m.reg == 0x29u) {
+                fp_note_light((uint8_t)(byte & 0xFFu));
+            }
+            m.reg = (uint8_t)(m.reg + 1u);
+            m.st.register_writes++;
+        }
+        m.data_index++;
+        m.st.bytes++;
+    }
+}
+
+static uint32_t data_read(void)
+{
+    uint8_t value = 0u;
+
+    if ((m.selected != 0u) && (m.ph == PHASE_READ_DATA)) {
+        value = m.regs[m.reg];
+        m.reg = (uint8_t)(m.reg + 1u);
+        m.st.register_reads++;
+        m.st.bytes++;
+    }
+    return (uint32_t)value;
+}
+
+uint32_t fp_i2c_read(uint32_t addr)
+{
+    uint32_t offset = addr - R_IIC_BASE;
+
+    if (!in_block(addr)) {
+        return 0u;
+    }
+
+    switch (offset) {
+        case R_IIC_READY:
+            if (m.stuck != 0u) {
+                m.stuck--;
+                return 1u; /* "still working": the driver must give up */
+            }
+            return 0u;
+        case R_IIC_DS:
+            return data_read();
+        case R_IIC_STAT:
+            /* The byte completes at once, so bus-busy is never reported. The
+             * NAK bit is what the driver actually tests, and it is the model's
+             * only way of saying "nothing answered". */
+            return (m.stat & ~IIC_STAT_START)
+                   | ((m.st.nacked != 0u) ? IIC_STAT_NAK : 0u);
+        case R_IIC_STA2:
+            return 0x2100u; /* both acknowledge-able bits, ready to clear */
+        case R_IIC_CON:
+            return m.con;
+        default:
+            return 0u;
+    }
+}
+
+void fp_i2c_write(uint32_t addr, uint32_t value)
+{
+    uint32_t offset = addr - R_IIC_BASE;
+
+    if (!in_block(addr)) {
+        return;
+    }
+
+    switch (offset) {
+        case R_IIC_CON:
+            /* The release. The donor's driver hands a byte to the block with
+             * IICDS and then writes IICCON back to itself; the byte moves on
+             * that second write, not on the IICDS one. A write to IICCON with
+             * no byte waiting is a mode change (the ACK bit, or the STOP that
+             * i2c_stop writes) and must not fabricate traffic. */
+            m.con = value;
+            if ((m.data_pending != 0u) && (m.ph == PHASE_WRITE_DATA)) {
+                m.data_pending = 0u;
+                data_write(m.data);
+            }
+            break;
+
+        case R_IIC_STAT: {
+            /* The donor's flow is an edge, not a level: the driver writes the
+             * mode with the start bit clear, then the same value with it set,
+             * and the byte goes out on that rise. A level test would also fire
+             * on the STOP write, which keeps bit 4. */
+            uint32_t rising = ((value & IIC_STAT_START) != 0u)
+                              && ((m.stat & IIC_STAT_START) == 0u);
+            uint32_t stopping = ((value & IIC_STAT_START) == 0u)
+                                && ((m.stat & IIC_STAT_START) != 0u);
+
+            m.stat = value;
+
+            if (rising) {
+                /* A start is always an address phase: every transaction in
+                 * den_i2c.c begins with one, and a repeated start begins the
+                 * read half with one too. */
+                m.data_pending = 0u;
+                address_phase(m.data);
+            }
+            if (stopping) {
+                m.st.stops++;
+                m.ph = PHASE_IDLE;
+                m.selected = 0u;
+                m.data_index = 0u;
+            }
+            break;
+        }
+        case R_IIC_DS:
+            m.data = value;
+            m.data_pending = 1u;
+            break;
+        case R_IIC_STA2:
+            /* write-clear: nothing to model beyond the read above */
+            break;
+        default:
+            break;
+    }
+}

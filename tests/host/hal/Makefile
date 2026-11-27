@@ -42,14 +42,26 @@ ARM_CFLAGS = -std=c99 -O2 -mcpu=arm926ej-s -marm -mno-thumb-interwork \
              -fno-unwind-tables -fno-asynchronous-unwind-tables -fwrapv \
              -fno-strict-aliasing $(INCLUDES)
 
-# The panel and what it draws on. den_hw_device.c is deliberately absent: it is
-# the device body of the den_hw.h seam, and the host build links den_hw_host.c
-# instead — one header, two bodies (§12.17).
+# The bus, the PMU and the light. The panel fake comes along because the model
+# that judges *when* a light may come on is the panel's (see den_fake_panel.h);
+# den_hw_host.c is the decoder that sends each address to the right model.
+I2C_SHARED = ../../../shared/hal/den_i2c.c \
+             ../../../shared/hal/den_pmu.c \
+             ../../../shared/hal/den_backlight.c
+I2C_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
+             ../fake/den_hw_host.c
+
+# The panel and what it draws on, and the light it is seen by: the bring-up
+# switches the backlight, so the host build of the panel carries the bus too.
+# den_hw_device.c is deliberately absent: it is the device body of the den_hw.h
+# seam, and the host build links den_hw_host.c instead — one header, two bodies
+# (§12.17).
 DISPLAY_SHARED = ../../../shared/hal/den_lcd.c \
                  ../../../shared/board/6g/den_board_6g.c \
                  ../../../shared/services/display/den_fb.c \
                  ../../../shared/services/display/den_pattern.c \
-                 ../../../shared/services/display/den_bringup.c
+                 ../../../shared/services/display/den_bringup.c \
+                 $(I2C_SHARED)
 
 # The core and the wheel. A wildcard over shared/core because that directory is
 # the core's, not this lane's: a module added there arrives without an edit here.
@@ -57,7 +69,9 @@ CORE_SHARED = $(wildcard ../../../shared/core/*.c) \
               ../../../shared/hal/den_wheel.c \
               ../../../shared/hal/den_wheel_bar.c
 
-DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c
+DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c \
+                ../fake/den_fake_i2c.c
+
 CORE_FAKES    = ../fake/den_fake_time.c ../fake/den_fake_wheel.c
 
 CORE_SUITES  = wheel bar sched watchdog startup
@@ -66,7 +80,9 @@ CORE_TESTS   = $(addprefix $(BUILD)/den_test_,$(CORE_SUITES))
 ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
            $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
-           $(ARMBUILD)/den_wheel.o $(ARMBUILD)/den_wheel_bar.o
+           $(ARMBUILD)/den_wheel.o $(ARMBUILD)/den_wheel_bar.o \
+           $(ARMBUILD)/den_i2c.o $(ARMBUILD)/den_pmu.o \
+           $(ARMBUILD)/den_backlight.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
@@ -80,6 +96,13 @@ $(BUILD)/test_display: test_display.c $(DISPLAY_SHARED) $(DISPLAY_FAKES) \
                        $(HEADERS) ../den_test.h
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ test_display.c $(DISPLAY_SHARED) $(DISPLAY_FAKES)
+
+# --- the bus, the PMU and the light ---------------------------------------
+
+$(BUILD)/den_test_i2c: den_test_i2c.c $(I2C_SHARED) $(I2C_FAKES) $(HEADERS) \
+                       ../den_test.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_i2c.c $(I2C_SHARED) $(I2C_FAKES)
 
 $(BUILD)/render_patterns: render_patterns.c $(DISPLAY_SHARED) $(DISPLAY_FAKES) \
                           $(HEADERS)
@@ -100,8 +123,8 @@ $(BUILD)/den_measure_loop: den_measure_loop.c $(CORE_SHARED) $(CORE_FAKES) \
 
 # --- the targets -----------------------------------------------------------
 
-test: $(BUILD)/test_display $(CORE_TESTS)
-	@set -e; for suite in $(BUILD)/test_display $(CORE_TESTS); do \
+test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS)
+	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS); do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns
@@ -138,7 +161,8 @@ size: $(ARM_OBJS)
 # three lanes' files after the merges, and a check that reads another lane's
 # source is a check that fails on work this lane cannot fix. A register pointer
 # in shared/services/storage/ is the storage lane's business.
-LANE_SRC = $(DISPLAY_SHARED) ../../../shared/hal/den_wheel.c \
+LANE_SRC = $(DISPLAY_SHARED) $(I2C_SHARED) \
+           ../../../shared/hal/den_wheel.c \
            ../../../shared/hal/den_wheel_bar.c \
            ../../../shared/hal/den_hw_device.c
 

@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 
+#include "den_backlight.h"
 #include "den_err.h"
 #include "den_fb.h"
 #include "den_lcd.h"
@@ -27,17 +28,23 @@ typedef struct den_bringup
     den_fb fb;
     den_selftest_report report;
     den_bar bar;
+    den_backlight *light;               /* may be NULL: a build with no PMU */
     den_dma_lli lli[DEN_LCD_MAX_LLI];   /* 320 bytes, derived: 19 descriptors */
     den_rgb565 pixels[DEN_FB_PIXELS];   /* 153,600 bytes, derived (§12.8) */
     uint8_t panel_gram_lost;            /* the sleep sequence cut the supply */
 } den_bringup;
 
-/* Clock, controller, panel, first frame, light — in that order, once.
+/* Clock, controller, panel, first frame, display on, **then** the light — in
+ * that order, once.
  *
  * The panel is an argument, not a name: this spine never asks which board it is
  * on (§12.3), so the same code brings up a second board by being given a second
- * table. */
-den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel);
+ * table. `light` is the same kind of argument and may be NULL, which is what a
+ * build with no PMU passes: the panel is brought up and the report says the
+ * light was not attempted, instead of the boot failing on a device that has one
+ * fewer chip. */
+den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
+                         den_backlight *light);
 
 /* Fill the screen with one colour and push every row. */
 den_err den_bringup_solid(den_bringup *b, den_rgb565 colour);

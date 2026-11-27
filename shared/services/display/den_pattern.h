@@ -14,7 +14,7 @@
 
 #include "den_fb.h"
 
-#define DEN_SELFTEST_STEPS 8u
+#define DEN_SELFTEST_STEPS 9u
 
 typedef enum den_step
 {
@@ -34,7 +34,8 @@ typedef enum den_selftest_step
     DEN_SELFTEST_FIRST_FRAME,   /* a full frame reached GRAM */
     DEN_SELFTEST_WINDOW,        /* a window was programmed and written */
     DEN_SELFTEST_DIRTY_ROW,     /* a one-row redraw completed */
-    DEN_SELFTEST_DISPLAY_ON     /* the panel was lit after its content */
+    DEN_SELFTEST_DISPLAY_ON,    /* the panel was lit after its content */
+    DEN_SELFTEST_BACKLIGHT      /* the light came on last (§10.7) */
 } den_selftest_step;
 
 typedef struct den_selftest_report

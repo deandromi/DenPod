@@ -53,7 +53,7 @@ static void write_ppm(const char *path)
 static void render_solid(const char *path, den_rgb565 colour)
 {
     prepare(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    if (den_bringup_boot(&g_b, den_board_6g_panel()) != DEN_OK)
+    if (den_bringup_boot(&g_b, den_board_6g_panel(), NULL) != DEN_OK)
     {
         printf("boot failed\n");
         return;
@@ -76,7 +76,7 @@ int main(int argc, char **argv)
                  (den_rgb565)DEN_RGB565_BLUE);
 
     prepare(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    den_bringup_boot(&g_b, den_board_6g_panel());
+    den_bringup_boot(&g_b, den_board_6g_panel(), NULL);
     den_pattern_checker(&g_b.fb, (den_rgb565)DEN_RGB565_BLACK,
                         (den_rgb565)DEN_RGB565_WHITE, 16u);
     write_ppm(strcat(strcpy(path, dir), "/pattern-checker.ppm"));

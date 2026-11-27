@@ -9,21 +9,46 @@
  */
 #include <string.h>
 
+#include "den_backlight.h"
 #include "den_board_6g.h"
 #include "den_bringup.h"
+#include "den_fake_i2c.h"
 #include "den_fake_panel.h"
+#include "den_pmu.h"
 #include "den_test.h"
 
 static den_bringup b;
+static den_pmu g_pmu;
+static den_backlight g_light;
+
+/* A level the tests can tell apart from its neighbours. Not a product setting:
+ * §5.5 owns how bright the screen is, and this number exists only here. */
+#define TEST_LEVEL 0x80u
 
 static void fresh(uint16_t type, uint16_t cmd_width, uint8_t sleep_powers_off)
 {
     fp_configure(type, cmd_width, (uint16_t)FP_W, (uint16_t)FP_H,
                  sleep_powers_off);
+    fp_i2c_reset();
     memset(&b, 0, sizeof b);
+    memset(&g_pmu, 0, sizeof g_pmu);
+    memset(&g_light, 0, sizeof g_light);
     /* Where the DMA model will find DRAM. */
     fp_register_region(b.pixels, (uint32_t)sizeof b.pixels);
     fp_register_region(b.lli, (uint32_t)sizeof b.lli);
+}
+
+/* Boot with the light wired, which is what the firmware does: the PMU is up
+ * before the panel (§10.8), and the light is the last thing in the boot. */
+static den_err boot_with_light(void)
+{
+    if (den_pmu_init(&g_pmu) != DEN_OK) {
+        return DEN_ERR_STATE;
+    }
+    if (den_backlight_init(&g_light, &g_pmu, (uint8_t)TEST_LEVEL) != DEN_OK) {
+        return DEN_ERR_STATE;
+    }
+    return den_bringup_boot(&b, den_board_6g_panel(), &g_light);
 }
 
 /* --- patterns -------------------------------------------------------------- */
@@ -85,7 +110,7 @@ static int case_first_frame(void)
     const fp_state *st;
 
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
 
     st = fp_get();
     CHECK_EQ(st->faults_lit_without_frame, 0u);
@@ -99,7 +124,7 @@ static int case_first_frame(void)
     CHECK_EQ(b.lcd.stat.bytes, DEN_FB_BYTES);
     CHECK_EQ(b.lcd.stat.llis, 19u);
     CHECK_EQ(b.lcd.stat.pixels, DEN_FB_PIXELS);
-    CHECK_EQ(den_selftest_passed(&b.report), 7u);
+    CHECK_EQ(den_selftest_passed(&b.report), 8u);
     CHECK_EQ(den_selftest_failed(&b.report), 0u);
 
     /* The descriptor arithmetic, read back off the chain the driver built. */
@@ -166,7 +191,7 @@ static int case_measure_redraw(void)
     uint32_t highlight_writes;
 
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
 
     bytes_before = b.lcd.stat.bytes;
     lines_before = b.lcd.stat.cache_lines;
@@ -220,7 +245,7 @@ static int case_bands(void)
     uint32_t bands_before;
 
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
 
     bands_before = b.fb.stat.bands;
     den_fb_fill_rect(&b.fb, 0u, 10u, (uint16_t)DEN_FB_W, 10u,
@@ -245,7 +270,7 @@ static int case_wake_keeps_gram(void)
     const fp_state *st;
 
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
     CHECK_EQ(den_bringup_solid(&b, (den_rgb565)DEN_RGB565_RED), DEN_OK);
 
     hash_before = fp_hash();
@@ -272,7 +297,7 @@ static int case_wake_repaints_when_gram_is_gone(void)
     const fp_state *st;
 
     fresh(2u, (uint16_t)DEN_LCD_CMD_16, 1u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
     CHECK_EQ(den_bringup_solid(&b, (den_rgb565)DEN_RGB565_BLUE), DEN_OK);
 
     CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
@@ -295,11 +320,94 @@ static int case_wake_after_power_cut_can_flash(void)
     /* The mistake §10.7 forbids, made deliberately, to show the model catches
      * it: wake the panel after a supply cut and light it without a repaint. */
     fresh(2u, (uint16_t)DEN_LCD_CMD_16, 1u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
     CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
     CHECK_EQ(den_lcd_wake_prepare(&b.lcd), DEN_OK);
     CHECK_EQ(den_lcd_display_on(&b.lcd), DEN_OK);
     CHECK_EQ(fp_get()->faults_lit_without_frame, 1u);
+    return 0;
+}
+
+/* --- the light ------------------------------------------------------------
+ *
+ * §10.7 and §6.6 in four cases: the light is on only while a finished frame is
+ * on the panel, it goes off before the panel sleeps, both mistakes are caught
+ * by the panel model, and a device with no PMU still boots.
+ */
+
+static int case_light_comes_after_the_picture(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_LIGHT_ON), 1u);
+    CHECK_EQ(fp_get()->faults_light_before_picture, 0u);
+    CHECK_EQ(fp_get()->display_on, 1u);
+
+    /* Nine steps, eight of them passed at this point: the ninth is the dirty
+     * row, which this case never draws. The light's own step is the eighth. */
+    CHECK_EQ(den_selftest_passed(&b.report), 8u);
+    CHECK_EQ(b.report.step[DEN_SELFTEST_BACKLIGHT], DEN_STEP_PASS);
+    return 0;
+}
+
+static int case_light_before_the_picture_is_caught(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    CHECK_EQ(den_backlight_init(&g_light, &g_pmu, (uint8_t)TEST_LEVEL), DEN_OK);
+
+    /* The mistake, made deliberately: switch the light on over a dark panel.
+     * Nothing in the driver refuses it — the driver cannot see the panel — so
+     * the model is what has to notice, and it does. */
+    CHECK_EQ(den_backlight_on(&g_light), DEN_OK);
+    CHECK_EQ(fp_get()->faults_light_before_picture, 1u);
+    CHECK_EQ(fp_get()->display_on, 0u);
+    return 0;
+}
+
+static int case_sleep_darkens_first(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
+    CHECK_EQ(fp_get()->light_on, 0u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_LIGHT_ON), 0u);
+    CHECK_EQ(fp_get()->faults_slept_lit, 0u);
+
+    CHECK_EQ(den_bringup_wake(&b), DEN_OK);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(fp_get()->faults_light_before_picture, 0u);
+    CHECK_EQ(fp_get()->faults_slept_lit, 0u);
+    return 0;
+}
+
+static int case_sleep_while_lit_is_caught(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    /* The other mistake: sleep the panel and leave the light on. The bring-up
+     * never does this — it turns the light off first — so the case calls the
+     * panel directly to prove the model would have said so. */
+    CHECK_EQ(den_lcd_sleep(&b.lcd), DEN_OK);
+    CHECK_EQ(fp_get()->faults_slept_lit, 1u);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    return 0;
+}
+
+static int case_no_pmu_still_boots(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+
+    /* A build with no PMU: the panel is brought up, the light is not attempted,
+     * and the report says so instead of claiming a step nobody ran. */
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel(), NULL), DEN_OK);
+    CHECK_EQ(b.report.step[DEN_SELFTEST_BACKLIGHT], DEN_STEP_NOT_RUN);
+    CHECK_EQ(den_selftest_passed(&b.report), 7u);
+    CHECK_EQ(fp_get()->faults_light_before_picture, 0u);
     return 0;
 }
 
@@ -317,7 +425,7 @@ static int case_selftest_page(void)
     uint32_t i;
 
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
 
     den_selftest_init(&b.report);
     b.report.panel_type = 2u;
@@ -343,6 +451,7 @@ static int case_selftest_page(void)
     /* All eight passed: the bar turns green. */
     den_selftest_set(&b.report, DEN_SELFTEST_DIRTY_ROW, DEN_STEP_PASS);
     den_selftest_set(&b.report, DEN_SELFTEST_DISPLAY_ON, DEN_STEP_PASS);
+    den_selftest_set(&b.report, DEN_SELFTEST_BACKLIGHT, DEN_STEP_PASS);
     CHECK_EQ(den_bringup_selftest_page(&b), DEN_OK);
     CHECK_EQ(fp_pixel(160u, 60u), DEN_RGB565_GREEN);
 
@@ -356,7 +465,7 @@ static int case_selftest_page(void)
 static int case_no_drawing_during_a_flush(void)
 {
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
     CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
     CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_ERR_BUSY);
 
@@ -381,7 +490,7 @@ static uint32_t fake_clock(void)
 static int case_clock_arithmetic(void)
 {
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
-    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(boot_with_light(), DEN_OK);
     den_lcd_set_clock(&b.lcd, fake_clock);
 
     den_fb_fill_rect(&b.fb, 0u, 100u, (uint16_t)DEN_FB_W, 1u,
@@ -431,6 +540,11 @@ int main(void)
         { "wake keeps gram", case_wake_keeps_gram },
         { "wake repaints after a supply cut", case_wake_repaints_when_gram_is_gone },
         { "wake without a repaint would flash", case_wake_after_power_cut_can_flash },
+        { "light comes after the picture", case_light_comes_after_the_picture },
+        { "light before the picture is caught", case_light_before_the_picture_is_caught },
+        { "sleep darkens first", case_sleep_darkens_first },
+        { "sleeping while lit is caught", case_sleep_while_lit_is_caught },
+        { "no PMU still boots", case_no_pmu_still_boots },
         { "self-test page", case_selftest_page },
         { "no drawing during a flush", case_no_drawing_during_a_flush },
         { "clock arithmetic", case_clock_arithmetic },
