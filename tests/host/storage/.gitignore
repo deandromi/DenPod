@@ -1,0 +1,7 @@
+# The suites are built here and never committed (§AGENTS 3).
+test_unicode
+test_volume
+test_btree
+test_catalog
+test_file
+*.dSYM/
