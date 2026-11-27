@@ -8,6 +8,9 @@
 // hash, which is a bug worth failing on at the boundary instead of inside a
 // comparison that silently never matches.
 
+import Foundation
+import CryptoKit
+
 /// A SHA-256 digest, lowercase hexadecimal, exactly 64 characters.
 public struct ContentHash: Hashable, Sendable, CustomStringConvertible {
     public let hex: String
@@ -21,6 +24,38 @@ public struct ContentHash: Hashable, Sendable, CustomStringConvertible {
             guard isDigit || isLower else { return nil }
         }
         self.hex = hex
+    }
+
+    /// For the digest this file just produced. SHA-256's output is 32 bytes, so
+    /// the hex string is 64 lowercase characters by construction; the unchecked
+    /// initialiser exists so that assembling one does not need a force unwrap in
+    /// library code, where a crash during a sync is worse than a refused value.
+    private init(unchecked hex: String) {
+        self.hex = hex
+    }
+
+    /// The hash of a file's bytes, read in chunks.
+    ///
+    /// This is the one definition of "the content hash of a file" in the
+    /// companion: the planner compares hashes, the executor verifies writes with
+    /// one, and the index (§9.9) records one. It streams so that a 200 MB ALAC
+    /// costs 64 KB of memory rather than a second copy of the album; §12.10's
+    /// no-heap rule is about the device, but an unbounded read on the Mac is the
+    /// same mistake with a larger budget.
+    ///
+    /// Throws what the filesystem throws, so a caller that cannot read the file
+    /// reports that rather than an empty hash.
+    public static func of(fileAt url: URL) throws -> ContentHash {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return ContentHash(unchecked: hex)
     }
 
     public var description: String { hex }
