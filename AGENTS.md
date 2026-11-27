@@ -100,9 +100,26 @@ another task or wait. There are no lock files.
 `git log --oneline origin/main` is the coordination view and `git log --grep '^hal:'`
 is one lane's history.
 
-**Merge order is fixed:** tools, then boot, then hal, then storage and audio, then
-companion.
-The checks always land first, so every later merge is already guarded.
+### 3.1.1 Shared directories, one file per lane
+
+Two directories are shared on purpose and neither has a single owner. The rule is
+one file per lane, and nobody edits a file they do not own:
+
+- **`mk/`** — the root Makefile includes `mk/*.mk`, and each lane owns
+  `mk/<lane>.mk` and touches nothing else in that directory. The tools lane
+  creates the directory and the includes and never edits a fragment it did not
+  write. Without this, every lane needs a change to the root Makefile, which is
+  one lane's file — and that is the deadlock this rule exists to prevent.
+- **`tests/host/`** — each lane owns `tests/host/<lane>/`. `tests/host/fake/` is
+  the hal lane's, because the fake HAL is a model of the hardware that lane owns
+  (§12.17), and the lane that owns the hardware fixes its own model.
+
+**Merge order is integration order, not permission to start.** A branch may be
+opened and worked on before the lane it leans on has merged; it merges after. What
+you may never do is build on another lane's *unmerged branch*. If your host build
+cannot run until `mk/hal.mk` is included by a root Makefile that does not exist
+yet, write your fragment, test it by invoking it directly, and let the include
+arrive with the tools lane.
 
 ### 3.2 The design freeze
 
