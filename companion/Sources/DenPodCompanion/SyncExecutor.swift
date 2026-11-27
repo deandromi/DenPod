@@ -219,14 +219,18 @@ public struct SyncReport: Equatable, Sendable {
     /// apart.
     public var isComplete: Bool { refusal == nil && failures.isEmpty }
 
-    /// The device as this run left it: each file that is now there, with the size
-    /// measured from the disk rather than copied from the plan. This is what the
-    /// next snapshot — and §9.9's index — is made from, which is what makes a
-    /// second sync a comparison against reality instead of against a guess.
+    /// Each file this run put on the device or moved to a new path, with the size
+    /// measured from the disk rather than copied from the plan. It is what the next
+    /// snapshot — and §9.9's index — is made from, which is what makes a second
+    /// sync a comparison against reality instead of against a guess.
     ///
-    /// Removals are absent on purpose: their success is the file being gone. A
-    /// reduction or a conversion keeps the item's `sourceHash`, because that is
-    /// the identity §7.7 says the device is compared against, while `bytes` is
+    /// It is **not the whole device**, and reading it as one is the mistake
+    /// `deviceSnapshot(keeping:freeBytes:)` exists to prevent: a plan that names one
+    /// file says nothing about the files it did not name, so a sync that touched a
+    /// track leaves a report whose `placed` list has one entry on a volume with
+    /// thousands. Removals are absent on purpose: their success is the file being
+    /// gone. A reduction or a conversion keeps the item's `sourceHash`, because that
+    /// is the identity §7.7 says the device is compared against, while `bytes` is
     /// the artefact's real size.
     public var placed: [DeviceEntry] {
         entries.compactMap { entry in
@@ -243,6 +247,59 @@ public struct SyncReport: Equatable, Sendable {
                 return nil
             }
         }
+    }
+
+    /// The device as the next plan must see it: what this run measured, applied to
+    /// what the device kept.
+    ///
+    /// A sync is incremental by default (§7.7), so a report describes one run and
+    /// not one volume: every file this plan did not name is still on the device and
+    /// appears in no `placed` list. A reader that built the next snapshot from
+    /// `placed` alone would forget those files and propose them all over again —
+    /// the full transfer §7.7's incremental sync exists to avoid — and would keep
+    /// proposing a removal it had already carried out.
+    ///
+    /// So this is not a union. `kept` is the device as it stood; each entry of the
+    /// report then corrects it:
+    ///
+    ///   * a copy or a successful removal takes whatever was at the item's path
+    ///     away (the copy's new file is then added from `placed`);
+    ///   * a rename takes the old path away as well, because the file is no longer
+    ///     there, and adds the new path from `placed`;
+    ///   * a failed line changed nothing, so `kept` keeps exactly what it had —
+    ///     which is the behaviour §7.7's "interruption resumes" depends on: the
+    ///     next plan recomputes from the device, so a failure must not be recorded
+    ///     as a success.
+    ///
+    /// `placed` is the source of every entry this run added, sizes included, so the
+    /// merge cannot invent a measurement the executor did not take.
+    ///
+    /// `freeBytes` is read from the mounted volume by the caller: this module never
+    /// asks the disk, and how much room is left is not something a plan can carry.
+    ///
+    /// The result is sorted by path so two readers of the same state hold the same
+    /// list, whatever order the plan or the volume produced.
+    public func deviceSnapshot(keeping kept: [DeviceEntry],
+                               freeBytes: UInt64) -> DeviceSnapshot {
+        var byPath: [String: DeviceEntry] = [:]
+        for entry in kept { byPath[entry.path] = entry }
+
+        for entry in entries {
+            switch entry.result {
+            case .copied, .removed:
+                byPath.removeValue(forKey: entry.item.path)
+            case let .renamed(from, _):
+                byPath.removeValue(forKey: from)
+                byPath.removeValue(forKey: entry.item.path)
+            case .failed:
+                break
+            }
+        }
+
+        for entry in placed { byPath[entry.path] = entry }
+
+        return DeviceSnapshot(entries: byPath.values.sorted { $0.path < $1.path },
+                              freeBytes: freeBytes)
     }
 }
 

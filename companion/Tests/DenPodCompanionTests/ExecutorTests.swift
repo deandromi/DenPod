@@ -75,6 +75,11 @@ final class ExecutorTests: XCTestCase {
 
     /// The device as the previous run left it — the report is the record, so the
     /// second plan is computed from what the executor measured, not from a guess.
+    ///
+    /// Valid only because the run this is called on left the volume empty before
+    /// it: `placed` is what one run wrote, not the whole device. A reader starting
+    /// from an occupied volume merges what the report measured with what the device
+    /// kept — `SyncReport.deviceSnapshot(keeping:freeBytes:)`.
     private func snapshot(of report: SyncReport, free: UInt64 = 1_000_000)
         -> DeviceSnapshot
     {
