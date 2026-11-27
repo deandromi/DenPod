@@ -25,7 +25,8 @@ What is proven:
    8. a refusal prints both digests and both paths, so the two builds can be
       found and compared;
    9. a missing image is a refusal with a message naming the side and the path,
-      exits 1, and prints no traceback — in either direction;
+      exits 3 — distinct from a mismatch's 1 and argparse's 2 — and prints no
+      traceback, in either direction;
   10. a pass writes nothing to stderr, so stderr is always a refusal.
 
 Run: make -f mk/tools.mk tools-test
@@ -171,7 +172,7 @@ class Difference(Process):
 
 class Missing(Process):
     def assert_refused(self, result, side, path):
-        self.assertEqual(1, result.returncode)
+        self.assertEqual(3, result.returncode)
         message = result.stderr.decode()
         self.assertIn("repro: cannot read %s image" % side, message)
         self.assertIn(path, message)
@@ -193,7 +194,7 @@ class Missing(Process):
         # A path that exists but cannot be read as a file is the same refusal:
         # `make tools-repro` pointed at the wrong thing must not stack-trace.
         result = self.repro(self.directory, self.image("b.ipod", IMAGE))
-        self.assertEqual(1, result.returncode)
+        self.assertEqual(3, result.returncode)
         self.assertIn("repro: cannot read a image", result.stderr.decode())
         self.assertNotIn("Traceback", result.stderr.decode())
 

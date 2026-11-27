@@ -18,9 +18,11 @@ The comparison is the bytes and not the digest: a hash collision would pass the
 digest check, and two files that differ only in length are compared by length
 first. The digest is only what gets printed.
 
-Standard library only (§13.13). Exit 0 identical, 1 different, and a missing
-file is a refusal rather than a traceback, because a caller that pointed this at
-the wrong path should be told that and not shown a Python stack.
+Standard library only (§13.13). Exit 0 identical, 1 different, 3 unreadable
+input — a caller can tell a bad path from a real difference without parsing the
+message. A missing file is a refusal rather than a traceback, because a caller
+that pointed this at the wrong path should be told that and not shown a Python
+stack.
 """
 
 import argparse
@@ -37,8 +39,9 @@ def read(path, label):
         with open(path, "rb") as handle:
             return handle.read()
     except OSError as error:
-        raise SystemExit("repro: cannot read %s image %s: %s"
-                         % (label, path, error))
+        print("repro: cannot read %s image %s: %s"
+              % (label, path, error), file=sys.stderr)
+        raise SystemExit(3)
 
 
 def first_difference(a, b):
