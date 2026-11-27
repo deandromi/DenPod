@@ -9,6 +9,13 @@
 #   make checks     every lane's checks
 #   make test       every lane's host suites
 #   make clean
+#
+# `checks` and `test` run every lane's target **before** they report a failure. The
+# first version listed them as prerequisites, so make stopped at the first red lane
+# and the lanes after it never ran — which meant `make checks` could not show the
+# verdict of the last one, and §3.1.4 step 4 could not be answered from its output.
+# A run that stops early is a run that answers "the first lane that broke" when the
+# question was "is the tree what we agreed it is".
 
 ALL_TARGETS    :=
 CHECK_TARGETS  :=
@@ -22,9 +29,29 @@ TEST_TARGETS   :=
 
 all: $(ALL_TARGETS)
 
-checks: $(CHECK_TARGETS)
+.PHONY: checks-run test-run
 
-test: $(TEST_TARGETS)
+checks:
+	@$(MAKE) --no-print-directory -k checks-run; \
+	  status=$$?; \
+	  if [ $$status -ne 0 ]; then \
+	    echo ""; \
+	    echo "checks: a lane's checks refused — the gates verdict above says whether it is new"; \
+	  fi; \
+	  exit $$status
+
+checks-run: $(CHECK_TARGETS)
+
+test:
+	@$(MAKE) --no-print-directory -k test-run; \
+	  status=$$?; \
+	  if [ $$status -ne 0 ]; then \
+	    echo ""; \
+	    echo "test: a lane's suite failed — the lines above name it"; \
+	  fi; \
+	  exit $$status
+
+test-run: $(TEST_TARGETS)
 
 clean:
 	rm -rf build

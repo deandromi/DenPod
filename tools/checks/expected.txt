@@ -1,0 +1,48 @@
+# tools/checks/expected.txt — the tree as it stands, with an owner per line.
+#
+# den_gates.py compares its findings against this file and answers one of three
+# things:
+#
+#   known    every finding is here                       -> exit 0
+#   NEW      a finding is not here                       -> exit 1
+#   FIXED    an entry here is no longer a finding        -> exit 0, with a nag
+#
+# FIXED is not red on purpose. A check that fails when somebody removes a fault
+# teaches the next agent to ignore the check, and the failure would belong to
+# whoever fixed it. The nag is the pressure: the entry has to come out, and a list
+# that only grows is the scorecard §14.13 refuses.
+#
+# This is not a scorecard and not a way to accept a fault. Every line is a debt
+# with a name on it, printed in full on every run of `make checks`.
+#
+#   gate|path|message|owner|reason
+#
+# `message` is the text the gate produces, matched exactly, so a finding that
+# changes shape is caught instead of absorbed. Paths are repo-relative and carry no
+# line numbers, so an expectation survives a file being edited above the fault.
+#
+# The gate judges committed paths only (git ls-files). A file another lane has not
+# committed yet is that lane's draft, and an expectation written against a draft
+# goes stale the moment they save again; the gate names such a file and skips it.
+#
+# --- §12.2's layer rule: the owner's open question -----------------------------
+# AGENTS.md §8: layer 2 is split across shared/hal/ and shared/board/ and they
+# include each other in both directions; layer 3's state log includes layer 3's
+# CRC-32C across two directories. The checker allows a same-layer include only
+# inside one directory. Either the layer is the unit and the rule loosens, or
+# shared/board/ folds into shared/hal/. That is the owner's call and it is open.
+# These five are red by decision, not by neglect.
+layers|shared/board/6g/den_board_6g.c|layer 2 includes layer 2 (shared/hal/den_hw.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
+layers|shared/board/6g/den_board_6g.h|layer 2 includes layer 2 (shared/hal/den_lcd.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
+layers|shared/hal/den_mmu.c|layer 2 includes layer 2 (shared/board/6g/den_board.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
+layers|shared/hal/den_timer.c|layer 2 includes layer 2 (shared/board/6g/den_board.h): §12.2 allows only the layers below|owner|§8's open question: layer 2 is split across shared/hal and shared/board
+layers|shared/services/state/den_state_log.c|layer 3 includes layer 3 (shared/services/storage/den_crc32c.h): §12.2 allows only the layers below|owner|§8's open question: which den_crc32c/den_state_log pair is the real one
+
+# --- the pinned compiler on sources only ever built on clang --------------------
+# AGENTS.md §5 and §13.11: a host build with clang has not compiled your code until
+# the pinned one has. These six have never been compiled for the device: they
+# include <string.h>, which -nostdinc (§13.8's fixed set) does not provide. They are
+# not wrong on a Mac — the host suites pass — and they cannot be in an image as they
+# stand. §12.18 permits "the memory and string functions", so a freestanding build
+# has to say where they come from; that is a decision about §12.18 and it belongs to
+# the lane that owns the files.
