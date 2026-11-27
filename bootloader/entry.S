@@ -61,10 +61,21 @@ den_entry:
      * answer, not a second attempt at boot. */
     .size den_entry, . - den_entry
 
+/* void den_halt(void);
+ *
+ * Arm the watchdog as a reset and spin. Four instructions, no stack, no C:
+ * this is reached from every exception vector and from any mode, including
+ * the ones where the stack is what went wrong. The address and the value are
+ * the donor's system_reboot(); see main.h for why the answer is a reset and
+ * not a loop that never ends.
+ */
     .global den_halt
     .type den_halt, %function
 den_halt:
-    b       den_halt
+    ldr     r0, =0x3c800000         /* WDTCON */
+    ldr     r1, =0x00100000         /* the value that resets the SoC */
+    str     r1, [r0]
+1:  b       1b
     .size den_halt, . - den_halt
 
 /* void den_mmu_enable(void);
