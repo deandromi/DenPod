@@ -353,6 +353,36 @@ static int case_selftest_page(void)
     return 0;
 }
 
+/* --- the time counter, and what it can and cannot say ---------------------- */
+
+static uint32_t fake_now;
+
+static uint32_t fake_clock(void)
+{
+    fake_now += 7u;     /* every call is 7 microseconds later than the last */
+    return fake_now;
+}
+
+static int case_clock_arithmetic(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    den_lcd_set_clock(&b.lcd, fake_clock);
+
+    den_fb_fill_rect(&b.fb, 0u, 100u, (uint16_t)DEN_FB_W, 1u,
+                     (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+
+    /* One push: one call to start the clock, one at completion. The number is
+     * the fake clock's, and this case proves the wiring, not the fill time. */
+    CHECK_EQ(b.lcd.stat.us_last, 7u);
+    CHECK_EQ(b.lcd.stat.us_max, 7u);
+
+    printf("  measure  fill time       not measured: no device has run this "
+           "code (§14.5)\n");
+    return 0;
+}
+
 /* --- guards ---------------------------------------------------------------- */
 
 static int case_guards(void)
@@ -387,6 +417,7 @@ int main(void)
         { "wake repaints after a supply cut", case_wake_repaints_when_gram_is_gone },
         { "wake without a repaint would flash", case_wake_after_power_cut_can_flash },
         { "self-test page", case_selftest_page },
+        { "clock arithmetic", case_clock_arithmetic },
         { "guards", case_guards }
     };
 
