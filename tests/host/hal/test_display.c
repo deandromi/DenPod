@@ -353,6 +353,21 @@ static int case_selftest_page(void)
     return 0;
 }
 
+static int case_no_drawing_during_a_flush(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_ERR_BUSY);
+
+    /* A draw in the middle of a flush is refused, because its rows would never
+     * reach the panel: the state machine has already walked past them. */
+    den_fb_fill_rect(&b.fb, 0u, 10u, 8u, 1u, (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 0u);
+    CHECK_EQ(fp_pixel(0u, 10u), DEN_RGB565_BLACK);
+    return 0;
+}
+
 /* --- the time counter, and what it can and cannot say ---------------------- */
 
 static uint32_t fake_now;
@@ -417,6 +432,7 @@ int main(void)
         { "wake repaints after a supply cut", case_wake_repaints_when_gram_is_gone },
         { "wake without a repaint would flash", case_wake_after_power_cut_can_flash },
         { "self-test page", case_selftest_page },
+        { "no drawing during a flush", case_no_drawing_during_a_flush },
         { "clock arithmetic", case_clock_arithmetic },
         { "guards", case_guards }
     };
