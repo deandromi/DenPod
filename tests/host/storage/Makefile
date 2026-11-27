@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The disk suite of §14.9, host half. It builds against the reader in
+# shared/formats/hfsplus and the images make-images.sh produced with macOS, and
+# it is deliberately not wired into the root Makefile: that file belongs to the
+# tools lane (§3.1).
+#
+#   make images   create the fixtures (needs macOS, hdiutil)
+#   make test     build and run every case
+#   make clean
+
+CC ?= cc
+CFLAGS ?= -O2 -g
+CFLAGS += -std=c99 -Wall -Wextra -Werror -Wconversion -Wshadow -Wstrict-prototypes
+CPPFLAGS += -I../../../shared/formats/hfsplus
+
+HFS = ../../../shared/formats/hfsplus
+SOURCES = $(HFS)/den_hfs_volume.c $(HFS)/den_hfs_btree.c $(HFS)/den_hfs_extents.c \
+          $(HFS)/den_hfs_catalog.c $(HFS)/den_hfs_filesystem.c \
+          $(HFS)/den_hfs_unicode.c $(HFS)/den_hfs_unicode_data.c
+
+TESTS = test_unicode test_volume test_btree test_catalog test_file
+IMAGES ?= ../../../build/host-images
+
+.PHONY: all test images clean
+
+all: $(TESTS)
+
+test_unicode: test_unicode.c test_support.c $(HFS)/den_hfs_unicode.c $(HFS)/den_hfs_unicode_data.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+test_volume: test_volume.c test_support.c $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+test_btree: test_btree.c test_support.c $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+test_catalog: test_catalog.c test_support.c $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+test_file: test_file.c test_support.c $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+images:
+	./make-images.sh $(IMAGES)
+
+test: all
+	@before=$$(shasum -a 256 $(IMAGES)/good.hfs | cut -d' ' -f1); \
+	status=0; \
+	for t in $(TESTS); do \
+	  if [ "$$t" = "test_unicode" ]; then ./$$t || status=1; \
+	  else ./$$t $(IMAGES) || status=1; fi; \
+	done; \
+	after=$$(shasum -a 256 $(IMAGES)/good.hfs | cut -d' ' -f1); \
+	pristine=$$(shasum -a 256 $(IMAGES)/good.pristine | cut -d' ' -f1); \
+	if [ "$$before" = "$$after" ] && [ "$$after" = "$$pristine" ]; then \
+	  echo "read-only: good.hfs is byte-identical before and after the suite"; \
+	else \
+	  echo "FAIL: good.hfs changed during the suite"; status=1; \
+	fi; \
+	exit $$status
+
+clean:
+	rm -f $(TESTS)
