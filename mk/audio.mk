@@ -30,19 +30,24 @@
 # -Wno-conversion anywhere (§13.8 names that exemption as the trap).
 
 AUDIO_DIR    := shared/services/audio
+AUDIO_DECODERS := shared/formats/decoders
 AUDIO_TESTS  := tests/host/audio
 AUDIO_BUILD  := build/audio
 
 # Explicit lists, not wildcards: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
-                $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c
-AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring
+                $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c \
+                $(AUDIO_DECODERS)/den_flac.c
+AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
+                den_flac
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
-                $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h
+                $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
+                $(AUDIO_DECODERS)/den_flac.h
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
-                 $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c
+                 $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
+                 $(AUDIO_TESTS)/test_flac.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -65,9 +70,20 @@ AUDIO_HOST_CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion \
                      -Wshadow -Wundef -Wpointer-arith \
                      -Wno-unused-function \
                      -fwrapv -fno-strict-aliasing
-AUDIO_HOST_INCLUDES := -Itests/host -I$(AUDIO_DIR)
+AUDIO_HOST_INCLUDES := -Itests/host -I$(AUDIO_DIR) -I$(AUDIO_DECODERS)
 
-audio-test: $(AUDIO_TESTS_BIN)
+# The bit-exactness corpus, generated with the local flac CLI and compared
+# against that CLI's own decode. Without the CLI the suite cannot run, and a
+# suite that silently skips its evidence is worse than a red build.
+FLAC_CLI ?= $(shell command -v flac 2>/dev/null || echo /opt/homebrew/bin/flac)
+AUDIO_CORPUS := $(AUDIO_BUILD)/flac_corpus
+AUDIO_MANIFEST := $(AUDIO_CORPUS)/manifest.txt
+
+$(AUDIO_MANIFEST): tests/host/audio/flac_corpus.py
+	@mkdir -p $(AUDIO_CORPUS)
+	python3 tests/host/audio/flac_corpus.py $(AUDIO_CORPUS) $(FLAC_CLI)
+
+audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST)
 	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
 
 $(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
@@ -98,7 +114,7 @@ AUDIO_DEVICE_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
                        -fno-stack-protector -fno-unwind-tables \
                        -fno-asynchronous-unwind-tables \
                        -fwrapv -fno-strict-aliasing \
-                       $(AUDIO_ARCH) -I$(AUDIO_DIR)
+                       $(AUDIO_ARCH) -I$(AUDIO_DIR) -I$(AUDIO_DECODERS)
 
 AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
 
@@ -139,6 +155,12 @@ audio-checks: $(AUDIO_OBJS)
 	done
 
 $(AUDIO_BUILD)/obj/%.o: $(AUDIO_DIR)/%.c $(AUDIO_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+# The decoder lives in the formats tree, not beside the services, so its
+# object gets an explicit rule of its own; the flags are the same §13.8 set.
+$(AUDIO_BUILD)/obj/den_flac.o: $(AUDIO_DECODERS)/den_flac.c $(AUDIO_HEADS)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
