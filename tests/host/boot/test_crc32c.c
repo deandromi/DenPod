@@ -4,6 +4,12 @@
  * nine digits every CRC catalogue lists — so they are evidence rather than a
  * restatement: a test that checks a checksum against itself only proves that
  * it is deterministic.
+ *
+ * The API is the seed form, one function: `seed` is the previous result, or 0
+ * for the first chunk. There is no begin and no end to test, because the seed
+ * subsumes both — 0 is the begin, and the final xor lives inside every call,
+ * so a chained stream and a single whole-buffer call are the same
+ * computation and the chaining case below is the one that has to prove it.
  */
 #include <stdint.h>
 
@@ -15,15 +21,7 @@ static int case_nine_digits(void)
     static const uint8_t digits[] = {'1', '2', '3', '4', '5', '6', '7', '8',
                                      '9'};
 
-    CHECK_EQ(den_crc32c(digits, (uint32_t)sizeof(digits)), 0xe3069283u);
-    return 0;
-}
-
-static int case_empty(void)
-{
-    CHECK_EQ(den_crc32c(0, 0u), 0x00000000u);
-    CHECK_EQ(den_crc32c_begin(), 0xffffffffu);
-    CHECK_EQ(den_crc32c_end(den_crc32c_begin()), 0x00000000u);
+    CHECK_EQ(den_crc32c(0u, digits, (uint32_t)sizeof(digits)), 0xe3069283u);
     return 0;
 }
 
@@ -40,51 +38,50 @@ static int case_rfc3720_vectors(void)
         bytes[index] = (uint8_t)index;
     }
 
-    CHECK_EQ(den_crc32c(zeros, 32u), 0x8a9136aau);
-    CHECK_EQ(den_crc32c(ones, 32u), 0x62a8ab43u);
-    CHECK_EQ(den_crc32c(bytes, 32u), 0x46dd794eu);
+    CHECK_EQ(den_crc32c(0u, zeros, 32u), 0x8a9136aau);
+    CHECK_EQ(den_crc32c(0u, ones, 32u), 0x62a8ab43u);
+    CHECK_EQ(den_crc32c(0u, bytes, 32u), 0x46dd794eu);
 
     for (index = 0u; index < 32u; ++index) {
         bytes[index] = (uint8_t)(31u - index);
     }
-    CHECK_EQ(den_crc32c(bytes, 32u), 0x113fdb5cu);
+    CHECK_EQ(den_crc32c(0u, bytes, 32u), 0x113fdb5cu);
     return 0;
 }
 
-static int case_stream_equals_whole(void)
+static int case_chaining_equals_whole(void)
 {
     static const uint8_t digits[] = {'1', '2', '3', '4', '5', '6', '7', '8',
                                      '9'};
-    uint32_t stream = den_crc32c_begin();
+    uint32_t chained;
 
-    /* Four pieces, then compared with the whole: this is what the log relies
-     * on, because a record's checksum covers a header and a payload that are
-     * not adjacent in memory. */
-    stream = den_crc32c_update(stream, digits, 1u);
-    stream = den_crc32c_update(stream, digits + 1, 3u);
-    stream = den_crc32c_update(stream, digits + 4, 0u);
-    stream = den_crc32c_update(stream, digits + 4, 5u);
+    /* Pieces chained through the seed equal the whole: this is what the log
+     * relies on, because a record's checksum covers a header and a payload
+     * that are not adjacent in memory, and a bank is scanned in chunks. The
+     * empty piece in the middle is there because the chunked scan may hand
+     * one to the seed. */
+    chained = den_crc32c(0u, digits, 1u);
+    chained = den_crc32c(chained, digits + 1, 0u);
+    chained = den_crc32c(chained, digits + 1, 8u);
 
-    CHECK_EQ(den_crc32c_end(stream), den_crc32c(digits, 9u));
-    CHECK_EQ(den_crc32c_end(stream), 0xe3069283u);
+    CHECK_EQ(chained, den_crc32c(0u, digits, 9u));
+    CHECK_EQ(chained, 0xe3069283u);
     return 0;
 }
 
 static int case_zero_length_is_identity(void)
 {
-    uint32_t stream = den_crc32c_begin();
-
     /* A null buffer is allowed only for zero length, which is the contract
      * in den_crc32c.h and the reason this is the whole of the case. */
-    CHECK_EQ(den_crc32c_update(stream, 0, 0u), stream);
+    CHECK_EQ(den_crc32c(0u, 0, 0u), 0u);
+    CHECK_EQ(den_crc32c(0xe3069283u, 0, 0u), 0xe3069283u);
     return 0;
 }
 
 static const struct den_test_case cases[] = {
     {"nine digits", case_nine_digits},
-    {"empty", case_empty},
     {"RFC 3720 vectors", case_rfc3720_vectors},
-    {"stream equals whole", case_stream_equals_whole},
+    {"chaining equals whole", case_chaining_equals_whole},
     {"zero length", case_zero_length_is_identity},
 };
 

@@ -57,6 +57,10 @@ BOOT_WARNINGS := -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
 # §1.2's core: ARMv5TE, built for ARM state, soft-float, no interworking.
 BOOT_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
 
+# -Ishared/services/storage is not this lane's directory, and nothing in it
+# is compiled here: the state log's header includes den_block.h for
+# den_offset_t, a same-layer include the §8 checker decision legalizes, and
+# -nostdinc gives the compile nowhere else to find it.
 BOOT_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
                -isystem $(BOOT_GCC_INCLUDE) \
                $(BOOT_WARNINGS) \
@@ -66,7 +70,8 @@ BOOT_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
                -fwrapv -fno-strict-aliasing \
                $(BOOT_ARCH) \
                -Ishared/board/6g -Ishared/core -Ishared/hal \
-               -Ishared/services/state -Ibootloader
+               -Ishared/services/state -Ishared/services/storage \
+               -Ibootloader
 
 # -nostdlib on purpose: a soft-float helper or a divide helper has no
 # definition to link against, so a floating-point operation or a division that
@@ -195,13 +200,15 @@ boot-selftest: boot-selftest-link $(BOOT_BUILD)/toolchain.stamp
 # -Wno-unused-function is for tests/host/den_test.h, whose static string
 # helper is unused by a suite that never compares strings; the harness is the
 # integrator's file and not this lane's to change. Reported instead.
+# -Ishared/services/storage is den_state_log.h's den_block.h: the same
+# include the device flags carry, for the same reason.
 $(BOOT_BUILD)/host/%: tests/host/boot/%.c $(BOOT_HOST_MODULES) \
                        tests/host/den_test.h
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) -std=c99 -O1 -g -Wall -Wextra -Werror \
 	  -Wno-unused-function \
 	  -Ishared/core -Ishared/hal -Ishared/board/6g \
-	  -Ishared/services/state -Itests/host \
+	  -Ishared/services/state -Ishared/services/storage -Itests/host \
 	  -o $@ $< $(BOOT_HOST_MODULES)
 
 boot-test: $(BOOT_HOST_TESTS)
