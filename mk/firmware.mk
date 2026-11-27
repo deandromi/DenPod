@@ -43,6 +43,14 @@ FW_UNITS      := main den_app den_gaps
 FW_TESTS_C   := $(FW_TESTS)/test_app.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
+# The clock case runs in its own binary. It links den_timer.c and the timer's
+# register model, while test_app links the panel model (den_hw_host.c); one
+# binary may not carry two definitions of the den_hw.h seam (§12.17).
+FW_CLOCK_TEST_C   := $(FW_TESTS)/test_clock.c
+FW_CLOCK_TEST_BIN := $(FW_BUILD)/test_clock
+FW_CLOCK_SRC      := shared/core/den_startup.c shared/core/den_time.c \
+                     shared/hal/den_timer.c tests/host/hal/den_fake_timer.c
+
 # What the suite links: the program's own sources, the modules it calls, and the
 # models that answer the register seam. den_hw_device.c is deliberately absent —
 # it is the device body of den_hw.h, and the host links den_hw_host.c instead
@@ -92,13 +100,23 @@ FW_HOST_INCLUDES := -Itests/host -Itests/host/fake -I$(FW_DIR) \
                     -Ishared/core -Ishared/hal -Ishared/board/6g \
                     -Ishared/services/display
 
-firmware-test: $(FW_TESTS_BIN)
-	@set -e; for binary in $(FW_TESTS_BIN); do ./$$binary; done
+firmware-test: $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN)
+	@set -e; for binary in $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN); do ./$$binary; done
 
 $(FW_BUILD)/%: $(FW_TESTS)/%.c $(FW_SUITE_SRC) $(FW_HEADS) $(FW_SUITE_HEADS) \
                tests/host/den_test.h
 	@mkdir -p $(FW_BUILD)
 	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) $< $(FW_SUITE_SRC) -o $@
+
+# -DDEN_TIMER_HOST is the module's host body (shared/hal/den_timer.c): its
+# register access goes through den_hw.h instead of the device's direct
+# volatile, because a Mac cannot dereference 0x3c7000b4. The device build keeps
+# the direct access, so the boot image's dependencies do not change for a test.
+$(FW_CLOCK_TEST_BIN): $(FW_CLOCK_TEST_C) $(FW_CLOCK_SRC) $(FW_SUITE_HEADS) \
+                      tests/host/den_test.h tests/host/hal/den_fake_timer.h
+	@mkdir -p $(FW_BUILD)
+	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) -DDEN_TIMER_HOST \
+	  -Itests/host/hal $< $(FW_CLOCK_SRC) -o $@
 
 # --- the pinned compiler (§13.11) -----------------------------------------
 # -nostdinc is part of §13.8's fixed set, so the compiler's own freestanding

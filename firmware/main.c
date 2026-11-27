@@ -1,10 +1,12 @@
 /* DenPod firmware — the program itself. See main.h.
  *
  * §10.8's first item is the clock, and it is already running: the bootloader
- * started timer E and the counter survives the jump, so this program adopts
+ * started timer E and the counter survives the jump, so this program installs
  * den_timer_now_us as core's time source instead of initialising a second owner
- * for one counter (den_timer.h). There is one error vocabulary (§12.15), in
- * shared/core/den_err.h, and this file includes no second one. */
+ * for one counter (den_timer.h). The read needs no state of this image's — the
+ * register is the counter — which is what lets one clock serve two images.
+ * There is one error vocabulary (§12.15), in shared/core/den_err.h, and this
+ * file includes no second one. */
 #include "den_backlight.h"
 #include "den_board_6g.h"
 #include "den_timer.h"
@@ -32,7 +34,8 @@ void den_main(void)
 {
     /* §10.8's first item is the clock, and it is already running: the
      * bootloader started timer E and the counter survives the jump. This
-     * installs it as core's time source; it does not start it (den_timer.h). */
+     * installs the register read as core's time source; it starts no second
+     * counter and needs no per-image state (den_timer.h). */
     if (den_time_init(den_timer_now_us) != DEN_OK) {
         den_power_reset();
     }
