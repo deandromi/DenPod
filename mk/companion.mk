@@ -33,9 +33,9 @@ companion-test:
 	@mkdir -p $(dir $(COMPANION_LOG))
 	@$(COMPANION_SWIFT) test --package-path $(COMPANION_DIR) \
 	  > $(COMPANION_LOG) 2>&1 \
-	  || { grep -E 'error:|failed|XCTAssert' $(COMPANION_LOG) | head -40; \
+	  || { grep -a -E 'error:|failed|XCTAssert' $(COMPANION_LOG) | head -40; \
 	       echo "companion: FAILED — $(COMPANION_LOG)"; exit 1; }
-	@grep -E 'Executed [0-9]+ tests?, with [0-9]+ failures?' $(COMPANION_LOG) \
+	@grep -a -E 'Executed [0-9]+ tests?, with [0-9]+ failures?' $(COMPANION_LOG) \
 	  | tail -1 \
 	  || { echo "companion: the suite produced no summary — $(COMPANION_LOG)"; \
 	       exit 1; }
