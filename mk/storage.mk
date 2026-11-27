@@ -147,6 +147,8 @@ STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
                    $(STORAGE_DIR)/den_ata.c \
                    $(STATE_DIR)/den_crc32c.c \
                    $(STATE_DIR)/den_state_log.c \
+                   $(INDEX_DIR)/den_index.c \
+                   $(INDEX_DIR)/den_index_cache.c \
                    $(STORAGE_HFS)/den_hfs_volume.c \
                    $(STORAGE_HFS)/den_hfs_btree.c \
                    $(STORAGE_HFS)/den_hfs_extents.c \
@@ -163,8 +165,8 @@ STORAGE_ARM_CFLAGS = -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
                      -fno-asynchronous-unwind-tables -fwrapv \
                      -fno-strict-aliasing -mcpu=arm926ej-s -marm \
                      -mno-thumb-interwork -mfloat-abi=soft \
-                     -I$(STORAGE_DIR) -I$(STATE_DIR) -I$(STORAGE_HFS) \
-                     -Ishared/core
+                     -I$(STORAGE_DIR) -I$(STATE_DIR) -I$(INDEX_DIR) \
+                     -I$(STORAGE_HFS) -Ishared/core
 
 CHECK_TARGETS += storage-device-check
 
