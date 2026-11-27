@@ -106,11 +106,21 @@ uint32_t den_fb_dirty_rows(const den_fb *fb)
     return count;
 }
 
+/* Drawing while a flush is in flight would mark rows the running state machine
+ * has already passed, and they would sit unpushed until the next flush — a stale
+ * screen that looks like a driver bug. The contract is in the header; this makes
+ * it refuse rather than mislead. */
+static uint8_t fb_can_draw(const den_fb *fb)
+{
+    return (uint8_t)((fb != NULL) && (fb->pixels != NULL)
+                     && (fb->flushing == 0u));
+}
+
 void den_fb_fill_all(den_fb *fb, den_rgb565 colour)
 {
     uint32_t i;
 
-    if ((fb == NULL) || (fb->pixels == NULL))
+    if (fb_can_draw(fb) == 0u)
     {
         return;
     }
@@ -127,7 +137,7 @@ void den_fb_fill_rect(den_fb *fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h
     uint32_t row;
     uint32_t col;
 
-    if (fb_check_rect(fb, x, y, w, h) != DEN_OK)
+    if ((fb_can_draw(fb) == 0u) || (fb_check_rect(fb, x, y, w, h) != DEN_OK))
     {
         return;
     }
