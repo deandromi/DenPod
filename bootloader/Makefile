@@ -31,9 +31,20 @@ DEVICE_FLAGS = -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
 HOST_FLAGS = -std=c99 -O2 $(COMMON_WARN) $(COMMON_CODEGEN) -DHOST_TEST
 
 BUILD = ../build/bootloader
+
+# §9.5's CRC-32C is the storage lane's, homed in shared/services/state (the
+# decision of AGENTS.md §8, landed in 16d809f). The boot records and the state
+# log share that one module: this lane compiles it and keeps no copy of its own.
+# Its objects go under build/ like every other output, and its header is found
+# on the include path below.
+STATE_DIR = ../shared/services/state
+STATE_SRC = $(STATE_DIR)/den_crc32c.c
+STATE_OBJ = $(BUILD)/shared/den_crc32c.o
+STATE_HOST_OBJ = $(BUILD)/host/den_crc32c.o
+
 SRC = den_records.c den_bootstate.c den_verify.c den_boot_info.c den_boot_flow.c \
-      den_sha256.c den_boot_crc32c.c den_ed25519.c den_boot_key.c
-OBJ = $(addprefix $(BUILD)/,$(SRC:.c=.o))
+      den_sha256.c den_ed25519.c den_boot_key.c
+OBJ = $(addprefix $(BUILD)/,$(SRC:.c=.o)) $(STATE_OBJ)
 HEADERS = $(SRC:.c=.h)
 
 HOST_SRC = ../tests/host/boot/den_fake_disk.c ../tests/host/boot/den_engine.c
@@ -56,21 +67,27 @@ host: $(BUILD)/host/den_engine $(BUILD)/host/den_boot_suite
 	@$(BUILD)/host/den_boot_suite ../tests/host/boot/vectors.txt
 	@python3 ../tests/host/boot/run_suites.py
 
-$(BUILD)/host/den_engine: $(HOST_OBJ) $(addprefix $(BUILD)/host/,$(notdir $(SRC:.c=.o)))
+$(BUILD)/host/den_engine: $(HOST_OBJ) $(addprefix $(BUILD)/host/,$(notdir $(SRC:.c=.o))) \
+                         $(STATE_HOST_OBJ)
 	@mkdir -p $(BUILD)/host
-	$(CC_HOST) $(HOST_FLAGS) -I. -o $@ $^
+	$(CC_HOST) $(HOST_FLAGS) -I. -I$(STATE_DIR) -o $@ $^
 
-$(BUILD)/host/den_boot_suite: $(SUITE_OBJ) $(addprefix $(BUILD)/host/,$(notdir $(SRC:.c=.o)))
+$(BUILD)/host/den_boot_suite: $(SUITE_OBJ) $(addprefix $(BUILD)/host/,$(notdir $(SRC:.c=.o))) \
+                              $(STATE_HOST_OBJ)
 	@mkdir -p $(BUILD)/host
-	$(CC_HOST) $(HOST_FLAGS) -I. -o $@ $^
+	$(CC_HOST) $(HOST_FLAGS) -I. -I$(STATE_DIR) -o $@ $^
 
 $(BUILD)/host/%.o: ../tests/host/boot/%.c
 	@mkdir -p $(BUILD)/host
-	$(CC_HOST) $(HOST_FLAGS) -I. -c -o $@ $<
+	$(CC_HOST) $(HOST_FLAGS) -I. -I$(STATE_DIR) -c -o $@ $<
 
 $(BUILD)/host/%.o: %.c
 	@mkdir -p $(BUILD)/host
-	$(CC_HOST) $(HOST_FLAGS) -I. -c -o $@ $<
+	$(CC_HOST) $(HOST_FLAGS) -I. -I$(STATE_DIR) -c -o $@ $<
+
+$(STATE_HOST_OBJ): $(STATE_SRC)
+	@mkdir -p $(BUILD)/host
+	$(CC_HOST) $(HOST_FLAGS) -I$(STATE_DIR) -c -o $@ $<
 
 # ---------------------------------------------------------------------------
 # device: the same sources, pinned toolchain
@@ -80,7 +97,11 @@ device: $(OBJ)
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(BUILD)
-	$(CC_ARM) $(ARM_FLAGS) $(DEVICE_FLAGS) -I. -c -o $@ $<
+	$(CC_ARM) $(ARM_FLAGS) $(DEVICE_FLAGS) -I. -I$(STATE_DIR) -c -o $@ $<
+
+$(STATE_OBJ): $(STATE_SRC)
+	@mkdir -p $(BUILD)/shared
+	$(CC_ARM) $(ARM_FLAGS) $(DEVICE_FLAGS) -I$(STATE_DIR) -c -o $@ $<
 
 # ---------------------------------------------------------------------------
 # §13.9 — the checks this lane owns

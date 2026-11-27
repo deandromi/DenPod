@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "den_boot_crc32c.h"
+#include "den_crc32c.h"
 #include "den_ed25519.h"
 #include "den_sha256.h"
 
@@ -154,11 +154,13 @@ int main(int argc, char **argv)
                 fail++;
                 continue;
             }
-            if (den_boot_crc32c(message, message_length) == (uint32_t)want) {
+            /* The vector is one message, so it is one chunk with the first-chunk
+             * seed — the same call §9.5's log makes for a whole record. */
+            if (den_crc32c(0u, message, message_length) == (uint32_t)want) {
                 pass++;
             } else {
                 printf("FAIL crc32c(%zu bytes) got %08x want %08x\n",
-                       message_length, (unsigned)den_boot_crc32c(message, message_length), want);
+                       message_length, (unsigned)den_crc32c(0u, message, message_length), want);
                 fail++;
             }
         } else if (strcmp(kind, "ed25519") == 0) {

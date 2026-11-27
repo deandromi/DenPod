@@ -7,7 +7,7 @@
 
 #include "den_records.h"
 
-#include "den_boot_crc32c.h"
+#include "den_crc32c.h"
 #include "den_sector_io.h"
 
 /* ------------------------------------------------------------------------- */
@@ -186,7 +186,9 @@ static den_refusal write_record(const den_sector_io *io, uint64_t sector, const 
     return io->write((den_sector_io *)io, sector, 1u, block);
 }
 
-/* The CRC as stored covers the block with its own field zeroed. */
+/* The CRC as stored covers the block with its own field zeroed. The whole sector is
+ * one chunk, so §9.5's module is called with the first-chunk seed: the record and the
+ * state log share one CRC-32C and one suite, not two implementations. */
 static uint32_t crc_with_field_zeroed(const uint8_t *block, uint32_t field_at)
 {
     uint8_t temp[DEN_SECTOR_BYTES];
@@ -196,7 +198,7 @@ static uint32_t crc_with_field_zeroed(const uint8_t *block, uint32_t field_at)
         temp[i] = block[i];
     }
     put_u32(temp, field_at, 0u);
-    return den_boot_crc32c(temp, DEN_SECTOR_BYTES);
+    return den_crc32c(0u, temp, DEN_SECTOR_BYTES);
 }
 
 /* ------------------------------------------------------------------------- */

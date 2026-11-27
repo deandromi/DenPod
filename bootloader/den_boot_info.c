@@ -2,7 +2,7 @@
 
 #include "den_boot_info.h"
 
-#include "den_boot_crc32c.h"
+#include "den_crc32c.h"
 
 #define OFF_MAGIC 0u
 #define OFF_VERSION 8u
@@ -90,7 +90,9 @@ den_refusal den_boot_info_encode(const den_boot_info *info, uint8_t block[DEN_BO
     }
     put_u32(block, OFF_GENERATION, info->state_generation);
     put_u32(block, OFF_REASON, info->last_reason);
-    put_u32(block, OFF_CRC, den_boot_crc32c(block, OFF_CRC));
+    /* The CRC covers the bytes before its own field, and they are contiguous: one
+     * chunk, first-chunk seed. §9.5's module is the only CRC-32C in the tree. */
+    put_u32(block, OFF_CRC, den_crc32c(0u, block, OFF_CRC));
     return DEN_REFUSE_NONE;
 }
 
@@ -112,7 +114,7 @@ den_refusal den_boot_info_decode(const uint8_t block[DEN_BOOT_INFO_BYTES], den_b
     if (get_u16(block, OFF_SIZE) != (uint16_t)DEN_BOOT_INFO_BYTES) {
         return DEN_REFUSE_BOOT_INFO;
     }
-    if (den_boot_crc32c(block, OFF_CRC) != get_u32(block, OFF_CRC)) {
+    if (den_crc32c(0u, block, OFF_CRC) != get_u32(block, OFF_CRC)) {
         return DEN_REFUSE_BOOT_INFO;
     }
     if (block[OFF_VERIFIED] > 1u) {
