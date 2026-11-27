@@ -34,6 +34,30 @@ public enum AudioFormat: String, CaseIterable, Sendable {
         }
     }
 
+    /// Does the format keep the samples it was given?
+    ///
+    /// This is not the same question as `deviceDecodable`, and the difference is
+    /// what §7.7's "it is never lossy" turns on. FLAC, ALAC, WAV and AIFF are
+    /// lossless by construction. APE (Monkey's Audio) and DSD are the two refused
+    /// formats that also preserve the source's samples: APE compresses them
+    /// exactly, and DSD is an uncompressed 1-bit encoding rather than a lossy
+    /// codec. The rest discard information by design.
+    ///
+    /// `.wma` is the one container that cannot answer: WMA Standard and WMA
+    /// Lossless share the extension and this vocabulary has one case for both.
+    /// It is treated as lossy, which is the common case, and reported as an open
+    /// question — a lossless WMA would become AAC-LC, and the person would lose
+    /// what they kept. `.unknown` is not claimed lossless for the same reason:
+    /// the device could not decode it and this build cannot tell what it is.
+    public var isLossless: Bool {
+        switch self {
+        case .flac, .alac, .wav, .aiff, .ape, .dsd:
+            return true
+        case .mp3, .aacLC, .vorbis, .opus, .heAAC, .wma, .unknown:
+            return false
+        }
+    }
+
     /// The name §7.7's conversion list would use in front of a person.
     public var name: String {
         switch self {

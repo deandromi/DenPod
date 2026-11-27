@@ -95,6 +95,20 @@ public struct PreparedUploads: SyncUploadSource, Sendable {
     public func upload(for item: PlanItem) -> SyncUpload? {
         bySource[item.sourceHash]
     }
+
+    /// One map out of the app's copies and the producer's artefacts.
+    ///
+    /// A sync needs both: a `.copy` is a file the app located, and a `.reduce` or
+    /// `.convert` is an artefact `SyncTranscoder` produced. The plan gives a source
+    /// hash one line, so the two maps cannot disagree about a track; if one ever
+    /// did, the later value is the produced artefact, which is the one that matches
+    /// a rewriting line — a copy of the source under a converted name is exactly
+    /// the lie `.notPrepared` exists to prevent.
+    public func merging(_ other: PreparedUploads) -> PreparedUploads {
+        var merged = bySource
+        merged.merge(other.bySource) { _, produced in produced }
+        return PreparedUploads(merged)
+    }
 }
 
 /// Why one line of the plan did not happen.
