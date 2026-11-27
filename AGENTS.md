@@ -95,7 +95,10 @@ Then stop and wait, unless the owner's message already said to proceed.
 
 ## 6. End of a session: three edits, and nowhere else
 
-1. **The revision line** at the top of `DenPod.md`, if anything in it changed.
+1. **The revision line** at the top of `DenPod.md`, if anything in it changed — and
+   it carries the commit that describes the document. That commit is **one behind by
+   construction**, because a file cannot contain the hash of the commit that contains
+   it; the next change corrects it. Do not treat the lag as a bug.
 2. **§14.6** if a device ran something — with the image hash.
 3. **§14.7** if an item was measured, or a new one is now waiting.
 
