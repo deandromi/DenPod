@@ -34,6 +34,18 @@ public struct ContentHash: Hashable, Sendable, CustomStringConvertible {
         self.hex = hex
     }
 
+    /// From the 32 bytes of a SHA-256 digest held in a fixed-width record field.
+    ///
+    /// The boot records (§9.6) carry the digest as thirty-two bytes rather than as
+    /// text, so the update check has to turn that field back into the companion's
+    /// hash type. The caller passes a field whose width the record layout fixes;
+    /// there is no caller-chosen count here, which is why this initialiser is not
+    /// failable and why nothing in the parser has to handle a half hash.
+    init(digestBytes: ArraySlice<UInt8>) {
+        let hex = digestBytes.map { String(format: "%02x", $0) }.joined()
+        self.init(unchecked: hex)
+    }
+
     /// The hash of a file's bytes, read in chunks.
     ///
     /// This is the one definition of "the content hash of a file" in the
