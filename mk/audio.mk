@@ -38,16 +38,19 @@ AUDIO_BUILD  := build/audio
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
                 $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c \
-                $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c
+                $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
+                $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c
 AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
-                den_flac den_alac
+                den_flac den_alac den_wav den_aiff
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
                 $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
-                $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h
+                $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
+                $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
                  $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
-                 $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c
+                 $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
+                 $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -93,7 +96,25 @@ $(ALAC_MANIFEST): tests/host/audio/alac_corpus.py tests/host/audio/flac_corpus.p
 	@mkdir -p $(ALAC_CORPUS)
 	python3 tests/host/audio/alac_corpus.py $(ALAC_CORPUS) $(AFCONVERT)
 
-audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST)
+# WAV and AIFF are uncompressed, so the reference decode is the generator's
+# own PCM: no external encoder or decoder is involved, and the corpus proves
+# the container carries exactly the samples it wrote.
+WAV_CORPUS := $(AUDIO_BUILD)/wav_corpus
+WAV_MANIFEST := $(WAV_CORPUS)/manifest.txt
+
+$(WAV_MANIFEST): tests/host/audio/wav_corpus.py tests/host/audio/flac_corpus.py
+	@mkdir -p $(WAV_CORPUS)
+	python3 tests/host/audio/wav_corpus.py $(WAV_CORPUS)
+
+AIFF_CORPUS := $(AUDIO_BUILD)/aiff_corpus
+AIFF_MANIFEST := $(AIFF_CORPUS)/manifest.txt
+
+$(AIFF_MANIFEST): tests/host/audio/aiff_corpus.py tests/host/audio/flac_corpus.py
+	@mkdir -p $(AIFF_CORPUS)
+	python3 tests/host/audio/aiff_corpus.py $(AIFF_CORPUS)
+
+audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
+            $(WAV_MANIFEST) $(AIFF_MANIFEST)
 	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
 
 $(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
@@ -175,6 +196,14 @@ $(AUDIO_BUILD)/obj/den_flac.o: $(AUDIO_DECODERS)/den_flac.c $(AUDIO_HEADS)
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
 $(AUDIO_BUILD)/obj/den_alac.o: $(AUDIO_DECODERS)/den_alac.c $(AUDIO_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+$(AUDIO_BUILD)/obj/den_wav.o: $(AUDIO_DECODERS)/den_wav.c $(AUDIO_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+$(AUDIO_BUILD)/obj/den_aiff.o: $(AUDIO_DECODERS)/den_aiff.c $(AUDIO_HEADS)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
