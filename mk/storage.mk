@@ -36,11 +36,6 @@ STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
 # reader correct without reading anything.
 STORAGE_IMAGES = build/host-images
 STORAGE_IMAGE_STAMP = $(STORAGE_IMAGES)/.images
-# One checkout is shared by every lane, so one fixture directory is shared too.
-# The lock makes a run either wait or read a whole generation (with-lock.sh).
-STORAGE_LOCK = $(STORAGE_IMAGES).lock
-STORAGE_LOCKED = $(STORAGE_TESTS)/with-lock.sh $(STORAGE_LOCK) --
-
 # The 250,000-object measurement behind §10.9's second. It reports numbers
 # instead of passing or failing, so it is its own target rather than a suite
 # (§14.10 wants the command, and the number, quoted with it).
@@ -55,9 +50,8 @@ TEST_TARGETS += storage-test
 storage-test: $(STORAGE_BINARIES) storage-hfs-test
 	@set -e; for binary in $(STORAGE_BINARIES); do ./$$binary; done
 
-$(STORAGE_IMAGE_STAMP): $(STORAGE_TESTS)/make-images.sh \
-                        $(STORAGE_TESTS)/with-lock.sh
-	$(STORAGE_LOCKED) $(STORAGE_TESTS)/make-images.sh $(abspath $(STORAGE_IMAGES))
+$(STORAGE_IMAGE_STAMP): $(STORAGE_TESTS)/make-images.sh
+	$(STORAGE_TESTS)/make-images.sh $(abspath $(STORAGE_IMAGES))
 	@touch $@
 
 storage-images: $(STORAGE_IMAGE_STAMP)
@@ -66,14 +60,14 @@ storage-images: $(STORAGE_IMAGE_STAMP)
 # argument and its read-only proof. This fragment only puts it in the aggregate,
 # which is what §3.1.1 asks for and what the root build was missing.
 storage-hfs-test: $(STORAGE_IMAGE_STAMP)
-	$(STORAGE_LOCKED) $(MAKE) -C $(STORAGE_TESTS) \
+	$(MAKE) -C $(STORAGE_TESTS) \
 	  IMAGES=$(abspath $(STORAGE_IMAGES)) test
 
 storage-measure: $(STORAGE_MEASURES)
 	@set -e; for binary in $(STORAGE_MEASURES); do ./$$binary; done
 
 storage-clean:
-	rm -rf $(STORAGE_OUT) $(STORAGE_IMAGES) $(STORAGE_LOCK)
+	rm -rf $(STORAGE_OUT) $(STORAGE_IMAGES)
 	$(MAKE) -C $(STORAGE_TESTS) clean
 
 $(STORAGE_OUT):
