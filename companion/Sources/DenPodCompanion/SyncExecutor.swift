@@ -1,0 +1,510 @@
+// DenPod companion — §7.7's transfer, one plan item at a time.
+//
+// `SyncPlan` is what a sync will do, `SyncPlanner` decides it and `SyncQueue` owns
+// §7.7's patience. This is the third piece those three leave out: the part that
+// touches the music volume. Two sentences in the design are about the disk rather
+// than about arithmetic, and both are enforced here rather than intended:
+//
+//   * §9.4: "only the companion ever writes the music volume", and §9.1 gives the
+//     files on it a single writer. Every byte that arrives there passes through
+//     this file or through nothing, so a path the plan did not name is a path the
+//     executor does not touch — not on a scan, not on a cleanup pass, not as an
+//     "orphan".
+//   * §7.7: "Everything is calculated before anything starts." The executor has
+//     no opinion about what should be on the device. It is handed a plan and
+//     performs it; when the plan says it does not fit, nothing runs at all.
+//
+// Three rules are load-bearing:
+//
+//  1. **Nothing unnamed.** Every path is resolved inside the volume and refused
+//     when it is absolute, empty, carries `.` or `..`, or leaves the volume
+//     through a symlink. The only things created are the files a plan item names
+//     and the directories implied by those names. A deletion or a move is
+//     performed only after the file at that path is shown to hold the content the
+//     item names by hash, so a stale entry in the device's index cannot make the
+//     executor delete the wrong music.
+//  2. **A write is verified.** Every file written is closed, read back and hashed,
+//     and the hash must be the one the item is identified by. A write that fails
+//     that check is removed, so the volume ends up holding exactly what the
+//     report says it holds — not a file that would be indexed as music and play
+//     as noise.
+//  3. **A failure is a sentence, not a silence.** Each item's outcome is reported
+//     with the path and, where it applies, both hashes. §7.7's failure list and
+//     §8.5's failure records are built from this report; the app's index (§9.9) is
+//     written from it too.
+//
+// What it deliberately does not do:
+//
+//   * **It does not decode, reduce or convert.** `.reduce` and `.convert` lines
+//     run only when the app has already produced the artefact and handed it over
+//     with its own hash (`SyncUpload`). Without one the line fails as
+//     `.notPrepared` and nothing is written, because writing the source file under
+//     a converted file's name would be a lie the device would try to play.
+//   * **It does not retry.** §7.7's "one last try" is `SyncQueue`'s state machine;
+//     the executor performs one attempt per item and reports it. The app's loop
+//     asks the queue for the next item, executes it, and answers with the result.
+//   * **It does not write the index.** The index describes the device after the
+//     sync; it is the companion's next step, and `SyncReport.placed` is the
+//     measured list it is built from.
+//
+// A cover is a file, not a special case (§9.10): a plan line names it, and the
+// executor copies it like any other line. Nothing here reads an extension.
+
+import Foundation
+
+/// The bytes one plan item should upload, and the hash they must have.
+public struct SyncUpload: Equatable, Sendable {
+    /// The file to read on the Mac.
+    public let file: URL
+
+    /// The SHA-256 the written file must have. For a `.copy` this is the item's
+    /// own `sourceHash`, because a copy does not change the bytes. For a
+    /// reduction or a conversion it is the hash of the file the transcoder
+    /// produced, which the plan cannot carry: `PlanItem.bytes` is nil for those
+    /// for the same reason (§7.7 — no one has measured the output yet).
+    public let hash: ContentHash
+
+    public init(file: URL, hash: ContentHash) {
+        self.file = file
+        self.hash = hash
+    }
+}
+
+/// What the app must answer for every transferring item.
+///
+/// The plan names content by hash and a device path; it cannot name a file on the
+/// Mac, because §7.3's one library is the Mac's own layout and the device path is
+/// placed. So the app supplies the mapping, and this protocol is the seam.
+public protocol SyncUploadSource: Sendable {
+    /// The file to write for this item, or nil when no such file exists yet.
+    func upload(for item: PlanItem) -> SyncUpload?
+}
+
+/// The straightforward answer: the app already knows where each file is, keyed by
+/// the hash the plan names it with.
+public struct PreparedUploads: SyncUploadSource, Sendable {
+    private let bySource: [ContentHash: SyncUpload]
+
+    public init(_ uploads: [ContentHash: SyncUpload]) {
+        self.bySource = uploads
+    }
+
+    public func upload(for item: PlanItem) -> SyncUpload? {
+        bySource[item.sourceHash]
+    }
+}
+
+/// Why one line of the plan did not happen.
+public enum SyncFailure: Equatable, Sendable {
+    /// The item's path is not one this volume may have: absolute, empty, carrying
+    /// `.` or `..`, or reaching outside the volume through a symlink.
+    case planRefused(path: String)
+
+    /// A file the plan named is not on the volume — a rename's source, a removal's
+    /// target, or a source the app pointed at.
+    case notOnVolume(path: String)
+
+    /// The file the app pointed at is not a regular file on the Mac.
+    case uploadMissing(path: String)
+
+    /// A transferring line with nothing to write: a reduction or conversion whose
+    /// artefact has not been produced, or a copy the app has not located.
+    case notPrepared
+
+    /// A rename whose destination already holds something. Refused rather than
+    /// merged: the plan named two files and moving one onto the other is a
+    /// deletion the plan did not ask for.
+    case destinationOccupied(path: String)
+
+    /// The bytes are not the content the plan named. A written file that fails
+    /// this check has been removed; nothing left on the volume failed it.
+    case hashMismatch(expected: ContentHash, actual: ContentHash)
+
+    /// The disk refused. `reason` is the system's sentence, kept verbatim for the
+    /// failure list.
+    case io(reason: String)
+}
+
+/// What one line of the plan did.
+public enum SyncItemResult: Equatable, Sendable {
+    /// Written, verified, and this many bytes now occupy the path.
+    case copied(bytes: UInt64)
+
+    /// Moved inside the volume, verified before it moved. The bytes are unchanged,
+    /// which is why §7.7 calls this no transfer.
+    case renamed(from: String, bytes: UInt64)
+
+    /// Gone, and this many bytes were given back.
+    case removed(bytes: UInt64)
+
+    case failed(SyncFailure)
+}
+
+/// Why a whole plan was refused before any of it ran.
+public enum SyncRefusal: Equatable, Sendable {
+    /// §7.7: "the app says so before the transfer with a number … and never
+    /// discovers it halfway through." The number is the excess.
+    case doesNotFit(bytes: UInt64)
+}
+
+/// What the volume looks like after a run, in the plan's own order.
+public struct SyncReport: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable {
+        public let item: PlanItem
+        public let result: SyncItemResult
+
+        public var succeeded: Bool {
+            if case .failed = result { return false }
+            return true
+        }
+    }
+
+    /// Set when the plan was refused before anything ran; `entries` is then empty.
+    public let refusal: SyncRefusal?
+
+    public let entries: [Entry]
+
+    public init(refusal: SyncRefusal?, entries: [Entry]) {
+        self.refusal = refusal
+        self.entries = entries
+    }
+
+    /// Did the plan run at all?
+    public var ran: Bool { refusal == nil }
+
+    /// Everything that did not happen, for §7.7's list at the end of the sync.
+    public var failures: [Entry] { entries.filter { !$0.succeeded } }
+
+    public var failedItems: [PlanItem] { failures.map(\.item) }
+
+    /// Every item happened. An empty plan is complete; a refused one is not.
+    public var isComplete: Bool { refusal == nil && failures.isEmpty }
+
+    /// The device as this run left it: each file that is now there, with the size
+    /// measured from the disk rather than copied from the plan. This is what the
+    /// next snapshot — and §9.9's index — is made from, which is what makes a
+    /// second sync a comparison against reality instead of against a guess.
+    ///
+    /// Removals are absent on purpose: their success is the file being gone. A
+    /// reduction or a conversion keeps the item's `sourceHash`, because that is
+    /// the identity §7.7 says the device is compared against, while `bytes` is
+    /// the artefact's real size.
+    public var placed: [DeviceEntry] {
+        entries.compactMap { entry in
+            switch entry.result {
+            case let .copied(bytes):
+                return DeviceEntry(sourceHash: entry.item.sourceHash,
+                                   path: entry.item.path, bytes: bytes,
+                                   kind: entry.item.kind)
+            case let .renamed(_, bytes):
+                return DeviceEntry(sourceHash: entry.item.sourceHash,
+                                   path: entry.item.path, bytes: bytes,
+                                   kind: entry.item.kind)
+            case .removed, .failed:
+                return nil
+            }
+        }
+    }
+}
+
+/// Applies a plan to a music volume.
+public struct SyncExecutor: Sendable {
+    /// The mounted volume's root, resolved once so that a check on a component
+    /// compares a real directory with a real directory. (`/var` is a symlink to
+    /// `/private/var` on macOS, and a temporary directory is where a test lives.)
+    public let volume: URL
+
+    private let uploads: any SyncUploadSource
+
+    public init(volume: URL, uploads: any SyncUploadSource) {
+        self.volume = volume.standardizedFileURL.resolvingSymlinksInPath()
+        self.uploads = uploads
+    }
+
+    // MARK: - a whole plan
+
+    /// Run every line, in the plan's order, one attempt each.
+    ///
+    /// A plan that does not fit is refused before anything is written: that is
+    /// §7.7's "never discovers it halfway through", enforced where the writing
+    /// happens instead of only where the button is drawn.
+    public func execute(_ plan: SyncPlan) -> SyncReport {
+        if case let .exceeds(bytes) = plan.fit {
+            return SyncReport(refusal: .doesNotFit(bytes: bytes), entries: [])
+        }
+
+        var entries: [SyncReport.Entry] = []
+        entries.reserveCapacity(plan.items.count)
+        for item in plan.items {
+            entries.append(SyncReport.Entry(item: item, result: execute(item)))
+        }
+        return SyncReport(refusal: nil, entries: entries)
+    }
+
+    // MARK: - one line
+
+    /// Run one line. This is the entry point a `SyncQueue` loop calls, so that
+    /// §7.7's one-retry policy stays in the queue and is not re-implemented here.
+    public func execute(_ item: PlanItem) -> SyncItemResult {
+        switch item.action {
+        case .copy, .reduce, .convert:
+            return write(item)
+        case let .rename(from):
+            return move(item, from: from)
+        case .remove:
+            return erase(item)
+        }
+    }
+
+    // MARK: - writing
+
+    private func write(_ item: PlanItem) -> SyncItemResult {
+        let destination: URL
+        do {
+            destination = try resolve(item.path)
+        } catch {
+            return .failed(.planRefused(path: item.path))
+        }
+
+        guard let upload = uploads.upload(for: item) else {
+            // A `.reduce` or `.convert` with no artefact is not a copy of the
+            // source under the same name; it is work that has not been done.
+            return .failed(.notPrepared)
+        }
+        guard isFile(upload.file) else {
+            return .failed(.uploadMissing(path: upload.file.path))
+        }
+
+        // A copy is the same bytes under the plan's name, so the item's own hash
+        // is what the file must be — an upload claiming anything else is not the
+        // content the plan named. A reduction or a conversion is a new artefact,
+        // and the only hash it can be held to is the one the app prepared it with,
+        // because the plan does not know the output's hash.
+        let expected: ContentHash
+        if case .copy = item.action {
+            expected = item.sourceHash
+        } else {
+            expected = upload.hash
+        }
+
+        var started = false
+        do {
+            try makeParent(of: destination)
+            started = true
+            try copyBytes(from: upload.file, to: destination)
+
+            let actual = try ContentHash.of(fileAt: destination)
+            guard actual == expected else {
+                try? FileManager.default.removeItem(at: destination)
+                return .failed(.hashMismatch(expected: expected, actual: actual))
+            }
+            return .copied(bytes: size(of: destination))
+        } catch {
+            // A copy that did not finish leaves nothing behind. The path was
+            // named for replacement, so absence is the honest end state: the next
+            // plan sees no file and names the copy again (§7.7, "interruption
+            // resumes"), whereas a half file would look like music to the index.
+            if started { try? FileManager.default.removeItem(at: destination) }
+            return .failed(.io(reason: error.localizedDescription))
+        }
+    }
+
+    // MARK: - moving
+
+    private func move(_ item: PlanItem, from: String) -> SyncItemResult {
+        let source: URL
+        do {
+            source = try resolve(from)
+        } catch {
+            return .failed(.planRefused(path: from))
+        }
+
+        let destination: URL
+        do {
+            destination = try resolve(item.path)
+        } catch {
+            return .failed(.planRefused(path: item.path))
+        }
+
+        // The planner emits a rename only when the two paths differ (§7.7); an
+        // equal pair is a broken plan, reported rather than counted as a move.
+        guard source.path != destination.path else {
+            return .failed(.planRefused(path: item.path))
+        }
+        guard isFile(source) else {
+            return .failed(.notOnVolume(path: from))
+        }
+        guard !pathExists(destination) else {
+            return .failed(.destinationOccupied(path: item.path))
+        }
+
+        // Verified before it moves, because a file the index mislabels must not
+        // be carried to a new name where the mislabel becomes permanent.
+        let actual: ContentHash
+        do {
+            actual = try ContentHash.of(fileAt: source)
+        } catch {
+            return .failed(.io(reason: error.localizedDescription))
+        }
+        guard actual == item.sourceHash else {
+            return .failed(.hashMismatch(expected: item.sourceHash, actual: actual))
+        }
+
+        do {
+            try makeParent(of: destination)
+            try FileManager.default.moveItem(at: source, to: destination)
+        } catch {
+            return .failed(.io(reason: error.localizedDescription))
+        }
+        return .renamed(from: from, bytes: size(of: destination))
+    }
+
+    // MARK: - deleting
+
+    private func erase(_ item: PlanItem) -> SyncItemResult {
+        let target: URL
+        do {
+            target = try resolve(item.path)
+        } catch {
+            return .failed(.planRefused(path: item.path))
+        }
+
+        // A removal is defined by the end state, so a target that is already gone
+        // is done. Re-running an interrupted plan must not report failures for the
+        // removals it already finished.
+        guard isFile(target) else {
+            return .removed(bytes: 0)
+        }
+
+        // §7.3 and §9.1: the plan names content. A file at this path that is not
+        // this content is something the plan did not name, and it stays.
+        let actual: ContentHash
+        do {
+            actual = try ContentHash.of(fileAt: target)
+        } catch {
+            return .failed(.io(reason: error.localizedDescription))
+        }
+        guard actual == item.sourceHash else {
+            return .failed(.hashMismatch(expected: item.sourceHash, actual: actual))
+        }
+
+        let bytes = size(of: target)
+        do {
+            try FileManager.default.removeItem(at: target)
+        } catch {
+            return .failed(.io(reason: error.localizedDescription))
+        }
+        // The directory it lived in is left in place: the plan named a file, not
+        // a tree, and a shared album folder may still hold the rest of the album.
+        return .removed(bytes: bytes)
+    }
+
+    // MARK: - paths
+
+    /// Turn a plan path into a URL on the volume, or refuse it.
+    ///
+    /// A plan path is `/`-separated and relative (`PlanItem.path`). `..` and `.`
+    /// are refused rather than normalised, because normalising is how a plan
+    /// reaches a file it did not name; an absolute path is refused for the same
+    /// reason. Empty components are dropped, which is what makes §7.5's
+    /// `Unknown//Unsorted` — one folder, spelled with a doubled slash — resolve to
+    /// the directory HFS+ actually holds, while the report keeps the plan's own
+    /// spelling.
+    ///
+    /// Every component is checked as it is appended: one that is a symbolic link
+    /// refuses the whole path. The companion never creates a link on this volume
+    /// (§9.1 has one writer), so a link in a plan path is something the plan did
+    /// not name, and following it is the classic way a path check is defeated —
+    /// Foundation's own `resolvingSymlinksInPath()` does not even look at an
+    /// intermediate link when the final component does not exist yet.
+    private func resolve(_ path: String) throws -> URL {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0") else {
+            throw PathRefused()
+        }
+
+        var components: [String] = []
+        for component in path.split(separator: "/", omittingEmptySubsequences: true) {
+            guard component != ".", component != ".." else { throw PathRefused() }
+            components.append(String(component))
+        }
+        guard !components.isEmpty else { throw PathRefused() }
+
+        var resolved = volume
+        for component in components {
+            resolved.appendPathComponent(component)
+            guard !isSymbolicLink(resolved) else { throw PathRefused() }
+        }
+        return resolved
+    }
+
+    private func makeParent(of url: URL) throws {
+        let parent = url.deletingLastPathComponent()
+        guard parent.path != volume.path else { return }
+        try FileManager.default.createDirectory(at: parent,
+                                                withIntermediateDirectories: true)
+    }
+
+    // MARK: - disk
+
+    /// Copy by chunks so a large file costs a buffer and not a second copy of
+    /// itself, truncating whatever is at the destination. A partial file from an
+    /// interrupted sync sits at exactly this path, and §7.7's "interruption
+    /// resumes" means writing over it, not after it.
+    private func copyBytes(from source: URL, to destination: URL) throws {
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil)
+        else {
+            throw DiskError(reason: "could not create \(destination.path)")
+        }
+
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+
+        let output = try FileHandle(forWritingTo: destination)
+        do {
+            while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                try output.write(contentsOf: chunk)
+            }
+        } catch {
+            try? output.close()
+            throw error
+        }
+        // Closed before the hash reads the file back, so a flush failure is a
+        // reported error and not a silent success.
+        try output.close()
+    }
+
+    private func isFile(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+        else { return false }
+        return values.isRegularFile == true
+    }
+
+    private func pathExists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// A link, including a dangling one. `attributesOfItem` does not follow it,
+    /// which is the whole reason it is used here instead of `fileExists`.
+    private func isSymbolicLink(_ url: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.type] as? FileAttributeType) == .typeSymbolicLink
+    }
+
+    /// The size the disk reports. Every path that reaches here has just been
+    /// written, hashed or moved, so the attributes are available; a failure would
+    /// be a real disk error and reports 0 rather than inventing a number.
+    private func size(of url: URL) -> UInt64 {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+}
+
+/// A path the volume may not have.
+private struct PathRefused: Error {}
+
+/// An error with a sentence a person can read; `localizedDescription` otherwise
+/// turns a struct into "the operation could not be completed".
+private struct DiskError: LocalizedError {
+    let reason: String
+    var errorDescription: String? { reason }
+}
