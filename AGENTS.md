@@ -241,9 +241,9 @@ Green is not "my suite passed when I ran it my way". Before step 3 of §3:
    is not the other lane's problem; it is the merge's.
 3. The pinned compiler for anything that ends up in an image (§5). A clang pass is
    not a compile.
-4. `make checks`, **and it is expected red right now.** It reports five layer
-   refusals that are the owner's open question in §8 — not your bug, and not
-   something to work around. If that count goes up, you added one.
+4. `make checks`. The five layer refusals it once carried are cleared — §8's
+   landed note says how — and the gates report zero known findings at a landed
+   HEAD. If the count is not zero, you added one.
 
 A merge that leaves `make test` red is a merge you take back.
 
@@ -351,10 +351,10 @@ no image here has been on a device.
 | storage — disk | 46 cases: block arithmetic, the state log, ATA | clang, host |
 | storage — HFS+ | 119 checks across volume, btree, catalog and file, and the fixture image is byte-identical before and after the suite | clang, host |
 
-**What is red, and why it is not yours to fix quietly:** `make checks` reports five
-refusals, all from the layer rule of §12.2. Layer 2 is split across
-`shared/hal/` and `shared/board/` and the two include each other in both
-directions; layer 3's state log includes layer 3's CRC-32C across two directories.
+**What was red, and how it stopped being red:** `make checks` reported five
+refusals, all from the layer rule of §12.2. Layer 2 was split across
+`shared/hal/` and `shared/board/` and the two included each other in both
+directions; layer 3's state log included layer 3's CRC-32C across two directories.
 The checker allows a same-layer include only inside one directory. Either the layer
 is the unit and the rule loosens, or `shared/board/` folds into `shared/hal/`.
 
@@ -365,6 +365,10 @@ therefore not tell two implementations of one module apart, which is how the
 duplicate below survived. The four layer-2 refusals clear when the tools lane lands
 the checker change; the fifth clears with the merge below. `shared/board/` stays
 where it is, and §12.3's seam with it.
+
+**Landed in `c47cf60`: the gates report 0 known, 0 new, 0 fixed at the landed
+HEAD — and the same-layer allowance is per root, so the boot chain still stops
+at layer 3 and a planted `bootloader → formats` include is refused.**
 
 **The duplicate that proves §3.1.2:** `shared/services/state/` and
 `shared/services/storage/` each hold a `den_crc32c` and a `den_state_log`, written

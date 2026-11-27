@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 33 · f575a58 · 2026-11-27
+> Revision: 34 · 3b21ce5 · 2026-11-27
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -2838,6 +2838,7 @@ confirm.
 | Which objects call a divide helper | a divide inside a decoder (§11.4) |
 | The bootloader's size | an image over 129,024 bytes (§1.4) |
 | A header for every `.c`, and one only | a module without a public contract (§13.14) |
+| Two headers with one name under `shared/` | a second implementation of one module (§3.1.2) |
 
 **These are Make targets, not a review checklist.** A rule that is only in this
 document is a rule that will be broken by someone who has not read it.
@@ -3085,7 +3086,7 @@ A closed list. Adding one is a change here, not a new file:
 |---|---|
 | Unit tests per module, on the host | the arithmetic and the parsers, without hardware |
 | The fake-HAL integration pass | the layers cooperate in the order §12.2 fixes |
-| The five build checks (§13.9) | layers, no float, no divide in a decoder, size, one header |
+| The six build checks (§13.9) | layers per root, no float, no divide in a decoder, size, one header, one name per module under `shared/` |
 | The reproducible build (§14.11) | the pinned toolchain produces the same bytes |
 | Audio: bit-exact | §11.2's claim, with processing bypassed |
 | Audio: gapless, six formats | §11.8, including the honest silence where timing is absent |
