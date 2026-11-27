@@ -1,0 +1,277 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * The ATA protocol against a drive that does not exist: identification, a read
+ * above the 2 TiB line, and the deadline of §10.9 as a refusal.
+ *
+ * The last of those is the point of the suite. A driver that waits longer on a
+ * stuck bus is indistinguishable from a working one until the device freezes in
+ * front of a person, and no test of the happy path can tell them apart.
+ */
+#include "den_ata.h"
+#include "den_fake_ata.h"
+#include "storage_test.h"
+
+#include <stddef.h>
+#include <string.h>
+
+static struct den_fake_ata fake;
+static struct den_ata ata;
+static struct den_ata_ident ident;
+static uint8_t buffer[128u * 1024u];
+
+static void setup(void)
+{
+    den_fake_ata_init(&fake);
+    ata.port = den_fake_ata_port(&fake);
+    ata.clock = den_fake_ata_clock;
+    ata.clock_context = &fake;
+    ata.limit_ms = DEN_ATA_ANSWER_MS;
+}
+
+static void drive_4tb(void)
+{
+    setup();
+    den_fake_ata_set_drive(&fake, "iPod Classic 160GB", "9C1234567890AB",
+                           "1.03", DEN_BLOCK_4TB_SECTORS, 1u);
+}
+
+static int test_identify(void)
+{
+    drive_4tb();
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 1);
+    CHECK_U64(ident.sectors, DEN_BLOCK_4TB_SECTORS);
+    CHECK_U64(ident.sector_bytes, 512);
+    CHECK_U64(ident.removable, 0);
+    CHECK_STR(ident.model, "iPod Classic 160GB");
+    CHECK_STR(ident.serial, "9C1234567890AB");
+    CHECK_STR(ident.firmware, "1.03");
+    return 0;
+}
+
+static int test_identify_no_drive(void)
+{
+    setup();
+    fake.float_bus = 1u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_NO_DRIVE);
+    return 0;
+}
+
+static int test_identify_refuses_atapi(void)
+{
+    drive_4tb();
+    fake.atapi = 1u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_NO_DRIVE);
+    return 0;
+}
+
+static int test_identify_deadline_is_refusal(void)
+{
+    drive_4tb();
+    fake.busy_stuck = 1u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_TIMEOUT);
+    /* Bounded, not merely stopped: it waited about the limit and no more. */
+    CHECK(fake.clock_ms >= DEN_ATA_ANSWER_MS);
+    CHECK(fake.clock_ms <= DEN_ATA_ANSWER_MS + 16u);
+    return 0;
+}
+
+static int test_identify_error(void)
+{
+    drive_4tb();
+    fake.error_status = 1u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_IO);
+    return 0;
+}
+
+static int test_read_first_sectors(void)
+{
+    den_offset_t offset;
+    unsigned int i;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 2u, buffer) == DEN_ATA_OK);
+    for (i = 0; i < 1024u; ++i) {
+        offset = (unsigned long)i;
+        if (buffer[i] != den_fake_ata_pattern(offset)) {
+            CHECK_U64(buffer[i], den_fake_ata_pattern(offset));
+        }
+    }
+    CHECK_U64(fake.last_lba, 0);
+    CHECK_U64(fake.last_count, 2);
+    return 0;
+}
+
+/* 512 bytes of padding so the read has somewhere to land past 2 TiB. */
+static int test_read_above_two_tib(void)
+{
+    const den_lba_t sector = 0x100000000ull; /* exactly 2 TiB in 512-byte units */
+    den_offset_t base = 0x20000000000ull;
+    unsigned int i;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_read(&ata, &ident, sector, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_lba, sector);
+    for (i = 0; i < 512u; ++i) {
+        if (buffer[i] != den_fake_ata_pattern(base + (den_offset_t)i))
+            CHECK_U64(buffer[i], den_fake_ata_pattern(base + (den_offset_t)i));
+    }
+    return 0;
+}
+
+static int test_read_crosses_the_32_bit_line(void)
+{
+    const den_lba_t sector = 0xffffffffull;
+    unsigned int i;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_read(&ata, &ident, sector, 2u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_lba, sector);
+    /* The second sector is the one a 32-bit LBA would have wrapped to zero. */
+    for (i = 0; i < 512u; ++i) {
+        den_offset_t offset = 0x20000000000ull + (den_offset_t)i;
+        if (buffer[512u + i] != den_fake_ata_pattern(offset))
+            CHECK_U64(buffer[512u + i], den_fake_ata_pattern(offset));
+    }
+    return 0;
+}
+
+static int test_read_lba48_register_order(void)
+{
+    const den_lba_t sector = 0x0102030405ull;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_read(&ata, &ident, sector, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_lba, sector);
+    return 0;
+}
+
+static int test_read_256_sectors(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    /* 256 is written into the task file as zero, and it is still 256. */
+    CHECK(den_ata_read(&ata, &ident, 0ull, 256u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_count, 256);
+    CHECK_U64(fake.last_lba, 0);
+    return 0;
+}
+
+static int test_read_outside_the_drive_touches_nothing(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.accesses = 0;
+
+    CHECK(den_ata_read(&ata, &ident, DEN_BLOCK_4TB_SECTORS, 1u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    CHECK(den_ata_read(&ata, &ident, DEN_BLOCK_4TB_SECTORS - 1ull, 2u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
+static int test_read_param(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 0u, buffer) == DEN_ATA_PARAM);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 257u, buffer) == DEN_ATA_PARAM);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, NULL) == DEN_ATA_PARAM);
+    CHECK(den_ata_read(&ata, NULL, 0ull, 1u, buffer) == DEN_ATA_PARAM);
+    return 0;
+}
+
+static int test_read_deadline_is_refusal(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.stall_data = 1u;
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 2u, buffer) == DEN_ATA_TIMEOUT);
+    return 0;
+}
+
+static int test_read_error(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.error_status = 1u;
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_IO);
+    return 0;
+}
+
+static int test_read_28_bit_drive_refuses_above_its_ceiling(void)
+{
+    setup();
+    den_fake_ata_set_28bit_drive(&fake, 1000ull);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 0);
+    CHECK_U64(ident.sectors, 1000);
+
+    CHECK(den_ata_read(&ata, &ident, 500ull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_lba, 500);
+    fake.accesses = 0;
+    CHECK(den_ata_read(&ata, &ident, 0x10000000ull, 1u, buffer) == DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
+static int test_read_refuses_4kn(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    ident.sector_bytes = 4096u;
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
+    return 0;
+}
+
+static int test_identify_param(void)
+{
+    setup();
+    ata.clock = NULL;
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_PARAM);
+    setup();
+    ata.limit_ms = 0u;
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_PARAM);
+    setup();
+    CHECK(den_ata_identify(&ata, NULL) == DEN_ATA_PARAM);
+    return 0;
+}
+
+int main(void)
+{
+    static const struct storage_case cases[] = {
+        { "identify", test_identify },
+        { "identify: no drive", test_identify_no_drive },
+        { "identify: atapi", test_identify_refuses_atapi },
+        { "identify: deadline is a refusal", test_identify_deadline_is_refusal },
+        { "identify: drive error", test_identify_error },
+        { "identify: parameters", test_identify_param },
+        { "read: first sectors", test_read_first_sectors },
+        { "read: above 2 TiB", test_read_above_two_tib },
+        { "read: crossing the 32-bit line", test_read_crosses_the_32_bit_line },
+        { "read: lba48 register order", test_read_lba48_register_order },
+        { "read: 256 sectors", test_read_256_sectors },
+        { "read: outside the drive", test_read_outside_the_drive_touches_nothing },
+        { "read: parameters", test_read_param },
+        { "read: deadline is a refusal", test_read_deadline_is_refusal },
+        { "read: drive error", test_read_error },
+        { "read: 28-bit ceiling", test_read_28_bit_drive_refuses_above_its_ceiling },
+        { "read: 4Kn refused", test_read_refuses_4kn },
+    };
+    return storage_run("ata", cases, (int)(sizeof(cases) / sizeof(cases[0])));
+}
