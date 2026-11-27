@@ -39,6 +39,22 @@ static int memory_read(void *context, uint64_t offset, void *buffer,
     return 0;
 }
 
+/* The fixture and the reader both store little-endian; these two touch the
+ * anchor table a test has deliberately malformed. */
+static uint32_t read32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void write32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
+}
+
 /* One fixture and one open reader, shared by the cases that only read. */
 static struct index_fixture fixture;
 static struct memory_file file;
@@ -331,6 +347,108 @@ static int test_cache_on_a_sequential_pass(void)
     return 0;
 }
 
+/*
+ * §9.9's anchor table is the companion's, and den_index_open is where it is
+ * believed or refused. §6.2's ladder reads each letter's first value, so a
+ * table that goes backwards at any letter is refused by name at open — not
+ * accepted into a ladder that points at the wrong album.
+ */
+static int test_a_decreasing_anchor_pair_is_refused(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_index opened;
+    struct den_index_anchor anchor;
+
+    CHECK(index_fixture_build(&local, 64u, 1u, 8u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK(den_index_open(&probe, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+
+    uint8_t *anchors = local.bytes + probe.header.anchors_offset;
+    const uint32_t m_first = read32(anchors + 12u * 8u);
+    CHECK(m_first > 0u);
+    /* N starts one record before M: only the M-to-N pair is out of order. */
+    write32(anchors + 13u * 8u, m_first - 1u);
+
+    memset(&opened, 0, sizeof(opened));
+    CHECK(den_index_open(&opened, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_ERR_HEADER);
+
+    /* Nothing is half-open: M would have been decoded before the pair that
+     * failed, and only the zeroed table open starts from is visible. */
+    CHECK(den_index_anchor(&opened, 12u, &anchor) == DEN_INDEX_OK);
+    CHECK_U64(anchor.first, 0);
+    CHECK_U64(anchor.count, 0);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_an_anchor_past_the_bounds_is_refused(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_index opened;
+
+    CHECK(index_fixture_build(&local, 64u, 1u, 8u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK(den_index_open(&probe, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+
+    uint8_t *anchors = local.bytes + probe.header.anchors_offset;
+    /* Z's run starts one past the last record; A-Y are still ordered, so only
+     * the bounds check can refuse this table. */
+    write32(anchors + 25u * 8u, probe.header.records + 1u);
+    write32(anchors + 25u * 8u + 4u, 0u);
+
+    memset(&opened, 0, sizeof(opened));
+    CHECK(den_index_open(&opened, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_ERR_HEADER);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_the_non_letter_bucket_is_not_the_ladder(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_index opened;
+    struct den_index_anchor anchor;
+
+    CHECK(index_fixture_build(&local, 64u, 1u, 8u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK(den_index_open(&probe, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+
+    uint8_t *anchors = local.bytes + probe.header.anchors_offset;
+    /* The 27th bucket is everything that is not a letter; §6.2 sorts it above
+     * the A and the ladder never asks about it, so its first value is not part
+     * of the A-Z order. */
+    write32(anchors + 26u * 8u, 0u);
+    write32(anchors + 26u * 8u + 4u, 1u);
+
+    memset(&opened, 0, sizeof(opened));
+    CHECK(den_index_open(&opened, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+    CHECK(den_index_anchor(&opened, 26u, &anchor) == DEN_INDEX_OK);
+    CHECK_U64(anchor.first, 0);
+    CHECK_U64(anchor.count, 1);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
 static int test_malformed_headers_are_refused(void)
 {
     struct index_fixture local;
@@ -424,6 +542,12 @@ int main(void)
     const struct storage_case cases[] = {
         { "open reads the header and the anchors", test_open_reads_two_ranges },
         { "anchors cover the artist order", test_anchors_cover_the_artist_order },
+        { "a decreasing anchor pair is refused",
+          test_a_decreasing_anchor_pair_is_refused },
+        { "an anchor past the bounds is refused",
+          test_an_anchor_past_the_bounds_is_refused },
+        { "the non-letter bucket is not the ladder",
+          test_the_non_letter_bucket_is_not_the_ladder },
         { "a record decodes field by field", test_record_decodes_every_field },
         { "the text table is the path", test_text_is_the_path },
         { "the orders are what the screen would draw",

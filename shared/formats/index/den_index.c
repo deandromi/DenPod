@@ -204,14 +204,33 @@ int den_index_open(struct den_index *index, den_index_read_fn read,
     if (rc != DEN_INDEX_OK)
         return rc;
 
+    /*
+     * §6.2's ladder resolves a letter through its anchor's first value, so the
+     * A-Z first values must never go backwards: a malformed table would
+     * otherwise hand the ladder a wrong entry silently instead of a named
+     * refusal. The 27th bucket is everything that is not a letter; §6.2 sorts
+     * it above the A and gives it no ladder letter, so only A-Z are held to
+     * the order.
+     *
+     * Both checks run before a byte of the table is written into the reader,
+     * so a refusal leaves the anchor table empty rather than half-decoded.
+     */
+    uint32_t previous_first = 0;
     for (unsigned int letter = 0; letter < DEN_INDEX_ANCHOR_COUNT; ++letter) {
         uint32_t first = le32(raw + letter * 8u);
         uint32_t count = le32(raw + letter * 8u + 4u);
         if (first > index->header.records ||
             count > index->header.records - first)
             return DEN_INDEX_ERR_HEADER;
-        index->anchors[letter].first = first;
-        index->anchors[letter].count = count;
+        if (letter > 0u && letter < DEN_INDEX_ANCHOR_COUNT - 1u &&
+            first < previous_first)
+            return DEN_INDEX_ERR_HEADER;
+        previous_first = first;
+    }
+
+    for (unsigned int letter = 0; letter < DEN_INDEX_ANCHOR_COUNT; ++letter) {
+        index->anchors[letter].first = le32(raw + letter * 8u);
+        index->anchors[letter].count = le32(raw + letter * 8u + 4u);
     }
 
     return DEN_INDEX_OK;
