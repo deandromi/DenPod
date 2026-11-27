@@ -4,14 +4,16 @@
 # The lane owns tools/, the root Makefile and .gitignore. This fragment is what the
 # root includes, and it exists because the two gates below are repo-wide: they read
 # every lane's files, so no lane could own them and no lane could be asked to keep
-# them green (§5).
+# them green (§5). The reproducible build beside them judges the tree as a whole for
+# the same reason — it is the image of every lane that links, built twice (§14.11).
 #
 #   make -f mk/tools.mk tools-gates    the gates and the verdict
 #   make -f mk/tools.mk tools-test     the gate's own test
+#   make -f mk/tools.mk tools-repro    §14.11: two builds, one image, compared
 #
-# Both go through the root as well: `tools-gates` is in CHECK_TARGETS and
-# `tools-test` is in TEST_TARGETS, so `make checks` and `make test` run them without
-# anyone remembering to.
+# All three go through the root as well: `tools-gates` and `tools-repro` are in
+# CHECK_TARGETS and `tools-test` is in TEST_TARGETS, so `make checks` and `make test`
+# run them without anyone remembering to.
 #
 # **What `make checks` still cannot do.** It will exit non-zero while any lane's
 # `checks` target is red, and `boot-checks` runs den_check.py in repo-wide mode, so
@@ -23,13 +25,14 @@
 TOOLS_PYTHON ?= python3
 TOOLS_CHECKS := tools/checks
 TOOLS_TESTS  := tests/host/tools
+TOOLS_REPRO  := tools/repro
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += tools-gates
-CHECK_TARGETS += tools-gates
+CHECK_TARGETS += tools-gates tools-repro
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro
 
 tools: tools-gates
 
@@ -51,6 +54,47 @@ tools-gates:
 # device. A check nobody has seen refuse is a check in an unknown state (§5).
 tools-test:
 	@$(TOOLS_PYTHON) $(TOOLS_TESTS)/test_gates.py 2>&1 | tail -3
+
+# §14.11: **the pinned toolchain produces a byte-identical image**, and that is a
+# test rather than a habit. Build the same sources twice into two build
+# directories that share no object, then compare the two images.
+#
+# Two builds in one directory would prove nothing — the second would find every
+# object up to date and pass by doing no work — so the output directory is the
+# variable, not the target. `BOOT_BUILD=` is mk/boot.mk's own override and the
+# only seam this fragment needs into the boot lane: the image, its pinned
+# compiler and its flags stay that lane's file (§3.1), and nothing here builds an
+# image itself.
+#
+# This target builds the working tree, not HEAD, unlike the gates above. It is the
+# one thing here that is not insulated from another lane's unsaved edits; the boot
+# image links only bootloader/ and layers 1-3, so in practice it is the boot lane
+# and the hal lane that can change its answer mid-session.
+TOOLS_BOOT_MK     ?= mk/boot.mk
+TOOLS_REPRO_BUILD ?= build/tools/repro
+TOOLS_REPRO_IMAGE ?= bootloader-ipod6g.ipod
+
+tools-repro:
+	@rm -rf $(TOOLS_REPRO_BUILD)
+	@for side in a b; do \
+	  dir=$(TOOLS_REPRO_BUILD)/$$side; \
+	  if ! $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image \
+	         BOOT_BUILD=$$dir >/dev/null; then \
+	    echo "repro: REFUSED — the boot image did not build in $$side (§14.11), so"; \
+	    echo "       there is nothing to compare. The compiler's own output is above:"; \
+	    echo "       a pin mismatch there is §13.11, not a repro failure."; \
+	    exit 1; \
+	  fi; \
+	  if [ ! -f "$$dir/$(TOOLS_REPRO_IMAGE)" ]; then \
+	    echo "repro: REFUSED — $$dir holds no $(TOOLS_REPRO_IMAGE)."; \
+	    echo "       $(TOOLS_BOOT_MK) named the image differently; TOOLS_REPRO_IMAGE"; \
+	    echo "       in this fragment has to follow it."; \
+	    exit 1; \
+	  fi; \
+	done
+	@$(TOOLS_PYTHON) $(TOOLS_REPRO)/den_repro.py \
+	  --a $(TOOLS_REPRO_BUILD)/a/$(TOOLS_REPRO_IMAGE) \
+	  --b $(TOOLS_REPRO_BUILD)/b/$(TOOLS_REPRO_IMAGE)
 
 # For the lane that has just fixed one of its own findings: what to delete from
 # expected.txt. Reads the same run, so the answer cannot drift from the verdict.
