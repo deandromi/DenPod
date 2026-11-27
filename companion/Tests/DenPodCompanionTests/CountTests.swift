@@ -113,6 +113,21 @@ final class CountTests: XCTestCase {
         XCTAssertEqual(plan.pendingCount(of: .music), 1)
     }
 
+    /// A conversion is still the kind it came from. The planner relabelled one as
+    /// music for a while, which left the total right and the breakdown wrong — the
+    /// failure §7.6's "one count" is meant to prevent, one heading down.
+    func testAConvertedAudiobookKeepsItsKindInTheCount() {
+        let book = Track(contentHash: hash(1), path: "Audiobooks/a.opus", bytes: 1_000,
+                         format: .opus, sampleRate: 44_100, bitDepth: 16,
+                         kind: .audiobooks)
+        let plan = SyncPlanner.plan(library: [book],
+                                    device: DeviceSnapshot(entries: [], freeBytes: 0))
+        XCTAssertEqual(plan.items.map(\.action), [.convert(to: .alac)])
+        XCTAssertEqual(plan.pendingCount, 1)
+        XCTAssertEqual(plan.pendingByKind.map(\.kind), [.audiobooks])
+        XCTAssertEqual(plan.pendingByKind.map(\.count), [1])
+    }
+
     func testARemovalKeepsTheKindTheDeviceRecorded() {
         let held = DeviceEntry(sourceHash: hash(9), path: "Audiobooks/c.m4b",
                                bytes: 3_000, kind: .audiobooks)

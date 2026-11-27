@@ -88,7 +88,8 @@ public enum SyncPlanner {
                 conversions.append(PlanItem(action: .convert(to: target),
                                              sourceHash: track.contentHash,
                                              path: track.path,
-                                             bytes: transformedBytes[track.contentHash]))
+                                             bytes: transformedBytes[track.contentHash],
+                                             kind: track.kind))
             }
         }
 
