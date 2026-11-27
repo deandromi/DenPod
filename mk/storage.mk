@@ -28,7 +28,8 @@ STORAGE_HEADERS = $(STORAGE_TESTS)/storage_test.h
 STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
                    $(STORAGE_OUT)/test_ata \
-                   $(STORAGE_OUT)/test_index
+                   $(STORAGE_OUT)/test_index \
+                   $(STORAGE_OUT)/test_disk
 
 # The HFS+ suite reads volumes macOS made (§14.9), so it needs fixtures before it
 # needs a compiler. They are generated once and stamped; a missing fixture is a
@@ -136,6 +137,7 @@ STORAGE_GCC_INCLUDE := $(shell $(STORAGE_CC) -print-file-name=include 2>/dev/nul
 # Explicit lists, not a wildcard: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft (§13.12).
 STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
+                   $(STORAGE_DIR)/den_disk.c \
                    $(STORAGE_DIR)/den_ata.c \
                    $(STORAGE_DIR)/den_crc32c.c \
                    $(STORAGE_DIR)/den_state_log.c \
@@ -179,3 +181,26 @@ storage-device-check:
 	    -o $(STORAGE_ARM_OUT)/`basename $$source .c`.o || exit 1; \
 	done
 	@echo "storage: all device sources compile with arm-elf-eabi-gcc $(STORAGE_PINNED)"
+
+# The chain, not the parts: ATA's state machine under den_disk, den_disk under
+# the HFS+ reader, and a volume macOS made at the top (§14.9's integration pass).
+# It reads the fixtures from build/host-images when given no argument, so the
+# aggregate can run it with none.
+$(STORAGE_OUT)/test_disk: $(STORAGE_TESTS)/test_disk.c \
+                          $(STORAGE_TESTS)/den_fake_ata.c \
+                          $(STORAGE_TESTS)/test_support.c \
+                          $(STORAGE_DIR)/den_disk.c $(STORAGE_DIR)/den_ata.c \
+                          $(STORAGE_DIR)/den_block.c \
+                          $(STORAGE_HFS)/den_hfs_filesystem.c \
+                          $(STORAGE_HFS)/den_hfs_volume.c \
+                          $(STORAGE_HFS)/den_hfs_btree.c \
+                          $(STORAGE_HFS)/den_hfs_extents.c \
+                          $(STORAGE_HFS)/den_hfs_catalog.c \
+                          $(STORAGE_HFS)/den_hfs_unicode.c \
+                          $(STORAGE_HFS)/den_hfs_unicode_data.c \
+                          $(STORAGE_HEADERS) $(STORAGE_TESTS)/den_fake_ata.h \
+                          $(STORAGE_TESTS)/test_support.h \
+                          $(STORAGE_DIR)/den_disk.h $(STORAGE_DIR)/den_ata.h \
+                          | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) -I$(STORAGE_HFS) $(STORAGE_CFLAGS) \
+	  $(filter %.c,$^) -o $@

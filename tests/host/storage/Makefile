@@ -13,14 +13,14 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c99 -Wall -Wextra -Werror -Wconversion -Wshadow -Wstrict-prototypes
-CPPFLAGS += -I../../../shared/formats/hfsplus
+CPPFLAGS += -I../../../shared/formats/hfsplus -I../../../shared/services/storage
 
 HFS = ../../../shared/formats/hfsplus
 SOURCES = $(HFS)/den_hfs_volume.c $(HFS)/den_hfs_btree.c $(HFS)/den_hfs_extents.c \
           $(HFS)/den_hfs_catalog.c $(HFS)/den_hfs_filesystem.c \
           $(HFS)/den_hfs_unicode.c $(HFS)/den_hfs_unicode_data.c
 
-TESTS = test_unicode test_volume test_btree test_catalog test_file
+TESTS = test_unicode test_volume test_btree test_catalog test_file test_disk
 IMAGES ?= ../../../build/host-images
 
 .PHONY: all test images clean
@@ -40,6 +40,15 @@ test_catalog: test_catalog.c test_support.c $(SOURCES)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 
 test_file: test_file.c test_support.c $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+# The chain: the disk adapter over ATA under the reader. It needs the drive's
+# side of the lane as well as the filesystem's.
+DISK_SOURCES = ../../../shared/services/storage/den_disk.c \
+               ../../../shared/services/storage/den_ata.c \
+               ../../../shared/services/storage/den_block.c
+
+test_disk: test_disk.c test_support.c den_fake_ata.c $(SOURCES) $(DISK_SOURCES)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 
 images:
