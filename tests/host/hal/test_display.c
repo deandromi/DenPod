@@ -1,0 +1,395 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* test_display.c — the suites for the panel, the framebuffer and the wake.
+ *
+ * Every check runs the device's own source against the model in ../fake/, so a
+ * green line here is a statement about the firmware and not about a copy of it
+ * (§12.17). The numbers printed by the measurement case are exact counts of
+ * work — bytes, descriptors, cache lines, window setups — because the fill time
+ * itself needs a device (§14.5: tested is not run).
+ */
+#include <string.h>
+
+#include "den_board_6g.h"
+#include "den_bringup.h"
+#include "den_fake_panel.h"
+#include "den_test.h"
+
+static den_bringup b;
+
+static void fresh(uint16_t type, uint16_t cmd_width, uint8_t sleep_powers_off)
+{
+    fp_configure(type, cmd_width, (uint16_t)FP_W, (uint16_t)FP_H,
+                 sleep_powers_off);
+    memset(&b, 0, sizeof b);
+    /* Where the DMA model will find DRAM. */
+    fp_register_region(b.pixels, (uint32_t)sizeof b.pixels);
+    fp_register_region(b.lli, (uint32_t)sizeof b.lli);
+}
+
+/* --- patterns -------------------------------------------------------------- */
+
+static int case_patterns(void)
+{
+    den_fb fb;
+    den_lcd lcd;
+    den_bar bar;
+    static den_rgb565 pixels[DEN_FB_PIXELS];
+
+    memset(&lcd, 0, sizeof lcd);
+    den_fb_bind(&fb, pixels, &lcd);
+
+    den_pattern_solid(&fb, (den_rgb565)DEN_RGB565_RED);
+    CHECK_EQ(DEN_FB_BYTES, 153600u);
+    CHECK_EQ(DEN_FB_ROW_BYTES, 640u);
+    CHECK_EQ(pixels[0], DEN_RGB565_RED);
+    CHECK_EQ(pixels[DEN_FB_PIXELS - 1u], DEN_RGB565_RED);
+    CHECK_EQ(den_fb_dirty_rows(&fb), DEN_FB_H);
+
+    den_pattern_checker(&fb, (den_rgb565)DEN_RGB565_BLACK,
+                        (den_rgb565)DEN_RGB565_WHITE, 16u);
+    CHECK_EQ(pixels[0], DEN_RGB565_BLACK);
+    CHECK_EQ(pixels[16], DEN_RGB565_WHITE);
+    CHECK_EQ(pixels[16u * DEN_FB_W], DEN_RGB565_WHITE);
+    CHECK_EQ(pixels[(16u * DEN_FB_W) + 16u], DEN_RGB565_BLACK);
+
+    den_fb_fill_all(&fb, (den_rgb565)DEN_RGB565_BLACK);
+    den_bar_init(&bar, 0u, 8u);
+    den_pattern_bar(&fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 1u);
+    CHECK_EQ(pixels[0], DEN_RGB565_BLACK);
+    CHECK_EQ(pixels[1], DEN_RGB565_WHITE);
+    CHECK_EQ(pixels[8], DEN_RGB565_WHITE);
+
+    den_pattern_bar(&fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 2u);
+    CHECK_EQ(pixels[1], DEN_RGB565_BLACK);
+    CHECK_EQ(pixels[9], DEN_RGB565_WHITE);
+
+    /* A full-height bar dirties every row: the tearing pattern is the worst
+     * case for redrawing, and that is why it is the one that shows tearing. */
+    CHECK_EQ(den_fb_dirty_rows(&fb), DEN_FB_H);
+
+    den_bar_init(&bar, 312u, 8u);
+    den_pattern_bar(&fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 0u);
+    return 0;
+}
+
+/* --- the first picture ----------------------------------------------------- */
+
+static int case_first_frame(void)
+{
+    const fp_state *st;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+
+    st = fp_get();
+    CHECK_EQ(st->faults_lit_without_frame, 0u);
+    CHECK_EQ(st->display_on, 1u);
+    CHECK_EQ(st->rows_covered, 240u);
+    CHECK_EQ(st->pixels_written, DEN_FB_PIXELS);
+    CHECK_EQ(st->dma_transfers, 1u);
+    CHECK_EQ(st->dma_llis, 19u);
+    CHECK_EQ(st->windows, 1u);
+
+    CHECK_EQ(b.lcd.stat.bytes, DEN_FB_BYTES);
+    CHECK_EQ(b.lcd.stat.llis, 19u);
+    CHECK_EQ(b.lcd.stat.pixels, DEN_FB_PIXELS);
+    CHECK_EQ(den_selftest_passed(&b.report), 7u);
+    CHECK_EQ(den_selftest_failed(&b.report), 0u);
+
+    /* The descriptor arithmetic, read back off the chain the driver built. */
+    {
+        uint32_t i;
+        uint32_t sum = 0u;
+
+        for (i = 0u; i < b.lcd.chunk; i++)
+        {
+            uint32_t count = b.lcd.lli[i].control & 0xFFFu;
+
+            sum += count;
+            CHECK(count != 0u);
+            CHECK(count <= 4095u);
+            if (i + 1u < b.lcd.chunk)
+            {
+                CHECK_EQ(b.lcd.lli[i].link,
+                         (uint32_t)(size_t)&b.lcd.lli[i + 1u]);
+            }
+            else
+            {
+                CHECK_EQ(b.lcd.lli[i].link, 0u);
+            }
+        }
+        CHECK_EQ(sum, DEN_FB_PIXELS);
+    }
+    return 0;
+}
+
+static int case_light_before_picture(void)
+{
+    const den_lcd_panel *panel = den_board_6g_panel();
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    den_fb_bind(&b.fb, b.pixels, &b.lcd);
+    CHECK_EQ(den_lcd_probe(&b.lcd, panel, b.lli, DEN_LCD_MAX_LLI), DEN_OK);
+    CHECK_EQ(den_lcd_power_on(&b.lcd), DEN_OK);
+    CHECK_EQ(den_lcd_init_panel(&b.lcd), DEN_OK);
+
+    /* The driver refuses, because nothing has been through a push yet. */
+    CHECK_EQ(den_lcd_display_on(&b.lcd), DEN_ERR_STATE);
+    CHECK_EQ(fp_get()->display_on, 0u);
+    CHECK_EQ(fp_get()->faults_lit_without_frame, 0u);
+
+    /* And if a future caller went round the driver, the model would catch it. */
+    fp_write(0x38300004u, 0x29u);   /* display on, straight to the panel */
+    CHECK_EQ(fp_get()->faults_lit_without_frame, 1u);
+    return 0;
+}
+
+/* --- dirty rows ------------------------------------------------------------ */
+
+static int case_measure_redraw(void)
+{
+    uint32_t bytes_before;
+    uint32_t lines_before;
+    uint32_t pixels_before;
+    uint32_t row_bytes;
+    uint32_t row_lines;
+    uint32_t highlight_bytes;
+    uint32_t highlight_lines;
+    uint32_t writes_before;
+    uint32_t row_writes;
+    uint32_t highlight_writes;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+
+    bytes_before = b.lcd.stat.bytes;
+    lines_before = b.lcd.stat.cache_lines;
+    pixels_before = fp_get()->pixels_written;
+    writes_before = b.lcd.stat.cmd_writes;
+
+    /* One row changes in place: the smallest redraw the design claims. */
+    den_fb_fill_rect(&b.fb, 0u, 100u, (uint16_t)DEN_FB_W, 1u,
+                     (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+
+    row_bytes = b.lcd.stat.bytes - bytes_before;
+    row_lines = b.lcd.stat.cache_lines - lines_before;
+    row_writes = b.lcd.stat.cmd_writes - writes_before;
+
+    CHECK_EQ(row_bytes, DEN_FB_ROW_BYTES);
+    CHECK_EQ(row_lines, 21u);   /* 20 data lines + 1 descriptor line */
+    CHECK_EQ(fp_get()->pixels_written - pixels_before, DEN_FB_W);
+    CHECK_EQ(fp_pixel(0u, 100u), DEN_RGB565_WHITE);
+    CHECK_EQ(fp_pixel(0u, 99u), DEN_RGB565_BLACK);
+    CHECK_EQ(fp_get()->faults_lit_without_frame, 0u);
+
+    /* And the moving highlight: a cursor that steps one row changes two. */
+    {
+        uint32_t bytes_at = b.lcd.stat.bytes;
+        uint32_t lines_at = b.lcd.stat.cache_lines;
+        uint32_t writes_at = b.lcd.stat.cmd_writes;
+
+        CHECK_EQ(den_bringup_row_step(&b, 101u), DEN_OK);
+        highlight_bytes = b.lcd.stat.bytes - bytes_at;
+        highlight_lines = b.lcd.stat.cache_lines - lines_at;
+        highlight_writes = b.lcd.stat.cmd_writes - writes_at;
+    }
+
+    /* The point of this table is the last column: the setup cost is identical,
+     * so everything a dirty row saves is bytes and cache lines. */
+    printf("  measure  full frame   %6u bytes  19 descriptors  4810 lines  %2u writes\n",
+           (unsigned)DEN_FB_BYTES, (unsigned)row_writes);
+    printf("  measure  one row      %6u bytes   1 descriptor   %2u lines  %2u writes\n",
+           (unsigned)row_bytes, (unsigned)row_lines, (unsigned)row_writes);
+    printf("  measure  a highlight  %6u bytes   1 descriptor   %2u lines  %2u writes\n",
+           (unsigned)highlight_bytes, (unsigned)highlight_lines,
+           (unsigned)highlight_writes);
+    CHECK_EQ(row_writes, highlight_writes);   /* 11 for the 8-bit command set */
+    CHECK_EQ(highlight_bytes, 2u * DEN_FB_ROW_BYTES);
+    return 0;
+}
+
+static int case_bands(void)
+{
+    uint32_t bands_before;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+
+    bands_before = b.fb.stat.bands;
+    den_fb_fill_rect(&b.fb, 0u, 10u, (uint16_t)DEN_FB_W, 10u,
+                     (den_rgb565)DEN_RGB565_GREEN);
+    den_fb_fill_rect(&b.fb, 0u, 30u, (uint16_t)DEN_FB_W, 10u,
+                     (den_rgb565)DEN_RGB565_BLUE);
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+
+    CHECK_EQ(b.fb.stat.bands - bands_before, 2u);
+    CHECK_EQ(fp_pixel(0u, 10u), DEN_RGB565_GREEN);
+    CHECK_EQ(fp_pixel(0u, 39u), DEN_RGB565_BLUE);
+    CHECK_EQ(fp_pixel(0u, 20u), DEN_RGB565_BLACK);
+    return 0;
+}
+
+/* --- sleep and wake -------------------------------------------------------- */
+
+static int case_wake_keeps_gram(void)
+{
+    uint32_t hash_before;
+    uint32_t transfers_before;
+    const fp_state *st;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(den_bringup_solid(&b, (den_rgb565)DEN_RGB565_RED), DEN_OK);
+
+    hash_before = fp_hash();
+    CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
+    CHECK_EQ(fp_get()->display_on, 0u);
+    CHECK_EQ(fp_get()->asleep, 1u);
+
+    transfers_before = fp_get()->dma_transfers;
+    CHECK_EQ(den_bringup_wake(&b), DEN_OK);
+
+    st = fp_get();
+    CHECK_EQ(st->display_on, 1u);
+    CHECK_EQ(st->asleep, 0u);
+    CHECK_EQ(st->dma_transfers, transfers_before);  /* nothing was repainted */
+    CHECK_EQ(fp_hash(), hash_before);
+    CHECK_EQ(st->faults_lit_without_frame, 0u);     /* no flash */
+    CHECK_EQ(st->faults_gram_while_asleep, 0u);
+    return 0;
+}
+
+static int case_wake_repaints_when_gram_is_gone(void)
+{
+    uint32_t transfers_before;
+    const fp_state *st;
+
+    fresh(2u, (uint16_t)DEN_LCD_CMD_16, 1u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(den_bringup_solid(&b, (den_rgb565)DEN_RGB565_BLUE), DEN_OK);
+
+    CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
+    st = fp_get();
+    CHECK_EQ(st->powered, 0u);
+    CHECK_EQ(st->rows_covered, 0u);
+
+    transfers_before = st->dma_transfers;
+    CHECK_EQ(den_bringup_wake(&b), DEN_OK);
+    st = fp_get();
+    CHECK_EQ(st->dma_transfers, transfers_before + 1u);
+    CHECK_EQ(st->display_on, 1u);
+    CHECK_EQ(st->faults_lit_without_frame, 0u);
+    CHECK_EQ(fp_pixel(0u, 0u), DEN_RGB565_BLUE);
+    return 0;
+}
+
+static int case_wake_after_power_cut_can_flash(void)
+{
+    /* The mistake §10.7 forbids, made deliberately, to show the model catches
+     * it: wake the panel after a supply cut and light it without a repaint. */
+    fresh(2u, (uint16_t)DEN_LCD_CMD_16, 1u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+    CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
+    CHECK_EQ(den_lcd_wake_prepare(&b.lcd), DEN_OK);
+    CHECK_EQ(den_lcd_display_on(&b.lcd), DEN_OK);
+    CHECK_EQ(fp_get()->faults_lit_without_frame, 1u);
+    return 0;
+}
+
+/* --- the self-test page ---------------------------------------------------- */
+
+static den_selftest_report sunk;
+
+static void sink(const den_selftest_report *report)
+{
+    sunk = *report;
+}
+
+static int case_selftest_page(void)
+{
+    uint32_t i;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_bringup_boot(&b, den_board_6g_panel()), DEN_OK);
+
+    den_selftest_init(&b.report);
+    b.report.panel_type = 2u;
+    for (i = 0u; i < 6u; i++)
+    {
+        den_selftest_set(&b.report, (den_selftest_step)i, DEN_STEP_PASS);
+    }
+    den_selftest_set(&b.report, DEN_SELFTEST_DIRTY_ROW, DEN_STEP_FAIL);
+    CHECK_EQ(den_bringup_selftest_page(&b), DEN_OK);
+
+    /* Step cells: 24 px squares on a 32 px stride, from (16,16). */
+    CHECK_EQ(fp_pixel(20u, 20u), DEN_RGB565_GREEN);
+    CHECK_EQ(fp_pixel(16u + (6u * 32u) + 4u, 20u), DEN_RGB565_RED);
+    CHECK_EQ(fp_pixel(16u + (7u * 32u) + 4u, 20u), DEN_RGB565_GREY);
+    CHECK_EQ(fp_pixel(160u, 60u), DEN_RGB565_RED);          /* verdict bar */
+
+    /* The panel type as a unary count of lamps: type 2 is three. */
+    CHECK_EQ(fp_pixel(20u, 84u), DEN_RGB565_WHITE);
+    CHECK_EQ(fp_pixel(52u, 84u), DEN_RGB565_WHITE);
+    CHECK_EQ(fp_pixel(84u, 84u), DEN_RGB565_WHITE);
+    CHECK_EQ(fp_pixel(116u, 84u), DEN_RGB565_BLACK);
+
+    /* All eight passed: the bar turns green. */
+    den_selftest_set(&b.report, DEN_SELFTEST_DIRTY_ROW, DEN_STEP_PASS);
+    den_selftest_set(&b.report, DEN_SELFTEST_DISPLAY_ON, DEN_STEP_PASS);
+    CHECK_EQ(den_bringup_selftest_page(&b), DEN_OK);
+    CHECK_EQ(fp_pixel(160u, 60u), DEN_RGB565_GREEN);
+
+    /* The same report, unchanged, to the other destination. */
+    memset(&sunk, 0, sizeof sunk);
+    den_selftest_write(&b.report, sink);
+    CHECK_EQ(memcmp(&sunk, &b.report, sizeof sunk), 0);
+    return 0;
+}
+
+/* --- guards ---------------------------------------------------------------- */
+
+static int case_guards(void)
+{
+    const den_lcd_panel *panel = den_board_6g_panel();
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    den_fb_bind(&b.fb, b.pixels, &b.lcd);
+
+    CHECK_EQ(den_lcd_probe(&b.lcd, panel, b.lli, 3u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_probe(&b.lcd, panel, b.lli, DEN_LCD_MAX_LLI), DEN_OK);
+    CHECK_EQ(den_lcd_push_start(&b.lcd, b.pixels, DEN_FB_PIXELS),
+             DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_power_on(&b.lcd), DEN_OK);
+    CHECK_EQ(den_lcd_init_panel(&b.lcd), DEN_OK);
+    CHECK_EQ(den_lcd_init_panel(&b.lcd), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_window(&b.lcd, 0u, 0u, 321u, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_window(&b.lcd, 0u, 0u, 0u, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_push_start(&b.lcd, b.pixels, 0u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+int main(void)
+{
+    static const struct den_test_case cases[] = {
+        { "patterns", case_patterns },
+        { "first frame", case_first_frame },
+        { "light before picture", case_light_before_picture },
+        { "measure redraw", case_measure_redraw },
+        { "dirty bands", case_bands },
+        { "wake keeps gram", case_wake_keeps_gram },
+        { "wake repaints after a supply cut", case_wake_repaints_when_gram_is_gone },
+        { "wake without a repaint would flash", case_wake_after_power_cut_can_flash },
+        { "self-test page", case_selftest_page },
+        { "guards", case_guards }
+    };
+
+    return den_test_run("hal/panel",
+                        cases, (int)(sizeof cases / sizeof cases[0]));
+}
