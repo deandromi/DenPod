@@ -417,3 +417,9 @@ owner's delegation, and the same delegation added the model and firmware lanes p
 `shared/services/input/` to the hal lane. Every lane may start: audio, companion,
 tools, boot, hal, storage, model, firmware. One writer per lane at a time, and the
 branch list is still the lock.
+
+**The first full root run is green: `make test` exit 0 and `make checks` exit 0
+— gates 0 known, 0 new, 0 fixed, the image reproduced from two builds — at
+`21630d2` on 2026-11-28.** Every lane's suite, every build check and both repo
+gates pass in one run, from one tree. All of it is `tested`, §14.5's word: no
+device has run any of it.
