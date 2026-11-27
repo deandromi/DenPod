@@ -14,9 +14,10 @@
 #
 # Two wheels turn here because they catch different mistakes:
 #
-#   clang, host          the state and its rules: §4.4's position facts and
-#                        §4.5's queue, proved over thousands of carry steps
-#                        against a second implementation of §6.5.
+#   clang, host          the state and its rules: §4.4's position facts, §4.5's
+#                        queue, and the library over §9.9's index — counts,
+#                        grouped lists, the reference mapping and the refusals,
+#                        proved against the storage lane's fixture.
 #   the pinned compiler  §13.11. A host build with clang has not compiled the
 #                        code until the pinned one has — den_wheel_bar.c
 #                        built clean on clang and was refused by
@@ -34,18 +35,35 @@ MODEL_DIR    := shared/model
 MODEL_TESTS  := tests/host/model
 MODEL_BUILD  := build/model
 
+# The index reader is layer 4 and the library is the model's one downward
+# include (§12.2). The fixture is the storage lane's, compiled rather than
+# copied: one generator for one format (§3.1.2 applies to test scaffolding too).
+MODEL_INDEX_DIR   := shared/formats/index
+MODEL_FIXTURE_DIR := tests/host/storage
+
 # Explicit lists, not wildcards: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft. den_model_track.h is a
 # contract without a body (the shape shared/core/den_err.h has), so it is a
 # dependency of both modules and a unit of neither.
 MODEL_SRC    := $(MODEL_DIR)/den_model_queue.c \
-                $(MODEL_DIR)/den_model_playback.c
-MODEL_UNITS  := den_model_queue den_model_playback
+                $(MODEL_DIR)/den_model_playback.c \
+                $(MODEL_DIR)/den_model_library.c
+MODEL_UNITS  := den_model_queue den_model_playback den_model_library
 MODEL_HEADS  := $(MODEL_DIR)/den_model_queue.h \
                 $(MODEL_DIR)/den_model_playback.h \
+                $(MODEL_DIR)/den_model_library.h \
                 $(MODEL_DIR)/den_model_track.h
 
-MODEL_TESTS_C := $(MODEL_TESTS)/test_queue.c $(MODEL_TESTS)/test_playback.c
+MODEL_INDEX_SRC    := $(MODEL_INDEX_DIR)/den_index.c $(MODEL_INDEX_DIR)/den_index_cache.c
+MODEL_INDEX_HEADS  := $(MODEL_INDEX_DIR)/den_index.h $(MODEL_INDEX_DIR)/den_index_cache.h
+
+# The queue and playback suites are pure state and link nothing below layer 5;
+# the library suite opens an index and takes the reader and the fixture too.
+MODEL_HOST_SRC := $(MODEL_DIR)/den_model_queue.c \
+                  $(MODEL_DIR)/den_model_playback.c
+
+MODEL_TESTS_C := $(MODEL_TESTS)/test_queue.c $(MODEL_TESTS)/test_playback.c \
+                 $(MODEL_TESTS)/test_library.c
 MODEL_TESTS_BIN := $(patsubst $(MODEL_TESTS)/%.c,$(MODEL_BUILD)/%,$(MODEL_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -68,13 +86,28 @@ MODEL_HOST_CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion \
                      -Wshadow -Wundef -Wpointer-arith \
                      -Wno-unused-function \
                      -fwrapv -fno-strict-aliasing
-MODEL_HOST_INCLUDES := -Itests/host -I$(MODEL_DIR)
+MODEL_HOST_INCLUDES := -Itests/host -I$(MODEL_DIR) -I$(MODEL_INDEX_DIR) \
+                       -I$(MODEL_FIXTURE_DIR)
 
 model-test: $(MODEL_TESTS_BIN)
 	@set -e; for binary in $(MODEL_TESTS_BIN); do ./$$binary; done
 
-$(MODEL_BUILD)/%: $(MODEL_TESTS)/%.c $(MODEL_SRC) $(MODEL_HEADS) \
+$(MODEL_BUILD)/%: $(MODEL_TESTS)/%.c $(MODEL_HOST_SRC) $(MODEL_HEADS) \
                   tests/host/den_test.h
+	@mkdir -p $(MODEL_BUILD)
+	$(CC) $(MODEL_HOST_CFLAGS) $(MODEL_HOST_INCLUDES) $(filter %.c,$^) -o $@
+
+# The library suite is the one that opens an index, so it carries the reader and
+# the storage lane's fixture. The explicit rule wins over the pattern above; the
+# library test does not link the queue or playback, which is the point.
+$(MODEL_BUILD)/test_library: $(MODEL_TESTS)/test_library.c \
+                             $(MODEL_FIXTURE_DIR)/index_fixture.c \
+                             $(MODEL_FIXTURE_DIR)/index_fixture.h \
+                             $(MODEL_DIR)/den_model_library.c \
+                             $(MODEL_DIR)/den_model_library.h \
+                             $(MODEL_DIR)/den_model_track.h \
+                             $(MODEL_INDEX_SRC) $(MODEL_INDEX_HEADS) \
+                             tests/host/den_test.h
 	@mkdir -p $(MODEL_BUILD)
 	$(CC) $(MODEL_HOST_CFLAGS) $(MODEL_HOST_INCLUDES) $(filter %.c,$^) -o $@
 
@@ -101,7 +134,7 @@ MODEL_DEVICE_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
                        -fno-stack-protector -fno-unwind-tables \
                        -fno-asynchronous-unwind-tables \
                        -fwrapv -fno-strict-aliasing \
-                       $(MODEL_ARCH) -I$(MODEL_DIR)
+                       $(MODEL_ARCH) -I$(MODEL_DIR) -I$(MODEL_INDEX_DIR)
 
 MODEL_OBJS := $(patsubst %,$(MODEL_BUILD)/obj/%.o,$(MODEL_UNITS))
 
@@ -138,7 +171,7 @@ model-checks: $(MODEL_OBJS)
 	  echo "  ok $$(basename $$object)"; \
 	done
 
-$(MODEL_BUILD)/obj/%.o: $(MODEL_DIR)/%.c $(MODEL_HEADS)
+$(MODEL_BUILD)/obj/%.o: $(MODEL_DIR)/%.c $(MODEL_HEADS) $(MODEL_INDEX_HEADS)
 	@mkdir -p $(MODEL_BUILD)/obj
 	$(MODEL_CC) $(MODEL_DEVICE_CFLAGS) -c $< -o $@
 

@@ -1,0 +1,295 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef DEN_MODEL_LIBRARY_H
+#define DEN_MODEL_LIBRARY_H
+/*
+ * den_model_library.h — §12.2's layer 5 library: the index of §9.9, as the
+ * browse questions, answered as data and not as a screen.
+ *
+ * The module exists because of §12.2's "no layer is skipped": a screen may use
+ * layer 5 and layer 3 and nothing else, so it cannot include the index reader
+ * itself. Everything a screen needs to know about the collection — how many
+ * tracks, artists, albums and formats it holds; the artists and albums in the
+ * order §4.9 settled; one track's metadata; and the string tables — is asked
+ * here, and the library does the layer-4 reads.
+ *
+ * THE REFERENCE. §9.9 addresses a track by its record's byte offset in the
+ * index file ("the device's job is to find an offset and draw"), while the
+ * model speaks den_model_track.h's 64-bit opaque reference. The mapping is this
+ * module's, and it is one addition:
+ *
+ *     reference = record file offset + 1
+ *
+ * so a real reference is never zero and DEN_MODEL_TRACK_NONE keeps meaning "no
+ * track" (den_model_track.h's contract). Decoding checks the offset lies inside
+ * the records region, is 64 bytes aligned and names a record that exists; a
+ * reference from another index cannot be recognised, because the number carries
+ * no identity — when the index is replaced, the queue and the playing track are
+ * stale state and the caller discards them, not the library.
+ *
+ * THE LISTS. The library does not sort and does not compare names; §9.9 says
+ * the device must not, and the companion precomputes the orders. Which §4.9
+ * rule each list therefore rests on is named at each entry point:
+ *
+ *   - artists: DEN_INDEX_ORDER_ARTIST, whose companion-side rule is §4.9's
+ *     "Artists are sorted by their display name, not by surname", with leading
+ *     articles ignored for sorting. The library collapses equal artist ids into
+ *     one entry; the writer's order keeps one artist's tracks contiguous.
+ *   - albums: DEN_INDEX_ORDER_ALBUM, whose companion-side rule is §4.9's
+ *     "Albums by artist, then by release year", with multi-disc albums one
+ *     album and compilations under Various Artists. Both foldings are the
+ *     writer's: one album id is one album, so collapsing equal album ids is the
+ *     multi-disc rule, and the artist/year order is the array being walked.
+ *   - tracks at an order position: all four precomputed orders are exposed,
+ *     because the album screen's tracks are a run of the album order; the
+ *     title and path orders are the other two the writer built, and a caller
+ *     that needs a track list at that grain should not have to reach past
+ *     layer 5 for it.
+ *
+ * COUNTS. The index header carries the track count and nothing about artists,
+ * albums or formats, so opening the library reads every record twice — once in
+ * artist order, once in album order — and keeps three counts and one count per
+ * format. That is the library's open cost, not the index's: den_index_open
+ * still reads only the header and the anchors (§12.13). The library is opened
+ * when browsing starts, not at boot.
+ *
+ * MEMORY. None is allocated (§12.10). The caller owns the struct and the page
+ * cache's pages and tags; the library borrows both for the life of the struct.
+ * Nothing here is global, and nothing persists (§6.8's state log is not this
+ * module's).
+ *
+ * Every refused read leaves its output untouched. A text accessor checks the
+ * string's length through the cache before it writes a byte, so a buffer that
+ * is too small is refused rather than half filled. A refused `next` leaves the
+ * entry alone; the view may have advanced to the record that was being read,
+ * and `begin` restarts it.
+ *
+ * Every claim against this module is *tested*, never *run* (§14.5).
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "den_index.h"
+#include "den_model_track.h"
+
+/*
+ * The byte-range seam of §12.17, as this layer sees it: the same shape as
+ * den_index_read_fn, so the caller's storage glue is one function and not two.
+ */
+typedef int (*den_model_library_read_fn)(void *context, uint64_t offset,
+                                         void *buffer, size_t length);
+
+/* The format vocabulary of den_index.h, as an array bound: 0..6. A format byte
+ * outside it is not counted anywhere, so the format counts can sum to less than
+ * the track count; the field is the writer's, and this module does not pretend
+ * a byte is a kind it knows. */
+#define DEN_MODEL_LIBRARY_FORMAT_COUNT (DEN_INDEX_FORMAT_AAC + 1u)
+
+/* The kinds the library holds. TRACKS has no grouped list — an album's tracks
+ * are a run of the album order — so begin accepts ARTISTS and ALBUMS only. */
+typedef uint8_t den_model_library_kind;
+enum
+{
+    DEN_MODEL_LIBRARY_TRACKS = 0,
+    DEN_MODEL_LIBRARY_ARTISTS = 1,
+    DEN_MODEL_LIBRARY_ALBUMS = 2
+};
+
+/* The four precomputed orders of §9.9, named as the model's vocabulary. The
+ * values are the model's own; the .c maps them to DEN_INDEX_ORDER_*. */
+typedef uint8_t den_model_library_order;
+enum
+{
+    DEN_MODEL_LIBRARY_ORDER_ARTIST = 0,
+    DEN_MODEL_LIBRARY_ORDER_ALBUM = 1,
+    DEN_MODEL_LIBRARY_ORDER_TITLE = 2,
+    DEN_MODEL_LIBRARY_ORDER_PATH = 3
+};
+
+/*
+ * The library's refusals. The index's own DEN_INDEX_ERR_* are translated to the
+ * three INDEX_* names below so a caller can act on the class; the exact index
+ * error is kept by den_model_library_index_error() for the reason screen
+ * (§8.5: the reason is recorded).
+ */
+enum den_model_library_error
+{
+    DEN_MODEL_LIBRARY_OK = 0,
+    DEN_MODEL_LIBRARY_ERR_ARGUMENT = -1,      /* null, or a bad kind/order */
+    DEN_MODEL_LIBRARY_ERR_INDEX_OPEN = -2,    /* the index refused to open */
+    DEN_MODEL_LIBRARY_ERR_INDEX_READ = -3,    /* a read after open failed */
+    DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT = -4,  /* a record/order disagreed */
+    DEN_MODEL_LIBRARY_ERR_NO_TRACK = -5,      /* 0, or not this index's record */
+    DEN_MODEL_LIBRARY_ERR_RANGE = -6,         /* a position past the list */
+    DEN_MODEL_LIBRARY_ERR_BUFFER = -7         /* the text does not fit */
+};
+
+/* How much of each kind the index holds. `tracks` is the header's record count;
+ * `artists` and `albums` are the runs of equal artist_id / album_id in their
+ * precomputed orders; `formats[i]` is the number of records whose format byte
+ * is i. */
+struct den_model_library_counts
+{
+    uint32_t tracks;
+    uint32_t artists;
+    uint32_t albums;
+    uint32_t formats[DEN_MODEL_LIBRARY_FORMAT_COUNT];
+};
+
+/* One track's metadata, as the model names it. `number` is the track tag from
+ * the file, not the opaque reference; `album_id` and `artist_id` are the
+ * grouping keys the lists above are built from. */
+struct den_model_library_track_info
+{
+    uint64_t content_hash;
+    uint32_t length_bytes;
+    uint32_t duration_ms;
+    uint16_t number;
+    uint16_t disc;
+    uint16_t year;
+    uint8_t format;
+    uint8_t bitrate;
+    uint8_t flags;
+    uint32_t album_id;
+    uint32_t artist_id;
+};
+
+/* One entry of a grouped list: one artist or one album, the run of records it
+ * owns in its order, and the run's first track as a reference. `first` is the
+ * run's first position in that order, so the album screen can walk exactly
+ * `tracks` positions of DEN_MODEL_LIBRARY_ORDER_ALBUM from it. */
+struct den_model_library_entry
+{
+    uint32_t id;           /* artist_id or album_id */
+    uint32_t tracks;       /* records in the run */
+    uint32_t first;        /* the run's first order position */
+    den_model_track track; /* the run's first record, by reference */
+};
+
+/*
+ * A caller-owned cursor over one grouped list. Treat it as opaque: begin fills
+ * it, next advances it, and editing it is how a caller asks for a refusal.
+ */
+struct den_model_library_view
+{
+    uint32_t order;   /* DEN_INDEX_ORDER_ARTIST or _ALBUM */
+    uint32_t position;/* next order position to read */
+    uint32_t index;   /* entries handed out so far */
+    uint8_t kind;     /* ARTISTS or ALBUMS; 0 while unset */
+};
+
+/*
+ * The library. The struct embeds the index reader's state so the caller owns
+ * one object; the cache it points at is the caller's storage, not this
+ * module's. A struct whose open was refused must not be queried — call open
+ * again.
+ */
+struct den_model_library
+{
+    struct den_index index;
+    struct den_index_cache *cache;
+    struct den_model_library_counts counts;
+    int index_error;
+};
+
+/*
+ * Open the index behind `library` and build the counts. `read`, `context` and
+ * `length` are the index's seam; `cache` must have been initialised by
+ * den_index_cache_init with its own storage.
+ *
+ * Reads the header and the anchors through the bypass, then every record twice,
+ * as the note above says. Returns DEN_MODEL_LIBRARY_OK, or
+ * DEN_MODEL_LIBRARY_ERR_ARGUMENT for a null or uninitialised argument, or
+ * DEN_MODEL_LIBRARY_ERR_INDEX_OPEN / _READ / _FORMAT when the index refuses.
+ * The counts are written only on success, so a refused open leaves them as they
+ * were.
+ */
+int den_model_library_open(struct den_model_library *library,
+                           den_model_library_read_fn read, void *context,
+                           uint64_t length, struct den_index_cache *cache);
+
+/* The counts built at open. Refused with ARGUMENT when either pointer is null;
+ * `counts` is untouched then. */
+int den_model_library_counts(const struct den_model_library *library,
+                             struct den_model_library_counts *counts);
+
+/* The DEN_INDEX_ERR_* behind the last INDEX_* refusal, or DEN_INDEX_OK when
+ * there has been none. Lets the error screen tell "not a DenPod index" from an
+ * I/O failure without the library inventing a second vocabulary. */
+int den_model_library_index_error(const struct den_model_library *library);
+
+/*
+ * One track's metadata by reference. Refused with ARGUMENT, NO_TRACK (the
+ * reference is 0 or does not decode to a record of this index), INDEX_READ or
+ * INDEX_FORMAT; `info` is untouched on every refusal.
+ */
+int den_model_library_track(struct den_model_library *library,
+                            den_model_track track,
+                            struct den_model_library_track_info *info);
+
+/*
+ * The four text fields of one track, by reference. `capacity` includes the
+ * terminator. Refused with ARGUMENT (null, or zero capacity), NO_TRACK,
+ * BUFFER when the string is longer than the buffer, or INDEX_READ /
+ * INDEX_FORMAT; the buffer is untouched on every refusal, because the length is
+ * checked before the text is written.
+ */
+int den_model_library_path(struct den_model_library *library,
+                           den_model_track track, char *buffer,
+                           size_t capacity);
+int den_model_library_title(struct den_model_library *library,
+                            den_model_track track, char *buffer,
+                            size_t capacity);
+int den_model_library_artist_name(struct den_model_library *library,
+                                  den_model_track track, char *buffer,
+                                  size_t capacity);
+int den_model_library_album_name(struct den_model_library *library,
+                                 den_model_track track, char *buffer,
+                                 size_t capacity);
+
+/*
+ * The mapping in both directions. `number` is the record's position in file
+ * order (the index reader's `number`), not a position in any sort order.
+ * reference refuses ARGUMENT on a null pointer and RANGE when `number` is past
+ * the record count. number refuses ARGUMENT on a null pointer and NO_TRACK when
+ * the reference is 0 or does not decode to a record of this index. Both leave
+ * the output untouched when they refuse.
+ */
+int den_model_library_reference(const struct den_model_library *library,
+                                uint32_t number, den_model_track *track);
+int den_model_library_number(const struct den_model_library *library,
+                             den_model_track track, uint32_t *number);
+
+/*
+ * The track at `position` of one precomputed order, as a reference. This is the
+ * granularity behind the grouped lists: the album screen's tracks are
+ * `entry.first` + 0 .. `entry.tracks` - 1 of the album order. Refused with
+ * ARGUMENT for an order outside the four, RANGE for a position past the
+ * records, or INDEX_READ / INDEX_FORMAT; `track` is untouched then.
+ */
+int den_model_library_order_track(struct den_model_library *library,
+                                  den_model_library_order order,
+                                  uint32_t position, den_model_track *track);
+
+/*
+ * Begin one grouped list: ARTISTS (the display-name order) or ALBUMS (the
+ * artist-then-release-year order). Refused with ARGUMENT for any other kind or
+ * a null pointer; `view` is untouched then.
+ */
+int den_model_library_begin(struct den_model_library *library,
+                            den_model_library_kind kind,
+                            struct den_model_library_view *view);
+
+/*
+ * The next entry of the list begun in `view`. Returns 1 and fills `entry`, 0 at
+ * the end of the list, or a negative refusal: ARGUMENT for a null pointer or a
+ * view that did not come from begin, RANGE for a view whose position is past
+ * the records, or INDEX_READ / INDEX_FORMAT. `entry` is untouched on 0 and on
+ * every refusal; a refused call may leave `view` at the record it was reading,
+ * and begin restarts it.
+ */
+int den_model_library_next(struct den_model_library *library,
+                           struct den_model_library_view *view,
+                           struct den_model_library_entry *entry);
+
+#endif /* DEN_MODEL_LIBRARY_H */

@@ -1,0 +1,555 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * den_model_library.c — §12.2's library over the index of §9.9.
+ *
+ * What this file adds to the index reader is one decision and three walks:
+ *
+ *  - the reference encoding (record file offset + 1, so 0 stays "no track"),
+ *  - the counts, built at open by walking the artist order and the album order
+ *    once each, because the format carries no artist, album or format count,
+ *  - and the grouped lists, which collapse a run of equal ids in an order into
+ *    one entry. The library never compares two names and never sorts: §9.9
+ *    says the companion has already done that, and the order array is the
+ *    answer.
+ *
+ * No floating point, no divide, no allocation, no recursion, no state outside
+ * the caller's struct (§12.10, §13). The only arithmetic that could become a
+ * divide is the reference decode, and DEN_INDEX_RECORD_BYTES is fixed at 64 by
+ * the assertion below, so it is a shift.
+ */
+#include "den_model_library.h"
+
+#include "den_index_cache.h"
+
+/*
+ * The reference decode shifts the delta by 6 and masks with 63. Both are only
+ * the record size while the format's record is 64 bytes; if that ever changes,
+ * this line refuses to compile and the mapping is reconsidered instead of
+ * silently decoding another index's records.
+ */
+typedef char den_model_library_record_bytes_must_be_64[
+    (DEN_INDEX_RECORD_BYTES == 64u) ? 1 : -1];
+
+/* Which text field a text accessor wants. Internal: the four public functions
+ * differ only here. */
+enum den_model_library_text
+{
+    DEN_MODEL_LIBRARY_TEXT_PATH = 0,
+    DEN_MODEL_LIBRARY_TEXT_TITLE = 1,
+    DEN_MODEL_LIBRARY_TEXT_ARTIST = 2,
+    DEN_MODEL_LIBRARY_TEXT_ALBUM = 3
+};
+
+/*
+ * Translate one index refusal into the library's class name, keeping the raw
+ * code for den_model_library_index_error(). A caller that asked a question of
+ * the reader gets the reader's why; a caller that asked a question of this
+ * module gets one of the library's own names.
+ */
+static int library_error(struct den_model_library *library, int error)
+{
+    library->index_error = error;
+
+    switch (error)
+    {
+    case DEN_INDEX_ERR_ARGUMENT:
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    case DEN_INDEX_ERR_IO:
+        return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
+    case DEN_INDEX_ERR_BUFFER:
+        return DEN_MODEL_LIBRARY_ERR_BUFFER;
+    default:
+        return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
+    }
+}
+
+/*
+ * The run one entry owns in `kind`'s order begins with `record`. Artists group
+ * by artist_id, albums by album_id; §9.9's writer keeps a group contiguous.
+ */
+static uint32_t entry_id(const struct den_index_record *record,
+                         den_model_library_kind kind)
+{
+    if (kind == DEN_MODEL_LIBRARY_ARTISTS)
+        return record->artist_id;
+    return record->album_id;
+}
+
+static unsigned int kind_order(den_model_library_kind kind)
+{
+    if (kind == DEN_MODEL_LIBRARY_ARTISTS)
+        return DEN_INDEX_ORDER_ARTIST;
+    return DEN_INDEX_ORDER_ALBUM;
+}
+
+static unsigned int index_order(den_model_library_order order)
+{
+    switch (order)
+    {
+    case DEN_MODEL_LIBRARY_ORDER_ARTIST:
+        return DEN_INDEX_ORDER_ARTIST;
+    case DEN_MODEL_LIBRARY_ORDER_ALBUM:
+        return DEN_INDEX_ORDER_ALBUM;
+    case DEN_MODEL_LIBRARY_ORDER_TITLE:
+        return DEN_INDEX_ORDER_TITLE;
+    default:
+        return DEN_INDEX_ORDER_PATH;
+    }
+}
+
+/*
+ * Reference `number` of this index. The caller has already checked `number`
+ * against the header's record count; the + 1 is what keeps 0 free. The offset
+ * cannot wrap: den_index_open checked that the records region is inside the
+ * file, so the last record's offset is at least 64 bytes below the top of a
+ * uint64_t.
+ */
+static den_model_track reference_for(const struct den_model_library *library,
+                                     uint32_t number)
+{
+    return (den_model_track)(library->index.header.records_offset +
+                             (uint64_t)number * DEN_INDEX_RECORD_BYTES + 1u);
+}
+
+/*
+ * The record number behind a reference, or NO_TRACK. The checks are the
+ * encoding read backwards: not 0, inside the records region, 64-byte aligned,
+ * and before the end of the records. A stale reference from another index can
+ * pass all four and name a different track; the number carries no identity, and
+ * that is the caller's state to discard when the index changes.
+ */
+static int number_for_ref(const struct den_model_library *library,
+                          den_model_track track, uint32_t *number)
+{
+    uint64_t offset;
+    uint64_t delta;
+    uint64_t base;
+
+    if (track == DEN_MODEL_TRACK_NONE)
+        return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
+
+    offset = (uint64_t)track - 1u;
+    base = library->index.header.records_offset;
+    if (offset < base)
+        return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
+
+    delta = offset - base;
+    if ((delta & (uint64_t)(DEN_INDEX_RECORD_BYTES - 1u)) != 0u)
+        return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
+    delta >>= 6; /* the assertion at the top pins the record to 2^6 bytes */
+
+    if (delta >= (uint64_t)library->index.header.records)
+        return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
+
+    *number = (uint32_t)delta;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
+ * The record at `position` of `order`, with its file-order number when the
+ * caller wants it. One place for the two reader calls, so every walk below has
+ * the same error mapping.
+ */
+static int read_position(struct den_model_library *library, unsigned int order,
+                         uint32_t position, uint32_t *number,
+                         struct den_index_record *record)
+{
+    uint32_t found = 0;
+    int rc;
+
+    rc = den_index_order_position(&library->index, library->cache, order,
+                                  position, &found);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    rc = den_index_record(&library->index, library->cache, found, record);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    if (number != NULL)
+        *number = found;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
+ * The counts: the header's record count, the runs of each grouping id in its
+ * order, and one tally per format byte. Both walks read every record, which is
+ * the open cost the header documents. The format tally rides the artist walk
+ * because that walk already sees every record and §9.9 guarantees its order is
+ * a permutation of them.
+ */
+static int count_kinds(struct den_model_library *library,
+                       struct den_model_library_counts *counts)
+{
+    struct den_index_record record;
+    uint32_t records = library->index.header.records;
+    uint32_t position;
+    uint32_t previous = 0;
+    uint32_t groups = 0;
+    unsigned int format;
+    int have = 0;
+    int rc;
+
+    counts->tracks = records;
+    for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
+        counts->formats[format] = 0;
+
+    for (position = 0; position < records; ++position)
+    {
+        rc = read_position(library, DEN_INDEX_ORDER_ARTIST, position, NULL,
+                           &record);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+
+        if (!have || record.artist_id != previous)
+        {
+            ++groups;
+            previous = record.artist_id;
+            have = 1;
+        }
+        if (record.format < DEN_MODEL_LIBRARY_FORMAT_COUNT)
+            ++counts->formats[record.format];
+    }
+    counts->artists = groups;
+
+    groups = 0;
+    previous = 0;
+    have = 0;
+    for (position = 0; position < records; ++position)
+    {
+        rc = read_position(library, DEN_INDEX_ORDER_ALBUM, position, NULL,
+                           &record);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+
+        if (!have || record.album_id != previous)
+        {
+            ++groups;
+            previous = record.album_id;
+            have = 1;
+        }
+    }
+    counts->albums = groups;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_open(struct den_model_library *library,
+                           den_model_library_read_fn read, void *context,
+                           uint64_t length, struct den_index_cache *cache)
+{
+    struct den_model_library_counts counts;
+    int rc;
+
+    if (library == NULL || read == NULL || cache == NULL || cache->pages == NULL ||
+        cache->tags == NULL || cache->slots == 0u)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    library->cache = cache;
+    library->index_error = DEN_INDEX_OK;
+
+    rc = den_index_open(&library->index, read, context, length);
+    if (rc != DEN_INDEX_OK)
+    {
+        library->index_error = rc;
+        return DEN_MODEL_LIBRARY_ERR_INDEX_OPEN;
+    }
+
+    rc = count_kinds(library, &counts);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    library->counts = counts;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_counts(const struct den_model_library *library,
+                             struct den_model_library_counts *counts)
+{
+    if (library == NULL || counts == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    *counts = library->counts;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_index_error(const struct den_model_library *library)
+{
+    if (library == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    return library->index_error;
+}
+
+int den_model_library_track(struct den_model_library *library,
+                            den_model_track track,
+                            struct den_model_library_track_info *info)
+{
+    struct den_index_record record;
+    uint32_t number = 0;
+    int rc;
+
+    if (library == NULL || info == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    rc = number_for_ref(library, track, &number);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    rc = den_index_record(&library->index, library->cache, number, &record);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    info->content_hash = record.content_hash;
+    info->length_bytes = record.length_bytes;
+    info->duration_ms = record.duration_ms;
+    info->number = record.track;
+    info->disc = record.disc;
+    info->year = record.year;
+    info->format = record.format;
+    info->bitrate = record.bitrate;
+    info->flags = record.flags;
+    info->album_id = record.album_id;
+    info->artist_id = record.artist_id;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
+ * The length of the string at `offset`, without writing one: the same byte walk
+ * den_index_text does, but counting. A text accessor uses it to refuse a buffer
+ * that is too small before the caller's bytes are touched; it is not a second
+ * text reader, because den_index_text still does the decoding afterwards.
+ */
+static int text_length(struct den_index *index, struct den_index_cache *cache,
+                       uint32_t offset, size_t *length)
+{
+    uint64_t limit;
+    uint64_t base;
+    size_t used = 0;
+
+    if ((uint64_t)offset >= index->header.text_bytes)
+        return DEN_INDEX_ERR_RANGE;
+
+    base = index->header.text_offset + offset;
+    limit = index->header.text_bytes - offset;
+
+    while ((uint64_t)used < limit)
+    {
+        uint8_t byte = 0;
+        int rc = den_index_cache_read(cache, index, base + used, &byte, 1);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if (byte == 0)
+        {
+            *length = used;
+            return DEN_INDEX_OK;
+        }
+        ++used;
+    }
+    return DEN_INDEX_ERR_HEADER;
+}
+
+static int text_for(struct den_model_library *library, den_model_track track,
+                    unsigned int which, char *buffer, size_t capacity)
+{
+    struct den_index_record record;
+    uint32_t number = 0;
+    uint32_t offset;
+    size_t length = 0;
+    int rc;
+
+    if (library == NULL || buffer == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (capacity == 0u)
+        return DEN_MODEL_LIBRARY_ERR_BUFFER;
+
+    rc = number_for_ref(library, track, &number);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    rc = den_index_record(&library->index, library->cache, number, &record);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    switch (which)
+    {
+    case DEN_MODEL_LIBRARY_TEXT_PATH:
+        offset = record.path_offset;
+        break;
+    case DEN_MODEL_LIBRARY_TEXT_TITLE:
+        offset = record.title_offset;
+        break;
+    case DEN_MODEL_LIBRARY_TEXT_ARTIST:
+        offset = record.artist_offset;
+        break;
+    default:
+        offset = record.album_offset;
+        break;
+    }
+
+    rc = text_length(&library->index, library->cache, offset, &length);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+    if ((uint64_t)length + 1u > (uint64_t)capacity)
+        return DEN_MODEL_LIBRARY_ERR_BUFFER;
+
+    rc = den_index_text(&library->index, library->cache, offset, buffer,
+                        capacity);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_path(struct den_model_library *library,
+                           den_model_track track, char *buffer,
+                           size_t capacity)
+{
+    return text_for(library, track, DEN_MODEL_LIBRARY_TEXT_PATH, buffer,
+                    capacity);
+}
+
+int den_model_library_title(struct den_model_library *library,
+                            den_model_track track, char *buffer,
+                            size_t capacity)
+{
+    return text_for(library, track, DEN_MODEL_LIBRARY_TEXT_TITLE, buffer,
+                    capacity);
+}
+
+int den_model_library_artist_name(struct den_model_library *library,
+                                  den_model_track track, char *buffer,
+                                  size_t capacity)
+{
+    return text_for(library, track, DEN_MODEL_LIBRARY_TEXT_ARTIST, buffer,
+                    capacity);
+}
+
+int den_model_library_album_name(struct den_model_library *library,
+                                 den_model_track track, char *buffer,
+                                 size_t capacity)
+{
+    return text_for(library, track, DEN_MODEL_LIBRARY_TEXT_ALBUM, buffer,
+                    capacity);
+}
+
+int den_model_library_reference(const struct den_model_library *library,
+                                uint32_t number, den_model_track *track)
+{
+    if (library == NULL || track == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (number >= library->index.header.records)
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+    *track = reference_for(library, number);
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_number(const struct den_model_library *library,
+                             den_model_track track, uint32_t *number)
+{
+    uint32_t found = 0;
+    int rc;
+
+    if (library == NULL || number == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    rc = number_for_ref(library, track, &found);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    *number = found;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_order_track(struct den_model_library *library,
+                                  den_model_library_order order,
+                                  uint32_t position, den_model_track *track)
+{
+    uint32_t number = 0;
+    int rc;
+
+    if (library == NULL || track == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (order > DEN_MODEL_LIBRARY_ORDER_PATH)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (position >= library->index.header.records)
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+    rc = den_index_order_position(&library->index, library->cache,
+                                  index_order(order), position, &number);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    *track = reference_for(library, number);
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_begin(struct den_model_library *library,
+                            den_model_library_kind kind,
+                            struct den_model_library_view *view)
+{
+    if (library == NULL || view == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (kind != DEN_MODEL_LIBRARY_ARTISTS && kind != DEN_MODEL_LIBRARY_ALBUMS)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    view->kind = kind;
+    view->order = (uint32_t)kind_order(kind);
+    view->position = 0;
+    view->index = 0;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+int den_model_library_next(struct den_model_library *library,
+                           struct den_model_library_view *view,
+                           struct den_model_library_entry *entry)
+{
+    struct den_index_record record;
+    uint32_t records;
+    uint32_t first_position;
+    uint32_t number = 0;
+    uint32_t id;
+    uint32_t count;
+    den_model_track first;
+    int rc;
+
+    if (library == NULL || view == NULL || entry == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (view->kind != DEN_MODEL_LIBRARY_ARTISTS &&
+        view->kind != DEN_MODEL_LIBRARY_ALBUMS)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (view->order != (uint32_t)kind_order(view->kind))
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    records = library->index.header.records;
+    if (view->position > records)
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+    if (view->position == records)
+        return 0;
+
+    first_position = view->position;
+    rc = read_position(library, view->order, first_position, &number, &record);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    id = entry_id(&record, view->kind);
+    first = reference_for(library, number);
+    count = 1;
+    view->position = first_position + 1u;
+
+    while (view->position < records)
+    {
+        rc = read_position(library, view->order, view->position, NULL, &record);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+        if (entry_id(&record, view->kind) != id)
+            break;
+        ++count;
+        ++view->position;
+    }
+
+    entry->id = id;
+    entry->tracks = count;
+    entry->first = first_position;
+    entry->track = first;
+    ++view->index;
+    return 1;
+}
