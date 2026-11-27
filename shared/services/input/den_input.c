@@ -114,32 +114,32 @@ static uint32_t scale_for(uint32_t window_ticks)
     return scale;
 }
 
-den_status_t den_input_init(den_input *in, den_wheel_read_fn read)
+den_err den_input_init(den_input *in, den_wheel_read_fn read)
 {
     if ((in == 0) || (read == 0))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (den_wheel_init(&in->wheel, read) != DEN_OK)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     burst_reset(in);
     return DEN_OK;
 }
 
-den_status_t den_input_poll(den_input *in, den_input_event *out)
+den_err den_input_poll(den_input *in, den_input_event *out)
 {
     den_wheel_event raw;
     den_time_t at;
 
     if ((in == 0) || (out == 0))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (in->wheel.read == 0)
     {
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
 
     at = den_time_now();
@@ -152,7 +152,7 @@ den_status_t den_input_poll(den_input *in, den_input_event *out)
     {
         /* Cannot happen while this module owns the wheel; kept so a wheel
          * re-embedded elsewhere cannot fail silently. */
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
 
     out->hold = raw.hold;

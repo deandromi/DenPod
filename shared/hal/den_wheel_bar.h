@@ -22,7 +22,7 @@
 
 #include <stdint.h>
 
-#include "den_status.h"
+#include "den_err.h"
 
 typedef struct
 {
@@ -42,20 +42,20 @@ typedef struct
 } den_wheel_bar;
 
 /* The band is the middle of the canvas unless den_wheel_bar_band() says
- * otherwise. DEN_ERR_INVALID for a NULL canvas, a zero size, or a stride
+ * otherwise. DEN_ERR_ARGUMENT for a NULL canvas, a zero size, or a stride
  * narrower than the width. */
-den_status_t den_wheel_bar_init(den_wheel_bar *bar, uint16_t *canvas,
-                                uint16_t width, uint16_t height,
-                                uint16_t stride, uint16_t ink, uint16_t paper);
+den_err den_wheel_bar_init(den_wheel_bar *bar, uint16_t *canvas,
+                           uint16_t width, uint16_t height,
+                           uint16_t stride, uint16_t ink, uint16_t paper);
 
-/* Places the bar in a horizontal band. DEN_ERR_INVALID when the band does not
+/* Places the bar in a horizontal band. DEN_ERR_ARGUMENT when the band does not
  * fit inside the canvas. */
-den_status_t den_wheel_bar_band(den_wheel_bar *bar, uint16_t row0, uint16_t rows);
+den_err den_wheel_bar_band(den_wheel_bar *bar, uint16_t row0, uint16_t rows);
 
 /* Redraws only the columns that changed. A delta that grows by one paints one
  * column, which is the property a suite checks: "one pixel per event" is not a
- * description, it is an assertion. Returns DEN_ERR_NOT_READY before init. */
-den_status_t den_wheel_bar_update(den_wheel_bar *bar, int32_t delta);
+ * description, it is an assertion. Returns DEN_ERR_STATE before init. */
+den_err den_wheel_bar_update(den_wheel_bar *bar, int32_t delta);
 
 uint32_t den_wheel_bar_columns(const den_wheel_bar *bar);
 uint32_t den_wheel_bar_updates(const den_wheel_bar *bar);

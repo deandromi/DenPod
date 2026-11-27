@@ -16,33 +16,30 @@
  * does not decide when to sleep — there is no idle path to decide with, and
  * §10.6's third budget needs a device.
  *
- * **The include order below is load-bearing, and it is a defect in the tree
- * rather than a decision here.** den_err.h spells DEN_OK as an enumerator and
- * den_status.h spells it as a macro; a translation unit that sees the macro
- * first cannot parse the enumeration (the macro rewrites `DEN_OK = 0` into
- * `0u = 0`), and den_error.h's DEN_OK cannot share a unit with den_err.h's at
- * all — two enumerators of one name. The firmware is the first program to link
- * a layer-3 service with the layer-1 scheduler, so it is the first unit to see
- * both. The err-flavoured headers therefore come first and the status-flavoured
- * ones after, which is the one order that compiles. Reported to the integrator:
- * §12.15 says there is one error enumeration and there are three.
+ * **The include order below is a reading order, not a compile requirement.**
+ * §12.15's one error vocabulary is shared/core/den_err.h, and every header
+ * below includes it: the program's own gap list first, then the panel, then the
+ * core that orders and slices the loop. Until 2026-11-28 the tree held three
+ * mutually exclusive definitions of DEN_OK, and the firmware — the first unit
+ * to include a layer-3 service and the layer-1 scheduler together — was the
+ * first that could not compile without choosing an order. That defect is gone.
  */
 #ifndef DEN_APP_H_INCLUDED
 #define DEN_APP_H_INCLUDED
 
 #include <stdint.h>
 
-#include "den_gaps.h" /* <stdint.h> only: safe on either side of the split */
+#include "den_gaps.h" /* <stdint.h> only */
 
-/* --- err-flavoured first: see the note above ----------------------------- */
+/* --- the panel and the HAL it drives ------------------------------------- */
 #include "den_backlight.h"
 #include "den_bringup.h"
 #include "den_lcd.h"
 
-/* --- then the status-flavoured ones -------------------------------------- */
+/* --- then core: the order, the loop, the clock --------------------------- */
 #include "den_sched.h"
 #include "den_startup.h"
-#include "den_status.h"
+#include "den_err.h"
 #include "den_time.h"
 #include "den_watchdog.h"
 
@@ -112,24 +109,24 @@ struct den_app
  * that in one place is what lets the suite drive the refusal path a board with
  * no panel table would take.
  *
- * Errors: DEN_ERR_INVALID (a NULL app, or a table that rejected its step),
+ * Errors: DEN_ERR_ARGUMENT (a NULL app, or a table that rejected its step),
  * DEN_ERR_FULL (a table with no room — not reachable with one step, and mapped
  * rather than assumed), and any table's other status. */
-den_status_t den_app_init(den_app *app, const den_lcd_panel *panel,
-                          den_backlight *light);
+den_err den_app_init(den_app *app, const den_lcd_panel *panel,
+                     den_backlight *light);
 
 /* The body of §12.11's loop, once per poll.
  *
  * Before §10.8's order has finished this advances the sequence a group at a
- * time and returns DEN_BUSY; the pass that finishes it paints the display
+ * time and returns DEN_ERR_BUSY; the pass that finishes it paints the display
  * service's own self-test page — a pattern, not a screen (§3.2) — and returns
  * DEN_OK. From then on each call is one den_sched pass, and the display
  * participant does at most one flush step, so a band is the unit at which the
  * loop yields.
  *
- * Errors: DEN_ERR_INVALID for a NULL app, DEN_ERR_TIMEOUT once the sequence has
+ * Errors: DEN_ERR_ARGUMENT for a NULL app, DEN_ERR_TIMEOUT once the sequence has
  * refused (§10.9: reaching a limit is a refusal, and it is sticky — the caller
  * decides whether to reset, and this module has no reset path). */
-den_status_t den_app_poll(den_app *app);
+den_err den_app_poll(den_app *app);
 
 #endif /* DEN_APP_H_INCLUDED */

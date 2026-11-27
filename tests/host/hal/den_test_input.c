@@ -390,15 +390,15 @@ static void test_errors(void)
 {
     den_input zero;
 
-    DEN_CHECK_EQ(den_input_init(0, den_fake_wheel_read), DEN_ERR_INVALID);
-    DEN_CHECK_EQ(den_input_init(&zero, 0), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_input_init(0, den_fake_wheel_read), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_input_init(&zero, 0), DEN_ERR_ARGUMENT);
     setup();
-    DEN_CHECK_EQ(den_input_poll(0, &s_event), DEN_ERR_INVALID);
-    DEN_CHECK_EQ(den_input_poll(&s_input, 0), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_input_poll(0, &s_event), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_input_poll(&s_input, 0), DEN_ERR_ARGUMENT);
 
     /* a service that was never given a reader refuses rather than crashing */
     zero.wheel.read = 0;
-    DEN_CHECK_EQ(den_input_poll(&zero, &s_event), DEN_ERR_NOT_READY);
+    DEN_CHECK_EQ(den_input_poll(&zero, &s_event), DEN_ERR_STATE);
     DEN_CHECK_EQ(den_input_window_rows(0), 0u);
 }
 

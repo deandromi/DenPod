@@ -38,11 +38,12 @@ static void app_enter_loop(den_app *app)
  * on the way in and on the way out, not during (§10.9). The first sliced work
  * this image owns is the flush in the loop below.
  *
- * A failure is reported as DEN_ERR_NOT_READY because that is the whole truth
- * den_startup needs — the step did not complete — and the specific reason is
- * kept in panel_error, where the report can name it. It is not an inspection of
- * the display service's code: it is the den_err that call returned. */
-static den_status_t panel_step(den_startup_step *self, den_time_t deadline)
+ * A failure is reported as DEN_ERR_STATE — the panel is not in the state the
+ * sequence needs — because that is the whole truth den_startup needs: the step
+ * did not complete. The specific reason is kept in panel_error, where the report
+ * can name it. It is not an inspection of the display service's code: it is the
+ * den_err that call returned. */
+static den_err panel_step(den_startup_step *self, den_time_t deadline)
 {
     den_app_panel *panel = (den_app_panel *)self;
     den_app *app = panel->app;
@@ -53,14 +54,14 @@ static den_status_t panel_step(den_startup_step *self, den_time_t deadline)
     if (app->panel_table == NULL)
     {
         app->panel_error = (uint8_t)DEN_ERR_ARGUMENT;
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
 
     err = den_bringup_boot(&app->bringup, app->panel_table, app->light);
     if (err != DEN_OK)
     {
         app->panel_error = (uint8_t)err;
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
     return DEN_OK;
 }
@@ -128,14 +129,14 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
     }
 }
 
-den_status_t den_app_init(den_app *app, const den_lcd_panel *panel,
-                          den_backlight *light)
+den_err den_app_init(den_app *app, const den_lcd_panel *panel,
+                     den_backlight *light)
 {
-    den_status_t status;
+    den_err status;
 
     if (app == NULL)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
 
     app->panel_table = panel;
@@ -190,13 +191,13 @@ den_status_t den_app_init(den_app *app, const den_lcd_panel *panel,
     return den_sched_add(&app->sched, &app->display.part);
 }
 
-den_status_t den_app_poll(den_app *app)
+den_err den_app_poll(den_app *app)
 {
-    den_status_t status;
+    den_err status;
 
     if (app == NULL)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
 
     if (app->booted == 0u)
@@ -220,7 +221,7 @@ den_status_t den_app_poll(den_app *app)
             app_enter_loop(app);
             return DEN_OK;
         }
-        return DEN_BUSY;
+        return DEN_ERR_BUSY;
     }
 
     den_sched_pass(&app->sched);

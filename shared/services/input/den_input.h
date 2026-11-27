@@ -44,7 +44,7 @@
 
 #include <stdint.h>
 
-#include "den_status.h"
+#include "den_err.h"
 #include "den_time.h"
 #include "den_wheel.h"
 
@@ -133,13 +133,13 @@ typedef struct
 
 /* Installs the wheel's raw reader and zeroes the policy state. The clock must
  * already have a source, because both windows are measured on it.
- * DEN_ERR_INVALID for a NULL. */
-den_status_t den_input_init(den_input *in, den_wheel_read_fn read);
+ * DEN_ERR_ARGUMENT for a NULL. */
+den_err den_input_init(den_input *in, den_wheel_read_fn read);
 
 /* One pass: expires §6.2's floor, polls the wheel once, applies the curve,
- * and fills `out`. DEN_ERR_INVALID for a NULL, DEN_ERR_NOT_READY before
+ * and fills `out`. DEN_ERR_ARGUMENT for a NULL, DEN_ERR_STATE before
  * init. */
-den_status_t den_input_poll(den_input *in, den_input_event *out);
+den_err den_input_poll(den_input *in, den_input_event *out);
 
 /* The rows the last DEN_INPUT_WINDOW_US covered — the number behind the
  * ladder flag. A suite reads it, and a diagnostic may; the flag is what a

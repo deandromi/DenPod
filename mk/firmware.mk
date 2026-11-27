@@ -36,9 +36,9 @@ FW_BUILD := build/firmware
 # tests/host/fake/ are named one by one for a second reason — this list is the
 # firmware's dependency on other lanes, and it should be readable as one.
 FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c
-FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_DIR)/den_clock.c $(FW_SRC)
+FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
-FW_UNITS      := main den_clock den_app den_gaps
+FW_UNITS      := main den_app den_gaps
 
 FW_TESTS_C   := $(FW_TESTS)/test_app.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
@@ -48,8 +48,7 @@ FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 # it is the device body of den_hw.h, and the host links den_hw_host.c instead
 # (one header, two bodies, §12.17).
 FW_CORE_SRC    := shared/core/den_sched.c shared/core/den_startup.c \
-                  shared/core/den_watchdog.c shared/core/den_time.c \
-                  shared/core/den_status.c
+                  shared/core/den_watchdog.c shared/core/den_time.c
 FW_HAL_SRC     := shared/hal/den_lcd.c shared/hal/den_i2c.c \
                   shared/hal/den_pmu.c shared/hal/den_backlight.c
 FW_BOARD_SRC   := shared/board/6g/den_board_6g.c
@@ -199,7 +198,7 @@ firmware-checks: $(FW_OBJS) firmware-selftest
 	fi
 	@count=$$(grep -l 'den_timer\.h' $(FW_DEVICE_SRC) | wc -l | tr -d ' '); \
 	 test "$$count" = "1" || \
-	   { echo "  FAIL: den_timer.h is included by $$count firmware files; the seam is den_clock.c"; \
+	   { echo "  FAIL: den_timer.h is included by $$count firmware files; only main.c adopts the clock"; \
 	     exit 1; }
 	@echo "check  no allocator (§12.10)"
 	@bad=$$(grep -nE '$(FW_ALLOC_CALL)' $(FW_DEVICE_SRC) $(FW_HEADS) \

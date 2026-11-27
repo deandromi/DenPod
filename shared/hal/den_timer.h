@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#include "den_error.h"
+#include "den_err.h"
 
 /* The counter ticks once per microsecond. Anything that needs milliseconds
  * divides by DEN_US_PER_MS, which is a constant and therefore a multiply. */
@@ -28,12 +28,12 @@
 
 /* Bring up ECLK and start timer E.
  *
- * Returns DEN_OK, or DEN_ERR_IO if the clock gate did not read back or the
+ * Returns DEN_OK, or DEN_ERR_TIMEOUT if the clock gate did not read back or the
  * counter did not move within DEN_TIMER_SPIN_LIMIT reads — which on a device
  * means the clock tree is not in the state the donor documents, and guessing
  * further would be worse than stopping.
  */
-den_error den_timer_init(void);
+den_err den_timer_init(void);
 
 /* Microseconds since the counter started. Wraps at 2^32 µs, about 71.6
  * minutes; subtract two readings rather than comparing them.

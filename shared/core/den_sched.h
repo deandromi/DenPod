@@ -23,7 +23,7 @@
 
 #include <stdint.h>
 
-#include "den_status.h"
+#include "den_err.h"
 #include "den_time.h"
 #include "den_watchdog.h"
 
@@ -79,13 +79,13 @@ typedef struct
 
 /* `watchdog` may be NULL. `pass_deadline_us` of zero disables the pass check,
  * which is what a startup pass with a different budget uses. */
-den_status_t den_sched_init(den_sched *sched, den_watchdog *watchdog,
-                            uint32_t pass_deadline_us);
+den_err den_sched_init(den_sched *sched, den_watchdog *watchdog,
+                       uint32_t pass_deadline_us);
 
-/* Returns DEN_ERR_FULL when the table is full and DEN_ERR_INVALID for a
+/* Returns DEN_ERR_FULL when the table is full and DEN_ERR_ARGUMENT for a
  * participant with no step or no name. A participant with no name cannot be
  * reported, and a participant that cannot be reported is not schedulable. */
-den_status_t den_sched_add(den_sched *sched, den_sched_participant *part);
+den_err den_sched_add(den_sched *sched, den_sched_participant *part);
 
 /* One pass: every participant once, in registration order. Cheap enough to call
  * from the firmware's main loop and deterministic enough to unit test. */

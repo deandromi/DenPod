@@ -30,7 +30,7 @@
 
 #include <stdint.h>
 
-#include "den_status.h"
+#include "den_err.h"
 #include "den_time.h"
 
 #define DEN_STARTUP_MAX_STEPS  8u
@@ -48,12 +48,12 @@
 
 typedef struct den_startup_step den_startup_step;
 
-/* One step of §10.8. Returns DEN_OK when it has finished, DEN_BUSY while it has
+/* One step of §10.8. Returns DEN_OK when it has finished, DEN_ERR_BUSY while it has
  * work left (§12.12: a state machine that has not completed is not an error),
  * or any other status to fail immediately. `deadline` is the step's own limit
  * as an absolute time, so a step that needs several polls can stop itself
  * before the engine has to. */
-typedef den_status_t (*den_startup_step_fn)(den_startup_step *self, den_time_t deadline);
+typedef den_err (*den_startup_step_fn)(den_startup_step *self, den_time_t deadline);
 
 struct den_startup_step
 {
@@ -79,23 +79,23 @@ typedef struct
     uint32_t          polls;
 } den_startup;
 
-den_status_t den_startup_init(den_startup *startup);
+den_err den_startup_init(den_startup *startup);
 
 /* Steps must be added in non-decreasing group order, and a group number must be
  * below DEN_STARTUP_MAX_GROUPS. Adding a step to an earlier group after a later
- * one is DEN_ERR_INVALID: the order is the design, so it is checked rather than
+ * one is DEN_ERR_ARGUMENT: the order is the design, so it is checked rather than
  * agreed (§12.2's rule for the layer allow-list, applied here).
  *
- * Returns DEN_ERR_FULL when the table is full and DEN_ERR_INVALID for a step
+ * Returns DEN_ERR_FULL when the table is full and DEN_ERR_ARGUMENT for a step
  * with no name, no step function, or a group that goes backwards. */
-den_status_t den_startup_add(den_startup *startup, den_startup_step *step);
+den_err den_startup_add(den_startup *startup, den_startup_step *step);
 
 /* Advances every step of the current group that is still running. Returns
- * DEN_BUSY while it is running (which is not an error), DEN_OK when it has
+ * DEN_ERR_BUSY while it is running (which is not an error), DEN_OK when it has
  * finished — including a degrade, because a degrade is a finished sequence, not
  * a failed one — and DEN_ERR_TIMEOUT for a refusal. The caller reads
  * den_startup_outcome() to tell OK from DEGRADED. */
-den_status_t den_startup_poll(den_startup *startup, den_time_t now);
+den_err den_startup_poll(den_startup *startup, den_time_t now);
 
 uint8_t     den_startup_outcome(const den_startup *startup);
 int         den_startup_finished(const den_startup *startup);

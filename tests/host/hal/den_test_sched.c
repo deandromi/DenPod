@@ -184,7 +184,7 @@ static void test_table_limits(void)
     }
     DEN_CHECK_EQ(den_sched_count(&s_sched), DEN_SCHED_MAX_PARTICIPANTS);
     DEN_CHECK_EQ(den_sched_add(&s_sched, &parts[0].part), DEN_ERR_FULL);
-    DEN_CHECK_EQ(den_sched_add(&s_sched, 0), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_sched_add(&s_sched, 0), DEN_ERR_ARGUMENT);
 }
 
 static void test_a_total_run(void)

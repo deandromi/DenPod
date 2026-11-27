@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 #include "den_board.h"
-#include "den_error.h"
+#include "den_err.h"
 #include "den_mmu.h"
 #include "den_power.h"
 #include "den_timer.h"

@@ -34,7 +34,7 @@
 
 #include <stdint.h>
 
-#include "den_status.h"
+#include "den_err.h"
 #include "den_time.h"
 
 /* The raw word, as the board presents it. A bit is set when the contact is
@@ -107,14 +107,14 @@ typedef struct
     int32_t           delta;
 } den_wheel;
 
-/* Installs the raw reader. DEN_ERR_INVALID for a NULL. The clock must already
+/* Installs the raw reader. DEN_ERR_ARGUMENT for a NULL. The clock must already
  * have a source (§den_time.h), because the debounce window is measured on it. */
-den_status_t den_wheel_init(den_wheel *wheel, den_wheel_read_fn read);
+den_err den_wheel_init(den_wheel *wheel, den_wheel_read_fn read);
 
 /* One poll, one raw read. This is the whole of §1.2's "once per pass": call it
  * once from the input participant and not from anywhere else. Returns
- * DEN_ERR_NOT_READY before init and DEN_ERR_INVALID for a NULL out. */
-den_status_t den_wheel_poll(den_wheel *wheel, den_wheel_event *out);
+ * DEN_ERR_STATE before init and DEN_ERR_ARGUMENT for a NULL out. */
+den_err den_wheel_poll(den_wheel *wheel, den_wheel_event *out);
 
 /* Zeroes the delta accumulator. It exists for two callers only: the diagnostic
  * program that draws the delta as a bar, and a suite. It is not a behaviour —
@@ -130,7 +130,7 @@ void den_wheel_reset_delta(den_wheel *wheel);
  * is a decision about feel and this file does not make those (§6.2, §3.2).
  * Call it once per pass, before the poll, so a remainder from before the
  * pass decays before the pass can build on it.
- * DEN_ERR_INVALID for a NULL wheel. */
-den_status_t den_wheel_expire(den_wheel *wheel, uint32_t window_us);
+ * DEN_ERR_ARGUMENT for a NULL wheel. */
+den_err den_wheel_expire(den_wheel *wheel, uint32_t window_us);
 
 #endif /* DEN_WHEEL_H */

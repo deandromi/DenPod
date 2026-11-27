@@ -28,12 +28,11 @@
  *      was computed where a divide was affordable (the companion, §7.7, or a
  *      table built once at startup), and den_audio_scale() applies it.
  *
- * No shared error type is included. That is deliberate and it is a report, not a
- * preference: shared/core/ currently holds three mutually exclusive ones —
- * den_err.h, den_error.h and den_status.h — each defining DEN_OK, so including
- * any of them here would make this file a party to a choice that is the
- * integrator's to make (§3.1.2). None of the functions below can fail; they
- * return a value.
+ * No error type is included, and that is a property of the arithmetic rather
+ * than a preference: none of the functions below can fail. They return a value,
+ * so they have nothing to say in shared/core/den_err.h's vocabulary (§12.15) —
+ * which is the tree's only one since 2026-11-28. A function here that can fail
+ * returns den_err like every other module.
  */
 
 #include <stdint.h>

@@ -48,17 +48,17 @@ static uint16_t clamp_extent(const den_wheel_bar *bar, int32_t delta)
     return (uint16_t)magnitude;
 }
 
-den_status_t den_wheel_bar_init(den_wheel_bar *bar, uint16_t *canvas,
-                                uint16_t width, uint16_t height,
-                                uint16_t stride, uint16_t ink, uint16_t paper)
+den_err den_wheel_bar_init(den_wheel_bar *bar, uint16_t *canvas,
+                           uint16_t width, uint16_t height,
+                           uint16_t stride, uint16_t ink, uint16_t paper)
 {
     if ((bar == 0) || (canvas == 0) || (width == 0u) || (height == 0u))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (stride < width)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     bar->canvas = canvas;
     bar->width = width;
@@ -87,22 +87,22 @@ den_status_t den_wheel_bar_init(den_wheel_bar *bar, uint16_t *canvas,
     return DEN_OK;
 }
 
-den_status_t den_wheel_bar_band(den_wheel_bar *bar, uint16_t row0, uint16_t rows)
+den_err den_wheel_bar_band(den_wheel_bar *bar, uint16_t row0, uint16_t rows)
 {
     if ((bar == 0) || (bar->canvas == 0))
     {
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
     if ((rows == 0u) || ((uint32_t)row0 + (uint32_t)rows > (uint32_t)bar->height))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     bar->row0 = row0;
     bar->rows = rows;
     return DEN_OK;
 }
 
-den_status_t den_wheel_bar_update(den_wheel_bar *bar, int32_t delta)
+den_err den_wheel_bar_update(den_wheel_bar *bar, int32_t delta)
 {
     uint16_t extent;
     uint16_t centre;
@@ -110,7 +110,7 @@ den_status_t den_wheel_bar_update(den_wheel_bar *bar, int32_t delta)
 
     if ((bar == 0) || (bar->canvas == 0))
     {
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
 
     /* Everything below runs only once there is a bar to draw: computing an

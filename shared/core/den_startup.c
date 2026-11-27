@@ -21,13 +21,13 @@ static void fail(den_startup *startup, uint8_t index)
     startup->outcome = DEN_START_REFUSED;
 }
 
-den_status_t den_startup_init(den_startup *startup)
+den_err den_startup_init(den_startup *startup)
 {
     uint8_t i;
 
     if (startup == 0)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     for (i = 0u; i < DEN_STARTUP_MAX_STEPS; i++)
     {
@@ -46,15 +46,15 @@ den_status_t den_startup_init(den_startup *startup)
     return DEN_OK;
 }
 
-den_status_t den_startup_add(den_startup *startup, den_startup_step *step)
+den_err den_startup_add(den_startup *startup, den_startup_step *step)
 {
     if ((startup == 0) || (step == 0) || (step->step == 0) || (step->name == 0))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (step->group >= DEN_STARTUP_MAX_GROUPS)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (startup->count >= DEN_STARTUP_MAX_STEPS)
     {
@@ -63,7 +63,7 @@ den_status_t den_startup_add(den_startup *startup, den_startup_step *step)
     if ((startup->count != 0u)
         && (step->group < startup->steps[startup->count - 1u]->group))
     {
-        return DEN_ERR_INVALID; /* the table would describe a different order */
+        return DEN_ERR_ARGUMENT; /* the table would describe a different order */
     }
     startup->steps[startup->count] = step;
     startup->count++;
@@ -102,13 +102,13 @@ static void clear_for_next_group(den_startup *startup)
     }
 }
 
-den_status_t den_startup_poll(den_startup *startup, den_time_t now)
+den_err den_startup_poll(den_startup *startup, den_time_t now)
 {
     uint8_t i;
 
     if ((startup == 0) || (startup->count == 0u))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (startup->outcome == DEN_START_REFUSED)
     {
@@ -125,7 +125,7 @@ den_status_t den_startup_poll(den_startup *startup, den_time_t now)
     {
         den_startup_step *step = startup->steps[i];
         den_time_t deadline;
-        den_status_t status;
+        den_err status;
 
         if (step->group != startup->group)
         {
@@ -158,7 +158,7 @@ den_status_t den_startup_poll(den_startup *startup, den_time_t now)
         {
             startup->done[i] = 1u;
         }
-        else if (status != DEN_BUSY)
+        else if (status != DEN_ERR_BUSY)
         {
             fail(startup, i);
         }
@@ -179,12 +179,12 @@ den_status_t den_startup_poll(den_startup *startup, den_time_t now)
 
     if (group_resolved(startup) == 0)
     {
-        return DEN_BUSY;
+        return DEN_ERR_BUSY;
     }
     clear_for_next_group(startup);
     if (group_resolved(startup) == 0)
     {
-        return DEN_BUSY;
+        return DEN_ERR_BUSY;
     }
 
     startup->outcome = (startup->degraded != 0u) ? DEN_START_DEGRADED : DEN_START_OK;

@@ -41,12 +41,12 @@ static void test_init_and_band(void)
     setup();
     rows = s_bar.rows;
     DEN_CHECK(rows > 0u);
-    DEN_CHECK(den_wheel_bar_init(0, s_canvas, W, H, W, INK, PAPER) == DEN_ERR_INVALID);
-    DEN_CHECK(den_wheel_bar_init(&s_bar, 0, W, H, W, INK, PAPER) == DEN_ERR_INVALID);
+    DEN_CHECK(den_wheel_bar_init(0, s_canvas, W, H, W, INK, PAPER) == DEN_ERR_ARGUMENT);
+    DEN_CHECK(den_wheel_bar_init(&s_bar, 0, W, H, W, INK, PAPER) == DEN_ERR_ARGUMENT);
     DEN_CHECK(den_wheel_bar_init(&s_bar, s_canvas, W, H, (uint16_t)(W - 1u), INK, PAPER)
-              == DEN_ERR_INVALID); /* a stride narrower than the picture */
+              == DEN_ERR_ARGUMENT); /* a stride narrower than the picture */
     DEN_CHECK(den_wheel_bar_band(&s_bar, 0u, H) == DEN_OK);
-    DEN_CHECK(den_wheel_bar_band(&s_bar, (uint16_t)(H - 1u), 2u) == DEN_ERR_INVALID);
+    DEN_CHECK(den_wheel_bar_band(&s_bar, (uint16_t)(H - 1u), 2u) == DEN_ERR_ARGUMENT);
 }
 
 static void test_zero_paints_nothing(void)
@@ -119,8 +119,8 @@ static void test_nothing_before_init(void)
     den_wheel_bar fresh;
 
     fresh.canvas = 0;
-    DEN_CHECK_EQ(den_wheel_bar_update(&fresh, 1), DEN_ERR_NOT_READY);
-    DEN_CHECK_EQ(den_wheel_bar_update(0, 1), DEN_ERR_NOT_READY);
+    DEN_CHECK_EQ(den_wheel_bar_update(&fresh, 1), DEN_ERR_STATE);
+    DEN_CHECK_EQ(den_wheel_bar_update(0, 1), DEN_ERR_STATE);
     DEN_CHECK_EQ(den_wheel_bar_columns(0), 0u);
     DEN_CHECK_EQ(den_wheel_bar_updates(0), 0u);
 }

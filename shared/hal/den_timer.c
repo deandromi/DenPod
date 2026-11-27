@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 #include "den_board.h"
-#include "den_error.h"
+#include "den_err.h"
 #include "den_regs_s5l8702.h"
 #include "den_timer.h"
 
@@ -26,7 +26,7 @@ static void den_clockgate_enable(uint32_t gate)
     DEN_PWRCON(index) &= ~bit;
 }
 
-den_error den_timer_init(void)
+den_err den_timer_init(void)
 {
     uint32_t spin;
     uint32_t first;
@@ -45,7 +45,7 @@ den_error den_timer_init(void)
         }
     }
     if (DEN_CG16_RTIME != DEN_RTIME_VALUE) {
-        return DEN_ERR_IO;
+        return DEN_ERR_TIMEOUT;
     }
 
     den_clockgate_enable(DEN_CLOCKGATE_TIMER);
@@ -66,7 +66,7 @@ den_error den_timer_init(void)
         }
     }
 
-    return DEN_ERR_IO;
+    return DEN_ERR_TIMEOUT;
 }
 
 uint32_t den_timer_now_us(void)

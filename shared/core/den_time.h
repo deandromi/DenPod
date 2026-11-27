@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 
-#include "den_status.h"
+#include "den_err.h"
 
 typedef uint32_t den_time_t;
 
@@ -26,9 +26,9 @@ typedef uint32_t den_time_t;
  * be called from more than one place, which §12.11 already guarantees. */
 typedef den_time_t (*den_time_read_fn)(void);
 
-/* Installs the source. DEN_ERR_INVALID for a NULL. Calling it twice replaces
+/* Installs the source. DEN_ERR_ARGUMENT for a NULL. Calling it twice replaces
  * the source, which is what a test does between cases. */
-den_status_t den_time_init(den_time_read_fn read);
+den_err den_time_init(den_time_read_fn read);
 
 /* 0 until a source is installed, which is a value a frozen clock would also
  * return — so a module that measures must be initialised after this one. */

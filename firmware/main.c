@@ -1,12 +1,13 @@
 /* DenPod firmware — the program itself. See main.h.
  *
- * The includes are in this order because two of the tree's three error
- * vocabularies cannot share a translation unit (den_clock.h has the whole
- * argument): the err-flavoured headers first, then den_app.h, which pulls
- * den_status.h's DEN_OK macro. */
+ * §10.8's first item is the clock, and it is already running: the bootloader
+ * started timer E and the counter survives the jump, so this program adopts
+ * den_timer_now_us as core's time source instead of initialising a second owner
+ * for one counter (den_timer.h). There is one error vocabulary (§12.15), in
+ * shared/core/den_err.h, and this file includes no second one. */
 #include "den_backlight.h"
 #include "den_board_6g.h"
-#include "den_clock.h"
+#include "den_timer.h"
 #include "den_app.h"
 #include "den_pmu.h"
 #include "den_power.h"
@@ -31,8 +32,8 @@ void den_main(void)
 {
     /* §10.8's first item is the clock, and it is already running: the
      * bootloader started timer E and the counter survives the jump. This
-     * installs it as core's time source; it does not start it (den_clock.h). */
-    if (den_time_init(den_firmware_clock_us) != DEN_OK) {
+     * installs it as core's time source; it does not start it (den_timer.h). */
+    if (den_time_init(den_timer_now_us) != DEN_OK) {
         den_power_reset();
     }
 

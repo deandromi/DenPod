@@ -25,7 +25,7 @@ typedef struct
 
 static den_startup s_startup;
 
-static den_status_t step_fn(den_startup_step *self, den_time_t deadline)
+static den_err step_fn(den_startup_step *self, den_time_t deadline)
 {
     fake_step *fs = (fake_step *)self;
 
@@ -33,7 +33,7 @@ static den_status_t step_fn(den_startup_step *self, den_time_t deadline)
     {
         /* The dependency §10.8 states, checked by the step that has it: the
          * index may not open before the panel has a picture. */
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (fs->fail != 0)
     {
@@ -50,7 +50,7 @@ static den_status_t step_fn(den_startup_step *self, den_time_t deadline)
     }
     if (fs->total_us > 0u)
     {
-        return DEN_BUSY;
+        return DEN_ERR_BUSY;
     }
     if (fs->flag != 0)
     {
@@ -196,7 +196,7 @@ static void test_the_order_is_checked_not_agreed(void)
     make(&early, "panel", 1000u, 0u, 0u, 0u, DEN_START_REFUSE, 0);
 
     DEN_CHECK_EQ(den_startup_add(&s_startup, &late.step), DEN_OK);
-    DEN_CHECK_EQ(den_startup_add(&s_startup, &early.step), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_startup_add(&s_startup, &early.step), DEN_ERR_ARGUMENT);
 }
 
 static void test_an_immediate_failure_uses_the_same_class(void)
@@ -245,9 +245,9 @@ static void test_null_and_empty(void)
 {
     den_startup empty;
 
-    DEN_CHECK_EQ(den_startup_init(0), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_startup_init(0), DEN_ERR_ARGUMENT);
     DEN_CHECK_EQ(den_startup_init(&empty), DEN_OK);
-    DEN_CHECK_EQ(den_startup_poll(&empty, 0u), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_startup_poll(&empty, 0u), DEN_ERR_ARGUMENT);
     DEN_CHECK_EQ(den_startup_outcome(0), DEN_START_RUNNING);
     DEN_CHECK_EQ(den_startup_finished(&empty), 0);
     DEN_CHECK(den_startup_failed_step(&empty) == 0);

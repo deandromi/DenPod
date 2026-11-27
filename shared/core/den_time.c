@@ -8,11 +8,11 @@
 static den_time_read_fn s_read;
 static den_time_t s_last;
 
-den_status_t den_time_init(den_time_read_fn read)
+den_err den_time_init(den_time_read_fn read)
 {
     if (read == 0)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     s_read = read;
     s_last = read();

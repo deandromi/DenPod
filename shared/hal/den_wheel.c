@@ -80,11 +80,11 @@ static int8_t add_turns(int8_t turns, int step)
     return (int8_t)sum;
 }
 
-den_status_t den_wheel_init(den_wheel *wheel, den_wheel_read_fn read)
+den_err den_wheel_init(den_wheel *wheel, den_wheel_read_fn read)
 {
     if ((wheel == 0) || (read == 0))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     wheel->read = read;
     wheel->raw = 0u;
@@ -100,7 +100,7 @@ den_status_t den_wheel_init(den_wheel *wheel, den_wheel_read_fn read)
     return DEN_OK;
 }
 
-den_status_t den_wheel_poll(den_wheel *wheel, den_wheel_event *out)
+den_err den_wheel_poll(den_wheel *wheel, den_wheel_event *out)
 {
     const den_time_t now = den_time_now();
     uint32_t raw;
@@ -111,11 +111,11 @@ den_status_t den_wheel_poll(den_wheel *wheel, den_wheel_event *out)
 
     if ((wheel == 0) || (out == 0))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (wheel->read == 0)
     {
-        return DEN_ERR_NOT_READY;
+        return DEN_ERR_STATE;
     }
 
     /* One read. §1.2: once per pass, no interrupt, so there is no second reader
@@ -230,11 +230,11 @@ void den_wheel_reset_delta(den_wheel *wheel)
     }
 }
 
-den_status_t den_wheel_expire(den_wheel *wheel, uint32_t window_us)
+den_err den_wheel_expire(den_wheel *wheel, uint32_t window_us)
 {
     if (wheel == 0)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (den_time_since(wheel->phase_since) >= window_us)
     {

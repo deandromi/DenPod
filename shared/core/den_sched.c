@@ -2,14 +2,14 @@
  */
 #include "den_sched.h"
 
-den_status_t den_sched_init(den_sched *sched, den_watchdog *watchdog,
-                            uint32_t pass_deadline_us)
+den_err den_sched_init(den_sched *sched, den_watchdog *watchdog,
+                       uint32_t pass_deadline_us)
 {
     uint8_t i;
 
     if (sched == 0)
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     for (i = 0u; i < DEN_SCHED_MAX_PARTICIPANTS; i++)
     {
@@ -28,11 +28,11 @@ den_status_t den_sched_init(den_sched *sched, den_watchdog *watchdog,
     return DEN_OK;
 }
 
-den_status_t den_sched_add(den_sched *sched, den_sched_participant *part)
+den_err den_sched_add(den_sched *sched, den_sched_participant *part)
 {
     if ((sched == 0) || (part == 0) || (part->step == 0) || (part->name == 0))
     {
-        return DEN_ERR_INVALID;
+        return DEN_ERR_ARGUMENT;
     }
     if (sched->count >= DEN_SCHED_MAX_PARTICIPANTS)
     {

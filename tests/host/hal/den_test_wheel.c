@@ -201,11 +201,11 @@ static void test_no_reader(void)
 {
     den_wheel wheel;
 
-    DEN_CHECK_EQ(den_wheel_init(&wheel, 0), DEN_ERR_INVALID);
-    DEN_CHECK_EQ(den_wheel_poll(0, &s_event), DEN_ERR_INVALID);
-    DEN_CHECK_EQ(den_wheel_poll(&s_wheel, 0), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_wheel_init(&wheel, 0), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_wheel_poll(0, &s_event), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_wheel_poll(&s_wheel, 0), DEN_ERR_ARGUMENT);
     wheel.read = 0;
-    DEN_CHECK_EQ(den_wheel_poll(&wheel, &s_event), DEN_ERR_NOT_READY);
+    DEN_CHECK_EQ(den_wheel_poll(&wheel, &s_event), DEN_ERR_STATE);
 }
 
 static void test_prev_and_next(void)
@@ -273,7 +273,7 @@ static void test_the_remainder_decays(void)
     (void)den_wheel_poll(&s_wheel, &s_event);
     DEN_CHECK_EQ(s_event.turns, 1);
 
-    DEN_CHECK_EQ(den_wheel_expire(0, 1000000u), DEN_ERR_INVALID);
+    DEN_CHECK_EQ(den_wheel_expire(0, 1000000u), DEN_ERR_ARGUMENT);
 }
 
 int main(void)

@@ -69,14 +69,14 @@ static den_err wire_light(void)
 /* Poll until §10.8's sequence has finished or refused. The bound is the suite's,
  * not the program's: a boot that needs more than this many polls is a boot that
  * is not finishing, and the case fails on the status rather than hanging. */
-static den_status_t boot(void)
+static den_err boot(void)
 {
     uint32_t i;
-    den_status_t status = DEN_BUSY;
+    den_err status = DEN_ERR_BUSY;
 
     for (i = 0u; i < 16u; i++) {
         status = den_app_poll(&app);
-        if (status != DEN_BUSY) {
+        if (status != DEN_ERR_BUSY) {
             return status;
         }
     }
