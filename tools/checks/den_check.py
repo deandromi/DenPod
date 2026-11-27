@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""DenPod — the checks of §13.9, as Make targets rather than as a review habit.
+
+A rule that is only in a document is a rule that will be broken by someone who
+has not read it, so each of these refuses a build:
+
+    layers    §12.2   a layer reaching past the one below it
+    float     §13.8   floating point in any image (§11.4)
+    divide    §13.9   a divide helper, and which objects ask for one
+    size      §1.4    an image over 129,024 bytes
+    headers   §13.14  a module without a public contract
+    asm       §13.4   assembly outside the closed list
+
+`selftest` is the part that makes the rest worth having: every check is run
+against a fixture it must refuse, so a check that has quietly stopped working
+fails the build too. A check that has never failed is a check nobody has seen
+work.
+
+Standard library only, per §13.13.
+"""
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+DEVICE_DIRS = ("bootloader", "firmware", "shared")
+SOURCE_SUFFIXES = (".c", ".h", ".S")
+
+# --- §12.2: six layers, and the boot chain as a smaller program -------------
+# A file in layer N may include layers strictly below N. A header in the same
+# directory and the same layer is that layer's private business, which is how
+# shared/hal/den_regs_s5l8702.h stays inside the HAL.
+LAYER_OF_PREFIX = (
+    ("shared/core", 1),
+    ("shared/board", 1),
+    ("shared/hal", 2),
+    ("shared/services", 3),
+    ("shared/formats", 4),
+    ("shared/model", 5),
+    ("shared/ui", 6),
+    # §12.2: "a separate program that links 1-3 only", so 1, 2 and 3 are
+    # below it.
+    ("bootloader", 4),
+    ("firmware", 7),
+)
+
+# §13.4: the entry point and the vector table, and the MMU and cache set-up of
+# §12.4. Nothing else, ever — adding to this list is a change to §13.4, not a
+# change to a file.
+ALLOWED_ASM = ("bootloader/entry.S",)
+INLINE_ASM_DIR = "shared/hal/"
+
+# §1.4, measured.
+IMAGE_MAX = 129024
+HEADER_BYTES = 8
+
+# libgcc's soft-float entry points, by the names that actually appear in a
+# link. A curated list rather than a pattern: a pattern that matches any
+# __aeabi_ name containing an 'f' or a 'd' also matches __aeabi_uidivmod.
+FLOAT_SYMBOLS = frozenset("""
+__aeabi_fadd __aeabi_fsub __aeabi_fmul __aeabi_fdiv __aeabi_frsub
+__aeabi_fneg __aeabi_fcmpeq __aeabi_fcmplt __aeabi_fcmple __aeabi_fcmpge
+__aeabi_fcmpgt __aeabi_fcmpun __aeabi_f2iz __aeabi_f2uiz __aeabi_f2lz
+__aeabi_f2ulz __aeabi_f2d __aeabi_dadd __aeabi_dsub __aeabi_dmul
+__aeabi_ddiv __aeabi_drsub __aeabi_dneg __aeabi_dcmpeq __aeabi_dcmplt
+__aeabi_dcmple __aeabi_dcmpge __aeabi_dcmpgt __aeabi_dcmpun __aeabi_d2iz
+__aeabi_d2uiz __aeabi_d2lz __aeabi_d2ulz __aeabi_d2f __aeabi_i2f
+__aeabi_i2d __aeabi_ui2f __aeabi_ui2d __aeabi_l2f __aeabi_l2d __aeabi_ul2f
+__aeabi_ul2d __addsf3 __subsf3 __mulsf3 __divsf3 __negsf2 __adddf3
+__subdf3 __muldf3 __divdf3 __negdf2 __extendsfdf2 __truncdfsf2 __fixsfsi
+__fixdfsi __fixunssfsi __fixunsdfsi __floatsisf __floatsidf __floatunsisf
+__floatunsidf __cmpsf2 __cmpdf2 __eqsf2 __nesf2 __ltsf2 __lesf2 __gtsf2
+__gesf2 __unordsf2 __eqdf2 __nedf2 __ltdf2 __ledf2 __gtdf2 __gedf2
+__unorddf2
+""".split())
+
+DIVIDE_SYMBOLS = frozenset("""
+__aeabi_uidiv __aeabi_idiv __aeabi_uidivmod __aeabi_idivmod __aeabi_uldivmod
+__aeabi_ldivmod __udivsi3 __divsi3 __umodsi3 __modsi3 __divdi3 __udivdi3
+""".split())
+
+# FPA and VFP mnemonics. No integer ARM instruction starts with a 'v', and
+# the FPA families are spelled out because this core has no FPU at all, so the
+# only way one of these appears is a compiler that ignored -mfloat-abi=soft.
+FLOAT_OPCODE = re.compile(
+    r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+(\S+)", re.ASCII)
+FPA_OPCODE = re.compile(
+    r"^(adf|muf|suf|rsf|dvf|rdf|pow|rpw|rmf|fms|fmd|fcd|fcm|cnf|cmf|mvf|mnf|"
+    r"abs|rnd|sqt|log|lgn|exp|sin|cos|tan|asn|acs|atn|urd|nrm|flt|fix|wfs|"
+    r"rfs|wfc|rfc|ldf|stf|stfe|lfm|sfm)[sd]", re.ASCII)
+
+FAIL = "  REFUSED "
+
+
+class Offence(object):
+    def __init__(self, where, message):
+        self.where = where
+        self.message = message
+
+    def __str__(self):
+        return "%s: %s" % (self.where, self.message)
+
+
+def walk_sources(root):
+    for directory in DEVICE_DIRS:
+        base = os.path.join(root, directory)
+        for path, _, names in os.walk(base):
+            for name in sorted(names):
+                if name.endswith(SOURCE_SUFFIXES):
+                    yield os.path.join(path, name)
+
+
+def read_text(path):
+    with open(path, "r", errors="replace") as handle:
+        return handle.read()
+
+
+QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+
+
+def quoted_includes(path):
+    return QUOTED_INCLUDE.findall(read_text(path))
+
+
+def layer_of(path, root):
+    relative = os.path.relpath(path, root)
+    for prefix, layer in LAYER_OF_PREFIX:
+        if relative == prefix or relative.startswith(prefix + os.sep):
+            return layer
+    return None
+
+
+# --- the checks ------------------------------------------------------------
+
+
+def check_layers(root, headers=None):
+    """A layer may include headers of layers below it, and its own."""
+    if headers is None:
+        headers = {}
+        for path in walk_sources(root):
+            if path.endswith(".h"):
+                headers[os.path.basename(path)] = path
+
+    offences = []
+    for path in walk_sources(root):
+        layer = layer_of(path, root)
+        if layer is None:
+            offences.append(Offence(path, "is not inside a layer of §12.2"))
+            continue
+        own_header = os.path.splitext(os.path.basename(path))[0] + ".h"
+        for include in quoted_includes(path):
+            name = os.path.basename(include)
+            if name == own_header:
+                continue
+            target = headers.get(name)
+            if target is None:
+                offences.append(
+                    Offence(path, "includes %r, which is not a header in this "
+                                  "tree" % include))
+                continue
+            target_layer = layer_of(target, root)
+            if target_layer is None:
+                continue
+            same_directory = os.path.dirname(target) == os.path.dirname(path)
+            if same_directory and target_layer == layer:
+                continue
+            if target_layer >= layer:
+                offences.append(
+                    Offence(path, "layer %d includes layer %d (%s): §12.2 "
+                                  "allows only the layers below"
+                            % (layer, target_layer,
+                               os.path.relpath(target, root))))
+    return offences
+
+
+def symbols_of(path, nm):
+    try:
+        output = subprocess.run([nm, "-a", path], check=True,
+                                stdout=subprocess.PIPE).stdout.decode(
+                                    "utf-8", "replace")
+    except (OSError, subprocess.CalledProcessError) as error:
+        return None, str(error)
+    names = []
+    for line in output.splitlines():
+        parts = line.split()
+        if parts:
+            names.append(parts[-1])
+    return names, None
+
+
+def check_float_symbols(names):
+    return sorted(set(names) & FLOAT_SYMBOLS)
+
+
+def check_float(elf, nm, objdump):
+    offences = []
+    names, error = symbols_of(elf, nm)
+    if error is not None:
+        return [Offence(elf, "could not be read: %s" % error)]
+    for name in check_float_symbols(names):
+        offences.append(Offence(elf, "links the soft-float helper %s (§11.4)"
+                                % name))
+
+    try:
+        text = subprocess.run([objdump, "-d", elf], check=True,
+                              stdout=subprocess.PIPE).stdout.decode(
+                                  "utf-8", "replace")
+    except (OSError, subprocess.CalledProcessError) as error:
+        return offences + [Offence(elf, "objdump failed: %s" % error)]
+
+    for line in text.splitlines():
+        match = FLOAT_OPCODE.match(line)
+        if match is None:
+            continue
+        mnemonic = match.group(2)
+        if mnemonic.startswith("v") or FPA_OPCODE.match(mnemonic):
+            offences.append(
+                Offence(elf, "contains the floating-point instruction %r"
+                        % mnemonic))
+    return offences
+
+
+def divide_callers(objects_root, nm):
+    """Which object asks for a divide helper, and what that costs."""
+    callers = {}
+    helpers = set()
+    for path, _, names in os.walk(objects_root):
+        for name in sorted(names):
+            if not name.endswith(".o"):
+                continue
+            object_path = os.path.join(path, name)
+            try:
+                output = subprocess.run([nm, "-u", object_path], check=True,
+                                        stdout=subprocess.PIPE).stdout.decode(
+                                            "utf-8", "replace")
+            except (OSError, subprocess.CalledProcessError):
+                continue
+            found = set()
+            for line in output.splitlines():
+                parts = line.split()
+                if parts:
+                    symbol = parts[-1]
+                    if symbol in DIVIDE_SYMBOLS:
+                        found.add(symbol)
+                        helpers.add(symbol)
+            if found:
+                callers[os.path.relpath(object_path, objects_root)] = sorted(
+                    found)
+    return callers, sorted(helpers)
+
+
+def check_divide(objects_root, nm, elf):
+    offences = []
+    callers, helpers = divide_callers(objects_root, nm)
+
+    report = ["  divide: %s" % ("no object calls a divide helper"
+                                if not callers else
+                                "%d object(s) call %s"
+                                % (len(callers), ", ".join(helpers)))]
+    for path, symbols in sorted(callers.items()):
+        report.append("    %-52s %s" % (path, " ".join(symbols)))
+        # §13.9's own row: a divide inside a decoder.
+        if "formats/decoders" in path.replace(os.sep, "/"):
+            offences.append(Offence(path, "a decoder divides (§11.4)"))
+
+    if callers and elf is not None:
+        names, error = symbols_of(elf, nm)
+        if error is None:
+            linked = sorted(set(names) & DIVIDE_SYMBOLS)
+            for symbol in linked:
+                offences.append(
+                    Offence(elf, "the bootloader links %s: no image of this "
+                                 "project has a reason to divide (§1.2, §1.4)"
+                            % symbol))
+    return offences, report
+
+
+def check_size(ipod_path, limit=IMAGE_MAX):
+    path = os.path.abspath(ipod_path)
+    if not os.path.exists(path):
+        return [Offence(path, "does not exist")]
+    size = os.path.getsize(path)
+    payload = size - HEADER_BYTES
+    if payload > limit:
+        return [Offence(path, "payload is %d bytes, the ceiling is %d (§1.4)"
+                        % (payload, limit))]
+    return []
+
+
+def check_headers(root):
+    offences = []
+    for path in walk_sources(root):
+        if not path.endswith(".c"):
+            continue
+        header = os.path.splitext(path)[0] + ".h"
+        if not os.path.exists(header):
+            offences.append(
+                Offence(path, "has no %s: a module without a public contract "
+                              "(§13.14)" % os.path.basename(header)))
+            continue
+        if os.path.basename(header) not in [
+                os.path.basename(include)
+                for include in quoted_includes(path)]:
+            offences.append(
+                Offence(path, "does not include its own header %s (§13.14)"
+                        % os.path.basename(header)))
+    return offences
+
+
+def check_asm(root, allowed=ALLOWED_ASM, inline_dir=INLINE_ASM_DIR):
+    offences = []
+    for path in walk_sources(root):
+        relative = os.path.relpath(path, root).replace(os.sep, "/")
+        if path.endswith(".S"):
+            if relative not in allowed:
+                offences.append(
+                    Offence(path, "is assembly outside §13.4's closed list"))
+            continue
+        text = read_text(path)
+        if re.search(r"\b(__asm__|asm)\s*\(", text):
+            if not relative.startswith(inline_dir):
+                offences.append(
+                    Offence(path, "uses inline assembly outside the HAL "
+                                  "(§13.4)"))
+    return offences
+
+
+# --- self-tests ------------------------------------------------------------
+
+
+def compile_fixture(cc_command, source_text, suffix=".c"):
+    handle, path = tempfile.mkstemp(suffix=suffix)
+    os.write(handle, source_text.encode("utf-8"))
+    os.close(handle)
+    object_path = path + ".o"
+    command = shlex.split(cc_command) + ["-c", path, "-o", object_path]
+    subprocess.run(command, check=True)
+    return object_path
+
+
+def selftest(cc_command, nm):
+    """Every check against something it must refuse, and a pass it must allow."""
+    failures = 0
+
+    def expect(name, offences, should_refuse=True):
+        nonlocal failures
+        if should_refuse:
+            if offences:
+                print("  selftest %-10s refused, as required" % name)
+            else:
+                print("  selftest %-10s DID NOT REFUSE" % name)
+                failures += 1
+        else:
+            if offences:
+                print("  selftest %-10s refused something it allows: %s"
+                      % (name, offences[0]))
+                failures += 1
+            else:
+                print("  selftest %-10s allowed, as required" % name)
+
+    # float: a real floating-point function, built by the same compiler.
+    float_object = compile_fixture(
+        cc_command,
+        "float den_fixture_float(float value) { return value * 2.0f; }\n")
+    names, _ = symbols_of(float_object, nm)
+    expect("float", check_float_symbols(names or []))
+    os.unlink(float_object)
+
+    # divide: a divisor the compiler cannot turn into a multiply.
+    divide_object = compile_fixture(
+        cc_command,
+        "unsigned den_fixture_divide(unsigned a, unsigned b) { return a / b; }\n")
+    output = subprocess.run([nm, "-u", divide_object], check=True,
+                            stdout=subprocess.PIPE).stdout.decode("utf-8")
+    found = [line.split()[-1] for line in output.splitlines()
+             if any(symbol in line for symbol in DIVIDE_SYMBOLS)]
+    expect("divide", found)
+    os.unlink(divide_object)
+
+    # asm: a file that is not on the closed list, inside a tree that has a
+    # layer, and the one file that is.
+    directory = tempfile.mkdtemp()
+    os.makedirs(os.path.join(directory, "bootloader"))
+    with open(os.path.join(directory, "bootloader", "entry.S"), "w") as handle:
+        handle.write(".arm\n")
+    expect("asm", check_asm(directory), should_refuse=False)
+    with open(os.path.join(directory, "bootloader", "stray.S"), "w") as handle:
+        handle.write(".arm\n")
+    expect("asm", check_asm(directory))
+
+    # headers: a module with no contract, and then with one.
+    module = os.path.join(directory, "bootloader", "den_fixture.c")
+    with open(module, "w") as handle:
+        handle.write("int den_fixture(void) { return 0; }\n")
+    expect("headers", check_headers(directory))
+    with open(os.path.splitext(module)[0] + ".h", "w") as handle:
+        handle.write("int den_fixture(void);\n")
+    with open(module, "w") as handle:
+        handle.write('#include "den_fixture.h"\n'
+                     "int den_fixture(void) { return 0; }\n")
+    expect("headers", check_headers(directory), should_refuse=False)
+
+    # layers: a services file reaching into the screens, and then one that
+    # only reaches down.
+    os.makedirs(os.path.join(directory, "shared", "ui"))
+    os.makedirs(os.path.join(directory, "shared", "services"))
+    os.makedirs(os.path.join(directory, "shared", "core"))
+    with open(os.path.join(directory, "shared", "ui", "den_ui.h"), "w") as h:
+        h.write("#ifndef DEN_UI_H\n#define DEN_UI_H\n#endif\n")
+    with open(os.path.join(directory, "shared", "core", "den_core.h"), "w") as h:
+        h.write("#ifndef DEN_CORE_H\n#define DEN_CORE_H\n#endif\n")
+    client = os.path.join(directory, "shared", "services", "den_client.c")
+    with open(os.path.join(directory, "shared", "services", "den_client.h"),
+              "w") as h:
+        h.write("#ifndef DEN_CLIENT_H\n#define DEN_CLIENT_H\n#endif\n")
+    with open(client, "w") as handle:
+        handle.write('#include "den_client.h"\n#include "den_core.h"\n')
+    expect("layers", check_layers(directory), should_refuse=False)
+    with open(client, "w") as handle:
+        handle.write('#include "den_client.h"\n#include "den_ui.h"\n')
+    expect("layers", check_layers(directory))
+
+    for root, _, files in os.walk(directory, topdown=False):
+        for name in files:
+            os.unlink(os.path.join(root, name))
+        os.rmdir(root)
+
+    # size: one byte over §1.4's ceiling, and one byte under it.
+    expect("size", check_size_with_size(IMAGE_MAX + HEADER_BYTES + 1))
+    expect("size", check_size_with_size(IMAGE_MAX + HEADER_BYTES),
+           should_refuse=False)
+
+    return failures
+
+
+def check_size_with_size(size):
+    handle, path = tempfile.mkstemp(suffix=".ipod")
+    os.write(handle, b"\0" * size)
+    os.close(handle)
+    try:
+        return check_size(path)
+    finally:
+        os.unlink(path)
+
+
+# --- the front end ---------------------------------------------------------
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default=".")
+    parser.add_argument("--elf")
+    parser.add_argument("--ipod")
+    parser.add_argument("--objects")
+    parser.add_argument("--nm", default="arm-elf-eabi-nm")
+    parser.add_argument("--objdump", default="arm-elf-eabi-objdump")
+    parser.add_argument("--cc", default="cc")
+    parser.add_argument("check", nargs="?", default="all")
+    args = parser.parse_args()
+
+    if args.check == "selftest":
+        failures = selftest(args.cc, args.nm)
+        return 1 if failures else 0
+
+    wanted = ["layers", "float", "divide", "size", "headers", "asm"]
+    if args.check != "all":
+        if args.check not in wanted:
+            parser.error("unknown check %r" % args.check)
+        wanted = [args.check]
+
+    offences = []
+    for name in wanted:
+        print("== %s" % name)
+        if name == "layers":
+            result = check_layers(args.repo)
+        elif name == "float":
+            result = check_float(args.elf, args.nm, args.objdump)
+        elif name == "divide":
+            result, report = check_divide(args.objects, args.nm, args.elf)
+            for line in report:
+                print(line)
+        elif name == "size":
+            result = check_size(args.ipod)
+            if not result:
+                size = os.path.getsize(args.ipod) - HEADER_BYTES
+                print("  size: payload %d bytes, %d spare against §1.4"
+                      % (size, IMAGE_MAX - size))
+        elif name == "headers":
+            result = check_headers(args.repo)
+        else:
+            result = check_asm(args.repo)
+
+        for offence in result:
+            print(FAIL + str(offence))
+        offences.extend(result)
+        if not result:
+            print("  ok")
+
+    if offences:
+        print("\n%d refusal(s)." % len(offences))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
