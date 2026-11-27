@@ -379,6 +379,13 @@ The merge is the storage lane's; the boot lane's files that call the old API fol
 it. The same decision removes the boot lane's unreferenced `boot-reproducible`, a
 second implementation of §14.11's check: `tools-repro` is the one.
 
+**Landed in `16d809f` on 2026-11-27: the duplicate no longer exists.**
+`shared/services/state/` holds the survivor and `shared/services/storage/` holds
+only the block, ATA and disk modules. The one follow-up is the boot lane's
+rewiring, and the fifth refusal has become the survivor's own `den_block.h`
+include — the exact same-layer cross-directory shape the checker decision
+legalizes.
+
 **The repository you are starting from:** `origin` has exactly one branch, `main`.
 There is one checkout and no worktrees. If you find a second directory named after
 a branch, it predates §3 and belongs to nobody — say so, do not work in it, and do
