@@ -39,18 +39,21 @@ AUDIO_BUILD  := build/audio
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
                 $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
-                $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c
+                $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
+                $(AUDIO_DECODERS)/den_mp3.c
 AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
-                den_flac den_alac den_wav den_aiff
+                den_flac den_alac den_wav den_aiff den_mp3
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
                 $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
-                $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h
+                $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h \
+                $(AUDIO_DECODERS)/den_mp3.h
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
                  $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
-                 $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c
+                 $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
+                 $(AUDIO_TESTS)/test_mp3.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -113,8 +116,23 @@ $(AIFF_MANIFEST): tests/host/audio/aiff_corpus.py tests/host/audio/flac_corpus.p
 	@mkdir -p $(AIFF_CORPUS)
 	python3 tests/host/audio/aiff_corpus.py $(AIFF_CORPUS)
 
+# The MP3 corpus is also the oracle: mp3_corpus.py downloads Rockbox's libmad
+# at the pinned commit (SHA-256 per file), builds it as a host decoder, and
+# every reference PCM in the corpus is that binary's output. The first run
+# needs network for the pinned upstream files; after that the tree in
+# build/audio/mp3_corpus/ref/ is verified and reused.
+MP3_LAME ?= $(shell command -v lame 2>/dev/null || echo /opt/homebrew/bin/lame)
+MP3_FFMPEG ?= $(shell command -v ffmpeg 2>/dev/null || echo /opt/homebrew/bin/ffmpeg)
+MP3_CORPUS := $(AUDIO_BUILD)/mp3_corpus
+MP3_MANIFEST := $(MP3_CORPUS)/manifest.txt
+
+$(MP3_MANIFEST): tests/host/audio/mp3_corpus.py tests/host/audio/mp3_ref.c \
+                 tests/host/audio/flac_corpus.py
+	@mkdir -p $(MP3_CORPUS)
+	python3 tests/host/audio/mp3_corpus.py $(MP3_CORPUS) $(MP3_LAME) $(MP3_FFMPEG)
+
 audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
-            $(WAV_MANIFEST) $(AIFF_MANIFEST)
+            $(WAV_MANIFEST) $(AIFF_MANIFEST) $(MP3_MANIFEST)
 	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
 
 $(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
@@ -172,6 +190,12 @@ AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
 AUDIO_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3
 
 audio-checks: $(AUDIO_OBJS)
+	@echo "audio: the MP3 object exports only its four verbs"
+	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o | \
+	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
+	      "den_mp3_feed den_mp3_finish den_mp3_init den_mp3_pull " || \
+	  { echo "audio: den_mp3.o exports something that is not its contract:"; \
+	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o; exit 1; }
 	@echo "audio: pinned compiler identity"
 	@$(AUDIO_CC) --version | sed -n 1p | grep -q '$(AUDIO_PINNED)' || \
 	  { echo "audio: compiler is not pinned $(AUDIO_PINNED) (§13.11)"; exit 1; }
@@ -204,6 +228,10 @@ $(AUDIO_BUILD)/obj/den_wav.o: $(AUDIO_DECODERS)/den_wav.c $(AUDIO_HEADS)
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
 $(AUDIO_BUILD)/obj/den_aiff.o: $(AUDIO_DECODERS)/den_aiff.c $(AUDIO_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+$(AUDIO_BUILD)/obj/den_mp3.o: $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_HEADS)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
