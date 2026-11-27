@@ -345,7 +345,7 @@ no image here has been on a device.
 
 | Lane | Passes | Built with |
 |---|---|---|
-| boot — image | 712-byte image, 128,320 spare under §1.4's ceiling, five §13.9 checks, and each of them shown refusing a fixture | pinned compiler 9.5.0 |
+| boot — image | 712-byte image, 128,320 spare under §1.4's ceiling, six §13.9 checks, and each of them shown refusing a fixture | pinned compiler 9.5.0 |
 | boot — modules | 86 boot-chain checks, 16 cases across crc32c, mmu and the state log | clang, host |
 | hal | 228 cases across six suites; three lane checks; 9,146 bytes of text for the panel, board, wheel and framebuffer objects | clang for the suites, pinned compiler for the sizes |
 | storage — disk | 46 cases: block arithmetic, the state log, ATA | clang, host |
