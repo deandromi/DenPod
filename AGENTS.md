@@ -42,6 +42,20 @@ the rule that a claim and its evidence live in the same file.
 
 ## 3. Branch and GitHub etiquette (mandatory)
 
+### 3.0 Preflight, before you touch a file
+
+Four commands, every session. They are cheap and each one has already cost a day:
+
+```sh
+git fetch --prune                    # the real branch list, without the merged ones
+git status                           # untracked files that are not yours: leave them
+git ls-remote --heads origin         # the branch list is the lock (§3.1)
+git log --oneline origin/main -10    # what landed since you last looked
+```
+
+Then read §8 for what is red today, so you do not spend an hour on a failure that
+is already known and open.
+
 - **Never commit on `main`; merge into it.** Work on one short-lived branch, finish
   it as usual, and then integrate it yourself. There is no pull request and no
   second pair of eyes; you are the reviewer. The steps are fixed:
@@ -89,6 +103,19 @@ the rule that a claim and its evidence live in the same file.
   in seconds, not bytes" beats "fix stuff".
 - **Do not commit build output.** `build/` is ignored; artefacts that matter are
   named in §15.5 and their hashes go into §14.6.
+- **Stage the paths you changed; never `git add -A` and never `git commit -a`.** A
+  checkout that other agents are working in is not clean, so a sweep stages their
+  untracked work as if it were yours. It happened: one `git add -A` put 74 files
+  from four lanes into a single commit on `main`, and nothing was lost only because
+  they could be pulled back out again. `git status` first, `git add <path>` per
+  path, `git diff --cached` after — and if the staged list shows a path you did not
+  write, unstage it and say so.
+- **A merged branch is deleted at the same time, on both sides.** `git push origin
+  --delete <branch>` and `git branch -d <branch>` are part of the merge, not a
+  tidy-up for later. The branch list is the lock (§3.1): a branch that outlives its
+  merge makes a free lane look taken, and the next agent either waits for nothing
+  or opens a second branch in one lane — which is the failure of §3.1.2 in its
+  original form.
 
 ### 3.1 Parallel lanes
 
@@ -117,32 +144,13 @@ what a file may `#include`, not who may write it — but a directory has one own
 Two lanes filling the same unclaimed gap is how the table grows a duplicate, and
 it will happen twice before anyone notices.
 
-### 3.1.2 One module, one implementation
-
-This is the failure the table above exists to prevent, and it happened: two lanes
-each needed a CRC-32C and a state log, each built one, and the merge inherited
-`shared/services/state/den_crc32c.c` and `shared/services/storage/den_crc32c.c` —
-one name, two APIs, two test suites, and an include that resolves to whichever
-copy the reader's path happens to find first.
-
-**A module belongs to the directory that owns it.** If your work needs a function
-that is not yours, you include the owner's header, or you stop and say the module
-does not exist yet. You do not write a second one — not "just a small one for the
-bootloader", not "only what this layer needs". A second implementation is not a
-shortcut; it is two contracts that will drift apart the first time one of them is
-corrected.
-
-### 3.1.3 Finish the thing, then merge it
-
-**A branch is one finished thing, and it merges the moment it is finished** — not
-at the end of the session, not after the next feature. A branch that has been open
-longer than a day has stopped being small, and the merge is now a review of two
-agents' assumptions instead of one change.
-
-Finish, run your lane's checks, run §3's four steps, push, delete the branch. Then
-start the next one. If you pause mid-thing, push the branch anyway (`git push -u
-origin <branch>`) and say in your next message where it stands; an unmerged branch
-on one machine is not handed off, it is lost.
+**Creating a file inside another lane's path is the same violation as editing one.**
+"Nothing has claimed it yet" is not permission; it is the exact state that produces
+two implementations of one module (§3.1.2). It happened: a boot branch added
+`tools/image/`, `tools/checks/`, `shared/hal/den_mmu.c` and
+`shared/services/state/` on that reasoning, and the result was a checker in
+`tools/` that judged every lane at once, and a state log that the storage lane had
+already written.
 
 **Trust, do not audit.** Assume another lane's code is correct. Never revert,
 reformat, "clean up" or fix code you did not write, even if you are certain it is
@@ -194,6 +202,49 @@ cannot run until `mk/hal.mk` is included by a root Makefile that does not exist
 yet, write your fragment, test it by invoking it directly, and let the include
 arrive with the tools lane.
 
+### 3.1.2 One module, one implementation
+
+This is the failure the table above exists to prevent, and it happened: two lanes
+each needed a CRC-32C and a state log, each built one, and the merge inherited
+`shared/services/state/den_crc32c.c` and `shared/services/storage/den_crc32c.c` —
+one name, two APIs, two test suites, and an include that resolves to whichever
+copy the reader's path happens to find first.
+
+**A module belongs to the directory that owns it.** If your work needs a function
+that is not yours, you include the owner's header, or you stop and say the module
+does not exist yet. You do not write a second one — not "just a small one for the
+bootloader", not "only what this layer needs". A second implementation is not a
+shortcut; it is two contracts that will drift apart the first time one of them is
+corrected.
+
+### 3.1.3 Finish the thing, then merge it
+
+**A branch is one finished thing, and it merges the moment it is finished** — not
+at the end of the session, not after the next feature. A branch that has been open
+longer than a day has stopped being small, and the merge is now a review of two
+agents' assumptions instead of one change.
+
+Finish, run your lane's checks, run §3's four steps, push, delete the branch. Then
+start the next one. If you pause mid-thing, push the branch anyway (`git push -u
+origin <branch>`) and say in your next message where it stands; an unmerged branch
+on one machine is not handed off, it is lost.
+
+### 3.1.4 What "green" means before you merge
+
+Green is not "my suite passed when I ran it my way". Before step 3 of §3:
+
+1. `make -f mk/<lane>.mk <lane>-test` — your own suite, from a clean `build/`.
+2. `make test` from the root — every lane's suites, because your change may have
+   broken a lane that includes the header you edited. A root `make test` that is red
+   is not the other lane's problem; it is the merge's.
+3. The pinned compiler for anything that ends up in an image (§5). A clang pass is
+   not a compile.
+4. `make checks`, **and it is expected red right now.** It reports five layer
+   refusals that are the owner's open question in §8 — not your bug, and not
+   something to work around. If that count goes up, you added one.
+
+A merge that leaves `make test` red is a merge you take back.
+
 ### 3.2 The design freeze
 
 **§5 (visual design), §6.2–§6.5 (acceleration, letter ladder, what moves),
@@ -242,6 +293,14 @@ Then stop and wait, unless the owner's message already said to proceed.
   is to weaken it. If an invariant really is repo-wide, it belongs in
   `tools/checks/` and its failure is the integrator's; a lane's own `checks` target
   points at a lane's own sources.
+- **Whoever writes a repo-wide check runs it against the tree as it stands that
+  day.** `tools/checks/den_check.py` carried `shared/board` as layer 1 for a day —
+  a layer that may include nothing at all — so it would have refused every board
+  file ever written, and it had no room for a module with one contract and two
+  bodies (`den_hw.h` and `den_hw_device.c`, `den_hfs_unicode.h` and its tables).
+  Both were faults in the check, not in the files, and both were found only when
+  the lanes were merged. A check written against the tree you can see is not a
+  check; it is a guess about a tree you cannot.
 - **If a change invalidates a measurement, correct `DenPod.md` in the same commit**
   and raise the revision line (§14.14).
 
@@ -302,3 +361,17 @@ is the owner's call and it is open.
 `shared/services/storage/` each hold a `den_crc32c` and a `den_state_log`, written
 by two lanes that both needed them. Both pass their own suites. They are one module
 with two APIs and they must become one; until then, do not add a third caller.
+
+**The repository you are starting from:** `origin` has exactly one branch, `main`.
+There is one checkout and no worktrees. If you find a second directory named after
+a branch, it predates §3 and belongs to nobody — say so, do not work in it, and do
+not delete what is inside it before checking whether it is merged.
+
+`main` carries six merge commits from the first integration, because those five
+branches were checked out in worktrees that would have had to be rebased under the
+agents using them. From here §3 holds as written: rebase, `--ff-only`, linear. The
+history that exists is published and is not rewound (§3).
+
+**What can start today:** the audio lane, the companion lane and the tools lane
+touch nothing that is in dispute. The hal and storage lanes wait for the two
+decisions above, because both are about where their files end.
