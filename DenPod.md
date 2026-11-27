@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 36 · 41933a8 · 2026-11-28
+> Revision: 37 · c758173 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3061,6 +3061,7 @@ which items those are.** At this moment:
 | The memory map's real numbers | §12.8 |
 | `fsck_hfs` after the two crash cases | §14.8 |
 | The 7G row | §14.6 |
+| The counter across the bootloader's jump | §10.8 |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
@@ -3130,6 +3131,12 @@ Measured again on 2026-11-28, after the error vocabulary became one and
 `bootloader/main.c` moved with it: the same 712 bytes, sha256
 `26f1218344be185d00ce55d2936619b182c7d2da230bc72cc35ef3f241a3e7f0`. Still twice,
 still compared as bytes, still reproducible.
+
+Measured once more on 2026-11-28, after the timer's software flag went and the
+image lost forty-four bytes: **648 bytes**, sha256
+`9525a7567db04e6bb3a8c5c5140345b848385093593afc0bdb1d131eb222219e`, 128,384
+spare. Still twice, still bytes, still reproducible — and the ceiling grows
+calmer, not tighter.
 
 Without it, every size in this document is a size somebody once saw, and §14.6's
 image hashes mean nothing because two people would produce two different ones.
