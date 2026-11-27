@@ -3,7 +3,7 @@
 
 #include "den_hfs_unicode.h"
 
-#include <string.h>
+#include <stddef.h>
 
 #define CATALOG_KEY_MIN 6u
 /*
@@ -15,6 +15,30 @@
  */
 #define FILE_RECORD_DATA_FORK 88u
 #define FILE_RECORD_RESOURCE_FORK 168u
+
+/*
+ * §12.18 allows a named set of libc functions and this is not it: the reader is
+ * compiled with -nostdinc, where <string.h> does not exist. Two calls became two
+ * loops rather than a second memcpy module (AGENTS §3.1.2).
+ */
+static size_t text_length(const char *text)
+{
+    size_t length = 0;
+
+    while (text[length] != '\0')
+        ++length;
+    return length;
+}
+
+static const char *find_slash(const char *text)
+{
+    while (*text != '\0') {
+        if (*text == '/')
+            return text;
+        ++text;
+    }
+    return NULL;
+}
 
 struct catalog_key {
     uint32_t parent;
@@ -80,7 +104,7 @@ int den_hfs_catalog_open(struct den_hfs_catalog *catalog,
 {
     if (catalog == NULL || volume == NULL)
         return DEN_HFS_ERR_ARGUMENT;
-    memset(catalog, 0, sizeof(*catalog));
+    *catalog = (struct den_hfs_catalog){ 0 };
     return den_hfs_btree_open(&catalog->tree, volume, &volume->catalog, scratch,
                               scratch_size);
 }
@@ -100,7 +124,7 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
     if (data_length < 10u)
         return DEN_HFS_ERR_FORMAT;
 
-    memset(entry, 0, sizeof(*entry));
+    *entry = (struct den_hfs_entry){ 0 };
     entry->kind = be16(data);
     entry->flags = be16(data + 2);
     entry->parent = parsed.parent;
@@ -167,8 +191,8 @@ static int build_key(uint8_t *key, size_t capacity, uint32_t parent,
     key[3] = (uint8_t)parent;
     key[4] = (uint8_t)(unit_count >> 8);
     key[5] = (uint8_t)unit_count;
-    if (unit_count != 0)
-        memcpy(key + CATALOG_KEY_MIN, units, unit_count * 2u);
+    for (size_t i = 0; i < unit_count * 2u; ++i)
+        key[CATALOG_KEY_MIN + i] = units[i];
     *key_length = CATALOG_KEY_MIN + unit_count * 2u;
     return DEN_HFS_OK;
 }
@@ -184,7 +208,7 @@ static int name_units(const char *name, uint8_t *units, size_t capacity,
     uint16_t raw[256];
     size_t raw_units = 0;
 
-    size_t length = strlen(name);
+    size_t length = text_length(name);
     if (length == 0 || length > DEN_HFS_NAME_UTF8_MAX)
         return DEN_HFS_ERR_NAME_INVALID;
 
@@ -263,13 +287,15 @@ int den_hfs_catalog_lookup_path(struct den_hfs_catalog *catalog,
     }
 
     while (*at != '\0') {
-        const char *slash = strchr(at, '/');
-        size_t length = slash == NULL ? strlen(at) : (size_t)(slash - at);
+        const char *slash = find_slash(at);
+        size_t length = slash == NULL ? text_length(at)
+                                      : (size_t)(slash - at);
         if (length == 0 || length >= DEN_HFS_NAME_UTF8_MAX)
             return DEN_HFS_ERR_NAME_INVALID;
 
         char component[DEN_HFS_NAME_UTF8_MAX];
-        memcpy(component, at, length);
+        for (size_t i = 0; i < length; ++i)
+            component[i] = at[i];
         component[length] = '\0';
 
         int rc = den_hfs_catalog_lookup(catalog, parent, component, entry);

@@ -11,7 +11,6 @@
  */
 #include "den_hfs_volume.h"
 
-#include <string.h>
 
 #define DEN_HFS_SIGNATURE 0x482bu /* 'H+' */
 #define DEN_HFS_SIGNATURE_HFSX 0x4858u
@@ -258,7 +257,10 @@ static int probe_journal(struct den_hfs_volume *volume, uint32_t info_block)
      */
     uint32_t expected = j32(header + 36, little);
     uint32_t sum = 0;
-    memset(header + 36, 0, 4);
+    header[36] = 0;
+    header[37] = 0;
+    header[38] = 0;
+    header[39] = 0;
     for (size_t i = 0; i < 44u; ++i)
         sum = (sum << 8) ^ (sum + header[i]);
     if (~sum != expected)
@@ -329,7 +331,7 @@ static int parse_header(struct den_hfs_volume *volume, const uint8_t *header,
 static void volume_reset(struct den_hfs_volume *volume, den_hfs_read_fn read,
                          void *context, uint64_t base, uint64_t length)
 {
-    memset(volume, 0, sizeof(*volume));
+    *volume = (struct den_hfs_volume){ 0 };
     volume->read = read;
     volume->context = context;
     volume->base = base;

@@ -10,7 +10,6 @@
 #include "den_state_log.h"
 
 #include <stddef.h>
-#include <string.h>
 
 #include "den_crc32c.h"
 
@@ -118,8 +117,10 @@ static den_state_status den_header_write(const struct den_state_media *media,
                                          struct den_bank_header header)
 {
     uint8_t bytes[DEN_FRAME_HEADER_BYTES];
+    size_t i;
 
-    memset(bytes, 0, sizeof(bytes));
+    for (i = 0; i < sizeof(bytes); ++i)
+        bytes[i] = 0;
     den_put_le32(bytes, DEN_BANK_MAGIC);
     den_put_le16(bytes + 4u, DEN_BANK_VERSION);
     den_put_le32(bytes + 8u, header.sequence);
@@ -265,6 +266,7 @@ den_state_status den_state_log_append(struct den_state_log *log, uint16_t type,
     uint32_t crc;
     den_state_status result;
     uint32_t need;
+    size_t i;
 
     if (log == NULL || log->open == 0u)
         return DEN_STATE_PARAM;
@@ -277,7 +279,8 @@ den_state_status den_state_log_append(struct den_state_log *log, uint16_t type,
     if (log->used > DEN_STATE_BANK_BYTES || need > DEN_STATE_BANK_BYTES - log->used)
         return DEN_STATE_FULL;
 
-    memset(header, 0, sizeof(header));
+    for (i = 0; i < sizeof(header); ++i)
+        header[i] = 0;
     den_put_le32(header, DEN_FRAME_MAGIC);
     den_put_le16(header + 4u, type);
     den_put_le32(header + 8u, key);
@@ -417,6 +420,7 @@ den_state_status den_state_log_compact(struct den_state_log *log, void *scratch,
     uint8_t *payload = (uint8_t *)scratch;
     struct den_bank_header next;
     den_state_status result;
+    uint32_t i;
     int pass;
 
     if (log == NULL || log->open == 0u)
@@ -425,7 +429,8 @@ den_state_status den_state_log_compact(struct den_state_log *log, void *scratch,
     if (log->index == NULL || capacity == 0u)
         return DEN_STATE_NO_ARENA;
     table = (struct den_index_entry *)log->index;
-    memset(table, 0, (size_t)capacity * sizeof(struct den_index_entry));
+    for (i = 0; i < capacity; ++i)
+        table[i] = (struct den_index_entry){ 0 };
 
     target = log->bank == 0u ? DEN_STATE_BANK_BYTES : 0u;
 

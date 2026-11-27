@@ -84,3 +84,64 @@ $(STORAGE_OUT)/test_ata: $(STORAGE_TESTS)/test_ata.c \
                          $(STORAGE_DIR)/den_ata.h $(STORAGE_DIR)/den_block.h \
                          | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
+
+# --- the pinned compiler, for the lane's device sources (§5, §13.11) ------
+# A clang pass is not a compile, and this lane proved it twice in one sitting:
+# six files carried <string.h> into a build with -nostdinc, and the B-tree's
+# binary search divided an int by an unsigned. clang accepted both; the pinned
+# compiler refused both. This target exists so the second refusal arrives here
+# rather than at somebody else's merge (§3.1.4's step 3).
+STORAGE_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
+STORAGE_CC        := $(STORAGE_TOOLCHAIN)/arm-elf-eabi-gcc
+STORAGE_PINNED    := 9.5.0
+STORAGE_ARM_OUT   := build/host/storage/arm
+STORAGE_HFS       := shared/formats/hfsplus
+
+STORAGE_GCC_INCLUDE := $(shell $(STORAGE_CC) -print-file-name=include 2>/dev/null)
+
+# Explicit lists, not a wildcard: a build that silently picks up a new file is a
+# build that changes when somebody saves a draft (§13.12).
+STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
+                   $(STORAGE_DIR)/den_ata.c \
+                   $(STORAGE_DIR)/den_crc32c.c \
+                   $(STORAGE_DIR)/den_state_log.c \
+                   $(STORAGE_HFS)/den_hfs_volume.c \
+                   $(STORAGE_HFS)/den_hfs_btree.c \
+                   $(STORAGE_HFS)/den_hfs_extents.c \
+                   $(STORAGE_HFS)/den_hfs_catalog.c \
+                   $(STORAGE_HFS)/den_hfs_filesystem.c \
+                   $(STORAGE_HFS)/den_hfs_unicode.c \
+                   $(STORAGE_HFS)/den_hfs_unicode_data.c
+
+STORAGE_ARM_CFLAGS = -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
+                     -isystem $(STORAGE_GCC_INCLUDE) \
+                     -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
+                     -Wpointer-arith -ffunction-sections -fdata-sections \
+                     -fno-common -fno-stack-protector -fno-unwind-tables \
+                     -fno-asynchronous-unwind-tables -fwrapv \
+                     -fno-strict-aliasing -mcpu=arm926ej-s -marm \
+                     -mno-thumb-interwork -mfloat-abi=soft \
+                     -I$(STORAGE_DIR) -I$(STORAGE_HFS) -Ishared/core
+
+CHECK_TARGETS += storage-device-check
+
+.PHONY: storage-device-check
+
+storage-device-check:
+	@test -x $(STORAGE_CC) || { \
+	  echo "no compiler at $(STORAGE_CC)"; \
+	  echo "set STORAGE_TOOLCHAIN= to the pinned arm-elf-eabi 9.5.0 toolchain"; \
+	  exit 1; }
+	@version="$$($(STORAGE_CC) -dumpversion)"; \
+	 identity="$$($(STORAGE_CC) --version | head -1)"; \
+	 if [ "$$version" != "$(STORAGE_PINNED)" ]; then \
+	   echo "REFUSED: compiler is $$version, the pin is $(STORAGE_PINNED) (§13.11)"; \
+	   echo "         $$identity"; \
+	   exit 1; \
+	 fi
+	@mkdir -p $(STORAGE_ARM_OUT)
+	@for source in $(STORAGE_DEVICE_C); do \
+	  $(STORAGE_CC) $(STORAGE_ARM_CFLAGS) -c $$source \
+	    -o $(STORAGE_ARM_OUT)/`basename $$source .c`.o || exit 1; \
+	done
+	@echo "storage: all device sources compile with arm-elf-eabi-gcc $(STORAGE_PINNED)"

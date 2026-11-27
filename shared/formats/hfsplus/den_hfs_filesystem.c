@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "den_hfs_filesystem.h"
 
-#include <string.h>
 
 int den_hfs_filesystem_mount(struct den_hfs_filesystem *filesystem,
                              den_hfs_read_fn read, void *context, uint64_t base,
@@ -13,7 +12,7 @@ int den_hfs_filesystem_mount(struct den_hfs_filesystem *filesystem,
     if (scratch_size < DEN_HFS_SCRATCH_SIZE)
         return DEN_HFS_ERR_BUFFER;
 
-    memset(filesystem, 0, sizeof(*filesystem));
+    *filesystem = (struct den_hfs_filesystem){ 0 };
 
     int rc = den_hfs_volume_probe(&filesystem->volume, read, context, base,
                                   length);

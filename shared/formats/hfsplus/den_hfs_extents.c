@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "den_hfs_extents.h"
 
-#include <string.h>
 
 static uint32_t be32(const uint8_t *p)
 {
@@ -35,7 +34,13 @@ static int compare_extents_key(void *context, const uint8_t *search,
     (void)context;
     size_t shorter = search_length < stored_length ? search_length
                                                    : stored_length;
-    int order = memcmp(search, stored, shorter);
+    int order = 0;
+    for (size_t i = 0; i < shorter; ++i) {
+        if (search[i] != stored[i]) {
+            order = search[i] < stored[i] ? -1 : 1;
+            break;
+        }
+    }
     if (order != 0)
         return order;
     if (search_length == stored_length)
@@ -49,7 +54,7 @@ int den_hfs_extents_open(struct den_hfs_extents *extents,
 {
     if (extents == NULL || volume == NULL)
         return DEN_HFS_ERR_ARGUMENT;
-    memset(extents, 0, sizeof(*extents));
+    *extents = (struct den_hfs_extents){ 0 };
     extents->volume = volume;
     return den_hfs_btree_open(&extents->tree, volume, &volume->extents,
                               scratch, scratch_size);
@@ -163,7 +168,7 @@ int den_hfs_extents_read(struct den_hfs_extents *extents, uint32_t file_id,
     uint64_t skip = offset;
     uint8_t *out = buffer;
     struct extent_cursor cursor;
-    memset(&cursor, 0, sizeof(cursor));
+    cursor = (struct extent_cursor){ 0 };
     cursor.fork = fork;
     cursor.overflow_file_id = file_id;
     cursor.overflow_fork_type = fork_type;

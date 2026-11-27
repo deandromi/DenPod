@@ -9,7 +9,6 @@
  */
 #include "den_hfs_btree.h"
 
-#include <string.h>
 
 static uint16_t be16(const uint8_t *p)
 {
@@ -149,7 +148,7 @@ int den_hfs_btree_open(struct den_hfs_btree *tree,
     if (den_hfs_fork_inline_blocks(fork) != fork->blocks)
         return DEN_HFS_ERR_UNSUPPORTED;
 
-    memset(tree, 0, sizeof(*tree));
+    *tree = (struct den_hfs_btree){ 0 };
     tree->volume = volume;
     tree->fork = *fork;
     tree->node = scratch;
@@ -241,7 +240,7 @@ static int descend(struct den_hfs_btree *tree, const uint8_t *key,
             uint16_t low = 0;
             uint16_t high = count;
             while (low < high) {
-                uint16_t mid = (uint16_t)(low + (uint16_t)((high - low) / 2u));
+                uint16_t mid = (uint16_t)(low + ((high - low) / 2));
                 rc = record_at(tree, mid, record);
                 if (rc != DEN_HFS_OK)
                     return rc;
