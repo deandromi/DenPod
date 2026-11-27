@@ -1,0 +1,242 @@
+/* den_input.c — one pass: expire the floor, poll the wheel, decide the policy.
+ *
+ * The order inside den_input_poll is the design:
+ *
+ *   1. expire §6.2's floor, so a sub-detent remainder left from before this
+ *      pass decays before this pass can build on it;
+ *   2. the one poll (§1.2);
+ *   3. §6.6's gate, because hold blocks everything below it;
+ *   4. the 400 ms window's expiry, the curve, and the edges, in that order —
+ *      the curve needs the window *including* this pass's tick, because speed
+ *      is what the last 400 ms demonstrated.
+ *
+ * Everything below is integer arithmetic: one multiply, shifts, compares. No
+ * divide anywhere (§1.2), no float, no heap, no recursion (§13.5, §13.6).
+ */
+#include "den_input.h"
+
+static uint8_t next_slot(uint8_t slot)
+{
+    slot = (uint8_t)(slot + 1u);
+    if (slot >= DEN_INPUT_HISTORY)
+    {
+        slot = 0u;
+    }
+    return slot;
+}
+
+/* A burst ends here — by reversal (§6.2: "a reversal resets the acceleration
+ * immediately"), by a hold flip (§6.6: blocked is not slow), or by a window
+ * that emptied while nothing moved. The ladder's history goes with it: one
+ * window, one reset rule. */
+static void burst_reset(den_input *in)
+{
+    in->head = 0u;
+    in->tail = 0u;
+    in->count = 0u;
+    in->window_ticks = 0u;
+    in->window_rows = 0u;
+    in->carry = 0;
+    in->dir = 0;
+}
+
+static void window_drop_oldest(den_input *in)
+{
+    const den_input_pass *old = &in->pass[in->head];
+
+    in->window_ticks -= old->ticks;
+    in->window_rows -= old->rows;
+    in->head = next_slot(in->head);
+    in->count = (uint8_t)(in->count - 1u);
+}
+
+/* Entries expire in arrival order, so each one enters once and leaves once:
+ * the sums below stay exact without ever walking the ring to add it up. */
+static void window_expire(den_input *in)
+{
+    while (in->count != 0u)
+    {
+        if (den_time_since(in->pass[in->head].at) <= DEN_INPUT_WINDOW_US)
+        {
+            break;
+        }
+        window_drop_oldest(in);
+    }
+}
+
+static void window_push(den_input *in, den_time_t at, uint16_t ticks)
+{
+    if (in->count >= DEN_INPUT_HISTORY)
+    {
+        /* A pass faster than ~4 ms for a whole 400 ms burst. Undercounting is
+         * the safe direction for both the curve and the ladder. */
+        window_drop_oldest(in);
+    }
+    in->pass[in->tail].at = at;
+    in->pass[in->tail].ticks = ticks;
+    in->pass[in->tail].rows = 0u;
+    in->window_ticks += ticks;
+    in->tail = next_slot(in->tail);
+    in->count = (uint8_t)(in->count + 1u);
+}
+
+/* The entry just pushed holds the rows once they are known; the tick count
+ * had to be in the window before the curve could be evaluated. */
+static void window_set_last_rows(den_input *in, uint16_t rows)
+{
+    uint8_t slot = in->tail;
+
+    if (slot == 0u)
+    {
+        slot = DEN_INPUT_HISTORY;
+    }
+    slot = (uint8_t)(slot - 1u);
+    in->window_rows = in->window_rows - in->pass[slot].rows + rows;
+    in->pass[slot].rows = rows;
+}
+
+/* §6.2: "rows per tick grow with the speed of turning, continuously and with
+ * a ceiling — not in steps, and not without one." One knee, one slope, one
+ * cap: a ramp over ticks-per-window, which is as continuous as integer ticks
+ * get once the fraction is carried. */
+static uint32_t scale_for(uint32_t window_ticks)
+{
+    uint32_t scale = 256u;
+
+    if (window_ticks > DEN_INPUT_SLOW_TICKS)
+    {
+        scale = 256u + ((window_ticks - DEN_INPUT_SLOW_TICKS) * DEN_INPUT_TICK_STEP);
+        if (scale > DEN_INPUT_ROWS_CEIL)
+        {
+            scale = DEN_INPUT_ROWS_CEIL;
+        }
+    }
+    return scale;
+}
+
+den_status_t den_input_init(den_input *in, den_wheel_read_fn read)
+{
+    if ((in == 0) || (read == 0))
+    {
+        return DEN_ERR_INVALID;
+    }
+    if (den_wheel_init(&in->wheel, read) != DEN_OK)
+    {
+        return DEN_ERR_INVALID;
+    }
+    burst_reset(in);
+    return DEN_OK;
+}
+
+den_status_t den_input_poll(den_input *in, den_input_event *out)
+{
+    den_wheel_event raw;
+    den_time_t at;
+
+    if ((in == 0) || (out == 0))
+    {
+        return DEN_ERR_INVALID;
+    }
+    if (in->wheel.read == 0)
+    {
+        return DEN_ERR_NOT_READY;
+    }
+
+    at = den_time_now();
+
+    /* The floor first, the read second: the window is measured from the last
+     * decoded movement either way, and a stale remainder must not survive
+     * into a burst that is about to use it. */
+    (void)den_wheel_expire(&in->wheel, DEN_INPUT_FLOOR_US);
+    if (den_wheel_poll(&in->wheel, &raw) != DEN_OK)
+    {
+        /* Cannot happen while this module owns the wheel; kept so a wheel
+         * re-embedded elsewhere cannot fail silently. */
+        return DEN_ERR_NOT_READY;
+    }
+
+    out->hold = raw.hold;
+    out->hold_changed = raw.hold_changed;
+
+    /* --- §6.6: the switch blocks the wheel and every button --------------
+     * Blocked is no events: rows zero, edges swallowed, down nothing. The
+     * flipping pass reports the flip alone, because a movement decoded on it
+     * cannot be attributed to either state of the switch, and a button that
+     * went down under hold must not fire a phantom edge when it lifts. */
+    if (raw.hold != 0u)
+    {
+        if (raw.hold_changed != 0u)
+        {
+            burst_reset(in);
+        }
+        out->rows = 0;
+        out->pressed = 0u;
+        out->down = 0u;
+        out->ladder = 0u;
+        return DEN_OK;
+    }
+    if (raw.hold_changed != 0u)
+    {
+        burst_reset(in);
+        out->rows = 0;
+        out->pressed = 0u;
+        out->down = raw.down;
+        out->ladder = 0u;
+        return DEN_OK;
+    }
+
+    window_expire(in);
+
+    if (raw.turns == 0)
+    {
+        if (in->window_ticks == 0u)
+        {
+            /* Nothing has moved for 400 ms: the burst is over, and so is any
+             * fraction of a row it had earned. */
+            in->carry = 0;
+            in->dir = 0;
+        }
+        out->rows = 0;
+    }
+    else
+    {
+        const int turned = (raw.turns > 0) ? 1 : -1;
+        uint16_t moved;
+        int32_t magnitude;
+
+        if ((in->dir != 0) && (turned != (int)in->dir))
+        {
+            burst_reset(in);
+        }
+
+        moved = (uint16_t)((raw.turns > 0) ? raw.turns : -raw.turns);
+        window_push(in, at, moved);
+
+        /* The 8.8 multiply, and the carry that keeps the curve continuous:
+         * what the shift floors away this pass is the first thing the next
+         * pass adds. The right shift of a negative value is arithmetic on
+         * both compilers this tree builds with (§13.8 pins them), and the
+         * remainder stays in [0, 256) by construction, so a burst's total is
+         * exact however it happens to be sliced into passes. */
+        in->carry += (int32_t)raw.turns * (int32_t)scale_for(in->window_ticks);
+        out->rows = in->carry >> 8;
+        in->carry -= out->rows << 8;
+
+        magnitude = (out->rows < 0) ? -out->rows : out->rows;
+        window_set_last_rows(in, (uint16_t)magnitude);
+        in->dir = (int8_t)turned;
+    }
+
+    /* --- §6.4's five buttons: edges through, state through ---------------- */
+    out->pressed = raw.pressed;
+    out->down = raw.down;
+
+    /* --- §6.2's ladder: "more than six rows in under 400 milliseconds" --- */
+    out->ladder = (in->window_rows > DEN_INPUT_LADDER_ROWS) ? 1u : 0u;
+    return DEN_OK;
+}
+
+uint32_t den_input_window_rows(const den_input *in)
+{
+    return (in == 0) ? 0u : in->window_rows;
+}

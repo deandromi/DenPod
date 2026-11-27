@@ -208,6 +208,74 @@ static void test_no_reader(void)
     DEN_CHECK_EQ(den_wheel_poll(&wheel, &s_event), DEN_ERR_NOT_READY);
 }
 
+static void test_prev_and_next(void)
+{
+    /* §6.1: "Everything else is five buttons." Prev and next are contacts the
+     * raw word carries; they debounce like the other three, and what they
+     * *mean* is §6.4's matrix — the consumer's, not this file's. */
+    setup();
+    den_fake_wheel_press(DEN_WHEEL_RAW_PREV, 1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    settle(DEN_WHEEL_DEBOUNCE_US);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    DEN_CHECK_EQ(s_event.pressed, DEN_WHEEL_BTN_PREV);
+    DEN_CHECK_EQ(s_event.down, DEN_WHEEL_BTN_PREV);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_NEXT, 1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    settle(DEN_WHEEL_DEBOUNCE_US);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    DEN_CHECK_EQ(s_event.pressed, DEN_WHEEL_BTN_NEXT);
+    DEN_CHECK_EQ(s_event.down, (uint8_t)(DEN_WHEEL_BTN_PREV | DEN_WHEEL_BTN_NEXT));
+    DEN_CHECK_EQ(s_event.turns, 0); /* a press is not a turn */
+}
+
+static void test_the_remainder_decays(void)
+{
+    /* The mechanism of §6.2's noise floor: sub-detent movement that sits
+     * still past the caller's window is discarded, so a wheel nobody is
+     * touching cannot random-walk its way into a tick. The window is an
+     * argument because the number is a decision about feel, and that belongs
+     * above this file. */
+    setup();
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+
+    /* one microsecond short of the window: the three quarters survive */
+    settle(999999u);
+    (void)den_wheel_expire(&s_wheel, 1000000u);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    DEN_CHECK_EQ(s_event.turns, 1);
+
+    /* past it: three quarters decay, and the next quarter is the first of a
+     * fresh detent rather than the fourth of a stale one */
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    settle(1000000u);
+    (void)den_wheel_expire(&s_wheel, 1000000u);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    DEN_CHECK_EQ(s_event.turns, 0);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    den_fake_wheel_quarter(+1);
+    (void)den_wheel_poll(&s_wheel, &s_event);
+    DEN_CHECK_EQ(s_event.turns, 1);
+
+    DEN_CHECK_EQ(den_wheel_expire(0, 1000000u), DEN_ERR_INVALID);
+}
+
 int main(void)
 {
     test_still();
@@ -221,5 +289,7 @@ int main(void)
     test_delta_accumulates_and_resets();
     test_saturation();
     test_no_reader();
+    test_prev_and_next();
+    test_the_remainder_decays();
     return den_check_report("wheel");
 }

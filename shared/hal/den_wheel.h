@@ -1,5 +1,5 @@
-/* den_wheel.h — the click wheel, polled once per pass, decoded into the six
- * things §4.6 and §6.4 give a meaning.
+/* den_wheel.h — the click wheel, polled once per pass, decoded into the
+ * direction, the five buttons of §6.1, the delta, and the hold switch.
  *
  * §1.2 is the row everything here follows: "Wheel: polled once per main-loop
  * pass, no interrupt". There is no interrupt handler for input, there is no
@@ -14,10 +14,16 @@
  *
  * What this module deliberately does not do:
  *
- *   It does not accelerate, decelerate, reverse, or apply a noise floor. §6.2
- *   decides all of that, §3.2 freezes it, and the behaviour above this file is
- *   not ours to write. The output is the raw, debounced delta and the edges of
- *   the buttons; a policy layer that does not exist yet turns those into rows.
+ *   It does not accelerate, decelerate or reverse. §6.2 decides all of that,
+ *   §3.2 freezes it, and the behaviour above this file is not ours to write.
+ *   The output is the raw, debounced delta and the edges of the buttons; the
+ *   policy layer that turns those into rows is shared/services/input.
+ *
+ *   It does not decide a noise floor either, but it carries the mechanism for
+ *   one: den_wheel_expire() discards a sub-detent remainder that has been
+ *   still longer than the caller's window. How low is low is §6.2's decision
+ *   about feel, and the window arrives as an argument for exactly that
+ *   reason.
  *
  *   It does not debounce by feel. The one constant below is a contact-bounce
  *   window, marked unconfirmed, and it is a property of the switch rather than
@@ -41,12 +47,17 @@
 #define DEN_WHEEL_RAW_PLAY    0x0008u
 #define DEN_WHEEL_RAW_MENU    0x0010u
 #define DEN_WHEEL_RAW_HOLD    0x0020u
+#define DEN_WHEEL_RAW_PREV    0x0040u
+#define DEN_WHEEL_RAW_NEXT    0x0080u
 
 /* Buttons, as the rest of the tree names them (§6.4's matrix, without the
- * behaviour that matrix describes). */
+ * behaviour that matrix describes). Five, because §6.1 counts them: menu,
+ * play/pause, prev, next, and the centre that is the click. */
 #define DEN_WHEEL_BTN_CENTRE 0x01u
 #define DEN_WHEEL_BTN_PLAY   0x02u
 #define DEN_WHEEL_BTN_MENU   0x04u
+#define DEN_WHEEL_BTN_PREV   0x08u
+#define DEN_WHEEL_BTN_NEXT   0x10u
 
 /* Which way this pass turned, if it turned at all. */
 #define DEN_WHEEL_DIR_NONE 0u
@@ -89,6 +100,7 @@ typedef struct
     uint32_t          stable;      /* the word once it has been still long enough */
     uint8_t           phase;       /* the two quadrature bits, as a 2-bit state */
     uint8_t           phase_valid;
+    den_time_t        phase_since; /* when a phase change was last decoded */
     int8_t            quarter;     /* quarter steps towards the next detent */
     uint8_t           down;        /* debounced buttons at the previous poll */
     uint8_t           hold;        /* debounced hold switch at the previous poll */
@@ -108,5 +120,17 @@ den_status_t den_wheel_poll(den_wheel *wheel, den_wheel_event *out);
  * program that draws the delta as a bar, and a suite. It is not a behaviour —
  * §6.2's "the list stops when the wheel stops" is a policy above this file. */
 void den_wheel_reset_delta(den_wheel *wheel);
+
+/* Discards the sub-detent remainder when no phase change has been decoded for
+ * `window_us` or longer. This is the mechanism half of §6.2's noise floor: a
+ * wheel nobody is touching drips quarter steps that would otherwise
+ * random-walk into a tick and make the selection crawl, and a deliberate
+ * turn — which completes a detent in tens of milliseconds — never meets the
+ * window. The number is the policy layer's, because "the filter is set low"
+ * is a decision about feel and this file does not make those (§6.2, §3.2).
+ * Call it once per pass, before the poll, so a remainder from before the
+ * pass decays before the pass can build on it.
+ * DEN_ERR_INVALID for a NULL wheel. */
+den_status_t den_wheel_expire(den_wheel *wheel, uint32_t window_us);
 
 #endif /* DEN_WHEEL_H */

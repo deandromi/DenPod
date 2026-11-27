@@ -7,7 +7,7 @@
  * to be held while it turns. */
 #define DEN_WHEEL_RAW_CONTACTS                                                  \
     (DEN_WHEEL_RAW_CENTRE | DEN_WHEEL_RAW_PLAY | DEN_WHEEL_RAW_MENU             \
-     | DEN_WHEEL_RAW_HOLD)
+     | DEN_WHEEL_RAW_PREV | DEN_WHEEL_RAW_NEXT | DEN_WHEEL_RAW_HOLD)
 
 /* One step of the quadrature sequence, indexed by (previous << 2) | current.
  *
@@ -54,6 +54,14 @@ static uint8_t contacts_of(uint32_t raw)
     {
         buttons = (uint8_t)(buttons | DEN_WHEEL_BTN_MENU);
     }
+    if ((raw & DEN_WHEEL_RAW_PREV) != 0u)
+    {
+        buttons = (uint8_t)(buttons | DEN_WHEEL_BTN_PREV);
+    }
+    if ((raw & DEN_WHEEL_RAW_NEXT) != 0u)
+    {
+        buttons = (uint8_t)(buttons | DEN_WHEEL_BTN_NEXT);
+    }
     return buttons;
 }
 
@@ -84,6 +92,7 @@ den_status_t den_wheel_init(den_wheel *wheel, den_wheel_read_fn read)
     wheel->stable = 0u;
     wheel->phase = 0u;
     wheel->phase_valid = 0u;
+    wheel->phase_since = den_time_now();
     wheel->quarter = 0;
     wheel->down = 0u;
     wheel->hold = 0u;
@@ -120,6 +129,13 @@ den_status_t den_wheel_poll(den_wheel *wheel, den_wheel_event *out)
      */
     out->turns = 0;
     phase = phase_of(raw);
+    /* The timestamp the noise floor is measured on: it moves on every decoded
+     * phase change and on nothing else, so it ages exactly as long as the
+     * wheel has been still at the phase level (§6.2's window, den_wheel_expire). */
+    if ((wheel->phase_valid == 0u) || (phase != wheel->phase))
+    {
+        wheel->phase_since = now;
+    }
     if (wheel->phase_valid != 0u)
     {
         const uint8_t index = (uint8_t)((wheel->phase << 2) | phase);
@@ -212,4 +228,17 @@ void den_wheel_reset_delta(den_wheel *wheel)
     {
         wheel->delta = 0;
     }
+}
+
+den_status_t den_wheel_expire(den_wheel *wheel, uint32_t window_us)
+{
+    if (wheel == 0)
+    {
+        return DEN_ERR_INVALID;
+    }
+    if (den_time_since(wheel->phase_since) >= window_us)
+    {
+        wheel->quarter = 0;
+    }
+    return DEN_OK;
 }

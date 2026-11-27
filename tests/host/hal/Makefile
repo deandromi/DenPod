@@ -28,7 +28,7 @@ ARMBUILD ?= ../../../build/arm/hal
 WARN = -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef -Wpointer-arith
 INCLUDES = -I../../../shared/core -I../../../shared/hal \
            -I../../../shared/board/6g -I../../../shared/services/display \
-           -I../fake -I.. -I.
+           -I../../../shared/services/input -I../fake -I.. -I.
 
 # tests/host/den_test.h is shared and defines a string helper some suites have no
 # use for; the header is not this lane's to change, so the warning is silenced
@@ -69,6 +69,12 @@ CORE_SHARED = $(wildcard ../../../shared/core/*.c) \
               ../../../shared/hal/den_wheel.c \
               ../../../shared/hal/den_wheel_bar.c
 
+# The input service: layer 3 on the wheel HAL, the policy half of §6.2 and
+# §6.6. It has its own list because the core suites do not link it, and one
+# suite of its own because the wheel's suite must stay unable to express the
+# curve (den_wheel.h says so, on purpose).
+INPUT_SHARED = ../../../shared/services/input/den_input.c
+
 DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c \
                 ../fake/den_fake_i2c.c
 
@@ -76,13 +82,15 @@ CORE_FAKES    = ../fake/den_fake_time.c ../fake/den_fake_wheel.c
 
 CORE_SUITES  = wheel bar sched watchdog startup
 CORE_TESTS   = $(addprefix $(BUILD)/den_test_,$(CORE_SUITES))
+INPUT_SUITES = input
+INPUT_TESTS  = $(addprefix $(BUILD)/den_test_,$(INPUT_SUITES))
 
 ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
            $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
            $(ARMBUILD)/den_wheel.o $(ARMBUILD)/den_wheel_bar.o \
            $(ARMBUILD)/den_i2c.o $(ARMBUILD)/den_pmu.o \
-           $(ARMBUILD)/den_backlight.o
+           $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
@@ -121,10 +129,19 @@ $(BUILD)/den_measure_loop: den_measure_loop.c $(CORE_SHARED) $(CORE_FAKES) \
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_measure_loop.c $(CORE_SHARED) $(CORE_FAKES)
 
+# --- the input service ------------------------------------------------------
+
+$(BUILD)/den_test_input: den_test_input.c $(INPUT_SHARED) $(CORE_SHARED) \
+                         $(CORE_FAKES) $(HEADERS) ../den_test.h den_check.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_input.c $(INPUT_SHARED) \
+	  $(CORE_SHARED) $(CORE_FAKES)
+
 # --- the targets -----------------------------------------------------------
 
-test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS)
-	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS); do \
+test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) $(INPUT_TESTS)
+	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c \
+	  $(CORE_TESTS) $(INPUT_TESTS); do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns
@@ -150,6 +167,10 @@ $(ARMBUILD)/%.o: ../../../shared/services/display/%.c $(HEADERS)
 	@mkdir -p $(ARMBUILD)
 	$(ARM_CC) $(ARM_CFLAGS) -c -o $@ $<
 
+$(ARMBUILD)/%.o: ../../../shared/services/input/%.c $(HEADERS)
+	@mkdir -p $(ARMBUILD)
+	$(ARM_CC) $(ARM_CFLAGS) -c -o $@ $<
+
 # The sizes, from the pinned compiler, in the form §14.2 asks for.
 size: $(ARM_OBJS)
 	$(ARM_CC) --version | head -1
@@ -164,7 +185,8 @@ size: $(ARM_OBJS)
 LANE_SRC = $(DISPLAY_SHARED) $(I2C_SHARED) \
            ../../../shared/hal/den_wheel.c \
            ../../../shared/hal/den_wheel_bar.c \
-           ../../../shared/hal/den_hw_device.c
+           ../../../shared/hal/den_hw_device.c \
+           ../../../shared/services/input/den_input.c
 
 checks: $(ARM_OBJS)
 	@echo "check  no libgcc helper (float or divide) is referenced"
