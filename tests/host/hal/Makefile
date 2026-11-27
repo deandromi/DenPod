@@ -6,8 +6,13 @@
 # lane's fragment, and until it is included this file is how the lane proves
 # itself.
 #
-# Two builds from one source tree: the host build runs the HAL against the panel
-# model, and the ARM build compiles the same files with the pinned compiler so
+# Two branches of this lane wrote the two halves of this file — the panel's
+# display build and the wheel's core build. They are one file because a lane has
+# one build, and two Makefiles in one directory is the same mistake as two
+# mk/hal.mk.
+#
+# Two builds from one source tree: the host build runs the HAL against the
+# fakes, and the ARM build compiles the same files with the pinned compiler so
 # every size quoted in a PR comes from arm-elf-eabi-gcc 9.5.0 (§13.11) rather
 # than from clang.
 
@@ -23,9 +28,9 @@ ARMBUILD ?= ../../../build/arm/hal
 WARN = -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef -Wpointer-arith
 INCLUDES = -I../../../shared/core -I../../../shared/hal \
            -I../../../shared/board/6g -I../../../shared/services/display \
-           -I../fake -I..
+           -I../fake -I.. -I.
 
-# tests/host/den_test.h is shared and defines a string helper this suite has no
+# tests/host/den_test.h is shared and defines a string helper some suites have no
 # use for; the header is not this lane's to change, so the warning is silenced
 # here and named rather than left to surprise the next reader (§13.8).
 HOST_CFLAGS = -std=c99 -O2 $(WARN) -Wno-unused-function -fno-strict-aliasing \
@@ -37,40 +42,76 @@ ARM_CFLAGS = -std=c99 -O2 -mcpu=arm926ej-s -marm -mno-thumb-interwork \
              -fno-unwind-tables -fno-asynchronous-unwind-tables -fwrapv \
              -fno-strict-aliasing $(INCLUDES)
 
-SHARED = ../../../shared/hal/den_lcd.c \
-         ../../../shared/board/6g/den_board_6g.c \
-         ../../../shared/services/display/den_fb.c \
-         ../../../shared/services/display/den_pattern.c \
-         ../../../shared/services/display/den_bringup.c
+# The panel and what it draws on. den_hw_device.c is deliberately absent: it is
+# the device body of the den_hw.h seam, and the host build links den_hw_host.c
+# instead — one header, two bodies (§12.17).
+DISPLAY_SHARED = ../../../shared/hal/den_lcd.c \
+                 ../../../shared/board/6g/den_board_6g.c \
+                 ../../../shared/services/display/den_fb.c \
+                 ../../../shared/services/display/den_pattern.c \
+                 ../../../shared/services/display/den_bringup.c
 
-HOST_SRC = ../fake/den_fake_panel.c ../fake/den_hw_host.c test_display.c
-RENDER_SRC = ../fake/den_fake_panel.c ../fake/den_hw_host.c render_patterns.c
+# The core and the wheel. A wildcard over shared/core because that directory is
+# the core's, not this lane's: a module added there arrives without an edit here.
+CORE_SHARED = $(wildcard ../../../shared/core/*.c) \
+              ../../../shared/hal/den_wheel.c \
+              ../../../shared/hal/den_wheel_bar.c
+
+DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c
+CORE_FAKES    = ../fake/den_fake_time.c ../fake/den_fake_wheel.c
+
+CORE_SUITES  = wheel bar sched watchdog startup
+CORE_TESTS   = $(addprefix $(BUILD)/den_test_,$(CORE_SUITES))
 
 ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
-           $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o
+           $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
+           $(ARMBUILD)/den_wheel.o $(ARMBUILD)/den_wheel_bar.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
-.PHONY: all test render size checks clean
+.PHONY: all test render measure size checks clean
 
 all: checks test
 
-$(BUILD)/test_display: $(HOST_SRC) $(SHARED) $(HEADERS) ../den_test.h
-	@mkdir -p $(BUILD)
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ $(HOST_SRC) $(SHARED)
+# --- the panel -------------------------------------------------------------
 
-$(BUILD)/render_patterns: $(RENDER_SRC) $(SHARED) $(HEADERS)
+$(BUILD)/test_display: test_display.c $(DISPLAY_SHARED) $(DISPLAY_FAKES) \
+                       $(HEADERS) ../den_test.h
 	@mkdir -p $(BUILD)
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ $(RENDER_SRC) $(SHARED)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ test_display.c $(DISPLAY_SHARED) $(DISPLAY_FAKES)
 
-test: $(BUILD)/test_display
-	./$(BUILD)/test_display
+$(BUILD)/render_patterns: render_patterns.c $(DISPLAY_SHARED) $(DISPLAY_FAKES) \
+                          $(HEADERS)
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ render_patterns.c $(DISPLAY_SHARED) $(DISPLAY_FAKES)
+
+# --- the core and the wheel ------------------------------------------------
+
+$(BUILD)/den_test_%: den_test_%.c $(CORE_SHARED) $(CORE_FAKES) $(HEADERS) \
+                     ../den_test.h den_check.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_$*.c $(CORE_SHARED) $(CORE_FAKES)
+
+$(BUILD)/den_measure_loop: den_measure_loop.c $(CORE_SHARED) $(CORE_FAKES) \
+                           $(HEADERS) den_check.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_measure_loop.c $(CORE_SHARED) $(CORE_FAKES)
+
+# --- the targets -----------------------------------------------------------
+
+test: $(BUILD)/test_display $(CORE_TESTS)
+	@set -e; for suite in $(BUILD)/test_display $(CORE_TESTS); do \
+	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns
 	@mkdir -p $(BUILD)/render
 	./$(BUILD)/render_patterns $(BUILD)/render
 
+measure: $(BUILD)/den_measure_loop
+	@./$(BUILD)/den_measure_loop
+
+# --- the ARM build, for the sizes -----------------------------------------
 # Every object depends on every header: dependency files are the tool's job and
 # this lane has no tool yet (tools lane), and a stale object is how a check
 # passes over a file that no longer says what the object says (§13.12).
@@ -92,24 +133,28 @@ size: $(ARM_OBJS)
 	$(ARM_SIZE) $(ARM_OBJS)
 	@$(ARM_SIZE) -t $(ARM_OBJS) 2>/dev/null | tail -1
 
-# The §13.9 checks this lane can already enforce, as targets rather than habits.
-# The header check has one exemption and it is named: den_hw_device.c is one of
-# two implementations of den_hw.h — the seam has one header and two bodies
-# (§12.17), which is the only shape in which the rule "one header per module"
-# cannot be literal.
+# --- the §13.9 checks this lane can enforce --------------------------------
+# Scoped to this lane's own sources, and the scope is the point: shared/ holds
+# three lanes' files after the merges, and a check that reads another lane's
+# source is a check that fails on work this lane cannot fix. A register pointer
+# in shared/services/storage/ is the storage lane's business.
+LANE_SRC = $(DISPLAY_SHARED) ../../../shared/hal/den_wheel.c \
+           ../../../shared/hal/den_wheel_bar.c \
+           ../../../shared/hal/den_hw_device.c
+
 checks: $(ARM_OBJS)
 	@echo "check  no libgcc helper (float or divide) is referenced"
 	@! $(ARM_NM) -u $(ARM_OBJS) | grep -qE '__aeabi|__div|__float|__mul' \
 	  || (echo "  FAIL: a helper was pulled in" && exit 1)
-	@echo "check  a header for every .c under shared/, and one only"
-	@for c in $$(find ../../../shared -name '*.c'); do \
+	@echo "check  a header for every .c in this lane, and one only"
+	@for c in $(LANE_SRC); do \
 	  case "$$(basename $$c)" in \
 	    den_hw_device.c) continue ;; \
 	  esac; \
 	  test -f $${c%.c}.h || { echo "  FAIL: $$c has no header"; exit 1; }; \
 	done
 	@echo "check  a register address becomes a pointer in exactly one file"
-	@bad=$$(grep -rlnF '*(volatile' ../../../shared \
+	@bad=$$(grep -lnF '*(volatile' $(LANE_SRC) \
 	         | grep -v 'den_hw_device.c' || true); \
 	 test -z "$$bad" || { echo "  FAIL: a register outside the HAL seam: $$bad"; exit 1; }
 	@echo "checks: all passed"
