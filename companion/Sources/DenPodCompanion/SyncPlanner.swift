@@ -2,10 +2,11 @@
 //
 // Everything the sync decides comes out of here: what is already there, what is
 // sent as it is, what is reduced, what is converted, what is removed, what a
-// rename costs (nothing), how much room the plan needs, and the count §7.6 puts
-// in the corner. Nothing in this file touches a disk, a window or a GPU, which
-// is what makes it testable and what makes "everything is calculated before
-// anything starts" a fact of the type rather than a promise about the code.
+// rename costs (nothing), which rename the volume refuses to recognise at all,
+// how much room the plan needs, and the count §7.6 puts in the corner. Nothing in
+// this file touches a disk, a window or a GPU, which is what makes it testable and
+// what makes "everything is calculated before anything starts" a fact of the type
+// rather than a promise about the code.
 
 import Foundation
 
@@ -44,16 +45,28 @@ public enum SyncPlanner {
         var reductions: [PlanItem] = []
         var conversions: [PlanItem] = []
         var renames: [PlanItem] = []
+        var refusals: [PlanRefusal] = []
 
         for track in library {
             if let held = bySource.removeValue(forKey: track.contentHash) {
                 // §7.7: the content is what identifies a track, so a different
                 // path is a move and not a transfer.
                 if held.path != track.path {
-                    renames.append(PlanItem(action: .rename(from: held.path),
-                                             sourceHash: track.contentHash,
-                                             path: track.path, bytes: nil,
-                                             kind: track.kind))
+                    // …unless the volume cannot tell the two paths apart. §9.4's
+                    // music volume is HFS+, which resolves case-insensitively, so
+                    // `Music/A.flac` and `Music/a.flac` are one file and the
+                    // executor refuses the move as `destinationOccupied`. Refusing
+                    // it here is the honest version: no failure is recorded for a
+                    // track that is already on the device under the other case.
+                    if volumeTreatsAsOnePath(held.path, track.path) {
+                        refusals.append(.caseOnlyRename(heldPath: held.path,
+                                                        path: track.path))
+                    } else {
+                        renames.append(PlanItem(action: .rename(from: held.path),
+                                                sourceHash: track.contentHash,
+                                                path: track.path, bytes: nil,
+                                                kind: track.kind))
+                    }
                 }
                 continue
             }
@@ -91,9 +104,16 @@ public enum SyncPlanner {
         }
 
         // §7.7: "Playable files go first; the queue is then topped up as
-        // conversions finish." The order here is that sentence, with the two
-        // actions that move no data after the ones that do.
-        let items = copies + reductions + conversions + renames + removals
+        // conversions finish." The order here is that sentence, with one thing in
+        // front of it that the sentence does not mention and the arithmetic
+        // cannot work without: `fit` counts `freedBytes`, so the removals have to
+        // run before the copies that spend what they give back. The plan that only
+        // fits because of its removals is then a plan that fits on the disk, not
+        // one that fills it halfway — and the removals are exactly the content the
+        // library no longer has (§7.3's one library), so moving them earlier never
+        // deletes something the sync is about to write. Renames move no data and
+        // stay at the end with the other action that does not transfer.
+        let items = removals + copies + reductions + conversions + renames
 
         var required: UInt64 = 0
         var unknown = 0
@@ -106,6 +126,33 @@ public enum SyncPlanner {
         }
 
         return SyncPlan(items: items, requiredBytes: required, freedBytes: freed,
-                        unknownSizes: unknown, freeBytes: device.freeBytes)
+                        unknownSizes: unknown, freeBytes: device.freeBytes,
+                        refusals: refusals)
+    }
+
+    /// Does the music volume consider these two spellings one file?
+    ///
+    /// §9.4's volume is HFS+, whose lookups fold case. Swift's `==` already folds
+    /// Unicode composition (it compares canonically), so a pair that reached here
+    /// as unequal differs in letters or in something else the volume keeps apart —
+    /// and the only folding left to apply is case.
+    ///
+    /// `lowercased()` and not `.folding(options: .caseInsensitive)`: the latter
+    /// expands some letters (ß to ss, ligatures to their parts) and would report
+    /// two genuinely different files as one, refusing a rename that would have
+    /// worked. `lowercased()` is a per-character mapping, which is the shape of
+    /// HFS+'s table, and it is the key this module already folds paths with
+    /// (`SortOrder`).
+    ///
+    /// The two ways this can be wrong are not equal. A false positive refuses a
+    /// real rename: the content is still on the device, at a spelling the library
+    /// does not use, and the app can say so — cosmetic, and nothing is lost. A
+    /// false negative is a rename the executor then refuses as
+    /// `destinationOccupied`, which is the state this exists to remove. So the
+    /// comparison is allowed to be slightly too strict and not too loose.
+    private static func volumeTreatsAsOnePath(_ held: String,
+                                              _ asked: String) -> Bool
+    {
+        held.lowercased() == asked.lowercased()
     }
 }

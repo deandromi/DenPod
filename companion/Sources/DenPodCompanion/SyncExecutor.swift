@@ -326,8 +326,9 @@ public struct SyncExecutor: Sendable {
             return .failed(.planRefused(path: item.path))
         }
 
-        // The planner emits a rename only when the two paths differ (§7.7); an
-        // equal pair is a broken plan, reported rather than counted as a move.
+        // The planner emits a rename only when the two paths differ (§7.7), and
+        // refuses a pair the volume resolves as one file; an equal pair is a
+        // broken plan, reported rather than counted as a move.
         guard source.path != destination.path else {
             return .failed(.planRefused(path: item.path))
         }

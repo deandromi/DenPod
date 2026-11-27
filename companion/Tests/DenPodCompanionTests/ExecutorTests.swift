@@ -214,8 +214,11 @@ final class ExecutorTests: XCTestCase {
 
         let secondPlan = SyncPlanner.plan(library: [keep.track, renamed, added.track],
                                           device: snapshot(of: firstReport))
+        // Removals first, then the transfers, then the rename: the order is what
+        // makes the plan's fit arithmetic true (§7.7), so this assertion now pins
+        // that order as well as the actions.
         XCTAssertEqual(secondPlan.items.map(\.action),
-                       [.copy, .rename(from: "Music/old name.flac"), .remove])
+                       [.remove, .copy, .rename(from: "Music/old name.flac")])
 
         let secondReport = SyncExecutor(volume: volume, uploads: PreparedUploads([
             added.track.contentHash: added.upload,
@@ -223,9 +226,9 @@ final class ExecutorTests: XCTestCase {
 
         XCTAssertTrue(secondReport.isComplete)
         XCTAssertEqual(secondReport.entries.map(\.result), [
+            .removed(bytes: 7),
             .copied(bytes: 11),
             .renamed(from: "Music/old name.flac", bytes: 7),
-            .removed(bytes: 7),
         ])
         XCTAssertEqual(try inventory(), [
             "Music/keep.flac": keep.track.contentHash,

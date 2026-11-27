@@ -94,15 +94,53 @@ public enum Fit: Equatable, Sendable {
     }
 }
 
+/// A line the planner declined to put in the plan, and the reason it gives.
+///
+/// This is not a failure: nothing was attempted, so nothing can fail. It is the
+/// plan's own record that one line of the arithmetic did not become work, kept so
+/// that the app can say so instead of the line vanishing (§7.7's "everything is
+/// calculated before anything starts" is only honest if the calculation can name
+/// what it dropped).
+public enum PlanRefusal: Equatable, Sendable {
+    /// The device already holds this content, and the path the library asks for is
+    /// the path it holds under a different case — `Music/A.flac` for
+    /// `Music/a.flac`.
+    ///
+    /// The music volume is HFS+ (§9.4), which resolves paths case-insensitively,
+    /// so the two spellings are one file. `SyncExecutor` resolves the destination
+    /// onto the source and refuses with `destinationOccupied` — correctly, because
+    /// there is no second file to move onto. A plan that emitted the rename would
+    /// therefore produce a failure for a track that is already correct on the
+    /// device, which is a lie in §7.7's failure list. So the planner refuses it
+    /// here, by name, and the device keeps the spelling it has.
+    ///
+    /// `heldPath` is what the device holds; `path` is what the library asks for.
+    case caseOnlyRename(heldPath: String, path: String)
+}
+
 /// A whole sync, decided in one go.
 public struct SyncPlan: Sendable {
-    /// In the order the sync should run them.
+    /// In the order the sync should run them, and the order is load-bearing: every
+    /// removal precedes every transfer.
+    ///
+    /// That is what makes `fit` a true statement rather than a hope. `fit`
+    /// subtracts `freedBytes`, and a byte is only free once the removal that gives
+    /// it back has run; a plan that counted a removal and then copied before it
+    /// would run out of room halfway, which is the one thing §7.7 says a sync never
+    /// does. Transfers that move no data — renames — sit after the ones that do,
+    /// as §7.7's "playable files go first" puts them.
     public let items: [PlanItem]
+
+    /// Lines the planner refused, with the reason. They are not in `items`: a
+    /// refused line is not pending work, because pressing the button would change
+    /// nothing. They are also not silent.
+    public let refusals: [PlanRefusal]
 
     /// Bytes the transfers will occupy, over the lines whose size is known.
     public let requiredBytes: UInt64
 
-    /// Bytes the removals give back.
+    /// Bytes the removals give back. They are given back before the transfers
+    /// begin: see `items`.
     public let freedBytes: UInt64
 
     /// How many transfer lines have no size yet.
@@ -112,8 +150,10 @@ public struct SyncPlan: Sendable {
     public let freeBytes: UInt64
 
     public init(items: [PlanItem], requiredBytes: UInt64, freedBytes: UInt64,
-                unknownSizes: Int, freeBytes: UInt64) {
+                unknownSizes: Int, freeBytes: UInt64,
+                refusals: [PlanRefusal] = []) {
         self.items = items
+        self.refusals = refusals
         self.requiredBytes = requiredBytes
         self.freedBytes = freedBytes
         self.unknownSizes = unknownSizes
@@ -123,7 +163,8 @@ public struct SyncPlan: Sendable {
     /// §7.6's one number in the corner: everything pending, summed across the
     /// five kinds. A removal is pending work too — the press performs it — so it
     /// is counted; a number that left removals out would disagree with the queue
-    /// the person is about to run.
+    /// the person is about to run. A refused line is not counted, because the
+    /// press would not change it: it is in `refusals`, where it has a name.
     public var pendingCount: Int { items.count }
 
     /// The same number, for one kind. The parts must sum back to the whole, and
@@ -145,6 +186,12 @@ public struct SyncPlan: Sendable {
     public var transfers: [PlanItem] { items.filter(\.transfers) }
 
     /// The fit, computed from the arithmetic above and nothing else.
+    ///
+    /// One subtraction, and it is a true running balance because the plan runs its
+    /// removals first (`items`): by the time the first transfer needs a byte, every
+    /// byte in `freedBytes` is already on the volume. A plan whose fit depends on a
+    /// removal is therefore a plan that fits, not one that discovers the shortage
+    /// at the halfway point §7.7 forbids.
     public var fit: Fit {
         let net = Int64(requiredBytes) - Int64(freedBytes)
         let spare = Int64(freeBytes) - net
