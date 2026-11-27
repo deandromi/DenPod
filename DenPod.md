@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 34 · 3b21ce5 · 2026-11-27
+> Revision: 35 · d0fb109 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -2588,7 +2588,8 @@ something the firmware no longer produces.
 Plain C, and four rules:
 
 - **One error enumeration, returned by value.** No errno, no global, no exception
-  mechanism to unwind with.
+  mechanism to unwind with. The one enumeration is `shared/core/den_err.h`: a
+  `typedef int32_t den_err` and its seven names, and every caller returns it.
 - **No `longjmp`.** A control flow that can leave a function without returning
   from it cannot be proved to release what it took.
 - **No hidden context pointers** except where a driver genuinely needs one, and
@@ -3119,6 +3120,11 @@ and compares it as bytes — sha256
 `0f4e38a1fe831df21d342c38552898d14028a5512dfcaeb5e766b26d4da224a8`, 712 bytes.
 The hash is the day's evidence, not the claim: it changes with the image, and the
 comparison does not.
+
+Measured again on 2026-11-28, after the error vocabulary became one and
+`bootloader/main.c` moved with it: the same 712 bytes, sha256
+`26f1218344be185d00ce55d2936619b182c7d2da230bc72cc35ef3f241a3e7f0`. Still twice,
+still compared as bytes, still reproducible.
 
 Without it, every size in this document is a size somebody once saw, and §14.6's
 image hashes mean nothing because two people would produce two different ones.

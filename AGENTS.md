@@ -370,6 +370,18 @@ where it is, and §12.3's seam with it.
 HEAD — and the same-layer allowance is per root, so the boot chain still stops
 at layer 3 and a planted `bootloader → formats` include is refused.**
 
+**Decided on 2026-11-28 under the integrator's cross-lane authorization: the
+core error vocabulary is `shared/core/den_err.h`, a `typedef int32_t den_err`
+with seven enumerators (§12.15, §13.7).** `den_error.h` and `den_status.h` are
+deleted and every caller returns `den_err` (landed in `41933a8`): duplicate
+names became one — `INVALID`→`ARGUMENT`, `NOT_READY`→`STATE`, `DEN_BUSY`→
+`DEN_ERR_BUSY`, `IO`→`TIMEOUT` — `FULL` was adopted, and `FORMAT`, `CHECKSUM`,
+`END` had no caller and went with their header. The firmware's clock seam
+existed only for the split and is gone. The boot image keeps its 712 bytes with
+new bytes (§14.11 records both hashes). Module vocabularies — `den_refusal`,
+`den_state_status`, `DEN_ATA_*`, `DEN_INDEX_ERR_*`, `DEN_HFS_ERR_*`, the model's
+— are untouched and collide with nothing.
+
 **The duplicate that proves §3.1.2:** `shared/services/state/` and
 `shared/services/storage/` each hold a `den_crc32c` and a `den_state_log`, written
 by two lanes that both needed them. Both pass their own suites. They are one module
