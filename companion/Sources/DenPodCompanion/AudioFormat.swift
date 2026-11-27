@@ -1,0 +1,84 @@
+// DenPod companion — the six formats that play, and the six that do not (§11.3).
+//
+// The list is not a preference: §11.3 settles it, and the reason each refused
+// format is refused lives there. What this file adds is the one distinction the
+// sync needs — a file the device can decode and a file it cannot — plus the two
+// limits of §11.5 and §11.6 that turn a decodable file into one that still has to
+// be rewritten before it will play.
+//
+// A file is playable when all three hold, and each failing one names a different
+// transformation, which is why they are separate properties rather than one
+// boolean. §11.3 says "cannot play" is written into the index at sync, so the
+// device never attempts a file it cannot decode.
+
+/// A container the device either decodes or does not.
+public enum AudioFormat: String, CaseIterable, Sendable {
+    // §11.3's six.
+    case flac, alac, wav, aiff, mp3, aacLC
+
+    // §11.3's refused, converted at sync.
+    case vorbis, opus, heAAC, wma, ape, dsd
+
+    /// A container this build has never heard of. Refused like the others, and
+    /// named apart because "we do not know this" and "we decided against this"
+    /// are different sentences in a report to a person.
+    case unknown
+
+    /// §11.3's table: the six with a decoder.
+    public var deviceDecodable: Bool {
+        switch self {
+        case .flac, .alac, .wav, .aiff, .mp3, .aacLC:
+            return true
+        case .vorbis, .opus, .heAAC, .wma, .ape, .dsd, .unknown:
+            return false
+        }
+    }
+
+    /// The name §7.7's conversion list would use in front of a person.
+    public var name: String {
+        switch self {
+        case .flac: return "FLAC"
+        case .alac: return "ALAC"
+        case .wav: return "WAV"
+        case .aiff: return "AIFF"
+        case .mp3: return "MP3"
+        case .aacLC: return "AAC-LC"
+        case .heAAC: return "HE-AAC"
+        case .vorbis: return "Vorbis"
+        case .opus: return "Opus"
+        case .wma: return "WMA"
+        case .ape: return "APE"
+        case .dsd: return "DSD"
+        case .unknown: return "an unknown format"
+        }
+    }
+}
+
+/// §11.5 and §11.6, as numbers rather than prose.
+public enum DeviceLimits {
+    /// "44.1 and 48 kHz play natively. Everything above 48 kHz is converted to
+    /// 48 kHz by the companion." 32 kHz also plays — see §11.5's last paragraph —
+    /// which is why the test is a ceiling and not a whitelist.
+    public static let highestPlayableHz: UInt32 = 48_000
+
+    /// "16-bit ... A 24-bit file is converted to 16-bit at sync."
+    public static let deepestPlayableBits: UInt16 = 16
+}
+
+/// What has to happen to a track before the device can play it, in the terms
+/// §7.7 uses: it either copies, is reduced in quality while keeping its format,
+/// or is converted to a format the device decodes.
+public enum Transformation: Equatable, Sendable {
+    /// Nothing: the file goes across as it is.
+    case none
+
+    /// The same container with fewer bits or a lower rate. §7.7: "ALAC to ALAC
+    /// may be downsampled ... but it is never lossy."
+    case reduce(rate: UInt32?, depth: UInt16?)
+
+    /// A different container, because the device has no decoder for this one
+    /// (§11.3).
+    case convert(to: AudioFormat)
+
+    public var isIdentity: Bool { self == .none }
+}

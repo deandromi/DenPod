@@ -1,0 +1,96 @@
+// DenPod companion — the two libraries, as the sync sees them.
+//
+// §7.3 is the rule this file exists for: the device and the app are one library,
+// not two that synchronise. So the model is deliberately lopsided. The Mac side
+// is the library, and it is the truth about what exists. The device side is a
+// snapshot of what the device already holds, and it is only ever consulted to
+// answer "does this need to go across", never to answer "does this track exist".
+//
+// `DeviceEntry.sourceHash` is the one field that is not in §9.9's list of what a
+// record carries, and it is here for a reason worth stating: a track the device
+// holds as a converted or downsampled file has a different hash from the file on
+// the Mac. Without a record of which source produced it, every 24-bit file would
+// be re-transferred at every sync — the bug §7.7's "a renamed file is not a new
+// transfer" is the neighbour of. The companion writes it; the device reads the
+// other fields and can ignore this one. Reported to the integrator as a
+// requirement the index format has to meet.
+
+import Foundation
+
+/// One track in the Mac's library, as the planner needs it.
+public struct Track: Hashable, Sendable {
+    /// SHA-256 of the file's bytes: the identity of the track (§7.7).
+    public let contentHash: ContentHash
+
+    /// Path inside the music volume, `/`-separated, no leading slash.
+    public let path: String
+
+    /// The file's size on the Mac, which is what a plain copy costs.
+    public let bytes: UInt64
+
+    public let format: AudioFormat
+    public let sampleRate: UInt32
+    public let bitDepth: UInt16
+
+    public init(contentHash: ContentHash, path: String, bytes: UInt64,
+                format: AudioFormat, sampleRate: UInt32, bitDepth: UInt16) {
+        self.contentHash = contentHash
+        self.path = path
+        self.bytes = bytes
+        self.format = format
+        self.sampleRate = sampleRate
+        self.bitDepth = bitDepth
+    }
+
+    /// What the device needs done to this file before it will play, if anything.
+    public var transformation: Transformation {
+        guard format.deviceDecodable else {
+            // A container with no decoder is re-encoded to the format §7.7 would
+            // pick; the choice of target is the transcoder's, not this module's,
+            // so the value here says only "a different container".
+            return .convert(to: .alac)
+        }
+        let rate: UInt32? = sampleRate > DeviceLimits.highestPlayableHz
+            ? DeviceLimits.highestPlayableHz : nil
+        let depth: UInt16? = bitDepth > DeviceLimits.deepestPlayableBits
+            ? DeviceLimits.deepestPlayableBits : nil
+        if rate == nil && depth == nil { return .none }
+        return .reduce(rate: rate, depth: depth)
+    }
+}
+
+/// One file the device already holds.
+public struct DeviceEntry: Hashable, Sendable {
+    /// The hash of the library file this device file came from (see the note at
+    /// the top of this file). Equal to the device file's own hash when nothing
+    /// was transformed.
+    public let sourceHash: ContentHash
+
+    /// Path inside the music volume of the file as it sits on the device.
+    public let path: String
+
+    /// The size it occupies on the device, after any transformation.
+    public let bytes: UInt64
+
+    public init(sourceHash: ContentHash, path: String, bytes: UInt64) {
+        self.sourceHash = sourceHash
+        self.path = path
+        self.bytes = bytes
+    }
+}
+
+/// What the device holds right now, and how much room is left on its music
+/// volume. §7.6's count and §7.7's "this is 14 GB too much" both come from here
+/// plus the library.
+public struct DeviceSnapshot: Sendable {
+    public let entries: [DeviceEntry]
+
+    /// Free bytes on the music volume. The caller reads this from the mounted
+    /// volume; this module never asks the disk anything.
+    public let freeBytes: UInt64
+
+    public init(entries: [DeviceEntry], freeBytes: UInt64) {
+        self.entries = entries
+        self.freeBytes = freeBytes
+    }
+}

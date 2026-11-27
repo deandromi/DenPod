@@ -1,0 +1,2 @@
+# SwiftPM writes its build here, and §3 says build output is never committed.
+.build/

@@ -1,0 +1,95 @@
+// DenPod companion — §7.7's patience, as a queue.
+//
+// "A file that fails goes once to the back of the queue and gets one last try.
+// If it fails again the sync finishes anyway, and the failures are listed at the
+// end. One broken file never holds the library hostage."
+//
+// That is a state machine and it is smaller than the transfer it drives, which is
+// why it lives here: the app's sync control only has to ask for the next item and
+// report what happened, and the policy — one retry, never block, list the
+// failures — cannot be forgotten in a `catch` block somewhere. It is also the part
+// of an interrupted sync that is testable without a cable (§7.7's "interruption
+// resumes" is the plan being recomputed, not a saved queue).
+//
+// It is not thread-safe and does not pretend to be: §7.7's sync is one queue with
+// conversions filling gaps, and the one thread that owns the queue is the app's.
+
+/// What happened to the item the queue handed out.
+public enum SyncOutcome: Equatable, Sendable {
+    case succeeded
+    case failed
+}
+
+public struct SyncQueue: Sendable {
+
+    /// A file that failed twice, kept so the sync can list it when it is done.
+    public struct Failure: Equatable, Sendable {
+        public let item: PlanItem
+        public let attempts: Int
+    }
+
+    private struct Pending: Sendable {
+        let item: PlanItem
+        var attempted: Bool
+    }
+
+    private var pending: [Pending]
+    private var inFlight: Int?
+    public private(set) var failures: [Failure]
+    public private(set) var completed: Int
+    public private(set) var attempted: Int
+
+    public init(plan: SyncPlan) {
+        self.pending = plan.items.map { Pending(item: $0, attempted: false) }
+        self.inFlight = nil
+        self.failures = []
+        self.completed = 0
+        self.attempted = 0
+    }
+
+    /// How many items are still to be handed out, including retries.
+    public var outstanding: Int { pending.count }
+
+    /// Everything has run: nothing is left and nothing is in flight.
+    public var isFinished: Bool { pending.isEmpty && inFlight == nil }
+
+    /// The next thing to do, or nil when the sync is over.
+    ///
+    /// Asking twice without answering is a programming error rather than an
+    /// empty queue, so the second call returns nil and changes nothing: the
+    /// caller has lost an item, and finishing one item short is worse than
+    /// stopping.
+    public mutating func next() -> PlanItem? {
+        guard inFlight == nil, !pending.isEmpty else { return nil }
+        inFlight = 0
+        attempted += 1
+        return pending[0].item
+    }
+
+    /// Answer for the item `next()` handed out. Ignored when nothing is in
+    /// flight, so a late callback from a cancelled transfer cannot corrupt the
+    /// order of what is left.
+    public mutating func complete(_ outcome: SyncOutcome) {
+        guard inFlight != nil, !pending.isEmpty else { return }
+        var current = pending.removeFirst()
+        inFlight = nil
+
+        switch outcome {
+        case .succeeded:
+            completed += 1
+        case .failed:
+            if current.attempted {
+                // One last try is what `attempted` records; a second failure is
+                // final, and §7.7 says the sync finishes anyway.
+                failures.append(Failure(item: current.item, attempts: 2))
+            } else {
+                // To the back, once.
+                current.attempted = true
+                pending.append(current)
+            }
+        }
+    }
+
+    /// Everything the sync could not do, in the order it gave up on them.
+    public var failed: [PlanItem] { failures.map(\.item) }
+}
