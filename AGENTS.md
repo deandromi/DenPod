@@ -61,6 +61,58 @@ the rule that a claim and its evidence live in the same file.
 - **Do not commit build output.** `build/` is ignored; artefacts that matter are
   named in §15.5 and their hashes go into §14.6.
 
+### 3.1 Parallel lanes
+
+Several agents work at once. They do not share files, and they do not audit each
+other. Two rules make that work: **lanes** and **trust**.
+
+| Lane | Branch prefix | Owns |
+|---|---|---|
+| tools | `tools/` | `tools/`, the root Makefile, `.gitignore` |
+| hal | `hal/` | `shared/hal/`, `shared/board/`, `shared/core/` |
+| storage | `storage/` | `shared/services/storage/`, `shared/formats/hfsplus/`, `shared/formats/index/` |
+| audio | `audio/` | `shared/services/audio/`, `shared/formats/decoders/` |
+| companion | `companion/` | `companion/` |
+| **integrator** | `main` | `DenPod.md`, `AGENTS.md`, `README.md`, `LICENSE`, `shared/` root headers |
+
+**A lane owns a path and nothing outside it.** If your work needs a change in
+another lane's path or in a shared root file, you do not make it — you say so in
+your PR and the integrator decides. This is the only rule that has to hold for
+parallel work to be possible at all.
+
+**Trust, do not audit.** Assume another lane's code is correct. Never revert,
+reformat, "clean up" or fix code you did not write, even if you are certain it is
+wrong — you are probably missing the reason. If a build breaks in someone else's
+area, report the failure with the file and the command; do not patch it. The
+counterpart binds you too: your area is not up for someone else's opinion, so argue
+in the PR instead of editing twice.
+
+**Only `origin/main` comes into your branch.** Never merge or rebase onto another
+feature branch; a lane that pulls in another lane's half-finished work is how two
+agents end up owning one file.
+
+**The branch list is the lock.** `git fetch && git branch -r` before you start. A
+remote branch whose prefix matches a path you need means that path is taken; pick
+another task or wait. There are no lock files.
+
+**Commit messages start with the lane.** `tools: …`, `hal: …`, `audio: …`, so
+`git log --oneline origin/main` is the coordination view and `git log --grep '^hal:'`
+is one lane's history.
+
+**Merge order is fixed:** tools, then hal, then storage and audio, then companion.
+The checks always land first, so every later merge is already guarded.
+
+### 3.2 The design freeze
+
+**§5 (visual design), §6.2–§6.5 (acceleration, letter ladder, what moves),
+§4.3–§4.5 (screens, now playing, queue) and the room are closed.** No agent draws,
+colours, sets type, chooses a font, dithers, or builds a screen — not even a stub,
+not even in a test.
+
+Panel work is diagnostic only: solid fields and test patterns, because the point is
+timing and correctness, not appearance. The UI lane does not exist yet and is not
+created by an agent; the owner opens it.
+
 ## 4. Before you edit: a Session Brief
 
 Five lines, in the chat, not in a file:
