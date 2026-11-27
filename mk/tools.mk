@@ -8,7 +8,7 @@
 # the same reason — it is the image of every lane that links, built twice (§14.11).
 #
 #   make -f mk/tools.mk tools-gates    the gates and the verdict
-#   make -f mk/tools.mk tools-test     the gate's own test
+#   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
 #   make -f mk/tools.mk tools-repro    §14.11: two builds, one image, compared
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
@@ -49,11 +49,33 @@ TOOLS_AT ?= auto
 tools-gates:
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_gates.py --at $(TOOLS_AT)
 
-# The gate's own test: that the verdict distinguishes known/new/changed/fixed, and
-# that the pinned gate really refuses a source that has never been compiled for the
-# device. A check nobody has seen refuse is a check in an unknown state (§5).
+# The gates' and the comparison's own tests: that the verdict distinguishes
+# known/new/changed/fixed, that the pinned gate really refuses a source that has
+# never been compiled for the device, and — for §14.11 — that den_repro.py really
+# refuses a differing image, names the first differing offset, and refuses a
+# missing path with a message instead of a traceback. A check nobody has seen
+# refuse is a check in an unknown state (§5).
+#
+# The status that `make test` reads is the *suite's*, not `tail`'s. Until the
+# comparison's suite existed this line ended in `... | tail -3`, and a pipeline
+# returns the status of its last command: a failing suite was printed as three
+# lines and reported green. On success the last three lines are still all that is
+# shown; on failure the whole log is, because the traceback is the useful part.
+TOOLS_TEST_LOG ?= build/tools/tools-test.log
+
 tools-test:
-	@$(TOOLS_PYTHON) $(TOOLS_TESTS)/test_gates.py 2>&1 | tail -3
+	@mkdir -p $(dir $(TOOLS_TEST_LOG))
+	@$(TOOLS_PYTHON) -m unittest discover -s $(TOOLS_TESTS) -p 'test_*.py' -v \
+	  > $(TOOLS_TEST_LOG) 2>&1; \
+	  status=$$?; \
+	  if [ $$status -eq 0 ]; then \
+	    tail -3 $(TOOLS_TEST_LOG); \
+	  else \
+	    cat $(TOOLS_TEST_LOG); \
+	    echo ""; \
+	    echo "tools-test: the suite above refused (§5: a gate that cannot fail is a gate in an unknown state)"; \
+	  fi; \
+	  exit $$status
 
 # §14.11: **the pinned toolchain produces a byte-identical image**, and that is a
 # test rather than a habit. Build the same sources twice into two build
