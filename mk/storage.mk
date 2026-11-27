@@ -13,12 +13,13 @@
 # that as the trap: one exemption is a smell).
 
 STORAGE_DIR = shared/services/storage
+INDEX_DIR = shared/formats/index
 STORAGE_TESTS = tests/host/storage
 STORAGE_OUT = build/host/storage
 
 STORAGE_CFLAGS = -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion -Wshadow \
                  -Wundef -Wpointer-arith -fwrapv -fno-strict-aliasing
-STORAGE_CPPFLAGS = -I$(STORAGE_TESTS) -I$(STORAGE_DIR)
+STORAGE_CPPFLAGS = -I$(STORAGE_TESTS) -I$(STORAGE_DIR) -I$(INDEX_DIR)
 
 # The headers are prerequisites so a change to a contract rebuilds what uses it.
 # They are filtered out of $^ in every rule below: only .c files are compiled.
@@ -26,7 +27,8 @@ STORAGE_HEADERS = $(STORAGE_TESTS)/storage_test.h
 
 STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
-                   $(STORAGE_OUT)/test_ata
+                   $(STORAGE_OUT)/test_ata \
+                   $(STORAGE_OUT)/test_index
 
 # The HFS+ suite reads volumes macOS made (§14.9), so it needs fixtures before it
 # needs a compiler. They are generated once and stamped; a missing fixture is a
@@ -34,18 +36,28 @@ STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
 # reader correct without reading anything.
 STORAGE_IMAGES = build/host-images
 STORAGE_IMAGE_STAMP = $(STORAGE_IMAGES)/.images
+# One checkout is shared by every lane, so one fixture directory is shared too.
+# The lock makes a run either wait or read a whole generation (with-lock.sh).
+STORAGE_LOCK = $(STORAGE_IMAGES).lock
+STORAGE_LOCKED = $(STORAGE_TESTS)/with-lock.sh $(STORAGE_LOCK) --
+
+# The 250,000-object measurement behind §10.9's second. It reports numbers
+# instead of passing or failing, so it is its own target rather than a suite
+# (§14.10 wants the command, and the number, quoted with it).
+STORAGE_MEASURES = $(STORAGE_OUT)/measure_index
 
 # AGENTS.md §3.1.1: a fragment contributes to the root aggregate, or the root
 # build never runs this lane's suites and the fragment is worse than none.
 TEST_TARGETS += storage-test
 
-.PHONY: storage-test storage-hfs-test storage-images storage-clean
+.PHONY: storage-test storage-hfs-test storage-images storage-measure storage-clean
 
 storage-test: $(STORAGE_BINARIES) storage-hfs-test
 	@set -e; for binary in $(STORAGE_BINARIES); do ./$$binary; done
 
-$(STORAGE_IMAGE_STAMP): $(STORAGE_TESTS)/make-images.sh
-	$(STORAGE_TESTS)/make-images.sh $(STORAGE_IMAGES)
+$(STORAGE_IMAGE_STAMP): $(STORAGE_TESTS)/make-images.sh \
+                        $(STORAGE_TESTS)/with-lock.sh
+	$(STORAGE_LOCKED) $(STORAGE_TESTS)/make-images.sh $(abspath $(STORAGE_IMAGES))
 	@touch $@
 
 storage-images: $(STORAGE_IMAGE_STAMP)
@@ -54,10 +66,14 @@ storage-images: $(STORAGE_IMAGE_STAMP)
 # argument and its read-only proof. This fragment only puts it in the aggregate,
 # which is what §3.1.1 asks for and what the root build was missing.
 storage-hfs-test: $(STORAGE_IMAGE_STAMP)
-	$(MAKE) -C $(STORAGE_TESTS) IMAGES=$(abspath $(STORAGE_IMAGES)) test
+	$(STORAGE_LOCKED) $(MAKE) -C $(STORAGE_TESTS) \
+	  IMAGES=$(abspath $(STORAGE_IMAGES)) test
+
+storage-measure: $(STORAGE_MEASURES)
+	@set -e; for binary in $(STORAGE_MEASURES); do ./$$binary; done
 
 storage-clean:
-	rm -rf $(STORAGE_OUT) $(STORAGE_IMAGES)
+	rm -rf $(STORAGE_OUT) $(STORAGE_IMAGES) $(STORAGE_LOCK)
 	$(MAKE) -C $(STORAGE_TESTS) clean
 
 $(STORAGE_OUT):
@@ -83,6 +99,23 @@ $(STORAGE_OUT)/test_ata: $(STORAGE_TESTS)/test_ata.c \
                          $(STORAGE_HEADERS) $(STORAGE_TESTS)/den_fake_ata.h \
                          $(STORAGE_DIR)/den_ata.h $(STORAGE_DIR)/den_block.h \
                          | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
+
+$(STORAGE_OUT)/test_index: $(STORAGE_TESTS)/test_index.c \
+                           $(STORAGE_TESTS)/index_fixture.c \
+                           $(STORAGE_TESTS)/index_fixture.h \
+                           $(INDEX_DIR)/den_index.c $(INDEX_DIR)/den_index.h \
+                           $(INDEX_DIR)/den_index_cache.c \
+                           $(INDEX_DIR)/den_index_cache.h \
+                           $(STORAGE_HEADERS) | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
+
+$(STORAGE_OUT)/measure_index: $(STORAGE_TESTS)/measure_index.c \
+                              $(STORAGE_TESTS)/index_fixture.c \
+                              $(STORAGE_TESTS)/index_fixture.h \
+                              $(INDEX_DIR)/den_index.c $(INDEX_DIR)/den_index.h \
+                              $(INDEX_DIR)/den_index_cache.c \
+                              $(INDEX_DIR)/den_index_cache.h | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
 # --- the pinned compiler, for the lane's device sources (§5, §13.11) ------

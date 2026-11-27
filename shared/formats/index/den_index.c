@@ -1,0 +1,426 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * The index reader of §9.9, with §12.13's two paths into one file and §11.9's
+ * lazy seek region.
+ *
+ * The header is the format's contract (den_index.h). What this file adds is the
+ * discipline: every offset off the disk is checked against the file length
+ * before it is used, every read goes through one of exactly two functions, and
+ * the bypass is counted separately so the suite can prove that opening a
+ * 250,000-object index touches the header and the anchors and nothing else.
+ *
+ * The on-disk header, little-endian, of which the first 128 bytes are used:
+ *
+ *   0   u32 magic "DNIX"       32  u64 text offset
+ *   4   u16 version            40  u64 orders offset
+ *   6   u16 header bytes       48  u64 anchors offset
+ *   8   u32 page bytes         56  u64 seek index offset
+ *  12   u32 page shift         64  u64 seek data offset
+ *  16   u32 record bytes       72  u32 seek entries
+ *  20   u32 records            76  u32 flags
+ *  24   u64 records offset     80  u64 records bytes
+ *                              88  u64 text bytes
+ *                              96  u64 orders bytes
+ *                             104  u64 anchors bytes
+ *                             112  u64 seek index bytes
+ *                             120  u64 seek data bytes
+ *
+ * A record, 64 bytes: hash 8, four u32 text offsets, length, duration, track,
+ * disc, year, format, bitrate, flags, two reserved, then the two grouping ids.
+ */
+#include "den_index.h"
+
+#include "den_index_cache.h"
+
+/*
+ * No <string.h>: the pinned compiler is freestanding (§13.11) and has no libc
+ * header to include, so the two helpers below are this module's own. They are
+ * byte loops on purpose — ARMv5 faults on an unaligned word load, and the
+ * offsets here are file offsets, not aligned addresses.
+ */
+static void clear_bytes(void *destination, size_t length)
+{
+    uint8_t *to = destination;
+    for (size_t i = 0; i < length; ++i)
+        to[i] = 0;
+}
+
+#define SEEK_ENTRY_BYTES 12u
+
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+    return (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
+}
+
+static int region_within(const struct den_index *index, uint64_t offset,
+                         uint64_t bytes)
+{
+    if (offset > index->length)
+        return 0;
+    return bytes <= index->length - offset;
+}
+
+int den_index_fetch(struct den_index *index, uint64_t offset, void *buffer,
+                    size_t length)
+{
+    if (index == NULL || index->read == NULL ||
+        (buffer == NULL && length != 0))
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (!region_within(index, offset, length))
+        return DEN_INDEX_ERR_RANGE;
+
+    if (index->read(index->context, offset, buffer, length) != 0)
+        return DEN_INDEX_ERR_IO;
+
+    ++index->counters.reads;
+    index->counters.bytes += length;
+    return DEN_INDEX_OK;
+}
+
+int den_index_read_direct(struct den_index *index, uint64_t offset,
+                          void *buffer, size_t length)
+{
+    int rc = den_index_fetch(index, offset, buffer, length);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+
+    ++index->counters.bypass_reads;
+    index->counters.bypass_bytes += length;
+    return DEN_INDEX_OK;
+}
+
+const struct den_index_counters *den_index_counters(const struct den_index *index)
+{
+    return index == NULL ? NULL : &index->counters;
+}
+
+static int parse_header(struct den_index *index, const uint8_t *header)
+{
+    if (le32(header) != DEN_INDEX_MAGIC)
+        return DEN_INDEX_ERR_MAGIC;
+    if (le16(header + 4) != DEN_INDEX_VERSION)
+        return DEN_INDEX_ERR_VERSION;
+    if (le16(header + 6) != DEN_INDEX_HEADER_BYTES ||
+        le32(header + 8) != DEN_INDEX_PAGE_BYTES ||
+        le32(header + 12) != DEN_INDEX_PAGE_SHIFT ||
+        le32(header + 16) != DEN_INDEX_RECORD_BYTES)
+        return DEN_INDEX_ERR_HEADER;
+
+    index->header.records = le32(header + 20);
+    index->header.records_offset = le64(header + 24);
+    index->header.text_offset = le64(header + 32);
+    index->header.orders_offset = le64(header + 40);
+    index->header.anchors_offset = le64(header + 48);
+    index->header.seek_index_offset = le64(header + 56);
+    index->header.seek_data_offset = le64(header + 64);
+    index->header.seek_entries = le32(header + 72);
+    index->header.flags = le32(header + 76);
+    index->header.records_bytes = le64(header + 80);
+    index->header.text_bytes = le64(header + 88);
+    index->header.orders_bytes = le64(header + 96);
+    index->header.anchors_bytes = le64(header + 104);
+    index->header.seek_index_bytes = le64(header + 112);
+    index->header.seek_data_bytes = le64(header + 120);
+
+    /* The claimed lengths have to agree with the counts they describe, or every
+     * later bound is drawn from a number nobody checked. */
+    if (index->header.records_bytes !=
+        (uint64_t)index->header.records * DEN_INDEX_RECORD_BYTES)
+        return DEN_INDEX_ERR_HEADER;
+    if (index->header.orders_bytes !=
+        (uint64_t)index->header.records * DEN_INDEX_ORDER_COUNT * 4u)
+        return DEN_INDEX_ERR_HEADER;
+    if (index->header.anchors_bytes != DEN_INDEX_ANCHOR_COUNT * 8u)
+        return DEN_INDEX_ERR_HEADER;
+    if (index->header.seek_index_bytes !=
+        (uint64_t)index->header.seek_entries * SEEK_ENTRY_BYTES)
+        return DEN_INDEX_ERR_HEADER;
+    if (index->header.seek_data_bytes % DEN_INDEX_SEEK_TABLE_BYTES != 0 ||
+        index->header.seek_data_bytes / DEN_INDEX_SEEK_TABLE_BYTES !=
+            index->header.seek_entries)
+        return DEN_INDEX_ERR_HEADER;
+
+    if (!region_within(index, index->header.records_offset,
+                       index->header.records_bytes) ||
+        !region_within(index, index->header.text_offset,
+                       index->header.text_bytes) ||
+        !region_within(index, index->header.orders_offset,
+                       index->header.orders_bytes) ||
+        !region_within(index, index->header.anchors_offset,
+                       index->header.anchors_bytes) ||
+        !region_within(index, index->header.seek_index_offset,
+                       index->header.seek_index_bytes) ||
+        !region_within(index, index->header.seek_data_offset,
+                       index->header.seek_data_bytes))
+        return DEN_INDEX_ERR_HEADER;
+
+    return DEN_INDEX_OK;
+}
+
+int den_index_open(struct den_index *index, den_index_read_fn read,
+                   void *context, uint64_t length)
+{
+    if (index == NULL || read == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (length < DEN_INDEX_HEADER_BYTES)
+        return DEN_INDEX_ERR_HEADER;
+
+    index->read = read;
+    index->context = context;
+    index->length = length;
+    clear_bytes(&index->header, sizeof(index->header));
+    clear_bytes(index->anchors, sizeof(index->anchors));
+    clear_bytes(&index->counters, sizeof(index->counters));
+    index->seek_open = 0;
+
+    uint8_t header[DEN_INDEX_HEADER_BYTES];
+    int rc = den_index_read_direct(index, 0, header, sizeof(header));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+
+    rc = parse_header(index, header);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+
+    /*
+     * The second and last bypass read: the A-Z anchors. §12.13 names these two
+     * as the exception, so they are one read of 27 entries and the rest of the
+     * file is the cache's business.
+     */
+    uint8_t raw[DEN_INDEX_ANCHOR_COUNT * 8u];
+    rc = den_index_read_direct(index, index->header.anchors_offset, raw,
+                               sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+
+    for (unsigned int letter = 0; letter < DEN_INDEX_ANCHOR_COUNT; ++letter) {
+        uint32_t first = le32(raw + letter * 8u);
+        uint32_t count = le32(raw + letter * 8u + 4u);
+        if (first > index->header.records ||
+            count > index->header.records - first)
+            return DEN_INDEX_ERR_HEADER;
+        index->anchors[letter].first = first;
+        index->anchors[letter].count = count;
+    }
+
+    return DEN_INDEX_OK;
+}
+
+int den_index_anchor(const struct den_index *index, unsigned int letter,
+                     struct den_index_anchor *anchor)
+{
+    if (index == NULL || anchor == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (letter >= DEN_INDEX_ANCHOR_COUNT)
+        return DEN_INDEX_ERR_RANGE;
+    *anchor = index->anchors[letter];
+    return DEN_INDEX_OK;
+}
+
+int den_index_record(struct den_index *index, struct den_index_cache *cache,
+                     uint32_t number, struct den_index_record *record)
+{
+    if (index == NULL || cache == NULL || record == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (number >= index->header.records)
+        return DEN_INDEX_ERR_NO_RECORD;
+
+    uint8_t raw[DEN_INDEX_RECORD_BYTES];
+    int rc = den_index_cache_read(
+        cache, index,
+        index->header.records_offset + (uint64_t)number * DEN_INDEX_RECORD_BYTES,
+        raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+
+    record->content_hash = le64(raw);
+    record->path_offset = le32(raw + 8);
+    record->artist_offset = le32(raw + 12);
+    record->album_offset = le32(raw + 16);
+    record->title_offset = le32(raw + 20);
+    record->length_bytes = le32(raw + 24);
+    record->duration_ms = le32(raw + 28);
+    record->track = le16(raw + 32);
+    record->disc = le16(raw + 34);
+    record->year = le16(raw + 36);
+    record->format = raw[38];
+    record->bitrate = raw[39];
+    record->flags = raw[40];
+    record->album_id = le32(raw + 44);
+    record->artist_id = le32(raw + 48);
+    return DEN_INDEX_OK;
+}
+
+int den_index_order_position(struct den_index *index,
+                             struct den_index_cache *cache,
+                             unsigned int order, uint32_t position,
+                             uint32_t *number)
+{
+    if (index == NULL || cache == NULL || number == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (order >= DEN_INDEX_ORDER_COUNT)
+        return DEN_INDEX_ERR_RANGE;
+    if (position >= index->header.records)
+        return DEN_INDEX_ERR_NO_RECORD;
+
+    uint64_t offset = index->header.orders_offset +
+                      (uint64_t)order * index->header.records * 4u +
+                      (uint64_t)position * 4u;
+    uint8_t raw[4];
+    int rc = den_index_cache_read(cache, index, offset, raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+
+    uint32_t value = le32(raw);
+    if (value >= index->header.records)
+        return DEN_INDEX_ERR_HEADER;
+    *number = value;
+    return DEN_INDEX_OK;
+}
+
+int den_index_text(struct den_index *index, struct den_index_cache *cache,
+                   uint32_t offset, char *buffer, size_t capacity)
+{
+    if (index == NULL || cache == NULL || buffer == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (capacity == 0)
+        return DEN_INDEX_ERR_BUFFER;
+    if ((uint64_t)offset >= index->header.text_bytes)
+        return DEN_INDEX_ERR_RANGE;
+
+    uint64_t base = index->header.text_offset + offset;
+    uint64_t limit = index->header.text_bytes - offset;
+    size_t used = 0;
+
+    while ((uint64_t)used < limit) {
+        uint8_t byte = 0;
+        int rc = den_index_cache_read(cache, index, base + used, &byte, 1);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if (byte == 0) {
+            buffer[used] = '\0';
+            return DEN_INDEX_OK;
+        }
+        if (used + 1u >= capacity)
+            return DEN_INDEX_ERR_BUFFER;
+        buffer[used] = (char)byte;
+        ++used;
+    }
+    /* Ran to the end of the table without a terminator: the table is malformed,
+     * not the caller's buffer. */
+    return DEN_INDEX_ERR_HEADER;
+}
+
+/*
+ * One seek-index entry, by binary search through the cache. The entries are
+ * sorted by record number, which the format requires so that a seek is a
+ * search and not a scan of every track with a table.
+ */
+static int seek_entry(struct den_index *index, struct den_index_cache *cache,
+                      uint32_t record, uint32_t *offset, uint16_t *anchors)
+{
+    uint32_t low = 0;
+    uint32_t high = index->header.seek_entries;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2u;
+        uint8_t raw[SEEK_ENTRY_BYTES];
+        int rc = den_index_cache_read(
+            cache, index,
+            index->header.seek_index_offset + (uint64_t)mid * SEEK_ENTRY_BYTES,
+            raw, sizeof(raw));
+        if (rc != DEN_INDEX_OK)
+            return rc;
+
+        uint32_t found = le32(raw);
+        if (found == record) {
+            *offset = le32(raw + 4);
+            *anchors = le16(raw + 8);
+            return DEN_INDEX_OK;
+        }
+        if (found < record)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    return DEN_INDEX_ERR_NO_SEEK_TABLE;
+}
+
+int den_index_seek_anchor(struct den_index *index,
+                          struct den_index_cache *cache, uint32_t record,
+                          unsigned int anchor, uint64_t *position)
+{
+    if (index == NULL || cache == NULL || position == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (anchor >= DEN_INDEX_SEEK_ANCHORS)
+        return DEN_INDEX_ERR_RANGE;
+    if (record >= index->header.records)
+        return DEN_INDEX_ERR_NO_RECORD;
+    if (index->header.seek_entries == 0)
+        return DEN_INDEX_ERR_NO_SEEK_TABLE;
+
+    /*
+     * §11.9: "opened on the first seek rather than on the first frame". Opening
+     * is this flag and one read of the region's first entry — until it is set,
+     * den_index_open has not touched the region at all.
+     */
+    if (index->seek_open == 0) {
+        uint8_t first[SEEK_ENTRY_BYTES];
+        int rc = den_index_cache_read(cache, index,
+                                      index->header.seek_index_offset, first,
+                                      sizeof(first));
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        index->seek_open = 1;
+    }
+
+    uint32_t offset = 0;
+    uint16_t anchors = 0;
+    int rc = seek_entry(index, cache, record, &offset, &anchors);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    if (anchor >= anchors)
+        return DEN_INDEX_ERR_NO_SEEK_TABLE;
+
+    uint64_t table_end = index->header.seek_data_offset +
+                         index->header.seek_data_bytes;
+    uint64_t at = index->header.seek_data_offset + offset +
+                  (uint64_t)anchor * DEN_INDEX_SEEK_ANCHOR_BYTES;
+    if (at > table_end ||
+        table_end - at < DEN_INDEX_SEEK_ANCHOR_BYTES)
+        return DEN_INDEX_ERR_HEADER;
+
+    uint8_t raw[DEN_INDEX_SEEK_ANCHOR_BYTES];
+    rc = den_index_cache_read(cache, index, at, raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    *position = le64(raw);
+    return DEN_INDEX_OK;
+}
+
+const char *den_index_strerror(int error)
+{
+    switch (error) {
+    case DEN_INDEX_OK: return "ok";
+    case DEN_INDEX_ERR_IO: return "I/O error";
+    case DEN_INDEX_ERR_MAGIC: return "not a DenPod index";
+    case DEN_INDEX_ERR_VERSION: return "index version not understood";
+    case DEN_INDEX_ERR_HEADER: return "index header inconsistent";
+    case DEN_INDEX_ERR_RANGE: return "offset outside the index";
+    case DEN_INDEX_ERR_ARGUMENT: return "invalid argument";
+    case DEN_INDEX_ERR_BUFFER: return "buffer too small";
+    case DEN_INDEX_ERR_NO_RECORD: return "no such record";
+    case DEN_INDEX_ERR_NO_SEEK_TABLE: return "no seek table for this track";
+    default: return "unknown index error";
+    }
+}
