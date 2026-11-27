@@ -261,6 +261,8 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
     }
 
     lcd->panel = panel;
+    lcd->clock_us = NULL;
+    lcd->t_start = 0u;
     lcd->lli = lli_arena;
     lcd->lli_count = lli_count;
     lcd->chunk = 0u;
@@ -280,8 +282,19 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
     lcd->stat.cmd_writes = 0u;
     lcd->stat.busy_polls = 0u;
     lcd->stat.window_setups = 0u;
+    lcd->stat.us_last = 0u;
+    lcd->stat.us_max = 0u;
 
     return DEN_OK;
+}
+
+void den_lcd_set_clock(den_lcd *lcd, den_lcd_clock_us clock_us)
+{
+    if (lcd == NULL)
+    {
+        return;
+    }
+    lcd->clock_us = clock_us;
 }
 
 den_err den_lcd_power_on(den_lcd *lcd)
@@ -570,6 +583,7 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
 
     lcd->chunk = used;
     lcd->push_pending = 1u;
+    lcd->t_start = (lcd->clock_us != NULL) ? lcd->clock_us() : 0u;
 
     lcd->stat.pushes++;
     lcd->stat.pixels += n_pixels;
@@ -604,6 +618,17 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
      * then is the source range free to change. */
     den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
     den_hw_write32(DEN_DMA_INTTCCLR, 1u);
+
+    if (lcd->clock_us != NULL)
+    {
+        uint32_t elapsed = lcd->clock_us() - lcd->t_start;
+
+        lcd->stat.us_last = elapsed;
+        if (elapsed > lcd->stat.us_max)
+        {
+            lcd->stat.us_max = elapsed;
+        }
+    }
 
     lcd->push_pending = 0u;
     lcd->has_frame = 1u;
