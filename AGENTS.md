@@ -69,6 +69,7 @@ other. Two rules make that work: **lanes** and **trust**.
 | Lane | Branch prefix | Owns |
 |---|---|---|
 | tools | `tools/` | `tools/`, the root Makefile, `.gitignore` |
+| boot | `boot/` | `bootloader/` — the small program of §12.2, and nothing else |
 | hal | `hal/` | `shared/hal/`, `shared/board/`, `shared/core/` |
 | storage | `storage/` | `shared/services/storage/`, `shared/formats/hfsplus/`, `shared/formats/index/` |
 | audio | `audio/` | `shared/services/audio/`, `shared/formats/decoders/` |
@@ -99,7 +100,8 @@ another task or wait. There are no lock files.
 `git log --oneline origin/main` is the coordination view and `git log --grep '^hal:'`
 is one lane's history.
 
-**Merge order is fixed:** tools, then hal, then storage and audio, then companion.
+**Merge order is fixed:** tools, then boot, then hal, then storage and audio, then
+companion.
 The checks always land first, so every later merge is already guarded.
 
 ### 3.2 The design freeze
