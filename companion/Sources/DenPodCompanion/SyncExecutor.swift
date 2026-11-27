@@ -31,7 +31,10 @@
 //  3. **A failure is a sentence, not a silence.** Each item's outcome is reported
 //     with the path and, where it applies, both hashes. §7.7's failure list and
 //     §8.5's failure records are built from this report; the app's index (§9.9) is
-//     written from it too.
+//     written from it too. A line the planner had already refused is not a failure
+//     — nothing was attempted, so nothing failed — and it travels beside the
+//     failures with the reason the planner gave, because a refusal that reached no
+//     one's eyes is the same lie as a silent failure.
 //
 // What it deliberately does not do:
 //
@@ -159,25 +162,61 @@ public struct SyncReport: Equatable, Sendable {
         }
     }
 
-    /// Set when the plan was refused before anything ran; `entries` is then empty.
+    /// Set when the whole plan was refused before anything ran; `entries` is then
+    /// empty. This is the executor's own refusal, and it is about the run: the plan
+    /// did not fit, so none of it happened.
+    ///
+    /// It is not `planRefusals`. This one stops the sync; those are lines the
+    /// planner declined while it was still deciding, before a byte was written.
     public let refusal: SyncRefusal?
 
     public let entries: [Entry]
 
-    public init(refusal: SyncRefusal?, entries: [Entry]) {
+    /// The plan's own refusals, carried through unchanged: lines the planner
+    /// declined, each with the reason it gave. §7.7's "everything is calculated
+    /// before anything starts" is only honest if the calculation can name what it
+    /// dropped, and until this list reached the report that name existed only for
+    /// whoever read `SyncPlan`.
+    ///
+    /// Kept apart from `failures` on purpose, and the separation is the point:
+    /// **a refusal is not a failure.** Nothing was attempted, so nothing can fail,
+    /// and the executor had no opinion — the planner decided the line was not work.
+    /// A failure is the opposite: the executor tried and the disk said no. An app
+    /// that merged the two would tell a person a track failed when the device in
+    /// fact already holds its content under the other spelling, which is exactly
+    /// the lie `PlanRefusal` exists to prevent.
+    ///
+    /// The list belongs to the plan and not to the run, so it is carried whatever
+    /// the run did — including a `.doesNotFit` `refusal`, where nothing ran at all.
+    /// The lines are facts about the plan, and the plan is the same plan whether or
+    /// not it was allowed to start.
+    public let planRefusals: [PlanRefusal]
+
+    public init(refusal: SyncRefusal?, entries: [Entry],
+                planRefusals: [PlanRefusal] = []) {
         self.refusal = refusal
         self.entries = entries
+        self.planRefusals = planRefusals
     }
 
     /// Did the plan run at all?
     public var ran: Bool { refusal == nil }
 
-    /// Everything that did not happen, for §7.7's list at the end of the sync.
+    /// Everything the executor tried and the volume did not get, for §7.7's list at
+    /// the end of the sync. A line the planner declined never got here, because
+    /// nothing was tried; it is in `planRefusals`.
     public var failures: [Entry] { entries.filter { !$0.succeeded } }
 
     public var failedItems: [PlanItem] { failures.map(\.item) }
 
     /// Every item happened. An empty plan is complete; a refused one is not.
+    ///
+    /// A plan refusal does not change this, and that is deliberate: a refused line
+    /// was never an item, so no line of the plan is left undone. The app reads
+    /// `planRefusals` for what the plan declined to name. Calling the run
+    /// incomplete instead would put a track that is already correct on the device
+    /// into §7.7's failure list, which is the misreport the two lists exist to keep
+    /// apart.
     public var isComplete: Bool { refusal == nil && failures.isEmpty }
 
     /// The device as this run left it: each file that is now there, with the size
@@ -228,9 +267,15 @@ public struct SyncExecutor: Sendable {
     /// A plan that does not fit is refused before anything is written: that is
     /// §7.7's "never discovers it halfway through", enforced where the writing
     /// happens instead of only where the button is drawn.
+    ///
+    /// The plan's own refusals ride into the report unchanged in both cases. They
+    /// are not items — there is nothing to execute, because the planner already
+    /// decided the line was not work — so the rest of the plan runs as usual and
+    /// the refusal is reported beside the failures rather than as one.
     public func execute(_ plan: SyncPlan) -> SyncReport {
         if case let .exceeds(bytes) = plan.fit {
-            return SyncReport(refusal: .doesNotFit(bytes: bytes), entries: [])
+            return SyncReport(refusal: .doesNotFit(bytes: bytes), entries: [],
+                              planRefusals: plan.refusals)
         }
 
         var entries: [SyncReport.Entry] = []
@@ -238,7 +283,8 @@ public struct SyncExecutor: Sendable {
         for item in plan.items {
             entries.append(SyncReport.Entry(item: item, result: execute(item)))
         }
-        return SyncReport(refusal: nil, entries: entries)
+        return SyncReport(refusal: nil, entries: entries,
+                          planRefusals: plan.refusals)
     }
 
     // MARK: - one line

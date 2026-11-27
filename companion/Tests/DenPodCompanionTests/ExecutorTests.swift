@@ -6,7 +6,7 @@
 // passing case is evidence that the bytes on the volume are the bytes the plan
 // named — which is what §14.5's "tested" means here.
 //
-// Four kinds of case:
+// Five kinds of case:
 //
 //   * a plan is written with its bytes and its hashes, and the volume afterwards
 //     holds exactly the paths the plan named — no more, which is how "never
@@ -16,6 +16,9 @@
 //   * a failure is reported with both hashes and leaves nothing behind that the
 //     report does not mention, including the corruption case and the removals
 //     that refuse to delete somebody else's music;
+//   * a refusal the planner already made arrives in the report beside the failures
+//     and never among them: nothing was attempted, and the device holds the
+//     content under the spelling it has;
 //   * paths are refusals, not traversals: `..`, absolute paths and symlinks out
 //     of the volume are refused, and §7.5's doubled slash is folded rather than
 //     treated as an escape.
@@ -94,6 +97,15 @@ final class ExecutorTests: XCTestCase {
                                                 withIntermediateDirectories: true)
         try bytes.write(to: url)
         return url
+    }
+
+    /// The same content under a spelling that differs only in case — what the
+    /// library asks for when a file was renamed inside Finder's default mode, and
+    /// the one rename §9.4's volume cannot make.
+    private func recased(_ track: Track, to path: String) -> Track {
+        Track(contentHash: track.contentHash, path: path, bytes: track.bytes,
+              format: track.format, sampleRate: track.sampleRate,
+              bitDepth: track.bitDepth, kind: track.kind)
     }
 
     private func bytes(at path: String) throws -> Data {
@@ -255,6 +267,144 @@ final class ExecutorTests: XCTestCase {
         XCTAssertEqual(report.entries.map(\.result), [.copied(bytes: 14)])
         XCTAssertEqual(try bytes(at: "Music/a.flac"), Data("the whole file".utf8))
         XCTAssertEqual(try inventory(), ["Music/a.flac": track.track.contentHash])
+    }
+
+    // MARK: - refusals the planner made
+
+    /// The refusal exists in `SyncPlan`, and until it reached the report only
+    /// whoever read the plan could see it. Now the app can render it: the plan
+    /// keeps the refused line out, everything else runs, and the report names the
+    /// line and its reason.
+    ///
+    /// Which list it lands in is the claim. It is `planRefusals` and not
+    /// `failures`: nothing was attempted, so nothing failed, and §7.7's failure
+    /// list would be reporting a track that is already on the device.
+    func testAPlanWithARefusedLineRunsTheRestAndReportsTheRefusal() throws {
+        let held = try addTrack("held.flac", bytes: Data("already there".utf8),
+                                devicePath: "Music/Held.flac")
+        _ = try write(Data("already there".utf8), to: "Music/Held.flac")
+        let fresh = try addTrack("fresh.flac", bytes: Data("new content".utf8),
+                                 devicePath: "Music/fresh.flac")
+
+        let plan = SyncPlanner.plan(library: [recased(held.track,
+                                                      to: "Music/held.flac"),
+                                              fresh.track],
+                                    device: DeviceSnapshot(entries: [
+                                        DeviceEntry(sourceHash: held.track.contentHash,
+                                                    path: "Music/Held.flac",
+                                                    bytes: held.track.bytes),
+                                    ], freeBytes: 1_000_000))
+        XCTAssertEqual(plan.items.map(\.action), [.copy])
+        let refusal = PlanRefusal.caseOnlyRename(heldPath: "Music/Held.flac",
+                                                 path: "Music/held.flac")
+        XCTAssertEqual(plan.refusals, [refusal])
+
+        let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            fresh.track.contentHash: fresh.upload,
+        ])).execute(plan)
+
+        XCTAssertTrue(report.ran)
+        XCTAssertEqual(report.planRefusals, [refusal])
+        XCTAssertEqual(report.entries.map(\.result), [.copied(bytes: 11)])
+        XCTAssertTrue(report.failures.isEmpty,
+                      "a refusal the planner made is not a failure the executor had")
+        XCTAssertEqual(report.failedItems, [])
+        XCTAssertTrue(report.isComplete,
+                      "the plan's own lines all happened; the refusal was never one")
+        // The device keeps the spelling it has, and the copy the person asked for
+        // arrived beside it.
+        XCTAssertEqual(try inventory(), [
+            "Music/Held.flac": held.track.contentHash,
+            "Music/fresh.flac": fresh.track.contentHash,
+        ])
+    }
+
+    /// A plan that refused nothing reports nothing, as an empty list and not a nil
+    /// that could also mean "not carried". The second case pins where the list
+    /// comes from: a plan the executor refuses outright still carries the lines the
+    /// planner declined, because they are facts about the plan and not about the
+    /// run.
+    func testAPlanWithNoRefusalReportsNone() throws {
+        let track = try addTrack("a.flac", bytes: Data("alpha".utf8),
+                                 devicePath: "Music/a.flac")
+        let plan = SyncPlanner.plan(library: [track.track], device: emptyDevice())
+        XCTAssertTrue(plan.refusals.isEmpty)
+
+        let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            track.track.contentHash: track.upload,
+        ])).execute(plan)
+
+        XCTAssertTrue(report.planRefusals.isEmpty)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertTrue(report.isComplete)
+
+        let refusal = PlanRefusal.caseOnlyRename(heldPath: "Music/A.flac",
+                                                 path: "Music/a.flac")
+        let tooLarge = SyncPlan(items: [], requiredBytes: 200, freedBytes: 0,
+                                unknownSizes: 0, freeBytes: 0,
+                                refusals: [refusal])
+        let refused = SyncExecutor(volume: volume, uploads: PreparedUploads([:]))
+            .execute(tooLarge)
+
+        XCTAssertEqual(refused.refusal, .doesNotFit(bytes: 200))
+        XCTAssertTrue(refused.entries.isEmpty)
+        XCTAssertEqual(refused.planRefusals, [refusal])
+        XCTAssertTrue(refused.failures.isEmpty)
+    }
+
+    /// The refusals belong to the plan, so a second, changed plan reports its own.
+    /// The device kept the case it had, so the same line is refused again while the
+    /// track the person added runs beside it — and the first report still says what
+    /// the first plan refused. No state on the executor, nothing carried over and
+    /// nothing lost.
+    func testTheRefusalsAreTheSecondPlansAndNotCarriedOver() throws {
+        let held = try addTrack("held.flac", bytes: Data("already there".utf8),
+                                devicePath: "Music/Held.flac")
+        _ = try write(Data("already there".utf8), to: "Music/Held.flac")
+        let first = try addTrack("first.flac", bytes: Data("first".utf8),
+                                 devicePath: "Music/first.flac")
+        let reCased = recased(held.track, to: "Music/held.flac")
+        let heldEntry = DeviceEntry(sourceHash: held.track.contentHash,
+                                    path: "Music/Held.flac",
+                                    bytes: held.track.bytes)
+
+        let firstPlan = SyncPlanner.plan(library: [reCased, first.track],
+                                         device: DeviceSnapshot(entries: [heldEntry],
+                                                                freeBytes: 1_000_000))
+        let firstReport = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            first.track.contentHash: first.upload,
+        ])).execute(firstPlan)
+
+        XCTAssertEqual(firstPlan.items.map(\.action), [.copy])
+        XCTAssertEqual(firstPlan.refusals.count, 1)
+        XCTAssertEqual(firstReport.planRefusals, firstPlan.refusals)
+        XCTAssertTrue(firstReport.failures.isEmpty)
+
+        // The person adds a track. The device is the first report's record plus the
+        // file the run did not touch — the refused line was never an entry.
+        let added = try addTrack("added.flac", bytes: Data("added later".utf8),
+                                 devicePath: "Music/added.flac")
+        let secondPlan = SyncPlanner.plan(
+            library: [reCased, first.track, added.track],
+            device: DeviceSnapshot(entries: [heldEntry] + firstReport.placed,
+                                   freeBytes: 1_000_000))
+        XCTAssertEqual(secondPlan.items.map(\.action), [.copy])
+        XCTAssertEqual(secondPlan.refusals, firstPlan.refusals)
+
+        let secondReport = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            added.track.contentHash: added.upload,
+        ])).execute(secondPlan)
+
+        XCTAssertEqual(secondReport.planRefusals, firstReport.planRefusals)
+        XCTAssertEqual(secondReport.entries.map(\.result), [.copied(bytes: 11)])
+        XCTAssertTrue(secondReport.failures.isEmpty)
+        // The earlier report is a value, not a view onto the latest run.
+        XCTAssertEqual(firstReport.planRefusals, firstPlan.refusals)
+        XCTAssertEqual(try inventory(), [
+            "Music/Held.flac": held.track.contentHash,
+            "Music/first.flac": first.track.contentHash,
+            "Music/added.flac": added.track.contentHash,
+        ])
     }
 
     // MARK: - the failure path
