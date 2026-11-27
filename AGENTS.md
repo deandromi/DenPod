@@ -85,25 +85,59 @@ other. Two rules make that work: **lanes** and **trust**.
 
 | Lane | Branch prefix | Owns |
 |---|---|---|
-| tools | `tools/` | `tools/`, the root Makefile, `.gitignore` |
+| tools | `tools/` | `tools/`, the root `Makefile`, `.gitignore` |
 | boot | `boot/` | `bootloader/` — the small program of §12.2, and nothing else |
-| hal | `hal/` | `shared/hal/`, `shared/board/`, `shared/core/` |
-| storage | `storage/` | `shared/services/storage/`, `shared/formats/hfsplus/`, `shared/formats/index/` |
+| hal | `hal/` | `shared/core/`, `shared/hal/`, `shared/board/`, `shared/services/display/` |
+| storage | `storage/` | `shared/services/storage/`, `shared/services/state/`, `shared/formats/hfsplus/`, `shared/formats/index/` |
 | audio | `audio/` | `shared/services/audio/`, `shared/formats/decoders/` |
 | companion | `companion/` | `companion/` |
 | **integrator** | `main` | `DenPod.md`, `AGENTS.md`, `README.md`, `LICENSE`, `shared/` root headers |
 
 **A lane owns a path and nothing outside it.** If your work needs a change in
 another lane's path or in a shared root file, you do not make it — you say so in
-your PR and the integrator decides. This is the only rule that has to hold for
-parallel work to be possible at all.
+your commit message and in your report to the owner, and the integrator decides.
+This is the only rule that has to hold for parallel work to be possible at all.
+
+**Every directory under `shared/` appears in exactly one row above.** A lane may
+own directories in more than one of §12.2's layers — the layer rule constrains
+what a file may `#include`, not who may write it — but a directory has one owner.
+**If a path you need is not in this table, it is not yours.** Report it and wait.
+Two lanes filling the same unclaimed gap is how the table grows a duplicate, and
+it will happen twice before anyone notices.
+
+### 3.1.2 One module, one implementation
+
+This is the failure the table above exists to prevent, and it happened: two lanes
+each needed a CRC-32C and a state log, each built one, and the merge inherited
+`shared/services/state/den_crc32c.c` and `shared/services/storage/den_crc32c.c` —
+one name, two APIs, two test suites, and an include that resolves to whichever
+copy the reader's path happens to find first.
+
+**A module belongs to the directory that owns it.** If your work needs a function
+that is not yours, you include the owner's header, or you stop and say the module
+does not exist yet. You do not write a second one — not "just a small one for the
+bootloader", not "only what this layer needs". A second implementation is not a
+shortcut; it is two contracts that will drift apart the first time one of them is
+corrected.
+
+### 3.1.3 Finish the thing, then merge it
+
+**A branch is one finished thing, and it merges the moment it is finished** — not
+at the end of the session, not after the next feature. A branch that has been open
+longer than a day has stopped being small, and the merge is now a review of two
+agents' assumptions instead of one change.
+
+Finish, run your lane's checks, run §3's four steps, push, delete the branch. Then
+start the next one. If you pause mid-thing, push the branch anyway (`git push -u
+origin <branch>`) and say in your next message where it stands; an unmerged branch
+on one machine is not handed off, it is lost.
 
 **Trust, do not audit.** Assume another lane's code is correct. Never revert,
 reformat, "clean up" or fix code you did not write, even if you are certain it is
 wrong — you are probably missing the reason. If a build breaks in someone else's
 area, report the failure with the file and the command; do not patch it. The
 counterpart binds you too: your area is not up for someone else's opinion, so argue
-in the PR instead of editing twice.
+it in your report instead of editing twice.
 
 **Only `origin/main` comes into your branch.** Never merge or rebase onto another
 feature branch; a lane that pulls in another lane's half-finished work is how two
@@ -127,6 +161,16 @@ one file per lane, and nobody edits a file they do not own:
   creates the directory and the includes and never edits a fragment it did not
   write. Without this, every lane needs a change to the root Makefile, which is
   one lane's file — and that is the deadlock this rule exists to prevent.
+
+  **If `mk/<lane>.mk` already exists, edit it.** A second fragment for one lane is
+  the same mistake as two implementations of one module: `mk/hal.mk` was written
+  twice by two branches of one lane, and the merge had to choose between a
+  build that delegates and a build that carries its own flags.
+
+  **A fragment contributes to the root aggregate** — `ALL_TARGETS`,
+  `CHECK_TARGETS`, `TEST_TARGETS`, as `mk/boot.mk` does. A fragment that only
+  defines its own target is a lane whose suites `make test` never runs and whose
+  checks `make checks` never runs, which is worse than having no fragment.
 - **`tests/host/`** — each lane owns `tests/host/<lane>/`. `tests/host/fake/` is
   the hal lane's, because the fake HAL is a model of the hardware that lane owns
   (§12.17), and the lane that owns the hardware fixes its own model.
@@ -177,7 +221,15 @@ Then stop and wait, unless the owner's message already said to proceed.
   build, not by review (§13.9) — so build them as checks.
 - **C99, one header per module, `den_` on every public symbol** (§13, §15.4).
 - **The pinned compiler is `arm-elf-eabi-gcc 9.5.0`** (§13.11). A different one
-  invalidates every size in the document.
+  invalidates every size in the document — and a host build with clang has not
+  compiled your code until the pinned one has. `den_wheel_bar.c` built clean on
+  clang and was refused by the pinned compiler on its first division, two lanes
+  and one merge later. Run the ARM build before you call a branch green.
+- **A check reads the paths its lane owns.** A repo-wide grep that fails on another
+  lane's file is a check that blocks work its author cannot fix, and the temptation
+  is to weaken it. If an invariant really is repo-wide, it belongs in
+  `tools/checks/` and its failure is the integrator's; a lane's own `checks` target
+  points at a lane's own sources.
 - **If a change invalidates a measurement, correct `DenPod.md` in the same commit**
   and raise the revision line (§14.14).
 
@@ -210,6 +262,29 @@ Stop and report; do not try one more write:
 ## 8. Status today
 
 `DenPod.md` revision 31: §0–§16 written and settled, §17 and both appendices
-rejected, §3 open with three questions (§3.9). **No code exists.** Nothing in the
-document has been built, so the first real work is Phase 0 in §16's order: the HAL,
-which everything else waits on.
+rejected, §3 open with three questions (§3.9).
+
+**Code exists.** Five lane branches were merged on 2026-11-27, each one host-tested
+on its own branch. What that means, in the words §14.5 uses: **tested**, not *run* —
+no image here has been on a device.
+
+| Lane | Passes | Built with |
+|---|---|---|
+| boot — image | 712-byte image, 128,320 spare under §1.4's ceiling, five §13.9 checks, and each of them shown refusing a fixture | pinned compiler 9.5.0 |
+| boot — modules | 86 boot-chain checks, 16 cases across crc32c, mmu and the state log | clang, host |
+| hal | 228 cases across six suites; three lane checks; 9,146 bytes of text for the panel, board, wheel and framebuffer objects | clang for the suites, pinned compiler for the sizes |
+| storage — disk | 46 cases: block arithmetic, the state log, ATA | clang, host |
+| storage — HFS+ | 119 checks across volume, btree, catalog and file, and the fixture image is byte-identical before and after the suite | clang, host |
+
+**What is red, and why it is not yours to fix quietly:** `make checks` reports five
+refusals, all from the layer rule of §12.2. Layer 2 is split across
+`shared/hal/` and `shared/board/` and the two include each other in both
+directions; layer 3's state log includes layer 3's CRC-32C across two directories.
+The checker allows a same-layer include only inside one directory. Either the layer
+is the unit and the rule loosens, or `shared/board/` folds into `shared/hal/`. That
+is the owner's call and it is open.
+
+**The duplicate that proves §3.1.2:** `shared/services/state/` and
+`shared/services/storage/` each hold a `den_crc32c` and a `den_state_log`, written
+by two lanes that both needed them. Both pass their own suites. They are one module
+with two APIs and they must become one; until then, do not add a third caller.

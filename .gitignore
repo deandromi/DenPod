@@ -3,3 +3,5 @@ build/
 *.o
 *.d
 *.map
+__pycache__/
+*.pyc

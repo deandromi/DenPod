@@ -36,7 +36,10 @@ SOURCE_SUFFIXES = (".c", ".h", ".S")
 # shared/hal/den_regs_s5l8702.h stays inside the HAL.
 LAYER_OF_PREFIX = (
     ("shared/core", 1),
-    ("shared/board", 1),
+    # §12.2's table has no board row, and the board is the register map of one
+    # device: it is the "only code that touches a register", which is layer 2's
+    # job. Mapped to 1 it may use nothing at all, which no board file can honour.
+    ("shared/board", 2),
     ("shared/hal", 2),
     ("shared/services", 3),
     ("shared/formats", 4),
@@ -53,6 +56,15 @@ LAYER_OF_PREFIX = (
 # change to a file.
 ALLOWED_ASM = ("bootloader/entry.S",)
 INLINE_ASM_DIR = "shared/hal/"
+
+# §13.14's "a header for every .c, and one only" has one shape it cannot be
+# literal about: a module with one contract and two bodies. Each entry below
+# includes the header of the module it belongs to and is not a module itself, so
+# it is named here rather than left to a wildcard that any file could join.
+SECOND_BODY = (
+    "shared/hal/den_hw_device.c",                  # den_hw.h: device body
+    "shared/formats/hfsplus/den_hfs_unicode_data.c"  # den_hfs_unicode.h: tables
+)
 
 # §1.4, measured.
 IMAGE_MAX = 129024
@@ -295,6 +307,8 @@ def check_headers(root):
     offences = []
     for path in walk_sources(root):
         if not path.endswith(".c"):
+            continue
+        if os.path.relpath(path, root).replace(os.sep, "/") in SECOND_BODY:
             continue
         header = os.path.splitext(path)[0] + ".h"
         if not os.path.exists(header):
