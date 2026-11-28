@@ -11,9 +11,11 @@
  * This module is a port of Rockbox's reverse-engineered ALAC decoder
  * (lib/rbcodec/codecs/libalac/, upstream master be8d9fe1, head
  * d65530a075; see den_alac.c for the file-by-file provenance and every
- * deviation), together with the part of Rockbox's libm4a that finds the
- * audio: the atom walk and the sample tables. The licence consequence is
- * §12.5's own: the firmware is GPL-2.0-or-later, which LICENSE already says.
+ * deviation). The container walk that used to live here is now den_m4a.h,
+ * one module shared with AAC-LC: §3.1.2 forbids a second copy of the atom
+ * walk, and the extraction kept this file's behaviour identical. The licence
+ * consequence is §12.5's own: the firmware is GPL-2.0-or-later, which
+ * LICENSE already says.
  *
  * The seam to the rest of the player is the same four verbs as den_flac.h,
  * because §11.13 makes every decoder a thing that runs in bounded slices and
@@ -71,15 +73,16 @@
  * frame. If that table is not trustworthy, playback stops rather than
  * inventing a boundary.
  *
- * Memory: one `den_alac` is about 189 KiB, almost all of it the bounded
- * frame-size table (128 KiB, 65,536 frames, about 100 minutes at 4,096
- * samples and 44.1 kHz), the two decoded channels (32 KiB) and the frame
- * copy (20 KiB). The caller owns the storage (§12.10: no heap), and the
- * struct is in this header so the caller can place it in an arena without
- * asking this module for anything.
+ * Memory: one `den_alac` is about 190 KiB, almost all of it den_m4a's
+ * bounded packet-size table (128 KiB, 65,536 packets), the container's chunk
+ * map and the packet copy, plus this decoder's two decoded channels (32 KiB)
+ * and its predictor tables. The caller owns the storage (§12.10: no heap),
+ * and the struct is in this header so the caller can place it in an arena
+ * without asking this module for anything.
  */
 
 #include <stdint.h>
+#include "den_m4a.h"
 
 /* ALAC's frame length is 4,096 samples in every encoder in use; Rockbox's
  * smallest-memory builds cap at the same number. A cookie above it is
@@ -90,18 +93,11 @@
  * plus a header; the cap leaves room for that and for the bit reader's
  * bounded read-ahead. A cookie whose maxFrameBytes is larger is refused. */
 #define DEN_ALAC_MAX_FRAME 20480u
-#define DEN_ALAC_INPUT_PADDING 8u
 
 /* The bounded sample table: 65,536 frames is about 100 minutes of 44.1 kHz
  * audio in 4,096-sample frames. A longer file is refused at the table, not
  * decoded halfway. */
 #define DEN_ALAC_MAX_FRAMES 65536u
-
-/* Bounded container tables. CoreAudio writes one chunk, two stts entries and
- * one stsc entry; the caps leave room for files from other muxers. */
-#define DEN_ALAC_MAX_CHUNKS 1024u
-#define DEN_ALAC_MAX_STSC 64u
-#define DEN_ALAC_MAX_DEPTH 8u
 
 /* Status of one feed call. Fixed-width values, not an enum: §13.7. */
 #define DEN_ALAC_OK 0    /* progress: *consumed > 0 */
@@ -121,9 +117,12 @@
 
 typedef struct
 {
-    /* --- the stream, from the ALAC cookie and the sample tables --- */
+    /* --- the container walk, shared with AAC-LC --- */
+    den_m4a m4a;
+
+    /* --- the stream, from the ALAC cookie --- */
     uint32_t sample_rate;    /* Hz; §11.5's native families are informational */
-    uint32_t total_samples;  /* per channel, from stts; never 0 */
+    uint32_t total_samples;  /* per channel, from stts or iTunSMPB; never 0 */
     uint32_t frame_length;   /* cookie's max samples per frame, <= 4,096 */
     uint16_t channels;       /* 1 or 2; anything else was refused */
     uint16_t bps;            /* bits per sample; 16, or the stream was refused */
@@ -131,7 +130,7 @@ typedef struct
     uint16_t rice_initialhistory;
     uint16_t rice_kmodifier;
     uint32_t max_frame_bytes; /* cookie's bound; <= DEN_ALAC_MAX_FRAME */
-    uint32_t frames;          /* frames in stsz */
+    uint32_t frames;          /* packets in stsz */
     uint32_t samples_decoded; /* samples already handed out, per channel */
 
     /* --- the frame waiting to be pulled --- */
@@ -147,52 +146,17 @@ typedef struct
     uint32_t size_mismatches;    /* frame bytes consumed != stsz; diagnostics */
 
     /* --- decoder state; read for diagnostics, never written by a caller --- */
-    uint8_t state;      /* the feed state machine's position */
+    uint8_t state;      /* the wrapper's position; 0 at init */
     uint8_t finished;   /* den_alac_finish() was called */
     uint8_t has_frame;  /* a frame is staged; pull it before feeding again */
-    uint8_t atom_depth;
     uint8_t have_cookie;
-    uint8_t have_stts;
-    uint8_t have_stsc;
-    uint8_t have_stco;
-    uint8_t have_stsz;
-    uint8_t audio_started;
-    uint8_t seen_stbl;
-    uint8_t want_smpb;
-    uint8_t have_smpb;
 
-    uint64_t file_pos;       /* absolute offset of the window's first byte */
-    uint64_t mdat_body;      /* absolute offset of the first sample byte */
-    uint64_t mdat_end;       /* absolute end of the mdat atom */
-    uint64_t skip_left;      /* bytes left in the atom being skipped */
-    uint32_t table_left;     /* entries left in the table being parsed */
-    uint32_t table_count;    /* entries declared by that table */
-    uint32_t table_index;    /* entries already parsed */
-    uint64_t table_sum;      /* stts's running sample total */
-    uint32_t stts_total;     /* the duration table's count, before gapless */
-    uint32_t smpb_valid;     /* iTunSMPB's valid sample count, when present */
-    uint64_t atom_end[DEN_ALAC_MAX_DEPTH]; /* absolute end of each container */
-    uint32_t atom_type;      /* the atom whose body is being dispatched */
-    uint32_t chunk_index;    /* current chunk in stco */
-    uint32_t chunk_count;
-    uint32_t samples_in_chunk;
-    uint32_t frame_in_chunk;
-    uint32_t next_frame;     /* indexes frame_size[] and stsz */
-    uint32_t fixed_size;     /* stsz's constant sample size, or 0 */
     int16_t coef[2][32];     /* the predictor tables of the frame being decoded */
 
-    /* --- bounded tables: stsc, stco/co64 and stsz --- */
-    uint32_t stsc_first[DEN_ALAC_MAX_STSC];
-    uint32_t stsc_samples[DEN_ALAC_MAX_STSC];
-    uint32_t stsc_count;
-    uint64_t chunk_offset[DEN_ALAC_MAX_CHUNKS];
-    uint16_t frame_size[DEN_ALAC_MAX_FRAMES];
-
-    /* --- the decoded frame, at the upstream 29-bit depth, and the frame
-     *     copy the bit reader works from. den_alac_pull shifts down to 16
-     *     bits; nothing else ever needs to know the 29-bit convention. --- */
+    /* --- the decoded frame, at the upstream 29-bit depth. den_alac_pull
+     *     shifts down to 16 bits; nothing else needs the 29-bit convention.
+     *     The packet it came from is den_m4a's padded copy. --- */
     int32_t decoded[2][DEN_ALAC_MAX_BLOCK];
-    uint8_t frame[DEN_ALAC_MAX_FRAME + DEN_ALAC_INPUT_PADDING];
 } den_alac;
 
 /* A fresh decoder at the start of a file. Idempotent: a second call on the
