@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 47 · 17a06e3 · 2026-11-28
+> Revision: 48 · 1f80a53 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -2535,7 +2535,8 @@ only requirement is that it is faster than the disk. Its cap is a decision that
 does not need a measurement to be defensible, only a label.
 
 **One number in this table has since been measured rather than derived:** the
-font atlas of §5.8, 76,861 bytes including its blitter, from the pinned compiler.
+atlas of §5.8 and the three modules that read it, 78,995 bytes from the pinned
+compiler, of which 74,925 is the atlas itself.
 It is not a fifth region — it is a constant in the image, which is what the first
 row already covers — but it is the first line of that row with an exact size
 behind it, and it is large enough that the next size added should have to say

@@ -1,0 +1,204 @@
+/* den_ui_list.c — the rows, the block, and the edge that cuts.
+ *
+ * Every number here is §5.4's: a 26-pixel row, a 12-pixel margin, a 296-pixel
+ * column, 17-pixel names and 11-pixel meta on one baseline. What is not §5.4's
+ * is where the baseline sits inside the row — 18 pixels down — and that comes
+ * from the atlas: the name's cap is 10 pixels and its descender 3, so 8 pixels
+ * of air above the cap and 5 below the descender is the only placement that
+ * leaves the row optically centred.
+ *
+ * The list writes nothing outside the viewport, and it marks only the rows it
+ * wrote, because both properties are what §12.16's dirty-row redraw relies on.
+ */
+#include "den_ui_list.h"
+
+#define UI_ROW_BASELINE 18u /* row top to baseline, from the atlas metrics */
+#define UI_META_GAP 8u      /* the least air between a title and its time */
+
+static den_ui_role ui_block_role(uint8_t selection)
+{
+    if (selection == (uint8_t)DEN_UI_SELECT_ACCENT)
+    {
+        return DEN_UI_ACCENT;
+    }
+    return DEN_UI_INK;
+}
+
+void den_ui_list_init(den_ui_list *list, const den_ui_list_item *items,
+                      uint32_t count)
+{
+    if (list == NULL)
+    {
+        return;
+    }
+    list->items = items;
+    list->count = count;
+    list->selected = 0u;
+    list->first = 0u;
+    list->top = (uint16_t)DEN_UI_MARGIN;
+    list->selection = (uint8_t)DEN_UI_SELECT_INK;
+}
+
+void den_ui_list_select(den_ui_list *list, uint32_t index)
+{
+    if (list == NULL)
+    {
+        return;
+    }
+    if (index < list->count)
+    {
+        list->selected = index;
+    }
+}
+
+void den_ui_list_ensure(den_ui_list *list, uint32_t rows)
+{
+    if ((list == NULL) || (rows == 0u))
+    {
+        return;
+    }
+    if (list->selected < list->first)
+    {
+        list->first = list->selected;
+    }
+    else if (list->selected >= (list->first + rows))
+    {
+        list->first = (list->selected - rows) + 1u;
+    }
+}
+
+uint32_t den_ui_list_rows(const den_ui_frame *frame, uint16_t top)
+{
+    uint32_t bottom;
+    uint32_t rows = 0u;
+    uint32_t y;
+
+    if ((frame == NULL) || (top >= (uint16_t)DEN_FB_H))
+    {
+        return 0u;
+    }
+    bottom = (uint32_t)frame->clip.y + (uint32_t)frame->clip.h;
+    y = (uint32_t)top;
+    while ((y + (uint32_t)DEN_UI_ROW) <= bottom)
+    {
+        rows++;
+        y += (uint32_t)DEN_UI_ROW;
+    }
+    return rows;
+}
+
+static void ui_row(den_ui_frame *frame, const den_ui_list *list, uint32_t index,
+                   uint16_t top, uint16_t visible)
+{
+    const den_ui_list_item *item = &list->items[index];
+    const uint8_t selected = (uint8_t)(index == list->selected);
+    const uint16_t column_right = (uint16_t)(DEN_UI_MARGIN + DEN_UI_COLUMN);
+    const int16_t baseline = (int16_t)(top + UI_ROW_BASELINE);
+    den_ui_role title_role = DEN_UI_INK;
+    den_ui_role meta_role = DEN_UI_MUTED;
+    uint32_t meta_width = 0u;
+    uint32_t available = (uint32_t)DEN_UI_COLUMN;
+
+    if (selected != 0u)
+    {
+        if (list->selection == (uint8_t)DEN_UI_SELECT_MARK)
+        {
+            den_ui_rect bar;
+
+            bar.x = 0u;
+            bar.y = top;
+            bar.w = 3u;
+            bar.h = visible;
+            (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
+            title_role = DEN_UI_ACCENT;
+        }
+        else
+        {
+            den_ui_rect block;
+
+            block.x = (uint16_t)DEN_UI_MARGIN;
+            block.y = top;
+            block.w = (uint16_t)DEN_UI_COLUMN;
+            block.h = visible;
+            (void)den_ui_fill(frame, block, ui_block_role(list->selection));
+            title_role = DEN_UI_GROUND;
+            meta_role = DEN_UI_GROUND;
+        }
+    }
+
+    if ((item->meta != NULL) && (item->meta[0] != '\0'))
+    {
+        meta_width = den_ui_type_width(DEN_UI_META, item->meta);
+        if ((meta_width + UI_META_GAP) < available)
+        {
+            const uint32_t meta_x = (uint32_t)column_right - meta_width;
+
+            (void)den_ui_type_draw(frame, DEN_UI_META, (uint16_t)meta_x,
+                                   baseline, item->meta, meta_role);
+            available -= meta_width + UI_META_GAP;
+        }
+        else
+        {
+            available = 0u;
+        }
+    }
+
+    if ((item->title != NULL) && (available != 0u))
+    {
+        /* The advance stops on a glyph boundary, but a glyph's ink can overhang
+         * its advance by a pixel or two. The clip is what keeps that overhang
+         * out of the time: without it a wide final letter is drawn into the gap
+         * and the row reads as one run-on string. §3.2 is not involved — this
+         * is the viewport doing what a viewport is for. */
+        const den_ui_rect saved = frame->clip;
+
+        frame->clip.x = (uint16_t)DEN_UI_MARGIN;
+        frame->clip.y = top;
+        frame->clip.w = (uint16_t)available;
+        frame->clip.h = visible;
+        (void)den_ui_type_draw_width(frame, DEN_UI_NAME,
+                                     (uint16_t)DEN_UI_MARGIN, baseline,
+                                     item->title, title_role, available);
+        frame->clip = saved;
+    }
+}
+
+den_err den_ui_list_draw(den_ui_frame *frame, const den_ui_list *list)
+{
+    uint32_t bottom;
+    uint32_t index;
+
+    if ((frame == NULL) || (frame->fb == NULL) || (frame->palette == NULL)
+        || (list == NULL))
+    {
+        return DEN_ERR_STATE;
+    }
+    if ((list->items == NULL) || (list->count == 0u))
+    {
+        return DEN_OK;
+    }
+    if (list->first >= list->count)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    bottom = (uint32_t)frame->clip.y + (uint32_t)frame->clip.h;
+    for (index = list->first; index < list->count; index++)
+    {
+        const uint32_t top = (uint32_t)list->top
+                             + ((index - list->first) * (uint32_t)DEN_UI_ROW);
+        uint32_t visible;
+
+        if (top >= bottom)
+        {
+            break;
+        }
+        visible = bottom - top;
+        if (visible > (uint32_t)DEN_UI_ROW)
+        {
+            visible = (uint32_t)DEN_UI_ROW;
+        }
+        ui_row(frame, list, index, (uint16_t)top, (uint16_t)visible);
+    }
+    return DEN_OK;
+}

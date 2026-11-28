@@ -58,9 +58,11 @@ UI_BUILD  := build/ui
 # build that changes when somebody saves a draft. §12.6 gives shared/ui four
 # jobs — layout, text, the room, the screens — and this fragment names the one
 # that exists.
-UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c
-UI_UNITS := den_ui_frame den_ui_type
-UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h
+UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c \
+            $(UI_DIR)/den_ui_list.c
+UI_UNITS := den_ui_frame den_ui_type den_ui_list
+UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h \
+            $(UI_DIR)/den_ui_list.h
 
 # The framebuffer and the panel path it flushes through. The suite draws into
 # the real den_fb and links the hal lane's fake panel rather than a second
@@ -101,7 +103,8 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
                   $(UI_INCLUDES)
 
 UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
-              $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c
+              $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c \
+              $(UI_TESTS)/render_list.c $(UI_TESTS)/render_album.c
 UI_TESTS_BIN := $(patsubst $(UI_TESTS)/%.c,$(UI_BUILD)/%,$(UI_TESTS_C))
 
 # --- the atlas, which is generated and never committed (§5.8) --------------
@@ -141,9 +144,9 @@ ui: ui-all
 # The frame suite links the framebuffer and the fake panel; the type suite adds
 # the generated atlas, because a glyph table is exactly what it is checking.
 # ppm.c is the renderers' writer and not a suite's.
-ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type
-	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type; do \
-	  ./$$suite; done
+ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list
+	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type \
+	  $(UI_BUILD)/test_list; do ./$$suite; done
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
@@ -155,15 +158,23 @@ $(UI_BUILD)/test_type: $(UI_TESTS)/test_type.c $(UI_SRC) $(UI_HOST_SRC) \
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 
-# --- the diagnostic sheets (§3.2: a test pattern, not a screen) -----------
-# The renderer writes P6 PPM because a PPM needs no library and no encoder bug;
+$(UI_BUILD)/test_list: $(UI_TESTS)/test_list.c $(UI_SRC) $(UI_HOST_SRC) \
+                       $(UI_ATLAS) $(UI_HEADS) tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+# --- the sheets (§3.2: a test pattern or a specimen, never a screen) ------
+# The renderers write P6 PPM because a PPM needs no library and no encoder bug;
 # sips turns it into the PNG a person can look at, and the PNG is a build
 # artifact, not something committed (§5.8, §14.13).
-ui-render: $(UI_BUILD)/render_frame $(UI_BUILD)/render_type
+ui-render: $(UI_BUILD)/render_frame $(UI_BUILD)/render_type \
+           $(UI_BUILD)/render_list $(UI_BUILD)/render_album
 	@mkdir -p $(UI_BUILD)/render
 	@rm -f $(UI_BUILD)/render/*.ppm $(UI_BUILD)/render/*.png
 	@./$(UI_BUILD)/render_frame $(UI_BUILD)/render
 	@./$(UI_BUILD)/render_type $(UI_BUILD)/render
+	@./$(UI_BUILD)/render_list $(UI_BUILD)/render
+	@./$(UI_BUILD)/render_album $(UI_BUILD)/render
 	@set -e; for ppm in $(UI_BUILD)/render/*.ppm; do \
 	  sips -s format png "$$ppm" --out "$${ppm%.ppm}.png" >/dev/null; \
 	  echo "  $${ppm%.ppm}.png"; \
@@ -176,6 +187,16 @@ $(UI_BUILD)/render_frame: $(UI_TESTS)/render_frame.c $(UI_DIR)/den_ui_frame.c \
 
 $(UI_BUILD)/render_type: $(UI_TESTS)/render_type.c $(UI_SRC) $(UI_HOST_SRC) \
                          $(UI_ATLAS) $(UI_HEADS) $(UI_TESTS)/ppm.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
+
+$(UI_BUILD)/render_list: $(UI_TESTS)/render_list.c $(UI_SRC) $(UI_HOST_SRC) \
+                         $(UI_ATLAS) $(UI_HEADS) $(UI_TESTS)/ppm.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
+
+$(UI_BUILD)/render_album: $(UI_TESTS)/render_album.c $(UI_SRC) $(UI_HOST_SRC) \
+                          $(UI_ATLAS) $(UI_HEADS) $(UI_TESTS)/ppm.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
 

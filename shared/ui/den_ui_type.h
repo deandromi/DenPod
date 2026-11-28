@@ -102,6 +102,25 @@ den_err den_ui_type_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
                          int16_t baseline, const char *text,
                          den_ui_role role);
 
+/* The same, with tracking: extra pixels after every glyph but the last. Roon's
+ * micro-labels are letterspaced and that is most of why they read as labels
+ * rather than as small text, so the meta style needs it (§5.2's sans, §5.4's
+ * 11 px). Zero tracking is exactly den_ui_type_draw. */
+den_err den_ui_type_draw_tracked(den_ui_frame *frame, den_ui_style style,
+                                 uint16_t x, int16_t baseline,
+                                 const char *text, den_ui_role role,
+                                 uint8_t tracking);
+uint32_t den_ui_type_width_tracked(den_ui_style style, const char *text,
+                                   uint8_t tracking);
+
+/* Draw as much of the string as fits in `width` pixels, stopping on a glyph
+ * boundary. This is how a list truncates an album name without an ellipsis the
+ * atlas may not carry: the prefix ends before the column and the next glyph is
+ * simply not drawn. */
+den_err den_ui_type_draw_width(den_ui_frame *frame, den_ui_style style,
+                               uint16_t x, int16_t baseline, const char *text,
+                               den_ui_role role, uint32_t width);
+
 /* The widest prefix of `text` that fits in `width` pixels, as a byte count,
  * never splitting a code point. This is how a list row truncates a long album
  * name without an ellipsis character the atlas may not carry. */

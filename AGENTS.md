@@ -340,7 +340,7 @@ Stop and report; do not try one more write:
 
 ## 8. Status today
 
-`DenPod.md` revision 47: §0–§16 written and settled, §17 and both appendices
+`DenPod.md` revision 48: §0–§16 written and settled, §17 and both appendices
 rejected, §3 open with three questions (§3.9). The owner opened the ui lane on
 2026-11-28 (AGENTS.md §3.2), so `shared/ui/` is a lane and no longer a plan.
 
@@ -360,7 +360,7 @@ exit 0 at `d9c9dc4`. What that means, in the words §14.5 uses: **tested**, not
 | model | 48 cases: queue 15, playback 11, library 13, lists 9 | clang, host |
 | firmware | 8 cases: six and the clock's two; the gap table's six reasons as data | clang, host |
 | companion | 201 tests | swift test |
-| ui | 22 cases: 12 on the frame and 10 on the type; the atlas is 74,965 bytes over 189 code points in five sizes, 76,861 with the blitter, both from the pinned compiler | clang, host; pinned compiler for the objects |
+| ui | 33 cases: 12 frame, 10 type, 11 list; the atlas is 74,925 bytes over 189 code points in five sizes, 78,995 with the three modules that read it, both from the pinned compiler | clang, host; pinned compiler for the objects |
 | tools | 91 tests; the checker's 29-fixture selftest; the gates at 0 known findings | python, and the pinned compiler |
 
 **What was red, and how it stopped being red:** `make checks` reported five
