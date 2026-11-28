@@ -12,22 +12,32 @@ that could answer them:
             survives until a merge — which is how den_wheel_bar.c cost two lanes a
             day (§5). On the first run this gate found seven sources that had never
             been compiled for the device at all.
+  symbols   §11.4's two refused helpers, read with `nm -u` from the object the
+            pinned gate just built: a soft-float helper anywhere, and a divide
+            helper inside a decoder. The FLOAT_SYMBOLS and DIVIDE_SYMBOLS sets are
+            den_check.py's, and the compile is the one pinned already did — the
+            scan costs no second build. A failed nm is a finding, not a skip.
   layers      §12.2's layer rule over the whole tree, reused from den_check.py
               rather than reimplemented (§3.1.2: one module, one implementation).
   duplicates  §3.1.2's refusal: two headers with one name under shared/ are one
               module with two bodies, and the layer check, which resolves an
-              include by basename, cannot tell them apart.
+              include by path, still cannot make them one implementation.
   headers     §13.14's one-header rule.
   asm         §13.4's closed assembly list.
+
+The static gates are not a second list: `STATIC_CHECKS` is den_check.py's registry
+filtered to `needs == "none"`, so a check that reads only the tree joins
+`make checks` by being registered there and nowhere else.
 
 The second job is the one that makes §3.1.4 usable. Step 4 says `make checks` "is
 expected red right now … if that count rises, you added one", which leaves a person
 counting refusal lines from memory. Every finding is therefore compared against
 `expected.txt`, which records each known one with the lane that owns it and the
-reason it is standing. Three answers:
+reason it is standing. Four answers:
 
   known   every finding is recorded                        -> exit 0
   NEW     a finding is not recorded                        -> exit 1
+  CHANGED a recorded path's message changed                -> exit 1
   FIXED   a recorded finding is gone                       -> exit 0, with a nag
 
 FIXED is deliberately not red: a check that fails when somebody removes a fault
@@ -58,7 +68,7 @@ import den_check  # noqa: E402
 # §13.11's pin and §13.8's flags, in one place. A lane building for the device asks
 # the same question these flags answer; it is not supposed to carry its own copy.
 PINNED_VERSION = "9.5.0"
-DEFAULT_TOOLCHAIN = os.path.expanduser("~/.rockbox-toolchain/bin")
+DEFAULT_TOOLCHAIN = den_check.DEFAULT_TOOLCHAIN
 
 ARCH = ["-mcpu=arm926ej-s", "-marm", "-mno-thumb-interwork", "-mfloat-abi=soft"]
 
@@ -159,8 +169,48 @@ def device_sources(repo):
             yield path
 
 
-def compile_pinned(repo, cc, outdir):
+def default_nm(cc):
+    """The nm that belongs to the compiler beside it, or the one on PATH."""
+    directory = os.path.dirname(cc)
+    if directory:
+        candidate = os.path.join(directory, "arm-elf-eabi-nm")
+        if os.path.exists(candidate):
+            return candidate
+    return "arm-elf-eabi-nm"
+
+
+def symbol_findings(relative, object_path, nm):
+    """§11.4, read from the object the pinned compile just produced.
+
+    A soft-float helper is refused everywhere: no image has floating point. A
+    divide helper is refused in a decoder, which is §13.9's row; HFS+ and the
+    index long-divide by design, and check_divide() reports those callers. The
+    sets are den_check.py's curated ones, not a pattern repeated here.
+    """
+    names, error = den_check.symbols_of(object_path, nm, undefined=True)
+    if error is not None:
+        return [Finding("symbols", relative,
+                        "could not be read by nm: %s" % error)]
+
+    findings = []
+    for name in sorted(set(names) & den_check.FLOAT_SYMBOLS):
+        findings.append(
+            Finding("symbols", relative,
+                    "references the soft-float helper %s: no image has floating "
+                    "point (§11.4)" % name))
+    if "formats/decoders" in relative.replace(os.sep, "/"):
+        for name in sorted(set(names) & den_check.DIVIDE_SYMBOLS):
+            findings.append(
+                Finding("symbols", relative,
+                        "a decoder references the divide helper %s (§11.4)"
+                        % name))
+    return findings
+
+
+def compile_pinned(repo, cc, outdir, nm=None):
     """Compiles each device source for the device. Returns (findings, count)."""
+    if nm is None:
+        nm = default_nm(cc)
     include = subprocess.run([cc, "-print-file-name=include"], check=True,
                              stdout=subprocess.PIPE).stdout.decode().strip()
     flags = ARCH + CODEGEN + WARNINGS + ["-isystem", include]
@@ -168,30 +218,38 @@ def compile_pinned(repo, cc, outdir):
 
     findings = []
     sources = sorted(device_sources(repo))
+    object_path = os.path.join(outdir, "gate.o")
     for source in sources:
-        result = subprocess.run([cc] + flags + ["-c", source,
-                                                "-o", os.path.join(outdir, "gate.o")],
+        relative = _relative(source, repo)
+        result = subprocess.run([cc] + flags + ["-c", source, "-o", object_path],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode == 0:
+            findings.extend(symbol_findings(relative, object_path, nm))
             continue
         message = "does not compile for the device"
         for line in result.stdout.decode("utf-8", "replace").splitlines():
             if ": error: " in line or ": fatal error: " in line:
                 message = _diagnostic_message(line)
                 break
-        findings.append(Finding("pinned", _relative(source, repo), message))
+        findings.append(Finding("pinned", relative, message))
     return findings, len(sources)
 
 
+STATIC_CHECKS = tuple(check for check in den_check.CHECKS
+                      if check.needs == "none")
+
+
 def static_gates(repo):
-    """The four repo-wide invariants that need no build, from den_check.py."""
+    """Every registered check that needs only the tree, called by its registry name.
+
+    `needs == "none"` is the whole filter: den_check.py's tuple is the list, so
+    there is no second place to name a gate.
+    """
+    context = den_check.Context(repo=repo)
     findings = []
-    for gate, offences in (("layers", den_check.check_layers(repo)),
-                           ("duplicates", den_check.check_duplicates(repo)),
-                           ("headers", den_check.check_headers(repo)),
-                           ("asm", den_check.check_asm(repo))):
-        for offence in offences:
-            findings.append(Finding(gate, _relative(offence.where, repo),
+    for check in STATIC_CHECKS:
+        for offence in check.run(context):
+            findings.append(Finding(check.name, _relative(offence.where, repo),
                                     offence.message))
     return findings
 
@@ -200,8 +258,14 @@ def static_gates(repo):
 
 
 def load_expected(path):
-    """Reads expected.txt. Blank lines and # comments are ignored."""
+    """Reads expected.txt. Blank lines and # comments are ignored.
+
+    A `gate|path` may appear once. A second line would silently replace the
+    first, so the message a person read could stop being the message the verdict
+    matched — refused like a short line.
+    """
     expected = {}
+    lines = {}
     if not os.path.exists(path):
         return expected
     with open(path, "r", errors="replace") as handle:
@@ -213,9 +277,15 @@ def load_expected(path):
             if len(parts) < 5:
                 raise SystemExit("%s:%d: expected "
                                  "`gate|path|message|owner|reason`" % (path, number))
-            expected[(parts[0], parts[1])] = {"message": parts[2],
-                                              "owner": parts[3],
-                                              "reason": parts[4]}
+            key = (parts[0], parts[1])
+            if key in expected:
+                raise SystemExit("%s:%d: %s|%s is already recorded at line %d"
+                                 % (path, number, parts[0], parts[1],
+                                    lines[key]))
+            expected[key] = {"message": parts[2],
+                             "owner": parts[3],
+                             "reason": parts[4]}
+            lines[key] = number
     return expected
 
 
@@ -276,6 +346,8 @@ def main():
     parser.add_argument("--expected", default=os.path.join(HERE, "expected.txt"))
     parser.add_argument("--cc", default=os.path.join(DEFAULT_TOOLCHAIN,
                                                      "arm-elf-eabi-gcc"))
+    parser.add_argument("--nm", default=os.path.join(DEFAULT_TOOLCHAIN,
+                                                     "arm-elf-eabi-nm"))
     parser.add_argument("--skip-compile", action="store_true",
                         help="the static gates only; no compiler needed")
     args = parser.parse_args()
@@ -294,6 +366,7 @@ def main():
 
     judged = args.repo
     temporary = None
+    outdir = None
     if at.lower() != "none":
         try:
             temporary = export_ref(args.repo, at)
@@ -310,17 +383,26 @@ def main():
                 print("gates: no pinned compiler at %s" % args.cc)
                 print("       pass --cc, or --skip-compile for the static gates")
                 return 2
+            if not os.path.exists(args.nm):
+                print("gates: no pinned nm at %s" % args.nm)
+                print("       the symbols gate reads the object it compiles; pass "
+                      "--nm, or --skip-compile")
+                return 2
             version = subprocess.run([args.cc, "-dumpversion"], check=True,
                                      stdout=subprocess.PIPE).stdout.decode().strip()
             if version != PINNED_VERSION:
                 print("gates: REFUSED the compiler is %s, the pin is %s (§13.11)"
                       % (version, PINNED_VERSION))
                 return 2
-            outdir = os.path.join(judged, "build-gates")
-            os.makedirs(outdir, exist_ok=True)
-            pinned, compiled = compile_pinned(judged, args.cc, outdir)
+            # §13.11's compile writes one object per source. In `--at none` it
+            # used to land in <tree>/build-gates, which made a gate that judges a
+            # folder an author of it; a temporary directory has no such answer.
+            outdir = tempfile.mkdtemp(prefix="denpod-gates-")
+            pinned, compiled = compile_pinned(judged, args.cc, outdir, args.nm)
             findings.extend(pinned)
     finally:
+        if outdir is not None:
+            shutil.rmtree(outdir, ignore_errors=True)
         if temporary is not None:
             shutil.rmtree(temporary, ignore_errors=True)
 
@@ -330,8 +412,9 @@ def main():
         print("  NOTE: the directory, not a commit — there is no git history here to "
               "judge, so anything uncommitted in it counts.")
     report("pinned", [f for f in findings if f.gate == "pinned"])
-    for gate in ("layers", "duplicates", "headers", "asm"):
-        report(gate, [f for f in findings if f.gate == gate])
+    report("symbols", [f for f in findings if f.gate == "symbols"])
+    for check in STATIC_CHECKS:
+        report(check.name, [f for f in findings if f.gate == check.name])
     if compiled:
         print("  pinned: %d device sources compiled with arm-elf-eabi-gcc %s"
               % (compiled, PINNED_VERSION))

@@ -34,6 +34,15 @@ What is proven:
  11. §13.4's closed list does not depend on a qualifier: `__asm__ volatile (`
      outside the HAL is an asm finding that reaches the gates verdict, the bare
      spelling still refuses, and the HAL's inline assembly is still allowed.
+  12. the static gates are the registry's `needs == "none"` checks, so an eighth
+      check does not need a second list in den_gates.py;
+  13. `compile_pinned` reads the object it just built with `nm -u` and refuses a
+      soft-float helper anywhere and a divide helper in a decoder, with no extra
+      compile; a failed nm is that gate's finding and not a skip;
+  14. `expected.txt` refuses a duplicated `gate|path` line instead of letting the
+      second silently replace the first;
+  15. the gates leave no `build-gates` directory in a tree judged with `--at
+      none`; the objects go to a temporary directory and are removed.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -157,6 +166,14 @@ class Expected(unittest.TestCase):
     def test_a_short_line_is_an_error_rather_than_a_silent_skip(self):
         with self.assertRaises(SystemExit):
             den_gates.load_expected(self.write("layers|a.c|owner\n"))
+
+    def test_a_duplicated_line_is_an_error_rather_than_a_late_override(self):
+        # The first line would silently lose to the second, so a recorded
+        # finding could change its message without anyone editing the message.
+        path = self.write("layers|a.c|the message|owner|because\n"
+                          "layers|a.c|another message|owner|because\n")
+        with self.assertRaises(SystemExit):
+            den_gates.load_expected(path)
 
     def test_a_missing_file_is_an_empty_expectation(self):
         self.assertEqual({}, den_gates.load_expected(
@@ -443,6 +460,43 @@ class Process(unittest.TestCase):
         self.assertIn(b"FIXED", result.stdout)
         self.assertIn(b"delete this line from expected.txt", result.stdout)
 
+    def test_the_static_gates_are_the_registry_s_tree_only_checks(self):
+        # den_gates.py may not grow a second list of gates: the registry in
+        # den_check.py decides which checks need no build input.
+        self.assertEqual(
+            [check.name for check in den_check.CHECKS if check.needs == "none"],
+            [check.name for check in den_gates.STATIC_CHECKS])
+
+    @unittest.skipUnless(
+        os.path.exists(os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+                                    "arm-elf-eabi-gcc")),
+        "no pinned compiler on this machine (§13.11)")
+    def test_the_gates_leave_no_build_directory_in_the_tree(self):
+        # §13.11's compiler writes an object per source. In `--at none` mode the
+        # old path put them in <tree>/build-gates and left them there; a gate
+        # that judges a folder must not add to it.
+        tree = os.path.join(self.directory, "clean")
+        os.makedirs(os.path.join(tree, "shared", "core"))
+        with open(os.path.join(tree, "shared", "core", "den_good.h"), "w") as h:
+            h.write("#ifndef DEN_GOOD_H\n#define DEN_GOOD_H\n#endif\n")
+        with open(os.path.join(tree, "shared", "core", "den_good.c"), "w") as c:
+            c.write('#include "den_good.h"\n'
+                    "unsigned den_good(void) { return 1u; }\n")
+        expected = os.path.join(self.directory, "clean-expected.txt")
+        with open(expected, "w") as handle:
+            handle.write("# nothing recorded\n")
+        result = subprocess.run(
+            [sys.executable, den_gates.__file__, "--repo", tree, "--at", "none",
+             "--expected", expected,
+             "--cc", os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+                                  "arm-elf-eabi-gcc"),
+             "--nm", os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+                                  "arm-elf-eabi-nm")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(0, result.returncode,
+                         result.stdout.decode("utf-8", "replace"))
+        self.assertFalse(os.path.exists(os.path.join(tree, "build-gates")))
+
 
 @unittest.skipUnless(os.path.exists(os.path.join(den_gates.DEFAULT_TOOLCHAIN,
                                                  "arm-elf-eabi-gcc")),
@@ -461,7 +515,11 @@ class Pinned(unittest.TestCase):
         shutil.rmtree(self.directory)
 
     def write(self, name, text):
-        path = os.path.join(self.directory, "shared", "probe", name)
+        return self.write_at("shared/probe/" + name, text)
+
+    def write_at(self, relative, text):
+        path = os.path.join(self.directory, *relative.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as handle:
             handle.write(text)
         return path
@@ -481,6 +539,47 @@ class Pinned(unittest.TestCase):
         self.write("warn.c", "unsigned den_warn(unsigned unused) { return 1u; }\n")
         findings, _ = den_gates.compile_pinned(self.directory, self.cc, self.out)
         self.assertEqual(["shared/probe/warn.c"], [item.path for item in findings])
+
+    def test_a_soft_float_reference_is_a_symbols_finding(self):
+        # The object compiles; the symbol it asks libgcc for is the fault. This
+        # is the scan that costs no second compile, and it covers every source.
+        self.write("symbol.c",
+                   "extern float __aeabi_fmul(float, float);\n"
+                   "float den_symbol(float a, float b) "
+                   "{ return __aeabi_fmul(a, b); }\n")
+        findings, _ = den_gates.compile_pinned(self.directory, self.cc, self.out)
+        symbols = [item for item in findings
+                   if item.gate == "symbols"
+                   and item.path == "shared/probe/symbol.c"]
+        self.assertEqual(1, len(symbols))
+        self.assertIn("__aeabi_fmul", symbols[0].message)
+
+    def test_a_divide_is_refused_in_a_decoder_and_reported_elsewhere(self):
+        # §13.9's row is a divide inside a decoder; HFS+ and the index divide by
+        # design, so the same symbol outside a decoder is not a refusal here.
+        self.write_at("shared/formats/decoders/den_div.c",
+                      "extern unsigned __aeabi_uidiv(unsigned, unsigned);\n"
+                      "unsigned den_div(unsigned a, unsigned b) "
+                      "{ return __aeabi_uidiv(a, b); }\n")
+        self.write_at("shared/core/den_div.c",
+                      "extern unsigned __aeabi_uidiv(unsigned, unsigned);\n"
+                      "unsigned den_div(unsigned a, unsigned b) "
+                      "{ return __aeabi_uidiv(a, b); }\n")
+        findings, _ = den_gates.compile_pinned(self.directory, self.cc, self.out)
+        paths = [item.path for item in findings if item.gate == "symbols"]
+        self.assertEqual(["shared/formats/decoders/den_div.c"], paths)
+        self.assertIn("__aeabi_uidiv", findings[0].message)
+
+    def test_a_failed_nm_is_a_symbols_finding_not_a_skip(self):
+        # nm is how the object's symbols are known. If it fails, the gate knows
+        # nothing about the object, which is a finding and not a clean pass.
+        self.write("clean.c", "unsigned den_clean(void) { return 1u; }\n")
+        findings, _ = den_gates.compile_pinned(self.directory, self.cc, self.out,
+                                               nm=shutil.which("false"))
+        symbols = [item for item in findings if item.gate == "symbols"]
+        self.assertEqual(["shared/probe/clean.c"],
+                         [item.path for item in symbols])
+        self.assertIn("could not be read", symbols[0].message)
 
 
 if __name__ == "__main__":

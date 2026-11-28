@@ -12,10 +12,21 @@ has not read it, so each of these refuses a build:
     headers    §13.14  a module without a public contract
     asm        §13.4   assembly outside the closed list
 
+`CHECKS` below is the one list of those checks. The CLI takes its names from it,
+den_gates.py takes the entries whose `needs` is "none", and `selftest` runs each
+check's own fixtures — so an eighth check is one function, one fixture and one
+line here, not an edit in four places that have to agree.
+
+An include is resolved by path: the includer's own directory first, then the
+tree. Resolving by basename collapsed two headers with one name into whichever
+file the walk reached last, which is how §3.1.2's duplicate survived. The same
+index (`header_index`) is what `duplicates` reads, so the two cannot disagree
+about what a name means.
+
 `selftest` is the part that makes the rest worth having: every check is run
-against a fixture it must refuse, so a check that has quietly stopped working
-fails the build too. A check that has never failed is a check nobody has seen
-work.
+against a fixture it must refuse, and one it must allow, so a check that has
+quietly stopped working fails the build too. A check that has never failed is a
+check nobody has seen work.
 
 Standard library only, per §13.13.
 """
@@ -24,6 +35,7 @@ import argparse
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +51,13 @@ SOURCE_SUFFIXES = (".c", ".h", ".S")
 # may not include shared/formats/ just because both carry the number 4. The layer
 # is the unit, not the directory (decided 2026-11-27, AGENTS.md §8).
 ROOT_DIRS = ("bootloader", "firmware", "shared")
+
+# The root ordering §12.6 states: shared/ is what both programs compile, so it
+# sits below both of them, and the two programs are separate from each other.
+# The layer numbers alone cannot say this: firmware is layer 7 and bootloader is
+# layer 4, so `firmware -> bootloader` was a layer-down include and passed.
+LIBRARY_ROOT = "shared"
+PROGRAM_ROOTS = ("bootloader", "firmware")
 
 LAYER_OF_PREFIX = (
     ("shared/core", 1),
@@ -76,6 +95,11 @@ SECOND_BODY = (
 IMAGE_MAX = 129024
 HEADER_BYTES = 8
 
+# §13.11's pin, in the one place a check reads it. A toolchain elsewhere is
+# still reachable by passing --cc/--nm/--objdump; these are the defaults the
+# boot lane's Makefile uses too.
+DEFAULT_TOOLCHAIN = os.path.expanduser("~/.rockbox-toolchain/bin")
+
 # libgcc's soft-float entry points, by the names that actually appear in a
 # link. A curated list rather than a pattern: a pattern that matches any
 # __aeabi_ name containing an 'f' or a 'd' also matches __aeabi_uidivmod.
@@ -112,6 +136,8 @@ FPA_OPCODE = re.compile(
     r"rfs|wfc|rfc|ldf|stf|stfe|lfm|sfm)[sd]", re.ASCII)
 
 FAIL = "  REFUSED "
+
+FIXTURE_HEADER = "#ifndef DEN_FIXTURE_H\n#define DEN_FIXTURE_H\n#endif\n"
 
 
 class Offence(object):
@@ -161,39 +187,122 @@ def root_of(path, root):
     return None
 
 
+def _inside_root(path, root):
+    relative = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
+    return relative != os.pardir and not relative.startswith(os.pardir + os.sep)
+
+
+def header_index(root):
+    """Every header under the device roots, by basename: the one table.
+
+    check_layers, check_headers and check_duplicates all read this, so a name
+    cannot mean one file to the resolver and another to the duplicate check
+    (§3.1.2). Paths are normalized: walk_sources(root=".") yields
+    "./shared/...", while a resolved include yields "shared/...".
+    """
+    index = {}
+    for path in walk_sources(root):
+        path = os.path.normpath(path)
+        if path.endswith(".h"):
+            index.setdefault(os.path.basename(path), []).append(path)
+    for paths in index.values():
+        paths.sort()
+    return index
+
+
+def resolve_include(includer, include, root, index=None):
+    """The file a quoted include names: (path, matches).
+
+    The order is the one the compiler uses for a quoted include: beside the
+    file that includes it, then the tree. `path` is the file when exactly one
+    was found and None otherwise; `matches` carries the candidates, so a caller
+    can tell "no such header" (empty) from "more than one" (ambiguous).
+    """
+    spelling = include.replace("/", os.sep)
+    beside = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.normpath(includer)), spelling))
+    if os.path.isfile(beside) and _inside_root(beside, root):
+        return beside, [beside]
+
+    if index is None:
+        index = header_index(root)
+    wanted = os.path.normpath(spelling).replace(os.sep, "/")
+    matches = []
+    for paths in index.values():
+        for path in paths:
+            relative = os.path.relpath(path, root).replace(os.sep, "/")
+            if relative == wanted or relative.endswith("/" + wanted):
+                matches.append(path)
+    matches = sorted(set(matches))
+    if len(matches) == 1:
+        return matches[0], matches
+    return None, matches
+
+
 # --- the checks ------------------------------------------------------------
 
 
-def check_layers(root, headers=None):
-    """A layer may include headers of layers below it, and its own layer's."""
-    if headers is None:
-        headers = {}
-        for path in walk_sources(root):
-            if path.endswith(".h"):
-                headers[os.path.basename(path)] = path
+def check_layers(root, index=None):
+    """A layer may include headers of layers below it, and its own layer's.
+
+    An include is resolved by path (`resolve_include`), not by basename. Two
+    headers with one name are an ambiguity and are refused here rather than
+    collapsed to whichever the walk reached last; `check_duplicates` refuses
+    the same two by name (§3.1.2), which is the other half of the same fault.
+    """
+    if index is None:
+        index = header_index(root)
 
     offences = []
-    for path in walk_sources(root):
+    for raw in walk_sources(root):
+        path = os.path.normpath(raw)
         layer = layer_of(path, root)
-        if layer is None:
+        # A header at the root of shared/ or a program belongs to the root, not
+        # to a layer: it is allowed as a file and as a target (§12.6), and the
+        # root ordering below still applies to it. A .c or .S has no such
+        # excuse.
+        if layer is None and not path.endswith(".h"):
             offences.append(Offence(path, "is not inside a layer of §12.2"))
             continue
-        own_header = os.path.splitext(os.path.basename(path))[0] + ".h"
+        includer_root = root_of(path, root)
+        own_header = os.path.normpath(os.path.splitext(path)[0] + ".h")
         for include in quoted_includes(path):
-            name = os.path.basename(include)
-            if name == own_header:
-                continue
-            target = headers.get(name)
+            target, matches = resolve_include(path, include, root, index)
             if target is None:
-                offences.append(
-                    Offence(path, "includes %r, which is not a header in this "
-                                  "tree" % include))
+                if len(matches) > 1:
+                    relatives = ", ".join(sorted(
+                        os.path.relpath(item, root) for item in matches))
+                    offences.append(
+                        Offence(path, "includes %r, which resolves to more than "
+                                      "one header (%s): a path decides, not a "
+                                      "name (§12.2)" % (include, relatives)))
+                else:
+                    offences.append(
+                        Offence(path, "includes %r, which is not a header in "
+                                      "this tree" % include))
                 continue
+            if target == own_header:
+                continue
+            target_root = root_of(target, root)
+            if (includer_root is not None and target_root is not None
+                    and includer_root != target_root):
+                relative = os.path.relpath(target, root)
+                if includer_root == LIBRARY_ROOT:
+                    offences.append(
+                        Offence(path, "includes %s: shared/ is below both "
+                                      "programs, so a library header may not "
+                                      "include a program (§12.6)" % relative))
+                    continue
+                if target_root != LIBRARY_ROOT:
+                    offences.append(
+                        Offence(path, "includes %s: a program may not include "
+                                      "another program (§12.2)" % relative))
+                    continue
             target_layer = layer_of(target, root)
-            if target_layer is None:
+            if target_layer is None or layer is None:
                 continue
             same_layer = target_layer == layer
-            same_root = root_of(path, root) == root_of(target, root)
+            same_root = includer_root == target_root
             if same_layer and same_root:
                 continue
             if target_layer >= layer:
@@ -205,27 +314,26 @@ def check_layers(root, headers=None):
     return offences
 
 
-def check_duplicates(root):
+def check_duplicates(root, index=None):
     """One header name is one module: duplicate basenames under shared/ refuse.
 
-    The layer check resolves an include by basename, so with two `den_crc32c.h`
-    in the tree it cannot tell which one a file meant — which is how §3.1.2's
-    duplicate survived. `shared/` is one library, so a name may appear once.
+    The layer check resolves an include by path, so it can tell a local header
+    from a namesake elsewhere; that does not make the namesake a second module.
+    §3.1.2 says a name is one implementation, so `shared/` may hold each name
+    once. This check reads the same `header_index` the resolver reads, which is
+    how the two answers stay one answer.
 
     bootloader/ and firmware/ are the two programs of §12.2, each its own root:
     their same-named entry headers (main.h) are by design, not duplicates, which
     is why this check reads shared/ and nothing else.
     """
-    by_name = {}
-    for directory, _, names in os.walk(os.path.join(root, "shared")):
-        for name in sorted(names):
-            if name.endswith(".h"):
-                by_name.setdefault(name, []).append(
-                    os.path.join(directory, name))
+    if index is None:
+        index = header_index(root)
 
     offences = []
-    for name in sorted(by_name):
-        paths = sorted(by_name[name])
+    for name in sorted(index):
+        paths = sorted(path for path in index[name]
+                       if root_of(path, root) == LIBRARY_ROOT)
         if len(paths) < 2:
             continue
         relatives = [os.path.relpath(path, root) for path in paths]
@@ -238,9 +346,10 @@ def check_duplicates(root):
     return offences
 
 
-def symbols_of(path, nm):
+def symbols_of(path, nm, undefined=False):
+    command = [nm] + (["-u"] if undefined else ["-a"]) + [path]
     try:
-        output = subprocess.run([nm, "-a", path], check=True,
+        output = subprocess.run(command, check=True,
                                 stdout=subprocess.PIPE).stdout.decode(
                                     "utf-8", "replace")
     except (OSError, subprocess.CalledProcessError) as error:
@@ -286,9 +395,14 @@ def check_float(elf, nm, objdump):
 
 
 def divide_callers(objects_root, nm):
-    """Which object asks for a divide helper, and what that costs."""
+    """Which object asks for a divide helper, and which objects nm could not read.
+
+    A failed nm is a finding and not a skip: an object nobody could read is an
+    object whose divide symbols nobody knows (§13.9).
+    """
     callers = {}
     helpers = set()
+    unreadable = []
     for path, _, names in os.walk(objects_root):
         for name in sorted(names):
             if not name.endswith(".o"):
@@ -298,7 +412,8 @@ def divide_callers(objects_root, nm):
                 output = subprocess.run([nm, "-u", object_path], check=True,
                                         stdout=subprocess.PIPE).stdout.decode(
                                             "utf-8", "replace")
-            except (OSError, subprocess.CalledProcessError):
+            except (OSError, subprocess.CalledProcessError) as error:
+                unreadable.append((object_path, str(error)))
                 continue
             found = set()
             for line in output.splitlines():
@@ -311,17 +426,27 @@ def divide_callers(objects_root, nm):
             if found:
                 callers[os.path.relpath(object_path, objects_root)] = sorted(
                     found)
-    return callers, sorted(helpers)
+    return callers, sorted(helpers), unreadable
 
 
 def check_divide(objects_root, nm, elf):
     offences = []
-    callers, helpers = divide_callers(objects_root, nm)
+    callers, helpers, unreadable = divide_callers(objects_root, nm)
 
-    report = ["  divide: %s" % ("no object calls a divide helper"
-                                if not callers else
-                                "%d object(s) call %s"
-                                % (len(callers), ", ".join(helpers)))]
+    for path, error in unreadable:
+        offences.append(
+            Offence(path, "could not be read by nm, so its divide symbols are "
+                          "unknown: %s" % error))
+
+    if callers:
+        header = ("%d object(s) call %s" % (len(callers), ", ".join(helpers)))
+    elif unreadable:
+        header = "%d object(s) could not be read" % len(unreadable)
+    else:
+        header = "no object calls a divide helper"
+    report = ["  divide: %s" % header]
+    for path, error in unreadable:
+        report.append("    %-52s unreadable (%s)" % (path, error))
     for path, symbols in sorted(callers.items()):
         report.append("    %-52s %s" % (path, " ".join(symbols)))
         # §13.9's own row: a divide inside a decoder.
@@ -352,22 +477,31 @@ def check_size(ipod_path, limit=IMAGE_MAX):
     return []
 
 
-def check_headers(root):
+def check_headers(root, index=None):
+    if index is None:
+        index = header_index(root)
     offences = []
-    for path in walk_sources(root):
+    for raw in walk_sources(root):
+        path = os.path.normpath(raw)
         if not path.endswith(".c"):
             continue
         if os.path.relpath(path, root).replace(os.sep, "/") in SECOND_BODY:
             continue
-        header = os.path.splitext(path)[0] + ".h"
+        header = os.path.normpath(os.path.splitext(path)[0] + ".h")
         if not os.path.exists(header):
             offences.append(
                 Offence(path, "has no %s: a module without a public contract "
                               "(§13.14)" % os.path.basename(header)))
             continue
-        if os.path.basename(header) not in [
-                os.path.basename(include)
-                for include in quoted_includes(path)]:
+        # §13.14 is a module including *its* header. Comparing resolved paths
+        # keeps a namesake elsewhere from passing for this module's contract.
+        included = False
+        for include in quoted_includes(path):
+            target, _ = resolve_include(path, include, root, index)
+            if target == header:
+                included = True
+                break
+        if not included:
             offences.append(
                 Offence(path, "does not include its own header %s (§13.14)"
                         % os.path.basename(header)))
@@ -376,7 +510,8 @@ def check_headers(root):
 
 def check_asm(root, allowed=ALLOWED_ASM, inline_dir=INLINE_ASM_DIR):
     offences = []
-    for path in walk_sources(root):
+    for raw in walk_sources(root):
+        path = os.path.normpath(raw)
         relative = os.path.relpath(path, root).replace(os.sep, "/")
         if path.endswith(".S"):
             if relative not in allowed:
@@ -402,175 +537,194 @@ def check_asm(root, allowed=ALLOWED_ASM, inline_dir=INLINE_ASM_DIR):
 # --- self-tests ------------------------------------------------------------
 
 
-def compile_fixture(cc_command, source_text, suffix=".c"):
-    handle, path = tempfile.mkstemp(suffix=suffix)
-    os.write(handle, source_text.encode("utf-8"))
-    os.close(handle)
-    object_path = path + ".o"
-    command = shlex.split(cc_command) + ["-c", path, "-o", object_path]
-    subprocess.run(command, check=True)
+class Probe(object):
+    """The temporary trees and compiled fixtures one selftest run owns."""
+
+    def __init__(self, cc_command, nm):
+        self.cc = cc_command
+        self.nm = nm
+        self.failures = 0
+        self.directories = []
+
+    def tree(self):
+        directory = tempfile.mkdtemp(prefix="den-check-")
+        self.directories.append(directory)
+        return directory
+
+    def expect(self, check, case, offences, should_refuse=True):
+        label = "%s/%s" % (check, case)
+        if should_refuse:
+            if offences:
+                print("  selftest %-24s refused, as required" % label)
+            else:
+                print("  selftest %-24s DID NOT REFUSE" % label)
+                self.failures += 1
+        else:
+            if offences:
+                print("  selftest %-24s refused something it allows: %s"
+                      % (label, offences[0]))
+                self.failures += 1
+            else:
+                print("  selftest %-24s allowed, as required" % label)
+
+    def fail(self, check, case, message):
+        print("  selftest %-24s FAILED: %s"
+              % ("%s/%s" % (check, case), message))
+        self.failures += 1
+
+    def close(self):
+        for directory in self.directories:
+            shutil.rmtree(directory, ignore_errors=True)
+        self.directories = []
+
+
+def write_tree(root, relative, text="#"):
+    path = os.path.join(root, *relative.split("/"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        handle.write(text)
+    return path
+
+
+def compile_fixture(cc_command, source_text, directory=None):
+    handle, source = tempfile.mkstemp(suffix=".c", dir=directory)
+    try:
+        os.write(handle, source_text.encode("utf-8"))
+    finally:
+        os.close(handle)
+    object_path = source + ".o"
+    try:
+        subprocess.run(shlex.split(cc_command) + ["-c", source,
+                                                  "-o", object_path],
+                       check=True)
+    except (OSError, subprocess.CalledProcessError):
+        for path in (source, object_path):
+            if os.path.exists(path):
+                os.unlink(path)
+        raise
+    os.unlink(source)
     return object_path
 
 
-def selftest(cc_command, nm):
-    """Every check against something it must refuse, and a pass it must allow."""
-    failures = 0
+def selftest_layers(probe):
+    tree = probe.tree()
+    write_tree(tree, "shared/ui/den_ui.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c", '#include "den_ui.h"\n')
+    probe.expect("layers", "up", check_layers(tree))
 
-    def expect(name, offences, should_refuse=True):
-        nonlocal failures
-        if should_refuse:
-            if offences:
-                print("  selftest %-10s refused, as required" % name)
-            else:
-                print("  selftest %-10s DID NOT REFUSE" % name)
-                failures += 1
-        else:
-            if offences:
-                print("  selftest %-10s refused something it allows: %s"
-                      % (name, offences[0]))
-                failures += 1
-            else:
-                print("  selftest %-10s allowed, as required" % name)
+    tree = probe.tree()
+    write_tree(tree, "shared/core/den_core.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c", '#include "den_core.h"\n')
+    probe.expect("layers", "below", check_layers(tree), should_refuse=False)
 
-    # float: a real floating-point function, built by the same compiler.
-    float_object = compile_fixture(
-        cc_command,
-        "float den_fixture_float(float value) { return value * 2.0f; }\n")
-    names, _ = symbols_of(float_object, nm)
-    expect("float", check_float_symbols(names or []))
-    os.unlink(float_object)
+    tree = probe.tree()
+    write_tree(tree, "shared/hal/den_hw.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/board/6g/den_board.c", '#include "den_hw.h"\n')
+    probe.expect("layers", "same-layer", check_layers(tree),
+                 should_refuse=False)
 
-    # divide: a divisor the compiler cannot turn into a multiply.
-    divide_object = compile_fixture(
-        cc_command,
-        "unsigned den_fixture_divide(unsigned a, unsigned b) { return a / b; }\n")
-    output = subprocess.run([nm, "-u", divide_object], check=True,
-                            stdout=subprocess.PIPE).stdout.decode("utf-8")
-    found = [line.split()[-1] for line in output.splitlines()
-             if any(symbol in line for symbol in DIVIDE_SYMBOLS)]
-    expect("divide", found)
-    os.unlink(divide_object)
+    tree = probe.tree()
+    write_tree(tree, "bootloader/den_records.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.c",
+               '#include "main.h"\n#include "den_records.h"\n')
+    probe.expect("layers", "program", check_layers(tree))
 
-    # asm: a file that is not on the closed list, inside a tree that has a
-    # layer, and the one file that is.
-    directory = tempfile.mkdtemp()
-    os.makedirs(os.path.join(directory, "bootloader"))
-    with open(os.path.join(directory, "bootloader", "entry.S"), "w") as handle:
-        handle.write(".arm\n")
-    expect("asm", check_asm(directory), should_refuse=False)
-    with open(os.path.join(directory, "bootloader", "stray.S"), "w") as handle:
-        handle.write(".arm\n")
-    expect("asm", check_asm(directory))
-    os.unlink(os.path.join(directory, "bootloader", "stray.S"))
+    tree = probe.tree()
+    write_tree(tree, "bootloader/main.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.c", '#include "../bootloader/main.h"\n')
+    probe.expect("layers", "own-path", check_layers(tree))
 
-    # asm, qualified: §13.4's list does not depend on a qualifier, so a volatile
-    # block is read like the bare one. The HAL is where inline assembly is
-    # allowed, which is also the one spelling the tree carries today.
-    os.makedirs(os.path.join(directory, "shared", "hal"))
-    barrier = os.path.join(directory, "shared", "hal", "den_barrier.c")
-    with open(barrier, "w") as handle:
-        handle.write('static void den_fixture(void) '
-                     '{ asm volatile ("" ::: "memory"); }\n')
-    expect("asm", check_asm(directory), should_refuse=False)
-    probe = os.path.join(directory, "bootloader", "den_inline.c")
-    with open(probe, "w") as handle:
-        handle.write('static void den_fixture(void) { asm ("nop"); }\n')
-    expect("asm", check_asm(directory))
-    with open(probe, "w") as handle:
-        handle.write('static void den_fixture(void) '
-                     '{ __asm__ volatile ("nop"); }\n')
-    expect("asm", check_asm(directory))
-    with open(probe, "w") as handle:
-        handle.write('static void den_fixture(void) '
-                     '{ asm inline ("nop"); }\n')
-    expect("asm", check_asm(directory))
-    with open(probe, "w") as handle:
-        handle.write('static void den_fixture(void) '
-                     '{ asm volatile goto ("nop"); }\n')
-    expect("asm", check_asm(directory))
-    os.unlink(probe)
-    os.unlink(barrier)
+    tree = probe.tree()
+    write_tree(tree, "firmware/den_extra.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/core/den_core.c", '#include "den_extra.h"\n')
+    probe.expect("layers", "shared-below", check_layers(tree))
 
-    # headers: a module with no contract, and then with one.
-    module = os.path.join(directory, "bootloader", "den_fixture.c")
-    with open(module, "w") as handle:
-        handle.write("int den_fixture(void) { return 0; }\n")
-    expect("headers", check_headers(directory))
-    with open(os.path.splitext(module)[0] + ".h", "w") as handle:
-        handle.write("int den_fixture(void);\n")
-    with open(module, "w") as handle:
-        handle.write('#include "den_fixture.h"\n'
-                     "int den_fixture(void) { return 0; }\n")
-    expect("headers", check_headers(directory), should_refuse=False)
+    tree = probe.tree()
+    write_tree(tree, "shared/den_shared.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.c", '#include "den_shared.h"\n')
+    probe.expect("layers", "unlayered", check_layers(tree),
+                 should_refuse=False)
 
-    # layers: a services file reaching into the screens (refused), one that
-    # only reaches down (allowed), and one that reaches sideways into another
-    # directory of its own layer (allowed: the layer is the unit, §8).
-    os.makedirs(os.path.join(directory, "shared", "ui"))
-    os.makedirs(os.path.join(directory, "shared", "services"))
-    os.makedirs(os.path.join(directory, "shared", "services", "other"))
-    os.makedirs(os.path.join(directory, "shared", "core"))
-    with open(os.path.join(directory, "shared", "ui", "den_ui.h"), "w") as h:
-        h.write("#ifndef DEN_UI_H\n#define DEN_UI_H\n#endif\n")
-    with open(os.path.join(directory, "shared", "core", "den_core.h"), "w") as h:
-        h.write("#ifndef DEN_CORE_H\n#define DEN_CORE_H\n#endif\n")
-    with open(os.path.join(directory, "shared", "services", "other",
-                           "den_peer.h"), "w") as h:
-        h.write("#ifndef DEN_PEER_H\n#define DEN_PEER_H\n#endif\n")
-    client = os.path.join(directory, "shared", "services", "den_client.c")
-    with open(os.path.join(directory, "shared", "services", "den_client.h"),
-              "w") as h:
-        h.write("#ifndef DEN_CLIENT_H\n#define DEN_CLIENT_H\n#endif\n")
-    with open(client, "w") as handle:
-        handle.write('#include "den_client.h"\n#include "den_core.h"\n'
-                     '#include "den_peer.h"\n')
-    expect("layers", check_layers(directory), should_refuse=False)
-    with open(client, "w") as handle:
-        handle.write('#include "den_client.h"\n#include "den_peer.h"\n'
-                     '#include "den_ui.h"\n')
-    expect("layers", check_layers(directory))
+    tree = probe.tree()
+    write_tree(tree, "shared/hal/den_twin.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/den_twin.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c", '#include "den_twin.h"\n')
+    probe.expect("layers", "ambiguous", check_layers(tree))
 
-    # layers across roots: bootloader/ and shared/formats/ both carry the number
-    # 4 in the one-way arrow, but §12.2 links the boot chain 1-3 only, so a
-    # format header is refused (the layer is the unit, not the number alone).
-    os.makedirs(os.path.join(directory, "shared", "formats", "index"))
-    with open(os.path.join(directory, "shared", "formats", "index",
-                           "den_index.h"), "w") as h:
-        h.write("#ifndef DEN_INDEX_H\n#define DEN_INDEX_H\n#endif\n")
-    with open(os.path.join(directory, "bootloader", "den_boot_client.c"),
-              "w") as handle:
-        handle.write('#include "den_index.h"\n')
-    expect("layers", check_layers(directory))
 
-    # duplicates: one header name twice under shared/ is §3.1.2's failure; the
-    # same name under bootloader/ and firmware/ is each program's own main.h and
-    # is by design, which is why only shared/ is read.
-    twins = []
-    for where in ("shared/services", "shared/core"):
-        twin = os.path.join(directory, *where.split("/"), "den_twin.h")
-        with open(twin, "w") as handle:
-            handle.write("#ifndef DEN_TWIN_H\n#define DEN_TWIN_H\n#endif\n")
-        twins.append(twin)
-    expect("duplicates", check_duplicates(directory))
-    os.unlink(twins[0])
-    expect("duplicates", check_duplicates(directory), should_refuse=False)
-    os.makedirs(os.path.join(directory, "firmware"))
-    for program in ("bootloader", "firmware"):
-        with open(os.path.join(directory, program, "main.h"), "w") as handle:
-            handle.write("#ifndef MAIN_H\n#define MAIN_H\n#endif\n")
-    expect("duplicates", check_duplicates(directory), should_refuse=False)
+def selftest_duplicates(probe):
+    tree = probe.tree()
+    first = write_tree(tree, "shared/services/den_twin.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/core/den_twin.h", FIXTURE_HEADER)
+    probe.expect("duplicates", "twins", check_duplicates(tree))
+    os.unlink(first)
+    probe.expect("duplicates", "one", check_duplicates(tree),
+                 should_refuse=False)
 
-    for root, _, files in os.walk(directory, topdown=False):
-        for name in files:
-            os.unlink(os.path.join(root, name))
-        os.rmdir(root)
+    tree = probe.tree()
+    write_tree(tree, "bootloader/main.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.h", FIXTURE_HEADER)
+    probe.expect("duplicates", "programs", check_duplicates(tree),
+                 should_refuse=False)
 
-    # size: one byte over §1.4's ceiling, and one byte under it.
-    expect("size", check_size_with_size(IMAGE_MAX + HEADER_BYTES + 1))
-    expect("size", check_size_with_size(IMAGE_MAX + HEADER_BYTES),
-           should_refuse=False)
 
-    return failures
+def selftest_float(probe):
+    tree = probe.tree()
+    compiled = compile_fixture(
+        probe.cc,
+        "float den_fixture_float(float value) { return value * 2.0f; }\n",
+        tree)
+    names, error = symbols_of(compiled, probe.nm)
+    if error is not None:
+        probe.fail("float", "compiled", error)
+    else:
+        probe.expect("float", "compiled", check_float_symbols(names))
+
+    clean = compile_fixture(
+        probe.cc,
+        "unsigned den_fixture_int(unsigned value) { return value + 1u; }\n",
+        tree)
+    names, error = symbols_of(clean, probe.nm)
+    if error is not None:
+        probe.fail("float", "clean", error)
+    else:
+        probe.expect("float", "clean", check_float_symbols(names),
+                     should_refuse=False)
+
+
+def selftest_divide(probe):
+    tree = probe.tree()
+    decoders = os.path.join(tree, "shared", "formats", "decoders")
+    os.makedirs(decoders)
+    compile_fixture(
+        probe.cc,
+        "unsigned den_fixture_divide(unsigned a, unsigned b) { return a / b; }\n",
+        decoders)
+    offences, _ = check_divide(tree, probe.nm, None)
+    probe.expect("divide", "decoder", offences)
+
+    tree = probe.tree()
+    compile_fixture(
+        probe.cc,
+        "unsigned den_fixture_divide(unsigned a, unsigned b) { return a / b; }\n",
+        tree)
+    offences, _ = check_divide(tree, probe.nm, None)
+    probe.expect("divide", "elsewhere", offences, should_refuse=False)
+
+    tree = probe.tree()
+    write_tree(tree, "broken.o", "not an object\n")
+    offences, _ = check_divide(tree, probe.nm, None)
+    probe.expect("divide", "nm", offences)
+
+
+def selftest_size(probe):
+    probe.expect("size", "over",
+                 check_size_with_size(IMAGE_MAX + HEADER_BYTES + 1))
+    probe.expect("size", "ceiling",
+                 check_size_with_size(IMAGE_MAX + HEADER_BYTES),
+                 should_refuse=False)
 
 
 def check_size_with_size(size):
@@ -583,7 +737,158 @@ def check_size_with_size(size):
         os.unlink(path)
 
 
+def selftest_headers(probe):
+    tree = probe.tree()
+    write_tree(tree, "bootloader/den_fixture.c",
+               "int den_fixture(void) { return 0; }\n")
+    probe.expect("headers", "missing", check_headers(tree))
+    write_tree(tree, "bootloader/den_fixture.h",
+               "int den_fixture(void);\n")
+    write_tree(tree, "bootloader/den_fixture.c",
+               '#include "den_fixture.h"\n'
+               "int den_fixture(void) { return 0; }\n")
+    probe.expect("headers", "own", check_headers(tree), should_refuse=False)
+
+    tree = probe.tree()
+    write_tree(tree, "bootloader/main.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.h", FIXTURE_HEADER)
+    write_tree(tree, "firmware/main.c", '#include "../bootloader/main.h"\n')
+    probe.expect("headers", "own-path", check_headers(tree))
+
+
+def selftest_asm(probe):
+    tree = probe.tree()
+    write_tree(tree, "bootloader/entry.S", ".arm\n")
+    probe.expect("asm", "closed-list", check_asm(tree), should_refuse=False)
+    write_tree(tree, "bootloader/stray.S", ".arm\n")
+    probe.expect("asm", "stray", check_asm(tree))
+
+    tree = probe.tree()
+    write_tree(tree, "shared/hal/den_barrier.c",
+               'static void den_fixture(void) '
+               '{ asm volatile ("" ::: "memory"); }\n')
+    probe.expect("asm", "hal", check_asm(tree), should_refuse=False)
+
+    probe_file = "bootloader/den_inline.c"
+    for case, spelling in (
+            ("bare", 'asm ("nop")'),
+            ("volatile", 'asm volatile ("nop")'),
+            ("underscore", '__asm__ volatile ("nop")'),
+            ("inline", 'asm inline ("nop")'),
+            ("goto", 'asm volatile goto ("nop")')):
+        write_tree(tree, probe_file,
+                   "static void den_fixture(void) { %s; }\n" % spelling)
+        probe.expect("asm", case, check_asm(tree))
+
+
+def selftest(cc_command, nm):
+    """Every check against something it must refuse, and a pass it must allow."""
+    for command, label in ((cc_command, "compiler"), (nm, "nm")):
+        program = shlex.split(command)[0]
+        missing = (not os.path.exists(program) if os.path.sep in program
+                   else shutil.which(program) is None)
+        if missing:
+            print("selftest: no %s at %s" % (label, command))
+            return 2
+
+    print("== selftest: fixtures built with %s" % cc_command)
+    probe = Probe(cc_command, nm)
+    try:
+        for check in CHECKS:
+            check.selftest(probe)
+    finally:
+        probe.close()
+    print("\nselftest: %d failure(s)" % probe.failures)
+    return 1 if probe.failures else 0
+
+
+# --- the registry ----------------------------------------------------------
+
+
+class Context(object):
+    """What a check may read: the tree, plus the build output it was given."""
+
+    def __init__(self, repo=".", elf=None, ipod=None, objects=None,
+                 nm="arm-elf-eabi-nm", objdump="arm-elf-eabi-objdump", cc="cc"):
+        self.repo = repo
+        self.elf = elf
+        self.ipod = ipod
+        self.objects = objects
+        self.nm = nm
+        self.objdump = objdump
+        self.cc = cc
+
+
+class Check(object):
+    """One check: its name, how it runs, how it is proved, and what it needs.
+
+    `needs` is "none" for a check that reads the tree, or the build output it
+    cannot run without ("elf", "objects", "ipod"). den_gates.py takes the
+    "none" entries by name, so this tuple is the only list of checks: an eighth
+    needs a function, a fixture and one line here, and nothing in the CLI, the
+    gates or the selftest has to learn its name.
+    """
+
+    def __init__(self, name, run, selftest, needs):
+        self.name = name
+        self.run = run
+        self.selftest = selftest
+        self.needs = needs
+
+
+def run_layers(context):
+    return check_layers(context.repo)
+
+
+def run_duplicates(context):
+    return check_duplicates(context.repo)
+
+
+def run_float(context):
+    return check_float(context.elf, context.nm, context.objdump)
+
+
+def run_divide(context):
+    offences, report = check_divide(context.objects, context.nm, context.elf)
+    for line in report:
+        print(line)
+    return offences
+
+
+def run_size(context):
+    offences = check_size(context.ipod)
+    if not offences:
+        size = os.path.getsize(context.ipod) - HEADER_BYTES
+        print("  size: payload %d bytes, %d spare against §1.4"
+              % (size, IMAGE_MAX - size))
+    return offences
+
+
+def run_headers(context):
+    return check_headers(context.repo)
+
+
+def run_asm(context):
+    return check_asm(context.repo)
+
+
+CHECKS = (
+    Check("layers", run_layers, selftest_layers, "none"),
+    Check("duplicates", run_duplicates, selftest_duplicates, "none"),
+    Check("float", run_float, selftest_float, "elf"),
+    Check("divide", run_divide, selftest_divide, "objects"),
+    Check("size", run_size, selftest_size, "ipod"),
+    Check("headers", run_headers, selftest_headers, "none"),
+    Check("asm", run_asm, selftest_asm, "none"),
+)
+
+
 # --- the front end ---------------------------------------------------------
+
+
+def _tool_or(name, fallback):
+    path = os.path.join(DEFAULT_TOOLCHAIN, name)
+    return path if os.path.exists(path) else fallback
 
 
 def main():
@@ -592,47 +897,32 @@ def main():
     parser.add_argument("--elf")
     parser.add_argument("--ipod")
     parser.add_argument("--objects")
-    parser.add_argument("--nm", default="arm-elf-eabi-nm")
-    parser.add_argument("--objdump", default="arm-elf-eabi-objdump")
-    parser.add_argument("--cc", default="cc")
-    parser.add_argument("check", nargs="?", default="all")
+    parser.add_argument("--nm", default=_tool_or("arm-elf-eabi-nm",
+                                                 "arm-elf-eabi-nm"))
+    parser.add_argument("--objdump", default=_tool_or("arm-elf-eabi-objdump",
+                                                      "arm-elf-eabi-objdump"))
+    parser.add_argument("--cc", default=_tool_or("arm-elf-eabi-gcc", "cc"))
+    parser.add_argument("check", nargs="?", default="all",
+                        choices=["all", "selftest"]
+                        + [check.name for check in CHECKS])
     args = parser.parse_args()
 
     if args.check == "selftest":
-        failures = selftest(args.cc, args.nm)
-        return 1 if failures else 0
+        return selftest(args.cc, args.nm)
 
-    wanted = ["layers", "duplicates", "float", "divide", "size", "headers",
-              "asm"]
-    if args.check != "all":
-        if args.check not in wanted:
-            parser.error("unknown check %r" % args.check)
-        wanted = [args.check]
+    if args.check == "all":
+        wanted = list(CHECKS)
+    else:
+        wanted = [check for check in CHECKS if check.name == args.check]
+
+    context = Context(repo=args.repo, elf=args.elf, ipod=args.ipod,
+                      objects=args.objects, nm=args.nm, objdump=args.objdump,
+                      cc=args.cc)
 
     offences = []
-    for name in wanted:
-        print("== %s" % name)
-        if name == "layers":
-            result = check_layers(args.repo)
-        elif name == "duplicates":
-            result = check_duplicates(args.repo)
-        elif name == "float":
-            result = check_float(args.elf, args.nm, args.objdump)
-        elif name == "divide":
-            result, report = check_divide(args.objects, args.nm, args.elf)
-            for line in report:
-                print(line)
-        elif name == "size":
-            result = check_size(args.ipod)
-            if not result:
-                size = os.path.getsize(args.ipod) - HEADER_BYTES
-                print("  size: payload %d bytes, %d spare against §1.4"
-                      % (size, IMAGE_MAX - size))
-        elif name == "headers":
-            result = check_headers(args.repo)
-        else:
-            result = check_asm(args.repo)
-
+    for check in wanted:
+        print("== %s" % check.name)
+        result = check.run(context)
         for offence in result:
             print(FAIL + str(offence))
         offences.extend(result)

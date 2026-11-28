@@ -1,10 +1,11 @@
 # tools/checks/expected.txt — the tree as it stands, with an owner per line.
 #
-# den_gates.py compares its findings against this file and answers one of three
+# den_gates.py compares its findings against this file and answers one of four
 # things:
 #
 #   known    every finding is here                       -> exit 0
 #   NEW      a finding is not here                       -> exit 1
+#   CHANGED  a recorded path's message changed            -> exit 1
 #   FIXED    an entry here is no longer a finding        -> exit 0, with a nag
 #
 # FIXED is not red on purpose. A check that fails when somebody removes a fault

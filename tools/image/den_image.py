@@ -19,6 +19,9 @@ Two rules this tool enforces rather than reports:
   * the image must start with an ARM branch, because the first stage jumps to
     the first byte of the payload and not to an entry field.
 
+A third is a precondition of reading at all: a file shorter than its 52-byte
+ELF header is refused with a message, not read past its end for an entry.
+
 Standard library only, per §13.13.
 """
 
@@ -36,6 +39,7 @@ MODEL_NAME = b"ip6g"
 MODEL_NUMBER = 71
 HEADER_BYTES = 8
 
+ELF_HEADER_BYTES = 52
 ELF_ENTRY_OFFSET = 24
 ELF32 = 1
 ELFDATA2LSB = 1
@@ -44,6 +48,9 @@ EM_ARM = 40
 
 def read_elf_entry(elf_path):
     data = open(elf_path, "rb").read()
+    if len(data) < ELF_HEADER_BYTES:
+        raise SystemExit("%s: is %d bytes, shorter than the %d-byte ELF header"
+                         % (elf_path, len(data), ELF_HEADER_BYTES))
     if data[:4] != b"\x7fELF":
         raise SystemExit("%s: not an ELF file" % elf_path)
     if data[4] != ELF32 or data[5] != ELFDATA2LSB:

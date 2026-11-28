@@ -2,7 +2,7 @@
 # mk/tools.mk — the tools lane's fragment for the root Makefile (§3.1.1).
 #
 # The lane owns tools/, the root Makefile and .gitignore. This fragment is what the
-# root includes, and it exists because the two gates below are repo-wide: they read
+# root includes, and it exists because the gates below are repo-wide: they read
 # every lane's files, so no lane could own them and no lane could be asked to keep
 # them green (§5). The reproducible build beside them judges the tree as a whole for
 # the same reason — it is the image of every lane that links, built twice (§14.11).
@@ -51,7 +51,8 @@ tools-gates:
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_gates.py --at $(TOOLS_AT)
 
 # The gates' and the comparison's own tests: that the verdict distinguishes
-# known/new/changed/fixed, that the pinned gate really refuses a source that has
+# known/new/changed/fixed, that the checks' registry is the one list of checks and
+# an include resolves by path, that the pinned gate really refuses a source that has
 # never been compiled for the device, and — for §14.11 — that den_repro.py really
 # refuses a differing image, names the first differing offset, and refuses a
 # missing path with a message instead of a traceback. A check nobody has seen
