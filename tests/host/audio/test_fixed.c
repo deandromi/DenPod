@@ -85,6 +85,24 @@ static int test_rounding_is_away_from_zero(void)
     return 0;
 }
 
+static int test_round_shift64_does_not_saturate(void)
+{
+    /* The 64-bit form is the fractional path's rounding: the equaliser's
+     * Q15.10 biquad state multiplies Q29 coefficients whose products exceed an
+     * int32, and its coefficient builder goes through the same form. A clamp
+     * here would reshape a filter or a state; the caller clamps once at the
+     * end. These values would saturate the 32-bit form; this one must not. */
+    CHECK_EQ(den_audio_round_shift64(1, 1), 1);
+    CHECK_EQ(den_audio_round_shift64(-1, 1), -1);
+    CHECK_EQ(den_audio_round_shift64(3, 2), 1);
+    CHECK_EQ(den_audio_round_shift64(-3, 2), -1);
+    CHECK_EQ(den_audio_round_shift64(0, 40), 0);
+    CHECK_EQ(den_audio_round_shift64(1234567890123LL, 0), 1234567890123LL);
+    CHECK_EQ(den_audio_round_shift64(1LL << 40, 20), 1LL << 20);
+    CHECK_EQ(den_audio_round_shift64(3LL << 33, 30), 24);
+    return 0;
+}
+
 static int test_rounding_agrees_with_the_reference(void)
 {
     int64_t value;
@@ -170,6 +188,8 @@ int main(void)
         { "sat16", test_sat16 },
         { "sat32", test_sat32 },
         { "rounding is away from zero", test_rounding_is_away_from_zero },
+        { "round_shift64 does not saturate",
+          test_round_shift64_does_not_saturate },
         { "rounding agrees with the reference", test_rounding_agrees_with_the_reference },
         { "unity is identity for every sample", test_unity_is_identity_for_every_sample },
         { "apply_q30 agrees with the reference", test_apply_q30_agrees_with_the_reference },

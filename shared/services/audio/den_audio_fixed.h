@@ -15,8 +15,11 @@
  * The four rules that make this module auditable:
  *
  *   1. Every function is pure. No state, no allocation, no globals (§13.14).
- *   2. Every function saturates instead of wrapping. A wrap in audio is a click,
- *      and a click is the one artefact a person notices immediately.
+ *   2. Every function that returns a sample saturates instead of wrapping. A
+ *      wrap in audio is a click, and a click is the one artefact a person
+ *      notices immediately. The one exception is den_audio_round_shift64,
+ *      which is the fractional path's rounding: it has no final width to clamp
+ *      to, and its caller clamps once at the end.
  *   3. Rounding is round-half-away-from-zero, applied to the magnitude, so the
  *      two signs round alike and a symmetric signal gains no DC. Rounding half
  *      *up* instead would give -0.5 -> 0 and +0.5 -> 1, which is half an LSB of
@@ -65,6 +68,15 @@ int32_t den_audio_sat32(int64_t value);
 int16_t den_audio_round_shift16(int64_t value, uint8_t shift);
 int32_t den_audio_round_shift32(int64_t value, uint8_t shift);
 
+/* The same round-half-away-from-zero rule, with no clamp, for a path that
+ * keeps fractional bits. It exists because the equaliser's biquad state is
+ * Q15.10 and its Q29 coefficient products are larger than an int32: that path
+ * rounds with this form and saturates once, at the biquad's output. It is also
+ * what the equaliser's coefficient builder uses, where a clamp would silently
+ * reshape a filter. A path whose value is already the final sample width uses
+ * the saturating forms above; `shift` of zero returns the value unchanged. */
+int64_t den_audio_round_shift64(int64_t value, uint8_t shift);
+
 /* One sample times one gain, rounded, saturated. This is the whole of a linear
  * stage: the equaliser's bands, ReplayGain's scalar (§11.12) and the headroom
  * (§11.11) are each some number of these.
@@ -72,12 +84,15 @@ int32_t den_audio_round_shift32(int64_t value, uint8_t shift);
  * At gain == DEN_AUDIO_UNITY_Q30 the result is the input, exactly, for every
  * int16 — which is a property of the arithmetic and is *not* licence to use it:
  * §11.11 says a bypassed stage performs no multiply at all, and
- * den_audio_gain.h is where that rule lives. */
+ * den_audio_gain.h and den_audio_eq.h are where that rule lives. */
 int16_t den_audio_apply_q30(int16_t sample, int32_t gain_q30);
 
-/* Q31 × Q31 -> Q31, rounded and saturated. The biquads of §11.11 are written in
- * this form: coefficients in Q31, a 64-bit accumulator, and one clamp at the
- * end. */
+/* Q31 x Q31 -> Q31, rounded and saturated: the fractional-coefficient multiply
+ * for a filter whose coefficients are all in [-1, 1). The equaliser's peaking
+ * biquads are not in that set — its unnormalised b0 reaches 2.396 — so they
+ * carry their own Q29 coefficients and do not call this. The form stays
+ * because a fractional filter does need it, and it is the same 64-bit
+ * accumulate / one clamp that §11.4 names. */
 int32_t den_audio_mul_q31(int32_t a, int32_t b);
 
 /* Division by a constant is not here yet, and that absence is deliberate.

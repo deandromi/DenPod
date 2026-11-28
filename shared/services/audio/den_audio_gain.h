@@ -23,13 +23,12 @@
  * nothing" is a performance claim.
  *
  * Scope, stated because it is easy to over-read: this is one gain, applied to a
- * block. It is not the equaliser (the bands are §11.11's and their design is not
- * written), it is not the volume (that is the codec's analog stage, §11.10), and
- * it does not compute the headroom. Note that a gain *above* unity through this
- * stage clamps at full scale, which means §11.11's "a preset that boosts 9 dB
- * cannot clip" cannot be built out of this function alone — see the report
- * attached to this branch: it needs the headroom stage's position settled, and
- * §11.2's diagram puts the codec's digital master *after* the processing.
+ * block. It is not the equaliser — that is den_audio_eq.h, §11.11's five bands
+ * and their declared headroom — it is not the volume (that is the codec's analog
+ * stage, §11.10), and it does not compute the headroom. A gain *above* unity
+ * through this stage clamps at full scale, which is why §11.11's "a preset that
+ * boosts 9 dB cannot clip" is not built here: den_audio_eq carries the wide
+ * accumulator and the headroom that rule requires.
  */
 
 #include <stdint.h>

@@ -71,6 +71,19 @@ int32_t den_audio_sat32(int64_t value)
 /* The shift is applied to a 64-bit value before the clamp, so a stage that has
  * summed three bands cannot overflow on the way to the clamp: the narrowest
  * point in the path is the sample, and it is the last thing that happens. */
+/* The same rounding without a clamp. The equaliser's biquad keeps ten
+ * fractional bits so its 60 Hz pole does not amplify a half-LSB rounding error
+ * into an audible ring; that path saturates once, when the biquad returns its
+ * int16-range sample. A shift of zero is legal and returns the value. */
+int64_t den_audio_round_shift64(int64_t value, uint8_t shift)
+{
+    if (shift == 0u)
+    {
+        return value;
+    }
+    return den_audio_round_away(value, shift);
+}
+
 int16_t den_audio_round_shift16(int64_t value, uint8_t shift)
 {
     if (shift == 0u)

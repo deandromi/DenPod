@@ -38,14 +38,17 @@ AUDIO_BUILD  := build/audio
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
                 $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c \
+                $(AUDIO_DIR)/den_audio_eq.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
                 $(AUDIO_DECODERS)/den_m4a.c \
                 $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
                 $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_DECODERS)/den_aac.c
 AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
+                den_audio_eq \
                 den_flac den_alac den_m4a den_wav den_aiff den_mp3 den_aac
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
                 $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
+                $(AUDIO_DIR)/den_audio_eq.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
                 $(AUDIO_DECODERS)/den_m4a.h \
                 $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h \
@@ -92,6 +95,7 @@ AAC_INTERNAL_HEADS := $(AUDIO_DECODERS)/aac/den_aac_analysis.h \
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
                  $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
+                 $(AUDIO_TESTS)/test_eq.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
                  $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
                  $(AUDIO_TESTS)/test_mp3.c $(AUDIO_TESTS)/test_aac.c
@@ -235,11 +239,12 @@ AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
 # __aeabi_lmul is allowed on purpose even though nothing needs it today. It is
 # not a floating-point helper and not a divide: it is what a 64-bit multiply
 # becomes if the compiler declines to inline it. What the pinned compiler does
-# today, measured on this branch: both objects together are 968 bytes of .text
-# (760 + 208), carry *no* undefined symbols and exactly one call, which is
-# den_audio_gain.o calling den_audio_apply_q30. The 64-bit products are SMULL,
-# because ARMv5TE has a 32x32->64 multiply — so §11.4's "64-bit accumulation" is
-# free on this core and it is the divide that is not.
+# today, measured on this branch: den_audio_fixed.o and den_audio_gain.o are
+# 1,116 bytes of .text (908 + 208), the pair carries *no* undefined symbols,
+# and exactly one call between them, den_audio_gain.o calling
+# den_audio_apply_q30. The 64-bit products are SMULL, because ARMv5TE has a
+# 32x32->64 multiply — so §11.4's "64-bit accumulation" is free on this core
+# and it is the divide that is not.
 
 # One line, because make passes it to grep -E verbatim and a backslash-newline
 # inside a pattern is a pattern nobody can read.
