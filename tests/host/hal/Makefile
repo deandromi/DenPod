@@ -3,8 +3,9 @@
 #
 # This lane owns tests/host/hal/ and tests/host/fake/ (AGENTS.md §3.1.1). The
 # root Makefile and its includes belong to the tools lane; mk/hal.mk is this
-# lane's fragment, and until it is included this file is how the lane proves
-# itself.
+# lane's fragment and names the entry points for the root build, and this file is
+# the build itself — the one a person runs directly when a root target is being
+# repaired, and the one that says what "green" means in this lane.
 #
 # Two branches of this lane wrote the two halves of this file — the panel's
 # display build and the wheel's core build. They are one file because a lane has
@@ -15,38 +16,72 @@
 # fakes, and the ARM build compiles the same files with the pinned compiler so
 # every size quoted in a PR comes from arm-elf-eabi-gcc 9.5.0 (§13.11) rather
 # than from clang.
+#
+# Neither build states its own flags. The warning set, the code-generation set,
+# the architecture, the pin and the forbidden-helper pattern are the build's,
+# defined once in the root Makefile (§13.8, §13.11), and both command lines below
+# are composed from them.
 
-HOST_CC ?= clang
-ARM_CC ?= $(HOME)/.rockbox-toolchain/bin/arm-elf-eabi-gcc
-ARM_SIZE ?= $(HOME)/.rockbox-toolchain/bin/arm-elf-eabi-size
-ARM_NM ?= $(HOME)/.rockbox-toolchain/bin/arm-elf-eabi-nm
-GCC_INCLUDE ?= $(HOME)/.rockbox-toolchain/lib/gcc/arm-elf-eabi/9.5.0/include
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# A lane whose copy of §13.8's list can differ from the root's is a lane that
+# stays green over a module the image build refuses, which is the failure this
+# block exists to prevent. The root is read in constitution-only mode: variables
+# and the pin macro, no aggregate targets and no second copy.
+#
+# DEN_CONSTITUTION_ONLY is set before the include so the root cannot re-enter
+# this file or any other lane's fragment. DEN_PIN_STAMP is set before it too, and
+# absolutely, because this file runs in tests/host/hal: the root's relative
+# build/toolchain.stamp would name a directory that does not exist here, and the
+# stamp rule — the one that refuses a compiler that is not the pin — would then
+# be a rule about the wrong file. .DEFAULT_GOAL is set after the include because
+# the root's stamp rule would otherwise be this file's goal.
+HAL_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../../..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+DEN_PIN_STAMP := $(HAL_ROOT)/build/toolchain.stamp
+include $(HAL_ROOT)/Makefile
+.DEFAULT_GOAL := all
+endif
+
+# clang for the suites, because a host build is a second opinion and §13.11's
+# pinned compiler is the one that proves the device build. The cross tools are
+# taken from DEN_TOOLCHAIN, the compiler's own directory, so one build cannot mix
+# two toolchains; the -isystem path is the compiler's own answer instead of a
+# version number copied into this file.
+HOST_CC   ?= clang
+ARM_CC    := $(DEN_CC)
+ARM_CROSS := $(DEN_TOOLCHAIN)/arm-elf-eabi-
+ARM_SIZE  := $(ARM_CROSS)size
+ARM_NM    := $(ARM_CROSS)nm
+
+ARM_GCC_INCLUDE := $(shell $(ARM_CC) -print-file-name=include)
 
 BUILD ?= ../../../build/host/hal
 ARMBUILD ?= ../../../build/arm/hal
 
-WARN = -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef -Wpointer-arith
 INCLUDES = -I../../../shared/core -I../../../shared/hal \
            -I../../../shared/board/6g -I../../../shared/services/display \
            -I../../../shared/services/input -I../fake -I.. -I.
 
 # tests/host/den_test.h is shared and defines a string helper some suites have no
 # use for; the header is not this lane's to change, so the warning is silenced
-# here and named rather than left to surprise the next reader (§13.8).
+# here and named rather than left to surprise the next reader (§13.8). It is the
+# same exemption mk/audio.mk, mk/boot.mk and mk/firmware.mk carry, for the same
+# reason: it applies to the suite's translation unit and not to the modules.
 #
 # -DDEN_TIMER_HOST is the HAL's one host/device switch (§12.17): den_timer.c
 # and den_clock.c reach the chip directly in an image, and through den_hw.h on
 # a Mac, because a Mac cannot dereference 0x3c7000b4. The name belongs to the
 # timer but the choice is the seam's, so it is passed to every host build here.
 # -fwrapv matches §13.8 on the host: den_input's 8.8 multiply relies on it.
-HOST_CFLAGS = -std=c99 -O2 $(WARN) -Wno-unused-function -fwrapv \
+#
+# The device line is the constitution's three pieces in §13.8's order, plus this
+# lane's include paths. -isystem follows -nostdinc because DEN_CODEGEN carries
+# it, and -mno-thumb-interwork is in DEN_ARCH because §13.11 says so.
+HOST_CFLAGS = -std=c99 -O2 $(DEN_WARN) -Wno-unused-function -fwrapv \
               -fno-strict-aliasing -DDEN_TIMER_HOST $(INCLUDES)
-ARM_CFLAGS = -std=c99 -O2 -mcpu=arm926ej-s -marm -mno-thumb-interwork \
-             -mfloat-abi=soft -ffreestanding -fno-builtin -nostdinc \
-             -isystem $(GCC_INCLUDE) $(WARN) -ffunction-sections \
-             -fdata-sections -fno-common -fno-stack-protector \
-             -fno-unwind-tables -fno-asynchronous-unwind-tables -fwrapv \
-             -fno-strict-aliasing $(INCLUDES)
+ARM_CFLAGS  = $(DEN_CODEGEN) -isystem $(ARM_GCC_INCLUDE) $(DEN_WARN) \
+              $(DEN_ARCH) $(INCLUDES)
 
 # The bus, the PMU, the light, and the one clock block they all open a gate
 # through. The panel fake comes along because the model that judges *when* a
@@ -192,19 +227,25 @@ measure: $(BUILD)/den_measure_loop
 # Every object depends on every header: dependency files are the tool's job and
 # this lane has no tool yet (tools lane), and a stale object is how a check
 # passes over a file that no longer says what the object says (§13.12).
-$(ARMBUILD)/%.o: ../../../shared/hal/%.c $(HEADERS)
+#
+# Every object also depends on the root's $(DEN_PIN_STAMP), which is the record
+# of which compiler is allowed to make it. The stamp is a prerequisite so the
+# refusal happens before the first object rather than after fourteen of them
+# (§13.11); its recipe is den-require-pinned in the root Makefile, and the path
+# is absolute because this file's working directory is the lane's.
+$(ARMBUILD)/%.o: ../../../shared/hal/%.c $(HEADERS) $(DEN_PIN_STAMP)
 	@mkdir -p $(ARMBUILD)
 	$(ARM_CC) $(ARM_CFLAGS) -c -o $@ $<
 
-$(ARMBUILD)/%.o: ../../../shared/board/6g/%.c $(HEADERS)
+$(ARMBUILD)/%.o: ../../../shared/board/6g/%.c $(HEADERS) $(DEN_PIN_STAMP)
 	@mkdir -p $(ARMBUILD)
 	$(ARM_CC) $(ARM_CFLAGS) -c -o $@ $<
 
-$(ARMBUILD)/%.o: ../../../shared/services/display/%.c $(HEADERS)
+$(ARMBUILD)/%.o: ../../../shared/services/display/%.c $(HEADERS) $(DEN_PIN_STAMP)
 	@mkdir -p $(ARMBUILD)
 	$(ARM_CC) $(ARM_CFLAGS) -c -o $@ $<
 
-$(ARMBUILD)/%.o: ../../../shared/services/input/%.c $(HEADERS)
+$(ARMBUILD)/%.o: ../../../shared/services/input/%.c $(HEADERS) $(DEN_PIN_STAMP)
 	@mkdir -p $(ARMBUILD)
 	$(ARM_CC) $(ARM_CFLAGS) -c -o $@ $<
 
@@ -234,10 +275,25 @@ LANE_SRC = ../../../shared/hal/den_lcd.c \
            ../../../shared/services/display/den_bringup.c \
            ../../../shared/services/input/den_input.c
 
+# The helpers that must not appear in a firmware object: floating point of any
+# width and its conversions (§11.4), a divide and its modulo pairs (§1.2: this
+# core has no divide instruction). The pattern is the root's $(DEN_FORBIDDEN),
+# not this lane's: the copy that stood here was `__aeabi|__div|__float|__mul`,
+# which misses __modsi3 and __umodsi3, the whole __fix family, and the
+# neg/compare/convert helpers — so adopting the root's refuses objects the lane's
+# check used to pass. It has to be single-quoted in the recipe, because the | is
+# a pipe to the shell before grep ever sees it. __aeabi_lmul is allowed on
+# purpose: a 64-bit multiply is neither a float nor a divide.
 checks: $(ARM_OBJS)
 	@echo "check  no libgcc helper (float or divide) is referenced"
-	@! $(ARM_NM) -u $(ARM_OBJS) | grep -qE '__aeabi|__div|__float|__mul' \
-	  || (echo "  FAIL: a helper was pulled in" && exit 1)
+	@set -e; for object in $(ARM_OBJS); do \
+	  if $(ARM_NM) -u "$$object" | grep -Eq '$(DEN_FORBIDDEN)'; then \
+	    echo "  FAIL: $$object carries a floating-point or divide helper:"; \
+	    $(ARM_NM) -u "$$object" | grep -E '$(DEN_FORBIDDEN)'; \
+	    exit 1; \
+	  fi; \
+	  echo "  ok $$(basename $$object)"; \
+	done
 	@echo "check  a header for every .c in this lane, and one only"
 	@for c in $(LANE_SRC); do \
 	  case "$$(basename $$c)" in \
