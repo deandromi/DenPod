@@ -52,12 +52,13 @@ void den_ui_albums_select(den_ui_albums *albums, uint32_t index);
 uint8_t den_ui_albums_press_center(const den_ui_albums *albums,
                                    uint32_t *out_index);
 
-/* Shared helpers for 68x68 cover art and standard screen header. */
+/* Shared helpers for 68x68 cover art, standard screen header, and A-Z rail. */
 void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  const den_rgb565 *cover_68, uint8_t kind);
 void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
                                const char *right_meta,
                                den_ui_room_state room_state);
+void den_ui_albums_draw_az_rail(den_ui_frame *frame, const char *active_label);
 
 /* Draw the 320x240 Albums grid screen into `frame`. */
 den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums);

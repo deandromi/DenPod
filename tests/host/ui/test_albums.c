@@ -142,16 +142,17 @@ static int test_albums_draw_ring_and_covers(void)
     albums.room_state = DEN_UI_ROOM_PLAYING;
 
     CHECK_EQ(den_ui_albums_draw(&frame, &albums), DEN_OK);
-    /* Custom cover pixel at (12, 42) and accent ring at (10, 40) */
+    /* Custom cover pixel at (12, 42), accent ring at (10, 40), A-Z rail at (286, 60) */
     CHECK_EQ(pixel_at(12u, 42u), 0x1234u);
     CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_ACCENT]);
-    CHECK_EQ(pixel_at(110u, 40u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(100u, 40u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(286u, 60u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
 
-    /* Move selection to item 1: ring shifts to (110, 40) */
+    /* Move selection to item 1: ring shifts to (100, 40) */
     den_ui_albums_move(&albums, 1);
     CHECK_EQ(den_ui_albums_draw(&frame, &albums), DEN_OK);
     CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_GROUND]);
-    CHECK_EQ(pixel_at(110u, 40u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(100u, 40u), palette.rgb[DEN_UI_ACCENT]);
     return 0;
 }
 

@@ -9,10 +9,12 @@
 #define ALBUMS_ROOM_Y 4u
 #define ALBUMS_GRID_X0 12u
 #define ALBUMS_GRID_Y0 42u
-#define ALBUMS_COL_STEP 100u
+#define ALBUMS_COL_STEP 90u
 #define ALBUMS_ROW_STEP 98u
-#define ALBUMS_TEXT_MAX_W 92u
+#define ALBUMS_TEXT_MAX_W 82u
 #define ALBUMS_RING_PAD 2u
+#define ALBUMS_AZ_LINE_X 286u
+#define ALBUMS_AZ_TEXT_X 298u
 
 static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -185,6 +187,64 @@ void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
                           DEN_UI_COLUMN);
 }
 
+static char az_anchor_for(const char *label)
+{
+    static const char anchors[8] = { 'A', 'D', 'G', 'K', 'M', 'R', 'T', 'Z' };
+    char c;
+    uint32_t i;
+    char best = 'A';
+
+    if ((label == NULL) || (label[0] == '\0'))
+    {
+        return 'A';
+    }
+    c = label[0];
+    if ((c >= 'a') && (c <= 'z'))
+    {
+        c = (char)(c - ('a' - 'A'));
+    }
+    for (i = 0u; i < 8u; i++)
+    {
+        if (c >= anchors[i])
+        {
+            best = anchors[i];
+        }
+    }
+    return best;
+}
+
+void den_ui_albums_draw_az_rail(den_ui_frame *frame, const char *active_label)
+{
+    static const char *const letters[8] = {
+        "A", "D", "G", "K", "M", "R", "T", "Z"
+    };
+    den_ui_rect vline;
+    char active;
+    uint32_t i;
+
+    if ((frame == NULL) || (frame->fb == NULL))
+    {
+        return;
+    }
+    vline.x = ALBUMS_AZ_LINE_X;
+    vline.y = 42u;
+    vline.w = 1u;
+    vline.h = 186u;
+    (void)den_ui_fill(frame, vline, DEN_UI_HAIRLINE_ROLE);
+
+    active = az_anchor_for(active_label);
+    for (i = 0u; i < 8u; i++)
+    {
+        uint16_t y = (uint16_t)(54u + (i * 24u));
+        uint32_t lw = den_ui_type_width(DEN_UI_META, letters[i]);
+        uint16_t lx = (uint16_t)(ALBUMS_AZ_TEXT_X - (lw >> 1));
+        den_ui_role role =
+            (letters[i][0] == active) ? DEN_UI_ACCENT : DEN_UI_MUTED;
+        (void)den_ui_type_draw(frame, DEN_UI_META, lx, (int16_t)y, letters[i],
+                               role);
+    }
+}
+
 static void sync_first_row(den_ui_albums *albums)
 {
     uint32_t first_idx;
@@ -330,6 +390,9 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
                                "No albums", DEN_UI_MUTED);
         return DEN_OK;
     }
+
+    den_ui_albums_draw_az_rail(frame,
+                               albums->items[albums->selected].title);
 
     idx = albums->first_row * DEN_UI_ALBUMS_COLS;
     for (row = 0u; row < DEN_UI_ALBUMS_ROWS; row++)
