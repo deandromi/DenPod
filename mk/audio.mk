@@ -95,7 +95,7 @@ AAC_INTERNAL_HEADS := $(AUDIO_DECODERS)/aac/den_aac_analysis.h \
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
                  $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
-                 $(AUDIO_TESTS)/test_eq.c \
+                 $(AUDIO_TESTS)/test_eq.c $(AUDIO_TESTS)/test_chain.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
                  $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
                  $(AUDIO_TESTS)/test_mp3.c $(AUDIO_TESTS)/test_aac.c
