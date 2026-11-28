@@ -27,6 +27,26 @@
 # the firmware's entry stub is an integrator decision, and the load address is
 # written by the companion into §9.6's manifest.
 
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# The device flags, the pin and the forbidden-helper pattern are the build's,
+# not this lane's: they are defined once in the root Makefile, and this fragment
+# composes its command line from them. The block below reads the root in
+# constitution-only mode — variables and the pin macro, no aggregate targets and
+# no second copy — so `make -f mk/firmware.mk firmware-checks` still works
+# alone, which §3.1.1 requires while a root target is being repaired.
+#
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# this file through its own mk/*.mk wildcard, and .DEFAULT_GOAL is set after it,
+# because the root's stamp rule would otherwise be the goal. DEN_ROOT is the
+# root's marker: testing it and not DEN_PIN keeps a command-line DEN_PIN= from
+# looking like the root's presence.
+FW_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(FW_ROOT)/Makefile
+.DEFAULT_GOAL := firmware
+endif
+
 FW_DIR   := firmware
 FW_TESTS := tests/host/firmware
 FW_BUILD := build/firmware
@@ -92,12 +112,14 @@ firmware-all: firmware-checks firmware-test
 firmware: firmware-all
 
 # --- the host suite -------------------------------------------------------
-# -Wno-unused-function is for tests/host/den_test.h, whose static string helper
-# is unused by a suite that never compares a string. The same one exemption
-# mk/audio.mk and mk/boot.mk carry, with the same reason: it applies to the
-# suite's translation unit and not to the modules.
-FW_HOST_CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion \
-                  -Wshadow -Wundef -Wpointer-arith \
+# The warning set is the root's $(DEN_WARN), not a second copy of §13.8's list:
+# the suite and the device build disagreeing about which warning stops a build
+# is how a suite stays green over a module the pinned compiler refuses.
+# -Wno-unused-function is the one exemption, for tests/host/den_test.h, whose
+# static string helper is unused by a suite that never compares a string. The
+# same exemption mk/audio.mk and mk/boot.mk carry, with the same reason: it
+# applies to the suite's translation unit and not to the modules.
+FW_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
                   -Wno-unused-function \
                   -fwrapv -fno-strict-aliasing
 FW_HOST_INCLUDES := -Itests/host -Itests/host/fake -I$(FW_DIR) \
@@ -123,63 +145,49 @@ $(FW_CLOCK_TEST_BIN): $(FW_CLOCK_TEST_C) $(FW_CLOCK_SRC) $(FW_SUITE_HEADS) \
 	  -Itests/host/hal $< $(FW_CLOCK_SRC) -o $@
 
 # --- the pinned compiler (§13.11) -----------------------------------------
+# Nothing here restates the pin. $(DEN_CC) is the root's compiler, $(DEN_PIN)
+# its version, $(DEN_ARCH) its flags and $(DEN_WARN)/$(DEN_CODEGEN) its fixed
+# sets, so this lane's objects and the image den_repro.py builds twice cannot be
+# pinned to two different compilers. FW_CC and FW_NM stay named for this file's
+# recipes; they are mappings onto the root's values, not copies of them.
+#
 # -nostdinc is part of §13.8's fixed set, so the compiler's own freestanding
 # headers are added back explicitly: stdint.h and stddef.h are the pinned
 # compiler's and no libc of any kind is on the include path.
-FW_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
-FW_CROSS     := $(FW_TOOLCHAIN)/arm-elf-eabi-
-FW_CC        := $(FW_CROSS)gcc
-FW_NM        := $(FW_CROSS)nm
-FW_SIZE      := $(FW_CROSS)size
-FW_PINNED    := 9.5.0
+FW_CC   := $(DEN_CC)
+FW_NM   := $(DEN_TOOLCHAIN)/arm-elf-eabi-nm
+FW_SIZE := $(DEN_TOOLCHAIN)/arm-elf-eabi-size
 
 FW_GCC_INCLUDE := $(shell $(FW_CC) -print-file-name=include)
 
-FW_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
-
-FW_DEVICE_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
+FW_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     -isystem $(FW_GCC_INCLUDE) \
-                    -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
-                    -Wpointer-arith \
-                    -ffunction-sections -fdata-sections -fno-common \
-                    -fno-stack-protector -fno-unwind-tables \
-                    -fno-asynchronous-unwind-tables \
-                    -fwrapv -fno-strict-aliasing \
-                    $(FW_ARCH) \
+                    $(DEN_WARN) \
+                    $(DEN_ARCH) \
                     -I$(FW_DIR) -Ishared/core -Ishared/hal \
                     -Ishared/board/6g -Ishared/services/display
 
 FW_OBJS := $(patsubst %,$(FW_BUILD)/obj/%.o,$(FW_UNITS))
 
-# The identity is recorded once and every object depends on the stamp, so a
-# developer's local compiler cannot quietly produce objects nobody else can
-# reproduce (§13.11).
-$(FW_BUILD)/toolchain.stamp:
-	@mkdir -p $(FW_BUILD)
-	@test -x $(FW_CC) || { \
-	  echo "no compiler at $(FW_CC)"; \
-	  echo "set FW_TOOLCHAIN= to the pinned arm-elf-eabi 9.5.0 toolchain"; \
-	  exit 1; }
-	@version="$$($(FW_CC) -dumpversion)"; \
-	 identity="$$($(FW_CC) --version | head -1)"; \
-	 if [ "$$version" != "$(FW_PINNED)" ]; then \
-	   echo "REFUSED: compiler is $$version, the pin is $(FW_PINNED) (§13.11)"; \
-	   echo "         $$identity"; \
-	   exit 1; \
-	 fi; \
-	 echo "toolchain: $$identity"; \
-	 echo "$$identity" > $@
-
-$(FW_BUILD)/obj/%.o: $(FW_DIR)/%.c $(FW_BUILD)/toolchain.stamp
+# The identity is recorded once, in the root's shared stamp, and every object
+# depends on it: a developer's local compiler cannot quietly produce objects
+# nobody else can reproduce, and it refuses before the first object rather than
+# at link time (§13.11). The recipe is den-require-pinned in the root Makefile.
+$(FW_BUILD)/obj/%.o: $(FW_DIR)/%.c $(DEN_PIN_STAMP)
 	@mkdir -p $(FW_BUILD)/obj
 	$(FW_CC) $(FW_DEVICE_CFLAGS) -MMD -MP -c $< -o $@
 
 # The helpers that must not appear in a firmware object: floating point of any
 # width and its conversions (§11.4), a divide and its modulo pairs (§1.2: this
-# core has no divide instruction). __aeabi_lmul is allowed on purpose — it is
-# what a 64-bit multiply becomes if the compiler declines to inline it, and it is
+# core has no divide instruction). The pattern is the root's $(DEN_FORBIDDEN),
+# not a copy: it is the union of the family this lane used to carry and
+# den_check.py's curated set, and the lane's own copy was missing thirty of
+# those names — __aeabi_i2d, the ui2d/ul2f conversions, __divsi3's family and
+# the neg/cmp helpers — so adopting the root's refuses objects the lane's check
+# used to pass. It has to be single-quoted in the recipe: the | is a shell pipe
+# before grep ever sees it. __aeabi_lmul is allowed on purpose — it is what a
+# 64-bit multiply becomes if the compiler declines to inline it, and it is
 # neither a float nor a divide.
-FW_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3
 
 # One pattern, written once: §12.10's allocator refusal. It carries no '#' on
 # purpose — make would read it as the start of a comment — so the pattern names
@@ -190,13 +198,13 @@ FW_ALLOC_CALL := \b(malloc|calloc|realloc|free)[[:space:]]*\(
 
 firmware-checks: $(FW_OBJS) firmware-selftest
 	@echo "firmware: pinned compiler identity"
-	@$(FW_CC) --version | sed -n 1p | grep -q '$(FW_PINNED)' || \
-	  { echo "firmware: compiler is not pinned $(FW_PINNED) (§13.11)"; exit 1; }
+	@$(FW_CC) --version | sed -n 1p | grep -q '$(DEN_PIN)' || \
+	  { echo "firmware: compiler is not pinned $(DEN_PIN) (§13.11)"; exit 1; }
 	@echo "firmware: symbols that must not be in a firmware object"
 	@set -e; for object in $(FW_OBJS); do \
-	  if $(FW_NM) -u "$$object" | grep -Eq '$(FW_FORBIDDEN)'; then \
+	  if $(FW_NM) -u "$$object" | grep -Eq '$(DEN_FORBIDDEN)'; then \
 	    echo "firmware: $$object carries a floating-point or divide helper:"; \
-	    $(FW_NM) -u "$$object" | grep -E '$(FW_FORBIDDEN)'; \
+	    $(FW_NM) -u "$$object" | grep -E '$(DEN_FORBIDDEN)'; \
 	    exit 1; \
 	  fi; \
 	  echo "  ok $$(basename $$object)"; \
@@ -226,8 +234,12 @@ firmware-checks: $(FW_OBJS) firmware-selftest
 
 # Each grep above has been shown refusing a fixture it must refuse, which is the
 # same standard §13.9's repo-wide checker holds itself to: a check that has only
-# ever passed is a comment with a shell around it.
-firmware-selftest: $(FW_BUILD)/toolchain.stamp
+# ever passed is a comment with a shell around it. The object fixture is a link
+# against a helper the lane's own pattern used to allow — __aeabi_i2d is one of
+# the thirty names $(DEN_FORBIDDEN) adds, and it is assembled rather than written
+# in C so the reference is in the object whether or not a compiler would have
+# emitted it.
+firmware-selftest: $(DEN_PIN_STAMP)
 	@mkdir -p $(FW_BUILD)/selftest
 	@printf 'void f(void) { (void)den_timer_init(); }\n' > $(FW_BUILD)/selftest/clock.c
 	@grep -q 'den_timer_init' $(FW_BUILD)/selftest/clock.c || \
@@ -235,6 +247,11 @@ firmware-selftest: $(FW_BUILD)/toolchain.stamp
 	@printf 'void g(void) { void *p = malloc(4u); (void)p; }\n' > $(FW_BUILD)/selftest/heap.c
 	@grep -qE '$(FW_ALLOC_CALL)' $(FW_BUILD)/selftest/heap.c || \
 	  { echo "selftest: the allocator check did not refuse a malloc"; exit 1; }
+	@printf '\t.text\n\t.globl\tden_probe\nden_probe:\n\tbl\t__aeabi_i2d\n\tbx\tlr\n' \
+	  > $(FW_BUILD)/selftest/i2d.s
+	@$(FW_CC) $(DEN_ARCH) -c $(FW_BUILD)/selftest/i2d.s -o $(FW_BUILD)/selftest/i2d.o
+	@$(FW_NM) -u $(FW_BUILD)/selftest/i2d.o | grep -Eq '$(DEN_FORBIDDEN)' || \
+	  { echo "selftest: the forbidden-helper check did not refuse __aeabi_i2d"; exit 1; }
 	@echo "selftest: every grep check refused its fixture, as required"
 
 firmware-size: $(FW_OBJS)
