@@ -1,0 +1,257 @@
+/* test_albums.c — host suite for den_ui_albums (A2) and den_ui_album_info (B2). */
+#include <stddef.h>
+#include <stdint.h>
+
+#include "den_fb.h"
+#include "den_test.h"
+#include "den_ui_album_info.h"
+#include "den_ui_albums.h"
+#include "den_ui_frame.h"
+
+static den_rgb565 pixels[DEN_FB_PIXELS];
+static den_fb fb;
+static den_ui_frame frame;
+static den_ui_palette palette;
+
+static void setup_frame(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        pixels[i] = 0u;
+    }
+    den_fb_bind(&fb, pixels, NULL);
+    den_ui_frame_bind(&frame, &fb);
+    (void)den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_TERRACOTTA);
+    den_ui_frame_set_palette(&frame, &palette);
+}
+
+static den_rgb565 pixel_at(uint16_t x, uint16_t y)
+{
+    return pixels[((uint32_t)y * DEN_FB_W) + x];
+}
+
+static int test_albums_guards_and_empty(void)
+{
+    den_ui_frame unbound;
+    den_ui_albums albums;
+    uint32_t idx = 99u;
+
+    unbound.fb = NULL;
+    den_ui_albums_init(&albums, NULL, 0u);
+    CHECK_EQ(den_ui_albums_draw(&unbound, &albums), DEN_ERR_STATE);
+
+    setup_frame();
+    CHECK_EQ(den_ui_albums_draw(&frame, NULL), DEN_ERR_ARGUMENT);
+
+    albums.count = 1u;
+    albums.items = NULL;
+    CHECK_EQ(den_ui_albums_draw(&frame, &albums), DEN_ERR_ARGUMENT);
+
+    den_ui_albums_init(&albums, NULL, 0u);
+    CHECK_EQ(den_ui_albums_press_center(&albums, &idx), 0u);
+    CHECK_EQ(idx, 99u);
+    CHECK_EQ(den_ui_albums_draw(&frame, &albums), DEN_OK);
+    return 0;
+}
+
+static int test_albums_grid_scroll_and_select(void)
+{
+    static const den_ui_album_item items[8] = {
+        { "Kind of Blue", "Miles Davis", NULL, 0u },
+        { "A Love Supreme", "John Coltrane", NULL, 1u },
+        { "Blue Train", "John Coltrane", NULL, 2u },
+        { "Homogenic", "Bjork", NULL, 3u },
+        { "Time Out", "Dave Brubeck", NULL, 4u },
+        { "Chet", "Chet Baker", NULL, 5u },
+        { "In a Silent Way", "Miles Davis", NULL, 0u },
+        { "Giant Steps", "John Coltrane", NULL, 1u }
+    };
+    den_ui_albums albums;
+    uint32_t chosen = 0u;
+
+    den_ui_albums_init(&albums, items, 8u);
+    CHECK_EQ(albums.selected, 0u);
+    CHECK_EQ(albums.first_row, 0u);
+
+    den_ui_albums_move(&albums, -3);
+    CHECK_EQ(albums.selected, 0u);
+    CHECK_EQ(albums.first_row, 0u);
+
+    den_ui_albums_move(&albums, 5);
+    CHECK_EQ(albums.selected, 5u);
+    CHECK_EQ(albums.first_row, 0u);
+
+    den_ui_albums_move(&albums, 1);
+    CHECK_EQ(albums.selected, 6u);
+    CHECK_EQ(albums.first_row, 1u);
+
+    den_ui_albums_move(&albums, 10);
+    CHECK_EQ(albums.selected, 7u);
+    CHECK_EQ(albums.first_row, 1u);
+
+    CHECK_EQ(den_ui_albums_press_center(&albums, &chosen), 1u);
+    CHECK_EQ(chosen, 7u);
+
+    den_ui_albums_select(&albums, 1u);
+    CHECK_EQ(albums.selected, 1u);
+    CHECK_EQ(albums.first_row, 0u);
+
+    den_ui_albums_select(&albums, 99u);
+    CHECK_EQ(albums.selected, 7u);
+    CHECK_EQ(albums.first_row, 1u);
+    return 0;
+}
+
+static int test_albums_draw_ring_and_covers(void)
+{
+    static den_rgb565 custom_cover[DEN_UI_ALBUMS_COVER_SIZE *
+                                   DEN_UI_ALBUMS_COVER_SIZE];
+    den_ui_album_item items[4];
+    den_ui_albums albums;
+    uint32_t i;
+
+    for (i = 0u; i < (DEN_UI_ALBUMS_COVER_SIZE * DEN_UI_ALBUMS_COVER_SIZE); i++)
+    {
+        custom_cover[i] = 0x1234u;
+    }
+    items[0].title = "Kind of Blue";
+    items[0].artist = "Miles Davis";
+    items[0].cover_68 = custom_cover;
+    items[0].cover_kind = 0u;
+
+    items[1].title = "A Love Supreme";
+    items[1].artist = "John Coltrane";
+    items[1].cover_68 = NULL;
+    items[1].cover_kind = 1u;
+
+    items[2].title = "Blue Train";
+    items[2].artist = "John Coltrane";
+    items[2].cover_68 = NULL;
+    items[2].cover_kind = 2u;
+
+    items[3].title = "Time Out";
+    items[3].artist = "Dave Brubeck";
+    items[3].cover_68 = NULL;
+    items[3].cover_kind = 4u;
+
+    setup_frame();
+    den_ui_albums_init(&albums, items, 4u);
+    albums.count_text = "4";
+    albums.room_state = DEN_UI_ROOM_PLAYING;
+
+    CHECK_EQ(den_ui_albums_draw(&frame, &albums), DEN_OK);
+    /* Custom cover pixel at (12, 42) and accent ring at (10, 40) */
+    CHECK_EQ(pixel_at(12u, 42u), 0x1234u);
+    CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(110u, 40u), palette.rgb[DEN_UI_GROUND]);
+
+    /* Move selection to item 1: ring shifts to (110, 40) */
+    den_ui_albums_move(&albums, 1);
+    CHECK_EQ(den_ui_albums_draw(&frame, &albums), DEN_OK);
+    CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(110u, 40u), palette.rgb[DEN_UI_ACCENT]);
+    return 0;
+}
+
+static int test_album_info_guards_and_scroll(void)
+{
+    static const den_ui_album_track tracks[6] = {
+        { "1", "So What", "9:22" },
+        { "2", "Freddie Freeloader", "9:46" },
+        { "3", "Blue in Green", "5:37" },
+        { "4", "All Blues", "11:33" },
+        { "5", "Flamenco Sketches", "9:26" },
+        { "6", "Flamenco Sketches (Alternate)", "9:32" }
+    };
+    den_ui_album_meta meta = {
+        "Kind of Blue",
+        "Miles Davis",
+        "1959 - 6 tracks - 55:16",
+        "FLAC 24/96 - Columbia",
+        NULL,
+        0u
+    };
+    den_ui_album_info info;
+    den_ui_frame unbound;
+    uint32_t chosen = 0u;
+
+    unbound.fb = NULL;
+    den_ui_album_info_init(&info, &meta, tracks, 6u);
+    CHECK_EQ(den_ui_album_info_draw(&unbound, &info), DEN_ERR_STATE);
+
+    setup_frame();
+    CHECK_EQ(den_ui_album_info_draw(&frame, NULL), DEN_ERR_ARGUMENT);
+
+    den_ui_album_info_move(&info, -2);
+    CHECK_EQ(info.selected, 0u);
+    CHECK_EQ(info.first, 0u);
+
+    den_ui_album_info_move(&info, 4);
+    CHECK_EQ(info.selected, 4u);
+    CHECK_EQ(info.first, 1u);
+
+    den_ui_album_info_move(&info, 5);
+    CHECK_EQ(info.selected, 5u);
+    CHECK_EQ(info.first, 2u);
+
+    CHECK_EQ(den_ui_album_info_press_center(&info, &chosen), 1u);
+    CHECK_EQ(chosen, 5u);
+
+    den_ui_album_info_select(&info, 0u);
+    CHECK_EQ(info.selected, 0u);
+    CHECK_EQ(info.first, 0u);
+    return 0;
+}
+
+static int test_album_info_draw_editorial_and_tracks(void)
+{
+    static const den_ui_album_track tracks[5] = {
+        { "1", "So What", "9:22" },
+        { "2", "Freddie Freeloader", "9:46" },
+        { "3", "Blue in Green", "5:37" },
+        { "4", "All Blues", "11:33" },
+        { "5", "Flamenco Sketches", "9:26" }
+    };
+    den_ui_album_meta meta = {
+        "Kind of Blue",
+        "Miles Davis",
+        "1959 - 5 tracks - 45:44",
+        "FLAC 24/96 - Columbia",
+        NULL,
+        0u
+    };
+    den_ui_album_info info;
+
+    setup_frame();
+    den_ui_album_info_init(&info, &meta, tracks, 5u);
+    info.room_state = DEN_UI_ROOM_PLAYING;
+
+    CHECK_EQ(den_ui_album_info_draw(&frame, &info), DEN_OK);
+    /* Hairline at y = 120, x = 12 */
+    CHECK_EQ(pixel_at(12u, 120u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    /* Accent edge mark on row 0 (y = 128 + 3 = 131) */
+    CHECK_EQ(pixel_at(1u, 134u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(1u, 160u), palette.rgb[DEN_UI_GROUND]);
+
+    den_ui_album_info_move(&info, 1);
+    CHECK_EQ(den_ui_album_info_draw(&frame, &info), DEN_OK);
+    CHECK_EQ(pixel_at(1u, 134u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(1u, 160u), palette.rgb[DEN_UI_ACCENT]);
+    return 0;
+}
+
+static const struct den_test_case cases[] = {
+    { "albums_guards_and_empty", test_albums_guards_and_empty },
+    { "albums_grid_scroll_and_select", test_albums_grid_scroll_and_select },
+    { "albums_draw_ring_and_covers", test_albums_draw_ring_and_covers },
+    { "album_info_guards_and_scroll", test_album_info_guards_and_scroll },
+    { "album_info_draw_editorial_and_tracks",
+      test_album_info_draw_editorial_and_tracks }
+};
+
+int main(void)
+{
+    return den_test_run("albums", cases, sizeof(cases) / sizeof(cases[0]));
+}
