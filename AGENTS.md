@@ -83,9 +83,10 @@ is already known and open.
   one machine is not handed off.
 - **There is one checkout, and you do not make a second one.** No `git worktree`,
   no `cp -r` of the repository, no directory per branch, no `DenPod-wt-<lane>` next
-  to `DenPod`. The owner's `~/Projects` holds one `DenPod`, and a second folder
-  there is not a build detail — it looks like another project, it survives the
-  session that made it, and it was found months later holding half a branch.
+  to `DenPod`. The owner's `~/Projects/iPod-Software` holds one `DenPod`, and a
+  second folder there is not a build detail — it looks like another project, it
+  survives the session that made it, and it was found months later holding half a
+  branch.
 
   Parallel lanes do not need one. A lane owns disjoint paths (§3.1), so two agents
   in one checkout touch different files. What a worktree appeared to buy was relief

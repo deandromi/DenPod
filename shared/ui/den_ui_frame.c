@@ -16,17 +16,32 @@
  * rounded per channel. A role's value is not a decision this file can make
  * again: replacing the palette is a table edit, and that is what §5.6 asked for.
  *
- *   ground   #F2EDE3   ink      #14120E   muted  #6E6559
+ *   ground   #FCFAF6   ink      #14120E   muted  #6E6559
  *   hairline #DAD2C2   accent   #B4552A
+ *
+ * The ground is the owner's choice of 2026-11-28: white rather than beige, and
+ * not the panel's pure white. On 5-6-5 it displays as (255, 251, 247), the
+ * brightest near-white with a warm cast that the panel can make.
  */
 static const den_ui_palette den_ui_palette_proposed = {
     {
-        0xEF7Cu, /* ground   */
+        0xFFDEu, /* ground   */
         0x1082u, /* ink      */
         0x6B2Bu, /* muted    */
         0xDE98u, /* hairline */
         0xB2A5u  /* accent   */
     }
+};
+
+/* §5.6's five accents, one table because the future setting stores an index and
+ * not a colour. The 5-6-5 values are the ones the renderer has drawn since
+ * 2026-11-28; the names are the document's. */
+static const den_rgb565 den_ui_accents[DEN_UI_ACCENT_COUNT] = {
+    0xB2A5u, /* terracotta #B4552A */
+    0x3378u, /* blue       #2E6FC6 */
+    0x4469u, /* green      #3E8E4E */
+    0xC1C6u, /* red        #C63A2E */
+    0x4A1Fu  /* indigo     #4A41FF */
 };
 
 void den_ui_frame_palette(den_ui_palette *palette)
@@ -41,6 +56,21 @@ void den_ui_frame_palette(den_ui_palette *palette)
     {
         palette->rgb[i] = den_ui_palette_proposed.rgb[i];
     }
+}
+
+den_err den_ui_frame_palette_accent(den_ui_palette *palette, den_ui_accent accent)
+{
+    if (palette == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if ((uint32_t)accent >= (uint32_t)DEN_UI_ACCENT_COUNT)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    den_ui_frame_palette(palette);
+    palette->rgb[DEN_UI_ACCENT] = den_ui_accents[accent];
+    return DEN_OK;
 }
 
 void den_ui_frame_bind(den_ui_frame *frame, den_fb *fb)

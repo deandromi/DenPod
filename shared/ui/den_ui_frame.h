@@ -51,13 +51,29 @@
  * this module may index it by number. */
 typedef enum den_ui_role
 {
-    DEN_UI_GROUND = 0,   /* the wall: warm off-white */
-    DEN_UI_INK,          /* names and body: 14:1 against the ground */
+    DEN_UI_GROUND = 0,   /* the wall: warm white */
+    DEN_UI_INK,          /* names and body: 18:1 against the ground */
     DEN_UI_MUTED,        /* meta text only, never a name */
     DEN_UI_HAIRLINE_ROLE,/* the rule under a list block */
     DEN_UI_ACCENT,       /* once per screen at most */
     DEN_UI_ROLE_COUNT
 } den_ui_role;
+
+/* §5.6's accents, as named values rather than five hex literals in five files.
+ * The accent is a person's choice in the product and the table is the setting's
+ * only storage: the owner asked on 2026-11-28 that every accent already drawn
+ * stay available, and this enum is what "available" means. Two of the five —
+ * terracotta and indigo — are not §5.3's room colours; the other three are, and
+ * choosing one gives the selection the same meaning as a room state. */
+typedef enum den_ui_accent
+{
+    DEN_UI_ACCENT_TERRACOTTA = 0, /* §5.6's default */
+    DEN_UI_ACCENT_BLUE,           /* §5.3's error room */
+    DEN_UI_ACCENT_GREEN,          /* §5.3's syncing room */
+    DEN_UI_ACCENT_RED,            /* §5.3's empty room */
+    DEN_UI_ACCENT_INDIGO,         /* a cool accent, not a room colour */
+    DEN_UI_ACCENT_COUNT
+} den_ui_accent;
 
 typedef struct den_ui_palette
 {
@@ -84,8 +100,17 @@ typedef struct den_ui_frame
 
 /* §5.6's proposed values, as §5.6 writes them, converted once. A screen that
  * wants another palette fills one of these and passes it to set_palette; that is
- * the whole cost of changing the look of the product. */
+ * the whole cost of changing the look of the product.
+ *
+ * The palette a frame points at must outlive the frame: set_palette stores the
+ * address rather than copying, because a screen owns one palette for its life. */
 void den_ui_frame_palette(den_ui_palette *palette);
+
+/* The same palette with one of §5.6's named accents in the accent role. The
+ * values are the module's, so the future Settings row stores an enum and not a
+ * colour. DEN_ERR_ARGUMENT for a NULL palette or an accent outside the table. */
+den_err den_ui_frame_palette_accent(den_ui_palette *palette,
+                                    den_ui_accent accent);
 
 /* Bind to a framebuffer. The clip starts as the whole panel and the palette as
  * §5.6's, so a test can draw one rectangle without configuring anything. */

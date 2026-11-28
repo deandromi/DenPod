@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 49 · 48e11a7 · 2026-11-28
+> Revision: 50 · fc2d315 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1037,15 +1037,48 @@ replaced without touching anything but one table:
 
 | Role | Proposed | Why |
 |---|---|---|
-| Ground | `#F2EDE3` | warm off-white; a museum wall, not a blank page |
-| Ink | `#14120E` | 14:1 against the ground, survives daylight |
-| Muted | `#6E6559` | 4.9:1 — meta text only, never a name |
+| Ground | `#FCFAF6` | warm white; the panel shows it as (255, 251, 247) |
+| Ink | `#14120E` | 18.2:1 against the ground, survives daylight |
+| Muted | `#6E6559` | 5.6:1 — meta text only, never a name |
 | Hairline | `#DAD2C2` | visible, never a line you notice |
-| Accent | `#B4552A` | one per screen at most |
+| Accent | `#B4552A` | one per screen at most; the default of five |
 
-These values are the writer's, not the owner's. Replacing them is a one-table
-edit and does not reopen this section. The four room colours are in §5.3 and were
-given by the owner.
+**The ground is the owner's, chosen on 2026-11-28.** `#F2EDE3` read as beige
+rather than as white, and the owner asked for white that is not a hospital white.
+A 5-6-5 panel can make only a few near-whites, and what the candidates become on
+it is the whole argument:
+
+| Source | On the panel | Reads as |
+|---|---|---|
+| `#F2EDE3` | (239, 239, 231) | beige, the value before this date |
+| `#F8F6F2` | (247, 247, 239) | warm, still off-white |
+| `#F7F7F7` | (247, 247, 247) | grey-white |
+| `#FCFAF6` | (255, 251, 247) | white with a warm cast — chosen |
+| `#FFFFFF` | (255, 255, 255) | the hospital white |
+
+The chosen ground is the brightest one that is not pure, so it reads as white and
+not as a blank page. It also lifts the selected title — accent on ground — from
+4.25:1 to 4.77:1, which is the first time that 17-pixel line clears 4.5:1; the
+beige was failing it quietly.
+
+**The accent is a set, because it is going to be a setting.** The owner asked on
+2026-11-28 that every accent already drawn stay available and become
+user-configurable. The five values live in one table in `den_ui_frame.c`:
+
+| Accent | Value | Note |
+|---|---|---|
+| Terracotta | `#B4552A` | the default, and §5.6's original |
+| Blue | `#2E6FC6` | §5.3's error room; 4.9:1 |
+| Green | `#3E8E4E` | §5.3's syncing room; 3.9:1, below 4.5 for the title |
+| Red | `#C63A2E` | §5.3's empty room |
+| Indigo | `#4A41FF` | cool, and not a room colour |
+
+Three of the five are the room's status colours, so choosing one gives the
+selection the same meaning as an error, a sync or an empty library. They stay
+selectable because the owner asked for every accent to stay, and they are
+recorded here as the ones to expect a question about. The setting has no row yet:
+**§4.7 stays at seven rows in the first version**, and the accent becomes the
+eighth when the setting exists.
 
 Two rules that are decisions rather than values:
 

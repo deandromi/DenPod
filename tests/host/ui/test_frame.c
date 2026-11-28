@@ -64,11 +64,60 @@ static int test_palette_matches_section_5_6(void)
     den_ui_palette palette;
 
     den_ui_frame_palette(&palette);
-    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xF2u, 0xEDu, 0xE3u));
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xFCu, 0xFAu, 0xF6u));
     CHECK_EQ(palette.rgb[DEN_UI_INK], rgb565(0x14u, 0x12u, 0x0Eu));
     CHECK_EQ(palette.rgb[DEN_UI_MUTED], rgb565(0x6Eu, 0x65u, 0x59u));
     CHECK_EQ(palette.rgb[DEN_UI_HAIRLINE_ROLE], rgb565(0xDAu, 0xD2u, 0xC2u));
     CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0xB4u, 0x55u, 0x2Au));
+    return 0;
+}
+
+/* §5.6 keeps every accent already drawn, and the setting will store an index.
+ * The five values are the document's, so the test pins the five rather than
+ * counting them: a table that lost one is still full of distinct colours. */
+static int test_accent_set_is_the_five_in_the_document(void)
+{
+    den_ui_palette palette;
+    den_ui_palette base;
+
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_TERRACOTTA),
+             DEN_OK);
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0xB4u, 0x55u, 0x2Au));
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xFCu, 0xFAu, 0xF6u));
+
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_BLUE), DEN_OK);
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0x2Eu, 0x6Fu, 0xC6u));
+
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_GREEN), DEN_OK);
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0x3Eu, 0x8Eu, 0x4Eu));
+
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_RED), DEN_OK);
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0xC6u, 0x3Au, 0x2Eu));
+
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_INDIGO),
+             DEN_OK);
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0x4Au, 0x41u, 0xFFu));
+
+    den_ui_frame_palette(&base);
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], base.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(palette.rgb[DEN_UI_INK], base.rgb[DEN_UI_INK]);
+    return 0;
+}
+
+static int test_accent_refuses_what_it_cannot_name(void)
+{
+    den_ui_palette palette;
+    den_ui_palette before;
+
+    den_ui_frame_palette(&before);
+    CHECK_EQ(den_ui_frame_palette_accent(NULL, DEN_UI_ACCENT_BLUE),
+             DEN_ERR_ARGUMENT);
+
+    den_ui_frame_palette(&palette);
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_COUNT),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], before.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], before.rgb[DEN_UI_GROUND]);
     return 0;
 }
 
@@ -235,6 +284,10 @@ static int test_fill_marks_only_the_rows_it_wrote(void)
 static const struct den_test_case cases[] = {
     {"tokens", test_tokens},
     {"palette matches section 5.6", test_palette_matches_section_5_6},
+    {"accent set is the five in the document",
+     test_accent_set_is_the_five_in_the_document},
+    {"accent refuses what it cannot name",
+     test_accent_refuses_what_it_cannot_name},
     {"bind starts whole and grounded", test_bind_starts_whole_and_grounded},
     {"clear fills the viewport only", test_clear_fills_the_viewport_only},
     {"fill clips at the edge", test_fill_clips_at_the_edge},
