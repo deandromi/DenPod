@@ -2,6 +2,13 @@
  */
 #include "den_sched.h"
 
+/* The watchdog's tally must be able to name every participant this scheduler
+ * can register (§12.11). A smaller table silently drops the tail, and the
+ * report then names an innocent part; the bound is a compile-time agreement,
+ * not a comment. C99 has no static_assert, so the typedef is the assert. */
+typedef char den_sched_watchdog_names_cover_participants[
+    (DEN_WATCHDOG_NAMES >= DEN_SCHED_MAX_PARTICIPANTS) ? 1 : -1];
+
 den_err den_sched_init(den_sched *sched, den_watchdog *watchdog,
                        uint32_t pass_deadline_us)
 {

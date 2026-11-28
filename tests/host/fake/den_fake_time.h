@@ -24,8 +24,10 @@
 void     den_fake_time_reset(void);
 void     den_fake_time_set(uint32_t us);
 void     den_fake_time_advance(uint32_t us);
+
+/* The one reader: it is both the den_time.h source and the value a suite
+ * passes to den_startup_poll, because those are the same clock. */
 uint32_t den_fake_time_read(void);
-uint32_t den_fake_time_now(void);
 
 /* Real: microseconds since an arbitrary origin, low 32 bits. */
 uint32_t den_fake_time_real_read(void);

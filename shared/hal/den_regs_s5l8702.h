@@ -25,11 +25,8 @@
 #define DEN_CG16_SEL_OSC 0x0u
 #define DEN_CG16_DIV_ONE 0x0u
 
-/* Per-gate clock enable: a *set* bit masks the gate off, so enabling a gate
- * means clearing its bit. Gate 37 is the timer block. Source: Rockbox
- * clockgate_enable() and CLOCKGATE_TIMER. */
-#define DEN_PWRCON(index) (DEN_REG32(0x3c500048u + ((index) << 2)))
-#define DEN_CLOCKGATE_TIMER 37u
+/* Per-gate clock enable lives in den_clock.h: the PWRCON base and the gate
+ * numbers are one module's, so no HAL driver carries a second copy. */
 
 /* PLL source select; clearing OSCSEL leaves CG16_SYS on OSC0, which is what
  * the first stage leaves behind as well. Source: syscon_preinit(). */

@@ -86,11 +86,9 @@ typedef struct den_dma_lli
 #define DEN_LCD_DMA_MAX_COUNT 4095u     /* DMACCxCONTROL count is 12 bits */
 #define DEN_LCD_MAX_LLI 20u             /* ceil(320*240 / 4095) = 19 */
 
-/* A microsecond clock, supplied by the caller. The HAL does not own time
- * (§12.2: time is core's) and it does not invent it either: without a clock the
- * time columns stay zero and the work counters still stand. */
-typedef uint32_t (*den_lcd_clock_us)(void);
-
+/* The time columns are measured on core's clock (den_time.h, §12.2), which the
+ * caller installs once for the whole image; without a source they read zero and
+ * the work counters still stand. */
 typedef struct den_lcd_stat
 {
     uint32_t pushes;        /* completed band transfers */
@@ -104,7 +102,7 @@ typedef struct den_lcd_stat
     uint32_t busy_polls;    /* reads of the controller's busy bit */
     uint32_t window_setups; /* windows programmed, summed */
 
-    /* Filled only when a clock was supplied. On the host these measure the
+    /* Filled from core's clock after a push. On the host these measure the
      * model; on a device they are the fill time §14.7 is waiting for. */
     uint32_t us_last;
     uint32_t us_max;
@@ -116,7 +114,6 @@ typedef struct den_lcd
     den_dma_lli *lli;       /* arena, supplied by the caller (§12.10) */
     uint32_t lli_count;
     uint32_t chunk;         /* descriptors in the transfer in flight */
-    den_lcd_clock_us clock_us;
     uint32_t t_start;
     den_lcd_stat stat;
     uint8_t initialised;    /* the panel has run its init sequence once */
@@ -129,9 +126,6 @@ typedef struct den_lcd
 /* Bind the controller to a panel and an arena. No hardware is touched. */
 den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
                       den_dma_lli *lli_arena, uint32_t lli_count);
-
-/* Give the counters a clock, or take it away with NULL. */
-void den_lcd_set_clock(den_lcd *lcd, den_lcd_clock_us clock_us);
 
 /* Clock gate, phase timing, command-mode select. Idempotent; no panel traffic,
  * so it may run before anything else in the boot order (§10.8). */

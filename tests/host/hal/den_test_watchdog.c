@@ -10,6 +10,7 @@
  */
 #include "den_check.h"
 
+#include "den_sched.h"
 #include "den_watchdog.h"
 
 static int s_callbacks;
@@ -122,6 +123,32 @@ static void test_worst_keeps_the_worst(void)
     DEN_CHECK_STR(den_watchdog_worst(&watchdog), "decoder");
 }
 
+static void test_every_scheduler_slot_can_be_named(void)
+{
+    /* The tally is what a one-line report reads. A scheduler with twelve
+     * participants whose table remembers eight names reports the wrong part
+     * for the last four, which is worse than no report: it names an innocent
+     * one. The compile-time assert in den_sched.c keeps the bound from
+     * drifting again. */
+    static const char *const names[DEN_SCHED_MAX_PARTICIPANTS] = {
+        "p0", "p1", "p2", "p3", "p4", "p5",
+        "p6", "p7", "p8", "p9", "p10", "p11"
+    };
+    den_watchdog watchdog;
+    uint32_t i;
+
+    den_watchdog_init(&watchdog, 0);
+    for (i = 0u; i < DEN_SCHED_MAX_PARTICIPANTS; i++)
+    {
+        den_watchdog_slice(&watchdog, names[i], 100u, 200u, i);
+    }
+    /* The last slot slips twice, so it has to win the tally outright. */
+    den_watchdog_slice(&watchdog, names[DEN_SCHED_MAX_PARTICIPANTS - 1u],
+                       100u, 200u, DEN_SCHED_MAX_PARTICIPANTS);
+    DEN_CHECK_STR(den_watchdog_worst(&watchdog),
+                  names[DEN_SCHED_MAX_PARTICIPANTS - 1u]);
+}
+
 static void test_null_is_survivable(void)
 {
     den_watchdog_slice(0, "x", 1u, 2u, 0u);
@@ -140,6 +167,7 @@ int main(void)
     test_a_pass_slip_has_no_participant();
     test_zero_declared_is_a_slip();
     test_worst_keeps_the_worst();
+    test_every_scheduler_slot_can_be_named();
     test_null_is_survivable();
     return den_check_report("watchdog");
 }

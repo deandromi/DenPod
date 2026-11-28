@@ -8,10 +8,13 @@
  * On top of that it is a real register file for the PMU, so a test can assert
  * *what* was written (0x2A = 0x05 and not something else) as well as when.
  *
- * Three knobs, because a bus that always works tests one branch:
+ * Four knobs, because a bus that always works tests one branch:
  *
  *   fp_i2c_set_nack()   every byte is refused: there is no chip on the board
  *   fp_i2c_set_stuck()  the ready bit never drops: the controller is hung
+ *   fp_i2c_set_hang()   once addressed, the block reports busy for ever and
+ *                       never acknowledges; this is the nested-wait fixture,
+ *                       and a driver with two budgets never returns from it
  *   fp_i2c_reset()      a fresh controller, a fresh PMU, both knobs cleared
  */
 #ifndef DEN_FAKE_I2C_H_INCLUDED
@@ -46,6 +49,7 @@ void fp_i2c_set_register(uint8_t reg, uint8_t value);
 /* Fault injection. */
 void fp_i2c_set_nack(uint8_t on);
 void fp_i2c_set_stuck(uint32_t polls);
+void fp_i2c_set_hang(uint8_t on);
 
 const fp_i2c_state *fp_i2c_get(void);
 

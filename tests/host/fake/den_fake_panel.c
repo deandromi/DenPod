@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "den_fake_clock.h"
 #include "den_lcd.h"
 
 /* --- the chip this models -------------------------------------------------- */
@@ -19,7 +20,6 @@
 #define R_LCD_PHTIME 0x38300020u
 #define R_LCD_WDATA 0x38300040u
 
-#define R_PWRCON0 0x3C500028u
 #define R_PDAT6 0x3CF000C4u
 
 #define R_DMA_INTTCCLR 0x38200008u
@@ -66,7 +66,6 @@ typedef struct fp_model
     uint32_t lcd_con;
     uint32_t lcd_phtime;
     uint32_t dma_config;
-    uint32_t pwrc;
 
     uint32_t ch_src;
     uint32_t ch_dst;
@@ -207,8 +206,8 @@ void fp_reset(void)
     m.cmd_width = 0u;
     m.panel_type = 0u;
     m.dma_polls_setting = 1u;
-    m.pwrc = 0xFFFFFFFFu;
     m.st.powered = 1u;
+    den_fake_clock_reset();
 
     /* A panel that has just been given power: its GRAM is not our picture. */
     for (y = 0u; y < FP_H; y++)
@@ -564,11 +563,7 @@ uint32_t fp_read(uint32_t addr)
 
     if ((addr >= CLK_BASE) && (addr < CLK_END))
     {
-        if (addr == R_PWRCON0)
-        {
-            return m.pwrc;
-        }
-        return 0u;
+        return den_fake_clock_read(addr);
     }
 
     if ((addr >= LCD_BASE) && (addr < LCD_END))
@@ -623,10 +618,7 @@ void fp_write(uint32_t addr, uint32_t value)
 
     if ((addr >= CLK_BASE) && (addr < CLK_END))
     {
-        if (addr == R_PWRCON0)
-        {
-            m.pwrc = value;
-        }
+        den_fake_clock_write(addr, value);
         return;
     }
 

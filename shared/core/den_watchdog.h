@@ -29,8 +29,11 @@
  * gone. Eight is a diagnostic decision, not a measured one. */
 #define DEN_WATCHDOG_SLIPS 8u
 
-/* How many distinct participant names the tally remembers. */
-#define DEN_WATCHDOG_NAMES 8u
+/* How many distinct participant names the tally remembers. One per scheduler
+ * slot: a table smaller than DEN_SCHED_MAX_PARTICIPANTS cannot name the tail,
+ * so the one-line report would blame an innocent participant. den_sched.c
+ * asserts the two bounds agree at compile time. */
+#define DEN_WATCHDOG_NAMES 12u
 
 #define DEN_WATCHDOG_SLICE 1u /* a participant used more than it declared */
 #define DEN_WATCHDOG_PASS  2u /* the whole pass missed its deadline */

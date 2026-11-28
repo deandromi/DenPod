@@ -33,8 +33,14 @@ INCLUDES = -I../../../shared/core -I../../../shared/hal \
 # tests/host/den_test.h is shared and defines a string helper some suites have no
 # use for; the header is not this lane's to change, so the warning is silenced
 # here and named rather than left to surprise the next reader (§13.8).
-HOST_CFLAGS = -std=c99 -O2 $(WARN) -Wno-unused-function -fno-strict-aliasing \
-              $(INCLUDES)
+#
+# -DDEN_TIMER_HOST is the HAL's one host/device switch (§12.17): den_timer.c
+# and den_clock.c reach the chip directly in an image, and through den_hw.h on
+# a Mac, because a Mac cannot dereference 0x3c7000b4. The name belongs to the
+# timer but the choice is the seam's, so it is passed to every host build here.
+# -fwrapv matches §13.8 on the host: den_input's 8.8 multiply relies on it.
+HOST_CFLAGS = -std=c99 -O2 $(WARN) -Wno-unused-function -fwrapv \
+              -fno-strict-aliasing -DDEN_TIMER_HOST $(INCLUDES)
 ARM_CFLAGS = -std=c99 -O2 -mcpu=arm926ej-s -marm -mno-thumb-interwork \
              -mfloat-abi=soft -ffreestanding -fno-builtin -nostdinc \
              -isystem $(GCC_INCLUDE) $(WARN) -ffunction-sections \
@@ -42,14 +48,17 @@ ARM_CFLAGS = -std=c99 -O2 -mcpu=arm926ej-s -marm -mno-thumb-interwork \
              -fno-unwind-tables -fno-asynchronous-unwind-tables -fwrapv \
              -fno-strict-aliasing $(INCLUDES)
 
-# The bus, the PMU and the light. The panel fake comes along because the model
-# that judges *when* a light may come on is the panel's (see den_fake_panel.h);
-# den_hw_host.c is the decoder that sends each address to the right model.
+# The bus, the PMU, the light, and the one clock block they all open a gate
+# through. The panel fake comes along because the model that judges *when* a
+# light may come on is the panel's (see den_fake_panel.h); den_hw_host.c is the
+# decoder that sends each address to the right model, and den_fake_clock.c is
+# the one gate model both den_hw bodies share.
 I2C_SHARED = ../../../shared/hal/den_i2c.c \
+             ../../../shared/hal/den_clock.c \
              ../../../shared/hal/den_pmu.c \
              ../../../shared/hal/den_backlight.c
 I2C_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
-             ../fake/den_hw_host.c
+             ../fake/den_fake_clock.c ../fake/den_hw_host.c
 
 # The panel and what it draws on, and the light it is seen by: the bring-up
 # switches the backlight, so the host build of the panel carries the bus too.
@@ -57,6 +66,7 @@ I2C_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
 # seam, and the host build links den_hw_host.c instead — one header, two bodies
 # (§12.17).
 DISPLAY_SHARED = ../../../shared/hal/den_lcd.c \
+                 ../../../shared/core/den_time.c \
                  ../../../shared/board/6g/den_board_6g.c \
                  ../../../shared/services/display/den_fb.c \
                  ../../../shared/services/display/den_pattern.c \
@@ -79,14 +89,18 @@ INPUT_SHARED = ../../../shared/services/input/den_input.c
 # depends on before it has initialised anything. den_timer.c addresses timer E
 # directly on the device; the host build compiles the same source with
 # -DDEN_TIMER_HOST, which routes that access through den_hw.h because a Mac
-# cannot dereference 0x3c7000b4. den_fake_timer.c is this suite's den_hw body
-# and models the timer alone, so the binary does not link den_hw_host.c.
-TIMER_SHARED = ../../../shared/hal/den_timer.c
-TIMER_FAKES  = den_fake_timer.c
+# cannot dereference 0x3c7000b4. den_clock.c is the gate writer both timer and
+# bus use; on the host it also goes through den_hw.h, and den_fake_timer.c is
+# this suite's den_hw body. den_fake_clock.c is the shared gate model, so the
+# binary does not link den_hw_host.c.
+TIMER_SHARED = ../../../shared/hal/den_timer.c \
+               ../../../shared/hal/den_clock.c
+TIMER_FAKES  = den_fake_timer.c ../fake/den_fake_clock.c
 TIMER_TESTS  = $(BUILD)/den_test_timer
 
 DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c \
-                ../fake/den_fake_i2c.c
+                ../fake/den_fake_i2c.c ../fake/den_fake_clock.c \
+                ../fake/den_fake_time.c
 
 CORE_FAKES    = ../fake/den_fake_time.c ../fake/den_fake_wheel.c
 
@@ -99,7 +113,8 @@ ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
            $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
            $(ARMBUILD)/den_wheel.o $(ARMBUILD)/den_wheel_bar.o \
-           $(ARMBUILD)/den_i2c.o $(ARMBUILD)/den_pmu.o \
+           $(ARMBUILD)/den_i2c.o $(ARMBUILD)/den_clock.o \
+           $(ARMBUILD)/den_pmu.o \
            $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o \
            $(ARMBUILD)/den_timer.o
 
@@ -112,14 +127,15 @@ all: checks test
 # --- the panel -------------------------------------------------------------
 
 $(BUILD)/test_display: test_display.c $(DISPLAY_SHARED) $(DISPLAY_FAKES) \
-                       $(HEADERS) ../den_test.h
+                       $(HEADERS) ../den_test.h ../fake/den_fake_clock.h \
+                       ../fake/den_fake_time.h
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ test_display.c $(DISPLAY_SHARED) $(DISPLAY_FAKES)
 
 # --- the bus, the PMU and the light ---------------------------------------
 
 $(BUILD)/den_test_i2c: den_test_i2c.c $(I2C_SHARED) $(I2C_FAKES) $(HEADERS) \
-                       ../den_test.h
+                       ../den_test.h ../fake/den_fake_clock.h
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_i2c.c $(I2C_SHARED) $(I2C_FAKES)
 
@@ -151,7 +167,8 @@ $(BUILD)/den_test_input: den_test_input.c $(INPUT_SHARED) $(CORE_SHARED) \
 # --- the clock --------------------------------------------------------------
 
 $(BUILD)/den_test_timer: den_test_timer.c $(TIMER_SHARED) $(TIMER_FAKES) \
-                         $(HEADERS) ../den_test.h den_check.h den_fake_timer.h
+                         $(HEADERS) ../den_test.h den_check.h den_fake_timer.h \
+                         ../fake/den_fake_clock.h
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) -DDEN_TIMER_HOST -o $@ den_test_timer.c \
 	  $(TIMER_SHARED) $(TIMER_FAKES)
@@ -202,11 +219,19 @@ size: $(ARM_OBJS)
 # three lanes' files after the merges, and a check that reads another lane's
 # source is a check that fails on work this lane cannot fix. A register pointer
 # in shared/services/storage/ is the storage lane's business.
-LANE_SRC = $(DISPLAY_SHARED) $(I2C_SHARED) \
+LANE_SRC = ../../../shared/hal/den_lcd.c \
+           ../../../shared/hal/den_i2c.c \
+           ../../../shared/hal/den_pmu.c \
+           ../../../shared/hal/den_backlight.c \
+           ../../../shared/hal/den_clock.c \
            ../../../shared/hal/den_wheel.c \
            ../../../shared/hal/den_wheel_bar.c \
            ../../../shared/hal/den_hw_device.c \
            ../../../shared/hal/den_timer.c \
+           ../../../shared/board/6g/den_board_6g.c \
+           ../../../shared/services/display/den_fb.c \
+           ../../../shared/services/display/den_pattern.c \
+           ../../../shared/services/display/den_bringup.c \
            ../../../shared/services/input/den_input.c
 
 checks: $(ARM_OBJS)

@@ -1,7 +1,7 @@
 /* den_bringup.c — the order, once. */
 #include "den_bringup.h"
 
-static den_err bringup_flush_into(den_bringup *b, uint32_t max_steps)
+den_err den_bringup_flush(den_bringup *b)
 {
     uint32_t step;
     uint8_t done = 0u;
@@ -12,7 +12,7 @@ static den_err bringup_flush_into(den_bringup *b, uint32_t max_steps)
         return err;
     }
 
-    for (step = 0u; (step < max_steps) && (done == 0u); step++)
+    for (step = 0u; (step < DEN_BRINGUP_MAX_FLUSH_STEPS) && (done == 0u); step++)
     {
         err = den_fb_flush_step(&b->fb, &done);
         if (err != DEN_OK)
@@ -23,18 +23,12 @@ static den_err bringup_flush_into(den_bringup *b, uint32_t max_steps)
     return (done != 0u) ? DEN_OK : DEN_ERR_TIMEOUT;
 }
 
-den_err den_bringup_flush(den_bringup *b)
-{
-    return bringup_flush_into(b, DEN_BRINGUP_MAX_FLUSH_STEPS);
-}
-
 den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
                          den_backlight *light)
 {
     den_err err;
 
     den_selftest_init(&b->report);
-    b->panel_gram_lost = 0u;
     b->light = light;
     den_bar_init(&b->bar, 0u, 8u);
 
@@ -75,7 +69,7 @@ den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
 
     /* The first picture: black, and every row of it. A first frame that is
      * nothing is the only frame that cannot be a surprise. */
-    den_pattern_solid(&b->fb, (den_rgb565)DEN_RGB565_BLACK);
+    den_fb_fill_all(&b->fb, (den_rgb565)DEN_RGB565_BLACK);
     err = den_bringup_flush(b);
     if (err != DEN_OK)
     {
@@ -113,7 +107,7 @@ den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
 
 den_err den_bringup_solid(den_bringup *b, den_rgb565 colour)
 {
-    den_pattern_solid(&b->fb, colour);
+    den_fb_fill_all(&b->fb, colour);
     return den_bringup_flush(b);
 }
 
@@ -149,10 +143,6 @@ den_err den_bringup_sleep(den_bringup *b)
     }
 
     err = den_lcd_sleep(&b->lcd);
-    if (err == DEN_OK)
-    {
-        b->panel_gram_lost = b->lcd.panel->sleep_powers_off;
-    }
     return (err != DEN_OK) ? err : light_err;
 }
 
@@ -168,11 +158,13 @@ den_err den_bringup_wake(den_bringup *b)
     /* If the sleep cut the panel's supply, its GRAM is gone and the picture has
      * to be rebuilt from the framebuffer before anything is lit. If it did not,
      * the panel still holds the picture and touching GRAM at all would be the
-     * work this design refuses to do on a wake.
+     * work this design refuses to do on a wake. The fact is the driver's
+     * has_frame, set and cleared where the panel table meets the controller;
+     * the bring-up does not keep a second copy of it.
      *
      * Either way the light comes last: see the order below, which has no branch
      * that could put it anywhere else. */
-    if (b->panel_gram_lost != 0u)
+    if (b->lcd.has_frame == 0u)
     {
         den_fb_mark_all(&b->fb);
         err = den_bringup_flush(b);
@@ -180,7 +172,6 @@ den_err den_bringup_wake(den_bringup *b)
         {
             return err;
         }
-        b->panel_gram_lost = 0u;
     }
 
     err = den_lcd_display_on(&b->lcd);

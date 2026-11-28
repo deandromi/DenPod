@@ -107,7 +107,7 @@ static void test_panel_and_ata_together_then_the_rest(void)
 
     for (guard = 0u; guard < 20u; guard++)
     {
-        if (den_startup_poll(&s_startup, den_fake_time_now()) == DEN_OK)
+        if (den_startup_poll(&s_startup, den_fake_time_read()) == DEN_OK)
         {
             break;
         }
@@ -136,7 +136,7 @@ static void test_a_refusal_stops_the_sequence(void)
      * against a 2 s limit means the refusal is arithmetic and not a race. */
     for (guard = 0u; guard < 60u; guard++)
     {
-        if (den_startup_poll(&s_startup, den_fake_time_now()) == DEN_ERR_TIMEOUT)
+        if (den_startup_poll(&s_startup, den_fake_time_read()) == DEN_ERR_TIMEOUT)
         {
             break;
         }
@@ -149,7 +149,7 @@ static void test_a_refusal_stops_the_sequence(void)
     {
         const uint32_t before = den_startup_polls(&s_startup);
 
-        DEN_CHECK_EQ(den_startup_poll(&s_startup, den_fake_time_now()), DEN_ERR_TIMEOUT);
+        DEN_CHECK_EQ(den_startup_poll(&s_startup, den_fake_time_read()), DEN_ERR_TIMEOUT);
         DEN_CHECK_EQ(den_startup_polls(&s_startup), before);
     }
 }
@@ -175,7 +175,7 @@ static void test_the_index_degrades_instead_of_refusing(void)
 
     for (guard = 0u; guard < 60u; guard++)
     {
-        if (den_startup_poll(&s_startup, den_fake_time_now()) == DEN_OK)
+        if (den_startup_poll(&s_startup, den_fake_time_read()) == DEN_OK)
         {
             break;
         }
@@ -199,6 +199,36 @@ static void test_the_order_is_checked_not_agreed(void)
     DEN_CHECK_EQ(den_startup_add(&s_startup, &early.step), DEN_ERR_ARGUMENT);
 }
 
+static void test_a_step_that_overruns_its_limit_is_not_done(void)
+{
+    fake_step slow;
+
+    setup();
+    /* The pre-call check is passed at time 0; the step then spends 2 ms inside
+     * a 1 ms limit and returns success. The header promises the limit is
+     * checked on the way out too, so success at 2 ms is a refusal, not a done
+     * step that happens to be late. */
+    make(&slow, "slow", 1000u, 2000u, 2000u, 0u, DEN_START_REFUSE, 0);
+    DEN_CHECK_EQ(den_startup_add(&s_startup, &slow.step), DEN_OK);
+
+    DEN_CHECK_EQ(den_startup_poll(&s_startup, den_fake_time_read()),
+                 DEN_ERR_TIMEOUT);
+    DEN_CHECK_EQ(den_startup_outcome(&s_startup), DEN_START_REFUSED);
+    DEN_CHECK_STR(den_startup_failed_step(&s_startup), "slow");
+}
+
+static void test_a_zero_limit_is_refused_at_add(void)
+{
+    fake_step unbounded;
+
+    setup();
+    /* §10.9 gives every waiting step a limit. Silence is not a bound, and the
+     * engine cannot tell "no limit stated" from "finished" once it runs. */
+    make(&unbounded, "unbounded", 0u, 0u, 0u, 0u, DEN_START_REFUSE, 0);
+    DEN_CHECK_EQ(den_startup_add(&s_startup, &unbounded.step),
+                 DEN_ERR_ARGUMENT);
+}
+
 static void test_an_immediate_failure_uses_the_same_class(void)
 {
     fake_step ata;
@@ -211,7 +241,7 @@ static void test_an_immediate_failure_uses_the_same_class(void)
 
     for (guard = 0u; guard < 4u; guard++)
     {
-        if (den_startup_poll(&s_startup, den_fake_time_now()) == DEN_ERR_TIMEOUT)
+        if (den_startup_poll(&s_startup, den_fake_time_read()) == DEN_ERR_TIMEOUT)
         {
             break;
         }
@@ -232,7 +262,7 @@ static void test_a_step_that_needs_several_polls(void)
 
     for (guard = 0u; guard < 10u; guard++)
     {
-        if (den_startup_poll(&s_startup, den_fake_time_now()) == DEN_OK)
+        if (den_startup_poll(&s_startup, den_fake_time_read()) == DEN_OK)
         {
             break;
         }
@@ -259,6 +289,8 @@ int main(void)
     test_a_refusal_stops_the_sequence();
     test_the_index_degrades_instead_of_refusing();
     test_the_order_is_checked_not_agreed();
+    test_a_step_that_overruns_its_limit_is_not_done();
+    test_a_zero_limit_is_refused_at_add();
     test_an_immediate_failure_uses_the_same_class();
     test_a_step_that_needs_several_polls();
     test_null_and_empty();

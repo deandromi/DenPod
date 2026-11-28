@@ -64,33 +64,33 @@ static void window_expire(den_input *in)
     }
 }
 
-static void window_push(den_input *in, den_time_t at, uint16_t ticks)
+/* The slot the pass was written to comes back to the caller: the rows are not
+ * known until after the curve has been evaluated, and guessing the slot as
+ * tail-1 is one branch that succeeds only while the ring does not wrap. */
+static uint8_t window_push(den_input *in, den_time_t at, uint16_t ticks)
 {
+    uint8_t slot;
+
     if (in->count >= DEN_INPUT_HISTORY)
     {
         /* A pass faster than ~4 ms for a whole 400 ms burst. Undercounting is
          * the safe direction for both the curve and the ladder. */
         window_drop_oldest(in);
     }
-    in->pass[in->tail].at = at;
-    in->pass[in->tail].ticks = ticks;
-    in->pass[in->tail].rows = 0u;
+    slot = in->tail;
+    in->pass[slot].at = at;
+    in->pass[slot].ticks = ticks;
+    in->pass[slot].rows = 0u;
     in->window_ticks += ticks;
     in->tail = next_slot(in->tail);
     in->count = (uint8_t)(in->count + 1u);
+    return slot;
 }
 
 /* The entry just pushed holds the rows once they are known; the tick count
  * had to be in the window before the curve could be evaluated. */
-static void window_set_last_rows(den_input *in, uint16_t rows)
+static void window_set_rows(den_input *in, uint8_t slot, uint16_t rows)
 {
-    uint8_t slot = in->tail;
-
-    if (slot == 0u)
-    {
-        slot = DEN_INPUT_HISTORY;
-    }
-    slot = (uint8_t)(slot - 1u);
     in->window_rows = in->window_rows - in->pass[slot].rows + rows;
     in->pass[slot].rows = rows;
 }
@@ -202,6 +202,7 @@ den_err den_input_poll(den_input *in, den_input_event *out)
     {
         const int turned = (raw.turns > 0) ? 1 : -1;
         uint16_t moved;
+        uint8_t slot;
         int32_t magnitude;
 
         if ((in->dir != 0) && (turned != (int)in->dir))
@@ -210,20 +211,22 @@ den_err den_input_poll(den_input *in, den_input_event *out)
         }
 
         moved = (uint16_t)((raw.turns > 0) ? raw.turns : -raw.turns);
-        window_push(in, at, moved);
+        slot = window_push(in, at, moved);
 
         /* The 8.8 multiply, and the carry that keeps the curve continuous:
          * what the shift floors away this pass is the first thing the next
          * pass adds. The right shift of a negative value is arithmetic on
          * both compilers this tree builds with (§13.8 pins them), and the
          * remainder stays in [0, 256) by construction, so a burst's total is
-         * exact however it happens to be sliced into passes. */
+         * exact however it happens to be sliced into passes. The subtraction
+         * is a multiply by 256, not a left shift: shifting a negative value is
+         * undefined behaviour, while the multiply is defined under -fwrapv. */
         in->carry += (int32_t)raw.turns * (int32_t)scale_for(in->window_ticks);
         out->rows = in->carry >> 8;
-        in->carry -= out->rows << 8;
+        in->carry -= out->rows * 256;
 
         magnitude = (out->rows < 0) ? -out->rows : out->rows;
-        window_set_last_rows(in, (uint16_t)magnitude);
+        window_set_rows(in, slot, (uint16_t)magnitude);
         in->dir = (int8_t)turned;
     }
 

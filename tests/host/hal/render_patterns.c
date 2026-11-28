@@ -58,7 +58,7 @@ static void render_solid(const char *path, den_rgb565 colour)
         printf("boot failed\n");
         return;
     }
-    den_pattern_solid(&g_b.fb, colour);
+    den_fb_fill_all(&g_b.fb, colour);
     write_ppm(path);
 }
 

@@ -47,6 +47,10 @@ void den_fb_bind(den_fb *fb, den_rgb565 *pixels, den_lcd *lcd)
 
 void den_fb_mark_row(den_fb *fb, uint16_t y)
 {
+    if (fb == NULL)
+    {
+        return;
+    }
     if (y >= DEN_FB_H)
     {
         return;
@@ -59,6 +63,10 @@ void den_fb_mark_all(den_fb *fb)
 {
     uint32_t i;
 
+    if (fb == NULL)
+    {
+        return;
+    }
     for (i = 0u; i < DEN_FB_DIRTY_WORDS; i++)
     {
         fb->dirty[i] = 0xFFFFFFFFu;

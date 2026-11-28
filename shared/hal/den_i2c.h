@@ -32,10 +32,13 @@
  * has one address and every board that fits it hears the same one. */
 #define DEN_I2C_PMU_ADDRESS 0xE6u
 
-/* How many register reads one handshake may take before it is a refusal. At the
- * bus clock this controller runs at, a byte is tens of microseconds; the limit
- * is two orders of magnitude past that, so reaching it means the bus is not
- * answering, not that it is slow. */
+/* How many register reads one transaction may take before it is a refusal. At
+ * the bus clock this controller runs at, a byte is tens of microseconds; the
+ * limit is two orders of magnitude past that, so reaching it means the bus is
+ * not answering, not that it is slow. The counter is created once per call and
+ * passed through every wait: the ready loop and the byte loop cannot each spend
+ * a fresh budget, which is how the old nesting reached the square of this
+ * number. */
 #define DEN_I2C_POLL_LIMIT 200000u
 
 typedef struct den_i2c
@@ -44,9 +47,9 @@ typedef struct den_i2c
     uint8_t  initialised;
     uint32_t transfers;   /* completed writes and reads */
     uint32_t bytes;       /* bytes put on the bus, sub-addresses included */
-    uint32_t polls;       /* reads of the ready bit, summed */
+    uint32_t polls;       /* register reads made while waiting, summed */
     uint32_t nacks;       /* a slave that did not acknowledge */
-    uint32_t timeouts;    /* a handshake that ran out of polls */
+    uint32_t timeouts;    /* a transaction that ran out of polls */
 } den_i2c;
 
 /* Ungate the controller's clock and set its timing. Idempotent. */

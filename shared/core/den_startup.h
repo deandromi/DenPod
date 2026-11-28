@@ -87,7 +87,9 @@ den_err den_startup_init(den_startup *startup);
  * agreed (§12.2's rule for the layer allow-list, applied here).
  *
  * Returns DEN_ERR_FULL when the table is full and DEN_ERR_ARGUMENT for a step
- * with no name, no step function, or a group that goes backwards. */
+ * with no name, no step function, no timeout, or a group that goes backwards.
+ * A zero timeout is refused because §10.9 gives every waiting step a limit, and
+ * a step that states no bound is a step whose overrun cannot be judged. */
 den_err den_startup_add(den_startup *startup, den_startup_step *step);
 
 /* Advances every step of the current group that is still running. Returns

@@ -80,11 +80,6 @@ uint32_t den_selftest_passed(const den_selftest_report *report)
     return count;
 }
 
-void den_pattern_solid(den_fb *fb, den_rgb565 colour)
-{
-    den_fb_fill_all(fb, colour);
-}
-
 void den_pattern_checker(den_fb *fb, den_rgb565 a, den_rgb565 b, uint16_t cell)
 {
     uint32_t y;

@@ -57,7 +57,6 @@ uint32_t den_selftest_passed(const den_selftest_report *report);
 
 /* --- patterns ------------------------------------------------------------- */
 
-void den_pattern_solid(den_fb *fb, den_rgb565 colour);
 void den_pattern_checker(den_fb *fb, den_rgb565 a, den_rgb565 b, uint16_t cell);
 
 /* A bar that moves one pixel per call. It is the tearing demonstration, and it

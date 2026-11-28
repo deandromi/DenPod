@@ -52,6 +52,13 @@ den_err den_startup_add(den_startup *startup, den_startup_step *step)
     {
         return DEN_ERR_ARGUMENT;
     }
+    if (step->timeout_us == 0u)
+    {
+        /* §10.9 gives every step that waits on hardware a limit. A zero limit
+         * is a step that declares no bound, which the engine cannot tell from
+         * "finished"; den_sched refuses the same silence in a slice. */
+        return DEN_ERR_ARGUMENT;
+    }
     if (step->group >= DEN_STARTUP_MAX_GROUPS)
     {
         return DEN_ERR_ARGUMENT;
@@ -156,7 +163,19 @@ den_err den_startup_poll(den_startup *startup, den_time_t now)
         status = step->step(step, deadline);
         if (status == DEN_OK)
         {
-            startup->done[i] = 1u;
+            /* The header promises the limit is checked on the way out as well
+             * as in: a step that blocked past its deadline and then returned
+             * success has still overrun, and recording it done would turn the
+             * limit into a suggestion. */
+            if ((step->timeout_us != 0u)
+                && (den_time_reached(den_time_now(), deadline) != 0))
+            {
+                fail(startup, i);
+            }
+            else
+            {
+                startup->done[i] = 1u;
+            }
         }
         else if (status != DEN_ERR_BUSY)
         {

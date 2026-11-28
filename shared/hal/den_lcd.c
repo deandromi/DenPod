@@ -11,7 +11,9 @@
  * accident if "on" is its own function (§10.7).
  */
 #include "den_lcd.h"
+#include "den_clock.h"
 #include "den_hw.h"
+#include "den_time.h"
 
 /* --- the chip, as addresses (§12.3: nowhere above this file) --------------- */
 
@@ -34,13 +36,6 @@
 #define DEN_LCD_MODE_CMD_8 0x80000c20u
 #define DEN_LCD_MODE_CMD_16 0x80000da8u
 #define DEN_LCD_MODE_PIXELS 0x80100db0u
-
-/* Clock gate: PWRCON word `n >> 5`, bit `n & 31`, cleared to enable.
- * Donor clocking-s5l8702.c clockgate_enable(), CLOCKGATE_LCD == 1. */
-#define DEN_CLK_BASE 0x3C500000u
-#define DEN_CLOCKGATE_LCD 1u
-#define DEN_PWRCON_WORD (DEN_CLK_BASE + 0x28u + (4u * (DEN_CLOCKGATE_LCD >> 5)))
-#define DEN_PWRCON_BIT (1u << (DEN_CLOCKGATE_LCD & 31u))
 
 /* PL080 controller, channel 0. Donor firmware/export/pl080.h and
  * firmware/target/arm/s5l8702/pl080.c: channel registers at base + 0x100. */
@@ -261,7 +256,6 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
     }
 
     lcd->panel = panel;
-    lcd->clock_us = NULL;
     lcd->t_start = 0u;
     lcd->lli = lli_arena;
     lcd->lli_count = lli_count;
@@ -288,18 +282,8 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
     return DEN_OK;
 }
 
-void den_lcd_set_clock(den_lcd *lcd, den_lcd_clock_us clock_us)
-{
-    if (lcd == NULL)
-    {
-        return;
-    }
-    lcd->clock_us = clock_us;
-}
-
 den_err den_lcd_power_on(den_lcd *lcd)
 {
-    uint32_t pwrc;
     den_err err;
 
     if (lcd->panel == NULL)
@@ -308,8 +292,11 @@ den_err den_lcd_power_on(den_lcd *lcd)
     }
 
     /* Ungate the controller clock: the bit is active low (§16.6). */
-    pwrc = den_hw_read32(DEN_PWRCON_WORD);
-    den_hw_write32(DEN_PWRCON_WORD, pwrc & ~DEN_PWRCON_BIT);
+    err = den_clock_enable(DEN_CLOCK_GATE_LCD);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
 
     /* Phase timing, as the donor sets it for this board. */
     den_hw_write32(DEN_LCD_PHTIME, 0x33u);
@@ -583,7 +570,7 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
 
     lcd->chunk = used;
     lcd->push_pending = 1u;
-    lcd->t_start = (lcd->clock_us != NULL) ? lcd->clock_us() : 0u;
+    lcd->t_start = den_time_now();
 
     lcd->stat.pushes++;
     lcd->stat.pixels += n_pixels;
@@ -619,9 +606,8 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
     den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
     den_hw_write32(DEN_DMA_INTTCCLR, 1u);
 
-    if (lcd->clock_us != NULL)
     {
-        uint32_t elapsed = lcd->clock_us() - lcd->t_start;
+        uint32_t elapsed = den_time_since(lcd->t_start);
 
         lcd->stat.us_last = elapsed;
         if (elapsed > lcd->stat.us_max)
@@ -661,11 +647,18 @@ den_err den_lcd_sleep(den_lcd *lcd)
     }
     lcd->display_on = 0u;
 
+    /* A sleep sequence that cuts the panel's supply takes its GRAM with it.
+     * That is the one fact a wake needs, so it is recorded here, where the
+     * sequence and the panel table meet, rather than inferred again by the
+     * caller. */
+    if (lcd->panel->sleep_powers_off != 0u)
+    {
+        lcd->has_frame = 0u;
+    }
+
     /* The controller's clock is the last thing to go, so nothing can be written
      * into a gated peripheral. */
-    den_hw_write32(DEN_PWRCON_WORD,
-                   den_hw_read32(DEN_PWRCON_WORD) | DEN_PWRCON_BIT);
-    return DEN_OK;
+    return den_clock_disable(DEN_CLOCK_GATE_LCD);
 }
 
 den_err den_lcd_wake_prepare(den_lcd *lcd)

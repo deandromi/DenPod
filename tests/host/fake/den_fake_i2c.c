@@ -36,6 +36,7 @@ typedef struct fp_i2c_model
     uint32_t con;
     uint32_t stuck;     /* remaining ready-bit reads that report busy */
     uint32_t nack_all;
+    uint8_t  hang;      /* once addressed: busy for ever, never acknowledge */
 
     phase    ph;
     uint8_t  data_pending; /* an IICDS byte waiting for its release write */
@@ -68,6 +69,11 @@ void fp_i2c_set_nack(uint8_t on)
 void fp_i2c_set_stuck(uint32_t polls)
 {
     m.stuck = polls;
+}
+
+void fp_i2c_set_hang(uint8_t on)
+{
+    m.hang = (on != 0u) ? 1u : 0u;
 }
 
 uint8_t fp_i2c_register(uint8_t reg)
@@ -159,6 +165,9 @@ uint32_t fp_i2c_read(uint32_t addr)
 
     switch (offset) {
         case R_IIC_READY:
+            if ((m.hang != 0u) && (m.st.addressed != 0u)) {
+                return 1u; /* addressed, and the block never lets go */
+            }
             if (m.stuck != 0u) {
                 m.stuck--;
                 return 1u; /* "still working": the driver must give up */
@@ -167,12 +176,18 @@ uint32_t fp_i2c_read(uint32_t addr)
         case R_IIC_DS:
             return data_read();
         case R_IIC_STAT:
+            if ((m.hang != 0u) && (m.st.addressed != 0u)) {
+                return IIC_STAT_START | 0x20u; /* busy, and no NAK to break it */
+            }
             /* The byte completes at once, so bus-busy is never reported. The
              * NAK bit is what the driver actually tests, and it is the model's
              * only way of saying "nothing answered". */
             return (m.stat & ~IIC_STAT_START)
                    | ((m.st.nacked != 0u) ? IIC_STAT_NAK : 0u);
         case R_IIC_STA2:
+            if ((m.hang != 0u) && (m.st.addressed != 0u)) {
+                return 0u; /* no acknowledge-able bits: the inner wait runs */
+            }
             return 0x2100u; /* both acknowledge-able bits, ready to clear */
         case R_IIC_CON:
             return m.con;

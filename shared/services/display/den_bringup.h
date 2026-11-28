@@ -31,7 +31,6 @@ typedef struct den_bringup
     den_backlight *light;               /* may be NULL: a build with no PMU */
     den_dma_lli lli[DEN_LCD_MAX_LLI];   /* 320 bytes, derived: 19 descriptors */
     den_rgb565 pixels[DEN_FB_PIXELS];   /* 153,600 bytes, derived (§12.8) */
-    uint8_t panel_gram_lost;            /* the sleep sequence cut the supply */
 } den_bringup;
 
 /* Clock, controller, panel, first frame, display on, **then** the light — in

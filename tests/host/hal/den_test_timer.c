@@ -13,13 +13,17 @@
  */
 #include "den_check.h"
 
+#include "den_clock.h"
+#include "den_fake_clock.h"
 #include "den_fake_timer.h"
 #include "den_timer.h"
 
 static void test_a_running_counter_reads_without_an_init(void)
 {
     den_fake_timer_reset();
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_TIMER), 0);
     den_fake_timer_run(0x00010000u);
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_TIMER), 1);
 
     /* The bootloader's residue, and this image has configured nothing. */
     DEN_CHECK_EQ(den_timer_now_us(), 0x00010000u);
@@ -67,6 +71,7 @@ static void test_init_configures_the_counter(void)
 
     DEN_CHECK_EQ(den_timer_init(), DEN_OK);
     DEN_CHECK_EQ(den_fake_timer_running(), 1);
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_TIMER), 1);
     /* Seven writes: PLLMODE, CG16_RTIME, the timer gate, TECON, TEPRE,
      * TEDATA0 and TECMD. This is the configuration, and the only one:
      * nothing above this module writes the clock. */

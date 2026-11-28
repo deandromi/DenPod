@@ -26,11 +26,6 @@ uint32_t den_fake_time_read(void)
     return s_fake;
 }
 
-uint32_t den_fake_time_now(void)
-{
-    return s_fake;
-}
-
 uint32_t den_fake_time_real_read(void)
 {
     struct timespec ts;

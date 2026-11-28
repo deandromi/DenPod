@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "den_board.h"
+#include "den_clock.h"
 #include "den_err.h"
 #include "den_regs_s5l8702.h"
 #include "den_timer.h"
@@ -39,19 +40,11 @@
 /* ECLK 12 MHz divided by (DEN_TEPRE + 1) is 1 MHz, one tick per microsecond. */
 #define DEN_TEPRE_VALUE ((uint32_t)((DEN_BOARD_ECLK_HZ / 1000000u) - 1u))
 
-static void den_clockgate_enable(uint32_t gate)
-{
-    uint32_t index = gate >> 5;
-    uint32_t bit = 1u << (gate & 0x1fu);
-
-    DEN_TIMER_WRITE(DEN_PWRCON(index),
-                    DEN_TIMER_READ(DEN_PWRCON(index)) & ~bit);
-}
-
 den_err den_timer_init(void)
 {
     uint32_t spin;
     uint32_t first;
+    den_err err;
 
     /* CG16_RTIME has to be running before the timer block is ungated. The
      * read-back is the only confirmation available: the gate reports the
@@ -69,7 +62,11 @@ den_err den_timer_init(void)
         return DEN_ERR_TIMEOUT;
     }
 
-    den_clockgate_enable(DEN_CLOCKGATE_TIMER);
+    err = den_clock_enable(DEN_CLOCK_GATE_TIMER);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
 
     /* ECLK/1, ECLK as the source, interval mode, then start from zero. */
     DEN_TIMER_WRITE(DEN_TECON, DEN_TECON_VALUE);

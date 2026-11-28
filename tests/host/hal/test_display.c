@@ -12,10 +12,14 @@
 #include "den_backlight.h"
 #include "den_board_6g.h"
 #include "den_bringup.h"
+#include "den_clock.h"
+#include "den_fake_clock.h"
 #include "den_fake_i2c.h"
 #include "den_fake_panel.h"
+#include "den_fake_time.h"
 #include "den_pmu.h"
 #include "den_test.h"
+#include "den_time.h"
 
 static den_bringup b;
 static den_pmu g_pmu;
@@ -63,7 +67,7 @@ static int case_patterns(void)
     memset(&lcd, 0, sizeof lcd);
     den_fb_bind(&fb, pixels, &lcd);
 
-    den_pattern_solid(&fb, (den_rgb565)DEN_RGB565_RED);
+    den_fb_fill_all(&fb, (den_rgb565)DEN_RGB565_RED);
     CHECK_EQ(DEN_FB_BYTES, 153600u);
     CHECK_EQ(DEN_FB_ROW_BYTES, 640u);
     CHECK_EQ(pixels[0], DEN_RGB565_RED);
@@ -120,6 +124,8 @@ static int case_first_frame(void)
     CHECK_EQ(st->dma_transfers, 1u);
     CHECK_EQ(st->dma_llis, 19u);
     CHECK_EQ(st->windows, 1u);
+    CHECK_EQ(b.lcd.has_frame, 1u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
 
     CHECK_EQ(b.lcd.stat.bytes, DEN_FB_BYTES);
     CHECK_EQ(b.lcd.stat.llis, 19u);
@@ -277,6 +283,10 @@ static int case_wake_keeps_gram(void)
     CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
     CHECK_EQ(fp_get()->display_on, 0u);
     CHECK_EQ(fp_get()->asleep, 1u);
+    /* The 8-bit panels keep their supply: the frame in GRAM is still the
+     * framebuffer's, so has_frame survives and the wake must not repaint. */
+    CHECK_EQ(b.lcd.has_frame, 1u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 0);
 
     transfers_before = fp_get()->dma_transfers;
     CHECK_EQ(den_bringup_wake(&b), DEN_OK);
@@ -288,6 +298,8 @@ static int case_wake_keeps_gram(void)
     CHECK_EQ(fp_hash(), hash_before);
     CHECK_EQ(st->faults_lit_without_frame, 0u);     /* no flash */
     CHECK_EQ(st->faults_gram_while_asleep, 0u);
+    CHECK_EQ(b.lcd.has_frame, 1u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
     return 0;
 }
 
@@ -304,6 +316,11 @@ static int case_wake_repaints_when_gram_is_gone(void)
     st = fp_get();
     CHECK_EQ(st->powered, 0u);
     CHECK_EQ(st->rows_covered, 0u);
+    /* The sleep cut the supply, so the panel's GRAM is gone. That is one fact,
+     * and it lives in the driver now: has_frame is clear, so display_on cannot
+     * be reached without a repaint. */
+    CHECK_EQ(b.lcd.has_frame, 0u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 0);
 
     transfers_before = st->dma_transfers;
     CHECK_EQ(den_bringup_wake(&b), DEN_OK);
@@ -312,17 +329,26 @@ static int case_wake_repaints_when_gram_is_gone(void)
     CHECK_EQ(st->display_on, 1u);
     CHECK_EQ(st->faults_lit_without_frame, 0u);
     CHECK_EQ(fp_pixel(0u, 0u), DEN_RGB565_BLUE);
+    CHECK_EQ(b.lcd.has_frame, 1u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
     return 0;
 }
 
 static int case_wake_after_power_cut_can_flash(void)
 {
-    /* The mistake §10.7 forbids, made deliberately, to show the model catches
-     * it: wake the panel after a supply cut and light it without a repaint. */
+    /* §10.7's mistake, made deliberately: a wake after a supply cut, lit with
+     * no repaint. The driver now refuses it because has_frame cleared with the
+     * supply; the model is the second opinion, so this case injects the one
+     * thing a broken driver would have: a set has_frame over empty GRAM. */
     fresh(2u, (uint16_t)DEN_LCD_CMD_16, 1u);
     CHECK_EQ(boot_with_light(), DEN_OK);
     CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
     CHECK_EQ(den_lcd_wake_prepare(&b.lcd), DEN_OK);
+    CHECK_EQ(b.lcd.has_frame, 0u);
+    CHECK_EQ(den_lcd_display_on(&b.lcd), DEN_ERR_STATE);
+    CHECK_EQ(fp_get()->faults_lit_without_frame, 0u);
+
+    b.lcd.has_frame = 1u; /* the mistake: GRAM is empty and the driver lies */
     CHECK_EQ(den_lcd_display_on(&b.lcd), DEN_OK);
     CHECK_EQ(fp_get()->faults_lit_without_frame, 1u);
     return 0;
@@ -477,28 +503,62 @@ static int case_no_drawing_during_a_flush(void)
     return 0;
 }
 
-/* --- the time counter, and what it can and cannot say ---------------------- */
+/* --- the controller's clock, one gate and one address ---------------------- */
 
-static uint32_t fake_now;
-
-static uint32_t fake_clock(void)
+static int case_the_controller_clock_is_one_gate(void)
 {
-    fake_now += 7u;     /* every call is 7 microseconds later than the last */
-    return fake_now;
+    const den_lcd_panel *panel = den_board_6g_panel();
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    den_fb_bind(&b.fb, b.pixels, &b.lcd);
+
+    /* Nothing has touched the clock block yet. */
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 0);
+    CHECK_EQ(den_lcd_probe(&b.lcd, panel, b.lli, DEN_LCD_MAX_LLI), DEN_OK);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 0);
+
+    /* The driver owns gate 1 at PWRCON0; the model decodes the address and
+     * aborts on anything that is not a PWRCON word. */
+    CHECK_EQ(den_lcd_power_on(&b.lcd), DEN_OK);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
+    CHECK_EQ(den_lcd_power_on(&b.lcd), DEN_OK); /* idempotent */
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
+
+    CHECK_EQ(den_lcd_init_panel(&b.lcd), DEN_OK);
+    den_fb_fill_all(&b.fb, (den_rgb565)DEN_RGB565_BLACK);
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+    CHECK_EQ(den_lcd_display_on(&b.lcd), DEN_OK);
+    return 0;
 }
+
+/* --- the time counter, and what it can and cannot say ---------------------- */
 
 static int case_clock_arithmetic(void)
 {
+    uint8_t done = 0u;
+    uint32_t guard;
+
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    den_fake_time_reset();
+    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
     CHECK_EQ(boot_with_light(), DEN_OK);
-    den_lcd_set_clock(&b.lcd, fake_clock);
 
     den_fb_fill_rect(&b.fb, 0u, 100u, (uint16_t)DEN_FB_W, 1u,
                      (den_rgb565)DEN_RGB565_WHITE);
-    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
 
-    /* One push: one call to start the clock, one at completion. The number is
-     * the fake clock's, and this case proves the wiring, not the fill time. */
+    /* One step starts the band and stamps it; the clock runs between the
+     * start and the completion, as it does on the device. The numbers below
+     * are the fake clock's: this case proves the wiring, not the fill time. */
+    CHECK_EQ(den_fb_flush_step(&b.fb, &done), DEN_OK);
+    CHECK_EQ(done, 0u);
+    den_fake_time_advance(7u);
+    for (guard = 0u; (guard < 8u) && (done == 0u); guard++)
+    {
+        CHECK_EQ(den_fb_flush_step(&b.fb, &done), DEN_OK);
+    }
+    CHECK_EQ(done, 1u);
+
     CHECK_EQ(b.lcd.stat.us_last, 7u);
     CHECK_EQ(b.lcd.stat.us_max, 7u);
 
@@ -526,6 +586,11 @@ static int case_guards(void)
     CHECK_EQ(den_lcd_window(&b.lcd, 0u, 0u, 321u, 1u), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_lcd_window(&b.lcd, 0u, 0u, 0u, 1u), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_lcd_push_start(&b.lcd, b.pixels, 0u), DEN_ERR_ARGUMENT);
+
+    /* A mark with no framebuffer is a no-op, not a dereference: the rows are
+     * the framebuffer's, and there is nothing to mark them on. */
+    den_fb_mark_row(NULL, 0u);
+    den_fb_mark_all(NULL);
     return 0;
 }
 
@@ -534,6 +599,7 @@ int main(void)
     static const struct den_test_case cases[] = {
         { "patterns", case_patterns },
         { "first frame", case_first_frame },
+        { "the controller clock is one gate", case_the_controller_clock_is_one_gate },
         { "light before picture", case_light_before_picture },
         { "measure redraw", case_measure_redraw },
         { "dirty bands", case_bands },

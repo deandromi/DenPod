@@ -14,6 +14,8 @@
 #include <string.h>
 
 #include "den_backlight.h"
+#include "den_clock.h"
+#include "den_fake_clock.h"
 #include "den_fake_i2c.h"
 #include "den_fake_panel.h"
 #include "den_i2c.h"
@@ -31,6 +33,7 @@ static den_backlight g_light;
 static void fresh(void)
 {
     fp_i2c_reset();
+    den_fake_clock_reset();
     memset(&g_pmu, 0, sizeof g_pmu);
     memset(&g_light, 0, sizeof g_light);
 }
@@ -139,6 +142,52 @@ static int case_bus_guards(void)
     return 0;
 }
 
+/* --- the clock gates ------------------------------------------------------- */
+
+static int case_the_bus_clock_is_one_gate(void)
+{
+    den_i2c second;
+
+    fresh();
+
+    /* The controller's gate is off until init opens it, and the two buses are
+     * adjacent bits, not adjacent words: I2C0 is gate 36, I2C1 gate 38. The
+     * model aborts on any clock address that is not a PWRCON word, so the old
+     * `gate 36 + 32` spelling of bus 1 cannot pass here. */
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 0);
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 1);
+
+    /* A finished transfer gates the block off again, which is what the
+     * shutdown path is for. */
+    CHECK_EQ(den_pmu_write(&g_pmu, 0x10u, 0xABu), DEN_OK);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 0);
+
+    memset(&second, 0, sizeof second);
+    CHECK_EQ(den_i2c_init(&second, 1u), DEN_OK);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C1), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 0);
+    return 0;
+}
+
+static int case_bus_has_one_poll_budget(void)
+{
+    fresh();
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+
+    /* The block answers until it is addressed, then reports busy for ever and
+     * never raises an acknowledge-able bit. Both waits are therefore stuck at
+     * once: with one budget per wait that is 200,000 squared reads and the
+     * suite never returns; with one budget per transaction it is exactly
+     * DEN_I2C_POLL_LIMIT reads and a refusal. */
+    fp_i2c_set_hang(1u);
+    CHECK_EQ(den_pmu_write(&g_pmu, 0x10u, 0x55u), DEN_ERR_TIMEOUT);
+    CHECK_EQ(g_pmu.i2c.timeouts, 1u);
+    CHECK_EQ(g_pmu.i2c.polls, DEN_I2C_POLL_LIMIT);
+    CHECK_EQ(g_pmu.writes, 0u); /* a failed write is not counted as one */
+    return 0;
+}
+
 /* --- the light ------------------------------------------------------------- */
 
 static int case_light_init_leaves_it_dark(void)
@@ -218,7 +267,9 @@ int main(void)
         { "bus auto increment", case_bus_auto_increment },
         { "a missing chip is a refusal", case_bus_refuses_a_missing_chip },
         { "a stuck bus is a refusal", case_bus_refuses_to_hang },
+        { "one poll budget per transaction", case_bus_has_one_poll_budget },
         { "bus guards", case_bus_guards },
+        { "the bus clock is one gate", case_the_bus_clock_is_one_gate },
         { "the light starts dark", case_light_init_leaves_it_dark },
         { "the light switches", case_light_switches },
         { "light guards", case_light_guards },

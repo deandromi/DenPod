@@ -7,18 +7,23 @@
  */
 #include "den_fake_timer.h"
 
+#include "den_fake_clock.h"
+
 /* --- the chip this models -------------------------------------------------- */
 
 #define R_RTIME      0x3C500012u
 #define R_PLLMODE    0x3C500044u
-#define R_PWRCON     0x3C500048u
+#define CLK_BASE     0x3C500000u
+#define CLK_END      0x3C500100u
 #define R_TECON      0x3C7000A0u
 #define R_TECMD      0x3C7000A4u
 #define R_TEDATA0    0x3C7000A8u
 #define R_TEPRE      0x3C7000B0u
 #define R_TECNT      0x3C7000B4u
 
-/* Gate 37 is the timer block, and a set bit masks a gate off. */
+/* Gate 37 is the timer block. The number is the chip's (CLOCKGATE_TIMER in
+ * `s5l87xx.h`) and is repeated here rather than read from den_clock.h, so the
+ * model and the driver are two copies that must agree. */
 #define GATE_TIMER   37u
 #define TECMD_CLEAR  (1u << 1)
 #define TECMD_ENABLE (1u << 0)
@@ -29,7 +34,6 @@ typedef struct den_fake_timer_model
     uint32_t per_read;
     uint32_t rtime;
     uint32_t pllmode;
-    uint32_t gate;
     uint32_t tecon;
     uint32_t tecmd;
     uint32_t tedata0;
@@ -39,11 +43,6 @@ typedef struct den_fake_timer_model
 } den_fake_timer_model;
 
 static den_fake_timer_model m;
-
-static uint32_t gate_word(void)
-{
-    return R_PWRCON + (4u * (GATE_TIMER >> 5));
-}
 
 /* --- the seam -------------------------------------------------------------- */
 
@@ -63,8 +62,8 @@ uint32_t den_hw_read32(uint32_t address)
     if (address == R_PLLMODE) {
         return m.pllmode;
     }
-    if (address == gate_word()) {
-        return m.gate;
+    if ((address >= CLK_BASE) && (address < CLK_END)) {
+        return den_fake_clock_read(address);
     }
     if (address == R_TECON) {
         return m.tecon;
@@ -98,8 +97,8 @@ void den_hw_write32(uint32_t address, uint32_t value)
         m.writes++;
         return;
     }
-    if (address == gate_word()) {
-        m.gate = value;
+    if ((address >= CLK_BASE) && (address < CLK_END)) {
+        den_fake_clock_write(address, value);
         m.writes++;
         return;
     }
@@ -148,20 +147,22 @@ void den_fake_timer_reset(void)
     m.per_read = 0u;
     m.rtime = 0u;
     m.pllmode = 0u;
-    m.gate = 0xFFFFFFFFu; /* every gate off, as an unconfigured block reads */
     m.tecon = 0u;
     m.tecmd = 0u;
     m.tedata0 = 0u;
     m.tepre = 0u;
     m.writes = 0u;
     m.running = 0u;
+    den_fake_clock_reset();
 }
 
 void den_fake_timer_run(uint32_t count)
 {
     m.count = count;
     m.running = 1u;
-    m.gate = 0u; /* the gates the bootloader left enabled stay enabled */
+    /* The gates the bootloader left enabled stay enabled. */
+    den_fake_clock_reset();
+    den_fake_clock_set_gate(GATE_TIMER, 1u);
 }
 
 void den_fake_timer_advance(uint32_t us)
