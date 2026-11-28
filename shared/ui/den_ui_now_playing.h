@@ -1,11 +1,12 @@
 /* den_ui_now_playing.h — DenPod Now Playing horizontal stack (§4.4).
  *
  * Four views cycled by Centre (§4.4):
- *   FULL    — 120x120 cover, title, artist, album, format/bitrate, shuffle/repeat,
- *             progress hairline + elapsed/duration, and transient volume bar.
- *   MINIMAL — centered 120x120 cover, title, and artist only.
- *   LYRICS  — turning vinyl disc on the left, synced/static lyrics on the right.
- *   QUEUE   — up-next track list with 3 px edge mark and whole-row scrolling.
+ *   FULL    — 112x112 cover, editorial metadata, and warm linen transport deck
+ *             with progress, elapsed/total/remaining, and transient volume bar.
+ *   MINIMAL — centered 112x112 cover, title, and artist only.
+ *   LYRICS  — turntable plinth with vinyl + tonearm/pickup on the left,
+ *             lyrics with accent marker on the right.
+ *   QUEUE   — Now Playing mini-card on top + numbered Up Next list below.
  */
 #ifndef DEN_UI_NOW_PLAYING_H_INCLUDED
 #define DEN_UI_NOW_PLAYING_H_INCLUDED
@@ -17,9 +18,9 @@
 #include "den_ui_room.h"
 #include "den_ui_type.h"
 
-#define DEN_UI_NP_COVER_SIZE 120u
-#define DEN_UI_NP_LYRIC_ROWS 6u
-#define DEN_UI_NP_QUEUE_ROWS 7u
+#define DEN_UI_NP_COVER_SIZE 112u
+#define DEN_UI_NP_LYRIC_ROWS 5u
+#define DEN_UI_NP_QUEUE_ROWS 4u
 
 typedef enum den_ui_np_view
 {
@@ -39,6 +40,7 @@ typedef enum den_ui_np_repeat
 
 typedef struct den_ui_np_queue_item
 {
+    const char *number;   /* UTF-8, Plex 11, e.g. "02" */
     const char *title;    /* UTF-8, Playfair 17 */
     const char *duration; /* UTF-8, Plex 11, right-aligned; NULL for none */
 } den_ui_np_queue_item;
@@ -60,10 +62,11 @@ typedef struct den_ui_now_playing
     const char *artist;
     const char *album;
     const char *track_of;       /* e.g. "1 of 5" */
-    const char *elapsed;        /* e.g. "2:14" */
-    const char *remaining;      /* e.g. "-7:08" or "9:22" */
+    const char *elapsed;        /* e.g. "4:41" */
+    const char *duration;       /* e.g. "09:22" */
+    const char *remaining;      /* e.g. "-4:41" */
     const char *format;         /* e.g. "FLAC 24/96" */
-    const den_rgb565 *cover_120;/* optional 120x120 RGB565 cover, or NULL */
+    const den_rgb565 *cover_112;/* optional 112x112 RGB565 cover, or NULL */
 
     const char *const *lyrics;
     uint32_t lyric_count;

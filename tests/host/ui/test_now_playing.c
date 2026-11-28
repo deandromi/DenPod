@@ -80,16 +80,13 @@ static int test_np_stack_cycle_and_menu(void)
 
 static int test_np_wheel_volume_and_queue(void)
 {
-    static const den_ui_np_queue_item q[9] = {
-        { "So What", "9:22" },
-        { "Freddie Freeloader", "9:46" },
-        { "Blue in Green", "5:37" },
-        { "All Blues", "11:33" },
-        { "Flamenco Sketches", "9:26" },
-        { "Nardis", "5:49" },
-        { "Milestones", "5:45" },
-        { "Round Midnight", "5:57" },
-        { "Stella by Starlight", "4:46" }
+    static const den_ui_np_queue_item q[6] = {
+        { "02", "Freddie Freeloader", "9:46" },
+        { "03", "Blue in Green", "5:37" },
+        { "04", "All Blues", "11:33" },
+        { "05", "Flamenco Sketches", "9:26" },
+        { "06", "Nardis", "5:49" },
+        { "07", "Milestones", "5:45" }
     };
     den_ui_now_playing np;
 
@@ -106,9 +103,9 @@ static int test_np_wheel_volume_and_queue(void)
 
     np.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
     np.queue = q;
-    np.queue_count = 9u;
-    den_ui_now_playing_wheel(&np, 7);
-    CHECK_EQ(np.queue_selected, 7u);
+    np.queue_count = 6u;
+    den_ui_now_playing_wheel(&np, 4);
+    CHECK_EQ(np.queue_selected, 4u);
     CHECK_EQ(np.queue_first, 1u);
 
     den_ui_now_playing_wheel(&np, -10);
@@ -120,14 +117,14 @@ static int test_np_wheel_volume_and_queue(void)
 static int test_np_draw_all_views(void)
 {
     static const char *const lyrics[4] = {
-        "First line of verse",
-        "Second line active",
-        "Third line below",
-        "Fourth line"
+        "Introductory bass motif",
+        "Trumpet theme enters",
+        "Muted brass response",
+        "Modal chord shift"
     };
     static const den_ui_np_queue_item q[2] = {
-        { "So What", "9:22" },
-        { "Freddie Freeloader", "9:46" }
+        { "02", "Freddie Freeloader", "9:46" },
+        { "03", "Blue in Green", "5:37" }
     };
     den_ui_now_playing np;
 
@@ -141,9 +138,10 @@ static int test_np_draw_all_views(void)
     np.volume_visible = 1u;
     np.title = "So What";
     np.artist = "Miles Davis";
-    np.album = "Kind of Blue";
+    np.album = "Kind of Blue - 1959";
     np.track_of = "1 of 5";
     np.elapsed = "4:41";
+    np.duration = "09:22";
     np.remaining = "-4:41";
     np.format = "FLAC 24/96";
     np.lyrics = lyrics;
@@ -151,27 +149,30 @@ static int test_np_draw_all_views(void)
     np.lyric_active = 1u;
     np.queue = q;
     np.queue_count = 2u;
-    np.queue_count_text = "2";
+    np.queue_count_text = "5 tracks";
 
-    /* FULL: progress bar half-filled in accent at (20, 184) */
+    /* FULL (NP-B): progress bar inside warm transport deck at y=188 */
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(20u, 184u), palette.rgb[DEN_UI_ACCENT]);
-    CHECK_EQ(pixel_at(280u, 184u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK_EQ(pixel_at(32u, 188u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(280u, 188u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
 
     /* MINIMAL */
     den_ui_now_playing_press_center(&np);
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
 
-    /* LYRICS + vinyl */
+    /* LYRICS + turntable with tonearm: spindle hole shows plinth at (66, 134),
+     * label accent at (74, 134), cartridge accent at (93, 136) */
     den_ui_now_playing_press_center(&np);
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(68u, 128u), palette.rgb[DEN_UI_GROUND]);
-    CHECK_EQ(pixel_at(76u, 128u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK(pixel_at(66u, 134u) != palette.rgb[DEN_UI_INK]);
+    CHECK(pixel_at(66u, 134u) != palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(74u, 134u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(93u, 136u), palette.rgb[DEN_UI_ACCENT]);
 
-    /* QUEUE: 3px accent bar on row 0 */
+    /* QUEUE (Q1): 3px accent bar on Up Next row 0 at y=114 */
     den_ui_now_playing_press_center(&np);
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(1u, 44u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(1u, 114u), palette.rgb[DEN_UI_ACCENT]);
     return 0;
 }
 
