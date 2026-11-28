@@ -360,7 +360,7 @@ exit 0 at `d9c9dc4`. What that means, in the words §14.5 uses: **tested**, not
 | model | 48 cases: queue 15, playback 11, library 13, lists 9 | clang, host |
 | firmware | 8 cases: six and the clock's two; the gap table's six reasons as data | clang, host |
 | companion | 201 tests | swift test |
-| ui | 12 cases: the tokens, §5.6's palette against its hex, the viewport clip, the hairline, the grid snap, the row arithmetic and the scroll cue, and 208 dirty rows from one block | clang, host; pinned compiler for the object |
+| ui | 22 cases: 12 on the frame and 10 on the type; the atlas is 74,966 bytes over 189 code points in five sizes, 76,862 with the blitter, both from the pinned compiler | clang, host; pinned compiler for the objects |
 | tools | 91 tests; the checker's 29-fixture selftest; the gates at 0 known findings | python, and the pinned compiler |
 
 **What was red, and how it stopped being red:** `make checks` reported five

@@ -45,7 +45,7 @@
 #define DEN_UI_ROW 26u          /* one row of §4.1's list */
 #define DEN_UI_ROWS 8u          /* §5.4: eight rows in the compact density */
 #define DEN_UI_BLOCK_H (DEN_UI_ROWS * DEN_UI_ROW) /* 208 px */
-#define DEN_UI_HAIRLINE 1u      /* the only rule §5.4 allows */
+#define DEN_UI_RULE_PX 1u      /* the only rule §5.4 allows */
 
 /* §5.6: roles, not values. The order is the table's order and nothing outside
  * this module may index it by number. */

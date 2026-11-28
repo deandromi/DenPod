@@ -218,7 +218,7 @@ den_err den_ui_hairline(den_ui_frame *frame, uint16_t x, uint16_t y,
     rule.x = x;
     rule.y = y;
     rule.w = w;
-    rule.h = (uint16_t)DEN_UI_HAIRLINE;
+    rule.h = (uint16_t)DEN_UI_RULE_PX;
     return den_ui_fill(frame, rule, DEN_UI_HAIRLINE_ROLE);
 }
 

@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 44 · 66dc82a · 2026-11-28
+> Revision: 45 · e8582dc · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1058,6 +1058,16 @@ redesigning anything.
 - **§14, the font atlas is a build artifact.** Two families, four sizes plus a
   display cut, 4-bit alpha, generated from licensed sources with hashes recorded.
   Nothing generated is committed.
+
+**The sources, as built.** Playfair `33cfecbc…1db61` (Version 2.203) and IBM Plex
+Sans `3b031aa4…fe2e3` (Version 3.201), both under SIL OFL 1.1. The five instances
+are Playfair `opsz 32 / wght 900` at 34 px, `opsz 16 / wght 400` at 17, `opsz 12 /
+wght 400` at 12, and Plex `wght 400` at 14 and 11, all at `wdth 100`. The
+character set is 189 code points — ASCII and Latin-1, because §5.2 has to set
+*Björk* and *Guns N' Roses* and §9.9 hands the device UTF-8 — and it costs
+**74,966 bytes**: 63,566 of 4-bit coverage and 11,280 of glyph tables, 76,862 with
+the blitter. The 34-pixel display cut is 38,854 of that, half the atlas for one
+size, which is the price of the letter ladder §4.6 needs.
 
 **Status: `SETTLED`**
 
@@ -2499,6 +2509,13 @@ Four statuses, and a number without one is not allowed into the table:
 The page cache is the one honest *provisional*: a cache may be any size, and the
 only requirement is that it is faster than the disk. Its cap is a decision that
 does not need a measurement to be defensible, only a label.
+
+**One number in this table has since been measured rather than derived:** the
+font atlas of §5.8, 76,862 bytes including its blitter, from the pinned compiler.
+It is not a fifth region — it is a constant in the image, which is what the first
+row already covers — but it is the first line of that row with an exact size
+behind it, and it is large enough that the next size added should have to say
+what it is for.
 
 **This section therefore stays partly open on purpose.** §1.3 deferred the map
 rather than invent it; writing a table of six confident numbers now would repeat

@@ -18,6 +18,7 @@
 
 #include "den_fb.h"
 #include "den_ui_frame.h"
+#include "ppm.h"
 
 static den_rgb565 pixels[DEN_FB_PIXELS];
 static den_fb fb;
@@ -113,38 +114,6 @@ static void sheet_rows(void)
                           (uint16_t)DEN_UI_COLUMN);
 }
 
-static int write_ppm(const char *path)
-{
-    FILE *out;
-    uint32_t i;
-
-    out = fopen(path, "wb");
-    if (out == NULL)
-    {
-        fprintf(stderr, "render_frame: cannot write %s\n", path);
-        return 1;
-    }
-    (void)fprintf(out, "P6\n%u %u\n255\n", (unsigned)DEN_FB_W,
-                  (unsigned)DEN_FB_H);
-    for (i = 0u; i < DEN_FB_PIXELS; i++)
-    {
-        den_rgb565 v = pixels[i];
-        unsigned char rgb[3];
-
-        rgb[0] = (unsigned char)((((v >> 11) & 0x1Fu) * 255u) / 31u);
-        rgb[1] = (unsigned char)((((v >> 5) & 0x3Fu) * 255u) / 63u);
-        rgb[2] = (unsigned char)(((v & 0x1Fu) * 255u) / 31u);
-        (void)fwrite(rgb, 1u, 3u, out);
-    }
-    if (fclose(out) != 0)
-    {
-        fprintf(stderr, "render_frame: cannot close %s\n", path);
-        return 1;
-    }
-    printf("%s\n", path);
-    return 0;
-}
-
 int main(int argc, char **argv)
 {
     const char *dir = (argc > 1) ? argv[1] : ".";
@@ -152,14 +121,14 @@ int main(int argc, char **argv)
 
     sheet_grid();
     (void)snprintf(path, sizeof path, "%s/frame-grid.ppm", dir);
-    if (write_ppm(path) != 0)
+    if (den_test_ppm_write(path, pixels) != 0)
     {
         return 1;
     }
 
     sheet_rows();
     (void)snprintf(path, sizeof path, "%s/frame-rows.ppm", dir);
-    if (write_ppm(path) != 0)
+    if (den_test_ppm_write(path, pixels) != 0)
     {
         return 1;
     }

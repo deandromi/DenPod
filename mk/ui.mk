@@ -58,9 +58,9 @@ UI_BUILD  := build/ui
 # build that changes when somebody saves a draft. §12.6 gives shared/ui four
 # jobs — layout, text, the room, the screens — and this fragment names the one
 # that exists.
-UI_SRC   := $(UI_DIR)/den_ui_frame.c
-UI_UNITS := den_ui_frame
-UI_HEADS := $(UI_DIR)/den_ui_frame.h
+UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c
+UI_UNITS := den_ui_frame den_ui_type
+UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h
 
 # The framebuffer and the panel path it flushes through. The suite draws into
 # the real den_fb and links the hal lane's fake panel rather than a second
@@ -82,7 +82,7 @@ UI_DISPLAY_FAKES := tests/host/fake/den_fake_panel.c \
                     tests/host/fake/den_fake_time.c \
                     tests/host/fake/den_hw_host.c
 
-UI_HOST_SRC := $(UI_SRC) $(UI_DISPLAY_SRC) $(UI_DISPLAY_FAKES)
+UI_HOST_SRC := $(UI_DISPLAY_SRC) $(UI_DISPLAY_FAKES)
 
 # den_fb.h includes den_lcd.h and den_fb.c calls the panel's window and push
 # functions, so the include path is the panel's as well as this lane's. The
@@ -100,26 +100,58 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
                   -fwrapv -fno-strict-aliasing -DDEN_TIMER_HOST \
                   $(UI_INCLUDES)
 
-UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/render_frame.c
+UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
+              $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c
 UI_TESTS_BIN := $(patsubst $(UI_TESTS)/%.c,$(UI_BUILD)/%,$(UI_TESTS_C))
+
+# --- the atlas, which is generated and never committed (§5.8) --------------
+# The generator reads the two licensed variable fonts and writes one C file: the
+# glyph tables and the five den_ui_font objects den_ui_type.h declares. It is
+# not a device source — the gate of §13.9 walks the tree, and this file is in
+# build/ — which is also why den_ui_type.c can compile before it exists.
+#
+# The script is the tools lane's neighbour rule applied to a host tool: it lives
+# in this lane's own tests directory (§3.1) and needs python3 and Pillow, both
+# of which §13.13 allows for host work. Its two inputs are pinned by sha256; the
+# first run fetches them, and a machine with no network names a local copy with
+# DEN_PLAYFAIR_FONT / DEN_PLEX_FONT instead. A different file is refused rather
+# than quietly becoming the typeface.
+UI_ATLAS      := $(UI_BUILD)/gen/den_ui_atlas.c
+UI_ATLAS_TOOL := $(UI_TESTS)/gen_atlas.py
+UI_ATLAS_SRC  := $(UI_ATLAS_TOOL) $(UI_DIR)/den_ui_type.h
+
+$(UI_ATLAS): $(UI_ATLAS_SRC)
+	@mkdir -p $(UI_BUILD)/gen
+	python3 $(UI_ATLAS_TOOL)
+
+atlas: $(UI_ATLAS)
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += ui-all
 CHECK_TARGETS += ui-checks
 TEST_TARGETS  += ui-test
 
-.PHONY: ui-all ui ui-test ui-checks ui-render ui-size ui-clean
+.PHONY: ui-all ui ui-test ui-checks ui-render atlas ui-size ui-clean
 
 ui-all: ui-checks ui-test
 
 ui: ui-all
 
-# --- the host suite -------------------------------------------------------
-ui-test: $(UI_BUILD)/test_frame
-	@./$(UI_BUILD)/test_frame
+# --- the host suites ------------------------------------------------------
+# The frame suite links the framebuffer and the fake panel; the type suite adds
+# the generated atlas, because a glyph table is exactly what it is checking.
+# ppm.c is the renderers' writer and not a suite's.
+ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type
+	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type; do \
+	  ./$$suite; done
 
-$(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_HOST_SRC) $(UI_HEADS) \
-                        tests/host/den_test.h
+$(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
+                        $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_type: $(UI_TESTS)/test_type.c $(UI_SRC) $(UI_HOST_SRC) \
+                       $(UI_ATLAS) $(UI_HEADS) tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 
@@ -127,17 +159,25 @@ $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_HOST_SRC) $(UI_HEADS) \
 # The renderer writes P6 PPM because a PPM needs no library and no encoder bug;
 # sips turns it into the PNG a person can look at, and the PNG is a build
 # artifact, not something committed (§5.8, §14.13).
-ui-render: $(UI_BUILD)/render_frame
+ui-render: $(UI_BUILD)/render_frame $(UI_BUILD)/render_type
 	@mkdir -p $(UI_BUILD)/render
+	@rm -f $(UI_BUILD)/render/*.ppm $(UI_BUILD)/render/*.png
 	@./$(UI_BUILD)/render_frame $(UI_BUILD)/render
+	@./$(UI_BUILD)/render_type $(UI_BUILD)/render
 	@set -e; for ppm in $(UI_BUILD)/render/*.ppm; do \
 	  sips -s format png "$$ppm" --out "$${ppm%.ppm}.png" >/dev/null; \
 	  echo "  $${ppm%.ppm}.png"; \
 	done
 
-$(UI_BUILD)/render_frame: $(UI_TESTS)/render_frame.c $(UI_HOST_SRC) $(UI_HEADS)
+$(UI_BUILD)/render_frame: $(UI_TESTS)/render_frame.c $(UI_DIR)/den_ui_frame.c \
+                          $(UI_HOST_SRC) $(UI_HEADS) $(UI_TESTS)/ppm.h
 	@mkdir -p $(UI_BUILD)
-	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
+
+$(UI_BUILD)/render_type: $(UI_TESTS)/render_type.c $(UI_SRC) $(UI_HOST_SRC) \
+                         $(UI_ATLAS) $(UI_HEADS) $(UI_TESTS)/ppm.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
 
 # --- the pinned compiler (§13.11), and the helpers it must not carry ------
 # Nothing here restates the pin. $(DEN_CC) is the root's compiler, $(DEN_PIN) its

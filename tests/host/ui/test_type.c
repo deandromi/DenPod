@@ -1,0 +1,326 @@
+/* test_type.c — the atlas contract, and the blitter that reads it.
+ *
+ * The atlas itself is generated (tests/host/ui/gen_atlas.py) and never
+ * committed, so this suite is also the check on the generator: it is the only
+ * thing that proves the emitted table means what den_ui_type.h says it means —
+ * a sorted table, a bearing measured up from the baseline, and an advance that
+ * lands the next glyph where the pen says.
+ */
+#include "../den_test.h"
+
+#include "den_fb.h"
+#include "den_ui_frame.h"
+#include "den_ui_type.h"
+
+static den_rgb565 pixels[DEN_FB_PIXELS];
+static den_fb fb;
+static den_ui_frame frame;
+
+static uint16_t pixel(uint16_t x, uint16_t y)
+{
+    return pixels[((uint32_t)y * DEN_FB_W) + (uint32_t)x];
+}
+
+static void reset(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        pixels[i] = 0xFFFFu;
+    }
+    den_fb_bind(&fb, pixels, NULL);
+    den_ui_frame_bind(&frame, &fb);
+    den_ui_frame_set_clip(&frame, 0, 0, (uint16_t)DEN_FB_W, (uint16_t)DEN_FB_H);
+}
+
+/* The ink a string actually put on the panel, as a rectangle. Empty is
+ * width 0, and that is an answer, not a failure. */
+typedef struct ink_box
+{
+    int32_t x0;
+    int32_t y0;
+    int32_t x1;
+    int32_t y1;
+    uint32_t count;
+} ink_box;
+
+static ink_box ink(void)
+{
+    ink_box box;
+    uint32_t x;
+    uint32_t y;
+
+    box.x0 = (int32_t)DEN_FB_W;
+    box.y0 = (int32_t)DEN_FB_H;
+    box.x1 = -1;
+    box.y1 = -1;
+    box.count = 0u;
+    for (y = 0u; y < DEN_FB_H; y++)
+    {
+        for (x = 0u; x < DEN_FB_W; x++)
+        {
+            if (pixel((uint16_t)x, (uint16_t)y) != 0xFFFFu)
+            {
+                if ((int32_t)x < box.x0)
+                {
+                    box.x0 = (int32_t)x;
+                }
+                if ((int32_t)y < box.y0)
+                {
+                    box.y0 = (int32_t)y;
+                }
+                if ((int32_t)x > box.x1)
+                {
+                    box.x1 = (int32_t)x;
+                }
+                if ((int32_t)y > box.y1)
+                {
+                    box.y1 = (int32_t)y;
+                }
+                box.count++;
+            }
+        }
+    }
+    return box;
+}
+
+static int test_five_fonts(void)
+{
+    static const uint8_t sizes[DEN_UI_STYLE_COUNT] = {34u, 17u, 14u, 12u, 11u};
+    uint32_t style;
+
+    for (style = 0u; style < (uint32_t)DEN_UI_STYLE_COUNT; style++)
+    {
+        const den_ui_font *font = den_ui_type_font((den_ui_style)style);
+
+        CHECK(font != NULL);
+        CHECK_EQ(font->size, sizes[style]);
+        CHECK(font->count > 90u);
+        CHECK(font->glyphs != NULL);
+        CHECK(font->bits != NULL);
+        CHECK(font->cap > 0u);
+        CHECK(font->cap < font->size);
+        CHECK(font->x_height < font->cap);
+        CHECK(font->line >= font->cap);
+    }
+    CHECK(den_ui_type_font(DEN_UI_STYLE_COUNT) == NULL);
+    return 0;
+}
+
+static int test_glyphs_are_sorted_and_fit(void)
+{
+    uint32_t style;
+
+    for (style = 0u; style < (uint32_t)DEN_UI_STYLE_COUNT; style++)
+    {
+        const den_ui_font *font = den_ui_type_font((den_ui_style)style);
+        uint32_t i;
+
+        for (i = 0u; i < (uint32_t)font->count; i++)
+        {
+            const den_ui_glyph *g = &font->glyphs[i];
+
+            CHECK(g->w > 0u);
+            CHECK(g->advance > 0u);
+            if (i > 0u)
+            {
+                CHECK(font->glyphs[i - 1u].cp < g->cp);
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_width_is_the_sum_of_advances(void)
+{
+    const den_ui_font *font = den_ui_type_font(DEN_UI_NAME);
+    const char *word = "DenPod";
+    uint32_t expect = 0u;
+    size_t i;
+
+    for (i = 0u; word[i] != '\0'; i++)
+    {
+        const uint32_t cp = (uint32_t)(uint8_t)word[i];
+        uint32_t lo = 0u;
+        uint32_t hi = (uint32_t)font->count;
+
+        while (lo < hi)
+        {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+
+            if ((uint32_t)font->glyphs[mid].cp == cp)
+            {
+                expect += (uint32_t)font->glyphs[mid].advance;
+                break;
+            }
+            if ((uint32_t)font->glyphs[mid].cp < cp)
+            {
+                lo = mid + 1u;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+    }
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, word), expect);
+    CHECK(expect > 40u);
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, ""), 0u);
+    return 0;
+}
+
+static int test_draw_lands_on_the_baseline(void)
+{
+    const den_ui_font *font = den_ui_type_font(DEN_UI_DISPLAY);
+    ink_box box;
+
+    reset();
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_DISPLAY, 20, 100, "H", DEN_UI_INK),
+             DEN_OK);
+    box = ink();
+    CHECK(box.count > 20u);
+    CHECK(box.y1 <= 100);
+    /* A cap sits above the baseline by the font's cap height; the rasteriser's
+     * rounding is allowed one pixel. */
+    CHECK(box.y0 >= 100 - (int32_t)font->cap - 1);
+    CHECK(box.y0 <= 100 - (int32_t)font->cap + 1);
+    CHECK(box.x0 >= 20);
+    return 0;
+}
+
+static int test_advance_moves_the_pen(void)
+{
+    const uint32_t wide = den_ui_type_width(DEN_UI_NAME, "HF");
+    ink_box two;
+    ink_box one;
+
+    reset();
+    (void)den_ui_type_draw(&frame, DEN_UI_NAME, 10, 60, "H", DEN_UI_INK);
+    one = ink();
+
+    reset();
+    (void)den_ui_type_draw(&frame, DEN_UI_NAME, 10, 60, "HF", DEN_UI_INK);
+    two = ink();
+
+    /* The second glyph's ink starts after the first's advance, so the pair is
+     * wider than either but never wider than their advances. */
+    CHECK(two.x1 > one.x1);
+    CHECK((uint32_t)(two.x1 - 10) <= wide);
+    CHECK(wide > den_ui_type_width(DEN_UI_NAME, "H"));
+    return 0;
+}
+
+static int test_draw_clips_at_the_viewport(void)
+{
+    ink_box box;
+
+    reset();
+    den_ui_frame_set_clip(&frame, 0, 0, 40, 60);
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 10, 40, "Homogenic",
+                              DEN_UI_INK),
+             DEN_OK);
+    box = ink();
+    CHECK(box.count > 0u);
+    CHECK(box.x1 < 40);
+    CHECK(box.y1 < 60);
+    return 0;
+}
+
+static int test_fit_never_splits_a_codepoint(void)
+{
+    const char *word = "Björk"; /* B j ö(2 bytes) r k = six bytes */
+    const uint32_t whole = den_ui_type_width(DEN_UI_NAME, word);
+    const uint32_t bj = den_ui_type_width_n(DEN_UI_NAME, word, 2u);
+
+    CHECK_EQ(den_ui_type_fit(DEN_UI_NAME, word, whole), 6u);
+    /* One pixel short of the ö: the answer is the two bytes before it, never
+     * the first byte of its two-byte sequence. */
+    CHECK_EQ(den_ui_type_fit(DEN_UI_NAME, word, bj + 1u), 2u);
+    CHECK_EQ(den_ui_type_fit(DEN_UI_NAME, word, 0u), 0u);
+    CHECK_EQ(den_ui_type_fit(DEN_UI_NAME, word, whole + 10u), 6u);
+    return 0;
+}
+
+static int test_a_missing_code_point_is_skipped(void)
+{
+    ink_box box;
+
+    reset();
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xE4\xB8\xAD"), 0u);
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 10, 40, "A\xE4\xB8\xAD" "B",
+                              DEN_UI_INK),
+             DEN_OK);
+    box = ink();
+    CHECK(box.count > 0u);
+    return 0;
+}
+
+static int test_blend_stays_between_the_two_roles(void)
+{
+    den_ui_palette palette;
+    ink_box box;
+    uint32_t x;
+    uint32_t y;
+    uint32_t blended = 0u;
+
+    reset();
+    den_ui_frame_palette(&palette);
+    (void)den_ui_frame_clear(&frame, DEN_UI_GROUND);
+    (void)den_ui_type_draw(&frame, DEN_UI_NAME, 10, 40, "S", DEN_UI_INK);
+    box = ink();
+    CHECK(box.count > 10u);
+
+    /* Every pixel the glyph touched is either a palette colour or a mixture;
+     * the mixture must never leave the segment between them, which is what a
+     * wrong shift in ui_mix() would do. */
+    for (y = 0u; y < DEN_FB_H; y++)
+    {
+        for (x = 0u; x < DEN_FB_W; x++)
+        {
+            const den_rgb565 v = pixel((uint16_t)x, (uint16_t)y);
+
+            if ((v != palette.rgb[DEN_UI_GROUND])
+                && (v != palette.rgb[DEN_UI_INK]))
+            {
+                const uint32_t vr = ((uint32_t)v >> 11) & 0x1Fu;
+                const uint32_t vg = ((uint32_t)v >> 5) & 0x3Fu;
+                const uint32_t vb = (uint32_t)v & 0x1Fu;
+
+                CHECK(vr >= 2u && vr <= 29u);
+                CHECK(vg >= 4u && vg <= 59u);
+                CHECK(vb >= 2u && vb <= 28u);
+                blended++;
+            }
+        }
+    }
+    CHECK(blended > 0u);
+    return 0;
+}
+
+static int test_draw_marks_only_the_rows_it_wrote(void)
+{
+    reset();
+    (void)den_ui_type_draw(&frame, DEN_UI_META, 12, 200, "ALBUMS", DEN_UI_INK);
+    CHECK(den_fb_dirty_rows(&fb) < 30u);
+    return 0;
+}
+
+static const struct den_test_case cases[] = {
+    {"five fonts", test_five_fonts},
+    {"glyphs are sorted and fit", test_glyphs_are_sorted_and_fit},
+    {"width is the sum of advances", test_width_is_the_sum_of_advances},
+    {"draw lands on the baseline", test_draw_lands_on_the_baseline},
+    {"advance moves the pen", test_advance_moves_the_pen},
+    {"draw clips at the viewport", test_draw_clips_at_the_viewport},
+    {"fit never splits a code point", test_fit_never_splits_a_codepoint},
+    {"a missing code point is skipped", test_a_missing_code_point_is_skipped},
+    {"blend stays between the two roles", test_blend_stays_between_the_two_roles},
+    {"draw marks only the rows it wrote",
+     test_draw_marks_only_the_rows_it_wrote}
+};
+
+int main(void)
+{
+    return den_test_run("type", cases, (int)(sizeof(cases) / sizeof(cases[0])));
+}
