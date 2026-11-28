@@ -423,3 +423,13 @@ branch list is still the lock.
 `21630d2` on 2026-11-28.** Every lane's suite, every build check and both repo
 gates pass in one run, from one tree. All of it is `tested`, §14.5's word: no
 device has run any of it.
+
+**All six decoders landed by 2026-11-28 (`d87952e`):** FLAC, ALAC, WAV, AIFF,
+MP3 and AAC-LC — each byte-exact against its own pinned upstream or its
+generator's own PCM, each resumable through the one house seam, each gapless
+by its own mechanism, and each free of float, divide and assembly under the
+pinned compiler. The MP4 walk is one module, `den_m4a`, shared by ALAC and AAC
+(§3.1.2). The audio arena's first real sizes — FLAC ~78 KiB, ALAC ~193 KiB,
+MP3 ~43 KiB, AAC ~178 KiB of state plus ~64 KiB of file-scope scratch — are
+the working-set numbers §12.8 has been waiting for, and whether the AAC
+scratch moves into the caller-owned struct is the owner's call.

@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 38 · 3cf0af0 · 2026-11-28
+> Revision: 39 · 515e538 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
