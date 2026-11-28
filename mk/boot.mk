@@ -19,6 +19,28 @@
 # absolute here because the sub-make runs in `bootloader/`, where a
 # repository-relative path would point at the wrong tree.
 
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# This fragment delegates, so it holds no compiler, no flags, no pin and no
+# forbidden-helper pattern of its own: the program Makefile it names reads the
+# root's constitution itself, and a copy here would be the drift wave 2 removed.
+# What it takes from the root is the preamble below and nothing else — the
+# constitution read in constitution-only mode, so a lane entry point is parsed by
+# the same file whether the root included it (`make checks`) or a person invoked
+# it alone (`make -f mk/boot.mk`), and a broken constitution fails before a
+# delegated build spends a compile.
+#
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# this file through its own mk/*.mk wildcard. .DEFAULT_GOAL is set after it,
+# because the root's stamp rule would otherwise be the goal of a bare
+# `make -f mk/boot.mk`. DEN_ROOT is the root's marker: testing it and not
+# DEN_PIN keeps a command-line DEN_PIN= from looking like the root's presence.
+BOOT_MK_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(BOOT_MK_ROOT)/Makefile
+.DEFAULT_GOAL := boot-all
+endif
+
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += boot-all
 CHECK_TARGETS += boot-checks boot-modules-check

@@ -11,6 +11,11 @@
 # two Makefiles with two flag sets and two size checks is how the same program
 # came to be measured two ways.
 #
+# Its compiler, its pin, its flags and its forbidden-helper pattern are not its
+# own: they are the build's, defined once in the root Makefile's constitution
+# (§13.8, §13.11) and read here. This file owns the targets and the source
+# lists; the values that decide what a byte becomes live in one file.
+#
 # Three kinds of target:
 #
 #   image     entry.S, main.c and bootloader.ld, with the pinned toolchain
@@ -26,19 +31,42 @@
 BOOT_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 ROOT     := $(abspath $(BOOT_DIR)/..)
 
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# The compiler, the pin, the warning set, the code-generation set, the core and
+# the forbidden-helper pattern are the build's, not this program's. They are
+# defined once, in the root Makefile, and this file composes its command line
+# from them: DEN_CC, DEN_PIN, DEN_WARN, DEN_CODEGEN, DEN_ARCH, DEN_FORBIDDEN and
+# the den-require-pinned recipe. The block below reads the root in
+# constitution-only mode — variables and the pin macro, no aggregate targets and
+# no second copy — so `make -C bootloader` works alone, which is what every
+# command in the header above does.
+#
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# any lane's fragment through its own mk/*.mk wildcard. .DEFAULT_GOAL is set
+# after it, because the root's stamp rule would otherwise be this file's goal.
+# DEN_ROOT is the root's marker: testing it and not DEN_PIN keeps a command-line
+# DEN_PIN= from looking like the root's presence.
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(ROOT)/Makefile
+.DEFAULT_GOAL := all
+endif
+
 # --- the toolchain, pinned (§13.11) ---------------------------------------
-# The identity is recorded once and every object depends on the stamp, so a
-# developer's local compiler cannot quietly produce an image nobody else can
-# reproduce. This is the firmware's stamp pattern (mk/firmware.mk) until the
-# root's shared toolchain variables land.
-BOOT_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
-BOOT_CROSS     := $(BOOT_TOOLCHAIN)/arm-elf-eabi-
-BOOT_CC        := $(BOOT_CROSS)gcc
-BOOT_OBJCOPY   := $(BOOT_CROSS)objcopy
-BOOT_OBJDUMP   := $(BOOT_CROSS)objdump
-BOOT_NM        := $(BOOT_CROSS)nm
-BOOT_SIZE      := $(BOOT_CROSS)size
-BOOT_PINNED    := 9.5.0
+# The identity is recorded once, in the stamp below, and every object depends on
+# it, so a developer's local compiler cannot quietly produce an image nobody
+# else can reproduce. The install and the version are the root's DEN_TOOLCHAIN
+# and DEN_PIN; BOOT_CC and its neighbours are mappings onto them for this file's
+# recipes, not copies of them, so `make -C bootloader DEN_TOOLCHAIN=…` is the
+# one way to point this build at another install. There is no BOOT_TOOLCHAIN and
+# no BOOT_PINNED: a second name for a pinned value is a second copy waiting to
+# disagree, which is the fault §13.11 records.
+BOOT_CROSS   := $(DEN_TOOLCHAIN)/arm-elf-eabi-
+BOOT_CC      := $(DEN_CC)
+BOOT_OBJCOPY := $(BOOT_CROSS)objcopy
+BOOT_OBJDUMP := $(BOOT_CROSS)objdump
+BOOT_NM      := $(BOOT_CROSS)nm
+BOOT_SIZE    := $(BOOT_CROSS)size
 
 BOOT_PYTHON  ?= python3
 BOOT_HOST_CC ?= cc
@@ -48,17 +76,17 @@ BOOT_HOST_CC ?= cc
 # suite where run_suites.py has always looked for it.
 BOOT_BUILD ?= $(abspath $(BOOT_DIR)/../build/bootloader)
 
-# --- the flags of §13.8, one set -----------------------------------------
+# --- the flags of §13.8, one set, and it is the build's -------------------
 # The image and the modules are built from the same tree, in the same
 # language and with the same compiler, so they are compiled with the same
-# flags. A second device flag set is a second measurement of the same program.
+# flags — and those flags are not this file's. $(DEN_CODEGEN) is §13.8's fixed
+# set, $(DEN_WARN) its warnings, $(DEN_ARCH) §1.2's core; all three are defined
+# once in the root Makefile, and this file adds only what a compiler needs told
+# about this program: where its own freestanding headers are and where the
+# sources are. A second device flag set is a second measurement of the same
+# program, and a lane's copy of the warning set is how a lane builds objects the
+# pinned gate would refuse (§13.11).
 BOOT_GCC_INCLUDE := $(shell $(BOOT_CC) -print-file-name=include)
-
-BOOT_WARNINGS := -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
-                 -Wpointer-arith
-
-# §1.2's core: ARMv5TE, built for ARM state, soft-float, no interworking.
-BOOT_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
 
 # -nostdinc is part of the fixed set, so the compiler's own freestanding
 # headers are added back explicitly: stdint.h and stdbool.h are the pinned
@@ -68,14 +96,10 @@ BOOT_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
 # compiled here: the state log's header includes den_block.h for den_offset_t,
 # a same-layer include the §8 checker decision legalizes, and -nostdinc gives
 # the compile nowhere else to find it.
-BOOT_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
+BOOT_CFLAGS := $(DEN_CODEGEN) \
                -isystem $(BOOT_GCC_INCLUDE) \
-               $(BOOT_WARNINGS) \
-               -ffunction-sections -fdata-sections -fno-common \
-               -fno-stack-protector -fno-unwind-tables \
-               -fno-asynchronous-unwind-tables \
-               -fwrapv -fno-strict-aliasing \
-               $(BOOT_ARCH) \
+               $(DEN_WARN) \
+               $(DEN_ARCH) \
                -I$(ROOT)/shared/board/6g -I$(ROOT)/shared/core \
                -I$(ROOT)/shared/hal \
                -I$(ROOT)/shared/services/state \
@@ -144,10 +168,13 @@ HOST_TEST_SRC := $(wildcard $(ROOT)/tests/host/boot/test_*.c)
 HOST_TESTS := $(patsubst $(ROOT)/tests/host/boot/%.c,$(BOOT_BUILD)/host/%, \
                 $(HOST_TEST_SRC))
 
+# The warning set is the root's $(DEN_WARN), not a second copy of §13.8's list:
+# a suite and the device build disagreeing about which warning stops a build is
+# how a suite stays green over a module the pinned compiler refuses.
 # -Wno-unused-function is for tests/host/den_test.h, whose static string
 # helper is unused by a suite that never compares strings; the harness is the
 # integrator's file and not this lane's to change. Reported instead.
-HOST_CFLAGS := -std=c99 -O2 -g $(BOOT_WARNINGS) \
+HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
                -Wno-unused-function \
                -fwrapv -fno-strict-aliasing -DHOST_TEST \
                -I$(ROOT)/tests/host -I$(BOOT_DIR) \
@@ -167,21 +194,20 @@ HOST_CFLAGS := -std=c99 -O2 -g $(BOOT_WARNINGS) \
 all: image check
 
 # --- the compiler's identity (§13.11) -------------------------------------
-$(STAMP):
-	@mkdir -p $(BOOT_BUILD)
-	@test -x $(BOOT_CC) || { \
-	  echo "no compiler at $(BOOT_CC)"; \
-	  echo "set BOOT_TOOLCHAIN= to the pinned arm-elf-eabi 9.5.0 toolchain"; \
-	  exit 1; }
-	@version="$$($(BOOT_CC) -dumpversion)"; \
-	 identity="$$($(BOOT_CC) --version | head -1)"; \
-	 if [ "$$version" != "$(BOOT_PINNED)" ]; then \
-	   echo "REFUSED: compiler is $$version, the pin is $(BOOT_PINNED) (§13.11)"; \
-	   echo "         $$identity"; \
-	   exit 1; \
-	 fi; \
-	 echo "toolchain: $$identity"; \
-	 echo "$$identity" > $@
+# The refusal is the root's recipe, not a copy of it: den-require-pinned prints
+# the compiler's identity, refuses one whose -dumpversion is not DEN_PIN, and
+# records the identity in the stamp that every object rule below depends on.
+# This program keeps its stamp inside its own build directory, because BOOT_BUILD
+# is the seam the tools lane builds an image through twice (§14.11) and two
+# builds sharing one stamp would be one build.
+#
+# The constitution is the prerequisite: the pin, the refusal and the compiler's
+# path all live in the root Makefile now, so a changed pin rebuilds the stamp and
+# is checked again. A compiler swapped without a pin change is still found only
+# when the stamp is rebuilt (`make clean`, or deleting it) — the same bargain the
+# root's own stamp makes, and reported here rather than hidden.
+$(STAMP): $(ROOT)/Makefile
+	$(call den-require-pinned,$@)
 
 # --- device objects -------------------------------------------------------
 $(BOOT_BUILD)/obj/%.o: $(ROOT)/%.c $(STAMP)
@@ -261,35 +287,45 @@ check-headers:
 	  if [ $$missing -ne 0 ]; then exit 1; fi; \
 	  echo "check-headers: ok ($(words $(MODULE_SRC)) modules)"
 
-# "No soft-float helpers in the map": floating point anywhere in an image is a
-# refusal, not a preference (§11.4). The helpers are the tell, because a float
-# operation on this core is a call.
+# "No helper in a boot object": floating point anywhere in an image is a
+# refusal, not a preference (§11.4), and this core has no divide instruction
+# (§1.2), so a float operation and a division are both a call. The helpers are
+# the tell. The pattern is the root's $(DEN_FORBIDDEN), not a copy of the two
+# subsets this file used to carry: it is the union of those families and names
+# more of them — __aeabi_i2d, the ui2d/ul2f conversions, the __divsi3/modsi3
+# family and the neg/cmp helpers — so adopting it refuses objects the lane's own
+# greps passed. It is single-quoted because the | is a shell pipe before grep
+# ever sees it. __aeabi_lmul is absent from the pattern on purpose: a 64-bit
+# multiply is neither a float nor a divide.
+#
+# §13.9 lists its two rows — no soft-float helpers, which objects call a divide
+# helper — separately, and they are one pattern here, so check-divide is that
+# same refusal under the name the document uses for it rather than a second grep
+# over a subset that could disagree with this one.
 check-float: $(MODULE_DEVICE_OBJS)
 	@bad=$$(for o in $(MODULE_DEVICE_OBJS); do \
-	  $(BOOT_NM) -u "$$o" 2>/dev/null | \
-	    grep -E '__(aeabi_[df]|adddf|subdf|muldf|divdf|addsf|mulsf|divsf|fixdf|floatsi)' ; \
+	  $(BOOT_NM) -u "$$o" 2>/dev/null | grep -E '$(DEN_FORBIDDEN)' ; \
 	  done); \
-	  if [ -n "$$bad" ]; then echo "floating point in a boot object:"; echo "$$bad"; exit 1; fi; \
+	  if [ -n "$$bad" ]; then echo "floating point or divide helper in a boot object:"; \
+	    echo "$$bad"; exit 1; fi; \
 	  echo "check-float: ok"
 
-# "Which objects call a divide helper": one named object is enough to find it (§11.4).
-check-divide: $(MODULE_DEVICE_OBJS)
-	@found=0; for o in $(MODULE_DEVICE_OBJS); do \
-	  if $(BOOT_NM) -u "$$o" 2>/dev/null | grep -qE '__aeabi_(i|u)div|__aeabi_uldivmod'; then \
-	    echo "divide helper in $$o"; found=1; fi; done; \
-	  if [ $$found -ne 0 ]; then exit 1; fi; \
-	  echo "check-divide: ok"
+check-divide: check-float
 
-# §13.15: a check that has never refused anything is a check in an unknown state, so
-# each of these two is shown refusing a probe that really does contain what it looks
-# for. If the probe stops being rejected, the check has stopped working.
+# §13.15: a check that has never refused anything is a check in an unknown state,
+# so the adopted pattern is shown refusing two probes that really do contain what
+# it looks for — one float operation and one division, both compiled here with the
+# program's own flags. The two fixtures were kept when the two patterns became
+# one, because they are now the evidence for the wider claim: a single pattern
+# refuses both families §13.9 names. If either probe stops being rejected, the
+# check has stopped working.
 check-checks: $(BOOT_BUILD)/probe_float.o $(BOOT_BUILD)/probe_divide.o
-	@if $(BOOT_NM) -u $(BOOT_BUILD)/probe_float.o | grep -qE '__(aeabi_[df]|adddf|subdf|muldf|divdf)'; then \
-	  echo "check-checks: check-float rejects a float"; \
-	else echo "check-checks: check-float would NOT reject floating point"; exit 1; fi
-	@if $(BOOT_NM) -u $(BOOT_BUILD)/probe_divide.o | grep -qE '__aeabi_(i|u)div|__aeabi_uldivmod'; then \
-	  echo "check-checks: check-divide rejects a divide"; \
-	else echo "check-checks: check-divide would NOT reject a divide"; exit 1; fi
+	@if $(BOOT_NM) -u $(BOOT_BUILD)/probe_float.o | grep -qE '$(DEN_FORBIDDEN)'; then \
+	  echo "check-checks: the adopted pattern rejects a float"; \
+	else echo "check-checks: the pattern would NOT reject floating point"; exit 1; fi
+	@if $(BOOT_NM) -u $(BOOT_BUILD)/probe_divide.o | grep -qE '$(DEN_FORBIDDEN)'; then \
+	  echo "check-checks: the adopted pattern rejects a divide"; \
+	else echo "check-checks: the pattern would NOT reject a divide"; exit 1; fi
 
 $(BOOT_BUILD)/probe_float.o: $(ROOT)/tests/host/boot/probe_float.c $(STAMP)
 	@mkdir -p $(BOOT_BUILD)
