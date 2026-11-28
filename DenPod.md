@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 46 · edfae5f · 2026-11-28
+> Revision: 47 · 17a06e3 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1079,9 +1079,19 @@ size, which is the price of the letter ladder §4.6 needs.
 **The weights are measured, not chosen by eye.** At 11 px Plex 400 leaves only
 46 % of its stems at full ink on the 5-6-5 panel; 450 reaches 85 % for 14 % more
 ink, which is why the meta line is not the same weight as the information line.
-At 34 px Playfair 900's hairline is 0.79 px — 1.4 times the room's 0.55-unit
-stroke — and opsz 96 would take it to 0.43 px, below the drawing's own line; the
-display cut therefore stops at `opsz 32`.
+And the failure is stem phase, not the palette: 44 of the 105 colours in *ALBUMS*
+survive quantisation, and the muted role keeps 17 red, 34 green and 17 blue steps
+between itself and the ground. What breaks at 400 is a 1.00 px stem landing
+between pixel rows, which is fixed in the atlas generator and not in the colour
+table.
+
+**The optical axis does its work at the ends.** Between `opsz` 12 and 21 the
+hairline moves 0.06 px — 0.57, 0.52, 0.51 — so 16 is the named cut at or below
+the 17-pixel size rather than a compromise. At 34 px the same axis carries the
+hairline 0.92 → 0.79 → 0.57 → 0.43 across `opsz` 21/32/48/96, which is why the
+display cut stops at 32: 0.79 px is 1.13 times the room's own 0.70 px stroke at
+the lockup's scale (0.55 units × 1.273), and `opsz` 96 would put the type below
+the drawing's line.
 
 **Status: `SETTLED`**
 
