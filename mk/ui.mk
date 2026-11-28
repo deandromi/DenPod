@@ -59,10 +59,12 @@ UI_BUILD  := build/ui
 # jobs — layout, text, the room, the screens — and this fragment names the one
 # that exists.
 UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c \
-            $(UI_DIR)/den_ui_list.c
-UI_UNITS := den_ui_frame den_ui_type den_ui_list
+            $(UI_DIR)/den_ui_list.c $(UI_DIR)/den_ui_room.c \
+            $(UI_DIR)/den_ui_root.c
+UI_UNITS := den_ui_frame den_ui_type den_ui_list den_ui_room den_ui_root
 UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h \
-            $(UI_DIR)/den_ui_list.h
+            $(UI_DIR)/den_ui_list.h $(UI_DIR)/den_ui_room.h \
+            $(UI_DIR)/den_ui_root.h
 
 # The framebuffer and the panel path it flushes through. The suite draws into
 # the real den_fb and links the hal lane's fake panel rather than a second
@@ -103,6 +105,7 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
                   $(UI_INCLUDES)
 
 UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
+              $(UI_TESTS)/test_list.c $(UI_TESTS)/test_root.c \
               $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c \
               $(UI_TESTS)/render_list.c $(UI_TESTS)/render_album.c \
               $(UI_TESTS)/render_home.c $(UI_TESTS)/render_root.c
@@ -145,9 +148,10 @@ ui: ui-all
 # The frame suite links the framebuffer and the fake panel; the type suite adds
 # the generated atlas, because a glyph table is exactly what it is checking.
 # ppm.c is the renderers' writer and not a suite's.
-ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list
+ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
+         $(UI_BUILD)/test_root
 	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type \
-	  $(UI_BUILD)/test_list; do ./$$suite; done
+	  $(UI_BUILD)/test_list $(UI_BUILD)/test_root; do ./$$suite; done
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
@@ -160,6 +164,11 @@ $(UI_BUILD)/test_type: $(UI_TESTS)/test_type.c $(UI_SRC) $(UI_HOST_SRC) \
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 
 $(UI_BUILD)/test_list: $(UI_TESTS)/test_list.c $(UI_SRC) $(UI_HOST_SRC) \
+                       $(UI_ATLAS) $(UI_HEADS) tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_root: $(UI_TESTS)/test_root.c $(UI_SRC) $(UI_HOST_SRC) \
                        $(UI_ATLAS) $(UI_HEADS) tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
