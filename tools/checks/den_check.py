@@ -384,7 +384,14 @@ def check_asm(root, allowed=ALLOWED_ASM, inline_dir=INLINE_ASM_DIR):
                     Offence(path, "is assembly outside §13.4's closed list"))
             continue
         text = read_text(path)
-        if re.search(r"\b(__asm__|asm)\s*\(", text):
+        # §13.4's list does not depend on a qualifier: `asm volatile (` is the
+        # same construct as `asm (`, and so are the inline and goto spellings
+        # GCC allows. Four such blocks in the MP3 landing carried exactly the
+        # volatile spelling past the narrower pattern.
+        if re.search(
+            r"\b(__asm__|asm)\b"
+            r"(?:\s*\b(?:__volatile__|volatile|__inline__|inline"
+            r"|__goto__|goto)\b)*\s*\(", text):
             if not relative.startswith(inline_dir):
                 offences.append(
                     Offence(path, "uses inline assembly outside the HAL "
@@ -454,6 +461,35 @@ def selftest(cc_command, nm):
     with open(os.path.join(directory, "bootloader", "stray.S"), "w") as handle:
         handle.write(".arm\n")
     expect("asm", check_asm(directory))
+    os.unlink(os.path.join(directory, "bootloader", "stray.S"))
+
+    # asm, qualified: §13.4's list does not depend on a qualifier, so a volatile
+    # block is read like the bare one. The HAL is where inline assembly is
+    # allowed, which is also the one spelling the tree carries today.
+    os.makedirs(os.path.join(directory, "shared", "hal"))
+    barrier = os.path.join(directory, "shared", "hal", "den_barrier.c")
+    with open(barrier, "w") as handle:
+        handle.write('static void den_fixture(void) '
+                     '{ asm volatile ("" ::: "memory"); }\n')
+    expect("asm", check_asm(directory), should_refuse=False)
+    probe = os.path.join(directory, "bootloader", "den_inline.c")
+    with open(probe, "w") as handle:
+        handle.write('static void den_fixture(void) { asm ("nop"); }\n')
+    expect("asm", check_asm(directory))
+    with open(probe, "w") as handle:
+        handle.write('static void den_fixture(void) '
+                     '{ __asm__ volatile ("nop"); }\n')
+    expect("asm", check_asm(directory))
+    with open(probe, "w") as handle:
+        handle.write('static void den_fixture(void) '
+                     '{ asm inline ("nop"); }\n')
+    expect("asm", check_asm(directory))
+    with open(probe, "w") as handle:
+        handle.write('static void den_fixture(void) '
+                     '{ asm volatile goto ("nop"); }\n')
+    expect("asm", check_asm(directory))
+    os.unlink(probe)
+    os.unlink(barrier)
 
     # headers: a module with no contract, and then with one.
     module = os.path.join(directory, "bootloader", "den_fixture.c")

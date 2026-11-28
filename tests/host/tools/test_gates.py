@@ -31,6 +31,9 @@ What is proven:
      are refused, one per name is allowed, and bootloader/main.h with
      firmware/main.h is not a duplicate because each program is its own root.
      The gates report it, so `make checks` sees it.
+ 11. §13.4's closed list does not depend on a qualifier: `__asm__ volatile (`
+     outside the HAL is an asm finding that reaches the gates verdict, the bare
+     spelling still refuses, and the HAL's inline assembly is still allowed.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -323,6 +326,35 @@ class Duplicates(Fixture):
         self.assertEqual([], den_check.check_duplicates(self.tree))
 
 
+class Asm(Fixture):
+    """§13.4's closed list does not depend on a qualifier, or on its spelling.
+
+    The MP3 landing carried four `asm volatile (` blocks and the gate stayed
+    quiet, because the pattern demanded the opening parenthesis immediately
+    after the keyword. These are the spellings on either side of the HAL
+    boundary, where §13.4 permits inline assembly.
+    """
+
+    def test_plain_asm_outside_the_hal_is_still_refused(self):
+        self.write("bootloader/den_boot.c",
+                   'static void den_fixture(void) { asm ("nop"); }\n')
+        self.assertEqual(1, len(den_check.check_asm(self.tree)))
+
+    def test_every_qualified_spelling_outside_the_hal_is_refused(self):
+        for spelling in ("asm volatile (", "__asm__ volatile (",
+                         "asm __volatile__ (", "__asm__ __volatile__ ("):
+            self.write("bootloader/den_boot.c",
+                       'static void den_fixture(void) { %s"nop"); }\n'
+                       % spelling)
+            self.assertEqual(1, len(den_check.check_asm(self.tree)), spelling)
+
+    def test_asm_volatile_inside_the_hal_is_allowed(self):
+        self.write("shared/hal/den_barrier.c",
+                   'static void den_fixture(void) '
+                   '{ asm volatile ("" ::: "memory"); }\n')
+        self.assertEqual([], den_check.check_asm(self.tree))
+
+
 class Process(unittest.TestCase):
     """The number `make checks` reads, read from a shell and not from a function.
 
@@ -389,6 +421,20 @@ class Process(unittest.TestCase):
         self.assertIn(b"duplicates", result.stdout)
         self.assertIn(b"shared/hal/den_twin.h", result.stdout)
         self.assertIn(b"shared/services/den_twin.h", result.stdout)
+
+    def test_asm_volatile_reaches_the_gates_verdict(self):
+        # §13.4's list does not depend on a qualifier, so a `__asm__ volatile (`
+        # block outside the HAL has to be a NEW asm finding, not a quiet pass.
+        os.makedirs(os.path.join(self.tree, "bootloader"))
+        self.write("bootloader/den_boot.h", "\n")
+        self.write("bootloader/den_boot.c",
+                   '#include "den_boot.h"\n'
+                   'static void den_fixture(void) '
+                   '{ __asm__ volatile ("nop"); }\n')
+        result = self.gates(self.LAYER)
+        self.assertEqual(1, result.returncode)
+        self.assertIn(b"NEW      asm", result.stdout)
+        self.assertIn(b"bootloader/den_boot.c", result.stdout)
 
     def test_a_fixed_entry_is_green_with_a_nag_rather_than_red(self):
         ghost = self.LAYER.replace("den_client.c", "den_ghost.c")
