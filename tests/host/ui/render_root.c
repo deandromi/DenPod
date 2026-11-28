@@ -232,8 +232,8 @@ static void selected_cover(const char *dir, const char *name, uint32_t selected,
 }
 
 /* One object at a size and a place, with the list untouched. */
-static void right(const char *dir, const char *name, uint16_t size,
-                  uint16_t x, uint16_t y)
+static void right_sel(const char *dir, const char *name, uint16_t size,
+                      uint16_t x, uint16_t y, uint32_t selected)
 {
     uint32_t i;
 
@@ -241,11 +241,18 @@ static void right(const char *dir, const char *name, uint16_t size,
     header();
     for (i = 0u; i < 8u; i++)
     {
-        row((uint16_t)(TOP + (i * (uint32_t)ROW)), (uint8_t)(i == 2u),
-            (uint8_t)ROW, (uint8_t)i, COVER_NONE, NULL);
+        row((uint16_t)(TOP + (i * (uint32_t)ROW)),
+            (uint8_t)(i == selected), (uint8_t)ROW, (uint8_t)i,
+            COVER_NONE, NULL);
     }
     cover(x, y, size, COVER_MOSAIC);
     write_ppm(dir, name);
+}
+
+static void right(const char *dir, const char *name, uint16_t size,
+                  uint16_t x, uint16_t y)
+{
+    right_sel(dir, name, size, x, y, 2u);
 }
 
 /* The shelf: two 92s fill the column, 24 pixels apart. */
@@ -324,5 +331,14 @@ int main(int argc, char **argv)
     right_shelf(dir);
     right_strip(dir);
     right_caption(dir);
+
+    /* The sizes just above 128: row-centred where the row allows it, and the
+     * same sizes band-centred for the comparison. */
+    right_sel(dir, "small-132-row", 132u, 176u, 32u, 2u);
+    right_sel(dir, "small-136-row", 136u, 172u, 32u, 2u);
+    right_sel(dir, "small-144-row", 144u, 164u, 32u, 2u);
+    right_sel(dir, "small-144-band", 144u, 164u, 64u, 2u);
+    right_sel(dir, "small-144-row-podcasts", 144u, 164u, 51u, 3u);
+    right_sel(dir, "small-152-band", 152u, 156u, 60u, 2u);
     return 0;
 }
