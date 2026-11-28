@@ -11,6 +11,7 @@
 #include "den_state_log.h"
 #include "storage_test.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,8 @@
 /* a record frame is 20 header bytes plus a two-byte payload in this suite */
 #define FRAME_BYTES 22u
 #define SCRATCH 128u
-#define INDEX_BYTES 4096u
+/* 4096 bytes of arena is 341 slots, and compact rounds that to 256. */
+#define INDEX_SLOTS 341u
 
 struct seen_record {
     uint16_t type;
@@ -44,31 +46,31 @@ struct test_media {
 
 static struct test_media media;
 static struct den_state_log log;
-static uint8_t live_index[INDEX_BYTES];
+static union den_state_index_slot live_index[INDEX_SLOTS];
 static uint8_t scratch[SCRATCH];
 
-static int32_t media_read(void *context, den_offset_t offset, void *buffer,
+static int32_t media_read(void *context, uint64_t offset, void *buffer,
                           uint32_t length)
 {
     struct test_media *m = (struct test_media *)context;
 
-    if (offset > (den_offset_t)m->size)
+    if (offset > (uint64_t)m->size)
         return -1;
-    if ((den_offset_t)length > (den_offset_t)m->size - offset)
+    if ((uint64_t)length > (uint64_t)m->size - offset)
         return -1;
     memcpy(buffer, m->bytes + offset, length);
     return 0;
 }
 
-static int32_t media_write(void *context, den_offset_t offset, const void *data,
+static int32_t media_write(void *context, uint64_t offset, const void *data,
                            uint32_t length)
 {
     struct test_media *m = (struct test_media *)context;
     uint32_t take = length;
 
-    if (offset > (den_offset_t)m->size)
+    if (offset > (uint64_t)m->size)
         return -1;
-    if ((den_offset_t)length > (den_offset_t)m->size - offset)
+    if ((uint64_t)length > (uint64_t)m->size - offset)
         return -1;
     if (m->budget >= 0) {
         if ((uint64_t)m->budget < (uint64_t)take)
@@ -113,7 +115,8 @@ static int formatted_log(void)
 
     media_reset();
     CHECK(den_state_log_format(&log, &handle) == DEN_STATE_OK);
-    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_BYTES) == DEN_STATE_OK);
+    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_SLOTS) ==
+          DEN_STATE_OK);
     return 0;
 }
 
@@ -121,7 +124,8 @@ static int reopen(void)
 {
     struct den_state_media handle = media_handle();
 
-    return den_state_log_open(&log, &handle, live_index, INDEX_BYTES) == DEN_STATE_OK
+    return den_state_log_open(&log, &handle, live_index, INDEX_SLOTS) ==
+                   DEN_STATE_OK
                ? 0
                : 1;
 }
@@ -174,7 +178,7 @@ static int test_open_unformatted_is_corrupt(void)
     struct den_state_media handle = media_handle();
 
     media_reset();
-    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_BYTES) ==
+    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_SLOTS) ==
           DEN_STATE_CORRUPT);
     return 0;
 }
@@ -254,8 +258,9 @@ static int test_cut_inside_a_payload(void)
     CHECK(formatted_log() == 0);
     CHECK(den_state_log_append(&log, 1u, 1u, "a", 1u) == DEN_STATE_OK);
 
-    /* Header and two of four payload bytes reach the medium. */
-    media.budget = 20 + 2;
+    /* The clean-end write lands, the frame header lands, and two of the four
+     * payload bytes reach the medium before the cable is pulled. */
+    media.budget = 4 + 20 + 2;
     CHECK(den_state_log_append(&log, 1u, 2u, "bcde", 4u) == DEN_STATE_IO);
     media.budget = -1;
 
@@ -393,6 +398,16 @@ static int test_compact_is_idempotent(void)
     CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) == DEN_STATE_OK);
     CHECK_U64(log.bank, 0u);
     CHECK_U64(log.sequence, 2);
+
+    /*
+     * The bank the second compaction wrote into is the one that held the first
+     * compaction's records. Reopening from the medium must see the live set and
+     * not the generation that was there before: before the clean-end rule this
+     * was exactly the case that read stale frames back in.
+     */
+    CHECK(reopen() == 0);
+    CHECK_U64(log.bank, 0u);
+    CHECK_U64(log.sequence, 2);
     CHECK(check_live_set(6u) == 0);
     return 0;
 }
@@ -402,7 +417,8 @@ static int test_cut_during_compaction(void)
     CHECK(formatted_log() == 0);
     CHECK(fill_ten_keys(4u) == 0);
 
-    /* Room for the frames of one key, then the cable is pulled. */
+    /* Room for the target's opening clean end and part of one frame, then the
+     * cable is pulled. */
     media.budget = FRAME_BYTES;
     CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) == DEN_STATE_IO);
     media.budget = -1;
@@ -419,8 +435,11 @@ static int test_cut_at_the_commit(void)
     CHECK(formatted_log() == 0);
     CHECK(fill_ten_keys(3u) == 0);
 
-    /* All ten frames land, and the new bank's header is torn. */
-    media.budget = 10u * FRAME_BYTES + 4u;
+    /*
+     * Every copied frame is preceded by its four-byte clean end; all ten land,
+     * then four bytes of the new bank's header and the cable is pulled.
+     */
+    media.budget = 4u + 10u * (4u + FRAME_BYTES) + 4u;
     CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) == DEN_STATE_IO);
     media.budget = -1;
 
@@ -449,14 +468,157 @@ static int test_compact_without_an_index(void)
     media.writes = 0;
 
     log.index = NULL;
-    log.index_bytes = 0u;
+    log.index_capacity = 0u;
     CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) ==
           DEN_STATE_NO_ARENA);
     CHECK_U64(media.writes, 0);
 
     log.index = live_index;
-    log.index_bytes = INDEX_BYTES;
+    log.index_capacity = 256u; /* what open computed for 341 slots */
     CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) == DEN_STATE_OK);
+    return 0;
+}
+
+/*
+ * An index that is present but too small. The live-set pass is complete before
+ * the target bank is touched, so the refusal costs no write and the old log is
+ * still the one that reads back.
+ */
+static int test_compact_with_a_full_index_refuses(void)
+{
+    CHECK(formatted_log() == 0);
+    CHECK(den_state_log_append(&log, 1u, 1u, "a", 1u) == DEN_STATE_OK);
+    CHECK(den_state_log_append(&log, 1u, 2u, "b", 1u) == DEN_STATE_OK);
+    CHECK(den_state_log_append(&log, 1u, 3u, "c", 1u) == DEN_STATE_OK);
+
+    log.index_capacity = 2u; /* two slots, three live keys */
+    media.writes = 0;
+    CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) ==
+          DEN_STATE_NO_ARENA);
+    CHECK_U64(media.writes, 0u);
+    CHECK_U64(count_records(), 3u);
+    return 0;
+}
+
+/* ------------------------------------------------------- the clean end */
+
+/*
+ * Format is the one call allowed to destroy a bank without appending to it, and
+ * it must destroy both. A live log here has already compacted, so bank 1 holds
+ * records with valid CRCs; after a format the reopen must find none of them.
+ */
+static int test_format_over_a_live_bank_leaves_nothing(void)
+{
+    struct den_state_media handle = media_handle();
+
+    CHECK(formatted_log() == 0);
+    CHECK(fill_ten_keys(2u) == 0);
+    CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) == DEN_STATE_OK);
+    CHECK_U64(log.bank, DEN_STATE_BANK_BYTES);
+    CHECK_U64(count_records(), 10);
+
+    CHECK(den_state_log_format(&log, &handle) == DEN_STATE_OK);
+
+    CHECK(reopen() == 0);
+    CHECK_U64(log.bank, 0u);
+    CHECK_U64(log.sequence, 0u);
+    CHECK_U64(count_records(), 0u);
+    return 0;
+}
+
+/*
+ * A cut exactly between format's two header writes. Both record areas have been
+ * cleared by then, so bank 1's old header — the higher sequence, and therefore
+ * the one open chooses — still cannot produce a record. The old bank may win the
+ * header comparison; its contents may not win.
+ */
+static int test_format_cut_between_the_headers(void)
+{
+    struct den_state_media handle = media_handle();
+
+    CHECK(formatted_log() == 0);
+    CHECK(fill_ten_keys(2u) == 0);
+    CHECK(den_state_log_compact(&log, scratch, sizeof(scratch)) == DEN_STATE_OK);
+    CHECK_U64(log.bank, DEN_STATE_BANK_BYTES);
+    CHECK_U64(log.sequence, 1u);
+
+    /* Two 4-byte clean ends, a flush, then only the first bank's header. */
+    media.budget = 2u * 4u + DEN_BANK_HEADER_BYTES;
+    CHECK(den_state_log_format(&log, &handle) == DEN_STATE_IO);
+    media.budget = -1;
+    CHECK_U64(log.open, 0u);
+
+    CHECK(reopen() == 0);
+    CHECK_U64(log.bank, DEN_STATE_BANK_BYTES);
+    CHECK_U64(log.sequence, 1u);
+    CHECK_U64(count_records(), 0u);
+    return 0;
+}
+
+/* ------------------------------------------------------------ fail-closed */
+
+static int test_a_failed_open_closes_the_log(void)
+{
+    struct den_state_media handle = media_handle();
+
+    CHECK(formatted_log() == 0);
+    CHECK(den_state_log_append(&log, 1u, 1u, "a", 1u) == DEN_STATE_OK);
+
+    /* Neither header can be believed, so open refuses. */
+    memset(media.bytes, 0, DEN_BANK_HEADER_BYTES);
+    memset(media.bytes + DEN_STATE_BANK_BYTES, 0, DEN_BANK_HEADER_BYTES);
+    media.writes = 0;
+
+    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_SLOTS) ==
+          DEN_STATE_CORRUPT);
+    CHECK_U64(log.open, 0u);
+
+    /* The old handle must not still append into the medium it failed to open. */
+    CHECK(den_state_log_append(&log, 1u, 2u, "b", 1u) == DEN_STATE_PARAM);
+    CHECK_U64(media.writes, 0u);
+    return 0;
+}
+
+static int test_a_failed_format_closes_the_log(void)
+{
+    struct den_state_media handle = media_handle();
+
+    CHECK(formatted_log() == 0);
+    CHECK(den_state_log_append(&log, 1u, 1u, "a", 1u) == DEN_STATE_OK);
+
+    /* Not one byte of the clean end can be written. */
+    media.budget = 0;
+    CHECK(den_state_log_format(&log, &handle) == DEN_STATE_IO);
+    media.budget = -1;
+    CHECK_U64(log.open, 0u);
+
+    media.writes = 0;
+    CHECK(den_state_log_append(&log, 1u, 2u, "b", 1u) == DEN_STATE_PARAM);
+    CHECK_U64(media.writes, 0u);
+    return 0;
+}
+
+/* ---------------------------------------------------- the typed index arena */
+
+/*
+ * The slot is exactly the 12 bytes the frame fields need, and the union's
+ * alignment is a uint32_t's. That is what makes a word access into the table
+ * legal on ARM926; a void* API let a byte array be cast to this shape, and the
+ * fault arrived on the device rather than here.
+ */
+static int test_index_slot_layout(void)
+{
+    struct probe {
+        uint8_t before;
+        union den_state_index_slot slot;
+    };
+
+    CHECK_U64(sizeof(union den_state_index_slot), 12u);
+    CHECK_U64(offsetof(union den_state_index_slot, entry.offset), 0u);
+    CHECK_U64(offsetof(union den_state_index_slot, entry.key), 4u);
+    CHECK_U64(offsetof(union den_state_index_slot, entry.type), 8u);
+    CHECK_U64(offsetof(union den_state_index_slot, entry.used), 10u);
+    CHECK_U64(offsetof(struct probe, slot), 4u);
     return 0;
 }
 
@@ -480,6 +642,14 @@ int main(void)
         { "cut at the commit", test_cut_at_the_commit },
         { "append after compaction", test_append_after_compaction },
         { "compact without an index", test_compact_without_an_index },
+        { "compact with a full index refuses",
+          test_compact_with_a_full_index_refuses },
+        { "format over a live bank leaves nothing",
+          test_format_over_a_live_bank_leaves_nothing },
+        { "format cut between the headers", test_format_cut_between_the_headers },
+        { "a failed open closes the log", test_a_failed_open_closes_the_log },
+        { "a failed format closes the log", test_a_failed_format_closes_the_log },
+        { "the index slot is 12 aligned bytes", test_index_slot_layout },
     };
     int result;
 

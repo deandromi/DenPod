@@ -14,8 +14,9 @@
 
 # The lane owns two directories (AGENTS.md §3.1): storage/, and state/, which
 # holds §9.5's log and its CRC — one module, one implementation, homed there by
-# the merge of 2026-11-27. The log's header includes den_block.h for
-# den_offset_t, so both directories stay on every include path below.
+# the merge of 2026-11-27. The log states its own 64-bit offsets and includes no
+# other module's header, so the state suite no longer drags storage/ in; the
+# other suites still need it.
 STORAGE_DIR = shared/services/storage
 STATE_DIR = shared/services/state
 INDEX_DIR = shared/formats/index
@@ -73,9 +74,17 @@ storage-images: $(STORAGE_IMAGE_STAMP)
 # The HFS+ suite keeps its own Makefile: it owns its sources, its fixture
 # argument and its read-only proof. This fragment only puts it in the aggregate,
 # which is what §3.1.1 asks for and what the root build was missing.
+#
+# The lane's warning set is passed explicitly. When this target was written the
+# sub-make built the same sources without -Wundef, -Wpointer-arith and -fwrapv,
+# so a tree that was green here could be red in the device build (§13.8's flags
+# are the lane's, not the file's). CFLAGS on the command line replaces the
+# sub-make's own list, so the value below carries the whole set including its
+# -Wstrict-prototypes.
 storage-hfs-test: $(STORAGE_IMAGE_STAMP)
 	$(STORAGE_LOCKED) $(MAKE) -C $(STORAGE_TESTS) \
-	  IMAGES=$(abspath $(STORAGE_IMAGES)) test
+	  IMAGES=$(abspath $(STORAGE_IMAGES)) \
+	  CFLAGS="$(STORAGE_CFLAGS) -Wstrict-prototypes" test
 
 storage-measure: $(STORAGE_MEASURES)
 	@set -e; for binary in $(STORAGE_MEASURES); do ./$$binary; done
@@ -97,8 +106,7 @@ $(STORAGE_OUT)/test_state_log: $(STORAGE_TESTS)/test_state_log.c \
                                $(STATE_DIR)/den_state_log.c \
                                $(STATE_DIR)/den_crc32c.c $(STORAGE_HEADERS) \
                                $(STATE_DIR)/den_state_log.h \
-                               $(STATE_DIR)/den_crc32c.h \
-                               $(STORAGE_DIR)/den_block.h | $(STORAGE_OUT)
+                               $(STATE_DIR)/den_crc32c.h | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
 $(STORAGE_OUT)/test_ata: $(STORAGE_TESTS)/test_ata.c \

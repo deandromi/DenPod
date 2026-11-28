@@ -263,6 +263,10 @@ int den_index_record(struct den_index *index, struct den_index_cache *cache,
     if (rc != DEN_INDEX_OK)
         return rc;
 
+    /* Everything the format does not decode is zero, not whatever the file or
+     * the caller's stack held: a field added to the struct later must not
+     * inherit a byte from a reserved position (§13.7, §14.12). */
+    clear_bytes(record, sizeof(*record));
     record->content_hash = le64(raw);
     record->path_offset = le32(raw + 8);
     record->artist_offset = le32(raw + 12);

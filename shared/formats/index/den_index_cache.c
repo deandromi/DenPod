@@ -21,8 +21,8 @@ static void copy_bytes(void *destination, const void *source, size_t length)
         to[i] = from[i];
 }
 
-int den_index_cache_init(struct den_index_cache *cache, void *pages,
-                         void *tags, unsigned int slots)
+int den_index_cache_init(struct den_index_cache *cache, uint8_t *pages,
+                         uint32_t *tags, unsigned int slots)
 {
     if (cache == NULL || pages == NULL || tags == NULL || slots == 0)
         return DEN_INDEX_ERR_ARGUMENT;
@@ -45,9 +45,9 @@ void den_index_cache_clear(struct den_index_cache *cache)
         return;
     for (unsigned int slot = 0; slot < cache->slots; ++slot)
         cache->tags[slot] = DEN_INDEX_TAG_EMPTY;
-    cache->hits = 0;
-    cache->misses = 0;
-    cache->bytes = 0;
+    /* The counters are the record of what happened, not of what is cached:
+     * clearing pages does not un-read them. §14.10's numbers must survive a
+     * cache reset or a caller could erase a bad miss rate by clearing. */
 }
 
 /*

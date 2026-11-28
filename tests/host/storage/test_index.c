@@ -161,6 +161,20 @@ static int test_record_decodes_every_field(void)
     CHECK_U64(record.album_id, index_fixture_album(number));
     CHECK_U64(record.artist_id, index_fixture_artist(number));
     CHECK_U64(record.flags & DEN_INDEX_FLAG_UNSORTED, 0);
+    CHECK_U64(record.reserved, 0);
+
+    /*
+     * Byte 41 of the record is reserved. The fixture leaves it zero, so write a
+     * value the reader must not copy: a reader that filled its struct from the
+     * file would return 0xa5 here, and a later field added to the struct would
+     * inherit whatever the format had in that position. The reader zeroes what
+     * it does not decode.
+     */
+    fixture.bytes[reader.header.records_offset +
+                  (size_t)number * DEN_INDEX_RECORD_BYTES + 41u] = 0xa5u;
+    memset(&record, 0xa5, sizeof(record));
+    CHECK(den_index_record(&reader, &cache, number, &record) == DEN_INDEX_OK);
+    CHECK_U64(record.reserved, 0u);
 
     /* The last records are the Unsorted bucket, and that is a flag on an
      * ordinary entry — not a record of another shape (§9.9). */
@@ -338,10 +352,28 @@ static int test_cache_on_a_sequential_pass(void)
     CHECK_U64(cache.bytes, (uint64_t)RECORDS * DEN_INDEX_RECORD_BYTES);
     CHECK(den_index_cache_miss_permille(&cache) < 100u);
 
-    /* Clearing keeps the counters honest about what happened next. */
-    den_index_cache_clear(&cache);
-    CHECK_U64(cache.hits, 0);
-    CHECK_U64(cache.misses, 0);
+    /*
+     * Clearing forgets the pages but keeps the counters: they are the record of
+     * what was read, and §14.10 wants the number that happened (§12.13's
+     * module header says so; the old code zeroed them, which made a bad miss
+     * rate disappear on the next clear).
+     */
+    {
+        const uint64_t hits_before = cache.hits;
+        const uint64_t misses_before = cache.misses;
+        const uint64_t bytes_before = cache.bytes;
+        struct den_index_record record;
+
+        den_index_cache_clear(&cache);
+        CHECK_U64(cache.hits, hits_before);
+        CHECK_U64(cache.misses, misses_before);
+        CHECK_U64(cache.bytes, bytes_before);
+
+        /* And the pages really were forgotten: record 0 is a miss again. */
+        CHECK(den_index_record(&opened, &cache, 0u, &record) == DEN_INDEX_OK);
+        CHECK_U64(cache.misses, misses_before + 1u);
+        CHECK_U64(cache.hits, hits_before);
+    }
 
     index_fixture_free(&local);
     return 0;

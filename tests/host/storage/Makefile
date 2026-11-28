@@ -12,7 +12,8 @@
 
 CC ?= cc
 CFLAGS ?= -O2 -g
-CFLAGS += -std=c99 -Wall -Wextra -Werror -Wconversion -Wshadow -Wstrict-prototypes
+CFLAGS += -std=c99 -Wall -Wextra -Werror -Wconversion -Wshadow -Wstrict-prototypes \
+          -Wundef -Wpointer-arith -fwrapv
 CPPFLAGS += -I../../../shared/formats/hfsplus -I../../../shared/services/storage
 
 HFS = ../../../shared/formats/hfsplus

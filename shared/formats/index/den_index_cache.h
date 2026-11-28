@@ -13,6 +13,12 @@
  * The cache owns no memory. The slot bytes and the tags are two buffers the
  * caller passes in at init, which is §12.10's no-heap rule arriving here as an
  * argument list.
+ *
+ * Both are typed: `pages` is bytes because a page is copied byte by byte, and
+ * `tags` is uint32_t because a tag is compared and stored as a word. The old
+ * void* arguments let a caller hand over a byte array that the cache then read
+ * as a uint32_t, which is an unaligned word access on ARM926 — the fault
+ * §12.15's typed boundaries exist to prevent.
  */
 #ifndef DEN_INDEX_CACHE_H
 #define DEN_INDEX_CACHE_H
@@ -38,12 +44,12 @@ struct den_index_cache {
 };
 
 /*
- * `pages` holds slots * 4096 bytes and `tags` holds slots uint32_t. Both are
- * borrowed for the life of the cache. Returns DEN_INDEX_ERR_ARGUMENT when the
- * two cannot be used together or `slots` is zero.
+ * `pages` holds slots * 4096 bytes and `tags` holds slots uint32_t, each
+ * 4-byte aligned. Both are borrowed for the life of the cache. Returns
+ * DEN_INDEX_ERR_ARGUMENT when either is missing or `slots` is zero.
  */
-int den_index_cache_init(struct den_index_cache *cache, void *pages,
-                         void *tags, unsigned int slots);
+int den_index_cache_init(struct den_index_cache *cache, uint8_t *pages,
+                         uint32_t *tags, unsigned int slots);
 
 /* Forget every page, keeping the counters. */
 void den_index_cache_clear(struct den_index_cache *cache);

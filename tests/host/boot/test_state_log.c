@@ -35,7 +35,6 @@
 #define SEEN_MAX 64u
 #define PAYLOAD_MAX 8u
 #define SCRATCH_BYTES 128u
-#define INDEX_BYTES 4096u
 
 struct ram_medium {
     uint8_t *bytes;
@@ -61,25 +60,24 @@ struct seen {
 
 static struct ram_medium ram;
 static struct den_state_log log;
-static uint8_t live_index[INDEX_BYTES];
 static uint8_t scratch[SCRATCH_BYTES];
 
-static int32_t ram_read(void *context, den_offset_t offset, void *buffer,
+static int32_t ram_read(void *context, uint64_t offset, void *buffer,
                         uint32_t length)
 {
     struct ram_medium *m = (struct ram_medium *)context;
 
     if (m->fail_reads)
         return -1;
-    if (offset > (den_offset_t)m->size)
+    if (offset > (uint64_t)m->size)
         return -1;
-    if ((den_offset_t)length > (den_offset_t)m->size - offset)
+    if ((uint64_t)length > (uint64_t)m->size - offset)
         return -1;
     memcpy(buffer, m->bytes + offset, length);
     return 0;
 }
 
-static int32_t ram_write(void *context, den_offset_t offset, const void *data,
+static int32_t ram_write(void *context, uint64_t offset, const void *data,
                          uint32_t length)
 {
     struct ram_medium *m = (struct ram_medium *)context;
@@ -87,9 +85,9 @@ static int32_t ram_write(void *context, den_offset_t offset, const void *data,
 
     if (m->fail_writes)
         return -1;
-    if (offset > (den_offset_t)m->size)
+    if (offset > (uint64_t)m->size)
         return -1;
-    if ((den_offset_t)length > (den_offset_t)m->size - offset)
+    if ((uint64_t)length > (uint64_t)m->size - offset)
         return -1;
     if (m->budget >= 0) {
         if ((uint64_t)m->budget < (uint64_t)take)
@@ -136,7 +134,7 @@ static int formatted_log(void)
 
     ram_reset();
     CHECK(den_state_log_format(&log, &handle) == DEN_STATE_OK);
-    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_BYTES) ==
+    CHECK(den_state_log_open(&log, &handle, NULL, 0u) ==
           DEN_STATE_OK);
     CHECK_EQ(log.used, DEN_STATE_HEADER_BYTES);
     return 0;
@@ -147,7 +145,7 @@ static int reopen(void)
 {
     struct den_state_media handle = media_handle();
 
-    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_BYTES) ==
+    CHECK(den_state_log_open(&log, &handle, NULL, 0u) ==
           DEN_STATE_OK);
     return 0;
 }
@@ -373,7 +371,7 @@ static int case_arguments_and_limits(void)
     /* A partition that was never formatted is corrupt, not silently
      * formatted where a caller might not have meant to. */
     ram_reset();
-    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_BYTES) ==
+    CHECK(den_state_log_open(&log, &handle, NULL, 0u) ==
           DEN_STATE_CORRUPT);
 
     CHECK(den_state_log_format(NULL, &handle) == DEN_STATE_PARAM);
@@ -416,7 +414,7 @@ static int case_medium_failure(void)
 
     /* A read that reports an error is reported, not smoothed over. */
     ram.fail_reads = 1;
-    CHECK(den_state_log_open(&log, &handle, live_index, INDEX_BYTES) ==
+    CHECK(den_state_log_open(&log, &handle, NULL, 0u) ==
           DEN_STATE_IO);
     ram.fail_reads = 0;
     return 0;

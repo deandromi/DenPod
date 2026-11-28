@@ -123,6 +123,10 @@ int index_fixture_build(struct index_fixture *fixture, uint32_t records,
         free(orders);
         return -1;
     }
+    /* A fixture with padding bytes from malloc would make every byte of the
+     * file depend on the run, so a malformed-header case could be "found" on
+     * one machine and not another. Every byte is written or zero. */
+    memset(record_bytes, 0, (size_t)records * DEN_INDEX_RECORD_BYTES);
 
     /* Records and their strings. */
     for (uint32_t i = 0; i < records; ++i) {
