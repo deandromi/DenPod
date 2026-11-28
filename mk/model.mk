@@ -26,10 +26,31 @@
 #                        and then refuses the object if it carries a
 #                        floating-point or divide helper.
 #
-# The flags are §13.8's set. The host build drops the ones that describe the
-# target rather than the language (-ffreestanding, -nostdinc, the ARM
-# selection); nothing is dropped from the warnings, and there is no
-# -Wno-conversion anywhere (§13.8 names that exemption as the trap).
+# The flags are §13.8's set, read from the root rather than restated here, and
+# the host build drops the ones that describe the target rather than the
+# language (-ffreestanding, -nostdinc, the ARM selection); nothing is dropped
+# from the warnings, and there is no -Wno-conversion anywhere (§13.8 names that
+# exemption as the trap).
+
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# The device flags, the pin and the forbidden-helper pattern are the build's,
+# not this lane's: they are defined once in the root Makefile, and this fragment
+# composes its command line from them. The block below reads the root in
+# constitution-only mode — variables and the pin macro, no aggregate targets and
+# no second copy — so `make -f mk/model.mk model-checks` still works alone, which
+# §3.1.1 requires while a root target is being repaired.
+#
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# this file through its own mk/*.mk wildcard, and .DEFAULT_GOAL is set after it,
+# because the root's stamp rule would otherwise be the goal. DEN_ROOT is the
+# root's marker: testing it and not DEN_PIN keeps a command-line DEN_PIN= from
+# looking like the root's presence.
+MODEL_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(MODEL_ROOT)/Makefile
+.DEFAULT_GOAL := model
+endif
 
 MODEL_DIR    := shared/model
 MODEL_TESTS  := tests/host/model
@@ -79,12 +100,14 @@ model-all: model-checks model-test
 model: model-all
 
 # --- the host suite -------------------------------------------------------
-# -Wno-unused-function is for tests/host/den_test.h, whose static string helper
-# is unused by every suite that does not check a string. It is the same one
-# exemption mk/audio.mk carries, with the same reason; it applies to the
-# suite's translation unit and not to the modules.
-MODEL_HOST_CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion \
-                     -Wshadow -Wundef -Wpointer-arith \
+# The warning set is the root's $(DEN_WARN), not a second copy of §13.8's list:
+# the suite and the device build disagreeing about which warning stops a build
+# is how a suite stays green over a module the pinned compiler refuses.
+# -Wno-unused-function is the one exemption, for tests/host/den_test.h, whose
+# static string helper is unused by every suite that does not check a string. It
+# is the same one mk/audio.mk and mk/firmware.mk carry, with the same reason; it
+# applies to the suite's translation unit and not to the modules.
+MODEL_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
                      -Wno-unused-function \
                      -fwrapv -fno-strict-aliasing
 MODEL_HOST_INCLUDES := -Itests/host -I$(MODEL_DIR) -I$(MODEL_INDEX_DIR) \
@@ -126,66 +149,69 @@ $(MODEL_BUILD)/test_library_lists: $(MODEL_TESTS)/test_library_lists.c \
 	$(CC) $(MODEL_HOST_CFLAGS) $(MODEL_HOST_INCLUDES) $(filter %.c,$^) -o $@
 
 # --- the pinned compiler (§13.11), and the helpers it must not carry ------
+# Nothing here restates the pin. $(DEN_CC) is the root's compiler, $(DEN_PIN)
+# its version, $(DEN_ARCH) its flags and $(DEN_WARN)/$(DEN_CODEGEN) its fixed
+# sets, so this lane's objects and the image those objects end up in cannot be
+# pinned to two different compilers. MODEL_CC, MODEL_NM and MODEL_SIZE stay
+# named for this file's recipes; they are mappings onto the root's values, not
+# copies of them.
+#
 # -nostdinc is part of §13.8's fixed set, so the compiler's own freestanding
 # headers are added back explicitly: stdint.h is the pinned compiler's and no
 # libc of any kind is on the include path.
-MODEL_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
-MODEL_CROSS     := $(MODEL_TOOLCHAIN)/arm-elf-eabi-
-MODEL_CC        := $(MODEL_CROSS)gcc
-MODEL_NM        := $(MODEL_CROSS)nm
-MODEL_SIZE      := $(MODEL_CROSS)size
-MODEL_PINNED    := 9.5.0
+MODEL_CC   := $(DEN_CC)
+MODEL_NM   := $(DEN_TOOLCHAIN)/arm-elf-eabi-nm
+MODEL_SIZE := $(DEN_TOOLCHAIN)/arm-elf-eabi-size
 
 MODEL_GCC_INCLUDE := $(shell $(MODEL_CC) -print-file-name=include)
 
-MODEL_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
-
-MODEL_DEVICE_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
+MODEL_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                        -isystem $(MODEL_GCC_INCLUDE) \
-                       -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
-                       -Wpointer-arith \
-                       -ffunction-sections -fdata-sections -fno-common \
-                       -fno-stack-protector -fno-unwind-tables \
-                       -fno-asynchronous-unwind-tables \
-                       -fwrapv -fno-strict-aliasing \
-                       $(MODEL_ARCH) -I$(MODEL_DIR) -I$(MODEL_INDEX_DIR)
+                       $(DEN_WARN) \
+                       $(DEN_ARCH) \
+                       -I$(MODEL_DIR) -I$(MODEL_INDEX_DIR)
 
 MODEL_OBJS := $(patsubst %,$(MODEL_BUILD)/obj/%.o,$(MODEL_UNITS))
 
-# The helpers that must not appear in a model object.
-#
-#   f*, d*, sf, df   floating point of any width, and its conversions. §11.4
-#                    and §13.9's "no soft-float helpers in the map" are the
-#                    same rule seen from two directions: the model holds
-#                    counts, ordinals and milliseconds, and none of them has
-#                    a fractional part anyone asked for.
-#   idiv, ldiv, uidiv, uldiv, and the mod pairs
-#                    a divide. §1.2: this core has no divide instruction, so
-#                    each one is a library call — in a row shift it would sit
-#                    inside every reorder, which is exactly where
-#                    mk/audio.mk's sample-loop refusal points. The modules
-#                    carry no `%` and no `/`, and this check is what keeps
-#                    a future edit from adding one unnoticed.
-
-# One line, because make passes it to grep -E verbatim and a backslash-newline
-# inside a pattern is a pattern nobody can read.
-MODEL_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3
+# The helpers that must not appear in a model object: floating point of any
+# width and its conversions (§11.4), a divide and its modulo pairs (§1.2: this
+# core has no divide instruction, so each one is a library call — in a row shift
+# it would sit inside every reorder, which is exactly where mk/audio.mk's
+# sample-loop refusal points). The pattern is the root's $(DEN_FORBIDDEN), not a
+# copy: it is the union of the family this lane used to carry and
+# den_check.py's curated set, and the lane's own copy was missing the
+# i2d/ui2d/ul2f/ul2d conversions, __divsi3's family and the neg/cmp helpers — so
+# adopting the root's refuses objects the lane's check used to pass; __aeabi_i2d
+# is one of them, and a planted object that carries it is refused here and was
+# not before. It has to be single-quoted in the recipe: the | is a shell pipe
+# before grep ever sees it. __aeabi_lmul is allowed on purpose — it is what a
+# 64-bit multiply becomes if the compiler declines to inline it, and it is
+# neither a float nor a divide. The modules carry no `%` and no `/`, and this
+# check is what keeps a future edit from adding one unnoticed.
 
 model-checks: $(MODEL_OBJS)
 	@echo "model: pinned compiler identity"
-	@$(MODEL_CC) --version | sed -n 1p | grep -q '$(MODEL_PINNED)' || \
-	  { echo "model: compiler is not pinned $(MODEL_PINNED) (§13.11)"; exit 1; }
+	@$(MODEL_CC) --version | sed -n 1p | grep -q '$(DEN_PIN)' || \
+	  { echo "model: compiler is not pinned $(DEN_PIN) (§13.11)"; exit 1; }
 	@echo "model: symbols that must not be in a model object"
 	@set -e; for object in $(MODEL_OBJS); do \
-	  if $(MODEL_NM) -u "$$object" | grep -Eq '$(MODEL_FORBIDDEN)'; then \
+	  if $(MODEL_NM) -u "$$object" | grep -Eq '$(DEN_FORBIDDEN)'; then \
 	    echo "model: $$object carries a floating-point or divide helper:"; \
-	    $(MODEL_NM) -u "$$object" | grep -E '$(MODEL_FORBIDDEN)'; \
+	    $(MODEL_NM) -u "$$object" | grep -E '$(DEN_FORBIDDEN)'; \
 	    exit 1; \
 	  fi; \
 	  echo "  ok $$(basename $$object)"; \
 	done
 
-$(MODEL_BUILD)/obj/%.o: $(MODEL_DIR)/%.c $(MODEL_HEADS) $(MODEL_INDEX_HEADS)
+# The identity is recorded once, in the root's shared stamp, and every object
+# depends on it: a local compiler cannot quietly produce objects nobody else can
+# reproduce, and it refuses before the first object rather than when model-checks
+# finally looks (§13.11). The recipe is den-require-pinned in the root Makefile.
+# The identity echo in model-checks above is the backstop for a stamp that
+# already exists — the stamp is rebuilt when the pin or the Makefile changes, and
+# reported rather than hidden when it is not.
+$(MODEL_BUILD)/obj/%.o: $(MODEL_DIR)/%.c $(MODEL_HEADS) $(MODEL_INDEX_HEADS) \
+                        $(DEN_PIN_STAMP)
 	@mkdir -p $(MODEL_BUILD)/obj
 	$(MODEL_CC) $(MODEL_DEVICE_CFLAGS) -c $< -o $@
 
