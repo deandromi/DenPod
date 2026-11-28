@@ -336,7 +336,7 @@ Stop and report; do not try one more write:
 
 ## 8. Status today
 
-`DenPod.md` revision 42: §0–§16 written and settled, §17 and both appendices
+`DenPod.md` revision 43: §0–§16 written and settled, §17 and both appendices
 rejected, §3 open with three questions (§3.9).
 
 **Code exists.** Every lane is merged, the review waves of 2026-11-28 have
