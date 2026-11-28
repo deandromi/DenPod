@@ -9,16 +9,23 @@ static uint32_t other_slot(uint32_t slot)
 
 /* Decides about one slot without touching the other, and records the attempt.
  *
- * `*usable` is set when the slot may be launched. `*persisted` says whether the
- * decision reached the disk, which is what decides whether a `trying` slot may be
- * launched at all. */
-static den_refusal consider(const den_sector_io *io, den_boot_state *state, uint32_t slot,
-                        int *usable, int *persisted)
+ * `*usable` is set when the slot may be launched. The status is switched on as the
+ * enumeration it is, converted at this boundary: that is what keeps -Wswitch able
+ * to refuse a new state this module forgot to handle. */
+static den_refusal consider(const den_sector_io *io, den_boot_state *state,
+                            den_boot_state_cache *cache, uint32_t slot, int *usable)
 {
-    uint16_t status = state->slot_state[slot];
+    uint16_t raw = state->slot_state[slot];
+    den_slot_state status;
+    den_boot_state next;
+    den_refusal err;
 
     *usable = 0;
-    *persisted = 1;
+    if (raw > (uint16_t)DEN_SLOT_FAILED) {
+        /* Readable but not one of §10.5's four: refuse rather than guess. */
+        return DEN_REFUSE_STATE;
+    }
+    status = (den_slot_state)raw;
 
     switch (status) {
     case DEN_SLOT_GOOD:
@@ -26,55 +33,56 @@ static den_refusal consider(const den_sector_io *io, den_boot_state *state, uint
         return DEN_REFUSE_NONE;
 
     case DEN_SLOT_TRYING:
-        if (state->attempts[slot] >= (uint16_t)DEN_BOOTSTATE_TRIES) {
+        if (state->attempts[slot] >= (uint16_t)DEN_BOOT_ATTEMPTS_MAX) {
             /* Three starts, no promotion. This is the fallback of §10.5. */
-            den_refusal err = den_bootstate_mark_failed(io, state, slot);
-            *persisted = (err == DEN_REFUSE_NONE) ? 1 : 0;
-            return err;
+            return den_bootstate_mark_failed(io, state, cache, slot);
         }
-        state->attempts[slot] = (uint16_t)(state->attempts[slot] + 1u);
+        next = *state;
+        next.attempts[slot] = (uint16_t)(next.attempts[slot] + 1u);
+        err = den_state_write(io, &next, state, cache);
+        if (err != DEN_REFUSE_NONE) {
+            /* The attempt could not be recorded, so it will not be remembered
+             * either. Launching anyway is how an image gets unlimited tries. */
+            return DEN_REFUSE_STATE;
+        }
         *usable = 1;
-        {
-            den_refusal err = den_state_write(io, state);
-            if (err != DEN_REFUSE_NONE) {
-                /* The attempt could not be recorded, so it will not be remembered
-                 * either. Launching anyway is how an image gets unlimited tries. */
-                *usable = 0;
-                *persisted = 0;
-                return DEN_REFUSE_STATE;
-            }
-        }
         return DEN_REFUSE_NONE;
 
     case DEN_SLOT_FAILED:
     case DEN_SLOT_EMPTY:
-    default:
         return DEN_REFUSE_NONE;
     }
+
+    /* Every enumeration value is above; this is the line the compiler needs when a
+     * new one is added without a case here. */
+    return DEN_REFUSE_STATE;
 }
 
-den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state, den_boot_choice *out)
+den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
+                                 den_boot_state_cache *cache, den_boot_choice *out)
 {
     uint32_t first;
     uint32_t second;
     den_refusal err;
     int usable = 0;
-    int persisted = 0;
     den_refusal avoided = DEN_REFUSE_NONE;
 
-    if ((state == 0) || (out == 0)) {
+    if ((state == 0) || (cache == 0) || (out == 0)) {
         return DEN_REFUSE_ARGUMENT;
     }
-    if (state->loaded == 0u) {
+    if (cache->loaded == 0u) {
         /* Nothing has ever been written here. §10.10: the bootloader does not invent
          * an image, and it does not know whether there is music. */
         return DEN_REFUSE_NO_IMAGE;
+    }
+    if (state->active_slot > 1u) {
+        return DEN_REFUSE_STATE;
     }
 
     first = state->active_slot;
     second = other_slot(first);
 
-    err = consider(io, state, first, &usable, &persisted);
+    err = consider(io, state, cache, first, &usable);
     if (usable != 0) {
         /* The preferred slot may be tried. The other one only matters if this fails
          * later, so record why it was not chosen in the meantime. */
@@ -88,16 +96,17 @@ den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
         avoided = DEN_REFUSE_NO_IMAGE;
     }
 
-    err = consider(io, state, second, &usable, &persisted);
+    err = consider(io, state, cache, second, &usable);
     if (usable != 0) {
         /* Take over: the next boot must not start by trying the slot that just
          * failed, or the fallback is only as good as the counter. */
-        state->active_slot = second;
-        {
-            den_refusal write_err = den_state_write(io, state);
-            if (write_err != DEN_REFUSE_NONE) {
-                return DEN_REFUSE_STATE;
-            }
+        den_boot_state next = *state;
+        den_refusal write_err;
+
+        next.active_slot = second;
+        write_err = den_state_write(io, &next, state, cache);
+        if (write_err != DEN_REFUSE_NONE) {
+            return DEN_REFUSE_STATE;
         }
         out->slot = second;
         out->avoided = (avoided != DEN_REFUSE_NONE) ? avoided : DEN_REFUSE_NO_IMAGE;
@@ -111,12 +120,15 @@ den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
     return (avoided != DEN_REFUSE_NONE) ? avoided : DEN_REFUSE_NO_IMAGE;
 }
 
-den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state, uint32_t slot)
+den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state,
+                                  den_boot_state_cache *cache, uint32_t slot)
 {
-    if ((state == 0) || (slot > 1u)) {
+    den_boot_state next;
+
+    if ((state == 0) || (cache == 0) || (slot > 1u)) {
         return DEN_REFUSE_ARGUMENT;
     }
-    if (state->loaded == 0u) {
+    if (cache->loaded == 0u) {
         return DEN_REFUSE_STATE;
     }
     if (state->active_slot != slot) {
@@ -128,21 +140,26 @@ den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state
         return DEN_REFUSE_NONE;              /* already proven; nothing to write */
     }
 
-    state->slot_state[slot] = (uint16_t)DEN_SLOT_GOOD;
-    state->attempts[slot] = 0u;
-    state->last_reason = 0u;
-    return den_state_write(io, state);
+    next = *state;
+    next.slot_state[slot] = (uint16_t)DEN_SLOT_GOOD;
+    next.attempts[slot] = 0u;
+    next.last_reason = 0u;
+    return den_state_write(io, &next, state, cache);
 }
 
-den_refusal den_bootstate_mark_failed(const den_sector_io *io, den_boot_state *state, uint32_t slot)
+den_refusal den_bootstate_mark_failed(const den_sector_io *io, den_boot_state *state,
+                                      den_boot_state_cache *cache, uint32_t slot)
 {
-    if ((state == 0) || (slot > 1u)) {
+    den_boot_state next;
+
+    if ((state == 0) || (cache == 0) || (slot > 1u)) {
         return DEN_REFUSE_ARGUMENT;
     }
-    if (state->loaded == 0u) {
+    if (cache->loaded == 0u) {
         return DEN_REFUSE_STATE;
     }
-    state->slot_state[slot] = (uint16_t)DEN_SLOT_FAILED;
-    state->last_reason = (uint32_t)DEN_REFUSE_NO_IMAGE;
-    return den_state_write(io, state);
+    next = *state;
+    next.slot_state[slot] = (uint16_t)DEN_SLOT_FAILED;
+    next.last_reason = (uint32_t)DEN_REFUSE_NO_IMAGE;
+    return den_state_write(io, &next, state, cache);
 }

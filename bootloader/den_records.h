@@ -96,16 +96,83 @@ typedef struct den_manifest {
     uint32_t crc32c;
 } den_manifest;
 
-/* The boot state, one copy of it. §14.8 case 2 is why there are two copies. */
+/* The most starts an unproven image may record before §10.5 marks it failed. This
+ * is the range of `attempts[]`: state_is_coherent refuses a larger value, because
+ * a fourth start means the counter was not written by this code. */
+#define DEN_BOOT_ATTEMPTS_MAX 3u
+
+/* The boot state, one copy of it. §14.8 case 2 is why there are two copies.
+ *
+ * This is the *persisted* value and nothing else. Which sector it came from, and
+ * whether one was found at all, are properties of a read rather than of the state,
+ * and they live in den_boot_state_cache below. Mixing the two is how a failed
+ * write leaves memory claiming a state the disk does not hold. */
 typedef struct den_boot_state {
     uint32_t generation;         /* monotonic; the newest valid copy wins */
     uint32_t active_slot;
     uint16_t slot_state[2];
-    uint16_t attempts[2];        /* starts since the last promotion */
+    uint16_t attempts[2];        /* starts since the last promotion, <= DEN_BOOT_ATTEMPTS_MAX */
     uint32_t last_reason;        /* den_refusal of the last refusal, 0 when none */
-    uint8_t  copy;               /* which sector this copy came from or goes to */
-    uint8_t  loaded;             /* 0 when nothing valid was found */
 } den_boot_state;
+
+/* Where the in-memory copy of the state lives, and whether there is one. The writer
+ * commits this only after a write has landed and read back, so it can never point
+ * at a sector that does not hold the state it names. */
+typedef struct den_boot_state_cache {
+    uint8_t copy;                /* the sector the state came from or was written to */
+    uint8_t loaded;              /* 0 when nothing valid was found */
+} den_boot_state_cache;
+
+/* --- the wire layout ----------------------------------------------------
+ *
+ * Every record is one 512-byte sector, little-endian field by field. The offsets
+ * below are the format: the companion writes these records too (§9.1, §7.3), and
+ * it must read them here rather than re-derive them from den_records.c. Nothing
+ * in this tree reads a record by casting a struct at a buffer (§13.6).
+ *
+ *   offset  width  header          manifest         boot state
+ *   0       8      magic           magic            magic
+ *   8       2      format version  format version   format version
+ *   10      2      —               slot             —
+ *   12      4      board id        board id         generation
+ *   16      4      flags           load address     active slot
+ *   20      4      apple checksum  image length     slot states (2 x u16)
+ *   24      8      apple sector    image sector     attempts (2 x u16)
+ *   32      4      apple bytes     key id (2)       last reason
+ *   36      4      image capacity  —                —
+ *   36      32     —               image SHA-256    —
+ *   68      64     —               signature        —
+ *   508     4      CRC-32C         CRC-32C          CRC-32C
+ *
+ * The signed manifest is the block with the signature and CRC fields zero; its CRC
+ * is the block with only its own field zero. Both are "zero your own field and
+ * hash the rest", so neither is circular.
+ */
+#define DEN_RECORD_MAGIC_AT 0u
+#define DEN_RECORD_VERSION_AT 8u
+#define DEN_RECORD_CRC_AT 508u
+
+#define DEN_HEADER_BOARD_AT 12u
+#define DEN_HEADER_FLAGS_AT 16u
+#define DEN_HEADER_APPLE_CHECKSUM_AT 20u
+#define DEN_HEADER_APPLE_SECTOR_AT 24u
+#define DEN_HEADER_APPLE_BYTES_AT 32u
+#define DEN_HEADER_CAPACITY_AT 36u
+
+#define DEN_MANIFEST_SLOT_AT 10u
+#define DEN_MANIFEST_BOARD_AT 12u
+#define DEN_MANIFEST_LOAD_AT 16u
+#define DEN_MANIFEST_LENGTH_AT 20u
+#define DEN_MANIFEST_IMAGE_SECTOR_AT 24u
+#define DEN_MANIFEST_KEY_ID_AT 32u
+#define DEN_MANIFEST_SHA256_AT 36u
+#define DEN_MANIFEST_SIGNATURE_AT 68u
+
+#define DEN_STATE_GENERATION_AT 12u
+#define DEN_STATE_ACTIVE_AT 16u
+#define DEN_STATE_SLOT_STATE_AT 20u
+#define DEN_STATE_ATTEMPTS_AT 24u
+#define DEN_STATE_REASON_AT 28u
 
 /* --- header ------------------------------------------------------------- */
 
@@ -126,8 +193,26 @@ void den_manifest_signing_bytes(const den_manifest *manifest, uint8_t out[DEN_SE
 
 /* --- boot state copies -------------------------------------------------- */
 
-den_refusal den_state_read(const struct den_sector_io *io, den_boot_state *out);
-den_refusal den_state_write(const struct den_sector_io *io, den_boot_state *state);
+/* Reads the newest valid copy into `out` and names it in `cache`. When neither copy
+ * is readable, `out` is the empty state and `cache->loaded` is 0; that is not an
+ * error, because §10.10 refuses an invented image later rather than inventing one
+ * here. An incoherent copy is DEN_REFUSE_STATE, with `cache->loaded` 0. */
+den_refusal den_state_read(const struct den_sector_io *io, den_boot_state *out,
+                           den_boot_state_cache *cache);
+
+/* Writes `next` as the new state, alternating the copy so a cut cannot destroy the
+ * newest good record. Only after the write lands and reads back does the writer
+ * commit: `*state` becomes `next` with the generation advanced, and `*cache` names
+ * the sector that now holds it. On any refusal neither changes, so a transient
+ * failure leaves memory describing exactly what the disk holds.
+ *
+ * `next->generation` is ignored: the writer owns the counter and advances
+ * `state->generation` by one, which is why `state` and `cache` travel together and
+ * come from one den_state_read. */
+den_refusal den_state_write(const struct den_sector_io *io,
+                            const den_boot_state *next,
+                            den_boot_state *state,
+                            den_boot_state_cache *cache);
 
 /* --- helpers ------------------------------------------------------------ */
 

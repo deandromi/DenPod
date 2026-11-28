@@ -45,8 +45,9 @@ void den_boot_info_build(den_boot_info *info, uint32_t board_id, uint32_t slot,
                          const uint8_t image_sha256[32], uint16_t key_id,
                          uint8_t verified, uint32_t state_generation, uint32_t last_reason);
 
-/* Writes the wire form. Returns DEN_REFUSE_SIZE if the block is the wrong size, which is
- * the compiler saying something about the struct. */
+/* Writes the wire form: 128 bytes of little-endian fields with their CRC. Returns
+ * DEN_REFUSE_ARGUMENT only when a pointer is missing; the block's size is the type,
+ * so there is no size for the caller to get wrong. */
 den_refusal den_boot_info_encode(const den_boot_info *info, uint8_t block[DEN_BOOT_INFO_BYTES]);
 
 /* Reads the wire form and refuses a page this build did not write: wrong magic,

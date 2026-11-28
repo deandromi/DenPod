@@ -15,12 +15,17 @@
  *   cut <n>                      power goes after n completed writes
  *   uncut
  *   ioerr <code>                 force a transport error on every write
+ *   iofail <count> <code>        force `count` write errors, then the transport heals
  *   decide                       one boot: select, verify, hand off
  *   verify <slot>                §10.3 over one slot, without selecting
  *   promote <slot>               the firmware's self-test passed
  *   fail <slot>                  mark a slot failed directly
+ *   reload                       forget everything but the medium (a power-on)
  *   state                        what the boot state reads back as
+ *   put <sector> <hex>           one sector, written by the suite
+ *   get <sector>                 one sector, hex
  *   info                         the boot-info page, hex, if a decide succeeded
+ *   infocheck <hex>              the firmware's side of the handoff
  *   writes                       how many writes the disk has taken
  *   quit
  */
@@ -41,13 +46,14 @@
 static uint8_t *g_bytes;
 static den_fake_disk g_disk;
 static den_boot_state g_state;
+static den_boot_state_cache g_cache;
 static den_boot_decision g_decision;
 static den_verify_context g_context;
 
 static void show_state(void)
 {
     printf("state loaded=%u gen=%u active=%u s0=%u a0=%u s1=%u a1=%u reason=%u\n",
-           (unsigned)g_state.loaded,
+           (unsigned)g_cache.loaded,
            (unsigned)g_state.generation,
            (unsigned)g_state.active_slot,
            (unsigned)g_state.slot_state[0],
@@ -96,6 +102,7 @@ int main(void)
     g_context.window.load_min = 0u;
     g_context.window.load_max = 0xFFFFFFFFu;
     memset(&g_state, 0, sizeof g_state);
+    memset(&g_cache, 0, sizeof g_cache);
     memset(&g_decision, 0, sizeof g_decision);
 
     while (fgets(line, sizeof line, stdin) != NULL) {
@@ -151,12 +158,20 @@ int main(void)
         } else if (strcmp(word, "ioerr") == 0) {
             unsigned code = 0u;
             if (sscanf(line, "%31s %u", word, &code) == 2) {
-                g_disk.forced_error = (den_refusal)code;
+                den_fake_disk_fail_writes(&g_disk, 0xFFFFFFFFu, (den_refusal)code);
                 printf("ioerr %u\n", code);
+            }
+        } else if (strcmp(word, "iofail") == 0) {
+            unsigned count = 0u;
+            unsigned code = 0u;
+            if (sscanf(line, "%31s %u %u", word, &count, &code) == 3) {
+                den_fake_disk_fail_writes(&g_disk, count, (den_refusal)code);
+                printf("iofail %u %u\n", count, code);
             }
         } else if (strcmp(word, "reload") == 0) {
             /* A fresh power-on: nothing is remembered but what is on the disk. */
             memset(&g_state, 0, sizeof g_state);
+            memset(&g_cache, 0, sizeof g_cache);
             printf("reload ok\n");
         } else if (strcmp(word, "put") == 0) {
             /* put <sector> <1024 hex chars>: one sector, written by the suite rather
@@ -197,11 +212,11 @@ int main(void)
             }
         } else if (strcmp(word, "decide") == 0) {
             den_refusal err;
-            err = den_state_read(&g_disk.io, &g_state);
+            err = den_state_read(&g_disk.io, &g_state, &g_cache);
             if (err != DEN_REFUSE_NONE) {
                 printf("decide %d state-unreadable\n", (int)err);
             } else {
-                err = den_boot_decide(&g_disk.io, &g_context, &g_state, &g_decision);
+                err = den_boot_decide(&g_disk.io, &g_context, &g_state, &g_cache, &g_decision);
                 printf("decide %d %u\n", (int)err, (unsigned)g_decision.slot);
             }
         } else if (strcmp(word, "verify") == 0) {
@@ -214,18 +229,18 @@ int main(void)
         } else if (strcmp(word, "promote") == 0) {
             unsigned slot = 0u;
             if (sscanf(line, "%31s %u", word, &slot) == 2) {
-                printf("promote %d\n", (int)den_bootstate_promote(&g_disk.io, &g_state, slot));
+                printf("promote %d\n", (int)den_bootstate_promote(&g_disk.io, &g_state, &g_cache, slot));
             }
         } else if (strcmp(word, "fail") == 0) {
             unsigned slot = 0u;
             if (sscanf(line, "%31s %u", word, &slot) == 2) {
-                printf("fail %d\n", (int)den_bootstate_mark_failed(&g_disk.io, &g_state, slot));
+                printf("fail %d\n", (int)den_bootstate_mark_failed(&g_disk.io, &g_state, &g_cache, slot));
             }
         } else if (strcmp(word, "state") == 0) {
             /* Read it back from the disk, so a suite is asking what the device
              * would find on its next power-on rather than what this process
              * happens to remember. */
-            den_refusal read_err = den_state_read(&g_disk.io, &g_state);
+            den_refusal read_err = den_state_read(&g_disk.io, &g_state, &g_cache);
             if (read_err != DEN_REFUSE_NONE) {
                 printf("state read=%d\n", (int)read_err);
             } else {

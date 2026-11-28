@@ -10,17 +10,20 @@
  * bootloader accepts. That is exactly what a development key is for: it makes the
  * suites able to build manifests that are correctly signed for the wrong board, the
  * wrong length and the wrong everything else, which is the only way to test those
- * refusals. The seed lives in `tests/host/dev_key.py`, so the property is stated
- * rather than hidden.
+ * refusals. The seed lives in `tests/host/boot/bootimage.py`, so the property is
+ * stated rather than hidden.
  *
  * §10.4's promise — that only our firmware loads — is a promise about the *release*
  * key. Before the first device run:
  *
  *   1. generate the real keypair with the companion's key tool, offline;
  *   2. put the public half here with a key id derived from it;
- *   3. delete `tests/host/dev_key.py` and the vectors derived from it;
- *   4. `make check-key DEN_RELEASE=1` (in bootloader/Makefile) fails while the
- *      development key is still compiled in, so step 2 cannot be forgotten quietly.
+ *   3. delete the development seed from `tests/host/boot/bootimage.py` and the
+ *      vectors derived from it;
+ *   4. `make check-key DEN_RELEASE=1` (in bootloader/Makefile) fails while these 32
+ *      bytes are still the development key. The gate compares the bytes' SHA-256
+ *      with the digest in `check_key.py`, not the key id — the id is a label, and
+ *      changing it cannot make a release build. The selftest proves both halves.
  *
  * The private half of the release key belongs to the owner and never enters this
  * repository. §9.1 says the companion writes the boot records; that is where the

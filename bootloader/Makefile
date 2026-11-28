@@ -169,12 +169,14 @@ check-size:
 
 # §10.4 and the header comment in den_boot_key.c: the development key signs for
 # anyone with this repository, so a release build must refuse to be made with it.
+# The comparison is the 32 public bytes' SHA-256, not the key id: the id is a label
+# (den_boot_key.h), and changing it must not turn a development build into a release.
+# The selftest is the §13.15 half: a gate that has never refused anything is a gate
+# in an unknown state, so it is shown refusing the development key (with its own id
+# and with a changed one) and accepting a different key.
 check-key:
-	@if [ "$(DEN_RELEASE)" = "1" ]; then \
-	  if grep -q 'DEN_BOOT_KEY_ID 0x64B1u' den_boot_key.h; then \
-	    echo "check-key: refusing a release build with the development key (§10.4)"; exit 1; fi; \
-	  echo "check-key: release key present"; \
-	else echo "check-key: development key, not a release build"; fi
+	@python3 check_key.py $(if $(filter 1,$(DEN_RELEASE)),--release,)
+	@python3 check_key.py --selftest
 
 # §13.10's number, re-measured rather than quoted.
 measure: $(BUILD)/den_ed25519.o

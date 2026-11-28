@@ -32,7 +32,12 @@ static den_refusal fake_write(den_sector_io *self, uint64_t sector, uint32_t cou
     if ((sector + count) > disk->sectors) {
         return DEN_REFUSE_IO;
     }
-    if (disk->forced_error != DEN_REFUSE_NONE) {
+    if (disk->fail_next != 0u) {
+        /* The transport refused this write and may refuse the next ones too; the
+         * medium itself is untouched, which is what a transient error is. */
+        if (disk->fail_next != 0xFFFFFFFFu) {
+            disk->fail_next -= 1u;
+        }
         return disk->forced_error;
     }
     if ((disk->cut_armed != 0u) && (disk->writes >= disk->cut_after)) {
@@ -62,6 +67,7 @@ void den_fake_disk_init(den_fake_disk *disk, uint8_t *bytes, uint32_t sectors)
     disk->writes = 0u;
     disk->cut_after = 0u;
     disk->cut_armed = 0u;
+    disk->fail_next = 0u;
     disk->forced_error = DEN_REFUSE_NONE;
 }
 
@@ -71,9 +77,16 @@ void den_fake_disk_cut_after(den_fake_disk *disk, uint32_t writes)
     disk->cut_armed = 1u;
 }
 
+void den_fake_disk_fail_writes(den_fake_disk *disk, uint32_t count, den_refusal error)
+{
+    disk->fail_next = count;
+    disk->forced_error = error;
+}
+
 void den_fake_disk_clear_cut(den_fake_disk *disk)
 {
     disk->cut_after = 0u;
     disk->cut_armed = 0u;
+    disk->fail_next = 0u;
     disk->forced_error = DEN_REFUSE_NONE;
 }

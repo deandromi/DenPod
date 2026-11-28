@@ -1,7 +1,6 @@
 /* DenPod bootloader — the program itself. See main.h. */
 #include <stdint.h>
 
-#include "den_board.h"
 #include "den_err.h"
 #include "den_mmu.h"
 #include "den_power.h"

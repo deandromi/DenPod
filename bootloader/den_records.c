@@ -86,36 +86,8 @@ static void put_magic(uint8_t *block, uint32_t at, const char *magic)
     }
 }
 
-/* Field offsets, one place. The code below and the companion that writes these
- * records have to agree on every one of them. */
-#define OFF_MAGIC 0u
-#define OFF_VERSION 8u
-#define OFF_CRC 508u
-
-/* header */
-#define HDR_BOARD 12u
-#define HDR_FLAGS 16u
-#define HDR_APPLE_CHECKSUM 20u
-#define HDR_APPLE_SECTOR 24u
-#define HDR_APPLE_BYTES 32u
-#define HDR_CAPACITY 36u
-
-/* manifest */
-#define MAN_SLOT 10u
-#define MAN_BOARD 12u
-#define MAN_LOAD 16u
-#define MAN_LENGTH 20u
-#define MAN_IMAGE_SECTOR 24u
-#define MAN_KEY_ID 32u
-#define MAN_SHA256 36u
-#define MAN_SIGNATURE 68u
-
-/* boot state copy */
-#define ST_GENERATION 12u
-#define ST_ACTIVE 16u
-#define ST_SLOT_STATE 20u
-#define ST_ATTEMPTS 24u
-#define ST_REASON 28u
+/* Field offsets live in den_records.h: the companion writes these records too and
+ * reads the same table, so a second copy here would be the drift §7.3 refuses. */
 
 /* ------------------------------------------------------------------------- */
 /* Errors on disk                                                            */
@@ -217,23 +189,23 @@ den_refusal den_header_read(const den_sector_io *io, den_boot_header *out)
     if (err != DEN_REFUSE_NONE) {
         return err;
     }
-    if (magic_is(block, OFF_MAGIC, DEN_HEADER_MAGIC) == 0) {
+    if (magic_is(block, DEN_RECORD_MAGIC_AT, DEN_HEADER_MAGIC) == 0) {
         return DEN_REFUSE_MAGIC;
     }
-    if (get_u16(block, OFF_VERSION) != DEN_RECORD_FORMAT_VERSION) {
+    if (get_u16(block, DEN_RECORD_VERSION_AT) != DEN_RECORD_FORMAT_VERSION) {
         return DEN_REFUSE_VERSION;
     }
-    if (crc_with_field_zeroed(block, OFF_CRC) != get_u32(block, OFF_CRC)) {
+    if (crc_with_field_zeroed(block, DEN_RECORD_CRC_AT) != get_u32(block, DEN_RECORD_CRC_AT)) {
         return DEN_REFUSE_RECORD_CRC;
     }
 
-    out->format_version = get_u16(block, OFF_VERSION);
-    out->board_id = get_u32(block, HDR_BOARD);
-    out->flags = get_u32(block, HDR_FLAGS);
-    out->apple_checksum = get_u32(block, HDR_APPLE_CHECKSUM);
-    out->apple_sector = get_u64(block, HDR_APPLE_SECTOR);
-    out->apple_bytes = get_u32(block, HDR_APPLE_BYTES);
-    out->image_capacity = get_u32(block, HDR_CAPACITY);
+    out->format_version = get_u16(block, DEN_RECORD_VERSION_AT);
+    out->board_id = get_u32(block, DEN_HEADER_BOARD_AT);
+    out->flags = get_u32(block, DEN_HEADER_FLAGS_AT);
+    out->apple_checksum = get_u32(block, DEN_HEADER_APPLE_CHECKSUM_AT);
+    out->apple_sector = get_u64(block, DEN_HEADER_APPLE_SECTOR_AT);
+    out->apple_bytes = get_u32(block, DEN_HEADER_APPLE_BYTES_AT);
+    out->image_capacity = get_u32(block, DEN_HEADER_CAPACITY_AT);
 
     if (out->image_capacity != DEN_IMAGE_MAX_BYTES) {
         /* A record written for a different slot size is not readable by this
@@ -252,16 +224,22 @@ den_refusal den_header_write(const den_sector_io *io, const den_boot_header *hea
     if (header == 0) {
         return DEN_REFUSE_ARGUMENT;
     }
+    if (header->image_capacity != DEN_IMAGE_MAX_BYTES) {
+        /* Read refuses a header written for a different slot size, so write refuses
+         * to produce one. A record this module would not read is not a record it
+         * writes, and the refusal has to be the same on both sides. */
+        return DEN_REFUSE_RANGE;
+    }
     zero_block(block);
-    put_magic(block, OFF_MAGIC, DEN_HEADER_MAGIC);
-    put_u16(block, OFF_VERSION, DEN_RECORD_FORMAT_VERSION);
-    put_u32(block, HDR_BOARD, header->board_id);
-    put_u32(block, HDR_FLAGS, header->flags);
-    put_u32(block, HDR_APPLE_CHECKSUM, header->apple_checksum);
-    put_u64(block, HDR_APPLE_SECTOR, header->apple_sector);
-    put_u32(block, HDR_APPLE_BYTES, header->apple_bytes);
-    put_u32(block, HDR_CAPACITY, header->image_capacity);
-    put_u32(block, OFF_CRC, crc_with_field_zeroed(block, OFF_CRC));
+    put_magic(block, DEN_RECORD_MAGIC_AT, DEN_HEADER_MAGIC);
+    put_u16(block, DEN_RECORD_VERSION_AT, DEN_RECORD_FORMAT_VERSION);
+    put_u32(block, DEN_HEADER_BOARD_AT, header->board_id);
+    put_u32(block, DEN_HEADER_FLAGS_AT, header->flags);
+    put_u32(block, DEN_HEADER_APPLE_CHECKSUM_AT, header->apple_checksum);
+    put_u64(block, DEN_HEADER_APPLE_SECTOR_AT, header->apple_sector);
+    put_u32(block, DEN_HEADER_APPLE_BYTES_AT, header->apple_bytes);
+    put_u32(block, DEN_HEADER_CAPACITY_AT, header->image_capacity);
+    put_u32(block, DEN_RECORD_CRC_AT, crc_with_field_zeroed(block, DEN_RECORD_CRC_AT));
 
     err = write_record(io, DEN_RECORDS_SECTOR + DEN_SEC_HEADER, block);
     return err;
@@ -277,22 +255,22 @@ void den_manifest_signing_bytes(const den_manifest *manifest, uint8_t out[DEN_SE
         return;
     }
     zero_block(out);
-    put_magic(out, OFF_MAGIC, DEN_MANIFEST_MAGIC);
-    put_u16(out, OFF_VERSION, DEN_RECORD_FORMAT_VERSION);
-    put_u16(out, MAN_SLOT, manifest->slot);
-    put_u32(out, MAN_BOARD, manifest->board_id);
-    put_u32(out, MAN_LOAD, manifest->load_address);
-    put_u32(out, MAN_LENGTH, manifest->image_length);
-    put_u64(out, MAN_IMAGE_SECTOR, manifest->image_sector);
-    put_u16(out, MAN_KEY_ID, manifest->key_id);
-    put_bytes(out, MAN_SHA256, manifest->image_sha256, 32u);
+    put_magic(out, DEN_RECORD_MAGIC_AT, DEN_MANIFEST_MAGIC);
+    put_u16(out, DEN_RECORD_VERSION_AT, DEN_RECORD_FORMAT_VERSION);
+    put_u16(out, DEN_MANIFEST_SLOT_AT, manifest->slot);
+    put_u32(out, DEN_MANIFEST_BOARD_AT, manifest->board_id);
+    put_u32(out, DEN_MANIFEST_LOAD_AT, manifest->load_address);
+    put_u32(out, DEN_MANIFEST_LENGTH_AT, manifest->image_length);
+    put_u64(out, DEN_MANIFEST_IMAGE_SECTOR_AT, manifest->image_sector);
+    put_u16(out, DEN_MANIFEST_KEY_ID_AT, manifest->key_id);
+    put_bytes(out, DEN_MANIFEST_SHA256_AT, manifest->image_sha256, 32u);
     /* The signature field and the CRC field are both left zero here. */
 }
 
 static void manifest_to_block(const den_manifest *manifest, uint8_t block[DEN_SECTOR_BYTES])
 {
     den_manifest_signing_bytes(manifest, block);
-    put_bytes(block, MAN_SIGNATURE, manifest->signature, 64u);
+    put_bytes(block, DEN_MANIFEST_SIGNATURE_AT, manifest->signature, 64u);
 }
 
 den_refusal den_manifest_read(const den_sector_io *io, uint32_t slot, den_manifest *out)
@@ -307,38 +285,38 @@ den_refusal den_manifest_read(const den_sector_io *io, uint32_t slot, den_manife
     if (err != DEN_REFUSE_NONE) {
         return err;
     }
-    if (magic_is(block, OFF_MAGIC, DEN_MANIFEST_MAGIC) == 0) {
+    if (magic_is(block, DEN_RECORD_MAGIC_AT, DEN_MANIFEST_MAGIC) == 0) {
         return DEN_REFUSE_MAGIC;
     }
-    if (get_u16(block, OFF_VERSION) != DEN_RECORD_FORMAT_VERSION) {
+    if (get_u16(block, DEN_RECORD_VERSION_AT) != DEN_RECORD_FORMAT_VERSION) {
         return DEN_REFUSE_VERSION;
     }
-    if (get_u16(block, MAN_SLOT) != (uint16_t)slot) {
+    if (get_u16(block, DEN_MANIFEST_SLOT_AT) != (uint16_t)slot) {
         /* A manifest that names the other slot has been copied by something that
          * did not understand it. Refuse rather than trust its image_sector. */
         return DEN_REFUSE_STATE;
     }
-    if (crc_with_field_zeroed(block, OFF_CRC) != get_u32(block, OFF_CRC)) {
+    if (crc_with_field_zeroed(block, DEN_RECORD_CRC_AT) != get_u32(block, DEN_RECORD_CRC_AT)) {
         return DEN_REFUSE_RECORD_CRC;
     }
 
-    out->format_version = get_u16(block, OFF_VERSION);
-    out->slot = get_u16(block, MAN_SLOT);
-    out->board_id = get_u32(block, MAN_BOARD);
-    out->load_address = get_u32(block, MAN_LOAD);
-    out->image_length = get_u32(block, MAN_LENGTH);
-    out->image_sector = get_u64(block, MAN_IMAGE_SECTOR);
-    out->key_id = get_u16(block, MAN_KEY_ID);
+    out->format_version = get_u16(block, DEN_RECORD_VERSION_AT);
+    out->slot = get_u16(block, DEN_MANIFEST_SLOT_AT);
+    out->board_id = get_u32(block, DEN_MANIFEST_BOARD_AT);
+    out->load_address = get_u32(block, DEN_MANIFEST_LOAD_AT);
+    out->image_length = get_u32(block, DEN_MANIFEST_LENGTH_AT);
+    out->image_sector = get_u64(block, DEN_MANIFEST_IMAGE_SECTOR_AT);
+    out->key_id = get_u16(block, DEN_MANIFEST_KEY_ID_AT);
     {
         uint32_t i;
         for (i = 0u; i < 32u; i++) {
-            out->image_sha256[i] = block[MAN_SHA256 + i];
+            out->image_sha256[i] = block[DEN_MANIFEST_SHA256_AT + i];
         }
         for (i = 0u; i < 64u; i++) {
-            out->signature[i] = block[MAN_SIGNATURE + i];
+            out->signature[i] = block[DEN_MANIFEST_SIGNATURE_AT + i];
         }
     }
-    out->crc32c = get_u32(block, OFF_CRC);
+    out->crc32c = get_u32(block, DEN_RECORD_CRC_AT);
     return DEN_REFUSE_NONE;
 }
 
@@ -350,8 +328,8 @@ den_refusal den_manifest_write(const den_sector_io *io, const den_manifest *mani
         return DEN_REFUSE_ARGUMENT;
     }
     manifest_to_block(manifest, block);
-    put_u32(block, OFF_CRC, 0u);
-    put_u32(block, OFF_CRC, crc_with_field_zeroed(block, OFF_CRC));
+    put_u32(block, DEN_RECORD_CRC_AT, 0u);
+    put_u32(block, DEN_RECORD_CRC_AT, crc_with_field_zeroed(block, DEN_RECORD_CRC_AT));
     return write_record(io, den_slot_manifest_sector(manifest->slot), block);
 }
 
@@ -370,15 +348,17 @@ static int state_is_coherent(const den_boot_state *state)
         if (state->slot_state[i] > (uint16_t)DEN_SLOT_FAILED) {
             return 0;
         }
-        if (state->attempts[i] > 3u) {
-            /* Four or more starts without a promotion means the counter was not
-             * written by this code. §10.5 allows three. */
+        if (state->attempts[i] > (uint16_t)DEN_BOOT_ATTEMPTS_MAX) {
+            /* More starts than §10.5 allows without a promotion means the counter
+             * was not written by this code. */
             return 0;
         }
     }
     return 1;
 }
 
+/* One copy, read into its persisted fields only. Where it came from is the caller's
+ * fact, not the value's: see den_boot_state_cache. */
 static den_refusal state_read_copy(const den_sector_io *io, uint8_t copy, den_boot_state *out)
 {
     uint8_t block[DEN_SECTOR_BYTES];
@@ -389,36 +369,36 @@ static den_refusal state_read_copy(const den_sector_io *io, uint8_t copy, den_bo
     if (err != DEN_REFUSE_NONE) {
         return err;
     }
-    if (magic_is(block, OFF_MAGIC, DEN_STATE_MAGIC) == 0) {
+    if (magic_is(block, DEN_RECORD_MAGIC_AT, DEN_STATE_MAGIC) == 0) {
         return DEN_REFUSE_MAGIC;
     }
-    if (get_u16(block, OFF_VERSION) != DEN_RECORD_FORMAT_VERSION) {
+    if (get_u16(block, DEN_RECORD_VERSION_AT) != DEN_RECORD_FORMAT_VERSION) {
         return DEN_REFUSE_VERSION;
     }
-    if (crc_with_field_zeroed(block, OFF_CRC) != get_u32(block, OFF_CRC)) {
+    if (crc_with_field_zeroed(block, DEN_RECORD_CRC_AT) != get_u32(block, DEN_RECORD_CRC_AT)) {
         return DEN_REFUSE_RECORD_CRC;
     }
 
-    out->generation = get_u32(block, ST_GENERATION);
-    out->active_slot = get_u32(block, ST_ACTIVE);
+    out->generation = get_u32(block, DEN_STATE_GENERATION_AT);
+    out->active_slot = get_u32(block, DEN_STATE_ACTIVE_AT);
     for (i = 0u; i < 2u; i++) {
-        out->slot_state[i] = get_u16(block, ST_SLOT_STATE + (i * 2u));
-        out->attempts[i] = get_u16(block, ST_ATTEMPTS + (i * 2u));
+        out->slot_state[i] = get_u16(block, DEN_STATE_SLOT_STATE_AT + (i * 2u));
+        out->attempts[i] = get_u16(block, DEN_STATE_ATTEMPTS_AT + (i * 2u));
     }
-    out->last_reason = get_u32(block, ST_REASON);
-    out->copy = copy;
-    out->loaded = 1u;
+    out->last_reason = get_u32(block, DEN_STATE_REASON_AT);
     return DEN_REFUSE_NONE;
 }
 
-den_refusal den_state_read(const den_sector_io *io, den_boot_state *out)
+den_refusal den_state_read(const den_sector_io *io, den_boot_state *out,
+                           den_boot_state_cache *cache)
 {
     den_boot_state first;
     den_boot_state second;
     den_refusal err_a;
     den_refusal err_b;
+    uint8_t winner;
 
-    if (out == 0) {
+    if ((out == 0) || (cache == 0)) {
         return DEN_REFUSE_ARGUMENT;
     }
     err_a = state_read_copy(io, 0u, &first);
@@ -429,12 +409,21 @@ den_refusal den_state_read(const den_sector_io *io, den_boot_state *out)
      * ambiguity this code never writes, so they are refused rather than resolved. */
     if ((err_a == DEN_REFUSE_NONE) && (err_b == DEN_REFUSE_NONE)) {
         if (first.generation == second.generation) {
+            cache->copy = 0u;
+            cache->loaded = 0u;
             return DEN_REFUSE_STATE;
         }
-        *out = (first.generation > second.generation) ? first : second;
+        if (first.generation > second.generation) {
+            winner = 0u;
+        } else {
+            winner = 1u;
+        }
+        *out = (winner == 0u) ? first : second;
     } else if (err_a == DEN_REFUSE_NONE) {
+        winner = 0u;
         *out = first;
     } else if (err_b == DEN_REFUSE_NONE) {
+        winner = 1u;
         *out = second;
     } else {
         /* Neither copy is readable: a device that has never been written by the
@@ -447,83 +436,100 @@ den_refusal den_state_read(const den_sector_io *io, den_boot_state *out)
         out->attempts[0] = 0u;
         out->attempts[1] = 0u;
         out->last_reason = 0u;
-        out->copy = 1u;             /* the first write goes to copy 0 */
-        out->loaded = 0u;
+        cache->copy = 1u;           /* the first write goes to copy 0 */
+        cache->loaded = 0u;
         return DEN_REFUSE_NONE;
     }
 
+    cache->copy = winner;
+    cache->loaded = 1u;
     if (state_is_coherent(out) == 0) {
-        out->loaded = 0u;
+        cache->loaded = 0u;
         return DEN_REFUSE_STATE;
     }
     return DEN_REFUSE_NONE;
 }
 
-den_refusal den_state_write(const den_sector_io *io, den_boot_state *state)
+/* Everything a state write promises is what the next read must find. */
+static int state_matches(const den_boot_state *a, const den_boot_state *b)
+{
+    uint32_t i;
+
+    if ((a->generation != b->generation) || (a->active_slot != b->active_slot)
+        || (a->last_reason != b->last_reason)) {
+        return 0;
+    }
+    for (i = 0u; i < 2u; i++) {
+        if ((a->slot_state[i] != b->slot_state[i])
+            || (a->attempts[i] != b->attempts[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+den_refusal den_state_write(const den_sector_io *io,
+                            const den_boot_state *next,
+                            den_boot_state *state,
+                            den_boot_state_cache *cache)
 {
     uint8_t block[DEN_SECTOR_BYTES];
     uint8_t target;
-    uint8_t was_loaded;
-    uint8_t was_copy;
-    uint32_t was_generation;
+    uint32_t generation;
     uint32_t i;
     den_refusal err;
     den_boot_state check;
 
-    if (state == 0) {
+    if ((next == 0) || (state == 0) || (cache == 0)) {
         return DEN_REFUSE_ARGUMENT;
     }
-    if (state_is_coherent(state) == 0) {
+    if (state_is_coherent(next) == 0) {
         return DEN_REFUSE_STATE;
     }
 
-    was_loaded = state->loaded;
-    was_copy = state->copy;
-    was_generation = state->generation;
-
     /* Write the copy that is *not* the newest one. A cut during this write therefore
      * leaves the newest good copy untouched, which is the whole of §14.8 case 2. */
-    target = ((state->loaded != 0u) && (state->copy == 0u)) ? 1u : 0u;
-    state->generation = was_generation + 1u;
+    target = ((cache->loaded != 0u) && (cache->copy == 0u)) ? 1u : 0u;
+    generation = state->generation + 1u;
 
     zero_block(block);
-    put_magic(block, OFF_MAGIC, DEN_STATE_MAGIC);
-    put_u16(block, OFF_VERSION, DEN_RECORD_FORMAT_VERSION);
-    put_u32(block, ST_GENERATION, state->generation);
-    put_u32(block, ST_ACTIVE, state->active_slot);
+    put_magic(block, DEN_RECORD_MAGIC_AT, DEN_STATE_MAGIC);
+    put_u16(block, DEN_RECORD_VERSION_AT, DEN_RECORD_FORMAT_VERSION);
+    put_u32(block, DEN_STATE_GENERATION_AT, generation);
+    put_u32(block, DEN_STATE_ACTIVE_AT, next->active_slot);
     for (i = 0u; i < 2u; i++) {
-        put_u16(block, ST_SLOT_STATE + (i * 2u), state->slot_state[i]);
-        put_u16(block, ST_ATTEMPTS + (i * 2u), state->attempts[i]);
+        put_u16(block, DEN_STATE_SLOT_STATE_AT + (i * 2u), next->slot_state[i]);
+        put_u16(block, DEN_STATE_ATTEMPTS_AT + (i * 2u), next->attempts[i]);
     }
-    put_u32(block, ST_REASON, state->last_reason);
-    put_u32(block, OFF_CRC, crc_with_field_zeroed(block, OFF_CRC));
+    put_u32(block, DEN_STATE_REASON_AT, next->last_reason);
+    put_u32(block, DEN_RECORD_CRC_AT, crc_with_field_zeroed(block, DEN_RECORD_CRC_AT));
 
     err = write_record(io, DEN_RECORDS_SECTOR + ((target == 0u) ? DEN_SEC_STATE0 : DEN_SEC_STATE1), block);
     if (err == DEN_REFUSE_NONE) {
+        den_boot_state expected = *next;        /* what the next read has to find */
+
+        expected.generation = generation;
         /* Read it back. A write that did not land is the same as a write that never
          * happened, and the caller has to know before it launches anything. */
         err = state_read_copy(io, target, &check);
         if (err != DEN_REFUSE_NONE) {
             err = DEN_REFUSE_IO;
-        } else if ((check.generation != state->generation) || (check.active_slot != state->active_slot)) {
+        } else if (state_matches(&check, &expected) == 0) {
             err = DEN_REFUSE_IO;
         }
     }
 
     if (err != DEN_REFUSE_NONE) {
-        /* Put the in-memory state back exactly as it was. Leaving it advanced was a
-         * real bug here: the next attempt then aimed at the *other* copy and wrote
-         * over the newest good record, so a failing sector plus one retry destroyed
-         * the state that made the device bootable. A failed write must leave both
-         * the disk and the summary of it alone, or the retry is the more dangerous
-         * of the two attempts. */
-        state->loaded = was_loaded;
-        state->copy = was_copy;
-        state->generation = was_generation;
+        /* Nothing is committed. Not the generation, not the copy, and above all not
+         * the caller's `next`: a failed promotion must leave memory saying `trying`
+         * when the disk still says `trying`, or the retry short-circuits and the
+         * three-start rule marks a working image failed. */
         return err;
     }
 
-    state->copy = target;
-    state->loaded = 1u;
+    *state = *next;
+    state->generation = generation;
+    cache->copy = target;
+    cache->loaded = 1u;
     return DEN_REFUSE_NONE;
 }

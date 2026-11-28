@@ -85,6 +85,7 @@ BOOT_LDFLAGS := -nostdlib -Wl,--gc-sections \
 # Explicit lists, not a wildcard: a build that silently picks up a new file is
 # a build that changes when somebody saves a draft.
 BOOT_IMAGE_C := bootloader/main.c \
+                shared/hal/den_clock.c \
                 shared/hal/den_mmu.c \
                 shared/hal/den_timer.c \
                 shared/hal/den_power.c
@@ -103,8 +104,11 @@ BOOT_DEVICE_S := $(BOOT_IMAGE_S)
 BOOT_OBJS := $(patsubst %.c,$(BOOT_BUILD)/obj/%.o,$(BOOT_IMAGE_C)) \
              $(patsubst %.S,$(BOOT_BUILD)/obj/%.o,$(BOOT_IMAGE_S))
 
-# Modules that build on a Mac: no register access, no cp15.
-BOOT_HOST_MODULES := shared/hal/den_mmu.c \
+# Modules that build on a Mac: no register access, no cp15. den_records is here
+# because its wire layout is a contract with the companion (§9.1, §7.3) and the
+# suite asserts the published table, not a copy of it.
+BOOT_HOST_MODULES := bootloader/den_records.c \
+                     shared/hal/den_mmu.c \
                      shared/services/state/den_crc32c.c \
                      shared/services/state/den_state_log.c
 
@@ -208,7 +212,7 @@ $(BOOT_BUILD)/host/%: tests/host/boot/%.c $(BOOT_HOST_MODULES) \
 	$(BOOT_HOST_CC) -std=c99 -O1 -g -Wall -Wextra -Werror \
 	  -Wno-unused-function \
 	  -Ishared/core -Ishared/hal -Ishared/board/6g \
-	  -Ishared/services/state -Ishared/services/storage -Itests/host \
+	  -Ishared/services/state -Ishared/services/storage -Ibootloader -Itests/host \
 	  -o $@ $< $(BOOT_HOST_MODULES)
 
 boot-test: $(BOOT_HOST_TESTS)

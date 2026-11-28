@@ -6,10 +6,9 @@
 #include "den_ed25519.h"
 #include "den_sha256.h"
 
-/* Two sectors at a time: enough that the ATA read is not the only thing happening,
- * small enough that the bootloader's stack stays inside what §12.8's working set can
- * spare. The image is hashed as it is read, so it never has to fit in DRAM to be
- * refused. */
+/* Four sectors at a time: one read call covers a whole 2 KiB chunk, small enough
+ * that the bootloader's stack stays inside what §12.8's working set can spare. The
+ * image is hashed as it is read, so it never has to fit in DRAM to be refused. */
 #define VERIFY_CHUNK_SECTORS 4u
 #define VERIFY_CHUNK_BYTES (VERIFY_CHUNK_SECTORS * DEN_SECTOR_BYTES)
 

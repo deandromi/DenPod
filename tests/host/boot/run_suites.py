@@ -415,6 +415,34 @@ def promotion_from_the_wrong_slot_is_refused(suite):
     engine.close()
 
 
+def promotion_survives_a_failed_write(suite):
+    suite.scenario("a promotion whose write fails once is retried, not short-circuited")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0)
+    disk.state(0, 3, 0, [bi.TRYING, bi.EMPTY], [0, 0])
+
+    engine = new_engine(suite, disk)
+    engine.send("state")                 # the state the running firmware holds
+    engine.send("iofail 1 %d" % IO)
+    suite.equal(engine.number("promote 0"), IO, "the first promotion write fails")
+    engine.send("iofail 0 %d" % IO)
+    suite.equal(engine.number("promote 0"), OK,
+                "the retry writes instead of believing the failed attempt")
+
+    # Read the medium, not the process: a promotion that did not land is not a
+    # promotion, and the three-start rule must not fail a working image because
+    # memory said good and the disk still said trying.
+    fields = state_of(engine)
+    suite.equal(fields["s0"], bi.GOOD, "the medium holds the promotion")
+    suite.equal(fields["a0"], 0, "and the attempts are cleared")
+
+    engine.send("reload")                # a fresh power-on remembers only the disk
+    fields = state_of(engine)
+    suite.equal(fields["s0"], bi.GOOD, "still good after a power-on")
+    engine.close()
+
+
 def unrecordable_attempt(suite):
     suite.scenario("an attempt that cannot be recorded is not launched")
     disk = bi.Disk()
@@ -492,6 +520,7 @@ def main():
         fallback_survives_a_cut_during_the_count,
         promotion_by_the_thing_being_tested,
         promotion_from_the_wrong_slot_is_refused,
+        promotion_survives_a_failed_write,
         unrecordable_attempt,
         handoff_page,
     ]:

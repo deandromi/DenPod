@@ -1,16 +1,16 @@
 /* DenPod bootloader — where the image goes.
  *
- * One region, 129,024 bytes, and it is not a budget: it is the window the
- * first stage leaves between the end of its 0x800-byte IM3 header and the end
- * of IRAM1 (§1.4). The link fails rather than the device.
+ * One window, 129,024 bytes, and it is not a budget: it is the window the first
+ * stage leaves between the end of its 0x800-byte IM3 header and the end of IRAM1
+ * (§1.4). The link fails rather than the device. Inside it:
  *
- *   MOVE    0x22020800 .. 0x22038000   code, constants, .bss
- *   TTB     0x22038000 .. 0x2203c000   the section table of §12.4
- *   STACK   0x2203c000 .. 0x22040000   the supervisor stack
+ *   MOVE    0x22020800 .. 0x22038000   96,256 bytes — code, constants, .bss
+ *   TTB     0x22038000 .. 0x2203c000   16 KiB — the section table of §12.4
+ *   STACK   0x2203c000 .. 0x22040000   16 KiB — the supervisor stack
  *
- * The table and the stack are pinned so that both this script and
- * den_board.h say the same address, and the ASSERTS at the end are what
- * turns "it did not fit" into a build failure.
+ * The table and the stack are pinned so that both this script and den_board.h say
+ * the same address, and the ASSERTS at the end are what turns "it did not fit"
+ * into a build failure.
  */
 /* The first stage jumps to the first byte of the payload, which is the
  * vector table; den_vectors branches to den_entry. Naming the vectors as the
@@ -72,4 +72,11 @@ SECTIONS
 ASSERT(ADDR(.text) == 0x22020800, "the image must start where the first stage jumps")
 ASSERT(_bss_end <= 0x22038000, "code outgrew the space below the section table")
 ASSERT(_stack_end == 0x22040000, "the stack must end at the top of IRAM1")
-ASSERT(_stack_end - ADDR(.text) <= 129024, "the image crossed §1.4's ceiling")
+
+/* The real ceiling, and the real spare. The loaded bytes are placed in MOVE, whose
+ * length is 0x17800 = 96,256; the spare is LENGTH(MOVE) minus text, rodata and data.
+ * 129,024 is the whole window including the 16 KiB table and 16 KiB stack below, so
+ * an assert against it here (`_stack_end - ADDR(.text)`) is a tautology and catches
+ * nothing. .bss is in MOVE as well and is guarded by _bss_end above. */
+ASSERT(SIZEOF(.text) + SIZEOF(.rodata) + SIZEOF(.data) <= LENGTH(MOVE),
+       "the loaded image outgrew the MOVE region")

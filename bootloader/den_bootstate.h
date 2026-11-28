@@ -15,9 +15,15 @@
  *     state cannot be written, a `good` image is still launched and a `trying` one
  *     is refused. Without that asymmetry, one failing sector in the state record
  *     turns a working device into a refusal.
+ *   - **A decision is committed only when its write lands.** Every function here
+ *     builds the next persisted value beside the current one and changes the
+ *     current one only after den_state_write has written it and read it back. A
+ *     promotion that fails to write is therefore retried as a promotion, not
+ *     mistaken for one that already happened.
  *
- * The state has two copies (§14.8 case 2). This module writes the copy that is not
- * the newest, so a power cut during a promotion leaves the previous state readable.
+ * The state has two copies (§14.8 case 2). den_state_write writes the copy that is
+ * not the newest, so a power cut during a promotion leaves the previous state
+ * readable.
  */
 #ifndef DEN_BOOTSTATE_H
 #define DEN_BOOTSTATE_H
@@ -36,18 +42,18 @@ typedef struct den_boot_choice {
 /* Decides which slot is tried, and records the attempt before the caller jumps.
  * Returns DEN_REFUSE_NO_IMAGE when neither slot may be tried, which is the point at
  * which §8 takes over. */
-den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state, den_boot_choice *out);
+den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
+                                 den_boot_state_cache *cache, den_boot_choice *out);
 
 /* Promotion is done by the thing being tested (§10.5), because only it knows whether
  * it works. Called by the firmware after its self-test, with the slot it is running
  * from. */
-den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state, uint32_t slot);
+den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state,
+                                  den_boot_state_cache *cache, uint32_t slot);
 
 /* Marks a slot failed. Used by the three-start rule, and by a firmware that knows it
  * has failed a self-test it can survive long enough to report. */
-den_refusal den_bootstate_mark_failed(const den_sector_io *io, den_boot_state *state, uint32_t slot);
-
-/* The number of starts an unproven image is allowed, from §10.5. */
-#define DEN_BOOTSTATE_TRIES 3u
+den_refusal den_bootstate_mark_failed(const den_sector_io *io, den_boot_state *state,
+                                      den_boot_state_cache *cache, uint32_t slot);
 
 #endif /* DEN_BOOTSTATE_H */

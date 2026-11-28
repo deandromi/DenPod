@@ -33,6 +33,7 @@ typedef struct den_boot_decision {
 den_refusal den_boot_decide(const den_sector_io *io,
                         const den_verify_context *context,
                         den_boot_state *state,
+                        den_boot_state_cache *cache,
                         den_boot_decision *out);
 
 #endif /* DEN_BOOT_FLOW_H */
