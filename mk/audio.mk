@@ -5,6 +5,14 @@
 # mk/<lane>.mk, and a fragment contributes to the root aggregate or the root
 # never runs this lane's work. This one contributes all three.
 #
+# The flags are not this fragment's own. DEN_WARN, DEN_CODEGEN, DEN_ARCH, DEN_PIN
+# and DEN_FORBIDDEN are the root Makefile's constitution (§13.8, §13.11), and the
+# preamble under the toolchain section reads them from there in constitution-only
+# mode. A lane that composes its own copies is a lane whose flags drift from the
+# checker's: the symbol pattern this fragment used to carry matched 60 of
+# tools/checks/den_check.py's 90 curated helpers and missed the i2d/ui2d/ul2f/ul2d
+# conversions, __divsi3/__udivsi3/__modsi3/__umodsi3 and the whole compare family.
+#
 # It is complete on its own, which is how a lane works before the root build is
 # ready for it:
 #
@@ -30,10 +38,11 @@
 #                        modules for arm926ej-s and then refuses the object if it
 #                        carries a floating-point or divide helper.
 #
-# The flags are §13.8's set. The host build drops the ones that describe the
-# target rather than the language (-ffreestanding, -nostdinc, the ARM
-# selection); nothing is dropped from the warnings, and there is no
-# -Wno-conversion anywhere (§13.8 names that exemption as the trap).
+# The device flags are DEN_CODEGEN, DEN_WARN and DEN_ARCH — §13.8's set, in
+# §13.8's order. The host build drops the ones that describe the target rather
+# than the language (-ffreestanding, -nostdinc, the ARM selection); nothing is
+# dropped from the warnings, and there is no -Wno-conversion anywhere (§13.8
+# names that exemption as the trap).
 
 AUDIO_DIR    := shared/services/audio
 AUDIO_DECODERS := shared/formats/decoders
@@ -44,17 +53,21 @@ AUDIO_BUILD  := build/audio
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_ring.c \
                 $(AUDIO_DIR)/den_audio_eq.c \
+                $(AUDIO_DECODERS)/den_pcm.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
                 $(AUDIO_DECODERS)/den_m4a.c \
+                $(AUDIO_DECODERS)/m4a/den_m4a_atom.c \
                 $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
                 $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_DECODERS)/den_aac.c
 AUDIO_UNITS  := den_audio_fixed den_audio_ring den_audio_eq \
-                den_flac den_alac den_m4a den_wav den_aiff den_mp3 den_aac
+                den_pcm den_flac den_alac den_m4a den_m4a_atom den_wav \
+                den_aiff den_mp3 den_aac
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_ring.h \
                 $(AUDIO_DIR)/den_audio_eq.h \
-                $(AUDIO_DECODERS)/den_decode.h \
+                $(AUDIO_DECODERS)/den_decode.h $(AUDIO_DECODERS)/den_pcm.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
                 $(AUDIO_DECODERS)/den_m4a.h \
+                $(AUDIO_DECODERS)/m4a/den_m4a_atom.h \
                 $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h \
                 $(AUDIO_DECODERS)/den_mp3.h $(AUDIO_DECODERS)/den_aac.h
 AAC_INTERNAL_HEADS := $(AUDIO_DECODERS)/aac/den_aac_analysis.h \
@@ -252,27 +265,41 @@ $(AUDIO_UBSAN_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
 # -nostdinc is part of §13.8's fixed set, so the compiler's own freestanding
 # headers are added back explicitly: stdint.h is the pinned compiler's and no
 # libc of any kind is on the include path.
-AUDIO_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
-AUDIO_CROSS     := $(AUDIO_TOOLCHAIN)/arm-elf-eabi-
-AUDIO_CC        := $(AUDIO_CROSS)gcc
-AUDIO_NM        := $(AUDIO_CROSS)nm
-AUDIO_SIZE      := $(AUDIO_CROSS)size
-AUDIO_OBJCOPY   := $(AUDIO_CROSS)objcopy
-AUDIO_PINNED    := 9.5.0
+#
+# The constitution is read here rather than copied: the block below includes the
+# root Makefile in constitution-only mode, so DEN_WARN, DEN_CODEGEN, DEN_ARCH,
+# DEN_PIN, DEN_TOOLCHAIN, DEN_CC and DEN_FORBIDDEN are the one copy. A fragment
+# invoked on its own — `make -f mk/audio.mk audio-checks`, which §3.1.1 requires
+# while a root target is being repaired — would otherwise see none of them.
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# this file through its own mk/*.mk wildcard, and .DEFAULT_GOAL is set after it
+# because the root's stamp rule is the first target it defines. DEN_ROOT is the
+# root's marker: testing it and not DEN_PIN keeps a command-line DEN_PIN= from
+# looking like the root's presence.
+AUDIO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(AUDIO_ROOT)/Makefile
+.DEFAULT_GOAL := audio
+endif
+
+# The cross tools beside the pinned compiler. Only the compiler's identity is the
+# constitution's; nm, size and objcopy are this lane's, and they are taken from
+# the same directory so one build can never mix two toolchains.
+AUDIO_CROSS    := $(DEN_TOOLCHAIN)/arm-elf-eabi-
+AUDIO_CC       := $(DEN_CC)
+AUDIO_NM       := $(AUDIO_CROSS)nm
+AUDIO_SIZE     := $(AUDIO_CROSS)size
+AUDIO_OBJCOPY  := $(AUDIO_CROSS)objcopy
 
 AUDIO_GCC_INCLUDE := $(shell $(AUDIO_CC) -print-file-name=include)
 
-AUDIO_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
-
-AUDIO_DEVICE_CFLAGS := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
-                       -isystem $(AUDIO_GCC_INCLUDE) \
-                       -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
-                       -Wpointer-arith \
-                       -ffunction-sections -fdata-sections -fno-common \
-                       -fno-stack-protector -fno-unwind-tables \
-                       -fno-asynchronous-unwind-tables \
-                       -fwrapv -fno-strict-aliasing \
-                       $(AUDIO_ARCH) -I$(AUDIO_DIR) -I$(AUDIO_DECODERS)
+# The device flags are the constitution's three pieces in the order §13.8 writes
+# them, plus this lane's two include paths. -isystem follows -nostdinc because
+# DEN_CODEGEN carries it, and -mno-thumb-interwork is in DEN_ARCH because §13.11
+# says so.
+AUDIO_DEVICE_CFLAGS := $(DEN_CODEGEN) $(DEN_WARN) -isystem $(AUDIO_GCC_INCLUDE) \
+                       $(DEN_ARCH) -I$(AUDIO_DIR) -I$(AUDIO_DECODERS)
 
 AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
 
@@ -295,76 +322,141 @@ AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
 # because ARMv5TE has a 32x32->64 multiply — so §11.4's "64-bit accumulation"
 # is free on this core and it is the divide that is not.
 
-# One line, because make passes it to grep -E verbatim and a backslash-newline
-# inside a pattern is a pattern nobody can read.
-AUDIO_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3
+# The pattern itself is DEN_FORBIDDEN, the constitution's, and it is the union of
+# den_check.py's curated sets plus the names neither list had. Measured — each of
+# the checker's FLOAT_SYMBOLS | DIVIDE_SYMBOLS (90 names) matched against both
+# patterns with Python's re.search — the copy this fragment carried until wave 2
+# matched 60 and missed 30: __aeabi_i2d, __aeabi_ui2d, __aeabi_ul2f,
+# __aeabi_ul2d, __divsi3, __udivsi3, __modsi3, __umodsi3, __divdi3, __udivdi3
+# and the whole compare family (__ltsf2, __gedf2 and their neighbours). Adopting
+# the root's is therefore stricter, not looser. It is single-quoted in the recipe
+# below for the reason the root gives: the `|` is a shell pipe before it is a
+# regex.
+#
+# §5: a check nobody has seen refuse is a check in an unknown state. Two fixture
+# objects are assembled from build/ and offered to the same loop — one carrying
+# two of the names the lane's old pattern missed, one carrying the 64-bit
+# multiply §11.4 allows on purpose — so the pattern is proved against an object
+# rather than against an empty tree.
+AUDIO_FIXTURES := $(AUDIO_BUILD)/fixtures
 
-audio-checks: $(AUDIO_OBJS)
+$(AUDIO_FIXTURES)/refused.s:
+	@mkdir -p $(AUDIO_FIXTURES)
+	@printf '.text\n.global den_audio_fixture_refused\n' > $@
+	@printf 'den_audio_fixture_refused:\n\tbl __aeabi_i2d\n\tbl __divsi3\n' >> $@
+	@printf '\tbx lr\n' >> $@
+
+$(AUDIO_FIXTURES)/allowed.s:
+	@mkdir -p $(AUDIO_FIXTURES)
+	@printf '.text\n.global den_audio_fixture_allowed\n' > $@
+	@printf 'den_audio_fixture_allowed:\n\tbl __aeabi_lmul\n\tbx lr\n' >> $@
+
+$(AUDIO_FIXTURES)/%.o: $(AUDIO_FIXTURES)/%.s $(DEN_PIN_STAMP)
+	$(AUDIO_CC) -c $< -o $@
+
+audio-checks: $(AUDIO_OBJS) $(AUDIO_FIXTURES)/refused.o $(AUDIO_FIXTURES)/allowed.o
 	@echo "audio: the MP3 object exports only its four verbs"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
 	      "den_mp3_feed den_mp3_finish den_mp3_init den_mp3_pull " || \
 	  { echo "audio: den_mp3.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o; exit 1; }
-	@echo "audio: the m4a walk exports only its four verbs"
+	@echo "audio: the m4a walk exports only its four verbs, across both objects"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
-	      "den_m4a_feed den_m4a_finish den_m4a_init den_m4a_probe " || \
+	      "den_m4a_feed den_m4a_finish den_m4a_init " || \
 	  { echo "audio: den_m4a.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o; exit 1; }
+	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a_atom.o | \
+	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
+	      "den_m4a_atom_header den_m4a_be32 den_m4a_esds den_m4a_pop den_m4a_probe den_m4a_sample_entry den_m4a_smpb den_m4a_word_is " || \
+	  { echo "audio: den_m4a_atom.o exports something that is not its half:"; \
+	    echo "       the internal seam is den_m4a_atom.h; a caller sees den_m4a.h"; \
+	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a_atom.o; exit 1; }
 	@echo "audio: the AAC decoder exports only its four verbs"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_aac.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
 	      "den_aac_feed den_aac_finish den_aac_init den_aac_pull " || \
 	  { echo "audio: den_aac.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_aac.o; exit 1; }
-	@echo "audio: pinned compiler identity"
-	@$(AUDIO_CC) --version | sed -n 1p | grep -q '$(AUDIO_PINNED)' || \
-	  { echo "audio: compiler is not pinned $(AUDIO_PINNED) (§13.11)"; exit 1; }
+	@echo "audio: pinned compiler, from the shared stamp"
+	@grep -q '$(DEN_PIN)' $(DEN_PIN_STAMP) || \
+	  { echo "audio: $(DEN_PIN_STAMP) does not name $(DEN_PIN) (§13.11)"; exit 1; }
+	@echo "  $$(cat $(DEN_PIN_STAMP))"
 	@echo "audio: symbols that must not be in an audio object"
 	@set -e; for object in $(AUDIO_OBJS); do \
-	  if $(AUDIO_NM) -u "$$object" | grep -Eq '$(AUDIO_FORBIDDEN)'; then \
+	  if $(AUDIO_NM) -u "$$object" | grep -Eq '$(DEN_FORBIDDEN)'; then \
 	    echo "audio: $$object carries a floating-point or divide helper:"; \
-	    $(AUDIO_NM) -u "$$object" | grep -E '$(AUDIO_FORBIDDEN)'; \
+	    $(AUDIO_NM) -u "$$object" | grep -E '$(DEN_FORBIDDEN)'; \
 	    exit 1; \
 	  fi; \
 	  echo "  ok $$(basename $$object)"; \
 	done
+	@echo "audio: the pattern has been seen to refuse, and to allow"
+	@set -e; \
+	  if $(AUDIO_NM) -u $(AUDIO_FIXTURES)/refused.o | grep -Eq '$(DEN_FORBIDDEN)'; then \
+	    echo "  refused $$($(AUDIO_NM) -u $(AUDIO_FIXTURES)/refused.o | \
+	                          grep -E '$(DEN_FORBIDDEN)' | \
+	                          awk '{print $$2}' | tr '\n' ' ')"; \
+	  else \
+	    echo "audio: the fixture carrying a conversion and a divide was not refused:"; \
+	    echo "       the pattern is no longer a check (§5, §13.9)"; \
+	    exit 1; \
+	  fi; \
+	  if $(AUDIO_NM) -u $(AUDIO_FIXTURES)/allowed.o | grep -Eq '$(DEN_FORBIDDEN)'; then \
+	    echo "audio: the pattern refuses __aeabi_lmul, which §11.4 allows:"; \
+	    echo "       a 64-bit multiply is neither a float nor a divide"; \
+	    exit 1; \
+	  fi; \
+	  echo "  allowed __aeabi_lmul, as §11.4 says"
 
-$(AUDIO_BUILD)/obj/%.o: $(AUDIO_DIR)/%.c $(AUDIO_HEADS)
+$(AUDIO_BUILD)/obj/%.o: $(AUDIO_DIR)/%.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
-# The decoder lives in the formats tree, not beside the services, so its
-# object gets an explicit rule of its own; the flags are the same §13.8 set.
-$(AUDIO_BUILD)/obj/den_flac.o: $(AUDIO_DECODERS)/den_flac.c $(AUDIO_HEADS)
+# The PCM stage and the decoders live in the formats tree, not beside the
+# services, so each gets an explicit rule of its own; the flags are the same
+# §13.8 set.
+$(AUDIO_BUILD)/obj/den_pcm.o: $(AUDIO_DECODERS)/den_pcm.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
-$(AUDIO_BUILD)/obj/den_alac.o: $(AUDIO_DECODERS)/den_alac.c $(AUDIO_HEADS)
+$(AUDIO_BUILD)/obj/den_flac.o: $(AUDIO_DECODERS)/den_flac.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
-$(AUDIO_BUILD)/obj/den_m4a.o: $(AUDIO_DECODERS)/den_m4a.c $(AUDIO_HEADS)
+$(AUDIO_BUILD)/obj/den_alac.o: $(AUDIO_DECODERS)/den_alac.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
-$(AUDIO_BUILD)/obj/den_wav.o: $(AUDIO_DECODERS)/den_wav.c $(AUDIO_HEADS)
+$(AUDIO_BUILD)/obj/den_m4a.o: $(AUDIO_DECODERS)/den_m4a.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
-$(AUDIO_BUILD)/obj/den_aiff.o: $(AUDIO_DECODERS)/den_aiff.c $(AUDIO_HEADS)
+# den_m4a is one module with two bodies (§3.1.2, and the same shape
+# den_hfs_unicode and den_hw already have): the atom walk reads bytes, the fed
+# state machine walks a window. Both objects are named here explicitly, and the
+# export check below reads the pair.
+$(AUDIO_BUILD)/obj/den_m4a_atom.o: $(AUDIO_DECODERS)/m4a/den_m4a_atom.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
-$(AUDIO_BUILD)/obj/den_mp3.o: $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_HEADS)
+$(AUDIO_BUILD)/obj/den_wav.o: $(AUDIO_DECODERS)/den_wav.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+$(AUDIO_BUILD)/obj/den_aiff.o: $(AUDIO_DECODERS)/den_aiff.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+$(AUDIO_BUILD)/obj/den_mp3.o: $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
 # The carried FAAD lives in one translation unit. objcopy makes every
 # upstream symbol local, so the object exports the four verbs and nothing
 # else; the host build still sees the same code, and the oracle proves it.
-$(AUDIO_BUILD)/obj/den_aac.o: $(AUDIO_DECODERS)/den_aac.c $(AUDIO_HEADS) $(AAC_INTERNAL_HEADS)
+$(AUDIO_BUILD)/obj/den_aac.o: $(AUDIO_DECODERS)/den_aac.c $(AUDIO_HEADS) $(AAC_INTERNAL_HEADS) $(DEN_PIN_STAMP)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 	$(AUDIO_OBJCOPY) --keep-global-symbol=den_aac_init \

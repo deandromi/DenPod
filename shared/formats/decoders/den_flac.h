@@ -27,7 +27,8 @@
  * The feeding contract is den_decode.h's, stated once there: a feed looks at a
  * window, consumes whole units from the front and reports the drop through
  * `*consumed`; `DEN_FLAC_MORE` means the window ended inside a unit; a feed
- * with a frame already staged is refused, so pull first; and when the file has
+ * with a frame already staged returns DEN_FLAC_STAGED, so pull first; and when the
+ * file has
  * no more bytes `den_flac_finish` is called and the same window is offered
  * again. This module's atomic units are a metadata block and one frame; the
  * metadata walk yields at a block boundary and the frame is the unit of
@@ -46,7 +47,9 @@
  *
  * Errors it can actually return (§13.14): DEN_FLAC_MORE for a window that
  * ended early; DEN_FLAC_DONE when a finished input has nothing decodable
- * left; DEN_FLAC_BAD for a stream this decoder refuses outright. A damaged
+ * left; DEN_FLAC_BAD for a stream this decoder refuses outright; and
+ * DEN_FLAC_STAGED — not a refusal — when a feed arrives with a frame still
+ * staged, which is the caller's bug (den_decode.h). A damaged
  * FRAME is none of those: it is skipped silently and counted in
  * `bad_frames`, per §11.14, and playback continues around it.
  *
@@ -85,7 +88,11 @@
 #define DEN_FLAC_OK DEN_DEC_OK       /* progress: *consumed > 0 */
 #define DEN_FLAC_MORE DEN_DEC_MORE   /* the window ended inside a unit */
 #define DEN_FLAC_DONE DEN_DEC_DONE   /* a finished input is exhausted */
-#define DEN_FLAC_BAD DEN_DEC_REFUSED /* the stream is refused; see the scope */
+#define DEN_FLAC_BAD DEN_DEC_REFUSED /* the stream is refused: see the scope */
+
+/* Not a refusal: a feed arrived while a unit was staged and not drained,
+ * which is the caller's bug (den_decode.h). */
+#define DEN_FLAC_STAGED DEN_DEC_STAGED
 
 typedef struct
 {

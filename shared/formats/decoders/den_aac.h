@@ -27,7 +27,8 @@
  * contract is den_decode.h's, stated once there: a feed looks at a window,
  * consumes whole units from the front and reports the drop through
  * `*consumed`; `DEN_AAC_MORE` means the window ended inside a unit; a feed
- * with a frame already staged is refused, so pull first; and when the file has
+ * with a frame already staged returns DEN_AAC_STAGED, so pull first; and when the
+ * file has
  * no more bytes `den_aac_finish` is called and the same window is offered
  * again. This module's atomic units are one container atom, one table slice,
  * one ADTS frame and one decoded raw_data_block.
@@ -55,7 +56,9 @@
  *
  * Errors it can actually return (§13.14): DEN_AAC_MORE for a window that
  * ended early; DEN_AAC_DONE when a finished input has nothing decodable
- * left; and the negative refusals below. A damaged FRAME is none of those:
+ * left; the negative refusals below when the *stream* is refused; and
+ * DEN_AAC_STAGED — not a refusal — when a feed arrives with a frame still
+ * staged, which is the caller's bug (den_decode.h). A damaged FRAME is none of those:
  * it is skipped by the container's own boundary (stsz for .m4a, the ADTS
  * frame length for a stream), counted in `bad_frames`, and playback
  * continues at the next packet (§11.14). A sync scan that has to skip bytes
@@ -93,7 +96,11 @@
 #define DEN_AAC_OK DEN_DEC_OK       /* progress: *consumed > 0 */
 #define DEN_AAC_MORE DEN_DEC_MORE   /* the window ended inside a unit */
 #define DEN_AAC_DONE DEN_DEC_DONE   /* a finished input is exhausted */
-#define DEN_AAC_BAD DEN_DEC_REFUSED /* not an AAC file, or damaged past a frame */
+#define DEN_AAC_BAD DEN_DEC_REFUSED /* the stream is refused: see the scope */
+
+/* Not a refusal: a feed arrived while a unit was staged and not drained,
+ * which is the caller's bug (den_decode.h). */
+#define DEN_AAC_STAGED DEN_DEC_STAGED
 
 /* Named refusals, below the shared base. */
 #define DEN_AAC_BAD_PROFILE (-2)  /* not AAC-LC (Main, SSR, LTP, LD) */

@@ -1281,8 +1281,9 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
     }
     if (f->has_frame != 0u)
     {
-        /* a frame is staged and not drained: den_decode.h's rule, refuse */
-        return DEN_FLAC_BAD;
+        /* a frame is staged and not drained: the caller's bug, not the stream's
+         * (den_decode.h's DEN_DEC_STAGED) */
+        return DEN_FLAC_STAGED;
     }
 
     /* The O(1) steps — the magic and one metadata header — run until the block

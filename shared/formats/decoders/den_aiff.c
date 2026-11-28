@@ -28,10 +28,13 @@
  * 8 MHz. There is no converter in the firmware (§11.15), so no other rate is
  * accepted and the sync has already converted the rest (§7.7).
  *
- * The samples are big-endian two's complement. den_aiff_stage() builds each
- * output word as ((hi << 8) | lo) and assigns it through uint16_t to int16_t
- * — a shift of the two bytes into the device's memory order, not a
- * conversion. No sample is added, multiplied, divided or rounded.
+ * The samples are big-endian two's complement. A staged word is built as
+ * ((hi << 8) | lo) and assigned through uint16_t to int16_t — a shift of the
+ * two bytes into the device's memory order, not a conversion. That stage and
+ * the pull beside it are den_pcm's, shared with den_wav.c word for word
+ * because den_wav.h's little-endian copy was the identical function (§3.1.2);
+ * what stays here is the walk and the rate parser. No sample is added,
+ * multiplied, divided or rounded.
  *
  * What is deliberately refused rather than guessed:
  *
@@ -154,45 +157,10 @@ static int32_t den_aiff_extended(const uint8_t *p, uint32_t *rate)
     return DEN_AIFF_OK;
 }
 
-/* Read `frames` whole 16-bit big-endian frames into the staged block. The
- * byteswap is the whole of AIFF's decode: the word's two bytes are put into
- * the device's order, and the value is the same two's complement number. */
-static void den_aiff_stage(den_aiff *a, const uint8_t *p, uint32_t frames)
-{
-    uint32_t i;
-
-    if (a->channels == 2u)
-    {
-        for (i = 0u; i < frames; i++)
-        {
-            a->pair[2u * i] = (int16_t)(uint16_t)(((uint32_t)p[0] << 8) |
-                                                  (uint32_t)p[1]);
-            a->pair[(2u * i) + 1u] =
-                (int16_t)(uint16_t)(((uint32_t)p[2] << 8) |
-                                    (uint32_t)p[3]);
-            p += 4u;
-        }
-    }
-    else
-    {
-        for (i = 0u; i < frames; i++)
-        {
-            int16_t sample = (int16_t)(uint16_t)(((uint32_t)p[0] << 8) |
-                                                 (uint32_t)p[1]);
-
-            a->pair[2u * i] = sample;
-            a->pair[(2u * i) + 1u] = sample;
-            p += 2u;
-        }
-    }
-}
-
 /* --- the public seam ---------------------------------------------------- */
 
 void den_aiff_init(den_aiff *a)
 {
-    uint32_t i;
-
     if (a == 0)
     {
         return;
@@ -204,8 +172,7 @@ void den_aiff_init(den_aiff *a)
     a->form_size = 0u;
     a->chunks_skipped = 0u;
     a->skipped_bytes = 0u;
-    a->block_frames = 0u;
-    a->block_offset = 0u;
+    den_pcm_init(&a->pcm);
     a->channels = 0u;
     a->bps = 0u;
     a->frame_shift = 0u;
@@ -217,10 +184,6 @@ void den_aiff_init(den_aiff *a)
     a->skip_left = 0u;
     a->comm_size = 0u;
     a->ssnd_size = 0u;
-    for (i = 0u; i < (2u * DEN_AIFF_MAX_BLOCK); i++)
-    {
-        a->pair[i] = 0;
-    }
 }
 
 int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
@@ -247,8 +210,9 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
     }
     if (a->has_frame != 0u)
     {
-        /* a block is staged and not drained: den_decode.h's rule, refuse */
-        return DEN_AIFF_BAD;
+        /* a block is staged and not drained: the caller's bug, not the stream's
+         * (den_decode.h's DEN_DEC_STAGED) */
+        return DEN_AIFF_STAGED;
     }
     if (bytes == 0)
     {
@@ -512,15 +476,14 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
                 }
                 DEN_AIFF_LEAVE(DEN_AIFF_BAD_TRUNCATED);
             }
-            room = DEN_AIFF_MAX_BLOCK - a->block_frames;
+            room = den_pcm_room(&a->pcm);
             take = (frames_in < frames_left) ? frames_in : frames_left;
             if (take > room)
             {
                 take = room;
             }
             bytes_taken = take << a->frame_shift;
-            den_aiff_stage(a, bytes, take);
-            a->block_frames += take;
+            den_pcm_stage_be(&a->pcm, bytes, take, (uint32_t)a->channels);
             a->data_left -= bytes_taken;
             a->has_frame = 1u;
             pos += bytes_taken;
@@ -563,35 +526,23 @@ void den_aiff_finish(den_aiff *a)
 int32_t den_aiff_pull(den_aiff *a, int16_t *out, uint32_t max_pairs,
                       uint32_t *pairs)
 {
-    uint32_t remaining;
-    uint32_t n;
-    uint32_t i;
-
     if (pairs != 0)
     {
         *pairs = 0u;
     }
-    if ((a == 0) || (a->has_frame == 0u) || (out == 0) || (max_pairs == 0u))
+    if ((a == 0) || (a->has_frame == 0u))
     {
         return 0;
     }
-
-    remaining = a->block_frames - a->block_offset;
-    n = (max_pairs < remaining) ? max_pairs : remaining;
-    for (i = 0u; i < (2u * n); i++)
+    /* den_pcm writes the pairs and keeps the place; `has_frame` is this
+     * decoder's and is cleared when the block is drained. */
+    if (den_pcm_pull(&a->pcm, out, max_pairs, pairs) == 0)
     {
-        out[i] = a->pair[(2u * a->block_offset) + i];
+        return 0;
     }
-    a->block_offset += n;
-    if (a->block_offset == a->block_frames)
+    if (den_pcm_waiting(&a->pcm) == 0u)
     {
-        a->block_frames = 0u;
-        a->block_offset = 0u;
         a->has_frame = 0u;
-    }
-    if (pairs != 0)
-    {
-        *pairs = n;
     }
     return 1;
 }

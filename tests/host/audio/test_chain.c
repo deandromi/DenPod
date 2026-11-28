@@ -995,10 +995,11 @@ static int test_staged_drain_first(void)
         }
 
         st = ops->feed(&probe, s_file + w_start, w_len, &consumed);
-        if (st != DEN_DEC_REFUSED)
+        if (st != DEN_DEC_STAGED)
         {
-            fprintf(stderr, "  chain: %s fed over a staged unit, status %d\n",
-                    ops->name, (int)st);
+            fprintf(stderr, "  chain: %s fed over a staged unit, status %d "
+                            "(wanted DEN_DEC_STAGED %d)\n",
+                    ops->name, (int)st, (int)DEN_DEC_STAGED);
             return 1;
         }
         CHECK_EQ(consumed, 0u);

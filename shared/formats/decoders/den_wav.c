@@ -7,9 +7,11 @@
  * walk that must skip what it does not understand by the size it was given,
  * honour the pad byte after an odd-sized chunk, and find `fmt ` and `data`
  * without ever guessing. The samples themselves are 16-bit little-endian
- * words, which are already the device's order (§11.6), so `stage()` is a
- * pair of byte loads per sample and `pull` is a copy. No sample is added,
- * multiplied, divided or rounded anywhere in this module.
+ * words, which are already the device's order (§11.6), so the stage is a pair
+ * of byte loads per sample and the pull is a copy. Both are den_pcm's, because
+ * den_aiff.c carries the same two functions with the bytes in the other order
+ * (§3.1.2); this module keeps the walk. No sample is added, multiplied,
+ * divided or rounded anywhere in this module.
  *
  * What is deliberately refused rather than guessed:
  *
@@ -78,46 +80,10 @@ static int den_wav_rate_ok(uint32_t rate)
     return (rate == 48000u) || (rate == 44100u) || (rate == 32000u);
 }
 
-/* Read `frames` whole 16-bit little-endian frames into the staged block.
- * A mono frame is written to both slots, which is the same duplication
- * den_flac_pull and den_alac_pull perform, so the consumer never branches
- * on the channel count. */
-static void den_wav_stage(den_wav *w, const uint8_t *p, uint32_t frames)
-{
-    uint32_t i;
-
-    if (w->channels == 2u)
-    {
-        for (i = 0u; i < frames; i++)
-        {
-            w->pair[2u * i] = (int16_t)(uint16_t)((uint32_t)p[0] |
-                                                  ((uint32_t)p[1] << 8));
-            w->pair[(2u * i) + 1u] =
-                (int16_t)(uint16_t)((uint32_t)p[2] |
-                                    ((uint32_t)p[3] << 8));
-            p += 4u;
-        }
-    }
-    else
-    {
-        for (i = 0u; i < frames; i++)
-        {
-            int16_t sample = (int16_t)(uint16_t)((uint32_t)p[0] |
-                                                 ((uint32_t)p[1] << 8));
-
-            w->pair[2u * i] = sample;
-            w->pair[(2u * i) + 1u] = sample;
-            p += 2u;
-        }
-    }
-}
-
 /* --- the public seam ---------------------------------------------------- */
 
 void den_wav_init(den_wav *w)
 {
-    uint32_t i;
-
     if (w == 0)
     {
         return;
@@ -129,8 +95,7 @@ void den_wav_init(den_wav *w)
     w->riff_size = 0u;
     w->chunks_skipped = 0u;
     w->skipped_bytes = 0u;
-    w->block_frames = 0u;
-    w->block_offset = 0u;
+    den_pcm_init(&w->pcm);
     w->channels = 0u;
     w->bps = 0u;
     w->frame_shift = 0u;
@@ -141,10 +106,6 @@ void den_wav_init(den_wav *w)
     w->data_started = 0u;
     w->skip_left = 0u;
     w->fmt_size = 0u;
-    for (i = 0u; i < (2u * DEN_WAV_MAX_BLOCK); i++)
-    {
-        w->pair[i] = 0;
-    }
 }
 
 int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
@@ -171,8 +132,9 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
     }
     if (w->has_frame != 0u)
     {
-        /* a block is staged and not drained: den_decode.h's rule, refuse */
-        return DEN_WAV_BAD;
+        /* a block is staged and not drained: the caller's bug, not the stream's
+         * (den_decode.h's DEN_DEC_STAGED) */
+        return DEN_WAV_STAGED;
     }
     if (bytes == 0)
     {
@@ -374,15 +336,14 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
                 }
                 DEN_WAV_LEAVE(DEN_WAV_BAD_TRUNCATED);
             }
-            room = DEN_WAV_MAX_BLOCK - w->block_frames;
+            room = den_pcm_room(&w->pcm);
             take = (frames_in < frames_left) ? frames_in : frames_left;
             if (take > room)
             {
                 take = room;
             }
             bytes_taken = take << w->frame_shift;
-            den_wav_stage(w, bytes, take);
-            w->block_frames += take;
+            den_pcm_stage_le(&w->pcm, bytes, take, (uint32_t)w->channels);
             w->data_left -= bytes_taken;
             w->has_frame = 1u;
             pos += bytes_taken;
@@ -425,35 +386,23 @@ void den_wav_finish(den_wav *w)
 int32_t den_wav_pull(den_wav *w, int16_t *out, uint32_t max_pairs,
                      uint32_t *pairs)
 {
-    uint32_t remaining;
-    uint32_t n;
-    uint32_t i;
-
     if (pairs != 0)
     {
         *pairs = 0u;
     }
-    if ((w == 0) || (w->has_frame == 0u) || (out == 0) || (max_pairs == 0u))
+    if ((w == 0) || (w->has_frame == 0u))
     {
         return 0;
     }
-
-    remaining = w->block_frames - w->block_offset;
-    n = (max_pairs < remaining) ? max_pairs : remaining;
-    for (i = 0u; i < (2u * n); i++)
+    /* den_pcm writes the pairs and keeps the place; `has_frame` is this
+     * decoder's and is cleared when the block is drained. */
+    if (den_pcm_pull(&w->pcm, out, max_pairs, pairs) == 0)
     {
-        out[i] = w->pair[(2u * w->block_offset) + i];
+        return 0;
     }
-    w->block_offset += n;
-    if (w->block_offset == w->block_frames)
+    if (den_pcm_waiting(&w->pcm) == 0u)
     {
-        w->block_frames = 0u;
-        w->block_offset = 0u;
         w->has_frame = 0u;
-    }
-    if (pairs != 0)
-    {
-        *pairs = n;
     }
     return 1;
 }

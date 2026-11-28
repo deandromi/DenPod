@@ -30,7 +30,8 @@
  * The feeding contract is den_decode.h's, stated once there: a feed looks at a
  * window, consumes whole units from the front and reports the drop through
  * `*consumed`; `DEN_AIFF_MORE` means the window ended inside a unit; a feed
- * with a block already staged is refused, so pull first; and when the file has
+ * with a block already staged returns DEN_AIFF_STAGED, so pull first; and when the
+ * file has
  * no more bytes `den_aiff_finish` is called and the same window is offered
  * again. This module's atomic units are a FORM header, a chunk header, a COMM
  * body, the SSND offset and one data block; a skipped chunk is stepped over in
@@ -81,8 +82,10 @@
  * There is no padding to trim and no encoder delay to undo.
  *
  * Errors it can actually return (§13.14): DEN_AIFF_MORE for a window that
- * ended early; DEN_AIFF_DONE when a finished input has nothing left; and the
- * named refusals below. There is no damaged-frame skip like FLAC's (§11.14):
+ * ended early; DEN_AIFF_DONE when a finished input has nothing left; the
+ * named refusals below when the *stream* is refused; and DEN_AIFF_STAGED —
+ * not a refusal — when a feed arrives with a block still staged, which is the
+ * caller's bug (den_decode.h). There is no damaged-frame skip like FLAC's (§11.14):
  * PCM has no frame boundaries and no checksum, so a truncated SSND is
  * DEN_AIFF_BAD_TRUNCATED rather than a guess about which samples survived.
  *
@@ -94,12 +97,13 @@
 
 #include <stdint.h>
 #include "den_decode.h"
+#include "den_pcm.h"
 
-/* The staged block, in sample frames. 4,096 is the slice the scheduler
- * already budgets for ALAC (§11.13), and it is a power of two so the frame
- * arithmetic is a shift — this module has no divide anywhere, because a
- * divide is a library call on this core (§1.2, §11.4). */
-#define DEN_AIFF_MAX_BLOCK 4096u
+/* The staged block, in sample frames: den_pcm's, and named here because it is
+ * also this decoder's promise about the size of one unit (§11.13). 4,096 is a
+ * power of two so the frame arithmetic is a shift — this module has no divide
+ * anywhere, because a divide is a library call on this core (§1.2, §11.4). */
+#define DEN_AIFF_MAX_BLOCK DEN_PCM_MAX_BLOCK
 
 /* The FORM header and the bounds on a COMM body. AIFF's COMM is 18 bytes;
  * the cap leaves room for writers that append private fields while keeping
@@ -112,7 +116,11 @@
 #define DEN_AIFF_OK DEN_DEC_OK       /* progress: *consumed > 0 */
 #define DEN_AIFF_MORE DEN_DEC_MORE   /* the window ended inside a unit */
 #define DEN_AIFF_DONE DEN_DEC_DONE   /* a finished input is exhausted */
-#define DEN_AIFF_BAD DEN_DEC_REFUSED /* not an IFF FORM, malformed, or staged */
+#define DEN_AIFF_BAD DEN_DEC_REFUSED /* the stream is refused: see the scope */
+
+/* Not a refusal: a feed arrived while a unit was staged and not drained,
+ * which is the caller's bug (den_decode.h). */
+#define DEN_AIFF_STAGED DEN_DEC_STAGED
 
 /* Named refusals, below the shared base. */
 #define DEN_AIFF_BAD_FORM (-2)      /* the form type is not AIFF (AIFC) */
@@ -134,8 +142,6 @@ typedef struct
     uint32_t form_size;     /* the header's size field, for diagnostics */
     uint32_t chunks_skipped; /* chunks walked past, for diagnostics */
     uint64_t skipped_bytes;  /* their body bytes, pads excluded */
-    uint32_t block_frames;   /* frames staged in pair[] */
-    uint32_t block_offset;   /* frames of that block already pulled */
     uint16_t channels;       /* 1 or 2; anything else was refused */
     uint16_t bps;            /* bits per sample; 16, or the file was refused */
     uint8_t frame_shift;     /* log2(bytes per frame): 1 mono, 2 stereo */
@@ -148,10 +154,11 @@ typedef struct
     uint32_t comm_size;      /* the COMM body waiting to be parsed */
     uint32_t ssnd_size;      /* the SSND size from its header */
 
-    /* --- the staged block, already in the device's interleaved order.
-     *     mono duplicates its sample into both slots, as pull does for FLAC
-     *     and ALAC, so the consumer never has a channel-count branch. --- */
-    int16_t pair[2u * DEN_AIFF_MAX_BLOCK];
+    /* --- the staged block, already in the device's interleaved order: den_pcm
+     *     is the stage and the pull WAV and AIFF share, and it duplicates a
+     *     mono sample into both slots as pull does for FLAC and ALAC, so the
+     *     consumer never has a channel-count branch (§3.1.2). --- */
+    den_pcm pcm;
 } den_aiff;
 
 /* A fresh decoder at the start of a file. Idempotent: a second call on the
@@ -174,8 +181,8 @@ void den_aiff_finish(den_aiff *a);
 
 /* Writes the staged block as interleaved left/right 16-bit samples up to
  * `max_pairs`, and sets `*pairs`. A block larger than `max_pairs` stays
- * staged with its place kept in `block_offset`, so a small ring refills it
- * across calls. Returns 1 when anything was written, 0 when no block is
+ * staged with its place kept in den_pcm's own `offset`, so a small ring refills
+ * it across calls. Returns 1 when anything was written, 0 when no block is
  * staged (or `max_pairs` is zero, which is a legal empty request, not an
  * error). A named refusal is reported by feed, never here: feed touches no
  * output, and pull writes only what an earlier feed staged. */

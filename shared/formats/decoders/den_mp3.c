@@ -17472,8 +17472,9 @@ int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
     }
     if (m->has_frame != 0u)
     {
-        /* a frame is staged and not drained: den_decode.h's rule, refuse */
-        return DEN_MP3_BAD_HEADER;
+        /* a frame is staged and not drained: the caller's bug, not the stream's
+         * (den_decode.h's DEN_DEC_STAGED) */
+        return DEN_MP3_STAGED;
     }
     if (m->complete != 0u)
     {

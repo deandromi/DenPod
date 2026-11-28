@@ -30,7 +30,8 @@
  * The feeding contract is den_decode.h's, stated once there: a feed looks at a
  * window, consumes whole units from the front and reports the drop through
  * `*consumed`; `DEN_MP3_MORE` means the window ended inside a unit; a feed
- * with a frame already staged is refused, so pull first; and when the file has
+ * with a frame already staged returns DEN_MP3_STAGED, so pull first; and when the
+ * file has
  * no more bytes `den_mp3_finish` is called and the same window is offered
  * again. This module's atomic units are a frame header, a Xing/Info header
  * frame and one decoded frame.
@@ -61,7 +62,9 @@
  * Errors it can actually return (§13.14): DEN_MP3_MORE for a window that
  * ended early; DEN_MP3_DONE when a finished input has nothing decodable left,
  * or when the declared sample window has been handed out; and the named
- * refusals below. A damaged FRAME is none of those: it is skipped, counted in
+ * refusals below; and DEN_MP3_STAGED — not a refusal — when a feed arrives
+ * with a frame still staged, which is the caller's bug (den_decode.h). A
+ * damaged FRAME is none of those: it is skipped, counted in
  * `bad_frames`, and playback continues around it, per §11.14. A stream's
  * reservoir may make the frame after the damage differ from the clean decode;
  * the test measures where it reconverges rather than pretending it did not.
@@ -100,7 +103,11 @@
 #define DEN_MP3_OK DEN_DEC_OK       /* progress: *consumed > 0 */
 #define DEN_MP3_MORE DEN_DEC_MORE   /* the window ended inside a unit */
 #define DEN_MP3_DONE DEN_DEC_DONE   /* the input, or the declared window, ended */
-#define DEN_MP3_BAD_HEADER DEN_DEC_REFUSED /* no usable header, or staged */
+#define DEN_MP3_BAD_HEADER DEN_DEC_REFUSED /* no usable header: the stream is refused */
+
+/* Not a refusal: a feed arrived while a unit was staged and not drained,
+ * which is the caller's bug (den_decode.h). */
+#define DEN_MP3_STAGED DEN_DEC_STAGED
 
 /* Named refusals, below the shared base. */
 #define DEN_MP3_BAD_LAYER (-2)     /* Layer I or Layer II */
@@ -166,7 +173,7 @@ void den_mp3_init(den_mp3 *m);
  * Xing/Info header frame or one decoded frame; one frame at most is decoded
  * per call. DONE may come from a finished input or from the Xing frame count's
  * declared window; it never discards a staged frame, and a feed with one
- * staged is refused. */
+ * staged returns DEN_MP3_STAGED. */
 int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
                      uint32_t *consumed);
 

@@ -708,6 +708,8 @@ int main(int argc, char **argv)
     {
         s_dir = argv[1];
     }
+    printf("  den_flac: %lu bytes, block %u frames\n",
+           (unsigned long)sizeof(den_flac), (unsigned)DEN_FLAC_MAX_BLOCK);
     return den_test_run("audio flac", cases,
                         (int)(sizeof(cases) / sizeof(cases[0])));
 }

@@ -9245,8 +9245,9 @@ int32_t den_aac_feed(den_aac *a, const uint8_t *bytes, uint32_t len,
     }
     if (a->has_frame != 0u)
     {
-        /* a frame is staged and not drained: den_decode.h's rule, refuse */
-        return DEN_AAC_BAD;
+        /* a frame is staged and not drained: the caller's bug, not the stream's
+         * (den_decode.h's DEN_DEC_STAGED) */
+        return DEN_AAC_STAGED;
     }
 
     if (a->state == 0u)

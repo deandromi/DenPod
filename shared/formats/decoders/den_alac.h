@@ -32,7 +32,8 @@
  * The feeding contract is den_decode.h's, stated once there: a feed looks at a
  * window, consumes whole units from the front and reports the drop through
  * `*consumed`; `DEN_ALAC_MORE` means the window ended inside a unit; a feed
- * with a frame already staged is refused, so pull first; and when the file has
+ * with a frame already staged returns DEN_ALAC_STAGED, so pull first; and when the
+ * file has
  * no more bytes `den_alac_finish` is called and the same window is offered
  * again. This module's atomic units are a metadata atom, a bounded table slice
  * and one ALAC frame. The frame is the unit of yielding, not the track
@@ -64,7 +65,9 @@
  *
  * Errors it can actually return (§13.14): DEN_ALAC_MORE for a window that
  * ended early; DEN_ALAC_DONE when a finished input has nothing decodable
- * left; and the negative refusals below. A damaged FRAME is counted in
+ * left; the negative refusals below when the *stream* is refused; and
+ * DEN_ALAC_STAGED — not a refusal — when a feed arrives with a frame still
+ * staged, which is the caller's bug (den_decode.h). A damaged FRAME is counted in
  * `bad_frames`; ALAC has no sync word and no frame CRC, so the decoder skips
  * the frame using the container's sample-size table and resumes at the next
  * frame. If that table is not trustworthy, playback stops rather than
@@ -101,7 +104,11 @@
 #define DEN_ALAC_OK DEN_DEC_OK       /* progress: *consumed > 0 */
 #define DEN_ALAC_MORE DEN_DEC_MORE   /* the window ended inside a unit */
 #define DEN_ALAC_DONE DEN_DEC_DONE   /* a finished input is exhausted */
-#define DEN_ALAC_BAD DEN_DEC_REFUSED /* not an MPEG-4 audio file, or damaged */
+#define DEN_ALAC_BAD DEN_DEC_REFUSED /* the stream is refused: see the scope */
+
+/* Not a refusal: a feed arrived while a unit was staged and not drained,
+ * which is the caller's bug (den_decode.h). */
+#define DEN_ALAC_STAGED DEN_DEC_STAGED
 
 /* Named refusals, below the shared base. Any negative status is a refusal; the
  * specific value says which contract the file broke, because "unplayable" is a

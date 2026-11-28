@@ -56,9 +56,18 @@
  *
  * **Staged-drain-first.** A feed that stages an output unit leaves it there
  * until `pull` has handed all of it over. Calling `feed` again in that state is
- * a caller bug: it consumes nothing and returns the decoder's base refusal
- * (`DEN_DEC_REFUSED`), because the alternative is silently overwriting samples
- * the ring has not taken yet. Drain, then feed.
+ * a caller bug — the decoder has nothing to read, and the alternatives are
+ * overwriting samples the ring has not taken or spinning — so it consumes
+ * nothing and returns `DEN_DEC_STAGED`.
+ *
+ * That is deliberately not `DEN_DEC_REFUSED`. A refusal is a statement about
+ * the *stream*: this file is not what §11.3 decodes, so the index should stop
+ * offering it. `DEN_DEC_STAGED` is a statement about the *caller*: the samples
+ * were fine and the ring asked for more before it had drained what it had. A
+ * caller that treats every negative status as "skip this track" is right about
+ * the first and wrong about the second, which is why the two have two names
+ * rather than one. Each decoder aliases both onto its own (`DEN_FLAC_STAGED`,
+ * `DEN_WAV_BAD`) and its header says which of its paths returns which.
  *
  * Status of one feed call. Fixed-width values, not an enum: §13.7. Each decoder
  * aliases these names onto its own (`DEN_FLAC_OK` and so on) so a reader keeps
@@ -67,6 +76,12 @@
 #define DEN_DEC_OK 0        /* progress: *consumed > 0, or a unit was staged */
 #define DEN_DEC_MORE 1      /* the window ended inside a unit; grow it or finish */
 #define DEN_DEC_DONE 2      /* the input is finished, or its declared end reached */
-#define DEN_DEC_REFUSED (-1) /* the stream is refused, or a staged unit waited */
+#define DEN_DEC_REFUSED (-1) /* the stream is refused: the file is out of scope */
+
+/* The second named value, far from the first on purpose. Each decoder's own
+ * refusals occupy -2..-9 (§13.14: named, below the shared base) and the suites'
+ * internal codes -100..-107, so a new refusal in either band cannot silently
+ * collide with this one. */
+#define DEN_DEC_STAGED (-1000) /* a feed over a staged unit: the caller's bug */
 
 #endif /* DEN_DECODE_H */
