@@ -340,5 +340,14 @@ int main(int argc, char **argv)
     right_sel(dir, "small-144-band", 144u, 164u, 64u, 2u);
     right_sel(dir, "small-144-row-podcasts", 144u, 164u, 51u, 3u);
     right_sel(dir, "small-152-band", 152u, 156u, 60u, 2u);
+
+    /* 138, and its left shifts inside the right area; 140 and 144 are the
+     * 4-pixel-grid neighbours. */
+    right_sel(dir, "small-138-right", 138u, 170u, 67u, 2u);
+    right_sel(dir, "small-138-158", 138u, 158u, 67u, 2u);
+    right_sel(dir, "small-138-149", 138u, 149u, 67u, 2u);
+    right_sel(dir, "small-138-141", 138u, 141u, 67u, 2u);
+    right_sel(dir, "small-140-grid", 140u, 148u, 68u, 2u);
+    right_sel(dir, "small-144-left", 144u, 144u, 64u, 2u);
     return 0;
 }
