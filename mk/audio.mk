@@ -11,6 +11,12 @@
 #     make -f mk/audio.mk audio-test      the host suites
 #     make -f mk/audio.mk audio-checks    the pinned compiler, and the symbols
 #     make -f mk/audio.mk audio-size      what the objects cost
+#     make -f mk/audio.mk audio-ubsan     the suites under ASan/UBSan
+#
+# audio-ubsan is a diagnostic, not a gate: it recompiles every module under a
+# sanitizer and costs far more than a check should, so it is deliberately not
+# in ALL_TARGETS, CHECK_TARGETS or TEST_TARGETS. The integrator decides
+# whether `make checks` should grow it.
 #
 # Two wheels turn here because they catch different mistakes:
 #
@@ -106,7 +112,7 @@ ALL_TARGETS   += audio-all
 CHECK_TARGETS += audio-checks
 TEST_TARGETS  += audio-test
 
-.PHONY: audio-all audio audio-test audio-checks audio-size audio-clean
+.PHONY: audio-all audio audio-test audio-checks audio-size audio-ubsan audio-clean
 
 audio-all: audio-checks audio-test
 
@@ -195,9 +201,47 @@ audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
 	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
 
 $(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
-                   tests/host/den_test.h
+                   $(AAC_INTERNAL_HEADS) tests/host/den_test.h
 	@mkdir -p $(AUDIO_BUILD)
 	$(CC) $(AUDIO_HOST_CFLAGS) $(AUDIO_HOST_INCLUDES) $(filter %.c,$^) -o $@
+
+# --- the voluntary sanitizer build (not a gate) ---------------------------
+# UndefinedBehaviourSanitizer names the line and AddressSanitizer catches the
+# out-of-bounds access; together they cover the two classes the carried
+# decoders are most exposed to. Two flags are deliberate and must not be
+# copied into a shipping build:
+#
+#   no -fwrapv          clang disables the shift-base check under -fwrapv,
+#                       which would hide exactly the signed left shifts this
+#                       target exists to find. The shipped flags keep -fwrapv
+#                       (§13.8): signed wrap is defined there, so it is not a
+#                       finding here.
+#   -fno-sanitize=signed-integer-overflow
+#                       the same intent from the other side: intentional
+#                       fixed-point wrap is not reported, while shifts, bounds
+#                       and the rest of `undefined` stay live.
+#
+# -fno-sanitize-recover makes the first report fail the run instead of
+# printing a report and carrying on with a poisoned value.
+AUDIO_UBSAN_BUILD  := build/audio-ubsan
+AUDIO_UBSAN_CFLAGS := -std=c99 -O1 -g -Wall -Wextra -Werror -Wconversion \
+                      -Wshadow -Wundef -Wpointer-arith -Wno-unused-function \
+                      -fno-strict-aliasing -fno-sanitize=signed-integer-overflow \
+                      -fsanitize=undefined,address -fno-sanitize-recover=all \
+                      -fno-omit-frame-pointer
+AUDIO_UBSAN_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_UBSAN_BUILD)/%,$(AUDIO_TESTS_C))
+
+audio-ubsan: $(AUDIO_UBSAN_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
+             $(WAV_MANIFEST) $(AIFF_MANIFEST) $(MP3_MANIFEST) $(AAC_MANIFEST)
+	@set -e; for binary in $(AUDIO_UBSAN_BIN); do \
+	  UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+	  ASAN_OPTIONS=detect_leaks=0 ./$$binary; \
+	done
+
+$(AUDIO_UBSAN_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
+                        $(AAC_INTERNAL_HEADS) tests/host/den_test.h
+	@mkdir -p $(AUDIO_UBSAN_BUILD)
+	$(CC) $(AUDIO_UBSAN_CFLAGS) $(AUDIO_HOST_INCLUDES) $(filter %.c,$^) -o $@
 
 # --- the pinned compiler (§13.11), and the helpers it must not carry ------
 # -nostdinc is part of §13.8's fixed set, so the compiler's own freestanding
