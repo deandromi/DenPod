@@ -336,20 +336,26 @@ Stop and report; do not try one more write:
 
 ## 8. Status today
 
-`DenPod.md` revision 31: §0–§16 written and settled, §17 and both appendices
+`DenPod.md` revision 42: §0–§16 written and settled, §17 and both appendices
 rejected, §3 open with three questions (§3.9).
 
-**Code exists.** Five lane branches were merged on 2026-11-27, each one host-tested
-on its own branch. What that means, in the words §14.5 uses: **tested**, not *run* —
-no image here has been on a device.
+**Code exists.** Every lane is merged, the review waves of 2026-11-28 have
+landed, and the whole tree runs green — `make test` exit 0 and `make checks`
+exit 0 at `d9c9dc4`. What that means, in the words §14.5 uses: **tested**, not
+*run* — no image here has been on a device.
 
 | Lane | Passes | Built with |
 |---|---|---|
-| boot — image | 712-byte image, 128,320 spare under §1.4's ceiling, six §13.9 checks, and each of them shown refusing a fixture | pinned compiler 9.5.0 |
-| boot — modules | 86 boot-chain checks, 16 cases across crc32c, mmu and the state log | clang, host |
-| hal | 228 cases across six suites; three lane checks; 9,146 bytes of text for the panel, board, wheel and framebuffer objects | clang for the suites, pinned compiler for the sizes |
-| storage — disk | 46 cases: block arithmetic, the state log, ATA | clang, host |
-| storage — HFS+ | 119 checks across volume, btree, catalog and file, and the fixture image is byte-identical before and after the suite | clang, host |
+| boot — image | 712-byte image, 128,320 spare under §1.4's ceiling, and the §13.9 checks each shown refusing a fixture | pinned compiler 9.5.0 |
+| boot — modules | 91 boot-chain checks, 21 cases across crc32c, mmu, the records and the state log | clang, host |
+| hal | 777 cases across nine suites; three lane checks; 13,274 bytes of text over fourteen objects | clang for the suites, pinned compiler for the sizes |
+| storage — disk | 73 cases: block arithmetic 9, the state log 23, ATA 29, the index 12 | clang, host |
+| storage — HFS+ | 509 checks across volume, btree, catalog, file and the disk adapter, and the fixture image is byte-identical before and after the suite | clang, host |
+| audio | ten suites, 84 cases; six corpora exact against their own oracles; the chain 410,130 pairs with zero stalls; twelve objects | clang, host, and the pinned compiler |
+| model | 48 cases: queue 15, playback 11, library 13, lists 9 | clang, host |
+| firmware | 8 cases: six and the clock's two; the gap table's six reasons as data | clang, host |
+| companion | 201 tests | swift test |
+| tools | 91 tests; the checker's 29-fixture selftest; the gates at 0 known findings | python, and the pinned compiler |
 
 **What was red, and how it stopped being red:** `make checks` reported five
 refusals, all from the layer rule of §12.2. Layer 2 was split across
