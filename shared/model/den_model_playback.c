@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * den_model_playback.c — the position state of what is playing.
+ * den_model_playback.c — the clock of what is playing, and the person's two
+ * settings.
  *
  * No floating point, no divide, no allocation, no state outside the struct
  * the caller holds (§12.10). The elapsed clock is one field and two guards,
  * because a clock that can wrap is a clock that can lie (§6.4's Prev rule
- * reads it).
+ * reads it). Whether a track is playing is not here: that is the queue's
+ * count, and a second answer is a second thing to keep in step.
  */
 #include "den_model_playback.h"
 
@@ -15,36 +17,21 @@ int den_model_playback_init(den_model_playback *playback)
     {
         return 0;
     }
-    playback->track = DEN_MODEL_TRACK_NONE;
-    playback->ordinal = 0u;
-    playback->length = 0u;
     playback->elapsed_ms = 0u;
     playback->shuffle = 0u;
     playback->repeat = DEN_MODEL_REPEAT_OFF;
     return 1;
 }
 
-int den_model_playback_start(den_model_playback *playback,
-                             den_model_track track, uint32_t ordinal,
-                             uint32_t length)
+int den_model_playback_start(den_model_playback *playback)
 {
     if (playback == 0)
     {
         return 0;
     }
-    if (track == DEN_MODEL_TRACK_NONE)
-    {
-        return 0; /* "no track" is not a thing that can begin (den_model_track.h) */
-    }
-    if ((length == 0u) || (ordinal >= length))
-    {
-        return 0; /* the screen would draw an n past its m */
-    }
-    playback->track = track;
-    playback->ordinal = ordinal;
-    playback->length = length;
+    /* A new row in the queue begins: the old track's clock does not follow it
+     * in. shuffle and repeat are the person's and are untouched (§3.6). */
     playback->elapsed_ms = 0u;
-    /* shuffle and repeat are the person's and are untouched (§3.6). */
     return 1;
 }
 
@@ -54,57 +41,14 @@ int den_model_playback_stop(den_model_playback *playback)
     {
         return 0;
     }
-    playback->track = DEN_MODEL_TRACK_NONE;
-    playback->ordinal = 0u;
-    playback->length = 0u;
     playback->elapsed_ms = 0u;
     /* shuffle and repeat survive the stop (§3.6). */
     return 1;
 }
 
-int den_model_playback_playing(const den_model_playback *playback)
-{
-    if (playback == 0)
-    {
-        return 0;
-    }
-    return (playback->track != DEN_MODEL_TRACK_NONE) ? 1 : 0;
-}
-
-int den_model_playback_track(const den_model_playback *playback,
-                             den_model_track *track)
-{
-    if ((playback == 0) || (track == 0))
-    {
-        return 0;
-    }
-    if (playback->track == DEN_MODEL_TRACK_NONE)
-    {
-        return 0;
-    }
-    *track = playback->track;
-    return 1;
-}
-
-int den_model_playback_position(const den_model_playback *playback,
-                                uint32_t *ordinal, uint32_t *length)
-{
-    if ((playback == 0) || (ordinal == 0) || (length == 0))
-    {
-        return 0;
-    }
-    if (playback->track == DEN_MODEL_TRACK_NONE)
-    {
-        return 0;
-    }
-    *ordinal = playback->ordinal;
-    *length = playback->length;
-    return 1;
-}
-
 int den_model_playback_advance(den_model_playback *playback, uint32_t ms)
 {
-    if ((playback == 0) || (playback->track == DEN_MODEL_TRACK_NONE))
+    if (playback == 0)
     {
         return 0;
     }
@@ -129,7 +73,7 @@ uint32_t den_model_playback_elapsed(const den_model_playback *playback)
 
 int den_model_playback_seek(den_model_playback *playback, uint32_t ms)
 {
-    if ((playback == 0) || (playback->track == DEN_MODEL_TRACK_NONE))
+    if (playback == 0)
     {
         return 0;
     }

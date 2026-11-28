@@ -45,9 +45,11 @@ int missing_read(void *context, uint64_t offset, void *buffer, size_t length);
  * when the library is ready, nonzero when the fixture or the open refused. */
 int ensure_library(void);
 
-/* The shared fixture's file, cache and open library. The cases read the index
- * header through `library` and hand `&file` / `&cache` to refused opens. */
+/* The shared fixture's file, caller-owned index and cache, and the open
+ * library. The cases read the index header through `library.index` and hand
+ * `&index_reader` / `&cache` to refused opens. */
 extern struct memory_file file;
+extern struct den_index index_reader;
 extern struct den_index_cache cache;
 extern struct den_model_library library;
 

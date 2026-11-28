@@ -14,13 +14,13 @@
  * The reference is 64 bits because §9.8's rule is "sixty-four bits,
  * everywhere", and a smaller in-memory type would be a narrowing that exists
  * only to be widened again at the next boundary. What the number *means* is
- * deliberately not decided here: the library module (§12.6's "library") is the
- * one that will translate between the index's records and this value, and
- * until that module exists nothing below this layer is included at all.
+ * the library's: den_model_library.h maps a record's file offset to this value
+ * (offset + 1, so 0 stays "no track"), and no other module needs the encoding.
+ * Nothing below this layer is included here: the type is the whole contract.
  *
  * 0 means "no track". Every real reference is nonzero, so a fresh struct of
- * zeros is already the honest empty state — the same property the queue and
- * the position state both rely on for init.
+ * zeros is already the honest empty state — the property the queue relies on
+ * for its init.
  */
 
 #include <stdint.h>

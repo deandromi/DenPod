@@ -5,7 +5,8 @@
  * The fixture index itself is the storage lane's index_fixture.c, compiled
  * rather than copied (§3.1.2): one generator for one format, and it shares no
  * code with the reader or the model. This file adds only what the two suites
- * share around it: the byte-range seam, the two caches and the open library.
+ * share around it: the byte-range seam, the caller-owned index and cache, and
+ * the open library.
  */
 #include "library_fixture.h"
 
@@ -19,12 +20,16 @@ static uint8_t pages[SLOTS * DEN_INDEX_PAGE_BYTES];
 static uint32_t tags[SLOTS];
 static int fixture_ready;
 
+/* The caller's two borrowed objects, beside each other: the index is layer 4's
+ * and the library only points at it. */
 struct memory_file file;
+struct den_index index_reader;
 struct den_index_cache cache;
 struct den_model_library library;
 
 static uint8_t local_pages[LOCAL_SLOTS * DEN_INDEX_PAGE_BYTES];
 static uint32_t local_tags[LOCAL_SLOTS];
+static struct den_index local_index;
 static struct den_index_cache local_cache;
 
 int memory_read(void *context, uint64_t offset, void *buffer, size_t length)
@@ -70,8 +75,10 @@ int ensure_library(void)
     file.fail_seen = 0u;
     if (den_index_cache_init(&cache, pages, tags, SLOTS) != DEN_INDEX_OK)
         return -1;
-    if (den_model_library_open(&library, memory_read, &file,
-                               (uint64_t)file.size, &cache) !=
+    if (den_index_open(&index_reader, memory_read, &file,
+                       (uint64_t)file.size) != DEN_INDEX_OK)
+        return -1;
+    if (den_model_library_open(&library, &index_reader, &cache) !=
         DEN_MODEL_LIBRARY_OK)
         return -1;
     fixture_ready = 1;
@@ -92,9 +99,11 @@ int reopen_local(struct den_model_library *local_library,
     if (den_index_cache_init(&local_cache, local_pages, local_tags,
                              LOCAL_SLOTS) != DEN_INDEX_OK)
         return -1;
-    if (den_model_library_open(local_library, memory_read, local_file,
-                               (uint64_t)local_file->size,
-                               &local_cache) != DEN_MODEL_LIBRARY_OK)
+    if (den_index_open(&local_index, memory_read, local_file,
+                       (uint64_t)local_file->size) != DEN_INDEX_OK)
+        return -1;
+    if (den_model_library_open(local_library, &local_index, &local_cache) !=
+        DEN_MODEL_LIBRARY_OK)
         return -1;
     return 0;
 }

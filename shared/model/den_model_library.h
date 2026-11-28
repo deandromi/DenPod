@@ -12,6 +12,12 @@
  * order §4.9 settled; one track's metadata; and the string tables — is asked
  * here, and the library does the layer-4 reads.
  *
+ * §4.4's now playing takes its title, artist, album, format and bitrate
+ * readout from here, its duration (and so its remaining time) from
+ * duration_ms, and its cover's content_hash; what is playing is the queue's
+ * and the elapsed clock is den_model_playback.h's. The three modules own three
+ * different parts of one screen, and no fact is stored in two of them.
+ *
  * THE REFERENCE. §9.9 addresses a track by its record's byte offset in the
  * index file ("the device's job is to find an offset and draw"), while the
  * model speaks den_model_track.h's 64-bit opaque reference. The mapping is this
@@ -73,10 +79,14 @@
  * album, the §4.9 order unchanged — and it is named a filter so nobody mistakes
  * it for an index.
  *
- * MEMORY. None is allocated (§12.10). The caller owns the struct and the page
- * cache's pages and tags; the library borrows both for the life of the struct.
- * Nothing here is global, and nothing persists (§6.8's state log is not this
- * module's).
+ * MEMORY AND OWNERSHIP. None is allocated (§12.10). The caller owns the
+ * library struct, the struct den_index beside it, and the page cache's pages
+ * and tags; the library borrows the index and the cache for the life of the
+ * struct. The index is opened by the caller with den_index_open and the cache
+ * initialised with den_index_cache_init, so this module never opens storage
+ * and this header needs no layer-4 type: struct den_index and struct
+ * den_index_cache are forward-declared below. Nothing here is global, and
+ * nothing persists (§6.8's state log is not this module's).
  *
  * Every refused read leaves its output untouched. A text accessor checks the
  * string's length through the cache before it writes a byte, so a buffer that
@@ -92,21 +102,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "den_index.h"
 #include "den_model_track.h"
 
 /*
- * The byte-range seam of §12.17, as this layer sees it: the same shape as
- * den_index_read_fn, so the caller's storage glue is one function and not two.
+ * Layer 4's reader and cache are the caller's objects; this header names them
+ * and nothing of their internals, so a layer-5 caller — a screen includes this
+ * header — does not inherit the index format's definitions. The .c includes
+ * den_index_cache.h (which includes den_index.h) to read through them.
  */
-typedef int (*den_model_library_read_fn)(void *context, uint64_t offset,
-                                         void *buffer, size_t length);
+struct den_index;
+struct den_index_cache;
 
-/* The format vocabulary of den_index.h, as an array bound: 0..6. A format byte
- * outside it is not counted anywhere, so the format counts can sum to less than
- * the track count; the field is the writer's, and this module does not pretend
- * a byte is a kind it knows. */
-#define DEN_MODEL_LIBRARY_FORMAT_COUNT (DEN_INDEX_FORMAT_AAC + 1u)
+/* The format vocabulary of den_index.h, as an array bound: 0..6. The value is
+ * stated here rather than included, because this header is layer 5's contract
+ * and not a copy of layer 4's; the .c refuses to compile if the index's
+ * vocabulary moves. A format byte outside it is not counted anywhere, so the
+ * format counts can sum to less than the track count; the field is the
+ * writer's, and this module does not pretend a byte is a kind it knows. */
+#define DEN_MODEL_LIBRARY_FORMAT_COUNT 7u
 
 /* §6.2's ladder alphabet: the 26 anchored letters, A-Z. The index's 27th
  * anchor bucket is "everything that is not a letter", which §6.2 sorts above
@@ -144,7 +157,7 @@ enum den_model_library_error
 {
     DEN_MODEL_LIBRARY_OK = 0,
     DEN_MODEL_LIBRARY_ERR_ARGUMENT = -1,      /* null, or a bad kind/order */
-    DEN_MODEL_LIBRARY_ERR_INDEX_OPEN = -2,    /* the index refused to open */
+    DEN_MODEL_LIBRARY_ERR_INDEX_OPEN = -2,    /* the index was not opened */
     DEN_MODEL_LIBRARY_ERR_INDEX_READ = -3,    /* a read after open failed */
     DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT = -4,  /* a record/order disagreed */
     DEN_MODEL_LIBRARY_ERR_NO_TRACK = -5,      /* 0, or not this index's record */
@@ -221,14 +234,15 @@ struct den_model_library_artist_albums
 };
 
 /*
- * The library. The struct embeds the index reader's state so the caller owns
- * one object; the cache it points at is the caller's storage, not this
- * module's. A struct whose open was refused must not be queried — call open
- * again.
+ * The library. The index and the cache are the caller's, opened and
+ * initialised before this call and borrowed for the life of the struct; the
+ * caller declares one den_index beside the cache, so a second reader can share
+ * it or discard it and this struct never holds a copy that could disagree. A
+ * struct whose open was refused must not be queried — call open again.
  */
 struct den_model_library
 {
-    struct den_index index;
+    struct den_index *index;
     struct den_index_cache *cache;
     struct den_model_library_counts counts;
     /* §6.2's ladder, resolved at open: the artist-entry index for 'A' + i.
@@ -238,20 +252,27 @@ struct den_model_library
 };
 
 /*
- * Open the index behind `library` and build the counts. `read`, `context` and
- * `length` are the index's seam; `cache` must have been initialised by
- * den_index_cache_init with its own storage.
+ * Open the library over `index`, which the caller opened with den_index_open,
+ * and `cache`, which the caller initialised with den_index_cache_init. Both
+ * are borrowed, not copied; `index` must be opened successfully before this
+ * call, because this module reads no header or anchor table of its own. The
+ * cache must be ready — its init accepted the two buffers and the slot count —
+ * and this call refuses a null or unready one before it reads.
  *
- * Reads the header and the anchors through the bypass, then every record twice,
- * as the note above says. Returns DEN_MODEL_LIBRARY_OK, or
- * DEN_MODEL_LIBRARY_ERR_ARGUMENT for a null or uninitialised argument, or
- * DEN_MODEL_LIBRARY_ERR_INDEX_OPEN / _READ / _FORMAT when the index refuses.
- * The counts and the ladder are written only on success, so a refused open
- * leaves them as they were.
+ * The header and the anchors are already decoded by den_index_open; this call
+ * reads every record twice through the cache, as the note above says. Returns
+ * DEN_MODEL_LIBRARY_OK, or
+ * DEN_MODEL_LIBRARY_ERR_ARGUMENT for a null pointer or an unready cache, or
+ * DEN_MODEL_LIBRARY_ERR_INDEX_OPEN when `index` was never opened or its
+ * den_index_open refused, or _READ / _FORMAT when a read through it refuses. A
+ * file that den_index_open refused is the caller's refusal to handle: this call
+ * cannot make an unopened index open, and it refuses the failed index rather
+ * than counting it as empty. The counts and the ladder are written only on
+ * success, so a refused open leaves them as they were.
  */
 int den_model_library_open(struct den_model_library *library,
-                           den_model_library_read_fn read, void *context,
-                           uint64_t length, struct den_index_cache *cache);
+                           struct den_index *index,
+                           struct den_index_cache *cache);
 
 /* The counts built at open. Refused with ARGUMENT when either pointer is null;
  * `counts` is untouched then. */

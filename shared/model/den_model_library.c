@@ -43,6 +43,15 @@ typedef char den_model_library_ladder_must_be_a_to_z[
     (DEN_MODEL_LIBRARY_LADDER_LETTERS == (unsigned int)('Z' - 'A' + 1) &&
      DEN_INDEX_ANCHOR_COUNT == DEN_MODEL_LIBRARY_LADDER_LETTERS + 1u) ? 1 : -1];
 
+/*
+ * The counts array is indexed by the format byte and the model's header states
+ * the bound without including den_index.h; this refuses to compile if the
+ * index's vocabulary grows a kind the model would not count. The two constants
+ * are one contract, and this line is where the seam is checked.
+ */
+typedef char den_model_library_format_count_must_match_index[
+    (DEN_MODEL_LIBRARY_FORMAT_COUNT == (DEN_INDEX_FORMAT_AAC + 1u)) ? 1 : -1];
+
 /* Which text field a text accessor wants. Internal: the four public functions
  * differ only here. */
 enum den_model_library_text
@@ -126,7 +135,7 @@ static unsigned int index_order(den_model_library_order order)
 static den_model_track reference_for(const struct den_model_library *library,
                                      uint32_t number)
 {
-    return (den_model_track)(library->index.header.records_offset +
+    return (den_model_track)(library->index->header.records_offset +
                              (uint64_t)number * DEN_INDEX_RECORD_BYTES + 1u);
 }
 
@@ -148,7 +157,7 @@ static int number_for_ref(const struct den_model_library *library,
         return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
 
     offset = (uint64_t)track - 1u;
-    base = library->index.header.records_offset;
+    base = library->index->header.records_offset;
     if (offset < base)
         return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
 
@@ -157,7 +166,7 @@ static int number_for_ref(const struct den_model_library *library,
         return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
     delta >>= 6; /* the assertion at the top pins the record to 2^6 bytes */
 
-    if (delta >= (uint64_t)library->index.header.records)
+    if (delta >= (uint64_t)library->index->header.records)
         return DEN_MODEL_LIBRARY_ERR_NO_TRACK;
 
     *number = (uint32_t)delta;
@@ -176,12 +185,12 @@ static int read_position(struct den_model_library *library, unsigned int order,
     uint32_t found = 0;
     int rc;
 
-    rc = den_index_order_position(&library->index, library->cache, order,
+    rc = den_index_order_position(library->index, library->cache, order,
                                   position, &found);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
 
-    rc = den_index_record(&library->index, library->cache, found, record);
+    rc = den_index_record(library->index, library->cache, found, record);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
 
@@ -210,7 +219,7 @@ static int entry_step(struct den_model_library *library, unsigned int order,
                       uint32_t *artist_id)
 {
     struct den_index_record record;
-    uint32_t records = library->index.header.records;
+    uint32_t records = library->index->header.records;
     uint32_t following;
     uint32_t number = 0;
     uint32_t id;
@@ -266,7 +275,8 @@ static int count_kinds(struct den_model_library *library,
                        uint32_t *ladder)
 {
     struct den_index_record record;
-    uint32_t records = library->index.header.records;
+    struct den_index_anchor anchor;
+    uint32_t records = library->index->header.records;
     uint32_t position;
     uint32_t previous = 0;
     uint32_t groups = 0;
@@ -291,9 +301,17 @@ static int count_kinds(struct den_model_library *library,
 
         if (!have || record.artist_id != previous)
         {
-            while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS &&
-                   library->index.anchors[letter].first <= position)
+            /* The ladder's anchors are the writer's; ask the index for each
+             * pending letter rather than reading its table, so the model keeps
+             * no second path into layer 4's state. */
+            while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS)
             {
+                rc = den_index_anchor(library->index, (unsigned int)letter,
+                                      &anchor);
+                if (rc != DEN_INDEX_OK)
+                    return library_error(library, rc);
+                if (anchor.first > position)
+                    break;
                 ladder[letter] = groups;
                 ++letter;
             }
@@ -336,28 +354,48 @@ static int count_kinds(struct den_model_library *library,
     return DEN_MODEL_LIBRARY_OK;
 }
 
+/*
+ * The cache is ready when den_index_cache_init() accepted it: both buffers are
+ * present and there is a slot. The query belongs in den_index_cache.h, and the
+ * storage lane owns it; until it exists this is its one copy in the model,
+ * kept here rather than inline in open so a second copy cannot appear. It
+ * reads the three fields init wrote and nothing else.
+ */
+static int cache_ready(const struct den_index_cache *cache)
+{
+    return (cache->pages != NULL) && (cache->tags != NULL) &&
+           (cache->slots != 0u);
+}
+
 int den_model_library_open(struct den_model_library *library,
-                           den_model_library_read_fn read, void *context,
-                           uint64_t length, struct den_index_cache *cache)
+                           struct den_index *index,
+                           struct den_index_cache *cache)
 {
     struct den_model_library_counts counts;
     uint32_t ladder[DEN_MODEL_LIBRARY_LADDER_LETTERS];
     uint32_t letter;
     int rc;
 
-    if (library == NULL || read == NULL || cache == NULL || cache->pages == NULL ||
-        cache->tags == NULL || cache->slots == 0u)
+    if (library == NULL || index == NULL || cache == NULL)
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
-
-    library->cache = cache;
-    library->index_error = DEN_INDEX_OK;
-
-    rc = den_index_open(&library->index, read, context, length);
-    if (rc != DEN_INDEX_OK)
+    if (!cache_ready(cache))
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (index->read == NULL ||
+        index->header.anchors_bytes != (uint64_t)DEN_INDEX_ANCHOR_COUNT * 8u)
     {
-        library->index_error = rc;
+        /* Not an opened index: den_index_open is the caller's, and a struct
+         * with no read seam or no decoded anchor table has no header to count.
+         * parse_header pins anchors_bytes at 27 * 8, so a failed open is
+         * refused here instead of being counted as an empty library; the
+         * caller still owns the reason, which its den_index_open return
+         * carried. */
+        library->index_error = DEN_INDEX_ERR_ARGUMENT;
         return DEN_MODEL_LIBRARY_ERR_INDEX_OPEN;
     }
+
+    library->index = index;
+    library->cache = cache;
+    library->index_error = DEN_INDEX_OK;
 
     rc = count_kinds(library, &counts, ladder);
     if (rc != DEN_MODEL_LIBRARY_OK)
@@ -401,7 +439,7 @@ int den_model_library_track(struct den_model_library *library,
     if (rc != DEN_MODEL_LIBRARY_OK)
         return rc;
 
-    rc = den_index_record(&library->index, library->cache, number, &record);
+    rc = den_index_record(library->index, library->cache, number, &record);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
 
@@ -477,7 +515,7 @@ static int text_for(struct den_model_library *library, den_model_track track,
     if (rc != DEN_MODEL_LIBRARY_OK)
         return rc;
 
-    rc = den_index_record(&library->index, library->cache, number, &record);
+    rc = den_index_record(library->index, library->cache, number, &record);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
 
@@ -497,7 +535,7 @@ static int text_for(struct den_model_library *library, den_model_track track,
         break;
     }
 
-    rc = text_length(&library->index, library->cache, offset, &length);
+    rc = text_length(library->index, library->cache, offset, &length);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
     if ((uint64_t)length + 1u > (uint64_t)capacity)
@@ -506,7 +544,7 @@ static int text_for(struct den_model_library *library, den_model_track track,
     /* The length was just checked against `capacity`, so an index BUFFER here
      * cannot mean the caller's buffer; library_error maps it as the format
      * disagreement it is. */
-    rc = den_index_text(&library->index, library->cache, offset, buffer,
+    rc = den_index_text(library->index, library->cache, offset, buffer,
                         capacity);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
@@ -550,7 +588,7 @@ int den_model_library_reference(const struct den_model_library *library,
 {
     if (library == NULL || track == NULL)
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
-    if (number >= library->index.header.records)
+    if (number >= library->index->header.records)
         return DEN_MODEL_LIBRARY_ERR_RANGE;
 
     *track = reference_for(library, number);
@@ -585,10 +623,10 @@ int den_model_library_order_track(struct den_model_library *library,
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
     if (order > DEN_MODEL_LIBRARY_ORDER_PATH)
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
-    if (position >= library->index.header.records)
+    if (position >= library->index->header.records)
         return DEN_MODEL_LIBRARY_ERR_RANGE;
 
-    rc = den_index_order_position(&library->index, library->cache,
+    rc = den_index_order_position(library->index, library->cache,
                                   index_order(order), position, &number);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
@@ -631,7 +669,7 @@ int den_model_library_next(struct den_model_library *library,
     if (view->order != (uint32_t)kind_order(view->kind))
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
 
-    records = library->index.header.records;
+    records = library->index->header.records;
     if (view->position > records)
         return DEN_MODEL_LIBRARY_ERR_RANGE;
     if (view->position == records)
@@ -679,7 +717,7 @@ int den_model_library_artist_albums_begin(
     if (rc != DEN_MODEL_LIBRARY_OK)
         return rc;
 
-    rc = den_index_record(&library->index, library->cache, number, &record);
+    rc = den_index_record(library->index, library->cache, number, &record);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
 
@@ -707,7 +745,7 @@ int den_model_library_artist_albums_next(
     if (cursor->order != (uint32_t)DEN_INDEX_ORDER_ALBUM)
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
 
-    records = library->index.header.records;
+    records = library->index->header.records;
     if (cursor->position > records)
         return DEN_MODEL_LIBRARY_ERR_RANGE;
 

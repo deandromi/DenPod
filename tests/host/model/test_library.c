@@ -44,6 +44,11 @@ static int test_open_counts_the_kinds(void)
     CHECK(ensure_library() == 0);
     CHECK_EQ(den_model_library_counts(&library, &counts), DEN_MODEL_LIBRARY_OK);
 
+    /* The caller's index and cache are the ones the library reads: the struct
+     * holds the two pointers it was given, not a copy that could disagree. */
+    CHECK(library.index == &index_reader);
+    CHECK(library.cache == &cache);
+
     CHECK_EQ(counts.tracks, RECORDS);
     CHECK_EQ(counts.artists, 26u);
     CHECK_EQ(counts.albums, 400u);
@@ -202,7 +207,7 @@ static int test_the_reference_round_trips_in_both_directions(void)
                  DEN_MODEL_LIBRARY_OK);
         CHECK(reference != DEN_MODEL_TRACK_NONE);
         CHECK_EQ(reference,
-                 library.index.header.records_offset +
+                 library.index->header.records_offset +
                      (uint64_t)number * DEN_INDEX_RECORD_BYTES + 1u);
 
         CHECK_EQ(den_model_library_number(&library, reference, &back),
@@ -396,7 +401,7 @@ static int test_a_refused_next_leaves_the_view_where_it_was(void)
     CHECK_EQ(den_model_library_number(&small, fourth, &number),
              DEN_MODEL_LIBRARY_OK);
 
-    local_file.fail_offset = small.index.header.records_offset +
+    local_file.fail_offset = small.index->header.records_offset +
                              (uint64_t)number * DEN_INDEX_RECORD_BYTES;
     local_file.fail_after = 1u;
     local_file.fail_seen = 0u;
@@ -429,16 +434,30 @@ static int test_a_missing_index_is_a_named_refusal(void)
     struct den_model_library broken;
     struct den_model_library_counts before;
     struct den_model_library_counts after;
+    struct den_index missing;
+
+    /* The library no longer opens storage: den_index_open is the caller's, and
+     * a missing file is the index's own IO refusal. The failed index must not
+     * be counted as an empty library, so handing it over is INDEX_OPEN; the
+     * caller still owns the IO reason its den_index_open return carried. */
+    CHECK_EQ(den_index_open(&missing, missing_read, NULL, 4096u),
+             DEN_INDEX_ERR_IO);
 
     memset(&broken, 0, sizeof(broken));
     memset(&broken.counts, 0xaa, sizeof(broken.counts));
     before = broken.counts;
 
-    CHECK_EQ(den_model_library_open(&broken, missing_read, NULL, 4096u, &cache),
+    CHECK_EQ(den_model_library_open(&broken, &missing, &cache),
              DEN_MODEL_LIBRARY_ERR_INDEX_OPEN);
-    CHECK_EQ(den_model_library_index_error(&broken), DEN_INDEX_ERR_IO);
+    CHECK_EQ(den_model_library_index_error(&broken), DEN_INDEX_ERR_ARGUMENT);
     after = broken.counts;
     CHECK_EQ(memcmp(&before, &after, sizeof(before)), 0);
+
+    /* And an index that was never opened at all — no read seam, no header — is
+     * the same refusal, not a table of zeroes. */
+    memset(&missing, 0, sizeof(missing));
+    CHECK_EQ(den_model_library_open(&broken, &missing, &cache),
+             DEN_MODEL_LIBRARY_ERR_INDEX_OPEN);
     return 0;
 }
 
@@ -446,6 +465,7 @@ static int test_a_truncated_index_is_a_named_refusal(void)
 {
     struct index_fixture local;
     struct memory_file local_file;
+    struct den_index probe;
     struct den_model_library broken;
     struct den_model_library_counts before;
     struct den_model_library_counts after;
@@ -453,24 +473,33 @@ static int test_a_truncated_index_is_a_named_refusal(void)
     CHECK(index_fixture_build(&local, 64u, 0u, 0u) == 0);
     memset(&local_file, 0, sizeof(local_file));
     local_file.bytes = local.bytes;
-    local_file.size = local.size - 4096u;
+    local_file.size = local.size;
+
+    /* The caller opens the index while the whole file is there... */
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+
+    /* ...and the file shrinks to its header before the counts walk. The index
+     * still believes its old length, so the first record read is a refusal,
+     * and the library maps it to INDEX_READ rather than counting zeroes. */
+    local_file.size = DEN_INDEX_HEADER_BYTES;
+    den_index_cache_clear(&cache);
 
     memset(&broken, 0, sizeof(broken));
     memset(&broken.counts, 0xaa, sizeof(broken.counts));
     before = broken.counts;
 
-    CHECK_EQ(den_model_library_open(&broken, memory_read, &local_file,
-                                    (uint64_t)local_file.size, &cache),
-             DEN_MODEL_LIBRARY_ERR_INDEX_OPEN);
-    CHECK_EQ(den_model_library_index_error(&broken), DEN_INDEX_ERR_HEADER);
+    CHECK_EQ(den_model_library_open(&broken, &probe, &cache),
+             DEN_MODEL_LIBRARY_ERR_INDEX_READ);
+    CHECK_EQ(den_model_library_index_error(&broken), DEN_INDEX_ERR_IO);
     after = broken.counts;
     CHECK_EQ(memcmp(&before, &after, sizeof(before)), 0);
 
-    /* Shorter than the header itself: the other end of the same refusal. */
-    CHECK_EQ(den_model_library_open(&broken, memory_read, &local_file, 511u,
-                                    &cache),
-             DEN_MODEL_LIBRARY_ERR_INDEX_OPEN);
-    CHECK_EQ(den_model_library_index_error(&broken), DEN_INDEX_ERR_HEADER);
+    /* Shorter than the header itself is the index's own open refusal, and the
+     * caller is the one that sees it now. */
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file, 511u),
+             DEN_INDEX_ERR_HEADER);
 
     index_fixture_free(&local);
     return 0;
@@ -491,7 +520,9 @@ static int test_a_malformed_order_is_a_named_refusal(void)
     local_file.size = local.size;
 
     /* Read the region's offset from the format's own header, then put a number
-     * past the 64 records where the artist order's first entry was. */
+     * past the 64 records where the artist order's first entry was. The index
+     * is already open: its header and anchors are intact, and the orders are
+     * walked by the library. */
     CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
                             (uint64_t)local_file.size),
              DEN_INDEX_OK);
@@ -499,13 +530,13 @@ static int test_a_malformed_order_is_a_named_refusal(void)
     local.bytes[probe.header.orders_offset + 1u] = 0xffu;
     local.bytes[probe.header.orders_offset + 2u] = 0xffu;
     local.bytes[probe.header.orders_offset + 3u] = 0x7fu;
+    den_index_cache_clear(&cache);
 
     memset(&broken, 0, sizeof(broken));
     memset(&broken.counts, 0xaa, sizeof(broken.counts));
     before = broken.counts;
 
-    CHECK_EQ(den_model_library_open(&broken, memory_read, &local_file,
-                                    (uint64_t)local_file.size, &cache),
+    CHECK_EQ(den_model_library_open(&broken, &probe, &cache),
              DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
     CHECK_EQ(den_model_library_index_error(&broken), DEN_INDEX_ERR_HEADER);
     after = broken.counts;
@@ -530,17 +561,13 @@ static int test_null_and_bad_vocabulary_are_refusals(void)
              DEN_MODEL_LIBRARY_OK);
 
     memset(&empty, 0, sizeof(empty));
-    CHECK_EQ(den_model_library_open(NULL, memory_read, &file,
-                                    (uint64_t)file.size, &cache),
+    CHECK_EQ(den_model_library_open(NULL, &index_reader, &cache),
              DEN_MODEL_LIBRARY_ERR_ARGUMENT);
-    CHECK_EQ(den_model_library_open(&spare, NULL, &file,
-                                    (uint64_t)file.size, &cache),
+    CHECK_EQ(den_model_library_open(&spare, NULL, &cache),
              DEN_MODEL_LIBRARY_ERR_ARGUMENT);
-    CHECK_EQ(den_model_library_open(&spare, memory_read, &file,
-                                    (uint64_t)file.size, NULL),
+    CHECK_EQ(den_model_library_open(&spare, &index_reader, NULL),
              DEN_MODEL_LIBRARY_ERR_ARGUMENT);
-    CHECK_EQ(den_model_library_open(&spare, memory_read, &file,
-                                    (uint64_t)file.size, &empty),
+    CHECK_EQ(den_model_library_open(&spare, &index_reader, &empty),
              DEN_MODEL_LIBRARY_ERR_ARGUMENT);
 
     CHECK_EQ(den_model_library_counts(NULL, &counts),

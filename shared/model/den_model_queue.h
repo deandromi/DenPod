@@ -27,6 +27,15 @@
  *   - §6.4's Centre column for this view: "play from here". The rows above
  *     the chosen one are skipped and it becomes the playing row.
  *
+ * This module is the one owner of "what is playing". Row 0 is the current
+ * track and count is the run ("track 1 of count"); an empty queue means
+ * nothing is playing. There is no second copy of that answer in the model:
+ * den_model_playback.h holds the elapsed clock and the person's shuffle and
+ * repeat, not the track. Whoever changes row 0 — set, advance, play_from —
+ * restarts the clock with den_model_playback_start; whoever empties the run
+ * stops it. remove, append, the carry and pick_up never move row 0, so they
+ * never touch the clock.
+ *
  * While a row is carried, every other edit is refused — §6.5's "removing is a
  * separate act from carrying", taken to its conclusion: the person holds one
  * row at a time and the wheel moves one thing at a time, so during a carry the
@@ -103,6 +112,8 @@ int den_model_queue_next(const den_model_queue *queue, den_model_track *track);
  * and the rest follow in order. Refused when the count is past capacity (the
  * queue keeps its old run), when a track is DEN_MODEL_TRACK_NONE, or while a
  * row is carried. A count of zero clears the run, with or without a pointer.
+ * After a successful nonempty set the caller restarts the playback clock
+ * (den_model_playback_start); a zero count is a clear, and stops it.
  */
 int den_model_queue_set(den_model_queue *queue, const den_model_track *tracks,
                         uint16_t count);
@@ -167,9 +178,11 @@ int den_model_queue_carry_cancel(den_model_queue *queue);
  * The playing track ended: its row is consumed and the next row becomes the
  * playing row. Returns 1 whenever a row was consumed — including the last
  * one, after which the queue is empty and the run is over, which the caller
- * reads from count. Refused when nothing is playing, or while a row is
- * carried (the design settles no behaviour for a track that ends mid-carry;
- * the caller drops or cancels first).
+ * reads from count. The caller restarts the playback clock on a nonempty
+ * result, because row 0 changed; an empty result is a stop. Refused when
+ * nothing is playing, or while a row is carried (the design settles no
+ * behaviour for a track that ends mid-carry; the caller drops or cancels
+ * first).
  */
 int den_model_queue_advance(den_model_queue *queue);
 
@@ -177,14 +190,16 @@ int den_model_queue_advance(den_model_queue *queue);
  * §6.4's Centre in the queue: "play from here." The rows above the chosen
  * one are skipped and it becomes the playing row; what follows it is
  * unchanged. Choosing row 0 is allowed and changes nothing, because the
- * playing row already plays. Refused when the row is past the end, when
- * nothing is playing, or while a row is carried.
+ * playing row already plays. A successful call restarts the playback clock;
+ * the chosen row is a new track even when it is row 0. Refused when the row
+ * is past the end, when nothing is playing, or while a row is carried.
  */
 int den_model_queue_play_from(den_model_queue *queue, uint16_t row);
 
 /*
- * Nothing is playing and no row is carried. Refused while a row is carried,
- * like every edit that is not the carry's own.
+ * Nothing is playing and no row is carried. The caller stops the playback
+ * clock (den_model_playback_stop), because the run is over. Refused while a
+ * row is carried, like every edit that is not the carry's own.
  */
 int den_model_queue_clear(den_model_queue *queue);
 
