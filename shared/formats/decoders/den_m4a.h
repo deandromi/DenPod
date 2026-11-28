@@ -19,13 +19,13 @@
  *     den_m4a_finish  no more bytes exist
  *
  * It never reads a disk and never allocates (§12.10: the caller owns the
- * struct). The feeding contract is den_alac.h's, moved down one level: a
- * feed looks at a window, consumes from the front, reports the drop through
- * `*consumed`, and never leaves itself mid-unit. `DEN_M4A_MORE` means the
- * window ended inside a unit; when the file has no more bytes the caller
- * calls `den_m4a_finish` and feeds the same window again. A packet is
- * atomic: the container copies it into `packet[]` and advances by the
- * sample-size table, so a damaged packet is skipped without a resync scan.
+ * struct). The feeding contract is den_decode.h's, moved down one level: a
+ * feed looks at a window, consumes whole units from the front, reports the drop
+ * through `*consumed`, and never leaves itself mid-unit. `DEN_M4A_MORE` means
+ * the window ended inside a unit; when the file has no more bytes the caller
+ * calls `den_m4a_finish` and feeds the same window again. A packet is atomic:
+ * the container copies it into `packet[]` and advances by the sample-size
+ * table, so a damaged packet is skipped without a resync scan.
  *
  * Layout, which is a scope decision rather than a limitation discovered
  * later: `moov` before `mdat` (the optimized layout CoreAudio's afconvert
@@ -48,6 +48,7 @@
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 
 /* The largest packet either codec can carry. ALAC's 16-bit stereo frame is
  * 16,384 bytes plus a header; AAC-LC at 320 kbit/s and 48 kHz is under 1 KiB,
@@ -73,14 +74,13 @@
 #define DEN_M4A_MAX_COOKIE 28u
 #define DEN_M4A_MAX_CONFIG 64u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_M4A_OK 0    /* progress: *consumed > 0 */
-#define DEN_M4A_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_M4A_DONE 2  /* every packet in stsz has been handed out */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_M4A_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_M4A_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_M4A_DONE DEN_DEC_DONE   /* every packet in stsz has been handed out */
+#define DEN_M4A_BAD DEN_DEC_REFUSED /* not an MPEG-4 audio file, or damaged */
 
-/* Named refusals. Any negative status is a refusal; the specific value says
- * which contract the file broke. */
-#define DEN_M4A_BAD (-1)          /* not an MPEG-4 audio file, or damaged */
+/* Named refusals, below the shared base. */
 #define DEN_M4A_BAD_LAYOUT (-2)   /* mdat before moov, bad table, no audio track */
 #define DEN_M4A_BAD_PACKETS (-3)  /* more packets than DEN_M4A_MAX_PACKETS */
 #define DEN_M4A_BAD_PACKET (-4)   /* a packet is larger than DEN_M4A_MAX_PACKET */
@@ -165,14 +165,17 @@ typedef struct
 /* A fresh walk at the start of a file. Idempotent; NULL is survivable. */
 void den_m4a_init(den_m4a *m);
 
-/* Offers `len` bytes from the current position and consumes from the front.
- * Always sets `*consumed` (NULL is a caller bug, refused with DEN_M4A_BAD).
- *
- * Returns DEN_M4A_OK for progress — an atom, a table slice, or one packet
- * (`packet_ready` and `packet_bytes`) — DEN_M4A_MORE when the window ended
- * inside a unit, DEN_M4A_DONE when stsz is exhausted, and a named refusal.
- * The packet is copied into the struct, so the caller's window may move as
- * soon as the call returns. */
+/* Returns 1 when the window begins with an atom header this walk can read: at
+ * least eight bytes, a 32-bit size of at least eight, and four printable type
+ * bytes. This is the sniff a caller uses to tell an MPEG-4 file from a raw
+ * stream; it is deliberately shallow (it does not validate the atom body) and
+ * reads nothing. A NULL window, or one shorter than eight bytes, answers 0. */
+int den_m4a_probe(const uint8_t *bytes, uint32_t len);
+
+/* One feed under den_decode.h's contract, one level down. The unit is an atom,
+ * a table slice or one packet (`packet_ready` and `packet_bytes`). The packet
+ * is copied into the struct, so the caller's window may move as soon as the
+ * call returns. */
 int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                      uint32_t *consumed);
 

@@ -40,6 +40,7 @@
 static uint8_t s_file[MAX_FILE];
 static uint8_t s_ref[MAX_REF];
 static int16_t s_out[2 * MAX_OUT_PAIRS];
+static int16_t s_out2[2 * MAX_OUT_PAIRS];
 static den_aac s_decoder;
 
 static const char *s_dir = "build/audio/aac_corpus";
@@ -540,6 +541,91 @@ static int test_corpus(void)
     return (failures != 0) ? 1 : 0;
 }
 
+/* --- ADTS resync: a split sync, and one region counted once -------------- */
+/* A raw ADTS stream has no container to say where the next frame begins, so the
+ * walk finds it by its 12-bit sync word. Two faults followed from that: a scan
+ * that ended at the window boundary consumed the byte a sync could start on,
+ * and every call that found nothing counted another lost frame. Both are
+ * measured here on the same damaged file, with the window reduced to one byte
+ * so the sync is guaranteed to straddle a call. */
+static uint32_t adts_frame_length(const uint8_t *p)
+{
+    return ((uint32_t)(p[3] & 3u) << 11) | ((uint32_t)p[4] << 3) |
+           ((uint32_t)p[5] >> 5);
+}
+
+static uint32_t insert_bytes(uint8_t *out, const uint8_t *in, uint32_t len,
+                             uint32_t at, const uint8_t *insert,
+                             uint32_t insert_len)
+{
+    memcpy(out, in, at);
+    memcpy(out + at, insert, insert_len);
+    memcpy(out + at + insert_len, in + at, len - at);
+    return len + insert_len;
+}
+
+static int test_adts_resync(void)
+{
+    uint32_t len = 0u;
+    uint32_t clean = 0u;
+    uint32_t pairs = 0u;
+    uint32_t frame;
+    uint32_t damaged_len;
+    uint8_t junk[200];
+    uint32_t i;
+
+    if (!read_file("adts_stereo_44_128.aac", s_file, MAX_FILE, &len))
+    {
+        return 1;
+    }
+    CHECK(run_decode(&s_decoder, s_file, len, 4096u, PULL_CHUNK, s_out,
+                     &clean) == DEN_AAC_DONE);
+    CHECK(clean > 0u);
+    CHECK_EQ(s_decoder.bad_frames, 0u);
+
+    frame = adts_frame_length(s_file);
+    CHECK(frame >= 7u);
+    CHECK(frame < len);
+
+    /* 200 bytes of junk before the second frame, offered one byte at a time:
+     * the real sync word lands on a window edge, so the scan must hold the
+     * trailing byte, and the whole region is one damaged frame, not one per
+     * window. */
+    for (i = 0u; i < sizeof(junk); i++)
+    {
+        junk[i] = 0x55u;
+    }
+    damaged_len = insert_bytes(s_ref, s_file, len, frame, junk, sizeof(junk));
+    CHECK(run_decode(&s_decoder, s_ref, damaged_len, 1u, PULL_CHUNK, s_out2,
+                     &pairs) == DEN_AAC_DONE);
+    CHECK_EQ(pairs, clean);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
+
+    /* A byte pair that looks like a sync but whose header is refused is not a
+     * resync target: the scan skips it and continues to the real frame. */
+    for (i = 0u; i < sizeof(junk); i++)
+    {
+        junk[i] = 0x55u;
+    }
+    junk[4] = 0xffu;
+    junk[5] = 0xf1u;
+    junk[6] = 0x00u; /* profile 0, not LC */
+    junk[7] = 0x00u;
+    junk[8] = 0x00u;
+    junk[9] = 0x00u;
+    junk[10] = 0x00u;
+    damaged_len = insert_bytes(s_ref, s_file, len, frame, junk, 12u);
+    CHECK(run_decode(&s_decoder, s_ref, damaged_len, 4096u, PULL_CHUNK, s_out2,
+                     &pairs) == DEN_AAC_DONE);
+    CHECK_EQ(pairs, clean);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
+
+    printf("  adts resync: split sync held, one region counted once\n");
+    return 0;
+}
+
 static int test_pull_one_pair(void)
 {
     const manifest_row *row = find_row("m4a_stereo_44_128");
@@ -627,6 +713,7 @@ int main(int argc, char **argv)
         { "corpus is bit-exact, gapless and named", test_corpus },
         { "pull one pair at a time stays exact", test_pull_one_pair },
         { "byte-at-a-time windows stay exact", test_byte_at_a_time },
+        { "adts resync holds a split sync", test_adts_resync },
         { "not an AAC stream", test_not_a_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },

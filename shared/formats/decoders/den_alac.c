@@ -798,6 +798,11 @@ int32_t den_alac_feed(den_alac *a, const uint8_t *bytes, uint32_t len,
     {
         return DEN_ALAC_BAD;
     }
+    if (a->has_frame != 0u)
+    {
+        /* a frame is staged and not drained: den_decode.h's rule, refuse */
+        return DEN_ALAC_BAD;
+    }
     if ((a->total_samples != 0u) &&
         (a->samples_decoded >= a->total_samples))
     {

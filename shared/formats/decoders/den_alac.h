@@ -29,21 +29,18 @@
  * The decoder never reads a disk and never pushes a ring (§11.13: "It is fed
  * and it produces"). It holds no lock, keeps no timer, and allocates nothing.
  *
- * The feeding contract, stated once because it is the part a caller can get
- * wrong: `den_alac_feed` looks at a WINDOW — `len` bytes starting at `bytes`,
- * which is the file from the current position onward. It consumes from the
- * front and reports the drop through `*consumed`; the caller slides its
- * window by that amount. A unit is atomic: a metadata atom, a table slice or
- * one ALAC frame is either fully consumed or not at all, so a call never
- * leaves the decoder mid-unit. `DEN_ALAC_MORE` means "the window ended inside
- * a unit" — the caller either feeds a longer window from the new offset, or,
- * when the file has no more bytes, calls `den_alac_finish` and feeds the same
- * window again.
+ * The feeding contract is den_decode.h's, stated once there: a feed looks at a
+ * window, consumes whole units from the front and reports the drop through
+ * `*consumed`; `DEN_ALAC_MORE` means the window ended inside a unit; a feed
+ * with a frame already staged is refused, so pull first; and when the file has
+ * no more bytes `den_alac_finish` is called and the same window is offered
+ * again. This module's atomic units are a metadata atom, a bounded table slice
+ * and one ALAC frame. The frame is the unit of yielding, not the track
+ * (§11.13).
  *
  * Bounded work per call: one atom header, one bounded table slice, or one
  * frame. A frame of the largest accepted stream is 4,096 samples, which is
- * the slice the scheduler budgets. The frame is the unit of yielding, not
- * the track (§11.13).
+ * the slice the scheduler budgets.
  *
  * The input is an MPEG-4 audio file (.m4a) with one ALAC track, in the
  * layout CoreAudio's afconvert writes: `moov` before `mdat` (the "optimized"
@@ -82,6 +79,7 @@
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 #include "den_m4a.h"
 
 /* ALAC's frame length is 4,096 samples in every encoder in use; Rockbox's
@@ -99,15 +97,15 @@
  * decoded halfway. */
 #define DEN_ALAC_MAX_FRAMES 65536u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_ALAC_OK 0    /* progress: *consumed > 0 */
-#define DEN_ALAC_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_ALAC_DONE 2  /* a finished input has nothing decodable left */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_ALAC_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_ALAC_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_ALAC_DONE DEN_DEC_DONE   /* a finished input is exhausted */
+#define DEN_ALAC_BAD DEN_DEC_REFUSED /* not an MPEG-4 audio file, or damaged */
 
-/* Named refusals. Any negative status is a refusal; the specific value says
- * which contract the file broke, because "unplayable" is a sync decision and
- * the sync needs the reason. */
-#define DEN_ALAC_BAD (-1)          /* not an MPEG-4 audio file, or damaged */
+/* Named refusals, below the shared base. Any negative status is a refusal; the
+ * specific value says which contract the file broke, because "unplayable" is a
+ * sync decision and the sync needs the reason. */
 #define DEN_ALAC_BAD_DEPTH (-2)    /* sample size is not 16 bits */
 #define DEN_ALAC_BAD_CHANNELS (-3) /* more than two channels */
 #define DEN_ALAC_BAD_BLOCK (-4)    /* frame length is 0 or above 4,096 */
@@ -163,20 +161,10 @@ typedef struct
  * same struct is the same as the first. NULL is survivable and does nothing. */
 void den_alac_init(den_alac *a);
 
-/* Offers `len` bytes starting at `bytes` — the file from the current position
- * onward — and consumes from the front. Always sets `*consumed` (to 0 when
- * nothing is safe to drop; NULL `consumed` is a caller bug and is reported as
- * DEN_ALAC_BAD without touching the decoder).
- *
- * Returns DEN_ALAC_OK for progress (an atom, a table slice, or one decoded
- * frame — check `has_frame`), DEN_ALAC_MORE when the window ended inside a
- * unit, DEN_ALAC_DONE when a finished input is exhausted, and one of the
- * named refusals when the file is outside the header's scope. One frame at
- * most is decoded per call.
- *
- * The window is only read; the decoder copies the bytes it decodes into its
- * own padded buffer. A NULL window with a nonzero length is refused with
- * DEN_ALAC_BAD. */
+/* One feed under den_decode.h's contract. The unit is a metadata atom, a
+ * bounded table slice or one ALAC frame; one frame at most is decoded per
+ * call. The window is only read: the decoder copies the packet it decodes
+ * into its own padded buffer. The named refusals above are the stream's. */
 int32_t den_alac_feed(den_alac *a, const uint8_t *bytes, uint32_t len,
                       uint32_t *consumed);
 

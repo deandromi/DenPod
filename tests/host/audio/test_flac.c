@@ -616,6 +616,80 @@ static int test_init_is_fresh(void)
     return 0;
 }
 
+/* --- §11.13: one metadata unit per feed --------------------------------- */
+/* The metadata walk is O(1) per block, but "O(1)" repeated without a yield is
+ * unbounded work in one call: a file with a thousand empty metadata blocks was
+ * one feed. The worst case §11.13 budgets is one unit, so each call must stop at
+ * a metadata block boundary. The first call also carries the four-byte marker;
+ * the marker is not a unit. */
+static int test_one_metadata_unit_per_call(void)
+{
+    static den_flac decoder;
+    uint32_t len = 0u;
+    uint32_t off = 0u;
+    uint32_t pos;
+    uint32_t units = 0u;
+    uint32_t first = 1u;
+
+    if (!read_file("lpc_stereo.flac", s_file, MAX_FILE, &len))
+    {
+        return 1;
+    }
+    if ((len < 8u) || (memcmp(s_file, "fLaC", 4) != 0))
+    {
+        return 1;
+    }
+    den_flac_init(&decoder);
+    pos = 4u;
+
+    for (;;)
+    {
+        uint32_t body;
+        uint32_t unit;
+        uint32_t want;
+        uint32_t consumed = 0u;
+        int32_t st;
+
+        if ((pos + 4u) > len)
+        {
+            return 1;
+        }
+        body = ((uint32_t)s_file[pos + 1u] << 16) |
+               ((uint32_t)s_file[pos + 2u] << 8) |
+               (uint32_t)s_file[pos + 3u];
+        unit = 4u + body;
+        if ((pos + unit) > len)
+        {
+            return 1;
+        }
+        want = unit + ((first != 0u) ? 4u : 0u);
+
+        st = den_flac_feed(&decoder, s_file + off, len - off, &consumed);
+        if ((st != DEN_FLAC_OK) || (consumed != want))
+        {
+            fprintf(stderr,
+                    "  metadata block %lu: status %d, consumed %lu of %lu\n",
+                    (unsigned long)units, (int)st, (unsigned long)consumed,
+                    (unsigned long)want);
+            return 1;
+        }
+        off += consumed;
+        pos += unit;
+        units += 1u;
+        first = 0u;
+        if ((s_file[pos - unit] & 0x80u) != 0u)
+        {
+            break;
+        }
+    }
+
+    CHECK_EQ(off, pos);
+    CHECK(units > 0u);
+    printf("  flac: %lu metadata blocks, one per feed\n",
+           (unsigned long)units);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -623,6 +697,7 @@ int main(int argc, char **argv)
         { "byte-at-a-time windows stay exact", test_byte_at_a_time },
         { "pull seven pairs at a time stays exact", test_pull_in_pieces },
         { "one frame per feed call", test_one_frame_per_call },
+        { "one metadata unit per feed call", test_one_metadata_unit_per_call },
         { "a damaged frame is skipped and counted", test_damaged_frame_is_skipped },
         { "not a flac stream", test_not_a_flac_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },

@@ -1279,12 +1279,18 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
     {
         return DEN_FLAC_BAD;
     }
+    if (f->has_frame != 0u)
+    {
+        /* a frame is staged and not drained: den_decode.h's rule, refuse */
+        return DEN_FLAC_BAD;
+    }
 
-    /* The O(1) states — magic, metadata headers, STREAMINFO — run until a
-     * heavyweight unit or the end of the window. A metadata body is the one
-     * unit that may span calls: it is skipped in slices, bounded by the
-     * window, so a pathological padding block never demands a window as
-     * large as itself. */
+    /* The O(1) steps — the magic and one metadata header — run until the block
+     * body or the end of the window; a completed metadata block ends the call,
+     * so a file with many small blocks cannot ask for unbounded work. A
+     * metadata body is the one unit that may span calls: it is skipped in
+     * slices, bounded by the window, so a pathological padding block never
+     * demands a window as large as itself. */
     for (;;)
     {
         if (f->state == DEN_FLAC_S_MAGIC)
@@ -1358,12 +1364,16 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
                 return DEN_FLAC_BAD;
             }
             pos += 18u;
-            f->state = (f->meta_skip != 0u)
-                           ? (uint8_t)DEN_FLAC_S_META_SKIP
-                           : ((f->meta_last != 0u)
-                                  ? (uint8_t)DEN_FLAC_S_FRAME
-                                  : (uint8_t)DEN_FLAC_S_META_HEADER);
-            continue;
+            if (f->meta_skip != 0u)
+            {
+                f->state = (uint8_t)DEN_FLAC_S_META_SKIP;
+                continue;
+            }
+            f->state = (f->meta_last != 0u) ? (uint8_t)DEN_FLAC_S_FRAME
+                                            : (uint8_t)DEN_FLAC_S_META_HEADER;
+            /* one metadata block per feed: the unit is done */
+            *consumed = pos;
+            return DEN_FLAC_OK;
         }
 
         if (f->state == DEN_FLAC_S_META_SKIP)
@@ -1381,7 +1391,9 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
             f->state = (f->meta_last != 0u) ? (uint8_t)DEN_FLAC_S_FRAME
                                             : (uint8_t)DEN_FLAC_S_META_HEADER;
             f->meta_last = 0u;
-            continue;
+            /* one metadata block per feed: the unit is done */
+            *consumed = pos;
+            return DEN_FLAC_OK;
         }
 
         if (f->state == DEN_FLAC_S_FRAME)

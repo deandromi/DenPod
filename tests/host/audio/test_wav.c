@@ -195,9 +195,9 @@ static int32_t run_decode(den_wav *w, const uint8_t *file, uint32_t len,
 
         if (st == DEN_WAV_OK)
         {
-            if (w->has_block != 0u)
+            if (w->has_frame != 0u)
             {
-                while (w->has_block != 0u)
+                while (w->has_frame != 0u)
                 {
                     uint32_t pairs = 0u;
 
@@ -550,10 +550,10 @@ static int test_one_block_per_feed_call(void)
             CHECK_EQ(st, (int32_t)DEN_WAV_DONE);
             break;
         }
-        if (s_decoder.has_block != 0u)
+        if (s_decoder.has_frame != 0u)
         {
             blocks += 1u;
-            while (s_decoder.has_block != 0u)
+            while (s_decoder.has_frame != 0u)
             {
                 uint32_t pairs = 0u;
 
@@ -792,7 +792,7 @@ static int test_init_is_fresh(void)
     den_wav_init(&s_decoder);
     CHECK_EQ(s_decoder.state, 0u);
     CHECK_EQ(s_decoder.finished, 0u);
-    CHECK_EQ(s_decoder.has_block, 0u);
+    CHECK_EQ(s_decoder.has_frame, 0u);
     CHECK_EQ(s_decoder.have_fmt, 0u);
     CHECK_EQ(s_decoder.data_started, 0u);
     CHECK_EQ(s_decoder.channels, 0u);

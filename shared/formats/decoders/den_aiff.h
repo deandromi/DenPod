@@ -27,14 +27,15 @@
  * The decoder never reads a disk and never pushes a ring (§11.13: "It is fed
  * and it produces"). It holds no lock, keeps no timer, and allocates nothing.
  *
- * The feeding contract is den_wav.h's, stated there in full: a WINDOW is the
- * file from the current position onward, `*consumed` is what may be dropped,
- * a FORM header, a chunk header and a COMM body are units that are either
- * fully taken or not at all, a skipped chunk and an SSND offset are consumed
- * in slices, and `DEN_AIFF_MORE` means the window ended before a unit was
- * complete. A data block takes whole frames only, so a sample is never split
- * across two calls. `den_aiff_finish` turns a short unit at the end of the
- * file into the named refusal it really is.
+ * The feeding contract is den_decode.h's, stated once there: a feed looks at a
+ * window, consumes whole units from the front and reports the drop through
+ * `*consumed`; `DEN_AIFF_MORE` means the window ended inside a unit; a feed
+ * with a block already staged is refused, so pull first; and when the file has
+ * no more bytes `den_aiff_finish` is called and the same window is offered
+ * again. This module's atomic units are a FORM header, a chunk header, a COMM
+ * body, the SSND offset and one data block; a skipped chunk is stepped over in
+ * slices. A data block takes whole frames only, so a sample is never split
+ * across two calls.
  *
  * The IFF walk:
  *
@@ -92,6 +93,7 @@
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 
 /* The staged block, in sample frames. 4,096 is the slice the scheduler
  * already budgets for ALAC (§11.13), and it is a power of two so the frame
@@ -106,16 +108,14 @@
 #define DEN_AIFF_COMM_MIN 18u
 #define DEN_AIFF_COMM_MAX 64u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_AIFF_OK 0    /* progress: *consumed > 0 */
-#define DEN_AIFF_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_AIFF_DONE 2  /* a finished input has nothing decodable left */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_AIFF_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_AIFF_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_AIFF_DONE DEN_DEC_DONE   /* a finished input is exhausted */
+#define DEN_AIFF_BAD DEN_DEC_REFUSED /* not an IFF FORM, malformed, or staged */
 
-/* Named refusals. Any negative status is a refusal; the specific value says
- * which contract the file broke, because "unplayable" is a sync decision and
- * the sync needs the reason. */
-#define DEN_AIFF_BAD (-1)            /* not an IFF FORM, or malformed */
-#define DEN_AIFF_BAD_FORM (-2)       /* the form type is not AIFF (AIFC) */
+/* Named refusals, below the shared base. */
+#define DEN_AIFF_BAD_FORM (-2)      /* the form type is not AIFF (AIFC) */
 #define DEN_AIFF_BAD_DEPTH (-3)      /* sample size is not 16 bits */
 #define DEN_AIFF_BAD_CHANNELS (-4)   /* zero, or more than two, channels */
 #define DEN_AIFF_BAD_RATE (-5)       /* an exact rate §11.5 has no clock for */
@@ -141,7 +141,7 @@ typedef struct
     uint8_t frame_shift;     /* log2(bytes per frame): 1 mono, 2 stereo */
     uint8_t state;           /* the feed state machine's position */
     uint8_t finished;        /* den_aiff_finish() was called */
-    uint8_t has_block;       /* frames are staged; pull before feeding again */
+    uint8_t has_frame;       /* a block is staged; pull before feeding again */
     uint8_t have_comm;       /* a COMM chunk was accepted */
     uint8_t data_started;    /* an SSND chunk was accepted */
     uint64_t skip_left;      /* bytes left in the chunk or offset being skipped */
@@ -158,20 +158,10 @@ typedef struct
  * same struct is the same as the first. NULL is survivable and does nothing. */
 void den_aiff_init(den_aiff *a);
 
-/* Offers `len` bytes starting at `bytes` — the file from the current position
- * onward — and consumes from the front. Always sets `*consumed` (to 0 when
- * nothing is safe to drop; NULL `consumed` is a caller bug and is reported
- * as DEN_AIFF_BAD without touching the decoder).
- *
- * Returns DEN_AIFF_OK for progress (a header, a skipped slice, a COMM body,
- * the SSND offset, or one staged block — check `has_block`), DEN_AIFF_MORE
- * when the window ended inside a unit, DEN_AIFF_DONE when a finished input is
- * exhausted, and one of the named refusals when the file is outside the
- * header's scope. One block at most is staged per call.
- *
- * The window is only read; the decoder copies the frames it stages into its
- * own interleaved block. A NULL window with a nonzero length is refused with
- * DEN_AIFF_BAD. */
+/* One feed under den_decode.h's contract. The unit is a FORM/chunk header, a
+ * COMM body, the SSND offset, a skipped-chunk slice or one staged data block;
+ * one block at most is staged per call. The window is only read, and the frames
+ * are copied into the decoder's own interleaved block. */
 int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
                       uint32_t *consumed);
 

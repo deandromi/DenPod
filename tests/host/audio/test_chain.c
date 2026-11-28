@@ -86,6 +86,7 @@
 #include "den_aac.h"
 #include "den_aiff.h"
 #include "den_alac.h"
+#include "den_decode.h"
 #include "den_flac.h"
 #include "den_mp3.h"
 #include "den_wav.h"
@@ -172,25 +173,15 @@ typedef struct
 
 DEFINE_OPS(den_flac, den_flac, DEN_FLAC_MAX_BLOCK, has_frame, DEN_FLAC_DONE);
 DEFINE_OPS(den_alac, den_alac, DEN_ALAC_MAX_BLOCK, has_frame, DEN_ALAC_DONE);
-DEFINE_OPS(den_wav, den_wav, DEN_WAV_MAX_BLOCK, has_block, DEN_WAV_DONE);
-DEFINE_OPS(den_aiff, den_aiff, DEN_AIFF_MAX_BLOCK, has_block, DEN_AIFF_DONE);
+DEFINE_OPS(den_wav, den_wav, DEN_WAV_MAX_BLOCK, has_frame, DEN_WAV_DONE);
+DEFINE_OPS(den_aiff, den_aiff, DEN_AIFF_MAX_BLOCK, has_frame, DEN_AIFF_DONE);
 DEFINE_OPS(den_mp3, den_mp3, DEN_MP3_MAX_SAMPLES, has_frame, DEN_MP3_DONE);
 DEFINE_OPS(den_aac, den_aac, DEN_AAC_MAX_SAMPLES, has_frame, DEN_AAC_DONE);
 
-/* The driver compares every decoder's status against DEN_FLAC_OK and
- * DEN_FLAC_MORE because §13.14 made progress, "more" and "done" a shared
- * vocabulary. That is only honest while all six agree; if one of them ever
- * changes, this fails at the preprocessor instead of misreading a status. */
-#if (DEN_ALAC_OK != DEN_FLAC_OK) || (DEN_WAV_OK != DEN_FLAC_OK) ||              \
-    (DEN_AIFF_OK != DEN_FLAC_OK) || (DEN_MP3_OK != DEN_FLAC_OK) ||             \
-    (DEN_AAC_OK != DEN_FLAC_OK)
-#error "the decoders no longer share the OK status value"
-#endif
-#if (DEN_ALAC_MORE != DEN_FLAC_MORE) || (DEN_WAV_MORE != DEN_FLAC_MORE) ||      \
-    (DEN_AIFF_MORE != DEN_FLAC_MORE) || (DEN_MP3_MORE != DEN_FLAC_MORE) ||     \
-    (DEN_AAC_MORE != DEN_FLAC_MORE)
-#error "the decoders no longer share the MORE status value"
-#endif
+/* The driver speaks the shared vocabulary of den_decode.h, which every decoder
+ * aliases its own names onto. There is no equality net here any more: the net
+ * was the workaround for six independent numbers, and the aliases are the
+ * contract. */
 
 typedef union
 {
@@ -311,9 +302,8 @@ static int32_t drive(const decoder_ops *ops, const uint8_t *file, uint32_t len,
             status = ops->done;
             break;
         }
-        if (st == DEN_FLAC_MORE)
+        if (st == DEN_DEC_MORE)
         {
-            /* All six use MORE = 1 (§13.14's shared vocabulary). */
             if (called_finish != 0u)
             {
                 return DRIVE_FINISH;
@@ -331,7 +321,7 @@ static int32_t drive(const decoder_ops *ops, const uint8_t *file, uint32_t len,
             }
             continue;
         }
-        if (st == DEN_FLAC_OK)
+        if (st == DEN_DEC_OK)
         {
             if ((consumed == 0u) && (call_pairs == 0u))
             {
@@ -1144,6 +1134,121 @@ static int test_slice_bound(void)
     return 0;
 }
 
+/* --- §11.13: one unit per feed, and the caller drains before feeding ----- */
+/* A staged unit is the one piece of state a feed must never overwrite: the ring
+ * has not taken it yet, so a second feed would either drop samples or stage a
+ * second unit over the first. The contract is den_decode.h's: consume nothing
+ * and return the base refusal. All six are checked, because the rule is one
+ * sentence rather than six. */
+static int test_staged_drain_first(void)
+{
+    static const track_spec tracks[6] = {
+        { &OPS_den_flac, "build/audio/flac_corpus", "lpc_stereo.flac" },
+        { &OPS_den_alac, "build/audio/alac_corpus", "tone_stereo.m4a" },
+        { &OPS_den_wav, "build/audio/wav_corpus", "tone_mono.wav" },
+        { &OPS_den_aiff, "build/audio/aiff_corpus", "tone_mono.aiff" },
+        { &OPS_den_mp3, "build/audio/mp3_corpus", "cbr128_stereo.mp3" },
+        { &OPS_den_aac, "build/audio/aac_corpus", "m4a_stereo_44_128.m4a" }
+    };
+    uint32_t i;
+
+    for (i = 0u; i < 6u; i++)
+    {
+        const decoder_ops *ops = tracks[i].ops;
+        char path[512];
+        uint32_t len = 0u;
+        uint32_t w_start = 0u;
+        uint32_t w_len;
+        uint32_t consumed = 0u;
+        uint32_t called_finish = 0u;
+        uint32_t guard = 0u;
+        uint32_t pairs = 0u;
+        int32_t st;
+
+        if (snprintf(path, sizeof(path), "%s/%s", tracks[i].dir,
+                     tracks[i].name) >= (int)sizeof(path))
+        {
+            return 1;
+        }
+        if (read_file(path, s_file, MAX_FILE, &len) == 0)
+        {
+            fprintf(stderr, "  chain: missing corpus file %s\n", path);
+            return 1;
+        }
+        ops->init(&s_decoder);
+        w_len = len;
+
+        for (;;)
+        {
+            if (guard++ > 200000u)
+            {
+                fprintf(stderr, "  chain: %s never staged a unit\n", ops->name);
+                return 1;
+            }
+            st = ops->feed(&s_decoder, s_file + w_start, w_len, &consumed);
+            if (consumed > w_len)
+            {
+                return 1;
+            }
+            w_start += consumed;
+            w_len -= consumed;
+            if (ops->staged(&s_decoder) != 0)
+            {
+                break;
+            }
+            if (st == DEN_DEC_MORE)
+            {
+                if (called_finish != 0u)
+                {
+                    fprintf(stderr, "  chain: %s asked for more after finish\n",
+                            ops->name);
+                    return 1;
+                }
+                if ((w_start + w_len) >= len)
+                {
+                    ops->finish(&s_decoder);
+                    called_finish = 1u;
+                }
+                w_len = len - w_start;
+                continue;
+            }
+            if (st == DEN_DEC_OK)
+            {
+                if (consumed == 0u)
+                {
+                    fprintf(stderr, "  chain: %s spun without a unit\n",
+                            ops->name);
+                    return 1;
+                }
+                continue;
+            }
+            fprintf(stderr, "  chain: %s ended with status %d before a unit\n",
+                    ops->name, (int)st);
+            return 1;
+        }
+
+        st = ops->feed(&s_decoder, s_file + w_start, w_len, &consumed);
+        if (st != DEN_DEC_REFUSED)
+        {
+            fprintf(stderr, "  chain: %s fed over a staged unit, status %d\n",
+                    ops->name, (int)st);
+            return 1;
+        }
+        CHECK_EQ(consumed, 0u);
+        CHECK(ops->staged(&s_decoder) != 0);
+
+        CHECK_EQ(ops->pull(&s_decoder, s_block, ops->max_pairs, &pairs), 1);
+        CHECK(pairs > 0u);
+        while (ops->staged(&s_decoder) != 0)
+        {
+            CHECK_EQ(ops->pull(&s_decoder, s_block, ops->max_pairs, &pairs), 1);
+        }
+    }
+
+    printf("  staged: six feeds refused while a unit waited\n");
+    return 0;
+}
+
 /* --- the case list ----------------------------------------------------- */
 static const struct den_test_case s_cases[] = {
     { "flac bit-exact", test_flac },
@@ -1153,7 +1258,8 @@ static const struct den_test_case s_cases[] = {
     { "mp3 bit-exact", test_mp3 },
     { "aac bit-exact", test_aac },
     { "gapless three formats", test_gapless_three_formats },
-    { "slice bound", test_slice_bound }
+    { "slice bound", test_slice_bound },
+    { "staged unit refuses the feed", test_staged_drain_first }
 };
 
 int main(void)

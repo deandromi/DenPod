@@ -8771,18 +8771,13 @@ typedef struct
     uint32_t probe_len;
     uint8_t asc[2];
     uint8_t core_ready;
+    uint8_t adts_lost;       /* a damaged region is being scanned, counted once */
     uint32_t adts_header_len;
     uint32_t adts_frame_len;
 } den_aac_impl;
 
 typedef char den_aac_state_fits[
     (sizeof(den_aac_impl) <= DEN_AAC_STATE_BYTES) ? 1 : -1];
-
-static uint32_t den_aac_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
 
 static den_aac_impl *den_aac_impl_of(den_aac *a)
 {
@@ -9046,22 +9041,100 @@ static int32_t den_aac_decode_block(den_aac *a, const uint8_t *data,
     return 1;
 }
 
+/* One ADTS header's fields, validated against §11.3's scope. The caller has at
+ * least seven bytes and has already seen the sync word. Returns DEN_AAC_OK and
+ * the header/frame lengths, the rate index and the channel count, or the named
+ * refusal the header earned. The resync scan uses it too: a byte pair that
+ * looks like a sync word is not a frame boundary until its header says so. */
+static int32_t den_aac_adts_header(const uint8_t *p, uint32_t len,
+                                   uint32_t *header_len, uint32_t *frame_len,
+                                   uint32_t *sf_index, uint32_t *channels)
+{
+    uint32_t profile;
+    uint32_t sf;
+    uint32_t ch;
+    uint32_t frame;
+    uint32_t raw_blocks;
+    uint32_t header;
+
+    if (len < 7u)
+    {
+        return DEN_AAC_MORE;
+    }
+    profile = ((uint32_t)p[2] >> 6) & 3u;
+    sf = ((uint32_t)p[2] >> 2) & 0x0fu;
+    ch = (((uint32_t)p[2] & 1u) << 2) | (((uint32_t)p[3] >> 6) & 3u);
+    frame = (((uint32_t)p[3] & 3u) << 11) | ((uint32_t)p[4] << 3) |
+            ((uint32_t)p[5] >> 5);
+    raw_blocks = (uint32_t)p[6] & 3u;
+    header = 7u + ((((uint32_t)p[1] & 1u) != 0u) ? 0u : 2u);
+
+    if (profile != 1u)
+    {
+        return DEN_AAC_BAD_PROFILE;
+    }
+    if ((sf != 3u) && (sf != 4u) && (sf != 5u))
+    {
+        return DEN_AAC_BAD_RATE;
+    }
+    if ((ch != 1u) && (ch != 2u))
+    {
+        return DEN_AAC_BAD_CHANNELS;
+    }
+    if (raw_blocks != 0u)
+    {
+        return DEN_AAC_BAD_FRAME;
+    }
+    if ((frame < header) || (frame > (DEN_AAC_MAX_PACKET + header)))
+    {
+        return DEN_AAC_BAD_FRAME;
+    }
+
+    *header_len = header;
+    *frame_len = frame;
+    *sf_index = sf;
+    *channels = ch;
+    return DEN_AAC_OK;
+}
+
 static int32_t den_aac_adts_resync(den_aac *a, const uint8_t *bytes,
                                    uint32_t len, uint32_t *consumed)
 {
-    uint32_t i;
+    uint32_t i = 1u;
 
-    for (i = 1u; (i + 1u) < len; i++)
+    while ((i + 1u) < len)
     {
         if ((bytes[i] == 0xffu) && ((bytes[i + 1u] & 0xf6u) == 0xf0u))
         {
-            *consumed = i;
-            a->bad_frames += 1u;
-            return DEN_AAC_OK;
+            if ((len - i) < 7u)
+            {
+                /* the header is not all here: stop before the candidate and
+                 * let the next feed offer it whole */
+                *consumed = i;
+                return DEN_AAC_OK;
+            }
+            {
+                uint32_t header = 0u;
+                uint32_t frame = 0u;
+                uint32_t sf = 0u;
+                uint32_t ch = 0u;
+
+                if (den_aac_adts_header(bytes + i, len - i, &header, &frame,
+                                        &sf, &ch) == DEN_AAC_OK)
+                {
+                    *consumed = i;
+                    return DEN_AAC_OK;
+                }
+            }
+            /* a refused candidate is not a frame boundary; keep scanning */
         }
+        i += 1u;
     }
-    *consumed = len;
-    a->bad_frames += 1u;
+
+    /* Hold the trailing byte: a sync word is two bytes and may straddle the
+     * window, exactly as the MP3 scan holds it. The region is counted once, by
+     * the caller, however many feeds it takes to cross. */
+    *consumed = (len > 1u) ? (len - 1u) : 0u;
     return (a->finished != 0u) ? DEN_AAC_BAD_LAYOUT : DEN_AAC_MORE;
 }
 
@@ -9072,12 +9145,10 @@ static int32_t den_aac_adts(den_aac *a, const uint8_t *bytes, uint32_t len,
 
     if (im->adts_frame_len == 0u)
     {
-        uint32_t profile;
-        uint32_t sf_index;
-        uint32_t channels;
-        uint32_t frame_len;
-        uint32_t header_len;
-        uint32_t raw_blocks;
+        uint32_t header_len = 0u;
+        uint32_t frame_len = 0u;
+        uint32_t sf_index = 0u;
+        uint32_t channels = 0u;
         uint8_t asc[2];
         int32_t st;
 
@@ -9087,38 +9158,19 @@ static int32_t den_aac_adts(den_aac *a, const uint8_t *bytes, uint32_t len,
         }
         if ((bytes[0] != 0xffu) || ((bytes[1] & 0xf6u) != 0xf0u))
         {
+            if (im->adts_lost == 0u)
+            {
+                /* one damaged region, not one per feed it spans */
+                im->adts_lost = 1u;
+                a->bad_frames += 1u;
+            }
             return den_aac_adts_resync(a, bytes, len, consumed);
         }
-        profile = (uint32_t)((bytes[2] >> 6) & 3u);
-        sf_index = (uint32_t)((bytes[2] >> 2) & 0x0fu);
-        channels = (uint32_t)(((bytes[2] & 1u) << 2) |
-                              ((bytes[3] >> 6) & 3u));
-        frame_len = (uint32_t)(((bytes[3] & 3u) << 11) |
-                               ((uint32_t)bytes[4] << 3) |
-                               ((uint32_t)bytes[5] >> 5));
-        raw_blocks = (uint32_t)(bytes[6] & 3u);
-        header_len = 7u + (((bytes[1] & 1u) != 0u) ? 0u : 2u);
-
-        if (profile != 1u)
+        st = den_aac_adts_header(bytes, len, &header_len, &frame_len,
+                                 &sf_index, &channels);
+        if (st != DEN_AAC_OK)
         {
-            return DEN_AAC_BAD_PROFILE;
-        }
-        if ((sf_index != 3u) && (sf_index != 4u) && (sf_index != 5u))
-        {
-            return DEN_AAC_BAD_RATE;
-        }
-        if ((channels != 1u) && (channels != 2u))
-        {
-            return DEN_AAC_BAD_CHANNELS;
-        }
-        if (raw_blocks != 0u)
-        {
-            return DEN_AAC_BAD_FRAME;
-        }
-        if ((frame_len < header_len) ||
-            (frame_len > (DEN_AAC_MAX_PACKET + header_len)))
-        {
-            return DEN_AAC_BAD_FRAME;
+            return st;
         }
         if (im->core_ready == 0u)
         {
@@ -9133,6 +9185,7 @@ static int32_t den_aac_adts(den_aac *a, const uint8_t *bytes, uint32_t len,
         }
         im->adts_header_len = header_len;
         im->adts_frame_len = frame_len;
+        im->adts_lost = 0u;
     }
 
     if (len < im->adts_frame_len)
@@ -9190,6 +9243,11 @@ int32_t den_aac_feed(den_aac *a, const uint8_t *bytes, uint32_t len,
     {
         return DEN_AAC_BAD;
     }
+    if (a->has_frame != 0u)
+    {
+        /* a frame is staged and not drained: den_decode.h's rule, refuse */
+        return DEN_AAC_BAD;
+    }
 
     if (a->state == 0u)
     {
@@ -9202,11 +9260,7 @@ int32_t den_aac_feed(den_aac *a, const uint8_t *bytes, uint32_t len,
             a->is_adts = 1u;
             a->state = 3u;
         }
-        else if ((den_aac_be32(bytes) >= 8u) &&
-                 (bytes[4] >= 0x20u) && (bytes[4] <= 0x7eu) &&
-                 (bytes[5] >= 0x20u) && (bytes[5] <= 0x7eu) &&
-                 (bytes[6] >= 0x20u) && (bytes[6] <= 0x7eu) &&
-                 (bytes[7] >= 0x20u) && (bytes[7] <= 0x7eu))
+        else if (den_m4a_probe(bytes, len) != 0)
         {
             a->is_adts = 0u;
             a->state = 2u;

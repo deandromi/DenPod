@@ -27,15 +27,13 @@
  * The decoder never reads a disk and never pushes a ring (§11.13: "It is fed
  * and it produces"). It holds no lock, keeps no timer, and allocates nothing.
  *
- * The feeding contract, stated once because it is the part a caller can get
- * wrong: `den_mp3_feed` looks at a WINDOW — `len` bytes starting at `bytes`,
- * which is the file from the current position onward. It consumes from the
- * front and reports the drop through `*consumed`; the caller slides its
- * window by that amount. A frame is atomic: it is either fully consumed or
- * not at all, so a call never leaves the decoder mid-frame. `DEN_MP3_MORE`
- * means "the window ended inside a unit" — the caller either feeds a longer
- * window from the new offset, or, when the file has no more bytes, calls
- * `den_mp3_finish` and feeds the same window again.
+ * The feeding contract is den_decode.h's, stated once there: a feed looks at a
+ * window, consumes whole units from the front and reports the drop through
+ * `*consumed`; `DEN_MP3_MORE` means the window ended inside a unit; a feed
+ * with a frame already staged is refused, so pull first; and when the file has
+ * no more bytes `den_mp3_finish` is called and the same window is offered
+ * again. This module's atomic units are a frame header, a Xing/Info header
+ * frame and one decoded frame.
  *
  * Bounded work per call: one frame header, one Xing/Info header frame, or one
  * decoded frame of 1,152 samples. A resync scans at most DEN_MP3_RESYNC_CHUNK
@@ -75,168 +73,54 @@
  * reservoir (2.5 KiB), the LAME padding holdback (7 KiB), the input copy and
  * the output staging. The caller owns the storage (§12.10: no heap), and the
  * struct is in this header so the caller can place it in an arena without
- * asking this module for anything.
+ * asking this module for anything. The carried decoder's own fields are an
+ * opaque, aligned byte arena here, so libmad's names, types and macros stay in
+ * den_mp3.c where §13.7's boundary does not have to defend them.
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 
 /* The largest MPEG-1 Layer III frame: 320 kbit/s at 32 kHz is 1,440 bytes,
- * plus the padding slot. 1,441 is also the bound the input copy is sized to,
- * and eight guard bytes follow it for libmad's 32-bit bit reader. */
+ * plus the padding slot. The carried decoder sizes its private input copy from
+ * it; the number is public because it is the bound a window must offer. */
 #define DEN_MP3_MAX_FRAME 1441u
-#define DEN_MP3_INPUT_PADDING 8u
-#define DEN_MP3_INPUT_BYTES (DEN_MP3_MAX_FRAME + DEN_MP3_INPUT_PADDING)
-
-/* libmad's main_data reservoir: 511 bytes of back-pointer, the largest
- * Layer III part3, and the guard. */
-#define DEN_MP3_MDLEN (511u + 2048u + 8u)
 
 /* Samples per channel in one MPEG-1 Layer III frame. */
 #define DEN_MP3_MAX_SAMPLES 1152u
 
 /* The largest end padding a LAME tag may declare is 2,304 samples; after the
- * 529-sample decoder latency the holdback is at most 1,775. One extra slot so
- * the ring never has to distinguish full from empty. */
+ * 529-sample decoder latency the holdback is at most 1,775. */
 #define DEN_MP3_HOLD_MAX 1775u
-#define DEN_MP3_HOLD_SLOTS (DEN_MP3_HOLD_MAX + 1u)
 
 /* How far a resync scans in one feed call before it yields (§11.13). */
 #define DEN_MP3_RESYNC_CHUNK 2048u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_MP3_OK 0    /* progress: *consumed > 0 */
-#define DEN_MP3_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_MP3_DONE 2  /* a finished input has nothing decodable left */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_MP3_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_MP3_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_MP3_DONE DEN_DEC_DONE   /* the input, or the declared window, ended */
+#define DEN_MP3_BAD_HEADER DEN_DEC_REFUSED /* no usable header, or staged */
 
-/* Named refusals. Any negative status is a refusal; the specific value says
- * which contract the file broke, because "unplayable" is a sync decision and
- * the sync needs the reason. */
-#define DEN_MP3_BAD_HEADER (-1)    /* no sync word, or a reserved header field */
+/* Named refusals, below the shared base. */
 #define DEN_MP3_BAD_LAYER (-2)     /* Layer I or Layer II */
 #define DEN_MP3_BAD_RATE (-3)      /* not 32,000, 44,100 or 48,000 Hz */
 #define DEN_MP3_BAD_CHANNELS (-4)  /* not one or two channels */
 #define DEN_MP3_BAD_BITRATE (-5)   /* forbidden index, or free format */
-#define DEN_MP3_BAD_TRUNCATED (-6) /* a finished input inside the first frame */
+#define DEN_MP3_BAD_TRUNCATED (-6) /* an input that never held a whole frame */
 
-/* --- libmad's types, carried because the struct below is caller-owned -----
- * These are the upstream shapes with the upstream names prefixed; nothing
- * outside den_mp3.c is meant to touch them. The names are `den_mad_` rather
- * than `den_` because they are the ported library, not this repository's
- * contract. */
+/* The carried libmad decoder's own state is a private struct: libmad's names,
+ * types and macros are not this module's contract (§13.7). It lives in this
+ * opaque, aligned byte arena, sized for the host build where a pointer is eight
+ * bytes; den_mp3.c refuses to compile if the struct outgrows it. The same
+ * pattern den_aac.h uses. */
+#define DEN_MP3_STATE_BYTES 43072u
 
-typedef int32_t den_mad_fixed_t;
-typedef int32_t den_mad_fixed64hi_t;
-typedef int32_t den_mad_fixed64lo_t;
-typedef int64_t den_mad_fixed64_t;
-
-struct den_mad_bitptr
+typedef union
 {
-    uint32_t *ptr;
-    uint32_t readbit;
-};
-
-/* An enum that crosses an interface is a compiler choice (§13.7), and this
- * struct is in the header, so the vocabulary is a fixed-width type and named
- * constants: the same values, with a width the caller can see. */
-typedef int32_t den_mad_error;
-#define DENMAD_ERROR_NONE 0x0000
-#define DENMAD_ERROR_BUFLEN 0x0001
-#define DENMAD_ERROR_BUFPTR 0x0002
-#define DENMAD_ERROR_NOMEM 0x0031
-#define DENMAD_ERROR_LOSTSYNC 0x0101
-#define DENMAD_ERROR_BADLAYER 0x0102
-#define DENMAD_ERROR_BADBITRATE 0x0103
-#define DENMAD_ERROR_BADSAMPLERATE 0x0104
-#define DENMAD_ERROR_BADEMPHASIS 0x0105
-#define DENMAD_ERROR_BADCRC 0x0201
-#define DENMAD_ERROR_BADBITALLOC 0x0211
-#define DENMAD_ERROR_BADSCALEFACTOR 0x0221
-#define DENMAD_ERROR_BADMODE 0x0222
-#define DENMAD_ERROR_BADFRAMELEN 0x0231
-#define DENMAD_ERROR_BADBIGVALUES 0x0232
-#define DENMAD_ERROR_BADBLOCKTYPE 0x0233
-#define DENMAD_ERROR_BADSCFSI 0x0234
-#define DENMAD_ERROR_BADDATAPTR 0x0235
-#define DENMAD_ERROR_BADPART3LEN 0x0236
-#define DENMAD_ERROR_BADHUFFTABLE 0x0237
-#define DENMAD_ERROR_BADHUFFDATA 0x0238
-#define DENMAD_ERROR_BADSTEREO 0x0239
-
-typedef int32_t den_mad_layer;
-#define DENMAD_LAYER_I 1
-#define DENMAD_LAYER_II 2
-#define DENMAD_LAYER_III 3
-
-typedef int32_t den_mad_mode;
-#define DENMAD_MODE_SINGLE_CHANNEL 0
-#define DENMAD_MODE_DUAL_CHANNEL 1
-#define DENMAD_MODE_JOINT_STEREO 2
-#define DENMAD_MODE_STEREO 3
-
-typedef int32_t den_mad_emphasis;
-#define DENMAD_EMPHASIS_NONE 0
-#define DENMAD_EMPHASIS_50_15_US 1
-#define DENMAD_EMPHASIS_RESERVED 2
-#define DENMAD_EMPHASIS_CCITT_J_17 3
-
-struct den_mad_stream
-{
-    unsigned char const *buffer;
-    unsigned char const *bufend;
-    int sync;
-    unsigned long freerate;
-    unsigned char const *this_frame;
-    unsigned char const *next_frame;
-    struct den_mad_bitptr ptr;
-    struct den_mad_bitptr anc_ptr;
-    unsigned int anc_bitlen;
-    unsigned char (*main_data)[DEN_MP3_MDLEN];
-    unsigned int md_len;
-    int options;
-    den_mad_error error;
-};
-
-struct den_mad_header
-{
-    den_mad_layer layer;
-    den_mad_mode mode;
-    unsigned int mode_extension;
-    den_mad_emphasis emphasis;
-    unsigned long bitrate;
-    unsigned int samplerate;
-    unsigned short crc_check;
-    unsigned short crc_target;
-    int flags;
-    int private_bits;
-};
-
-struct den_mad_frame
-{
-    struct den_mad_header header;
-    int options;
-    den_mad_fixed_t (*sbsample)[2][36][32];
-    den_mad_fixed_t (*sbsample_prev)[2][36][32];
-    den_mad_fixed_t (*overlap)[2][32][18];
-};
-
-struct den_mad_pcm
-{
-    unsigned int samplerate;
-    unsigned short channels;
-    unsigned short length;
-    den_mad_fixed_t samples[2][DEN_MP3_MAX_SAMPLES];
-};
-
-struct den_mad_synth
-{
-    den_mad_fixed_t filter[2][2][2][16][8];
-    unsigned int phase;
-    struct den_mad_pcm pcm;
-};
-
-/* The feed state machine. */
-#define DEN_MP3_S_SCAN 0u
-#define DEN_MP3_S_FRAME 1u
+    uint64_t align;
+    uint8_t bytes[DEN_MP3_STATE_BYTES];
+} den_mp3_state;
 
 typedef struct
 {
@@ -263,48 +147,26 @@ typedef struct
     uint8_t pending_bad;    /* a refused header, counted once a frame survives */
     uint8_t complete;       /* the declared window has been handed out */
     uint8_t first_frame;    /* the next valid header is the file's first */
-    uint32_t frame_samples; /* pairs staged in out[] */
+    uint32_t frame_samples; /* pairs staged in the impl's output */
     uint32_t frame_offset;  /* pairs of that frame already pulled */
     uint32_t hold_head;     /* the tail holdback ring's oldest slot */
     uint32_t hold_len;      /* pairs in the ring */
     uint32_t scan_left;     /* resync bytes still allowed this episode */
 
     /* --- the ported decoder's own state; read for diagnostics, never
-     *     written by a caller --- */
-    struct den_mad_stream stream;
-    struct den_mad_frame frame;
-    struct den_mad_synth synth;
-    den_mad_fixed_t sbsample[2][36][32];  /* frame.sbsample and _prev point here */
-    den_mad_fixed_t overlap[2][32][18];
-    unsigned char main_data[DEN_MP3_MDLEN];
-    uint8_t in[DEN_MP3_INPUT_BYTES];
-
-    /* --- the LAME padding holdback and the interleaved output staging --- */
-    int16_t hold[2u * DEN_MP3_HOLD_SLOTS];
-    int16_t out[2u * DEN_MP3_MAX_SAMPLES];
+     *     written by a caller. Opaque because its shape is libmad's. --- */
+    den_mp3_state impl;
 } den_mp3;
 
 /* A fresh decoder at the start of a file. Idempotent: a second call on the
  * same struct is the same as the first. NULL is survivable and does nothing. */
 void den_mp3_init(den_mp3 *m);
 
-/* Offers `len` bytes starting at `bytes` — the file from the current position
- * onward — and consumes from the front. Always sets `*consumed` (to 0 when
- * nothing is safe to drop; NULL `consumed` is a caller bug and is reported as
- * DEN_MP3_BAD_HEADER without touching the decoder).
- *
- * Returns DEN_MP3_OK for progress (a header frame skipped, a resync slice, or
- * one decoded frame — check `has_frame`), DEN_MP3_MORE when the window ended
- * inside a unit, DEN_MP3_DONE when a finished input is exhausted or the
- * declared sample window has been handed out, and one of the named refusals
- * when the stream is outside the header's scope. One frame at most is decoded
- * per call. DONE does not discard a staged frame: pull may still return the
- * last pairs an earlier feed produced.
- *
- * The window is only read; the decoder copies the bytes it decodes into its
- * own padded buffer. A NULL window with a nonzero length is refused with
- * DEN_MP3_BAD_HEADER. Idempotent at the end: a DONE decoder consumes 0 and
- * stays DONE. */
+/* One feed under den_decode.h's contract. The unit is a frame header, a
+ * Xing/Info header frame or one decoded frame; one frame at most is decoded
+ * per call. DONE may come from a finished input or from the Xing frame count's
+ * declared window; it never discards a staged frame, and a feed with one
+ * staged is refused. */
 int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
                      uint32_t *consumed);
 

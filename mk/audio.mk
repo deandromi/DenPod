@@ -55,6 +55,7 @@ AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
                 $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
                 $(AUDIO_DIR)/den_audio_eq.h \
+                $(AUDIO_DECODERS)/den_decode.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
                 $(AUDIO_DECODERS)/den_m4a.h \
                 $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h \
@@ -301,10 +302,10 @@ audio-checks: $(AUDIO_OBJS)
 	      "den_mp3_feed den_mp3_finish den_mp3_init den_mp3_pull " || \
 	  { echo "audio: den_mp3.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o; exit 1; }
-	@echo "audio: the m4a walk exports only its three verbs"
+	@echo "audio: the m4a walk exports only its four verbs"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
-	      "den_m4a_feed den_m4a_finish den_m4a_init " || \
+	      "den_m4a_feed den_m4a_finish den_m4a_init den_m4a_probe " || \
 	  { echo "audio: den_m4a.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o; exit 1; }
 	@echo "audio: the AAC decoder exports only its four verbs"

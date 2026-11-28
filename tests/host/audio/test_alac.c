@@ -717,6 +717,148 @@ static int test_init_is_fresh(void)
     return 0;
 }
 
+/* --- the container walk's own accounting -------------------------------- */
+/* den_m4a hands the wrapper one packet at a time and steps over everything else.
+ * Its four table loops share one skeleton (den_m4a_slice), and the refusal path
+ * is where the shared arithmetic went wrong: `*pos` had already been advanced
+ * past the entries that were accepted, and the loop added their width a second
+ * time, so `*consumed` named bytes the walk had not read. These fixtures hold
+ * one bad entry after one good one, on each table that can refuse an entry, and
+ * demand exactly the offset of the bad entry. */
+
+static void put_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)((value >> 24) & 0xffu);
+    p[1] = (uint8_t)((value >> 16) & 0xffu);
+    p[2] = (uint8_t)((value >> 8) & 0xffu);
+    p[3] = (uint8_t)(value & 0xffu);
+}
+
+static uint32_t build_stts(uint8_t *out, const uint32_t *counts,
+                           const uint32_t *deltas, uint32_t entries)
+{
+    uint32_t size = 8u + 8u + (8u * entries);
+    uint32_t i;
+
+    put_be32(out, size);
+    memcpy(out + 4u, "stts", 4);
+    put_be32(out + 8u, 0u);
+    put_be32(out + 12u, entries);
+    for (i = 0u; i < entries; i++)
+    {
+        put_be32(out + 16u + (8u * i), counts[i]);
+        put_be32(out + 20u + (8u * i), deltas[i]);
+    }
+    return size;
+}
+
+static uint32_t build_stsc(uint8_t *out, const uint32_t *first,
+                           const uint32_t *samples, uint32_t entries)
+{
+    uint32_t size = 8u + 8u + (12u * entries);
+    uint32_t i;
+
+    put_be32(out, size);
+    memcpy(out + 4u, "stsc", 4);
+    put_be32(out + 8u, 0u);
+    put_be32(out + 12u, entries);
+    for (i = 0u; i < entries; i++)
+    {
+        put_be32(out + 16u + (12u * i), first[i]);
+        put_be32(out + 20u + (12u * i), samples[i]);
+        put_be32(out + 24u + (12u * i), 1u);
+    }
+    return size;
+}
+
+static uint32_t build_stsz(uint8_t *out, const uint32_t *sizes,
+                           uint32_t entries)
+{
+    uint32_t size = 8u + 12u + (4u * entries);
+    uint32_t i;
+
+    put_be32(out, size);
+    memcpy(out + 4u, "stsz", 4);
+    put_be32(out + 8u, 0u);
+    put_be32(out + 12u, 0u);
+    put_be32(out + 16u, entries);
+    for (i = 0u; i < entries; i++)
+    {
+        put_be32(out + 20u + (4u * i), sizes[i]);
+    }
+    return size;
+}
+
+static int test_m4a_slice_accounting(void)
+{
+    uint8_t file[128];
+    den_m4a m;
+    uint32_t consumed;
+    uint32_t length;
+    uint32_t counts[2] = { 1u, 0xffffffffu };
+    uint32_t deltas[2] = { 1u, 0xffffffffu };
+    uint32_t first[2] = { 1u, 1u };
+    uint32_t samples[2] = { 2u, 2u };
+    uint32_t sizes[2] = { 100u, 30000u };
+
+    /* stts: the second entry's product overflows the 32-bit sample total. The
+     * bad entry starts at 8 (atom header) + 8 (version/count) + 8 = 24. */
+    length = build_stts(file, counts, deltas, 2u);
+    den_m4a_init(&m);
+    consumed = 0u;
+    CHECK_EQ(den_m4a_feed(&m, file, length, &consumed),
+             (int32_t)DEN_M4A_BAD_LAYOUT);
+    CHECK_EQ(consumed, 24u);
+    CHECK_EQ(m.table_index, 1u);
+    CHECK_EQ(m.table_sum, 1u);
+
+    /* stsc: the second entry repeats the first chunk number. The bad entry
+     * starts at 8 + 8 + 12 = 28. */
+    length = build_stsc(file, first, samples, 2u);
+    den_m4a_init(&m);
+    consumed = 0u;
+    CHECK_EQ(den_m4a_feed(&m, file, length, &consumed),
+             (int32_t)DEN_M4A_BAD_LAYOUT);
+    CHECK_EQ(consumed, 28u);
+    CHECK_EQ(m.stsc_count, 1u);
+    CHECK_EQ(m.table_index, 1u);
+
+    /* stsz: the second packet is larger than the walk carries. The bad entry
+     * starts at 8 + 12 + 4 = 24. */
+    length = build_stsz(file, sizes, 2u);
+    den_m4a_init(&m);
+    consumed = 0u;
+    CHECK_EQ(den_m4a_feed(&m, file, length, &consumed),
+             (int32_t)DEN_M4A_BAD_PACKET);
+    CHECK_EQ(consumed, 24u);
+    CHECK_EQ(m.packet_sizes[0], 100u);
+    CHECK_EQ(m.table_index, 1u);
+
+    return 0;
+}
+
+static int test_m4a_probe(void)
+{
+    uint8_t atom[16];
+
+    memset(atom, 0, sizeof(atom));
+    CHECK_EQ(den_m4a_probe(atom, 4u), 0);
+    CHECK_EQ(den_m4a_probe(0, 8u), 0);
+
+    put_be32(atom, 20u);
+    memcpy(atom + 4u, "ftyp", 4u);
+    CHECK_EQ(den_m4a_probe(atom, 8u), 1);
+
+    put_be32(atom, 4u); /* a size below the header is not an atom */
+    CHECK_EQ(den_m4a_probe(atom, 8u), 0);
+
+    put_be32(atom, 20u);
+    atom[4] = 0x01u; /* a type that is not four printable characters */
+    CHECK_EQ(den_m4a_probe(atom, 8u), 0);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -725,6 +867,8 @@ int main(int argc, char **argv)
         { "pull seven pairs at a time stays exact", test_pull_in_pieces },
         { "one frame per feed call", test_one_frame_per_call },
         { "a damaged frame is skipped and counted", test_damaged_frame_is_skipped },
+        { "m4a table slices account their bytes", test_m4a_slice_accounting },
+        { "m4a probe recognises an atom window", test_m4a_probe },
         { "not an m4a stream", test_not_an_m4a },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },

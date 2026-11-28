@@ -211,7 +211,7 @@ void den_aiff_init(den_aiff *a)
     a->frame_shift = 0u;
     a->state = (uint8_t)DEN_AIFF_S_FORM;
     a->finished = 0u;
-    a->has_block = 0u;
+    a->has_frame = 0u;
     a->have_comm = 0u;
     a->data_started = 0u;
     a->skip_left = 0u;
@@ -243,6 +243,11 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
     *consumed = 0u;
     if ((a == 0) || ((bytes == 0) && (len != 0u)))
     {
+        return DEN_AIFF_BAD;
+    }
+    if (a->has_frame != 0u)
+    {
+        /* a block is staged and not drained: den_decode.h's rule, refuse */
         return DEN_AIFF_BAD;
     }
     if (bytes == 0)
@@ -497,12 +502,6 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
                 a->state = (uint8_t)DEN_AIFF_S_TRAIL;
                 continue;
             }
-            if (a->block_frames != a->block_offset)
-            {
-                /* a block is staged and not drained; pull it before asking
-                 * for another one */
-                DEN_AIFF_LEAVE(DEN_AIFF_OK);
-            }
             frames_in = len >> a->frame_shift;
             frames_left = a->data_left >> a->frame_shift;
             if (frames_in == 0u)
@@ -523,7 +522,7 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
             den_aiff_stage(a, bytes, take);
             a->block_frames += take;
             a->data_left -= bytes_taken;
-            a->has_block = 1u;
+            a->has_frame = 1u;
             pos += bytes_taken;
             if (a->data_left == 0u)
             {
@@ -572,7 +571,7 @@ int32_t den_aiff_pull(den_aiff *a, int16_t *out, uint32_t max_pairs,
     {
         *pairs = 0u;
     }
-    if ((a == 0) || (a->has_block == 0u) || (out == 0) || (max_pairs == 0u))
+    if ((a == 0) || (a->has_frame == 0u) || (out == 0) || (max_pairs == 0u))
     {
         return 0;
     }
@@ -588,7 +587,7 @@ int32_t den_aiff_pull(den_aiff *a, int16_t *out, uint32_t max_pairs,
     {
         a->block_frames = 0u;
         a->block_offset = 0u;
-        a->has_block = 0u;
+        a->has_frame = 0u;
     }
     if (pairs != 0)
     {

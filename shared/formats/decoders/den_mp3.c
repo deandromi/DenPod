@@ -96,6 +96,157 @@
 
 #include <stddef.h>
 
+/* --- libmad's vocabulary, private to this file --------------------------- */
+/* The carried library's types, enums and structs are the port's business, not
+ * the module's contract (§13.7). den_mp3.h gives the caller an opaque arena;
+ * everything below fills it. The names are `den_mad_` rather than `den_`
+ * because they are the ported library, not this repository's vocabulary. */
+
+/* libmad's private sizes, derived from the public bounds in den_mp3.h. Eight
+ * guard bytes follow the input copy for the 32-bit bit reader, and one extra
+ * holdback slot so the ring never has to distinguish full from empty. */
+#define DEN_MP3_INPUT_PADDING 8u
+#define DEN_MP3_INPUT_BYTES (DEN_MP3_MAX_FRAME + DEN_MP3_INPUT_PADDING)
+#define DEN_MP3_MDLEN (511u + 2048u + 8u)
+#define DEN_MP3_HOLD_SLOTS (DEN_MP3_HOLD_MAX + 1u)
+
+/* The feed state machine. */
+#define DEN_MP3_S_SCAN 0u
+#define DEN_MP3_S_FRAME 1u
+
+typedef int32_t den_mad_fixed_t;
+typedef int32_t den_mad_fixed64hi_t;
+typedef int32_t den_mad_fixed64lo_t;
+typedef int64_t den_mad_fixed64_t;
+
+struct den_mad_bitptr
+{
+    uint32_t *ptr;
+    uint32_t readbit;
+};
+
+/* An enum that crosses an interface is a compiler choice (§13.7), so even
+ * inside the port the vocabulary is a fixed-width type and named constants. */
+typedef int32_t den_mad_error;
+#define DENMAD_ERROR_NONE 0x0000
+#define DENMAD_ERROR_BUFLEN 0x0001
+#define DENMAD_ERROR_BUFPTR 0x0002
+#define DENMAD_ERROR_NOMEM 0x0031
+#define DENMAD_ERROR_LOSTSYNC 0x0101
+#define DENMAD_ERROR_BADLAYER 0x0102
+#define DENMAD_ERROR_BADBITRATE 0x0103
+#define DENMAD_ERROR_BADSAMPLERATE 0x0104
+#define DENMAD_ERROR_BADEMPHASIS 0x0105
+#define DENMAD_ERROR_BADCRC 0x0201
+#define DENMAD_ERROR_BADBITALLOC 0x0211
+#define DENMAD_ERROR_BADSCALEFACTOR 0x0221
+#define DENMAD_ERROR_BADMODE 0x0222
+#define DENMAD_ERROR_BADFRAMELEN 0x0231
+#define DENMAD_ERROR_BADBIGVALUES 0x0232
+#define DENMAD_ERROR_BADBLOCKTYPE 0x0233
+#define DENMAD_ERROR_BADSCFSI 0x0234
+#define DENMAD_ERROR_BADDATAPTR 0x0235
+#define DENMAD_ERROR_BADPART3LEN 0x0236
+#define DENMAD_ERROR_BADHUFFTABLE 0x0237
+#define DENMAD_ERROR_BADHUFFDATA 0x0238
+#define DENMAD_ERROR_BADSTEREO 0x0239
+
+typedef int32_t den_mad_layer;
+#define DENMAD_LAYER_I 1
+#define DENMAD_LAYER_II 2
+#define DENMAD_LAYER_III 3
+
+typedef int32_t den_mad_mode;
+#define DENMAD_MODE_SINGLE_CHANNEL 0
+#define DENMAD_MODE_DUAL_CHANNEL 1
+#define DENMAD_MODE_JOINT_STEREO 2
+#define DENMAD_MODE_STEREO 3
+
+typedef int32_t den_mad_emphasis;
+#define DENMAD_EMPHASIS_NONE 0
+#define DENMAD_EMPHASIS_50_15_US 1
+#define DENMAD_EMPHASIS_RESERVED 2
+#define DENMAD_EMPHASIS_CCITT_J_17 3
+
+struct den_mad_stream
+{
+    unsigned char const *buffer;
+    unsigned char const *bufend;
+    int sync;
+    unsigned long freerate;
+    unsigned char const *this_frame;
+    unsigned char const *next_frame;
+    struct den_mad_bitptr ptr;
+    struct den_mad_bitptr anc_ptr;
+    unsigned int anc_bitlen;
+    unsigned char (*main_data)[DEN_MP3_MDLEN];
+    unsigned int md_len;
+    int options;
+    den_mad_error error;
+};
+
+struct den_mad_header
+{
+    den_mad_layer layer;
+    den_mad_mode mode;
+    unsigned int mode_extension;
+    den_mad_emphasis emphasis;
+    unsigned long bitrate;
+    unsigned int samplerate;
+    unsigned short crc_check;
+    unsigned short crc_target;
+    int flags;
+    int private_bits;
+};
+
+struct den_mad_frame
+{
+    struct den_mad_header header;
+    int options;
+    den_mad_fixed_t (*sbsample)[2][36][32];
+    den_mad_fixed_t (*sbsample_prev)[2][36][32];
+    den_mad_fixed_t (*overlap)[2][32][18];
+};
+
+struct den_mad_pcm
+{
+    unsigned int samplerate;
+    unsigned short channels;
+    unsigned short length;
+    den_mad_fixed_t samples[2][DEN_MP3_MAX_SAMPLES];
+};
+
+struct den_mad_synth
+{
+    den_mad_fixed_t filter[2][2][2][16][8];
+    unsigned int phase;
+    struct den_mad_pcm pcm;
+};
+
+typedef struct
+{
+    struct den_mad_stream stream;
+    struct den_mad_frame frame;
+    struct den_mad_synth synth;
+    den_mad_fixed_t sbsample[2][36][32]; /* frame.sbsample and _prev point here */
+    den_mad_fixed_t overlap[2][32][18];
+    unsigned char main_data[DEN_MP3_MDLEN];
+    uint8_t in[DEN_MP3_INPUT_BYTES];
+
+    /* --- the LAME padding holdback and the interleaved output staging --- */
+    int16_t hold[2u * DEN_MP3_HOLD_SLOTS];
+    int16_t out[2u * DEN_MP3_MAX_SAMPLES];
+} den_mp3_impl;
+
+/* The arena is a bound, and a bound that no assertion checks is a comment. */
+typedef char den_mp3_state_fits[
+    (sizeof(den_mp3_impl) <= DEN_MP3_STATE_BYTES) ? 1 : -1];
+
+static den_mp3_impl *den_mp3_impl_of(den_mp3 *m)
+{
+    return (den_mp3_impl *)(void *)m->impl.bytes;
+}
+
 /* The pinned compiler is freestanding and its include directory has no
  * limits.h; these two are the values libmad's bit code assumes. */
 #define CHAR_BIT 8
@@ -17135,6 +17286,7 @@ static int16_t den_mp3_round_sample(den_mad_fixed_t sample)
  * drops whatever the ring holds, which is the same number. */
 static void den_mp3_hold_push(den_mp3 *m, int16_t left, int16_t right)
 {
+    den_mp3_impl *im = den_mp3_impl_of(m);
     uint32_t slot;
 
     if (m->hold_len < DEN_MP3_HOLD_SLOTS)
@@ -17144,15 +17296,15 @@ static void den_mp3_hold_push(den_mp3 *m, int16_t left, int16_t right)
         {
             slot -= DEN_MP3_HOLD_SLOTS;
         }
-        m->hold[2u * slot] = left;
-        m->hold[2u * slot + 1u] = right;
+        im->hold[2u * slot] = left;
+        im->hold[2u * slot + 1u] = right;
         m->hold_len++;
     }
 
     if (m->hold_len > m->tail_skip)
     {
-        m->out[2u * m->frame_samples] = m->hold[2u * m->hold_head];
-        m->out[2u * m->frame_samples + 1u] = m->hold[2u * m->hold_head + 1u];
+        im->out[2u * m->frame_samples] = im->hold[2u * m->hold_head];
+        im->out[2u * m->frame_samples + 1u] = im->hold[2u * m->hold_head + 1u];
         m->frame_samples++;
         m->hold_head++;
         if (m->hold_head >= DEN_MP3_HOLD_SLOTS)
@@ -17168,7 +17320,8 @@ static void den_mp3_hold_push(den_mp3 *m, int16_t left, int16_t right)
  * Mono's second channel is the first, as pull does for every decoder here. */
 static void den_mp3_emit(den_mp3 *m, uint32_t skip)
 {
-    struct den_mad_pcm const *pcm = &m->synth.pcm;
+    den_mp3_impl *im = den_mp3_impl_of(m);
+    struct den_mad_pcm const *pcm = &im->synth.pcm;
     uint32_t i;
 
     m->frame_samples = 0u;
@@ -17205,6 +17358,7 @@ static void den_mp3_eof(den_mp3 *m)
 static int32_t den_mp3_decode_frame(den_mp3 *m, const uint8_t *bytes,
                                     uint32_t len, uint32_t frame_bytes)
 {
+    den_mp3_impl *im = den_mp3_impl_of(m);
     uint32_t need = frame_bytes + DEN_MP3_INPUT_PADDING;
     uint32_t have = (len < need) ? len : need;
     uint32_t skipped = 0u;
@@ -17219,10 +17373,10 @@ static int32_t den_mp3_decode_frame(den_mp3 *m, const uint8_t *bytes,
          * exactly as the oracle's whole-file buffer appends them */
     }
 
-    den_mad_memcpy(m->in, bytes, (size_t)have);
+    den_mad_memcpy(im->in, bytes, (size_t)have);
     if (have < need)
     {
-        den_mad_memset(m->in + have, 0, (size_t)(need - have));
+        den_mad_memset(im->in + have, 0, (size_t)(need - have));
     }
 
     /* The lead-in is counted in samples, not frames: a frame that was thrown
@@ -17237,10 +17391,10 @@ static int32_t den_mp3_decode_frame(den_mp3 *m, const uint8_t *bytes,
         }
     }
 
-    m->stream.error = 0;
-    den_mad_stream_buffer(&m->stream, m->in,
+    im->stream.error = 0;
+    den_mad_stream_buffer(&im->stream, im->in,
                           (unsigned long)need);
-    if (den_mad_frame_decode(&m->frame, &m->stream) != 0)
+    if (den_mad_frame_decode(&im->frame, &im->stream) != 0)
     {
         return 0;
     }
@@ -17254,8 +17408,8 @@ static int32_t den_mp3_decode_frame(den_mp3 *m, const uint8_t *bytes,
     }
     m->frames++;
     m->resyncing = 0u;
-    den_mad_synth_frame(&m->synth, &m->frame);
-    m->decoded_samples += m->synth.pcm.length;
+    den_mad_synth_frame(&im->synth, &im->frame);
+    m->decoded_samples += im->synth.pcm.length;
     den_mp3_emit(m, skipped);
 
     if (m->total_declared != 0u && m->samples_out >= m->total_samples)
@@ -17268,6 +17422,8 @@ static int32_t den_mp3_decode_frame(den_mp3 *m, const uint8_t *bytes,
 
 void den_mp3_init(den_mp3 *m)
 {
+    den_mp3_impl *im;
+
     if (m == 0)
     {
         return;
@@ -17275,6 +17431,7 @@ void den_mp3_init(den_mp3 *m)
 
     den_mad_memset(m, 0, sizeof(*m));
 
+    im = den_mp3_impl_of(m);
     m->state = (uint8_t)DEN_MP3_S_SCAN;
     m->has_frame = 0u;
     m->finished = 0u;
@@ -17282,14 +17439,14 @@ void den_mp3_init(den_mp3 *m)
     m->frame_samples = 0u;
     m->frame_offset = 0u;
 
-    m->frame.sbsample = &m->sbsample;
-    m->frame.sbsample_prev = &m->sbsample; /* Rockbox's single-core shape */
-    m->frame.overlap = &m->overlap;
-    m->stream.main_data = &m->main_data;
+    im->frame.sbsample = &im->sbsample;
+    im->frame.sbsample_prev = &im->sbsample; /* Rockbox's single-core shape */
+    im->frame.overlap = &im->overlap;
+    im->stream.main_data = &im->main_data;
 
-    den_mad_stream_init(&m->stream);
-    den_mad_frame_init(&m->frame);
-    den_mad_synth_init(&m->synth);
+    den_mad_stream_init(&im->stream);
+    den_mad_frame_init(&im->frame);
+    den_mad_synth_init(&im->synth);
 }
 
 int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
@@ -17311,6 +17468,11 @@ int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
     }
     if (bytes == 0 && len != 0u)
     {
+        return DEN_MP3_BAD_HEADER;
+    }
+    if (m->has_frame != 0u)
+    {
+        /* a frame is staged and not drained: den_decode.h's rule, refuse */
         return DEN_MP3_BAD_HEADER;
     }
     if (m->complete != 0u)
@@ -17506,6 +17668,7 @@ void den_mp3_finish(den_mp3 *m)
 int32_t den_mp3_pull(den_mp3 *m, int16_t *out, uint32_t max_pairs,
                      uint32_t *pairs)
 {
+    den_mp3_impl *im;
     uint32_t remaining;
     uint32_t n;
     uint32_t i;
@@ -17518,13 +17681,14 @@ int32_t den_mp3_pull(den_mp3 *m, int16_t *out, uint32_t max_pairs,
     {
         return 0;
     }
+    im = den_mp3_impl_of(m);
 
     remaining = m->frame_samples - m->frame_offset;
     n = (max_pairs < remaining) ? max_pairs : remaining;
     for (i = 0u; i < n; ++i)
     {
-        out[2u * i] = m->out[2u * (m->frame_offset + i)];
-        out[2u * i + 1u] = m->out[2u * (m->frame_offset + i) + 1u];
+        out[2u * i] = im->out[2u * (m->frame_offset + i)];
+        out[2u * i + 1u] = im->out[2u * (m->frame_offset + i) + 1u];
     }
 
     m->frame_offset += n;

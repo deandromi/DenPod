@@ -155,6 +155,28 @@ static int32_t den_m4a_atom_header(const uint8_t *w, uint32_t avail,
     return 1;
 }
 
+int den_m4a_probe(const uint8_t *bytes, uint32_t len)
+{
+    uint32_t i;
+
+    if ((bytes == 0) || (len < 8u))
+    {
+        return 0;
+    }
+    if (den_m4a_be32(bytes) < 8u)
+    {
+        return 0;
+    }
+    for (i = 4u; i < 8u; i++)
+    {
+        if ((bytes[i] < 0x20u) || (bytes[i] > 0x7eu))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Drops the containers the window position has reached. Returns 0 when the
  * stack is consistent, -1 when a position has run past a container's end. */
 static int32_t den_m4a_pop(den_m4a *m, uint64_t abs)
@@ -357,49 +379,6 @@ static int32_t den_m4a_esds(den_m4a *m, const uint8_t *body, uint32_t len)
     return DEN_M4A_BAD_CONFIG;
 }
 
-/* --- the AudioSpecificConfig's first two fields ----------------------- */
-
-/* The rate table is the MPEG-4 one; the three values §11.5 plays are marked
- * in den_aac. This module only reports what the file says. */
-static const uint32_t den_m4a_rates[13] =
-{
-    96000u, 88200u, 64000u, 48000u, 44100u, 32000u, 24000u,
-    22050u, 16000u, 12000u, 11025u, 8000u, 7350u
-};
-
-static void den_m4a_config_info(den_m4a *m)
-{
-    uint32_t bits;
-    uint32_t object_type;
-    uint32_t sf_index;
-    uint32_t channels;
-
-    if (m->config_len < 1u)
-    {
-        return;
-    }
-    bits = (uint32_t)m->config[0] << 8;
-    if (m->config_len > 1u)
-    {
-        bits |= (uint32_t)m->config[1];
-    }
-    object_type = bits >> 11;
-    sf_index = (bits >> 7) & 0x0fu;
-    channels = (bits >> 3) & 0x0fu;
-    m->bps = 16u;
-    m->channels = (uint8_t)channels;
-    if ((object_type == 5u) || (object_type == 29u))
-    {
-        /* The extension rate is signalled after the core rate; den_aac
-         * refuses the object type, so the rate here is informational. */
-        return;
-    }
-    if (sf_index < 13u)
-    {
-        m->sample_rate = den_m4a_rates[sf_index];
-    }
-}
-
 /* --- the sample entry -------------------------------------------------- */
 
 /* Reads the AudioSampleEntry fields that both codecs share. Returns 0 when
@@ -533,6 +512,130 @@ static int32_t den_m4a_skip(den_m4a *m, uint32_t len, uint32_t *pos,
     *pos += take;
     m->skip_left -= (uint64_t)take;
     return (m->skip_left == 0u) ? 1 : 0;
+}
+
+/* One bounded slice of whichever table the walk is reading. The four tables
+ * are the same loop — take as many whole entries as the window, the per-table
+ * slice cap and the entries left allow, then read each one — and they were four
+ * copies that had drifted apart. The one that mattered was the refusal path:
+ * `*pos` had already advanced past every accepted entry, and the copy added
+ * their width a second time, so `*consumed` named bytes the walk never read.
+ * Here `*pos` advances only after an entry has been accepted.
+ *
+ * Returns 1 when entries were accepted, 0 when the window holds no whole entry,
+ * and the named refusal of the entry that failed; the failing entry is not
+ * consumed and its table is not mutated. */
+static int32_t den_m4a_slice(den_m4a *m, const uint8_t *w, uint32_t len,
+                             uint32_t *pos)
+{
+    uint32_t width;
+    uint32_t cap;
+    uint32_t take;
+    uint32_t i;
+
+    switch (m->state)
+    {
+    case DEN_M4A_S_STTS:
+        width = 8u;
+        cap = DEN_M4A_STTS_SLICE;
+        take = (len - *pos) >> 3;
+        break;
+    case DEN_M4A_S_STSC:
+        width = 12u;
+        cap = DEN_M4A_STSC_SLICE;
+        take = (len - *pos) / 12u;
+        break;
+    case DEN_M4A_S_STCO:
+        width = 4u;
+        cap = DEN_M4A_STCO_SLICE;
+        take = (len - *pos) >> 2;
+        break;
+    case DEN_M4A_S_STSZ:
+        width = 4u;
+        cap = DEN_M4A_STSZ_SLICE;
+        take = (len - *pos) >> 2;
+        break;
+    default:
+        return DEN_M4A_BAD;
+    }
+
+    if (take == 0u)
+    {
+        return 0;
+    }
+    if (take > cap)
+    {
+        take = cap;
+    }
+    if (take > m->table_left)
+    {
+        take = m->table_left;
+    }
+
+    for (i = 0u; i < take; i++)
+    {
+        switch (m->state)
+        {
+        case DEN_M4A_S_STTS:
+        {
+            uint64_t samples = den_m4a_be32(w + *pos);
+            uint64_t duration = den_m4a_be32(w + *pos + 4u);
+            uint64_t sum = samples * duration;
+
+            if ((m->table_sum > 0xffffffffull) ||
+                (sum > (0xffffffffull - m->table_sum)))
+            {
+                return DEN_M4A_BAD_LAYOUT;
+            }
+            m->table_sum += sum;
+            break;
+        }
+        case DEN_M4A_S_STSC:
+        {
+            uint32_t first = den_m4a_be32(w + *pos);
+            uint32_t samples = den_m4a_be32(w + *pos + 4u);
+
+            if ((first == 0u) ||
+                ((m->stsc_count > 0u) &&
+                 (first <= m->stsc_first[m->stsc_count - 1u])) ||
+                (samples == 0u))
+            {
+                return DEN_M4A_BAD_LAYOUT;
+            }
+            m->stsc_first[m->stsc_count] = first;
+            m->stsc_samples[m->stsc_count] = samples;
+            m->stsc_count += 1u;
+            break;
+        }
+        case DEN_M4A_S_STCO:
+            m->chunk_offset[m->table_index] =
+                (uint64_t)den_m4a_be32(w + *pos);
+            break;
+        default: /* DEN_M4A_S_STSZ */
+        {
+            uint32_t packet_size = den_m4a_be32(w + *pos);
+
+            if (packet_size > DEN_M4A_MAX_PACKET)
+            {
+                return DEN_M4A_BAD_PACKET;
+            }
+            m->packet_sizes[m->table_index] = (uint16_t)packet_size;
+            break;
+        }
+        }
+        m->table_index += 1u;
+        *pos += width;
+    }
+
+    m->table_left -= take;
+    return 1;
+}
+
+/* The window ended before a whole entry. Every table gives the same answer, and
+ * a finished input is a truncated table rather than a reason to keep asking. */
+static int32_t den_m4a_short(const den_m4a *m)
+{
+    return (m->finished != 0u) ? DEN_M4A_BAD_LAYOUT : DEN_M4A_MORE;
 }
 
 /* --- iTunSMPB ---------------------------------------------------------- */
@@ -733,8 +836,6 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
 
         if (m->state == DEN_M4A_S_STTS)
         {
-            uint32_t take;
-
             if (m->table_left == 0u)
             {
                 if ((m->table_sum == 0u) || (m->table_sum > 0xffffffffu))
@@ -746,39 +847,18 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 m->state = (uint8_t)DEN_M4A_S_HEADER;
                 continue;
             }
-            take = (len - pos) / 8u;
-            if (take == 0u)
             {
-                DEN_M4A_LEAVE((m->finished != 0u) ? DEN_M4A_BAD_LAYOUT
-                                                  : DEN_M4A_MORE);
-            }
-            if (take > DEN_M4A_STTS_SLICE)
-            {
-                take = DEN_M4A_STTS_SLICE;
-            }
-            if (take > m->table_left)
-            {
-                take = m->table_left;
-            }
-            {
-                uint32_t i;
+                int32_t got = den_m4a_slice(m, bytes, len, &pos);
 
-                for (i = 0u; i < take; i++)
+                if (got < 0)
                 {
-                    uint64_t samples = den_m4a_be32(bytes + pos);
-                    uint64_t duration = den_m4a_be32(bytes + pos + 4u);
-                    uint64_t sum = samples * duration;
-
-                    m->table_sum += sum;
-                    if (m->table_sum > 0xffffffffu)
-                    {
-                        pos += 8u * i;
-                        DEN_M4A_LEAVE(DEN_M4A_BAD_LAYOUT);
-                    }
-                    pos += 8u;
+                    DEN_M4A_LEAVE(got);
+                }
+                if (got == 0)
+                {
+                    DEN_M4A_LEAVE(den_m4a_short(m));
                 }
             }
-            m->table_left -= take;
             if (m->table_left != 0u)
             {
                 DEN_M4A_LEAVE(DEN_M4A_OK);
@@ -788,8 +868,6 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
 
         if (m->state == DEN_M4A_S_STSC)
         {
-            uint32_t take;
-
             if (m->table_left == 0u)
             {
                 if (m->stsc_count == 0u)
@@ -800,43 +878,18 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 m->state = (uint8_t)DEN_M4A_S_HEADER;
                 continue;
             }
-            take = (len - pos) / 12u;
-            if (take == 0u)
             {
-                DEN_M4A_LEAVE((m->finished != 0u) ? DEN_M4A_BAD_LAYOUT
-                                                  : DEN_M4A_MORE);
-            }
-            if (take > DEN_M4A_STSC_SLICE)
-            {
-                take = DEN_M4A_STSC_SLICE;
-            }
-            if (take > m->table_left)
-            {
-                take = m->table_left;
-            }
-            {
-                uint32_t i;
+                int32_t got = den_m4a_slice(m, bytes, len, &pos);
 
-                for (i = 0u; i < take; i++)
+                if (got < 0)
                 {
-                    uint32_t first = den_m4a_be32(bytes + pos);
-                    uint32_t samples = den_m4a_be32(bytes + pos + 4u);
-
-                    if ((first == 0u) ||
-                        ((m->stsc_count > 0u) &&
-                         (first <= m->stsc_first[m->stsc_count - 1u])) ||
-                        (samples == 0u))
-                    {
-                        pos += 12u * i;
-                        DEN_M4A_LEAVE(DEN_M4A_BAD_LAYOUT);
-                    }
-                    m->stsc_first[m->stsc_count] = first;
-                    m->stsc_samples[m->stsc_count] = samples;
-                    m->stsc_count += 1u;
-                    pos += 12u;
+                    DEN_M4A_LEAVE(got);
+                }
+                if (got == 0)
+                {
+                    DEN_M4A_LEAVE(den_m4a_short(m));
                 }
             }
-            m->table_left -= take;
             if (m->table_left != 0u)
             {
                 DEN_M4A_LEAVE(DEN_M4A_OK);
@@ -846,8 +899,6 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
 
         if ((m->state == DEN_M4A_S_STCO) || (m->state == DEN_M4A_S_STSZ))
         {
-            uint32_t take;
-
             if (m->table_left == 0u)
             {
                 if (m->state == DEN_M4A_S_STCO)
@@ -869,49 +920,18 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 m->state = (uint8_t)DEN_M4A_S_HEADER;
                 continue;
             }
-            take = (len - pos) / 4u;
-            if (take == 0u)
             {
-                DEN_M4A_LEAVE((m->finished != 0u) ? DEN_M4A_BAD_LAYOUT
-                                                  : DEN_M4A_MORE);
-            }
-            if (take > ((m->state == DEN_M4A_S_STCO) ? DEN_M4A_STCO_SLICE
-                                                     : DEN_M4A_STSZ_SLICE))
-            {
-                take = (m->state == DEN_M4A_S_STCO) ? DEN_M4A_STCO_SLICE
-                                                    : DEN_M4A_STSZ_SLICE;
-            }
-            if (take > m->table_left)
-            {
-                take = m->table_left;
-            }
-            {
-                uint32_t i;
+                int32_t got = den_m4a_slice(m, bytes, len, &pos);
 
-                for (i = 0u; i < take; i++)
+                if (got < 0)
                 {
-                    if (m->state == DEN_M4A_S_STCO)
-                    {
-                        m->chunk_offset[m->table_index] =
-                            (uint64_t)den_m4a_be32(bytes + pos);
-                    }
-                    else
-                    {
-                        uint32_t packet_size = den_m4a_be32(bytes + pos);
-
-                        if (packet_size > DEN_M4A_MAX_PACKET)
-                        {
-                            pos += 4u * i;
-                            DEN_M4A_LEAVE(DEN_M4A_BAD_PACKET);
-                        }
-                        m->packet_sizes[m->table_index] =
-                            (uint16_t)packet_size;
-                    }
-                    m->table_index += 1u;
-                    pos += 4u;
+                    DEN_M4A_LEAVE(got);
+                }
+                if (got == 0)
+                {
+                    DEN_M4A_LEAVE(den_m4a_short(m));
                 }
             }
-            m->table_left -= take;
             if (m->table_left != 0u)
             {
                 DEN_M4A_LEAVE(DEN_M4A_OK);
@@ -1148,7 +1168,6 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                     pos += body;
                     DEN_M4A_LEAVE(status);
                 }
-                den_m4a_config_info(m);
             }
             pos += body;
             continue;

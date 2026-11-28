@@ -24,20 +24,18 @@
  * The decoder never reads a disk and never pushes a ring (§11.13: "It is fed
  * and it produces"). It holds no lock, keeps no timer, and allocates nothing.
  *
- * The feeding contract, stated once because it is the part a caller can get
- * wrong: `den_flac_feed` looks at a WINDOW — `len` bytes starting at `bytes`,
- * which is the file from the current position onward. It consumes from the
- * front and reports the drop through `*consumed`; the caller slides its
- * window by that amount. A frame is atomic: it is either fully consumed or
- * not at all, so a call never leaves the decoder mid-frame. `DEN_FLAC_MORE`
- * means "the window ended inside a unit" — the caller either feeds a longer
- * window from the new offset, or, when the file has no more bytes, calls
- * `den_flac_finish` and feeds the same window again, which forces the
- * decoder to treat what it sees as complete.
+ * The feeding contract is den_decode.h's, stated once there: a feed looks at a
+ * window, consumes whole units from the front and reports the drop through
+ * `*consumed`; `DEN_FLAC_MORE` means the window ended inside a unit; a feed
+ * with a frame already staged is refused, so pull first; and when the file has
+ * no more bytes `den_flac_finish` is called and the same window is offered
+ * again. This module's atomic units are a metadata block and one frame; the
+ * metadata walk yields at a block boundary and the frame is the unit of
+ * yielding, not the track (§11.13).
  *
  * Bounded work per call: one metadata block, or one frame. A frame of the
  * largest accepted stream is 4,608 samples, which is the slice the scheduler
- * budgets. The frame is the unit of yielding, not the track (§11.13).
+ * budgets.
  *
  * Scope, which is §11.3's and §11.6's rather than this module's ambition:
  * 16-bit samples, one or two channels, block sizes up to 4,608. Anything
@@ -62,6 +60,7 @@
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 
 /* Block sizes above this are refused at STREAMINFO. 4,608 is the cap Rockbox
  * builds for its smallest-memory targets, and 44.1 kHz material from the
@@ -82,11 +81,11 @@
  * attempted at all. */
 #define DEN_FLAC_MIN_FRAME 11u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_FLAC_OK 0    /* progress: *consumed > 0 */
-#define DEN_FLAC_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_FLAC_DONE 2  /* a finished input has nothing decodable left */
-#define DEN_FLAC_BAD (-1) /* the stream is refused; see the header's scope */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_FLAC_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_FLAC_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_FLAC_DONE DEN_DEC_DONE   /* a finished input is exhausted */
+#define DEN_FLAC_BAD DEN_DEC_REFUSED /* the stream is refused; see the scope */
 
 typedef struct
 {
@@ -124,21 +123,10 @@ typedef struct
  * same struct is the same as the first. NULL is survivable and does nothing. */
 void den_flac_init(den_flac *f);
 
-/* Offers `len` bytes starting at `bytes` — the file from the current position
- * onward — and consumes from the front. Always sets `*consumed` (to 0 when
- * nothing is safe to drop; NULL `consumed` is a caller bug and is reported
- * as DEN_FLAC_BAD without touching the decoder).
- *
- * Returns DEN_FLAC_OK for progress (a metadata unit, a skipped block, a
- * resync, or one decoded frame — check `has_frame`), DEN_FLAC_MORE when the
- * window ended inside a unit, DEN_FLAC_DONE when a finished input is
- * exhausted, and DEN_FLAC_BAD when the stream is refused (no fLaC marker, a
- * missing or unusable STREAMINFO, or a stream outside the header's scope).
- * One frame at most is decoded per call.
- *
- * The window is only read; the decoder copies the bytes it decodes into its
- * own padded buffer. A NULL window with a nonzero length is refused with
- * DEN_FLAC_BAD. */
+/* One feed under den_decode.h's contract. The unit is a metadata block or one
+ * frame; one frame at most is decoded per call. DEN_FLAC_BAD is the stream
+ * refusal: no fLaC marker, a missing or unusable STREAMINFO, or a stream
+ * outside the header's scope. */
 int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
                       uint32_t *consumed);
 

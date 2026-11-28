@@ -24,10 +24,13 @@
  *
  * The decoder never reads a disk and never allocates (§12.10: the caller
  * owns the whole struct). It holds no lock and keeps no timer. The feeding
- * contract is den_alac.h's: feed looks at a window, consumes from the front
- * and reports the drop through `*consumed`; a unit is atomic. `DEN_AAC_MORE`
- * means the window ended inside a unit; when the file has no more bytes the
- * caller calls `den_aac_finish` and feeds the same window again.
+ * contract is den_decode.h's, stated once there: a feed looks at a window,
+ * consumes whole units from the front and reports the drop through
+ * `*consumed`; `DEN_AAC_MORE` means the window ended inside a unit; a feed
+ * with a frame already staged is refused, so pull first; and when the file has
+ * no more bytes `den_aac_finish` is called and the same window is offered
+ * again. This module's atomic units are one container atom, one table slice,
+ * one ADTS frame and one decoded raw_data_block.
  *
  * Two containers, one arithmetic:
  *
@@ -70,6 +73,7 @@
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 #include "den_m4a.h"
 
 /* One AAC-LC frame is 1,024 samples per channel. */
@@ -85,15 +89,13 @@
  * sizeof(den_aac_impl) grows past it. */
 #define DEN_AAC_STATE_BYTES 17408u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_AAC_OK 0    /* progress: *consumed > 0 */
-#define DEN_AAC_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_AAC_DONE 2  /* a finished input has nothing decodable left */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_AAC_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_AAC_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_AAC_DONE DEN_DEC_DONE   /* a finished input is exhausted */
+#define DEN_AAC_BAD DEN_DEC_REFUSED /* not an AAC file, or damaged past a frame */
 
-/* Named refusals. Any negative status is a refusal; the specific value says
- * which contract the file broke, because "unplayable" is a sync decision and
- * the sync needs the reason. */
-#define DEN_AAC_BAD (-1)          /* not an AAC file, or damaged beyond a frame */
+/* Named refusals, below the shared base. */
 #define DEN_AAC_BAD_PROFILE (-2)  /* not AAC-LC (Main, SSR, LTP, LD) */
 #define DEN_AAC_BAD_HEAAC (-3)    /* HE-AAC, refused by §11.3 */
 #define DEN_AAC_BAD_RATE (-4)     /* not 32,000, 44,100 or 48,000 Hz */
@@ -137,17 +139,11 @@ typedef struct
 /* A fresh decoder at the start of a file. Idempotent; NULL is survivable. */
 void den_aac_init(den_aac *a);
 
-/* Offers `len` bytes from the current position and consumes from the front.
- * Always sets `*consumed` (NULL is a caller bug, refused with DEN_AAC_BAD).
- *
- * Returns DEN_AAC_OK for progress (an atom, a table slice, or one decoded
- * frame — check `has_frame`), DEN_AAC_MORE when the window ended inside a
- * unit, DEN_AAC_DONE when a finished input is exhausted, and one of the
- * named refusals. One frame at most is decoded per call.
- *
- * The window is only read; the .m4a walk copies its packet and FAAD copies
- * the packet it decodes, so the caller's buffer may move as soon as the call
- * returns. A NULL window with a nonzero length is refused with DEN_AAC_BAD. */
+/* One feed under den_decode.h's contract. The unit is one container atom, a
+ * table slice, one ADTS frame or one decoded raw_data_block; one frame at most
+ * is decoded per call. The .m4a walk copies its packet and FAAD copies the
+ * packet it decodes, so the caller's window may move as soon as the call
+ * returns. */
 int32_t den_aac_feed(den_aac *a, const uint8_t *bytes, uint32_t len,
                      uint32_t *consumed);
 

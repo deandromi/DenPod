@@ -24,19 +24,14 @@
  * The decoder never reads a disk and never pushes a ring (§11.13: "It is fed
  * and it produces"). It holds no lock, keeps no timer, and allocates nothing.
  *
- * The feeding contract, stated once because it is the part a caller can get
- * wrong: `den_wav_feed` looks at a WINDOW — `len` bytes starting at `bytes`,
- * which is the file from the current position onward. It consumes from the
- * front and reports the drop through `*consumed`; the caller slides its
- * window by that amount. A chunk header and a fmt body are units: each is
- * either fully taken or not at all, and `DEN_WAV_MORE` means the window ended
- * before one of them was complete. The caller either feeds a longer window
- * from the new offset, or, when the file has no more bytes, calls
- * `den_wav_finish` and feeds the same window again, which turns a short unit
- * into the named refusal it really is. A skipped chunk is consumed in slices,
- * because a LIST can be larger than the caller's window and skipping it is
- * not decoding it; a data block takes whole frames only, so a sample is never
- * split across two calls.
+ * The feeding contract is den_decode.h's, stated once there: a feed looks at a
+ * window, consumes whole units from the front and reports the drop through
+ * `*consumed`; `DEN_WAV_MORE` means the window ended inside a unit; a feed
+ * with a block already staged is refused, so pull first; and when the file has
+ * no more bytes `den_wav_finish` is called and the same window is offered
+ * again. This module's atomic units are a chunk header, a fmt body and one
+ * data block; a skipped chunk is stepped over in slices because a LIST can be
+ * larger than the caller's window and skipping it is not decoding it.
  *
  * Bounded work per call: one header, one fmt body (at most 64 bytes), one
  * slice of a skipped chunk, or one block of at most 4,096 sample frames. The
@@ -85,6 +80,7 @@
  */
 
 #include <stdint.h>
+#include "den_decode.h"
 
 /* The staged block, in sample frames. 4,096 is the slice the scheduler
  * already budgets for ALAC (§11.13), and it is a power of two so the frame
@@ -99,15 +95,13 @@
 #define DEN_WAV_FMT_MIN 16u
 #define DEN_WAV_FMT_MAX 64u
 
-/* Status of one feed call. Fixed-width values, not an enum: §13.7. */
-#define DEN_WAV_OK 0    /* progress: *consumed > 0 */
-#define DEN_WAV_MORE 1  /* the window ended inside a unit; grow it or finish */
-#define DEN_WAV_DONE 2  /* a finished input has nothing decodable left */
+/* Status of one feed call, in the seam's one vocabulary (den_decode.h). */
+#define DEN_WAV_OK DEN_DEC_OK       /* progress: *consumed > 0 */
+#define DEN_WAV_MORE DEN_DEC_MORE   /* the window ended inside a unit */
+#define DEN_WAV_DONE DEN_DEC_DONE   /* a finished input is exhausted */
+#define DEN_WAV_BAD DEN_DEC_REFUSED /* not RIFF/WAVE, malformed, or staged */
 
-/* Named refusals. Any negative status is a refusal; the specific value says
- * which contract the file broke, because "unplayable" is a sync decision and
- * the sync needs the reason. */
-#define DEN_WAV_BAD (-1)            /* not RIFF/WAVE, or malformed */
+/* Named refusals, below the shared base. */
 #define DEN_WAV_BAD_EXTENSIBLE (-2) /* WAVE_FORMAT_EXTENSIBLE, by name */
 #define DEN_WAV_BAD_FORMAT (-3)     /* any format tag other than 1 (PCM) */
 #define DEN_WAV_BAD_DEPTH (-4)      /* bits per sample is not 16 */
@@ -134,7 +128,7 @@ typedef struct
     uint8_t frame_shift;     /* log2(bytes per frame): 1 mono, 2 stereo */
     uint8_t state;           /* the feed state machine's position */
     uint8_t finished;        /* den_wav_finish() was called */
-    uint8_t has_block;       /* frames are staged; pull before feeding again */
+    uint8_t has_frame;       /* a block is staged; pull before feeding again */
     uint8_t have_fmt;        /* a fmt chunk was accepted */
     uint8_t data_started;    /* a data chunk was accepted */
     uint64_t skip_left;      /* bytes left in the chunk being skipped */
@@ -150,20 +144,10 @@ typedef struct
  * same struct is the same as the first. NULL is survivable and does nothing. */
 void den_wav_init(den_wav *w);
 
-/* Offers `len` bytes starting at `bytes` — the file from the current position
- * onward — and consumes from the front. Always sets `*consumed` (to 0 when
- * nothing is safe to drop; NULL `consumed` is a caller bug and is reported
- * as DEN_WAV_BAD without touching the decoder).
- *
- * Returns DEN_WAV_OK for progress (a header, a skipped slice, a fmt body, or
- * one staged block — check `has_block`), DEN_WAV_MORE when the window ended
- * inside a unit, DEN_WAV_DONE when a finished input is exhausted, and one of
- * the named refusals when the file is outside the header's scope. One block
- * at most is staged per call.
- *
- * The window is only read; the decoder copies the frames it stages into its
- * own interleaved block. A NULL window with a nonzero length is refused with
- * DEN_WAV_BAD. */
+/* One feed under den_decode.h's contract. The unit is a chunk header, a fmt
+ * body, a skipped-chunk slice or one staged data block; one block at most is
+ * staged per call. The window is only read, and the frames are copied into the
+ * decoder's own interleaved block. */
 int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
                      uint32_t *consumed);
 

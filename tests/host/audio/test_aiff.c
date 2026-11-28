@@ -254,9 +254,9 @@ static int32_t run_decode(den_aiff *a, const uint8_t *file, uint32_t len,
 
         if (st == DEN_AIFF_OK)
         {
-            if (a->has_block != 0u)
+            if (a->has_frame != 0u)
             {
-                while (a->has_block != 0u)
+                while (a->has_frame != 0u)
                 {
                     uint32_t pairs = 0u;
 
@@ -618,10 +618,10 @@ static int test_one_block_per_feed_call(void)
             CHECK_EQ(st, (int32_t)DEN_AIFF_DONE);
             break;
         }
-        if (s_decoder.has_block != 0u)
+        if (s_decoder.has_frame != 0u)
         {
             blocks += 1u;
-            while (s_decoder.has_block != 0u)
+            while (s_decoder.has_frame != 0u)
             {
                 uint32_t pairs = 0u;
 
@@ -866,7 +866,7 @@ static int test_init_is_fresh(void)
     den_aiff_init(&s_decoder);
     CHECK_EQ(s_decoder.state, 0u);
     CHECK_EQ(s_decoder.finished, 0u);
-    CHECK_EQ(s_decoder.has_block, 0u);
+    CHECK_EQ(s_decoder.has_frame, 0u);
     CHECK_EQ(s_decoder.have_comm, 0u);
     CHECK_EQ(s_decoder.data_started, 0u);
     CHECK_EQ(s_decoder.channels, 0u);

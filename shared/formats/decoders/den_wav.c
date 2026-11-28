@@ -136,7 +136,7 @@ void den_wav_init(den_wav *w)
     w->frame_shift = 0u;
     w->state = (uint8_t)DEN_WAV_S_RIFF;
     w->finished = 0u;
-    w->has_block = 0u;
+    w->has_frame = 0u;
     w->have_fmt = 0u;
     w->data_started = 0u;
     w->skip_left = 0u;
@@ -167,6 +167,11 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
     *consumed = 0u;
     if ((w == 0) || ((bytes == 0) && (len != 0u)))
     {
+        return DEN_WAV_BAD;
+    }
+    if (w->has_frame != 0u)
+    {
+        /* a block is staged and not drained: den_decode.h's rule, refuse */
         return DEN_WAV_BAD;
     }
     if (bytes == 0)
@@ -359,12 +364,6 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
                 w->state = (uint8_t)DEN_WAV_S_TRAIL;
                 continue;
             }
-            if (w->block_frames != w->block_offset)
-            {
-                /* a block is staged and not drained; pull it before asking
-                 * for another one */
-                DEN_WAV_LEAVE(DEN_WAV_OK);
-            }
             frames_in = len >> w->frame_shift;
             frames_left = w->data_left >> w->frame_shift;
             if (frames_in == 0u)
@@ -385,7 +384,7 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
             den_wav_stage(w, bytes, take);
             w->block_frames += take;
             w->data_left -= bytes_taken;
-            w->has_block = 1u;
+            w->has_frame = 1u;
             pos += bytes_taken;
             if (w->data_left == 0u)
             {
@@ -434,7 +433,7 @@ int32_t den_wav_pull(den_wav *w, int16_t *out, uint32_t max_pairs,
     {
         *pairs = 0u;
     }
-    if ((w == 0) || (w->has_block == 0u) || (out == 0) || (max_pairs == 0u))
+    if ((w == 0) || (w->has_frame == 0u) || (out == 0) || (max_pairs == 0u))
     {
         return 0;
     }
@@ -450,7 +449,7 @@ int32_t den_wav_pull(den_wav *w, int16_t *out, uint32_t max_pairs,
     {
         w->block_frames = 0u;
         w->block_offset = 0u;
-        w->has_block = 0u;
+        w->has_frame = 0u;
     }
     if (pairs != 0)
     {
