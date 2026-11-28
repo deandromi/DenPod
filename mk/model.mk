@@ -63,7 +63,8 @@ MODEL_HOST_SRC := $(MODEL_DIR)/den_model_queue.c \
                   $(MODEL_DIR)/den_model_playback.c
 
 MODEL_TESTS_C := $(MODEL_TESTS)/test_queue.c $(MODEL_TESTS)/test_playback.c \
-                 $(MODEL_TESTS)/test_library.c
+                 $(MODEL_TESTS)/test_library.c \
+                 $(MODEL_TESTS)/test_library_lists.c
 MODEL_TESTS_BIN := $(patsubst $(MODEL_TESTS)/%.c,$(MODEL_BUILD)/%,$(MODEL_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -97,17 +98,30 @@ $(MODEL_BUILD)/%: $(MODEL_TESTS)/%.c $(MODEL_HOST_SRC) $(MODEL_HEADS) \
 	@mkdir -p $(MODEL_BUILD)
 	$(CC) $(MODEL_HOST_CFLAGS) $(MODEL_HOST_INCLUDES) $(filter %.c,$^) -o $@
 
-# The library suite is the one that opens an index, so it carries the reader and
-# the storage lane's fixture. The explicit rule wins over the pattern above; the
-# library test does not link the queue or playback, which is the point.
+# The library suites are the two that open an index, so they carry the reader,
+# the storage lane's fixture and this lane's library_fixture.c — the one fixture
+# both library TUs share, not a third test. The explicit rules win over the
+# pattern above; the library tests do not link the queue or playback, which is
+# the point. The two suites are the split of one 1,057-line file, same cases and
+# same order: the plain walks in test_library, the ladder and the artist's album
+# filter in test_library_lists.
+MODEL_LIBRARY_DEPS := $(MODEL_TESTS)/library_fixture.c \
+                      $(MODEL_TESTS)/library_fixture.h \
+                      $(MODEL_FIXTURE_DIR)/index_fixture.c \
+                      $(MODEL_FIXTURE_DIR)/index_fixture.h \
+                      $(MODEL_DIR)/den_model_library.c \
+                      $(MODEL_DIR)/den_model_library.h \
+                      $(MODEL_DIR)/den_model_track.h \
+                      $(MODEL_INDEX_SRC) $(MODEL_INDEX_HEADS) \
+                      tests/host/den_test.h
+
 $(MODEL_BUILD)/test_library: $(MODEL_TESTS)/test_library.c \
-                             $(MODEL_FIXTURE_DIR)/index_fixture.c \
-                             $(MODEL_FIXTURE_DIR)/index_fixture.h \
-                             $(MODEL_DIR)/den_model_library.c \
-                             $(MODEL_DIR)/den_model_library.h \
-                             $(MODEL_DIR)/den_model_track.h \
-                             $(MODEL_INDEX_SRC) $(MODEL_INDEX_HEADS) \
-                             tests/host/den_test.h
+                             $(MODEL_LIBRARY_DEPS)
+	@mkdir -p $(MODEL_BUILD)
+	$(CC) $(MODEL_HOST_CFLAGS) $(MODEL_HOST_INCLUDES) $(filter %.c,$^) -o $@
+
+$(MODEL_BUILD)/test_library_lists: $(MODEL_TESTS)/test_library_lists.c \
+                                   $(MODEL_LIBRARY_DEPS)
 	@mkdir -p $(MODEL_BUILD)
 	$(CC) $(MODEL_HOST_CFLAGS) $(MODEL_HOST_INCLUDES) $(filter %.c,$^) -o $@
 

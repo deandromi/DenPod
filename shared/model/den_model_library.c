@@ -70,7 +70,13 @@ static int library_error(struct den_model_library *library, int error)
     case DEN_INDEX_ERR_IO:
         return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
     case DEN_INDEX_ERR_BUFFER:
-        return DEN_MODEL_LIBRARY_ERR_BUFFER;
+        /* Only the text path can see an index BUFFER, and it has already checked
+         * the string's length against the caller's capacity (text_for). So this
+         * cannot mean the caller's buffer: it means the text disagreed with
+         * itself between the counting read and the decoding one, which is the
+         * index's format. This module's own BUFFER is returned by text_for, and
+         * only there. */
+        return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
     default:
         return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
     }
@@ -181,6 +187,62 @@ static int read_position(struct den_model_library *library, unsigned int order,
 
     if (number != NULL)
         *number = found;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
+ * One grouped entry: the run of equal ids that begins at `position` of `order`,
+ * read as den_model_library_entry, plus two facts the walks' callers need:
+ *
+ *   - `next`, where the following entry starts (past the run's last record);
+ *   - `artist_id`, the run's first record's artist, which is the album filter's
+ *     key. §9.9's writer files an album under one artist, so the album's first
+ *     record speaks for it — and because this read belongs to the grouping
+ *     anyway, the filter does not read that record a second time.
+ *
+ * Reads only: the caller's entry and cursor are written by the callers, after
+ * this returns OK. A refused read therefore cannot leave a walk past a record
+ * it never returned. Both callers check `position < records` before they call.
+ */
+static int entry_step(struct den_model_library *library, unsigned int order,
+                      den_model_library_kind kind, uint32_t position,
+                      struct den_model_library_entry *entry, uint32_t *next,
+                      uint32_t *artist_id)
+{
+    struct den_index_record record;
+    uint32_t records = library->index.header.records;
+    uint32_t following;
+    uint32_t number = 0;
+    uint32_t id;
+    uint32_t count = 1;
+    den_model_track first;
+    int rc;
+
+    rc = read_position(library, order, position, &number, &record);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
+
+    id = entry_id(&record, kind);
+    first = reference_for(library, number);
+    *artist_id = record.artist_id;
+    following = position + 1u;
+
+    while (following < records)
+    {
+        rc = read_position(library, order, following, NULL, &record);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+        if (entry_id(&record, kind) != id)
+            break;
+        ++count;
+        ++following;
+    }
+
+    entry->id = id;
+    entry->tracks = count;
+    entry->first = position;
+    entry->track = first;
+    *next = following;
     return DEN_MODEL_LIBRARY_OK;
 }
 
@@ -404,7 +466,12 @@ static int text_for(struct den_model_library *library, den_model_track track,
     if (library == NULL || buffer == NULL)
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
     if (capacity == 0u)
-        return DEN_MODEL_LIBRARY_ERR_BUFFER;
+    {
+        /* The header's promise: a zero-byte buffer is a bad argument, not a
+         * string that did not fit. BUFFER is this module's answer for a real
+         * capacity the string is longer than, and only that. */
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    }
 
     rc = number_for_ref(library, track, &number);
     if (rc != DEN_MODEL_LIBRARY_OK)
@@ -436,6 +503,9 @@ static int text_for(struct den_model_library *library, den_model_track track,
     if ((uint64_t)length + 1u > (uint64_t)capacity)
         return DEN_MODEL_LIBRARY_ERR_BUFFER;
 
+    /* The length was just checked against `capacity`, so an index BUFFER here
+     * cannot mean the caller's buffer; library_error maps it as the format
+     * disagreement it is. */
     rc = den_index_text(&library->index, library->cache, offset, buffer,
                         capacity);
     if (rc != DEN_INDEX_OK)
@@ -547,13 +617,10 @@ int den_model_library_next(struct den_model_library *library,
                            struct den_model_library_view *view,
                            struct den_model_library_entry *entry)
 {
-    struct den_index_record record;
+    struct den_model_library_entry candidate;
+    uint32_t next = 0;
+    uint32_t artist_id = 0;
     uint32_t records;
-    uint32_t first_position;
-    uint32_t number = 0;
-    uint32_t id;
-    uint32_t count;
-    den_model_track first;
     int rc;
 
     if (library == NULL || view == NULL || entry == NULL)
@@ -570,31 +637,15 @@ int den_model_library_next(struct den_model_library *library,
     if (view->position == records)
         return 0;
 
-    first_position = view->position;
-    rc = read_position(library, view->order, first_position, &number, &record);
+    rc = entry_step(library, view->order, view->kind, view->position,
+                    &candidate, &next, &artist_id);
     if (rc != DEN_MODEL_LIBRARY_OK)
         return rc;
 
-    id = entry_id(&record, view->kind);
-    first = reference_for(library, number);
-    count = 1;
-    view->position = first_position + 1u;
-
-    while (view->position < records)
-    {
-        rc = read_position(library, view->order, view->position, NULL, &record);
-        if (rc != DEN_MODEL_LIBRARY_OK)
-            return rc;
-        if (entry_id(&record, view->kind) != id)
-            break;
-        ++count;
-        ++view->position;
-    }
-
-    entry->id = id;
-    entry->tracks = count;
-    entry->first = first_position;
-    entry->track = first;
+    /* The cursor moves only now: a refused step above left it on the entry it
+     * had returned, so the same call can be retried. */
+    *entry = candidate;
+    view->position = next;
     ++view->index;
     return 1;
 }
@@ -644,11 +695,11 @@ int den_model_library_artist_albums_next(
     struct den_model_library_artist_albums *cursor,
     struct den_model_library_entry *entry)
 {
-    struct den_model_library_view view;
     struct den_model_library_entry candidate;
-    struct den_index_record record;
+    uint32_t position;
+    uint32_t next = 0;
+    uint32_t artist_id = 0;
     uint32_t records;
-    uint32_t number = 0;
     int rc;
 
     if (library == NULL || cursor == NULL || entry == NULL)
@@ -660,36 +711,33 @@ int den_model_library_artist_albums_next(
     if (cursor->position > records)
         return DEN_MODEL_LIBRARY_ERR_RANGE;
 
-    while (cursor->position < records)
+    position = cursor->position;
+    while (position < records)
     {
         /* One album entry of the ordinary walk; the filter only decides which
-         * ones the caller sees. The grouping stays in one place (§3.1.2). */
-        view.kind = DEN_MODEL_LIBRARY_ALBUMS;
-        view.order = (uint32_t)DEN_INDEX_ORDER_ALBUM;
-        view.position = cursor->position;
-        view.index = cursor->index;
-
-        rc = den_model_library_next(library, &view, &candidate);
-        if (rc != 1)
-            return rc;
-        cursor->position = view.position;
-
-        /* The album's artist is its first record's artist_id, as the header
-         * documents; the entry's own reference names that record. */
-        rc = number_for_ref(library, candidate.track, &number);
+         * ones the caller sees. The grouping stays in one place (§3.1.2), and
+         * the entry's own first record supplies the artist — one read of the
+         * album, not two. */
+        rc = entry_step(library, DEN_INDEX_ORDER_ALBUM,
+                        DEN_MODEL_LIBRARY_ALBUMS, position, &candidate, &next,
+                        &artist_id);
         if (rc != DEN_MODEL_LIBRARY_OK)
             return rc;
 
-        rc = den_index_record(&library->index, library->cache, number, &record);
-        if (rc != DEN_INDEX_OK)
-            return library_error(library, rc);
-
-        if (record.artist_id == cursor->artist_id)
+        position = next;
+        if (artist_id == cursor->artist_id)
         {
+            /* The cursor moves only now, for the same reason next does: a
+             * refused step above left it on the last album it returned. */
             *entry = candidate;
+            cursor->position = position;
             ++cursor->index;
             return 1;
         }
     }
+
+    /* The end of the walk is an answer, not a refusal: settle the cursor at the
+     * end so repeating the call is the same answer without walking again. */
+    cursor->position = position;
     return 0;
 }

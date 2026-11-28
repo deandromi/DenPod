@@ -80,9 +80,11 @@
  *
  * Every refused read leaves its output untouched. A text accessor checks the
  * string's length through the cache before it writes a byte, so a buffer that
- * is too small is refused rather than half filled. A refused `next` leaves the
- * entry alone; the view may have advanced to the record that was being read,
- * and `begin` restarts it.
+ * is too small is refused rather than half filled; a zero-byte buffer is
+ * ARGUMENT, because no string fits it and the header promises that name for it.
+ * A walk commits its cursor only when it returns an entry, so a refused `next`
+ * leaves the view on the last entry it returned and the call can be retried;
+ * the end of a list is an answer, and settles the cursor at the end.
  *
  * Every claim against this module is *tested*, never *run* (§14.5).
  */
@@ -272,10 +274,13 @@ int den_model_library_track(struct den_model_library *library,
 
 /*
  * The four text fields of one track, by reference. `capacity` includes the
- * terminator. Refused with ARGUMENT (null, or zero capacity), NO_TRACK,
- * BUFFER when the string is longer than the buffer, or INDEX_READ /
- * INDEX_FORMAT; the buffer is untouched on every refusal, because the length is
- * checked before the text is written.
+ * terminator, and a capacity of zero is ARGUMENT: there is no string that fits
+ * a buffer of no bytes, and that is a bad argument rather than a buffer too
+ * small. Refused with ARGUMENT (null, or zero capacity), NO_TRACK, BUFFER when
+ * the string is longer than a nonzero buffer, or INDEX_READ / INDEX_FORMAT; the
+ * buffer is untouched on every refusal, because the length is checked before
+ * the text is written. BUFFER is always this module's own length check, never
+ * the index reading a buffer it was given.
  */
 int den_model_library_path(struct den_model_library *library,
                            den_model_track track, char *buffer,
@@ -328,8 +333,9 @@ int den_model_library_begin(struct den_model_library *library,
  * the end of the list, or a negative refusal: ARGUMENT for a null pointer or a
  * view that did not come from begin, RANGE for a view whose position is past
  * the records, or INDEX_READ / INDEX_FORMAT. `entry` is untouched on 0 and on
- * every refusal; a refused call may leave `view` at the record it was reading,
- * and begin restarts it.
+ * every refusal, and so is `view`: the cursor is committed only when an entry
+ * is returned, so a refused call can be retried and returns the entry the
+ * failure interrupted.
  */
 int den_model_library_next(struct den_model_library *library,
                            struct den_model_library_view *view,
@@ -374,13 +380,15 @@ int den_model_library_artist_albums_begin(
  * Returns 1 and fills `entry`, 0 at the end of the album walk, or a negative
  * refusal: ARGUMENT for a null pointer or a cursor that did not come from
  * begin, RANGE for a cursor whose position is past the records, or INDEX_READ /
- * INDEX_FORMAT. `entry` is untouched on 0 and on every refusal; a refused call
- * may leave the cursor at the album it was reading, and begin restarts it.
+ * INDEX_FORMAT. `entry` is untouched on 0 and on every refusal, and so is the
+ * cursor: it is committed only when an album is returned, so a refused call can
+ * be retried and returns the album the failure interrupted.
  *
  * This is a filter, not an index: every call reads album entries, so walking
  * one artist's list to its end costs O(albums) entry steps and one record read
- * per album. The format carries no per-artist album index (§9.9), and inventing
- * one here would be a second truth to keep in sync.
+ * per album — the entry's own first record, which is also where its artist
+ * comes from, so an album is read once. The format carries no per-artist album
+ * index (§9.9), and inventing one here would be a second truth to keep in sync.
  */
 int den_model_library_artist_albums_next(
     struct den_model_library *library,

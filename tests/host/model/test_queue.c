@@ -479,14 +479,20 @@ static int test_capacity_one_holds_only_the_playing_row(void)
  * Two passes where the module splices in one: take the row out, then put it
  * back somewhere else. Written from §6.5's words rather than from the module,
  * so agreement between the two is evidence rather than a tautology.
+ *
+ * Both helpers and every array in the proof are SHADOW_ROWS long. The insert
+ * starts at the last row, not one past it: it used to loop from 8 on an array
+ * of 8 and wrote the stack redzone on every one of the 4,000 steps.
  */
+#define SHADOW_ROWS 8u
+
 static void shadow_remove(den_model_track *rows, uint16_t at,
                           den_model_track *out)
 {
     uint32_t i;
 
     *out = rows[at];
-    for (i = (uint32_t)at; i + 1u < 8u; i++)
+    for (i = (uint32_t)at; i + 1u < SHADOW_ROWS; i++)
     {
         rows[i] = rows[i + 1u];
     }
@@ -497,7 +503,7 @@ static void shadow_insert(den_model_track *rows, uint16_t at,
 {
     uint32_t i;
 
-    for (i = 8u; i > (uint32_t)at; i--)
+    for (i = SHADOW_ROWS - 1u; i > (uint32_t)at; i--)
     {
         rows[i] = rows[i - 1u];
     }
@@ -513,19 +519,20 @@ static uint32_t next_step(uint32_t *state)
 static int test_carry_and_drop_survive_a_long_interleaving(void)
 {
     den_model_queue queue;
-    den_model_track slots[8];
-    den_model_track shadow[8];
+    den_model_track slots[SHADOW_ROWS];
+    den_model_track shadow[SHADOW_ROWS];
     uint32_t state = 1u; /* fixed: the run is the same on every machine */
     uint32_t step;
     uint16_t carried = 0u;
     uint16_t origin = 0u;
-    const den_model_track eight[8] = { ID_A, ID_B, ID_C, ID_D,
-                                       (den_model_track)15, (den_model_track)16,
-                                       (den_model_track)17, (den_model_track)18 };
+    const den_model_track eight[SHADOW_ROWS] = {
+        ID_A, ID_B, ID_C, ID_D, (den_model_track)15, (den_model_track)16,
+        (den_model_track)17, (den_model_track)18
+    };
 
-    CHECK_EQ(den_model_queue_init(&queue, slots, 8u), 1);
-    CHECK_EQ(den_model_queue_set(&queue, eight, 8u), 1);
-    for (step = 0u; step < 8u; step++)
+    CHECK_EQ(den_model_queue_init(&queue, slots, SHADOW_ROWS), 1);
+    CHECK_EQ(den_model_queue_set(&queue, eight, SHADOW_ROWS), 1);
+    for (step = 0u; step < SHADOW_ROWS; step++)
     {
         shadow[step] = eight[step];
     }
@@ -537,7 +544,7 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
         if (den_model_queue_carrying(&queue) == 0)
         {
             /* The suite may divide; the module may not. */
-            carried = (uint16_t)(1u + (roll % 7u));
+            carried = (uint16_t)(1u + (roll % (SHADOW_ROWS - 1u)));
             origin = carried;
             CHECK_EQ(den_model_queue_pick_up(&queue, carried), 1);
         }
@@ -551,9 +558,9 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
             {
                 target = 1;
             }
-            if (target > 7)
+            if (target > (int32_t)(SHADOW_ROWS - 1u))
             {
-                target = 7;
+                target = (int32_t)(SHADOW_ROWS - 1u);
             }
             shadow_remove(shadow, carried, &held);
             shadow_insert(shadow, (uint16_t)target, held);
@@ -581,8 +588,8 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
             CHECK_EQ(den_model_queue_carrying(&queue), 0);
         }
 
-        CHECK(rows_match(&queue, shadow, 8u));
-        CHECK_EQ(den_model_queue_count(&queue), 8u);
+        CHECK(rows_match(&queue, shadow, SHADOW_ROWS));
+        CHECK_EQ(den_model_queue_count(&queue), SHADOW_ROWS);
         CHECK_EQ(den_model_queue_row(&queue, 0u, &(den_model_track){ 0u }), 1);
         /* §6.5: the playing row never moves while another row is carried. */
         {
@@ -597,7 +604,7 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
 
             CHECK_EQ(den_model_queue_carry_row(&queue, &where), 1);
             CHECK(where >= 1u);
-            CHECK(where <= 7u);
+            CHECK(where <= (uint16_t)(SHADOW_ROWS - 1u));
             CHECK_EQ(where, carried);
         }
     }
