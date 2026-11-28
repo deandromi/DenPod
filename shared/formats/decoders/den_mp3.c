@@ -16573,26 +16573,31 @@ den_mad_fixed_t const D[17][32] ICONST_ATTR MEM_ALIGN_ATTR = {
         MLA(hi, lo, (*f)[7], ptr[ 2+offset]);
 
 static
-den_mad_fixed64lo_t prod_sb(den_mad_fixed_t (*fe)[8], den_mad_fixed_t (*fo)[8],
-             den_mad_fixed_t const *ptr, int offset, int first_idx, int last_idx)
+den_mad_fixed64lo_t prod_sb(den_mad_fixed_t const *row, int col,
+             den_mad_fixed_t (*fe)[8], den_mad_fixed_t (*fo)[8],
+             int offset, int first_idx, int last_idx)
 {
     den_mad_fixed64lo_t lo;
-    ML0(0, lo, (*fe)[0], ptr[first_idx]);
-    MLA(0, lo, (*fe)[1], ptr[16+offset]);
-    MLA(0, lo, (*fe)[2], ptr[18+offset]);
-    MLA(0, lo, (*fe)[3], ptr[20+offset]);
-    MLA(0, lo, (*fe)[4], ptr[22+offset]);
-    MLA(0, lo, (*fe)[5], ptr[24+offset]);
-    MLA(0, lo, (*fe)[6], ptr[26+offset]);
-    MLA(0, lo, (*fe)[7], ptr[28+offset]);
-    MLA(0, lo, (*fo)[7], ptr[29-offset]);
-    MLA(0, lo, (*fo)[6], ptr[27-offset]);
-    MLA(0, lo, (*fo)[5], ptr[25-offset]);
-    MLA(0, lo, (*fo)[4], ptr[23-offset]);
-    MLA(0, lo, (*fo)[3], ptr[21-offset]);
-    MLA(0, lo, (*fo)[2], ptr[19-offset]);
-    MLA(0, lo, (*fo)[1], ptr[17-offset]);
-    MLA(0, lo, (*fo)[0], ptr[last_idx ]);
+    /* `col` is -p. p is 0..15 and every index below is 15..30, so each
+     * col + index is 0..30: the same sixteen elements of the same row as
+     * the old signed pointer walk, addressed without forming a pointer
+     * before the row (which was the index -15 UBSan reported). */
+    ML0(0, lo, (*fe)[0], row[col + first_idx]);
+    MLA(0, lo, (*fe)[1], row[col + 16 + offset]);
+    MLA(0, lo, (*fe)[2], row[col + 18 + offset]);
+    MLA(0, lo, (*fe)[3], row[col + 20 + offset]);
+    MLA(0, lo, (*fe)[4], row[col + 22 + offset]);
+    MLA(0, lo, (*fe)[5], row[col + 24 + offset]);
+    MLA(0, lo, (*fe)[6], row[col + 26 + offset]);
+    MLA(0, lo, (*fe)[7], row[col + 28 + offset]);
+    MLA(0, lo, (*fo)[7], row[col + 29 - offset]);
+    MLA(0, lo, (*fo)[6], row[col + 27 - offset]);
+    MLA(0, lo, (*fo)[5], row[col + 25 - offset]);
+    MLA(0, lo, (*fo)[4], row[col + 23 - offset]);
+    MLA(0, lo, (*fo)[3], row[col + 21 - offset]);
+    MLA(0, lo, (*fo)[2], row[col + 19 - offset]);
+    MLA(0, lo, (*fo)[1], row[col + 17 - offset]);
+    MLA(0, lo, (*fo)[0], row[col + last_idx ]);
     return lo;
 }
 
@@ -16605,8 +16610,8 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
   den_mad_fixed_t *pcm, (*filter)[2][2][16][8];
   den_mad_fixed_t (*sbsample)[36][32];
   den_mad_fixed_t (*fe)[8], (*fx)[8], (*fo)[8];
-  den_mad_fixed_t const (*D0ptr)[32], *ptr;
-  den_mad_fixed_t const (*D1ptr)[32];
+  den_mad_fixed_t const *ptr;
+  unsigned int d0row, d1row;
   den_mad_fixed64hi_t hi;
   den_mad_fixed64lo_t lo;
 
@@ -16627,13 +16632,17 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
       fx = &(*filter)[0][~phase & 1][0];
       fo = &(*filter)[1][~phase & 1][0];
 
-      D0ptr = (den_mad_fixed_t const (*)[32])(D[0]+p);
-      D1ptr = (den_mad_fixed_t const (*)[32])(D[0]-p);
-      /* D1ptr is -p -(0-0xF) PROD_SB adds offsets that point to valid memory */
+      /* Walk the synthesis window by row and column: the forward taps are
+       * D[row] + p, and the backward taps are row plus col == -p, whose
+       * every use in prod_sb is col + 15..30, i.e. 0..30. Forming D[0]-p
+       * (the old spelling) made a pointer before the row; that is the
+       * index -15 UBSan reported. Same elements, all in bounds. */
+      d0row = 0;
+      d1row = 0;
 
       if(s & 1)
       {
-        ptr = *D0ptr;
+        ptr = D[0] + p;
         PROD_O(hi, lo, fx, ptr, 1)
         MLN(hi, lo);
         PROD_A(hi, lo, fe, ptr, 0)
@@ -16643,28 +16652,27 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
         for (sb = 15; sb; sb--, fo++)
         {
           ++fe;
-          ++D0ptr;
-          ++D1ptr;
+          ++d0row;
+          ++d1row;
 
           /* D[32 - sb][i] == -D[sb][31 - i] */
-          ptr = *D0ptr;
+          ptr = D[d0row] + p;
           PROD_O(hi, lo, fo, ptr, 1)
           MLN(hi, lo);
           PROD_A(hi, lo, fe, ptr, 0)
           pcm[-sb] = SHIFT(MLZ(hi, lo));
 
-          ptr = *D1ptr;
-          lo = prod_sb(fe, fo, ptr, 1, 15, 30);
+          lo = prod_sb(D[d1row], -p, fe, fo, 1, 15, 30);
           pcm[sb] = SHIFT(MLZ(hi, lo));
         }
 
-        ptr = *(D0ptr + 1);
+        ptr = D[d0row + 1] + p;
         PROD_O(hi, lo, fo, ptr, 1)
         pcm[0] = SHIFT(-MLZ(hi, lo));
       }
       else
       {
-        ptr = *D0ptr;
+        ptr = D[0] + p;
         PROD_O(hi, lo, fx, ptr, 0)
         MLN(hi, lo);
         PROD_A(hi, lo, fe, ptr, 1)
@@ -16674,22 +16682,21 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
         for (sb = 15; sb; sb--, fo++)
         {
           ++fe;
-          ++D0ptr;
-          ++D1ptr;
+          ++d0row;
+          ++d1row;
 
           /* D[32 - sb][i] == -D[sb][31 - i] */
-          ptr = *D0ptr;
+          ptr = D[d0row] + p;
           PROD_O(hi, lo, fo, ptr, 0)
           MLN(hi, lo);
           PROD_A(hi, lo, fe, ptr, 1)
           pcm[-sb] = SHIFT(MLZ(hi, lo));
 
-          ptr = *D1ptr;
-          lo = prod_sb(fe, fo, ptr, 0, 30, 15);
+          lo = prod_sb(D[d1row], -p, fe, fo, 0, 30, 15);
           pcm[sb] = SHIFT(MLZ(hi, lo));
         }
 
-        ptr = *(D0ptr + 1);
+        ptr = D[d0row + 1] + p;
         PROD_O(hi, lo, fo, ptr, 0)
         pcm[0] = SHIFT(-MLZ(hi, lo));
       }

@@ -294,11 +294,19 @@ static void den_alac_rice_decode(den_alac_bits *b, int32_t *out, uint32_t n,
 
 static int32_t den_alac_sext(int32_t value, int32_t bits)
 {
+    uint32_t shift;
+
     if ((bits <= 0) || (bits >= 32))
     {
         return value;
     }
-    return (value << (32 - bits)) >> (32 - bits);
+    /* Sign-extend a `bits`-wide field: shift it to the top of the word and
+     * back. The left shift of a negative int is undefined in C99; shifting
+     * the unsigned copy is defined modulo 2^32, and casting those same bits
+     * back before the arithmetic right shift leaves exactly the original
+     * two's-complement value. */
+    shift = (uint32_t)(32 - bits);
+    return ((int32_t)((uint32_t)value << shift)) >> shift;
 }
 
 static void den_alac_fir(int32_t *error_buffer, int32_t *buffer_out,
@@ -492,7 +500,12 @@ static int32_t den_alac_decode_frame(den_alac *a, const uint8_t *frame,
             }
             for (i = 0u; i < (uint32_t)outsamples; i++)
             {
-                int32_t sample = a->decoded[0][i] << DEN_ALAC_SHIFT_DOWN;
+                /* The 13-bit shift up to 29 bits. A negative left shift is
+                 * undefined in C99; the unsigned shift wraps modulo 2^32 and
+                 * the cast restores the same two's-complement sample, which
+                 * is the spelling den_flac.c already uses for its shift up. */
+                int32_t sample = (int32_t)((uint32_t)a->decoded[0][i] <<
+                                           (uint32_t)DEN_ALAC_SHIFT_DOWN);
 
                 a->decoded[0][i] = sample;
                 a->decoded[1][i] = sample;
@@ -580,9 +593,15 @@ static int32_t den_alac_decode_frame(den_alac *a, const uint8_t *frame,
                     int32_t predicted = midright -
                                         ((difference * weight) >> shift);
 
-                    a->decoded[0][i] = (predicted + difference) <<
-                                       DEN_ALAC_SHIFT_DOWN;
-                    a->decoded[1][i] = predicted << DEN_ALAC_SHIFT_DOWN;
+                    /* Both shifts up to 29 bits: unsigned, so the bits are
+                     * defined modulo 2^32, and the cast returns the same
+                     * two's-complement sample the signed shift produced. */
+                    a->decoded[0][i] =
+                        (int32_t)((uint32_t)(predicted + difference) <<
+                                  (uint32_t)DEN_ALAC_SHIFT_DOWN);
+                    a->decoded[1][i] =
+                        (int32_t)((uint32_t)predicted <<
+                                  (uint32_t)DEN_ALAC_SHIFT_DOWN);
                 }
                 a->weighted_frames += 1u;
             }
@@ -590,8 +609,14 @@ static int32_t den_alac_decode_frame(den_alac *a, const uint8_t *frame,
             {
                 for (i = 0u; i < (uint32_t)outsamples; i++)
                 {
-                    a->decoded[0][i] <<= DEN_ALAC_SHIFT_DOWN;
-                    a->decoded[1][i] <<= DEN_ALAC_SHIFT_DOWN;
+                    /* Same 13-bit shift up, same two's-complement value:
+                     * unsigned bits, then the signed cast. */
+                    a->decoded[0][i] =
+                        (int32_t)((uint32_t)a->decoded[0][i] <<
+                                  (uint32_t)DEN_ALAC_SHIFT_DOWN);
+                    a->decoded[1][i] =
+                        (int32_t)((uint32_t)a->decoded[1][i] <<
+                                  (uint32_t)DEN_ALAC_SHIFT_DOWN);
                 }
                 a->independent_frames += 1u;
             }
@@ -612,8 +637,13 @@ static int32_t den_alac_decode_frame(den_alac *a, const uint8_t *frame,
                     (int32_t)den_alac_readbits(&b, infosamplesize),
                     infosamplesize);
             }
-            a->decoded[0][i] = left << DEN_ALAC_SHIFT_DOWN;
-            a->decoded[1][i] = right << DEN_ALAC_SHIFT_DOWN;
+            /* The uncompressed path's shift up. The unsigned shift is
+             * defined modulo 2^32 and the cast is the same
+             * two's-complement sample; the signed shift was UB. */
+            a->decoded[0][i] = (int32_t)((uint32_t)left <<
+                                         (uint32_t)DEN_ALAC_SHIFT_DOWN);
+            a->decoded[1][i] = (int32_t)((uint32_t)right <<
+                                         (uint32_t)DEN_ALAC_SHIFT_DOWN);
         }
         if (b.bad != 0u)
         {

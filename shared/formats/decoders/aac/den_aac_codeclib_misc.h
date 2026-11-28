@@ -22,7 +22,11 @@ static inline int32_t MULT32(int32_t x, int32_t y)
 
 static inline int32_t MULT31(int32_t x, int32_t y)
 {
-    return MULT32(x, y) << 1;
+    /* Bits 31..62 of the product. MULT32 can be negative, and a signed left
+     * shift of a negative value is undefined in C99; the unsigned shift is
+     * defined modulo 2^32 and the cast returns the same two's-complement
+     * bits, i.e. MULT32(x, y) * 2. */
+    return (int32_t)((uint32_t)MULT32(x, y) << 1);
 }
 
 static inline int32_t MULT31_SHIFT15(int32_t x, int32_t y)

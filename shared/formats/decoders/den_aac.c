@@ -4833,10 +4833,24 @@ static uint8_t quant_to_spec(NeAACDecHandle hDecoder,
                     
                     if (exp>=0)
                     {
-                        spec[wb+0] = MUL_C((iquant(quant_data[k+0], tab, &error)<< exp), scf);
-                        spec[wb+1] = MUL_C((iquant(quant_data[k+1], tab, &error)<< exp), scf);
-                        spec[wb+2] = MUL_C((iquant(quant_data[k+2], tab, &error)<< exp), scf);
-                        spec[wb+3] = MUL_C((iquant(quant_data[k+3], tab, &error)<< exp), scf);
+                        /* iquant can be negative and a signed left shift of
+                         * a negative value is undefined in C99; the unsigned
+                         * shift wraps modulo 2^32 and the cast restores the
+                         * same two's-complement spectrum value. */
+                        spec[wb+0] = MUL_C((real_t)((uint32_t)iquant(quant_data[k+0], tab, &error) << (uint32_t)exp), scf);
+                        spec[wb+1] = MUL_C((real_t)((uint32_t)iquant(quant_data[k+1], tab, &error) << (uint32_t)exp), scf);
+                        spec[wb+2] = MUL_C((real_t)((uint32_t)iquant(quant_data[k+2], tab, &error) << (uint32_t)exp), scf);
+                        spec[wb+3] = MUL_C((real_t)((uint32_t)iquant(quant_data[k+3], tab, &error) << (uint32_t)exp), scf);
+                    } else if (exp == -32) {
+                        /* exp == -32 is the one case where -exp is the word
+                         * width. A 32-bit >> 32 is undefined in C99; the
+                         * scale is 2^-32, so every value iquant can return
+                         * (< 2^31 in magnitude) scales to zero. faad2 spells
+                         * this case explicitly as zero, and so does this. */
+                        spec[wb+0] = 0;
+                        spec[wb+1] = 0;
+                        spec[wb+2] = 0;
+                        spec[wb+3] = 0;
                     } else {
                         spec[wb+0] = MUL_C((iquant(quant_data[k+0], tab, &error)>>-exp), scf);
                         spec[wb+1] = MUL_C((iquant(quant_data[k+1], tab, &error)>>-exp), scf);
@@ -6246,9 +6260,13 @@ void ms_decode(ic_stream *ics, ic_stream *icsr, real_t *l_spec, real_t *r_spec,
                         k = (uint16_t)((group*nshort) + ics->swb_offset[sfb]);
                         for (i = ics->swb_offset[sfb]; i < ics->swb_offset[sfb+1]; i++, k++)
                         {
-                            /* L' = L+R, R' = L-R */
+                            /* L' = L+R, R' = L-R. The doubling of R through
+                             * the unsigned type is the same two's-complement
+                             * value; a signed left shift of a negative
+                             * spectrum line is undefined in C99. */
                             l_spec[k] = l_spec[k] + r_spec[k];
-                            r_spec[k] = l_spec[k] - (r_spec[k]<<1);
+                            r_spec[k] = l_spec[k] -
+                                        (real_t)((uint32_t)r_spec[k] << 1);
                         }
                     }
                 }
@@ -6343,10 +6361,26 @@ void is_decode(ic_stream *ics, ic_stream *icsr, real_t *l_spec, real_t *r_spec,
 #ifndef FIXED_POINT
                         r_spec[k] = MUL_R(l_spec[k], scale);
 #else
+                        /* The scale is 2^-exp. A negative left shift is
+                         * undefined, so the shift-up goes through the
+                         * unsigned type and the cast restores the same
+                         * two's-complement value; a shift of 32 or more
+                         * leaves zero. The shift-down is clamped to 31,
+                         * which is the same 0 or -1 an arithmetic shift of
+                         * any count >= 31 gives a 32-bit value. */
                         if (exp < 0)
-                            r_spec[k] = l_spec[k] << -exp;
+                        {
+                            if (exp <= -32)
+                                r_spec[k] = 0;
+                            else
+                                r_spec[k] = (real_t)((uint32_t)l_spec[k] <<
+                                                     (uint32_t)(-exp));
+                        }
                         else
-                            r_spec[k] = l_spec[k] >> exp;
+                        {
+                            r_spec[k] = l_spec[k] >>
+                                        ((exp > 31) ? 31 : exp);
+                        }
 
                         r_spec[k] = MUL_C(r_spec[k], pow05_table[frac + 3]);
 #endif
