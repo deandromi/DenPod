@@ -24,7 +24,9 @@ sys.path.insert(0, HERE)
 import bootimage as bi  # noqa: E402
 import ed25519_ref  # noqa: E402
 
-ENGINE = os.path.join(HERE, "..", "..", "..", "build", "bootloader", "host", "den_engine")
+ENGINE = os.environ.get(
+    "DEN_BOOT_ENGINE",
+    os.path.join(HERE, "..", "..", "..", "build", "bootloader", "host", "den_engine"))
 
 OK, ARGUMENT, IO, MAGIC, VERSION, BOARD, RANGE, DIGEST, SIGNATURE, KEY, STATE, \
     NO_IMAGE, TIMEOUT, SIZE, BOOT_INFO, RECORD_CRC = range(16)

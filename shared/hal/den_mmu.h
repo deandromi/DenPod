@@ -33,23 +33,14 @@
  * 16 KiB aligned; in the image that is the linker's `.ttb` output section.
  * Returns nothing and cannot fail: the table is a constant of the board.
  *
- * Call before den_mmu_enable(). Writes no register.
+ * Call before the program enables the table. Writes no register.
+ *
+ * Enabling it is the program's step, not the HAL's: `den_mmu_enable` is
+ * implemented in bootloader/entry.S and declared in bootloader/main.h, which
+ * keeps cp15 assembly in the one file that exists to hold it and leaves this
+ * module plain C. The table can then be built and read on a Mac, which is how
+ * §14.9's per-module host suite checks it.
  */
 void den_mmu_build(uint32_t *table);
-
-/* Turn the table on: TTBR, all domains manager, TLB and caches invalidated,
- * then the MMU, the data cache and the instruction cache enabled, then the
- * write buffer drained.
- *
- * Returns nothing and cannot fail. After this call every address the image
- * uses is translated by the table den_mmu_build() wrote, and code that runs
- * from a section not mapped by it — or not mapped identity — stops executing.
- *
- * Implemented in bootloader/entry.S with the rest of §13.4's closed list,
- * which keeps cp15 assembly in the one file that exists to hold it and leaves
- * this module plain C: the table can then be built and read on a Mac, which
- * is how §14.9's per-module host suite checks it.
- */
-void den_mmu_enable(void);
 
 #endif /* DEN_MMU_H */

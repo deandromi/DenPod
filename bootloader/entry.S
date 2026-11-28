@@ -78,11 +78,11 @@ den_halt:
 1:  b       1b
     .size den_halt, . - den_halt
 
-/* void den_mmu_enable(void);
- *
- * §13.4's second item: the MMU and cache set-up of §12.4. The table itself is
- * built in C (shared/hal/den_mmu.c) because arithmetic is reviewable and this
- * is not; what is left here is the four cp15 writes that turn it on.
+/* void den_mmu_enable(void); — declared in main.h, because it is the program's
+ * step, not the HAL's: §13.4's second item is the MMU and cache set-up of §12.4.
+ * The table itself is built in C (shared/hal/den_mmu.c) because arithmetic is
+ * reviewable and this is not; what is left here is the four cp15 writes that
+ * turn it on.
  *
  *   c2,c0,0  TTBR = the table
  *   c3,c0,0  all sixteen domains to manager: no permission faults

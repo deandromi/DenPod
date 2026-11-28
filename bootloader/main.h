@@ -14,6 +14,20 @@
  * stack set and .bss zeroed. Never returns. */
 void den_main(void);
 
+/* Turn the section table on: TTBR, all domains manager, TLB and caches
+ * invalidated, then the MMU, the data cache and the instruction cache enabled,
+ * then the write buffer drained.
+ *
+ * Returns nothing and cannot fail. After this call every address the image
+ * uses is translated by the table den_mmu_build() wrote, and code that runs
+ * from a section not mapped by it — or not mapped identity — stops executing.
+ *
+ * This is the program's symbol, not the HAL's: implemented in bootloader/entry.S
+ * with the rest of §13.4's closed list, which keeps cp15 assembly in the one
+ * file that exists to hold it and leaves den_mmu.c plain C. den_mmu.h owns the
+ * table contract; this header owns the step that turns it on. */
+void den_mmu_enable(void);
+
 /* The last line of the image. An exception, or a path that ran out of things
  * to do, arrives here: interrupts are masked, the SoC is asked to reset, and
  * the CPU spins until it does. Implemented in bootloader/entry.S, in four
