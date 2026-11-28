@@ -28,20 +28,24 @@ public struct SyncQueue: Sendable {
         public let attempts: Int
     }
 
+    /// §7.7 gives a failed file one last try: two attempts, and the second failure
+    /// is final.
+    static let maxAttempts = 2
+
     private struct Pending: Sendable {
         let item: PlanItem
         var attempted: Bool
     }
 
     private var pending: [Pending]
-    private var inFlight: Int?
+    private var inFlight: Bool
     public private(set) var failures: [Failure]
     public private(set) var completed: Int
     public private(set) var attempted: Int
 
     public init(plan: SyncPlan) {
         self.pending = plan.items.map { Pending(item: $0, attempted: false) }
-        self.inFlight = nil
+        self.inFlight = false
         self.failures = []
         self.completed = 0
         self.attempted = 0
@@ -51,7 +55,7 @@ public struct SyncQueue: Sendable {
     public var outstanding: Int { pending.count }
 
     /// Everything has run: nothing is left and nothing is in flight.
-    public var isFinished: Bool { pending.isEmpty && inFlight == nil }
+    public var isFinished: Bool { pending.isEmpty && !inFlight }
 
     /// The next thing to do, or nil when the sync is over.
     ///
@@ -60,8 +64,8 @@ public struct SyncQueue: Sendable {
     /// caller has lost an item, and finishing one item short is worse than
     /// stopping.
     public mutating func next() -> PlanItem? {
-        guard inFlight == nil, !pending.isEmpty else { return nil }
-        inFlight = 0
+        guard !inFlight, !pending.isEmpty else { return nil }
+        inFlight = true
         attempted += 1
         return pending[0].item
     }
@@ -70,9 +74,9 @@ public struct SyncQueue: Sendable {
     /// flight, so a late callback from a cancelled transfer cannot corrupt the
     /// order of what is left.
     public mutating func complete(_ outcome: SyncOutcome) {
-        guard inFlight != nil, !pending.isEmpty else { return }
+        guard inFlight, !pending.isEmpty else { return }
         var current = pending.removeFirst()
-        inFlight = nil
+        inFlight = false
 
         switch outcome {
         case .succeeded:
@@ -81,7 +85,8 @@ public struct SyncQueue: Sendable {
             if current.attempted {
                 // One last try is what `attempted` records; a second failure is
                 // final, and §7.7 says the sync finishes anyway.
-                failures.append(Failure(item: current.item, attempts: 2))
+                failures.append(Failure(item: current.item,
+                                        attempts: Self.maxAttempts))
             } else {
                 // To the back, once.
                 current.attempted = true

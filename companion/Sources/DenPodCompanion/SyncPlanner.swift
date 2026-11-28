@@ -3,8 +3,9 @@
 // Everything the sync decides comes out of here: what is already there, what is
 // sent as it is, what is reduced, what is converted, what is removed, what a
 // rename costs (nothing), which rename the volume refuses to recognise at all,
-// which write would truncate a file the plan still holds, how much room the plan
-// needs, and the count §7.6 puts in the corner. Nothing in
+// which write would truncate a file the plan still holds, which rename would land
+// on a path the plan has already filled, how much room the plan needs, and the
+// count §7.6 puts in the corner. Nothing in
 // this file touches a disk, a window or a GPU, which is what makes it testable and
 // what makes "everything is calculated before anything starts" a fact of the type
 // rather than a promise about the code.
@@ -112,11 +113,25 @@ public enum SyncPlanner {
         // would be truncated before the sync could report either. See
         // `PlanRefusal.transferOntoHeldPath`.
         var occupied = heldPaths
-        copies = admitted(copies, occupied: &occupied, refusals: &refusals)
+        copies = admitted(copies, occupied: &occupied,
+                          refusing: PlanRefusal.transferOntoHeldPath,
+                          refusals: &refusals)
         reductions = admitted(reductions, occupied: &occupied,
+                              refusing: PlanRefusal.transferOntoHeldPath,
                               refusals: &refusals)
         conversions = admitted(conversions, occupied: &occupied,
+                               refusing: PlanRefusal.transferOntoHeldPath,
                                refusals: &refusals)
+
+        // A rename runs after every transfer, so a transfer's destination is
+        // occupied when it moves — and the device's paths are too until the renames
+        // vacate them. A rename whose destination folds onto any of those would be
+        // refused by the executor as `destinationOccupied`, on this plan and on
+        // every later one, so it is refused here instead: the earlier line keeps
+        // the path. See `PlanRefusal.renameOntoHeldPath`.
+        renames = admitted(renames, occupied: &occupied,
+                           refusing: PlanRefusal.renameOntoHeldPath,
+                           refusals: &refusals)
 
         // Whatever the device still holds was not consumed by a library track:
         // the library does not have it any more, or it is a duplicate.
@@ -156,15 +171,19 @@ public enum SyncPlanner {
                         refusals: refusals)
     }
 
-    /// Keep the transfers whose destination the volume does not resolve onto a
-    /// path the plan already holds, and refuse the rest by name.
+    /// Keep the lines whose destination the volume does not resolve onto a path the
+    /// plan already holds, and refuse the rest by name.
     ///
     /// `occupied` begins with the paths the device keeps and grows with each
-    /// admitted transfer, because the plan runs one write after another: the
-    /// second of two writes to a folded spelling would truncate the first one's
-    /// bytes before either could be reported.
+    /// admitted line. For transfers that is because the plan runs one write after
+    /// another: the second of two writes to a folded spelling would truncate the
+    /// first one's bytes before either could be reported. For renames it is because
+    /// every transfer has already run and every admitted rename has moved, so their
+    /// destinations are as occupied as the device's own paths. `refusing` names the
+    /// kind of line that gives way — the refusal case, not a second rule.
     private static func admitted(_ group: [PlanItem],
                                  occupied: inout [String],
+                                 refusing makeRefusal: (String, String) -> PlanRefusal,
                                  refusals: inout [PlanRefusal]) -> [PlanItem]
     {
         var kept: [PlanItem] = []
@@ -173,8 +192,7 @@ public enum SyncPlanner {
             if let heldPath = occupied.first(where: {
                 volumeTreatsAsOnePath($0, item.path)
             }) {
-                refusals.append(.transferOntoHeldPath(heldPath: heldPath,
-                                                      path: item.path))
+                refusals.append(makeRefusal(heldPath, item.path))
             } else {
                 kept.append(item)
                 occupied.append(item.path)

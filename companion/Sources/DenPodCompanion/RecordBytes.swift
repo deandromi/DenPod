@@ -1,4 +1,4 @@
-// DenPod companion — the boot records' wire conventions, in Swift.
+// DenPod companion — the boot records' bytes and checksum, in Swift.
 //
 // §9.6 gives the boot partition fixed records and no filesystem, and
 // `bootloader/den_records.c` is the authority for their bytes. This file is the
@@ -9,12 +9,14 @@
 //     field through a `put_u16`/`put_u32`/`put_u64` pair rather than casting a
 //     struct at a buffer (§13.6 refuses type punning). The Swift side does the
 //     same for the same reason: a record is a byte layout, not a struct.
-//   * **CRC-32C, Castagnoli, reflected, polynomial 0x82F63B78.** The companion has
-//     to *read* the checksum the boot records carry, and §9.5's `den_crc32c` is
-//     the one definition of it. This is the companion's read-side implementation
-//     of that one definition, not a second checksum: the suite pins it to the
-//     published check value for `"123456789"` (0xE3069283), which is the same
-//     value `tests/host/boot/test_crc32c.c` pins the C function to.
+//   * **CRC-32C, Castagnoli, reflected, polynomial 0x82F63B78.** The companion
+//     writes every CRC it reads: §10.2 has the app write the manifest, the images
+//     and the boot state over USB, so a record's checksum is one this file
+//     computed before the bootloader verified it. §9.5's `den_crc32c` is the one
+//     definition of it; this is the companion's implementation of that definition,
+//     not a second checksum: the suite pins it to the published check value for
+//     `"123456789"` (0xE3069283), which is the same value
+//     `tests/host/boot/test_crc32c.c` pins the C function to.
 //
 // The "zero your own field and hash the rest" rule from `den_records.h` is
 // `RecordCRC32C.checksumWithFieldZeroed`, and it is the only way this file lets a

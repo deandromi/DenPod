@@ -160,7 +160,9 @@ public enum SyncItemResult: Equatable, Sendable {
 /// Why a whole plan was refused before any of it ran.
 public enum SyncRefusal: Equatable, Sendable {
     /// §7.7: "the app says so before the transfer with a number … and never
-    /// discovers it halfway through." The number is the excess.
+    /// discovers it halfway through." The number is the excess; when the plan has
+    /// unknown sizes it is the excess the known bytes already prove, and therefore
+    /// a lower bound.
     case doesNotFit(bytes: UInt64)
 }
 

@@ -80,13 +80,16 @@ public enum Fit: Equatable, Sendable {
     /// Everything fits, with this much room left over.
     case fits(spareBytes: UInt64)
 
-    /// Too much by this many bytes: *"this is 14 GB too much"*.
+    /// Too much by at least this many bytes: *"this is 14 GB too much"*. When
+    /// `unknownSizes` is non-zero these are the bytes that are known to overflow,
+    /// so the real excess is larger — a labelled lower bound, not an estimate.
     case exceeds(bytes: UInt64)
 
-    /// Some output sizes are not known, so no claim is made. `spareBytes` is
-    /// what is left after the transfers whose size is known, which may be
-    /// negative when those alone overflow.
-    case unknown(spareBytes: Int64, unknownSizes: Int)
+    /// Some output sizes are not known, and the ones that are known still fit.
+    /// `spareBytes` is what is left after the transfers whose size is known; it is
+    /// never negative, because a known overflow is `.exceeds` first and the excess
+    /// is then a lower bound rather than an unknown.
+    case unknown(spareBytes: UInt64, unknownSizes: Int)
 
     public var doesFit: Bool {
         if case .fits = self { return true }
@@ -146,6 +149,29 @@ public enum PlanRefusal: Equatable, Sendable {
     /// removals run first and vacate their paths, which is why the plan keeps
     /// them in front.
     case transferOntoHeldPath(heldPath: String, path: String)
+
+    /// A rename whose destination the volume resolves onto a path the plan already
+    /// occupies when the rename would run.
+    ///
+    /// Every transfer runs before every rename (`items`), so a copy's file is
+    /// already at its destination when the rename moves: a rename to
+    /// `Music/New/track.flac` finds the copy that wrote `Music/new/track.flac`,
+    /// because §9.4's volume is HFS+ and folds case. The executor refuses the move
+    /// as `destinationOccupied` — and would refuse it on every later plan while the
+    /// copy line remains, which is a failure that repeats forever for a plan whose
+    /// lines are individually correct.
+    ///
+    /// The rename gives way, because the earlier line keeps the path — the rule
+    /// `transferOntoHeldPath` states — and it is refused here by name rather than
+    /// discovered as a failure. A destination that folds onto a path the device
+    /// keeps through the renames is the same collision, and a destination of an
+    /// earlier admitted rename is one too; both are refused, never attempted.
+    ///
+    /// `heldPath` is the path the earlier line keeps; `path` is the destination the
+    /// refused rename asked for. A rename whose destination folds onto its own
+    /// source is not this case: it is `caseOnlyRename`, and the device keeps the
+    /// spelling it has.
+    case renameOntoHeldPath(heldPath: String, path: String)
 }
 
 /// A whole sync, decided in one go.
@@ -225,10 +251,18 @@ public struct SyncPlan: Sendable {
     public var fit: Fit {
         let net = Int64(requiredBytes) - Int64(freedBytes)
         let spare = Int64(freeBytes) - net
-        if unknownSizes > 0 {
-            return .unknown(spareBytes: spare, unknownSizes: unknownSizes)
-        }
+
+        // The known bytes are already over the volume. That is a fact even when
+        // other lines' sizes are unknown, and it is the labelled lower bound of the
+        // excess — so it is answered first. The executor refuses only `.exceeds`,
+        // and an `.unknown` here would let it start a plan whose known part does
+        // not fit and discover the shortfall halfway through, which is the one
+        // thing §7.7 says a sync never does.
         if spare < 0 { return .exceeds(bytes: UInt64(-spare)) }
+
+        if unknownSizes > 0 {
+            return .unknown(spareBytes: UInt64(spare), unknownSizes: unknownSizes)
+        }
         return .fits(spareBytes: UInt64(spare))
     }
 

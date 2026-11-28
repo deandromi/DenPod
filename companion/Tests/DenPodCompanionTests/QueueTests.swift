@@ -74,7 +74,7 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(queue.isFinished)
         XCTAssertEqual(queue.completed, 1)
         XCTAssertEqual(queue.failed.map(\.path), ["Music/1.flac"])
-        XCTAssertEqual(queue.failures.first?.attempts, 2)
+        XCTAssertEqual(queue.failures.first?.attempts, SyncQueue.maxAttempts)
     }
 
     /// One broken file never holds the library hostage: the queue keeps handing
@@ -82,7 +82,7 @@ final class QueueTests: XCTestCase {
     func testAFailureDoesNotStopTheQueue() {
         var queue = SyncQueue(plan: plan([1, 2, 3, 4]))
 
-        queue.next()
+        _ = queue.next()
         queue.complete(.failed)
         var handedOut: [String] = []
         while let next = queue.next() {
