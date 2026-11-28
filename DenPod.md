@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
-> Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 43 · ebb03c8 · 2026-11-28
+> Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
+> Revision: 44 · 66dc82a · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3354,6 +3354,13 @@ dress, no "iPod" inside the product name, and nothing that suggests approval.
 the mark — drawn once, dithered once, used at every size from the splash to the
 companion's about panel. A product whose logo is its own state indicator never
 has to explain the logo.
+
+**The wordmark under it is §5.2's family, at the display cut.** "DenPod" is set in
+Playfair — the 2023 variable family, not Playfair Display — instanced at
+`opsz 96`, `wght 900`, `wdth 100` and converted to paths, so the README carries no
+font file and no fallback. The optical size is taken at the size the lockup
+actually sets it, about 84 pixels, and not at the device's 34-pixel display: one
+family, two sizes, and the same axis doing the work in both places.
 
 ### 15.9 The licence and what comes with it
 

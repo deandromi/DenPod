@@ -26,10 +26,13 @@ decision, recorded in §14.13.
 
 ## Status
 
-**Nothing has been built.** The document is complete as a design — sixteen sections
-settled, three parts rejected, one section open with its questions recorded — and
-every claim in it is either measured with its method attached or labelled as
-unproven.
+**Built and tested, not yet run.** Every lane is green on a Mac — `make test` and
+`make checks` both exit 0 — and no image has been on a device. §14.5 keeps those
+two words apart on purpose.
+
+The document is complete as a design — sixteen sections written, §3 still open with
+its three questions — and every claim in it is either measured with its method
+attached or labelled as unproven.
 
 ## What it is not
 

@@ -132,6 +132,7 @@ other. Two rules make that work: **lanes** and **trust**.
 | model | `model/` | `shared/model/` — layer 5 of §12.2: the library, the queue, what is playing |
 | firmware | `firmware/` | `firmware/` — the main program and the handshake from §10 |
 | companion | `companion/` | `companion/` |
+| ui | `ui/` | `shared/ui/`, `tests/host/ui/`, `mk/ui.mk` |
 | **integrator** | `main` | `DenPod.md`, `AGENTS.md`, `README.md`, `LICENSE`, `shared/` root headers |
 
 **A lane owns a path and nothing outside it.** If your work needs a change in
@@ -255,8 +256,11 @@ colours, sets type, chooses a font, dithers, or builds a screen — not even a s
 not even in a test.
 
 Panel work is diagnostic only: solid fields and test patterns, because the point is
-timing and correctness, not appearance. The UI lane does not exist yet and is not
-created by an agent; the owner opens it.
+timing and correctness, not appearance. **The owner opened the UI lane on
+2026-11-28.** From that date `shared/ui/` may be written — but only as the
+implementation of numbers §5 already settled; the freeze on drawing, colour,
+type, dithering and screens stands, and a new visual decision is still the
+owner's.
 
 ## 4. Before you edit: a Session Brief
 
@@ -336,8 +340,9 @@ Stop and report; do not try one more write:
 
 ## 8. Status today
 
-`DenPod.md` revision 43: §0–§16 written and settled, §17 and both appendices
-rejected, §3 open with three questions (§3.9).
+`DenPod.md` revision 44: §0–§16 written and settled, §17 and both appendices
+rejected, §3 open with three questions (§3.9). The owner opened the ui lane on
+2026-11-28 (AGENTS.md §3.2), so `shared/ui/` is a lane and no longer a plan.
 
 **Code exists.** Every lane is merged, the review waves of 2026-11-28 have
 landed, and the whole tree runs green — `make test` exit 0 and `make checks`
@@ -355,6 +360,7 @@ exit 0 at `d9c9dc4`. What that means, in the words §14.5 uses: **tested**, not
 | model | 48 cases: queue 15, playback 11, library 13, lists 9 | clang, host |
 | firmware | 8 cases: six and the clock's two; the gap table's six reasons as data | clang, host |
 | companion | 201 tests | swift test |
+| ui | 12 cases: the tokens, §5.6's palette against its hex, the viewport clip, the hairline, the grid snap, the row arithmetic and the scroll cue, and 208 dirty rows from one block | clang, host; pinned compiler for the object |
 | tools | 91 tests; the checker's 29-fixture selftest; the gates at 0 known findings | python, and the pinned compiler |
 
 **What was red, and how it stopped being red:** `make checks` reported five
