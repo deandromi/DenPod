@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 40 · 453e081 · 2026-11-28
+> Revision: 41 · a80d1a8 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3062,6 +3062,7 @@ which items those are.** At this moment:
 | `fsck_hfs` after the two crash cases | §14.8 |
 | The 7G row | §14.6 |
 | The counter across the bootloader's jump | §10.8 |
+| The PWRCON base and gate polarity (0x3C500048, set-bit masks off) | §12.3, the clock module |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
@@ -3138,6 +3139,12 @@ image lost forty-four bytes: **648 bytes**, sha256
 `9525a7567db04e6bb3a8c5c5140345b848385093593afc0bdb1d131eb222219e`, 128,384
 spare. Still twice, still bytes, still reproducible — and the ceiling grows
 calmer, not tighter.
+
+Measured again on 2026-11-28, after the clock gate became one module and the
+image linked it: **712 bytes**, sha256
+`967ce14e66d98d37993dd0c7e2e6f5c7f61197dcb0f5fd03a7e6d5dc2625f496`, 128,320
+spare — and 95,552 bytes of the 96,256-byte MOVE window still free, which is
+the number the linker now asserts and prints.
 
 Without it, every size in this document is a size somebody once saw, and §14.6's
 image hashes mean nothing because two people would produce two different ones.
