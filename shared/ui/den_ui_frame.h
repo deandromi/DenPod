@@ -1,0 +1,138 @@
+/* den_ui_frame.h — §5.4's grid and §5.6's roles, as the one surface a screen
+ * draws on.
+ *
+ * This module is deliberately thin, and the thinness is the design. The
+ * framebuffer already knows how to fill a rectangle and mark the rows it wrote
+ * (den_fb.h, §12.16), so this file fills nothing twice (§3.1.2). What it adds is
+ * the two things a screen needs and a framebuffer must not know:
+ *
+ *   the roles   §5.6's palette as five names rather than five hex values, so
+ *               replacing the palette is an edit to one table and not a search
+ *               through every screen. §5.6 asks for exactly this and the type of
+ *               the table is the answer.
+ *   the clip    a screen draws inside a viewport smaller than the panel, and the
+ *               arithmetic that decides which part of a rectangle survives is
+ *               layout's, not the panel's. It is also what keeps §12.16's
+ *               dirty-row rule honest: a clipped rectangle marks only the rows
+ *               it really wrote, never the screen.
+ *
+ * The layout numbers are §5.4's and they live here once. The type scale is not
+ * here: 34/17/14/11 belong to den_ui_type.h when that module lands, because an
+ * atlas and a grid fail in different ways and a number in two files is a number
+ * that will disagree with itself.
+ *
+ * §5.4 leaves 32 pixels out of 240 for "the margins and the eyebrow". Which part
+ * of that is margin and which is the eyebrow is a screen's decision and §3.2
+ * keeps it with the owner, so this module takes the top of the list as an
+ * argument and never places the eyebrow itself.
+ *
+ * No divide anywhere: this core has no divide instruction (§1.2), so the row
+ * arithmetic counts and the grid snapping masks. Four is a power of two and
+ * §5.4 makes it the base; if that ever changes, this file changes with it.
+ */
+#ifndef DEN_UI_FRAME_H_INCLUDED
+#define DEN_UI_FRAME_H_INCLUDED
+
+#include <stdint.h>
+
+#include "den_err.h"
+#include "den_fb.h"
+
+/* §5.4, the tokens. One copy, and every screen reads this copy. */
+#define DEN_UI_GRID 4u          /* the base grid */
+#define DEN_UI_MARGIN 12u       /* the left and right margin */
+#define DEN_UI_COLUMN (DEN_FB_W - (2u * DEN_UI_MARGIN)) /* 296 px */
+#define DEN_UI_ROW 26u          /* one row of §4.1's list */
+#define DEN_UI_ROWS 8u          /* §5.4: eight rows in the compact density */
+#define DEN_UI_BLOCK_H (DEN_UI_ROWS * DEN_UI_ROW) /* 208 px */
+#define DEN_UI_HAIRLINE 1u      /* the only rule §5.4 allows */
+
+/* §5.6: roles, not values. The order is the table's order and nothing outside
+ * this module may index it by number. */
+typedef enum den_ui_role
+{
+    DEN_UI_GROUND = 0,   /* the wall: warm off-white */
+    DEN_UI_INK,          /* names and body: 14:1 against the ground */
+    DEN_UI_MUTED,        /* meta text only, never a name */
+    DEN_UI_HAIRLINE_ROLE,/* the rule under a list block */
+    DEN_UI_ACCENT,       /* once per screen at most */
+    DEN_UI_ROLE_COUNT
+} den_ui_role;
+
+typedef struct den_ui_palette
+{
+    den_rgb565 rgb[DEN_UI_ROLE_COUNT];
+} den_ui_palette;
+
+typedef struct den_ui_rect
+{
+    uint16_t x;
+    uint16_t y;
+    uint16_t w;
+    uint16_t h;
+} den_ui_rect;
+
+typedef struct den_ui_frame
+{
+    den_fb *fb;                 /* the one buffer; never this module's */
+    const den_ui_palette *palette;
+    den_ui_rect clip;           /* the viewport, in panel pixels */
+    uint32_t fills;             /* fills issued, summed */
+    uint32_t clipped;           /* fills the viewport reduced, summed */
+    uint32_t refused;           /* fills the viewport removed entirely */
+} den_ui_frame;
+
+/* §5.6's proposed values, as §5.6 writes them, converted once. A screen that
+ * wants another palette fills one of these and passes it to set_palette; that is
+ * the whole cost of changing the look of the product. */
+void den_ui_frame_palette(den_ui_palette *palette);
+
+/* Bind to a framebuffer. The clip starts as the whole panel and the palette as
+ * §5.6's, so a test can draw one rectangle without configuring anything. */
+void den_ui_frame_bind(den_ui_frame *frame, den_fb *fb);
+
+void den_ui_frame_set_palette(den_ui_frame *frame,
+                              const den_ui_palette *palette);
+
+/* Replace the viewport, clamped to the panel. Zero width or height is legal and
+ * means "nothing visible": a screen that has scrolled its list away is not an
+ * error. */
+void den_ui_frame_set_clip(den_ui_frame *frame, uint16_t x, uint16_t y,
+                           uint16_t w, uint16_t h);
+
+/* Fill the whole viewport with one role. */
+den_err den_ui_frame_clear(den_ui_frame *frame, den_ui_role role);
+
+/* Fill a rectangle, clipped to the viewport. DEN_OK is returned when the
+ * rectangle was drawn and also when the clip removed it entirely — nothing to
+ * draw is the ordinary case at the edge of a scroll, and the counters say which
+ * happened. DEN_ERR_STATE when the frame is not bound, DEN_ERR_ARGUMENT for a
+ * zero dimension or a role outside the table. */
+den_err den_ui_fill(den_ui_frame *frame, den_ui_rect rect, den_ui_role role);
+
+/* The one rule §5.4 allows: one pixel tall, in the hairline role, at y. */
+den_err den_ui_hairline(den_ui_frame *frame, uint16_t x, uint16_t y,
+                        uint16_t w);
+
+/* Snap a coordinate to §5.4's grid: down to the line above, up to the line
+ * below. A layout does both — a cover's top snaps down, its height snaps up. */
+uint16_t den_ui_grid_down(uint16_t v);
+uint16_t den_ui_grid_up(uint16_t v);
+
+/* Row arithmetic, with the top of the list given rather than assumed. The
+ * result is a panel coordinate and may fall outside the panel: a row past the
+ * bottom is a row that is not visible, and the caller asks row_visible. */
+uint16_t den_ui_row_top(uint16_t top, uint32_t index);
+
+/* How much of row `index` falls inside [clip_top, clip_bottom): 0 when the row
+ * is gone, 26 when it is whole, and the remainder when the edge cuts it. §5.4
+ * turns that remainder into the scroll cue — a row cut in half means there is
+ * more in that direction — so the number is the feature and not a by-product. */
+uint16_t den_ui_row_visible(uint16_t top, uint32_t index, uint16_t clip_top,
+                            uint16_t clip_bottom);
+
+/* How many whole rows fit between two panel coordinates. Counted, not divided:
+ * the core has no divide (§1.2) and the loop runs at most eight times. */
+uint32_t den_ui_rows_fit(uint16_t top, uint16_t bottom);
+
+#endif /* DEN_UI_FRAME_H_INCLUDED */

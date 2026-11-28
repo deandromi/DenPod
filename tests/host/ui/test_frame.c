@@ -1,0 +1,255 @@
+/* test_frame.c — the surface, the clip, and §5.4's arithmetic.
+ *
+ * The panel is not here and neither is the wheel. What is proved is the part a
+ * screen depends on before it can draw anything: that a rectangle leaving the
+ * viewport writes only what survives, that a fill marks only the rows it wrote
+ * (§12.16), and that the row and grid arithmetic is exact at the edges where a
+ * scroll cue is made.
+ */
+#include "../den_test.h"
+
+#include "den_fb.h"
+#include "den_ui_frame.h"
+
+static den_rgb565 pixels[DEN_FB_PIXELS];
+static den_fb fb;
+static den_ui_frame frame;
+
+static uint16_t pixel(uint16_t x, uint16_t y)
+{
+    return pixels[((uint32_t)y * DEN_FB_W) + (uint32_t)x];
+}
+
+/* The suite may divide: it is a Mac program, and nothing here becomes an object
+ * in an image. The device modules may not (§1.2), which is why the conversion in
+ * den_ui_frame.c is a table and this one is arithmetic. */
+static uint16_t rgb565(unsigned r, unsigned g, unsigned b)
+{
+    unsigned r5 = ((r * 31u) + 127u) / 255u;
+    unsigned g6 = ((g * 63u) + 127u) / 255u;
+    unsigned b5 = ((b * 31u) + 127u) / 255u;
+
+    return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+}
+
+/* A fresh bind clears the dirty bits and the counters, so a case can ask about
+ * one fill without the previous case's rows in the answer. */
+static void reset(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        pixels[i] = 0xFFFFu;
+    }
+    den_fb_bind(&fb, pixels, NULL);
+    den_ui_frame_bind(&frame, &fb);
+}
+
+static int test_tokens(void)
+{
+    CHECK_EQ(DEN_UI_GRID, 4);
+    CHECK_EQ(DEN_UI_MARGIN, 12);
+    CHECK_EQ(DEN_UI_COLUMN, 296);
+    CHECK_EQ(DEN_UI_COLUMN + (2u * DEN_UI_MARGIN), 320);
+    CHECK_EQ(DEN_UI_ROW, 26);
+    CHECK_EQ(DEN_UI_ROWS, 8);
+    CHECK_EQ(DEN_UI_BLOCK_H, 208);
+    CHECK(DEN_UI_BLOCK_H + 32u <= 240u);
+    return 0;
+}
+
+static int test_palette_matches_section_5_6(void)
+{
+    den_ui_palette palette;
+
+    den_ui_frame_palette(&palette);
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xF2u, 0xEDu, 0xE3u));
+    CHECK_EQ(palette.rgb[DEN_UI_INK], rgb565(0x14u, 0x12u, 0x0Eu));
+    CHECK_EQ(palette.rgb[DEN_UI_MUTED], rgb565(0x6Eu, 0x65u, 0x59u));
+    CHECK_EQ(palette.rgb[DEN_UI_HAIRLINE_ROLE], rgb565(0xDAu, 0xD2u, 0xC2u));
+    CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0xB4u, 0x55u, 0x2Au));
+    return 0;
+}
+
+static int test_bind_starts_whole_and_grounded(void)
+{
+    reset();
+    CHECK(frame.fb == &fb);
+    CHECK_EQ(frame.clip.x, 0);
+    CHECK_EQ(frame.clip.y, 0);
+    CHECK_EQ(frame.clip.w, 320);
+    CHECK_EQ(frame.clip.h, 240);
+    CHECK_EQ(frame.fills, 0);
+    CHECK_EQ(frame.refused, 0);
+    return 0;
+}
+
+static int test_clear_fills_the_viewport_only(void)
+{
+    den_ui_palette palette;
+
+    reset();
+    den_ui_frame_palette(&palette);
+    den_ui_frame_set_clip(&frame, 12, 8, 296, 100);
+    CHECK_EQ(den_ui_frame_clear(&frame, DEN_UI_GROUND), DEN_OK);
+
+    CHECK_EQ(pixel(12, 8), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel(307, 107), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel(11, 8), 0xFFFFu);
+    CHECK_EQ(pixel(308, 8), 0xFFFFu);
+    CHECK_EQ(pixel(12, 108), 0xFFFFu);
+    CHECK_EQ(frame.fills, 1);
+    return 0;
+}
+
+static int test_fill_clips_at_the_edge(void)
+{
+    den_ui_palette palette;
+    den_ui_rect rect;
+
+    reset();
+    den_ui_frame_palette(&palette);
+    rect.x = 300;
+    rect.y = 10;
+    rect.w = 40;
+    rect.h = 10;
+    CHECK_EQ(den_ui_fill(&frame, rect, DEN_UI_INK), DEN_OK);
+
+    CHECK_EQ(pixel(300, 10), palette.rgb[DEN_UI_INK]);
+    CHECK_EQ(pixel(319, 19), palette.rgb[DEN_UI_INK]);
+    CHECK_EQ(pixel(299, 10), 0xFFFFu);
+    CHECK_EQ(pixel(319, 20), 0xFFFFu);
+    CHECK_EQ(frame.clipped, 1);
+    CHECK_EQ(frame.refused, 0);
+    return 0;
+}
+
+static int test_fill_outside_the_panel_draws_nothing(void)
+{
+    den_ui_rect rect;
+
+    reset();
+    rect.x = 400;
+    rect.y = 10;
+    rect.w = 10;
+    rect.h = 10;
+    CHECK_EQ(den_ui_fill(&frame, rect, DEN_UI_INK), DEN_OK);
+    CHECK_EQ(frame.refused, 1);
+    CHECK_EQ(frame.fills, 0);
+    CHECK_EQ(pixel(0, 0), 0xFFFFu);
+    return 0;
+}
+
+static int test_fill_refuses_the_impossible(void)
+{
+    den_ui_rect rect;
+    den_ui_frame unbound;
+
+    reset();
+    rect.x = 12;
+    rect.y = 12;
+    rect.w = 0;
+    rect.h = 26;
+    CHECK_EQ(den_ui_fill(&frame, rect, DEN_UI_INK), DEN_ERR_ARGUMENT);
+
+    rect.w = 26;
+    CHECK_EQ(den_ui_fill(&frame, rect, DEN_UI_ROLE_COUNT), DEN_ERR_ARGUMENT);
+
+    den_ui_frame_bind(&unbound, NULL);
+    CHECK_EQ(den_ui_fill(&unbound, rect, DEN_UI_INK), DEN_ERR_STATE);
+    return 0;
+}
+
+static int test_hairline_is_one_pixel(void)
+{
+    den_ui_palette palette;
+
+    reset();
+    den_ui_frame_palette(&palette);
+    CHECK_EQ(den_ui_hairline(&frame, 12, 50, 296), DEN_OK);
+
+    CHECK_EQ(pixel(12, 50), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK_EQ(pixel(307, 50), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK_EQ(pixel(12, 49), 0xFFFFu);
+    CHECK_EQ(pixel(12, 51), 0xFFFFu);
+    CHECK_EQ(pixel(11, 50), 0xFFFFu);
+    CHECK_EQ(pixel(308, 50), 0xFFFFu);
+    return 0;
+}
+
+static int test_grid_snaps_both_ways(void)
+{
+    CHECK_EQ(den_ui_grid_down(0), 0);
+    CHECK_EQ(den_ui_grid_down(3), 0);
+    CHECK_EQ(den_ui_grid_down(4), 4);
+    CHECK_EQ(den_ui_grid_down(7), 4);
+    CHECK_EQ(den_ui_grid_up(0), 0);
+    CHECK_EQ(den_ui_grid_up(1), 4);
+    CHECK_EQ(den_ui_grid_up(4), 4);
+    CHECK_EQ(den_ui_grid_up(5), 8);
+    CHECK_EQ(den_ui_grid_up(241), 244);
+    return 0;
+}
+
+static int test_rows_fit_counts_without_dividing(void)
+{
+    CHECK_EQ(den_ui_rows_fit(12, 240), 8);
+    CHECK_EQ(den_ui_rows_fit(0, 240), 9);
+    CHECK_EQ(den_ui_rows_fit(12, 38), 1);
+    CHECK_EQ(den_ui_rows_fit(12, 37), 0);
+    CHECK_EQ(den_ui_rows_fit(40, 12), 0);
+    return 0;
+}
+
+static int test_row_visible_is_the_scroll_cue(void)
+{
+    CHECK_EQ(den_ui_row_top(12, 0), 12);
+    CHECK_EQ(den_ui_row_top(12, 1), 38);
+    CHECK_EQ(den_ui_row_top(12, 8), 220);
+
+    CHECK_EQ(den_ui_row_visible(12, 0, 0, 240), 26);
+    CHECK_EQ(den_ui_row_visible(12, 8, 0, 240), 20);
+    CHECK_EQ(den_ui_row_visible(12, 9, 0, 240), 0);
+    CHECK_EQ(den_ui_row_visible(12, 1, 40, 240), 24);
+    CHECK_EQ(den_ui_row_visible(12, 0, 40, 240), 0);
+    return 0;
+}
+
+/* §12.16: a highlight moving one row does not redraw a screen. The frame's job
+ * is to not defeat that, and the count is the evidence. */
+static int test_fill_marks_only_the_rows_it_wrote(void)
+{
+    den_ui_rect block;
+
+    reset();
+    block.x = 12;
+    block.y = 12;
+    block.w = 296;
+    block.h = 208;
+    CHECK_EQ(den_ui_fill(&frame, block, DEN_UI_GROUND), DEN_OK);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 208);
+    return 0;
+}
+
+static const struct den_test_case cases[] = {
+    {"tokens", test_tokens},
+    {"palette matches section 5.6", test_palette_matches_section_5_6},
+    {"bind starts whole and grounded", test_bind_starts_whole_and_grounded},
+    {"clear fills the viewport only", test_clear_fills_the_viewport_only},
+    {"fill clips at the edge", test_fill_clips_at_the_edge},
+    {"fill outside the panel draws nothing",
+     test_fill_outside_the_panel_draws_nothing},
+    {"fill refuses the impossible", test_fill_refuses_the_impossible},
+    {"hairline is one pixel", test_hairline_is_one_pixel},
+    {"grid snaps both ways", test_grid_snaps_both_ways},
+    {"rows fit counts without dividing", test_rows_fit_counts_without_dividing},
+    {"row visible is the scroll cue", test_row_visible_is_the_scroll_cue},
+    {"fill marks only the rows it wrote",
+     test_fill_marks_only_the_rows_it_wrote}
+};
+
+int main(void)
+{
+    return den_test_run("frame", cases, (int)(sizeof(cases) / sizeof(cases[0])));
+}
