@@ -1,0 +1,99 @@
+/* den_ui_now_playing.h — DenPod Now Playing horizontal stack (§4.4).
+ *
+ * Four views cycled by Centre (§4.4):
+ *   FULL    — 120x120 cover, title, artist, album, format/bitrate, shuffle/repeat,
+ *             progress hairline + elapsed/duration, and transient volume bar.
+ *   MINIMAL — centered 120x120 cover, title, and artist only.
+ *   LYRICS  — turning vinyl disc on the left, synced/static lyrics on the right.
+ *   QUEUE   — up-next track list with 3 px edge mark and whole-row scrolling.
+ */
+#ifndef DEN_UI_NOW_PLAYING_H_INCLUDED
+#define DEN_UI_NOW_PLAYING_H_INCLUDED
+
+#include <stdint.h>
+
+#include "den_err.h"
+#include "den_ui_frame.h"
+#include "den_ui_room.h"
+#include "den_ui_type.h"
+
+#define DEN_UI_NP_COVER_SIZE 120u
+#define DEN_UI_NP_LYRIC_ROWS 6u
+#define DEN_UI_NP_QUEUE_ROWS 7u
+
+typedef enum den_ui_np_view
+{
+    DEN_UI_NP_VIEW_FULL = 0,
+    DEN_UI_NP_VIEW_MINIMAL,
+    DEN_UI_NP_VIEW_LYRICS,
+    DEN_UI_NP_VIEW_QUEUE,
+    DEN_UI_NP_VIEW_COUNT
+} den_ui_np_view;
+
+typedef enum den_ui_np_repeat
+{
+    DEN_UI_NP_REPEAT_OFF = 0,
+    DEN_UI_NP_REPEAT_ALL,
+    DEN_UI_NP_REPEAT_ONE
+} den_ui_np_repeat;
+
+typedef struct den_ui_np_queue_item
+{
+    const char *title;    /* UTF-8, Playfair 17 */
+    const char *duration; /* UTF-8, Plex 11, right-aligned; NULL for none */
+} den_ui_np_queue_item;
+
+typedef struct den_ui_now_playing
+{
+    uint8_t view;               /* den_ui_np_view (0..3) */
+    uint8_t playing;            /* non-zero when playing */
+    uint8_t shuffle;            /* non-zero when shuffle is on */
+    uint8_t repeat;             /* den_ui_np_repeat */
+    uint8_t show_format;        /* §4.4: format/bitrate toggleable in Settings */
+    uint8_t progress_255;       /* 0..255 track progress */
+    uint8_t volume_255;         /* 0..255 volume level */
+    uint8_t volume_visible;     /* non-zero while volume overlay is shown */
+    uint8_t vinyl_phase;        /* 0..3 rotation phase for vinyl view */
+    uint8_t cover_kind;         /* fallback palette index (0..5) */
+
+    const char *title;
+    const char *artist;
+    const char *album;
+    const char *track_of;       /* e.g. "1 of 5" */
+    const char *elapsed;        /* e.g. "2:14" */
+    const char *remaining;      /* e.g. "-7:08" or "9:22" */
+    const char *format;         /* e.g. "FLAC 24/96" */
+    const den_rgb565 *cover_120;/* optional 120x120 RGB565 cover, or NULL */
+
+    const char *const *lyrics;
+    uint32_t lyric_count;
+    uint32_t lyric_first;       /* top visible lyric line */
+    uint32_t lyric_active;      /* highlighted lyric line */
+
+    const den_ui_np_queue_item *queue;
+    uint32_t queue_count;
+    uint32_t queue_selected;
+    uint32_t queue_first;
+    const char *queue_count_text;
+
+    den_ui_room_state room_override;
+} den_ui_now_playing;
+
+void den_ui_now_playing_init(den_ui_now_playing *np);
+
+/* Cycle to the next view in the 4-view stack (§4.4). */
+void den_ui_now_playing_press_center(den_ui_now_playing *np);
+
+/* Handle Menu (§4.6): returns 0 if it stepped back to FULL from another view,
+ * or 1 if already at FULL (caller should leave Now Playing). */
+uint8_t den_ui_now_playing_press_menu(den_ui_now_playing *np);
+
+/* Handle wheel delta: adjusts volume in FULL/MINIMAL/LYRICS, or scrolls the
+ * queue selection in QUEUE. */
+void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta);
+
+/* Draw the active Now Playing view into `frame`. */
+den_err den_ui_now_playing_draw(den_ui_frame *frame,
+                                const den_ui_now_playing *np);
+
+#endif /* DEN_UI_NOW_PLAYING_H_INCLUDED */

@@ -61,13 +61,13 @@ UI_BUILD  := build/ui
 UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c \
             $(UI_DIR)/den_ui_list.c $(UI_DIR)/den_ui_room.c \
             $(UI_DIR)/den_ui_root.c $(UI_DIR)/den_ui_albums.c \
-            $(UI_DIR)/den_ui_album_info.c
+            $(UI_DIR)/den_ui_album_info.c $(UI_DIR)/den_ui_now_playing.c
 UI_UNITS := den_ui_frame den_ui_type den_ui_list den_ui_room den_ui_root \
-            den_ui_albums den_ui_album_info
+            den_ui_albums den_ui_album_info den_ui_now_playing
 UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h \
             $(UI_DIR)/den_ui_list.h $(UI_DIR)/den_ui_room.h \
             $(UI_DIR)/den_ui_root.h $(UI_DIR)/den_ui_albums.h \
-            $(UI_DIR)/den_ui_album_info.h
+            $(UI_DIR)/den_ui_album_info.h $(UI_DIR)/den_ui_now_playing.h
 
 # The framebuffer and the panel path it flushes through. The suite draws into
 # the real den_fb and links the hal lane's fake panel rather than a second
@@ -109,7 +109,7 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
 
 UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
               $(UI_TESTS)/test_list.c $(UI_TESTS)/test_root.c \
-              $(UI_TESTS)/test_albums.c \
+              $(UI_TESTS)/test_albums.c $(UI_TESTS)/test_now_playing.c \
               $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c \
               $(UI_TESTS)/render_list.c $(UI_TESTS)/render_album.c \
               $(UI_TESTS)/render_home.c $(UI_TESTS)/render_root.c
@@ -153,10 +153,11 @@ ui: ui-all
 # the generated atlas, because a glyph table is exactly what it is checking.
 # ppm.c is the renderers' writer and not a suite's.
 ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
-         $(UI_BUILD)/test_root $(UI_BUILD)/test_albums
+         $(UI_BUILD)/test_root $(UI_BUILD)/test_albums \
+         $(UI_BUILD)/test_now_playing
 	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type \
 	  $(UI_BUILD)/test_list $(UI_BUILD)/test_root \
-	  $(UI_BUILD)/test_albums; do ./$$suite; done
+	  $(UI_BUILD)/test_albums $(UI_BUILD)/test_now_playing; do ./$$suite; done
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
@@ -180,6 +181,12 @@ $(UI_BUILD)/test_root: $(UI_TESTS)/test_root.c $(UI_SRC) $(UI_HOST_SRC) \
 
 $(UI_BUILD)/test_albums: $(UI_TESTS)/test_albums.c $(UI_SRC) $(UI_HOST_SRC) \
                          $(UI_ATLAS) $(UI_HEADS) tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_now_playing: $(UI_TESTS)/test_now_playing.c $(UI_SRC) \
+                              $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                              tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 
