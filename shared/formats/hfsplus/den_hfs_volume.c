@@ -231,8 +231,23 @@ static int probe_journal(struct den_hfs_volume *volume, uint32_t info_block)
         header_size > DEN_HFS_MAX_NODE_SIZE || size <= header_size ||
         j64(header + 24, little) != size || list_size < 32 ||
         list_size > size - header_size || start < header_size ||
-        start >= size || end < header_size || end >= size ||
-        start % header_size != 0 || end % header_size != 0)
+        start >= size || end < header_size || end >= size)
+        return DEN_HFS_ERR_FORMAT;
+
+    /*
+     * Alignment against the header size, without the divide. `start %
+     * header_size` on a divisor read at run time is a library call on this core
+     * (§11.4 prices one at tens of cycles), and start and end are 64-bit, so it
+     * is the long-division helper. The check above refuses every header size
+     * that is not a power of two between 512 and DEN_HFS_MAX_NODE_SIZE, and a
+     * power of two divides by a mask at its shift — the same answer as the
+     * modulo for each of 512, 1024, 2048, 4096 and 8192, which is every value
+     * that can reach this line. The size is 512 in a journal macOS writes and
+     * 4096 in the one a newer macOS writes; the others are legal, not typical,
+     * and this keeps them accepted rather than narrowing the format.
+     */
+    uint64_t alignment = ((uint64_t)1 << log2_u32(header_size)) - 1u;
+    if ((start & alignment) != 0 || (end & alignment) != 0)
         return DEN_HFS_ERR_FORMAT;
 
     /*
