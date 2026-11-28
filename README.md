@@ -1,4 +1,9 @@
-# DenPod
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg">
+    <img src="logo.svg" alt="DenPod" width="320">
+  </picture>
+</p>
 
 *A new firmware and bootloader for your iPod.*
 
