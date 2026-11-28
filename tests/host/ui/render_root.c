@@ -231,6 +231,76 @@ static void selected_cover(const char *dir, const char *name, uint32_t selected,
     write_ppm(dir, name);
 }
 
+/* One object at a size and a place, with the list untouched. */
+static void right(const char *dir, const char *name, uint16_t size,
+                  uint16_t x, uint16_t y)
+{
+    uint32_t i;
+
+    begin();
+    header();
+    for (i = 0u; i < 8u; i++)
+    {
+        row((uint16_t)(TOP + (i * (uint32_t)ROW)), (uint8_t)(i == 2u),
+            (uint8_t)ROW, (uint8_t)i, COVER_NONE, NULL);
+    }
+    cover(x, y, size, COVER_MOSAIC);
+    write_ppm(dir, name);
+}
+
+/* The shelf: two 92s fill the column, 24 pixels apart. */
+static void right_shelf(const char *dir)
+{
+    uint32_t i;
+
+    begin();
+    header();
+    for (i = 0u; i < 8u; i++)
+    {
+        row((uint16_t)(TOP + (i * (uint32_t)ROW)), (uint8_t)(i == 2u),
+            (uint8_t)ROW, (uint8_t)i, COVER_NONE, NULL);
+    }
+    cover(216u, 32u, 92u, COVER_MOSAIC);
+    cover(216u, 148u, 92u, COVER_MOSAIC);
+    write_ppm(dir, "right-shelf");
+}
+
+/* The strip: three 64s fill the column with 8-pixel gaps. */
+static void right_strip(const char *dir)
+{
+    uint32_t i;
+
+    begin();
+    header();
+    for (i = 0u; i < 8u; i++)
+    {
+        row((uint16_t)(TOP + (i * (uint32_t)ROW)), (uint8_t)(i == 2u),
+            (uint8_t)ROW, (uint8_t)i, COVER_NONE, NULL);
+    }
+    cover(244u, 32u, 64u, COVER_MOSAIC);
+    cover(244u, 104u, 64u, COVER_MOSAIC);
+    cover(244u, 176u, 64u, COVER_MOSAIC);
+    write_ppm(dir, "right-strip");
+}
+
+/* The 160 with a single count under it. */
+static void right_caption(const char *dir)
+{
+    uint32_t i;
+
+    begin();
+    header();
+    for (i = 0u; i < 8u; i++)
+    {
+        row((uint16_t)(TOP + (i * (uint32_t)ROW)), (uint8_t)(i == 2u),
+            (uint8_t)ROW, (uint8_t)i, COVER_NONE, NULL);
+    }
+    cover(148u, 56u, 160u, COVER_MOSAIC);
+    (void)den_ui_type_draw(&frame, DEN_UI_META, 148u, 232,
+                           "12 playlists", DEN_UI_MUTED);
+    write_ppm(dir, "right-caption");
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = (argc > 1) ? argv[1] : ".";
@@ -245,5 +315,14 @@ int main(int argc, char **argv)
     selected_cover(dir, "root-cover-playlists", 2u, COVER_MOSAIC);
     selected_cover(dir, "root-cover-albums", 0u, COVER_SINGLE);
     selected_cover(dir, "root-cover-sleep", 6u, COVER_NONE);
+
+    right(dir, "right-92", 92u, 216u, 52u);
+    right(dir, "right-128", 128u, 180u, 72u);
+    right(dir, "right-160", 160u, 148u, 56u);
+    right(dir, "right-160-low", 160u, 148u, 80u);
+    right(dir, "right-180", 180u, 128u, 48u);
+    right_shelf(dir);
+    right_strip(dir);
+    right_caption(dir);
     return 0;
 }
