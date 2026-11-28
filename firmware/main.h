@@ -1,10 +1,11 @@
 /* DenPod firmware — the program itself (§12.6).
  *
- * What this image is today: §10.8's order as far as the modules on `main` allow
- * — the clock the bootloader started, the PMU and the light, the panel — then
- * §12.11's loop with one participant, the framebuffer flush. It opens nothing
- * that does not exist: the state partition, the index, audio and playback are
- * named in den_gaps.c and absent from the code.
+ * What this image is today: §10.8's order as far as the steps it composes —
+ * the clock the bootloader started, the PMU and the light, the panel — then
+ * §12.11's loop with one participant, the framebuffer flush. The state
+ * partition, the index, audio and playback have their modules on `main`, but no
+ * step here composes them: den_gaps.c names each as a gap and the code does not
+ * open it.
  *
  * What it is not yet: a linked image. There is no linker script and no entry
  * stub in this directory, because §13.4 closes assembly to the bootloader's

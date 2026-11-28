@@ -9,7 +9,7 @@
 # ready for it:
 #
 #     make -f mk/firmware.mk firmware-test      the host suite
-#     make -f mk/firmware.mk firmware-checks    the pinned compiler, the boundary
+#     make -f mk/firmware.mk firmware-checks    the pinned compiler and the build rules
 #     make -f mk/firmware.mk firmware-size      what the objects cost
 #
 # Two wheels turn here because they catch different mistakes, exactly as in
@@ -49,7 +49,9 @@ FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 FW_CLOCK_TEST_C   := $(FW_TESTS)/test_clock.c
 FW_CLOCK_TEST_BIN := $(FW_BUILD)/test_clock
 FW_CLOCK_SRC      := shared/core/den_startup.c shared/core/den_time.c \
-                     shared/hal/den_timer.c tests/host/hal/den_fake_timer.c
+                     shared/hal/den_timer.c shared/hal/den_clock.c \
+                     tests/host/hal/den_fake_timer.c \
+                     tests/host/fake/den_fake_clock.c
 
 # What the suite links: the program's own sources, the modules it calls, and the
 # models that answer the register seam. den_hw_device.c is deliberately absent —
@@ -58,13 +60,15 @@ FW_CLOCK_SRC      := shared/core/den_startup.c shared/core/den_time.c \
 FW_CORE_SRC    := shared/core/den_sched.c shared/core/den_startup.c \
                   shared/core/den_watchdog.c shared/core/den_time.c
 FW_HAL_SRC     := shared/hal/den_lcd.c shared/hal/den_i2c.c \
-                  shared/hal/den_pmu.c shared/hal/den_backlight.c
+                  shared/hal/den_clock.c shared/hal/den_pmu.c \
+                  shared/hal/den_backlight.c
 FW_BOARD_SRC   := shared/board/6g/den_board_6g.c
 FW_DISPLAY_SRC := shared/services/display/den_fb.c \
                   shared/services/display/den_pattern.c \
                   shared/services/display/den_bringup.c
-FW_FAKE_SRC    := tests/host/fake/den_fake_panel.c tests/host/fake/den_fake_i2c.c \
-                  tests/host/fake/den_hw_host.c tests/host/fake/den_fake_time.c
+FW_FAKE_SRC    := tests/host/fake/den_fake_panel.c tests/host/fake/den_fake_clock.c \
+                  tests/host/fake/den_fake_i2c.c tests/host/fake/den_hw_host.c \
+                  tests/host/fake/den_fake_time.c
 
 FW_SUITE_SRC := $(FW_SRC) $(FW_CORE_SRC) $(FW_HAL_SRC) $(FW_BOARD_SRC) \
                 $(FW_DISPLAY_SRC) $(FW_FAKE_SRC)
@@ -177,12 +181,12 @@ $(FW_BUILD)/obj/%.o: $(FW_DIR)/%.c $(FW_BUILD)/toolchain.stamp
 # neither a float nor a divide.
 FW_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3
 
-# Two patterns, each written once: §3.1.2's boundary (this image must not include
-# a module whose lane has not landed one) and §12.10's allocator refusal. They
-# carry no '#' on purpose — make would read it as the start of a comment — so the
-# include pattern names what follows the directive instead.
-FW_UNLANDED_INCLUDE := include[[:space:]]+"(den_state_log|den_crc32c|den_hfs|den_index|den_audio|den_decode|den_model|den_library)
-FW_ALLOC_CALL       := \b(malloc|calloc|realloc|free)[[:space:]]*\(
+# One pattern, written once: §12.10's allocator refusal. It carries no '#' on
+# purpose — make would read it as the start of a comment — so the pattern names
+# what follows the call. The layer rule of §12.2 is not checked here: it is
+# repo-wide, tools/checks owns it, and a lane-local list of module names went
+# stale the day every module on it landed.
+FW_ALLOC_CALL := \b(malloc|calloc|realloc|free)[[:space:]]*\(
 
 firmware-checks: $(FW_OBJS) firmware-selftest
 	@echo "firmware: pinned compiler identity"
@@ -204,11 +208,6 @@ firmware-checks: $(FW_OBJS) firmware-selftest
 	  grep -q "$$(basename $$h)" "$$c" || \
 	    { echo "  FAIL: $$c does not include $$(basename $$h) (§13.14)"; exit 1; }; \
 	done
-	@echo "check  firmware opens nothing whose module is not landed"
-	@bad=$$(grep -nE '$(FW_UNLANDED_INCLUDE)' $(FW_DEVICE_SRC) $(FW_HEADS) \
-	         || true); \
-	 test -z "$$bad" || { echo "  FAIL: a not-yet-landed module is included:"; \
-	                       echo "$$bad"; exit 1; }
 	@echo "check  the clock is the bootloader's, not a second init"
 	@if grep -n 'den_timer_init' $(FW_DEVICE_SRC); then \
 	  echo "  FAIL: firmware initialises the timer the bootloader started"; \
@@ -230,10 +229,6 @@ firmware-checks: $(FW_OBJS) firmware-selftest
 # ever passed is a comment with a shell around it.
 firmware-selftest: $(FW_BUILD)/toolchain.stamp
 	@mkdir -p $(FW_BUILD)/selftest
-	@printf '#include "den_audio_fixed.h"\n' > $(FW_BUILD)/selftest/unlanded.c
-	@grep -qE '$(FW_UNLANDED_INCLUDE)' $(FW_BUILD)/selftest/unlanded.c || \
-	  { echo "selftest: the boundary check did not refuse an unlanded include"; \
-	    exit 1; }
 	@printf 'void f(void) { (void)den_timer_init(); }\n' > $(FW_BUILD)/selftest/clock.c
 	@grep -q 'den_timer_init' $(FW_BUILD)/selftest/clock.c || \
 	  { echo "selftest: the clock check did not refuse a second init"; exit 1; }

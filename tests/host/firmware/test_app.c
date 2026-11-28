@@ -12,8 +12,9 @@
  *
  *   the order     the panel comes up inside §10.8's first group, the light is
  *                 last, and the loop does not run before the sequence ends
- *   the gaps      every §10.8 step this image does not run is named, and the
- *                 index still opens after the panel
+ *   the gaps      every §10.8 step this image does not run is named with the
+ *                 registration that is missing, and the six positions still
+ *                 add up against the startup table
  *   the refusal   a panel that will not come up stops the sequence instead of
  *                 entering the loop dark
  *   the loop      one band per pass, an idle pass touches nothing, and the
@@ -91,7 +92,7 @@ static uint32_t flush_to_idle(void)
     uint32_t passes = 0u;
 
     while (((den_fb_dirty_rows(&app.bringup.fb) != 0u)
-            || (app.flushing != 0u)) && (passes < 32u)) {
+            || (app.bringup.fb.flushing != 0u)) && (passes < 32u)) {
         (void)den_app_poll(&app);
         passes++;
     }
@@ -99,6 +100,69 @@ static uint32_t flush_to_idle(void)
 }
 
 /* --- the gaps ------------------------------------------------------------- */
+
+/* The table once explained each gap with a module that did not exist: "has no
+ * reader", "is not landed", "does not exist". Every one of those modules has
+ * since landed, so the sentence became the opposite of the truth while the
+ * suite stayed green — it compared the table with a second copy of the same
+ * table. A reason may now name only the missing registration or composition;
+ * these two checks refuse the old vocabulary where the prose could hide a
+ * stale row. */
+static int reason_claims_a_missing_module(const char *reason)
+{
+    static const char *const claims[] = {
+        "does not exist",
+        "not landed",
+        "no module",
+        "nothing to run",
+        "no reader on main",
+    };
+    size_t i;
+
+    for (i = 0u; i < sizeof claims / sizeof claims[0]; i++) {
+        if (strstr(reason, claims[i]) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int reason_names_a_composition(const char *reason)
+{
+    static const char *const words[] = {
+        "step", "register", "participant", "compose", "transport", "seam",
+    };
+    size_t i;
+
+    for (i = 0u; i < sizeof words / sizeof words[0]; i++) {
+        if (strstr(reason, words[i]) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The ratchet's assertion, as a function: is a step with this name already in
+ * the startup table? It must answer 0 for every gap, and the planted fixture
+ * below shows it answers 1 when a registration and the table disagree. */
+static int startup_has_step_named(const den_startup *startup, const char *name)
+{
+    uint8_t i;
+
+    for (i = 0u; i < startup->count; i++) {
+        if (strcmp(startup->steps[i]->name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static den_err planted_step(den_startup_step *self, den_time_t deadline)
+{
+    (void)self;
+    (void)deadline;
+    return DEN_OK;
+}
 
 static int case_gaps(void)
 {
@@ -111,7 +175,16 @@ static int case_gaps(void)
         "self-test promotion",
     };
     static const uint8_t groups[] = { 0u, 0u, 1u, 2u, 3u, DEN_GAP_NO_GROUP };
+    den_startup planted;
+    den_startup_step planted_gap = {
+        "index opened", 1u, planted_step, 1u, DEN_START_REFUSE
+    };
+    uint32_t grouped = 0u;
     uint32_t i;
+
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
 
     CHECK_EQ(den_gap_count(), sizeof steps / sizeof steps[0]);
     CHECK(den_gap_at(den_gap_count()) == NULL);
@@ -126,7 +199,37 @@ static int case_gaps(void)
         CHECK(gap->section != NULL && gap->section[0] != '\0');
         CHECK(gap->owner != NULL && gap->owner[0] != '\0');
         CHECK(gap->reason != NULL && gap->reason[0] != '\0');
+        CHECK(reason_names_a_composition(gap->reason));
+        CHECK(!reason_claims_a_missing_module(gap->reason));
+        if (gap->group != DEN_GAP_NO_GROUP) {
+            grouped++;
+        }
+        /* A gap and a registered step with one name is two answers to one
+         * question: either the step is composed and the gap is stale, or the
+         * registration is a stub (§3.1.2). */
+        CHECK(startup_has_step_named(&app.startup, gap->step) == 0);
     }
+
+    /* §10.8 names six positions and this image runs one of them. Count only the
+     * gaps that belong to the order — the promotion has no group — and the sum
+     * is the ratchet: a step registered without its gap leaving the table makes
+     * it exceed six, and a gap left behind after a registration duplicates a
+     * name above. */
+    CHECK_EQ((uint32_t)app.startup.count + grouped, 6u);
+
+    /* The ratchet is shown able to fail: a table with a step named like a gap
+     * is exactly the state this case refuses. */
+    CHECK_EQ(den_startup_init(&planted), DEN_OK);
+    CHECK_EQ(den_startup_add(&planted, &planted_gap), DEN_OK);
+    CHECK_EQ(startup_has_step_named(&planted, "index opened"), 1);
+    CHECK_EQ(startup_has_step_named(&app.startup, "index opened"), 0);
+
+    /* The vocabulary checks are shown able to fail too, on the sentence the
+     * table used to carry. */
+    CHECK_EQ(reason_names_a_composition("shared/model is not landed"), 0);
+    CHECK_EQ(reason_claims_a_missing_module("shared/model is not landed"), 1);
+    CHECK_EQ(reason_names_a_composition("no step composes the model"), 1);
+    CHECK_EQ(reason_claims_a_missing_module("no step composes the model"), 0);
     return 0;
 }
 
@@ -148,8 +251,7 @@ static int case_boot(void)
 
     CHECK_EQ(boot(), DEN_OK);
     CHECK_EQ(app.booted, 1u);
-    CHECK_EQ(app.refused, 0u);
-    CHECK_EQ(app.outcome, DEN_START_OK);
+    CHECK_EQ(den_startup_outcome(&app.startup), DEN_START_OK);
     CHECK_EQ(app.panel_error, DEN_OK);
     CHECK(den_startup_failed_step(&app.startup) == NULL);
     CHECK_EQ(app.startup.polls, 1u);
@@ -191,9 +293,8 @@ static int case_registered_steps(void)
     CHECK_EQ(wire_light(), DEN_OK);
     CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
 
-    /* One step, one participant, and the count of what is missing on the same
-     * struct. If a module lands without its gap leaving den_gaps.c, this case
-     * is the one that notices. */
+    /* One step and one participant. The gap table's count is tied to this
+     * startup table in case_gaps; this case pins the registration itself. */
     CHECK_EQ(app.startup.count, 1u);
     CHECK_EQ(app.panel.step.group, 0u);
     CHECK_EQ(app.panel.step.on_expiry, DEN_START_REFUSE);
@@ -201,11 +302,10 @@ static int case_registered_steps(void)
     CHECK_EQ(den_sched_count(&app.sched), 1u);
     CHECK_STR(den_sched_name_of(&app.sched, 0u), "display");
     CHECK(app.display.part.slice_us != 0u);
-    CHECK_EQ(app.unbuilt, den_gap_count());
 
     /* §10.8's deliberate rule: the index opens only after the panel has a
      * picture. In the order's data that is a later group, and it is checked
-     * rather than described. den_gaps.c puts the index in group 1. */
+     * rather than described. den_gaps.c puts the index's gap in group 1. */
     CHECK(den_gap_at(2u)->group > app.panel.step.group);
     return 0;
 }
@@ -221,9 +321,8 @@ static int case_refuse_without_panel(void)
     CHECK_EQ(den_app_init(&app, NULL, &light), DEN_OK);
 
     CHECK_EQ(den_app_poll(&app), DEN_ERR_TIMEOUT);
-    CHECK_EQ(app.refused, 1u);
     CHECK_EQ(app.booted, 0u);
-    CHECK_EQ(app.outcome, DEN_START_REFUSED);
+    CHECK_EQ(den_startup_outcome(&app.startup), DEN_START_REFUSED);
     /* The reason survives, and it is the display service's own vocabulary. */
     CHECK_EQ(app.panel_error, DEN_ERR_ARGUMENT);
     CHECK_STR(den_startup_failed_step(&app.startup), "panel");
@@ -258,7 +357,7 @@ static int case_loop_one_band_per_pass(void)
 
     /* The page first, so the case starts from an idle loop with a clean mask. */
     (void)flush_to_idle();
-    CHECK_EQ(app.flushing, 0u);
+    CHECK_EQ(app.bringup.fb.flushing, 0u);
     CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), 0u);
     CHECK_EQ(app.bringup.fb.stat.flushes, 2u); /* the first frame, then the page */
     sched_before = den_sched_passes(&app.sched);
@@ -277,11 +376,11 @@ static int case_loop_one_band_per_pass(void)
      * flight: that is the yield at the boundary the file declares. */
     CHECK_EQ(app.bringup.fb.stat.bands, bands + 1u);
     CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), 1u);
-    CHECK_EQ(app.flushing, 1u);
+    CHECK_EQ(app.bringup.fb.flushing, 1u);
 
     passes = 1u + flush_to_idle();
     CHECK(passes > 2u); /* a band's transfer is longer than one pass */
-    CHECK_EQ(app.flushing, 0u);
+    CHECK_EQ(app.bringup.fb.flushing, 0u);
     CHECK_EQ(app.bringup.fb.stat.bands, bands + 2u);
     CHECK_EQ(app.bringup.fb.stat.flushes, 3u); /* frame, page, and these rows */
     CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), 0u);
@@ -309,7 +408,7 @@ static int case_loop_idle_touches_nothing(void)
     CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
     CHECK_EQ(boot(), DEN_OK);
     (void)flush_to_idle();
-    CHECK_EQ(app.flushing, 0u);
+    CHECK_EQ(app.bringup.fb.flushing, 0u);
 
     pixels = fp_get()->pixels_written;
     transfers = fp_get()->dma_transfers;

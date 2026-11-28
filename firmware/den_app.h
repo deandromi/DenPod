@@ -82,6 +82,21 @@ typedef struct den_app_display
     den_app             *app;
 } den_app_display;
 
+/* The states this struct does not keep, because an owner already answers them:
+ *
+ *   the refusal   den_startup_poll is sticky and den_startup_outcome() reads
+ *                 DEN_START_REFUSED; a copy here would be a second answer
+ *   the outcome   den_startup_outcome(), likewise
+ *   the gap count den_gap_count()
+ *   the flush     den_fb.flushing, owned by the display service (§12.12)
+ *
+ * `panel_error` is the one failure the engine cannot report: den_startup only
+ * knows the step failed, and the reason is what the panel call returned. It is
+ * a den_err and not a narrowed copy of one (§13.7).
+ *
+ * `display_faults` counts the flush calls that refused. The host suite reads
+ * it; nothing on the device does yet, because §9.5's state log is one of the
+ * gaps and a sink that dropped the report would be worse than no sink. */
 struct den_app
 {
     den_app_panel        panel;      /* §10.8 group 0 */
@@ -90,18 +105,14 @@ struct den_app
     den_sched            sched;
     den_startup          startup;
     den_watchdog         watchdog;
-    const den_lcd_panel *panel_table; /* supplied by the board, never chosen here */
-    den_backlight       *light;       /* may be NULL: a build with no PMU */
-    uint32_t             unbuilt;     /* den_gap_count(): what this image does not run */
-    uint32_t             display_faults;
+    const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
+    den_backlight       *light;          /* may be NULL: a build with no PMU */
+    uint32_t             display_faults; /* begin/step failures; the suite reads it */
     uint8_t              booted;      /* §10.8's order finished */
-    uint8_t              refused;     /* it did not, and §10.9 says stop */
-    uint8_t              outcome;     /* DEN_START_OK, _DEGRADED or _REFUSED */
-    uint8_t              flushing;    /* a flush sequence is in flight */
-    uint8_t              panel_error; /* the den_err the panel step was given, 0 when none */
+    den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 
-/* Build the one instance. Registers exactly the steps whose modules exist:
+/* Build the one instance. Registers exactly the steps this image composes:
  * today one (the panel), with the rest named in den_gaps.c.
  *
  * A NULL `panel` is not refused here. §10.8 puts the judgement in the panel

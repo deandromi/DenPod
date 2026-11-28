@@ -2,9 +2,9 @@
  *
  * The order is den_startup's: steps added in non-decreasing group order, each
  * with §10.9's limit, groups resolved before the next one starts. This file
- * adds one step, because one step has a module: the panel. The others are in
- * den_gaps.c, which is where a reader looks to find out what "the firmware" does
- * not do yet.
+ * adds one step, because one step is composed here: the panel. The others are
+ * in den_gaps.c, which is where a reader looks to find out what "the firmware"
+ * does not do yet and which module is already landed.
  */
 #include "den_app.h"
 
@@ -23,7 +23,6 @@
  * for the display lane, reported rather than patched. */
 static void app_enter_loop(den_app *app)
 {
-    app->outcome = den_startup_outcome(&app->startup);
     app->booted = 1u;
     den_selftest_page(&app->bringup.fb, &app->bringup.report);
 }
@@ -42,7 +41,7 @@ static void app_enter_loop(den_app *app)
  * sequence needs — because that is the whole truth den_startup needs: the step
  * did not complete. The specific reason is kept in panel_error, where the report
  * can name it. It is not an inspection of the display service's code: it is the
- * den_err that call returned. */
+ * den_err that call returned, kept at its own width. */
 static den_err panel_step(den_startup_step *self, den_time_t deadline)
 {
     den_app_panel *panel = (den_app_panel *)self;
@@ -53,14 +52,14 @@ static den_err panel_step(den_startup_step *self, den_time_t deadline)
 
     if (app->panel_table == NULL)
     {
-        app->panel_error = (uint8_t)DEN_ERR_ARGUMENT;
+        app->panel_error = DEN_ERR_ARGUMENT;
         return DEN_ERR_STATE;
     }
 
     err = den_bringup_boot(&app->bringup, app->panel_table, app->light);
     if (err != DEN_OK)
     {
-        app->panel_error = (uint8_t)err;
+        app->panel_error = err;
         return DEN_ERR_STATE;
     }
     return DEN_OK;
@@ -76,7 +75,8 @@ static den_err panel_step(den_startup_step *self, den_time_t deadline)
  * next_row, so returning between bands loses nothing and a whole screen is
  * pushed over several passes instead of one long one. An idle pass — nothing
  * dirty, nothing in flight — reads the dirty mask and returns without touching
- * the controller.
+ * the controller. "In flight" is the framebuffer's own `flushing` flag: this
+ * step reads it through the owner and keeps no copy (§3.1.2).
  *
  * The deadline is not consulted here either, and the honest reason is that the
  * unit is already one step: the scheduler measures it against slice_us and
@@ -99,7 +99,7 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
         return; /* §10.8's order owns the boot; the loop begins after it */
     }
 
-    if (app->flushing == 0u)
+    if (fb->flushing == 0u)
     {
         if (den_fb_dirty_rows(fb) == 0u)
         {
@@ -111,21 +111,15 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
             app->display_faults++;
             return;
         }
-        app->flushing = 1u;
     }
 
     err = den_fb_flush_step(fb, &done);
+    (void)done; /* the framebuffer clears its own `flushing`; no copy here */
     if (err != DEN_OK)
     {
-        /* The framebuffer has already dropped its own sequence; this flag is
-         * this module's copy of the same fact and must not disagree with it. */
+        /* den_fb has already dropped the sequence it refused to advance. */
         app->display_faults++;
-        app->flushing = 0u;
         return;
-    }
-    if (done != 0u)
-    {
-        app->flushing = 0u;
     }
 }
 
@@ -141,13 +135,9 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
 
     app->panel_table = panel;
     app->light = light;
-    app->unbuilt = den_gap_count();
     app->display_faults = 0u;
     app->booted = 0u;
-    app->refused = 0u;
-    app->outcome = (uint8_t)DEN_START_RUNNING;
-    app->flushing = 0u;
-    app->panel_error = (uint8_t)DEN_OK;
+    app->panel_error = DEN_OK;
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
      * the expiry is a refusal: a panel that will not come up is the one thing
@@ -160,8 +150,9 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->panel.app = app;
 
     /* The only participant, registered first because it is the only one; when
-     * the wheel's step lands it goes ahead of this one (§11.13 reserves the
-     * slot), and den_sched.h's order rule is what makes that true. */
+     * the wheel's step is composed and registered it goes ahead of this one
+     * (§11.13 reserves the slot), and den_sched.h's order rule is what makes
+     * that true. */
     app->display.part.name = "display";
     app->display.part.slice_us = DEN_APP_DISPLAY_SLICE_US;
     app->display.part.step = display_step;
@@ -202,18 +193,12 @@ den_err den_app_poll(den_app *app)
 
     if (app->booted == 0u)
     {
-        /* Sticky, so a caller that ignores the first refusal cannot restart the
-         * sequence by calling again: §10.9's expiry is a refusal, not a retry. */
-        if (app->refused != 0u)
-        {
-            return DEN_ERR_TIMEOUT;
-        }
-
+        /* The engine's refusal is sticky: once den_startup_poll has returned
+         * DEN_ERR_TIMEOUT, every later call returns it too (§10.9's expiry is
+         * a refusal, not a retry), and this module keeps no copy of it. */
         status = den_startup_poll(&app->startup, den_time_now());
         if (status == DEN_ERR_TIMEOUT)
         {
-            app->refused = 1u;
-            app->outcome = (uint8_t)DEN_START_REFUSED;
             return DEN_ERR_TIMEOUT;
         }
         if (den_startup_finished(&app->startup) != 0)

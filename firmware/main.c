@@ -62,9 +62,13 @@ void den_main(void)
 
     /* §12.11's loop: one pass per poll, no sleep, no timer interrupt, and the
      * watchdog inside den_sched measuring each participant against the slice it
-     * declared. A refusal is answered with a reset — there is no degraded screen
-     * to show, because there is no screen; a reset is the one report this image
-     * has, and §10.5's three-start rule is how a device comes back from it. */
+     * declared. The only error this loop can see is DEN_ERR_TIMEOUT, and only
+     * while §10.8's order is still running: the engine makes a refusal sticky,
+     * so it returns that status on every pass after the failed step, and a
+     * booted image returns DEN_OK from every pass. So the reset below answers a
+     * refused boot — there is no degraded screen to show, because this image
+     * has no screen to degrade, and §10.5's three-start rule is how a device
+     * comes back from it — and it is not reached once the order has finished. */
     for (;;) {
         if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
             den_power_reset();
