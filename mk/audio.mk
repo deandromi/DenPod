@@ -39,21 +39,62 @@ AUDIO_BUILD  := build/audio
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
                 $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
+                $(AUDIO_DECODERS)/den_m4a.c \
                 $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
-                $(AUDIO_DECODERS)/den_mp3.c
+                $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_DECODERS)/den_aac.c
 AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
-                den_flac den_alac den_wav den_aiff den_mp3
+                den_flac den_alac den_m4a den_wav den_aiff den_mp3 den_aac
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
                 $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
+                $(AUDIO_DECODERS)/den_m4a.h \
                 $(AUDIO_DECODERS)/den_wav.h $(AUDIO_DECODERS)/den_aiff.h \
-                $(AUDIO_DECODERS)/den_mp3.h
+                $(AUDIO_DECODERS)/den_mp3.h $(AUDIO_DECODERS)/den_aac.h
+AAC_INTERNAL_HEADS := $(AUDIO_DECODERS)/aac/den_aac_analysis.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_bits.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_codeclib_misc.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_common.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_decoder.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_drc.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_error.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_fft.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_filtbank.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_fixed.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_1.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_10.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_11.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_2.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_3.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_4.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_5.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_6.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_7.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_8.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_9.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_hcb_sf.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_huffman.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_iq_table.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_is.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_kbd_win.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_mdct.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_mdct_lookup.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_mp4.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_ms.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_pns.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_prefix.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_pulse.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_sine_win.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_specrec.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_structs.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_syntax.h \
+                      $(AUDIO_DECODERS)/aac/den_aac_tns.h
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
                  $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
                  $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
-                 $(AUDIO_TESTS)/test_mp3.c
+                 $(AUDIO_TESTS)/test_mp3.c $(AUDIO_TESTS)/test_aac.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -131,8 +172,22 @@ $(MP3_MANIFEST): tests/host/audio/mp3_corpus.py tests/host/audio/mp3_ref.c \
 	@mkdir -p $(MP3_CORPUS)
 	python3 tests/host/audio/mp3_corpus.py $(MP3_CORPUS) $(MP3_LAME) $(MP3_FFMPEG)
 
+# The AAC corpus is also the oracle: aac_corpus.py downloads Rockbox's
+# libfaad and lib/mdct at the pinned commit (SHA-256 per file), builds them as
+# a host decoder, and every reference PCM is that binary's output. The first
+# run needs network for the pinned upstream files; after that the tree in
+# build/audio/aac_corpus/ref/ is verified and reused.
+AAC_FFMPEG ?= $(MP3_FFMPEG)
+AAC_CORPUS := $(AUDIO_BUILD)/aac_corpus
+AAC_MANIFEST := $(AAC_CORPUS)/manifest.txt
+
+$(AAC_MANIFEST): tests/host/audio/aac_corpus.py tests/host/audio/aac_ref.c \
+                 tests/host/audio/flac_corpus.py
+	@mkdir -p $(AAC_CORPUS)
+	python3 tests/host/audio/aac_corpus.py $(AAC_CORPUS) $(AFCONVERT) $(AAC_FFMPEG)
+
 audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
-            $(WAV_MANIFEST) $(AIFF_MANIFEST) $(MP3_MANIFEST)
+            $(WAV_MANIFEST) $(AIFF_MANIFEST) $(MP3_MANIFEST) $(AAC_MANIFEST)
 	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
 
 $(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
@@ -149,6 +204,7 @@ AUDIO_CROSS     := $(AUDIO_TOOLCHAIN)/arm-elf-eabi-
 AUDIO_CC        := $(AUDIO_CROSS)gcc
 AUDIO_NM        := $(AUDIO_CROSS)nm
 AUDIO_SIZE      := $(AUDIO_CROSS)size
+AUDIO_OBJCOPY   := $(AUDIO_CROSS)objcopy
 AUDIO_PINNED    := 9.5.0
 
 AUDIO_GCC_INCLUDE := $(shell $(AUDIO_CC) -print-file-name=include)
@@ -196,6 +252,18 @@ audio-checks: $(AUDIO_OBJS)
 	      "den_mp3_feed den_mp3_finish den_mp3_init den_mp3_pull " || \
 	  { echo "audio: den_mp3.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o; exit 1; }
+	@echo "audio: the m4a walk exports only its three verbs"
+	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o | \
+	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
+	      "den_m4a_feed den_m4a_finish den_m4a_init " || \
+	  { echo "audio: den_m4a.o exports something that is not its contract:"; \
+	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o; exit 1; }
+	@echo "audio: the AAC decoder exports only its four verbs"
+	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_aac.o | \
+	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
+	      "den_aac_feed den_aac_finish den_aac_init den_aac_pull " || \
+	  { echo "audio: den_aac.o exports something that is not its contract:"; \
+	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_aac.o; exit 1; }
 	@echo "audio: pinned compiler identity"
 	@$(AUDIO_CC) --version | sed -n 1p | grep -q '$(AUDIO_PINNED)' || \
 	  { echo "audio: compiler is not pinned $(AUDIO_PINNED) (§13.11)"; exit 1; }
@@ -223,6 +291,10 @@ $(AUDIO_BUILD)/obj/den_alac.o: $(AUDIO_DECODERS)/den_alac.c $(AUDIO_HEADS)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 
+$(AUDIO_BUILD)/obj/den_m4a.o: $(AUDIO_DECODERS)/den_m4a.c $(AUDIO_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
 $(AUDIO_BUILD)/obj/den_wav.o: $(AUDIO_DECODERS)/den_wav.c $(AUDIO_HEADS)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
@@ -234,6 +306,16 @@ $(AUDIO_BUILD)/obj/den_aiff.o: $(AUDIO_DECODERS)/den_aiff.c $(AUDIO_HEADS)
 $(AUDIO_BUILD)/obj/den_mp3.o: $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_HEADS)
 	@mkdir -p $(AUDIO_BUILD)/obj
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+
+# The carried FAAD lives in one translation unit. objcopy makes every
+# upstream symbol local, so the object exports the four verbs and nothing
+# else; the host build still sees the same code, and the oracle proves it.
+$(AUDIO_BUILD)/obj/den_aac.o: $(AUDIO_DECODERS)/den_aac.c $(AUDIO_HEADS) $(AAC_INTERNAL_HEADS)
+	@mkdir -p $(AUDIO_BUILD)/obj
+	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
+	$(AUDIO_OBJCOPY) --keep-global-symbol=den_aac_init \
+	  --keep-global-symbol=den_aac_feed --keep-global-symbol=den_aac_finish \
+	  --keep-global-symbol=den_aac_pull $@
 
 audio-size: $(AUDIO_OBJS)
 	$(AUDIO_SIZE) $(AUDIO_OBJS)

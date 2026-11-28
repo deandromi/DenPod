@@ -1,0 +1,54 @@
+#ifndef DEN_AAC_PREFIX_H
+#define DEN_AAC_PREFIX_H
+
+/* Every upstream cross-file symbol carries the den_ prefix in this tree. */
+#define AudioSpecificConfig2 den_aac_lib_AudioSpecificConfig2
+#define GASpecificConfig den_aac_lib_GASpecificConfig
+#define NeAACDecDecode den_aac_lib_NeAACDecDecode
+#define NeAACDecGetCurrentConfiguration den_aac_lib_NeAACDecGetCurrentConfiguration
+#define NeAACDecGetErrorMessage den_aac_lib_NeAACDecGetErrorMessage
+#define NeAACDecInit den_aac_lib_NeAACDecInit
+#define NeAACDecInit2 den_aac_lib_NeAACDecInit2
+#define NeAACDecOpen den_aac_lib_NeAACDecOpen
+#define NeAACDecPostSeekReset den_aac_lib_NeAACDecPostSeekReset
+#define NeAACDecSetConfiguration den_aac_lib_NeAACDecSetConfiguration
+#define adts_frame den_aac_lib_adts_frame
+#define can_decode_ot den_aac_lib_can_decode_ot
+#define drc_decode den_aac_lib_drc_decode
+#define drc_init den_aac_lib_drc_init
+#define err_msg den_aac_lib_err_msg
+#define faad_byte_align den_aac_lib_faad_byte_align
+#define faad_endbits den_aac_lib_faad_endbits
+#define faad_get_processed_bits den_aac_lib_faad_get_processed_bits
+#define faad_initbits den_aac_lib_faad_initbits
+#define ff_fft_calc_c den_aac_lib_ff_fft_calc_c
+#define ff_imdct_calc den_aac_lib_ff_imdct_calc
+#define ff_imdct_half den_aac_lib_ff_imdct_half
+#define get_adif_header den_aac_lib_get_adif_header
+#define get_sample_rate den_aac_lib_get_sample_rate
+#define get_sr_index den_aac_lib_get_sr_index
+#define huffman_scale_factor den_aac_lib_huffman_scale_factor
+#define huffman_spectral_data den_aac_lib_huffman_spectral_data
+#define ifilter_bank den_aac_lib_ifilter_bank
+#define is_decode den_aac_lib_is_decode
+#define log2_fix den_aac_lib_log2_fix
+#define log2_int den_aac_lib_log2_int
+#define max_pred_sfb den_aac_lib_max_pred_sfb
+#define max_tns_sfb den_aac_lib_max_tns_sfb
+#define ms_decode den_aac_lib_ms_decode
+#define output_to_PCM den_aac_lib_output_to_PCM
+#define pns_decode den_aac_lib_pns_decode
+#define pow2_fix den_aac_lib_pow2_fix
+#define pow2_int den_aac_lib_pow2_int
+#define pulse_decode den_aac_lib_pulse_decode
+#define random_int den_aac_lib_random_int
+#define raw_data_block den_aac_lib_raw_data_block
+#define reconstruct_channel_pair den_aac_lib_reconstruct_channel_pair
+#define reconstruct_single_channel den_aac_lib_reconstruct_single_channel
+#define revtab den_aac_lib_revtab
+#define sincos_lookup0 den_aac_lib_sincos_lookup0
+#define sincos_lookup1 den_aac_lib_sincos_lookup1
+#define tns_decode_frame den_aac_lib_tns_decode_frame
+#define window_grouping_info den_aac_lib_window_grouping_info
+
+#endif
