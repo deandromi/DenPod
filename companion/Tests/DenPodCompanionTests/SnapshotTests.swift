@@ -99,7 +99,7 @@ final class SnapshotTests: XCTestCase {
         let failedRemoval = item(1, path: "Music/a.flac", action: .remove, bytes: 0)
 
         let snapshot = report([
-            (failedCopy, .failed(.notPrepared)),
+            (failedCopy, .failed(.notPrepared(reason: nil))),
             (failedRemoval, .failed(.io(reason: "the disk said no"))),
         ]).deviceSnapshot(keeping: kept, freeBytes: 5_000)
 

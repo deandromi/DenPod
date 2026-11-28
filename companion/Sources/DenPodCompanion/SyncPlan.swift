@@ -19,8 +19,12 @@ public enum Action: Equatable, Sendable {
     /// (§7.7, §11.5, §11.6).
     case reduce(rate: UInt32?, depth: UInt16?)
 
-    /// Send it in a container the device decodes (§11.3).
-    case convert(to: AudioFormat)
+    /// Send it in a container the device decodes (§11.3). The plan names the line,
+    /// not the target: §7.7's rule makes the target follow the source's
+    /// losslessness, and `TranscodePolicy` is where that decision lives. A blanket
+    /// "convert everything to AAC 320" switch, when it lands, is a planner input
+    /// and not a field on a line.
+    case convert
 
     /// The device already has this content under another name. No transfer: the
     /// file is moved, and §7.7's "a renamed file is not a new transfer" is kept.

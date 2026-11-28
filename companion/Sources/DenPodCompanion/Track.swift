@@ -54,7 +54,7 @@ public struct Track: Hashable, Sendable {
             // A container with no decoder is re-encoded to the format §7.7 would
             // pick; the choice of target is the transcoder's, not this module's,
             // so the value here says only "a different container".
-            return .convert(to: .alac)
+            return .convert
         }
         let rate: UInt32? = sampleRate > DeviceLimits.highestPlayableHz
             ? DeviceLimits.highestPlayableHz : nil

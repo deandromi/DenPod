@@ -122,7 +122,7 @@ final class CountTests: XCTestCase {
                          kind: .audiobooks)
         let plan = SyncPlanner.plan(library: [book],
                                     device: DeviceSnapshot(entries: [], freeBytes: 0))
-        XCTAssertEqual(plan.items.map(\.action), [.convert(to: .alac)])
+        XCTAssertEqual(plan.items.map(\.action), [.convert])
         XCTAssertEqual(plan.pendingCount, 1)
         XCTAssertEqual(plan.pendingByKind.map(\.kind), [.audiobooks])
         XCTAssertEqual(plan.pendingByKind.map(\.count), [1])

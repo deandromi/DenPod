@@ -326,6 +326,66 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(second.items.map(\.path), ["Music/a.flac"])
     }
 
+    // MARK: - a rename the volume would fold onto a path the plan holds
+
+    /// The same fold, on the other line. Every transfer runs before every rename,
+    /// so by the time the rename moves, the copy's file is at its destination; a
+    /// rename whose destination folds onto that path fails as
+    /// `destinationOccupied` — and fails again on every plan, because the copy is
+    /// still there. The earlier line keeps the path and the rename is refused by
+    /// name.
+    func testARenameOntoACaseVariantOfACopysDestinationIsRefused() {
+        let library = [track(1, path: "Music/New/track.flac"),
+                       track(2, path: "Music/new/track.flac", bytes: 2_000)]
+        let device = snapshot([entry(1, path: "Music/old/track.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .renameOntoHeldPath(heldPath: "Music/new/track.flac",
+                                path: "Music/New/track.flac"),
+        ])
+        XCTAssertEqual(plan.items.map(\.action), [.copy])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/new/track.flac"])
+        XCTAssertEqual(plan.pendingCount, 1)
+        XCTAssertEqual(plan.requiredBytes, 2_000)
+    }
+
+    /// The fold is symmetric, and so is the refusal: whichever spelling the copy
+    /// writes, the rename asking for the other one is the line that gives way.
+    func testTheRenameGivesWayInEitherSpelling() {
+        let library = [track(1, path: "Music/new/track.flac"),
+                       track(2, path: "Music/New/track.flac", bytes: 2_000)]
+        let device = snapshot([entry(1, path: "Music/old/track.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .renameOntoHeldPath(heldPath: "Music/New/track.flac",
+                                path: "Music/new/track.flac"),
+        ])
+        XCTAssertEqual(plan.items.map(\.action), [.copy])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/New/track.flac"])
+    }
+
+    /// The collision does not have to be a fold: a copy written exactly where the
+    /// rename is going is the same occupied destination. The rule is about the
+    /// path the plan holds, not about the two spellings differing.
+    func testARenameOntoACopysExactDestinationIsRefused() {
+        let library = [track(1, path: "Music/new/track.flac"),
+                       track(2, path: "Music/new/track.flac", bytes: 2_000)]
+        let device = snapshot([entry(1, path: "Music/old/track.flac", bytes: 3_000)])
+
+        let plan = SyncPlanner.plan(library: library, device: device)
+
+        XCTAssertEqual(plan.refusals, [
+            .renameOntoHeldPath(heldPath: "Music/new/track.flac",
+                                path: "Music/new/track.flac"),
+        ])
+        XCTAssertEqual(plan.items.map(\.action), [.copy])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/new/track.flac"])
+    }
+
     func testTrackTheLibraryLostIsRemovedAndGivesItsSpaceBack() {
         let device = snapshot([entry(7, path: "Music/old.flac", bytes: 5_000)],
                               free: 100)
@@ -370,7 +430,7 @@ final class PlannerTests: XCTestCase {
             XCTAssertFalse(format.deviceDecodable, format.name)
         }
         XCTAssertEqual(track(1, path: "Music/a.opus", format: .opus).transformation,
-                       .convert(to: .alac))
+                       .convert)
     }
 
     /// §11.5: "Everything above 48 kHz is converted to 48 kHz by the companion."
@@ -408,6 +468,25 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(plan.fit, .unknown(spareBytes: 1_000_000, unknownSizes: 1))
     }
 
+    /// A known overflow is a fact even when another line's size is unknown: the
+    /// bytes the plan can count already exceed the volume, so the excess it can
+    /// prove is the answer, and `.unknown` is not. The order is load-bearing —
+    /// `SyncExecutor` refuses only `.exceeds`, so `.unknown` here would let it
+    /// start a plan whose known part does not fit and discover the shortfall
+    /// halfway through, which is the one thing §7.7 says a sync never does.
+    func testAKnownOverflowIsAnExcessEvenWithAnUnknownSize() {
+        let library = [track(1, path: "Music/a.flac", bytes: 200),
+                       track(2, path: "Music/b.flac", bytes: 90_000_000,
+                             rate: 192_000, depth: 24)]
+        let plan = SyncPlanner.plan(library: library,
+                                    device: snapshot([], free: 100))
+
+        XCTAssertEqual(plan.requiredBytes, 200)
+        XCTAssertEqual(plan.unknownSizes, 1)
+        XCTAssertEqual(plan.fit, .exceeds(bytes: 100))
+        XCTAssertFalse(plan.fit.doesFit)
+    }
+
     func testReductionWithAKnownSizeCountsIt() {
         let library = [track(1, path: "Music/a.flac", bytes: 90_000_000,
                              rate: 192_000, depth: 24)]
@@ -435,7 +514,7 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(plan.items.map(\.action), [
             .copy,
             .reduce(rate: 48_000, depth: 16),
-            .convert(to: .alac),
+            .convert,
         ])
         XCTAssertEqual(plan.items.map(\.path), [
             "Music/plain.flac", "Music/deep.flac", "Music/opus.opus",

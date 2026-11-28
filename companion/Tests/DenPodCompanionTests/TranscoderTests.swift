@@ -15,14 +15,14 @@
 //     decode" proof, run on the `.reduce` path because no lossless format on
 //     §11.3's refused list is decodable by CoreAudio (reported as an open
 //     question);
-//   * the policy's targets are §7.7's rule and not the plan's placeholder: the
-//     plan says `.convert(to: .alac)` for every refused format, and a lossy source
-//     still comes out AAC-LC;
-//   * the seam is `SyncUploadSource`: a `.convert` line with a prepared artefact
-//     executes and is held to the artefact's own hash; one without stays
-//     `.notPrepared`; a failed conversion is a reported failure and the plan's
-//     other lines still run;
-//   * the workspace is temporary, so a batch can be discarded (§7.4's "no
+//   * the policy's targets are §7.7's rule and not the plan's: the plan says
+//     `.convert` for every refused format, and a lossy source still comes out
+//     AAC-LC;
+//   * the seam is `SyncUploadSource`, asked per line: a `.convert` line with a
+//     prepared artefact executes and is held to the artefact's own hash; a line
+//     the producer refuses carries its sentence into `SyncReport`, the one failure
+//     list; the plan's other lines still run;
+//   * the workspace is temporary, so a transcoder can be discarded (§7.4's "no
 //     unbounded cache").
 //
 // The fixtures need `ffmpeg` on PATH (for the Vorbis, Opus, WMA, FLAC, ALAC, WAV
@@ -39,7 +39,6 @@ final class TranscoderTests: XCTestCase {
     private var volume: URL!
     private var library: URL!
     private var workspace: URL!
-    private var transcoder: SyncTranscoder!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -53,7 +52,6 @@ final class TranscoderTests: XCTestCase {
             try FileManager.default.createDirectory(at: directory,
                                                     withIntermediateDirectories: true)
         }
-        transcoder = SyncTranscoder(workspace: workspace)
     }
 
     override func tearDownWithError() throws {
@@ -235,7 +233,7 @@ final class TranscoderTests: XCTestCase {
         return url
     }
 
-    // MARK: - the library
+    // MARK: - the library and the seam
 
     private func track(_ file: URL, devicePath: String, format: AudioFormat,
                        rate: UInt32, depth: UInt16) throws -> Track
@@ -252,27 +250,66 @@ final class TranscoderTests: XCTestCase {
                          device: DeviceSnapshot(entries: [], freeBytes: 1_000_000_000))
     }
 
+    /// The producer the app composes with: the scan's file for each content hash.
+    private func producer(_ sources: [ContentHash: TranscodeSource])
+        -> SyncTranscoder
+    {
+        SyncTranscoder(workspace: workspace, library: sources)
+    }
+
+    /// The one answer this test is about. A refusal fails the test with its own
+    /// sentence rather than unwrapping into a crash.
+    private func upload(from source: any SyncUploadSource,
+                        for item: PlanItem) throws -> SyncUpload {
+        let preparation = source.preparation(for: item)
+        guard case let .prepared(upload) = preparation else {
+            throw NSError(domain: "TranscoderTests", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "no artefact for \(item.path): \(preparation)"])
+        }
+        return upload
+    }
+
+    /// A source that answers with an artefact already produced. It is keyed by the
+    /// plan's path — the line — so a test can inspect the bytes and then execute
+    /// them without asking the engine a second time.
+    private struct LineUploads: SyncUploadSource {
+        let byPath: [String: SyncUpload]
+
+        func preparation(for item: PlanItem) -> SyncPreparation {
+            guard let upload = byPath[item.path] else { return .absent }
+            return .prepared(upload)
+        }
+    }
+
+    private func volumeFile(_ path: String) -> URL {
+        volume.appendingPathComponent(path)
+    }
+
+    private func volumeIsEmpty() throws -> Bool {
+        try FileManager.default.contentsOfDirectory(
+            at: volume, includingPropertiesForKeys: nil).isEmpty
+    }
+
     // MARK: - lossy refused formats become AAC-LC
 
     /// §7.7: conversion happens for files the device cannot play. §11.3 refuses
     /// Opus; §11.16's ceiling is 48 kHz, which Opus already uses, so the artefact
-    /// is AAC-LC at 48 kHz — and the plan's `.convert(to: .alac)` placeholder did
-    /// not decide it.
+    /// is AAC-LC at 48 kHz — and the plan, which names only `.convert`, did not
+    /// decide it.
     func testOpusBecomesAACLCAtItsOwnRate() throws {
         let source = try makeOpus(rate: 48_000)
         let track = try track(source, devicePath: "Music/tone.m4a",
                               format: .opus, rate: 48_000, depth: 16)
         let plan = plan([track])
 
-        XCTAssertEqual(plan.items.map(\.action), [.convert(to: .alac)],
-                       "the planner still marks the target as a placeholder")
+        XCTAssertEqual(plan.items.map(\.action), [.convert],
+                       "the line names the work, not the target")
 
-        let batch = transcoder.produce(plan, from: [
+        let producer = producer([
             track.contentHash: TranscodeSource(file: source, track: track),
         ])
-        XCTAssertEqual(batch.failures, [])
-
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        let upload = try upload(from: producer, for: plan.items[0])
         let artefact = try probe(upload.file)
         XCTAssertEqual(artefact.codec, "aac")
         XCTAssertEqual(artefact.profile, "LC")
@@ -286,12 +323,15 @@ final class TranscoderTests: XCTestCase {
             atPath: upload.file.deletingLastPathComponent().path)
         XCTAssertEqual(files, [upload.file.lastPathComponent])
 
-        let report = SyncExecutor(volume: volume, uploads: batch.uploads).execute(plan)
+        let report = SyncExecutor(
+            volume: volume,
+            uploads: LineUploads(byPath: [plan.items[0].path: upload]))
+            .execute(plan)
         XCTAssertTrue(report.isComplete)
         XCTAssertEqual(report.entries.map(\.result),
                        [.copied(bytes: UInt64(try Data(contentsOf: upload.file).count))])
-        XCTAssertEqual(try ContentHash.of(
-            fileAt: volume.appendingPathComponent("Music/tone.m4a")), upload.hash)
+        XCTAssertEqual(try ContentHash.of(fileAt: volumeFile("Music/tone.m4a")),
+                       upload.hash)
         XCTAssertEqual(report.placed.first?.sourceHash, track.contentHash)
     }
 
@@ -303,10 +343,9 @@ final class TranscoderTests: XCTestCase {
                               format: .vorbis, rate: 44_100, depth: 16)
         let plan = plan([track])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "aac")
@@ -329,10 +368,9 @@ final class TranscoderTests: XCTestCase {
                               format: .heAAC, rate: 44_100, depth: 16)
         let plan = plan([track])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "aac")
@@ -356,10 +394,9 @@ final class TranscoderTests: XCTestCase {
         let plan = plan([track])
         XCTAssertEqual(plan.items.map(\.action), [.reduce(rate: nil, depth: 16)])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "flac", "lossless in, lossless out")
@@ -383,10 +420,9 @@ final class TranscoderTests: XCTestCase {
         let plan = plan([track])
         XCTAssertEqual(plan.items.map(\.action), [.reduce(rate: 48_000, depth: 16)])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "flac")
@@ -409,10 +445,9 @@ final class TranscoderTests: XCTestCase {
         let plan = plan([track])
         XCTAssertEqual(plan.items.map(\.action), [.reduce(rate: 48_000, depth: 16)])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "alac")
@@ -435,10 +470,9 @@ final class TranscoderTests: XCTestCase {
         let plan = plan([track])
         XCTAssertEqual(plan.items.map(\.action), [.reduce(rate: 48_000, depth: 16)])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "pcm_s16le")
@@ -453,10 +487,9 @@ final class TranscoderTests: XCTestCase {
         let plan = plan([track])
         XCTAssertEqual(plan.items.map(\.action), [.reduce(rate: 48_000, depth: 16)])
 
-        let batch = transcoder.produce(plan, from: [
+        let upload = try upload(from: producer([
             track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        ]), for: plan.items[0])
         let artefact = try probe(upload.file)
 
         XCTAssertEqual(artefact.codec, "pcm_s16be")
@@ -466,16 +499,16 @@ final class TranscoderTests: XCTestCase {
 
     // MARK: - the policy is the document's, not the plan's
 
-    /// §7.7 draws one line: lossless stays lossless, lossy does not. The plan's
-    /// `.convert(to:)` payload is the planner's placeholder, so the policy decides
-    /// from the source's own format. APE and DSD are the two refused formats that
-    /// preserve their samples; everything else becomes AAC-LC.
+    /// §7.7 draws one line: lossless stays lossless, lossy does not. The plan says
+    /// only `.convert`, so the policy decides from the source's own format. APE and
+    /// DSD are the two refused formats that preserve their samples; everything else
+    /// becomes AAC-LC.
     ///
     /// WMA is reported as an open question: the container cannot say whether the
     /// file inside is lossy or lossless, and this picks the common case.
     func testTheTargetFollowsTheSourcesLosslessness() throws {
         let hash = ContentHash(String(repeating: "a", count: 64))!
-        let item = PlanItem(action: .convert(to: .alac), sourceHash: hash,
+        let item = PlanItem(action: .convert, sourceHash: hash,
                             path: "Music/tone.m4a", bytes: nil)
 
         func target(_ format: AudioFormat, rate: UInt32, depth: UInt16)
@@ -523,11 +556,116 @@ final class TranscoderTests: XCTestCase {
 
     // MARK: - the seam
 
-    /// `SyncUploadSource` is where the plan meets the artefact. One conversion line
-    /// has an artefact and executes; the other has no source and the executor says
-    /// `.notPrepared`, because from its side no artefact exists. The plan's other
-    /// lines are not held hostage (§7.7).
-    func testAPreparedConversionExecutesAndAnUnpreparedOneStaysNotPrepared() throws {
+    /// §7.7's failure list is one list. The producer's own sentence is the reason a
+    /// line could not be written, so it must arrive in `SyncReport`: a report that
+    /// says only `.notPrepared` makes the app keep a second list keyed by content
+    /// and join the two, which is the split this seam ends.
+    func testAProducersRefusalReachesTheReportWithItsReason() throws {
+        let source = try makeOpus(rate: 48_000)
+        let track = try track(source, devicePath: "Music/tone.m4a",
+                              format: .opus, rate: 48_000, depth: 16)
+        let plan = plan([track])
+
+        try Data("changed after the scan".utf8).write(to: source)
+
+        let report = SyncExecutor(
+            volume: volume,
+            uploads: producer([
+                track.contentHash: TranscodeSource(file: source, track: track),
+            ])).execute(plan)
+
+        guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
+            return XCTFail("the line must be reported as not prepared: "
+                + "\(report.entries[0].result)")
+        }
+        XCTAssertNotNil(reason, "the producer's refusal must reach the report")
+        XCTAssertTrue(reason?.contains("is not the content the plan named") == true,
+                      reason ?? "no reason")
+        XCTAssertEqual(report.failures.count, 1)
+        XCTAssertTrue(try volumeIsEmpty())
+    }
+
+    /// The silent tie-break this seam removes: one content hash, one `.copy` line
+    /// and one `.convert` line. The copy is the app's file and the artefact is the
+    /// other line's; a hash-keyed merge cannot tell them apart and lets the
+    /// produced bytes win the copy's path.
+    func testACopyLineWritesTheAppsFileAndNotTheProducersArtefact() throws {
+        let source = try makeOpus(rate: 48_000)
+        let track = try track(source, devicePath: "Music/copy.opus",
+                              format: .opus, rate: 48_000, depth: 16)
+        let copyItem = PlanItem(action: .copy, sourceHash: track.contentHash,
+                                path: "Music/copy.opus", bytes: track.bytes)
+        let convertItem = PlanItem(action: .convert,
+                                   sourceHash: track.contentHash,
+                                   path: "Music/converted.m4a", bytes: nil)
+        let plan = SyncPlan(items: [copyItem, convertItem],
+                            requiredBytes: track.bytes, freedBytes: 0,
+                            unknownSizes: 1, freeBytes: 1_000_000)
+
+        let producer = producer([
+            track.contentHash: TranscodeSource(file: source, track: track),
+        ])
+        let copies = PreparedUploads([
+            track.contentHash: SyncUpload(file: source, hash: track.contentHash),
+        ])
+        let uploads = ComposedUploads(copies: copies, rewrites: producer)
+
+        // The producer knows its side: a copy is not its work. Which side answers
+        // the rewrite is `ComposedUploads`' decision, not a lookup in the map.
+        XCTAssertEqual(producer.preparation(for: copyItem), .absent,
+                       "the producer does not answer for a copy")
+
+        let report = SyncExecutor(volume: volume, uploads: uploads).execute(plan)
+
+        XCTAssertEqual(report.entries.map(\.succeeded), [true, true])
+        XCTAssertEqual(try Data(contentsOf: volumeFile(copyItem.path)),
+                       try Data(contentsOf: source),
+                       "a copy is the app's file; the artefact belongs to the other line")
+        XCTAssertNotEqual(try Data(contentsOf: volumeFile(convertItem.path)),
+                          try Data(contentsOf: source),
+                          "the conversion is the producer's artefact")
+    }
+
+    /// The producer answers per line, not per content hash: two lines that name
+    /// the same content each get their own artefact, so a line's failure or its
+    /// path cannot be decided by whichever line was asked first.
+    func testTwoRewriteLinesOfOneContentGetTwoArtefacts() throws {
+        let source = try makeOpus(rate: 48_000)
+        let track = try track(source, devicePath: "Music/one.m4a",
+                              format: .opus, rate: 48_000, depth: 16)
+        let one = PlanItem(action: .convert,
+                           sourceHash: track.contentHash,
+                           path: "Music/one.m4a", bytes: nil)
+        let two = PlanItem(action: .convert,
+                           sourceHash: track.contentHash,
+                           path: "Music/two.m4a", bytes: nil)
+
+        let producer = producer([
+            track.contentHash: TranscodeSource(file: source, track: track),
+        ])
+        let first = try upload(from: producer, for: one)
+        let second = try upload(from: producer, for: two)
+
+        XCTAssertNotEqual(first.file, second.file,
+                          "a line names its own artefact; content is not the key")
+    }
+
+    /// A target the engine cannot encode has no extension to invent. "m4a" for a
+    /// Vorbis target is a name for a file the next stage refuses to write, and a
+    /// temporary artefact that lies about itself is the one thing
+    /// `TranscodeTarget.fileExtension` exists to prevent.
+    func testATargetWithNoEncoderRefusesRatherThanInventingAnExtension() {
+        let target = TranscodeTarget(format: .vorbis, sampleRate: 44_100,
+                                     bitDepth: 16)
+        XCTAssertNil(target.fileExtension,
+                     "m4a is not a name for a container the engine cannot write")
+    }
+
+    /// One conversion line has a source and executes; the other has none in the
+    /// scan's map, and the producer refuses it by name. The plan's other lines are
+    /// not held hostage (§7.7), and the refusal arrives in the report rather than
+    /// in a second list.
+    func testAPreparedConversionExecutesAndAnUnpreparedOneIsRefused() throws {
         let preparedSource = try makeOpus(rate: 48_000)
         let prepared = try track(preparedSource, devicePath: "Music/prepared.m4a",
                                  format: .opus, rate: 48_000, depth: 16)
@@ -538,29 +676,28 @@ final class TranscoderTests: XCTestCase {
         let plan = plan([prepared, unprepared])
         XCTAssertEqual(plan.items.count, 2)
 
-        let batch = transcoder.produce(plan, from: [
-            prepared.contentHash: TranscodeSource(file: preparedSource,
-                                                  track: prepared),
-        ])
-        XCTAssertNotNil(batch.uploads.upload(for: plan.items[0]))
-        XCTAssertNil(batch.uploads.upload(for: plan.items[1]))
-        XCTAssertEqual(batch.failures.map(\.item), [plan.items[1]])
-        XCTAssertFalse(batch.failures[0].reason.isEmpty)
-
-        let report = SyncExecutor(volume: volume, uploads: batch.uploads)
-            .execute(plan)
+        let report = SyncExecutor(
+            volume: volume,
+            uploads: producer([
+                prepared.contentHash: TranscodeSource(file: preparedSource,
+                                                      track: prepared),
+            ])).execute(plan)
 
         XCTAssertFalse(report.isComplete)
         XCTAssertEqual(report.entries.map(\.result).count, 2)
         guard case .copied = report.entries[0].result else {
             return XCTFail("the prepared line must execute: \(report.entries[0].result)")
         }
-        XCTAssertEqual(report.entries[1].result, .failed(.notPrepared))
+        guard case let .failed(.notPrepared(reason)) = report.entries[1].result else {
+            return XCTFail("the unprepared line must be refused: "
+                + "\(report.entries[1].result)")
+        }
+        XCTAssertEqual(reason, "no Mac file was supplied for Music/unprepared.m4a")
         XCTAssertEqual(report.placed.map(\.sourceHash), [prepared.contentHash])
         XCTAssertTrue(FileManager.default.fileExists(
-            atPath: volume.appendingPathComponent("Music/prepared.m4a").path))
+            atPath: volumeFile("Music/prepared.m4a").path))
         XCTAssertFalse(FileManager.default.fileExists(
-            atPath: volume.appendingPathComponent("Music/unprepared.m4a").path))
+            atPath: volumeFile("Music/unprepared.m4a").path))
     }
 
     /// A failing conversion is reported with the engine's own sentence, and the
@@ -576,31 +713,30 @@ final class TranscoderTests: XCTestCase {
                              format: .opus, rate: 48_000, depth: 16)
         let plan = plan([wma, opus])
 
-        let batch = transcoder.produce(plan, from: [
-            wma.contentHash: TranscodeSource(file: wmaSource, track: wma),
-            opus.contentHash: TranscodeSource(file: opusSource, track: opus),
-        ])
+        let report = SyncExecutor(
+            volume: volume,
+            uploads: producer([
+                wma.contentHash: TranscodeSource(file: wmaSource, track: wma),
+                opus.contentHash: TranscodeSource(file: opusSource, track: opus),
+            ])).execute(plan)
 
-        XCTAssertEqual(batch.failures.map(\.item), [plan.items[0]])
-        XCTAssertFalse(batch.failures[0].reason.isEmpty,
+        XCTAssertEqual(report.entries.count, 2)
+        guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
+            return XCTFail("the WMA line must fail: \(report.entries[0].result)")
+        }
+        XCTAssertFalse(reason?.isEmpty ?? true,
                        "the engine's reason is the failure list's sentence")
-        XCTAssertNotNil(batch.uploads.upload(for: plan.items[1]))
+        guard case .copied = report.entries[1].result else {
+            return XCTFail("the playable conversion must still run")
+        }
+        XCTAssertEqual(report.failures.count, 1)
+        XCTAssertEqual(report.placed.map(\.sourceHash), [opus.contentHash])
 
         // The failed conversion's directory is gone; only the good artefact's
         // remains, so a broken line cannot leave a half file for a later sync.
         let directories = try FileManager.default.contentsOfDirectory(
             atPath: workspace.path)
         XCTAssertEqual(directories.count, 1)
-
-        let report = SyncExecutor(volume: volume, uploads: batch.uploads)
-            .execute(plan)
-        XCTAssertEqual(report.entries.map(\.result).first,
-                       .failed(.notPrepared))
-        guard case .copied = report.entries[1].result else {
-            return XCTFail("the playable conversion must still run")
-        }
-        XCTAssertEqual(report.failures.count, 1)
-        XCTAssertEqual(report.placed.map(\.sourceHash), [opus.contentHash])
     }
 
     /// A source the caller cannot point at is a failure with a reason, not a crash
@@ -610,18 +746,19 @@ final class TranscoderTests: XCTestCase {
         let track = try track(source, devicePath: "Music/tone.m4a",
                               format: .opus, rate: 48_000, depth: 16)
         let plan = plan([track])
-        try FileManager.default.removeItem(at: source)
-
-        let batch = transcoder.produce(plan, from: [
+        let producer = producer([
             track.contentHash: TranscodeSource(file: source, track: track),
         ])
-        XCTAssertEqual(batch.failures.map(\.item), plan.items)
-        XCTAssertFalse(batch.failures[0].reason.isEmpty)
-        XCTAssertNil(batch.uploads.upload(for: plan.items[0]))
+        try FileManager.default.removeItem(at: source)
 
-        let report = SyncExecutor(volume: volume, uploads: batch.uploads)
-            .execute(plan)
-        XCTAssertEqual(report.entries.map(\.result), [.failed(.notPrepared)])
+        let report = SyncExecutor(volume: volume, uploads: producer).execute(plan)
+
+        guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
+            return XCTFail("the line must be reported as not prepared: "
+                + "\(report.entries[0].result)")
+        }
+        XCTAssertFalse(reason?.isEmpty ?? true)
+        XCTAssertTrue(try volumeIsEmpty())
     }
 
     /// The plan names content (§7.3), so a Mac file that changed after the scan is
@@ -636,27 +773,27 @@ final class TranscoderTests: XCTestCase {
 
         try Data("changed after the scan".utf8).write(to: source)
 
-        let batch = transcoder.produce(plan, from: [
-            track.contentHash: TranscodeSource(file: source, track: track),
-        ])
-        XCTAssertEqual(batch.failures.map(\.item), plan.items)
-        XCTAssertTrue(batch.failures[0].reason.contains("is not the content the plan named"),
-                      batch.failures[0].reason)
-        XCTAssertNil(batch.uploads.upload(for: plan.items[0]))
+        let report = SyncExecutor(
+            volume: volume,
+            uploads: producer([
+                track.contentHash: TranscodeSource(file: source, track: track),
+            ])).execute(plan)
 
-        let report = SyncExecutor(volume: volume, uploads: batch.uploads)
-            .execute(plan)
-        XCTAssertEqual(report.entries.map(\.result), [.failed(.notPrepared)])
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: volume.appendingPathComponent("Music/tone.m4a").path))
+        guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
+            return XCTFail("the line must be reported as not prepared: "
+                + "\(report.entries[0].result)")
+        }
+        XCTAssertTrue(reason?.contains("is not the content the plan named") == true,
+                      reason ?? "no reason")
+        XCTAssertTrue(try volumeIsEmpty())
     }
 
-    // MARK: - copies and artefacts are one map
+    // MARK: - copies and artefacts, composed by line
 
     /// §7.7: playable files go first. The producer's work is the rewriting lines;
-    /// a copy is the app's own file. `PreparedUploads.merging` puts the two maps
-    /// together and the executor does not care which side an upload came from.
-    func testTheProducerLeavesCopyLinesToTheApp() throws {
+    /// a copy is the app's own file. `ComposedUploads` gives each line to its owner
+    /// and asks neither side for the other's line.
+    func testTheAppComposesCopiesAndArtefactsByLine() throws {
         let copySource = try makeFLAC(rate: 44_100, depth: 16)
         let copy = try track(copySource, devicePath: "Music/copy.flac",
                              format: .flac, rate: 44_100, depth: 16)
@@ -664,27 +801,22 @@ final class TranscoderTests: XCTestCase {
         let opus = try track(opusSource, devicePath: "Music/converted.m4a",
                              format: .opus, rate: 48_000, depth: 16)
         let plan = plan([copy, opus])
-        XCTAssertEqual(plan.items.map(\.action), [
-            .copy,
-            .convert(to: .alac),
-        ])
+        XCTAssertEqual(plan.items.map(\.action), [.copy, .convert])
 
-        let batch = transcoder.produce(plan, from: [
+        let producer = producer([
             opus.contentHash: TranscodeSource(file: opusSource, track: opus),
         ])
-        XCTAssertNil(batch.uploads.upload(for: plan.items[0]),
-                     "a copy is not the producer's work")
-        XCTAssertNotNil(batch.uploads.upload(for: plan.items[1]))
-
         let copies = PreparedUploads([
-            copy.contentHash: SyncUpload(file: copySource,
-                                         hash: copy.contentHash),
+            copy.contentHash: SyncUpload(file: copySource, hash: copy.contentHash),
         ])
-        let uploads = copies.merging(batch.uploads)
+        let uploads = ComposedUploads(copies: copies, rewrites: producer)
 
         let report = SyncExecutor(volume: volume, uploads: uploads).execute(plan)
+
         XCTAssertTrue(report.isComplete)
         XCTAssertEqual(report.entries.count, 2)
+        XCTAssertEqual(try Data(contentsOf: volumeFile(copy.path)),
+                       try Data(contentsOf: copySource))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
             atPath: volume.appendingPathComponent("Music").path).count, 2)
     }
@@ -701,41 +833,43 @@ final class TranscoderTests: XCTestCase {
                               format: .opus, rate: 48_000, depth: 16)
         let plan = plan([track])
 
-        let batch = transcoder.produce(plan, from: [
+        let producer = producer([
             track.contentHash: TranscodeSource(file: source, track: track),
         ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        let upload = try upload(from: producer, for: plan.items[0])
 
         let tampered = Data("not the artefact".utf8)
         try tampered.write(to: upload.file)
         let actual = try ContentHash.of(fileAt: upload.file)
 
-        let report = SyncExecutor(volume: volume, uploads: batch.uploads)
+        let report = SyncExecutor(
+            volume: volume,
+            uploads: LineUploads(byPath: [plan.items[0].path: upload]))
             .execute(plan)
         XCTAssertEqual(report.entries.map(\.result), [
             .failed(.hashMismatch(expected: upload.hash, actual: actual)),
         ])
         XCTAssertFalse(FileManager.default.fileExists(
-            atPath: volume.appendingPathComponent("Music/tone.m4a").path))
+            atPath: volumeFile("Music/tone.m4a").path))
     }
 
     // MARK: - the workspace is temporary
 
     /// §7.4 refuses an unbounded cache, and an album of artefacts is a cache. The
-    /// batch removes what it made; the next sync produces what it still needs.
-    func testTheBatchCanBeDiscarded() throws {
+    /// transcoder removes what it made; the next sync produces what it still needs.
+    func testTheTranscoderCanBeDiscarded() throws {
         let source = try makeOpus(rate: 48_000)
         let track = try track(source, devicePath: "Music/tone.m4a",
                               format: .opus, rate: 48_000, depth: 16)
         let plan = plan([track])
 
-        let batch = transcoder.produce(plan, from: [
+        let producer = producer([
             track.contentHash: TranscodeSource(file: source, track: track),
         ])
-        let upload = try XCTUnwrap(batch.uploads.upload(for: plan.items[0]))
+        let upload = try upload(from: producer, for: plan.items[0])
         XCTAssertTrue(FileManager.default.fileExists(atPath: upload.file.path))
 
-        batch.discard()
+        producer.discard()
         XCTAssertFalse(FileManager.default.fileExists(atPath: upload.file.path))
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(
             atPath: workspace.path).isEmpty)

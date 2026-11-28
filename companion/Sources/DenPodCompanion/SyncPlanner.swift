@@ -95,8 +95,8 @@ public enum SyncPlanner {
                                             path: track.path,
                                             bytes: transformedBytes[track.contentHash],
                                             kind: track.kind))
-            case let .convert(target):
-                conversions.append(PlanItem(action: .convert(to: target),
+            case .convert:
+                conversions.append(PlanItem(action: .convert,
                                              sourceHash: track.contentHash,
                                              path: track.path,
                                              bytes: transformedBytes[track.contentHash],

@@ -556,6 +556,31 @@ final class ExecutorTests: XCTestCase {
         XCTAssertTrue(try inventory().isEmpty)
     }
 
+    /// §7.7's number is due even when another line's size is unknown: the known
+    /// transfers already exceed the volume, so the executor must refuse before it
+    /// writes. Answering `.unknown` would let it start and discover the shortfall
+    /// halfway through — the one thing §7.7 says a sync never does.
+    func testAPlanWithAKnownExcessAndAnUnknownSizeWritesNothing() throws {
+        let a = try addTrack("a.flac", bytes: Data(repeating: 0, count: 200),
+                             devicePath: "Music/a.flac")
+        let b = try addTrack("b.flac", bytes: Data(repeating: 1, count: 200),
+                             devicePath: "Music/b.flac",
+                             rate: 192_000, depth: 24)
+        let plan = SyncPlanner.plan(library: [a.track, b.track],
+                                    device: emptyDevice(free: 100))
+        XCTAssertEqual(plan.unknownSizes, 1)
+        XCTAssertEqual(plan.fit, .exceeds(bytes: 100))
+
+        let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            a.track.contentHash: a.upload,
+            b.track.contentHash: b.upload,
+        ])).execute(plan)
+
+        XCTAssertEqual(report.refusal, .doesNotFit(bytes: 100))
+        XCTAssertTrue(report.entries.isEmpty)
+        XCTAssertTrue(try inventory().isEmpty)
+    }
+
     // MARK: - removals
 
     func testARemovalDoesNotDeleteAFileThatIsNotTheNamedContent() throws {
@@ -735,12 +760,12 @@ final class ExecutorTests: XCTestCase {
         let track = try addTrack("odd.opus", bytes: Data(repeating: 7, count: 30),
                                  devicePath: "Music/odd.flac", format: .opus)
         let plan = SyncPlanner.plan(library: [track.track], device: emptyDevice())
-        XCTAssertEqual(plan.items.map(\.action), [.convert(to: .alac)])
+        XCTAssertEqual(plan.items.map(\.action), [.convert])
 
         let report = SyncExecutor(volume: volume, uploads: PreparedUploads([:]))
             .execute(plan)
 
-        XCTAssertEqual(report.entries.map(\.result), [.failed(.notPrepared)])
+        XCTAssertEqual(report.entries.map(\.result), [.failed(.notPrepared(reason: nil))])
         XCTAssertTrue(try inventory().isEmpty)
     }
 

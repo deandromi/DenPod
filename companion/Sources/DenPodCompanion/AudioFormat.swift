@@ -101,8 +101,9 @@ public enum Transformation: Equatable, Sendable {
     case reduce(rate: UInt32?, depth: UInt16?)
 
     /// A different container, because the device has no decoder for this one
-    /// (§11.3).
-    case convert(to: AudioFormat)
+    /// (§11.3). Which container is §7.7's rule — lossless stays lossless — and is
+    /// the transcoder's to apply, not a value the plan carries.
+    case convert
 
     public var isIdentity: Bool { self == .none }
 }
