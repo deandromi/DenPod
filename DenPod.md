@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 41 · a80d1a8 · 2026-11-28
+> Revision: 42 · d5bce14 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -772,6 +772,11 @@ bitrate readout — which can be switched off in Settings.
 What it does not hold: battery (the charging screen owns it) and a preview of the
 next track. The screen is not allowed to fill up; that constraint came with the
 section and it is what keeps the rest of this list honest.
+
+**The queue owns which track is playing and "track n of m" (§4.5); this screen
+owns only the position within it, the elapsed clock and the person's shuffle and
+repeat.** One owner for the playing row, so the screen cannot disagree with
+itself.
 
 **The stack.** Now playing is not one screen but a horizontal stack, cycled with
 the centre button, because a wheel has no "one step to the right":
@@ -2187,7 +2192,11 @@ mistake most software players make.
 
 **The digital stage is headroom, not a second volume knob.** It exists so the
 equaliser can boost without clipping (§11.11), which is precisely the job the
-working driver gives it. Both stages change without a click: the digital one
+working driver gives it. The equaliser, however, applies that headroom **in
+software**, after its own biquads and before the int16 clamp (§11.11): a codec
+register sits after the 16-bit I2S interface and cannot stop an overflow that
+happened upstream of it. **The codec's digital stage therefore stays at 0 dB**,
+and §11.2's order is logical, not numerical. Both stages change without a click: the digital one
 through a hardware ramp of an eighth of a decibel per sample, which crosses
 60 dB in about eleven milliseconds, and the analog one at a signal zero crossing.
 **Nothing in software has to fade the volume**, and that is why the pause and
@@ -2213,9 +2222,9 @@ as resolution.
 
 ### 11.11 The equaliser
 
-**Software, fixed-point biquads, after the decoder and before the headroom
-stage.** The codec's own tone control is bass and treble with a selectable corner
-frequency — useful, and not an equaliser.
+**Software, fixed-point biquads, after the decoder; the headroom is this
+stage's own.** The codec's own tone control is bass and treble with a selectable
+corner frequency — useful, and not an equaliser.
 
 Three rules:
 
@@ -2223,7 +2232,9 @@ Three rules:
   skipped, so §11.2's claim survives with the equaliser in the chain but off.
 - **Every band declares its headroom**, and the headroom stage is set from the sum
   of the boosts. A preset that boosts 9 dB therefore cannot clip, because the
-  9 dB was taken out of the digital stage before it was added back.
+  9 dB was taken out before it was added back — here, after the biquads and
+  before the int16 clamp, because the codec's digital stage sits past the 16-bit
+  I2S (§11.10).
 - **Clipping is a test, not a hope.** A test drives every preset plus the extreme
   of the user's own curve with full-scale material and proves the output never
   leaves the integer range.
