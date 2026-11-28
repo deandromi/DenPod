@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 """test_constitution.py — the root Makefile is the one copy (§13.8, §13.11).
 
-The root now carries DEN_WARN, DEN_CODEGEN, DEN_ARCH, DEN_PIN and DEN_FORBIDDEN
-before it includes a fragment. The tools-side copies still exist while wave 2b
-moves the lanes; this suite reads the root's block, den_gates.py's flag lists and
-den_check.py's curated sets, and asserts that they say the same thing.
+The root carries DEN_WARN, DEN_CODEGEN, DEN_ARCH, DEN_PIN and DEN_FORBIDDEN
+before it includes a fragment, and no fragment defines any of them. This suite
+reads the root's block, den_gates.py's flag lists and den_check.py's curated
+sets, and asserts that they say the same thing.
 
 What is proven:
 
   1. DEN_WARN, DEN_CODEGEN, DEN_ARCH and DEN_PIN are exactly the lists
      den_gates.py compiles with, so a lane and the pinned gate cannot disagree;
-  2. DEN_FORBIDDEN matches every symbol in den_check.py's curated float and
-     divide sets, and does not match the allowed 64-bit multiply;
-  3. the suite receives the root's values through mk/tools.mk (skipped when the
-     suite is run without the fragment);
-  4. den-require-pinned refuses a compiler whose version is not the pin before
+  2. DEN_FORBIDDEN_FLOAT and DEN_FORBIDDEN_DIVIDE are den_check.py's two curated
+     sets, one arm each: every soft-float helper matches the float arm and no
+     divide helper does, and the other way round. That is the property a lane
+     gates on — §13.9 refuses a divide only inside a decoder, so the storage
+     lane gates the float arm alone, and a name that crossed arms would make
+     that gate refuse arithmetic §11.4 permits;
+  3. DEN_FORBIDDEN is those two arms joined and nothing else: it matches every
+     name in both sets and none of the allowed ones. __aeabi_lmul is absent on
+     purpose — a 64-bit multiply is neither a float nor a divide;
+  4. the suite receives the root's values through mk/tools.mk, both arms
+     included (skipped when the suite is run without the fragment);
+  5. den-require-pinned refuses a compiler whose version is not the pin before
      the first object is built, and records the identity of one that is.
 
-The three fragment copies are not read here: they belong to their lanes, and a
-tools-owned suite that goes red on another lane's rename is the cross-lane check
-§5 refuses. Wave 2b points each at $(DEN_FORBIDDEN) and $(DEN_PIN); the root's
-pattern is their union, so that adoption strengthens a lane's check rather than
-losing a name.
+No fragment is read here: they belong to their lanes, and a tools-owned suite
+that goes red on another lane's rename is the cross-lane check §5 refuses. The
+root's pattern was their union while they carried copies, which is why adopting
+it strengthened a lane's check rather than losing a name.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -58,16 +64,105 @@ def logical_lines(text):
     return lines
 
 
-def make_variable(relative, name):
-    """The right-hand side of NAME in a makefile, continuations joined."""
+def raw_variables(relative):
+    """Every NAME := / ?= / = in a makefile, as written, last definition wins."""
+    values = {}
+    pattern = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|\?=|=)\s*(.*)$")
     path = os.path.join(ROOT, relative)
-    pattern = re.compile(r"^%s\s*(?::=|\?=|=)\s*(.*)$" % re.escape(name))
     with open(path) as handle:
         for line in logical_lines(handle.read()):
             match = pattern.match(line)
             if match:
-                return match.group(1).strip()
-    raise AssertionError("%s defines no %s" % (relative, name))
+                values[match.group(1)] = match.group(2).strip()
+    return values
+
+
+REFERENCE = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)")
+
+
+def make_variable(relative, name):
+    """The right-hand side of NAME as a recipe receives it.
+
+    Continuations are joined and $(NAME) references are resolved, because
+    DEN_FORBIDDEN is defined as its two arms joined with a bar: reading the raw
+    text would compile a reference rather than the pattern grep is handed.
+    References to something this file does not define — $(HOME), $(abspath …) —
+    are left as they are; resolving make's function library is not this suite's
+    job, and none of the values asserted here need it.
+    """
+    values = raw_variables(relative)
+    if name not in values:
+        raise AssertionError("%s defines no %s" % (relative, name))
+
+    def expand(text, depth=0):
+        if depth > 8:
+            return text
+        return REFERENCE.sub(
+            lambda match: expand(values[match.group(1)], depth + 1)
+            if match.group(1) in values else match.group(0),
+            text)
+
+    return expand(values[name])
+
+
+class ForbiddenArms(unittest.TestCase):
+    """§13.9's two rows have two scopes, and the root's pattern says which.
+
+    "No soft-float helpers in the map" refuses floating point in any image.
+    "Which objects call a divide helper" refuses a divide **inside a decoder**,
+    and nothing else: __aeabi_uldivmod in den_hfs_volume.o and den_index.o and
+    __aeabi_uidivmod in den_index_cache.o are §11.4's tens of cycles, not a
+    finding. One pattern over both families is right for a decoder and too blunt
+    for that lane, so the root keeps the two apart and recomposes the union for
+    everyone who wants both rows. These tests are the proof that the arms are
+    two: a name matches one or the other, and never both.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.float_arm = make_variable("Makefile", "DEN_FORBIDDEN_FLOAT")
+        cls.divide_arm = make_variable("Makefile", "DEN_FORBIDDEN_DIVIDE")
+        cls.union = make_variable("Makefile", "DEN_FORBIDDEN")
+
+    def test_the_float_arm_is_the_checker_s_float_set(self):
+        pattern = re.compile(self.float_arm)
+        helpers = sorted(den_check.FLOAT_SYMBOLS)
+        missed = [name for name in helpers if pattern.search(name) is None]
+        self.assertEqual(
+            [], missed,
+            "DEN_FORBIDDEN_FLOAT misses %d of %d soft-float helpers: %s"
+            % (len(missed), len(helpers), " ".join(missed)))
+        divides = sorted(den_check.DIVIDE_SYMBOLS)
+        crossed = [name for name in divides if pattern.search(name) is not None]
+        self.assertEqual(
+            [], crossed,
+            "DEN_FORBIDDEN_FLOAT matches %d of %d divide helpers (%s): the arm a "
+            "lane may gate would refuse arithmetic §13.9 permits"
+            % (len(crossed), len(divides), " ".join(crossed)))
+
+    def test_the_divide_arm_is_the_checker_s_divide_set(self):
+        pattern = re.compile(self.divide_arm)
+        divides = sorted(den_check.DIVIDE_SYMBOLS)
+        missed = [name for name in divides if pattern.search(name) is None]
+        self.assertEqual(
+            [], missed,
+            "DEN_FORBIDDEN_DIVIDE misses %d of %d divide helpers: %s"
+            % (len(missed), len(divides), " ".join(missed)))
+        helpers = sorted(den_check.FLOAT_SYMBOLS)
+        crossed = [name for name in helpers if pattern.search(name) is not None]
+        self.assertEqual(
+            [], crossed,
+            "DEN_FORBIDDEN_DIVIDE matches %d of %d soft-float helpers (%s): a "
+            "decoder's gate would then be reporting a float as a divide"
+            % (len(crossed), len(helpers), " ".join(crossed)))
+
+    def test_the_union_is_the_two_arms_joined(self):
+        # Not a third hand-written list: the union *is* the two arms. A name
+        # added to one arm is refused by everyone who reads the union, and a
+        # name added by hand to the union alone would break this equality —
+        # which is the drift a second list is.
+        self.assertEqual("%s|%s" % (self.float_arm, self.divide_arm),
+                         self.union)
 
 
 class SharedTruth(unittest.TestCase):
@@ -98,9 +193,9 @@ class SharedTruth(unittest.TestCase):
             self.assertIsNone(pattern.search(allowed), allowed)
 
     def test_the_canonical_pattern_is_at_least_the_old_family(self):
-        # The root's pattern is the three copies plus the names above. A symbol
-        # the old family refused must still be refused; the two samples are the
-        # ends of that family, not a second list of every symbol.
+        # The union is the two arms, and every lane's check reads it. A symbol
+        # the copies refused before the adoption must still be refused; these
+        # six are the ends of that family, not a second list of every symbol.
         pattern = re.compile(make_variable("Makefile", "DEN_FORBIDDEN"))
         for symbol in ("__aeabi_fadd", "__aeabi_ddiv", "__aeabi_uidiv",
                        "__floatunsidf", "__fixdfsi", "__divsi3"):
@@ -111,7 +206,7 @@ class SharedTruth(unittest.TestCase):
 class Wiring(unittest.TestCase):
     def test_the_suite_received_the_root_s_values(self):
         names = ("DEN_WARN", "DEN_CODEGEN", "DEN_ARCH", "DEN_PIN",
-                 "DEN_FORBIDDEN")
+                 "DEN_FORBIDDEN", "DEN_FORBIDDEN_FLOAT", "DEN_FORBIDDEN_DIVIDE")
         missing = [name for name in names if not os.environ.get(name)]
         if missing:
             self.skipTest("run through mk/tools.mk, not python -m unittest")

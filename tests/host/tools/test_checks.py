@@ -22,7 +22,10 @@ What is proven:
      across directories of one root is unchanged;
   6. duplicates reads the same header index the resolver reads;
   7. a failed nm is a finding in check_divide, not a skip;
-  8. the selftest runs one fixture set per registered check and exits 0.
+  8. §13.9's divide row is a decoder's and only a decoder's: an object that
+     divides inside formats/decoders is refused, and the storage lane's
+     dividing objects are reported in the same answer and not refused;
+  9. the selftest runs one fixture set per registered check and exits 0.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -45,6 +48,11 @@ import den_check  # noqa: E402
 TOOLCHAIN = os.environ.get("DEN_TOOLCHAIN") or den_check.DEFAULT_TOOLCHAIN
 PINNED = os.path.join(TOOLCHAIN, "arm-elf-eabi-gcc")
 PINNED_NM = os.path.join(TOOLCHAIN, "arm-elf-eabi-nm")
+
+# The core the objects below are assembled for, from the same constitution the
+# build reads. It matters only because an object for another core is not what a
+# lane's check sees; the helper names are the subject, not the encoding.
+ARCH = os.environ.get("DEN_ARCH", "-mcpu=arm926ej-s -marm").split()
 
 
 class Fixture(unittest.TestCase):
@@ -195,6 +203,60 @@ class DivideNm(unittest.TestCase):
         offences, _ = den_check.check_divide(directory, shutil.which("false"), None)
         self.assertEqual([broken], [item.where for item in offences])
         self.assertIn("could not be read", offences[0].message)
+
+
+@unittest.skipUnless(os.path.exists(PINNED), "no pinned compiler on this machine (§13.11)")
+class DivideScope(unittest.TestCase):
+    """§13.9's divide row is a decoder's: the report is not the refusal.
+
+    The storage lane is why that scope is written down rather than implied. Its
+    objects — block arithmetic and the HFS+ and index readers — divide where
+    the arithmetic needs it, and §11.4 prices a divide at tens of cycles rather
+    than calling it a finding, so a check that refused every caller would
+    refuse work the document permits. Two objects are assembled here with the
+    program's own toolchain, one inside a decoder and one at each of those
+    lanes' paths, and the verdict has to name all three in its report while
+    refusing exactly the decoder.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.objects = os.path.join(self.directory, "objects")
+
+    def assemble(self, relative, symbol):
+        """One object whose only undefined symbol is the helper it calls."""
+        path = os.path.join(self.objects, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        source = path[:-2] + ".s"
+        with open(source, "w") as handle:
+            handle.write("\t.text\n\t.globl\tden_probe\n"
+                         "den_probe:\n\tbl\t%s\n\tbx\tlr\n" % symbol)
+        subprocess.run([PINNED] + ARCH + ["-c", source, "-o", path], check=True)
+        return path
+
+    def test_a_decoder_is_refused_and_the_storage_objects_are_not(self):
+        decoder = self.assemble("shared/formats/decoders/den_decoder.o",
+                                "__aeabi_uidivmod")
+        storage = self.assemble("shared/services/storage/den_divides.o",
+                                "__aeabi_uldivmod")
+        index = self.assemble("shared/formats/index/den_divides.o",
+                              "__aeabi_uldivmod")
+        offences, report = den_check.check_divide(self.objects, PINNED_NM, None)
+        self.assertEqual([os.path.relpath(decoder, self.objects)],
+                         [item.where for item in offences],
+                         "\n".join(report))
+        self.assertIn("a decoder divides (§11.4)", offences[0].message)
+
+        # The same answer lists every caller, so the two storage divides are
+        # visible in the output that refuses the decoder — reported, not hidden,
+        # and not refused.
+        text = "\n".join(report)
+        self.assertIn("3 object(s) call", text)
+        for path in (storage, index):
+            self.assertIn(os.path.relpath(path, self.objects), text)
+        self.assertIn("__aeabi_uldivmod", text)
+        self.assertIn("__aeabi_uidivmod", text)
 
 
 @unittest.skipUnless(os.path.exists(PINNED), "no pinned compiler on this machine (§13.11)")

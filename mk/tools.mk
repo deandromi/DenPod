@@ -91,9 +91,16 @@ TOOLS_TEST_LOG ?= build/tools/tools-test.log
 # test_constitution.py checks the wiring rather than a copy of the text. The
 # values are defined either way: when this fragment is invoked alone it read
 # the root above, so there is no branch that quietly exports nothing.
+#
+# The two arms travel with the union, because a lane that may divide gates
+# DEN_FORBIDDEN_FLOAT alone (§13.9 refuses a divide only inside a decoder) and
+# the suite has to see the same three strings the root hands a fragment — an arm
+# restated in this fragment is the copy the one-copy rule exists to prevent.
 TOOLS_CONSTITUTION_ENV = DEN_WARN='$(DEN_WARN)' DEN_CODEGEN='$(DEN_CODEGEN)' \
                          DEN_ARCH='$(DEN_ARCH)' DEN_PIN='$(DEN_PIN)' \
                          DEN_FORBIDDEN='$(DEN_FORBIDDEN)' \
+                         DEN_FORBIDDEN_FLOAT='$(DEN_FORBIDDEN_FLOAT)' \
+                         DEN_FORBIDDEN_DIVIDE='$(DEN_FORBIDDEN_DIVIDE)' \
                          DEN_TOOLCHAIN='$(DEN_TOOLCHAIN)' DEN_CC='$(DEN_CC)'
 
 tools-test:
@@ -130,18 +137,27 @@ TOOLS_BOOT_MK     ?= mk/boot.mk
 TOOLS_REPRO_BUILD ?= build/tools/repro
 TOOLS_REPRO_IMAGE ?= bootloader-ipod6g.ipod
 
-# The repro is a device build by another lane's fragment, so it starts with the
-# shared pin and hands its own constitution down rather than letting the boot
-# fragment discover a second one. $(DEN_PIN_STAMP) is the stamp the root's
-# den-require-pinned rule writes; the sub-make still keeps its own stamp, which
-# is the boot lane's to remove in wave 2b.
+# The repro starts with the shared pin: $(DEN_PIN_STAMP) is the stamp the root's
+# den-require-pinned rule writes, and it is checked once before two builds are
+# spent. Nothing else is handed down, because there is nothing to hand down —
+# bootloader/Makefile reads this same root in constitution-only mode, so the
+# compiler, the pin, the flags and the pattern it builds with are one copy, not a
+# copy passed to it. The command-line names this recipe used to pass
+# (BOOT_TOOLCHAIN=, BOOT_PINNED=) were never defined by that program: a make
+# assignment nothing reads is ignored in silence, so they were decoration that
+# read like wiring.
+#
+# The boot program's own stamp stays inside $(BOOT_BUILD) deliberately, and this
+# is the target that says why: BOOT_BUILD is §14.11's seam, and the point of the
+# comparison is two build directories that share no object and no stamp. A stamp
+# at one fixed path would be the single file the two sides shared, and a shared
+# stamp is how two builds become one.
 tools-repro: $(DEN_PIN_STAMP)
 	@rm -rf $(TOOLS_REPRO_BUILD)
 	@for side in a b; do \
 	  dir=$(TOOLS_REPRO_BUILD)/$$side; \
 	  if ! $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image \
 	         BOOT_BUILD=$$dir \
-	         BOOT_TOOLCHAIN=$(DEN_TOOLCHAIN) BOOT_PINNED=$(DEN_PIN) \
 	         >/dev/null; then \
 	    echo "repro: REFUSED — the boot image did not build in $$side (§14.11), so"; \
 	    echo "       there is nothing to compare. The compiler's own output is above:"; \

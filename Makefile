@@ -30,15 +30,17 @@ DEN_ROOT := 1
 
 # --- the build's constitution, in one copy (§13.8, §13.11) ----------------
 #
-# These five values belong to the build, not to a lane. A fragment composes its
+# These values belong to the build, not to a lane. A fragment composes its
 # device flags from DEN_WARN, DEN_CODEGEN and DEN_ARCH, checks its objects
-# against DEN_FORBIDDEN, and accepts DEN_PIN as the only compiler version. The
-# copies still standing in mk/firmware.mk, mk/audio.mk and mk/model.mk and the
-# symbol sets in tools/checks/den_check.py are references to this block; their
-# lanes collapse them in wave 2b. The tools suite asserts the block against the
-# checker's list, which is the one copy in this lane; it does not read another
-# lane's fragment, because a tools-owned test that goes red on that lane's
-# rename is the cross-lane check §5 refuses.
+# against DEN_FORBIDDEN — or against one of its two arms, see below — and accepts
+# DEN_PIN as the only compiler version. No fragment defines any of them: the
+# copies that stood in mk/firmware.mk, mk/audio.mk and mk/model.mk are collapsed
+# onto this block, and every makefile that needs them reads it in
+# constitution-only mode instead. A second copy is drift — a lane whose flags
+# stop agreeing with the checker's. The tools suite asserts the block against
+# den_check.py's list, which is the one copy in this lane; it does not read
+# another lane's fragment, because a tools-owned test that goes red on that
+# lane's rename is the cross-lane check §5 refuses.
 #
 # DEN_WARN and DEN_CODEGEN are split where tools/checks/den_gates.py reads them,
 # so the pinned gate and a lane cannot disagree about what §13.8 says. DEN_ARCH
@@ -57,16 +59,40 @@ DEN_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
 
 DEN_PIN := 9.5.0
 
-# The soft-float and divide helpers no image may carry (§11.4, §13.9). One line,
-# because make hands it to grep -E verbatim and a backslash-newline inside a
-# pattern is a pattern nobody can read; a recipe quotes it, because the | is a
-# pipe to the shell. It is the union of the three fragment copies and
-# den_check.py's curated sets: the copies miss the i2d/ui2d/ul2f/ul2d
-# conversions, libgcc's __divsi3 family, and the neg/cmp/convert names, so
-# adopting this pattern in wave 2b strengthens a lane's check rather than
-# relaxing it. __aeabi_lmul is absent on purpose: a 64-bit multiply is neither a
-# float nor a divide.
-DEN_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|i2d|ui2d|ul2f|ul2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__divsi3|__udivsi3|__modsi3|__umodsi3|__divdi3|__udivdi3|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3|__negsf2|__negdf2|__extendsfdf2|__truncdfsf2|__cmpsf2|__cmpdf2|__eqsf2|__nesf2|__ltsf2|__lesf2|__gtsf2|__gesf2|__unordsf2|__eqdf2|__nedf2|__ltdf2|__ledf2|__gtdf2|__gedf2|__unorddf2
+# §13.9's table is two rows and they do not share a scope. "No soft-float
+# helpers in the map" refuses floating point in any image. "Which objects call a
+# divide helper" refuses a divide **inside a decoder**, and nowhere else: §11.4
+# prices a divide at tens of cycles, not at a refusal, and a lane outside a
+# decoder divides on purpose where its arithmetic needs one — tools/checks
+# reports those callers and refuses only the decoder's. One pattern over both
+# families is therefore right for a decoder and for an image, and too blunt for
+# such a lane: gating it whole there would refuse arithmetic the document
+# permits. Which objects those are is the lane's own list to keep, not this
+# block's — the count in a comment is the first thing to go stale (§3.1).
+#
+# So there are two arms, one per curated set in den_check.py — the checker has
+# always kept FLOAT_SYMBOLS and DIVIDE_SYMBOLS apart, and this is the same split
+# written where a recipe can read it. A lane that may divide gates
+# DEN_FORBIDDEN_FLOAT only; a decoder, an image, and anything that wants §13.9's
+# two rows at once reads DEN_FORBIDDEN, their union. The tools suite proves the
+# split rather than the text: every name in one set matches its arm, no name in
+# the other set does, and the union is the two arms — so gating one arm can never
+# refuse the other family.
+#
+# Each arm is one line, because make hands it to grep -E verbatim and a
+# backslash-newline inside a pattern is a pattern nobody can read; a recipe
+# single-quotes it, because the | is a pipe to the shell before it is a regex.
+# The families are prefixes on purpose — __aeabi_d covers __aeabi_dcmpeq without
+# naming every comparison — and they reach the names a lane's object really
+# calls: __aeabi_i2d, the ui2d/ul2f/ul2d conversions, libgcc's __divsi3 family,
+# the neg/cmp pair and the convert group. __aeabi_lmul is absent on purpose:
+# a 64-bit multiply is neither a float nor a divide.
+DEN_FORBIDDEN_FLOAT := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|i2d|ui2d|ul2f|ul2d|f2iz|f2lz|f2d|d2f)|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3|__negsf2|__negdf2|__extendsfdf2|__truncdfsf2|__cmpsf2|__cmpdf2|__eqsf2|__nesf2|__ltsf2|__lesf2|__gtsf2|__gesf2|__unordsf2|__eqdf2|__nedf2|__ltdf2|__ledf2|__gtdf2|__gedf2|__unorddf2
+
+DEN_FORBIDDEN_DIVIDE := __aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__divsi3|__udivsi3|__modsi3|__umodsi3|__divdi3|__udivdi3
+
+# The both-arms pattern §13.9's two rows describe, for a decoder or an image.
+DEN_FORBIDDEN := $(DEN_FORBIDDEN_FLOAT)|$(DEN_FORBIDDEN_DIVIDE)
 
 # --- the pin, checked before the first object (§13.11) --------------------
 #
