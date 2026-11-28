@@ -15,8 +15,15 @@
 
 #include "den_crc32c.h"
 
-#define DEN_BANK_MAGIC 0x444e4231u /* "DNB1" */
-#define DEN_FRAME_MAGIC 0x444e5331u /* "DNS1" */
+/*
+ * The two magics are the four bytes the header names — "DNB1" and "DNS1" —
+ * stored little-endian like every other field. The old constants were the same
+ * four bytes in reading order (0x444e4231), which writes "1BND" to the medium:
+ * the writer and the reader agreed with each other and neither agreed with the
+ * documented format the companion will read on sync.
+ */
+#define DEN_BANK_MAGIC 0x31424e44u /* "DNB1" as bytes, little-endian */
+#define DEN_FRAME_MAGIC 0x31534e44u /* "DNS1" as bytes */
 #define DEN_BANK_VERSION 1u
 #define DEN_HEADER_CRC_BYTES 16u
 #define DEN_FRAME_HEADER_BYTES 20u

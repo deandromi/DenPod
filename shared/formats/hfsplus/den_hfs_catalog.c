@@ -71,9 +71,23 @@ static int parse_key(const uint8_t *key, size_t key_length,
 }
 
 /*
+ * The B-tree's shape check (den_hfs_btree.h): the catalog's key parses or it
+ * is refused. Without this the comparator's only way to say "I cannot read
+ * this" was 0, which is the same answer as "this is the record": a malformed
+ * key was returned as a match.
+ */
+static int validate_catalog_key(const uint8_t *key, size_t key_length)
+{
+    struct catalog_key parsed;
+    return parse_key(key, key_length, &parsed);
+}
+
+/*
  * The catalog's order (§11.3): parent id, then the name under
  * FastUnicodeCompare, then the shorter name first when that calls them equal.
  * The last clause makes the order total, which is what a binary search needs.
+ * The comparator is only ever called on keys validate_catalog_key() accepted,
+ * so returning 0 here means two parsed keys, never two unreadable ones.
  */
 static int compare_catalog_key(void *context, const uint8_t *search,
                                size_t search_length, const uint8_t *stored,
@@ -84,8 +98,21 @@ static int compare_catalog_key(void *context, const uint8_t *search,
     struct catalog_key b;
 
     if (parse_key(search, search_length, &a) != DEN_HFS_OK ||
-        parse_key(stored, stored_length, &b) != DEN_HFS_OK)
-        return 0;
+        parse_key(stored, stored_length, &b) != DEN_HFS_OK) {
+        /*
+         * Unreachable through den_hfs_btree_find(), which validates first. It
+         * still may not answer 0: a malformed key that compared "equal" is the
+         * bug this function's validator exists to prevent, so the fallback is
+         * a byte order and, for identical bytes, "greater" — never equal.
+         */
+        size_t shorter = search_length < stored_length ? search_length
+                                                       : stored_length;
+        for (size_t i = 0; i < shorter; ++i) {
+            if (search[i] != stored[i])
+                return search[i] < stored[i] ? -1 : 1;
+        }
+        return search_length < stored_length ? -1 : 1;
+    }
 
     if (a.parent != b.parent)
         return a.parent < b.parent ? -1 : 1;
@@ -121,7 +148,12 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
     int rc = parse_key(key, key_length, &parsed);
     if (rc != DEN_HFS_OK)
         return rc;
-    if (data_length < 10u)
+    /*
+     * kind u16, flags u16, valence u32, CNID u32: the id is read at +8, so a
+     * shorter record has no id to read. This was 10, which let the decoder read
+     * two bytes past the record it was given.
+     */
+    if (data_length < 12u)
         return DEN_HFS_ERR_FORMAT;
 
     *entry = (struct den_hfs_entry){ 0 };
@@ -241,7 +273,8 @@ int den_hfs_catalog_lookup(struct den_hfs_catalog *catalog, uint32_t parent,
 
     struct den_hfs_btree_record record;
     rc = den_hfs_btree_find(&catalog->tree, key, key_length,
-                            compare_catalog_key, NULL, &record);
+                            validate_catalog_key, compare_catalog_key, NULL,
+                            &record);
     if (rc < 0)
         return rc;
     if (rc == 0)
@@ -333,7 +366,8 @@ int den_hfs_catalog_iterate(struct den_hfs_catalog *catalog, uint32_t parent,
 
     struct den_hfs_btree_record record;
     rc = den_hfs_btree_find(&catalog->tree, key, key_length,
-                            compare_catalog_key, NULL, &record);
+                            validate_catalog_key, compare_catalog_key, NULL,
+                            &record);
     if (rc < 0)
         return rc;
 

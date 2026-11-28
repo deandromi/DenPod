@@ -135,17 +135,18 @@ static void fake_command(struct den_fake_ata *fake, uint8_t command)
         fake->remaining = 512u;
         return;
     }
-    if (command == 0x24u && fake->latch_count >= DEN_FAKE_ATA_LATCH) {
+    if ((command == 0x24u || command == 0x34u) &&
+        fake->latch_count >= DEN_FAKE_ATA_LATCH) {
         uint32_t count = 0;
         fake->last_lba = fake_lba48(fake, &count);
         if (count == 0u)
             count = 256u; /* the task file writes 256 as zero */
         fake->last_count = count;
-        fake->phase = 2u;
+        fake->phase = (uint8_t)(command == 0x34u ? 3u : 2u);
         fake->remaining = count * 512u;
         return;
     }
-    if (command == 0x20u && fake->latch_count >= 4u) {
+    if ((command == 0x20u || command == 0x30u) && fake->latch_count >= 4u) {
         unsigned int base = (unsigned int)fake->latch_count - 4u;
         fake->last_lba =
             (den_lba_t)fake->latch[base + 1u] |
@@ -153,8 +154,15 @@ static void fake_command(struct den_fake_ata *fake, uint8_t command)
             ((den_lba_t)fake->latch[base + 3u] << 16) |
             ((den_lba_t)(fake->regs[DEN_ATA_REG_LBA3] & 0x0fu) << 24);
         fake->last_count = fake->latch[base];
-        fake->phase = 2u;
+        fake->phase = (uint8_t)(command == 0x30u ? 3u : 2u);
         fake->remaining = fake->last_count * 512u;
+        return;
+    }
+    if (command == 0xe7u || command == 0xeau) {
+        /* A flush moves no data: the cache is the medium when it returns. */
+        fake->phase = 0u;
+        fake->remaining = 0u;
+        ++fake->flushes;
     }
 }
 
@@ -176,6 +184,7 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
             absolute = fake->last_lba * 512ull + fake->offset;
             value = fake_source_byte(fake, absolute);
         } else {
+            /* A write is moving the other way; the register is not readable. */
             return 0xffu;
         }
         ++fake->offset;
@@ -191,10 +200,19 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
             return FAKE_BSY;
         if (fake->error_status != 0u)
             return (uint8_t)(FAKE_DRDY | FAKE_ERR | FAKE_DF);
+        if (fake->phase == 0u && fake->shutdown_busy != 0u) {
+            --fake->shutdown_busy;
+            return FAKE_BSY;
+        }
         if (fake->phase == 2u && fake->stall_data != 0u && fake->offset >= 512u)
             return FAKE_DRDY;
+        if ((fake->phase == 2u || fake->phase == 3u) &&
+            fake->no_ready_at_start != 0u)
+            return FAKE_DRQ;
         if (fake->phase != 0u && fake->remaining > 0u)
             return (uint8_t)(FAKE_DRDY | FAKE_DRQ);
+        if (fake->no_ready_at_end != 0u)
+            return 0u;
         return FAKE_DRDY;
     case DEN_ATA_REG_LBA1:
         return fake->atapi != 0u ? 0x14u : 0u;
@@ -213,6 +231,18 @@ static void fake_out8(void *context, enum den_ata_reg reg, uint8_t value)
     if (reg == DEN_ATA_REG_STATUS) {
         fake->regs[DEN_ATA_REG_STATUS] = FAKE_DRDY;
         fake_command(fake, value);
+        return;
+    }
+    if (reg == DEN_ATA_REG_DATA && fake->phase == 3u) {
+        den_offset_t absolute = fake->last_lba * 512ull + fake->offset;
+        if (fake->disk != NULL && absolute < fake->disk_bytes)
+            fake->disk[absolute] = value;
+        ++fake->offset;
+        ++fake->writes;
+        if (fake->remaining > 0u)
+            --fake->remaining;
+        if (fake->remaining == 0u)
+            fake->phase = 0u;
         return;
     }
     fake->regs[reg] = value;

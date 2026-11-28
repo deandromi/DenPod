@@ -121,13 +121,18 @@ int den_hfs_btree_node_read(struct den_hfs_btree *tree, uint32_t number)
         (uint64_t)tree->node_size > tree->fork.size - offset)
         return DEN_HFS_ERR_FORMAT;
 
+    /*
+     * Nothing is the cached node until the node has described itself. The old
+     * order set node_number/node_valid straight after the read and then refused
+     * the counts, so a malformed node remained the cached node and the next
+     * node_count() answered with its garbage — the state §12.15's fail-closed
+     * rule exists to prevent.
+     */
+    tree->node_valid = 0;
     int rc = den_hfs_fork_read(tree->volume, &tree->fork, offset, tree->node,
                                tree->node_size);
     if (rc != DEN_HFS_OK)
         return rc;
-
-    tree->node_number = number;
-    tree->node_valid = 1;
 
     uint16_t count = node_records(tree->node);
     uint16_t height = node_height(tree->node);
@@ -135,6 +140,9 @@ int den_hfs_btree_node_read(struct den_hfs_btree *tree, uint32_t number)
         return DEN_HFS_ERR_FORMAT;
     if (height > 16u)
         return DEN_HFS_ERR_FORMAT;
+
+    tree->node_number = number;
+    tree->node_valid = 1;
     return DEN_HFS_OK;
 }
 
@@ -145,6 +153,15 @@ int den_hfs_btree_open(struct den_hfs_btree *tree,
 {
     if (tree == NULL || volume == NULL || fork == NULL || scratch == NULL)
         return DEN_HFS_ERR_ARGUMENT;
+    /*
+     * The header node is read at 512 bytes before its own node size can be
+     * known, so a scratch buffer smaller than that is refused here — before the
+     * read, not after it. The old check compared the declared node size with
+     * the buffer after that first 512-byte read had already filled the caller's
+     * shorter buffer, which the suite passed a 256-byte array into.
+     */
+    if (scratch_size < 512u)
+        return DEN_HFS_ERR_BUFFER;
     if (den_hfs_fork_inline_blocks(fork) != fork->blocks)
         return DEN_HFS_ERR_UNSUPPORTED;
 
@@ -211,6 +228,28 @@ int den_hfs_btree_open(struct den_hfs_btree *tree,
 }
 
 /*
+ * A stored key is compared only once it has parsed. The comparator may return
+ * any order for two well-formed keys, and 0 only when the two really are the
+ * same record; "equal" is how find() reports a match, so a key the tree's own
+ * order cannot parse never reaches it. That is why the shape is checked before
+ * every compare and not inside the comparator.
+ */
+static int compare_stored(den_hfs_key_validate_fn validate,
+                          den_hfs_key_compare_fn compare, void *context,
+                          const uint8_t *search, size_t search_length,
+                          const struct den_hfs_btree_record *record,
+                          int *order)
+{
+    int rc = validate != NULL ? validate(record->key, record->key_length)
+                              : DEN_HFS_OK;
+    if (rc != DEN_HFS_OK)
+        return rc;
+    *order = compare(context, search, search_length, record->key,
+                     record->key_length);
+    return DEN_HFS_OK;
+}
+
+/*
  * Descend to the leaf that would hold `key`.
  *
  * In an index node the child is the last record whose key does not sort after
@@ -219,8 +258,9 @@ int den_hfs_btree_open(struct den_hfs_btree *tree,
  * that is the record being looked for, or the one where it would be.
  */
 static int descend(struct den_hfs_btree *tree, const uint8_t *key,
-                   size_t key_length, den_hfs_key_compare_fn compare,
-                   void *context, struct den_hfs_btree_record *record)
+                   size_t key_length, den_hfs_key_validate_fn validate,
+                   den_hfs_key_compare_fn compare, void *context,
+                   struct den_hfs_btree_record *record)
 {
     uint32_t node = tree->header.root_node;
 
@@ -241,11 +281,14 @@ static int descend(struct den_hfs_btree *tree, const uint8_t *key,
             uint16_t high = count;
             while (low < high) {
                 uint16_t mid = (uint16_t)(low + ((high - low) / 2));
+                int order = 0;
                 rc = record_at(tree, mid, record);
                 if (rc != DEN_HFS_OK)
                     return rc;
-                int order = compare(context, key, key_length, record->key,
-                                    record->key_length);
+                rc = compare_stored(validate, compare, context, key,
+                                    key_length, record, &order);
+                if (rc != DEN_HFS_OK)
+                    return rc;
                 if (order > 0)
                     low = (uint16_t)(mid + 1u);
                 else
@@ -256,10 +299,14 @@ static int descend(struct den_hfs_btree *tree, const uint8_t *key,
             rc = record_at(tree, low, record);
             if (rc != DEN_HFS_OK)
                 return rc;
-            return compare(context, key, key_length, record->key,
-                           record->key_length) == 0
-                       ? 1
-                       : 0;
+            {
+                int order = 0;
+                rc = compare_stored(validate, compare, context, key,
+                                    key_length, record, &order);
+                if (rc != DEN_HFS_OK)
+                    return rc;
+                return order == 0 ? 1 : 0;
+            }
         }
 
         /* Index node: pick the last record at or below the search key. */
@@ -267,11 +314,15 @@ static int descend(struct den_hfs_btree *tree, const uint8_t *key,
             return DEN_HFS_ERR_FORMAT;
         uint16_t chosen = 0;
         for (uint16_t i = 0; i < count; ++i) {
+            int order = 0;
             rc = record_at(tree, i, record);
             if (rc != DEN_HFS_OK)
                 return rc;
-            if (compare(context, key, key_length, record->key,
-                        record->key_length) >= 0)
+            rc = compare_stored(validate, compare, context, key, key_length,
+                                record, &order);
+            if (rc != DEN_HFS_OK)
+                return rc;
+            if (order >= 0)
                 chosen = i;
             else
                 break;
@@ -290,16 +341,20 @@ static int descend(struct den_hfs_btree *tree, const uint8_t *key,
 }
 
 int den_hfs_btree_find(struct den_hfs_btree *tree, const uint8_t *key,
-                       size_t key_length, den_hfs_key_compare_fn compare,
-                       void *context, struct den_hfs_btree_record *record)
+                       size_t key_length, den_hfs_key_validate_fn validate,
+                       den_hfs_key_compare_fn compare, void *context,
+                       struct den_hfs_btree_record *record)
 {
     if (tree == NULL || key == NULL || compare == NULL || record == NULL)
         return DEN_HFS_ERR_ARGUMENT;
+    int rc = validate != NULL ? validate(key, key_length) : DEN_HFS_OK;
+    if (rc != DEN_HFS_OK)
+        return rc;
     if (key_length > tree->header.max_key_length)
         return DEN_HFS_ERR_NOT_FOUND;
     if (tree->header.root_node == 0)
         return DEN_HFS_ERR_NOT_FOUND;
-    return descend(tree, key, key_length, compare, context, record);
+    return descend(tree, key, key_length, validate, compare, context, record);
 }
 
 int den_hfs_btree_first(struct den_hfs_btree *tree,

@@ -100,10 +100,6 @@ struct den_hfs_volume {
 int den_hfs_volume_probe(struct den_hfs_volume *volume, den_hfs_read_fn read,
                          void *context, uint64_t base, uint64_t length);
 
-/* Parse an 80-byte fork record; checks every extent against the volume. */
-int den_hfs_fork_parse(const struct den_hfs_volume *volume,
-                       const struct den_hfs_fork *fork);
-
 /* Read bytes from a volume header (as parsed) into a fork structure. */
 int den_hfs_fork_decode(const struct den_hfs_volume *volume, const uint8_t *p,
                         struct den_hfs_fork *fork);

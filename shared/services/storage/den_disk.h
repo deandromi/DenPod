@@ -14,6 +14,14 @@
  * The volume window is a base and a length, so a partition on a larger disk is
  * the same code as a whole-disk image: §9.2's music volume is a window, not a
  * device.
+ *
+ * Two windows, and the difference is §9.4. `struct den_disk` is the read-only
+ * window every reader gets; it has no write entry point at all, so the music
+ * volume cannot be written by mistake. `struct den_disk_state` is opened only
+ * for §9.5's state partition, and it is the only type that hands out
+ * `den_state_media` — the sink the firmware's promotion seam needs. Nothing
+ * here knows where that partition is; the caller that read the partition map
+ * passes the window, and the type is the promise that it is the state one.
  */
 #ifndef DEN_DISK_H
 #define DEN_DISK_H
@@ -23,6 +31,7 @@
 
 #include "den_ata.h"
 #include "den_block.h"
+#include "den_state_log.h"
 
 struct den_disk {
     const struct den_ata *ata;
@@ -51,5 +60,28 @@ int den_disk_init(struct den_disk *disk, const struct den_ata *ata,
  * forbids.
  */
 int den_disk_read(void *context, uint64_t offset, void *buffer, size_t length);
+
+/*
+ * A state partition bound to its drive. `disk` is the same window abstraction
+ * as above; `media` is the three callbacks §9.5's log takes, and they are the
+ * only writes this lane exposes. Fills `state->media` on success; the log
+ * copies that struct, so `state` must outlive the log.
+ */
+struct den_disk_state {
+    struct den_disk disk;
+    struct den_state_media media;
+};
+
+/*
+ * Open the state window. Returns 0, or -1 for a window that does not fit the
+ * drive. A window is not checked against the music volume here — the caller
+ * that owns the partition map is the one that knows both — but no other type in
+ * this lane can write, which is what makes §9.4's "the music volume is
+ * write-once" a property of the code and not of a discipline.
+ */
+int den_disk_open_state(struct den_disk_state *state, const struct den_ata *ata,
+                        const struct den_ata_ident *ident, den_offset_t base,
+                        den_offset_t length, void (*yield)(void *context),
+                        void *yield_context);
 
 #endif

@@ -326,6 +326,214 @@ static int test_identify_param(void)
     return 0;
 }
 
+/*
+ * A struct the caller never filled is a refused request, not a jump through a
+ * null port. begin and poll used to dereference ata->clock/port without asking,
+ * so this case was a crash rather than a PARAM.
+ */
+static int test_a_zeroed_struct_is_param(void)
+{
+    struct den_ata zero;
+    struct den_ata_request request;
+    struct den_ata_ident known;
+
+    memset(&zero, 0, sizeof(zero));
+    memset(&request, 0, sizeof(request));
+    memset(&known, 0, sizeof(known));
+    known.sectors = 1000ull;
+    known.sector_bytes = 512u;
+
+    CHECK(den_ata_identify(&zero, &ident) == DEN_ATA_PARAM);
+    CHECK(den_ata_begin(&request, &zero, &known, 0ull, 1u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK(den_ata_begin_write(&request, &zero, &known, 0ull, 1u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK(den_ata_begin_flush(&request, &zero, &known) == DEN_ATA_PARAM);
+    request.phase = 1u;
+    request.start_ms = 0u;
+    CHECK(den_ata_poll(&request, &zero) == DEN_ATA_PARAM);
+    return 0;
+}
+
+/*
+ * The drive said how many sectors it has; a begin past that ceiling cannot be
+ * encoded in 48 bits and must be refused before a register is touched. The old
+ * check only compared the request with ident->sectors, so an ident that itself
+ * claimed more than LBA48 could reach the task file with its top bits dropped.
+ */
+static int test_begin_refuses_a_drive_past_lba48(void)
+{
+    struct den_ata_request request;
+
+    drive_4tb();
+    ident.sectors = DEN_BLOCK_LBA48_LIMIT + 1ull;
+    fake.accesses = 0;
+
+    /* The request itself is encodable; it is the drive's claim that is not. */
+    CHECK(den_ata_begin(&request, &ata, &ident, 1000ull, 1u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 1000ull, 1u, buffer) ==
+          DEN_ATA_PARAM);
+    /* And a request that crosses the ceiling is refused by the range. */
+    CHECK(den_ata_begin(&request, &ata, &ident, DEN_BLOCK_LBA48_LIMIT - 1ull,
+                        2u, buffer) == DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
+/*
+ * The start-of-transfer gate: a drive that has DRQ but not RDY is still
+ * initialising. The donor waits for RDY and DRQ before every chunk; the old
+ * poll accepted the first DRQ it saw and read the sector anyway.
+ */
+static int test_the_start_gate_wants_ready_and_data(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.no_ready_at_start = 1u;
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_TIMEOUT);
+    CHECK(fake.clock_ms >= DEN_ATA_ANSWER_MS);
+    return 0;
+}
+
+/*
+ * The end-of-transfer gate: after the last sector the drive must report ready
+ * again (RDY set, DRQ clear), not merely "not busy". The old FINISH branch
+ * checked ERR/DF and returned OK with RDY clear, which is the shutdown window
+ * in which the next command must not be issued.
+ */
+static int test_the_end_gate_wants_ready_again(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.no_ready_at_end = 1u;
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_TIMEOUT);
+    CHECK(fake.clock_ms >= DEN_ATA_ANSWER_MS);
+    return 0;
+}
+
+/* A drive that is still shutting down after the last byte is waited for. */
+static int test_the_shutdown_after_the_last_sector_is_waited(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+    uint32_t polls = 0;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 1u, buffer) ==
+          DEN_ATA_OK);
+    fake.shutdown_busy = 3u;
+    do {
+        status = den_ata_poll(&request, &ata);
+        ++polls;
+        CHECK(polls < 64u);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK(fake.shutdown_busy == 0u);
+    CHECK(polls >= 4u); /* issued, gated, sector, three shutdowns, done */
+    return 0;
+}
+
+static int test_write_moves_the_bytes_the_other_way(void)
+{
+    static uint8_t disk[4u * 512u];
+    struct den_ata_request request;
+    den_ata_status status;
+    unsigned int i;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    memset(disk, 0, sizeof(disk));
+    fake.disk = disk;
+    fake.disk_bytes = sizeof(disk);
+    for (i = 0; i < 512u; ++i)
+        buffer[i] = (uint8_t)(i * 3u + 1u);
+
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 1ull, 1u, buffer) ==
+          DEN_ATA_OK);
+    CHECK_U64(request.write, 1);
+    CHECK_U64(fake.last_lba, 1);
+    CHECK_U64(fake.last_count, 1);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK_U64(request.done, 1);
+    CHECK_U64(fake.writes, 512);
+    for (i = 0; i < 512u; ++i) {
+        if (disk[512u + i] != buffer[i])
+            CHECK_U64(disk[512u + i], buffer[i]);
+    }
+    /* And the same bytes come back through the read path of the same drive. */
+    memset(buffer, 0, 512u);
+    CHECK(den_ata_read(&ata, &ident, 1ull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(buffer[0], 1);
+    CHECK_U64(buffer[511], (511u * 3u + 1u) & 0xffu);
+    return 0;
+}
+
+static int test_write_refuses_outside_the_drive(void)
+{
+    struct den_ata_request request;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.accesses = 0;
+    CHECK(den_ata_begin_write(&request, &ata, &ident, DEN_BLOCK_4TB_SECTORS,
+                              1u, buffer) == DEN_ATA_PARAM);
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 0ull, 0u, buffer) ==
+          DEN_ATA_PARAM);
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 0ull, 1u, NULL) ==
+          DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
+static int test_write_deadline_and_error(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.busy_stuck = 1u;
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 0ull, 1u, buffer) ==
+          DEN_ATA_OK);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_TIMEOUT);
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.error_status = 1u;
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 0ull, 1u, buffer) ==
+          DEN_ATA_OK);
+    CHECK(den_ata_poll(&request, &ata) == DEN_ATA_IO);
+    return 0;
+}
+
+static int test_flush_asks_the_drive(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.flushes = 0u;
+    CHECK(den_ata_begin_flush(&request, &ata, &ident) == DEN_ATA_OK);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK_U64(fake.flushes, 1);
+    CHECK_U64(request.phase, 4u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct storage_case cases[] = {
@@ -349,6 +557,21 @@ int main(void)
         { "poll: one step at a time", test_poll_moves_one_step_at_a_time },
         { "poll: waits rather than spinning", test_poll_waits_rather_than_spinning },
         { "begin: outside the drive", test_begin_touches_nothing_outside_the_drive },
+        { "a zeroed struct is a refused request", test_a_zeroed_struct_is_param },
+        { "begin: a drive past the LBA48 ceiling is refused",
+          test_begin_refuses_a_drive_past_lba48 },
+        { "transfer: the start gate wants ready and data",
+          test_the_start_gate_wants_ready_and_data },
+        { "transfer: the end gate wants ready again",
+          test_the_end_gate_wants_ready_again },
+        { "transfer: the shutdown after the last sector is waited",
+          test_the_shutdown_after_the_last_sector_is_waited },
+        { "write: the bytes move the other way",
+          test_write_moves_the_bytes_the_other_way },
+        { "write: outside the drive touches nothing",
+          test_write_refuses_outside_the_drive },
+        { "write: deadline and drive error", test_write_deadline_and_error },
+        { "flush: the drive is asked", test_flush_asks_the_drive },
     };
     return storage_run("ata", cases, (int)(sizeof(cases) / sizeof(cases[0])));
 }

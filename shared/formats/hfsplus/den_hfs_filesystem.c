@@ -39,12 +39,10 @@ int den_hfs_filesystem_lookup(struct den_hfs_filesystem *filesystem,
     return den_hfs_catalog_lookup_path(&filesystem->catalog, path, entry);
 }
 
-int den_hfs_filesystem_read(struct den_hfs_filesystem *filesystem,
-                            const char *path, uint64_t offset, void *buffer,
-                            size_t length, size_t *done)
+int den_hfs_filesystem_open_file(struct den_hfs_filesystem *filesystem,
+                                 const char *path, struct den_hfs_file *file)
 {
-    if (filesystem == NULL || path == NULL ||
-        (buffer == NULL && length != 0))
+    if (filesystem == NULL || path == NULL || file == NULL)
         return DEN_HFS_ERR_ARGUMENT;
 
     struct den_hfs_entry entry;
@@ -54,12 +52,48 @@ int den_hfs_filesystem_read(struct den_hfs_filesystem *filesystem,
     if (entry.is_directory != 0)
         return DEN_HFS_ERR_IS_DIR;
 
-    rc = den_hfs_extents_read(&filesystem->extents, entry.id,
-                              DEN_HFS_FORK_DATA, &entry.data, offset, buffer,
-                              length);
+    *file = (struct den_hfs_file){ 0 };
+    file->id = entry.id;
+    file->data = entry.data;
+    file->size = entry.data.size;
+    file->extents = &filesystem->extents;
+    return DEN_HFS_OK;
+}
+
+int den_hfs_file_read(const struct den_hfs_file *file, uint64_t offset,
+                      void *buffer, size_t length, size_t *done)
+{
+    if (file == NULL || file->extents == NULL ||
+        (buffer == NULL && length != 0))
+        return DEN_HFS_ERR_ARGUMENT;
+
+    int rc = den_hfs_extents_read(file->extents, file->id, DEN_HFS_FORK_DATA,
+                                  &file->data, offset, buffer, length);
     if (rc != DEN_HFS_OK)
         return rc;
     if (done != NULL)
         *done = length;
     return DEN_HFS_OK;
+}
+
+int den_hfs_index_read(void *context, uint64_t offset, void *buffer,
+                       size_t length)
+{
+    return den_hfs_file_read((const struct den_hfs_file *)context, offset,
+                             buffer, length, NULL);
+}
+
+int den_hfs_filesystem_read(struct den_hfs_filesystem *filesystem,
+                            const char *path, uint64_t offset, void *buffer,
+                            size_t length, size_t *done)
+{
+    if (filesystem == NULL || path == NULL ||
+        (buffer == NULL && length != 0))
+        return DEN_HFS_ERR_ARGUMENT;
+
+    struct den_hfs_file file;
+    int rc = den_hfs_filesystem_open_file(filesystem, path, &file);
+    if (rc != DEN_HFS_OK)
+        return rc;
+    return den_hfs_file_read(&file, offset, buffer, length, done);
 }

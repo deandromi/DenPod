@@ -48,6 +48,13 @@ static int compare_extents_key(void *context, const uint8_t *search,
     return search_length < stored_length ? -1 : 1;
 }
 
+/* The overflow key is exactly ten bytes: fork type, pad, file id, block. */
+static int validate_extents_key(const uint8_t *key, size_t key_length)
+{
+    (void)key;
+    return key_length == 10u ? DEN_HFS_OK : DEN_HFS_ERR_FORMAT;
+}
+
 int den_hfs_extents_open(struct den_hfs_extents *extents,
                          const struct den_hfs_volume *volume, void *scratch,
                          size_t scratch_size)
@@ -86,9 +93,17 @@ static int cursor_fetch_overflow(struct den_hfs_extents *extents,
     build_key(key, cursor->overflow_fork_type, cursor->overflow_file_id,
               cursor->overflow_start);
     int rc = den_hfs_btree_find(&extents->tree, key, sizeof(key),
-                                compare_extents_key, NULL, &record);
-    if (rc <= 0)
-        return rc == 0 ? DEN_HFS_ERR_NOT_FOUND : DEN_HFS_ERR_FORMAT;
+                                validate_extents_key, compare_extents_key, NULL,
+                                &record);
+    /*
+     * An error is the error: a failed read is a cable (DEN_HFS_ERR_IO), a node
+     * that will not parse is an image (DEN_HFS_ERR_FORMAT), and flattening both
+     * to FORMAT told a caller with a loose cable to distrust its file.
+     */
+    if (rc < 0)
+        return rc;
+    if (rc == 0)
+        return DEN_HFS_ERR_NOT_FOUND;
     if (record.key_length != sizeof(key) ||
         record.data_length < DEN_HFS_EXTENT_COUNT * 8u)
         return DEN_HFS_ERR_FORMAT;

@@ -22,20 +22,40 @@
 #define DEN_ATA_COMMAND_IDENTIFY 0xecu
 #define DEN_ATA_COMMAND_READ 0x20u
 #define DEN_ATA_COMMAND_READ_LBA48 0x24u
+#define DEN_ATA_COMMAND_WRITE 0x30u
+#define DEN_ATA_COMMAND_WRITE_LBA48 0x34u
+#define DEN_ATA_COMMAND_FLUSH 0xe7u
+#define DEN_ATA_COMMAND_FLUSH_LBA48 0xeau
 #define DEN_ATA_DEVICE_LBA 0x40u
 
 #define DEN_ATA_IDENTIFY_BYTES 512u
 
-/* The request's phases (§12.12): issued, waiting, moving, confirming. */
+/* The request's phases (§12.12): issued, waiting, moving, confirming, flush. */
 #define DEN_ATA_PHASE_IDLE 0u
 #define DEN_ATA_PHASE_READY 1u
 #define DEN_ATA_PHASE_SECTOR 2u
 #define DEN_ATA_PHASE_FINISH 3u
 #define DEN_ATA_PHASE_DONE 4u
+#define DEN_ATA_PHASE_FLUSH 5u
 #define DEN_ATA_SECTOR_BYTES 512u
 
 /* The 28-bit ceiling, where the old command cannot reach (§9.8). */
 #define DEN_ATA_LBA28_LIMIT (1ull << 28)
+
+/*
+ * Is this struct fit to drive the protocol? Everything begin, poll and
+ * identify dereference is checked here, so a caller's zeroed struct is a
+ * refused request (§13.7's PARAM) and not a jump through a null function
+ * pointer. The registers are the HAL's; the clock and the limit are the
+ * caller's, and neither has a default.
+ */
+static den_ata_status den_ata_ready(const struct den_ata *ata)
+{
+    if (ata == NULL || ata->port.in8 == NULL || ata->port.out8 == NULL ||
+        ata->clock == NULL || ata->limit_ms == 0u)
+        return DEN_ATA_PARAM;
+    return DEN_ATA_OK;
+}
 
 static uint8_t den_ata_in(const struct den_ata *ata, enum den_ata_reg reg)
 {
@@ -68,17 +88,26 @@ static uint8_t den_ata_expired(const struct den_ata *ata, uint32_t start)
     return (uint8_t)((uint32_t)(now - start) >= ata->limit_ms ? 1u : 0u);
 }
 
-static den_ata_status den_ata_wait_idle(const struct den_ata *ata,
-                                        uint32_t start, uint8_t *status_out)
+/*
+ * INIT-READY: after a power-on or a reset a drive reports its initialising
+ * state with RDY clear; the donor waits for BSY clear and RDY before it issues
+ * the next command (ata.c's wait_for_rdy). This is that gate, bounded by §10.9.
+ */
+static den_ata_status den_ata_wait_ready(const struct den_ata *ata,
+                                         uint32_t start, uint8_t *status_out)
 {
     uint8_t status;
 
     for (;;) {
         status = den_ata_status_now(ata);
         if ((status & DEN_ATA_STATUS_BSY) == 0) {
-            if (status_out != NULL)
-                *status_out = status;
-            return DEN_ATA_OK;
+            if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+                return DEN_ATA_IO;
+            if ((status & DEN_ATA_STATUS_DRDY) != 0) {
+                if (status_out != NULL)
+                    *status_out = status;
+                return DEN_ATA_OK;
+            }
         }
         if (den_ata_expired(ata, start) != 0u)
             return DEN_ATA_TIMEOUT;
@@ -95,7 +124,8 @@ static den_ata_status den_ata_wait_data(const struct den_ata *ata,
         if ((status & DEN_ATA_STATUS_BSY) == 0) {
             if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
                 return DEN_ATA_IO;
-            if ((status & DEN_ATA_STATUS_DRQ) != 0) {
+            if ((status & (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ)) ==
+                (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ)) {
                 if (status_out != NULL)
                     *status_out = status;
                 return DEN_ATA_OK;
@@ -200,8 +230,7 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
     den_ata_status result;
     uint32_t start;
 
-    if (ata == NULL || ata->port.in8 == NULL || ata->port.out8 == NULL ||
-        ata->clock == NULL || ata->limit_ms == 0u || out == NULL)
+    if (den_ata_ready(ata) != DEN_ATA_OK || out == NULL)
         return DEN_ATA_PARAM;
 
     start = ata->clock(ata->clock_context);
@@ -216,7 +245,7 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
     if (status == 0u)
         return DEN_ATA_NO_DRIVE;
 
-    result = den_ata_wait_idle(ata, start, &status);
+    result = den_ata_wait_ready(ata, start, &status);
     if (result != DEN_ATA_OK)
         return result;
 
@@ -238,10 +267,11 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
  * ATA-6's order for a 48-bit command: the high halves first, then the device
  * register, then the low halves, then the command. A drive latches the high
  * bytes as they arrive, which is why an emulated port must see them here and
- * not only at the end.
+ * not only at the end. `command` is 0x24 for a read and 0x34 for a write: the
+ * task file is the same and only the command byte says which way the data goes.
  */
 static void den_ata_write_lba48(const struct den_ata *ata, den_lba_t sector,
-                                uint32_t count)
+                                uint32_t count, uint8_t command)
 {
     uint8_t task[6];
 
@@ -260,11 +290,11 @@ static void den_ata_write_lba48(const struct den_ata *ata, den_lba_t sector,
     den_ata_out(ata, DEN_ATA_REG_LBA2, task[2]);
     den_ata_settle(ata);
 
-    den_ata_out(ata, DEN_ATA_REG_STATUS, DEN_ATA_COMMAND_READ_LBA48);
+    den_ata_out(ata, DEN_ATA_REG_STATUS, command);
 }
 
 static void den_ata_write_lba28(const struct den_ata *ata, den_lba_t sector,
-                                uint32_t count)
+                                uint32_t count, uint8_t command)
 {
     den_ata_out(ata, DEN_ATA_REG_COUNT, (uint8_t)(count & 0xffu));
     den_ata_out(ata, DEN_ATA_REG_LBA0, (uint8_t)(sector & 0xffull));
@@ -274,17 +304,25 @@ static void den_ata_write_lba28(const struct den_ata *ata, den_lba_t sector,
                 (uint8_t)(DEN_ATA_DEVICE_LBA |
                           (uint8_t)((sector >> 24) & 0x0full)));
     den_ata_settle(ata);
-    den_ata_out(ata, DEN_ATA_REG_STATUS, DEN_ATA_COMMAND_READ);
+    den_ata_out(ata, DEN_ATA_REG_STATUS, command);
 }
 
-den_ata_status den_ata_begin(struct den_ata_request *request,
-                             const struct den_ata *ata,
-                             const struct den_ata_ident *ident, den_lba_t sector,
-                             uint32_t count, void *buffer)
+/*
+ * The checks every transfer shares. The LBA48 ceiling is checked on the drive
+ * and not only on the request: an identification that claimed more sectors
+ * than the command can name is a caller's bad ident, and issuing a 48-bit
+ * command with the top bits truncated would read the wrong place rather than
+ * refuse. Nothing is written to the port before this returns.
+ */
+static den_ata_status den_ata_transfer_ready(
+    const struct den_ata *ata, const struct den_ata_ident *ident,
+    den_lba_t sector, uint32_t count)
 {
-    if (request == NULL || ata == NULL || ident == NULL || buffer == NULL)
+    if (den_ata_ready(ata) != DEN_ATA_OK || ident == NULL)
         return DEN_ATA_PARAM;
     if (count == 0u || count > DEN_BLOCK_MAX_SECTORS)
+        return DEN_ATA_PARAM;
+    if (ident->sectors > DEN_BLOCK_LBA48_LIMIT)
         return DEN_ATA_PARAM;
     if (!den_block_range_within(sector, count, ident->sectors))
         return DEN_ATA_PARAM;
@@ -292,19 +330,85 @@ den_ata_status den_ata_begin(struct den_ata_request *request,
         return DEN_ATA_UNSUPPORTED;
     if (ident->lba48 == 0u && sector >= DEN_ATA_LBA28_LIMIT)
         return DEN_ATA_PARAM;
+    return DEN_ATA_OK;
+}
+
+static den_ata_status den_ata_begin_transfer(
+    struct den_ata_request *request, const struct den_ata *ata,
+    const struct den_ata_ident *ident, den_lba_t sector, uint32_t count,
+    void *buffer, uint8_t write)
+{
+    if (request == NULL || buffer == NULL)
+        return DEN_ATA_PARAM;
+
+    den_ata_status status = den_ata_transfer_ready(ata, ident, sector, count);
+    if (status != DEN_ATA_OK)
+        return status;
 
     request->buffer = (uint8_t *)buffer;
     request->count = count;
     request->done = 0u;
+    request->write = write;
     request->phase = DEN_ATA_PHASE_READY;
     request->start_ms = ata->clock(ata->clock_context);
 
     den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
     den_ata_settle(ata);
-    if (ident->lba48 != 0u)
-        den_ata_write_lba48(ata, sector, count);
+    uint8_t command;
+    if (write != 0u)
+        command = ident->lba48 != 0u ? DEN_ATA_COMMAND_WRITE_LBA48
+                                     : DEN_ATA_COMMAND_WRITE;
     else
-        den_ata_write_lba28(ata, sector, count);
+        command = ident->lba48 != 0u ? DEN_ATA_COMMAND_READ_LBA48
+                                     : DEN_ATA_COMMAND_READ;
+    if (ident->lba48 != 0u)
+        den_ata_write_lba48(ata, sector, count, command);
+    else
+        den_ata_write_lba28(ata, sector, count, command);
+    den_ata_settle(ata);
+    return DEN_ATA_OK;
+}
+
+den_ata_status den_ata_begin(struct den_ata_request *request,
+                             const struct den_ata *ata,
+                             const struct den_ata_ident *ident, den_lba_t sector,
+                             uint32_t count, void *buffer)
+{
+    return den_ata_begin_transfer(request, ata, ident, sector, count, buffer,
+                                  0u);
+}
+
+den_ata_status den_ata_begin_write(struct den_ata_request *request,
+                                   const struct den_ata *ata,
+                                   const struct den_ata_ident *ident,
+                                   den_lba_t sector, uint32_t count,
+                                   const void *buffer)
+{
+    return den_ata_begin_transfer(request, ata, ident, sector, count,
+                                  (void *)buffer, 1u);
+}
+
+den_ata_status den_ata_begin_flush(struct den_ata_request *request,
+                                   const struct den_ata *ata,
+                                   const struct den_ata_ident *ident)
+{
+    if (request == NULL)
+        return DEN_ATA_PARAM;
+    if (den_ata_ready(ata) != DEN_ATA_OK || ident == NULL)
+        return DEN_ATA_PARAM;
+    if (ident->sector_bytes != 512u)
+        return DEN_ATA_UNSUPPORTED;
+
+    request->buffer = NULL;
+    request->count = 0u;
+    request->done = 0u;
+    request->write = 0u;
+    request->phase = DEN_ATA_PHASE_FLUSH;
+    request->start_ms = ata->clock(ata->clock_context);
+
+    den_ata_out(ata, DEN_ATA_REG_STATUS,
+                ident->lba48 != 0u ? DEN_ATA_COMMAND_FLUSH_LBA48
+                                   : DEN_ATA_COMMAND_FLUSH);
     den_ata_settle(ata);
     return DEN_ATA_OK;
 }
@@ -321,11 +425,16 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
     uint32_t byte_index;
     uint8_t *target;
 
-    if (request == NULL || ata == NULL)
+    if (request == NULL)
+        return DEN_ATA_PARAM;
+    if (den_ata_ready(ata) != DEN_ATA_OK)
         return DEN_ATA_PARAM;
     if (request->phase == DEN_ATA_PHASE_DONE)
         return DEN_ATA_OK;
-    if (request->phase == DEN_ATA_PHASE_IDLE)
+    if (request->phase != DEN_ATA_PHASE_READY &&
+        request->phase != DEN_ATA_PHASE_SECTOR &&
+        request->phase != DEN_ATA_PHASE_FINISH &&
+        request->phase != DEN_ATA_PHASE_FLUSH)
         return DEN_ATA_PARAM;
 
     status = den_ata_status_now(ata);
@@ -333,9 +442,32 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
         return den_ata_expired(ata, request->start_ms) != 0u ? DEN_ATA_TIMEOUT
                                                              : DEN_ATA_BUSY;
 
+    if (request->phase == DEN_ATA_PHASE_FLUSH) {
+        if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+            return DEN_ATA_IO;
+        if ((status & DEN_ATA_STATUS_DRDY) != 0) {
+            request->phase = DEN_ATA_PHASE_DONE;
+            return DEN_ATA_OK;
+        }
+        return den_ata_expired(ata, request->start_ms) != 0u ? DEN_ATA_TIMEOUT
+                                                             : DEN_ATA_BUSY;
+    }
+
     if (request->phase == DEN_ATA_PHASE_READY) {
         if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
             return DEN_ATA_IO;
+        /*
+         * The INIT-READY gate, per transfer: the drive has finished initialising
+         * (RDY) and the data is there (DRQ). The donor waits for RDY and DRQ
+         * before every chunk (ata.c's wait_for_start_of_transfer); the old code
+         * read as soon as DRQ was set and never asked whether the drive was
+         * ready at all, so a drive still in its init phase was read from.
+         */
+        if ((status & (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ)) !=
+            (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ))
+            return den_ata_expired(ata, request->start_ms) != 0u
+                       ? DEN_ATA_TIMEOUT
+                       : DEN_ATA_BUSY;
         request->phase = DEN_ATA_PHASE_SECTOR;
         return DEN_ATA_BUSY; /* the data is wanted, but not in this slice */
     }
@@ -343,6 +475,17 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
     if (request->phase == DEN_ATA_PHASE_FINISH) {
         if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
             return DEN_ATA_IO;
+        /*
+         * The end-of-transfer gate: after the last sector the drive reports
+         * ready again only with RDY set and DRQ clear. Checking BSY alone (the
+         * old behaviour) accepted a drive that was between the last sector and
+         * the end of its shutdown, and the next command was issued into it.
+         */
+        if ((status & DEN_ATA_STATUS_DRDY) == 0 ||
+            (status & DEN_ATA_STATUS_DRQ) != 0)
+            return den_ata_expired(ata, request->start_ms) != 0u
+                       ? DEN_ATA_TIMEOUT
+                       : DEN_ATA_BUSY;
         request->phase = DEN_ATA_PHASE_DONE;
         return DEN_ATA_OK;
     }
@@ -355,8 +498,15 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
 
     target = request->buffer +
              (unsigned long)request->done * (unsigned long)DEN_ATA_SECTOR_BYTES;
-    for (byte_index = 0; byte_index < DEN_ATA_SECTOR_BYTES; ++byte_index)
-        target[byte_index] = den_ata_in(ata, DEN_ATA_REG_DATA);
+    if (request->write != 0u) {
+        /* WRITE SECTORS: the host hands the drive the bytes, one word at a
+         * time. The port's out8 is the same register the read side's in8 is. */
+        for (byte_index = 0; byte_index < DEN_ATA_SECTOR_BYTES; ++byte_index)
+            den_ata_out(ata, DEN_ATA_REG_DATA, target[byte_index]);
+    } else {
+        for (byte_index = 0; byte_index < DEN_ATA_SECTOR_BYTES; ++byte_index)
+            target[byte_index] = den_ata_in(ata, DEN_ATA_REG_DATA);
+    }
 
     ++request->done;
     if (request->done == request->count) {
@@ -378,6 +528,7 @@ den_ata_status den_ata_read(const struct den_ata *ata,
     request.done = 0u;
     request.start_ms = 0u;
     request.phase = DEN_ATA_PHASE_IDLE;
+    request.write = 0u;
 
     status = den_ata_begin(&request, ata, ident, sector, count, buffer);
     if (status != DEN_ATA_OK)

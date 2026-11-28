@@ -78,10 +78,11 @@ struct den_ata_ident {
 };
 
 /*
- * One read in flight. §12.12 refuses a spin-wait on hardware, so a disk request
- * is a state machine driven from the yield loop: begin() issues the command and
- * poll() moves at most one sector before returning. The screen keeps drawing
- * between two polls, which a `while (BSY)` never could.
+ * One transfer in flight: a read, a write, or a cache flush. §12.12 refuses a
+ * spin-wait on hardware, so a disk request is a state machine driven from the
+ * yield loop: begin() issues the command and poll() moves at most one sector
+ * before returning. The screen keeps drawing between two polls, which a
+ * `while (BSY)` never could.
  *
  * The fields are private; a caller only ever hands the struct back.
  */
@@ -91,6 +92,7 @@ struct den_ata_request {
     uint32_t done;
     uint32_t start_ms;
     uint8_t phase;
+    uint8_t write; /* 1 for a write; poll moves the bytes the other way */
 };
 
 /*
@@ -103,8 +105,8 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
 
 /*
  * Start a read of `count` sectors (1..256) from `sector` into `buffer`: the
- * command is issued, nothing is transferred. A range outside the drive is
- * DEN_ATA_PARAM and touches no register.
+ * command is issued, nothing is transferred. A range outside the drive, or one
+ * a 28-bit drive cannot address, is DEN_ATA_PARAM and touches no register.
  */
 den_ata_status den_ata_begin(struct den_ata_request *request,
                              const struct den_ata *ata,
@@ -112,10 +114,30 @@ den_ata_status den_ata_begin(struct den_ata_request *request,
                              uint32_t count, void *buffer);
 
 /*
+ * The same for a write: WRITE SECTORS (0x30), or WRITE SECTORS EXT (0x34) when
+ * the drive is LBA48. The buffer is the source, not the destination.
+ */
+den_ata_status den_ata_begin_write(struct den_ata_request *request,
+                                   const struct den_ata *ata,
+                                   const struct den_ata_ident *ident,
+                                   den_lba_t sector, uint32_t count,
+                                   const void *buffer);
+
+/*
+ * FLUSH CACHE (0xE7), or FLUSH CACHE EXT (0xEA) on an LBA48 drive: the drive's
+ * own write cache is on the medium when this finishes. The state log's
+ * `flush` is this and not a no-op (§9.5's torn tail is about the log; a lost
+ * cache is about the record).
+ */
+den_ata_status den_ata_begin_flush(struct den_ata_request *request,
+                                   const struct den_ata *ata,
+                                   const struct den_ata_ident *ident);
+
+/*
  * Move the request forward and return. DEN_ATA_BUSY means "still working, come
- * back"; DEN_ATA_OK means every sector is in the buffer. Every wait is bounded
- * by ata->limit_ms, and reaching it is DEN_ATA_TIMEOUT — a refusal (§10.9), not
- * a longer wait.
+ * back"; DEN_ATA_OK means every sector is in (or out of) the buffer, or the
+ * cache is on the medium. Every wait is bounded by ata->limit_ms, and reaching
+ * it is DEN_ATA_TIMEOUT — a refusal (§10.9), not a longer wait.
  */
 den_ata_status den_ata_poll(struct den_ata_request *request,
                             const struct den_ata *ata);

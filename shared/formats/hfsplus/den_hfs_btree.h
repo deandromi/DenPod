@@ -56,6 +56,15 @@ struct den_hfs_btree_record {
 };
 
 /*
+ * Is this key well formed? Called before any compare, on the search key once
+ * and on every stored key it is compared with. A comparator that cannot parse
+ * a key must never answer "equal": "equal" is how a walk reports a record it
+ * understands, and a malformed key is a refusal (§14.9's malformed cases), not
+ * a match. Return DEN_HFS_OK or the error the find should return.
+ */
+typedef int (*den_hfs_key_validate_fn)(const uint8_t *key, size_t key_length);
+
+/*
  * Order of one tree. `search` is the key being looked for, `stored` the key on
  * disk; the result is negative when the search key sorts first. Both lengths
  * exclude the on-disk key-length field.
@@ -93,10 +102,15 @@ int den_hfs_btree_open(struct den_hfs_btree *tree,
  * Find the first record that does not sort before `key`. Returns 1 and fills
  * `record` when the order says equal, 0 when the record is the next one up
  * (still filled, so a caller can iterate from here), or a negative error.
+ *
+ * `validate` may be NULL, and then no shape is checked. `compare` is never
+ * called with a key `validate` refused, and is never called at all when the
+ * search key itself is refused.
  */
 int den_hfs_btree_find(struct den_hfs_btree *tree, const uint8_t *key,
-                       size_t key_length, den_hfs_key_compare_fn compare,
-                       void *context, struct den_hfs_btree_record *record);
+                       size_t key_length, den_hfs_key_validate_fn validate,
+                       den_hfs_key_compare_fn compare, void *context,
+                       struct den_hfs_btree_record *record);
 
 /* First record of the first leaf, for a full pass. */
 int den_hfs_btree_first(struct den_hfs_btree *tree,

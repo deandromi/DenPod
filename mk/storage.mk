@@ -200,14 +200,16 @@ storage-device-check:
 	@echo "storage: all device sources compile with arm-elf-eabi-gcc $(STORAGE_PINNED)"
 
 # The chain, not the parts: ATA's state machine under den_disk, den_disk under
-# the HFS+ reader, and a volume macOS made at the top (§14.9's integration pass).
-# It reads the fixtures from build/host-images when given no argument, so the
-# aggregate can run it with none.
+# the HFS+ reader, and the state log's media under den_disk's write window
+# (§9.5's sink). It reads the fixtures from build/host-images when given no
+# argument, so the aggregate can run it with none.
 $(STORAGE_OUT)/test_disk: $(STORAGE_TESTS)/test_disk.c \
                           $(STORAGE_TESTS)/den_fake_ata.c \
                           $(STORAGE_TESTS)/test_support.c \
                           $(STORAGE_DIR)/den_disk.c $(STORAGE_DIR)/den_ata.c \
                           $(STORAGE_DIR)/den_block.c \
+                          $(STATE_DIR)/den_state_log.c \
+                          $(STATE_DIR)/den_crc32c.c \
                           $(STORAGE_HFS)/den_hfs_filesystem.c \
                           $(STORAGE_HFS)/den_hfs_volume.c \
                           $(STORAGE_HFS)/den_hfs_btree.c \
@@ -218,6 +220,7 @@ $(STORAGE_OUT)/test_disk: $(STORAGE_TESTS)/test_disk.c \
                           $(STORAGE_HEADERS) $(STORAGE_TESTS)/den_fake_ata.h \
                           $(STORAGE_TESTS)/test_support.h \
                           $(STORAGE_DIR)/den_disk.h $(STORAGE_DIR)/den_ata.h \
+                          $(STATE_DIR)/den_state_log.h \
                           | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) -I$(STORAGE_HFS) $(STORAGE_CFLAGS) \
 	  $(filter %.c,$^) -o $@

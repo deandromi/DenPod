@@ -26,8 +26,12 @@ struct den_fake_ata {
     /* identify: the 512 bytes a drive returns, built by set_drive() */
     uint8_t identify[512];
 
-    /* the drive's contents: a pattern from offset when disk is NULL */
-    const uint8_t *disk;
+    /*
+     * The drive's contents: a pattern from offset when disk is NULL. A write
+     * updates it, so read-back through the same drive is the real test of the
+     * write path, and `disk_bytes` is the drive the window must fit.
+     */
+    uint8_t *disk;
     den_offset_t disk_bytes;
 
     den_lba_t last_lba;
@@ -36,8 +40,10 @@ struct den_fake_ata {
     uint32_t clock_ms;
     uint32_t clock_step_ms; /* advance per register access */
     uint32_t accesses;      /* how many register accesses were made */
+    uint32_t writes;        /* bytes the host has written to DATA */
+    uint32_t flushes;       /* FLUSH CACHE commands the drive received */
 
-    uint8_t phase;          /* 0 idle, 1 identify, 2 data */
+    uint8_t phase;          /* 0 idle, 1 identify, 2 read, 3 write */
     uint32_t remaining;     /* bytes left in the current transfer */
     uint32_t offset;        /* bytes already moved out of the current sector */
 
@@ -49,9 +55,18 @@ struct den_fake_ata {
     uint8_t error_status;   /* DRDY|ERR: the drive's own refusal */
     uint8_t stall_data;     /* stops asserting DRQ after the first sector */
     uint8_t atapi;          /* the ATAPI signature in LBA1/LBA2 */
-};
 
-void den_fake_ata_init(struct den_fake_ata *fake);
+    /*
+     * The two gates the driver used to skip. `no_ready_at_start` reports DRQ
+     * with RDY clear (a drive still initialising); `no_ready_at_end` reports
+     * neither BSY nor RDY nor DRQ after the last byte (a drive between the
+     * transfer and its shutdown); `shutdown_busy` keeps BSY set for that many
+     * status reads after the last byte.
+     */
+    uint8_t no_ready_at_start;
+    uint8_t no_ready_at_end;
+    uint32_t shutdown_busy;
+};void den_fake_ata_init(struct den_fake_ata *fake);
 void den_fake_ata_set_drive(struct den_fake_ata *fake, const char *model,
                             const char *serial, const char *firmware,
                             den_lba_t sectors, uint8_t lba48);

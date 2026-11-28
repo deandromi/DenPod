@@ -135,19 +135,6 @@ int den_hfs_fork_decode(const struct den_hfs_volume *volume, const uint8_t *p,
     return DEN_HFS_OK;
 }
 
-int den_hfs_fork_parse(const struct den_hfs_volume *volume,
-                       const struct den_hfs_fork *fork)
-{
-    if (volume == NULL || fork == NULL)
-        return DEN_HFS_ERR_ARGUMENT;
-    if (fork->blocks > volume->blocks ||
-        fork->size > (uint64_t)fork->blocks * volume->block_size)
-        return DEN_HFS_ERR_FORMAT;
-    if (den_hfs_fork_inline_blocks(fork) > fork->blocks)
-        return DEN_HFS_ERR_FORMAT;
-    return DEN_HFS_OK;
-}
-
 int den_hfs_fork_read(const struct den_hfs_volume *volume,
                       const struct den_hfs_fork *fork, uint64_t offset,
                       void *buffer, size_t length)

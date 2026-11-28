@@ -148,6 +148,28 @@ int main(int argc, char **argv)
         CHECK_EQ(saw_thread, 0);
     }
 
+    /* A record shorter than its own CNID is refused before the id is read.
+     * The boundary is 12 bytes (kind, flags, valence, id); the old check said
+     * 10 and read the id from two bytes past the record it was given. */
+    {
+        uint8_t key[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+        uint8_t data[12];
+        struct den_hfs_entry direct;
+
+        key[3] = (uint8_t)DEN_HFS_ROOT_PARENT;
+        memset(data, 0, sizeof(data));
+        data[1] = (uint8_t)DEN_HFS_RECORD_FOLDER_THREAD;
+
+        int direct_rc = den_hfs_catalog_entry(&filesystem.volume, key,
+                                              sizeof(key), data, 10u, &direct);
+        CHECK_EQ(direct_rc, DEN_HFS_ERR_FORMAT);
+        direct_rc = den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                          data, 12u, &direct);
+        CHECK_EQ(direct_rc, DEN_HFS_OK);
+        CHECK_EQ(direct.kind, DEN_HFS_RECORD_FOLDER_THREAD);
+        CHECK_EQ(direct.thread_parent, 0);
+    }
+
     /* An empty directory reports no entries, not an error. */
     {
         uint32_t empty = 0;
