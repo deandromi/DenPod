@@ -174,7 +174,7 @@ STYLES = (
     Style("name", PLAYFAIR, 17, (("opsz", 16), ("wdth", 100), ("wght", 400))),
     Style("info", PLEX, 14, (("wght", 400),)),
     Style("body", PLAYFAIR, 12, (("opsz", 12), ("wdth", 100), ("wght", 400))),
-    Style("meta", PLEX, 11, (("wght", 400),)),
+    Style("meta", PLEX, 11, (("wght", 450),)),
 )
 
 # sizeof(den_ui_glyph): uint16, four uint8 and int8, one pad byte, uint32 — the

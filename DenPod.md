@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 45 · e8582dc · 2026-11-28
+> Revision: 46 · edfae5f · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1048,6 +1048,13 @@ the artist and album screens, clamped so that a long text can never push the
 music off the screen. The text itself arrives in a later version without
 redesigning anything.
 
+**The 12-pixel body does not survive the panel.** Measured at 1× on 5-6-5:
+Playfair's hairline at 12 px is 0.40 px and only 19 % of its thin strokes reach
+90 % ink; the same setting at 15 px reaches 0.54 px and 78 %. So the reserved
+style is one size short of usable, and choosing between 15 px and the sans at 12
+is a visual decision that belongs to the owner (§14.4). Nothing depends on it
+yet — the text it would hold is not written.
+
 ### 5.8 What this section hands to the rest
 
 - **§6, the row is 26 pixels and the selection is the whole row.** The wheel must
@@ -1062,12 +1069,19 @@ redesigning anything.
 **The sources, as built.** Playfair `33cfecbc…1db61` (Version 2.203) and IBM Plex
 Sans `3b031aa4…fe2e3` (Version 3.201), both under SIL OFL 1.1. The five instances
 are Playfair `opsz 32 / wght 900` at 34 px, `opsz 16 / wght 400` at 17, `opsz 12 /
-wght 400` at 12, and Plex `wght 400` at 14 and 11, all at `wdth 100`. The
-character set is 189 code points — ASCII and Latin-1, because §5.2 has to set
+wght 400` at 12, and Plex `wght 400` at 14 and `wght 450` at 11, all at `wdth 100`.
+The character set is 189 code points — ASCII and Latin-1, because §5.2 has to set
 *Björk* and *Guns N' Roses* and §9.9 hands the device UTF-8 — and it costs
-**74,966 bytes**: 63,566 of 4-bit coverage and 11,280 of glyph tables, 76,862 with
+**74,965 bytes**: 63,565 of 4-bit coverage and 11,280 of glyph tables, 76,861 with
 the blitter. The 34-pixel display cut is 38,854 of that, half the atlas for one
 size, which is the price of the letter ladder §4.6 needs.
+
+**The weights are measured, not chosen by eye.** At 11 px Plex 400 leaves only
+46 % of its stems at full ink on the 5-6-5 panel; 450 reaches 85 % for 14 % more
+ink, which is why the meta line is not the same weight as the information line.
+At 34 px Playfair 900's hairline is 0.79 px — 1.4 times the room's 0.55-unit
+stroke — and opsz 96 would take it to 0.43 px, below the drawing's own line; the
+display cut therefore stops at `opsz 32`.
 
 **Status: `SETTLED`**
 
@@ -2511,7 +2525,7 @@ only requirement is that it is faster than the disk. Its cap is a decision that
 does not need a measurement to be defensible, only a label.
 
 **One number in this table has since been measured rather than derived:** the
-font atlas of §5.8, 76,862 bytes including its blitter, from the pinned compiler.
+font atlas of §5.8, 76,861 bytes including its blitter, from the pinned compiler.
 It is not a fifth region — it is a constant in the image, which is what the first
 row already covers — but it is the first line of that row with an exact size
 behind it, and it is large enough that the next size added should have to say
