@@ -14,8 +14,12 @@ an image the installer refuses never reaches the device at all.
 
 Two rules this tool enforces rather than reports:
 
-  * the payload may not exceed 129,024 bytes, the window the first stage
-    leaves between its 0x800-byte IM3 header and the top of IRAM1 (§1.4);
+  * the payload may not exceed 96,256 bytes, the MOVE window the linker script
+    places the loaded sections in (§1.4). .bss lives in MOVE too but is not in
+    the image; the rest of the first stage's 129,024-byte window is the 16 KiB
+    section table and the 16 KiB stack, and neither is part of the image. The
+    linker already asserts the same boundary; this is the second refusal, and
+    it is the one that catches an ELF handed to the tool without the script.
   * the image must start with an ARM branch, because the first stage jumps to
     the first byte of the payload and not to an entry field.
 
@@ -34,7 +38,8 @@ import sys
 import tempfile
 
 IMAGE_BASE = 0x22020800
-IMAGE_MAX = 129024
+MOVE_BYTES = 96256       # code, constants and .data; the linker's MOVE region
+SRAM_BYTES = 129024      # §1.4's whole window: MOVE + TTB + stack
 MODEL_NAME = b"ip6g"
 MODEL_NUMBER = 71
 HEADER_BYTES = 8
@@ -93,10 +98,11 @@ def main():
             % (entry, IMAGE_BASE))
 
     payload = payload_from(args.elf, args.objcopy)
-    if len(payload) > IMAGE_MAX:
+    if len(payload) > MOVE_BYTES:
         raise SystemExit(
-            "REFUSED: payload is %d bytes, the ceiling is %d (§1.4)"
-            % (len(payload), IMAGE_MAX))
+            "REFUSED: payload is %d bytes, the MOVE window is %d; the other "
+            "%d bytes of §1.4's window are the section table and stack"
+            % (len(payload), MOVE_BYTES, SRAM_BYTES - MOVE_BYTES))
     if len(payload) < 4:
         raise SystemExit("REFUSED: payload is %d bytes" % len(payload))
 
@@ -115,7 +121,7 @@ def main():
         payload_digest = hashlib.sha256(payload).hexdigest()
         print("%-40s %d bytes" % ("image", len(image)))
         print("%-40s %d bytes" % ("payload", len(payload)))
-        print("%-40s %d bytes" % ("spare against §1.4", IMAGE_MAX - len(payload)))
+        print("%-40s %d bytes" % ("spare against MOVE", MOVE_BYTES - len(payload)))
         print("%-40s 0x%08x (%s + %d)"
               % ("header checksum", checksum(payload), MODEL_NAME.decode(),
                  MODEL_NUMBER))

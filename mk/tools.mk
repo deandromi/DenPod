@@ -10,6 +10,7 @@
 #   make -f mk/tools.mk tools-gates    the gates and the verdict
 #   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
 #   make -f mk/tools.mk tools-repro    §14.11: two builds, one image, compared
+#   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
 # CHECK_TARGETS and `tools-test` is in TEST_TARGETS, so `make checks` and `make test`
@@ -23,6 +24,23 @@
 # everyone agreed it was, and it is printed last because mk/tools.mk is included
 # last ($(sort) on mk/*.mk).
 
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# The one copy is the root Makefile, not this fragment. A fragment invoked on
+# its own — as §3.1.1 requires while a root target is being repaired — would
+# otherwise see none of DEN_WARN, DEN_CODEGEN, DEN_ARCH, DEN_PIN or
+# DEN_FORBIDDEN. The block below reads the root in constitution-only mode:
+# variables and the pin macro, no aggregate targets and no second copy.
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# this file through its own mk/*.mk wildcard. DEN_ROOT is the root's marker:
+# testing it and not DEN_PIN keeps a command-line DEN_PIN= from looking like the
+# root's presence.
+TOOLS_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(TOOLS_ROOT)/Makefile
+.DEFAULT_GOAL := tools
+endif
+
 TOOLS_PYTHON ?= python3
 TOOLS_CHECKS := tools/checks
 TOOLS_TESTS  := tests/host/tools
@@ -33,11 +51,15 @@ ALL_TARGETS   += tools-gates
 CHECK_TARGETS += tools-gates tools-repro
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin
 
 tools: tools-gates
 
 tools-all: tools-gates
+
+# The shared stamp the root's den-require-pinned rule writes. A lane's object
+# rules take the same path as a prerequisite; this names it for a person.
+tools-pin: $(DEN_PIN_STAMP)
 
 # The gates judge a commit, not the working tree: `--at auto` reads HEAD and exports
 # it with git archive. The checkout is shared, and on three runs while den_gates.py
@@ -65,9 +87,19 @@ tools-gates:
 # shown; on failure the whole log is, because the traceback is the useful part.
 TOOLS_TEST_LOG ?= build/tools/tools-test.log
 
+# The suite receives the same constitution the root build runs with, so
+# test_constitution.py checks the wiring rather than a copy of the text. The
+# values are defined either way: when this fragment is invoked alone it read
+# the root above, so there is no branch that quietly exports nothing.
+TOOLS_CONSTITUTION_ENV = DEN_WARN='$(DEN_WARN)' DEN_CODEGEN='$(DEN_CODEGEN)' \
+                         DEN_ARCH='$(DEN_ARCH)' DEN_PIN='$(DEN_PIN)' \
+                         DEN_FORBIDDEN='$(DEN_FORBIDDEN)' \
+                         DEN_TOOLCHAIN='$(DEN_TOOLCHAIN)' DEN_CC='$(DEN_CC)'
+
 tools-test:
 	@mkdir -p $(dir $(TOOLS_TEST_LOG))
-	@$(TOOLS_PYTHON) -m unittest discover -s $(TOOLS_TESTS) -p 'test_*.py' -v \
+	@$(TOOLS_CONSTITUTION_ENV) \
+	  $(TOOLS_PYTHON) -m unittest discover -s $(TOOLS_TESTS) -p 'test_*.py' -v \
 	  > $(TOOLS_TEST_LOG) 2>&1; \
 	  status=$$?; \
 	  if [ $$status -eq 0 ]; then \
@@ -98,12 +130,19 @@ TOOLS_BOOT_MK     ?= mk/boot.mk
 TOOLS_REPRO_BUILD ?= build/tools/repro
 TOOLS_REPRO_IMAGE ?= bootloader-ipod6g.ipod
 
-tools-repro:
+# The repro is a device build by another lane's fragment, so it starts with the
+# shared pin and hands its own constitution down rather than letting the boot
+# fragment discover a second one. $(DEN_PIN_STAMP) is the stamp the root's
+# den-require-pinned rule writes; the sub-make still keeps its own stamp, which
+# is the boot lane's to remove in wave 2b.
+tools-repro: $(DEN_PIN_STAMP)
 	@rm -rf $(TOOLS_REPRO_BUILD)
 	@for side in a b; do \
 	  dir=$(TOOLS_REPRO_BUILD)/$$side; \
 	  if ! $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image \
-	         BOOT_BUILD=$$dir >/dev/null; then \
+	         BOOT_BUILD=$$dir \
+	         BOOT_TOOLCHAIN=$(DEN_TOOLCHAIN) BOOT_PINNED=$(DEN_PIN) \
+	         >/dev/null; then \
 	    echo "repro: REFUSED — the boot image did not build in $$side (§14.11), so"; \
 	    echo "       there is nothing to compare. The compiler's own output is above:"; \
 	    echo "       a pin mismatch there is §13.11, not a repro failure."; \

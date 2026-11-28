@@ -40,8 +40,11 @@ sys.path.insert(0, CHECKS)
 
 import den_check  # noqa: E402
 
-PINNED = os.path.join(den_check.DEFAULT_TOOLCHAIN, "arm-elf-eabi-gcc")
-PINNED_NM = os.path.join(den_check.DEFAULT_TOOLCHAIN, "arm-elf-eabi-nm")
+# The root's DEN_TOOLCHAIN when mk/tools.mk runs the suite; the checker's
+# default when it is run directly. One value, as in test_gates.py.
+TOOLCHAIN = os.environ.get("DEN_TOOLCHAIN") or den_check.DEFAULT_TOOLCHAIN
+PINNED = os.path.join(TOOLCHAIN, "arm-elf-eabi-gcc")
+PINNED_NM = os.path.join(TOOLCHAIN, "arm-elf-eabi-nm")
 
 
 class Fixture(unittest.TestCase):

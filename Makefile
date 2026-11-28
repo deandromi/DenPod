@@ -21,6 +21,107 @@ ALL_TARGETS    :=
 CHECK_TARGETS  :=
 TEST_TARGETS   :=
 
+# Set before any fragment is read. A fragment that finds it already set is being
+# included by this file and must not read the constitution back; one that does
+# not is being invoked on its own and reads this file with
+# DEN_CONSTITUTION_ONLY. A command-line DEN_PIN must not be mistaken for the
+# root's presence, which is why this is a marker and not "is DEN_PIN set".
+DEN_ROOT := 1
+
+# --- the build's constitution, in one copy (§13.8, §13.11) ----------------
+#
+# These five values belong to the build, not to a lane. A fragment composes its
+# device flags from DEN_WARN, DEN_CODEGEN and DEN_ARCH, checks its objects
+# against DEN_FORBIDDEN, and accepts DEN_PIN as the only compiler version. The
+# copies still standing in mk/firmware.mk, mk/audio.mk and mk/model.mk and the
+# symbol sets in tools/checks/den_check.py are references to this block; their
+# lanes collapse them in wave 2b. The tools suite asserts the block against the
+# checker's list, which is the one copy in this lane; it does not read another
+# lane's fragment, because a tools-owned test that goes red on that lane's
+# rename is the cross-lane check §5 refuses.
+#
+# DEN_WARN and DEN_CODEGEN are split where tools/checks/den_gates.py reads them,
+# so the pinned gate and a lane cannot disagree about what §13.8 says. DEN_ARCH
+# includes -mno-thumb-interwork because §13.11 does; the short form in a review
+# note is not the flag set.
+DEN_WARN := -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
+            -Wpointer-arith
+
+DEN_CODEGEN := -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
+               -ffunction-sections -fdata-sections -fno-common \
+               -fno-stack-protector -fno-unwind-tables \
+               -fno-asynchronous-unwind-tables \
+               -fwrapv -fno-strict-aliasing
+
+DEN_ARCH := -mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft
+
+DEN_PIN := 9.5.0
+
+# The soft-float and divide helpers no image may carry (§11.4, §13.9). One line,
+# because make hands it to grep -E verbatim and a backslash-newline inside a
+# pattern is a pattern nobody can read; a recipe quotes it, because the | is a
+# pipe to the shell. It is the union of the three fragment copies and
+# den_check.py's curated sets: the copies miss the i2d/ui2d/ul2f/ul2d
+# conversions, libgcc's __divsi3 family, and the neg/cmp/convert names, so
+# adopting this pattern in wave 2b strengthens a lane's check rather than
+# relaxing it. __aeabi_lmul is absent on purpose: a 64-bit multiply is neither a
+# float nor a divide.
+DEN_FORBIDDEN := __aeabi_(f|d|sf|df|i2f|ui2f|l2f|l2d|i2d|ui2d|ul2f|ul2d|f2iz|f2lz|f2d|d2f)|__aeabi_(idiv|uidiv|ldiv|uldiv|idivmod|uidivmod|ldivmod|uldivmod|imod|umod)|__divsi3|__udivsi3|__modsi3|__umodsi3|__divdi3|__udivdi3|__float|__fix|__addsf3|__subsf3|__mulsf3|__divsf3|__adddf3|__subdf3|__muldf3|__divdf3|__negsf2|__negdf2|__extendsfdf2|__truncdfsf2|__cmpsf2|__cmpdf2|__eqsf2|__nesf2|__ltsf2|__lesf2|__gtsf2|__gesf2|__unordsf2|__eqdf2|__nedf2|__ltdf2|__ledf2|__gtdf2|__gedf2|__unorddf2
+
+# --- the pin, checked before the first object (§13.11) --------------------
+#
+# A lane makes its object rules depend on a stamp:
+#
+#     $(BUILD)/obj/%.o: %.c $(DEN_PIN_STAMP)
+#
+# or gives the macro its own path, which is what the boot lane's own Makefile
+# does:
+#
+#     $(BUILD)/toolchain.stamp:
+#             $(call den-require-pinned,$@)
+#
+# The recipe fails if the compiler is missing or its version is not DEN_PIN,
+# prints the identity, and records it in the stamp. Because the stamp is a
+# prerequisite of every object rule, the refusal happens before the first
+# object, not at link time.
+DEN_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
+DEN_CC        := $(DEN_TOOLCHAIN)/arm-elf-eabi-gcc
+DEN_PIN_STAMP ?= build/toolchain.stamp
+DEN_MAKEFILE  := $(abspath $(lastword $(MAKEFILE_LIST)))
+
+define den-require-pinned
+@mkdir -p $(dir $(1))
+@test -x $(DEN_CC) || { \
+  echo "no compiler at $(DEN_CC)"; \
+  echo "set DEN_TOOLCHAIN= to the pinned arm-elf-eabi $(DEN_PIN) toolchain"; \
+  exit 1; }
+@version="$$($(DEN_CC) -dumpversion)"; \
+ identity="$$($(DEN_CC) --version | head -1)"; \
+ if [ "$$version" != "$(DEN_PIN)" ]; then \
+   echo "REFUSED: compiler is $$version, the pin is $(DEN_PIN) (§13.11)"; \
+   echo "         $$identity"; \
+   exit 1; \
+ fi; \
+ echo "toolchain: $$identity"; \
+ echo "$$identity" > $(1)
+endef
+
+# The Makefile is a prerequisite so that a changed pin rebuilds the stamp and
+# is checked again; a compiler swapped without a pin change is still found only
+# when the stamp is rebuilt (`make clean`, or deleting it). That is the same
+# bargain the boot lane's own stamp made, and it is reported rather than hidden.
+$(DEN_PIN_STAMP): $(DEN_MAKEFILE)
+	$(call den-require-pinned,$@)
+
+# The aggregate targets stay out of constitution-only mode: a fragment invoked
+# by itself reads this file for the variables above and must keep its own
+# default goal and its own target list. `make -f mk/<lane>.mk <target>` sets
+# DEN_CONSTITUTION_ONLY before including this file, and nothing else does. A
+# fragment that does so sets .DEFAULT_GOAL after the include, as mk/tools.mk
+# does, because the stamp rule above is the first target and would otherwise be
+# the default goal.
+ifndef DEN_CONSTITUTION_ONLY
+
 -include $(sort $(wildcard mk/*.mk))
 
 .DEFAULT_GOAL := all
@@ -59,3 +160,5 @@ clean:
 help:
 	@echo "targets: all checks test clean"
 	@echo "fragments: $(notdir $(wildcard mk/*.mk))"
+
+endif

@@ -61,6 +61,11 @@ sys.path.insert(0, CHECKS)
 import den_check  # noqa: E402
 import den_gates  # noqa: E402
 
+# The root's DEN_TOOLCHAIN when mk/tools.mk runs the suite; the checker's
+# default when it is run directly. One value, so a lane's override is the one
+# the pinned tests and the build both use.
+TOOLCHAIN = os.environ.get("DEN_TOOLCHAIN") or den_gates.DEFAULT_TOOLCHAIN
+
 
 def recorded(message="a reason", owner="storage"):
     return {"message": message, "owner": owner, "reason": "because"}
@@ -468,7 +473,7 @@ class Process(unittest.TestCase):
             [check.name for check in den_gates.STATIC_CHECKS])
 
     @unittest.skipUnless(
-        os.path.exists(os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+        os.path.exists(os.path.join(TOOLCHAIN,
                                     "arm-elf-eabi-gcc")),
         "no pinned compiler on this machine (§13.11)")
     def test_the_gates_leave_no_build_directory_in_the_tree(self):
@@ -488,9 +493,9 @@ class Process(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, den_gates.__file__, "--repo", tree, "--at", "none",
              "--expected", expected,
-             "--cc", os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+             "--cc", os.path.join(TOOLCHAIN,
                                   "arm-elf-eabi-gcc"),
-             "--nm", os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+             "--nm", os.path.join(TOOLCHAIN,
                                   "arm-elf-eabi-nm")],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(0, result.returncode,
@@ -498,7 +503,7 @@ class Process(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(tree, "build-gates")))
 
 
-@unittest.skipUnless(os.path.exists(os.path.join(den_gates.DEFAULT_TOOLCHAIN,
+@unittest.skipUnless(os.path.exists(os.path.join(TOOLCHAIN,
                                                  "arm-elf-eabi-gcc")),
                      "no pinned compiler on this machine (§13.11)")
 class Pinned(unittest.TestCase):
@@ -507,7 +512,7 @@ class Pinned(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.mkdtemp()
         os.makedirs(os.path.join(self.directory, "shared", "probe"))
-        self.cc = os.path.join(den_gates.DEFAULT_TOOLCHAIN, "arm-elf-eabi-gcc")
+        self.cc = os.path.join(TOOLCHAIN, "arm-elf-eabi-gcc")
         self.out = os.path.join(self.directory, "build")
         os.makedirs(self.out)
 
