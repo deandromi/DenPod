@@ -81,6 +81,10 @@ int main(int argc, char **argv)
         {"list-mark", DEN_UI_SELECT_MARK, 0u},
         {"list-roon", DEN_UI_SELECT_ACCENT, 0x4A1Fu}
     };
+    /* The one question the sheets have not answered yet: what the times look
+     * like when the sans is not there. Playfair's smallest usable size is 12,
+     * and §5.7 measures that as the point where its hairlines stop existing —
+     * so this sheet is the evidence, not a proposal. */
     const char *dir = (argc > 1) ? argv[1] : ".";
     char path[512];
     uint32_t v;
@@ -105,6 +109,39 @@ int main(int argc, char **argv)
         (void)den_ui_list_draw(&frame, &list);
 
         (void)snprintf(path, sizeof path, "%s/%s.ppm", dir, variants[v].name);
+        if (den_test_ppm_write(path, pixels) != 0)
+        {
+            return 1;
+        }
+    }
+
+    {
+        den_ui_list list;
+
+        begin();
+        header("ALBUMS", "340");
+        den_ui_list_init(&list, items, 8u);
+        list.top = (uint16_t)(DEN_UI_MARGIN + 20u);
+        list.meta_style = (uint8_t)DEN_UI_BODY;
+        den_ui_list_select(&list, 2u);
+        (void)den_ui_list_draw(&frame, &list);
+        (void)snprintf(path, sizeof path, "%s/list-serif-times.ppm", dir);
+        if (den_test_ppm_write(path, pixels) != 0)
+        {
+            return 1;
+        }
+
+        /* And the same sheet with the time at the name's own size, which is the
+         * only sans-free arrangement the measurements leave standing: at 17 the
+         * hairlines are 0.52 px and every stem reaches full ink. */
+        begin();
+        header("ALBUMS", "340");
+        den_ui_list_init(&list, items, 8u);
+        list.top = (uint16_t)(DEN_UI_MARGIN + 20u);
+        list.meta_style = (uint8_t)DEN_UI_NAME;
+        den_ui_list_select(&list, 2u);
+        (void)den_ui_list_draw(&frame, &list);
+        (void)snprintf(path, sizeof path, "%s/list-serif-17.ppm", dir);
         if (den_test_ppm_write(path, pixels) != 0)
         {
             return 1;

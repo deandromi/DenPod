@@ -340,7 +340,7 @@ Stop and report; do not try one more write:
 
 ## 8. Status today
 
-`DenPod.md` revision 48: §0–§16 written and settled, §17 and both appendices
+`DenPod.md` revision 49: §0–§16 written and settled, §17 and both appendices
 rejected, §3 open with three questions (§3.9). The owner opened the ui lane on
 2026-11-28 (AGENTS.md §3.2), so `shared/ui/` is a lane and no longer a plan.
 

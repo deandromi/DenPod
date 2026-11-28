@@ -36,7 +36,10 @@ void den_ui_list_init(den_ui_list *list, const den_ui_list_item *items,
     list->selected = 0u;
     list->first = 0u;
     list->top = (uint16_t)DEN_UI_MARGIN;
-    list->selection = (uint8_t)DEN_UI_SELECT_INK;
+    /* The owner chose the mark on 2026-11-28: the accent title and a bar at
+     * the edge, not a filled row. The other two stay for the sheets. */
+    list->selection = (uint8_t)DEN_UI_SELECT_MARK;
+    list->meta_style = (uint8_t)DEN_UI_META;
 }
 
 void den_ui_list_select(den_ui_list *list, uint32_t index)
@@ -128,13 +131,15 @@ static void ui_row(den_ui_frame *frame, const den_ui_list *list, uint32_t index,
 
     if ((item->meta != NULL) && (item->meta[0] != '\0'))
     {
-        meta_width = den_ui_type_width(DEN_UI_META, item->meta);
+        meta_width = den_ui_type_width((den_ui_style)list->meta_style,
+                                       item->meta);
         if ((meta_width + UI_META_GAP) < available)
         {
             const uint32_t meta_x = (uint32_t)column_right - meta_width;
 
-            (void)den_ui_type_draw(frame, DEN_UI_META, (uint16_t)meta_x,
-                                   baseline, item->meta, meta_role);
+            (void)den_ui_type_draw(frame, (den_ui_style)list->meta_style,
+                                   (uint16_t)meta_x, baseline,
+                                   item->meta, meta_role);
             available -= meta_width + UI_META_GAP;
         }
         else

@@ -51,6 +51,7 @@ typedef struct den_ui_list
     uint32_t first;     /* the index drawn at `top` */
     uint16_t top;       /* the y of the first row */
     uint8_t selection;  /* den_ui_selection */
+    uint8_t meta_style; /* den_ui_style for the right-hand line */
 } den_ui_list;
 
 void den_ui_list_init(den_ui_list *list, const den_ui_list_item *items,

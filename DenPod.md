@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 48 · 1f80a53 · 2026-11-28
+> Revision: 49 · 48e11a7 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -945,6 +945,16 @@ The weights are deliberately few: **one regular instance** for the 12- and
 The sans stays **IBM Plex Sans**, which the previous tree already licenses, and
 whose atlas generator already exists.
 
+**The sans is under question, and the measurement says why it cannot simply go.**
+The owner asked on 2026-11-28 for it to be removed, because at this size it
+reads as a computer interface rather than as print. Playfair does not survive
+the sizes the sans covers: at 12 px its hairline is 0.40 px and 19 % of its thin
+strokes reach 90 % ink, and at 11 px it is worse. The serif holds at 17 px —
+0.52 px hairline and every stem at full ink — which is why a list that needs no
+small text, such as §4.1's root, is already set in one family. Whether the
+places that still want an eleven-pixel line are deleted, enlarged or given a
+text serif is open, and the answer is the owner's.
+
 **Grifo's trial files must not be used.** The R-Typography test set circulates
 under three family names — *Grifo Teste*, *Grifito Test*, *Grifinito Test* — one
 per width, each in S/M/L. Its name table carries the string *"For testing
@@ -986,12 +996,20 @@ staircase.
 | Row | 26 px |
 | Type scale | 34 display · 17 name · 14 information · 11 meta |
 | Body text | 12 px serif, 16 px leading (reserved, see §5.7) |
-| Selection | the whole row inverted |
+| Selection | the row, marked: accent title and a 3 px accent bar at the screen edge |
 | Hairlines | 1 px, under a list block only — never between rows |
 | Motion | 120 ms linear, and only for the now playing stack; everything else cuts |
 
 Eight rows at 26 px fill 208 of 240 pixels, which leaves 32 for the margins and
 the eyebrow that replaces the title bar §4 forbade.
+
+**The selection is a mark, not a block.** The owner chose it on 2026-11-28: the
+selected row's title takes the accent and a three-pixel accent bar sits at the
+screen's left edge, outside the 12-pixel margin. Both alternatives were drawn
+and refused — an ink block is a black band across an otherwise airy page, and an
+accent block puts the 11-pixel meta line on a field that measures 4.2:1. The
+mark is also the shape Roon gives the current row in its own sidebar, which is
+where it came from.
 
 **No scrollbar.** Position is shown by the partially visible row at the edge of
 the screen — a row cut in half means there is more in that direction. That is a

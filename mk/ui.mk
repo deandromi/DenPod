@@ -104,7 +104,8 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
 
 UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
               $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c \
-              $(UI_TESTS)/render_list.c $(UI_TESTS)/render_album.c
+              $(UI_TESTS)/render_list.c $(UI_TESTS)/render_album.c \
+              $(UI_TESTS)/render_home.c
 UI_TESTS_BIN := $(patsubst $(UI_TESTS)/%.c,$(UI_BUILD)/%,$(UI_TESTS_C))
 
 # --- the atlas, which is generated and never committed (§5.8) --------------
@@ -168,13 +169,15 @@ $(UI_BUILD)/test_list: $(UI_TESTS)/test_list.c $(UI_SRC) $(UI_HOST_SRC) \
 # sips turns it into the PNG a person can look at, and the PNG is a build
 # artifact, not something committed (§5.8, §14.13).
 ui-render: $(UI_BUILD)/render_frame $(UI_BUILD)/render_type \
-           $(UI_BUILD)/render_list $(UI_BUILD)/render_album
+           $(UI_BUILD)/render_list $(UI_BUILD)/render_album \
+           $(UI_BUILD)/render_home
 	@mkdir -p $(UI_BUILD)/render
 	@rm -f $(UI_BUILD)/render/*.ppm $(UI_BUILD)/render/*.png
 	@./$(UI_BUILD)/render_frame $(UI_BUILD)/render
 	@./$(UI_BUILD)/render_type $(UI_BUILD)/render
 	@./$(UI_BUILD)/render_list $(UI_BUILD)/render
 	@./$(UI_BUILD)/render_album $(UI_BUILD)/render
+	@./$(UI_BUILD)/render_home $(UI_BUILD)/render
 	@set -e; for ppm in $(UI_BUILD)/render/*.ppm; do \
 	  sips -s format png "$$ppm" --out "$${ppm%.ppm}.png" >/dev/null; \
 	  echo "  $${ppm%.ppm}.png"; \
@@ -197,6 +200,11 @@ $(UI_BUILD)/render_list: $(UI_TESTS)/render_list.c $(UI_SRC) $(UI_HOST_SRC) \
 
 $(UI_BUILD)/render_album: $(UI_TESTS)/render_album.c $(UI_SRC) $(UI_HOST_SRC) \
                           $(UI_ATLAS) $(UI_HEADS) $(UI_TESTS)/ppm.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
+
+$(UI_BUILD)/render_home: $(UI_TESTS)/render_home.c $(UI_SRC) $(UI_HOST_SRC) \
+                         $(UI_ATLAS) $(UI_HEADS) $(UI_TESTS)/ppm.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) $(UI_TESTS)/ppm.c -o $@
 

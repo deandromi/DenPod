@@ -82,7 +82,7 @@ static int test_init(void)
     CHECK_EQ(list.selected, 0);
     CHECK_EQ(list.first, 0);
     CHECK_EQ(list.top, DEN_UI_MARGIN);
-    CHECK_EQ(list.selection, DEN_UI_SELECT_INK);
+    CHECK_EQ(list.selection, DEN_UI_SELECT_MARK);
     return 0;
 }
 
@@ -154,6 +154,7 @@ static int test_ink_selection_is_the_whole_row(void)
 
     reset();
     den_ui_list_init(&list, items, 8u);
+    list.selection = (uint8_t)DEN_UI_SELECT_INK;
     den_ui_list_select(&list, 2u);
     (void)den_ui_list_draw(&frame, &list);
 
