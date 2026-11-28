@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Nothing described here has been built.
-> Revision: 39 · 515e538 · 2026-11-28
+> Revision: 40 · 453e081 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3096,6 +3096,7 @@ A closed list. Adding one is a change here, not a new file:
 | The six build checks (§13.9) | layers per root, no float, no divide in a decoder, size, one header, one name per module under `shared/` |
 | The reproducible build (§14.11) | the pinned toolchain produces the same bytes |
 | Audio: bit-exact | §11.2's claim, with processing bypassed |
+| Audio: the chain over all six | §11.2's composition proof, §11.8's seam and the measured slice bound |
 | Audio: gapless, six formats | §11.8, including the honest silence where timing is absent |
 | Audio: the volume ladder | §11.10's table, measured |
 | Audio: the clipping proof | §11.11, every preset at its extreme |

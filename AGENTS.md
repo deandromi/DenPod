@@ -433,3 +433,12 @@ pinned compiler. The MP4 walk is one module, `den_m4a`, shared by ALAC and AAC
 MP3 ~43 KiB, AAC ~178 KiB of state plus ~64 KiB of file-scope scratch — are
 the working-set numbers §12.8 has been waiting for, and whether the AAC
 scratch moves into the caller-owned struct is the owner's call.
+
+**The chain suite closed the audio arc in `62adbb1` on 2026-11-28:** the six
+formats through the full chain — decoder, the equaliser off with its multiply
+counter at zero, trim and gain at unity, the ring — byte-exact against each
+decoder's own output; FLAC into MP3 into AAC through one ring with nothing
+inserted at the seams; and the slice measured per feed call, never above each
+decoder's declared unit. The host half of the audio promises is proved; the
+volume ladder, the buffer's seconds and the 33 ms deadline stay on §14.7's
+bench list, where they have always been.
