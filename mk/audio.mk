@@ -42,18 +42,15 @@ AUDIO_BUILD  := build/audio
 
 # Explicit lists, not wildcards: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft.
-AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_gain.c \
-                $(AUDIO_DIR)/den_audio_trim.c $(AUDIO_DIR)/den_audio_ring.c \
+AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_ring.c \
                 $(AUDIO_DIR)/den_audio_eq.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
                 $(AUDIO_DECODERS)/den_m4a.c \
                 $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
                 $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_DECODERS)/den_aac.c
-AUDIO_UNITS  := den_audio_fixed den_audio_gain den_audio_trim den_audio_ring \
-                den_audio_eq \
+AUDIO_UNITS  := den_audio_fixed den_audio_ring den_audio_eq \
                 den_flac den_alac den_m4a den_wav den_aiff den_mp3 den_aac
-AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_gain.h \
-                $(AUDIO_DIR)/den_audio_trim.h $(AUDIO_DIR)/den_audio_ring.h \
+AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_ring.h \
                 $(AUDIO_DIR)/den_audio_eq.h \
                 $(AUDIO_DECODERS)/den_decode.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
@@ -100,8 +97,8 @@ AAC_INTERNAL_HEADS := $(AUDIO_DECODERS)/aac/den_aac_analysis.h \
                       $(AUDIO_DECODERS)/aac/den_aac_syntax.h \
                       $(AUDIO_DECODERS)/aac/den_aac_tns.h
 
-AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
-                 $(AUDIO_TESTS)/test_trim.c $(AUDIO_TESTS)/test_ring.c \
+AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c \
+                 $(AUDIO_TESTS)/test_ring.c \
                  $(AUDIO_TESTS)/test_eq.c $(AUDIO_TESTS)/test_chain.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
                  $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
@@ -109,13 +106,18 @@ AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c $(AUDIO_TESTS)/test_gain.c \
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
+# audio-all is the pinned compile and nothing else. The host suites are in
+# TEST_TARGETS, so `make test` still runs them; a bare `make` must not, because
+# audio-test depends on the generated corpora and the first generation
+# downloads pinned upstream sources. A bare make may compile the tree; it may
+# not need the network.
 ALL_TARGETS   += audio-all
 CHECK_TARGETS += audio-checks
 TEST_TARGETS  += audio-test
 
 .PHONY: audio-all audio audio-test audio-checks audio-size audio-ubsan audio-clean
 
-audio-all: audio-checks audio-test
+audio-all: audio-checks
 
 audio: audio-all
 
@@ -202,7 +204,8 @@ audio-test: $(AUDIO_TESTS_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
 	@set -e; for binary in $(AUDIO_TESTS_BIN); do ./$$binary; done
 
 $(AUDIO_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
-                   $(AAC_INTERNAL_HEADS) tests/host/den_test.h
+                   $(AAC_INTERNAL_HEADS) tests/host/den_test.h \
+                   $(AUDIO_TESTS)/den_audio_drive.h
 	@mkdir -p $(AUDIO_BUILD)
 	$(CC) $(AUDIO_HOST_CFLAGS) $(AUDIO_HOST_INCLUDES) $(filter %.c,$^) -o $@
 
@@ -240,7 +243,8 @@ audio-ubsan: $(AUDIO_UBSAN_BIN) $(AUDIO_MANIFEST) $(ALAC_MANIFEST) \
 	done
 
 $(AUDIO_UBSAN_BUILD)/%: $(AUDIO_TESTS)/%.c $(AUDIO_SRC) $(AUDIO_HEADS) \
-                        $(AAC_INTERNAL_HEADS) tests/host/den_test.h
+                        $(AAC_INTERNAL_HEADS) tests/host/den_test.h \
+                        $(AUDIO_TESTS)/den_audio_drive.h
 	@mkdir -p $(AUDIO_UBSAN_BUILD)
 	$(CC) $(AUDIO_UBSAN_CFLAGS) $(AUDIO_HOST_INCLUDES) $(filter %.c,$^) -o $@
 
@@ -284,12 +288,12 @@ AUDIO_OBJS := $(patsubst %,$(AUDIO_BUILD)/obj/%.o,$(AUDIO_UNITS))
 # __aeabi_lmul is allowed on purpose even though nothing needs it today. It is
 # not a floating-point helper and not a divide: it is what a 64-bit multiply
 # becomes if the compiler declines to inline it. What the pinned compiler does
-# today, measured on this branch: den_audio_fixed.o and den_audio_gain.o are
-# 1,116 bytes of .text (908 + 208), the pair carries *no* undefined symbols,
-# and exactly one call between them, den_audio_gain.o calling
-# den_audio_apply_q30. The 64-bit products are SMULL, because ARMv5TE has a
-# 32x32->64 multiply — so §11.4's "64-bit accumulation" is free on this core
-# and it is the divide that is not.
+# today, measured on this branch: den_audio_fixed.o is 812 bytes of .text,
+# den_audio_ring.o 376 and den_audio_eq.o 3,490. fixed and ring carry no
+# undefined symbol; the equaliser's only two are den_audio_round_shift32 and
+# den_audio_round_shift64, both in fixed.o. The 64-bit products are SMULL,
+# because ARMv5TE has a 32x32->64 multiply — so §11.4's "64-bit accumulation"
+# is free on this core and it is the divide that is not.
 
 # One line, because make passes it to grep -E verbatim and a backslash-newline
 # inside a pattern is a pattern nobody can read.

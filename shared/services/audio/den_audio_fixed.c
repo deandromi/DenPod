@@ -10,10 +10,10 @@
 /* Round half away from zero, on the magnitude, then put the sign back.
  *
  * The magnitude is taken without negating the whole value: -(-2^63) is not
- * representable, and den_audio_scale() can be handed exactly that when a caller
- * multiplies the most negative int32 by a full-scale reciprocal. Working on the
- * magnitude with unsigned arithmetic costs one branch and removes the one input
- * that would otherwise be undefined behaviour.
+ * representable, and den_audio_round_shift32() can be handed exactly that when a
+ * caller multiplies the most negative int32 by a full-scale reciprocal. Working
+ * on the magnitude with unsigned arithmetic costs one branch and removes the one
+ * input that would otherwise be undefined behaviour.
  *
  * Symmetric rounding is not a detail: rounding half *up* instead would give
  * -0.5 -> 0 and +0.5 -> 1, which is half a least-significant bit of DC on every
@@ -111,11 +111,4 @@ int16_t den_audio_apply_q30(int16_t sample, int32_t gain_q30)
     const int64_t product = (int64_t)sample * (int64_t)gain_q30;
 
     return den_audio_round_shift16(product, 30u);
-}
-
-int32_t den_audio_mul_q31(int32_t a, int32_t b)
-{
-    const int64_t product = (int64_t)a * (int64_t)b;
-
-    return den_audio_round_shift32(product, 31u);
 }

@@ -13,13 +13,20 @@
  *
  *   1. **Bit-exact, six formats.** A corpus file is decoded twice. The first
  *      decode is the definition: it is the decoder's own output. The second is
- *      pushed through the trim, the equaliser with its switch off, the headroom
- *      gain at unity and the ring, and the ring is drained — that drain is
- *      where the DAC stands on a host. The drained bytes must equal the first
- *      decode, sample for sample. The equaliser's multiply counter and the
- *      gain's must both stand at zero afterwards: §11.11's "bypassed means no
- *      multiply" is checked here as a counted fact inside a live chain, not as
- *      a claim about a module in isolation.
+ *      pushed through the equaliser with its switch off, its headroom at unity,
+ *      and the ring; the ring is drained — that drain is where the DAC stands
+ *      on a host. The drained bytes must equal the first decode, sample for
+ *      sample. The equaliser's multiply counter must stand at zero and its
+ *      attenuation at unity afterwards: §11.11's "bypassed means no multiply"
+ *      is checked here as a counted fact inside a live chain, not as a claim
+ *      about a module in isolation.
+ *
+ *      There is no trim stage and no gain stage between the decoder and the
+ *      equaliser. The decoders' own `pull` already stops at the music window —
+ *      MP3's LAME lead and tail, AAC's priming — so the chain's job is to add
+ *      nothing, not to trim again. The exact pair count per file is the proof:
+ *      a decoder that handed over a padded frame would make the chain's count
+ *      disagree with the corpus's.
  *
  *      Every format runs with two feed windows: 64 bytes, which forces the
  *      decoder to be resumed across the window it asked to grow, and the whole
@@ -30,13 +37,13 @@
  *   2. **Gapless across formats (§11.8).** Three consecutive tracks of three
  *      different formats — FLAC, then MP3, then AAC-LC — go through one chain
  *      and one ring, neither of them re-initialised at a track boundary. Each
- *      is trimmed to its own exact span, and the seam is handed to the ring
- *      with no flush, no fade and no inserted frame. The output length is the
- *      sum of the three decoders' counts and the output is their concatenation.
- *      The run is done twice: once with a chunk size that puts both seams
- *      exactly on chunk boundaries, and once with a size that puts both inside
- *      a chunk, so the seam is proved not to be an artefact of where the ring
- *      happens to split.
+ *      decoder's pull already stops at its own music window, and the seam is
+ *      handed to the ring with no flush, no fade and no inserted frame. The
+ *      output length is the sum of the three decoders' counts and the output is
+ *      their concatenation. The run is done twice: once with a chunk size that
+ *      puts both seams exactly on chunk boundaries, and once with a size that
+ *      puts both inside a chunk, so the seam is proved not to be an artefact of
+ *      where the ring happens to split.
  *
  *      What a host cannot prove is the part of §11.8 that is about the buffer:
  *      that the next track is in the ring before the current one ends (§11.7).
@@ -60,14 +67,15 @@
  *      and §6.7's 33 ms under load remain `unproven` (§14.7); a host run says
  *      nothing about cycles on the ARM.
  *
- * The order of the stages is §11.8's, not an accident: the trim sits at the
- * decoder's edge, so the equaliser never runs on a frame that is not music.
- * With every span exact and the equaliser bypassed the composition is the same
- * in any order — which is exactly why the claim can be tested this way.
+ * The order of the stages is §11.2's: decoder, equaliser, ring. The equaliser
+ * owns the headroom stage (den_audio_eq.h), and in these runs its switch is off
+ * and its attenuation is unity, so the composition is the decoder's samples in
+ * and the decoder's samples out — which is exactly why the claim can be tested
+ * this way.
  *
  * §11.2's rate stage is v1's nothing (§11.5): the file's rate is played as it
- * is, and there is no converter to compose. The headroom stage is the gain
- * module, at unity; the equaliser sleeps.
+ * is, and there is no converter to compose. The equaliser sleeps, headroom and
+ * all.
  *
  * The analog volume of §11.10 is the codec's, after the DAC. A host chain
  * cannot reach it, and at 0 dB it is not in the sample path at all; what this
@@ -78,18 +86,9 @@
  */
 #include "den_test.h"
 
+#include "den_audio_drive.h"
 #include "den_audio_eq.h"
-#include "den_audio_gain.h"
 #include "den_audio_ring.h"
-#include "den_audio_trim.h"
-
-#include "den_aac.h"
-#include "den_aiff.h"
-#include "den_alac.h"
-#include "den_decode.h"
-#include "den_flac.h"
-#include "den_mp3.h"
-#include "den_wav.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -114,225 +113,27 @@
  * property seen from the caller's side. */
 #define SMALL_WINDOW 64u
 
-/* A frame of the largest accepted FLAC stream, in pairs. The block buffer is
- * the largest single pull any decoder can stage. */
-#define MAX_FRAME_PAIRS DEN_FLAC_MAX_BLOCK
+/* The small window. 64 bytes is small enough that no frame arrives whole and
+ * every decoder has to be resumed; §11.13's "bounded slices" is the same
+ * property seen from the caller's side. */
+#define SMALL_WINDOW 64u
 
 static uint8_t  s_file[MAX_FILE];
 static int16_t  s_ref[MAX_SAMPLES];
 static int16_t  s_ref2[MAX_SAMPLES];
 static int16_t  s_out[MAX_SAMPLES];
 static int16_t  s_expect[MAX_SAMPLES];
-static int16_t  s_block[2u * MAX_FRAME_PAIRS];
 
 /* --- the decoders, behind one contract ---------------------------------- */
-/* The six decoders agree on three verbs, a staging flag and a DONE status, and
- * disagree only in their type names. The wrappers are the whole of the
- * difference; the driver below is written once so the six cases cannot drift
- * apart. */
-typedef struct
-{
-    const char *name;
-    uint32_t    max_pairs;   /* the header's declared bound on one unit */
-    void      (*init)(void *decoder);
-    int32_t   (*feed)(void *decoder, const uint8_t *bytes, uint32_t len,
-                      uint32_t *consumed);
-    void      (*finish)(void *decoder);
-    int32_t   (*pull)(void *decoder, int16_t *out, uint32_t max_pairs,
-                      uint32_t *pairs);
-    int       (*staged)(const void *decoder);
-    int32_t     done;
-} decoder_ops;
-
-#define DEFINE_OPS(tag, type, bound, staged_member, done_value)                \
-    static void tag##_init_(void *d)                                           \
-    {                                                                          \
-        tag##_init((type *)d);                                                 \
-    }                                                                          \
-    static int32_t tag##_feed_(void *d, const uint8_t *b, uint32_t n,          \
-                               uint32_t *c)                                    \
-    {                                                                          \
-        return tag##_feed((type *)d, b, n, c);                                 \
-    }                                                                          \
-    static void tag##_finish_(void *d)                                         \
-    {                                                                          \
-        tag##_finish((type *)d);                                               \
-    }                                                                          \
-    static int32_t tag##_pull_(void *d, int16_t *o, uint32_t m, uint32_t *p)   \
-    {                                                                          \
-        return tag##_pull((type *)d, o, m, p);                                 \
-    }                                                                          \
-    static int tag##_staged_(const void *d)                                    \
-    {                                                                          \
-        return ((const type *)d)->staged_member != 0u;                         \
-    }                                                                          \
-    static const decoder_ops OPS_##tag = {                                     \
-        #tag, (bound), tag##_init_, tag##_feed_, tag##_finish_, tag##_pull_,   \
-        tag##_staged_, (done_value)                                            \
-    }
-
+/* The machinery is den_audio_drive.h's. These six rows are this suite's set:
+ * one per format §11.3 plays, each naming its header's own bound, staging flag
+ * and DONE status. */
 DEFINE_OPS(den_flac, den_flac, DEN_FLAC_MAX_BLOCK, has_frame, DEN_FLAC_DONE);
 DEFINE_OPS(den_alac, den_alac, DEN_ALAC_MAX_BLOCK, has_frame, DEN_ALAC_DONE);
 DEFINE_OPS(den_wav, den_wav, DEN_WAV_MAX_BLOCK, has_frame, DEN_WAV_DONE);
 DEFINE_OPS(den_aiff, den_aiff, DEN_AIFF_MAX_BLOCK, has_frame, DEN_AIFF_DONE);
 DEFINE_OPS(den_mp3, den_mp3, DEN_MP3_MAX_SAMPLES, has_frame, DEN_MP3_DONE);
 DEFINE_OPS(den_aac, den_aac, DEN_AAC_MAX_SAMPLES, has_frame, DEN_AAC_DONE);
-
-/* The driver speaks the shared vocabulary of den_decode.h, which every decoder
- * aliases its own names onto. There is no equality net here any more: the net
- * was the workaround for six independent numbers, and the aliases are the
- * contract. */
-
-typedef union
-{
-    den_flac flac;
-    den_alac alac;
-    den_wav  wav;
-    den_aiff aiff;
-    den_mp3  mp3;
-    den_aac  aac;
-} decoder_storage;
-
-static decoder_storage s_decoder;
-
-/* --- the driver --------------------------------------------------------- */
-/* The feed loop every existing per-format suite uses, written once: the window
- * starts at `window` bytes and grows by that amount whenever the decoder asks
- * for more, and at the end of the file the decoder is told so and offered the
- * same window again. A sink sees each decoded unit; an optional slice hook runs
- * after every feed call and is where the chain drains its ring. */
-typedef struct
-{
-    int (*frame)(void *ctx, int16_t *block, uint32_t pairs);
-    int (*slice)(void *ctx);
-} sink_ops;
-
-/* Internal bug codes, below every decoder's own refusal. */
-#define DRIVE_SPIN   (-100)
-#define DRIVE_PULL   (-101)
-#define DRIVE_BOUND  (-102)
-#define DRIVE_SINK   (-103)
-#define DRIVE_DRAIN  (-104)
-#define DRIVE_FINISH (-105)
-#define DRIVE_GUARD  (-106)
-#define DRIVE_LEN    (-107)
-
-static int32_t drive(const decoder_ops *ops, const uint8_t *file, uint32_t len,
-                     uint32_t window, const sink_ops *sink, void *ctx,
-                     uint32_t *feed_calls, uint32_t *max_feed_pairs)
-{
-    uint32_t w_start = 0u;
-    uint32_t w_len = (window < len) ? window : len;
-    uint32_t called_finish = 0u;
-    uint32_t guard = 0u;
-    int32_t status = ops->done;
-
-    ops->init(&s_decoder);
-
-    for (;;)
-    {
-        uint32_t consumed = 0u;
-        uint32_t call_pairs = 0u;
-        int32_t st;
-
-        if (guard++ > 4000000u)
-        {
-            return DRIVE_GUARD;
-        }
-
-        if (w_len == 0u)
-        {
-            if (w_start >= len)
-            {
-                if (called_finish == 0u)
-                {
-                    ops->finish(&s_decoder);
-                    called_finish = 1u;
-                    continue;
-                }
-                status = ops->done;
-                break;
-            }
-            w_len = (window < (len - w_start)) ? window : (len - w_start);
-            continue;
-        }
-
-        st = ops->feed(&s_decoder, file + w_start, w_len, &consumed);
-        if (consumed > w_len)
-        {
-            return DRIVE_LEN;
-        }
-        if (feed_calls != 0)
-        {
-            (*feed_calls)++;
-        }
-        w_start += consumed;
-        w_len -= consumed;
-
-        while (ops->staged(&s_decoder) != 0)
-        {
-            uint32_t pairs = 0u;
-
-            if (ops->pull(&s_decoder, s_block, ops->max_pairs, &pairs) != 1)
-            {
-                return DRIVE_PULL;
-            }
-            if (pairs > ops->max_pairs)
-            {
-                return DRIVE_BOUND;
-            }
-            if (sink->frame(ctx, s_block, pairs) == 0)
-            {
-                return DRIVE_SINK;
-            }
-            call_pairs += pairs;
-        }
-
-        if ((max_feed_pairs != 0) && (call_pairs > *max_feed_pairs))
-        {
-            *max_feed_pairs = call_pairs;
-        }
-        if ((sink->slice != 0) && (sink->slice(ctx) == 0))
-        {
-            return DRIVE_DRAIN;
-        }
-
-        if (st == ops->done)
-        {
-            status = ops->done;
-            break;
-        }
-        if (st == DEN_DEC_MORE)
-        {
-            if (called_finish != 0u)
-            {
-                return DRIVE_FINISH;
-            }
-            if ((w_start + w_len) >= len)
-            {
-                ops->finish(&s_decoder);
-                called_finish = 1u;
-                continue;
-            }
-            w_len += window;
-            if ((w_start + w_len) > len)
-            {
-                w_len = len - w_start;
-            }
-            continue;
-        }
-        if (st == DEN_DEC_OK)
-        {
-            if ((consumed == 0u) && (call_pairs == 0u))
-            {
-                return DRIVE_SPIN;
-            }
-            continue;
-        }
-        return st; /* a named refusal, reported as itself */
-    }
-    return status;
-}
 
 /* --- the sink that is only the decoder's own output --------------------- */
 typedef struct
@@ -551,7 +352,6 @@ static int chain_finish(chain *c)
 typedef struct
 {
     den_audio_eq   eq;
-    den_audio_gain gain;
     chain          c;
     uint32_t       feed_calls;
     uint32_t       max_feed_pairs; /* the last track's, reset before each */
@@ -560,40 +360,24 @@ typedef struct
 
 typedef struct
 {
-    chain_run     *run;
-    den_audio_trim trim;
-    int            drain_each_slice;
+    chain_run *run;
+    int        drain_each_slice;
 } track_ctx;
 
-/* One decoded unit through the stages. The trim comes first because §11.8 puts
- * it at the decoder's edge; the equaliser is bypassed so nothing is written,
- * and the gain is bypassed for the same reason (§11.11, den_audio_gain.h). */
+/* One decoded unit through the stages. There is no trim: the decoder's pull is
+ * already the music window, and a chain that trimmed again would be the second
+ * opinion this suite exists to rule out. The equaliser is bypassed in these
+ * runs, so it writes nothing (§11.11). */
 static int track_frame(void *v, int16_t *block, uint32_t pairs)
 {
     track_ctx *ctx = (track_ctx *)v;
-    uint32_t first = 0u;
-    uint32_t keep = den_audio_trim_block(&ctx->trim, pairs, &first);
 
-    if (keep == 0u)
-    {
-        return 1;
-    }
-    if ((first >= pairs) || (keep > (pairs - first)))
+    if (den_audio_eq_apply(&ctx->run->eq, block, 2u * pairs) != (2u * pairs))
     {
         return 0;
     }
-    if (den_audio_eq_apply(&ctx->run->eq, block + (2u * first),
-                           (2u * keep)) != (2u * keep))
-    {
-        return 0;
-    }
-    if (den_audio_gain_apply(&ctx->run->gain, block + (2u * first),
-                             (2u * keep)) != (2u * keep))
-    {
-        return 0;
-    }
-    ctx->run->kept_pairs += keep;
-    return chain_write(&ctx->run->c, block + (2u * first), 2u * keep);
+    ctx->run->kept_pairs += pairs;
+    return chain_write(&ctx->run->c, block, 2u * pairs);
 }
 
 static int track_slice(void *v)
@@ -608,17 +392,15 @@ static int track_slice(void *v)
 }
 
 /* Runs one track through a chain that may already hold the tail of the last
- * one. The span is exact and empty at both ends because the pull stream is
- * already the music: FLAC, ALAC, WAV and AIFF have no padding to account for,
- * and MP3's LAME tag and AAC's container tables were applied by the decoder at
- * pull. A decoder that hands over a frame outside the span is a failure here,
- * not a trim to hide it. */
+ * one. The expected count is exact because the pull stream is already the
+ * music: FLAC, ALAC, WAV and AIFF have no padding to account for, and MP3's
+ * LAME tag and AAC's container tables were applied by the decoder at pull. A
+ * decoder that hands over a frame outside the window fails the count here — the
+ * chain has no trim to hide it. */
 static int run_track(chain_run *run, const decoder_ops *ops,
                      const uint8_t *file, uint32_t len, uint32_t window,
                      uint32_t expected_pairs, int drain_each_slice)
 {
-    const den_audio_span span = { expected_pairs, 0u, 0u,
-                                  DEN_AUDIO_TIMING_EXACT };
     track_ctx ctx;
     sink_ops sink;
     uint32_t calls = 0u;
@@ -628,10 +410,6 @@ static int run_track(chain_run *run, const decoder_ops *ops,
 
     ctx.run = run;
     ctx.drain_each_slice = drain_each_slice;
-    if (den_audio_trim_init(&ctx.trim, &span) != 1)
-    {
-        return 0;
-    }
 
     sink.frame = track_frame;
     sink.slice = track_slice;
@@ -646,21 +424,11 @@ static int run_track(chain_run *run, const decoder_ops *ops,
                 ops->name, (int)status);
         return 0;
     }
-    if (den_audio_trim_position(&ctx.trim) != expected_pairs)
-    {
-        fprintf(stderr, "  chain: %s trim position %lu, expected %lu\n",
-                ops->name, (unsigned long)den_audio_trim_position(&ctx.trim),
-                (unsigned long)expected_pairs);
-        return 0;
-    }
-    if (den_audio_trim_done(&ctx.trim) != 1)
-    {
-        fprintf(stderr, "  chain: %s trim never reached the end\n", ops->name);
-        return 0;
-    }
     if ((run->kept_pairs - kept_before) != expected_pairs)
     {
-        fprintf(stderr, "  chain: %s kept %lu of %lu pairs\n", ops->name,
+        fprintf(stderr,
+                "  chain: %s produced %lu pairs, expected %lu (the decoder's "
+                "pull is the music window)\n", ops->name,
                 (unsigned long)(run->kept_pairs - kept_before),
                 (unsigned long)expected_pairs);
         return 0;
@@ -682,7 +450,6 @@ static int run_once(const decoder_ops *ops, const uint8_t *file, uint32_t len,
     {
         return 0;
     }
-    den_audio_gain_init(&run->gain);
     if (chain_init(&run->c, chunk_samples, out, MAX_SAMPLES) == 0)
     {
         return 0;
@@ -703,7 +470,8 @@ static int run_once(const decoder_ops *ops, const uint8_t *file, uint32_t len,
 /* §11.2 is a statement about samples; these are the counters that make the
  * claim about the stages rather than about the arithmetic happening to agree.
  * A multiply that is exact but performed is still a multiply, and §11.11 says
- * bypassed means none. */
+ * bypassed means none. The equaliser owns the headroom stage, so its
+ * attenuation standing at unity is what §11.2's "headroom at 0 dB" means here. */
 static int stages_untouched(const chain_run *run)
 {
     if (den_audio_eq_is_bypassed(&run->eq) != 1)
@@ -723,15 +491,14 @@ static int stages_untouched(const chain_run *run)
                 (unsigned long)den_audio_eq_clipped(&run->eq));
         return 0;
     }
-    if (den_audio_gain_multiplies(&run->gain) != 0u)
+    if (run->eq.attenuation_q30 != DEN_AUDIO_EQ_UNITY_Q30)
     {
-        fprintf(stderr, "  chain: the headroom multiplied %lu times\n",
-                (unsigned long)den_audio_gain_multiplies(&run->gain));
+        fprintf(stderr, "  chain: the equaliser's attenuation is not unity\n");
         return 0;
     }
-    if (run->gain.bypass != 1u)
+    if (run->eq.headroom_q16 != DEN_AUDIO_EQ_UNITY_Q16)
     {
-        fprintf(stderr, "  chain: the headroom is not at unity\n");
+        fprintf(stderr, "  chain: the equaliser's headroom is not unity\n");
         return 0;
     }
     return 1;
@@ -946,7 +713,6 @@ static int test_gapless_three_formats(void)
         memset(&run, 0, sizeof(run));
         CHECK(den_audio_eq_init(&run.eq, DEN_AUDIO_EQ_RATE_44100) == 1);
         CHECK(den_audio_eq_set_enabled(&run.eq, 0u) == 1);
-        den_audio_gain_init(&run.gain);
         CHECK(chain_init(&run.c, chunks[r], s_out, MAX_SAMPLES) == 1);
 
         for (i = 0u; i < 3u; i++)
@@ -1074,7 +840,6 @@ static int test_slice_bound(void)
     memset(&run, 0, sizeof(run));
     CHECK(den_audio_eq_init(&run.eq, DEN_AUDIO_EQ_RATE_44100) == 1);
     CHECK(den_audio_eq_set_enabled(&run.eq, 0u) == 1);
-    den_audio_gain_init(&run.gain);
     CHECK(chain_init(&run.c, 2048u, s_out, MAX_SAMPLES) == 1);
 
     for (pass = 0u; pass < 3u; pass++)
@@ -1150,6 +915,8 @@ static int test_staged_drain_first(void)
         { &OPS_den_mp3, "build/audio/mp3_corpus", "cbr128_stereo.mp3" },
         { &OPS_den_aac, "build/audio/aac_corpus", "m4a_stereo_44_128.m4a" }
     };
+    static decoder_storage probe;
+    static int16_t block[2u * DEN_AUDIO_DRIVE_MAX_PAIRS];
     uint32_t i;
 
     for (i = 0u; i < 6u; i++)
@@ -1175,7 +942,7 @@ static int test_staged_drain_first(void)
             fprintf(stderr, "  chain: missing corpus file %s\n", path);
             return 1;
         }
-        ops->init(&s_decoder);
+        ops->init(&probe);
         w_len = len;
 
         for (;;)
@@ -1185,14 +952,14 @@ static int test_staged_drain_first(void)
                 fprintf(stderr, "  chain: %s never staged a unit\n", ops->name);
                 return 1;
             }
-            st = ops->feed(&s_decoder, s_file + w_start, w_len, &consumed);
+            st = ops->feed(&probe, s_file + w_start, w_len, &consumed);
             if (consumed > w_len)
             {
                 return 1;
             }
             w_start += consumed;
             w_len -= consumed;
-            if (ops->staged(&s_decoder) != 0)
+            if (ops->staged(&probe) != 0)
             {
                 break;
             }
@@ -1206,7 +973,7 @@ static int test_staged_drain_first(void)
                 }
                 if ((w_start + w_len) >= len)
                 {
-                    ops->finish(&s_decoder);
+                    ops->finish(&probe);
                     called_finish = 1u;
                 }
                 w_len = len - w_start;
@@ -1227,7 +994,7 @@ static int test_staged_drain_first(void)
             return 1;
         }
 
-        st = ops->feed(&s_decoder, s_file + w_start, w_len, &consumed);
+        st = ops->feed(&probe, s_file + w_start, w_len, &consumed);
         if (st != DEN_DEC_REFUSED)
         {
             fprintf(stderr, "  chain: %s fed over a staged unit, status %d\n",
@@ -1235,17 +1002,39 @@ static int test_staged_drain_first(void)
             return 1;
         }
         CHECK_EQ(consumed, 0u);
-        CHECK(ops->staged(&s_decoder) != 0);
+        CHECK(ops->staged(&probe) != 0);
 
-        CHECK_EQ(ops->pull(&s_decoder, s_block, ops->max_pairs, &pairs), 1);
+        CHECK_EQ(ops->pull(&probe, block, ops->max_pairs, &pairs), 1);
         CHECK(pairs > 0u);
-        while (ops->staged(&s_decoder) != 0)
+        while (ops->staged(&probe) != 0)
         {
-            CHECK_EQ(ops->pull(&s_decoder, s_block, ops->max_pairs, &pairs), 1);
+            CHECK_EQ(ops->pull(&probe, block, ops->max_pairs, &pairs), 1);
         }
     }
 
     printf("  staged: six feeds refused while a unit waited\n");
+    return 0;
+}
+
+/* --- the driver's own bound --------------------------------------------- */
+/* The driver's block buffer is DEN_AUDIO_DRIVE_MAX_PAIRS pairs. A row that
+ * declares a larger unit is refused before the decoder is even started; if
+ * this test ever returns something else, the buffer is smaller than the row
+ * and the pull below would write past it. */
+static int test_drive_refuses_an_oversized_row(void)
+{
+    decoder_ops row = OPS_den_flac;
+    sink_ops sink;
+    plain_sink plain;
+
+    row.max_pairs = DEN_AUDIO_DRIVE_MAX_PAIRS + 1u;
+    sink.frame = plain_frame;
+    sink.slice = 0;
+    plain.out = s_out;
+    plain.pairs = 0u;
+    plain.cap = MAX_PAIRS;
+    CHECK_EQ(drive(&row, s_file, 1u, 1u, &sink, &plain, 0, 0), DRIVE_BOUND);
+    CHECK_EQ(plain.pairs, 0u);
     return 0;
 }
 
@@ -1259,6 +1048,7 @@ static const struct den_test_case s_cases[] = {
     { "aac bit-exact", test_aac },
     { "gapless three formats", test_gapless_three_formats },
     { "slice bound", test_slice_bound },
+    { "driver refuses an oversized row", test_drive_refuses_an_oversized_row },
     { "staged unit refuses the feed", test_staged_drain_first }
 };
 

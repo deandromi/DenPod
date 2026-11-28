@@ -34,16 +34,31 @@
  *      full-scale DC, alternating and band-corner material and requires it to
  *      stay zero. The clamp is a guard, not the mechanism.
  *
- * **The topology.** Five peaking biquads in series, after the decoder and before
- * the headroom of §11.2. The corners and Q are fixed (60, 240, 1000, 3500 and
- * 10000 Hz; Q 0.7071, 1, 1, 1, 0.7071); what a preset or the person's own curve
- * sets is one gain per band. This is a graphic equaliser, not a parametric one:
- * the band structure is the engine's, and the curve is the five gains over it.
+ * **The headroom lives here, and the codec's digital stage stays at 0 dB.** §11.2
+ * draws the headroom stage after the processing and §11.10 places it in the
+ * codec's digital master volume, but a codec register after the 16-bit I2S
+ * interface cannot stop an overflow that happened inside the biquads. So this
+ * module applies the attenuation itself, after the biquads and before the int16
+ * clamp, and the codec's digital stage is left at 0 dB. §11.2's order is
+ * logical, not numerical: processing, then headroom, then the DAC.
+ *
+ * **The topology.** Five peaking biquads in series, after the decoder. The
+ * corners and Q are fixed (60, 240, 1000, 3500 and 10000 Hz; Q 0.7071, 1, 1, 1,
+ * 0.7071); what a preset or the person's own curve sets is one gain per band.
+ * This is a graphic equaliser, not a parametric one: the band structure is the
+ * engine's, and the curve is the five gains over it.
+ *
+ * **The gain is dB at the boundary, Q29 inside.** The 1 dB grid is the contract,
+ * not a rounding rule applied to a wider input: `den_audio_eq_set_curve` and
+ * `den_audio_eq_set_band` take `int8_t` decibels, and a value outside -12..+12
+ * is refused. There is no snap scan and no way to ask for a gain between steps.
+ * Inside, everything that multiplies is Q29 (`band[i].gain_q29`, the biquad
+ * coefficients, the ReplayGain scalar); the conversion from dB happens once, at
+ * set-up, through the engine's own 25-entry table.
  *
  * **The fixed-point formats, named because §11.4 asks for them:**
  *
- *   corner_hz        integer hertz, no fractional part
- *   q_q16            Q16.16, 1.0 = 65536
+ *   gain_db          integer decibels, -12..+12, the caller's unit
  *   gain_q29         Q29, 1.0 = 536870912, the response at the band's corner
  *   headroom_q16     Q16.16, 1.0 = 65536
  *   attenuation_q30  Q30, 1.0 = 1073741824
@@ -55,12 +70,6 @@
  * sample's own least significant bit. The headroom is Q16.16 because its range
  * matters more than its precision; the attenuation is Q30 because it is the
  * multiplier immediately before the clamp.
- *
- * **The gain is quantised to 1 dB.** The biquads' coefficients are built at
- * setup from a 25-entry table (-12..+12 dB in 1 dB steps), so a requested gain
- * lands on the nearest step and the band reports the gain it actually applies.
- * The curve a person edits is therefore a graphic equaliser with a 1 dB step;
- * the step is an engine fixture, not a §4.7 design decision.
  *
  * **ReplayGain (§11.12).** Off by default. `den_audio_eq_set_replaygain` takes
  * the scalar the tag reader produced; this module does not read tags. When it is
@@ -75,16 +84,6 @@
  * code path, not a design decision. It does not compute the ReplayGain value
  * from tags; that is the model/formats seam. It does not allocate, and it has no
  * globals: the caller owns the `den_audio_eq` it passes in.
- *
- * **The one open question, stated where the next reader will find it.** §11.2
- * draws the headroom stage after the processing, and §11.10 places it in the
- * codec's digital master volume. A codec register after a 16-bit I2S interface
- * cannot stop an overflow that happened inside the processing, so this module
- * applies the headroom attenuation itself, after the biquads and before the
- * int16 clamp. `headroom_q16` and `attenuation_q30` are exposed so the caller
- * can see the number §11.11 asks for and hold the codec's digital stage at 0 dB;
- * applying both would attenuate twice. Whether the codec stage or this one is
- * the headroom is the owner's decision (§14.4), not this header's.
  */
 
 #include <stdint.h>
@@ -99,11 +98,9 @@
 #define DEN_AUDIO_EQ_RATE_44100 44100u
 #define DEN_AUDIO_EQ_RATE_48000 48000u
 
-/* The gain grid: 25 steps from -12 to +12 dB, 1 dB apart. The Q29 values are
- * the response at the band's corner, not the biquad's A parameter. */
+/* The gain grid: 25 steps from -12 to +12 dB, 1 dB apart. The dB is the
+ * boundary's unit, so the step count is also the range check. */
 #define DEN_AUDIO_EQ_GAIN_STEPS 25u
-#define DEN_AUDIO_EQ_GAIN_MIN_DB (-12)
-#define DEN_AUDIO_EQ_GAIN_MAX_DB 12
 
 /* Q16.16 linear gain, 1.0 = 65536. The guard is 1.000977 — 64 Q16.16 steps,
  * about 0.0085 dB per active band — and covers the quantised coefficients and
@@ -126,25 +123,40 @@
 #define DEN_AUDIO_EQ_REPLAYGAIN_MIN_Q29 33874264
 #define DEN_AUDIO_EQ_REPLAYGAIN_MAX_Q29 2137321597
 
-/* One band's declaration. `corner_hz` and `q_q16` are fixed by the engine's
- * shape table; a caller reads them and sets only `gain_q29`. `headroom_q16` is
- * derived at set-up and is part of the declaration rather than a hidden
- * constant: a band that boosts 9 dB says so here. */
+/* One band's engine shape: the fixed corner and Q, and the two rates' compiled
+ * cosine and alpha. The table of these is the only place the shape lives; the
+ * stage's band carries no writable copy of it. */
 typedef struct
 {
-    uint32_t corner_hz;     /* integer Hz */
-    uint32_t q_q16;         /* Q16.16; the peaking filter's Q */
-    int32_t  gain_q29;      /* Q29; the response at corner_hz */
-    int32_t  headroom_q16;  /* Q16.16; max(1, gain) times the guard */
+    int32_t cos_q30;
+    int32_t alpha_q30;
+} den_audio_eq_shape_coef;
+
+typedef struct
+{
+    uint32_t corner_hz;                    /* integer Hz */
+    uint32_t q_q16;                        /* Q16.16; the peaking filter's Q */
+    den_audio_eq_shape_coef coef[2];       /* 0 = 44.1 kHz, 1 = 48 kHz */
+} den_audio_eq_shape;
+
+/* One band of the current curve. `gain_q29` is the response at the shape's
+ * corner; `headroom_q16` is derived at set-up and is part of the
+ * declaration rather than a hidden constant: a band that boosts 9 dB says so
+ * here. The corner and Q are not fields: they are the const shape table's. */
+typedef struct
+{
+    int32_t gain_q29;       /* Q29; the response at the band's corner */
+    int32_t headroom_q16;   /* Q16.16; max(1, gain) times the guard */
 } den_audio_eq_band;
 
 /* A named shape. The names and the gains are fixtures: they exist so the suite
  * and the caller have a set of curves that are known to be inside the headroom
- * cap and to exercise boosts, cuts and both extremes. §4.7 owns the real list. */
+ * cap and to exercise boosts, cuts and both extremes. §4.7 owns the real list.
+ * The unit is the boundary's: integer decibels on the 1 dB grid. */
 typedef struct
 {
     const char *name;
-    int32_t gain_q29[DEN_AUDIO_EQ_BANDS];
+    int8_t gain_db[DEN_AUDIO_EQ_BANDS];
 } den_audio_eq_preset;
 
 /* The biquad's normalised coefficients, a0 = 1. Q29. `a1` and `b1` are equal
@@ -174,7 +186,9 @@ typedef struct
 
 /* The stage. The caller owns it; nothing here allocates. The fields above the
  * counters are the public state the header describes; `coef` and `state` are
- * the engine's and a caller must not interpret them. */
+ * the engine's and a caller must not interpret them. `active_band` is the
+ * per-band skip mask, built where the curve is committed so the sample path
+ * reads one byte instead of comparing a Q29 gain on every band and sample. */
 typedef struct
 {
     den_audio_eq_band  band[DEN_AUDIO_EQ_BANDS];
@@ -191,33 +205,43 @@ typedef struct
     uint8_t  replaygain_on;    /* off by default */
     uint8_t  bypass;           /* effective: nothing to do, so no multiply */
     uint8_t  bands_active;     /* at least one band is not at 0 dB */
+    uint8_t  active_band[DEN_AUDIO_EQ_BANDS]; /* 1 = this band is applied */
 } den_audio_eq;
 
 /* A stage at 0 dB on every band, ReplayGain off and bypassed — the state the
- * device boots in. Returns 1 for 44100 or 48000 and 0 for NULL or any other
- * rate; a refused init leaves the stage bypassed and unusable until it is
- * initialised again, so a caller that ignores the return value cannot process
- * samples with an unbuilt coefficient set. */
+ * device boots in. `band[]`, `coef[]` and the state are zeroed before the rate
+ * is looked at, so a refused init leaves a stage that is visibly unbuilt and
+ * cannot be mistaken for a flat one. Returns 1 for 44100 or 48000 and 0 for
+ * NULL or any other rate; a refused init leaves the stage bypassed and unusable
+ * until it is initialised again. */
 int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate);
+
+/* Zeroes the biquad state for both channels and all bands, and nothing else:
+ * the curve, the headroom and the counters stay as they are. Called by init,
+ * and exposed because a caller that stops the stream and resumes at another
+ * position needs the filters' history gone without rebuilding the curve.
+ * Returns 1, or 0 for NULL. */
+int den_audio_eq_reset(den_audio_eq *eq);
 
 /* The caller's on/off switch. Off is bypass regardless of the curve. On with a
  * flat curve and ReplayGain off is also bypass: there is nothing to multiply.
  * Turning it on resets the biquad states, so a stage that was skipped does not
- * start from a stale history. Returns 1, or 0 for NULL. */
+ * start from a stale history. Returns 1, or 0 for NULL or a stage that was
+ * never built (no valid rate) — an unbuilt stage cannot be enabled. */
 int den_audio_eq_set_enabled(den_audio_eq *eq, uint8_t enabled);
 
-/* Sets the five band gains, Q29, and quantises each to the nearest 1 dB step.
- * Returns 1 when the whole curve was accepted; 0 for NULL, a gain outside
- * -12..+12 dB, or a curve whose headroom product exceeds the cap. The current
+/* Sets the five band gains in integer decibels, -12..+12, and commits the whole
+ * curve. Returns 1 when the curve was accepted; 0 for NULL, a gain outside the
+ * grid, or a curve whose headroom product exceeds the cap. The current
  * ReplayGain setting is part of that product, so a curve that fits with
  * ReplayGain off can be refused with a boost on. On 0 nothing changes — the
- * previous curve, coefficients and headroom stay in force — so a refused edit
- * is a refusal and not a half-applied one. */
+ * previous curve, coefficients, skip mask and headroom stay in force — so a
+ * refused edit is a refusal and not a half-applied one. */
 int den_audio_eq_set_curve(den_audio_eq *eq,
-                           const int32_t gain_q29[DEN_AUDIO_EQ_BANDS]);
+                           const int8_t gain_db[DEN_AUDIO_EQ_BANDS]);
 
 /* One band of the current curve, with the same rules and the same refusal. */
-int den_audio_eq_set_band(den_audio_eq *eq, uint32_t index, int32_t gain_q29);
+int den_audio_eq_set_band(den_audio_eq *eq, uint32_t index, int8_t gain_db);
 
 /* A preset from the engine's fixture table. The preset's gains go through
  * `den_audio_eq_set_curve`; a preset that would exceed the cap is refused, which
@@ -237,9 +261,10 @@ int den_audio_eq_set_replaygain(den_audio_eq *eq, int32_t gain_q29,
  * returns 0 and touches nothing. Returns the number of samples handled.
  *
  * In bypass nothing is written, not even the value that was already there.
- * Otherwise every sample goes through the active bands, the headroom multiply
- * (unless it is unity), the ReplayGain multiply when it is on, and the one
- * int16 clamp. `multiplies` advances by one per sample in that path. */
+ * Otherwise every sample goes through the active bands (the skip mask is read
+ * per band), the headroom multiply (unless it is unity), the ReplayGain
+ * multiply when it is on, and the one int16 clamp. `multiplies` advances by one
+ * per sample in that path. */
 uint32_t den_audio_eq_apply(den_audio_eq *eq, int16_t *interleaved,
                             uint32_t samples);
 
@@ -249,19 +274,19 @@ uint32_t den_audio_eq_multiplies(const den_audio_eq *eq);
 uint32_t den_audio_eq_clipped(const den_audio_eq *eq);
 int den_audio_eq_is_bypassed(const den_audio_eq *eq);
 
-/* The gain grid's endpoints, Q29. A caller that wants the extreme of the
- * person's own curve reads these rather than recomputing 10^(x/20) with a
- * divide the device does not have. */
-int32_t den_audio_eq_gain_min_q29(void);
-int32_t den_audio_eq_gain_max_q29(void);
-
 /* The fixture table. `preset_at` returns NULL past the end. */
 uint32_t den_audio_eq_preset_count(void);
 const den_audio_eq_preset *den_audio_eq_preset_at(uint32_t index);
 
-/* The band declaration, for a caller drawing a value or checking a limit. NULL
- * when the stage is NULL or the index is past five. */
+/* The band declaration, for a caller drawing a value or checking a limit (the
+ * gain and headroom of the current curve). NULL when the stage is NULL or the
+ * index is past five. */
 const den_audio_eq_band *den_audio_eq_band_at(const den_audio_eq *eq,
                                                uint32_t index);
+
+/* The engine's fixed shape for one band: corner, Q and both rates' coefficients.
+ * Const, because it is the engine's and no caller may rewrite the band
+ * structure. NULL past five. */
+const den_audio_eq_shape *den_audio_eq_shape_at(uint32_t index);
 
 #endif /* DEN_AUDIO_EQ_H */

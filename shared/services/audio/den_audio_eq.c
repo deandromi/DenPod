@@ -25,64 +25,47 @@
  * integer quotient, which is a shift, a multiply and a compare per step.
  *
  * The cos and alpha tables are compiled constants for the two rates §11.5
- * permits. The A table is a 25-entry 1 dB grid; the gain a caller asks for is
- * snapped to the nearest entry and the band reports the snapped value, so the
- * number in `band[i].gain_q29` is always the number the biquad applies.
+ * permits, in one row per band with the rate as the inner index. The A table is
+ * a 25-entry 1 dB grid; the caller's `int8_t` decibels index it directly, so the
+ * boundary is the grid rather than an approximation to it.
  */
 #include "den_audio_eq.h"
 
 #include "den_audio_fixed.h"
 
-/* Five bands, fixed at the engine's corners. The Q is Q16.16; 46341 is
- * 0.70710678 and 65536 is 1.0. */
-typedef struct
-{
-    uint32_t corner_hz;
-    uint32_t q_q16;
-} den_audio_eq_shape;
-
+/* The one shape table. Each row is the band's fixed corner, its Q in Q16.16
+ * (46341 is 0.70710678, 65536 is 1.0) and the compiled cos(w0) and
+ * sin(w0)/(2Q) for 44.1 and 48 kHz, in Q30. Computing the trigonometry on the
+ * device would need a divide and a sine table, and neither belongs in a booting
+ * player. A caller reads this through den_audio_eq_shape_at; the stage does not
+ * keep a writable copy. */
 static const den_audio_eq_shape s_shape[DEN_AUDIO_EQ_BANDS] = {
-    { 60u,    46341u },
-    { 240u,   65536u },
-    { 1000u,  65536u },
-    { 3500u,  65536u },
-    { 10000u, 46341u },
-};
-
-/* cos(w0) and sin(w0)/(2Q) in Q30, per rate and band. These are the only
- * trigonometry the engine needs; computing them on the device would need a
- * divide and a sine table, and neither belongs in a booting player.
- *
- * s_shape above and s_shape_coef here are one table split in two: the rows must
- * stay in the same order and describe the same corner and Q. A change to one is
- * a change to both. */
-typedef struct
-{
-    int32_t cos_q30;
-    int32_t alpha_q30;
-} den_audio_eq_shape_coef;
-
-static const den_audio_eq_shape_coef s_shape_coef[2][DEN_AUDIO_EQ_BANDS] = {
     {
-        { 1073702591, 6490410 },
-        { 1073114152, 18354297 },
-        { 1062862106, 76232619 },
-        { 942983234, 256760650 },
-        { 156250068, 751168232 },
+        60u, 46341u,
+        { { 1073702591, 6490410 }, { 1073708707, 5963075 } }
     },
     {
-        { 1073708707, 5963075 },
-        { 1073211997, 16863523 },
-        { 1064555814, 70075716 },
-        { 963009773, 237451932 },
-        { 277904834, 733379306 },
+        240u, 65536u,
+        { { 1073114152, 18354297 }, { 1073211997, 16863523 } }
+    },
+    {
+        1000u, 65536u,
+        { { 1062862106, 76232619 }, { 1064555814, 70075716 } }
+    },
+    {
+        3500u, 65536u,
+        { { 942983234, 256760650 }, { 963009773, 237451932 } }
+    },
+    {
+        10000u, 46341u,
+        { { 156250068, 751168232 }, { 277904834, 733379306 } }
     },
 };
 
 /* The 1 dB grid. `s_sqrt_a_q30` is A^(1/2) in Q30, from which A = sqrtA^2 and
  * the band gain A^2 = sqrtA^4 are two rounded multiplies; the second table is
- * the resulting Q29 gain, so the snap does not have to recompute it and a
- * caller can read the exact numbers the engine uses. */
+ * the resulting Q29 gain, so a caller can read the exact numbers the engine uses
+ * and the six board decibel is always one of these. Index 0 is -12 dB. */
 static const int32_t s_sqrt_a_q30[DEN_AUDIO_EQ_GAIN_STEPS] = {
     760150998,  782347808,  805192776,  828704830,  852903448,
     877808678,  903441154,  929822112,  956973408,  984917536,
@@ -100,32 +83,15 @@ static const int32_t s_gain_q29[DEN_AUDIO_EQ_GAIN_STEPS] = {
 };
 
 /* The fixture table. These are not the §4.7 list; they are curves that between
- * them exercise every band, a boost, a cut and both ends of the grid. */
+ * them exercise every band, a boost, a cut and both ends of the grid. The unit
+ * is the boundary's — integer decibels — and every value is on the grid by
+ * construction. */
 static const den_audio_eq_preset s_presets[] = {
-    {
-        "flat",
-        { DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29,
-          DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29 }
-    },
-    {
-        "bass",
-        { 1071198301, 758350319, DEN_AUDIO_EQ_UNITY_Q29,
-          DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29 }
-    },
-    {
-        "treble",
-        { DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29,
-          758350319, 1071198301 }
-    },
-    {
-        "vocal",
-        { 426451723, 675880434, 1071198301, 758350319, 478486704 }
-    },
-    {
-        "loudness",
-        { 954706490, DEN_AUDIO_EQ_UNITY_Q29, 426451723,
-          DEN_AUDIO_EQ_UNITY_Q29, 954706490 }
-    },
+    { "flat",     {  0,  0,  0,  0,  0 } },
+    { "bass",     {  6,  3,  0,  0,  0 } },
+    { "treble",   {  0,  0,  0,  3,  6 } },
+    { "vocal",    { -2,  2,  6,  3, -1 } },
+    { "loudness", {  5,  0, -2,  0,  5 } },
 };
 
 /* floor(2^(30+fractional_bits) / denominator), in Q30. The binary search is
@@ -156,42 +122,12 @@ static int32_t den_audio_eq_recip_q30(uint32_t denominator,
     return (int32_t)low;
 }
 
-/* The nearest 1 dB step, by absolute distance in Q29. A request outside the
- * grid is refused rather than clamped: silently moving a +14 dB request to
- * +12 dB is the kind of "it looks applied" that §11.11's declared headroom is
- * meant to make impossible. */
-static int den_audio_eq_step(int32_t gain_q29, uint32_t *step)
-{
-    uint32_t i;
-    uint32_t best = 0u;
-    int64_t best_diff = 0x7FFFFFFFFFFFFFFFLL;
-
-    if ((gain_q29 < s_gain_q29[0]) ||
-        (gain_q29 > s_gain_q29[DEN_AUDIO_EQ_GAIN_STEPS - 1u]))
-    {
-        return 0;
-    }
-    for (i = 0u; i < DEN_AUDIO_EQ_GAIN_STEPS; i++)
-    {
-        const int64_t difference = (int64_t)s_gain_q29[i] - (int64_t)gain_q29;
-        const int64_t magnitude = (difference < 0) ? -difference : difference;
-
-        if (magnitude < best_diff)
-        {
-            best_diff = magnitude;
-            best = i;
-        }
-    }
-    *step = best;
-    return 1;
-}
-
 /* The RBJ peaking coefficients for one band and one grid step, Q29, a0 = 1. */
 static void den_audio_eq_build_coef(den_audio_eq_coef *coef, uint32_t rate_index,
                                      uint32_t band, uint32_t step)
 {
-    const int32_t cos_q30 = s_shape_coef[rate_index][band].cos_q30;
-    const int32_t alpha_q30 = s_shape_coef[rate_index][band].alpha_q30;
+    const int32_t cos_q30 = s_shape[band].coef[rate_index].cos_q30;
+    const int32_t alpha_q30 = s_shape[band].coef[rate_index].alpha_q30;
     const int32_t sqrt_a_q30 = s_sqrt_a_q30[step];
     int32_t a_q30;
     int32_t inv_a_q30;
@@ -247,36 +183,47 @@ static int32_t den_audio_eq_band_headroom(int32_t gain_q29)
                                        DEN_AUDIO_EQ_HEADROOM_GUARD_Q16)) >> 29);
 }
 
+/* The exact grid step of a gain that this module stored. It is a lookup, not a
+ * snap: a Q29 value that is not one of the table's 25 is a caller bug and is
+ * refused. `set_band` needs it because the stage keeps the committed gain in
+ * Q29 and the boundary speaks decibels; every stored gain came from this table,
+ * so the lookup is total over the values that can be in `band[]`. */
+static int den_audio_eq_gain_step(int32_t gain_q29, uint32_t *step)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_AUDIO_EQ_GAIN_STEPS; i++)
+    {
+        if (s_gain_q29[i] == gain_q29)
+        {
+            *step = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Recomputes `bypass` from the switch and the work to do, and starts a stage
  * that was skipped from zero state rather than from the history it had before
  * the skip. */
 static void den_audio_eq_update_bypass(den_audio_eq *eq)
 {
     uint8_t bypass;
-    uint32_t channel;
-    uint32_t band;
 
     bypass = ((eq->enabled == 0u) ||
               ((eq->bands_active == 0u) && (eq->replaygain_on == 0u))) ? 1u : 0u;
     if ((eq->bypass != 0u) && (bypass == 0u))
     {
-        for (channel = 0u; channel < 2u; channel++)
-        {
-            for (band = 0u; band < DEN_AUDIO_EQ_BANDS; band++)
-            {
-                eq->state[channel][band].s1 = 0;
-                eq->state[channel][band].s2 = 0;
-            }
-        }
+        den_audio_eq_reset(eq);
     }
     eq->bypass = (uint8_t)((bypass != 0u) ? 1u : 0u);
 }
 
 /* The one place a curve is built and committed. Everything is computed into
  * locals first, so a refused curve changes nothing; the commit is the last
- * block. */
+ * block. The input is the boundary's unit: integer decibels, one step each. */
 static int den_audio_eq_rebuild(den_audio_eq *eq,
-                                 const int32_t gain_q29[DEN_AUDIO_EQ_BANDS],
+                                 const int8_t gain_db[DEN_AUDIO_EQ_BANDS],
                                  int32_t replaygain_q29, uint8_t replaygain_on)
 {
     den_audio_eq_band bands[DEN_AUDIO_EQ_BANDS];
@@ -295,12 +242,11 @@ static int den_audio_eq_rebuild(den_audio_eq *eq,
     {
         uint32_t step;
 
-        if (den_audio_eq_step(gain_q29[i], &step) == 0)
+        if ((gain_db[i] < -12) || (gain_db[i] > 12))
         {
             return 0;
         }
-        bands[i].corner_hz = s_shape[i].corner_hz;
-        bands[i].q_q16 = s_shape[i].q_q16;
+        step = (uint32_t)((int32_t)gain_db[i] + 12);
         bands[i].gain_q29 = s_gain_q29[step];
         bands[i].headroom_q16 =
             (bands[i].gain_q29 == DEN_AUDIO_EQ_UNITY_Q29)
@@ -335,7 +281,9 @@ static int den_audio_eq_rebuild(den_audio_eq *eq,
     }
 
     /* Commit. A band that was at 0 dB was skipped in the sample path, so its
-     * history is not the input's; start it at zero when it starts working. */
+     * history is not the input's; start it at zero when it starts working. The
+     * skip mask is built here, once, so the sample path reads a byte instead of
+     * a Q29 comparison per band and sample. */
     for (i = 0u; i < DEN_AUDIO_EQ_BANDS; i++)
     {
         if ((eq->band[i].gain_q29 == DEN_AUDIO_EQ_UNITY_Q29) &&
@@ -348,6 +296,8 @@ static int den_audio_eq_rebuild(den_audio_eq *eq,
         }
         eq->band[i] = bands[i];
         eq->coef[i] = coefs[i];
+        eq->active_band[i] =
+            (uint8_t)((bands[i].gain_q29 != DEN_AUDIO_EQ_UNITY_Q29) ? 1u : 0u);
     }
     eq->headroom_q16 = (int32_t)total_q16;
     eq->attenuation_q30 =
@@ -389,14 +339,30 @@ static int32_t den_audio_eq_biquad(den_audio_eq_state *state,
     return den_audio_round_shift32(y_q10, 10u);
 }
 
+int den_audio_eq_reset(den_audio_eq *eq)
+{
+    uint32_t channel;
+    uint32_t band;
+
+    if (eq == 0)
+    {
+        return 0;
+    }
+    for (channel = 0u; channel < 2u; channel++)
+    {
+        for (band = 0u; band < DEN_AUDIO_EQ_BANDS; band++)
+        {
+            eq->state[channel][band].s1 = 0;
+            eq->state[channel][band].s2 = 0;
+        }
+    }
+    return 1;
+}
+
 int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate)
 {
     uint32_t band;
-    uint32_t channel;
-    static const int32_t flat[DEN_AUDIO_EQ_BANDS] = {
-        DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29,
-        DEN_AUDIO_EQ_UNITY_Q29, DEN_AUDIO_EQ_UNITY_Q29
-    };
+    static const int8_t flat[DEN_AUDIO_EQ_BANDS] = { 0, 0, 0, 0, 0 };
 
     if (eq == 0)
     {
@@ -413,14 +379,21 @@ int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate)
     eq->headroom_q16 = DEN_AUDIO_EQ_UNITY_Q16;
     eq->attenuation_q30 = DEN_AUDIO_EQ_UNITY_Q30;
     eq->replaygain_q29 = DEN_AUDIO_EQ_UNITY_Q29;
-    for (channel = 0u; channel < 2u; channel++)
+    /* Zero the curve and the coefficients before the rate is looked at. A
+     * refused init must not leave the previous curve looking committed — the
+     * stage is unbuilt, and `set_enabled` refuses it until this succeeds. */
+    for (band = 0u; band < DEN_AUDIO_EQ_BANDS; band++)
     {
-        for (band = 0u; band < DEN_AUDIO_EQ_BANDS; band++)
-        {
-            eq->state[channel][band].s1 = 0;
-            eq->state[channel][band].s2 = 0;
-        }
+        eq->band[band].gain_q29 = 0;
+        eq->band[band].headroom_q16 = 0;
+        eq->coef[band].b0_q29 = 0;
+        eq->coef[band].b1_q29 = 0;
+        eq->coef[band].b2_q29 = 0;
+        eq->coef[band].a1_q29 = 0;
+        eq->coef[band].a2_q29 = 0;
+        eq->active_band[band] = (uint8_t)0u;
     }
+    den_audio_eq_reset(eq);
     if ((sample_rate != DEN_AUDIO_EQ_RATE_44100) &&
         (sample_rate != DEN_AUDIO_EQ_RATE_48000))
     {
@@ -443,7 +416,9 @@ int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate)
 
 int den_audio_eq_set_enabled(den_audio_eq *eq, uint8_t enabled)
 {
-    if (eq == 0)
+    if ((eq == 0) ||
+        ((eq->rate != DEN_AUDIO_EQ_RATE_44100) &&
+         (eq->rate != DEN_AUDIO_EQ_RATE_48000)))
     {
         return 0;
     }
@@ -453,19 +428,19 @@ int den_audio_eq_set_enabled(den_audio_eq *eq, uint8_t enabled)
 }
 
 int den_audio_eq_set_curve(den_audio_eq *eq,
-                            const int32_t gain_q29[DEN_AUDIO_EQ_BANDS])
+                            const int8_t gain_db[DEN_AUDIO_EQ_BANDS])
 {
-    if ((eq == 0) || (gain_q29 == 0))
+    if ((eq == 0) || (gain_db == 0))
     {
         return 0;
     }
-    return den_audio_eq_rebuild(eq, gain_q29, eq->replaygain_q29,
+    return den_audio_eq_rebuild(eq, gain_db, eq->replaygain_q29,
                                  eq->replaygain_on);
 }
 
-int den_audio_eq_set_band(den_audio_eq *eq, uint32_t index, int32_t gain_q29)
+int den_audio_eq_set_band(den_audio_eq *eq, uint32_t index, int8_t gain_db)
 {
-    int32_t gains[DEN_AUDIO_EQ_BANDS];
+    int8_t gains[DEN_AUDIO_EQ_BANDS];
     uint32_t i;
 
     if ((eq == 0) || (index >= DEN_AUDIO_EQ_BANDS))
@@ -474,9 +449,15 @@ int den_audio_eq_set_band(den_audio_eq *eq, uint32_t index, int32_t gain_q29)
     }
     for (i = 0u; i < DEN_AUDIO_EQ_BANDS; i++)
     {
-        gains[i] = eq->band[i].gain_q29;
+        uint32_t step;
+
+        if (den_audio_eq_gain_step(eq->band[i].gain_q29, &step) == 0)
+        {
+            return 0;
+        }
+        gains[i] = (int8_t)((int32_t)step - 12);
     }
-    gains[index] = gain_q29;
+    gains[index] = gain_db;
     return den_audio_eq_set_curve(eq, gains);
 }
 
@@ -486,13 +467,13 @@ int den_audio_eq_set_preset(den_audio_eq *eq, const den_audio_eq_preset *preset)
     {
         return 0;
     }
-    return den_audio_eq_set_curve(eq, preset->gain_q29);
+    return den_audio_eq_set_curve(eq, preset->gain_db);
 }
 
 int den_audio_eq_set_replaygain(den_audio_eq *eq, int32_t gain_q29,
                                  uint8_t enabled)
 {
-    int32_t gains[DEN_AUDIO_EQ_BANDS];
+    int8_t gains[DEN_AUDIO_EQ_BANDS];
     uint32_t i;
 
     if (eq == 0)
@@ -513,7 +494,13 @@ int den_audio_eq_set_replaygain(den_audio_eq *eq, int32_t gain_q29,
     }
     for (i = 0u; i < DEN_AUDIO_EQ_BANDS; i++)
     {
-        gains[i] = eq->band[i].gain_q29;
+        uint32_t step;
+
+        if (den_audio_eq_gain_step(eq->band[i].gain_q29, &step) == 0)
+        {
+            return 0;
+        }
+        gains[i] = (int8_t)((int32_t)step - 12);
     }
     return den_audio_eq_rebuild(eq, gains, gain_q29,
                                  (enabled != 0u) ? 1u : 0u);
@@ -544,7 +531,7 @@ uint32_t den_audio_eq_apply(den_audio_eq *eq, int16_t *interleaved,
         {
             for (band = 0u; band < DEN_AUDIO_EQ_BANDS; band++)
             {
-                if (eq->band[band].gain_q29 == DEN_AUDIO_EQ_UNITY_Q29)
+                if (eq->active_band[band] == 0u)
                 {
                     continue;
                 }
@@ -593,16 +580,6 @@ int den_audio_eq_is_bypassed(const den_audio_eq *eq)
     return (eq == 0) ? 1 : ((eq->bypass != 0u) ? 1 : 0);
 }
 
-int32_t den_audio_eq_gain_min_q29(void)
-{
-    return s_gain_q29[0];
-}
-
-int32_t den_audio_eq_gain_max_q29(void)
-{
-    return s_gain_q29[DEN_AUDIO_EQ_GAIN_STEPS - 1u];
-}
-
 uint32_t den_audio_eq_preset_count(void)
 {
     return (uint32_t)(sizeof(s_presets) / sizeof(s_presets[0]));
@@ -617,4 +594,9 @@ const den_audio_eq_band *den_audio_eq_band_at(const den_audio_eq *eq,
                                                uint32_t index)
 {
     return ((eq == 0) || (index >= DEN_AUDIO_EQ_BANDS)) ? 0 : &eq->band[index];
+}
+
+const den_audio_eq_shape *den_audio_eq_shape_at(uint32_t index)
+{
+    return (index < DEN_AUDIO_EQ_BANDS) ? &s_shape[index] : 0;
 }

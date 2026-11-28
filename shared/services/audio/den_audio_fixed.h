@@ -29,7 +29,8 @@
  *      all — so a divide would be a library call inside the audio path. Where a
  *      stage needs to divide by a constant, it multiplies by a reciprocal that
  *      was computed where a divide was affordable (the companion, §7.7, or a
- *      table built once at startup), and den_audio_scale() applies it.
+ *      table built once at startup); den_audio_eq.h's coefficient builder is
+ *      the worked example, and it computes its reciprocal without `/` too.
  *
  * No error type is included, and that is a property of the arithmetic rather
  * than a preference: none of the functions below can fail. They return a value,
@@ -77,23 +78,16 @@ int32_t den_audio_round_shift32(int64_t value, uint8_t shift);
  * the saturating forms above; `shift` of zero returns the value unchanged. */
 int64_t den_audio_round_shift64(int64_t value, uint8_t shift);
 
-/* One sample times one gain, rounded, saturated. This is the whole of a linear
- * stage: the equaliser's bands, ReplayGain's scalar (§11.12) and the headroom
- * (§11.11) are each some number of these.
+/* One sample times one gain, rounded, saturated: the linear-stage arithmetic of
+ * §11.4, on a 16-bit sample. This is what a gain stage between two sample
+ * widths is made of; the equaliser's own headroom and ReplayGain work on its
+ * wider accumulator and therefore use den_audio_round_shift32 directly.
  *
  * At gain == DEN_AUDIO_UNITY_Q30 the result is the input, exactly, for every
  * int16 — which is a property of the arithmetic and is *not* licence to use it:
- * §11.11 says a bypassed stage performs no multiply at all, and
- * den_audio_gain.h and den_audio_eq.h are where that rule lives. */
+ * §11.11 says a bypassed stage performs no multiply at all, and den_audio_eq.h
+ * is where that rule lives. */
 int16_t den_audio_apply_q30(int16_t sample, int32_t gain_q30);
-
-/* Q31 x Q31 -> Q31, rounded and saturated: the fractional-coefficient multiply
- * for a filter whose coefficients are all in [-1, 1). The equaliser's peaking
- * biquads are not in that set — its unnormalised b0 reaches 2.396 — so they
- * carry their own Q29 coefficients and do not call this. The form stays
- * because a fractional filter does need it, and it is the same 64-bit
- * accumulate / one clamp that §11.4 names. */
-int32_t den_audio_mul_q31(int32_t a, int32_t b);
 
 /* Division by a constant is not here yet, and that absence is deliberate.
  *

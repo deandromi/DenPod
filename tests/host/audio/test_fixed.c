@@ -166,22 +166,6 @@ static int test_apply_q30_agrees_with_the_reference(void)
     return 0;
 }
 
-static int test_mul_q31(void)
-{
-    CHECK_EQ(den_audio_mul_q31(1 << 30, 1 << 30), 1 << 29);      /* 0.5 * 0.5 */
-    CHECK_EQ(den_audio_mul_q31(-(1 << 30), 1 << 30), -(1 << 29));
-    CHECK_EQ(den_audio_mul_q31(-(1 << 30), -(1 << 30)), 1 << 29);
-    CHECK_EQ(den_audio_mul_q31(0, -(1 << 30)), 0);
-    /* The extreme product is 2^62, which does not fit a Q31 result: it clamps
-     * rather than wrapping, and wrapping here would be a full-scale click. */
-    CHECK_EQ(den_audio_mul_q31(-2147483647 - 1, -2147483647 - 1), 2147483647);
-    /* (1 - 2^-31)^2 is just under 1.0, so the answer is one step below the
-     * maximum and no clamp happens: a clamp here would mean the arithmetic had
-     * already left the range. */
-    CHECK_EQ(den_audio_mul_q31(2147483647, 2147483647), 2147483646);
-    return 0;
-}
-
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -193,7 +177,6 @@ int main(void)
         { "rounding agrees with the reference", test_rounding_agrees_with_the_reference },
         { "unity is identity for every sample", test_unity_is_identity_for_every_sample },
         { "apply_q30 agrees with the reference", test_apply_q30_agrees_with_the_reference },
-        { "mul_q31", test_mul_q31 },
     };
 
     return den_test_run("audio fixed point", cases,
