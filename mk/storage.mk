@@ -1,16 +1,39 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# The storage lane's host build.
+# The storage lane's host build, and the pinned compiler's set for its device
+# sources.
 #
 # This file is `mk/storage.mk` for the reason AGENTS.md §3.1.1 gives: a lane that
 # needs a host build must not have to edit the root Makefile, which is the tools
 # lane's. It is complete on its own — `make -f mk/storage.mk storage-test` — and
 # it is written to be included by the root Makefile unchanged.
 #
-# The flags are §13.8's device set without the freestanding ones. Building the
-# same sources here is only worth anything if the warnings that guard the device
-# also guard the tests, so there is no -Wno-conversion in this file (§13.8 names
-# that as the trap: one exemption is a smell).
+# The flags are §13.8's set, read from the build's constitution rather than
+# restated here. Building the same sources on the host is only worth anything if
+# the warnings that guard the device also guard the tests, so there is no
+# -Wno-conversion in this file (§13.8 names that as the trap: one exemption is a
+# smell).
+
+# --- the build's constitution (§13.8, §13.11) ------------------------------
+# The warning set, the codegen set, the architecture, the pin and the compiler
+# path are the build's, not this lane's: they are defined once in the root
+# Makefile, and this fragment composes its command lines from them. The block
+# below reads the root in constitution-only mode — variables and the pin macro,
+# no aggregate targets and no second copy — so `make -f mk/storage.mk
+# storage-device-check` still works alone, which §3.1.1 requires while a root
+# target is being repaired.
+#
+# DEN_CONSTITUTION_ONLY is set before the include, so the root cannot re-enter
+# this file through its own mk/*.mk wildcard, and .DEFAULT_GOAL is set after it,
+# because the root's stamp rule would otherwise be the goal. DEN_ROOT is the
+# root's marker: testing it and not DEN_PIN keeps a command-line DEN_PIN= from
+# looking like the root's presence.
+ST_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(ST_ROOT)/Makefile
+.DEFAULT_GOAL := storage-test
+endif
 
 # The lane owns two directories (AGENTS.md §3.1): storage/, and state/, which
 # holds §9.5's log and its CRC — one module, one implementation, homed there by
@@ -23,8 +46,12 @@ INDEX_DIR = shared/formats/index
 STORAGE_TESTS = tests/host/storage
 STORAGE_OUT = build/host/storage
 
-STORAGE_CFLAGS = -std=c99 -O2 -g -Wall -Wextra -Werror -Wconversion -Wshadow \
-                 -Wundef -Wpointer-arith -fwrapv -fno-strict-aliasing
+# §13.8's warning set is the root's $(DEN_WARN), not a second copy of the list:
+# the suite and the device build disagreeing about which warning stops a build is
+# how a suite stays green over a module the pinned compiler refuses. -fwrapv and
+# -fno-strict-aliasing are §13.8's two additions, and a host build that drops them
+# is not testing the arithmetic the device build makes defined.
+STORAGE_CFLAGS = -std=c99 -O2 -g $(DEN_WARN) -fwrapv -fno-strict-aliasing
 STORAGE_CPPFLAGS = -I$(STORAGE_TESTS) -I$(STORAGE_DIR) -I$(STATE_DIR) \
                    -I$(INDEX_DIR)
 
@@ -58,8 +85,10 @@ STORAGE_MEASURES = $(STORAGE_OUT)/measure_index
 # AGENTS.md §3.1.1: a fragment contributes to the root aggregate, or the root
 # build never runs this lane's suites and the fragment is worse than none.
 TEST_TARGETS += storage-test
+CHECK_TARGETS += storage-device-check
 
-.PHONY: storage-test storage-hfs-test storage-images storage-measure storage-clean
+.PHONY: storage-test storage-hfs-test storage-images storage-measure \
+        storage-clean storage-device-check storage-selftest
 
 storage-test: $(STORAGE_BINARIES) storage-hfs-test
 	@set -e; for binary in $(STORAGE_BINARIES); do ./$$binary; done
@@ -80,7 +109,9 @@ storage-images: $(STORAGE_IMAGE_STAMP)
 # so a tree that was green here could be red in the device build (§13.8's flags
 # are the lane's, not the file's). CFLAGS on the command line replaces the
 # sub-make's own list, so the value below carries the whole set including its
-# -Wstrict-prototypes.
+# -Wstrict-prototypes — and since $(STORAGE_CFLAGS) now composes $(DEN_WARN), the
+# sub-make receives the constitution's list rather than this fragment's copy of
+# it.
 storage-hfs-test: $(STORAGE_IMAGE_STAMP)
 	$(STORAGE_LOCKED) $(MAKE) -C $(STORAGE_TESTS) \
 	  IMAGES=$(abspath $(STORAGE_IMAGES)) \
@@ -140,11 +171,23 @@ $(STORAGE_OUT)/measure_index: $(STORAGE_TESTS)/measure_index.c \
 # binary search divided an int by an unsigned. clang accepted both; the pinned
 # compiler refused both. This target exists so the second refusal arrives here
 # rather than at somebody else's merge (§3.1.4's step 3).
-STORAGE_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
-STORAGE_CC        := $(STORAGE_TOOLCHAIN)/arm-elf-eabi-gcc
-STORAGE_PINNED    := 9.5.0
-STORAGE_ARM_OUT   := build/host/storage/arm
-STORAGE_HFS       := shared/formats/hfsplus
+#
+# Nothing here restates the pin. $(DEN_CC) is the root's compiler, $(DEN_PIN) its
+# version, $(DEN_CODEGEN)/$(DEN_WARN)/$(DEN_ARCH) the fixed sets §13.8 and §13.11
+# define, and $(DEN_PIN_STAMP) the identity the root records once. STORAGE_CC,
+# STORAGE_NM and STORAGE_SIZE stay named for this file's recipes; they are
+# mappings onto the root's values, not copies of them. The lane's own
+# STORAGE_TOOLCHAIN and STORAGE_PINNED are gone, and the version test that
+# compared them is gone with them: the stamp is its replacement, it refuses
+# before the first object instead of inside the same recipe as the last, and it
+# cannot drift from the compiler the image build uses.
+STORAGE_CC   := $(DEN_CC)
+STORAGE_NM   := $(DEN_TOOLCHAIN)/arm-elf-eabi-nm
+STORAGE_SIZE := $(DEN_TOOLCHAIN)/arm-elf-eabi-size
+
+STORAGE_ARM_OUT := build/host/storage/arm
+STORAGE_SELFTEST := build/host/storage/selftest
+STORAGE_HFS := shared/formats/hfsplus
 
 STORAGE_GCC_INCLUDE := $(shell $(STORAGE_CC) -print-file-name=include 2>/dev/null)
 
@@ -165,39 +208,87 @@ STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
                    $(STORAGE_HFS)/den_hfs_unicode.c \
                    $(STORAGE_HFS)/den_hfs_unicode_data.c
 
-STORAGE_ARM_CFLAGS = -std=c99 -O2 -ffreestanding -fno-builtin -nostdinc \
-                     -isystem $(STORAGE_GCC_INCLUDE) \
-                     -Wall -Wextra -Werror -Wconversion -Wshadow -Wundef \
-                     -Wpointer-arith -ffunction-sections -fdata-sections \
-                     -fno-common -fno-stack-protector -fno-unwind-tables \
-                     -fno-asynchronous-unwind-tables -fwrapv \
-                     -fno-strict-aliasing -mcpu=arm926ej-s -marm \
-                     -mno-thumb-interwork -mfloat-abi=soft \
+# The device set is the constitution's three pieces in the order §13.8 writes
+# them, plus this lane's include paths. -isystem follows -nostdinc because
+# DEN_CODEGEN carries it, and -mno-thumb-interwork is in DEN_ARCH because §13.11
+# says so. Composed this way the command line is the same set of flags the lane
+# hand-wrote before the adoption, and the objects are the same bytes: flag order
+# does not change code generation, and the include paths keep -isystem ahead of
+# every -I.
+STORAGE_ARM_CFLAGS = $(DEN_CODEGEN) -isystem $(STORAGE_GCC_INCLUDE) \
+                     $(DEN_WARN) $(DEN_ARCH) \
                      -I$(STORAGE_DIR) -I$(STATE_DIR) -I$(INDEX_DIR) \
                      -I$(STORAGE_HFS) -Ishared/core
 
-CHECK_TARGETS += storage-device-check
+STORAGE_ARM_OBJS = $(addprefix $(STORAGE_ARM_OUT)/,$(notdir $(STORAGE_DEVICE_C:.c=.o)))
 
-.PHONY: storage-device-check
+# The lane's device sources live in four directories and no two share a basename,
+# so one pattern rule covers them and vpath finds the source the object rule asks
+# for. Every other prerequisite in this file is written with its directory, and
+# make does not search a name that carries one, so this cannot redirect a host
+# rule. A basename appearing twice would make the first directory win silently,
+# which is the state §3.1.2 calls two implementations of one module.
+vpath %.c $(STORAGE_DIR) $(STATE_DIR) $(INDEX_DIR) $(STORAGE_HFS)
 
-storage-device-check:
-	@test -x $(STORAGE_CC) || { \
-	  echo "no compiler at $(STORAGE_CC)"; \
-	  echo "set STORAGE_TOOLCHAIN= to the pinned arm-elf-eabi 9.5.0 toolchain"; \
-	  exit 1; }
-	@version="$$($(STORAGE_CC) -dumpversion)"; \
-	 identity="$$($(STORAGE_CC) --version | head -1)"; \
-	 if [ "$$version" != "$(STORAGE_PINNED)" ]; then \
-	   echo "REFUSED: compiler is $$version, the pin is $(STORAGE_PINNED) (§13.11)"; \
-	   echo "         $$identity"; \
-	   exit 1; \
-	 fi
+# Every object depends on the stamp, so a developer's local compiler cannot
+# quietly produce objects nobody else can reproduce (§13.11).
+$(STORAGE_ARM_OUT)/%.o: %.c $(DEN_PIN_STAMP)
 	@mkdir -p $(STORAGE_ARM_OUT)
-	@for source in $(STORAGE_DEVICE_C); do \
-	  $(STORAGE_CC) $(STORAGE_ARM_CFLAGS) -c $$source \
-	    -o $(STORAGE_ARM_OUT)/`basename $$source .c`.o || exit 1; \
+	$(STORAGE_CC) $(STORAGE_ARM_CFLAGS) -MMD -MP -c $< -o $@
+
+storage-device-check: $(STORAGE_ARM_OBJS) storage-selftest
+	@echo "storage: the objects were compiled by"
+	@echo "  $$(cat $(DEN_PIN_STAMP))"
+	@echo "storage: all $(words $(STORAGE_ARM_OBJS)) device sources compile with arm-elf-eabi-gcc $(DEN_PIN)"
+
+# §13.9's two symbol rules do not have the same scope, and this lane is where
+# that becomes visible. Its table refuses floating point "in any image" and
+# refuses a divide "inside a decoder" — storage is neither an image nor a
+# decoder, and three of its fourteen objects divide on purpose: den_hfs_volume.c
+# checks alignment against a header size it reads at run time, den_index.c does
+# the same with the seek table, and den_index_cache.c hashes a page into a slot
+# count and computes a hit rate. $(DEN_FORBIDDEN) is one pattern covering both
+# families, so applying it whole to these objects would refuse arithmetic the
+# document permits (§11.4 puts the cost at tens of cycles for a library call, not
+# an error), and splitting it here would be the second copy of the pattern that
+# the root Makefile's one-copy rule and §3.1.2 both exist to prevent.
+#
+# So the objects are not gated on the pattern, and the line below prints what it
+# would match instead of refusing it — the same shape as tools/checks' own divide
+# report, which lists callers and refuses only a decoder. The refusal where §13.9
+# puts it stays there, repo-wide, where it can see a decoder.
+storage-selftest: $(STORAGE_ARM_OBJS)
+	@test -n '$(DEN_WARN)' && test -n '$(DEN_CODEGEN)' && \
+	 test -n '$(DEN_ARCH)' && test -n '$(DEN_PIN)' && \
+	 test -n '$(DEN_FORBIDDEN)' || \
+	 { echo "selftest: the fragment read no constitution (§13.8, §13.11)"; exit 1; }
+	@mkdir -p $(STORAGE_SELFTEST)
+	@printf '\t.text\n\t.globl\tden_probe\nden_probe:\n\tbl\t__aeabi_i2d\n\tbx\tlr\n' \
+	  > $(STORAGE_SELFTEST)/refused.s
+	@$(STORAGE_CC) $(DEN_ARCH) -c $(STORAGE_SELFTEST)/refused.s \
+	  -o $(STORAGE_SELFTEST)/refused.o
+	@$(STORAGE_NM) -u $(STORAGE_SELFTEST)/refused.o | grep -Eq '$(DEN_FORBIDDEN)' || \
+	  { echo "selftest: the constitution's pattern did not refuse __aeabi_i2d"; exit 1; }
+	@echo "  ok  __aeabi_i2d refused — a conversion this lane's check never looked at,"
+	@echo "      because storage-device-check ran no nm at all before the adoption"
+	@printf '\t.text\n\t.globl\tden_probe\nden_probe:\n\tbl\t__aeabi_lmul\n\tbx\tlr\n' \
+	  > $(STORAGE_SELFTEST)/allowed.s
+	@$(STORAGE_CC) $(DEN_ARCH) -c $(STORAGE_SELFTEST)/allowed.s \
+	  -o $(STORAGE_SELFTEST)/allowed.o
+	@if $(STORAGE_NM) -u $(STORAGE_SELFTEST)/allowed.o | grep -Eq '$(DEN_FORBIDDEN)'; then \
+	  echo "selftest: the pattern refused __aeabi_lmul, which the constitution allows"; \
+	  exit 1; \
+	fi
+	@echo "  ok  __aeabi_lmul allowed — a 64-bit multiply is neither a float nor a divide"
+	@rm -f $(STORAGE_SELFTEST)/refused.s $(STORAGE_SELFTEST)/refused.o \
+	       $(STORAGE_SELFTEST)/allowed.s $(STORAGE_SELFTEST)/allowed.o
+	@echo "storage: what the pattern matches in this lane's objects, and is not refused"
+	@for object in $(STORAGE_ARM_OBJS); do \
+	  found=$$($(STORAGE_NM) -u "$$object" | grep -Eo '$(DEN_FORBIDDEN)' | sort -u | tr '\n' ' ' || true); \
+	  if [ -n "$$found" ]; then echo "  $$(basename $$object): $$found"; fi; \
 	done
-	@echo "storage: all device sources compile with arm-elf-eabi-gcc $(STORAGE_PINNED)"
+	@echo "  a divide outside a decoder is permitted (§13.9's table); tools/checks' divide"
+	@echo "  check is the one that refuses a decoder, and the bootloader image"
 
 # The chain, not the parts: ATA's state machine under den_disk, den_disk under
 # the HFS+ reader, and the state log's media under den_disk's write window
@@ -224,3 +315,5 @@ $(STORAGE_OUT)/test_disk: $(STORAGE_TESTS)/test_disk.c \
                           | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) -I$(STORAGE_HFS) $(STORAGE_CFLAGS) \
 	  $(filter %.c,$^) -o $@
+
+-include $(shell find $(STORAGE_ARM_OUT) -name '*.d' 2>/dev/null)

@@ -10,10 +10,24 @@
 #   make test     build and run every case
 #   make clean
 
+# --- the build's constitution (§13.8) -------------------------------------
+# The warning set is the build's, defined once in the root Makefile as DEN_WARN,
+# and this file used to carry a second copy of it that had already drifted: the
+# copy had no -fno-strict-aliasing, so a standalone run of this suite built
+# different arithmetic from the one mk/storage.mk passes. Reading the root in
+# constitution-only mode keeps one copy and keeps `make -C tests/host/storage`
+# working on its own. The aggregate never uses the fallback below: mk/storage.mk
+# passes CFLAGS on the command line, which replaces every assignment here.
+HFS_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../../..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(HFS_ROOT)/Makefile
+.DEFAULT_GOAL := all
+endif
+
 CC ?= cc
 CFLAGS ?= -O2 -g
-CFLAGS += -std=c99 -Wall -Wextra -Werror -Wconversion -Wshadow -Wstrict-prototypes \
-          -Wundef -Wpointer-arith -fwrapv
+CFLAGS += -std=c99 $(DEN_WARN) -Wstrict-prototypes -fwrapv -fno-strict-aliasing
 CPPFLAGS += -I../../../shared/formats/hfsplus -I../../../shared/formats/index \
             -I../../../shared/services/storage -I../../../shared/services/state
 
