@@ -23,9 +23,10 @@
 
 typedef struct den_ui_artist_album
 {
-    const char *title;  /* UTF-8, Playfair 17 */
-    const char *meta;   /* UTF-8, Plex 11, e.g. "1959 - 5 tracks" */
-    uint8_t cover_kind; /* fallback palette index (0..5) */
+    const char *title;          /* UTF-8, Playfair 17 */
+    const char *meta;           /* UTF-8, Plex 11, e.g. "1959 - 5 tracks" */
+    const den_rgb565 *cover_20; /* optional 20x20 RGB565 cover, or NULL */
+    uint8_t cover_kind;         /* fallback palette index (0..5) */
 } den_ui_artist_album;
 
 typedef struct den_ui_artist_meta

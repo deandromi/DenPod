@@ -99,12 +99,13 @@ static int test_artists_grid_scroll_and_rail(void)
 
 static int test_artist_detail_scroll_and_draw(void)
 {
-    static const den_ui_artist_album albums[5] = {
-        { "Kind of Blue", "1959 - 5 tracks", 0u },
-        { "In a Silent Way", "1969 - 2 tracks", 2u },
-        { "Milestones", "1958 - 6 tracks", 4u },
-        { "Sketches of Spain", "1960 - 5 tracks", 1u },
-        { "Bitches Brew", "1970 - 6 tracks", 3u }
+    static den_rgb565 mini_cover[400];
+    den_ui_artist_album albums[5] = {
+        { "Kind of Blue", "1959 - 5 tracks", NULL, 0u },
+        { "In a Silent Way", "1969 - 2 tracks", NULL, 2u },
+        { "Milestones", "1958 - 6 tracks", NULL, 4u },
+        { "Sketches of Spain", "1960 - 5 tracks", NULL, 1u },
+        { "Bitches Brew", "1970 - 6 tracks", NULL, 3u }
     };
     den_ui_artist_meta meta = {
         "Miles Davis",
@@ -115,6 +116,13 @@ static int test_artist_detail_scroll_and_draw(void)
     den_ui_artist_detail detail;
     den_ui_frame unbound;
     uint32_t chosen = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < 400u; i++)
+    {
+        mini_cover[i] = 0x2468u;
+    }
+    albums[0].cover_20 = mini_cover;
 
     unbound.fb = NULL;
     den_ui_artist_detail_init(&detail, &meta, albums, 5u);
@@ -135,8 +143,14 @@ static int test_artist_detail_scroll_and_draw(void)
 
     CHECK_EQ(den_ui_artist_detail_draw(&frame, &detail), DEN_OK);
     CHECK_EQ(pixel_at(12u, 120u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK_EQ(pixel_at(12u, 128u), 0x2468u);
     CHECK_EQ(pixel_at(1u, 130u), palette.rgb[DEN_UI_ACCENT]);
     CHECK_EQ(pixel_at(1u, 157u), palette.rgb[DEN_UI_GROUND]);
+
+    /* Empty album list renders cleanly */
+    detail.album_count = 0u;
+    CHECK_EQ(den_ui_artist_detail_draw(&frame, &detail), DEN_OK);
+    detail.album_count = 5u;
 
     den_ui_artist_detail_move(&detail, 1);
     CHECK_EQ(den_ui_artist_detail_draw(&frame, &detail), DEN_OK);

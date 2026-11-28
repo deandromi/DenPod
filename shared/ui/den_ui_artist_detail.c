@@ -43,8 +43,41 @@ static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
     den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
 }
 
+static void fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
+                             uint16_t w, uint16_t h, den_rgb565 color)
+{
+    uint16_t x0 = x;
+    uint16_t y0 = y;
+    uint16_t x1 = (uint16_t)(x + w);
+    uint16_t y1 = (uint16_t)(y + h);
+    uint16_t cx1 = (uint16_t)(frame->clip.x + frame->clip.w);
+    uint16_t cy1 = (uint16_t)(frame->clip.y + frame->clip.h);
+
+    if (x0 < frame->clip.x)
+    {
+        x0 = frame->clip.x;
+    }
+    if (y0 < frame->clip.y)
+    {
+        y0 = frame->clip.y;
+    }
+    if (x1 > cx1)
+    {
+        x1 = cx1;
+    }
+    if (y1 > cy1)
+    {
+        y1 = cy1;
+    }
+    if ((x1 > x0) && (y1 > y0))
+    {
+        den_fb_fill_rect(frame->fb, x0, y0, (uint16_t)(x1 - x0),
+                         (uint16_t)(y1 - y0), color);
+    }
+}
+
 static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
-                               uint8_t kind)
+                               const den_rgb565 *cover_20, uint8_t kind)
 {
     static const uint8_t pal_rgb[6][9] = {
         { 0x1E, 0x2D, 0x3D, 0x2E, 0x4A, 0x62, 0xE8, 0xDF, 0xCE },
@@ -60,6 +93,22 @@ static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
     den_rgb565 fg;
     den_ui_rect bar;
 
+    if (cover_20 != NULL)
+    {
+        uint16_t row;
+        uint16_t col;
+        for (row = 0u; row < 20u; row++)
+        {
+            for (col = 0u; col < 20u; col++)
+            {
+                fill_clipped_rgb(frame, (uint16_t)(x + col),
+                                 (uint16_t)(y + row), 1u, 1u,
+                                 cover_20[(uint32_t)row * 20u + col]);
+            }
+        }
+        return;
+    }
+
     while (k >= 6u)
     {
         k = (uint8_t)(k - 6u);
@@ -68,10 +117,10 @@ static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
     mid = rgb888_to_565(pal_rgb[k][3], pal_rgb[k][4], pal_rgb[k][5]);
     fg = rgb888_to_565(pal_rgb[k][6], pal_rgb[k][7], pal_rgb[k][8]);
 
-    den_fb_fill_rect(frame->fb, x, y, 20u, 20u, bg);
-    den_fb_fill_rect(frame->fb, (uint16_t)(x + 2u), (uint16_t)(y + 3u), 16u,
+    fill_clipped_rgb(frame, x, y, 20u, 20u, bg);
+    fill_clipped_rgb(frame, (uint16_t)(x + 2u), (uint16_t)(y + 3u), 16u,
                      10u, mid);
-    den_fb_fill_rect(frame->fb, (uint16_t)(x + 7u), (uint16_t)(y + 5u), 6u,
+    fill_clipped_rgb(frame, (uint16_t)(x + 7u), (uint16_t)(y + 5u), 6u,
                      6u, fg);
     bar.x = (uint16_t)(x + 2u);
     bar.y = (uint16_t)(y + 16u);
@@ -206,7 +255,14 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
 
     (void)den_ui_hairline(frame, DETAIL_MARGIN, DETAIL_RULE_Y, DEN_UI_COLUMN);
 
-    for (row = 0u; row < DEN_UI_ARTIST_DETAIL_ROWS; row++)
+    if (detail->album_count == 0u)
+    {
+        (void)den_ui_type_draw(frame, DEN_UI_BODY, DETAIL_MARGIN, 162u,
+                               "No albums", DEN_UI_MUTED);
+        return DEN_OK;
+    }
+
+    for (row = 0u; row <= DEN_UI_ARTIST_DETAIL_ROWS; row++)
     {
         uint32_t idx = detail->first + row;
         uint16_t row_y;
@@ -236,7 +292,7 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
         }
 
         draw_mini_cover_20(frame, DETAIL_MARGIN, (uint16_t)(row_y + 2u),
-                           al->cover_kind);
+                           al->cover_20, al->cover_kind);
 
         if (al->meta != NULL)
         {
