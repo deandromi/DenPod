@@ -110,7 +110,19 @@ static void cover(uint16_t x, uint16_t y, uint16_t size, cover_kind kind)
     }
 }
 
-/* One row. `height` is 26 normally and 44 for the selected row in Grow. */
+/* The name baseline is a function of the atlas's cap height, not a number that
+ * survives a family change: Playfair's cap 10 gives 18 in a 26-pixel row, and a
+ * font with cap 12 needs 19. The renderer computes it so a trial family is not
+ * judged against another family's baseline. */
+static uint16_t name_baseline(uint16_t top)
+{
+    const den_ui_font *font = den_ui_type_font(DEN_UI_NAME);
+    const uint16_t cap = (font != NULL) ? (uint16_t)font->cap : 10u;
+
+    return (uint16_t)(top + ((uint16_t)(ROW - cap) / 2u) + cap);
+}
+
+/* One row. `height` is 26 normally and 40 for the selected row in Grow. */
 static void row(uint16_t top, uint8_t selected, uint8_t height,
                 uint8_t index, cover_kind kind, const char *desc)
 {
@@ -128,7 +140,7 @@ static void row(uint16_t top, uint8_t selected, uint8_t height,
     }
 
     (void)den_ui_type_draw(&frame, DEN_UI_NAME, MARGIN,
-                           (int16_t)(top + 18u), titles[index], role);
+                           (int16_t)name_baseline(top), titles[index], role);
 
     if ((selected != 0u) && (height > (uint8_t)ROW))
     {
