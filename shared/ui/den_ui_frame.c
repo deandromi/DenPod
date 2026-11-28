@@ -16,16 +16,17 @@
  * rounded per channel. A role's value is not a decision this file can make
  * again: replacing the palette is a table edit, and that is what §5.6 asked for.
  *
- *   ground   #FCFAF6   ink      #14120E   muted  #6E6559
+ *   ground   #FFFFFF   ink      #14120E   muted  #6E6559
  *   hairline #DAD2C2   accent   #B4552A
  *
- * The ground is the owner's choice of 2026-11-28: white rather than beige, and
- * not the panel's pure white. On 5-6-5 it displays as (255, 251, 247), the
- * brightest near-white with a warm cast that the panel can make.
+ * The ground is the owner's, after two attempts on 2026-11-28: beige, then a
+ * warm white, and neither was white enough. Pure white is the last step the
+ * panel has, and it is neutral rather than cold, so it is not the hospital
+ * white the owner refused; the warmth that remains is in the thin elements.
  */
 static const den_ui_palette den_ui_palette_proposed = {
     {
-        0xFFDEu, /* ground   */
+        0xFFFFu, /* ground   */
         0x1082u, /* ink      */
         0x6B2Bu, /* muted    */
         0xDE98u, /* hairline */

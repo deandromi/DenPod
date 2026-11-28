@@ -51,7 +51,7 @@
  * this module may index it by number. */
 typedef enum den_ui_role
 {
-    DEN_UI_GROUND = 0,   /* the wall: warm white */
+    DEN_UI_GROUND = 0,   /* the wall: white */
     DEN_UI_INK,          /* names and body: 18:1 against the ground */
     DEN_UI_MUTED,        /* meta text only, never a name */
     DEN_UI_HAIRLINE_ROLE,/* the rule under a list block */

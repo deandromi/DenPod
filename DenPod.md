@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 50 · fc2d315 · 2026-11-28
+> Revision: 51 · 83fc4f4 · 2026-11-28
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1037,29 +1037,30 @@ replaced without touching anything but one table:
 
 | Role | Proposed | Why |
 |---|---|---|
-| Ground | `#FCFAF6` | warm white; the panel shows it as (255, 251, 247) |
-| Ink | `#14120E` | 18.2:1 against the ground, survives daylight |
-| Muted | `#6E6559` | 5.6:1 — meta text only, never a name |
+| Ground | `#FFFFFF` | white; the panel shows it as (255, 255, 255) |
+| Ink | `#14120E` | 18.7:1 against the ground, survives daylight |
+| Muted | `#6E6559` | 5.7:1 — meta text only, never a name |
 | Hairline | `#DAD2C2` | visible, never a line you notice |
 | Accent | `#B4552A` | one per screen at most; the default of five |
 
-**The ground is the owner's, chosen on 2026-11-28.** `#F2EDE3` read as beige
-rather than as white, and the owner asked for white that is not a hospital white.
-A 5-6-5 panel can make only a few near-whites, and what the candidates become on
-it is the whole argument:
+**The ground is the owner's, chosen on 2026-11-28 after two attempts.** `#F2EDE3`
+read as beige rather than as white. A warm white, `#FCFAF6`, was then tried and
+refused too: it was still not white enough. A 5-6-5 panel can make only a few
+near-whites, and what the candidates become on it is the whole argument:
 
 | Source | On the panel | Reads as |
 |---|---|---|
-| `#F2EDE3` | (239, 239, 231) | beige, the value before this date |
-| `#F8F6F2` | (247, 247, 239) | warm, still off-white |
-| `#F7F7F7` | (247, 247, 247) | grey-white |
-| `#FCFAF6` | (255, 251, 247) | white with a warm cast — chosen |
-| `#FFFFFF` | (255, 255, 255) | the hospital white |
+| `#F2EDE3` | (239, 239, 231) | beige — refused |
+| `#F8F6F2` | (247, 247, 239) | warm, still off-white — refused |
+| `#F7F7F7` | (247, 247, 247) | grey-white — refused |
+| `#FCFAF6` | (255, 251, 247) | warm white — refused as not white enough |
+| `#FFFFFF` | (255, 255, 255) | white — chosen |
 
-The chosen ground is the brightest one that is not pure, so it reads as white and
-not as a blank page. It also lifts the selected title — accent on ground — from
-4.25:1 to 4.77:1, which is the first time that 17-pixel line clears 4.5:1; the
-beige was failing it quietly.
+Pure white is the panel's last step, and it is neutral rather than cold, so it is
+not the hospital white the owner refused; the remaining warmth is in the hairline
+and the muted line, not in the ground. It also lifts the selected title — accent
+on ground — from 4.25:1 to 4.91:1, which is the first time that 17-pixel line
+clears 4.5:1; the beige was failing it quietly.
 
 **The accent is a set, because it is going to be a setting.** The owner asked on
 2026-11-28 that every accent already drawn stay available and become

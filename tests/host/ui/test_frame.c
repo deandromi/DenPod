@@ -64,7 +64,7 @@ static int test_palette_matches_section_5_6(void)
     den_ui_palette palette;
 
     den_ui_frame_palette(&palette);
-    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xFCu, 0xFAu, 0xF6u));
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xFFu, 0xFFu, 0xFFu));
     CHECK_EQ(palette.rgb[DEN_UI_INK], rgb565(0x14u, 0x12u, 0x0Eu));
     CHECK_EQ(palette.rgb[DEN_UI_MUTED], rgb565(0x6Eu, 0x65u, 0x59u));
     CHECK_EQ(palette.rgb[DEN_UI_HAIRLINE_ROLE], rgb565(0xDAu, 0xD2u, 0xC2u));
@@ -83,7 +83,7 @@ static int test_accent_set_is_the_five_in_the_document(void)
     CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_TERRACOTTA),
              DEN_OK);
     CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0xB4u, 0x55u, 0x2Au));
-    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xFCu, 0xFAu, 0xF6u));
+    CHECK_EQ(palette.rgb[DEN_UI_GROUND], rgb565(0xFFu, 0xFFu, 0xFFu));
 
     CHECK_EQ(den_ui_frame_palette_accent(&palette, DEN_UI_ACCENT_BLUE), DEN_OK);
     CHECK_EQ(palette.rgb[DEN_UI_ACCENT], rgb565(0x2Eu, 0x6Fu, 0xC6u));

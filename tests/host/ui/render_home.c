@@ -145,12 +145,13 @@ int main(int argc, char **argv)
 
     /* What 5-6-5 can make around white. The values are the expanded panel
      * colours, not the source hex: these are the pixels the owner would see.
-     *   beige    (239,239,231)  §5.6 before 2026-11-28
-     *   soft     (247,247,239)  warm, still off-white
-     *   neutral  (247,247,247)  grey-white
-     *   pure     (255,255,255)  the hospital white
-     * The proposed ground is the fifth, (255,251,247), and it is home-terracotta
-     * above — the sheet the owner is choosing against. */
+     *   beige    (239,239,231)  refused: not white
+     *   soft     (247,247,239)  refused: still off-white
+     *   neutral  (247,247,247)  refused: grey-white
+     *   warm     (255,251,247)  refused on 2026-11-28: not white enough
+     * The chosen ground is (255,255,255), which is home-terracotta above and
+     * also home-ground-pure below: the panel's last step, neutral rather than
+     * cold. */
     static const sheet grounds[4] = {
         {"home-ground-beige", 0xEF7Cu, DEN_UI_ACCENT_TERRACOTTA, 1u, 0u, NULL},
         {"home-ground-soft", 0xF7BDu, DEN_UI_ACCENT_TERRACOTTA, 1u, 0u, NULL},
