@@ -19,16 +19,16 @@
     .global den_vectors
 den_vectors:
     b   den_entry           /* 0x00 reset: where the first stage jumps */
-    b   den_halt            /* 0x04 undefined instruction */
-    b   den_halt            /* 0x08 supervisor call */
-    b   den_halt            /* 0x0c prefetch abort */
-    b   den_halt            /* 0x10 data abort */
-    b   den_halt            /* 0x14 reserved */
-    b   den_halt            /* 0x18 IRQ */
-    b   den_halt            /* 0x1c FIQ */
+    ldr pc, =den_halt       /* 0x04 undefined instruction */
+    ldr pc, =den_halt       /* 0x08 supervisor call */
+    ldr pc, =den_halt       /* 0x0c prefetch abort */
+    ldr pc, =den_halt       /* 0x10 data abort */
+    ldr pc, =den_halt       /* 0x14 reserved */
+    ldr pc, =den_halt       /* 0x18 IRQ */
+    ldr pc, =den_halt       /* 0x1c FIQ */
+    .ltorg
     .size den_vectors, . - den_vectors
 
-    .text
     .align 5
     .global den_entry
     .type den_entry, %function
@@ -36,30 +36,72 @@ den_entry:
     /* Supervisor mode, IRQ and FIQ masked. Nothing here may be interruptible
      * before there is a stack to interrupt onto. */
     msr     cpsr_c, #0xd3
-    ldr     sp, =_stack_end
 
-    /* Copy the vector table to the page virtual 0x0 is mapped to. The donor
-     * does the same thing and then remaps IRAM through a MIU register we
-     * cannot read on this bench; doing it here means the vectors are present
-     * before the table is on, and the table says where they are. */
-    ldr     r0, =den_vectors
+    /* Apple BootROM loads NOR IM3 payloads to IRAM0 (0x22000800), whereas this
+     * image is linked at MOVE (0x22020800). Compute the actual load address
+     * PC-relatively and copy [den_vectors .. _move_end] to MOVE before
+     * dereferencing any linked literal, matching donor crt0.S. */
+_rtpc:
+    sub     r11, pc, #8
+    sub     r11, r11, #(_rtpc - den_vectors)
+
+    ldr     r2, =_move_start
+    cmp     r11, r2
+    beq     2f
+    ldr     r1, =_move_end
+    sub     r3, r1, r2
+    add     r0, r11, r3
+1:  ldmdb   r0!, {r3-r10}
+    stmdb   r1!, {r3-r10}
+    cmp     r2, r1
+    blt     1b
+2:
+
+    /* Copy the vector table (plus its literal word) to IRAM0 (0x22000000),
+     * which virtual 0x0 maps to in den_mmu.c. */
+    ldr     r0, =_move_start
     ldr     r1, =0x22000000
     ldmia   r0!, {r2-r9}
     stmia   r1!, {r2-r9}
+    ldmia   r0!, {r2-r9}
+    stmia   r1!, {r2-r9}
+
+    /* Clean and invalidate any BootROM cache lines before leaving caches and
+     * MMU disabled and branching into the relocated MOVE copy. */
+3:  mrc     p15, 0, r15, c7, c14, 3
+    bne     3b
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c10, 4  /* drain write buffer */
+    mcr     p15, 0, r0, c7, c5, 0   /* invalidate I-cache */
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #0x1000         /* disable I-cache */
+    bic     r0, r0, #0x0005         /* disable D-cache & MMU */
+    mcr     p15, 0, r0, c1, c0, 0
+    nop
+    nop
+    nop
+    nop
+    ldr     pc, =den_relocated
+    .ltorg
+    .size den_entry, . - den_entry
+
+    .text
+    .align 5
+den_relocated:
+    ldr     sp, =_stack_end
 
     /* Zero .bss. The first stage loads the payload only, so anything the
      * linker put in .bss arrives as whatever the SRAM held before. */
     ldr     r0, =_bss_start
     ldr     r1, =_bss_end
     mov     r2, #0
-1:  cmp     r0, r1
+4:  cmp     r0, r1
     strcc   r2, [r0], #4
-    bcc     1b
+    bcc     4b
 
     bl      den_main
     /* den_main is noreturn; if it ever returns, stopping is the only safe
      * answer, not a second attempt at boot. */
-    .size den_entry, . - den_entry
 
 /* void den_halt(void);
  *

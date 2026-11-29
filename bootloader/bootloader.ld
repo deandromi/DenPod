@@ -27,6 +27,7 @@ MEMORY
 SECTIONS
 {
     .text : {
+        _move_start = .;
         KEEP(*(.intvect))
         *(.text*)
         *(.glue_7*)
@@ -39,7 +40,8 @@ SECTIONS
 
     .data : {
         *(.data*)
-        . = ALIGN(4);
+        . = ALIGN(32);
+        _move_end = .;
     } > MOVE
 
     .bss (NOLOAD) : {

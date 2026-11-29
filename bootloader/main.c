@@ -25,8 +25,10 @@
 #include "den_boot_flow.h"
 #include "den_boot_splash.h"
 #include "den_board.h"
+#include "den_board_6g.h"
 #include "den_err.h"
 #include "den_mmu.h"
+#include "den_pmu.h"
 #include "den_power.h"
 #include "den_records.h"
 #include "den_time.h"
@@ -150,6 +152,18 @@ void den_main(void)
         den_power_reset();
     }
 
+    /* Program 6G clocks, GPIO muxes, PMU rails (3.0V LDO3 for LCD, GPOCFG
+     * for backlight NFET, 1.8V DOWN2/MEMLDO for SDRAM) and MIU SDRAM before
+     * touching the panel or loading firmware into DRAM. */
+    if (den_pmu_init(&s_splash.pmu) != DEN_OK)
+    {
+        den_power_reset();
+    }
+    if (den_board_6g_preinit(&s_splash.pmu) != DEN_OK)
+    {
+        den_power_reset();
+    }
+
     /* The panel, and only a picture on it: the backlight is programmed off by
      * den_boot_splash_open() and comes on inside show(), after the frame
      * (§10.7). A panel that does not come up leaves nowhere to report, so the
@@ -166,6 +180,10 @@ void den_main(void)
     /* §10.8's "ATA and the panel come up together": the panel has a picture
      * before the disk is powered, so a disk that never answers is not a blank
      * screen. */
+    if (den_board_6g_ata_power(&s_splash.pmu, 1u) != DEN_OK)
+    {
+        boot_refuse();
+    }
     if (den_boot_disk_open(&s_disk, boot_clock_ms, NULL) != DEN_OK)
     {
         boot_refuse();
