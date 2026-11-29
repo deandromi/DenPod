@@ -83,6 +83,41 @@ static void boot_dwell(uint32_t us)
     }
 }
 
+static uint8_t boot_load_verified(den_sector_io *io,
+                                  const den_verified *verified)
+{
+    uint64_t sector = den_slot_image_sector(verified->slot);
+    uint8_t *dst = (uint8_t *)(uintptr_t)verified->load_address;
+    uint32_t remaining = verified->image_length;
+    uint32_t whole = remaining >> 9u;
+    uint32_t tail = remaining & (DEN_SECTOR_BYTES - 1u);
+
+    if (whole > 0u)
+    {
+        if (io->read(io, sector, whole, dst) != DEN_REFUSE_NONE)
+        {
+            return 0u;
+        }
+        sector += whole;
+        dst += (whole << 9u);
+    }
+    if (tail > 0u)
+    {
+        uint8_t buf[DEN_SECTOR_BYTES];
+        uint32_t i;
+
+        if (io->read(io, sector, 1u, buf) != DEN_REFUSE_NONE)
+        {
+            return 0u;
+        }
+        for (i = 0u; i < tail; i++)
+        {
+            dst[i] = buf[i];
+        }
+    }
+    return 1u;
+}
+
 /* Every refusal ends in the same place: §5.3's error room, a dwell, and the
  * SoC asked to start again. There is no path from a refusal to a jump, which is
  * what §10.3's "any one failing means no jump" means in code. */
@@ -149,6 +184,11 @@ void den_main(void)
 
     if (den_boot_decide(&s_disk.io, &context, &s_state, &s_cache, &s_decision)
         != DEN_REFUSE_NONE)
+    {
+        boot_refuse();
+    }
+
+    if (boot_load_verified(&s_disk.io, &s_decision.verified) == 0u)
     {
         boot_refuse();
     }
