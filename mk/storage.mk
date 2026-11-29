@@ -53,7 +53,7 @@ STORAGE_OUT = build/host/storage
 # is not testing the arithmetic the device build makes defined.
 STORAGE_CFLAGS = -std=c99 -O2 -g $(DEN_WARN) -fwrapv -fno-strict-aliasing
 STORAGE_CPPFLAGS = -I$(STORAGE_TESTS) -I$(STORAGE_DIR) -I$(STATE_DIR) \
-                   -I$(INDEX_DIR)
+                   -I$(INDEX_DIR) -Ishared/core
 
 # The headers are prerequisites so a change to a contract rebuilds what uses it.
 # They are filtered out of $^ in every rule below: only .c files are compiled.
@@ -63,7 +63,8 @@ STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
                    $(STORAGE_OUT)/test_ata \
                    $(STORAGE_OUT)/test_index \
-                   $(STORAGE_OUT)/test_disk
+                   $(STORAGE_OUT)/test_disk \
+                   $(STORAGE_OUT)/test_msc
 
 # The HFS+ suite reads volumes macOS made (§14.9), so it needs fixtures before it
 # needs a compiler. They are generated once and stamped; a missing fixture is a
@@ -88,7 +89,7 @@ TEST_TARGETS += storage-test
 CHECK_TARGETS += storage-device-check
 
 .PHONY: storage-test storage-hfs-test storage-images storage-measure \
-        storage-clean storage-device-check storage-selftest
+        storage-clean storage-device-check storage-checks storage-selftest
 
 storage-test: $(STORAGE_BINARIES) storage-hfs-test
 	@set -e; for binary in $(STORAGE_BINARIES); do ./$$binary; done
@@ -157,6 +158,11 @@ $(STORAGE_OUT)/test_index: $(STORAGE_TESTS)/test_index.c \
                            $(STORAGE_HEADERS) | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
+$(STORAGE_OUT)/test_msc: $(STORAGE_TESTS)/test_msc.c \
+                         $(STORAGE_DIR)/den_msc.c $(STORAGE_DIR)/den_msc.h \
+                         $(STORAGE_HEADERS) | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
+
 $(STORAGE_OUT)/measure_index: $(STORAGE_TESTS)/measure_index.c \
                               $(STORAGE_TESTS)/index_fixture.c \
                               $(STORAGE_TESTS)/index_fixture.h \
@@ -196,6 +202,7 @@ STORAGE_GCC_INCLUDE := $(shell $(STORAGE_CC) -print-file-name=include 2>/dev/nul
 STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
                    $(STORAGE_DIR)/den_disk.c \
                    $(STORAGE_DIR)/den_ata.c \
+                   $(STORAGE_DIR)/den_msc.c \
                    $(STATE_DIR)/den_crc32c.c \
                    $(STATE_DIR)/den_state_log.c \
                    $(INDEX_DIR)/den_index.c \
@@ -251,6 +258,11 @@ storage-device-check: $(STORAGE_ARM_OBJS) storage-selftest
 	@echo "storage: the objects were compiled by"
 	@echo "  $$(cat $(DEN_PIN_STAMP))"
 	@echo "storage: all $(words $(STORAGE_ARM_OBJS)) device sources compile with arm-elf-eabi-gcc $(DEN_PIN)"
+
+# The lane-shaped name the other lanes use, kept as an alias rather than a
+# rename: the root aggregate already names storage-device-check, and a second
+# target that ran the same recipe would be the copy that drifts.
+storage-checks: storage-device-check
 
 # §13.9's two symbol rules do not have the same scope, and this lane is where
 # that becomes visible. Its table refuses floating point "in any image" and
