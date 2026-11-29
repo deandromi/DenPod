@@ -52,16 +52,27 @@ struct den_fake_ata {
 
     uint8_t float_bus;      /* status reads 0: nothing is there */
     uint8_t busy_stuck;     /* BSY never clears: the deadline case */
+
+    /*
+     * A drive that is still spinning up: the next `start_busy` status reads
+     * report BSY and clear it. `command_while_busy` records a command byte
+     * that arrived during that window, which is the ordering a pre-command
+     * gate exists to prevent.
+     */
+    uint32_t start_busy;
+    uint8_t command_while_busy;
+
     uint8_t error_status;   /* DRDY|ERR: the drive's own refusal */
     uint8_t stall_data;     /* stops asserting DRQ after the first sector */
     uint8_t atapi;          /* the ATAPI signature in LBA1/LBA2 */
 
     /*
-     * The two gates the driver used to skip. `no_ready_at_start` reports DRQ
-     * with RDY clear (a drive still initialising); `no_ready_at_end` reports
-     * neither BSY nor RDY nor DRQ after the last byte (a drive between the
-     * transfer and its shutdown); `shutdown_busy` keeps BSY set for that many
-     * status reads after the last byte.
+     * The gates the driver used to skip. `no_ready_at_start` reports DRQ with
+     * RDY clear, for a drive still initialising — during IDENTIFY as well as a
+     * transfer; `no_ready_at_end` reports neither BSY nor RDY nor DRQ after the
+     * last byte (a drive between the transfer and its shutdown);
+     * `shutdown_busy` keeps BSY set for that many status reads after the last
+     * byte.
      */
     uint8_t no_ready_at_start;
     uint8_t no_ready_at_end;
@@ -71,6 +82,14 @@ void den_fake_ata_set_drive(struct den_fake_ata *fake, const char *model,
                             const char *serial, const char *firmware,
                             den_lba_t sectors, uint8_t lba48);
 void den_fake_ata_set_28bit_drive(struct den_fake_ata *fake, den_lba_t sectors);
+
+/*
+ * Overwrite one IDENTIFY word. The cases that are about a particular word —
+ * 83/86 for LBA48, 106 and 117/118 for the logical sector size — say so here
+ * instead of growing set_drive() an argument for every field a drive reports.
+ */
+void den_fake_ata_set_word(struct den_fake_ata *fake, unsigned int index,
+                           uint16_t value);
 
 /* The byte a sector holds when no disk image is supplied. */
 uint8_t den_fake_ata_pattern(den_offset_t offset);

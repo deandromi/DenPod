@@ -89,9 +89,32 @@ static uint8_t den_ata_expired(const struct den_ata *ata, uint32_t start)
 }
 
 /*
- * INIT-READY: after a power-on or a reset a drive reports its initialising
- * state with RDY clear; the donor waits for BSY clear and RDY before it issues
- * the next command (ata.c's wait_for_rdy). This is that gate, bounded by §10.9.
+ * BSY clear, and nothing else. This is the gate before a command register
+ * write: a drive that has not finished the previous command ignores the next
+ * one, and IDENTIFY must not wait for RDY here, because an ATAPI device and a
+ * drive that is still initialising hold RDY clear while their signature is
+ * already readable. ERR/DF are deliberately not inspected: they report the
+ * command that just finished and the command register clears them, so the
+ * error belongs to the request's poll and not to the gate before it. §10.9
+ * bounds the loop.
+ */
+static den_ata_status den_ata_wait_not_bsy(const struct den_ata *ata,
+                                           uint32_t start)
+{
+    for (;;) {
+        if ((den_ata_status_now(ata) & DEN_ATA_STATUS_BSY) == 0u)
+            return DEN_ATA_OK;
+        if (den_ata_expired(ata, start) != 0u)
+            return DEN_ATA_TIMEOUT;
+    }
+}
+
+/*
+ * COMMAND-READY: BSY clear and RDY set, the two bits the donor's
+ * ata_wait_for_rdy asks for before it writes a task file
+ * (storage_ata-6g.c). ERR/DF belong to the previous command — the command
+ * register clears them — so they do not stop the next one; the request's poll
+ * is where a drive's refusal is reported.
  */
 static den_ata_status den_ata_wait_ready(const struct den_ata *ata,
                                          uint32_t start, uint8_t *status_out)
@@ -100,10 +123,62 @@ static den_ata_status den_ata_wait_ready(const struct den_ata *ata,
 
     for (;;) {
         status = den_ata_status_now(ata);
-        if ((status & DEN_ATA_STATUS_BSY) == 0) {
-            if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+        if ((status & (DEN_ATA_STATUS_BSY | DEN_ATA_STATUS_DRDY)) ==
+            DEN_ATA_STATUS_DRDY) {
+            if (status_out != NULL)
+                *status_out = status;
+            return DEN_ATA_OK;
+        }
+        if (den_ata_expired(ata, start) != 0u)
+            return DEN_ATA_TIMEOUT;
+    }
+}
+
+/*
+ * IDENTIFY's signature gate: BSY clear, no more. RDY is not required — the
+ * drive this check exists to refuse (ATAPI, SATA) is exactly the one that
+ * answers with RDY clear and its signature in LBA1/LBA2 — but ERR/DF is the
+ * drive's own refusal and ends the wait as DEN_ATA_IO.
+ */
+static den_ata_status den_ata_wait_identify_ready(const struct den_ata *ata,
+                                                   uint32_t start,
+                                                   uint8_t *status_out)
+{
+    uint8_t status;
+
+    for (;;) {
+        status = den_ata_status_now(ata);
+        if ((status & DEN_ATA_STATUS_BSY) == 0u) {
+            if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0u)
                 return DEN_ATA_IO;
-            if ((status & DEN_ATA_STATUS_DRDY) != 0) {
+            if (status_out != NULL)
+                *status_out = status;
+            return DEN_ATA_OK;
+        }
+        if (den_ata_expired(ata, start) != 0u)
+            return DEN_ATA_TIMEOUT;
+    }
+}
+
+/*
+ * The start of IDENTIFY's data: DRQ with BSY clear. The donor's
+ * ata_wait_for_start_of_transfer() asks for DRQ, and ATA-8 has the drive
+ * assert it when the 512 bytes are in its buffer whether or not it has
+ * finished initialising. Waiting for RDY here refused a slow drive that had
+ * every byte ready.
+ */
+static den_ata_status den_ata_wait_identify_data(const struct den_ata *ata,
+                                                  uint32_t start,
+                                                  uint8_t *status_out)
+{
+    uint8_t status;
+
+    for (;;) {
+        status = den_ata_status_now(ata);
+        if ((status & DEN_ATA_STATUS_BSY) == 0u) {
+            if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0u)
+                return DEN_ATA_IO;
+            if ((status & DEN_ATA_STATUS_DRQ) != 0u) {
                 if (status_out != NULL)
                     *status_out = status;
                 return DEN_ATA_OK;
@@ -114,22 +189,21 @@ static den_ata_status den_ata_wait_ready(const struct den_ata *ata,
     }
 }
 
-static den_ata_status den_ata_wait_data(const struct den_ata *ata,
-                                        uint32_t start, uint8_t *status_out)
+/*
+ * After the last IDENTIFY byte the drive drops DRQ and stops being busy. A
+ * command written into that window is the one the drive has not accepted yet.
+ */
+static den_ata_status den_ata_wait_identify_done(const struct den_ata *ata,
+                                                  uint32_t start)
 {
     uint8_t status;
 
     for (;;) {
         status = den_ata_status_now(ata);
-        if ((status & DEN_ATA_STATUS_BSY) == 0) {
-            if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+        if ((status & (DEN_ATA_STATUS_BSY | DEN_ATA_STATUS_DRQ)) == 0u) {
+            if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0u)
                 return DEN_ATA_IO;
-            if ((status & (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ)) ==
-                (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ)) {
-                if (status_out != NULL)
-                    *status_out = status;
-                return DEN_ATA_OK;
-            }
+            return DEN_ATA_OK;
         }
         if (den_ata_expired(ata, start) != 0u)
             return DEN_ATA_TIMEOUT;
@@ -185,19 +259,31 @@ static void den_ata_parse_identify(const uint8_t *data,
     den_lba_t lba48_sectors;
     den_lba_t lba28_sectors;
 
-    out->lba48 = (uint8_t)(((word_83 & 0x0400u) != 0u &&
-                            (den_ata_word(data, 86u) & 0x0400u) != 0u)
-                               ? 1u
-                               : 0u);
+    /*
+     * Word 83 bit 10 is the 48-bit feature. It is read alone: some drives
+     * leave word 86 bit 10 (the enabled bit) clear while the 48-bit commands
+     * answer, and the donor (storage_ata-6g.c) asks word 83 only. The count is
+     * still checked below, so a drive that claims the feature with no 48-bit
+     * count falls back to its 28-bit one.
+     */
+    out->lba48 = (uint8_t)((word_83 & 0x0400u) != 0u ? 1u : 0u);
     out->removable =
         (uint8_t)((den_ata_word(data, 0u) & 0x0080u) != 0u ? 1u : 0u);
 
+    /*
+     * Word 106 bit 12 says the logical sector is not 512 bytes and words
+     * 117/118 give its size in 16-bit words, low word first. The old code
+     * read 118 as the low half: a 256-word (512-byte) report became 65536 and
+     * was refused as 4Kn, and a real 4Kn report became 4096 bytes and was
+     * recorded as a size no drive has. Recorded as it is, so den_ata_read can
+     * refuse it rather than read a 4Kn drive as eight 512-byte sectors.
+     */
     out->sector_bytes = 512u;
     if ((logical & 0x8000u) == 0u && (logical & 0x1000u) != 0u) {
-        uint32_t bytes = (uint32_t)den_ata_word(data, 118u) |
-                         ((uint32_t)den_ata_word(data, 117u) << 16);
-        /* Recorded as it is, so den_ata_read can refuse it rather than read a
-           4Kn drive as if it were eight 512-byte sectors. */
+        uint32_t words = (uint32_t)den_ata_word(data, 117u) |
+                         ((uint32_t)den_ata_word(data, 118u) << 16);
+        uint32_t bytes = words * 2u;
+
         if (bytes != 0u && bytes != 512u)
             out->sector_bytes = (uint16_t)(bytes > 0xffffu ? 0xffffu : bytes);
     }
@@ -235,6 +321,16 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
 
     start = ata->clock(ata->clock_context);
 
+    /*
+     * The command register is written only while BSY is clear: a drive that is
+     * still spinning up (the 6G HDD takes about two seconds) or finishing the
+     * previous command ignores it, and the ignored IDENTIFY is then answered
+     * by nothing at all. §10.9's limit is the whole wait.
+     */
+    result = den_ata_wait_not_bsy(ata, start);
+    if (result != DEN_ATA_OK)
+        return result;
+
     den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
     den_ata_settle(ata);
     den_ata_out(ata, DEN_ATA_REG_STATUS, DEN_ATA_COMMAND_IDENTIFY);
@@ -245,7 +341,12 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
     if (status == 0u)
         return DEN_ATA_NO_DRIVE;
 
-    result = den_ata_wait_ready(ata, start, &status);
+    /*
+     * The signature gate. Waiting for RDY here was the old refusal: a drive
+     * that is initialising, and every ATAPI device, holds RDY clear while its
+     * signature is already in LBA1/LBA2.
+     */
+    result = den_ata_wait_identify_ready(ata, start, &status);
     if (result != DEN_ATA_OK)
         return result;
 
@@ -254,11 +355,22 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
         den_ata_in(ata, DEN_ATA_REG_LBA2) != 0u)
         return DEN_ATA_NO_DRIVE;
 
-    result = den_ata_wait_data(ata, start, &status);
+    /*
+     * The data gate: DRQ with BSY clear. The donor's
+     * ata_wait_for_start_of_transfer() asks for DRQ and ATA-8 has the drive
+     * raise it when the 512 bytes are buffered; RDY is not part of it.
+     */
+    result = den_ata_wait_identify_data(ata, start, &status);
     if (result != DEN_ATA_OK)
         return result;
 
     den_ata_read_identify(ata, data);
+
+    /* The drive is not free until it has dropped DRQ. */
+    result = den_ata_wait_identify_done(ata, start);
+    if (result != DEN_ATA_OK)
+        return result;
+
     den_ata_parse_identify(data, out);
     return DEN_ATA_OK;
 }
@@ -352,6 +464,21 @@ static den_ata_status den_ata_begin_transfer(
     request->phase = DEN_ATA_PHASE_READY;
     request->start_ms = ata->clock(ata->clock_context);
 
+    /*
+     * The command gate: the task file may only be written to a drive that is
+     * not busy and has said it is ready (the donor's ata_wait_for_rdy). It
+     * comes after the range checks above, so a refused request still touches
+     * no register, and it spends the request's own deadline: a drive that
+     * never becomes ready is §10.9's refusal here, not a command the drive
+     * ignores.
+     */
+    status = den_ata_wait_ready(ata, request->start_ms, NULL);
+    if (status != DEN_ATA_OK) {
+        /* No command was written, so the request must not look in flight. */
+        request->phase = DEN_ATA_PHASE_IDLE;
+        return status;
+    }
+
     den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
     den_ata_settle(ata);
     uint8_t command;
@@ -392,6 +519,8 @@ den_ata_status den_ata_begin_flush(struct den_ata_request *request,
                                    const struct den_ata *ata,
                                    const struct den_ata_ident *ident)
 {
+    den_ata_status status;
+
     if (request == NULL)
         return DEN_ATA_PARAM;
     if (den_ata_ready(ata) != DEN_ATA_OK || ident == NULL)
@@ -405,6 +534,14 @@ den_ata_status den_ata_begin_flush(struct den_ata_request *request,
     request->write = 0u;
     request->phase = DEN_ATA_PHASE_FLUSH;
     request->start_ms = ata->clock(ata->clock_context);
+
+    /* FLUSH CACHE is a command too: the same gate as begin_transfer. */
+    status = den_ata_wait_ready(ata, request->start_ms, NULL);
+    if (status != DEN_ATA_OK) {
+        /* No command was written, so the request must not look in flight. */
+        request->phase = DEN_ATA_PHASE_IDLE;
+        return status;
+    }
 
     den_ata_out(ata, DEN_ATA_REG_STATUS,
                 ident->lba48 != 0u ? DEN_ATA_COMMAND_FLUSH_LBA48

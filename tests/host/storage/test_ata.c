@@ -89,6 +89,95 @@ static int test_identify_error(void)
     return 0;
 }
 
+/*
+ * The drive is still spinning up and holds BSY for four status reads. The
+ * command register must not be written into that window: the drive ignores
+ * it, and the two seconds that follow are spent waiting for an answer that
+ * was never asked for.
+ */
+static int test_identify_waits_for_a_busy_drive(void)
+{
+    drive_4tb();
+    fake.start_busy = 4u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(fake.start_busy, 0);
+    CHECK_U64(fake.command_while_busy, 0);
+    CHECK_STR(ident.model, "iPod Classic 160GB");
+    return 0;
+}
+
+/*
+ * A drive that has the 512 bytes ready but has not finished initialising
+ * reports DRQ with RDY clear. ATA-8 and the donor's
+ * ata_wait_for_start_of_transfer() wait for DRQ; waiting for RDY as well
+ * turned a drive that was ready to answer into a two-second refusal.
+ */
+static int test_identify_takes_data_without_ready(void)
+{
+    drive_4tb();
+    fake.no_ready_at_start = 1u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_STR(ident.model, "iPod Classic 160GB");
+    return 0;
+}
+
+/*
+ * Word 106 bit 12 sends the logical sector size to words 117/118, low word
+ * first, in 16-bit words. 256 words is 512 bytes and the drive is an ordinary
+ * one; the old code read word 118 as the low half and turned this into
+ * 65536, so a 512-byte drive was refused as a 4Kn one.
+ */
+static int test_identify_reads_the_logical_sector_words(void)
+{
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 106u, 0x1000u);
+    den_fake_ata_set_word(&fake, 117u, 256u);
+    den_fake_ata_set_word(&fake, 118u, 0u);
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.sector_bytes, 512);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_OK);
+    return 0;
+}
+
+/*
+ * The same report with 512 words is 1024 bytes: recorded as it is, and
+ * refused by the transfer gate rather than read as two 512-byte sectors.
+ */
+static int test_identify_refuses_a_non_512_byte_sector(void)
+{
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 106u, 0x1000u);
+    den_fake_ata_set_word(&fake, 117u, 512u);
+    den_fake_ata_set_word(&fake, 118u, 0u);
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.sector_bytes, 1024);
+    fake.accesses = 0;
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
+    CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
+/*
+ * Word 83 bit 10 alone marks the 48-bit feature: some drives leave word 86
+ * bit 10 (the enabled bit) clear while the 48-bit commands answer. The old
+ * pair test made such a drive 28-bit and everything past 2 TiB unaddressable.
+ */
+static int test_lba48_needs_only_word_83(void)
+{
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 86u, 0u);
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 1);
+    CHECK_U64(ident.sectors, DEN_BLOCK_4TB_SECTORS);
+    CHECK(den_ata_read(&ata, &ident, 0x100000000ull, 1u, buffer) == DEN_ATA_OK);
+    return 0;
+}
+
 static int test_read_first_sectors(void)
 {
     den_offset_t offset;
@@ -313,6 +402,35 @@ static int test_begin_touches_nothing_outside_the_drive(void)
     return 0;
 }
 
+/*
+ * begin writes the task file only to a ready drive. A drive that stays busy
+ * past the limit is §10.9's refusal at begin, and no count or LBA byte has
+ * reached it: the old begin wrote the whole task file into a drive that was
+ * still spinning and then polled a command that was never accepted.
+ */
+static int test_begin_waits_for_a_ready_drive(void)
+{
+    struct den_ata_request request;
+    uint32_t start;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.busy_stuck = 1u;
+    fake.latch_count = 0u;
+    start = fake.clock_ms;
+
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 1u, buffer) ==
+          DEN_ATA_TIMEOUT);
+    CHECK_U64(fake.latch_count, 0);
+    CHECK_U64(fake.phase, 0);
+    /* And the request is not left in a state poll would take for in flight. */
+    CHECK_U64(request.phase, 0);
+    /* Bounded, not merely stopped: it waited about the limit and no more. */
+    CHECK(fake.clock_ms >= start + DEN_ATA_ANSWER_MS);
+    CHECK(fake.clock_ms <= start + DEN_ATA_ANSWER_MS + 16u);
+    return 0;
+}
+
 static int test_identify_param(void)
 {
     setup();
@@ -499,9 +617,11 @@ static int test_write_deadline_and_error(void)
 
     drive_4tb();
     CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
-    fake.busy_stuck = 1u;
     CHECK(den_ata_begin_write(&request, &ata, &ident, 0ull, 1u, buffer) ==
           DEN_ATA_OK);
+    /* The drive stops answering once the command is out; begin's readiness
+     * gate is already behind it, exactly as in the poll case above. */
+    fake.busy_stuck = 1u;
     do {
         status = den_ata_poll(&request, &ata);
     } while (status == DEN_ATA_BUSY);
@@ -542,6 +662,15 @@ int main(void)
         { "identify: atapi", test_identify_refuses_atapi },
         { "identify: deadline is a refusal", test_identify_deadline_is_refusal },
         { "identify: drive error", test_identify_error },
+        { "identify: waits for a busy drive",
+          test_identify_waits_for_a_busy_drive },
+        { "identify: data without ready",
+          test_identify_takes_data_without_ready },
+        { "identify: the logical sector words",
+          test_identify_reads_the_logical_sector_words },
+        { "identify: a non-512-byte sector is refused",
+          test_identify_refuses_a_non_512_byte_sector },
+        { "identify: lba48 needs only word 83", test_lba48_needs_only_word_83 },
         { "identify: parameters", test_identify_param },
         { "read: first sectors", test_read_first_sectors },
         { "read: above 2 TiB", test_read_above_two_tib },
@@ -557,6 +686,7 @@ int main(void)
         { "poll: one step at a time", test_poll_moves_one_step_at_a_time },
         { "poll: waits rather than spinning", test_poll_waits_rather_than_spinning },
         { "begin: outside the drive", test_begin_touches_nothing_outside_the_drive },
+        { "begin: waits for a ready drive", test_begin_waits_for_a_ready_drive },
         { "a zeroed struct is a refused request", test_a_zeroed_struct_is_param },
         { "begin: a drive past the LBA48 ceiling is refused",
           test_begin_refuses_a_drive_past_lba48 },

@@ -79,6 +79,12 @@ void den_fake_ata_set_28bit_drive(struct den_fake_ata *fake, den_lba_t sectors)
     den_fake_ata_set_drive(fake, "OLD DISK", "1", "0.1", sectors, 0u);
 }
 
+void den_fake_ata_set_word(struct den_fake_ata *fake, unsigned int index,
+                           uint16_t value)
+{
+    fake_put_word(fake->identify, index, value);
+}
+
 uint8_t den_fake_ata_pattern(den_offset_t offset)
 {
     uint32_t mix = (uint32_t)(offset * 2654435761ull) >> 13;
@@ -198,6 +204,10 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
     case DEN_ATA_REG_ALT_STATUS:
         if (fake->busy_stuck != 0u)
             return FAKE_BSY;
+        if (fake->start_busy != 0u) {
+            --fake->start_busy;
+            return FAKE_BSY;
+        }
         if (fake->error_status != 0u)
             return (uint8_t)(FAKE_DRDY | FAKE_ERR | FAKE_DF);
         if (fake->phase == 0u && fake->shutdown_busy != 0u) {
@@ -206,7 +216,7 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
         }
         if (fake->phase == 2u && fake->stall_data != 0u && fake->offset >= 512u)
             return FAKE_DRDY;
-        if ((fake->phase == 2u || fake->phase == 3u) &&
+        if ((fake->phase == 1u || fake->phase == 2u || fake->phase == 3u) &&
             fake->no_ready_at_start != 0u)
             return FAKE_DRQ;
         if (fake->phase != 0u && fake->remaining > 0u)
@@ -229,6 +239,8 @@ static void fake_out8(void *context, enum den_ata_reg reg, uint8_t value)
 
     fake_tick(fake);
     if (reg == DEN_ATA_REG_STATUS) {
+        if (fake->start_busy != 0u)
+            fake->command_while_busy = 1u;
         fake->regs[DEN_ATA_REG_STATUS] = FAKE_DRDY;
         fake_command(fake, value);
         return;

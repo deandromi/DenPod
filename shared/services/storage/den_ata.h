@@ -106,7 +106,10 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
 /*
  * Start a read of `count` sectors (1..256) from `sector` into `buffer`: the
  * command is issued, nothing is transferred. A range outside the drive, or one
- * a 28-bit drive cannot address, is DEN_ATA_PARAM and touches no register.
+ * a 28-bit drive cannot address, is DEN_ATA_PARAM and touches no register. The
+ * task file is written only when the drive is ready (BSY clear, RDY set); a
+ * drive that is not ready before the limit expires is DEN_ATA_TIMEOUT and the
+ * command is not written.
  */
 den_ata_status den_ata_begin(struct den_ata_request *request,
                              const struct den_ata *ata,
@@ -127,7 +130,9 @@ den_ata_status den_ata_begin_write(struct den_ata_request *request,
  * FLUSH CACHE (0xE7), or FLUSH CACHE EXT (0xEA) on an LBA48 drive: the drive's
  * own write cache is on the medium when this finishes. The state log's
  * `flush` is this and not a no-op (§9.5's torn tail is about the log; a lost
- * cache is about the record).
+ * cache is about the record). The same readiness gate as den_ata_begin
+ * applies: a drive that is not ready before the limit expires is
+ * DEN_ATA_TIMEOUT and no command is written.
  */
 den_ata_status den_ata_begin_flush(struct den_ata_request *request,
                                    const struct den_ata *ata,
