@@ -17,6 +17,7 @@
 #include <stddef.h>
 
 #include "den_block.h"
+#include "den_records.h"
 
 #ifndef DEN_BOOT_HOST
 #include "den_clock.h"
@@ -144,6 +145,11 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
     {
         return DEN_REFUSE_STATE;
     }
+    if ((sector > disk->ident.sectors)
+        || (disk->base_sector > (disk->ident.sectors - sector)))
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
 
     /* A failed transfer may leave the 16-bit latch mid-word; the next
      * transfer's first DATA byte must not inherit that half. The port's own
@@ -161,7 +167,8 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
         {
             chunk = DEN_BLOCK_MAX_SECTORS;
         }
-        status = den_ata_read(&disk->ata, &disk->ident, sector + done, chunk,
+        status = den_ata_read(&disk->ata, &disk->ident,
+                              disk->base_sector + sector + done, chunk,
                               into + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
         /* The protocol can report OK on a word the controller never armed if
          * the port gave up its READY handshake; the port's flag is the only
@@ -243,6 +250,11 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
     {
         return DEN_REFUSE_STATE;
     }
+    if ((sector > disk->ident.sectors)
+        || (disk->base_sector > (disk->ident.sectors - sector)))
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
 
     /* Same latch rule as the read path: a half-word left by a failed transfer
      * must not become the low byte of this one. */
@@ -259,7 +271,7 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         {
             chunk = DEN_BLOCK_MAX_SECTORS;
         }
-        status = write_blocking(disk, sector + done, chunk,
+        status = write_blocking(disk, disk->base_sector + sector + done, chunk,
                                 from + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
         if (disk->port_timeout != 0u)
         {
@@ -305,6 +317,7 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
     disk->half = 0u;
     disk->word = 0u;
     disk->port_timeout = 0u;
+    disk->base_sector = 0u;
     disk->ata.port = port;
     disk->ata.clock = clock;
     disk->ata.clock_context = clock_context;
@@ -347,6 +360,118 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
 
     disk->ready = 1u;
     return DEN_OK;
+}
+
+static uint32_t mbr_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+           | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint8_t try_record_base(den_boot_disk *disk, uint64_t base)
+{
+    den_boot_header header;
+
+    if ((base > disk->ident.sectors)
+        || ((disk->ident.sectors - base)
+            <= (uint64_t)(DEN_RECORDS_SECTOR + DEN_SEC_STATE1)))
+    {
+        return 0u;
+    }
+    disk->base_sector = base;
+    return (den_header_read(&disk->io, &header) == DEN_REFUSE_NONE) ? 1u : 0u;
+}
+
+/* Check `cand` and its ±1 4 KiB block neighbours (±8 512-byte sectors): Apple
+ * Disk Mode may either map USB block 0 to the partition boundary or synthesize
+ * a virtual MBR in front of it. */
+static uint8_t try_record_near(den_boot_disk *disk, uint64_t cand)
+{
+    if (try_record_base(disk, cand) != 0u)
+    {
+        return 1u;
+    }
+    if ((cand >= 8u) && (try_record_base(disk, cand - 8u) != 0u))
+    {
+        return 1u;
+    }
+    if ((disk->ident.sectors >= 8u)
+        && (cand <= (disk->ident.sectors - 8u))
+        && (try_record_base(disk, cand + 8u) != 0u))
+    {
+        return 1u;
+    }
+    return 0u;
+}
+
+uint8_t den_boot_disk_locate_records(den_boot_disk *disk)
+{
+    /* Known Apple 6G/7G shrouded firmware partition boundaries (in 512-byte
+     * sectors): 192/64/128/256 MiB plus 0, 63 or 126 4 KiB blocks (MBR track
+     * alignments), intermediate 32 MiB steps, and the 638-block / 62 MiB
+     * bench offsets. */
+    static const uint32_t shrouded_bases[] = {
+        0x000601f8u, 0x00060000u, 0x000603f0u,
+        0x000201f8u, 0x00020000u, 0x000203f0u,
+        0x000401f8u, 0x00040000u, 0x000403f0u,
+        0x000801f8u, 0x00080000u,
+        0x000101f8u, 0x00010000u,
+        0x000301f8u, 0x00030000u,
+        0x000501f8u, 0x00050000u,
+        0x000701f8u, 0x00070000u,
+        0x000013f0u, 0x0001f000u, 0x000001f8u
+    };
+    uint8_t mbr[DEN_SECTOR_BYTES];
+    uint32_t i;
+
+    if ((disk == NULL) || (disk->ready == 0u))
+    {
+        return 0u;
+    }
+
+    if (try_record_base(disk, 0u) != 0u)
+    {
+        return 1u;
+    }
+
+    disk->base_sector = 0u;
+    if ((disk->io.read(&disk->io, 0u, 1u, mbr) == DEN_REFUSE_NONE)
+        && (mbr[DEN_SECTOR_BYTES - 2u] == 0x55u)
+        && (mbr[DEN_SECTOR_BYTES - 1u] == 0xaau))
+    {
+        for (i = 0u; i < 4u; i++)
+        {
+            const uint8_t *entry = &mbr[446u + (i * 16u)];
+            uint32_t start = mbr_le32(&entry[8]);
+            uint32_t count = mbr_le32(&entry[12]);
+            uint64_t end;
+
+            if ((start == 0u) && (count == 0u))
+            {
+                continue;
+            }
+            end = (uint64_t)start + (uint64_t)count;
+            if ((try_record_near(disk, (uint64_t)start) != 0u)
+                || (try_record_near(disk, (uint64_t)start << 3) != 0u)
+                || (try_record_near(disk, end) != 0u)
+                || (try_record_near(disk, end << 3) != 0u))
+            {
+                return 1u;
+            }
+        }
+    }
+
+    for (i = 0u; i < (uint32_t)(sizeof(shrouded_bases) / sizeof(shrouded_bases[0]));
+         i++)
+    {
+        if (try_record_near(disk, (uint64_t)shrouded_bases[i]) != 0u)
+        {
+            return 1u;
+        }
+    }
+
+    disk->base_sector = 0u;
+    return 0u;
 }
 
 #ifndef DEN_BOOT_HOST

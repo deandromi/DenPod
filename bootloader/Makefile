@@ -207,6 +207,8 @@ SPLASH_TEST_SRC := $(ROOT)/bootloader/den_boot_splash.c \
                    $(ROOT)/tests/host/fake/den_fake_i2c.c
 
 DISK_TEST_SRC := $(ROOT)/bootloader/den_boot_disk.c \
+                 $(ROOT)/bootloader/den_records.c \
+                 $(ROOT)/shared/services/state/den_crc32c.c \
                  $(ROOT)/shared/services/storage/den_ata.c \
                  $(ROOT)/shared/services/storage/den_block.c
 

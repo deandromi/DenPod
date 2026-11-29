@@ -59,6 +59,13 @@ typedef struct den_boot_disk
      * with a timeout instead of handing up a word the controller never armed. */
     uint8_t port_timeout;
 
+    /* Physical 512-byte sector where the boot-record partition begins. Zero on
+     * an unshrouded disk; set by den_boot_disk_locate_records() when Apple's
+     * Disk Mode hid a leading shrouded firmware partition so the records landed
+     * after it. Every sector read and write through `io` is translated by this
+     * base so den_records, den_verify and the loader stay partition-relative. */
+    uint64_t base_sector;
+
     /* Where the controller's registers are. `den_boot_disk_open()` binds it to
      * den_hw_read32/den_hw_write32 before the first access; a host suite binds
      * its own model and drives the same port functions. `bind()` leaves it
@@ -74,6 +81,14 @@ typedef struct den_boot_disk
  * when no drive answered. */
 den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
                            den_ata_clock clock, void *clock_context);
+
+/* Locate a valid DENPBOOT header (magic, version, capacity and CRC-32C) and
+ * record the partition's physical base in `disk->base_sector`. Checks base 0
+ * first, then partition starts/ends from the physical MBR at LBA 0 (in both
+ * 512-byte and 4 KiB units, ±1 4 KiB block), then the 6G/7G shrouded firmware
+ * partition offsets. Returns 1 when found; restores base_sector to 0 and
+ * returns 0 when no candidate holds a valid header. */
+uint8_t den_boot_disk_locate_records(den_boot_disk *disk);
 
 #ifndef DEN_BOOT_HOST
 /* Power the ATA block as the donor's ata_power_up() does, then bind the

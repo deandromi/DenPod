@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "den_boot_disk.h"
+#include "den_records.h"
 #include "den_test.h"
 
 #define FAKE_SECTOR_BYTES 512u
@@ -757,6 +758,310 @@ static int case_refusals(void)
     return 0;
 }
 
+/* Sparse ATA model for testing shrouded-partition discovery at real 6G LBAs
+ * (such as 0x601F8 + 0x4000 = 0x641F8) without allocating hundreds of MiB. */
+#define SPARSE_SLOTS 16u
+
+typedef struct sparse_ata
+{
+    uint64_t total_sectors;
+    uint8_t identify[FAKE_IDENTIFY_BYTES];
+    uint64_t slot_lba[SPARSE_SLOTS];
+    uint8_t slot_data[SPARSE_SLOTS][FAKE_SECTOR_BYTES];
+    uint8_t slot_used[SPARSE_SLOTS];
+
+    uint8_t reg[16];
+    uint64_t lba;
+    uint32_t offset;
+    uint32_t remaining;
+    uint8_t phase; /* 0 idle, 1 identify, 2 read, 3 write */
+    uint8_t active_buf[FAKE_SECTOR_BYTES];
+} sparse_ata;
+
+static void sparse_init(sparse_ata *s, uint64_t total_sectors)
+{
+    memset(s, 0, sizeof *s);
+    s->total_sectors = total_sectors;
+    put16(s->identify, 60u, (uint16_t)(total_sectors & 0xffffu));
+    put16(s->identify, 61u, (uint16_t)((total_sectors >> 16) & 0xffffu));
+    put16(s->identify, 83u, (uint16_t)((1u << 10) | (1u << 13)));
+    put16(s->identify, 86u, (uint16_t)(1u << 10));
+    put16(s->identify, 100u, (uint16_t)(total_sectors & 0xffffu));
+    put16(s->identify, 101u, (uint16_t)((total_sectors >> 16) & 0xffffu));
+    put_string(s->identify, 27u, "DenPod sparse 6G");
+}
+
+static uint8_t *sparse_slot(sparse_ata *s, uint64_t lba, int create)
+{
+    uint32_t i;
+
+    for (i = 0u; i < SPARSE_SLOTS; i++)
+    {
+        if ((s->slot_used[i] != 0u) && (s->slot_lba[i] == lba))
+        {
+            return s->slot_data[i];
+        }
+    }
+    if (create == 0)
+    {
+        return NULL;
+    }
+    for (i = 0u; i < SPARSE_SLOTS; i++)
+    {
+        if (s->slot_used[i] == 0u)
+        {
+            s->slot_used[i] = 1u;
+            s->slot_lba[i] = lba;
+            memset(s->slot_data[i], 0, FAKE_SECTOR_BYTES);
+            return s->slot_data[i];
+        }
+    }
+    return NULL;
+}
+
+static uint8_t sparse_in8(void *context, enum den_ata_reg reg)
+{
+    sparse_ata *s = (sparse_ata *)context;
+    uint8_t value;
+
+    switch (reg)
+    {
+        case DEN_ATA_REG_DATA:
+            if (s->phase == 1u)
+            {
+                value = s->identify[s->offset];
+            }
+            else if (s->phase == 2u)
+            {
+                value = s->active_buf[s->offset];
+            }
+            else
+            {
+                return 0xffu;
+            }
+            s->offset++;
+            if (s->remaining > 0u)
+            {
+                s->remaining--;
+            }
+            if (s->remaining == 0u)
+            {
+                s->phase = 0u;
+            }
+            return value;
+
+        case DEN_ATA_REG_STATUS:
+        case DEN_ATA_REG_ALT_STATUS:
+            return (s->phase != 0u) ? 0x48u : 0x40u;
+
+        case DEN_ATA_REG_LBA1:
+        case DEN_ATA_REG_LBA2:
+            return 0u;
+
+        default:
+            return 0u;
+    }
+}
+
+static void sparse_out8(void *context, enum den_ata_reg reg, uint8_t value)
+{
+    sparse_ata *s = (sparse_ata *)context;
+
+    if (reg == DEN_ATA_REG_DATA)
+    {
+        if (s->phase == 3u)
+        {
+            s->active_buf[s->offset++] = value;
+            if (s->remaining > 0u)
+            {
+                s->remaining--;
+            }
+            if (s->remaining == 0u)
+            {
+                uint8_t *dst = sparse_slot(s, s->lba, 1);
+
+                if (dst != NULL)
+                {
+                    memcpy(dst, s->active_buf, FAKE_SECTOR_BYTES);
+                }
+                s->phase = 0u;
+            }
+        }
+        return;
+    }
+
+    if (reg == DEN_ATA_REG_STATUS)
+    {
+        if (value == 0xecu)
+        {
+            s->phase = 1u;
+            s->offset = 0u;
+            s->remaining = FAKE_IDENTIFY_BYTES;
+        }
+        else if ((value == 0x20u) || (value == 0x30u))
+        {
+            const uint8_t *src;
+
+            s->lba = (uint64_t)s->reg[DEN_ATA_REG_LBA0]
+                     | ((uint64_t)s->reg[DEN_ATA_REG_LBA1] << 8)
+                     | ((uint64_t)s->reg[DEN_ATA_REG_LBA2] << 16)
+                     | ((uint64_t)(s->reg[DEN_ATA_REG_LBA3] & 0x0fu) << 24);
+            s->offset = 0u;
+            s->remaining = FAKE_SECTOR_BYTES;
+            if (value == 0x20u)
+            {
+                src = sparse_slot(s, s->lba, 0);
+                if (src != NULL)
+                {
+                    memcpy(s->active_buf, src, FAKE_SECTOR_BYTES);
+                }
+                else
+                {
+                    memset(s->active_buf, 0, FAKE_SECTOR_BYTES);
+                }
+                s->phase = 2u;
+            }
+            else
+            {
+                s->phase = 3u;
+            }
+        }
+        else if ((value == 0xe7u) || (value == 0xeau))
+        {
+            s->phase = 0u;
+        }
+        return;
+    }
+
+    if ((unsigned int)reg < (sizeof s->reg / sizeof s->reg[0]))
+    {
+        s->reg[reg] = value;
+    }
+}
+
+static struct den_ata_port sparse_port(sparse_ata *s)
+{
+    struct den_ata_port port;
+
+    port.context = s;
+    port.in8 = sparse_in8;
+    port.out8 = sparse_out8;
+    port.settle = NULL;
+    return port;
+}
+
+static void write_valid_header_at(den_boot_disk *boot_disk, uint64_t base)
+{
+    den_boot_header hdr;
+
+    memset(&hdr, 0, sizeof hdr);
+    hdr.format_version = DEN_RECORD_FORMAT_VERSION;
+    hdr.board_id = 1u;
+    hdr.image_capacity = DEN_IMAGE_MAX_BYTES;
+    boot_disk->base_sector = base;
+    (void)den_header_write(&boot_disk->io, &hdr);
+    boot_disk->base_sector = 0u;
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static int case_locate_records(void)
+{
+    static sparse_ata s;
+    den_boot_disk boot_disk;
+    den_boot_header hdr;
+    den_boot_state st;
+    den_boot_state next;
+    den_boot_state_cache cache;
+    uint8_t *mbr;
+    uint8_t *raw;
+
+    /* 1. Unshrouded disk: header at 0x4000, base stays 0. */
+    sparse_init(&s, 0x00100000u);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, sparse_port(&s), fake_clock, NULL),
+             DEN_OK);
+    write_valid_header_at(&boot_disk, 0u);
+    CHECK_EQ(den_boot_disk_locate_records(&boot_disk), 1u);
+    CHECK_EQ(boot_disk.base_sector, 0u);
+    CHECK_EQ(den_header_read(&boot_disk.io, &hdr), DEN_REFUSE_NONE);
+
+    /* 2. Apple 6G shrouded disk: MBR entry 0 holds 192 MiB at 4K block 63
+     *    (start=63, count=49152 -> end=49215 -> 512B LBA 0x601F8). Also plant
+     *    non-DenPod bytes at raw 0x4000 (Apple shrouded partition content). */
+    sparse_init(&s, 0x0ee2b000u);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, sparse_port(&s), fake_clock, NULL),
+             DEN_OK);
+    mbr = sparse_slot(&s, 0u, 1);
+    mbr[510] = 0x55u;
+    mbr[511] = 0xaau;
+    put_le32(&mbr[446u + 8u], 63u);
+    put_le32(&mbr[446u + 12u], 49152u);
+    raw = sparse_slot(&s, DEN_RECORDS_SECTOR, 1);
+    raw[0] = 0xdfu;
+    raw[1] = 0xdfu;
+    raw[2] = 0xdfu;
+    raw[3] = 0xd4u;
+    write_valid_header_at(&boot_disk, 0x601f8u);
+
+    CHECK_EQ(den_boot_disk_locate_records(&boot_disk), 1u);
+    CHECK_EQ(boot_disk.base_sector, 0x601f8u);
+    CHECK_EQ(den_header_read(&boot_disk.io, &hdr), DEN_REFUSE_NONE);
+
+    /* State writes and reads translate through base_sector too. */
+    memset(&st, 0, sizeof st);
+    memset(&cache, 0, sizeof cache);
+    memset(&next, 0, sizeof next);
+    next.active_slot = 0u;
+    next.slot_state[0] = DEN_SLOT_GOOD;
+    CHECK_EQ(den_state_write(&boot_disk.io, &next, &st, &cache),
+             DEN_REFUSE_NONE);
+    CHECK(sparse_slot(&s, 0x601f8u + DEN_RECORDS_SECTOR + DEN_SEC_STATE0, 0)
+          != NULL);
+    CHECK_EQ(den_state_read(&boot_disk.io, &st, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(cache.loaded, 1u);
+    CHECK_EQ(st.slot_state[0], DEN_SLOT_GOOD);
+
+    /* 3. Virtual-MBR -8 shift (base = 0x601F0) found via MBR near window. */
+    sparse_init(&s, 0x0ee2b000u);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, sparse_port(&s), fake_clock, NULL),
+             DEN_OK);
+    mbr = sparse_slot(&s, 0u, 1);
+    mbr[510] = 0x55u;
+    mbr[511] = 0xaau;
+    put_le32(&mbr[446u + 8u], 63u);
+    put_le32(&mbr[446u + 12u], 49152u);
+    write_valid_header_at(&boot_disk, 0x601f0u);
+    CHECK_EQ(den_boot_disk_locate_records(&boot_disk), 1u);
+    CHECK_EQ(boot_disk.base_sector, 0x601f0u);
+
+    /* 4. Fallback shrouded table (no MBR entries, header at 0x601F8, plus a
+     *    corrupt-CRC DENPBOOT decoy at raw 0x4000 that must be rejected). */
+    sparse_init(&s, 0x0ee2b000u);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, sparse_port(&s), fake_clock, NULL),
+             DEN_OK);
+    write_valid_header_at(&boot_disk, 0u);
+    raw = sparse_slot(&s, DEN_RECORDS_SECTOR, 0);
+    raw[DEN_RECORD_CRC_AT] ^= 0xffu; /* corrupt CRC at base 0 */
+    write_valid_header_at(&boot_disk, 0x601f8u);
+    CHECK_EQ(den_boot_disk_locate_records(&boot_disk), 1u);
+    CHECK_EQ(boot_disk.base_sector, 0x601f8u);
+
+    /* 5. Blank disk: returns 0 and restores base_sector to 0. */
+    sparse_init(&s, 0x0ee2b000u);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, sparse_port(&s), fake_clock, NULL),
+             DEN_OK);
+    boot_disk.base_sector = 0x1234u;
+    CHECK_EQ(den_boot_disk_locate_records(&boot_disk), 0u);
+    CHECK_EQ(boot_disk.base_sector, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "bind and identify", case_bind },
@@ -765,7 +1070,8 @@ static const struct den_test_case cases[] =
     { "write flushes and propagates flush failures", case_write_flush },
     { "chunked read", case_chunked_read },
     { "PIO port handshake, latch and timeouts", case_port_bridge },
-    { "refusals", case_refusals }
+    { "refusals", case_refusals },
+    { "locate records across shrouded offsets", case_locate_records }
 };
 
 int main(void)

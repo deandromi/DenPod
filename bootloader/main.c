@@ -364,6 +364,11 @@ void den_main(void)
         boot_refuse(2u, (uint32_t)err, 0x01u, NULL);
     }
 
+    /* Apple's 6G/7G Disk Mode shrouds the leading firmware partition, so records
+     * written over USB at 8 MiB land after it on raw ATA. Locate the validated
+     * DENPBOOT header once here before state_read and boot_decide run. */
+    (void)den_boot_disk_locate_records(&s_disk);
+
     /* §10.5: which slot may be tried is the boot state's answer. A state that
      * cannot be read is not a reason to invent one (§10.10). */
     refusal = den_state_read(&s_disk.io, &s_state, &s_cache);
