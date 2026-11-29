@@ -159,9 +159,20 @@ static int case_the_bus_clock_is_one_gate(void)
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 1);
 
     /* A finished transfer gates the block off again, which is what the
-     * shutdown path is for. */
+     * shutdown path is for. A subsequent write and read must re-ungate it
+     * before touching controller registers, then gate it back off. */
     CHECK_EQ(den_pmu_write(&g_pmu, 0x10u, 0xABu), DEN_OK);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 0);
+
+    {
+        uint8_t readback = 0u;
+
+        CHECK_EQ(den_pmu_write(&g_pmu, 0x10u, 0xCDu), DEN_OK);
+        CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 0);
+        CHECK_EQ(den_pmu_read(&g_pmu, 0x10u, &readback), DEN_OK);
+        CHECK_EQ(readback, 0xCDu);
+        CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_I2C0), 0);
+    }
 
     memset(&second, 0, sizeof second);
     CHECK_EQ(den_i2c_init(&second, 1u), DEN_OK);

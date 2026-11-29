@@ -126,6 +126,8 @@ static int case_first_frame(void)
     CHECK_EQ(st->windows, 1u);
     CHECK_EQ(b.lcd.has_frame, 1u);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
 
     CHECK_EQ(b.lcd.stat.bytes, DEN_FB_BYTES);
     CHECK_EQ(b.lcd.stat.llis, 19u);
@@ -300,6 +302,8 @@ static int case_wake_keeps_gram(void)
     CHECK_EQ(st->faults_gram_while_asleep, 0u);
     CHECK_EQ(b.lcd.has_frame, 1u);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
     return 0;
 }
 
@@ -331,6 +335,8 @@ static int case_wake_repaints_when_gram_is_gone(void)
     CHECK_EQ(fp_pixel(0u, 0u), DEN_RGB565_BLUE);
     CHECK_EQ(b.lcd.has_frame, 1u);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
     return 0;
 }
 
@@ -594,6 +600,38 @@ static int case_guards(void)
     return 0;
 }
 
+static int case_board_preinit(void)
+{
+    den_pmu uninit;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    memset(&uninit, 0, sizeof uninit);
+
+    CHECK_EQ(den_board_6g_preinit(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_board_6g_preinit(&uninit), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_board_6g_ata_power(NULL, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_board_6g_ata_power(&uninit, 1u), DEN_ERR_ARGUMENT);
+
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    CHECK_EQ(den_board_6g_preinit(&g_pmu), DEN_OK);
+
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_TIMER), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
+    CHECK_EQ(fp_i2c_register(0x31u), 0x15u); /* LDO3OUT: 3000 mV */
+    CHECK_EQ(fp_i2c_register(0x32u), 0x01u); /* LDO3ENA: on for LCD */
+    CHECK_EQ(fp_i2c_register(0x17u), 0x01u); /* GPOCFG: LED NFET drive */
+    CHECK_EQ(fp_i2c_register(0x23u), 0x01u); /* DOWN2ENA: on for SDRAM */
+    CHECK_EQ(fp_i2c_register(0x27u), 0x01u); /* MEMLDOENA: on for SDRAM */
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0x00u); /* AUTOENA: HDD off initially */
+
+    CHECK_EQ(den_board_6g_ata_power(&g_pmu, 1u), DEN_OK);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0x01u);
+    CHECK_EQ(den_board_6g_ata_power(&g_pmu, 0u), DEN_OK);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0x00u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -614,7 +652,8 @@ int main(void)
         { "self-test page", case_selftest_page },
         { "no drawing during a flush", case_no_drawing_during_a_flush },
         { "clock arithmetic", case_clock_arithmetic },
-        { "guards", case_guards }
+        { "guards", case_guards },
+        { "6G cold-boot preinit and ATA rail", case_board_preinit }
     };
 
     return den_test_run("hal/panel",

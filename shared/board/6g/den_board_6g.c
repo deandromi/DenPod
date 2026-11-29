@@ -20,6 +20,7 @@
  *     arithmetic (it says "1024 usecs" for a 1280-microsecond delay).
  */
 #include "den_board_6g.h"
+#include "den_clock.h"
 #include "den_hw.h"
 
 #define C(n) DEN_LCD_CMD(n)
@@ -27,9 +28,26 @@
 #define M(n) DEN_LCD_MS(n)
 #define END_ DEN_LCD_END
 
-/* PDAT6, S5L8702: GPIO_BASE 0x3CF00000, data at +0x04, port stride 1 << 5. */
+/* Clock control and GPIO, S5L8702: CLK_BASE 0x3C500000, GPIO_BASE 0x3CF00000
+ * with port stride 1 << 5. */
+#define DEN_CLKCON0 0x3C500000u
+#define DEN_CLKCON0_SDR_DISABLE (1u << 31)
+
+#define DEN_GPIO_BASE 0x3CF00000u
+#define DEN_GPIO_STRIDE 0x20u
+#define DEN_GPIO_GROUPS 16u
 #define DEN_PDAT6 0x3CF000C4u
 #define DEN_PDAT6_PANEL_MASK 0x30u
+
+/* S5L8702 MIU (SDRAM controller). Donor firmware/export/s5l87xx.h. */
+#define DEN_MIU_BASE 0x38100000u
+#define DEN_MIU_CON (DEN_MIU_BASE + 0x00u)
+#define DEN_MIU_COM (DEN_MIU_BASE + 0x04u)
+#define DEN_MIU_AREF (DEN_MIU_BASE + 0x08u)
+#define DEN_MIU_MRS (DEN_MIU_BASE + 0x0Cu)
+#define DEN_MIU_SDPARA (DEN_MIU_BASE + 0x10u)
+
+#define DEN_PMU_REG_AUTOENA 0x1Bu
 
 /* --- panel 0: 8-bit command set ------------------------------------------- */
 
@@ -288,11 +306,199 @@ static const den_lcd_panel panels[DEN_BOARD_6G_PANEL_TYPES] =
     }
 };
 
+/* 6G GPIO pin functions, ports 0..15. Donor gpio-s5l8702.c (IPOD_6G). */
+static const uint32_t gpio_pcon[DEN_GPIO_GROUPS] =
+{
+    0x5322222Fu, 0xEEEEEE00u, 0x2332EEEEu, 0x3333E222u,
+    0x33333333u, 0x33333333u, 0x3F000E33u, 0xEEEEEEEEu,
+    0xEEEEEEEEu, 0xEEEEEEEEu, 0xE0EEEEEEu, 0xEE00EE0Eu,
+    0xEEEE0EEEu, 0xEEEEEEEEu, 0xEE2222EEu, 0xEEEE0EEEu
+};
+
+/* PCF50635 cold-boot rail and GPO configuration. Donor ipod6g/pmu-6g.c
+ * pmu_preinit(): enables 3.0V LDO3 for the LCD, DOWN2/MEMLDO 1.8V for SDRAM,
+ * GPOCFG=1 for the backlight boost NFET, and leaves HDD AUTOLDO off. */
+static const uint8_t pmu_init_pairs[][2] =
+{
+    { 0x0Cu, 0x00u }, /* OOCSHDWN */
+    { 0x2Du, 0x15u }, { 0x2Eu, 0x01u }, /* LDO1: 3000 mV, on */
+    { 0x2Fu, 0x15u }, { 0x30u, 0x01u }, /* LDO2: 3000 mV, on */
+    { 0x31u, 0x15u }, { 0x32u, 0x01u }, /* LDO3 (LCD): 3000 mV, on */
+    { 0x33u, 0x09u }, { 0x34u, 0x01u }, /* LDO4 (codec): 1800 mV, on */
+    { 0x35u, 0x15u }, { 0x36u, 0x00u }, /* LDO5: off */
+    { 0x37u, 0x15u }, { 0x38u, 0x04u }, /* LDO6 (wheel): 3000 mV on GPIO2 */
+    { 0x39u, 0x18u }, { 0x3Au, 0x00u }, /* HCLDO: off */
+    { 0x3Bu, 0x00u }, { 0x3Cu, 0x8Cu }, /* STBYCTL1, STBYCTL2 */
+    { 0x13u, 0x03u }, { 0x14u, 0x00u }, /* GPIOCTL, GPIO1CFG */
+    { 0x15u, 0x00u }, { 0x16u, 0x07u }, /* GPIO2CFG, GPIO3CFG */
+    { 0x22u, 0x2Fu }, { 0x23u, 0x01u }, /* DOWN2 (SDRAM): 1800 mV, on */
+    { 0x24u, 0x00u }, { 0x25u, 0x10u }, /* DOWN2CTL, DOWN2MXC */
+    { 0x26u, 0x09u }, { 0x27u, 0x01u }, /* MEMLDO (SDRAM): 1800 mV, on */
+    { 0x1Au, 0x6Fu }, { 0x1Bu, 0x00u }, /* AUTOLDO (HDD): 3400 mV, off */
+    { 0x1Cu, 0x00u }, { 0x1Du, 0x59u }, /* AUTOCTL, AUTOMXC */
+    { 0x19u, 0x08u }, { 0x58u, 0x00u }, /* SVMCTL, reserved */
+    { 0x07u, 0xFFu }, { 0x08u, 0xFFu }, /* INT1M, INT2M */
+    { 0x09u, 0xFFu }, { 0x0Au, 0xFFu }, /* INT3M, INT4M */
+    { 0x0Bu, 0xFFu }, { 0x86u, 0xFFu }, /* INT5M, INT6M */
+    { 0x0Du, 0xDFu }, { 0x0Eu, 0xAAu }, /* OOCWAKE, OOCTIM1 */
+    { 0x0Fu, 0x4Au }, { 0x10u, 0x05u }, /* OOCTIM2, OOCMODE */
+    { 0x11u, 0x27u },                   /* OOCCTL */
+    { 0x17u, 0x01u },                   /* GPOCFG: LED NFET drive */
+    { 0x29u, 0x00u }, { 0x2Au, 0x05u }, /* LEDENA off, LEDCTL */
+    { 0x2Bu, 0x06u }                    /* LEDDIM */
+};
+
+static void miu_preinit(void)
+{
+    uint32_t i;
+
+    den_hw_write32(DEN_MIU_CON, 0x80Du);
+    den_hw_write32(DEN_MIU_BASE + 0xF0u, 0u);
+    den_hw_write32(DEN_MIU_AREF, 0x6105Du);
+    den_hw_write32(DEN_MIU_SDPARA, 0x1FB621u);
+
+    den_hw_write32(DEN_MIU_BASE + 0x200u, 0x1845u);
+    den_hw_write32(DEN_MIU_BASE + 0x204u, 0x1845u);
+    den_hw_write32(DEN_MIU_BASE + 0x210u, 0x1800u);
+    den_hw_write32(DEN_MIU_BASE + 0x214u, 0x1800u);
+    den_hw_write32(DEN_MIU_BASE + 0x220u, 0x1845u);
+    den_hw_write32(DEN_MIU_BASE + 0x224u, 0x1845u);
+    den_hw_write32(DEN_MIU_BASE + 0x230u, 0x1885u);
+    den_hw_write32(DEN_MIU_BASE + 0x234u, 0x1885u);
+    den_hw_write32(DEN_MIU_BASE + 0x14u, 0x19u);
+    den_hw_write32(DEN_MIU_BASE + 0x18u, 0x19u);
+    den_hw_write32(DEN_MIU_BASE + 0x1Cu, 0x790682Bu);
+    den_hw_write32(DEN_MIU_BASE + 0x314u,
+                   den_hw_read32(DEN_MIU_BASE + 0x314u) & ~0x10u);
+
+    for (i = 0u; i < 0x24u; i++)
+    {
+        uint32_t reg = DEN_MIU_BASE + 0x2Cu + (i * 4u);
+
+        den_hw_write32(reg, den_hw_read32(reg) & ~(1u << 24));
+    }
+
+    den_hw_write32(DEN_MIU_BASE + 0x1CCu, 0x540u);
+    den_hw_write32(DEN_MIU_BASE + 0x1D4u,
+                   den_hw_read32(DEN_MIU_BASE + 0x1D4u) | 0x80u);
+
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x233u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x333u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x333u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+
+    den_hw_write32(DEN_MIU_MRS, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x133u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+
+    den_hw_write32(DEN_MIU_MRS, 0x8040u);
+    den_hw_write32(DEN_MIU_COM, 0x133u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+    den_hw_write32(DEN_MIU_COM, 0x33u);
+
+    den_hw_write32(DEN_MIU_AREF, den_hw_read32(DEN_MIU_AREF) | 0x61000u);
+}
+
+den_err den_board_6g_preinit(den_pmu *pmu)
+{
+    uint32_t i;
+    uint32_t count = (uint32_t)(sizeof pmu_init_pairs / sizeof pmu_init_pairs[0]);
+    uint8_t irq_dummy;
+    den_err err;
+
+    if ((pmu == NULL) || (pmu->initialised == 0u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    den_hw_write32(DEN_CLKCON0,
+                   den_hw_read32(DEN_CLKCON0) & ~DEN_CLKCON0_SDR_DISABLE);
+    err = den_clock_enable(DEN_CLOCK_GATE_GPIO);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_clock_enable(DEN_CLOCK_GATE_TIMER);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_clock_enable(DEN_CLOCK_GATE_DMAC0);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    for (i = 0u; i < DEN_GPIO_GROUPS; i++)
+    {
+        uint32_t base = DEN_GPIO_BASE + (i * DEN_GPIO_STRIDE);
+
+        den_hw_write32(base + 0x00u, gpio_pcon[i]);
+        den_hw_write32(base + 0x0Cu, 0u);
+        den_hw_write32(base + 0x10u, 0u);
+    }
+
+    for (i = 0u; i < count; i++)
+    {
+        err = den_pmu_write(pmu, pmu_init_pairs[i][0], pmu_init_pairs[i][1]);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+
+    /* Clear latched PMU interrupts after masking them above. */
+    for (i = 0x02u; i <= 0x06u; i++)
+    {
+        err = den_pmu_read(pmu, (uint8_t)i, &irq_dummy);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+    err = den_pmu_read(pmu, 0x85u, &irq_dummy);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    /* Let LDO3 (LCD 3.0V) and DOWN2/MEMLDO (SDRAM 1.8V) settle. */
+    den_hw_wait_us(2000u);
+
+    miu_preinit();
+    return DEN_OK;
+}
+
+den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on)
+{
+    if ((pmu == NULL) || (pmu->initialised == 0u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return den_pmu_write(pmu, DEN_PMU_REG_AUTOENA, (on != 0u) ? 1u : 0u);
+}
+
 const den_lcd_panel *den_board_6g_panel(void)
 {
     /* The straps are two bits and the table has four entries: the index is the
      * board's whole opinion about which panel is fitted. */
-    uint32_t index = (den_hw_read32(DEN_PDAT6) & DEN_PDAT6_PANEL_MASK) >> 4;
+    uint32_t index;
+
+    (void)den_clock_enable(DEN_CLOCK_GATE_GPIO);
+    index = (den_hw_read32(DEN_PDAT6) & DEN_PDAT6_PANEL_MASK) >> 4;
 
     return &panels[index];
 }

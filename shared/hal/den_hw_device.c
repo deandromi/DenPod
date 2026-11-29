@@ -38,13 +38,10 @@ void den_hw_clean_dcache(const void *base, uint32_t bytes)
 
 void den_hw_wait_us(uint32_t us)
 {
-    /* The S5L8702 timer that owns this is core's, not the HAL's (§12.2); the
-     * loop below is a conservative stand-in for a bring-up build and says so.
-     * Until core's timer exists, every sequence delay is at least as long as
-     * asked for, which is the safe direction: a panel talked to too early is
-     * a panel that does nothing, one talked to late is merely slow.
-     */
-    volatile uint32_t n = us * 12u;
+    /* The S5L8702 runs at 108 MHz after ROM boot and 216 MHz under PLL2.
+     * At 216 MHz a three-cycle busy loop takes ~72 iterations per microsecond,
+     * ensuring every delay is at least `us` microseconds. */
+    volatile uint32_t n = us * 72u;
     while (n != 0u)
     {
         n--;

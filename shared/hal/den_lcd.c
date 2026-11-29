@@ -48,6 +48,7 @@
 #define DEN_DMA_CH_CONFIG (DEN_DMA_CH_BASE + 0x10u)
 
 #define DEN_DMA_INTTCCLR (DEN_DMA0_BASE + 0x08u)
+#define DEN_DMA_INTERRCLR (DEN_DMA0_BASE + 0x10u)
 #define DEN_DMA_CONFIG (DEN_DMA0_BASE + 0x30u)
 #define DEN_DMA_CONFIG_E 0x00000001u
 
@@ -291,12 +292,29 @@ den_err den_lcd_power_on(den_lcd *lcd)
         return DEN_ERR_STATE;
     }
 
-    /* Ungate the controller clock: the bit is active low (§16.6). */
+    /* Ungate the LCD and DMAC0 controller clocks: bits are active low (§16.6).
+     * GPIO is also ungated so PDAT6 strap reads remain valid. */
     err = den_clock_enable(DEN_CLOCK_GATE_LCD);
     if (err != DEN_OK)
     {
         return err;
     }
+    err = den_clock_enable(DEN_CLOCK_GATE_DMAC0);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_clock_enable(DEN_CLOCK_GATE_GPIO);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    /* Put DMAC0 in little-endian enabled state with channel 0 idle. */
+    den_hw_write32(DEN_DMA_CH_CONFIG, 0u);
+    den_hw_write32(DEN_DMA_INTTCCLR, 0xFFu);
+    den_hw_write32(DEN_DMA_INTERRCLR, 0xFFu);
+    den_hw_write32(DEN_DMA_CONFIG, DEN_DMA_CONFIG_E);
 
     /* Phase timing, as the donor sets it for this board. */
     den_hw_write32(DEN_LCD_PHTIME, 0x33u);
@@ -561,7 +579,7 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
     lcd->stat.cache_lines += ((used * (uint32_t)sizeof(den_dma_lli)) + 31u) / 32u;
 
     /* Program the channel from descriptor 0 and enable it. */
-    den_hw_write32(DEN_DMA_CONFIG, den_hw_read32(DEN_DMA_CONFIG) | DEN_DMA_CONFIG_E);
+    den_hw_write32(DEN_DMA_CONFIG, DEN_DMA_CONFIG_E);
     den_hw_write32(DEN_DMA_CH_SRC, lcd->lli[0].src);
     den_hw_write32(DEN_DMA_CH_DST, lcd->lli[0].dst);
     den_hw_write32(DEN_DMA_CH_LINK, lcd->lli[0].link);

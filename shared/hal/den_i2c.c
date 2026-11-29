@@ -21,13 +21,21 @@
 #define DEN_IIC_STRIDE 0x300000u
 #define DEN_IIC_CON 0x00u
 #define DEN_IIC_STAT 0x04u
+#define DEN_IIC_ADD 0x08u
 #define DEN_IIC_DS 0x0Cu
 #define DEN_IIC_READY 0x10u /* non-zero means the block is still working */
+#define DEN_IIC_SRCCLK 0x14u /* 1 selects ECLK (donor IICUNK14) */
+#define DEN_IIC_UNK18 0x18u
 #define DEN_IIC_STA2 0x20u
+
+#define DEN_PCON3 0x3CF00060u
+#define DEN_PCON3_I2C0_MASK 0x00000FF0u
+#define DEN_PCON3_I2C0_VAL 0x00000220u
 
 #define DEN_IIC_STAT_NAK 0x01u   /* read as 1 when the slave did not answer */
 #define DEN_IIC_STAT_BUSY 0x20u  /* a byte is in flight */
 #define DEN_IIC_STA2_CLEAR 0x2100u /* bits 8 and 13, write-clear */
+#define DEN_IIC_STA2_INIT 0x3F00u
 
 #define DEN_IIC_CON_ACK 0x80u
 #define DEN_IIC_CON_STOP 0x10u
@@ -143,6 +151,11 @@ static den_err i2c_start(den_i2c *i2c, uint8_t slave, uint8_t read,
     }
     den_hw_write32(iic_address(i2c, DEN_IIC_STAT), mode | DEN_IIC_ISSUE);
 
+    err = i2c_wait_ready(i2c, budget);
+    if (err != DEN_OK) {
+        return err;
+    }
+
     err = i2c_wait_io(i2c, budget);
     if (err != DEN_OK) {
         return err;
@@ -252,6 +265,7 @@ static void i2c_shutdown(den_i2c *i2c, uint32_t *budget)
 den_err den_i2c_init(den_i2c *i2c, uint8_t bus)
 {
     den_err err;
+    uint32_t budget = DEN_I2C_POLL_LIMIT;
 
     if (i2c == NULL) {
         return DEN_ERR_ARGUMENT;
@@ -268,15 +282,55 @@ den_err den_i2c_init(den_i2c *i2c, uint8_t bus)
     i2c->nacks = 0u;
     i2c->timeouts = 0u;
 
+    /* Bus 0 SDA/SCL pin mux on port 3 pins 1..2 (donor i2c_preinit). */
+    if (bus == 0u) {
+        uint32_t pcon3;
+
+        err = den_clock_enable(DEN_CLOCK_GATE_GPIO);
+        if (err != DEN_OK) {
+            return err;
+        }
+        pcon3 = den_hw_read32(DEN_PCON3);
+        den_hw_write32(DEN_PCON3,
+                       (pcon3 & ~DEN_PCON3_I2C0_MASK) | DEN_PCON3_I2C0_VAL);
+    }
+
     /* Ungate the controller: a set bit masks the gate off. */
     err = den_clock_enable(i2c_gate(i2c));
     if (err != DEN_OK) {
         return err;
     }
 
-    /* ACK generated, no interrupts, clock select as carried. */
-    den_hw_write32(iic_address(i2c, DEN_IIC_CON), DEN_IIC_CON_ACK);
+    /* Donor i2c_preinit: own address 0x40, ECLK source, master Rx idle. */
+    err = i2c_wait_ready(i2c, &budget);
+    if (err == DEN_OK) {
+        den_hw_write32(iic_address(i2c, DEN_IIC_ADD), 0x40u);
+        err = i2c_wait_ready(i2c, &budget);
+    }
+    if (err == DEN_OK) {
+        den_hw_write32(iic_address(i2c, DEN_IIC_SRCCLK), 1u);
+        err = i2c_wait_ready(i2c, &budget);
+    }
+    if (err == DEN_OK) {
+        den_hw_write32(iic_address(i2c, DEN_IIC_UNK18), 0u);
+        err = i2c_wait_ready(i2c, &budget);
+    }
+    if (err == DEN_OK) {
+        den_hw_write32(iic_address(i2c, DEN_IIC_STAT), DEN_IIC_MODE_READ);
+        err = i2c_wait_ready(i2c, &budget);
+    }
+    if (err == DEN_OK) {
+        den_hw_write32(iic_address(i2c, DEN_IIC_CON), 0u);
+        err = i2c_wait_ready(i2c, &budget);
+    }
+    if (err != DEN_OK) {
+        (void)den_clock_disable(i2c_gate(i2c));
+        return err;
+    }
+    den_hw_write32(iic_address(i2c, DEN_IIC_STA2), DEN_IIC_STA2_INIT);
 
+    /* Init polls do not belong to any transfer budget. */
+    i2c->polls = 0u;
     i2c->initialised = 1u;
     return DEN_OK;
 }
@@ -296,6 +350,13 @@ den_err den_i2c_write(den_i2c *i2c, uint8_t slave, uint8_t sub,
     }
     if (i2c->bus > 1u) {
         return DEN_ERR_ARGUMENT;
+    }
+
+    /* Previous transactions disable the clock in i2c_shutdown(); re-ungate
+     * before touching controller registers. */
+    err = den_clock_enable(i2c_gate(i2c));
+    if (err != DEN_OK) {
+        return err;
     }
 
     err = i2c_start(i2c, slave, 0u, &budget);
@@ -335,6 +396,13 @@ den_err den_i2c_read(den_i2c *i2c, uint8_t slave, uint8_t sub,
     }
     if (i2c->initialised == 0u) {
         return DEN_ERR_STATE;
+    }
+
+    /* Previous transactions disable the clock in i2c_shutdown(); re-ungate
+     * before touching controller registers. */
+    err = den_clock_enable(i2c_gate(i2c));
+    if (err != DEN_OK) {
+        return err;
     }
 
     /* The sub-address is a write with no data, then a repeated start for the

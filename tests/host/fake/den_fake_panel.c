@@ -42,6 +42,9 @@
 #define DMA_END 0x38200140u
 #define CLK_BASE 0x3C500000u
 #define CLK_END 0x3C500100u
+#define R_CLKCON0 0x3C500000u
+#define MIU_BASE 0x38100000u
+#define MIU_END 0x38100400u
 #define GPIO_BASE 0x3CF00000u
 #define GPIO_END 0x3CF00200u
 
@@ -561,8 +564,17 @@ uint32_t fp_read(uint32_t addr)
         return 0u;
     }
 
+    if ((addr >= MIU_BASE) && (addr < MIU_END))
+    {
+        return 0u;
+    }
+
     if ((addr >= CLK_BASE) && (addr < CLK_END))
     {
+        if (addr == R_CLKCON0)
+        {
+            return 0u;
+        }
         return den_fake_clock_read(addr);
     }
 
@@ -616,8 +628,17 @@ void fp_write(uint32_t addr, uint32_t value)
         return;     /* no output pins are modelled */
     }
 
+    if ((addr >= MIU_BASE) && (addr < MIU_END))
+    {
+        return;
+    }
+
     if ((addr >= CLK_BASE) && (addr < CLK_END))
     {
+        if (addr == R_CLKCON0)
+        {
+            return;
+        }
         den_fake_clock_write(addr, value);
         return;
     }

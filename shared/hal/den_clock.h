@@ -28,13 +28,16 @@
  * anywhere in this tree. */
 #define DEN_CLOCK_GATES 64u
 
-/* Donor: CLOCKGATE_LCD 1, CLOCKGATE_I2C0 36, CLOCKGATE_TIMER 37,
- * CLOCKGATE_I2C1 38. The two I2C controllers are adjacent bits, not adjacent
- * words: the earlier driver's `36 + 32` for bus 1 named gate 68 instead. */
+/* Donor: CLOCKGATE_LCD 1, CLOCKGATE_DMAC0 25, CLOCKGATE_I2C0 36,
+ * CLOCKGATE_TIMER 37, CLOCKGATE_I2C1 38, CLOCKGATE_GPIO 44. The two I2C
+ * controllers are adjacent bits, not adjacent words: the earlier driver's
+ * `36 + 32` for bus 1 named gate 68 instead. */
 #define DEN_CLOCK_GATE_LCD   1u
+#define DEN_CLOCK_GATE_DMAC0 25u
 #define DEN_CLOCK_GATE_I2C0  36u
 #define DEN_CLOCK_GATE_TIMER 37u
 #define DEN_CLOCK_GATE_I2C1  38u
+#define DEN_CLOCK_GATE_GPIO  44u
 
 /* Clear (enable) or set (disable) one gate. DEN_ERR_ARGUMENT for a gate number
  * this block does not have; there is no other failure a register write can

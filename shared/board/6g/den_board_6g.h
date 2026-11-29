@@ -9,11 +9,20 @@
 
 #include <stdint.h>
 
+#include "den_err.h"
 #include "den_lcd.h"
+#include "den_pmu.h"
 
 #define DEN_BOARD_6G_PANEL_W 320u
 #define DEN_BOARD_6G_PANEL_H 240u
 #define DEN_BOARD_6G_PANEL_TYPES 4u
+
+/* Program the 6G board's clocks, GPIO pin mux, PMU rails (LCD, backlight NFET,
+ * SDRAM) and MIU SDRAM controller from cold boot (donor system_preinit). */
+den_err den_board_6g_preinit(den_pmu *pmu);
+
+/* Switch the 6G's ATA disk power rail (PCF50635 AUTOLDO, reg 0x1B). */
+den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on);
 
 /* The panel this board is fitted with, chosen by the two ID straps on port 6
  * (donor firmware/target/arm/s5l8702/ipod6g/lcd-6g.c lcd_target_get_info). */
