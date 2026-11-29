@@ -19,13 +19,10 @@
 #   the pinned compiler  §13.11. A host build with clang has not compiled the
 #                        code until the pinned one has. `firmware-checks`
 #                        compiles all four units for arm926ej-s and refuses an
-#                        object that carries a floating-point or divide helper.
-#
-# There is no image and no linker script in this lane yet, so `firmware-checks`
-# compiles and inspects objects; it does not link. That is a gap, not a
-# shortcut: §13.4 closes assembly to the bootloader's entry and vector table, so
-# the firmware's entry stub is an integrator decision, and the load address is
-# written by the companion into §9.6's manifest.
+#                        object that carries a floating-point or divide helper;
+#                        `firmware-image` links the same modules with firmware.ld
+#                        and refuses an ELF with any undefined symbol or any
+#                        float/divide helper in its map.
 
 # --- the build's constitution (§13.8, §13.11) ------------------------------
 # The device flags, the pin and the forbidden-helper pattern are the build's,
@@ -105,9 +102,9 @@ CHECK_TARGETS += firmware-checks
 TEST_TARGETS  += firmware-test
 
 .PHONY: firmware-all firmware firmware-test firmware-checks firmware-selftest \
-        firmware-size firmware-clean
+        firmware-image firmware-size firmware-clean
 
-firmware-all: firmware-checks firmware-test
+firmware-all: firmware-checks firmware-test firmware-image
 
 firmware: firmware-all
 
@@ -176,6 +173,74 @@ FW_OBJS := $(patsubst %,$(FW_BUILD)/obj/%.o,$(FW_UNITS))
 $(FW_BUILD)/obj/%.o: $(FW_DIR)/%.c $(DEN_PIN_STAMP)
 	@mkdir -p $(FW_BUILD)/obj
 	$(FW_CC) $(FW_DEVICE_CFLAGS) -MMD -MP -c $< -o $@
+
+# --- the image (§12.6, §12.8, §13.4) --------------------------------------
+# The firmware's own units above, plus the device bodies of the modules the
+# program calls. They are compiled here rather than borrowed from another lane's
+# build output: the object paths mirror their source paths under
+# $(FW_BUILD)/device/, so this lane never shares a .o with a lane that compiled
+# the same module with different flags — a build that did would be two answers
+# to one question (§3.1.2).
+#
+# The list is the image's dependency on other lanes, readable as one: core's
+# order, loop, clock and watchdog; the HAL the panel and power path need; the
+# board; and the display service's bring-up. den_hw_device.c is the device body
+# of den_hw.h (§12.17) and is required here: den_lcd, den_i2c and the board ask
+# for the seam, and a device link that answers with the host model would be the
+# wrong one of the two bodies. The host suite links den_hw_host.c instead.
+FW_IMAGE_DEVICE_SRC := \
+    shared/core/den_sched.c shared/core/den_startup.c \
+    shared/core/den_watchdog.c shared/core/den_time.c \
+    shared/hal/den_lcd.c shared/hal/den_i2c.c shared/hal/den_clock.c \
+    shared/hal/den_pmu.c shared/hal/den_backlight.c shared/hal/den_timer.c \
+    shared/hal/den_power.c shared/hal/den_hw_device.c \
+    shared/board/6g/den_board_6g.c \
+    shared/services/display/den_fb.c \
+    shared/services/display/den_pattern.c \
+    shared/services/display/den_bringup.c
+
+FW_IMAGE_DEVICE_OBJS := $(patsubst %.c,$(FW_BUILD)/device/%.o,$(FW_IMAGE_DEVICE_SRC))
+
+FW_OBJCOPY := $(DEN_TOOLCHAIN)/arm-elf-eabi-objcopy
+FW_LD      := $(FW_DIR)/firmware.ld
+FW_ELF     := $(FW_BUILD)/firmware.elf
+FW_BIN     := $(FW_BUILD)/firmware.bin
+
+$(FW_BUILD)/device/%.o: %.c $(DEN_PIN_STAMP)
+	@mkdir -p $(dir $@)
+	$(FW_CC) $(FW_DEVICE_CFLAGS) -MMD -MP -c $< -o $@
+
+# -nostdlib is the promise, not a flag choice: nothing may be pulled from libc or
+# from libgcc. A helper the compiler generated instead of inlining — a divide, a
+# soft-float routine, an invented memset — therefore has to surface as an
+# unresolved symbol, and the check after the link is what refuses it rather than
+# letting it pass because a library happened to answer. --gc-sections keeps the
+# one entry reachable from den_start; KEEP(*(.text.entry)) in the script keeps
+# the entry itself from being collected.
+firmware-image: $(FW_BIN)
+
+$(FW_ELF): $(FW_OBJS) $(FW_IMAGE_DEVICE_OBJS) $(FW_LD) $(DEN_PIN_STAMP)
+	@mkdir -p $(FW_BUILD)
+	$(FW_CC) $(DEN_ARCH) -nostdlib -Wl,--gc-sections \
+	  -Wl,-T,$(FW_LD) -Wl,-Map,$(FW_BUILD)/firmware.map \
+	  $(FW_OBJS) $(FW_IMAGE_DEVICE_OBJS) -o $@
+	@if $(FW_NM) -u $@ | grep -q .; then \
+	  echo "firmware: the image has undefined symbols:"; \
+	  $(FW_NM) -u $@; exit 1; \
+	fi
+	@if $(FW_NM) $@ | grep -Eq '$(DEN_FORBIDDEN)'; then \
+	  echo "firmware: the image carries a floating-point or divide helper:"; \
+	  $(FW_NM) $@ | grep -E '$(DEN_FORBIDDEN)'; exit 1; \
+	fi
+	@echo "firmware: no undefined symbols, no float or divide helper"
+
+# The flat payload the companion puts in the slot. Its size is what §1.4's
+# ceiling and DEN_IMAGE_MAX_BYTES are about, so it is printed with every build
+# rather than measured by hand.
+$(FW_BIN): $(FW_ELF)
+	$(FW_OBJCOPY) -O binary $< $@
+	@ls -l $@ | awk '{ print "firmware: " $$5 " bytes, " \
+	   (8388608 - $$5) " spare under DEN_IMAGE_MAX_BYTES" }'
 
 # The helpers that must not appear in a firmware object: floating point of any
 # width and its conversions (§11.4), a divide and its modulo pairs (§1.2: this
@@ -262,4 +327,4 @@ firmware-size: $(FW_OBJS)
 firmware-clean:
 	rm -rf $(FW_BUILD)
 
--include $(shell find $(FW_BUILD)/obj -name '*.d' 2>/dev/null)
+-include $(shell find $(FW_BUILD)/obj $(FW_BUILD)/device -name '*.d' 2>/dev/null)

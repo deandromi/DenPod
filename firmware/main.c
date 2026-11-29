@@ -25,6 +25,12 @@ static den_app       s_app;
 static den_pmu       s_pmu;
 static den_backlight s_light;
 
+/* The ends of .bss, from firmware.ld. They are addresses, not objects: the
+ * script aligns both to the word the loop below stores, which is why the type
+ * here is a word pointer and the cast needs no alignment repair. */
+extern uint8_t _bss_start[];
+extern uint8_t _bss_end[];
+
 /* §5.5 owns how bright the screen is and no setting exists yet, so this is a
  * provisional value (§14.2): half of the register's 8-bit range, enough to see a
  * test pattern on a bench. The setting replaces it. */
@@ -73,5 +79,34 @@ void den_main(void)
         if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
             den_power_reset();
         }
+    }
+}
+
+/* §13.4's entry, written in C: the bootloader's branch to the image base lands
+ * here (firmware.ld's ENTRY and KEEP(*(.text.entry))). The stack, the MMU, the
+ * clock and the PMU are already set, so the only thing this does is what
+ * entry.S does in assembly for the bootloader — zero .bss — and hand over to
+ * den_main.
+ *
+ * The loop is word-wide because firmware.ld aligns _bss_start and _bss_end to
+ * four bytes. It is volatile so the compiler cannot replace it with a memset
+ * libcall: there is no libc in this image (-nostdlib), and a call it invented
+ * would be an undefined symbol at link time rather than a quiet byte loop. */
+void den_start(const void *boot_info)
+{
+    volatile uint32_t *word;
+
+    (void)boot_info; /* §10.5's hand-off: accepted, not read yet (§10.5 seam) */
+
+    for (word = (volatile uint32_t *)_bss_start;
+         word < (volatile uint32_t *)_bss_end; word++) {
+        *word = 0u;
+    }
+
+    den_main();
+
+    /* den_main is noreturn. If it ever returned, stopping is the only safe
+     * answer, exactly as entry.S says: a second attempt at boot is not. */
+    for (;;) {
     }
 }
