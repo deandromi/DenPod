@@ -20,7 +20,12 @@
 #include "den_lcd.h"
 #include "den_pattern.h"
 
-#define DEN_BRINGUP_MAX_FLUSH_STEPS 64u
+/* How many steps a flush may take. A full 320x240 frame is one chain of 19 DMA
+ * descriptors, and the channel is polled until it retires; the bound has to be
+ * at least the panel's own poll limit — DEN_LCD_POLL_LIMIT — rather than a
+ * small number that only survives a model which completes immediately. The 64
+ * that stood here timed out on a real channel and left the framebuffer wedged. */
+#define DEN_BRINGUP_MAX_FLUSH_STEPS 100000u
 
 typedef struct den_bringup
 {

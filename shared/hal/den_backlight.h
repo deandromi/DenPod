@@ -32,6 +32,14 @@
 #define DEN_PMU_REG_LEDCTL 0x2Au
 #define DEN_PMU_REG_DIMSTEP 0x2Bu
 
+/* PCF5063x LEDOUT (0x28) is six bits wide: 0x00 is dark and 0x3F is the
+ * brightest the driver gives. The register has no seventh bit — a value with
+ * one set is not "brighter", it is a value the chip does not have, and the
+ * strings it drives go dark instead. Donor ipod6g.h:250-252 names the field
+ * LEDOUT[5:0]. Anything above this is a bug in the caller, so it is refused
+ * rather than masked: masking would hide the same mistake a second time. */
+#define DEN_BACKLIGHT_LEVEL_MAX 0x3Fu
+
 #define DEN_BACKLIGHT_LEDCTL_VALUE 0x05u
 #define DEN_BACKLIGHT_DIMSTEP_VALUE 0x14u
 
@@ -48,7 +56,8 @@ typedef struct den_backlight
  * on; this one deliberately does not, because at init there is no picture yet
  * and a lit panel with no picture is the flash (§10.7).
  *
- * Returns DEN_ERR_ARGUMENT for a NULL, DEN_ERR_STATE for a PMU that was not
+ * Returns DEN_ERR_ARGUMENT for a NULL, a level above DEN_BACKLIGHT_LEVEL_MAX
+ * (the register is six bits wide), DEN_ERR_STATE for a PMU that was not
  * initialised, and whatever the bus returned. */
 den_err den_backlight_init(den_backlight *backlight, den_pmu *pmu, uint8_t level);
 
@@ -62,7 +71,9 @@ den_err den_backlight_on(den_backlight *backlight);
 den_err den_backlight_off(den_backlight *backlight);
 
 /* Change the level. Takes effect immediately when the light is on, and is
- * remembered when it is off. */
+ * remembered when it is off. A level above DEN_BACKLIGHT_LEVEL_MAX is
+ * DEN_ERR_ARGUMENT: the register is six bits and an eighth-bit value is a bug,
+ * not a brighter setting. */
 den_err den_backlight_level(den_backlight *backlight, uint8_t level);
 
 #endif /* DEN_BACKLIGHT_H_INCLUDED */

@@ -17,10 +17,21 @@ den_err den_bringup_flush(den_bringup *b)
         err = den_fb_flush_step(&b->fb, &done);
         if (err != DEN_OK)
         {
+            /* den_fb_flush_step clears `flushing` on every path it returns an
+             * error from, so the framebuffer is already usable again. */
             return err;
         }
     }
-    return (done != 0u) ? DEN_OK : DEN_ERR_TIMEOUT;
+    if (done == 0u)
+    {
+        /* Out of steps with a band still in flight. The error is the answer,
+         * but leaving `flushing` set would also refuse every later draw and
+         * every later flush, turning one slow frame into a framebuffer that
+         * never draws again (§12.16). */
+        b->fb.flushing = 0u;
+        return DEN_ERR_TIMEOUT;
+    }
+    return DEN_OK;
 }
 
 den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,

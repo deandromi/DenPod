@@ -82,6 +82,8 @@ typedef struct fp_model
     uint32_t dma_polls_setting;
     uint8_t dma_active;
     uint8_t dma_raw_tc;     /* DMACRAWINTTCSTS bit 0: the transfer retired */
+    uint8_t dma_last_tc_irq; /* DMACCxControl.I of the last descriptor: the
+                              * terminal count request was enabled for it */
 
     uint16_t gram[FP_H][FP_W];
     uint8_t row_written[FP_H];
@@ -214,6 +216,7 @@ void fp_reset(void)
     m.panel_type = 0u;
     m.dma_polls_setting = 1u;
     m.dma_raw_tc = 0u;
+    m.dma_last_tc_irq = 0u;
     m.st.powered = 1u;
     den_fake_clock_reset();
 
@@ -491,6 +494,10 @@ static void dma_run(void)
     uint32_t link = m.ch_link;
     uint32_t control = m.ch_control;
 
+    /* Until the chain's last descriptor is known, no terminal count request
+     * has been seen. */
+    m.dma_last_tc_irq = 0u;
+
     for (;;)
     {
         uint32_t count = control & CTRL_COUNT_MASK;
@@ -522,6 +529,11 @@ static void dma_run(void)
          * attribute, not a presence flag (donor pl080.h LNK2LLI). */
         if (link == 0u)
         {
+            /* The terminal count request is raised only for a descriptor whose
+             * I bit (control bit 31) is set, and it is the last one that ends
+             * the transfer. Without it the PL080 latches nothing in
+             * DMACRAWINTTCSTS, which is the whole reason the driver sets it. */
+            m.dma_last_tc_irq = ((control & (1u << 31)) != 0u) ? 1u : 0u;
             break;
         }
 
@@ -607,11 +619,16 @@ uint32_t fp_read(uint32_t addr)
                 if (m.dma_polls_left == 0u)
                 {
                     /* The transfer retires on this poll, and retiring is what
-                     * latches the terminal count: the driver reads the raw
+                     * latches the terminal count — but only if the chain's
+                     * last descriptor asked for it. The driver reads the raw
                      * status after ACTIVE drops, so the two have to change
-                     * together or a completed frame never completes. */
+                     * together, and a chain without the I bit leaves the raw
+                     * status clear exactly as the PL080 does. */
                     m.dma_active = 0u;
-                    m.dma_raw_tc = 1u;
+                    if (m.dma_last_tc_irq != 0u)
+                    {
+                        m.dma_raw_tc = 1u;
+                    }
                 }
                 else
                 {

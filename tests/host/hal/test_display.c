@@ -25,9 +25,10 @@ static den_bringup b;
 static den_pmu g_pmu;
 static den_backlight g_light;
 
-/* A level the tests can tell apart from its neighbours. Not a product setting:
- * §5.5 owns how bright the screen is, and this number exists only here. */
-#define TEST_LEVEL 0x80u
+/* A level the tests can tell apart from its neighbours — and, because LEDOUT is
+ * six bits, inside 0x00..0x3F. Not a product setting: §5.5 owns how bright the
+ * screen is, and this number exists only here. */
+#define TEST_LEVEL 0x20u
 
 static void fresh(uint16_t type, uint16_t cmd_width, uint8_t sleep_powers_off)
 {
@@ -151,14 +152,40 @@ static int case_first_frame(void)
             {
                 CHECK_EQ(b.lcd.lli[i].link,
                          (uint32_t)(size_t)&b.lcd.lli[i + 1u]);
+                /* Only the chain's last descriptor asks for a terminal
+                 * count: an intermediate one would ask per chunk for a
+                 * transfer that is not finished. */
+                CHECK_EQ(b.lcd.lli[i].control & (1u << 31), 0u);
             }
             else
             {
                 CHECK_EQ(b.lcd.lli[i].link, 0u);
+                /* And the last one must, or the PL080 raises no terminal
+                 * count, DMACRawIntTCSTS never latches, and the frame never
+                 * completes on hardware (PL080 DMACCxControl.I). */
+                CHECK_EQ(b.lcd.lli[i].control & (1u << 31), (1u << 31));
             }
         }
         CHECK_EQ(sum, DEN_FB_PIXELS);
     }
+    return 0;
+}
+
+/* --- a channel that is not instant is not a hung framebuffer ---------------- */
+
+static int case_a_slow_channel_still_completes(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    /* 200 polls per transfer, which is more than the 64-step flush budget that
+     * stood here, and closer to a real channel than the model's default of 1.
+     * The boot must still finish, and the framebuffer must not be left with a
+     * flush in flight: `flushing = 1` refuses every later draw and flush. */
+    fp_set_dma_polls(200u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+    CHECK_EQ(b.fb.flushing, 0u);
+    CHECK_EQ(fp_get()->dma_transfers, 1u);
+    CHECK_EQ(b.lcd.stat.llis, 19u);
+    CHECK_EQ(fp_get()->rows_covered, 240u);
     return 0;
 }
 
@@ -678,6 +705,7 @@ int main(void)
     static const struct den_test_case cases[] = {
         { "patterns", case_patterns },
         { "first frame", case_first_frame },
+        { "a slow channel still completes", case_a_slow_channel_still_completes },
         { "the controller clock is one gate", case_the_controller_clock_is_one_gate },
         { "light before picture", case_light_before_picture },
         { "measure redraw", case_measure_redraw },

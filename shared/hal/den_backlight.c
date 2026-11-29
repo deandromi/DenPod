@@ -12,6 +12,13 @@ den_err den_backlight_init(den_backlight *backlight, den_pmu *pmu, uint8_t level
     if ((backlight == NULL) || (pmu == NULL) || (pmu->initialised == 0u)) {
         return DEN_ERR_ARGUMENT;
     }
+    /* LEDOUT is six bits (0x00..0x3F), and the register is not a brightness
+     * that saturates at its top: a value above 0x3F is a caller bug, and the
+     * one this project has seen is 0x80 putting the strings out. Refuse it
+     * here so the mistake cannot reach the bus and read as dead hardware. */
+    if (level > (uint8_t)DEN_BACKLIGHT_LEVEL_MAX) {
+        return DEN_ERR_ARGUMENT;
+    }
 
     backlight->pmu = pmu;
     backlight->level = level;
@@ -81,6 +88,9 @@ den_err den_backlight_level(den_backlight *backlight, uint8_t level)
 
     if ((backlight == NULL) || (backlight->initialised == 0u)) {
         return DEN_ERR_STATE;
+    }
+    if (level > (uint8_t)DEN_BACKLIGHT_LEVEL_MAX) {
+        return DEN_ERR_ARGUMENT;
     }
 
     err = den_pmu_write(backlight->pmu, DEN_PMU_REG_BRIGHTNESS, level);

@@ -10,7 +10,8 @@
  *   - the window cursor, so a dirty-row band lands on the rows it names;
  *   - the PL080 descriptor walk, so descriptor counts are the driver's own,
  *     and its raw terminal-count status, so a frame completes when the
- *     channel has retired and not one poll earlier;
+ *     channel has retired and not one poll earlier — and, like the chip,
+ *     only when the last descriptor set DMACCxControl.I;
  *   - the panel's sleep and power-off behaviour, including the loss of GRAM
  *     when the sleep sequence cuts the supply;
  *   - the backlight, because what a person sees is the glass **and** its light:

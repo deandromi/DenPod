@@ -567,5 +567,8 @@ const den_lcd_panel *den_board_6g_panel(void)
     (void)den_clock_enable(DEN_CLOCK_GATE_GPIO);
     index = (den_hw_read32(DEN_PDAT6) & DEN_PDAT6_PANEL_MASK) >> 4;
 
-    return &panels[index];
+    /* The mask above is two bits, so the index is already 0..3. The `& 3u` is
+     * the array's bound written next to the array: a strap read that changes
+     * shape must not be able to index `panels` out of its four entries. */
+    return &panels[index & 3u];
 }

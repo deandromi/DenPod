@@ -56,12 +56,24 @@
 
 #define DEN_DMA_CFG_DESTPERI_LCD_WR (3u << 6)   /* DMAC0 peripheral 3 */
 #define DEN_DMA_CFG_FLOW_MEM_TO_PERI (1u << 11)
+/* DMACCxCONFIG IE (bit 14) and ITC (bit 15): a terminal count is signalled as
+ * an interrupt request. Donor pl080.c:264 spells the pair `(3u << 14)`. The
+ * driver polls rather than takes the interrupt, but the request has to be
+ * enabled for the controller to raise it at all. */
+#define DEN_DMA_CFG_IE_ITC (3u << 14)
 #define DEN_DMA_CFG_ENABLE (DEN_DMA_CFG_DESTPERI_LCD_WR \
-                            | DEN_DMA_CFG_FLOW_MEM_TO_PERI | DEN_DMA_CONFIG_E)
+                            | DEN_DMA_CFG_FLOW_MEM_TO_PERI | DEN_DMA_CFG_IE_ITC \
+                            | DEN_DMA_CONFIG_E)
 #define DEN_DMA_CH_ACTIVE 0x00020000u           /* DMACCxCONFIG.A */
 
 /* Control word: 16-bit transfers both ways, source increments, destination
- * fixed, no interrupt — completion is polled from the yield loop (§12.12). */
+ * fixed. Bit 31 is DMACCxControl.I, the terminal-count interrupt enable, and
+ * the PL080 raises no terminal-count request for a descriptor that clears it
+ * — DMACRawIntTCSTS then never latches and the poll below waits for ever
+ * (PL080 TRM; donor pl080.c:404). It is set on the last descriptor of the
+ * chain and nowhere else; completion is still polled from the yield loop
+ * (§12.12). */
+#define DEN_DMA_CTRL_TC_ENABLE (1u << 31)
 #define DEN_DMA_CTRL_WIDTH_16 (1u << 21) | (1u << 18)
 #define DEN_DMA_CTRL_SRC_INC (1u << 26)
 #define DEN_DMA_CTRL_PROT (7u << 28)
@@ -580,9 +592,23 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
                                      * smaller arena than a full frame needs */
     }
 
+    /* The chain's last descriptor is the one that asks for a terminal count.
+     * Setting it on an intermediate descriptor would ask once per chunk for a
+     * transfer that is not finished, which is noise the poll would have to
+     * ignore; setting it nowhere is a frame that never completes. */
+    lcd->lli[used - 1u].control |= DEN_DMA_CTRL_TC_ENABLE;
+
     /* The controller reads the descriptors from DRAM too. */
     den_hw_clean_dcache(lcd->lli, used * (uint32_t)sizeof(den_dma_lli));
     lcd->stat.cache_lines += ((used * (uint32_t)sizeof(den_dma_lli)) + 31u) / 32u;
+
+    /* Both status words are write-one-to-clear and neither is cleared by a
+     * channel disable, so whatever the previous push left latched is still
+     * there. A stale terminal count would let the first poll of this push see
+     * the last push's completion and hand the source buffer back while the
+     * DMA is reading it. */
+    den_hw_write32(DEN_DMA_INTTCCLR, 1u);
+    den_hw_write32(DEN_DMA_INTERRCLR, 1u);
 
     /* Program the channel from descriptor 0 and enable it. */
     den_hw_write32(DEN_DMA_CONFIG, DEN_DMA_CONFIG_E);
@@ -637,7 +663,9 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
      * count is latched. The ACTIVE bit alone drops a cycle before the
      * controller has finished with the last word (donor pl080.h: separate
      * DMACINTTCSTS and DMACRAWINTTCSTS), so a push that stopped at ACTIVE
-     * would clear the source range under a transfer that is still reading. */
+     * would clear the source range under a transfer that is still reading.
+     * The raw bit is only ever set because push_start put the I bit on the
+     * last descriptor; on hardware without it this read is zero for ever. */
     if (((cfg & DEN_DMA_CH_ACTIVE) != 0u)
         || ((den_hw_read32(DEN_DMA_RAWINTTCSTS) & 1u) == 0u))
     {

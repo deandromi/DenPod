@@ -27,8 +27,8 @@ static den_backlight g_light;
 
 /* A brightness for the tests. Not a product decision: §5.5 owns how bright the
  * screen is, and this number only has to be distinguishable from its
- * neighbours. */
-#define TEST_LEVEL 0x80u
+ * neighbours — and, since LEDOUT is six bits, inside 0x00..0x3F. */
+#define TEST_LEVEL 0x20u
 
 static void fresh(void)
 {
@@ -234,9 +234,9 @@ static int case_light_switches(void)
     CHECK_EQ(g_light.on, 0u);
     CHECK_EQ(g_light.edges, 2u);
 
-    CHECK_EQ(den_backlight_level(&g_light, 0x40u), DEN_OK);
-    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x40u);
-    CHECK_EQ(g_light.level, 0x40u);
+    CHECK_EQ(den_backlight_level(&g_light, 0x30u), DEN_OK);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x30u);
+    CHECK_EQ(g_light.level, 0x30u);
     return 0;
 }
 
@@ -257,6 +257,22 @@ static int case_light_guards(void)
     CHECK_EQ(den_backlight_on(&cold), DEN_ERR_STATE);
     CHECK_EQ(den_backlight_off(&cold), DEN_ERR_STATE);
     CHECK_EQ(den_backlight_level(&cold, 1u), DEN_ERR_STATE);
+
+    /* LEDOUT (0x28) is six bits: 0x00..0x3F, donor ipod6g.h:250-252. A value
+     * above it is not a brighter light, it is a register value the chip does
+     * not have — and 0x80 is what once put the strings out. Refused at init
+     * and refused at the level setter, so neither can reach the bus. */
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    CHECK_EQ(den_backlight_init(&g_light, &g_pmu, 0x40u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_backlight_init(&g_light, &g_pmu, 0x80u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_backlight_init(&g_light, &g_pmu,
+                                (uint8_t)DEN_BACKLIGHT_LEVEL_MAX), DEN_OK);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS),
+             (uint8_t)DEN_BACKLIGHT_LEVEL_MAX);
+    CHECK_EQ(den_backlight_level(&g_light, 0x40u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_backlight_level(&g_light, 0x80u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS),
+             (uint8_t)DEN_BACKLIGHT_LEVEL_MAX);  /* a refusal writes nothing */
     return 0;
 }
 
