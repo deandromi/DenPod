@@ -178,6 +178,45 @@ static int test_identify_ignores_an_invalid_word_106(void)
 }
 
 /*
+ * A report that declares a non-512-byte logical sector and then gives zero
+ * words for it is malformed, not a 512-byte drive. Keeping 512 — the old
+ * behaviour — invented the one number §9.8's arithmetic rests on, and the
+ * drive would have been read as eight 512-byte sectors of a 4Kn one. Zero is
+ * recorded instead, and every transfer gate refuses it before a register is
+ * touched.
+ */
+static int test_identify_refuses_a_declared_zero_sector(void)
+{
+    struct den_ata_request request;
+
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 106u, 0x5000u);
+    den_fake_ata_set_word(&fake, 117u, 0u);
+    den_fake_ata_set_word(&fake, 118u, 0u);
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.sector_bytes, 0);
+    fake.accesses = 0;
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
+    CHECK(den_ata_begin(&request, &ata, &ident, 0ull, 1u, buffer) ==
+          DEN_ATA_UNSUPPORTED);
+    CHECK(den_ata_begin_flush(&request, &ata, &ident) == DEN_ATA_UNSUPPORTED);
+    CHECK_U64(fake.accesses, 0);
+
+    /* The same hole from the other side: words 117/118 hold 2^31, whose twice
+     * is zero in 32 bits. A truncated count is a refusal too, not 512. */
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 106u, 0x5000u);
+    den_fake_ata_set_word(&fake, 117u, 0u);
+    den_fake_ata_set_word(&fake, 118u, 0x8000u);
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.sector_bytes, 0);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
+    return 0;
+}
+
+/*
  * Word 83 bit 10 alone marks the 48-bit feature: some drives leave word 86
  * bit 10 (the enabled bit) clear while the 48-bit commands answer. The old
  * pair test made such a drive 28-bit and everything past 2 TiB unaddressable.
@@ -191,6 +230,72 @@ static int test_lba48_needs_only_word_83(void)
     CHECK_U64(ident.lba48, 1);
     CHECK_U64(ident.sectors, DEN_BLOCK_4TB_SECTORS);
     CHECK(den_ata_read(&ata, &ident, 0x100000000ull, 1u, buffer) == DEN_ATA_OK);
+    return 0;
+}
+
+/*
+ * Word 83 bit 13 is FLUSH CACHE EXT, beside bit 10's 48-bit addressing; the
+ * fake's 48-bit drive reports both. A drive that reports only bit 10 is still
+ * 48-bit and still LBA48-addressed, and the 28-bit drive has neither bit.
+ */
+static int test_identify_reads_the_flush_ext_bit(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 1);
+    CHECK_U64(ident.flush_ext, 1);
+
+    den_fake_ata_set_word(&fake, 83u, 0x0400u);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 1);
+    CHECK_U64(ident.flush_ext, 0);
+
+    setup();
+    den_fake_ata_set_28bit_drive(&fake, 1000ull);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 0);
+    CHECK_U64(ident.flush_ext, 0);
+    return 0;
+}
+
+/*
+ * The pre-command BSY gate reads the command/status register (CSD) and
+ * settles, as the donor's ata_wait_for_not_bsy does (storage_ata-6g.c:106-
+ * 118); every other wait reads the alternate status register (DAD), which has
+ * no side effect. The fake answers both with the same bits — as a drive does
+ * — so only the count can tell the two apart, and the count is the point:
+ * they are not interchangeable on the 6G's controller.
+ */
+static int test_identify_gates_on_csd_and_polls_dad(void)
+{
+    drive_4tb();
+    fake.status_reads = 0u;
+    fake.alt_status_reads = 0u;
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    /* One !BSY check before the command register write. */
+    CHECK_U64(fake.status_reads, 1);
+    /* The floating-bus check, the signature gate, the data gate, the end. */
+    CHECK_U64(fake.alt_status_reads, 4);
+    return 0;
+}
+
+/*
+ * A transfer never reads CSD: begin's readiness gate, the start gate, the
+ * sector and the end gate all read DAD (storage_ata-6g.c:117-146). A command
+ * register read there would acknowledge an interrupt that belongs to the
+ * command in flight.
+ */
+static int test_transfer_polls_dad_only(void)
+{
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    fake.status_reads = 0u;
+    fake.alt_status_reads = 0u;
+
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.status_reads, 0);
+    CHECK_U64(fake.alt_status_reads, 4);
     return 0;
 }
 
@@ -719,7 +824,79 @@ static int test_flush_asks_the_drive(void)
     } while (status == DEN_ATA_BUSY);
     CHECK(status == DEN_ATA_OK);
     CHECK_U64(fake.flushes, 1);
+    CHECK_U64(fake.last_command, 0xeau);
     CHECK_U64(request.phase, 4u);
+    return 0;
+}
+
+/*
+ * A flush names no sector: the device/head register is written zero, not the
+ * 0x40 a 48-bit read leaves there (DVR=0, storage_ata-6g.c:1107).
+ */
+static int test_flush_zeroes_the_device_register(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_read(&ata, &ident, 0x100000000ull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.regs[DEN_ATA_REG_LBA3] & 0x40u, 0x40u);
+
+    CHECK(den_ata_begin_flush(&request, &ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(fake.regs[DEN_ATA_REG_LBA3], 0);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    return 0;
+}
+
+/*
+ * FLUSH CACHE EXT is for a drive that reports it. The same 48-bit drive with
+ * word 83 bit 13 clear gets 0xE7, which flushes the same cache; a drive that
+ * never implemented 0xEA answers it with ERR.
+ */
+static int test_flush_uses_e7_without_flush_ext(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 83u, 0x0400u);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 1);
+    CHECK_U64(ident.flush_ext, 0);
+    fake.flushes = 0u;
+
+    CHECK(den_ata_begin_flush(&request, &ata, &ident) == DEN_ATA_OK);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK_U64(fake.flushes, 1);
+    CHECK_U64(fake.last_command, 0xe7u);
+    return 0;
+}
+
+static int test_flush_uses_e7_on_a_28_bit_drive(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    setup();
+    den_fake_ata_set_28bit_drive(&fake, 1000ull);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 0);
+    fake.flushes = 0u;
+
+    CHECK(den_ata_begin_flush(&request, &ata, &ident) == DEN_ATA_OK);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK_U64(fake.flushes, 1);
+    CHECK_U64(fake.last_command, 0xe7u);
     return 0;
 }
 
@@ -741,7 +918,13 @@ int main(void)
           test_identify_refuses_a_non_512_byte_sector },
         { "identify: an invalid word 106 is ignored",
           test_identify_ignores_an_invalid_word_106 },
+        { "identify: a declared zero sector is refused",
+          test_identify_refuses_a_declared_zero_sector },
         { "identify: lba48 needs only word 83", test_lba48_needs_only_word_83 },
+        { "identify: word 83 bit 13 is flush ext",
+          test_identify_reads_the_flush_ext_bit },
+        { "identify: the pre-command gate reads CSD, the polls DAD",
+          test_identify_gates_on_csd_and_polls_dad },
         { "identify: parameters", test_identify_param },
         { "read: first sectors", test_read_first_sectors },
         { "read: above 2 TiB", test_read_above_two_tib },
@@ -769,12 +952,19 @@ int main(void)
           test_the_end_gate_wants_ready_again },
         { "transfer: the shutdown after the last sector is waited",
           test_the_shutdown_after_the_last_sector_is_waited },
+        { "transfer: polls DAD only", test_transfer_polls_dad_only },
         { "write: the bytes move the other way",
           test_write_moves_the_bytes_the_other_way },
         { "write: outside the drive touches nothing",
           test_write_refuses_outside_the_drive },
         { "write: deadline and drive error", test_write_deadline_and_error },
         { "flush: the drive is asked", test_flush_asks_the_drive },
+        { "flush: the device register is zero",
+          test_flush_zeroes_the_device_register },
+        { "flush: 0xE7 when word 83 bit 13 is clear",
+          test_flush_uses_e7_without_flush_ext },
+        { "flush: 0xE7 on a 28-bit drive",
+          test_flush_uses_e7_on_a_28_bit_drive },
     };
     return storage_run("ata", cases, (int)(sizeof(cases) / sizeof(cases[0])));
 }

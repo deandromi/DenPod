@@ -44,6 +44,16 @@ struct den_fake_ata {
     uint32_t writes;        /* bytes the host has written to DATA */
     uint32_t flushes;       /* FLUSH CACHE commands the drive received */
 
+    /*
+     * Which status register the host read. Both answer the same bits, as they
+     * do on a drive, but they are not interchangeable on the device: a CSD
+     * read acknowledges the interrupt and a DAD read does not. Only a count
+     * can tell a pre-command gate on CSD from a poll on DAD, so the fake
+     * keeps one.
+     */
+    uint32_t status_reads;     /* reads of the command/status register */
+    uint32_t alt_status_reads; /* reads of the alternate status register */
+
     uint8_t phase;          /* 0 idle, 1 identify, 2 read, 3 write */
     uint32_t remaining;     /* bytes left in the current transfer */
     uint32_t offset;        /* bytes already moved out of the current sector */

@@ -75,12 +75,13 @@ static void den_ata_settle(const struct den_ata *ata)
 }
 
 /*
- * The alternate status register, not the command/status one: the donor polls
- * ATA_PIO_DAD for every RDY/DRQ/ERR wait (ata_wait_for_rdy,
- * ata_wait_for_start_of_transfer and the end-of-transfer gate in
- * storage_ata-6g.c:117-146), reading it has no side effect, and it is the
- * register a drive answers at any point in a PIO transfer. The command
- * register stays the write side of a command byte.
+ * The alternate status register, not the command/status one: every RDY/DRQ/ERR
+ * wait polls ATA_PIO_DAD (ata_wait_for_rdy, ata_wait_for_start_of_transfer and
+ * the end-of-transfer gate in storage_ata-6g.c:117-146), reading it has no
+ * side effect, and it is the register a drive answers at any point in a PIO
+ * transfer. The command register stays the write side of a command byte. The
+ * one exception is the pre-command BSY gate below, which the donor reads from
+ * the command/status register instead (storage_ata-6g.c:106-118).
  */
 static uint8_t den_ata_status_now(const struct den_ata *ata)
 {
@@ -105,12 +106,23 @@ static uint8_t den_ata_expired(const struct den_ata *ata, uint32_t start)
  * command that just finished and the command register clears them, so the
  * error belongs to the request's poll and not to the gate before it. §10.9
  * bounds the loop.
+ *
+ * The command/status register (CSD), not the alternate one (DAD): this is the
+ * gate before a command-register write, and the donor's ata_wait_for_not_bsy
+ * reads ATA_CSD and settles after it (storage_ata-6g.c:106-118). On the 6G's
+ * controller the CSD read is also the one that acknowledges the drive's
+ * interrupt, which is the state the following command write expects; every
+ * other wait here stays on DAD, exactly because those polls must not
+ * acknowledge anything.
  */
 static den_ata_status den_ata_wait_not_bsy(const struct den_ata *ata,
                                            uint32_t start)
 {
     for (;;) {
-        if ((den_ata_status_now(ata) & DEN_ATA_STATUS_BSY) == 0u)
+        uint8_t status = den_ata_in(ata, DEN_ATA_REG_STATUS);
+
+        den_ata_settle(ata);
+        if ((status & DEN_ATA_STATUS_BSY) == 0u)
             return DEN_ATA_OK;
         if (den_ata_expired(ata, start) != 0u)
             return DEN_ATA_TIMEOUT;
@@ -268,13 +280,15 @@ static void den_ata_parse_identify(const uint8_t *data,
     den_lba_t lba28_sectors;
 
     /*
-     * Word 83 bit 10 is the 48-bit feature. It is read alone: some drives
-     * leave word 86 bit 10 (the enabled bit) clear while the 48-bit commands
-     * answer, and the donor (storage_ata-6g.c) asks word 83 only. The count is
-     * still checked below, so a drive that claims the feature with no 48-bit
-     * count falls back to its 28-bit one.
+     * Word 83 bit 10 is the 48-bit feature; bit 13 is FLUSH CACHE EXT, which
+     * is a command of its own and not implied by the addressing. It is read
+     * alone: some drives leave word 86 bit 10 (the enabled bit) clear while
+     * the 48-bit commands answer, and the donor (storage_ata-6g.c) asks word
+     * 83 only. The count is still checked below, so a drive that claims the
+     * feature with no 48-bit count falls back to its 28-bit one.
      */
     out->lba48 = (uint8_t)((word_83 & 0x0400u) != 0u ? 1u : 0u);
+    out->flush_ext = (uint8_t)((word_83 & 0x2000u) != 0u ? 1u : 0u);
     out->removable =
         (uint8_t)((den_ata_word(data, 0u) & 0x0080u) != 0u ? 1u : 0u);
 
@@ -288,6 +302,14 @@ static void den_ata_parse_identify(const uint8_t *data,
      * and was refused as 4Kn, and a real 4Kn report became 4096 bytes and was
      * recorded as a size no drive has. Recorded as it is, so den_ata_read can
      * refuse it rather than read a 4Kn drive as eight 512-byte sectors.
+     *
+     * A report that says "not 512" and then gives zero words is malformed: a
+     * truncated IDENTIFY, or a drive that set bit 12 and never filled
+     * 117/118. Keeping 512 there was the driver inventing the one number
+     * §9.8's arithmetic rests on, and the drive would have been read as eight
+     * 512-byte sectors of a 4Kn one. Zero is recorded instead, which is not a
+     * size: den_ata_transfer_ready() and den_disk refuse anything but 512
+     * with DEN_ATA_UNSUPPORTED.
      */
     out->sector_bytes = 512u;
     if ((logical & 0xD000u) == 0x5000u) {
@@ -295,7 +317,9 @@ static void den_ata_parse_identify(const uint8_t *data,
                          ((uint32_t)den_ata_word(data, 118u) << 16);
         uint32_t bytes = words * 2u;
 
-        if (bytes != 0u && bytes != 512u)
+        if (bytes == 0u)
+            out->sector_bytes = 0u;
+        else if (bytes != 512u)
             out->sector_bytes = (uint16_t)(bytes > 0xffffu ? 0xffffu : bytes);
     }
 
@@ -573,9 +597,25 @@ den_ata_status den_ata_begin_flush(struct den_ata_request *request,
         return status;
     }
 
+    /*
+     * A flush names no sector, so the device/head register is written zero
+     * before the opcode (DVR=0, storage_ata-6g.c:1107). Without it the drive
+     * inherits the device bits of the command before it — the 0x40 that a
+     * 48-bit read leaves there, or a master/slave bit from an earlier setup.
+     */
+    den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
+    den_ata_settle(ata);
+
+    /*
+     * FLUSH CACHE EXT is a 48-bit command that a 48-bit drive need not
+     * implement: word 83 bit 13 is the capability, and some drives answer
+     * 0xEA with ERR. The donor issues 0xEA only when the drive reports both
+     * (storage_ata-6g.c:1094-1099); otherwise 0xE7 flushes the same cache.
+     */
     den_ata_out(ata, DEN_ATA_REG_STATUS,
-                ident->lba48 != 0u ? DEN_ATA_COMMAND_FLUSH_LBA48
-                                   : DEN_ATA_COMMAND_FLUSH);
+                ident->lba48 != 0u && ident->flush_ext != 0u
+                    ? DEN_ATA_COMMAND_FLUSH_LBA48
+                    : DEN_ATA_COMMAND_FLUSH);
     den_ata_settle(ata);
     return DEN_ATA_OK;
 }

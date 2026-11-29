@@ -65,7 +65,11 @@ void den_fake_ata_set_drive(struct den_fake_ata *fake, const char *model,
     fake_put_word(fake->identify, 60u, (uint16_t)(low & 0xffffu));
     fake_put_word(fake->identify, 61u, (uint16_t)(low >> 16));
     if (lba48 != 0u) {
-        fake_put_word(fake->identify, 83u, 0x0400u);
+        /* Word 83 bit 10 is 48-bit addressing and bit 13 is FLUSH CACHE EXT;
+         * a 48-bit drive that implements both is the ordinary case this fake
+         * models. A test that wants a 48-bit drive without the extended
+         * flush clears bit 13 with den_fake_ata_set_word(). */
+        fake_put_word(fake->identify, 83u, 0x2400u);
         fake_put_word(fake->identify, 86u, 0x0400u);
         fake_put_word(fake->identify, 100u, (uint16_t)(low & 0xffffu));
         fake_put_word(fake->identify, 101u, (uint16_t)(low >> 16));
@@ -206,6 +210,10 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
     }
     case DEN_ATA_REG_STATUS:
     case DEN_ATA_REG_ALT_STATUS:
+        if (reg == DEN_ATA_REG_STATUS)
+            ++fake->status_reads;
+        else
+            ++fake->alt_status_reads;
         if (fake->busy_stuck != 0u)
             return FAKE_BSY;
         if (fake->start_busy != 0u) {

@@ -69,8 +69,9 @@ struct den_ata {
 /* What IDENTIFY DEVICE told us. Strings are trimmed and NUL-terminated. */
 struct den_ata_ident {
     den_lba_t sectors;      /* addressable sectors, 48-bit when lba48 */
-    uint16_t sector_bytes;  /* 512; anything else is refused by den_ata_read */
-    uint8_t lba48;
+    uint16_t sector_bytes;  /* 512; anything else — including 0 — is refused */
+    uint8_t lba48;          /* word 83 bit 10: 48-bit addressing */
+    uint8_t flush_ext;      /* word 83 bit 13: FLUSH CACHE EXT is a command */
     uint8_t removable;
     char model[41];
     char serial[21];
@@ -130,12 +131,19 @@ den_ata_status den_ata_begin_write(struct den_ata_request *request,
                                    const void *buffer);
 
 /*
- * FLUSH CACHE (0xE7), or FLUSH CACHE EXT (0xEA) on an LBA48 drive: the drive's
- * own write cache is on the medium when this finishes. The state log's
- * `flush` is this and not a no-op (§9.5's torn tail is about the log; a lost
- * cache is about the record). The same readiness gate as den_ata_begin
- * applies: a drive that is not ready before the limit expires is
- * DEN_ATA_TIMEOUT and no command is written.
+ * FLUSH CACHE (0xE7), or FLUSH CACHE EXT (0xEA) when the drive reports both
+ * 48-bit addressing (word 83 bit 10) and the extended flush command (word 83
+ * bit 13) — the donor's pair in storage_ata-6g.c:1094-1099. A 48-bit drive
+ * that lacks bit 13 gets 0xE7: the two opcodes flush the same cache, and a
+ * drive that never implemented 0xEA answers it with ERR, so the capability
+ * and not the address width picks the opcode. The device/head register is
+ * written zero first (DVR=0, storage_ata-6g.c:1107), so a flush does not
+ * inherit the device bits of the command before it. The drive's own write
+ * cache is on the medium when this finishes. The state log's `flush` is this
+ * and not a no-op (§9.5's torn tail is about the log; a lost cache is about
+ * the record). The same readiness gate as den_ata_begin applies: a drive that
+ * is not ready before the limit expires is DEN_ATA_TIMEOUT and no command is
+ * written.
  */
 den_ata_status den_ata_begin_flush(struct den_ata_request *request,
                                    const struct den_ata *ata,
