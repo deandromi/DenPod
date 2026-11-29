@@ -86,6 +86,23 @@ den_err den_boot_splash_show(den_boot_splash *splash);
  * is already on; the rest of the screen is not redrawn. */
 den_err den_boot_splash_error(den_boot_splash *splash);
 
+/* The grid above the mark: eight rows of two bytes, MSB first, drawn as two
+ * groups of eight 8x8 pips — the row's first byte at x=68, the second at x=167,
+ * both on an 11 px pitch — at the eight y values the step-4 refusal's design
+ * gives. Lit pips are the error blue, unlit ones the hairline grey, so a dark
+ * cell and a bright one read the same in any light.
+ *
+ * It is the step-4 report's own bytes (den_boot_diag_report.rows): sixteen bytes
+ * of sector content that no band of eight bits can carry, for the case where the
+ * band says "the record is not where I looked" and this says what is there.
+ *
+ * Legal after den_boot_splash_show() for the same reason as the error mark. The
+ * mark's own window (y=96..143) and the three bands are untouched; the grid ends
+ * at y=88. Returns DEN_ERR_STATE for a NULL or a picture that has not been
+ * shown, or whatever a window or transfer returned. */
+den_err den_boot_splash_grid(den_boot_splash *splash,
+                             const uint8_t rows[8][2]);
+
 /* The refusal code, below the mark: three bands of 16x16 pips that say which
  * boot step refused, what it returned and what the decision saw, so a
  * photograph of a stuck device is a record instead of a guess (§14.7).

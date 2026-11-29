@@ -11,6 +11,14 @@
  * The host suite calls `den_boot_disk_bind()` with a port it can answer, which
  * is the same code path the image runs after power-up — the difference is one
  * function that only a device can execute.
+ *
+ * The controller's 16-bit PIO port is *not* behind that guard. It is the same
+ * machine on a device and in a suite because the registers are behind
+ * `den_boot_mmio`, two functions the image points at `den_hw_read32` and
+ * `den_hw_write32` and a suite points at a model of the `ATA_PIO_*` file. That
+ * is the READY handshake, the ARM/DATA latch and the byte-splitting of a word:
+ * exactly the half of this module §14.5 calls `tested`, with the power sequence
+ * and the addresses left as the half only a device can `run`.
  */
 #ifndef DEN_BOOT_DISK_H
 #define DEN_BOOT_DISK_H
@@ -20,6 +28,17 @@
 #include "den_ata.h"
 #include "den_err.h"
 #include "den_sector_io.h"
+
+/* The controller's register file as two functions and a context. `read32` is one
+ * load, `write32` one store, and every `ATA_PIO_*` access in this module goes
+ * through them — including the CBR "delay" reads, which on this controller are
+ * bus accesses the handshake must arm. */
+typedef struct den_boot_mmio
+{
+    uint32_t (*read32)(void *context, uint32_t address);
+    void (*write32)(void *context, uint32_t address, uint32_t value);
+    void *context;
+} den_boot_mmio;
 
 typedef struct den_boot_disk
 {
@@ -39,6 +58,12 @@ typedef struct den_boot_disk
      * READY register, so the adapter checks this after each call and refuses
      * with a timeout instead of handing up a word the controller never armed. */
     uint8_t port_timeout;
+
+    /* Where the controller's registers are. `den_boot_disk_open()` binds it to
+     * den_hw_read32/den_hw_write32 before the first access; a host suite binds
+     * its own model and drives the same port functions. `bind()` leaves it
+     * alone, because the image's port is bound before the bind. */
+    den_boot_mmio mmio;
 } den_boot_disk;
 
 /* Bind an ATA port and identify the drive. Used by the image after power-up and
@@ -57,6 +82,20 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
 den_err den_boot_disk_open(den_boot_disk *disk, den_ata_clock clock,
                            void *clock_context);
 #endif
+
+/* The controller's PIO port, as `struct den_ata_port`: one 16-bit data register
+ * the protocol reads and writes a byte at a time, and the task file behind the
+ * same handshake. A caller supplies `den_boot_disk` as the port context.
+ *
+ * These are public because they are the code the host suite drives over its own
+ * register file (§14.5): the byte split, the handshake and the timeout flag are
+ * the same instructions on both sides of the mmio seam. */
+uint8_t den_boot_disk_in8(void *context, enum den_ata_reg reg);
+void den_boot_disk_out8(void *context, enum den_ata_reg reg, uint8_t value);
+
+/* The donor's 400 ns "settle": a CBR read of the device-control register, which
+ * is a bus access on this controller rather than a delay loop. */
+void den_boot_disk_settle(void *context);
 
 /* The board's CE-ATA strap, 1 when the drive is a CE-ATA part and 0 when it is
  * an ATA drive: PDAT(11) bit 1, as the donor reads it (`storage_ata-6g.c:1207`).

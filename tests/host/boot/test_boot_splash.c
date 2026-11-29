@@ -53,6 +53,24 @@ static uint16_t diag_pip(uint32_t k)
                     (uint16_t)(208u + (CODE_PIP / 2u)));
 }
 
+/* The step-4 grid above the mark (den_boot_splash.c): 8x8 pips on an 11 px
+ * pitch, the row's first byte at x=68 and its second at x=167, on the design's
+ * y table. The fifth row is one pixel lower than a straight pitch. */
+#define GRID_PIP 8u
+#define GRID_PITCH 11u
+#define GRID_LEFT 68u
+#define GRID_RIGHT 167u
+
+static const uint8_t grid_y[8] = { 2u, 13u, 24u, 35u, 47u, 58u, 69u, 80u };
+
+static uint16_t grid_pip(uint32_t group, uint32_t row, uint32_t bit)
+{
+    uint32_t x = ((group == 0u) ? GRID_LEFT : GRID_RIGHT) + (bit * GRID_PITCH);
+
+    return fp_pixel((uint16_t)(x + (GRID_PIP / 2u)),
+                    (uint16_t)(grid_y[row] + (GRID_PIP / 2u)));
+}
+
 /* A 320x240 panel at 8-bit commands: the model's default type, and the one the
  * board reports when its straps are low. */
 #define PANEL_X ((FP_W - DEN_BOOT_SPLASH_LOGO_W) / 2u)
@@ -293,12 +311,86 @@ static int case_code_pips(void)
     return 0;
 }
 
+static int case_grid(void)
+{
+    static const uint8_t rows[8][2] = {
+        { 0x12u, 0x34u }, { 0x56u, 0x78u }, { 0x9au, 0xbcu }, { 0xdeu, 0xf0u },
+        { 0x00u, 0xffu }, { 0xffu, 0x00u }, { 0xaau, 0x55u }, { 0x80u, 0x01u }
+    };
+    static const uint8_t zero[8][2] = { { 0u } };
+
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+
+    /* Nothing to draw a grid on before a picture exists, and a NULL is a state. */
+    CHECK_EQ(den_boot_splash_grid(&splash, rows), DEN_ERR_STATE);
+
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_error(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_grid(&splash, rows), DEN_OK);
+
+    /* Row 0's first byte is 0x12 = 0,0,0,1,0,0,1,0 over bits 7..0, so the fourth
+     * and seventh pips of the left group are lit. */
+    CHECK_EQ(grid_pip(0u, 0u, 0u), HAIR);
+    CHECK_EQ(grid_pip(0u, 0u, 3u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(0u, 0u, 6u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(0u, 0u, 7u), HAIR);
+    /* The second byte is its own group of eight, at x=167: 0x34 lights bits 5
+     * and 4. */
+    CHECK_EQ(grid_pip(1u, 0u, 0u), HAIR);
+    CHECK_EQ(grid_pip(1u, 0u, 2u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(1u, 0u, 3u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(1u, 0u, 4u), HAIR);
+
+    /* A pip is 8 px on an 11 px pitch: three white columns between two, and two
+     * white rows. */
+    CHECK_EQ(fp_pixel(76u, 3u), WHITE);
+    CHECK_EQ(fp_pixel(68u, 10u), WHITE);
+    CHECK_EQ(fp_pixel(79u, 3u), HAIR);
+    /* The fifth row's y is the design's 47, not the 46 a straight pitch gives. */
+    CHECK_EQ(fp_pixel(68u, 46u), WHITE);
+    CHECK_EQ(fp_pixel(68u, 47u), HAIR);
+    CHECK_EQ(fp_pixel(68u, 55u), WHITE);
+
+    /* Rows 4..7: the all-0xff row and the two sentinel-bit rows. */
+    CHECK_EQ(grid_pip(1u, 4u, 7u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(0u, 5u, 7u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(1u, 5u, 7u), HAIR);
+    CHECK_EQ(grid_pip(0u, 7u, 0u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(1u, 7u, 7u), ERROR_BLUE);
+    /* The right group's last pip ends at x=251, so the panel beyond it is white. */
+    CHECK_EQ(fp_pixel(252u, 47u), WHITE);
+
+    /* The mark and the three bands are separate windows: the grid does not
+     * touch them, and a code drawn after it does not touch the grid. */
+    CHECK_EQ(den_boot_splash_code(&splash, 4u, 0x03u, 0u, 0x41u), DEN_OK);
+    CHECK_EQ(mark(12u, 5u), ERROR_BLUE);
+    CHECK_EQ(step_pip(3u), ERROR_BLUE);
+    CHECK_EQ(diag_pip(0u), HAIR);           /* 0x41 = 0,1,0,0,0,0,0,1 */
+    CHECK_EQ(diag_pip(1u), ERROR_BLUE);
+    CHECK_EQ(diag_pip(7u), ERROR_BLUE);
+    CHECK_EQ(grid_pip(0u, 0u, 3u), ERROR_BLUE);
+    CHECK_EQ(fp_pixel(160u, 92u), WHITE);   /* between the grid and the mark */
+    CHECK_EQ(fp_pixel(160u, 152u), WHITE);  /* between the mark and the bands */
+
+    /* A second grid repaints every pip: no lit cell survives a zero row. */
+    CHECK_EQ(den_boot_splash_grid(&splash, zero), DEN_OK);
+    CHECK_EQ(grid_pip(0u, 0u, 3u), HAIR);
+    CHECK_EQ(grid_pip(1u, 4u, 7u), HAIR);
+    CHECK_EQ(grid_pip(1u, 7u, 7u), HAIR);
+    CHECK_EQ(diag_pip(1u), ERROR_BLUE);
+
+    CHECK_EQ(den_boot_splash_grid(NULL, rows), DEN_ERR_STATE);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "picture before light", case_picture_before_light },
     { "mark geometry", case_mark_geometry },
     { "error state", case_error_state },
     { "refusal code pips", case_code_pips },
+    { "step-4 grid", case_grid },
     { "all four panels", case_panel_types },
     { "refusals", case_refusals }
 };

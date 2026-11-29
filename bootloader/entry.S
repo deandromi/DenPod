@@ -158,6 +158,7 @@ den_boot_jump:
  *   c3,c0,0  all sixteen domains to manager: no permission faults
  *   c8,c7,0  invalidate the TLB
  *   c7,c7,0  invalidate both caches
+ *   c7,c10,4 drain the write buffer
  *   c1,c0,0  M (bit 0), C (bit 2), I (bit 12), V cleared (bit 13)
  *   c7,c10,4 drain the write buffer
  *
@@ -165,6 +166,16 @@ den_boot_jump:
  * DEN_BOARD_VECTOR_BASE (0x22000000), so exceptions must vector through the
  * low address. With V set the core would fetch from 0xffff0000, which this map
  * leaves unmapped, and every exception would become a prefetch abort.
+ *
+ * The drain appears twice on purpose, and the first one is the one that is easy
+ * to leave out. ARMv5 has no DSB, so the write buffer is drained by an MCR: the
+ * *first* drain completes the table writes den_mmu_build() has just made, and
+ * without it the MMU can take its first walk before the entry it needs has left
+ * the write buffer — a table that is correct in C and empty to the core. The
+ * second drain completes it for the next stage, and both are the same
+ * instruction: it takes its data from a register the architecture ignores (SBZ),
+ * so r0 holding SCTLR is not a contract. Neither is a `nop`-and-hope: the four
+ * nops after the enable are the pipeline flush ARMv5 has in place of an ISB.
  */
     .global den_mmu_enable
     .type den_mmu_enable, %function
@@ -181,6 +192,7 @@ den_mmu_enable:
     orr     r0, r0, #0x1            /* M: the table takes effect */
     orr     r0, r0, #0x4            /* C: data cache */
     orr     r0, r0, #0x1000         /* I: instruction cache */
+    mcr     p15, 0, r0, c7, c10, 4  /* drain: the table is in memory before the walk */
     mcr     p15, 0, r0, c1, c0, 0
     nop
     nop

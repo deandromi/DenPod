@@ -121,6 +121,7 @@ IMAGE_C := bootloader/main.c \
            bootloader/den_boot_mem.c \
            bootloader/den_boot_splash.c \
            bootloader/den_boot_disk.c \
+           bootloader/den_boot_diag.c \
            bootloader/den_boot_flow.c \
            bootloader/den_bootstate.c \
            bootloader/den_boot_info.c \
@@ -153,7 +154,7 @@ IMAGE_S := bootloader/entry.S
 UNLINKED_C := shared/services/state/den_state_log.c
 
 MODULE_UNITS := den_records den_bootstate den_verify den_boot_info \
-                den_boot_flow den_sha256 den_ed25519 den_boot_key
+                den_boot_flow den_boot_diag den_sha256 den_ed25519 den_boot_key
 MODULE_SRC := $(addprefix $(BOOT_DIR)/,$(addsuffix .c,$(MODULE_UNITS)))
 
 IMAGE_OBJS := $(addprefix $(BOOT_BUILD)/obj/,$(IMAGE_C:.c=.o)) \
@@ -209,6 +210,12 @@ DISK_TEST_SRC := $(ROOT)/bootloader/den_boot_disk.c \
                  $(ROOT)/shared/services/storage/den_ata.c \
                  $(ROOT)/shared/services/storage/den_block.c
 
+# The step-4 probe reads through the sector seam only, so its suite links the
+# probe and a sector model and nothing else: no HAL, no panel.
+DIAG_TEST_SRC := $(ROOT)/bootloader/den_boot_diag.c
+
+# The splash's own suite brings the panel model; the probe's brings a sector
+# device. Both name their sources explicitly for the same reason.
 # The warning set is the root's $(DEN_WARN), not a second copy of §13.8's list:
 # a suite and the device build disagreeing about which warning stops a build is
 # how a suite stays green over a module the pinned compiler refuses.
@@ -464,6 +471,12 @@ $(BOOT_BUILD)/host/test_boot_disk: $(ROOT)/tests/host/boot/test_boot_disk.c \
                                    $(ROOT)/tests/host/den_test.h
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(DISK_TEST_SRC)
+
+$(BOOT_BUILD)/host/test_boot_diag: $(ROOT)/tests/host/boot/test_boot_diag.c \
+                                   $(DIAG_TEST_SRC) \
+                                   $(ROOT)/tests/host/den_test.h
+	@mkdir -p $(BOOT_BUILD)/host
+	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(DIAG_TEST_SRC)
 
 test: $(HOST_TESTS)
 	@fail=0; for test in $(HOST_TESTS); do \

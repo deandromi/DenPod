@@ -49,6 +49,23 @@
 #define DEN_BOOT_CODE_DIAG_X 68u
 #define DEN_BOOT_CODE_DIAG_Y 208u
 
+/* The grid above the mark (den_boot_splash_grid). Eight rows of 8x8 pips on an
+ * 11 px pitch, in two groups: the row's first byte at x=68, its second at
+ * x=167. The y of each row is the design's table rather than a pitch — the fifth
+ * row sits at 47, one pixel lower than a straight 11 px pitch would put it — and
+ * the grid ends at y=88, eight pixels above the mark's window at 96. */
+#define DEN_BOOT_GRID_PIPS 8u
+#define DEN_BOOT_GRID_PIP 8u
+#define DEN_BOOT_GRID_PITCH 11u
+#define DEN_BOOT_GRID_LEFT 68u
+#define DEN_BOOT_GRID_RIGHT 167u
+#define DEN_BOOT_GRID_ROWS 8u
+#define DEN_BOOT_GRID_PIP_PIXELS (DEN_BOOT_GRID_PIP * DEN_BOOT_GRID_PIP)
+
+static const uint8_t den_boot_grid_y[DEN_BOOT_GRID_ROWS] = {
+    2u, 13u, 24u, 35u, 47u, 58u, 69u, 80u
+};
+
 /* A rectangle in the logo's own buffer, clipped to it (the room's fill_clipped,
  * with the buffer's bounds instead of a frame's clip rectangle). */
 static void logo_fill(den_boot_splash *splash, int32_t x, int32_t y,
@@ -207,26 +224,27 @@ static den_err push_wait(den_boot_splash *splash, const uint16_t *pixels,
     return DEN_ERR_TIMEOUT;
 }
 
-/* One 16x16 pip, filled from the row buffer: 256 pixels is inside the 320-pixel
- * buffer, so a pip is one window and one transfer, not sixteen of each. */
-static den_err code_pip(den_boot_splash *splash, uint32_t x, uint32_t y,
-                        uint16_t color)
+/* One pip: a square of one colour, filled from the row buffer. The refusal
+ * code's pips are 16x16 and the grid's are 8x8; both are inside the 320-pixel
+ * buffer, so a pip is one window and one transfer rather than one per row. */
+static den_err draw_pip(den_boot_splash *splash, uint32_t x, uint32_t y,
+                        uint32_t size, uint16_t color)
 {
+    uint32_t pixels = size * size;
     uint32_t i;
     den_err err;
 
-    for (i = 0u; i < DEN_BOOT_CODE_PIP_PIXELS; i++)
+    for (i = 0u; i < pixels; i++)
     {
         splash->row[i] = color;
     }
     err = den_lcd_window(&splash->lcd, (uint16_t)x, (uint16_t)y,
-                         (uint16_t)DEN_BOOT_CODE_PIP,
-                         (uint16_t)DEN_BOOT_CODE_PIP);
+                         (uint16_t)size, (uint16_t)size);
     if (err != DEN_OK)
     {
         return err;
     }
-    return push_wait(splash, splash->row, DEN_BOOT_CODE_PIP_PIXELS);
+    return push_wait(splash, splash->row, pixels);
 }
 
 /* One row at a time: a window per row is a window per 640 bytes, which is the
@@ -379,6 +397,50 @@ den_err den_boot_splash_error(den_boot_splash *splash)
     return paint_mark(splash, DEN_BOOT_SPLASH_ERROR);
 }
 
+den_err den_boot_splash_grid(den_boot_splash *splash, const uint8_t rows[8][2])
+{
+    uint32_t row;
+
+    if ((splash == NULL) || (splash->lit == 0u) || (rows == NULL))
+    {
+        return DEN_ERR_STATE;
+    }
+
+    for (row = 0u; row < DEN_BOOT_GRID_ROWS; row++)
+    {
+        uint32_t y = (uint32_t)den_boot_grid_y[row];
+        uint32_t bit;
+
+        for (bit = 0u; bit < DEN_BOOT_GRID_PIPS; bit++)
+        {
+            uint32_t mask = 0x80u >> bit;
+            uint16_t left = (((uint32_t)rows[row][0] & mask) != 0u)
+                                ? SPLASH_ERROR
+                                : SPLASH_HAIR;
+            uint16_t right = (((uint32_t)rows[row][1] & mask) != 0u)
+                                 ? SPLASH_ERROR
+                                 : SPLASH_HAIR;
+            den_err err;
+
+            err = draw_pip(splash,
+                           DEN_BOOT_GRID_LEFT + (bit * DEN_BOOT_GRID_PITCH), y,
+                           DEN_BOOT_GRID_PIP, left);
+            if (err != DEN_OK)
+            {
+                return err;
+            }
+            err = draw_pip(splash,
+                           DEN_BOOT_GRID_RIGHT + (bit * DEN_BOOT_GRID_PITCH), y,
+                           DEN_BOOT_GRID_PIP, right);
+            if (err != DEN_OK)
+            {
+                return err;
+            }
+        }
+    }
+    return DEN_OK;
+}
+
 den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
                              uint32_t detail, uint8_t ceata, uint8_t diag)
 {
@@ -392,9 +454,9 @@ den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
 
     for (i = 0u; i < DEN_BOOT_CODE_STEP_PIPS; i++)
     {
-        err = code_pip(splash,
+        err = draw_pip(splash,
                        DEN_BOOT_CODE_STEP_X + (i * DEN_BOOT_CODE_PITCH),
-                       DEN_BOOT_CODE_STEP_Y,
+                       DEN_BOOT_CODE_STEP_Y, DEN_BOOT_CODE_PIP,
                        (i < step) ? SPLASH_ERROR : SPLASH_HAIR);
         if (err != DEN_OK)
         {
@@ -407,9 +469,9 @@ den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
         uint32_t bit =
             (detail >> (DEN_BOOT_CODE_DETAIL_PIPS - 1u - i)) & 1u;
 
-        err = code_pip(splash,
+        err = draw_pip(splash,
                        DEN_BOOT_CODE_DETAIL_X + (i * DEN_BOOT_CODE_PITCH),
-                       DEN_BOOT_CODE_DETAIL_Y,
+                       DEN_BOOT_CODE_DETAIL_Y, DEN_BOOT_CODE_PIP,
                        (bit != 0u) ? SPLASH_ERROR : SPLASH_HAIR);
         if (err != DEN_OK)
         {
@@ -424,9 +486,9 @@ den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
         uint32_t bit =
             ((uint32_t)diag >> (DEN_BOOT_CODE_DIAG_PIPS - 1u - i)) & 1u;
 
-        err = code_pip(splash,
+        err = draw_pip(splash,
                        DEN_BOOT_CODE_DIAG_X + (i * DEN_BOOT_CODE_PITCH),
-                       DEN_BOOT_CODE_DIAG_Y,
+                       DEN_BOOT_CODE_DIAG_Y, DEN_BOOT_CODE_PIP,
                        (bit != 0u) ? SPLASH_ERROR : SPLASH_HAIR);
         if (err != DEN_OK)
         {
@@ -436,9 +498,9 @@ den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
 
     /* The strap pip, rightmost: whether the drive needs the CE-ATA command
      * path is the one bit a reader cannot infer from the code itself. */
-    return code_pip(splash,
+    return draw_pip(splash,
                     DEN_BOOT_CODE_DETAIL_X
                         + (DEN_BOOT_CODE_DETAIL_PIPS * DEN_BOOT_CODE_PITCH),
-                    DEN_BOOT_CODE_DETAIL_Y,
+                    DEN_BOOT_CODE_DETAIL_Y, DEN_BOOT_CODE_PIP,
                     (ceata != 0u) ? SPLASH_ACCENT : SPLASH_HAIR);
 }

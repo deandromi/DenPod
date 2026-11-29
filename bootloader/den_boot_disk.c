@@ -351,7 +351,42 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
 
 #ifndef DEN_BOOT_HOST
 
-/* --- the device port ------------------------------------------------------ */
+/* --- the device's binding of the register file ---------------------------- */
+
+/* §12.3 puts a register address in the HAL, and this is the whole of the boot
+ * lane's use of it: two calls that the port below cannot see past. */
+static uint32_t boot_mmio_read32(void *context, uint32_t address)
+{
+    (void)context;
+    return den_hw_read32(address);
+}
+
+static void boot_mmio_write32(void *context, uint32_t address, uint32_t value)
+{
+    (void)context;
+    den_hw_write32(address, value);
+}
+
+#endif /* DEN_BOOT_HOST */
+
+/* --- the controller's 16-bit port -----------------------------------------
+ *
+ * The 6G's ATA block has one 16-bit data register and a READY register whose two
+ * bits are the handshake: ARM says the controller will accept an access, DATA
+ * says the word is in the latch. Every access goes through it — the task file's
+ * own registers as much as the data register, because a raw load of an
+ * `ATA_PIO_*` address is a bus access the controller did not arm
+ * (the donor's `ata_read_cbr`, `storage_ata-6g.c:117-146`).
+ *
+ * The register file is behind `den_boot_mmio`, so this machine is compiled twice
+ * and the suite runs these exact functions against a model file
+ * (tests/host/boot/test_boot_disk.c). The image differs in one binding.
+ */
+
+static uint32_t port_ready(den_boot_disk *disk)
+{
+    return disk->mmio.read32(disk->mmio.context, DEN_ATA_PIO_READY);
+}
 
 static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
 {
@@ -359,7 +394,7 @@ static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
 
     for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
     {
-        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_ARM) != 0u)
+        if ((port_ready(disk) & DEN_ATA_READY_ARM) != 0u)
         {
             break;
         }
@@ -372,10 +407,10 @@ static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
         return 0xffffu;
     }
     /* The arm read is the donor's: reading the register latches the word. */
-    (void)den_hw_read32(address);
+    (void)disk->mmio.read32(disk->mmio.context, address);
     for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
     {
-        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_DATA) != 0u)
+        if ((port_ready(disk) & DEN_ATA_READY_DATA) != 0u)
         {
             break;
         }
@@ -386,7 +421,7 @@ static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
         disk->port_timeout = 1u;
         return 0xffffu;
     }
-    return (uint16_t)den_hw_read32(DEN_ATA_PIO_RDATA);
+    return (uint16_t)disk->mmio.read32(disk->mmio.context, DEN_ATA_PIO_RDATA);
 }
 
 static void port_write_word(den_boot_disk *disk, uint32_t address,
@@ -396,7 +431,7 @@ static void port_write_word(den_boot_disk *disk, uint32_t address,
 
     for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
     {
-        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_ARM) != 0u)
+        if ((port_ready(disk) & DEN_ATA_READY_ARM) != 0u)
         {
             break;
         }
@@ -408,12 +443,12 @@ static void port_write_word(den_boot_disk *disk, uint32_t address,
         disk->port_timeout = 1u;
         return;
     }
-    den_hw_write32(address, (uint32_t)value);
+    disk->mmio.write32(disk->mmio.context, address, (uint32_t)value);
 }
 
 /* The task file as a port. The controller has a 16-bit data register and the
  * protocol above it reads bytes, so one word is latched and split here. */
-static uint8_t device_in8(void *context, enum den_ata_reg reg)
+uint8_t den_boot_disk_in8(void *context, enum den_ata_reg reg)
 {
     den_boot_disk *disk = (den_boot_disk *)context;
 
@@ -456,7 +491,7 @@ static uint8_t device_in8(void *context, enum den_ata_reg reg)
     }
 }
 
-static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
+void den_boot_disk_out8(void *context, enum den_ata_reg reg, uint8_t value)
 {
     den_boot_disk *disk = (den_boot_disk *)context;
 
@@ -509,12 +544,14 @@ static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
  * every `ATA_PIO_*` register access must go through the READY handshake, so a
  * raw load of `ATA_PIO_DAD` is not a delay — it is a bus access the controller
  * did not arm (`ata_read_cbr(&ATA_PIO_DAD)`, `storage_ata-6g.c:117-146`). */
-static void device_settle(void *context)
+void den_boot_disk_settle(void *context)
 {
     den_boot_disk *disk = (den_boot_disk *)context;
 
     (void)port_read_word(disk, DEN_ATA_PIO_DAD);
 }
+
+#ifndef DEN_BOOT_HOST
 
 /* Milliseconds of the caller's clock, waited out here. The clock wraps (§1.2),
  * so the difference is unsigned and a wrap costs nothing. */
@@ -597,10 +634,16 @@ den_err den_boot_disk_open(den_boot_disk *disk, den_ata_clock clock,
         return err;
     }
 
+    /* The registers before the port, because the bind's IDENTIFY is the first
+     * register access and it goes through this table. */
+    disk->mmio.context = NULL;
+    disk->mmio.read32 = boot_mmio_read32;
+    disk->mmio.write32 = boot_mmio_write32;
+
     port.context = disk;
-    port.in8 = device_in8;
-    port.out8 = device_out8;
-    port.settle = device_settle;
+    port.in8 = den_boot_disk_in8;
+    port.out8 = den_boot_disk_out8;
+    port.settle = den_boot_disk_settle;
     return den_boot_disk_bind(disk, port, clock, clock_context);
 }
 
