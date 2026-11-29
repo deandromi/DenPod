@@ -28,17 +28,22 @@
  * anywhere in this tree. */
 #define DEN_CLOCK_GATES 64u
 
-/* Donor: CLOCKGATE_LCD 1, CLOCKGATE_SMx 3, CLOCKGATE_SM1 4, CLOCKGATE_DMAC0 25,
+/* Donor: CLOCKGATE_LCD 1, CLOCKGATE_USBOTG 2, CLOCKGATE_SMx 3, CLOCKGATE_SM1 4,
+ * CLOCKGATE_DMAC0 25, CLOCKGATE_CWHEEL 33, CLOCKGATE_USBPHY 35,
  * CLOCKGATE_I2C0 36, CLOCKGATE_TIMER 37, CLOCKGATE_I2C1 38, CLOCKGATE_GPIO 44.
  * The two I2C controllers are adjacent bits, not adjacent words: the earlier
  * driver's `36 + 32` for bus 1 named gate 68 instead. SMx and SM1 are the two
  * SDRAM controllers' clocks, which the donor's syscon_preinit opens together
- * with timer and GPIO and nothing ever closes. */
+ * with timer and GPIO and nothing ever closes. USBOTG and USBPHY straddle the
+ * PWRCON0/PWRCON1 boundary, which is why the gate number and not a word offset
+ * is the interface. */
 #define DEN_CLOCK_GATE_LCD    1u
+#define DEN_CLOCK_GATE_USBOTG 2u
 #define DEN_CLOCK_GATE_SMX    3u
 #define DEN_CLOCK_GATE_SM1    4u
 #define DEN_CLOCK_GATE_DMAC0  25u
 #define DEN_CLOCK_GATE_CWHEEL 33u
+#define DEN_CLOCK_GATE_USBPHY 35u
 #define DEN_CLOCK_GATE_I2C0   36u
 #define DEN_CLOCK_GATE_TIMER  37u
 #define DEN_CLOCK_GATE_I2C1   38u

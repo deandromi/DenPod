@@ -69,10 +69,12 @@ INCLUDES = -I../../../shared/core -I../../../shared/hal \
 # same exemption mk/audio.mk, mk/boot.mk and mk/firmware.mk carry, for the same
 # reason: it applies to the suite's translation unit and not to the modules.
 #
-# -DDEN_TIMER_HOST is the HAL's one host/device switch (§12.17): den_timer.c
-# and den_clock.c reach the chip directly in an image, and through den_hw.h on
-# a Mac, because a Mac cannot dereference 0x3c7000b4. The name belongs to the
-# timer but the choice is the seam's, so it is passed to every host build here.
+# -DDEN_TIMER_HOST is the HAL's one host/device switch (§12.17): den_timer.c,
+# den_clock.c and the receive-buffer read in den_usb.c reach the chip directly
+# in an image, and through den_hw.h (or a plain read, for the alias) on a Mac,
+# because a Mac cannot dereference 0x3c7000b4 or 0x48xxxxxx. The name belongs to
+# the timer but the choice is the seam's, so it is passed to every host build
+# here.
 # -fwrapv matches §13.8 on the host: den_input's 8.8 multiply relies on it.
 #
 # The device line is the constitution's three pieces in §13.8's order, plus this
@@ -144,6 +146,20 @@ CORE_TESTS   = $(addprefix $(BUILD)/den_test_,$(CORE_SUITES))
 INPUT_SUITES = input
 INPUT_TESTS  = $(addprefix $(BUILD)/den_test_,$(INPUT_SUITES))
 
+# The USB device: the controller, its PHY, the two gates it opens, and the board
+# function that reads VBUS from the PMU. The PMU's I2C model comes along because
+# the VBUS bit is one register behind that bus; the OTG/PHY model is in
+# test_usb.c itself, because it is this suite's chip and no other suite's. The
+# panel model is linked only because den_fake_i2c.c reports a backlight write to
+# it, which is the I2C fake's one cross-model hook.
+USB_SHARED = ../../../shared/hal/den_usb.c \
+             ../../../shared/hal/den_clock.c \
+             ../../../shared/hal/den_i2c.c \
+             ../../../shared/hal/den_pmu.c \
+             ../../../shared/board/6g/den_board_6g.c
+USB_FAKES  = ../fake/den_fake_clock.c ../fake/den_fake_i2c.c \
+             ../fake/den_fake_panel.c
+
 ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
            $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
@@ -151,7 +167,8 @@ ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_i2c.o $(ARMBUILD)/den_clock.o \
            $(ARMBUILD)/den_pmu.o \
            $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o \
-           $(ARMBUILD)/den_timer.o
+           $(ARMBUILD)/den_timer.o $(ARMBUILD)/den_usb.o \
+           $(ARMBUILD)/den_ata_6g.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
@@ -208,12 +225,39 @@ $(BUILD)/den_test_timer: den_test_timer.c $(TIMER_SHARED) $(TIMER_FAKES) \
 	$(HOST_CC) $(HOST_CFLAGS) -DDEN_TIMER_HOST -o $@ den_test_timer.c \
 	  $(TIMER_SHARED) $(TIMER_FAKES)
 
+# --- the 6G ATA block -------------------------------------------------------
+# The suite is its own fake HAL: it defines the two den_hw functions, so
+# den_hw_host.c must stay out of this binary — linking it would be a second
+# definition of den_hw_read32 and den_hw_write32. den_clock.c and its gate model
+# come along because the power sequence turns the ATA gate through them.
+
+ATA_6G_SHARED = ../../../shared/hal/den_ata_6g.c \
+                ../../../shared/hal/den_clock.c
+ATA_6G_FAKES  = ../fake/den_fake_clock.c
+
+$(BUILD)/test_ata_6g: test_ata_6g.c $(ATA_6G_SHARED) $(ATA_6G_FAKES) \
+                      $(HEADERS) ../den_test.h den_check.h \
+                      ../fake/den_fake_clock.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ test_ata_6g.c $(ATA_6G_SHARED) \
+	  $(ATA_6G_FAKES)
+
+# --- the USB device ---------------------------------------------------------
+
+$(BUILD)/den_test_usb: test_usb.c $(USB_SHARED) $(USB_FAKES) $(HEADERS) \
+                       ../den_test.h ../fake/den_fake_clock.h \
+                       ../fake/den_fake_i2c.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ test_usb.c $(USB_SHARED) $(USB_FAKES)
+
 # --- the targets -----------------------------------------------------------
 
 test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) \
-      $(INPUT_TESTS) $(TIMER_TESTS)
+      $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
+      $(BUILD)/test_ata_6g
 	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c \
-	  $(CORE_TESTS) $(INPUT_TESTS) $(TIMER_TESTS); do \
+	  $(CORE_TESTS) $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
+	  $(BUILD)/test_ata_6g; do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns
@@ -230,7 +274,7 @@ measure: $(BUILD)/den_measure_loop
 #
 # Every object also depends on the root's $(DEN_PIN_STAMP), which is the record
 # of which compiler is allowed to make it. The stamp is a prerequisite so the
-# refusal happens before the first object rather than after fourteen of them
+# refusal happens before the first object rather than after fifteen of them
 # (§13.11); its recipe is den-require-pinned in the root Makefile, and the path
 # is absolute because this file's working directory is the lane's.
 $(ARMBUILD)/%.o: ../../../shared/hal/%.c $(HEADERS) $(DEN_PIN_STAMP)
@@ -269,6 +313,8 @@ LANE_SRC = ../../../shared/hal/den_lcd.c \
            ../../../shared/hal/den_wheel_bar.c \
            ../../../shared/hal/den_hw_device.c \
            ../../../shared/hal/den_timer.c \
+           ../../../shared/hal/den_usb.c \
+           ../../../shared/hal/den_ata_6g.c \
            ../../../shared/board/6g/den_board_6g.c \
            ../../../shared/services/display/den_fb.c \
            ../../../shared/services/display/den_pattern.c \

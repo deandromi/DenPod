@@ -81,6 +81,12 @@
 
 #define DEN_PMU_REG_AUTOENA 0x1Bu
 
+/* OOCSTAT (PCF50635 reg 0x12) reports the external supply comparator's
+ * latched state. The donor's ipod6g/pmu-6g.c names bit 2 `EXTON2` and uses it
+ * as "a charger/host is present"; the USB path reads the same level. */
+#define DEN_PMU_REG_OOCSTAT 0x12u
+#define DEN_PMU_OOCSTAT_EXTON2 0x04u
+
 /* The two registers that survived a hibernation, read before the cold-boot
  * table clears them. Donor ipod6g/pmu-6g.c pmu_is_hibernated(): the OF drives
  * GPIO3 low while the SDRAM is hibernated, and COLDBOOT in OOCSHDWN is clear
@@ -579,6 +585,26 @@ den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on)
         return DEN_ERR_ARGUMENT;
     }
     return den_pmu_write(pmu, DEN_PMU_REG_AUTOENA, (on != 0u) ? 1u : 0u);
+}
+
+den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected)
+{
+    uint8_t status = 0u;
+    den_err err;
+
+    if ((pmu == NULL) || (pmu->initialised == 0u) || (connected == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    err = den_pmu_read(pmu, DEN_PMU_REG_OOCSTAT, &status);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    *connected = ((status & DEN_PMU_OOCSTAT_EXTON2) != 0u) ? 1u : 0u;
+    return DEN_OK;
 }
 
 const den_lcd_panel *den_board_6g_panel(void)

@@ -24,6 +24,11 @@ den_err den_board_6g_preinit(den_pmu *pmu);
 /* Switch the 6G's ATA disk power rail (PCF50635 AUTOLDO, reg 0x1B). */
 den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on);
 
+/* Whether a USB host is applying VBUS, from the PCF50635's OOCSTAT (reg 0x01)
+ * EXTON2 bit (0x04). The PMU reports a level, not an edge, so the caller polls
+ * it from the same main-loop pass that polls the controller (§12.11). */
+den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected);
+
 /* The panel this board is fitted with, chosen by the two ID straps on port 6
  * (donor firmware/target/arm/s5l8702/ipod6g/lcd-6g.c lcd_target_get_info). */
 const den_lcd_panel *den_board_6g_panel(void);
