@@ -76,6 +76,7 @@ _rtpc:
     mrc     p15, 0, r0, c1, c0, 0
     bic     r0, r0, #0x1000         /* disable I-cache */
     bic     r0, r0, #0x0005         /* disable D-cache & MMU */
+    bic     r0, r0, #0x2000         /* V=0: the low vectors at virtual 0x0 */
     mcr     p15, 0, r0, c1, c0, 0
     nop
     nop
@@ -154,8 +155,13 @@ den_boot_jump:
  *   c3,c0,0  all sixteen domains to manager: no permission faults
  *   c8,c7,0  invalidate the TLB
  *   c7,c7,0  invalidate both caches
- *   c1,c0,0  M (bit 0), C (bit 2), I (bit 12)
+ *   c1,c0,0  M (bit 0), C (bit 2), I (bit 12), V cleared (bit 13)
  *   c7,c10,4 drain the write buffer
+ *
+ * V (bit 13) is cleared on purpose: the table maps virtual 0x0 to
+ * DEN_BOARD_VECTOR_BASE (0x22000000), so exceptions must vector through the
+ * low address. With V set the core would fetch from 0xffff0000, which this map
+ * leaves unmapped, and every exception would become a prefetch abort.
  */
     .global den_mmu_enable
     .type den_mmu_enable, %function
@@ -168,6 +174,7 @@ den_mmu_enable:
     mcr     p15, 0, r0, c8, c7, 0
     mcr     p15, 0, r0, c7, c7, 0
     mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #0x2000         /* V=0: virtual 0x0 holds the vectors */
     orr     r0, r0, #0x1            /* M: the table takes effect */
     orr     r0, r0, #0x4            /* C: data cache */
     orr     r0, r0, #0x1000         /* I: instruction cache */

@@ -54,17 +54,34 @@
 
 /* One of each, in .bss (§12.10: arenas sized at compile time, no heap). The
  * splash is the largest item at about 5.6 KiB, which is what keeps the MOVE
- * window honest: the same picture in a framebuffer would be 153,600 bytes. */
-static den_boot_splash s_splash;
+ * window honest: the same picture in a framebuffer would be 153,600 bytes.
+ *
+ * s_splash is the exception: it lives in .dram_bss (DRAM_SCRATCH, 0x08800000+)
+ * because PL080 DMAC0 can master SDRAM but not IRAM, and den_lcd hands the DMA
+ * controller s_splash.lli, s_splash.row and s_splash.logo directly. Rockbox's
+ * boot.lds puts its dma_buf in DRAM for the same reason. Its bytes are zeroed
+ * by den_main() after den_board_6g_preinit() has brought SDRAM up — before that
+ * the memory does not exist, so nothing here may touch it. */
+static den_boot_splash s_splash __attribute__((section(".dram_bss")));
 static den_boot_disk s_disk;
 static den_boot_state s_state;
 static den_boot_state_cache s_cache;
 static den_boot_decision s_decision;
 
+/* The PMU handle used by the pre-MMU preinit. It must not live in .dram_bss:
+ * den_board_6g_preinit() talks to the PMU over I2C and then programs the MIU,
+ * so the DRAM that section sits in is not addressable until it has returned. */
+static den_pmu s_pre_pmu;
+
 /* The translation table is an output section, not a C object: its address is a
  * board fact and the linker script places it there, so this file cannot
  * disagree with den_mmu_enable() about where it is. */
 extern uint32_t _ttb_start[];
+
+/* The DMAC0 arena's bounds, from the same script: NOLOAD means main.c owns the
+ * zeroing, because only den_main() knows the moment SDRAM became usable. */
+extern uint32_t _dram_bss_start[];
+extern uint32_t _dram_bss_end[];
 
 static uint32_t boot_clock_ms(void *context)
 {
@@ -132,17 +149,35 @@ static void boot_refuse(void)
     den_power_reset();
 }
 
+/* Zero `.dram_bss` word by word. The linker placed it NOLOAD, and the entry
+ * code only clears `.bss` in IRAM1, so this is the one place the DMAC0 arena's
+ * initial state is defined. It runs after the MMU is on and after
+ * den_board_6g_preinit() has programmed the MIU: touching 0x08800000 before
+ * that is a write into a memory controller that is not listening. No libc and
+ * no memset — this image links -nostdlib. The stores are volatile because the
+ * cache must see them as real writes, not something the compiler may elide. */
+static void boot_zero_dram_bss(void)
+{
+    uint32_t *p = _dram_bss_start;
+    const uint32_t *end = _dram_bss_end;
+
+    while (p < end)
+    {
+        *(volatile uint32_t *)p = 0u;
+        ++p;
+    }
+}
+
 void den_main(void)
 {
     den_verify_context context;
 
-    /* §12.4: the cacheability table first, before any peripheral is touched. */
-    den_mmu_build(_ttb_start);
-    den_mmu_enable();
-
-    /* §10.8's first item is the clock. den_timer_init() proves the counter
-     * moves; core's clock is then the same register, installed once for the
-     * modules above it (den_lcd's statistics read it). */
+    /* §10.8 and Rockbox's system_preinit() order: the timer is registers only,
+     * then the board's cold-boot preinit (clocks, GPIO, PMU rails, MIU SDRAM),
+     * and only then the MMU and caches. The MMU table itself can be built at any
+     * point — it is plain writes into MOVE — but leaving the caches on while
+     * the MIU is still cold would make the first DRAM access a cache miss into
+     * memory that is not there yet. */
     if (den_timer_init() != DEN_OK)
     {
         den_power_reset();
@@ -154,15 +189,26 @@ void den_main(void)
 
     /* Program 6G clocks, GPIO muxes, PMU rails (3.0V LDO3 for LCD, GPOCFG
      * for backlight NFET, 1.8V DOWN2/MEMLDO for SDRAM) and MIU SDRAM before
-     * touching the panel or loading firmware into DRAM. */
-    if (den_pmu_init(&s_splash.pmu) != DEN_OK)
+     * touching the panel or loading firmware into DRAM. s_pre_pmu is in IRAM1:
+     * the PMU is reached over I2C, but the MIU this step programs is what makes
+     * s_splash's .dram_bss address exist. */
+    if (den_pmu_init(&s_pre_pmu) != DEN_OK)
     {
         den_power_reset();
     }
-    if (den_board_6g_preinit(&s_splash.pmu) != DEN_OK)
+    if (den_board_6g_preinit(&s_pre_pmu) != DEN_OK)
     {
         den_power_reset();
     }
+
+    /* §12.4: only now, with SDRAM initialized, turn on the cacheability table
+     * and its caches. The table maps the DRAM that den_board_6g_preinit() just
+     * brought up, including the .dram_bss the DMA arena will use. */
+    den_mmu_build(_ttb_start);
+    den_mmu_enable();
+
+    /* SDRAM is live and mapped; give the DMAC0 arena its defined initial state. */
+    boot_zero_dram_bss();
 
     /* The panel, and only a picture on it: the backlight is programmed off by
      * den_boot_splash_open() and comes on inside show(), after the frame
