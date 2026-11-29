@@ -10,6 +10,8 @@
 #ifndef MAIN_H
 #define MAIN_H
 
+#include <stdint.h>
+
 /* The bootloader's C entry. Called once from bootloader/entry.S, with the
  * stack set and .bss zeroed. Never returns. */
 void den_main(void);
@@ -40,5 +42,15 @@ void den_mmu_enable(void);
  * costs one register write and always returns control to Apple's first stage,
  * which is the only recovery path §1.5 gives a first image. */
 void den_halt(void) __attribute__((noreturn));
+
+/* Leave this image for the verified one (§10.3's last step).
+ *
+ * `entry` is the manifest's load address and `boot_info` is the page built by
+ * den_boot_flow.c; it is passed in r0, the one argument the firmware's entry
+ * takes (§12.15). Implemented in bootloader/entry.S with the rest of §13.4's
+ * closed list, because the cache clean and the branch are instructions C cannot
+ * express. Never returns. */
+void den_boot_jump(uint32_t entry, const void *boot_info)
+    __attribute__((noreturn));
 
 #endif /* MAIN_H */

@@ -1,0 +1,468 @@
+/* den_boot_disk.c — see den_boot_disk.h.
+ *
+ * The ATA protocol is `den_ata.c`'s and is not repeated here. What is here is
+ * the 6G's PIO port: one 16-bit register that the protocol reads a byte at a
+ * time, and the power sequence from the donor's `ata_power_up()`
+ * (firmware/target/arm/s5l8702/ipod6g/storage_ata-ipod6g.c). The addresses are
+ * the donor's (emCORE's s5l8702.h names the same block for this SoC), carried
+ * with the sequence that uses them (§16.6).
+ *
+ * §12.3 puts a register address in the HAL. This body is the boot lane's
+ * because the HAL has no ATA port yet and a lane may not write another lane's
+ * path (AGENTS.md §3.1); it is one candidate for the HAL when that lane adds
+ * the device port, and the protocol above it does not change if it moves.
+ */
+#include "den_boot_disk.h"
+
+#include <stddef.h>
+
+#include "den_block.h"
+
+#ifndef DEN_BOOT_HOST
+#include "den_clock.h"
+#include "den_hw.h"
+#endif
+
+/* Donor CLOCKGATE_ATA is gate 5 (`s5l87xx.h`). den_clock.h names the gates the
+ * tree used before this lane and belongs to the HAL; naming the number here,
+ * with its source, is the one line this file adds rather than edits there. */
+#define DEN_BOOT_CLOCK_GATE_ATA 5u
+
+/* The S5L8702 ATA controller block. */
+#define DEN_ATA_BASE 0x38700000u
+#define DEN_ATA_CONTROL (DEN_ATA_BASE + 0x00u)
+#define DEN_ATA_SWRST (DEN_ATA_BASE + 0x0cu)
+#define DEN_ATA_CFG (DEN_ATA_BASE + 0x18u)
+#define DEN_ATA_PIO_TIME (DEN_ATA_BASE + 0x2cu)
+#define DEN_ATA_PIO_DTR (DEN_ATA_BASE + 0x54u)  /* data, 16 bits at a time */
+#define DEN_ATA_PIO_FED (DEN_ATA_BASE + 0x58u)  /* features / error */
+#define DEN_ATA_PIO_SCR (DEN_ATA_BASE + 0x5cu)  /* sector count */
+#define DEN_ATA_PIO_LLR (DEN_ATA_BASE + 0x60u)  /* LBA low */
+#define DEN_ATA_PIO_LMR (DEN_ATA_BASE + 0x64u)  /* LBA mid */
+#define DEN_ATA_PIO_LHR (DEN_ATA_BASE + 0x68u)  /* LBA high */
+#define DEN_ATA_PIO_DVR (DEN_ATA_BASE + 0x6cu)  /* device / head */
+#define DEN_ATA_PIO_CSD (DEN_ATA_BASE + 0x70u)  /* command, and status read */
+#define DEN_ATA_PIO_DAD (DEN_ATA_BASE + 0x74u)  /* device control */
+#define DEN_ATA_PIO_READY (DEN_ATA_BASE + 0x78u)
+#define DEN_ATA_PIO_RDATA (DEN_ATA_BASE + 0x7cu)
+
+/* The PIO handshake's two bits, and a bound on each wait (§10.9). The donor
+ * yields inside an unbounded loop; a bootloader with one thread has nothing to
+ * yield to, so the loop is counted instead. */
+#define DEN_ATA_READY_ARM 0x00000002u
+#define DEN_ATA_READY_DATA 0x00000001u
+#define DEN_ATA_PORT_SPIN_LIMIT 1000000u
+
+/* ATA's own device control: nIEN, so the controller generates no interrupt for a
+ * transfer this image polls. */
+#define DEN_ATA_CONTROL_NIEN 0x00000002u
+#define DEN_ATA_CFG_RESET 0x00000001u
+#define DEN_ATA_CFG_PIO16 0x00000040u
+#define DEN_ATA_SWRST_RESET 0x00000001u
+
+/* The donor's conservative PIO timing. The UDMA/MDMA negotiation below this is
+ * skipped on purpose: §10.6 gives the whole boot 300 ms and a few sectors at
+ * the slow timing cost microseconds, while a mistimed UDMA mode costs a retry
+ * this image cannot report. */
+#define DEN_ATA_PIO_TIMING 0x000191f7u
+
+static den_refusal refusal_from_ata(den_ata_status status)
+{
+    switch (status)
+    {
+        case DEN_ATA_OK:
+            return DEN_REFUSE_NONE;
+        case DEN_ATA_TIMEOUT:
+            return DEN_REFUSE_TIMEOUT;
+        case DEN_ATA_PARAM:
+            return DEN_REFUSE_ARGUMENT;
+        case DEN_ATA_IO:
+        case DEN_ATA_NO_DRIVE:
+        case DEN_ATA_UNSUPPORTED:
+        case DEN_ATA_BUSY:
+        default:
+            return DEN_REFUSE_IO;
+    }
+}
+
+static den_err error_from_ata(den_ata_status status)
+{
+    switch (status)
+    {
+        case DEN_ATA_OK:
+            return DEN_OK;
+        case DEN_ATA_TIMEOUT:
+            return DEN_ERR_TIMEOUT;
+        case DEN_ATA_PARAM:
+            return DEN_ERR_ARGUMENT;
+        case DEN_ATA_UNSUPPORTED:
+            return DEN_ERR_UNSUPPORTED;
+        case DEN_ATA_BUSY:
+            return DEN_ERR_BUSY;
+        case DEN_ATA_IO:
+        case DEN_ATA_NO_DRIVE:
+        default:
+            return DEN_ERR_STATE;
+    }
+}
+
+/* One read of `count` sectors, chunked to what one ATA command can name. The
+ * record layer's longest read is four sectors, so the chunking is for a caller
+ * that comes later and is not a second path today. */
+static den_refusal disk_read(den_sector_io *self, uint64_t sector,
+                             uint32_t count, uint8_t *into)
+{
+    den_boot_disk *disk = (den_boot_disk *)self;
+    uint32_t done = 0u;
+
+    if ((disk == NULL) || (into == NULL) || (count == 0u))
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
+    if (disk->ready == 0u)
+    {
+        return DEN_REFUSE_STATE;
+    }
+
+    while (done < count)
+    {
+        uint32_t chunk = count - done;
+        den_ata_status status;
+
+        if (chunk > DEN_BLOCK_MAX_SECTORS)
+        {
+            chunk = DEN_BLOCK_MAX_SECTORS;
+        }
+        status = den_ata_read(&disk->ata, &disk->ident, sector + done, chunk,
+                              into + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
+        if (status != DEN_ATA_OK)
+        {
+            return refusal_from_ata(status);
+        }
+        done += chunk;
+    }
+    return DEN_REFUSE_NONE;
+}
+
+/* A write, blocking, because the record layer's `write` is one sector and its
+ * caller cannot carry a request. den_ata's own poll loop supplies the §10.9
+ * deadline; this only keeps calling it until it stops saying "in flight". */
+static den_ata_status write_blocking(den_boot_disk *disk, uint64_t sector,
+                                     uint32_t count, const uint8_t *from)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    status = den_ata_begin_write(&request, &disk->ata, &disk->ident, sector,
+                                 count, from);
+    if (status != DEN_ATA_OK)
+    {
+        return status;
+    }
+    for (;;)
+    {
+        status = den_ata_poll(&request, &disk->ata);
+        if (status != DEN_ATA_BUSY)
+        {
+            return status;
+        }
+    }
+}
+
+static den_refusal disk_write(den_sector_io *self, uint64_t sector,
+                              uint32_t count, const uint8_t *from)
+{
+    den_boot_disk *disk = (den_boot_disk *)self;
+    uint32_t done = 0u;
+
+    if ((disk == NULL) || (from == NULL) || (count == 0u))
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
+    if (disk->ready == 0u)
+    {
+        return DEN_REFUSE_STATE;
+    }
+
+    while (done < count)
+    {
+        uint32_t chunk = count - done;
+        den_ata_status status;
+
+        if (chunk > DEN_BLOCK_MAX_SECTORS)
+        {
+            chunk = DEN_BLOCK_MAX_SECTORS;
+        }
+        status = write_blocking(disk, sector + done, chunk,
+                                from + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
+        if (status != DEN_ATA_OK)
+        {
+            return refusal_from_ata(status);
+        }
+        done += chunk;
+    }
+    return DEN_REFUSE_NONE;
+}
+
+den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
+                           den_ata_clock clock, void *clock_context)
+{
+    den_ata_status status;
+
+    if ((disk == NULL) || (clock == NULL) || (port.in8 == NULL)
+        || (port.out8 == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    disk->ready = 0u;
+    disk->half = 0u;
+    disk->word = 0u;
+    disk->ata.port = port;
+    disk->ata.clock = clock;
+    disk->ata.clock_context = clock_context;
+    disk->ata.limit_ms = DEN_ATA_ANSWER_MS;
+
+    disk->io.read = disk_read;
+    disk->io.write = disk_write;
+    disk->io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
+
+    status = den_ata_identify(&disk->ata, &disk->ident);
+    if (status != DEN_ATA_OK)
+    {
+        return error_from_ata(status);
+    }
+    if (disk->ident.sector_bytes != (uint16_t)DEN_BLOCK_SECTOR_BYTES)
+    {
+        /* §9.8's arithmetic is the 512-byte one; a 4Kn drive is a refusal, not
+         * a quiet reinterpretation. */
+        return DEN_ERR_UNSUPPORTED;
+    }
+    if (disk->ident.sectors == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    disk->ready = 1u;
+    return DEN_OK;
+}
+
+#ifndef DEN_BOOT_HOST
+
+/* --- the device port ------------------------------------------------------ */
+
+static uint16_t port_read_word(uint32_t address)
+{
+    uint32_t spin;
+
+    for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
+    {
+        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_ARM) != 0u)
+        {
+            break;
+        }
+    }
+    /* The arm read is the donor's: reading the register latches the word. */
+    (void)den_hw_read32(address);
+    for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
+    {
+        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_DATA) != 0u)
+        {
+            break;
+        }
+    }
+    return (uint16_t)den_hw_read32(DEN_ATA_PIO_RDATA);
+}
+
+static void port_write_word(uint32_t address, uint16_t value)
+{
+    uint32_t spin;
+
+    for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
+    {
+        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_ARM) != 0u)
+        {
+            break;
+        }
+    }
+    den_hw_write32(address, (uint32_t)value);
+}
+
+/* The task file as a port. The controller has a 16-bit data register and the
+ * protocol above it reads bytes, so one word is latched and split here. */
+static uint8_t device_in8(void *context, enum den_ata_reg reg)
+{
+    den_boot_disk *disk = (den_boot_disk *)context;
+
+    switch (reg)
+    {
+        case DEN_ATA_REG_DATA:
+            if (disk->half == 0u)
+            {
+                disk->word = port_read_word(DEN_ATA_PIO_DTR);
+                disk->half = 1u;
+                return (uint8_t)(disk->word & 0xffu);
+            }
+            disk->half = 0u;
+            return (uint8_t)(disk->word >> 8);
+
+        case DEN_ATA_REG_ERROR:
+            return (uint8_t)port_read_word(DEN_ATA_PIO_FED);
+        case DEN_ATA_REG_COUNT:
+            return (uint8_t)port_read_word(DEN_ATA_PIO_SCR);
+        case DEN_ATA_REG_LBA0:
+            return (uint8_t)port_read_word(DEN_ATA_PIO_LLR);
+        case DEN_ATA_REG_LBA1:
+            return (uint8_t)port_read_word(DEN_ATA_PIO_LMR);
+        case DEN_ATA_REG_LBA2:
+            return (uint8_t)port_read_word(DEN_ATA_PIO_LHR);
+        case DEN_ATA_REG_LBA3:
+            return (uint8_t)port_read_word(DEN_ATA_PIO_DVR);
+        case DEN_ATA_REG_STATUS:
+        case DEN_ATA_REG_ALT_STATUS:
+            /* The controller returns the status register on either read. */
+            return (uint8_t)port_read_word(DEN_ATA_PIO_CSD);
+        case DEN_ATA_REG_LAST:
+        default:
+            return 0xffu;
+    }
+}
+
+static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
+{
+    den_boot_disk *disk = (den_boot_disk *)context;
+
+    switch (reg)
+    {
+        case DEN_ATA_REG_DATA:
+            if (disk->half == 0u)
+            {
+                disk->word = value;
+                disk->half = 1u;
+                return;
+            }
+            disk->half = 0u;
+            port_write_word(DEN_ATA_PIO_DTR,
+                            (uint16_t)(disk->word | ((uint16_t)value << 8)));
+            return;
+
+        case DEN_ATA_REG_ERROR:
+            port_write_word(DEN_ATA_PIO_FED, value);
+            return;
+        case DEN_ATA_REG_COUNT:
+            port_write_word(DEN_ATA_PIO_SCR, value);
+            return;
+        case DEN_ATA_REG_LBA0:
+            port_write_word(DEN_ATA_PIO_LLR, value);
+            return;
+        case DEN_ATA_REG_LBA1:
+            port_write_word(DEN_ATA_PIO_LMR, value);
+            return;
+        case DEN_ATA_REG_LBA2:
+            port_write_word(DEN_ATA_PIO_LHR, value);
+            return;
+        case DEN_ATA_REG_LBA3:
+            port_write_word(DEN_ATA_PIO_DVR, value);
+            return;
+        case DEN_ATA_REG_STATUS:
+            port_write_word(DEN_ATA_PIO_CSD, value);
+            return;
+        case DEN_ATA_REG_ALT_STATUS:
+            port_write_word(DEN_ATA_PIO_DAD, value);
+            return;
+        case DEN_ATA_REG_LAST:
+        default:
+            return;
+    }
+}
+
+/* The donor reads the ready register between task-file accesses rather than
+ * sleeping; the controller's own handshake is the 400 ns (§16.6). */
+static void device_settle(void *context)
+{
+    (void)context;
+    (void)den_hw_read32(DEN_ATA_PIO_READY);
+    (void)den_hw_read32(DEN_ATA_PIO_READY);
+}
+
+/* Milliseconds of the caller's clock, waited out here. The clock wraps (§1.2),
+ * so the difference is unsigned and a wrap costs nothing. */
+static void wait_ms(den_ata_clock clock, void *context, uint32_t ms)
+{
+    uint32_t start = clock(context);
+
+    while ((uint32_t)(clock(context) - start) < ms)
+    {
+    }
+}
+
+/* The donor's power sequence, with the delays it measured and the GPIO pins it
+ * sets: PCON7..10 to 0x4444 per nibble selects the ATA function on each pin. */
+static den_err ata_power(den_ata_clock clock, void *context)
+{
+    uint32_t pcon10;
+    uint32_t spin;
+
+    den_hw_write32(0x3cf000e0u, 0x44444444u);   /* PCON7 */
+    den_hw_write32(0x3cf00100u, 0x44444444u);   /* PCON8 */
+    den_hw_write32(0x3cf00120u, 0x44444444u);   /* PCON9 */
+    pcon10 = den_hw_read32(0x3cf00140u);        /* PCON10, upper pins kept */
+    den_hw_write32(0x3cf00140u, (pcon10 & 0xffff0000u) | 0x00004444u);
+
+    if (den_clock_enable(DEN_BOOT_CLOCK_GATE_ATA) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    den_hw_write32(DEN_ATA_CFG, DEN_ATA_CFG_RESET);
+    wait_ms(clock, context, 10u);
+    den_hw_write32(DEN_ATA_CFG, 0u);
+    wait_ms(clock, context, 6u);
+
+    den_hw_write32(DEN_ATA_SWRST, DEN_ATA_SWRST_RESET);
+    wait_ms(clock, context, 1u);
+    den_hw_write32(DEN_ATA_SWRST, 0u);
+    wait_ms(clock, context, 90u);
+
+    den_hw_write32(DEN_ATA_CONTROL, DEN_ATA_CONTROL_NIEN);
+    wait_ms(clock, context, 200u);
+
+    den_hw_write32(DEN_ATA_PIO_TIME, DEN_ATA_PIO_TIMING);
+    den_hw_write32(DEN_ATA_PIO_LHR, 0u);
+    den_hw_write32(DEN_ATA_CFG, DEN_ATA_CFG_PIO16);
+
+    for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
+    {
+        if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_ARM) != 0u)
+        {
+            return DEN_OK;
+        }
+    }
+    return DEN_ERR_TIMEOUT;
+}
+
+den_err den_boot_disk_open(den_boot_disk *disk, den_ata_clock clock,
+                           void *clock_context)
+{
+    struct den_ata_port port;
+    den_err err;
+
+    if ((disk == NULL) || (clock == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    err = ata_power(clock, clock_context);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    port.context = disk;
+    port.in8 = device_in8;
+    port.out8 = device_out8;
+    port.settle = device_settle;
+    return den_boot_disk_bind(disk, port, clock, clock_context);
+}
+
+#endif /* DEN_BOOT_HOST */

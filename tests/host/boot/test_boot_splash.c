@@ -1,0 +1,205 @@
+/* Host suite: the boot splash, on the panel model.
+ *
+ * The claims are the two the design makes about a first picture: every row is
+ * in GRAM before the display is told to show anything, and the backlight comes
+ * on after that (§10.7). The panel model already refuses to light an empty
+ * one — `faults_lit_without_frame` and `faults_light_before_picture` — so a
+ * splash that gets the order wrong fails here without this file asserting the
+ * order itself.
+ *
+ * The rest is the mark: §5.3's Vinyl Corner Studio at scale 2, centred, with
+ * the accent of its normal state and the blue of its error state. The pixels
+ * below are the design's geometry (a 24x24 unit drawing, two pixels per unit),
+ * so a later change to what L3a-1 looks like is a failing test rather than a
+ * quietly different logo.
+ */
+#include <stdint.h>
+
+#include "den_boot_splash.h"
+#include "den_fake_panel.h"
+#include "den_test.h"
+
+#define RGB565(r, g, b)                                                    \
+    ((uint16_t)((((uint16_t)((r) >> 3)) << 11) |                           \
+                (((uint16_t)((g) >> 2)) << 5) | ((uint16_t)((b) >> 3))))
+
+#define WHITE RGB565(0xFFu, 0xFFu, 0xFFu)
+#define INK RGB565(0x14u, 0x12u, 0x0Eu)
+#define ACCENT RGB565(0xB4u, 0x55u, 0x2Au)
+#define ERROR_BLUE RGB565(0x2Eu, 0x5Bu, 0x88u)
+
+/* A 320x240 panel at 8-bit commands: the model's default type, and the one the
+ * board reports when its straps are low. */
+#define PANEL_X ((FP_W - DEN_BOOT_SPLASH_LOGO_W) / 2u)
+#define PANEL_Y ((FP_H - DEN_BOOT_SPLASH_LOGO_H) / 2u)
+
+static den_boot_splash splash;
+
+/* The unit coordinate (ux, uy) as a pixel inside the mark, two per unit. */
+static uint16_t mark(uint32_t ux, uint32_t uy)
+{
+    return fp_pixel((uint16_t)(PANEL_X + (ux * DEN_BOOT_SPLASH_SCALE)),
+                    (uint16_t)(PANEL_Y + (uy * DEN_BOOT_SPLASH_SCALE)));
+}
+
+static void configure_panel(uint16_t type)
+{
+    uint16_t cmd_width = (type >= 2u) ? 1u : 0u;
+    uint8_t powers_off = (type >= 2u) ? 1u : 0u;
+
+    fp_configure(type, cmd_width, (uint16_t)FP_W, (uint16_t)FP_H, powers_off);
+    /* The DMA model needs to know which host buffers the bus addresses in the
+     * driver's descriptors name: the two buffers are the whole of this module's
+     * DRAM. */
+    fp_register_region(splash.row, (uint32_t)sizeof splash.row);
+    fp_register_region(splash.logo, (uint32_t)sizeof splash.logo);
+}
+
+static void clean_panel(void)
+{
+    configure_panel(0u);
+}
+
+static int case_picture_before_light(void)
+{
+    const fp_state *state;
+
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+
+    /* Open touches no pixel and leaves the light off. */
+    state = fp_get();
+    CHECK_EQ(state->rows_covered, 0u);
+    CHECK_EQ(state->display_on, 0u);
+    CHECK_EQ(state->light_on, 0u);
+    CHECK_EQ(state->faults_light_before_picture, 0u);
+
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+
+    state = fp_get();
+    CHECK_EQ(state->rows_covered, (uint8_t)FP_H);
+    CHECK_EQ(state->display_on, 1u);
+    CHECK_EQ(state->light_on, 1u);
+    CHECK_EQ(state->faults_lit_without_frame, 0u);
+    CHECK_EQ(state->faults_light_before_picture, 0u);
+    CHECK_EQ(state->faults_gram_while_asleep, 0u);
+    CHECK_EQ(state->faults_alignment, 0u);
+    CHECK_EQ(state->faults_slept_lit, 0u);
+
+    /* The panel is white outside the 48x48 mark, and the mark is centred. */
+    CHECK_EQ(fp_pixel(0u, 0u), WHITE);
+    CHECK_EQ(fp_pixel((uint16_t)(FP_W - 1u), (uint16_t)(FP_H - 1u)), WHITE);
+    CHECK_EQ(fp_pixel((uint16_t)(PANEL_X - 1u), (uint16_t)PANEL_Y), WHITE);
+    return 0;
+}
+
+static int case_mark_geometry(void)
+{
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+
+    /* The wall corner where the two outer lines meet: ink when normal. */
+    CHECK_EQ(mark(12u, 5u), INK);
+    /* The doorway, in the accent of the normal state. */
+    CHECK_EQ(mark(7u, 10u), ACCENT);
+    /* The record is ink, its label is the accent. */
+    CHECK_EQ(mark(10u, 14u), INK);
+    CHECK_EQ(mark(11u, 16u), ACCENT);
+    /* The double arc above the record exists only in the normal state. */
+    CHECK_EQ(mark(10u, 3u), ACCENT);
+    CHECK_EQ(mark(9u, 1u), ACCENT);
+    /* The mark's own window is bounded: the row above the arcs is white. */
+    CHECK_EQ(mark(10u, 0u), WHITE);
+    return 0;
+}
+
+static int case_error_state(void)
+{
+    const fp_state *state;
+
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_error(&splash), DEN_OK);
+
+    /* The light and the display stay on: the error is a repaint, not a flash. */
+    state = fp_get();
+    CHECK_EQ(state->display_on, 1u);
+    CHECK_EQ(state->light_on, 1u);
+    CHECK_EQ(state->rows_covered, (uint8_t)FP_H);
+    CHECK_EQ(state->faults_lit_without_frame, 0u);
+    CHECK_EQ(state->faults_light_before_picture, 0u);
+
+    /* §5.3's error state: the walls, door and label are the blue, the arcs are
+     * gone, and the record itself is still ink. */
+    CHECK_EQ(mark(12u, 5u), ERROR_BLUE);
+    CHECK_EQ(mark(7u, 10u), ERROR_BLUE);
+    CHECK_EQ(mark(11u, 16u), ERROR_BLUE);
+    CHECK_EQ(mark(10u, 14u), INK);
+    CHECK_EQ(mark(10u, 3u), WHITE);
+    CHECK_EQ(mark(9u, 1u), WHITE);
+    return 0;
+}
+
+static int case_panel_types(void)
+{
+    uint16_t type;
+
+    /* The board table has four panels and two command sets, and the drawing
+     * does not care which: every one is 320x240 and gets the same mark. This is
+     * the reachable half of the geometry check — the panel's size comes from the
+     * table, not from the model — and it proves both command paths push GRAM. */
+    for (type = 0u; type < (uint16_t)DEN_BOARD_6G_PANEL_TYPES; type++)
+    {
+        const fp_state *state;
+
+        configure_panel(type);
+        CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+        CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+
+        state = fp_get();
+        CHECK_EQ(state->rows_covered, (uint8_t)FP_H);
+        CHECK_EQ(state->display_on, 1u);
+        CHECK_EQ(state->light_on, 1u);
+        CHECK_EQ(state->faults_lit_without_frame, 0u);
+        CHECK_EQ(state->faults_light_before_picture, 0u);
+        CHECK_EQ(state->faults_alignment, 0u);
+        CHECK_EQ(fp_pixel(10u, 10u), WHITE);
+        CHECK_EQ(mark(7u, 10u), ACCENT);
+
+        CHECK_EQ(den_boot_splash_error(&splash), DEN_OK);
+        CHECK_EQ(mark(7u, 10u), ERROR_BLUE);
+    }
+    return 0;
+}
+
+static int case_refusals(void)
+{
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(NULL), DEN_ERR_ARGUMENT);
+
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+
+    /* Nothing to repaint before a picture exists. */
+    CHECK_EQ(den_boot_splash_error(&splash), DEN_ERR_STATE);
+    CHECK_EQ(den_boot_splash_show(NULL), DEN_ERR_STATE);
+
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+    return 0;
+}
+
+static const struct den_test_case cases[] =
+{
+    { "picture before light", case_picture_before_light },
+    { "mark geometry", case_mark_geometry },
+    { "error state", case_error_state },
+    { "all four panels", case_panel_types },
+    { "refusals", case_refusals }
+};
+
+int main(void)
+{
+    return den_test_run("boot splash", cases,
+                        (int)(sizeof cases / sizeof cases[0]));
+}

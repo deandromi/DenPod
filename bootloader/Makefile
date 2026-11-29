@@ -118,18 +118,39 @@ BOOT_LDFLAGS := -nostdlib -Wl,--gc-sections \
 # Explicit lists, not a wildcard: a build that silently picks up a new file is
 # a build that changes when somebody saves a draft.
 IMAGE_C := bootloader/main.c \
+           bootloader/den_boot_mem.c \
+           bootloader/den_boot_splash.c \
+           bootloader/den_boot_disk.c \
+           bootloader/den_boot_flow.c \
+           bootloader/den_bootstate.c \
+           bootloader/den_boot_info.c \
+           bootloader/den_verify.c \
+           bootloader/den_records.c \
+           bootloader/den_sha256.c \
+           bootloader/den_ed25519.c \
+           bootloader/den_boot_key.c \
+           shared/core/den_time.c \
+           shared/board/6g/den_board_6g.c \
+           shared/hal/den_backlight.c \
            shared/hal/den_clock.c \
+           shared/hal/den_hw_device.c \
+           shared/hal/den_i2c.c \
+           shared/hal/den_lcd.c \
            shared/hal/den_mmu.c \
+           shared/hal/den_pmu.c \
+           shared/hal/den_power.c \
            shared/hal/den_timer.c \
-           shared/hal/den_power.c
+           shared/services/state/den_crc32c.c \
+           shared/services/storage/den_ata.c \
+           shared/services/storage/den_block.c
 
 IMAGE_S := bootloader/entry.S
 
-# Device code that is compiled and checked but not linked into this image:
-# §9.5's log has no transport yet, and dead code in the image would only hide
-# the ceiling (§1.4).
-UNLINKED_C := shared/services/state/den_crc32c.c \
-              shared/services/state/den_state_log.c
+# Device code that is compiled and checked but not linked into this image: §9.5's
+# log has no transport in the boot chain, and dead code in the image would only
+# hide the ceiling (§1.4). The state *record* of §10.5 is den_records', not this
+# file's, so only the log is unlinked.
+UNLINKED_C := shared/services/state/den_state_log.c
 
 MODULE_UNITS := den_records den_bootstate den_verify den_boot_info \
                 den_boot_flow den_sha256 den_ed25519 den_boot_key
@@ -168,6 +189,26 @@ HOST_TEST_SRC := $(wildcard $(ROOT)/tests/host/boot/test_*.c)
 HOST_TESTS := $(patsubst $(ROOT)/tests/host/boot/%.c,$(BOOT_BUILD)/host/%, \
                 $(HOST_TEST_SRC))
 
+# Two suites bring their own bodies: the splash runs the real HAL against the
+# panel model, and the disk runs the real ATA protocol against a model port.
+# Neither belongs in HOST_TEST_MODULES, which every other suite links.
+SPLASH_TEST_SRC := $(ROOT)/bootloader/den_boot_splash.c \
+                   $(ROOT)/shared/core/den_time.c \
+                   $(ROOT)/shared/board/6g/den_board_6g.c \
+                   $(ROOT)/shared/hal/den_backlight.c \
+                   $(ROOT)/shared/hal/den_clock.c \
+                   $(ROOT)/shared/hal/den_i2c.c \
+                   $(ROOT)/shared/hal/den_lcd.c \
+                   $(ROOT)/shared/hal/den_pmu.c \
+                   $(ROOT)/tests/host/fake/den_hw_host.c \
+                   $(ROOT)/tests/host/fake/den_fake_panel.c \
+                   $(ROOT)/tests/host/fake/den_fake_clock.c \
+                   $(ROOT)/tests/host/fake/den_fake_i2c.c
+
+DISK_TEST_SRC := $(ROOT)/bootloader/den_boot_disk.c \
+                 $(ROOT)/shared/services/storage/den_ata.c \
+                 $(ROOT)/shared/services/storage/den_block.c
+
 # The warning set is the root's $(DEN_WARN), not a second copy of §13.8's list:
 # a suite and the device build disagreeing about which warning stops a build is
 # how a suite stays green over a module the pinned compiler refuses.
@@ -176,8 +217,8 @@ HOST_TESTS := $(patsubst $(ROOT)/tests/host/boot/%.c,$(BOOT_BUILD)/host/%, \
 # integrator's file and not this lane's to change. Reported instead.
 HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
                -Wno-unused-function \
-               -fwrapv -fno-strict-aliasing -DHOST_TEST \
-               -I$(ROOT)/tests/host -I$(BOOT_DIR) \
+               -fwrapv -fno-strict-aliasing -DHOST_TEST -DDEN_BOOT_HOST \
+               -I$(ROOT)/tests/host -I$(ROOT)/tests/host/fake -I$(BOOT_DIR) \
                -I$(ROOT)/shared/core -I$(ROOT)/shared/hal \
                -I$(ROOT)/shared/board/6g \
                -I$(ROOT)/shared/services/state \
@@ -408,6 +449,21 @@ $(BOOT_BUILD)/host/%: $(ROOT)/tests/host/boot/%.c $(HOST_TEST_MODULES) \
                        $(ROOT)/tests/host/den_test.h
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(HOST_TEST_MODULES)
+
+# The two suites whose subject is a HAL body rather than a boot module, so each
+# names exactly the sources it runs against the models. An explicit rule wins
+# over the pattern above, and neither shares an object with `host`.
+$(BOOT_BUILD)/host/test_boot_splash: $(ROOT)/tests/host/boot/test_boot_splash.c \
+                                     $(SPLASH_TEST_SRC) \
+                                     $(ROOT)/tests/host/den_test.h
+	@mkdir -p $(BOOT_BUILD)/host
+	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(SPLASH_TEST_SRC)
+
+$(BOOT_BUILD)/host/test_boot_disk: $(ROOT)/tests/host/boot/test_boot_disk.c \
+                                   $(DISK_TEST_SRC) \
+                                   $(ROOT)/tests/host/den_test.h
+	@mkdir -p $(BOOT_BUILD)/host
+	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(DISK_TEST_SRC)
 
 test: $(HOST_TESTS)
 	@fail=0; for test in $(HOST_TESTS); do \

@@ -78,6 +78,37 @@ den_halt:
 1:  b       1b
     .size den_halt, . - den_halt
 
+/* void den_boot_jump(uint32_t entry, const void *boot_info);
+ *
+ * §10.3's last step: the verified image is entered as C is, with one argument
+ * in r0 — the 128-byte boot-info page of den_boot_info.h. The caches are made
+ * coherent for the page first, because it lives in this image's .bss (MOVE) and
+ * the firmware must read the bytes that were stored, not a dirty line.
+ *
+ * The clean is by MVA and only over the page: an invalidate of the whole data
+ * cache after cleaning that page is enough here, because nothing else this
+ * image wrote is read again. The MMU and its table stay on (both programs share
+ * the map of §12.4) and supervisor mode with IRQ and FIQ masked is inherited.
+ */
+    .global den_boot_jump
+    .type den_boot_jump, %function
+den_boot_jump:
+    mov     r2, r0                  /* the entry point */
+    mov     r0, r1                  /* the firmware's only argument */
+    bic     r3, r0, #0x1f           /* the first line containing the page */
+    add     r1, r0, #0xa0           /* 128 bytes, rounded up to a line end */
+    bic     r1, r1, #0x1f
+1:  mcr     p15, 0, r3, c7, c10, 1  /* DCCMVAC: clean this line to memory */
+    add     r3, r3, #32
+    cmp     r3, r1
+    bcc     1b
+    mov     r1, #0
+    mcr     p15, 0, r1, c7, c10, 4  /* drain the write buffer */
+    mcr     p15, 0, r1, c7, c7, 0   /* invalidate both caches */
+    mcr     p15, 0, r1, c7, c10, 4  /* drain again, so the branch fetches */
+    bx      r2
+    .size den_boot_jump, . - den_boot_jump
+
 /* void den_mmu_enable(void); — declared in main.h, because it is the program's
  * step, not the HAL's: §13.4's second item is the MMU and cache set-up of §12.4.
  * The table itself is built in C (shared/hal/den_mmu.c) because arithmetic is

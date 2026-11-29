@@ -1,51 +1,164 @@
-/* DenPod bootloader — the program itself. See main.h. */
+/* DenPod bootloader — the program itself. See main.h.
+ *
+ * The boot of §10.8, in its order: the cache map, the clock, the panel, the
+ * disk, verification, and the jump. §10.7 is the part that shapes the picture:
+ * the panel may not flash, so the frame is in GRAM before the display is told
+ * to show it and the backlight is told to light it — one function owns that
+ * order, den_boot_splash_show().
+ *
+ * §10.10 is why the disk is the only thing consulted about what comes next:
+ * this image does not know whether there is music. It verifies the image the
+ * manifest names and jumps to the address the manifest gives. **Nothing here
+ * copies the image to that address** — den_verify hashes it where it sits on
+ * disk, and §10.3's list does not name a load step — so the jump lands on
+ * whatever the manifest's `load_address` holds. That is the design as written,
+ * and whether a loader belongs in this image is the owner's decision, not this
+ * branch's.
+ *
+ * A refusal is the room of §5.3 in its error state, a brief dwell so it can be
+ * seen, and a reset (§10.5's fallback ends here; §8.3 owns what the firmware
+ * shows when it is the one that failed).
+ */
 #include <stdint.h>
 
+#include "den_boot_disk.h"
+#include "den_boot_flow.h"
+#include "den_boot_splash.h"
+#include "den_board.h"
 #include "den_err.h"
 #include "den_mmu.h"
 #include "den_power.h"
+#include "den_records.h"
+#include "den_time.h"
 #include "den_timer.h"
 #include "main.h"
 
-/* How long the image stays alive before it asks the SoC to start again.
- * Provisional, and labelled as such per §14.2: long enough that a person can
- * plug a cable in and see whether anything enumerates, short enough that
- * holding Menu+Select catches a cycle within seconds. It is a chosen number
- * waiting for the measurement that replaces it. */
-#define DEN_BOOT_DELAY_US 5000000u
+/* PROVISIONAL (§14.2), and the same placeholder the suites use
+ * (tests/host/boot/bootimage.py DEV_BOARD): §1.2 names the SoC, not a board id,
+ * so a number invented here would be a fact without a source. The first device
+ * experiment that settles the board's identity replaces it in both places. */
+#define DEN_BOOT_BOARD_ID 1u
 
-/* The translation table is an output section, not a C object: its address is
- * a board fact (den_board.h) and the linker script places it there, so this
- * file cannot disagree with den_mmu_enable() about where it is. */
+/* §1.2's DRAM, as the board file records it: 0x08000000..0x0c000000, exclusive
+ * of the end. A manifest whose image would land outside it is refused by
+ * den_verify_slot (§10.3). */
+#define DEN_BOOT_LOAD_MIN DEN_BOARD_DRAM_BASE
+#define DEN_BOOT_LOAD_MAX (DEN_BOARD_DRAM_BASE + DEN_BOARD_DRAM_SIZE - 1u)
+
+/* A chosen number (§14.2): long enough for the error mark to be seen, short
+ * enough that holding Menu+Select catches a cycle within seconds. §10.6's
+ * 300 ms budget is for the jump, not for a refusal that is meant to be read. */
+#define DEN_BOOT_ERROR_DWELL_US 2000000u
+
+/* One of each, in .bss (§12.10: arenas sized at compile time, no heap). The
+ * splash is the largest item at about 5.6 KiB, which is what keeps the MOVE
+ * window honest: the same picture in a framebuffer would be 153,600 bytes. */
+static den_boot_splash s_splash;
+static den_boot_disk s_disk;
+static den_boot_state s_state;
+static den_boot_state_cache s_cache;
+static den_boot_decision s_decision;
+
+/* The translation table is an output section, not a C object: its address is a
+ * board fact and the linker script places it there, so this file cannot
+ * disagree with den_mmu_enable() about where it is. */
 extern uint32_t _ttb_start[];
+
+static uint32_t boot_clock_ms(void *context)
+{
+    /* den_ata's limits are milliseconds (§10.9). The timer's count is
+     * microseconds and the divisor is a constant, so this is a multiply and a
+     * shift, not a divide helper (§13.9). Unsigned wrap at 71 minutes keeps
+     * working: every difference in den_ata is unsigned. */
+    (void)context;
+    return den_timer_now_us() / DEN_US_PER_MS;
+}
+
+static void boot_dwell(uint32_t us)
+{
+    uint32_t start = den_timer_now_us();
+
+    while (den_timer_elapsed_us(start) < us)
+    {
+    }
+}
+
+/* Every refusal ends in the same place: §5.3's error room, a dwell, and the
+ * SoC asked to start again. There is no path from a refusal to a jump, which is
+ * what §10.3's "any one failing means no jump" means in code. */
+static void boot_refuse(void) __attribute__((noreturn));
+
+static void boot_refuse(void)
+{
+    (void)den_boot_splash_error(&s_splash);
+    boot_dwell(DEN_BOOT_ERROR_DWELL_US);
+    den_power_reset();
+}
 
 void den_main(void)
 {
-    /* §12.4: one table, built once, never changed. Cacheability is the only
-     * thing it decides, so it is done before anything touches a peripheral —
-     * an uncached register window is the difference between a write that
-     * happens and a write that is coalesced. */
+    den_verify_context context;
+
+    /* §12.4: the cacheability table first, before any peripheral is touched. */
     den_mmu_build(_ttb_start);
     den_mmu_enable();
 
-    /* The one clock this image needs. Its result is not reported: this image
-     * has nowhere to report to (§12.14 gives the bootloader no screen and
-     * this one no disk), which is exactly the gap §9.5's state partition
-     * exists to close. So a clock that does not start is not an error to
-     * handle — it is a reason to start over. */
-    if (den_timer_init() != DEN_OK) {
+    /* §10.8's first item is the clock. den_timer_init() proves the counter
+     * moves; core's clock is then the same register, installed once for the
+     * modules above it (den_lcd's statistics read it). */
+    if (den_timer_init() != DEN_OK)
+    {
+        den_power_reset();
+    }
+    if (den_time_init(den_timer_now_us) != DEN_OK)
+    {
         den_power_reset();
     }
 
-    /* Stay alive for a while, then ask for a reset. The wait is bounded by
-     * the timer that was just proven to tick, so it cannot become an
-     * unbounded spin: a counter that stops would already have failed the
-     * init above. */
+    /* The panel, and only a picture on it: the backlight is programmed off by
+     * den_boot_splash_open() and comes on inside show(), after the frame
+     * (§10.7). A panel that does not come up leaves nowhere to report, so the
+     * answer is a reset rather than a silent continue. */
+    if (den_boot_splash_open(&s_splash) != DEN_OK)
     {
-        uint32_t start = den_timer_now_us();
-        while (den_timer_elapsed_us(start) < DEN_BOOT_DELAY_US) {
-        }
+        den_power_reset();
+    }
+    if (den_boot_splash_show(&s_splash) != DEN_OK)
+    {
+        den_power_reset();
     }
 
-    den_power_reset();
+    /* §10.8's "ATA and the panel come up together": the panel has a picture
+     * before the disk is powered, so a disk that never answers is not a blank
+     * screen. */
+    if (den_boot_disk_open(&s_disk, boot_clock_ms, NULL) != DEN_OK)
+    {
+        boot_refuse();
+    }
+
+    /* §10.5: which slot may be tried is the boot state's answer. A state that
+     * cannot be read is not a reason to invent one (§10.10). */
+    if (den_state_read(&s_disk.io, &s_state, &s_cache) != DEN_REFUSE_NONE)
+    {
+        boot_refuse();
+    }
+
+    context.board_id = DEN_BOOT_BOARD_ID;
+    context.window.load_min = DEN_BOOT_LOAD_MIN;
+    context.window.load_max = DEN_BOOT_LOAD_MAX;
+
+    if (den_boot_decide(&s_disk.io, &context, &s_state, &s_cache, &s_decision)
+        != DEN_REFUSE_NONE)
+    {
+        boot_refuse();
+    }
+
+    /* §10.3's last step. The page is passed as the firmware's one argument and
+     * main.h's den_boot_jump() does not return. */
+    den_boot_jump(s_decision.verified.load_address, &s_decision.info);
+
+    /* provably unreachable; a compiler that cannot see a 128-byte enum-free
+     * struct does not know den_boot_jump does not return, and a fall-through
+     * that reset instead of jumping would be the one boot that lies. */
+    boot_refuse();
 }

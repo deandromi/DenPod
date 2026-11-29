@@ -1,0 +1,83 @@
+/* den_boot_splash.h — the boot picture, on a panel that has no framebuffer yet.
+ *
+ * §10.7 says the screen never flashes: the first thing the panel shows is a
+ * picture that is already in its GRAM. The firmware has a 153,600-byte
+ * framebuffer for that; this image does not. §1.4's MOVE window is 96,256 bytes
+ * and the whole bootloader is smaller than one frame, so the splash is drawn
+ * into two small buffers instead — a 48x48 logo and one 320-pixel row — and
+ * pushed a window at a time.
+ *
+ * The mark is §5.3's Vinyl Corner Studio (L3a-1), drawn here at scale 2 so it is
+ * 48x48. This module deliberately does not include `shared/ui/`: that layer
+ * needs `den_fb`, and a second framebuffer in IRAM is the one thing that cannot
+ * fit. The geometry and the colours are the same numbers `den_ui_room.c` uses,
+ * and the host suite asserts the pixels that distinguish them.
+ *
+ * The order is the module's, because §10.7 is about the order: GRAM first, then
+ * display on, then the backlight. `den_boot_splash_error()` repaints only the
+ * logo's own window, which is legal while the light is on because it changes
+ * 2,304 pixels of an already-lit panel instead of lighting an empty one.
+ */
+#ifndef DEN_BOOT_SPLASH_H
+#define DEN_BOOT_SPLASH_H
+
+#include <stdint.h>
+
+#include "den_backlight.h"
+#include "den_board_6g.h"
+#include "den_err.h"
+#include "den_lcd.h"
+#include "den_pmu.h"
+
+/* The mark is 24x24 units (§5.3); scale 2 makes it 48x48. */
+#define DEN_BOOT_SPLASH_SCALE 2u
+#define DEN_BOOT_SPLASH_LOGO_W (24u * DEN_BOOT_SPLASH_SCALE)
+#define DEN_BOOT_SPLASH_LOGO_H (24u * DEN_BOOT_SPLASH_SCALE)
+#define DEN_BOOT_SPLASH_LOGO_PIXELS (DEN_BOOT_SPLASH_LOGO_W * DEN_BOOT_SPLASH_LOGO_H)
+
+/* A chosen number, labelled per §14.2: half of the PMU's 8-bit brightness range,
+ * enough to see a splash on a bench. §5.5 owns the real setting. */
+#define DEN_BOOT_SPLASH_LIGHT_LEVEL 0x80u
+
+/* A transfer that has not completed in this many polls is a refusal, not a
+ * longer wait (§10.9). The host model completes in one or two. */
+#define DEN_BOOT_SPLASH_POLL_LIMIT 100000u
+
+typedef enum den_boot_splash_state
+{
+    DEN_BOOT_SPLASH_NORMAL = 0, /* the accent mark of §5.3, with its arcs */
+    DEN_BOOT_SPLASH_ERROR       /* the blue mark of §5.3's error state */
+} den_boot_splash_state;
+
+/* Everything the picture needs, in one caller-owned arena (§12.10): no heap, and
+ * no framebuffer. At 320x240 the two buffers below are 4,608 + 640 bytes. */
+typedef struct den_boot_splash
+{
+    den_lcd lcd;
+    den_dma_lli lli[DEN_LCD_MAX_LLI];   /* §12.9: the DMA gathers descriptors */
+    den_pmu pmu;
+    den_backlight backlight;
+    uint16_t logo[DEN_BOOT_SPLASH_LOGO_PIXELS];
+    uint16_t row[DEN_BOARD_6G_PANEL_W];
+    uint8_t opened;
+    uint8_t lit;
+} den_boot_splash;
+
+/* Bind the panel, power it, run its init sequence, and program the backlight
+ * **off**. No pixel is written and the light stays off, so this may run before
+ * the disk is touched (§10.8's "ATA and the panel come up together").
+ *
+ * Returns DEN_ERR_ARGUMENT for a NULL, DEN_ERR_STATE for a panel that is not the
+ * geometry this module draws for, or whatever the HAL returned. */
+den_err den_boot_splash_open(den_boot_splash *splash);
+
+/* Clear the panel's GRAM to white, draw the 48x48 mark in its centre, then turn
+ * the display on and the backlight on — in that order, which is §10.7. */
+den_err den_boot_splash_show(den_boot_splash *splash);
+
+/* Repaint the mark in §5.3's error state, in its own window. Legal after
+ * den_boot_splash_show() because the panel already holds a frame and the light
+ * is already on; the rest of the screen is not redrawn. */
+den_err den_boot_splash_error(den_boot_splash *splash);
+
+#endif /* DEN_BOOT_SPLASH_H */
