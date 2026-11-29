@@ -65,13 +65,18 @@ UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c \
             $(UI_DIR)/den_ui_artists.c $(UI_DIR)/den_ui_artist_detail.c \
             $(UI_DIR)/den_ui_playlists.c $(UI_DIR)/den_ui_playlist_detail.c \
             $(UI_DIR)/den_ui_podcasts.c $(UI_DIR)/den_ui_podcast_detail.c \
-            $(UI_DIR)/den_ui_audiobooks.c $(UI_DIR)/den_ui_audiobook_detail.c
+            $(UI_DIR)/den_ui_audiobooks.c $(UI_DIR)/den_ui_audiobook_detail.c \
+            $(UI_DIR)/den_ui_recent.c $(UI_DIR)/den_ui_settings.c \
+            $(UI_DIR)/den_ui_equalizer.c $(UI_DIR)/den_ui_charging.c \
+            $(UI_DIR)/den_ui_sync.c $(UI_DIR)/den_ui_error.c
 UI_UNITS := den_ui_frame den_ui_type den_ui_list den_ui_room den_ui_root \
             den_ui_albums den_ui_album_info den_ui_now_playing \
             den_ui_artists den_ui_artist_detail \
             den_ui_playlists den_ui_playlist_detail \
             den_ui_podcasts den_ui_podcast_detail \
-            den_ui_audiobooks den_ui_audiobook_detail
+            den_ui_audiobooks den_ui_audiobook_detail \
+            den_ui_recent den_ui_settings den_ui_equalizer \
+            den_ui_charging den_ui_sync den_ui_error
 UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h \
             $(UI_DIR)/den_ui_list.h $(UI_DIR)/den_ui_room.h \
             $(UI_DIR)/den_ui_root.h $(UI_DIR)/den_ui_albums.h \
@@ -79,7 +84,10 @@ UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h \
             $(UI_DIR)/den_ui_artists.h $(UI_DIR)/den_ui_artist_detail.h \
             $(UI_DIR)/den_ui_playlists.h $(UI_DIR)/den_ui_playlist_detail.h \
             $(UI_DIR)/den_ui_podcasts.h $(UI_DIR)/den_ui_podcast_detail.h \
-            $(UI_DIR)/den_ui_audiobooks.h $(UI_DIR)/den_ui_audiobook_detail.h
+            $(UI_DIR)/den_ui_audiobooks.h $(UI_DIR)/den_ui_audiobook_detail.h \
+            $(UI_DIR)/den_ui_recent.h $(UI_DIR)/den_ui_settings.h \
+            $(UI_DIR)/den_ui_equalizer.h $(UI_DIR)/den_ui_charging.h \
+            $(UI_DIR)/den_ui_sync.h $(UI_DIR)/den_ui_error.h
 
 # The framebuffer and the panel path it flushes through. The suite draws into
 # the real den_fb and links the hal lane's fake panel rather than a second
@@ -168,12 +176,13 @@ ui: ui-all
 ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
          $(UI_BUILD)/test_root $(UI_BUILD)/test_albums \
          $(UI_BUILD)/test_now_playing $(UI_BUILD)/test_artists \
-         $(UI_BUILD)/test_playlists $(UI_BUILD)/test_spoken
+         $(UI_BUILD)/test_playlists $(UI_BUILD)/test_spoken \
+         $(UI_BUILD)/test_remaining
 	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type \
 	  $(UI_BUILD)/test_list $(UI_BUILD)/test_root \
 	  $(UI_BUILD)/test_albums $(UI_BUILD)/test_now_playing \
 	  $(UI_BUILD)/test_artists $(UI_BUILD)/test_playlists \
-	  $(UI_BUILD)/test_spoken; do ./$$suite; done
+	  $(UI_BUILD)/test_spoken $(UI_BUILD)/test_remaining; do ./$$suite; done
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
@@ -221,6 +230,12 @@ $(UI_BUILD)/test_playlists: $(UI_TESTS)/test_playlists.c $(UI_SRC) \
 $(UI_BUILD)/test_spoken: $(UI_TESTS)/test_spoken.c $(UI_SRC) \
                          $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
                          tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_remaining: $(UI_TESTS)/test_remaining.c $(UI_SRC) \
+                            $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                            tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 
