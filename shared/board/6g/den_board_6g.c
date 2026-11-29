@@ -28,6 +28,15 @@
 #define M(n) DEN_LCD_MS(n)
 #define END_ DEN_LCD_END
 
+/* DEN_LCD_US(n) carries n in the high byte of a 16-bit word, so it holds at
+ * most 255 µs — and it holds its operand *unchanged*, not clamped: U(1280)
+ * became 1280 << 8 truncated to zero and the wait the table asked for was no
+ * wait at all. The deep-standby release needs 1280 µs after each of its six
+ * NOPs, so the delay is spelled as the six encoded waits that add up to it.
+ * 250 is the largest whole number of µs the encoding carries that still leaves
+ * room for the remainder. */
+#define U1280 U(250), U(250), U(250), U(250), U(250), U(30)
+
 /* Clock control and GPIO, S5L8702: CLK_BASE 0x3C500000, GPIO_BASE 0x3CF00000
  * with port stride 1 << 5. */
 #define DEN_CLKCON0 0x3C500000u
@@ -48,6 +57,15 @@
 #define DEN_MIU_SDPARA (DEN_MIU_BASE + 0x10u)
 
 #define DEN_PMU_REG_AUTOENA 0x1Bu
+
+/* The two registers that survived a hibernation, read before the cold-boot
+ * table clears them. Donor ipod6g/pmu-6g.c pmu_is_hibernated(): the OF drives
+ * GPIO3 low while the SDRAM is hibernated, and COLDBOOT in OOCSHDWN is clear
+ * when the device came from NoPower instead of a clean off. */
+#define DEN_PMU_REG_OOCSHDWN 0x0Cu
+#define DEN_PMU_REG_GPIO3CFG 0x16u
+#define DEN_PMU_OOCSHDWN_COLDBOOT 0x08u
+#define DEN_PMU_GPIO3CFG_MASK 0x07u
 
 /* --- panel 0: 8-bit command set ------------------------------------------- */
 
@@ -126,15 +144,17 @@ static const uint16_t panel1_on[] =
 
 /* The deep-standby release: six NOPs with 1280 µs between them, because the
  * panel has been without power and needs time to come up before it hears a
- * register write (donor comment: "release from deep standby mode"). */
+ * register write (donor comment: "release from deep standby mode"). The donor
+ * writes this delay as DELAY16(20), which is 20 << 6 = 1280 µs; U1280 is that
+ * number in a form the sequence word can carry. */
 static const uint16_t panel23_init[] =
 {
-    C(0), 0x000u, U(1280),
-    C(0), 0x000u, U(1280),
-    C(0), 0x000u, U(1280),
-    C(0), 0x000u, U(1280),
-    C(0), 0x000u, U(1280),
-    C(0), 0x000u, U(1280),
+    C(0), 0x000u, U1280,
+    C(0), 0x000u, U1280,
+    C(0), 0x000u, U1280,
+    C(0), 0x000u, U1280,
+    C(0), 0x000u, U1280,
+    C(0), 0x000u, U1280,
 
     /* display settings */
     C(1), 0x008u, 0x0808u,
@@ -348,9 +368,21 @@ static const uint8_t pmu_init_pairs[][2] =
     { 0x2Bu, 0x06u }                    /* LEDDIM */
 };
 
-static void miu_preinit(void)
+/* The SDRAM controller's bring-up. Source: Rockbox
+ * `system-s5l8702.c` miu_preinit(), with its `selfrefreshing` argument named
+ * for what the caller knows: `hibernated` is 1 when the SDRAM kept its contents
+ * through the last power state, so the part is already in self-refresh and its
+ * mode registers are still programmed. Rockbox writes MIUCON = 0x11 first in
+ * that case and skips the MRS and EMRS writes; it still does the controllers'
+ * own register programming, because MIUCON = 0x80D comes after. */
+static void miu_preinit(uint8_t hibernated)
 {
     uint32_t i;
+
+    if (hibernated != 0u)
+    {
+        den_hw_write32(DEN_MIU_CON, 0x11u);
+    }
 
     den_hw_write32(DEN_MIU_CON, 0x80Du);
     den_hw_write32(DEN_MIU_BASE + 0xF0u, 0u);
@@ -397,17 +429,20 @@ static void miu_preinit(void)
     den_hw_write32(DEN_MIU_COM, 0x33u);
     den_hw_write32(DEN_MIU_COM, 0x33u);
 
-    den_hw_write32(DEN_MIU_MRS, 0x33u);
-    den_hw_write32(DEN_MIU_COM, 0x133u);
-    den_hw_write32(DEN_MIU_COM, 0x33u);
-    den_hw_write32(DEN_MIU_COM, 0x33u);
-    den_hw_write32(DEN_MIU_COM, 0x33u);
+    if (hibernated == 0u)
+    {
+        den_hw_write32(DEN_MIU_MRS, 0x33u);
+        den_hw_write32(DEN_MIU_COM, 0x133u);
+        den_hw_write32(DEN_MIU_COM, 0x33u);
+        den_hw_write32(DEN_MIU_COM, 0x33u);
+        den_hw_write32(DEN_MIU_COM, 0x33u);
 
-    den_hw_write32(DEN_MIU_MRS, 0x8040u);
-    den_hw_write32(DEN_MIU_COM, 0x133u);
-    den_hw_write32(DEN_MIU_COM, 0x33u);
-    den_hw_write32(DEN_MIU_COM, 0x33u);
-    den_hw_write32(DEN_MIU_COM, 0x33u);
+        den_hw_write32(DEN_MIU_MRS, 0x8040u);
+        den_hw_write32(DEN_MIU_COM, 0x133u);
+        den_hw_write32(DEN_MIU_COM, 0x33u);
+        den_hw_write32(DEN_MIU_COM, 0x33u);
+        den_hw_write32(DEN_MIU_COM, 0x33u);
+    }
 
     den_hw_write32(DEN_MIU_AREF, den_hw_read32(DEN_MIU_AREF) | 0x61000u);
 }
@@ -416,6 +451,9 @@ den_err den_board_6g_preinit(den_pmu *pmu)
 {
     uint32_t i;
     uint32_t count = (uint32_t)(sizeof pmu_init_pairs / sizeof pmu_init_pairs[0]);
+    uint8_t gpio3cfg = 0u;
+    uint8_t oocshdwn = 0u;
+    uint8_t hibernated;
     uint8_t irq_dummy;
     den_err err;
 
@@ -426,6 +464,16 @@ den_err den_board_6g_preinit(den_pmu *pmu)
 
     den_hw_write32(DEN_CLKCON0,
                    den_hw_read32(DEN_CLKCON0) & ~DEN_CLKCON0_SDR_DISABLE);
+    err = den_clock_enable(DEN_CLOCK_GATE_SMX);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_clock_enable(DEN_CLOCK_GATE_SM1);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
     err = den_clock_enable(DEN_CLOCK_GATE_GPIO);
     if (err != DEN_OK)
     {
@@ -450,6 +498,25 @@ den_err den_board_6g_preinit(den_pmu *pmu)
         den_hw_write32(base + 0x0Cu, 0u);
         den_hw_write32(base + 0x10u, 0u);
     }
+
+    /* Ask the PMU, before the table below writes 0x0C = 0, whether this boot
+     * came out of hibernation: the SDRAM then still holds what it held and the
+     * memory controller must not be put through a mode-register init it would
+     * have to recover from. The order is the donor's (pmu_is_hibernated() runs
+     * just before pmu_preinit()), and it is load-bearing — COLDBOOT is one of
+     * the bits the table clears. */
+    err = den_pmu_read(pmu, DEN_PMU_REG_GPIO3CFG, &gpio3cfg);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_pmu_read(pmu, DEN_PMU_REG_OOCSHDWN, &oocshdwn);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    hibernated = (((oocshdwn & DEN_PMU_OOCSHDWN_COLDBOOT) == 0u)
+                  && ((gpio3cfg & DEN_PMU_GPIO3CFG_MASK) == 0u)) ? 1u : 0u;
 
     for (i = 0u; i < count; i++)
     {
@@ -478,7 +545,7 @@ den_err den_board_6g_preinit(den_pmu *pmu)
     /* Let LDO3 (LCD 3.0V) and DOWN2/MEMLDO (SDRAM 1.8V) settle. */
     den_hw_wait_us(2000u);
 
-    miu_preinit();
+    miu_preinit(hibernated);
     return DEN_OK;
 }
 

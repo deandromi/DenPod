@@ -334,9 +334,44 @@ static int case_wake_repaints_when_gram_is_gone(void)
     CHECK_EQ(st->faults_lit_without_frame, 0u);
     CHECK_EQ(fp_pixel(0u, 0u), DEN_RGB565_BLUE);
     CHECK_EQ(b.lcd.has_frame, 1u);
+    /* The wake re-ran this panel's init table, whose deep-standby release is
+     * six 1280 µs delays. The exact count is asserted in the deep-standby
+     * case below; this one only has to be above those 7,680 µs. */
+    CHECK(st->wait_us >= 7680u);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
+    return 0;
+}
+
+/* --- the deep-standby release ---------------------------------------------
+ *
+ * The panel's init table opens with six NOPs and six 1280 µs delays. The
+ * sequence encoding carries a delay in eight bits, so a single U(1280) was
+ * truncated to zero — six NOPs and no wait, on the one sequence that runs after
+ * the panel has had no power at all. This case measures the table instead of
+ * reading it: 6 × 1280 µs plus the table's own 30 + 60 + 150 ms settles.
+ */
+
+static int case_deep_standby_release(void)
+{
+    uint32_t before;
+    uint32_t delta;
+
+    fresh(2u, (uint16_t)DEN_LCD_CMD_16, 1u);
+    den_fb_bind(&b.fb, b.pixels, &b.lcd);
+    CHECK_EQ(den_lcd_probe(&b.lcd, den_board_6g_panel(), b.lli,
+                           DEN_LCD_MAX_LLI), DEN_OK);
+
+    before = fp_get()->wait_us;
+    CHECK_EQ(den_lcd_power_on(&b.lcd), DEN_OK);
+    CHECK_EQ(den_lcd_init_panel(&b.lcd), DEN_OK);
+    delta = fp_get()->wait_us - before;
+
+    /* 240,000 µs of settles are in the table already; the release is the
+     * 7,680 on top. Truncated, this case measured 240,000-odd and failed. */
+    CHECK(delta >= 247680u);
+    CHECK((delta - 240000u) >= 7680u);
     return 0;
 }
 
@@ -613,8 +648,14 @@ static int case_board_preinit(void)
     CHECK_EQ(den_board_6g_ata_power(&uninit, 1u), DEN_ERR_ARGUMENT);
 
     CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    /* A cold boot, as the OF leaves it: GPIO3 configured as an output and the
+     * COLDBOOT bit set. Both are read before the preinit table clears them. */
+    fp_i2c_set_register(0x16u, 0x07u);
+    fp_i2c_set_register(0x0Cu, 0x08u);
     CHECK_EQ(den_board_6g_preinit(&g_pmu), DEN_OK);
 
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_SMX), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_SM1), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_TIMER), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
@@ -643,6 +684,7 @@ int main(void)
         { "dirty bands", case_bands },
         { "wake keeps gram", case_wake_keeps_gram },
         { "wake repaints after a supply cut", case_wake_repaints_when_gram_is_gone },
+        { "deep-standby release waits", case_deep_standby_release },
         { "wake without a repaint would flash", case_wake_after_power_cut_can_flash },
         { "light comes after the picture", case_light_comes_after_the_picture },
         { "light before the picture is caught", case_light_before_the_picture_is_caught },

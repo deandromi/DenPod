@@ -13,8 +13,8 @@
  * and it is the same in both functions below.
  *
  * The gates this tree uses are named here so there is one spelling of each:
- * the LCD, both I2C controllers and timer E. Adding a gate is adding a name to
- * this header, not a fourth copy of the base.
+ * the LCD, both I2C controllers, timer E, the two SDRAM controllers and GPIO.
+ * Adding a gate is adding a name to this header, not a fourth copy of the base.
  */
 #ifndef DEN_CLOCK_H
 #define DEN_CLOCK_H
@@ -28,11 +28,15 @@
  * anywhere in this tree. */
 #define DEN_CLOCK_GATES 64u
 
-/* Donor: CLOCKGATE_LCD 1, CLOCKGATE_DMAC0 25, CLOCKGATE_I2C0 36,
- * CLOCKGATE_TIMER 37, CLOCKGATE_I2C1 38, CLOCKGATE_GPIO 44. The two I2C
- * controllers are adjacent bits, not adjacent words: the earlier driver's
- * `36 + 32` for bus 1 named gate 68 instead. */
+/* Donor: CLOCKGATE_LCD 1, CLOCKGATE_SMx 3, CLOCKGATE_SM1 4, CLOCKGATE_DMAC0 25,
+ * CLOCKGATE_I2C0 36, CLOCKGATE_TIMER 37, CLOCKGATE_I2C1 38, CLOCKGATE_GPIO 44.
+ * The two I2C controllers are adjacent bits, not adjacent words: the earlier
+ * driver's `36 + 32` for bus 1 named gate 68 instead. SMx and SM1 are the two
+ * SDRAM controllers' clocks, which the donor's syscon_preinit opens together
+ * with timer and GPIO and nothing ever closes. */
 #define DEN_CLOCK_GATE_LCD   1u
+#define DEN_CLOCK_GATE_SMX   3u
+#define DEN_CLOCK_GATE_SM1   4u
 #define DEN_CLOCK_GATE_DMAC0 25u
 #define DEN_CLOCK_GATE_I2C0  36u
 #define DEN_CLOCK_GATE_TIMER 37u

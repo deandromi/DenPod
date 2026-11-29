@@ -84,15 +84,31 @@ static den_err i2c_wait_ready(den_i2c *i2c, uint32_t *budget)
     }
 }
 
+/* Clear the two acknowledge-able bits in IICSTA2: writing 1 to bits 8 and 13
+ * clears them and leaves every other bit as it was. The OR is the donor's
+ * (`i2c_wait_io()`), and it keeps the two bits the driver owns from being a
+ * whole-word overwrite of a register with other owners. */
+static void i2c_clear_sta2(den_i2c *i2c)
+{
+    den_hw_write32(iic_address(i2c, DEN_IIC_STA2),
+                   den_hw_read32(iic_address(i2c, DEN_IIC_STA2))
+                       | DEN_IIC_STA2_CLEAR);
+}
+
 /* Wait for the byte to complete: the busy bit drops, or one of the two
  * acknowledge-able bits in IICSTA2 rises. Both are then cleared, which is the
- * donor's order and the only way the next byte starts. */
+ * donor's order and the only way the next byte starts.
+ *
+ * A wait that runs out still clears them: IICSTA2 latches, so a timeout that
+ * walked away leaving its bits set would make the *next* transfer's first
+ * wait look complete before the byte had moved. */
 static den_err i2c_wait_io(den_i2c *i2c, uint32_t *budget)
 {
     uint32_t sta2 = 0u;
 
     for (;;) {
         if (i2c_poll(i2c, budget) != DEN_OK) {
+            i2c_clear_sta2(i2c);
             return DEN_ERR_TIMEOUT;
         }
         if ((den_hw_read32(iic_address(i2c, DEN_IIC_STAT)) & DEN_IIC_STAT_BUSY)
@@ -100,6 +116,7 @@ static den_err i2c_wait_io(den_i2c *i2c, uint32_t *budget)
             break;
         }
         if (i2c_poll(i2c, budget) != DEN_OK) {
+            i2c_clear_sta2(i2c);
             return DEN_ERR_TIMEOUT;
         }
         sta2 = den_hw_read32(iic_address(i2c, DEN_IIC_STA2));
@@ -107,13 +124,12 @@ static den_err i2c_wait_io(den_i2c *i2c, uint32_t *budget)
             break;
         }
         if (i2c_wait_ready(i2c, budget) != DEN_OK) {
+            i2c_clear_sta2(i2c);
             return DEN_ERR_TIMEOUT;
         }
     }
 
-    den_hw_write32(iic_address(i2c, DEN_IIC_STA2),
-                   den_hw_read32(iic_address(i2c, DEN_IIC_STA2))
-                       | DEN_IIC_STA2_CLEAR);
+    i2c_clear_sta2(i2c);
     return DEN_OK;
 }
 
@@ -397,6 +413,9 @@ den_err den_i2c_read(den_i2c *i2c, uint8_t slave, uint8_t sub,
     if (i2c->initialised == 0u) {
         return DEN_ERR_STATE;
     }
+    if (i2c->bus > 1u) {
+        return DEN_ERR_ARGUMENT;
+    }
 
     /* Previous transactions disable the clock in i2c_shutdown(); re-ungate
      * before touching controller registers. */
@@ -421,8 +440,19 @@ den_err den_i2c_read(den_i2c *i2c, uint8_t slave, uint8_t sub,
         err = i2c_get(i2c, &data[i], (uint8_t)((i + 1u == len) ? 1u : 0u),
                       &budget);
     }
-    if (err == DEN_OK) {
-        err = i2c_stop(i2c, &budget);
+
+    /* The STOP is written whatever happened above, exactly as the write path
+     * does: a transaction that opened must close on the bus, because a
+     * controller left mid-transfer holds the line and the next caller
+     * inherits it. The first failure is the one reported — the stop is
+     * cleanup, and a stop that also failed does not rewrite the reason the
+     * read failed. */
+    {
+        den_err stop = i2c_stop(i2c, &budget);
+
+        if (err == DEN_OK) {
+            err = stop;
+        }
     }
     i2c_shutdown(i2c, &budget);
 

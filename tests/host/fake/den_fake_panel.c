@@ -23,6 +23,9 @@
 #define R_PDAT6 0x3CF000C4u
 
 #define R_DMA_INTTCCLR 0x38200008u
+#define R_DMA_INTERRCLR 0x38200010u
+#define R_DMA_RAWINTTCSTS 0x38200014u
+#define R_DMA_RAWINTERRSTS 0x38200018u
 #define R_DMA_CONFIG 0x38200030u
 #define R_CH_SRC 0x38200100u
 #define R_CH_DST 0x38200104u
@@ -78,6 +81,7 @@ typedef struct fp_model
     uint32_t dma_polls_left;
     uint32_t dma_polls_setting;
     uint8_t dma_active;
+    uint8_t dma_raw_tc;     /* DMACRAWINTTCSTS bit 0: the transfer retired */
 
     uint16_t gram[FP_H][FP_W];
     uint8_t row_written[FP_H];
@@ -209,6 +213,7 @@ void fp_reset(void)
     m.cmd_width = 0u;
     m.panel_type = 0u;
     m.dma_polls_setting = 1u;
+    m.dma_raw_tc = 0u;
     m.st.powered = 1u;
     den_fake_clock_reset();
 
@@ -601,7 +606,12 @@ uint32_t fp_read(uint32_t addr)
             {
                 if (m.dma_polls_left == 0u)
                 {
+                    /* The transfer retires on this poll, and retiring is what
+                     * latches the terminal count: the driver reads the raw
+                     * status after ACTIVE drops, so the two have to change
+                     * together or a completed frame never completes. */
                     m.dma_active = 0u;
+                    m.dma_raw_tc = 1u;
                 }
                 else
                 {
@@ -610,6 +620,14 @@ uint32_t fp_read(uint32_t addr)
                 }
             }
             return m.ch_config;
+        }
+        if (addr == R_DMA_RAWINTTCSTS)
+        {
+            return (uint32_t)m.dma_raw_tc;
+        }
+        if (addr == R_DMA_RAWINTERRSTS)
+        {
+            return 0u;      /* no bus error is modelled */
         }
         if (addr == R_DMA_CONFIG)
         {
@@ -733,7 +751,15 @@ void fp_write(uint32_t addr, uint32_t value)
         }
         else if (addr == R_DMA_INTTCCLR)
         {
-            /* acknowledge: nothing to clear in the model */
+            /* Write-one-to-clear of the terminal count. */
+            if ((value & 1u) != 0u)
+            {
+                m.dma_raw_tc = 0u;
+            }
+        }
+        else if (addr == R_DMA_INTERRCLR)
+        {
+            /* Acknowledged, and nothing was in error to clear. */
         }
         return;
     }

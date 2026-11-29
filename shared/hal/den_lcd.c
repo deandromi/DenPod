@@ -49,6 +49,8 @@
 
 #define DEN_DMA_INTTCCLR (DEN_DMA0_BASE + 0x08u)
 #define DEN_DMA_INTERRCLR (DEN_DMA0_BASE + 0x10u)
+#define DEN_DMA_RAWINTTCSTS (DEN_DMA0_BASE + 0x14u)
+#define DEN_DMA_RAWINTERRSTS (DEN_DMA0_BASE + 0x18u)
 #define DEN_DMA_CONFIG (DEN_DMA0_BASE + 0x30u)
 #define DEN_DMA_CONFIG_E 0x00000001u
 
@@ -131,6 +133,10 @@ static den_err lcd_set_mode(den_lcd *lcd, uint32_t mode)
     {
         return err;
     }
+    /* Donor s5l_lcd_write_config(): one microsecond between the ready bit and
+     * the control write. It is not a settle for the bus mode — it is the gap
+     * the panel's controller needs before it samples the new mode. */
+    den_hw_wait_us(1u);
     den_hw_write32(DEN_LCD_CON, mode);
     return DEN_OK;
 }
@@ -613,14 +619,34 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
 
     lcd->stat.busy_polls++;
     cfg = den_hw_read32(DEN_DMA_CH_CONFIG);
-    if ((cfg & DEN_DMA_CH_ACTIVE) != 0u)
+
+    /* A bus error outranks the active bit: the channel may still read active
+     * with the error latched, and the frame in GRAM is then not the frame that
+     * was asked for. The error is acknowledged, the channel disabled, and the
+     * caller is told the transfer failed rather than that it completed. */
+    if ((den_hw_read32(DEN_DMA_RAWINTERRSTS) & 1u) != 0u)
+    {
+        den_hw_write32(DEN_DMA_INTERRCLR, 1u);
+        den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
+        lcd->push_pending = 0u;
+        *done = 1u;
+        return DEN_ERR_STATE;
+    }
+
+    /* Two facts, not one: the channel is no longer active *and* the terminal
+     * count is latched. The ACTIVE bit alone drops a cycle before the
+     * controller has finished with the last word (donor pl080.h: separate
+     * DMACINTTCSTS and DMACRAWINTTCSTS), so a push that stopped at ACTIVE
+     * would clear the source range under a transfer that is still reading. */
+    if (((cfg & DEN_DMA_CH_ACTIVE) != 0u)
+        || ((den_hw_read32(DEN_DMA_RAWINTTCSTS) & 1u) == 0u))
     {
         *done = 0u;
         return DEN_OK;
     }
 
-    /* Inactive: disable the channel, acknowledge the terminal count, and only
-     * then is the source range free to change. */
+    /* Idle with the terminal count latched: disable the channel, acknowledge
+     * the count, and only then is the source range free to change. */
     den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
     den_hw_write32(DEN_DMA_INTTCCLR, 1u);
 
