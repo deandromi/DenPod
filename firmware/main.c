@@ -32,9 +32,15 @@ extern uint8_t _bss_start[];
 extern uint8_t _bss_end[];
 
 /* §5.5 owns how bright the screen is and no setting exists yet, so this is a
- * provisional value (§14.2): half of the register's 8-bit range, enough to see a
- * test pattern on a bench. The setting replaces it. */
-#define DEN_MAIN_LIGHT_LEVEL 0x80u
+ * provisional value (§14.2): Rockbox's own default for the chip, enough to see a
+ * test pattern on a bench. The setting replaces it.
+ *
+ * The PCF5063x's LEDOUT register (0x28) is six bits wide, 0x00..0x3F: Rockbox's
+ * ipod6g target header bounds the setting at MAX_BRIGHTNESS_SETTING 0x3F and
+ * defaults to DEFAULT_BRIGHTNESS_SETTING 0x20 (pcf5063x.h names 0x28 LEDOUT).
+ * This value was 0x80, which was not half of the range — the chip kept the low
+ * six bits, saw 0x00, and drove no current, so the panel stayed dark. */
+#define DEN_MAIN_LIGHT_LEVEL 0x20u
 
 /* The click wheel's raw word, before board/6g provides the real reader.
  *

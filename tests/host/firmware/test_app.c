@@ -42,7 +42,7 @@
 
 /* A level the suite can tell apart from its neighbours. Not a product setting:
  * §5.5 owns brightness, and this number exists only here. */
-#define TEST_LEVEL 0x80u
+#define TEST_LEVEL 0x20u
 
 static den_app       app;
 static den_pmu       pmu;
