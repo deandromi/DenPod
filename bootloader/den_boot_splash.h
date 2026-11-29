@@ -86,4 +86,23 @@ den_err den_boot_splash_show(den_boot_splash *splash);
  * is already on; the rest of the screen is not redrawn. */
 den_err den_boot_splash_error(den_boot_splash *splash);
 
+/* The refusal code, below the mark: two bands of 16x16 pips that say which boot
+ * step refused and what it returned, so a photograph of a stuck device is a
+ * record instead of a guess (§14.7).
+ *
+ * `step` lights the first band left to right, 1..5: 1 the board's ATA power,
+ * 2 the disk open, 3 the state read, 4 the decision, 5 the load. `detail` is
+ * the refusal's own number in bits 4..0, lit left to right in the second band;
+ * its last pip is the CE-ATA strap, in the accent colour when set. A pip that
+ * is not lit is hairline grey, so a dark band and a bright band read the same
+ * in any light.
+ *
+ * Legal after den_boot_splash_show() for the same reason as the error mark: the
+ * panel is lit and this repaints small windows inside an existing frame.
+ *
+ * Returns DEN_ERR_STATE for a NULL or a picture that has not been shown, or
+ * whatever a window or transfer returned. */
+den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
+                             uint32_t detail, uint8_t ceata);
+
 #endif /* DEN_BOOT_SPLASH_H */

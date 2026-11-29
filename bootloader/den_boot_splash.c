@@ -29,6 +29,20 @@
 
 #define SPLASH_S ((int32_t)DEN_BOOT_SPLASH_SCALE)
 
+/* The refusal code's two bands (den_boot_splash_code). The mark is 48x48 at
+ * y=96..143, so the bands start at y=160 and leave 16 px of white above and
+ * below them; both are centred on the panel's 160 px axis. A pip is 16x16 with
+ * 8 px of white between pips. */
+#define DEN_BOOT_CODE_PIP 16u
+#define DEN_BOOT_CODE_PITCH 24u
+#define DEN_BOOT_CODE_PIP_PIXELS (DEN_BOOT_CODE_PIP * DEN_BOOT_CODE_PIP)
+#define DEN_BOOT_CODE_STEP_PIPS 5u
+#define DEN_BOOT_CODE_STEP_X 104u
+#define DEN_BOOT_CODE_STEP_Y 160u
+#define DEN_BOOT_CODE_DETAIL_PIPS 5u
+#define DEN_BOOT_CODE_DETAIL_X 92u
+#define DEN_BOOT_CODE_DETAIL_Y 184u
+
 /* A rectangle in the logo's own buffer, clipped to it (the room's fill_clipped,
  * with the buffer's bounds instead of a frame's clip rectangle). */
 static void logo_fill(den_boot_splash *splash, int32_t x, int32_t y,
@@ -187,6 +201,28 @@ static den_err push_wait(den_boot_splash *splash, const uint16_t *pixels,
     return DEN_ERR_TIMEOUT;
 }
 
+/* One 16x16 pip, filled from the row buffer: 256 pixels is inside the 320-pixel
+ * buffer, so a pip is one window and one transfer, not sixteen of each. */
+static den_err code_pip(den_boot_splash *splash, uint32_t x, uint32_t y,
+                        uint16_t color)
+{
+    uint32_t i;
+    den_err err;
+
+    for (i = 0u; i < DEN_BOOT_CODE_PIP_PIXELS; i++)
+    {
+        splash->row[i] = color;
+    }
+    err = den_lcd_window(&splash->lcd, (uint16_t)x, (uint16_t)y,
+                         (uint16_t)DEN_BOOT_CODE_PIP,
+                         (uint16_t)DEN_BOOT_CODE_PIP);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    return push_wait(splash, splash->row, DEN_BOOT_CODE_PIP_PIXELS);
+}
+
 /* One row at a time: a window per row is a window per 640 bytes, which is the
  * whole point of a row buffer on a panel with no framebuffer behind it. */
 static den_err clear_white(den_boot_splash *splash)
@@ -335,4 +371,51 @@ den_err den_boot_splash_error(den_boot_splash *splash)
         return DEN_ERR_STATE;
     }
     return paint_mark(splash, DEN_BOOT_SPLASH_ERROR);
+}
+
+den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
+                             uint32_t detail, uint8_t ceata)
+{
+    uint32_t i;
+    den_err err;
+
+    if ((splash == NULL) || (splash->lit == 0u))
+    {
+        return DEN_ERR_STATE;
+    }
+
+    for (i = 0u; i < DEN_BOOT_CODE_STEP_PIPS; i++)
+    {
+        err = code_pip(splash,
+                       DEN_BOOT_CODE_STEP_X + (i * DEN_BOOT_CODE_PITCH),
+                       DEN_BOOT_CODE_STEP_Y,
+                       (i < step) ? SPLASH_ERROR : SPLASH_HAIR);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+
+    for (i = 0u; i < DEN_BOOT_CODE_DETAIL_PIPS; i++)
+    {
+        uint32_t bit =
+            (detail >> (DEN_BOOT_CODE_DETAIL_PIPS - 1u - i)) & 1u;
+
+        err = code_pip(splash,
+                       DEN_BOOT_CODE_DETAIL_X + (i * DEN_BOOT_CODE_PITCH),
+                       DEN_BOOT_CODE_DETAIL_Y,
+                       (bit != 0u) ? SPLASH_ERROR : SPLASH_HAIR);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+
+    /* The strap pip, rightmost: whether the drive needs the CE-ATA command
+     * path is the one bit a reader cannot infer from the code itself. */
+    return code_pip(splash,
+                    DEN_BOOT_CODE_DETAIL_X
+                        + (DEN_BOOT_CODE_DETAIL_PIPS * DEN_BOOT_CODE_PITCH),
+                    DEN_BOOT_CODE_DETAIL_Y,
+                    (ceata != 0u) ? SPLASH_ACCENT : SPLASH_HAIR);
 }

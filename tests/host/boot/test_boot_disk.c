@@ -80,8 +80,12 @@ static void fake_identify_build(fake_ata *fake, uint8_t lba48,
     }
     if (sector_bytes != (uint16_t)FAKE_SECTOR_BYTES)
     {
-        put16(fake->identify, 106u, (uint16_t)(1u << 12));
-        put16(fake->identify, 118u, sector_bytes);
+        /* ATA-8: word 106 bits 14 and 12 mark a non-512-byte logical sector,
+         * and words 117/118 give its size in 16-bit words, 117 low — the
+         * donor's `ata_init` arithmetic (storage_ata-6g.c). */
+        put16(fake->identify, 106u, 0x5000u);
+        put16(fake->identify, 117u, (uint16_t)(sector_bytes / 2u));
+        put16(fake->identify, 118u, 0u);
     }
     put_string(fake->identify, 27u, "DenPod fake disk");
     put_string(fake->identify, 10u, "FAKE0001");

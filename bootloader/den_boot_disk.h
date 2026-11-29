@@ -52,4 +52,9 @@ den_err den_boot_disk_open(den_boot_disk *disk, den_ata_clock clock,
                            void *clock_context);
 #endif
 
+/* The board's CE-ATA strap, 1 when the drive is a CE-ATA part and 0 when it is
+ * an ATA drive: PDAT(11) bit 1, as the donor reads it (`storage_ata-6g.c:1207`).
+ * The image draws it on the refusal screen; a host build answers 0. */
+uint8_t den_boot_disk_ceata_strap(void);
+
 #endif /* DEN_BOOT_DISK_H */

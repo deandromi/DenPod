@@ -27,6 +27,24 @@
 #define INK RGB565(0x14u, 0x12u, 0x0Eu)
 #define ACCENT RGB565(0xB4u, 0x55u, 0x2Au)
 #define ERROR_BLUE RGB565(0x2Eu, 0x5Bu, 0x88u)
+#define HAIR RGB565(0xDAu, 0xD2u, 0xC2u)
+
+/* The refusal code's bands (den_boot_splash.c): 16x16 pips on a 24 px pitch,
+ * the step band at y=160 from x=104, the detail band at y=184 from x=92. */
+#define CODE_PIP 16u
+#define CODE_PITCH 24u
+
+static uint16_t step_pip(uint32_t i)
+{
+    return fp_pixel((uint16_t)(104u + (i * CODE_PITCH) + (CODE_PIP / 2u)),
+                    (uint16_t)(160u + (CODE_PIP / 2u)));
+}
+
+static uint16_t detail_pip(uint32_t j)
+{
+    return fp_pixel((uint16_t)(92u + (j * CODE_PITCH) + (CODE_PIP / 2u)),
+                    (uint16_t)(184u + (CODE_PIP / 2u)));
+}
 
 /* A 320x240 panel at 8-bit commands: the model's default type, and the one the
  * board reports when its straps are low. */
@@ -189,11 +207,72 @@ static int case_refusals(void)
     return 0;
 }
 
+static int case_code_pips(void)
+{
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+
+    /* Nothing to draw a code on before a picture exists. */
+    CHECK_EQ(den_boot_splash_code(&splash, 1u, 0u, 0u), DEN_ERR_STATE);
+
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_error(&splash), DEN_OK);
+
+    /* Step 2 and detail 0x13 = 1,0,0,1,1 over bits 4..0, CE-ATA set. */
+    CHECK_EQ(den_boot_splash_code(&splash, 2u, 0x13u, 1u), DEN_OK);
+
+    /* The 48x48 mark is untouched: the error blue where the door was, the
+     * normal-state arcs still gone, and the gap between the mark's window and
+     * the first band still white. */
+    CHECK_EQ(mark(12u, 5u), ERROR_BLUE);
+    CHECK_EQ(mark(7u, 10u), ERROR_BLUE);
+    CHECK_EQ(mark(10u, 3u), WHITE);
+    CHECK_EQ(fp_pixel(160u, 152u), WHITE);
+    CHECK_EQ(fp_pixel(0u, 0u), WHITE);
+
+    /* Step band: pips 0..1 lit for step 2, the rest hairline. */
+    CHECK_EQ(step_pip(0u), ERROR_BLUE);
+    CHECK_EQ(step_pip(1u), ERROR_BLUE);
+    CHECK_EQ(step_pip(2u), HAIR);
+    CHECK_EQ(step_pip(3u), HAIR);
+    CHECK_EQ(step_pip(4u), HAIR);
+    /* A pip is 16 px wide on a 24 px pitch: one white column either side. */
+    CHECK_EQ(fp_pixel(103u, 168u), WHITE);
+    CHECK_EQ(fp_pixel(120u, 168u), WHITE);
+
+    /* Detail band: 1,0,0,1,1, then the strap in the accent. */
+    CHECK_EQ(detail_pip(0u), ERROR_BLUE);
+    CHECK_EQ(detail_pip(1u), HAIR);
+    CHECK_EQ(detail_pip(2u), HAIR);
+    CHECK_EQ(detail_pip(3u), ERROR_BLUE);
+    CHECK_EQ(detail_pip(4u), ERROR_BLUE);
+    CHECK_EQ(detail_pip(5u), ACCENT);
+
+    /* The white between the two bands is untouched. */
+    CHECK_EQ(fp_pixel(160u, 176u), WHITE);
+    CHECK_EQ(fp_pixel(160u, 200u), WHITE);
+
+    /* A second code replaces the first: every pip window is repainted, so no
+     * blue or accent survives where the new code has none. */
+    CHECK_EQ(den_boot_splash_code(&splash, 5u, 0u, 0u), DEN_OK);
+    CHECK_EQ(step_pip(0u), ERROR_BLUE);
+    CHECK_EQ(step_pip(4u), ERROR_BLUE);
+    CHECK_EQ(detail_pip(0u), HAIR);
+    CHECK_EQ(detail_pip(4u), HAIR);
+    CHECK_EQ(detail_pip(5u), HAIR);
+    CHECK_EQ(mark(12u, 5u), ERROR_BLUE);
+
+    /* A NULL is a state, not a crash. */
+    CHECK_EQ(den_boot_splash_code(NULL, 1u, 0u, 0u), DEN_ERR_STATE);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "picture before light", case_picture_before_light },
     { "mark geometry", case_mark_geometry },
     { "error state", case_error_state },
+    { "refusal code pips", case_code_pips },
     { "all four panels", case_panel_types },
     { "refusals", case_refusals }
 };

@@ -48,10 +48,11 @@
 #define DEN_BOOT_LOAD_MIN DEN_BOARD_DRAM_BASE
 #define DEN_BOOT_LOAD_MAX (DEN_BOARD_DRAM_BASE + DEN_BOARD_DRAM_SIZE - 1u)
 
-/* A chosen number (§14.2): long enough for the error mark to be seen, short
- * enough that holding Menu+Select catches a cycle within seconds. §10.6's
- * 300 ms budget is for the jump, not for a refusal that is meant to be read. */
-#define DEN_BOOT_ERROR_DWELL_US 2000000u
+/* A chosen number (§14.2): long enough to photograph the refusal code drawn
+ * under the mark — two bands of pips to read and focus — short enough that
+ * holding Menu+Select catches a cycle within seconds. §10.6's 300 ms budget is
+ * for the jump, not for a refusal that is meant to be read. */
+#define DEN_BOOT_ERROR_DWELL_US 4000000u
 
 /* One of each, in .bss (§12.10: arenas sized at compile time, no heap). The
  * splash is the largest item at about 5.6 KiB, which is what keeps the MOVE
@@ -103,8 +104,8 @@ static void boot_dwell(uint32_t us)
     }
 }
 
-static uint8_t boot_load_verified(den_sector_io *io,
-                                  const den_verified *verified)
+static den_refusal boot_load_verified(den_sector_io *io,
+                                      const den_verified *verified)
 {
     uint64_t sector = den_slot_image_sector(verified->slot);
     uint8_t *dst = (uint8_t *)(uintptr_t)verified->load_address;
@@ -114,9 +115,11 @@ static uint8_t boot_load_verified(den_sector_io *io,
 
     if (whole > 0u)
     {
-        if (io->read(io, sector, whole, dst) != DEN_REFUSE_NONE)
+        den_refusal refusal = io->read(io, sector, whole, dst);
+
+        if (refusal != DEN_REFUSE_NONE)
         {
-            return 0u;
+            return refusal;
         }
         sector += whole;
         dst += (whole << 9u);
@@ -124,28 +127,40 @@ static uint8_t boot_load_verified(den_sector_io *io,
     if (tail > 0u)
     {
         uint8_t buf[DEN_SECTOR_BYTES];
+        den_refusal refusal = io->read(io, sector, 1u, buf);
         uint32_t i;
 
-        if (io->read(io, sector, 1u, buf) != DEN_REFUSE_NONE)
+        if (refusal != DEN_REFUSE_NONE)
         {
-            return 0u;
+            return refusal;
         }
         for (i = 0u; i < tail; i++)
         {
             dst[i] = buf[i];
         }
     }
-    return 1u;
+    return DEN_REFUSE_NONE;
 }
 
-/* Every refusal ends in the same place: §5.3's error room, a dwell, and the
- * SoC asked to start again. There is no path from a refusal to a jump, which is
- * what §10.3's "any one failing means no jump" means in code. */
-static void boot_refuse(void) __attribute__((noreturn));
+/* Every refusal ends in the same place: §5.3's error room, the code of this
+ * refusal drawn under it, a dwell, and the SoC asked to start again. There is
+ * no path from a refusal to a jump, which is what §10.3's "any one failing
+ * means no jump" means in code.
+ *
+ * `step` is which step refused, 1..5, and it is the number in each call below:
+ * 1 the board's ATA power, 2 the disk open, 3 the state read, 4 the decision,
+ * 5 the load. `detail` is that failure's own number — a den_err enumerator for
+ * the two HAL steps, a den_refusal for the three boot-flow ones — and
+ * den_boot_splash_code() shows its low five bits. den_err's enumerators are
+ * 1..6, so the detail is the value itself and not its negation. */
+static void boot_refuse(uint32_t step, uint32_t detail)
+    __attribute__((noreturn));
 
-static void boot_refuse(void)
+static void boot_refuse(uint32_t step, uint32_t detail)
 {
     (void)den_boot_splash_error(&s_splash);
+    (void)den_boot_splash_code(&s_splash, step, detail,
+                               den_boot_disk_ceata_strap());
     boot_dwell(DEN_BOOT_ERROR_DWELL_US);
     den_power_reset();
 }
@@ -227,6 +242,8 @@ static void boot_fail_blink(uint32_t blinks)
 void den_main(void)
 {
     den_verify_context context;
+    den_refusal refusal;
+    den_err err;
 
     /* §10.8 and Rockbox's system_preinit() order: the timer is registers only,
      * then the board's cold-boot preinit (clocks, GPIO, PMU rails, MIU SDRAM),
@@ -292,35 +309,40 @@ void den_main(void)
     /* §10.8's "ATA and the panel come up together": the panel has a picture
      * before the disk is powered, so a disk that never answers is not a blank
      * screen. */
-    if (den_board_6g_ata_power(&s_splash.pmu, 1u) != DEN_OK)
+    err = den_board_6g_ata_power(&s_splash.pmu, 1u);
+    if (err != DEN_OK)
     {
-        boot_refuse();
+        boot_refuse(1u, (uint32_t)err);
     }
-    if (den_boot_disk_open(&s_disk, boot_clock_ms, NULL) != DEN_OK)
+    err = den_boot_disk_open(&s_disk, boot_clock_ms, NULL);
+    if (err != DEN_OK)
     {
-        boot_refuse();
+        boot_refuse(2u, (uint32_t)err);
     }
 
     /* §10.5: which slot may be tried is the boot state's answer. A state that
      * cannot be read is not a reason to invent one (§10.10). */
-    if (den_state_read(&s_disk.io, &s_state, &s_cache) != DEN_REFUSE_NONE)
+    refusal = den_state_read(&s_disk.io, &s_state, &s_cache);
+    if (refusal != DEN_REFUSE_NONE)
     {
-        boot_refuse();
+        boot_refuse(3u, refusal);
     }
 
     context.board_id = DEN_BOOT_BOARD_ID;
     context.window.load_min = DEN_BOOT_LOAD_MIN;
     context.window.load_max = DEN_BOOT_LOAD_MAX;
 
-    if (den_boot_decide(&s_disk.io, &context, &s_state, &s_cache, &s_decision)
-        != DEN_REFUSE_NONE)
+    refusal = den_boot_decide(&s_disk.io, &context, &s_state, &s_cache,
+                              &s_decision);
+    if (refusal != DEN_REFUSE_NONE)
     {
-        boot_refuse();
+        boot_refuse(4u, refusal);
     }
 
-    if (boot_load_verified(&s_disk.io, &s_decision.verified) == 0u)
+    refusal = boot_load_verified(&s_disk.io, &s_decision.verified);
+    if (refusal != DEN_REFUSE_NONE)
     {
-        boot_refuse();
+        boot_refuse(5u, refusal);
     }
 
     /* §10.3's last step. The page is passed as the firmware's one argument and
@@ -329,6 +351,8 @@ void den_main(void)
 
     /* provably unreachable; a compiler that cannot see a 128-byte enum-free
      * struct does not know den_boot_jump does not return, and a fall-through
-     * that reset instead of jumping would be the one boot that lies. */
-    boot_refuse();
+     * that reset instead of jumping would be the one boot that lies. Step 0 is
+     * not one of the five, so this shows the error mark with both bands clear
+     * and can be told apart from every refusal above. */
+    boot_refuse(0u, 0u);
 }

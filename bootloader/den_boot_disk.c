@@ -3,7 +3,7 @@
  * The ATA protocol is `den_ata.c`'s and is not repeated here. What is here is
  * the 6G's PIO port: one 16-bit register that the protocol reads a byte at a
  * time, and the power sequence from the donor's `ata_power_up()`
- * (firmware/target/arm/s5l8702/ipod6g/storage_ata-ipod6g.c). The addresses are
+ * (firmware/target/arm/s5l8702/ipod6g/storage_ata-6g.c). The addresses are
  * the donor's (emCORE's s5l8702.h names the same block for this SoC), carried
  * with the sequence that uses them (§16.6).
  *
@@ -52,6 +52,17 @@
 #define DEN_ATA_READY_ARM 0x00000002u
 #define DEN_ATA_READY_DATA 0x00000001u
 #define DEN_ATA_PORT_SPIN_LIMIT 1000000u
+
+/* The donor's 10 s IDENTIFY limit (`ata_identify`, `storage_ata-6g.c:554`): a
+ * HDD that has been asleep spins up before it answers. It is this bind's only
+ * use of a limit longer than §10.9's answer window, and the read path is put
+ * back on DEN_ATA_ANSWER_MS the moment the drive has answered. */
+#define DEN_BOOT_IDENTIFY_MS 10000u
+
+/* The CE-ATA strap: PDAT(11) bit 1 (`storage_ata-6g.c:1207`). PDAT is at
+ * GPIO_BASE + 0x4 and the groups are 0x20 apart (den_board_6g.c:45-48). */
+#define DEN_BOOT_PDAT11 0x3cf00164u
+#define DEN_BOOT_CEATA_STRAP 0x00000002u
 
 /* The S5L8702 ATA controller's control register: BIT(0) enables the
  * controller, and that is the write the donor makes (`storage_ata-6g.c`,
@@ -224,7 +235,7 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
     disk->ata.port = port;
     disk->ata.clock = clock;
     disk->ata.clock_context = clock_context;
-    disk->ata.limit_ms = DEN_ATA_ANSWER_MS;
+    disk->ata.limit_ms = DEN_BOOT_IDENTIFY_MS;
 
     disk->io.read = disk_read;
     disk->io.write = disk_write;
@@ -235,6 +246,10 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
     {
         return error_from_ata(status);
     }
+
+    /* The drive has answered, so the longer limit is over: every sector read
+     * from here is §10.9's answer window, not a spin-up. */
+    disk->ata.limit_ms = DEN_ATA_ANSWER_MS;
     if (disk->ident.sector_bytes != (uint16_t)DEN_BLOCK_SECTOR_BYTES)
     {
         /* §9.8's arithmetic is the 512-byte one; a 4Kn drive is a refusal, not
@@ -322,9 +337,14 @@ static uint8_t device_in8(void *context, enum den_ata_reg reg)
         case DEN_ATA_REG_LBA3:
             return (uint8_t)port_read_word(DEN_ATA_PIO_DVR);
         case DEN_ATA_REG_STATUS:
-        case DEN_ATA_REG_ALT_STATUS:
-            /* The controller returns the status register on either read. */
+            /* The command/status register: a write is a command, a read is the
+             * status. */
             return (uint8_t)port_read_word(DEN_ATA_PIO_CSD);
+        case DEN_ATA_REG_ALT_STATUS:
+            /* Device control when written, the alternate status when read: on
+             * this controller that is ATA_PIO_DAD, which is what the donor's
+             * RDY/DRQ/ERR polls read (`storage_ata-6g.c:117-146`). */
+            return (uint8_t)port_read_word(DEN_ATA_PIO_DAD);
         case DEN_ATA_REG_LAST:
         default:
             return 0xffu;
@@ -379,13 +399,16 @@ static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
     }
 }
 
-/* The donor reads the ready register between task-file accesses rather than
- * sleeping; the controller's own handshake is the 400 ns (§16.6). */
+/* The donor reads the task file between accesses rather than sleeping; four
+ * reads of ATA_PIO_DAD are the §16.6 400 ns written as the accesses it is made
+ * of (`storage_ata-6g.c:117-146` reads DAD the same way). */
 static void device_settle(void *context)
 {
     (void)context;
-    (void)den_hw_read32(DEN_ATA_PIO_READY);
-    (void)den_hw_read32(DEN_ATA_PIO_READY);
+    (void)den_hw_read32(DEN_ATA_PIO_DAD);
+    (void)den_hw_read32(DEN_ATA_PIO_DAD);
+    (void)den_hw_read32(DEN_ATA_PIO_DAD);
+    (void)den_hw_read32(DEN_ATA_PIO_DAD);
 }
 
 /* Milliseconds of the caller's clock, waited out here. The clock wraps (§1.2),
@@ -399,8 +422,12 @@ static void wait_ms(den_ata_clock clock, void *context, uint32_t ms)
     }
 }
 
-/* The donor's power sequence, with the delays it measured and the GPIO pins it
- * sets: PCON7..10 to 0x4444 per nibble selects the ATA function on each pin. */
+/* The donor's power sequence, with the delays it uses and the GPIO pins it
+ * sets: PCON7..10 to 0x4444 per nibble selects the ATA function on each pin.
+ * The five waits are the donor's (`storage_ata-6g.c:706-715`: HZ/100, HZ/100,
+ * HZ/100, HZ/10, HZ/5), copied exactly rather than rounded: §16.6 carries that
+ * sequence as the knowledge, and a shorter wait here would be this lane's guess
+ * in place of it. */
 static den_err ata_power(den_ata_clock clock, void *context)
 {
     uint32_t pcon10;
@@ -420,12 +447,12 @@ static den_err ata_power(den_ata_clock clock, void *context)
     den_hw_write32(DEN_ATA_CFG, DEN_ATA_CFG_RESET);
     wait_ms(clock, context, 10u);
     den_hw_write32(DEN_ATA_CFG, 0u);
-    wait_ms(clock, context, 6u);
+    wait_ms(clock, context, 10u);
 
     den_hw_write32(DEN_ATA_SWRST, DEN_ATA_SWRST_RESET);
-    wait_ms(clock, context, 1u);
+    wait_ms(clock, context, 10u);
     den_hw_write32(DEN_ATA_SWRST, 0u);
-    wait_ms(clock, context, 90u);
+    wait_ms(clock, context, 100u);
 
     den_hw_write32(DEN_ATA_CONTROL, DEN_ATA_CONTROL_ENABLE);
     wait_ms(clock, context, 200u);
@@ -466,6 +493,26 @@ den_err den_boot_disk_open(den_boot_disk *disk, den_ata_clock clock,
     port.out8 = device_out8;
     port.settle = device_settle;
     return den_boot_disk_bind(disk, port, clock, clock_context);
+}
+
+/* The CE-ATA strap, read rather than assumed: some 6Gs are fitted with the
+ * CE-ATA variant, and the donor chooses its whole command path on this one
+ * bit (`storage_ata-6g.c:1207`). The GPIO clock is opened first because this
+ * may run before anything else has, and a gated GPIO block reads as zero. */
+uint8_t den_boot_disk_ceata_strap(void)
+{
+    (void)den_clock_enable(DEN_CLOCK_GATE_GPIO);
+    return ((den_hw_read32(DEN_BOOT_PDAT11) & DEN_BOOT_CEATA_STRAP) != 0u) ? 1u
+                                                                         : 0u;
+}
+
+#else /* DEN_BOOT_HOST */
+
+/* No strap on a host: the model port is an ATA drive, so the diagnostic reads
+ * zero and the image's own branch is what a device will prove. */
+uint8_t den_boot_disk_ceata_strap(void)
+{
+    return 0u;
 }
 
 #endif /* DEN_BOOT_HOST */
