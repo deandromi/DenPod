@@ -13,17 +13,31 @@
 #include "den_app.h"
 #include "den_pmu.h"
 #include "den_power.h"
+#include "den_usb_bridge.h"
 #include "main.h"
 
 /* One instance of each, in .bss. §12.10 gives every subsystem an arena sized at
  * compile time rather than an allocator, and this is where the firmware's lives:
  * the framebuffer inside den_app is §12.8's working set (153,600 bytes, derived
- * from the panel, not chosen), and none of these three names is visible outside
+ * from the panel, not chosen), and none of these four names is visible outside
  * this program. It is also the one file allowed to know which board it is on
  * (§12.3). */
-static den_app       s_app;
-static den_pmu       s_pmu;
-static den_backlight s_light;
+static den_app        s_app;
+static den_pmu        s_pmu;
+static den_backlight  s_light;
+static den_usb_bridge s_usb;
+
+/* The bridge's clock, in milliseconds, from the counter the bootloader started.
+ * `den_timer_now_us()` is a register read (den_timer.h) and DEN_US_PER_MS is a
+ * constant, so the division is a multiply by a reciprocal rather than a call
+ * into a divide helper; firmware-checks refuses the object if it ever becomes
+ * one (§1.2, §13.9). The context is unused: the counter has no per-image
+ * state. */
+static uint32_t fw_clock_ms(void *context)
+{
+    (void)context;
+    return (uint32_t)(den_timer_now_us() / DEN_US_PER_MS);
+}
 
 /* The ends of .bss, from firmware.ld. They are addresses, not objects: the
  * script aligns both to the word the loop below stores, which is why the type
@@ -79,6 +93,14 @@ void den_main(void)
         den_power_reset();
     }
 
+    /* The mass-storage bridge is bound and idle: connecting the OTG core is
+     * what a cable does, and a device that is not plugged in must not power a
+     * PHY it cannot use. The clock is the one above, not a second owner of the
+     * counter (§10.8). */
+    if (den_usb_bridge_init(&s_usb, &s_pmu, fw_clock_ms, NULL) != DEN_OK) {
+        den_power_reset();
+    }
+
     /* §12.11's loop: one pass per poll, no sleep, no timer interrupt, and the
      * watchdog inside den_sched measuring each participant against the slice it
      * declared. The only error this loop can see is DEN_ERR_TIMEOUT, and only
@@ -87,9 +109,17 @@ void den_main(void)
      * booted image returns DEN_OK from every pass. So the reset below answers a
      * refused boot — there is no degraded screen to show, because this image
      * has no screen to degrade, and §10.5's three-start rule is how a device
-     * comes back from it — and it is not reached once the order has finished. */
+     * comes back from it — and it is not reached once the order has finished.
+     *
+     * The bridge runs beside the screen. `should_reset` is its one answer to
+     * the program: an ejected volume, or a cable that left with bytes written,
+     * is a volume the next boot must not trust without reading it again. */
     for (;;) {
         if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
+            den_power_reset();
+        }
+        den_usb_bridge_poll(&s_usb);
+        if (s_usb.should_reset != 0u) {
             den_power_reset();
         }
     }

@@ -52,10 +52,21 @@ FW_BUILD := build/firmware
 # build that changes when somebody saves a draft. The files under shared/ and
 # tests/host/fake/ are named one by one for a second reason — this list is the
 # firmware's dependency on other lanes, and it should be readable as one.
-FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c
+FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c \
+                 $(FW_DIR)/den_usb_bridge.c
 FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
-FW_UNITS      := main den_app den_gaps
+FW_UNITS      := main den_app den_gaps den_usb_bridge
+
+# The USB mass-storage bridge's dependencies, named as this lane's dependency
+# list and readable as one (§3.1): the OTG controller and the 6G ATA block are
+# the HAL's, the ATA protocol, block arithmetic and the Bulk-Only Transport are
+# the storage service's. The bridge is the only firmware file that knows them
+# all; nothing under shared/ includes it (§12.2's arrow).
+FW_STORAGE_SRC := shared/hal/den_usb.c shared/hal/den_ata_6g.c \
+                  shared/services/storage/den_ata.c \
+                  shared/services/storage/den_block.c \
+                  shared/services/storage/den_msc.c
 
 # The UI lane's modules, named here because this fragment must stand alone: the
 # root Makefile includes mk/*.mk in sorted order, so mk/ui.mk is read *after*
@@ -108,7 +119,7 @@ $(FW_ATLAS_GUARD):
 
 
 
-FW_TESTS_C   := $(FW_TESTS)/test_app.c
+FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_usb_bridge.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
 # The clock case runs in its own binary. It links den_timer.c and the timer's
@@ -141,16 +152,19 @@ FW_FAKE_SRC    := tests/host/fake/den_fake_panel.c tests/host/fake/den_fake_cloc
 # The suite links the UI lane's modules and the generated atlas for the same
 # reason it links the display service's: the firmware's own draw goes through
 # den_ui_router, so a suite that stubbed the screens would be proving a copy of
-# the product (§3.1.2).
+# the product (§3.1.2). It links the storage stack for the same reason: the USB
+# bridge suite drives den_msc and den_ata through the firmware's own adapter.
 FW_SUITE_SRC := $(FW_SRC) $(FW_CORE_SRC) $(FW_HAL_SRC) $(FW_BOARD_SRC) \
-                $(FW_DISPLAY_SRC) $(FW_INPUT_SRC) $(FW_UI_SRC) $(FW_FAKE_SRC)
+                $(FW_DISPLAY_SRC) $(FW_INPUT_SRC) $(FW_UI_SRC) $(FW_FAKE_SRC) \
+                $(FW_STORAGE_SRC)
 
 # Header dependencies of the suite, by directory: a wildcard over another lane's
 # headers is a rebuild when that lane saves, which is the safe direction; it is
 # not a source and cannot add code to this build.
 FW_SUITE_HEADS := $(wildcard shared/core/*.h shared/hal/*.h \
                              shared/board/6g/*.h shared/services/display/*.h \
-                             shared/services/input/*.h shared/ui/*.h)
+                             shared/services/input/*.h \
+                             shared/services/storage/*.h shared/ui/*.h)
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += firmware-all
@@ -178,7 +192,7 @@ FW_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
 FW_HOST_INCLUDES := -Itests/host -Itests/host/fake -I$(FW_DIR) \
                     -Ishared/core -Ishared/hal -Ishared/board/6g \
                     -Ishared/services/display -Ishared/services/input \
-                    -Ishared/ui
+                    -Ishared/services/storage -Ishared/ui
 
 firmware-test: $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN)
 	@set -e; for binary in $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN); do ./$$binary; done
@@ -221,7 +235,8 @@ FW_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     $(DEN_ARCH) \
                     -I$(FW_DIR) -Ishared/core -Ishared/hal \
                     -Ishared/board/6g -Ishared/services/display \
-                    -Ishared/services/input -Ishared/ui
+                    -Ishared/services/input -Ishared/services/storage \
+                    -Ishared/ui
 
 FW_OBJS := $(patsubst %,$(FW_BUILD)/obj/%.o,$(FW_UNITS))
 
@@ -250,6 +265,12 @@ $(FW_BUILD)/obj/%.o: $(FW_DIR)/%.c $(DEN_PIN_STAMP)
 # den_hw.h (§12.17) and is required here: den_lcd, den_i2c and the board ask for
 # the seam, and a device link that answers with the host model would be the wrong
 # one of the two bodies. The host suite links den_hw_host.c instead.
+#
+# The storage stack is here for the bridge: den_usb is the controller,
+# den_ata_6g the 6G ATA port, and den_ata, den_block and den_msc the protocol
+# and the Bulk-Only Transport above it. They are compiled in this lane's own
+# object tree so no .o is shared with a lane that compiled the same module with
+# different flags (§3.1.2).
 FW_IMAGE_DEVICE_SRC := \
     shared/core/den_sched.c shared/core/den_startup.c \
     shared/core/den_watchdog.c shared/core/den_time.c \
@@ -262,7 +283,8 @@ FW_IMAGE_DEVICE_SRC := \
     shared/services/display/den_pattern.c \
     shared/services/display/den_bringup.c \
     shared/services/input/den_input.c \
-    $(FW_UI_SRC)
+    $(FW_UI_SRC) \
+    $(FW_STORAGE_SRC)
 
 FW_IMAGE_DEVICE_OBJS := $(patsubst %.c,$(FW_BUILD)/device/%.o,$(FW_IMAGE_DEVICE_SRC)) \
                         $(FW_ATLAS_OBJ)
