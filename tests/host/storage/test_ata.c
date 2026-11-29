@@ -124,15 +124,16 @@ static int test_identify_takes_data_without_ready(void)
 }
 
 /*
- * Word 106 bit 12 sends the logical sector size to words 117/118, low word
- * first, in 16-bit words. 256 words is 512 bytes and the drive is an ordinary
- * one; the old code read word 118 as the low half and turned this into
- * 65536, so a 512-byte drive was refused as a 4Kn one.
+ * Word 106 bits 15:14 == 01 and bit 12 set sends the logical sector size to
+ * words 117/118, low word first, in 16-bit words. 256 words is 512 bytes and
+ * the drive is an ordinary one; the old code read word 118 as the low half and
+ * turned this into 65536, so a 512-byte drive was refused as a 4Kn one. The
+ * 0x5000 report is ATA-8's; 0x1000 alone is a value ATA-8 has marked invalid.
  */
 static int test_identify_reads_the_logical_sector_words(void)
 {
     drive_4tb();
-    den_fake_ata_set_word(&fake, 106u, 0x1000u);
+    den_fake_ata_set_word(&fake, 106u, 0x5000u);
     den_fake_ata_set_word(&fake, 117u, 256u);
     den_fake_ata_set_word(&fake, 118u, 0u);
 
@@ -149,7 +150,7 @@ static int test_identify_reads_the_logical_sector_words(void)
 static int test_identify_refuses_a_non_512_byte_sector(void)
 {
     drive_4tb();
-    den_fake_ata_set_word(&fake, 106u, 0x1000u);
+    den_fake_ata_set_word(&fake, 106u, 0x5000u);
     den_fake_ata_set_word(&fake, 117u, 512u);
     den_fake_ata_set_word(&fake, 118u, 0u);
 
@@ -158,6 +159,21 @@ static int test_identify_refuses_a_non_512_byte_sector(void)
     fake.accesses = 0;
     CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
     CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
+/*
+ * Bit 12 alone is not enough: ATA-8 says bits 15:14 must be 01 as well, and a
+ * report that fails that test does not describe its logical sector at all.
+ */
+static int test_identify_ignores_an_invalid_word_106(void)
+{
+    drive_4tb();
+    den_fake_ata_set_word(&fake, 106u, 0x1000u);
+    den_fake_ata_set_word(&fake, 117u, 4096u);
+
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.sector_bytes, 512);
     return 0;
 }
 
@@ -194,6 +210,8 @@ static int test_read_first_sectors(void)
     }
     CHECK_U64(fake.last_lba, 0);
     CHECK_U64(fake.last_count, 2);
+    /* Below 2^28 the 48-bit drive is still addressed with READ SECTORS. */
+    CHECK_U64(fake.last_command, 0x20u);
     return 0;
 }
 
@@ -208,10 +226,30 @@ static int test_read_above_two_tib(void)
     CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
     CHECK(den_ata_read(&ata, &ident, sector, 1u, buffer) == DEN_ATA_OK);
     CHECK_U64(fake.last_lba, sector);
+    CHECK_U64(fake.last_command, 0x24u); /* past 2^28: READ SECTORS EXT */
     for (i = 0; i < 512u; ++i) {
         if (buffer[i] != den_fake_ata_pattern(base + (den_offset_t)i))
             CHECK_U64(buffer[i], den_fake_ata_pattern(base + (den_offset_t)i));
     }
+    return 0;
+}
+
+/*
+ * A 48-bit request for 256 sectors spends both count bytes: 0x01 in the high
+ * half and 0x00 in the low. Sending 0x00 for the high half as well is 0x0000,
+ * which ATA-6 reads as 65,536 sectors — a different command from the one the
+ * caller asked for.
+ */
+static int test_read_256_sectors_above_2_tib(void)
+{
+    const den_lba_t sector = 0x100000000ull;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_read(&ata, &ident, sector, 256u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_count, 256);
+    CHECK_U64(fake.last_lba, sector);
+    CHECK_U64(fake.last_command, 0x24u);
     return 0;
 }
 
@@ -224,6 +262,8 @@ static int test_read_crosses_the_32_bit_line(void)
     CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
     CHECK(den_ata_read(&ata, &ident, sector, 2u, buffer) == DEN_ATA_OK);
     CHECK_U64(fake.last_lba, sector);
+    /* The end is past 2^28, so the whole transfer takes the 48-bit opcode. */
+    CHECK_U64(fake.last_command, 0x24u);
     /* The second sector is the one a 32-bit LBA would have wrapped to zero. */
     for (i = 0; i < 512u; ++i) {
         den_offset_t offset = 0x20000000000ull + (den_offset_t)i;
@@ -241,6 +281,29 @@ static int test_read_lba48_register_order(void)
     CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
     CHECK(den_ata_read(&ata, &ident, sector, 1u, buffer) == DEN_ATA_OK);
     CHECK_U64(fake.last_lba, sector);
+    CHECK_U64(fake.last_command, 0x24u);
+    return 0;
+}
+
+/*
+ * The 28-bit line is a property of the whole range, not of its first sector: a
+ * transfer that ends on the last 28-bit sector is still READ SECTORS, and the
+ * same start one sector later is READ SECTORS EXT.
+ */
+static int test_read_crosses_the_28_bit_line(void)
+{
+    const den_lba_t last28 = 0x10000000ull - 1ull;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+
+    CHECK(den_ata_read(&ata, &ident, last28 - 1ull, 2u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_lba, last28 - 1ull);
+    CHECK_U64(fake.last_command, 0x20u);
+
+    CHECK(den_ata_read(&ata, &ident, last28, 2u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_lba, last28);
+    CHECK_U64(fake.last_command, 0x24u);
     return 0;
 }
 
@@ -252,6 +315,8 @@ static int test_read_256_sectors(void)
     CHECK(den_ata_read(&ata, &ident, 0ull, 256u, buffer) == DEN_ATA_OK);
     CHECK_U64(fake.last_count, 256);
     CHECK_U64(fake.last_lba, 0);
+    /* A 256-sector run below 2^28 fits READ SECTORS, zeros and all. */
+    CHECK_U64(fake.last_command, 0x20u);
     return 0;
 }
 
@@ -500,18 +565,21 @@ static int test_begin_refuses_a_drive_past_lba48(void)
 }
 
 /*
- * The start-of-transfer gate: a drive that has DRQ but not RDY is still
- * initialising. The donor waits for RDY and DRQ before every chunk; the old
- * poll accepted the first DRQ it saw and read the sector anyway.
+ * The start-of-transfer gate: BSY clear and DRQ set, and nothing more. ATA-6
+ * §3.2.9 defines the PIO data phase with that pair, and the donor's
+ * ata_wait_for_start_of_transfer() (storage_ata-6g.c:135-150) asks for exactly
+ * it. Requiring RDY as well refused conformant drives, CF cards and iFlash
+ * adapters that hold RDY clear while DRQ is up, so a drive that reports DRQ
+ * without RDY is read, not timed out.
  */
-static int test_the_start_gate_wants_ready_and_data(void)
+static int test_the_start_gate_wants_data_not_ready(void)
 {
     drive_4tb();
     CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
     fake.no_ready_at_start = 1u;
 
-    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_TIMEOUT);
-    CHECK(fake.clock_ms >= DEN_ATA_ANSWER_MS);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_command, 0x20u);
     return 0;
 }
 
@@ -575,6 +643,7 @@ static int test_write_moves_the_bytes_the_other_way(void)
     CHECK_U64(request.write, 1);
     CHECK_U64(fake.last_lba, 1);
     CHECK_U64(fake.last_count, 1);
+    CHECK_U64(fake.last_command, 0x30u); /* below 2^28: WRITE SECTORS */
     do {
         status = den_ata_poll(&request, &ata);
     } while (status == DEN_ATA_BUSY);
@@ -670,12 +739,16 @@ int main(void)
           test_identify_reads_the_logical_sector_words },
         { "identify: a non-512-byte sector is refused",
           test_identify_refuses_a_non_512_byte_sector },
+        { "identify: an invalid word 106 is ignored",
+          test_identify_ignores_an_invalid_word_106 },
         { "identify: lba48 needs only word 83", test_lba48_needs_only_word_83 },
         { "identify: parameters", test_identify_param },
         { "read: first sectors", test_read_first_sectors },
         { "read: above 2 TiB", test_read_above_two_tib },
+        { "read: 256 sectors above 2 TiB", test_read_256_sectors_above_2_tib },
         { "read: crossing the 32-bit line", test_read_crosses_the_32_bit_line },
         { "read: lba48 register order", test_read_lba48_register_order },
+        { "read: crosses the 28-bit line", test_read_crosses_the_28_bit_line },
         { "read: 256 sectors", test_read_256_sectors },
         { "read: outside the drive", test_read_outside_the_drive_touches_nothing },
         { "read: parameters", test_read_param },
@@ -690,8 +763,8 @@ int main(void)
         { "a zeroed struct is a refused request", test_a_zeroed_struct_is_param },
         { "begin: a drive past the LBA48 ceiling is refused",
           test_begin_refuses_a_drive_past_lba48 },
-        { "transfer: the start gate wants ready and data",
-          test_the_start_gate_wants_ready_and_data },
+        { "transfer: the start gate wants data, not ready",
+          test_the_start_gate_wants_data_not_ready },
         { "transfer: the end gate wants ready again",
           test_the_end_gate_wants_ready_again },
         { "transfer: the shutdown after the last sector is waited",

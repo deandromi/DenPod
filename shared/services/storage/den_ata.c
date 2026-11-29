@@ -74,9 +74,17 @@ static void den_ata_settle(const struct den_ata *ata)
         ata->port.settle(ata->port.context);
 }
 
+/*
+ * The alternate status register, not the command/status one: the donor polls
+ * ATA_PIO_DAD for every RDY/DRQ/ERR wait (ata_wait_for_rdy,
+ * ata_wait_for_start_of_transfer and the end-of-transfer gate in
+ * storage_ata-6g.c:117-146), reading it has no side effect, and it is the
+ * register a drive answers at any point in a PIO transfer. The command
+ * register stays the write side of a command byte.
+ */
 static uint8_t den_ata_status_now(const struct den_ata *ata)
 {
-    uint8_t status = den_ata_in(ata, DEN_ATA_REG_STATUS);
+    uint8_t status = den_ata_in(ata, DEN_ATA_REG_ALT_STATUS);
     den_ata_settle(ata);
     return status;
 }
@@ -271,15 +279,18 @@ static void den_ata_parse_identify(const uint8_t *data,
         (uint8_t)((den_ata_word(data, 0u) & 0x0080u) != 0u ? 1u : 0u);
 
     /*
-     * Word 106 bit 12 says the logical sector is not 512 bytes and words
-     * 117/118 give its size in 16-bit words, low word first. The old code
-     * read 118 as the low half: a 256-word (512-byte) report became 65536 and
-     * was refused as 4Kn, and a real 4Kn report became 4096 bytes and was
+     * Word 106 bits 15:14 equal 01 and bit 12 is set when the logical sector
+     * is not 512 bytes; words 117/118 then give its size in 16-bit words, low
+     * word first. Both bits are tested together (0xD000 == 0x5000), which is
+     * ATA-8's rule and the donor's own test in storage_ata-6g.c:1226 — testing
+     * bit 12 alone accepted a report ATA-8 has already marked invalid. The old
+     * code read 118 as the low half: a 256-word (512-byte) report became 65536
+     * and was refused as 4Kn, and a real 4Kn report became 4096 bytes and was
      * recorded as a size no drive has. Recorded as it is, so den_ata_read can
      * refuse it rather than read a 4Kn drive as eight 512-byte sectors.
      */
     out->sector_bytes = 512u;
-    if ((logical & 0x8000u) == 0u && (logical & 0x1000u) != 0u) {
+    if ((logical & 0xD000u) == 0x5000u) {
         uint32_t words = (uint32_t)den_ata_word(data, 117u) |
                          ((uint32_t)den_ata_word(data, 118u) << 16);
         uint32_t bytes = words * 2u;
@@ -381,6 +392,10 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
  * bytes as they arrive, which is why an emulated port must see them here and
  * not only at the end. `command` is 0x24 for a read and 0x34 for a write: the
  * task file is the same and only the command byte says which way the data goes.
+ *
+ * The count is 16 bits split across two writes. Sending zero for the high half
+ * always is the bug that read 65,536 sectors for a 256-sector request: the
+ * sector count register encodes 256 as 0x0100, not as 0x0000.
  */
 static void den_ata_write_lba48(const struct den_ata *ata, den_lba_t sector,
                                 uint32_t count, uint8_t command)
@@ -389,7 +404,8 @@ static void den_ata_write_lba48(const struct den_ata *ata, den_lba_t sector,
 
     den_block_split_lba48(sector, task);
 
-    den_ata_out(ata, DEN_ATA_REG_COUNT, 0u);          /* count, high half */
+    den_ata_out(ata, DEN_ATA_REG_COUNT,
+                (uint8_t)((count >> 8) & 0xffu)); /* count, high half */
     den_ata_out(ata, DEN_ATA_REG_LBA0, task[3]);      /* sector 24..31 */
     den_ata_out(ata, DEN_ATA_REG_LBA1, task[4]);      /* sector 32..39 */
     den_ata_out(ata, DEN_ATA_REG_LBA2, task[5]);      /* sector 40..47 */
@@ -481,14 +497,28 @@ static den_ata_status den_ata_begin_transfer(
 
     den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
     den_ata_settle(ata);
+
+    /*
+     * The 48-bit commands are for what only they can name: a range whose end
+     * lies past the 28-bit line. Everything below it goes out as READ/WRITE
+     * SECTORS (0x20/0x30) even on an LBA48 drive — the donor's choice (ata.c's
+     * read/write, storage_ata-6g.c), and the one CF and iFlash adapters need,
+     * since several of them answer the 48-bit opcodes with ERR while the
+     * 28-bit task file is exactly the one they emulate.
+     */
+    uint8_t lba48 = 0u;
     uint8_t command;
+
+    if (ident->lba48 != 0u && (sector + count) > DEN_ATA_LBA28_LIMIT)
+        lba48 = 1u;
+
     if (write != 0u)
-        command = ident->lba48 != 0u ? DEN_ATA_COMMAND_WRITE_LBA48
-                                     : DEN_ATA_COMMAND_WRITE;
+        command = lba48 != 0u ? DEN_ATA_COMMAND_WRITE_LBA48
+                              : DEN_ATA_COMMAND_WRITE;
     else
-        command = ident->lba48 != 0u ? DEN_ATA_COMMAND_READ_LBA48
-                                     : DEN_ATA_COMMAND_READ;
-    if (ident->lba48 != 0u)
+        command = lba48 != 0u ? DEN_ATA_COMMAND_READ_LBA48
+                              : DEN_ATA_COMMAND_READ;
+    if (lba48 != 0u)
         den_ata_write_lba48(ata, sector, count, command);
     else
         den_ata_write_lba28(ata, sector, count, command);
@@ -594,14 +624,15 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
         if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
             return DEN_ATA_IO;
         /*
-         * The INIT-READY gate, per transfer: the drive has finished initialising
-         * (RDY) and the data is there (DRQ). The donor waits for RDY and DRQ
-         * before every chunk (ata.c's wait_for_start_of_transfer); the old code
-         * read as soon as DRQ was set and never asked whether the drive was
-         * ready at all, so a drive still in its init phase was read from.
+         * The start-of-transfer gate: BSY clear and DRQ set, and nothing more.
+         * ATA-6 §3.2.9 defines the PIO data phase by those two bits; RDY is
+         * not part of it, and the donor's ata_wait_for_start_of_transfer()
+         * (storage_ata-6g.c:135-150, the same test at ata.c:284-290) asks for
+         * exactly this pair. Requiring DRDY as well refused every conformant
+         * drive, CF card and iFlash adapter that holds DRDY clear while DRQ is
+         * up — and BSY was already checked above, ERR/DF just above this.
          */
-        if ((status & (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ)) !=
-            (DEN_ATA_STATUS_DRDY | DEN_ATA_STATUS_DRQ))
+        if ((status & DEN_ATA_STATUS_DRQ) == 0u)
             return den_ata_expired(ata, request->start_ms) != 0u
                        ? DEN_ATA_TIMEOUT
                        : DEN_ATA_BUSY;

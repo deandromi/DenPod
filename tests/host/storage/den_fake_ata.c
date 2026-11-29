@@ -136,6 +136,7 @@ static den_lba_t fake_lba48(const struct den_fake_ata *fake, uint32_t *count)
 static void fake_command(struct den_fake_ata *fake, uint8_t command)
 {
     fake->offset = 0;
+    fake->last_command = command;
     if (command == 0xecu) {
         fake->phase = 1u;
         fake->remaining = 512u;
@@ -146,7 +147,7 @@ static void fake_command(struct den_fake_ata *fake, uint8_t command)
         uint32_t count = 0;
         fake->last_lba = fake_lba48(fake, &count);
         if (count == 0u)
-            count = 256u; /* the task file writes 256 as zero */
+            count = 65536u; /* LBA48's 16-bit count: zero is 65,536 */
         fake->last_count = count;
         fake->phase = (uint8_t)(command == 0x34u ? 3u : 2u);
         fake->remaining = count * 512u;
@@ -154,14 +155,17 @@ static void fake_command(struct den_fake_ata *fake, uint8_t command)
     }
     if ((command == 0x20u || command == 0x30u) && fake->latch_count >= 4u) {
         unsigned int base = (unsigned int)fake->latch_count - 4u;
+        uint32_t count = fake->latch[base];
+        if (count == 0u)
+            count = 256u; /* LBA28 encodes 256 as zero, as ATA-6 says */
         fake->last_lba =
             (den_lba_t)fake->latch[base + 1u] |
             ((den_lba_t)fake->latch[base + 2u] << 8) |
             ((den_lba_t)fake->latch[base + 3u] << 16) |
             ((den_lba_t)(fake->regs[DEN_ATA_REG_LBA3] & 0x0fu) << 24);
-        fake->last_count = fake->latch[base];
+        fake->last_count = count;
         fake->phase = (uint8_t)(command == 0x30u ? 3u : 2u);
-        fake->remaining = fake->last_count * 512u;
+        fake->remaining = count * 512u;
         return;
     }
     if (command == 0xe7u || command == 0xeau) {

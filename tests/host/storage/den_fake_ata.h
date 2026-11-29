@@ -36,6 +36,7 @@ struct den_fake_ata {
 
     den_lba_t last_lba;
     uint32_t last_count;
+    uint8_t last_command;   /* the opcode the task file ended with */
 
     uint32_t clock_ms;
     uint32_t clock_step_ms; /* advance per register access */

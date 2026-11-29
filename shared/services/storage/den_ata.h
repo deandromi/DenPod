@@ -117,8 +117,11 @@ den_ata_status den_ata_begin(struct den_ata_request *request,
                              uint32_t count, void *buffer);
 
 /*
- * The same for a write: WRITE SECTORS (0x30), or WRITE SECTORS EXT (0x34) when
- * the drive is LBA48. The buffer is the source, not the destination.
+ * The same for a write: WRITE SECTORS (0x30), or WRITE SECTORS EXT (0x34)
+ * when the range reaches past the 28-bit line — which is also the rule
+ * den_ata_begin applies to READ SECTORS, so a sub-2^28 transfer on a 48-bit
+ * drive is still the 28-bit opcode. The buffer is the source, not the
+ * destination.
  */
 den_ata_status den_ata_begin_write(struct den_ata_request *request,
                                    const struct den_ata *ata,
