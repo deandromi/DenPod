@@ -90,9 +90,11 @@ INCLUDE_ROOTS = (
     "shared/services/state",
     "shared/services/storage",
     "shared/services/display",
+    "shared/services/input",
     "shared/services/audio",
     "shared/formats/hfsplus",
     "shared/formats/index",
+    "shared/ui",
     "bootloader",
 )
 

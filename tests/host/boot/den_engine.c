@@ -112,17 +112,19 @@ int main(void)
         }
         if (strcmp(word, "load") == 0) {
             char kind[16];
-            if (sscanf(line, "%31s %15s %u", word, kind, &sectors) == 3) {
-                if (sectors <= MAX_SECTORS) {
+            char path[256];
+            if (sscanf(line, "%31s %15s", word, kind) == 2) {
+                if ((strcmp(kind, "file") == 0)
+                    && (sscanf(line, "%31s %15s %255s %u", word, kind, path, &sectors) == 4)
+                    && (sectors <= MAX_SECTORS)) {
                     g_disk.sectors = sectors;
-                    if (strcmp(kind, "file") == 0) {
-                        char path[256];
-                        if (sscanf(line, "%31s %15s %255s %u", word, kind, path, &sectors) == 4) {
-                            (void)load_file(path, sectors);
-                        }
-                    } else {
-                        memset(g_bytes, 0, (size_t)sectors * DEN_SECTOR_BYTES);
-                    }
+                    (void)load_file(path, sectors);
+                    printf("load %u\n", (unsigned)sectors);
+                } else if ((strcmp(kind, "zero") == 0)
+                           && (sscanf(line, "%31s %15s %u", word, kind, &sectors) == 3)
+                           && (sectors <= MAX_SECTORS)) {
+                    g_disk.sectors = sectors;
+                    memset(g_bytes, 0, (size_t)sectors * DEN_SECTOR_BYTES);
                     printf("load %u\n", (unsigned)sectors);
                 }
             }

@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 51 · 83fc4f4 · 2026-11-28
+> Revision: 52 · a4e6431 · 2026-11-29
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3168,6 +3168,8 @@ which items those are.** At this moment:
 | The 7G row | §14.6 |
 | The counter across the bootloader's jump | §10.8 |
 | The PWRCON base and gate polarity (0x3C500048, set-bit masks off) | §12.3, the clock module |
+| 750 ms Menu hold, 4 ms input slice, and the `board/6g` hardware wheel reader | §6.6, §12.3, `firmware/den_app.c` |
+| Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
