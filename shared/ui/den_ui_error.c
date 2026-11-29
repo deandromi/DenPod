@@ -56,7 +56,7 @@ den_err den_ui_error_draw(den_ui_frame *frame, const den_ui_error *err)
     den_ui_albums_draw_header(frame, "Error", err->code_text,
                               DEN_UI_ROOM_ERROR);
 
-    (void)den_ui_room_draw(frame, 148u, 72u, DEN_UI_ROOM_ERROR);
+    (void)den_ui_room_draw_scaled(frame, 136u, 52u, 2u, DEN_UI_ROOM_ERROR);
     draw_centered(frame, DEN_UI_NAME, 142, err->title, DEN_UI_INK);
 
     if (err->music_safe != 0u)

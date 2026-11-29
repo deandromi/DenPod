@@ -74,27 +74,41 @@ static int test_recent_list_and_scroll(void)
 
 static int test_settings_seven_rows(void)
 {
-    static const den_ui_setting_row rows[DEN_UI_SETTINGS_ROWS] = {
-        { "Album view", "Covers" },
-        { "Format & bitrate", "On" },
-        { "Equalizer", "Warm" },
-        { "Smart shuffling", "On" },
-        { "Backlight timeout", "15 s" },
-        { "Volume limit", "Off" },
-        { "About & version", "0.1.0" }
+    den_ui_accent accent = DEN_UI_ACCENT_TERRACOTTA;
+    den_ui_setting_row rows[8] = {
+        { "Album view", "Covers", 0u },
+        { "Format & bitrate", "On", 0u },
+        { "Equalizer", "Warm", 0u },
+        { "Smart shuffling", "On", 0u },
+        { "Backlight timeout", "15 s", 0u },
+        { "Volume limit", "Off", 0u },
+        { "About & version", "0.1.0", 0u },
+        { "Accent colour", "Terracotta", 1u }
     };
     den_ui_settings settings;
     uint32_t chosen = 0u;
 
     setup_frame();
-    den_ui_settings_init(&settings, rows, DEN_UI_SETTINGS_ROWS);
-    settings.count_text = "7 items";
+    den_ui_settings_init(&settings, rows, 8u);
+    settings.count_text = "8 items";
     den_ui_settings_select(&settings, 2u);
     CHECK_EQ(den_ui_settings_draw(&frame, &settings), DEN_OK);
     /* Row 2 at y = 40 + 2*28 = 96 -> accent bar at (1, 100). */
     CHECK_EQ(pixel_at(1u, 100u), palette.rgb[DEN_UI_ACCENT]);
     CHECK_EQ(den_ui_settings_press_center(&settings, &chosen), 1u);
     CHECK_EQ(chosen, 2u);
+
+    /* Scroll to row 7 (Accent colour) and cycle to Indigo. */
+    den_ui_settings_select(&settings, 7u);
+    CHECK_EQ(settings.first, 1u);
+    den_ui_settings_cycle_accent(&accent, -1);
+    CHECK_EQ(accent, DEN_UI_ACCENT_INDIGO);
+    rows[7].value = den_ui_settings_accent_name(accent);
+    CHECK_EQ(den_ui_frame_palette_accent(&palette, accent), DEN_OK);
+    den_ui_frame_set_palette(&frame, &palette);
+    CHECK_EQ(den_ui_settings_draw(&frame, &settings), DEN_OK);
+    /* 10x10 swatch on bottom visible row (row 6 -> y = 40 + 6*28 = 208) at (300, 218). */
+    CHECK_EQ(pixel_at(300u, 218u), palette.rgb[DEN_UI_ACCENT]);
     return 0;
 }
 

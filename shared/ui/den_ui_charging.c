@@ -67,7 +67,7 @@ den_err den_ui_charging_draw(den_ui_frame *frame,
     den_ui_albums_draw_header(frame, "Charging", charging->percent_text,
                               charging->room_state);
 
-    (void)den_ui_room_draw(frame, 148u, 72u, charging->room_state);
+    (void)den_ui_room_draw_scaled(frame, 136u, 52u, 2u, charging->room_state);
     draw_centered(frame, DEN_UI_DISPLAY, 134, charging->percent_text,
                   DEN_UI_INK);
 

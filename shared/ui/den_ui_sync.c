@@ -61,7 +61,7 @@ den_err den_ui_sync_draw(den_ui_frame *frame, const den_ui_sync *sync)
     den_ui_albums_draw_header(frame, "Sync", sync->host_text,
                               DEN_UI_ROOM_SYNCING);
 
-    (void)den_ui_room_draw(frame, 148u, 76u, DEN_UI_ROOM_SYNCING);
+    (void)den_ui_room_draw_scaled(frame, 136u, 56u, 2u, DEN_UI_ROOM_SYNCING);
     draw_centered(frame, DEN_UI_NAME, 146, sync->title, DEN_UI_INK);
 
     bar.x = SY_BAR_X;
