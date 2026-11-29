@@ -426,8 +426,24 @@ den_refusal den_state_read(const den_sector_io *io, den_boot_state *out,
         winner = 1u;
         *out = second;
     } else {
-        /* Neither copy is readable: a device that has never been written by the
-         * companion, or one whose state partition is gone. §10.10: the empty device
+        /* Neither copy validated. A transport failure is not an empty device:
+         * the state may be on the disk and merely unreadable, and §10.10's
+         * "the bootloader does not invent a state" means this read fails rather
+         * than letting the boot continue from a default. Only a disk that was
+         * read and failed record validation (magic, version, CRC on both
+         * copies) is an unprovisioned device. */
+        if ((err_a == DEN_REFUSE_IO) || (err_a == DEN_REFUSE_TIMEOUT)
+            || (err_a == DEN_REFUSE_ARGUMENT)) {
+            cache->loaded = 0u;
+            return err_a;
+        }
+        if ((err_b == DEN_REFUSE_IO) || (err_b == DEN_REFUSE_TIMEOUT)
+            || (err_b == DEN_REFUSE_ARGUMENT)) {
+            cache->loaded = 0u;
+            return err_b;
+        }
+        /* Both copies were readable and both failed record validation: a device
+         * that has never been written by the companion. §10.10: the empty device
          * is not an error the bootloader invents a state for. */
         out->generation = 0u;
         out->active_slot = 0u;

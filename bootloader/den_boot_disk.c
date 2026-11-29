@@ -31,6 +31,7 @@
 /* The S5L8702 ATA controller block. */
 #define DEN_ATA_BASE 0x38700000u
 #define DEN_ATA_CONTROL (DEN_ATA_BASE + 0x00u)
+#define DEN_ATA_COMMAND (DEN_ATA_BASE + 0x08u)
 #define DEN_ATA_SWRST (DEN_ATA_BASE + 0x0cu)
 #define DEN_ATA_CFG (DEN_ATA_BASE + 0x18u)
 #define DEN_ATA_PIO_TIME (DEN_ATA_BASE + 0x2cu)
@@ -73,6 +74,12 @@
 #define DEN_ATA_CFG_RESET 0x00000001u
 #define DEN_ATA_CFG_PIO16 0x00000040u
 #define DEN_ATA_SWRST_RESET 0x00000001u
+
+/* The controller command register's stop-DMA bit (Rockbox `s5l87xx.h:1522`,
+ * `ATA_COMMAND = BIT(1)`; the write is `storage_ata-6g.c:945-946`). The PIO
+ * path below reads the data register a word at a time and must not race a DMA
+ * engine left running by whatever came before this image. */
+#define DEN_ATA_COMMAND_STOP_DMA 0x00000002u
 
 /* The donor's conservative PIO timing. The UDMA/MDMA negotiation below this is
  * skipped on purpose: §10.6 gives the whole boot 300 ms and a few sectors at
@@ -138,6 +145,11 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
         return DEN_REFUSE_STATE;
     }
 
+    /* A failed transfer may leave the 16-bit latch mid-word; the next
+     * transfer's first DATA byte must not inherit that half. */
+    disk->half = 0u;
+    disk->word = 0u;
+
     while (done < count)
     {
         uint32_t chunk = count - done;
@@ -198,6 +210,11 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         return DEN_REFUSE_STATE;
     }
 
+    /* Same latch rule as the read path: a half-word left by a failed transfer
+     * must not become the low byte of this one. */
+    disk->half = 0u;
+    disk->word = 0u;
+
     while (done < count)
     {
         uint32_t chunk = count - done;
@@ -240,6 +257,11 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
     disk->io.read = disk_read;
     disk->io.write = disk_write;
     disk->io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
+
+    /* IDENTIFY starts with a DATA byte, so the split latch must be at a word
+     * boundary even if a previous bind or transfer stopped halfway through. */
+    disk->half = 0u;
+    disk->word = 0u;
 
     status = den_ata_identify(&disk->ata, &disk->ident);
     if (status != DEN_ATA_OK)
@@ -399,16 +421,15 @@ static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
     }
 }
 
-/* The donor reads the task file between accesses rather than sleeping; four
- * reads of ATA_PIO_DAD are the §16.6 400 ns written as the accesses it is made
- * of (`storage_ata-6g.c:117-146` reads DAD the same way). */
+/* The donor reads the task file between accesses rather than sleeping. The
+ * 400 ns of §16.6 is written as the CBR read it is made of: on this controller
+ * every `ATA_PIO_*` register access must go through the READY handshake, so a
+ * raw load of `ATA_PIO_DAD` is not a delay — it is a bus access the controller
+ * did not arm (`ata_read_cbr(&ATA_PIO_DAD)`, `storage_ata-6g.c:117-146`). */
 static void device_settle(void *context)
 {
     (void)context;
-    (void)den_hw_read32(DEN_ATA_PIO_DAD);
-    (void)den_hw_read32(DEN_ATA_PIO_DAD);
-    (void)den_hw_read32(DEN_ATA_PIO_DAD);
-    (void)den_hw_read32(DEN_ATA_PIO_DAD);
+    (void)port_read_word(DEN_ATA_PIO_DAD);
 }
 
 /* Milliseconds of the caller's clock, waited out here. The clock wraps (§1.2),
@@ -465,6 +486,10 @@ static den_err ata_power(den_ata_clock clock, void *context)
     {
         if ((den_hw_read32(DEN_ATA_PIO_READY) & DEN_ATA_READY_ARM) != 0u)
         {
+            /* The PIO path below is the only data path this image runs; stop
+             * any DMA the previous stage left armed before the first access
+             * (`storage_ata-6g.c:945-946`). */
+            den_hw_write32(DEN_ATA_COMMAND, DEN_ATA_COMMAND_STOP_DMA);
             return DEN_OK;
         }
     }

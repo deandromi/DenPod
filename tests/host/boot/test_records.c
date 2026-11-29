@@ -299,12 +299,39 @@ static int case_state_failed_write_commits_nothing(void)
     return 0;
 }
 
+/* A transport failure is not an empty device. §10.10 lets a disk that was read
+ * and holds no record be treated as unprovisioned; an I/O error means the state
+ * may be there and unreadable, so the boot must refuse instead of continuing
+ * from a default (§10.5). Before this was true both copies' errors were
+ * swallowed and den_state_read said NONE with loaded = 0. */
+static int case_state_transport_error(void)
+{
+    den_boot_state out;
+    den_boot_state_cache cache;
+
+    disk_reset();
+    memset(&out, 0, sizeof out);
+    memset(&cache, 0, sizeof cache);
+
+    /* Readable, no record: both copies fail magic validation. That is the
+     * empty device, and it stays a successful read. */
+    CHECK_EQ(den_state_read(&g_disk.io, &out, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(cache.loaded, 0u);
+
+    /* Nothing is readable: the transport's refusal, not an empty state. */
+    g_disk.sectors = 0u;
+    CHECK_EQ(den_state_read(&g_disk.io, &out, &cache), DEN_REFUSE_IO);
+    CHECK_EQ(cache.loaded, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"wire table", case_wire_table},
     {"signing bytes", case_signing_bytes},
     {"header capacity", case_header_capacity},
     {"state two copies", case_state_two_copies},
     {"failed state write commits nothing", case_state_failed_write_commits_nothing},
+    {"state transport error", case_state_transport_error},
 };
 
 int main(void)
