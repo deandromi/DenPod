@@ -21,8 +21,9 @@
  * address this build did not ask for. */
 #define DEN_DIAG_SECTOR_4K (DEN_RECORDS_SECTOR / 8u)
 
-/* The near-miss window: eight sectors either side of the record area, minus the
- * area itself (its own read is `hdr`), and two further LBAs.
+/* The near-miss window: the eight sectors below the record area and the eight
+ * above it, minus the area itself (its own read is `hdr`), and two further
+ * LBAs.
  *
  * 0x20000 is the same byte offset as 0x4000 if the *writer* counted 4 KiB
  * sectors: 0x4000 * 4096 == 0x20000 * 512. 0x7E00 is the near sector the bench
@@ -33,7 +34,7 @@
  * be. A bit only says the magic was found at one of these, and the panel between
  * two photographs is the evidence that says which. */
 #define DEN_DIAG_NEAR_FIRST 0x3ff8u
-#define DEN_DIAG_NEAR_LAST 0x4007u
+#define DEN_DIAG_NEAR_LAST 0x4008u
 #define DEN_DIAG_NEAR_A 0x7e00u
 #define DEN_DIAG_NEAR_B 0x20000u
 

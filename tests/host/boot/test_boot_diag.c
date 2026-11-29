@@ -243,12 +243,13 @@ static int case_four_k_unit(void)
     return 0;
 }
 
-/* The near set: eight either side of the record area, and the two further LBAs.
- * Each is a separate disk, so the assertion is which sector answered. */
+/* The near set: the eight sectors either side of the record area, and the two
+ * further LBAs. Each is a separate disk, so the assertion is which sector
+ * answered. */
 static int case_near(void)
 {
     static const uint64_t near_sectors[] = {
-        0x3ff8u, 0x3fffu, 0x4001u, 0x4007u, 0x7e00u, 0x20000u
+        0x3ff8u, 0x3fffu, 0x4001u, 0x4008u, 0x7e00u, 0x20000u
     };
     uint32_t i;
 
