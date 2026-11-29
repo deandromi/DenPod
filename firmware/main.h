@@ -2,10 +2,17 @@
  *
  * What this image is today: §10.8's order as far as the steps it composes —
  * the clock the bootloader started, the PMU and the light, the panel — then
- * §12.11's loop with one participant, the framebuffer flush. The state
- * partition, the index, audio and playback have their modules on `main`, but no
- * step here composes them: den_gaps.c names each as a gap and the code does not
- * open it.
+ * §12.11's loop with two participants. The input participant polls the wheel
+ * once per pass through den_input (§6.2, §6.4, §6.6) and hands the router §4.6's
+ * events; the display participant pushes one band of the rows a screen marked
+ * dirty. The pass that ends the order paints §4.1's Root screen, so what the
+ * glass holds after the light comes on is the product's first screen and not a
+ * test pattern.
+ *
+ * The state partition, the index, audio and playback have their modules on
+ * `main`, but no step here composes them: den_gaps.c names each as a gap and
+ * the code does not open it. The wheel's raw reader is the same kind of
+ * absence — an idle stub until board/6g provides the port's reader.
  *
  * What it is not yet: a booted image. firmware.ld places it at the bottom of
  * DRAM and den_start below is the first instruction of the payload, but §13.4

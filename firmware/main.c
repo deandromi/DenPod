@@ -36,6 +36,19 @@ extern uint8_t _bss_end[];
  * test pattern on a bench. The setting replaces it. */
 #define DEN_MAIN_LIGHT_LEVEL 0x80u
 
+/* The click wheel's raw word, before board/6g provides the real reader.
+ *
+ * Provisional, and deliberately the idlest possible answer: zero is no phase
+ * bit and no contact closed, which is a wheel nobody is touching. It is a
+ * function and not an inline lambda because den_wheel_read_fn is a pointer, and
+ * §12.3 keeps the address of the wheel's port out of every file but the board's
+ * — so this one cannot read the hardware and does not pretend to. board/6g hands
+ * den_app_init its own reader and this stub goes away. */
+static uint32_t wheel_read_provisional(void)
+{
+    return 0u;
+}
+
 void den_main(void)
 {
     /* §10.8's first item is the clock, and it is already running: the
@@ -62,7 +75,13 @@ void den_main(void)
         den_power_reset();
     }
 
-    if (den_app_init(&s_app, den_board_6g_panel(), &s_light) != DEN_OK) {
+    /* The fourth argument is the wheel's raw reader: the idle stub above, named
+     * rather than passed as NULL so the placeholder is visible where the real
+     * one will go. board/6g owns the wheel's port (§12.3) and has no reader yet;
+     * the day it does, this argument is that function and nothing else here
+     * changes. */
+    if (den_app_init(&s_app, den_board_6g_panel(), &s_light,
+                     wheel_read_provisional) != DEN_OK) {
         den_power_reset();
     }
 

@@ -5,26 +5,42 @@
  * adds one step, because one step is composed here: the panel. The others are
  * in den_gaps.c, which is where a reader looks to find out what "the firmware"
  * does not do yet and which module is already landed.
+ *
+ * The loop has two participants and both are composition rather than policy:
+ * the input service polls the wheel once per pass and emits §6.2's rows and
+ * §6.4's edges; the display service pushes a band of dirty rows. Between them,
+ * and only here, a `den_input_event` becomes a `den_ui_input_event` for the
+ * router. No screen is drawn in this file and no button has a meaning in it
+ * (§3.2 keeps both with the owner; §12.2 keeps them out of layer 5).
  */
 #include "den_app.h"
 
 #include <stddef.h>
 
-#include "den_pattern.h"
+/* The wheel a build with no board reader gets. §12.3 forbids an address in this
+ * file, so the raw word arrives through den_wheel_read_fn; a build whose board
+ * has no wheel reader yet answers "nothing closed, nothing turning" rather than
+ * leaving den_input with no reader at all (den_input_init refuses a NULL). */
+static uint32_t app_wheel_idle(void)
+{
+    return 0u;
+}
 
-/* The pass that ends the boot. It is the only picture this image draws, and it
- * is the display service's own report drawn as cells: green, red and grey
- * squares, no letter, no digit, no colour from §5 (§3.2's diagnostic rule).
+/* The pass that ends the boot. §4.1's Root screen is the first thing a person
+ * sees; it is drawn once here, into the framebuffer the boot filled, and the
+ * loop's display participant pushes it as bands from the next pass on.
  *
- * One cell is grey on a healthy panel — DEN_SELFTEST_DIRTY_ROW — because
- * nothing in the display service sets it, and this image will not set it from
- * the loop: the step's place in the report is before display-on, and a row
- * drawn afterwards would make the report's own order a lie. That is a question
- * for the display lane, reported rather than patched. */
+ * The router is initialised here and not in den_app_init because it points at
+ * its own setting table (den_ui_router.h says why), and a copy of the router
+ * would leave that pointer behind. One instance, one initialisation, in the
+ * place it becomes the screen. */
 static void app_enter_loop(den_app *app)
 {
+    den_ui_frame_bind(&app->ui_frame, &app->bringup.fb);
+    den_ui_router_init(&app->ui_router);
+    (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+    app->ui_dirty = 1u;
     app->booted = 1u;
-    den_selftest_page(&app->bringup.fb, &app->bringup.report);
 }
 
 /* §10.8's first firmware group: the panel.
@@ -65,7 +81,118 @@ static den_err panel_step(den_startup_step *self, den_time_t deadline)
     return DEN_OK;
 }
 
-/* The loop's one participant, and the reason the loop is a loop rather than a
+/* Hand one event to the router and remember that a screen changed. Every
+ * dispatch goes through here so "did anything move" has one answer, and the
+ * redraw below is once per pass rather than once per event. */
+static void app_dispatch(den_app *app, den_ui_input_event event, uint8_t *handled)
+{
+    if (den_ui_router_handle_event(&app->ui_router, event) == DEN_OK)
+    {
+        *handled = 1u;
+    }
+}
+
+/* §6.2's rows and §6.4's buttons, dispatched into §4.6's mapping. The wheel
+ * turns clockwise into DOWN because a clockwise turn moves a list's selection
+ * downward (den_ui_router.h's names), and §6.2's positive rows are "later in
+ * the list" — the same sense, said once.
+ *
+ * Nothing is polled before the boot: a turn with no screen has nothing to move,
+ * and the service that owns the wheel's one poll (§1.2) must not become a second
+ * poller by polling anyway. The boot's own passes do not consume wheel motion
+ * either, which is what a person expects from a device whose screen is dark.
+ *
+ * §4.6's hold is timed here rather than in the service, because "held" is a
+ * screen's meaning and den_input.h says so: the service reports `down`, the
+ * consumer decides how long is long. The press itself pops one level first (a
+ * short press is the ordinary case), and reaching DEN_APP_MENU_HOLD_US without a
+ * release clears the stack instead. */
+static void input_step(den_sched_participant *self, den_time_t deadline)
+{
+    den_app_input *input = (den_app_input *)self;
+    den_app *app = input->app;
+    den_input_event ev;
+    uint8_t handled = 0u;
+
+    (void)deadline;
+
+    if (app->booted == 0u)
+    {
+        return;
+    }
+    if (den_input_poll(&app->input, &ev) != DEN_OK)
+    {
+        return;
+    }
+
+    if (ev.rows != 0)
+    {
+        const den_ui_input_event event = (ev.rows > 0)
+                                             ? DEN_UI_INPUT_WHEEL_CW
+                                             : DEN_UI_INPUT_WHEEL_CCW;
+        int32_t left = (ev.rows > 0) ? ev.rows : -ev.rows;
+
+        while (left > 0)
+        {
+            app_dispatch(app, event, &handled);
+            left--;
+        }
+    }
+
+    if ((ev.pressed & DEN_INPUT_BTN_CENTRE) != 0u)
+    {
+        app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+    }
+    if ((ev.pressed & DEN_INPUT_BTN_PLAY) != 0u)
+    {
+        app_dispatch(app, DEN_UI_INPUT_PLAY_PAUSE, &handled);
+    }
+    if ((ev.pressed & DEN_INPUT_BTN_PREV) != 0u)
+    {
+        app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
+    }
+    if ((ev.pressed & DEN_INPUT_BTN_NEXT) != 0u)
+    {
+        app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
+    }
+    if ((ev.pressed & DEN_INPUT_BTN_MENU) != 0u)
+    {
+        app->menu_down_at = den_time_now();
+        app->menu_hold_fired = 0u;
+        app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
+    }
+    else if ((ev.down & DEN_INPUT_BTN_MENU) != 0u)
+    {
+        /* A Menu already down at the first poll has no press edge to time from;
+         * the first pass that sees it down is the earliest honest start. */
+        if (app->menu_down_at == 0u)
+        {
+            app->menu_down_at = den_time_now();
+        }
+        if ((app->menu_hold_fired == 0u)
+            && (den_time_since(app->menu_down_at) >= DEN_APP_MENU_HOLD_US))
+        {
+            app->menu_hold_fired = 1u;
+            app_dispatch(app, DEN_UI_INPUT_MENU_HOLD, &handled);
+        }
+    }
+    else
+    {
+        app->menu_hold_fired = 0u;
+    }
+
+    /* One redraw per pass, and only when something moved: the draw marks its own
+     * dirty rows, and the display participant below pushes them as bands. A pass
+     * with no event marks nothing, which is what keeps an idle pass free of
+     * controller traffic (§12.16). */
+    if (handled != 0u)
+    {
+        (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+        app->ui_dirty = 1u;
+    }
+}
+
+/* The loop's display participant, and the reason the loop is a loop rather than a
  * flush call: §12.12 says a transfer in flight is a state machine driven from
  * the yield loop, and den_fb.h names the caller — "on a device the main loop
  * calls den_fb_flush_step itself".
@@ -103,6 +230,7 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
     {
         if (den_fb_dirty_rows(fb) == 0u)
         {
+            app->ui_dirty = 0u; /* the screen on the glass matches the buffer */
             return;
         }
         err = den_fb_flush_begin(fb);
@@ -114,17 +242,20 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
     }
 
     err = den_fb_flush_step(fb, &done);
-    (void)done; /* the framebuffer clears its own `flushing`; no copy here */
     if (err != DEN_OK)
     {
         /* den_fb has already dropped the sequence it refused to advance. */
         app->display_faults++;
         return;
     }
+    if (done != 0u)
+    {
+        app->ui_dirty = 0u;
+    }
 }
 
 den_err den_app_init(den_app *app, const den_lcd_panel *panel,
-                     den_backlight *light)
+                     den_backlight *light, den_wheel_read_fn wheel_read)
 {
     den_err status;
 
@@ -137,6 +268,9 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->light = light;
     app->display_faults = 0u;
     app->booted = 0u;
+    app->ui_dirty = 0u;
+    app->menu_down_at = 0u;
+    app->menu_hold_fired = 0u;
     app->panel_error = DEN_OK;
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
@@ -149,10 +283,24 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->panel.step.on_expiry = (uint8_t)DEN_START_REFUSE;
     app->panel.app = app;
 
-    /* The only participant, registered first because it is the only one; when
-     * the wheel's step is composed and registered it goes ahead of this one
-     * (§11.13 reserves the slot), and den_sched.h's order rule is what makes
-     * that true. */
+    /* The wheel's service, and the participant that drives it. §1.2 allows one
+     * poll per pass and this is the only call: den_input owns the den_wheel it
+     * embeds, and nothing above this file can reach a second one. The NULL
+     * reader is the idle stub, not an omission — den_wheel.h refuses a NULL and
+     * a build with no board reader must still run. */
+    status = den_input_init(&app->input,
+                            (wheel_read != NULL) ? wheel_read : app_wheel_idle);
+    if (status != DEN_OK)
+    {
+        return status;
+    }
+
+    app->input_step.part.name = "input";
+    app->input_step.part.slice_us = DEN_APP_INPUT_SLICE_US;
+    app->input_step.part.step = input_step;
+    app->input_step.app = app;
+
+    /* The display participant, which pushes what the screens drew. */
     app->display.part.name = "display";
     app->display.part.slice_us = DEN_APP_DISPLAY_SLICE_US;
     app->display.part.step = display_step;
@@ -175,6 +323,14 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
      * would be worse than the absence of one. The suite reads the counters. */
     den_watchdog_init(&app->watchdog, NULL);
     status = den_sched_init(&app->sched, &app->watchdog, DEN_SCHED_PASS_DEADLINE_US);
+    if (status != DEN_OK)
+    {
+        return status;
+    }
+
+    /* Registration order is §11.13's: the wheel is polled before the painter, so
+     * a slow band cannot delay the poll §6.7's 33 ms is measured from. */
+    status = den_sched_add(&app->sched, &app->input_step.part);
     if (status != DEN_OK)
     {
         return status;

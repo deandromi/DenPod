@@ -20,9 +20,10 @@ static const den_gap gaps[] =
         "wheel up",
         "§10.8, §1.2",
         "hal",
-        "den_wheel and shared/services/input are landed; the board publishes no "
-        "raw phase reader and this image registers no input participant, so no "
-        "step polls the wheel",
+        "den_wheel and shared/services/input are landed and the loop's input "
+        "participant polls the wheel; what group 0 lacks is the board's raw "
+        "phase reader, so a bring-up step would have nothing to initialise and "
+        "the poll answers the idle stub",
         0u
     },
     {

@@ -8,7 +8,7 @@
  * is the suite's, the panel is a model, and no image has been on hardware
  * (§14.5 — tested, not run).
  *
- * The cases are the four things this program can get wrong:
+ * The cases are the five things this program can get wrong:
  *
  *   the order     the panel comes up inside §10.8's first group, the light is
  *                 last, and the loop does not run before the sequence ends
@@ -19,6 +19,10 @@
  *                 entering the loop dark
  *   the loop      one band per pass, an idle pass touches nothing, and the
  *                 declared slice is a declaration (zero would be a slip)
+ *   the screen    the boot lands in §4.1's Root, the wheel and the five buttons
+ *                 move it through §4.6 (including §4.7's accent row and the
+ *                 Menu hold), and the display participant puts those pixels on
+ *                 the panel model
  */
 #include <stddef.h>
 #include <string.h>
@@ -28,9 +32,13 @@
 #include "den_fake_i2c.h"
 #include "den_fake_panel.h"
 #include "den_fake_time.h"
+#include "den_fake_wheel.h"
 #include "den_gaps.h"
+#include "den_input.h"
 #include "den_pattern.h"
 #include "den_test.h"
+#include "den_ui_router.h"
+#include "den_wheel.h"
 
 /* A level the suite can tell apart from its neighbours. Not a product setting:
  * §5.5 owns brightness, and this number exists only here. */
@@ -42,13 +50,16 @@ static den_backlight light;
 
 /* A cold board with a model in place of every chip. The framebuffer and the
  * descriptor arena are registered with the DMA model first, because that model
- * is told where "DRAM" is by address and not by pointer. */
+ * is told where "DRAM" is by address and not by pointer. The wheel model is
+ * reset with the clock: it is a chip too (tests/host/fake/den_fake_wheel.c), and
+ * a case that began with a contact closed would move a screen for no reason. */
 static void fresh(void)
 {
     fp_configure(0u, (uint16_t)DEN_LCD_CMD_8, (uint16_t)FP_W, (uint16_t)FP_H, 0u);
     fp_i2c_reset();
     fp_set_dma_polls(1u);
     den_fake_time_reset();
+    den_fake_wheel_reset();
     (void)den_time_init(den_fake_time_read);
     memset(&app, 0, sizeof app);
     memset(&pmu, 0, sizeof pmu);
@@ -184,7 +195,8 @@ static int case_gaps(void)
 
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
-    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
 
     CHECK_EQ(den_gap_count(), sizeof steps / sizeof steps[0]);
     CHECK(den_gap_at(den_gap_count()) == NULL);
@@ -241,7 +253,8 @@ static int case_boot(void)
 
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
-    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
 
     /* The claim is about the order, so the state before the poll matters: the
      * loop has not run, and the light is off. */
@@ -277,10 +290,16 @@ static int case_boot(void)
     CHECK_EQ(app.bringup.report.step[DEN_SELFTEST_DIRTY_ROW], DEN_STEP_NOT_RUN);
     CHECK_EQ(app.bringup.report.panel_type, 0u);
 
-    /* The page was painted and not pushed: the boot wrote exactly one frame, so
-     * the second picture is the loop's work and not the boot's. */
+    /* §10.8's order finished before §12.11's loop began, and the pass that
+     * finished it painted §4.1's Root screen instead of a test page: every row
+     * is dirty, and nothing has been pushed yet — the boot wrote exactly one
+     * frame, so the second picture is the loop's work and not the boot's. */
     CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), DEN_FB_H);
     CHECK_EQ(app.bringup.fb.stat.flushes, 1u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.depth, 1u);
+    CHECK(app.ui_frame.fills != 0u);
+    CHECK(app.ui_dirty != 0u);
 
     /* §10.8's order finished before §12.11's loop began. */
     CHECK_EQ(den_sched_passes(&app.sched), 0u);
@@ -291,17 +310,25 @@ static int case_registered_steps(void)
 {
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
-    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
 
-    /* One step and one participant. The gap table's count is tied to this
+    /* One step and two participants. The gap table's count is tied to this
      * startup table in case_gaps; this case pins the registration itself. */
     CHECK_EQ(app.startup.count, 1u);
     CHECK_EQ(app.panel.step.group, 0u);
     CHECK_EQ(app.panel.step.on_expiry, DEN_START_REFUSE);
     CHECK(app.panel.step.timeout_us != 0u);
-    CHECK_EQ(den_sched_count(&app.sched), 1u);
-    CHECK_STR(den_sched_name_of(&app.sched, 0u), "display");
+
+    /* §11.13's order: the wheel is polled before the painter, so a slow band can
+     * never delay the poll §6.7's 33 ms is measured from. */
+    CHECK_EQ(den_sched_count(&app.sched), 2u);
+    CHECK_STR(den_sched_name_of(&app.sched, 0u), "input");
+    CHECK_STR(den_sched_name_of(&app.sched, 1u), "display");
+    CHECK(app.input_step.part.slice_us != 0u);
     CHECK(app.display.part.slice_us != 0u);
+    CHECK(app.input_step.part.slice_us + app.display.part.slice_us
+          <= DEN_SCHED_PASS_DEADLINE_US);
 
     /* §10.8's deliberate rule: the index opens only after the panel has a
      * picture. In the order's data that is a later group, and it is checked
@@ -318,7 +345,7 @@ static int case_refuse_without_panel(void)
 
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
-    CHECK_EQ(den_app_init(&app, NULL, &light), DEN_OK);
+    CHECK_EQ(den_app_init(&app, NULL, &light, den_fake_wheel_read), DEN_OK);
 
     CHECK_EQ(den_app_poll(&app), DEN_ERR_TIMEOUT);
     CHECK_EQ(app.booted, 0u);
@@ -352,7 +379,8 @@ static int case_loop_one_band_per_pass(void)
 
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
-    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
     CHECK_EQ(boot(), DEN_OK);
 
     /* The page first, so the case starts from an idle loop with a clean mask. */
@@ -405,7 +433,8 @@ static int case_loop_idle_touches_nothing(void)
 
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
-    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
     CHECK_EQ(boot(), DEN_OK);
     (void)flush_to_idle();
     CHECK_EQ(app.bringup.fb.flushing, 0u);
@@ -431,6 +460,304 @@ static int case_loop_idle_touches_nothing(void)
     return 0;
 }
 
+/* --- the screen, the wheel and the pixels --------------------------------- */
+
+/* One pass of the program. After the boot every poll is one den_sched pass, and
+ * the input participant is the first of the two. */
+static int pass_ok(void)
+{
+    return (den_app_poll(&app) == DEN_OK) ? 1 : 0;
+}
+
+/* A detent at a speed inside §6.2's knee — 300 ms per detent, so the 400 ms
+ * window never holds more than two and the curve stays at one row per tick.
+ * Four quarters, one poll each, because §1.2 polls once per pass and a pass that
+ * missed a transition would be a wheel the software cannot see. */
+static int detent(int direction)
+{
+    int q;
+
+    for (q = 0; q < 4; q++) {
+        den_fake_wheel_quarter(direction);
+        den_fake_time_advance(75000u);
+        if (!pass_ok()) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A contact change, observed and then settled: the edge is reported by the pass
+ * after DEN_WHEEL_DEBOUNCE_US, which is the earliest a polled input can know
+ * about it. Release is the same in reverse, and the gap between the two is far
+ * below DEN_APP_MENU_HOLD_US so a short press is never mistaken for a hold. */
+static int press(uint32_t raw_mask)
+{
+    den_fake_wheel_press(raw_mask, 1);
+    den_fake_time_advance(1000u);
+    if (!pass_ok()) {          /* the debounce window opens here */
+        return 0;
+    }
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    if (!pass_ok()) {          /* the press edge fires here */
+        return 0;
+    }
+    den_fake_wheel_press(raw_mask, 0);
+    den_fake_time_advance(1000u);
+    if (!pass_ok()) {
+        return 0;
+    }
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    return pass_ok();
+}
+
+/* §4.6's "Menu held": down, settled, then a whole DEN_APP_MENU_HOLD_US still down
+ * before the release. The press edge pops one level; being still down three
+ * quarters of a second later clears the stack. */
+static int hold_menu(void)
+{
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 1);
+    den_fake_time_advance(1000u);
+    if (!pass_ok()) {
+        return 0;
+    }
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    if (!pass_ok()) {          /* the press edge: one level */
+        return 0;
+    }
+    den_fake_time_advance(DEN_APP_MENU_HOLD_US);
+    if (!pass_ok()) {          /* still down: the hold */
+        return 0;
+    }
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 0);
+    den_fake_time_advance(1000u);
+    if (!pass_ok()) {
+        return 0;
+    }
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    return pass_ok();
+}
+
+/* Seven detents down §4.1's eight rows: Albums, Artists, Playlists, Podcasts,
+ * Audiobooks, Recent, Sleep, Settings — Settings last, as §4.1 puts it. */
+static int to_root_settings_row(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < 7u; i++) {
+        if (!detent(1)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* A hash of the framebuffer, so "the accent changed the picture" is one number
+ * rather than a pixel chosen by luck. FNV-1a, 32-bit, over all 76,800 pixels. */
+static uint32_t fb_hash(void)
+{
+    uint32_t hash = 2166136261u;
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++) {
+        hash = (hash ^ (uint32_t)app.bringup.pixels[i]) * 16777619u;
+    }
+    return hash;
+}
+
+static int boot_the_app(void)
+{
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.booted, 1u);
+    /* One pass so the wheel's first poll can establish the phase it is currently
+     * in: a polled encoder cannot decode a transition from a state it has never
+     * seen, so that pass is not a tick (den_test_input.c's setup says the same).
+     * Every case below starts from a still wheel it has observed. */
+    CHECK(pass_ok());
+    return 0;
+}
+
+/* The boot lands in §4.1's Root screen, drawn, with nothing pushed. */
+static int case_boot_lands_in_root(void)
+{
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
+
+    /* Before the order finishes there is no screen: the router is bound by the
+     * pass that ends §10.8's sequence, and no button can reach an unbound
+     * surface. */
+    CHECK(app.ui_frame.fb == NULL);
+
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.booted, 1u);
+
+    CHECK(app.ui_frame.fb == &app.bringup.fb);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.depth, 1u);
+    CHECK_EQ(app.ui_router.stack[0], DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_TERRACOTTA);
+    CHECK_EQ(app.ui_router.root.selected, /* Albums */ 0u);
+    CHECK(app.ui_frame.fills != 0u);
+    CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), DEN_FB_H);
+    return 0;
+}
+
+/* A wheel turn moves §4.1's selection, and Centre on Settings opens §4.7. */
+static int case_wheel_and_centre_open_settings(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK_EQ(app.ui_router.root.selected, 0u);
+
+    CHECK(detent(1));
+    CHECK_EQ(app.ui_router.root.selected, 1u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+
+    CHECK(to_root_settings_row());
+    CHECK_EQ(app.ui_router.root.selected, (uint8_t)DEN_UI_ROOT_SETTINGS);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(app.ui_router.depth, 2u);
+    CHECK_EQ(app.ui_router.settings.selected, 0u);
+
+    /* A turn up goes back towards Albums and does not leave the screen. */
+    CHECK(detent(-1));
+    CHECK_EQ(app.ui_router.settings.selected, 0u);
+    return 0;
+}
+
+/* §4.7's eighth row is §5.6's accent: Centre on it cycles the accent live. */
+static int case_accent_row_cycles_to_blue(void)
+{
+    den_ui_palette expected;
+    uint32_t before;
+    uint32_t after;
+    uint32_t i;
+
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK(to_root_settings_row());
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+
+    for (i = 0u; i < 7u; i++) {
+        CHECK(detent(1));
+    }
+    CHECK_EQ(app.ui_router.settings.selected, DEN_UI_ROUTER_ROW_ACCENT);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value,
+              "Terracotta");
+    CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_TERRACOTTA);
+
+    before = fb_hash();
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+
+    CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_BLUE);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value, "Blue");
+
+    /* The palette the next frame installs is the accent's, not a copy taken
+     * here, and it is the table the frame module owns. */
+    CHECK_EQ(den_ui_frame_palette_accent(&expected, DEN_UI_ACCENT_BLUE), DEN_OK);
+    CHECK(memcmp(&expected, &app.ui_router.palette, sizeof expected) == 0);
+    CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
+    CHECK(app.ui_frame.palette == &app.ui_router.palette);
+
+    /* And the change reached the pixels: the selected row's accent bar is drawn
+     * in the accent role, so the frame is a different picture. */
+    after = fb_hash();
+    CHECK(after != before);
+    return 0;
+}
+
+/* Menu pops one level; Menu held clears the stack back to Root (§4.6). */
+static int case_menu_hold_returns_to_root(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+
+    CHECK(to_root_settings_row());
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(app.ui_router.depth, 2u);
+
+    /* A short press is one pop. */
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.depth, 1u);
+
+    /* Back in, and then held: the whole way to the root, not one level. */
+    CHECK(to_root_settings_row());
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(app.ui_router.depth, 2u);
+
+    CHECK(hold_menu());
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.depth, 1u);
+    CHECK_EQ(app.ui_router.stack[0], DEN_UI_SCREEN_ROOT);
+
+    /* §4.6: at the root Menu does nothing, so a hold there is harmless. */
+    CHECK(hold_menu());
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.depth, 1u);
+    return 0;
+}
+
+/* The thing a person sees: the rows the screen marked are the bytes the display
+ * participant pushes, and after the flush the panel's GRAM is the framebuffer. */
+static int case_display_flushes_the_updated_pixels(void)
+{
+    uint32_t pixels;
+    uint32_t transfers;
+    uint32_t marks;
+    uint32_t mismatches = 0u;
+    uint16_t x;
+    uint16_t y;
+
+    CHECK_EQ(boot_the_app(), 0);
+
+    /* The Root screen the boot drew, without a registered mismatch. */
+    (void)flush_to_idle();
+    CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), 0u);
+    CHECK_EQ(app.bringup.fb.flushing, 0u);
+    CHECK_EQ(app.ui_dirty, 0u);
+
+    pixels = fp_get()->pixels_written;
+    transfers = fp_get()->dma_transfers;
+    marks = app.bringup.fb.stat.dirty_marks;
+
+    /* A turn moves the selection and the pass redraws: the screen marks its own
+     * rows (the framebuffer counts marks, not redraws), and the display
+     * participant pushes them over the passes that follow. */
+    CHECK(detent(1));
+    CHECK_EQ(app.ui_router.root.selected, 1u);
+    CHECK(app.bringup.fb.stat.dirty_marks > marks);
+
+    (void)flush_to_idle();
+    CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), 0u);
+    CHECK_EQ(app.bringup.fb.flushing, 0u);
+    CHECK_EQ(app.ui_dirty, 0u);
+    CHECK_EQ(app.display_faults, 0u);
+    CHECK(fp_get()->pixels_written > pixels);
+    CHECK(fp_get()->dma_transfers > transfers);
+
+    /* Every pixel: the glass holds what the screen drew, not a band of it. */
+    for (y = 0u; y < DEN_FB_H; y++) {
+        for (x = 0u; x < DEN_FB_W; x++) {
+            if (fp_pixel(x, y)
+                != app.bringup.pixels[((uint32_t)y * DEN_FB_W) + (uint32_t)x]) {
+                mismatches++;
+            }
+        }
+    }
+    CHECK_EQ(mismatches, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -438,6 +765,11 @@ static const struct den_test_case cases[] = {
     {"a panel that will not come up", case_refuse_without_panel},
     {"one band per pass", case_loop_one_band_per_pass},
     {"an idle pass touches nothing", case_loop_idle_touches_nothing},
+    {"the boot lands in the Root screen", case_boot_lands_in_root},
+    {"a turn and Centre open Settings", case_wheel_and_centre_open_settings},
+    {"the accent row cycles to Blue", case_accent_row_cycles_to_blue},
+    {"Menu held returns to the Root", case_menu_hold_returns_to_root},
+    {"the display flushes the new pixels", case_display_flushes_the_updated_pixels},
 };
 
 int main(void)

@@ -5,11 +5,22 @@
  * that knows the order. Everything it does, it does by calling a module that
  * owns the work:
  *
- *   the panel      den_bringup_* (§10.7, §12.16) — a pattern, never a screen
+ *   the panel      den_bringup_* (§10.7, §12.16) — the first frame
  *   the order      den_startup (§10.8's groups, §10.9's limits)
  *   the loop       den_sched and den_watchdog (§12.11's slice and report)
- *   the screen     den_fb's flush state machine, one step per pass (§12.12)
+ *   the screen     den_ui_router (§4.3) — which screen is in front, and what a
+ *                  button does to that; den_fb's flush state machine pushes the
+ *                  dirty rows, one band per pass (§12.12, §12.16)
+ *   the wheel      den_input (§6.2's curve, §6.4's buttons, §6.6's hold), which
+ *                  owns the one poll of den_wheel the HAL allows (§1.2)
  *   the gaps       den_gaps.c, the steps this image does not run
+ *
+ * The router and the input service are both layer 3 and neither knows the other:
+ * this file is the seam that turns a `den_input_event` into a
+ * `den_ui_input_event` and hands the router the framebuffer. That is the whole
+ * of what the firmware decides about the interface, and it is deliberately the
+ * smallest thing that can be written — no screen is drawn here (§3.2), no curve
+ * is evaluated here (§6.2), and the accent is the router's setting (§5.6).
  *
  * What it deliberately does not do: it does not touch a register (that is the
  * HAL, §12.3), it does not allocate (one instance is a static, §12.10), and it
@@ -43,6 +54,14 @@
 #include "den_time.h"
 #include "den_watchdog.h"
 
+/* --- then the screen and the wheel ---------------------------------------
+ * den_ui_router.h brings the framebuffer seam (den_fb.h → den_lcd.h) and the
+ * eighteen screens; den_input.h brings den_wheel.h and the one poll of it. Both
+ * are layer 3, and this program is the only place that includes two of them at
+ * once — which is exactly what §12.2's last row is for. */
+#include "den_input.h"
+#include "den_ui_router.h"
+
 /* §10.8's "panel and wheel up" has no limit in §10.9, so this one is chosen and
  * labelled (§14.2). The arithmetic behind it: the longest panel table on this
  * board is panel23_init in board/6g, whose own waits sum to 247,680 µs
@@ -63,13 +82,26 @@
  * screens above it. */
 #define DEN_APP_DISPLAY_SLICE_US 20000u
 
+/* What the input participant declares per pass. One poll of the wheel, one
+ * expiry and the curve's multiply: the unit is a hundred instructions, and this
+ * bound is chosen and provisional (§14.2) like the display's. It is the second
+ * of §6.7's 33 ms, leaving 9 ms for everything this image does not run yet. */
+#define DEN_APP_INPUT_SLICE_US 4000u
+
+/* §4.6's "Menu held goes to the root". The number is not the document's — §4.6
+ * says "held" and the device decides what a hold is — so it is chosen and
+ * labelled (§14.2): three quarters of a second, about the same as the system
+ * keyboards' long-press, and short enough that a person who means it is not
+ * kept waiting. A device is what confirms it (§14.7). */
+#define DEN_APP_MENU_HOLD_US 750000u
+
 typedef struct den_app den_app;
 
-/* den_sched.h's first-member idiom, twice: the participant and the step are the
- * first members of their own structs, so each step function recovers its state
- * with a cast the language defines (C99 6.7.2.1p13). The typed pointer back to
- * the program is `the only argument` §12.15 allows a driver to need: the
- * scheduler and the startup engine both hand a step only itself. */
+/* den_sched.h's first-member idiom, three times: the participant and the step
+ * are the first members of their own structs, so each step function recovers its
+ * state with a cast the language defines (C99 6.7.2.1p13). The typed pointer
+ * back to the program is `the only argument` §12.15 allows a driver to need: the
+ * scheduler hands a step only itself. */
 typedef struct den_app_panel
 {
     den_startup_step step;
@@ -81,6 +113,15 @@ typedef struct den_app_display
     den_sched_participant part;
     den_app             *app;
 } den_app_display;
+
+/* The input participant. Registered before the display, because §11.13 reserves
+ * the wheel's slot: a busy painter must not delay the poll §6.7's 33 ms is
+ * measured from (den_sched.h's order rule). */
+typedef struct den_app_input
+{
+    den_sched_participant part;
+    den_app             *app;
+} den_app_input;
 
 /* The states this struct does not keep, because an owner already answers them:
  *
@@ -96,24 +137,43 @@ typedef struct den_app_display
  *
  * `display_faults` counts the flush calls that refused. The host suite reads
  * it; nothing on the device does yet, because §9.5's state log is one of the
- * gaps and a sink that dropped the report would be worse than no sink. */
+ * gaps and a sink that dropped the report would be worse than no sink.
+ *
+ * Three more states are not here for the same reason: the selection is each
+ * screen's own (`ui_router.<screen>.selected`), the accent is the router's
+ * (§5.6's setting, §4.7's eighth row), and the framebuffer is den_bringup's.
+ * This struct holds the router and the input service; it does not hold a second
+ * copy of what either of them answers (§3.1.2). */
 struct den_app
 {
     den_app_panel        panel;      /* §10.8 group 0 */
+    den_app_input        input_step; /* §6.2/§6.4/§6.6, polled first (§11.13) */
     den_app_display      display;    /* the flush state machine, §12.12 */
     den_bringup          bringup;    /* the working set: 153,600-byte framebuffer */
     den_sched            sched;
     den_startup          startup;
     den_watchdog         watchdog;
+    den_ui_frame         ui_frame;   /* the surface the screens draw on (§5.4) */
+    den_ui_router        ui_router;  /* which screen is in front (§4.3) */
+    den_input            input;      /* the wheel's one poller (§1.2) */
     const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
     den_backlight       *light;          /* may be NULL: a build with no PMU */
+    den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
     uint32_t             display_faults; /* begin/step failures; the suite reads it */
+    uint8_t              ui_dirty;       /* a screen was drawn, not yet pushed */
     uint8_t              booted;      /* §10.8's order finished */
+    uint8_t              menu_hold_fired; /* this press has already held (§4.6) */
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 
-/* Build the one instance. Registers exactly the steps this image composes:
- * today one (the panel), with the rest named in den_gaps.c.
+/* Build the one instance. Registers exactly the steps this image composes: the
+ * panel's bring-up and the input participant, with the rest named in den_gaps.c.
+ *
+ * `wheel_read` is the raw word from the board — the injection §12.3 requires, so
+ * this file contains no address. **NULL means an idle wheel**: the stub answers
+ * zero, which is what a build without a board wheel reader must do rather than
+ * leave the service with no reader at all (den_wheel.h refuses a NULL). The
+ * firmware passes the stub today and `board/6g` will pass the real reader.
  *
  * A NULL `panel` is not refused here. §10.8 puts the judgement in the panel
  * step, and den_bringup_boot already answers DEN_ERR_ARGUMENT for it; keeping
@@ -121,19 +181,22 @@ struct den_app
  * no panel table would take.
  *
  * Errors: DEN_ERR_ARGUMENT (a NULL app, or a table that rejected its step),
- * DEN_ERR_FULL (a table with no room — not reachable with one step, and mapped
+ * DEN_ERR_FULL (a table with no room — not reachable with two steps, and mapped
  * rather than assumed), and any table's other status. */
 den_err den_app_init(den_app *app, const den_lcd_panel *panel,
-                     den_backlight *light);
+                     den_backlight *light, den_wheel_read_fn wheel_read);
 
 /* The body of §12.11's loop, once per poll.
  *
  * Before §10.8's order has finished this advances the sequence a group at a
- * time and returns DEN_ERR_BUSY; the pass that finishes it paints the display
- * service's own self-test page — a pattern, not a screen (§3.2) — and returns
- * DEN_OK. From then on each call is one den_sched pass, and the display
- * participant does at most one flush step, so a band is the unit at which the
- * loop yields.
+ * time and returns DEN_ERR_BUSY; the pass that finishes it binds the router to
+ * the framebuffer, initialises the router and paints the Root screen (§4.1) —
+ * the first screen a person sees — and returns DEN_OK. From then on each call is
+ * one den_sched pass: the input participant polls the wheel once (§1.2), the
+ * display participant does at most one flush step, so a band is the unit at
+ * which the loop yields. A pass on which a button or a turn was dispatched
+ * redraws through the router, and the dirty rows are what the next passes push
+ * (§12.16).
  *
  * Errors: DEN_ERR_ARGUMENT for a NULL app, DEN_ERR_TIMEOUT once the sequence has
  * refused (§10.9: reaching a limit is a refusal, and it is sticky — the caller
