@@ -1,0 +1,591 @@
+/* den_ui_router.c — the stack, the eight Settings rows and the accent.
+ *
+ * Three jobs, none of them drawing:
+ *
+ *   the rows    §4.7's seven, in §4.7's order, plus §5.6's accent as the eighth
+ *               because the accent became a setting on 2026-11-28. The values
+ *               are the first version's, and the accent row's value is the
+ *               accent's name rather than a copy of it.
+ *   the accent  a setting and not a colour: den_ui_frame's table holds the
+ *               values, this module holds the index, and cycling is the same
+ *               helper the Settings screen already exposes.
+ *   the stack   four places including the root. Every push goes through one
+ *               function so §4.2's rule has one place to be true and one place
+ *               to be tested when it refuses.
+ *
+ * The dispatch is a switch on the active screen and nothing cleverer. A screen
+ * the router does not own is a pointer into the caller's struct; when it is
+ * NULL there is nothing to move or draw, and saying so with DEN_ERR_STATE is
+ * more honest than inventing an empty screen §3.2 has not approved.
+ */
+#include "den_ui_router.h"
+
+/* §4.7 rows 1-6 and the accent. "Equalizer" is a door and not a value, so its
+ * value is NULL; the equaliser screen owns its preset name. The accent row's
+ * value is written by set_accent and changes with every press. */
+static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
+    { "Album view", "Covers", 0u },
+    { "Format & bitrate", "On", 0u },
+    { "Equalizer", NULL, 0u },
+    { "Smart shuffling", "On", 0u },
+    { "Backlight timeout", "15 s", 0u },
+    { "Volume limit", "Off", 0u },
+    { "About & version", "0.1.0", 0u },
+    { "Accent colour", "Terracotta", 1u }
+};
+
+/* §4.2, in one function. A full stack is not an error to hide by overwriting
+ * the top: the screen that was there is the one below the fourth, and it is
+ * still the truth. The caller hears about it (DEN_ERR_STATE from show) or does
+ * not (a Centre press at the deepest point simply stays put). */
+static uint8_t den_ui_router_push(den_ui_router *router, den_ui_screen screen)
+{
+    if (router->depth >= DEN_UI_ROUTER_DEPTH)
+    {
+        return 0u;
+    }
+    router->stack[router->depth] = screen;
+    router->depth++;
+    router->active = screen;
+    return 1u;
+}
+
+static void den_ui_router_pop(den_ui_router *router)
+{
+    if (router->depth <= 1u)
+    {
+        router->depth = 1u;
+        router->active = DEN_UI_SCREEN_ROOT;
+        return;
+    }
+    router->depth--;
+    router->active = router->stack[router->depth - 1u];
+}
+
+static void den_ui_router_hold(den_ui_router *router)
+{
+    router->depth = 1u;
+    router->stack[0] = DEN_UI_SCREEN_ROOT;
+    router->active = DEN_UI_SCREEN_ROOT;
+    /* A hold is also the cancel of §4.1's inline sleep timer. */
+    den_ui_root_press_menu(&router->root);
+}
+
+/* §4.1's eight rows, as §4.3 gives their screens. Sleep timer does not appear:
+ * the root handles it inline and never opens a screen for it. */
+static den_ui_screen den_ui_router_root_target(uint8_t selected)
+{
+    switch ((den_ui_root_item)selected)
+    {
+    case DEN_UI_ROOT_ALBUMS:
+        return DEN_UI_SCREEN_ALBUMS;
+    case DEN_UI_ROOT_ARTISTS:
+        return DEN_UI_SCREEN_ARTISTS;
+    case DEN_UI_ROOT_PLAYLISTS:
+        return DEN_UI_SCREEN_PLAYLISTS;
+    case DEN_UI_ROOT_PODCASTS:
+        return DEN_UI_SCREEN_PODCASTS;
+    case DEN_UI_ROOT_AUDIOBOOKS:
+        return DEN_UI_SCREEN_AUDIOBOOKS;
+    case DEN_UI_ROOT_RECENT:
+        return DEN_UI_SCREEN_RECENT;
+    case DEN_UI_ROOT_SETTINGS:
+        return DEN_UI_SCREEN_SETTINGS;
+    case DEN_UI_ROOT_SLEEP:
+    default:
+        return DEN_UI_SCREEN_ROOT;
+    }
+}
+
+/* §4.3's "Reached from" column, one level at a time. A detail opens only when
+ * its state exists: the screen it draws is the caller's, and a pointer that is
+ * NULL has no rows to select. */
+static den_ui_screen den_ui_router_open_target(const den_ui_router *router,
+                                               den_ui_screen screen)
+{
+    switch (screen)
+    {
+    case DEN_UI_SCREEN_ALBUMS:
+        return (router->library.album_info != NULL) ? DEN_UI_SCREEN_ALBUM_INFO
+                                                    : screen;
+    case DEN_UI_SCREEN_ARTISTS:
+        return (router->library.artist_detail != NULL)
+                   ? DEN_UI_SCREEN_ARTIST_DETAIL
+                   : screen;
+    case DEN_UI_SCREEN_ARTIST_DETAIL:
+        return (router->library.album_info != NULL) ? DEN_UI_SCREEN_ALBUM_INFO
+                                                    : screen;
+    case DEN_UI_SCREEN_PLAYLISTS:
+        return (router->library.playlist_detail != NULL)
+                   ? DEN_UI_SCREEN_PLAYLIST_DETAIL
+                   : screen;
+    case DEN_UI_SCREEN_PODCASTS:
+        return (router->library.podcast_detail != NULL)
+                   ? DEN_UI_SCREEN_PODCAST_DETAIL
+                   : screen;
+    case DEN_UI_SCREEN_AUDIOBOOKS:
+        return (router->library.audiobook_detail != NULL)
+                   ? DEN_UI_SCREEN_AUDIOBOOK_DETAIL
+                   : screen;
+    case DEN_UI_SCREEN_RECENT:
+        return (router->library.album_info != NULL) ? DEN_UI_SCREEN_ALBUM_INFO
+                                                    : screen;
+    default:
+        return screen;
+    }
+}
+
+static void den_ui_router_move(den_ui_router *router, int32_t delta)
+{
+    switch (router->active)
+    {
+    case DEN_UI_SCREEN_ROOT:
+        den_ui_root_move(&router->root, delta);
+        break;
+    case DEN_UI_SCREEN_ALBUMS:
+        if (router->library.albums != NULL)
+        {
+            den_ui_albums_move(router->library.albums, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_ARTISTS:
+        if (router->library.artists != NULL)
+        {
+            den_ui_artists_move(router->library.artists, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_PLAYLISTS:
+        if (router->library.playlists != NULL)
+        {
+            den_ui_playlists_move(router->library.playlists, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_PODCASTS:
+        if (router->library.podcasts != NULL)
+        {
+            den_ui_podcasts_move(router->library.podcasts, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_AUDIOBOOKS:
+        if (router->library.audiobooks != NULL)
+        {
+            den_ui_audiobooks_move(router->library.audiobooks, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_RECENT:
+        if (router->library.recent != NULL)
+        {
+            den_ui_recent_move(router->library.recent, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_ALBUM_INFO:
+        if (router->library.album_info != NULL)
+        {
+            den_ui_album_info_move(router->library.album_info, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_ARTIST_DETAIL:
+        if (router->library.artist_detail != NULL)
+        {
+            den_ui_artist_detail_move(router->library.artist_detail, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_PLAYLIST_DETAIL:
+        if (router->library.playlist_detail != NULL)
+        {
+            den_ui_playlist_detail_move(router->library.playlist_detail,
+                                        delta);
+        }
+        break;
+    case DEN_UI_SCREEN_PODCAST_DETAIL:
+        if (router->library.podcast_detail != NULL)
+        {
+            den_ui_podcast_detail_move(router->library.podcast_detail, delta);
+        }
+        break;
+    case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
+        if (router->library.audiobook_detail != NULL)
+        {
+            den_ui_audiobook_detail_move(router->library.audiobook_detail,
+                                         delta);
+        }
+        break;
+    case DEN_UI_SCREEN_SETTINGS:
+        den_ui_settings_move(&router->settings, delta);
+        break;
+    case DEN_UI_SCREEN_EQUALIZER:
+        den_ui_equalizer_adjust(&router->equalizer, (int8_t)delta);
+        break;
+    case DEN_UI_SCREEN_NOW_PLAYING:
+        den_ui_now_playing_wheel(&router->now_playing, delta);
+        break;
+    case DEN_UI_SCREEN_CHARGING:
+    case DEN_UI_SCREEN_SYNC:
+    case DEN_UI_SCREEN_ERROR:
+    default:
+        break;
+    }
+}
+
+static void den_ui_router_center(den_ui_router *router)
+{
+    switch (router->active)
+    {
+    case DEN_UI_SCREEN_ROOT:
+    {
+        den_ui_root_item item = DEN_UI_ROOT_ALBUMS;
+        den_ui_root_action action =
+            den_ui_root_press_center(&router->root, &item);
+
+        if (action == DEN_UI_ROOT_ACT_OPEN)
+        {
+            den_ui_screen target = den_ui_router_root_target((uint8_t)item);
+
+            if (target != DEN_UI_SCREEN_ROOT)
+            {
+                (void)den_ui_router_push(router, target);
+            }
+        }
+        break;
+    }
+    case DEN_UI_SCREEN_SETTINGS:
+    {
+        uint32_t index = 0u;
+
+        if (den_ui_settings_press_center(&router->settings, &index) == 0u)
+        {
+            break;
+        }
+        if (index == DEN_UI_ROUTER_ROW_ACCENT)
+        {
+            /* §5.6's five accents, one press each, wrapping. The row's value
+             * and the palette follow in set_accent, so the next frame is the
+             * next colour and nothing else has to be repainted by hand. */
+            den_ui_accent next = router->accent;
+
+            den_ui_settings_cycle_accent(&next, 1);
+            (void)den_ui_router_set_accent(router, next);
+        }
+        else if (index == DEN_UI_ROUTER_ROW_EQUALIZER)
+        {
+            (void)den_ui_router_push(router, DEN_UI_SCREEN_EQUALIZER);
+        }
+        break;
+    }
+    case DEN_UI_SCREEN_EQUALIZER:
+        den_ui_equalizer_next_band(&router->equalizer);
+        break;
+    case DEN_UI_SCREEN_NOW_PLAYING:
+        den_ui_now_playing_press_center(&router->now_playing);
+        break;
+    case DEN_UI_SCREEN_ALBUMS:
+    case DEN_UI_SCREEN_ARTISTS:
+    case DEN_UI_SCREEN_PLAYLISTS:
+    case DEN_UI_SCREEN_PODCASTS:
+    case DEN_UI_SCREEN_AUDIOBOOKS:
+    case DEN_UI_SCREEN_RECENT:
+    case DEN_UI_SCREEN_ARTIST_DETAIL:
+    {
+        den_ui_screen target =
+            den_ui_router_open_target(router, router->active);
+
+        if (target != router->active)
+        {
+            (void)den_ui_router_push(router, target);
+        }
+        break;
+    }
+    case DEN_UI_SCREEN_ALBUM_INFO:
+    case DEN_UI_SCREEN_PLAYLIST_DETAIL:
+    case DEN_UI_SCREEN_PODCAST_DETAIL:
+    case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
+    case DEN_UI_SCREEN_CHARGING:
+    case DEN_UI_SCREEN_SYNC:
+    case DEN_UI_SCREEN_ERROR:
+    default:
+        break;
+    }
+}
+
+static void den_ui_router_menu(den_ui_router *router)
+{
+    if (router->active == DEN_UI_SCREEN_NOW_PLAYING)
+    {
+        /* §4.6: Menu leaves now playing, but first steps back through §4.4's
+         * stack. The screen module owns that distinction; the router only pops
+         * once the screen says it is at the first view. */
+        if (den_ui_now_playing_press_menu(&router->now_playing) != 0u)
+        {
+            den_ui_router_pop(router);
+        }
+        return;
+    }
+    if (router->active == DEN_UI_SCREEN_ROOT)
+    {
+        /* §4.6: at the root Menu does nothing. The one exception is §4.1's
+         * inline sleep timer, which the root screen treats as a focus step. */
+        den_ui_root_press_menu(&router->root);
+        return;
+    }
+    den_ui_router_pop(router);
+}
+
+void den_ui_router_init(den_ui_router *router)
+{
+    uint32_t i;
+
+    if (router == NULL)
+    {
+        return;
+    }
+
+    router->active = DEN_UI_SCREEN_ROOT;
+    for (i = 1u; i < DEN_UI_ROUTER_DEPTH; i++)
+    {
+        router->stack[i] = DEN_UI_SCREEN_ROOT;
+    }
+    router->stack[0] = DEN_UI_SCREEN_ROOT;
+    router->depth = 1u;
+
+    for (i = 0u; i < DEN_UI_ROUTER_ROWS; i++)
+    {
+        router->setting_rows[i] = den_ui_router_rows[i];
+    }
+    den_ui_settings_init(&router->settings, router->setting_rows,
+                         DEN_UI_ROUTER_ROWS);
+    router->settings.count_text = "8 items";
+
+    /* The accent last among the owned state, because it writes the row's value
+     * and the palette that draw will install. */
+    router->accent = DEN_UI_ACCENT_TERRACOTTA;
+    router->setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value =
+        den_ui_settings_accent_name(router->accent);
+    (void)den_ui_frame_palette_accent(&router->palette, router->accent);
+
+    den_ui_root_init(&router->root);
+    den_ui_equalizer_init(&router->equalizer);
+    den_ui_now_playing_init(&router->now_playing);
+    den_ui_charging_init(&router->charging);
+    den_ui_sync_init(&router->sync);
+    den_ui_error_init(&router->error);
+
+    router->library.albums = NULL;
+    router->library.artists = NULL;
+    router->library.playlists = NULL;
+    router->library.podcasts = NULL;
+    router->library.audiobooks = NULL;
+    router->library.recent = NULL;
+    router->library.album_info = NULL;
+    router->library.artist_detail = NULL;
+    router->library.playlist_detail = NULL;
+    router->library.podcast_detail = NULL;
+    router->library.audiobook_detail = NULL;
+}
+
+den_err den_ui_router_set_accent(den_ui_router *router, den_ui_accent accent)
+{
+    den_err err;
+
+    if (router == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    err = den_ui_frame_palette_accent(&router->palette, accent);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    router->accent = accent;
+    router->setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value =
+        den_ui_settings_accent_name(accent);
+    return DEN_OK;
+}
+
+den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
+{
+    if (router == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if ((uint32_t)screen >= (uint32_t)DEN_UI_SCREEN_COUNT)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (screen == DEN_UI_SCREEN_ROOT)
+    {
+        den_ui_router_hold(router);
+        return DEN_OK;
+    }
+    if (screen == router->active)
+    {
+        return DEN_OK;
+    }
+    if (den_ui_router_push(router, screen) == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    return DEN_OK;
+}
+
+den_err den_ui_router_handle_event(den_ui_router *router,
+                                   den_ui_input_event event)
+{
+    if (router == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    switch (event)
+    {
+    case DEN_UI_INPUT_WHEEL_CCW:
+        den_ui_router_move(router, -1);
+        break;
+    case DEN_UI_INPUT_WHEEL_CW:
+        den_ui_router_move(router, 1);
+        break;
+    case DEN_UI_INPUT_CENTER:
+        den_ui_router_center(router);
+        break;
+    case DEN_UI_INPUT_MENU:
+        den_ui_router_menu(router);
+        break;
+    case DEN_UI_INPUT_MENU_HOLD:
+        den_ui_router_hold(router);
+        break;
+    case DEN_UI_INPUT_PLAY_PAUSE:
+        /* §4.6: pause without leaving the screen. Which row is playing belongs
+         * to the model; the flag here is only what the screen draws. */
+        router->now_playing.playing =
+            (uint8_t)((router->now_playing.playing != 0u) ? 0u : 1u);
+        break;
+    case DEN_UI_INPUT_PREV:
+    case DEN_UI_INPUT_NEXT:
+    case DEN_UI_INPUT_COUNT:
+    default:
+        break;
+    }
+    return DEN_OK;
+}
+
+den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
+{
+    if ((frame == NULL) || (router == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (frame->fb == NULL)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    /* One palette for every screen: §5.6's accent is a setting and the setting
+     * is the router's, so the screen never has to know the accent changed. */
+    den_ui_frame_set_palette(frame, &router->palette);
+
+    switch (router->active)
+    {
+    case DEN_UI_SCREEN_ROOT:
+        return den_ui_root_draw(frame, &router->root);
+
+    case DEN_UI_SCREEN_ALBUMS:
+        if (router->library.albums == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_albums_draw(frame, router->library.albums);
+
+    case DEN_UI_SCREEN_ARTISTS:
+        if (router->library.artists == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_artists_draw(frame, router->library.artists);
+
+    case DEN_UI_SCREEN_PLAYLISTS:
+        if (router->library.playlists == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_playlists_draw(frame, router->library.playlists);
+
+    case DEN_UI_SCREEN_PODCASTS:
+        if (router->library.podcasts == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_podcasts_draw(frame, router->library.podcasts);
+
+    case DEN_UI_SCREEN_AUDIOBOOKS:
+        if (router->library.audiobooks == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_audiobooks_draw(frame, router->library.audiobooks);
+
+    case DEN_UI_SCREEN_RECENT:
+        if (router->library.recent == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_recent_draw(frame, router->library.recent);
+
+    case DEN_UI_SCREEN_ALBUM_INFO:
+        if (router->library.album_info == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_album_info_draw(frame, router->library.album_info);
+
+    case DEN_UI_SCREEN_ARTIST_DETAIL:
+        if (router->library.artist_detail == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_artist_detail_draw(frame, router->library.artist_detail);
+
+    case DEN_UI_SCREEN_PLAYLIST_DETAIL:
+        if (router->library.playlist_detail == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_playlist_detail_draw(frame,
+                                           router->library.playlist_detail);
+
+    case DEN_UI_SCREEN_PODCAST_DETAIL:
+        if (router->library.podcast_detail == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_podcast_detail_draw(frame, router->library.podcast_detail);
+
+    case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
+        if (router->library.audiobook_detail == NULL)
+        {
+            return DEN_ERR_STATE;
+        }
+        return den_ui_audiobook_detail_draw(frame,
+                                            router->library.audiobook_detail);
+
+    case DEN_UI_SCREEN_SETTINGS:
+        return den_ui_settings_draw(frame, &router->settings);
+
+    case DEN_UI_SCREEN_EQUALIZER:
+        return den_ui_equalizer_draw(frame, &router->equalizer);
+
+    case DEN_UI_SCREEN_NOW_PLAYING:
+        return den_ui_now_playing_draw(frame, &router->now_playing);
+
+    case DEN_UI_SCREEN_CHARGING:
+        return den_ui_charging_draw(frame, &router->charging);
+
+    case DEN_UI_SCREEN_SYNC:
+        return den_ui_sync_draw(frame, &router->sync);
+
+    case DEN_UI_SCREEN_ERROR:
+        return den_ui_error_draw(frame, &router->error);
+
+    case DEN_UI_SCREEN_COUNT:
+    default:
+        return DEN_ERR_STATE;
+    }
+}

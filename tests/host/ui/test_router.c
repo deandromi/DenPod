@@ -1,0 +1,338 @@
+/* test_router.c — host suite for den_ui_router: the stack, §4.7's eight rows,
+ * §5.6's live accent, and §4.6's buttons.
+ *
+ * The checks that matter are the two the design writes down and cannot be
+ * reviewed: §4.2's fourth screen is refused rather than stacked, and Centre on
+ * "Accent colour" changes the pixels of the next frame and not only a field.
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+#include "den_fb.h"
+#include "den_test.h"
+#include "den_ui_router.h"
+
+static den_rgb565 pixels[DEN_FB_PIXELS];
+static den_fb fb;
+static den_ui_frame frame;
+
+static void setup_frame(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        pixels[i] = 0u;
+    }
+    den_fb_bind(&fb, pixels, NULL);
+    den_ui_frame_bind(&frame, &fb);
+}
+
+static den_rgb565 pixel_at(uint16_t x, uint16_t y)
+{
+    return pixels[((uint32_t)y * DEN_FB_W) + x];
+}
+
+static int test_init_defaults(void)
+{
+    den_ui_router router;
+    den_ui_palette ref;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+    CHECK_EQ(router.stack[0], DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
+
+    CHECK_EQ(router.settings.count, 8u);
+    CHECK_STR(router.setting_rows[0].label, "Album view");
+    CHECK_STR(router.setting_rows[2].label, "Equalizer");
+    CHECK_STR(router.setting_rows[7].label, "Accent colour");
+    CHECK_STR(router.setting_rows[7].value, "Terracotta");
+    CHECK_EQ(router.setting_rows[7].show_accent_swatch, 1u);
+    CHECK_STR(router.settings.count_text, "8 items");
+
+    (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_TERRACOTTA);
+    CHECK_EQ(router.palette.rgb[DEN_UI_ACCENT], ref.rgb[DEN_UI_ACCENT]);
+
+    CHECK_EQ(den_ui_router_handle_event(NULL, DEN_UI_INPUT_CENTER),
+             DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_root_open_and_menu(void)
+{
+    den_ui_router router;
+    uint32_t i;
+
+    den_ui_router_init(&router);
+
+    /* The root starts on Albums (§4.1's first row) and Centre opens it. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUMS);
+    CHECK_EQ(router.depth, 2u);
+
+    /* Menu pops one level. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+
+    /* At the root Menu does nothing at all (§4.6). */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+
+    /* The wheel moves the root's selection; Sleep timer stays inline (§4.1). */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_WHEEL_CW),
+             DEN_OK);
+    CHECK_EQ(router.root.selected, DEN_UI_ROOT_ARTISTS);
+    for (i = 0u; i < 5u; i++)
+    {
+        (void)den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN);
+    }
+    CHECK_EQ(router.root.selected, DEN_UI_ROOT_SLEEP);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+    return 0;
+}
+
+static int test_settings_accent_cycle_is_live(void)
+{
+    static const den_ui_accent order[5] = {
+        DEN_UI_ACCENT_BLUE, DEN_UI_ACCENT_GREEN, DEN_UI_ACCENT_RED,
+        DEN_UI_ACCENT_INDIGO, DEN_UI_ACCENT_TERRACOTTA
+    };
+    static const char *const names[5] = {
+        "Blue", "Green", "Red", "Indigo", "Terracotta"
+    };
+    den_ui_router router;
+    den_ui_palette ref;
+    uint32_t i;
+
+    setup_frame();
+    den_ui_router_init(&router);
+
+    /* Settings is §4.1's eighth row. */
+    den_ui_root_move(&router.root, 7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(router.depth, 2u);
+
+    /* The eighth row is the last, so the seven-row window scrolls to it. */
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_ACCENT);
+    CHECK_EQ(router.settings.first, 1u);
+
+    for (i = 0u; i < 5u; i++)
+    {
+        CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER),
+                 DEN_OK);
+        CHECK_EQ(router.accent, order[i]);
+        CHECK_STR(router.setting_rows[7].value, names[i]);
+
+        /* §5.6's accent is live because the frame draws with the router's
+         * palette: the 10x10 swatch on the selected accent row is the new
+         * colour on the very next frame, without a redraw call from anyone. */
+        CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+        (void)den_ui_frame_palette_accent(&ref, order[i]);
+        CHECK_EQ(pixel_at(300u, 218u), ref.rgb[DEN_UI_ACCENT]);
+    }
+    CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
+
+    /* An off-table accent is refused and changes nothing. */
+    CHECK_EQ(den_ui_router_set_accent(&router, (den_ui_accent)99),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
+    CHECK_EQ(den_ui_router_set_accent(NULL, DEN_UI_ACCENT_BLUE),
+             DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_settings_equalizer_and_hold(void)
+{
+    den_ui_router router;
+
+    setup_frame();
+    den_ui_router_init(&router);
+    den_ui_root_move(&router.root, 7);
+    (void)den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+
+    /* Centre on "Equalizer" is a door, not a value (§4.7 row 3). */
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_EQUALIZER);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_EQUALIZER);
+    CHECK_EQ(router.depth, 3u);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+
+    /* Centre on the equalizer cycles the band; the wheel adjusts it. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.equalizer.selected_band, 1u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_WHEEL_CW),
+             DEN_OK);
+    CHECK_EQ(router.equalizer.levels_db[1], 1);
+
+    /* Menu pops back to Settings; Menu held is the root from anywhere. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(router.depth, 2u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD),
+             DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+    return 0;
+}
+
+static int test_depth_four_is_refused(void)
+{
+    static const den_ui_artist_item artist_items[1] = {
+        { "Miles Davis", "4 albums", "MD" }
+    };
+    static const den_ui_artist_meta artist_meta = {
+        "Miles Davis", "MD", "4 albums", "1958 - 1969"
+    };
+    static const den_ui_artist_album artist_albums[1] = {
+        { "Kind of Blue", "1959 - 5 tracks", NULL, 0u }
+    };
+    static const den_ui_album_meta album_meta = {
+        "Kind of Blue", "Miles Davis", "1959 - 5 tracks", "FLAC 24/96", NULL,
+        0u
+    };
+    static const den_ui_album_track album_tracks[1] = {
+        { "1", "So What", "9:22" }
+    };
+    den_ui_router router;
+    den_ui_artists artists;
+    den_ui_artist_detail detail;
+    den_ui_album_info album_info;
+
+    setup_frame();
+    den_ui_router_init(&router);
+    den_ui_artists_init(&artists, artist_items, 1u);
+    den_ui_artist_detail_init(&detail, &artist_meta, artist_albums, 1u);
+    den_ui_album_info_init(&album_info, &album_meta, album_tracks, 1u);
+    router.library.artists = &artists;
+    router.library.artist_detail = &detail;
+    router.library.album_info = &album_info;
+
+    /* §4.2's deepest honest path: root → Artists → artist → album. */
+    den_ui_root_move(&router.root, 1);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTISTS);
+    CHECK_EQ(router.depth, 2u);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
+    CHECK_EQ(router.depth, 3u);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
+    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+
+    /* A fifth screen is refused, not stacked, and the fourth is still there. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING),
+             DEN_ERR_STATE);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
+    CHECK_EQ(router.depth, 4u);
+
+    /* One Menu is one level. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
+    CHECK_EQ(router.depth, 3u);
+
+    /* A detail that is not bound is not opened: no invented empty screen. */
+    router.library.album_info = NULL;
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
+    CHECK_EQ(router.depth, 3u);
+    return 0;
+}
+
+static int test_now_playing_menu_steps_back(void)
+{
+    den_ui_router router;
+
+    setup_frame();
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.depth, 2u);
+
+    /* Centre cycles §4.4's four views. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.now_playing.view, DEN_UI_NP_VIEW_MINIMAL);
+
+    /* Menu steps back through the views first; it leaves only from FULL. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.now_playing.view, DEN_UI_NP_VIEW_FULL);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.depth, 2u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+
+    /* Play/Pause is a pause, not a screen change (§4.6). */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_PLAY_PAUSE),
+             DEN_OK);
+    CHECK_EQ(router.now_playing.playing, 1u);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    return 0;
+}
+
+static int test_draw_guards_and_system_screens(void)
+{
+    den_ui_router router;
+    den_ui_frame unbound;
+
+    setup_frame();
+    den_ui_router_init(&router);
+
+    CHECK_EQ(den_ui_router_draw(NULL, &router), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_draw(&frame, NULL), DEN_ERR_ARGUMENT);
+    unbound.fb = NULL;
+    CHECK_EQ(den_ui_router_draw(&unbound, &router), DEN_ERR_STATE);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+
+    /* A library screen whose state was never pointed at anything has no rows
+     * to draw, and says so. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ALBUMS), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_ERR_STATE);
+
+    CHECK_EQ(den_ui_router_show(NULL, DEN_UI_SCREEN_CHARGING),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_show(&router, (den_ui_screen)99), DEN_ERR_ARGUMENT);
+
+    /* Charging, sync and error are entered by the product and drawn like any
+     * other screen; the stack still bounds them. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_CHARGING), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_ERR_STATE);
+
+    /* Show the root is Menu held, and it clears everything. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.depth, 1u);
+    return 0;
+}
+
+static const struct den_test_case cases[] = {
+    { "init_defaults", test_init_defaults },
+    { "root_open_and_menu", test_root_open_and_menu },
+    { "settings_accent_cycle_is_live", test_settings_accent_cycle_is_live },
+    { "settings_equalizer_and_hold", test_settings_equalizer_and_hold },
+    { "depth_four_is_refused", test_depth_four_is_refused },
+    { "now_playing_menu_steps_back", test_now_playing_menu_steps_back },
+    { "draw_guards_and_system_screens", test_draw_guards_and_system_screens }
+};
+
+int main(void)
+{
+    return den_test_run("router", cases, sizeof(cases) / sizeof(cases[0]));
+}

@@ -1,0 +1,202 @@
+/* den_ui_router.h — which screen is in front, and what a button does to that.
+ *
+ * Every screen module is already a screen: each draws itself and each owns its
+ * own selection, its own scroll and its own view. None of them knows that
+ * another exists, and that is deliberate — the alternative is every screen
+ * including every other, which §12.2's layers exist to prevent. What is missing
+ * is the one thing that must know them all: the place that holds the stack,
+ * forwards a button, and hands the chosen screen the framebuffer.
+ *
+ * This module is that place, and it is deliberately small for the same reason
+ * den_ui_frame is small. It draws nothing of its own. Every pixel on the screen
+ * is a screen module's, so §3.2's freeze is not re-decided here; the router
+ * only sets the palette (§5.6) and dispatches.
+ *
+ *   §4.2, the depth rule.  The stack has four places including the root, and a
+ *                          push into a full stack is refused rather than
+ *                          overwriting one. That is the whole enforcement of
+ *                          "no path in the product is deeper than four
+ *                          screens", and it is here because this is the only
+ *                          module that can see a path.
+ *   §4.6, the buttons.     Wheel moves the selection in every list; Centre
+ *                          opens; Menu pops one level; Menu held goes to the
+ *                          root. At the root Menu does nothing, which §4.6
+ *                          writes out loud.
+ *   §4.7, Settings.        Seven rows, plus the eighth §5.6 promised when the
+ *                          accent became a setting: "Accent colour". Centre on
+ *                          it cycles all five accents live; Centre on
+ *                          "Equalizer" pushes the equalizer.
+ *
+ * The library screens are not owned here. A list of 250,000 albums belongs to
+ * whoever loaded it, and the router holds a pointer to the same struct the
+ * screen draws rather than a copy: two copies of a selection disagree the first
+ * time one of them is moved (§3.1.2). The system screens — charging, sync,
+ * error — are owned, because nothing else does.
+ *
+ * No divide and no floating point: the stack arithmetic is increments and the
+ * only table is §5.6's accent table, which den_ui_frame already owns.
+ */
+#ifndef DEN_UI_ROUTER_H_INCLUDED
+#define DEN_UI_ROUTER_H_INCLUDED
+
+#include <stdint.h>
+
+#include "den_err.h"
+#include "den_ui_album_info.h"
+#include "den_ui_albums.h"
+#include "den_ui_artist_detail.h"
+#include "den_ui_artists.h"
+#include "den_ui_audiobook_detail.h"
+#include "den_ui_audiobooks.h"
+#include "den_ui_charging.h"
+#include "den_ui_equalizer.h"
+#include "den_ui_error.h"
+#include "den_ui_frame.h"
+#include "den_ui_now_playing.h"
+#include "den_ui_playlist_detail.h"
+#include "den_ui_playlists.h"
+#include "den_ui_podcast_detail.h"
+#include "den_ui_podcasts.h"
+#include "den_ui_recent.h"
+#include "den_ui_root.h"
+#include "den_ui_settings.h"
+#include "den_ui_sync.h"
+
+/* §4.2: root plus three levels, and never a fifth. */
+#define DEN_UI_ROUTER_DEPTH 4u
+
+/* §4.7's seven rows and §5.6's accent as the eighth. The router is the table's
+ * owner, because the accent's live value is what the row shows. */
+#define DEN_UI_ROUTER_ROWS 8u
+#define DEN_UI_ROUTER_ROW_EQUALIZER 2u
+#define DEN_UI_ROUTER_ROW_ACCENT 7u
+
+/* Every screen §4.3 names. The order is the table's order, and the value is
+ * not an index into anything: the stack stores these names. */
+typedef enum den_ui_screen
+{
+    DEN_UI_SCREEN_ROOT = 0,
+    DEN_UI_SCREEN_ALBUMS,
+    DEN_UI_SCREEN_ALBUM_INFO,
+    DEN_UI_SCREEN_ARTISTS,
+    DEN_UI_SCREEN_ARTIST_DETAIL,
+    DEN_UI_SCREEN_PLAYLISTS,
+    DEN_UI_SCREEN_PLAYLIST_DETAIL,
+    DEN_UI_SCREEN_PODCASTS,
+    DEN_UI_SCREEN_PODCAST_DETAIL,
+    DEN_UI_SCREEN_AUDIOBOOKS,
+    DEN_UI_SCREEN_AUDIOBOOK_DETAIL,
+    DEN_UI_SCREEN_RECENT,
+    DEN_UI_SCREEN_SETTINGS,
+    DEN_UI_SCREEN_EQUALIZER,
+    DEN_UI_SCREEN_NOW_PLAYING,
+    DEN_UI_SCREEN_CHARGING,
+    DEN_UI_SCREEN_SYNC,
+    DEN_UI_SCREEN_ERROR,
+    DEN_UI_SCREEN_COUNT
+} den_ui_screen;
+
+/* §4.6's buttons, as events rather than hardware codes. Up is the wheel turned
+ * anticlockwise; wheel clockwise is down, because a clockwise turn moves a
+ * list's selection downward and calling the same motion two names would make
+ * every caller choose one of them. The aliases are the wheel's names. */
+typedef enum den_ui_input_event
+{
+    DEN_UI_INPUT_UP = 0,
+    DEN_UI_INPUT_WHEEL_CCW = DEN_UI_INPUT_UP,
+    DEN_UI_INPUT_DOWN = 1,
+    DEN_UI_INPUT_WHEEL_CW = DEN_UI_INPUT_DOWN,
+    DEN_UI_INPUT_CENTER = 2,
+    DEN_UI_INPUT_MENU,
+    DEN_UI_INPUT_MENU_HOLD,
+    DEN_UI_INPUT_PLAY_PAUSE,
+    DEN_UI_INPUT_PREV,
+    DEN_UI_INPUT_NEXT,
+    DEN_UI_INPUT_COUNT
+} den_ui_input_event;
+
+/* The caller's library screens, borrowed and not copied. A NULL pointer is a
+ * screen with nothing to show yet; drawing it is DEN_ERR_STATE rather than a
+ * second, invented empty state (§3.2). */
+typedef struct den_ui_router_library
+{
+    den_ui_albums *albums;
+    den_ui_artists *artists;
+    den_ui_playlists *playlists;
+    den_ui_podcasts *podcasts;
+    den_ui_audiobooks *audiobooks;
+    den_ui_recent *recent;
+    den_ui_album_info *album_info;
+    den_ui_artist_detail *artist_detail;
+    den_ui_playlist_detail *playlist_detail;
+    den_ui_podcast_detail *podcast_detail;
+    den_ui_audiobook_detail *audiobook_detail;
+} den_ui_router_library;
+
+typedef struct den_ui_router
+{
+    den_ui_screen active;                 /* what is in front */
+    den_ui_screen stack[DEN_UI_ROUTER_DEPTH]; /* stack[0] is the root */
+    uint32_t depth;                       /* entries in use, at least 1 */
+    den_ui_accent accent;                 /* §5.6, a setting (§4.7 row 7) */
+    den_ui_palette palette;               /* accent applied; draw installs it */
+
+    den_ui_root root;                     /* the four screens the router owns */
+    den_ui_settings settings;
+    den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
+    den_ui_equalizer equalizer;
+    den_ui_now_playing now_playing;
+    den_ui_charging charging;
+    den_ui_sync sync;
+    den_ui_error error;
+
+    den_ui_router_library library;        /* the caller's, by pointer */
+} den_ui_router;
+
+/* Root, §5.6's terracotta accent, the eight settings rows with "Accent colour"
+ * showing the accent's name, and every owned screen at its own default. The
+ * library pointers are NULL: nothing has been loaded into them yet.
+ *
+ * The settings screen points at `router->setting_rows`, so a router that is
+ * copied after init leaves that pointer behind. Initialise it where it lives. */
+void den_ui_router_init(den_ui_router *router);
+
+/* Apply a §5.6 accent to the router's palette and to the Settings row that
+ * shows it. The palette is what den_ui_router_draw installs, so the change is
+ * on the next frame and needs no redraw call here.
+ * DEN_ERR_ARGUMENT for a NULL router or an accent outside the table. */
+den_err den_ui_router_set_accent(den_ui_router *router, den_ui_accent accent);
+
+/* Show a screen the product enters without a button: charging on a cable, sync
+ * on the companion, error on a failure, now playing from a row. It pushes like
+ * any other screen, so §4.2 applies — a full stack refuses the fifth and
+ * DEN_ERR_STATE says so. DEN_UI_SCREEN_ROOT is Menu held and never a push.
+ * DEN_ERR_ARGUMENT for a NULL router or a name outside the table. */
+den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen);
+
+/* Forward one button. The wheel moves what the active screen moves — a list's
+ * selection, the equalizer's band value, now playing's volume or queue — and
+ * Centre does what the active screen's own Centre means:
+ *
+ *   root       open the selected row (Sleep timer stays inline, §4.1)
+ *   list       open the detail §4.3 gives that list, when it is bound
+ *   settings   "Equalizer" pushes the equalizer; "Accent colour" advances the
+ *              accent through all five (§5.6), live; other rows do nothing yet
+ *   now playing  next view in §4.4's stack
+ *   charging/sync/error  nothing
+ *
+ * Menu pops one level and does nothing at the root (§4.6); Menu held clears the
+ * stack. Play/Pause toggles the playing flag without leaving the screen, and
+ * Prev/Next are the model's business, not the router's.
+ *
+ * DEN_ERR_ARGUMENT only for a NULL router; an event outside the table is
+ * ignored, because a button the product does not have is not an error. */
+den_err den_ui_router_handle_event(den_ui_router *router,
+                                   den_ui_input_event event);
+
+/* Install the router's palette on `frame` and draw the active screen through
+ * it. DEN_ERR_ARGUMENT for a NULL frame or router, DEN_ERR_STATE for an unbound
+ * frame or a library screen whose state has not been pointed at anything. */
+den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router);
+
+#endif /* DEN_UI_ROUTER_H_INCLUDED */
