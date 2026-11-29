@@ -47,6 +47,29 @@
 #define DEN_GPIO_GROUPS 16u
 #define DEN_PDAT6 0x3CF000C4u
 #define DEN_PDAT6_PANEL_MASK 0x30u
+#define DEN_PCON14 (DEN_GPIO_BASE + (14u * DEN_GPIO_STRIDE))
+
+/* S5L8702 clickwheel controller (donor s5l87xx.h WHEEL_BASE 0x3C200000). */
+#define DEN_WHEEL_BASE 0x3C200000u
+#define DEN_WHEEL_CON  (DEN_WHEEL_BASE + 0x00u)
+#define DEN_WHEEL_GO   (DEN_WHEEL_BASE + 0x04u)
+#define DEN_WHEEL_DIV  (DEN_WHEEL_BASE + 0x08u)
+#define DEN_WHEEL_UNK  (DEN_WHEEL_BASE + 0x10u)
+#define DEN_WHEEL_INT  (DEN_WHEEL_BASE + 0x14u)
+#define DEN_WHEEL_RX   (DEN_WHEEL_BASE + 0x18u)
+#define DEN_WHEEL_TX   (DEN_WHEEL_BASE + 0x1Cu)
+
+#define DEN_WHEEL_POSITIONS      96u
+#define DEN_WHEEL_FIFO_DRAIN_MAX 16u
+
+/* Raw bit values matching shared/hal/den_wheel.h's DEN_WHEEL_RAW_* layout. */
+#define DEN_BOARD_WHEEL_PHASE_A 0x0001u
+#define DEN_BOARD_WHEEL_PHASE_B 0x0002u
+#define DEN_BOARD_WHEEL_CENTRE  0x0004u
+#define DEN_BOARD_WHEEL_PLAY    0x0008u
+#define DEN_BOARD_WHEEL_MENU    0x0010u
+#define DEN_BOARD_WHEEL_PREV    0x0040u
+#define DEN_BOARD_WHEEL_NEXT    0x0080u
 
 /* S5L8702 MIU (SDRAM controller). Donor firmware/export/s5l87xx.h. */
 #define DEN_MIU_BASE 0x38100000u
@@ -571,4 +594,160 @@ const den_lcd_panel *den_board_6g_panel(void)
      * the array's bound written next to the array: a strap read that changes
      * shape must not be able to index `panels` out of its four entries. */
     return &panels[index & 3u];
+}
+
+/* State for translating S5L8702 clickwheel packets into polled quadrature and
+ * button bits. Every access runs from the single main-loop pass (§1.2). */
+static uint32_t s_wheel_buttons;
+static uint8_t  s_wheel_touched;
+static uint8_t  s_wheel_virt_pos;
+static uint8_t  s_wheel_target_pos;
+
+static uint32_t wheel_decode_buttons(uint32_t pkt, uint32_t shift)
+{
+    uint32_t bits = 0u;
+
+    if ((pkt & (0x01u << shift)) != 0u)
+    {
+        bits |= DEN_BOARD_WHEEL_CENTRE;
+    }
+    if ((pkt & (0x02u << shift)) != 0u)
+    {
+        bits |= DEN_BOARD_WHEEL_NEXT;
+    }
+    if ((pkt & (0x04u << shift)) != 0u)
+    {
+        bits |= DEN_BOARD_WHEEL_PREV;
+    }
+    if ((pkt & (0x08u << shift)) != 0u)
+    {
+        bits |= DEN_BOARD_WHEEL_PLAY;
+    }
+    if ((pkt & (0x10u << shift)) != 0u)
+    {
+        bits |= DEN_BOARD_WHEEL_MENU;
+    }
+    return bits;
+}
+
+den_err den_board_6g_wheel_init(void)
+{
+    uint32_t pcon14;
+    den_err err;
+
+    s_wheel_buttons = 0u;
+    s_wheel_touched = 0u;
+    s_wheel_virt_pos = 0u;
+    s_wheel_target_pos = 0u;
+
+    err = den_clock_enable(DEN_CLOCK_GATE_GPIO);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_clock_enable(DEN_CLOCK_GATE_CWHEEL);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    pcon14 = den_hw_read32(DEN_PCON14);
+    den_hw_write32(DEN_PCON14, (pcon14 & ~0x00FFFF00u) | 0x00222200u);
+
+    den_hw_write32(DEN_WHEEL_CON, 0u);
+    den_hw_write32(DEN_WHEEL_INT, 7u);
+    den_hw_write32(DEN_WHEEL_UNK, 1u);
+    den_hw_write32(DEN_WHEEL_CON, 0x00380000u);
+    den_hw_write32(DEN_WHEEL_DIV, 0x00020000u);
+    den_hw_write32(DEN_WHEEL_TX,  0x8000023Au);
+    den_hw_write32(DEN_WHEEL_GO,  den_hw_read32(DEN_WHEEL_GO) | 1u);
+    return DEN_OK;
+}
+
+uint32_t den_board_6g_wheel_read(void)
+{
+    static const uint32_t phase_bits[4] = {
+        0u,
+        DEN_BOARD_WHEEL_PHASE_B,
+        DEN_BOARD_WHEEL_PHASE_A | DEN_BOARD_WHEEL_PHASE_B,
+        DEN_BOARD_WHEEL_PHASE_A
+    };
+    uint32_t i;
+
+    for (i = 0u; i < DEN_WHEEL_FIFO_DRAIN_MAX; i++)
+    {
+        uint32_t int_flags = den_hw_read32(DEN_WHEEL_INT) & 0x07u;
+
+        if (int_flags == 0u)
+        {
+            break;
+        }
+        if ((int_flags & 1u) != 0u)
+        {
+            uint32_t pkt = den_hw_read32(DEN_WHEEL_RX);
+
+            if ((pkt & 0x800000FFu) == 0x8000001Au)
+            {
+                s_wheel_buttons = wheel_decode_buttons(pkt, 8u);
+                if ((pkt & 0x40000000u) != 0u)
+                {
+                    uint8_t pos = (uint8_t)((pkt >> 16) & 0x7Fu);
+
+                    if (pos < DEN_WHEEL_POSITIONS)
+                    {
+                        if (s_wheel_touched == 0u)
+                        {
+                            s_wheel_touched = 1u;
+                            s_wheel_virt_pos = pos;
+                        }
+                        s_wheel_target_pos = pos;
+                    }
+                }
+                else
+                {
+                    s_wheel_touched = 0u;
+                }
+            }
+            else if ((pkt & 0x8000FFFFu) == 0x8000023Au)
+            {
+                s_wheel_buttons = wheel_decode_buttons(pkt, 16u);
+            }
+        }
+        den_hw_write32(DEN_WHEEL_INT, int_flags);
+    }
+
+    if ((s_wheel_touched != 0u) && (s_wheel_virt_pos != s_wheel_target_pos))
+    {
+        int32_t diff = (int32_t)s_wheel_target_pos - (int32_t)s_wheel_virt_pos;
+
+        if (diff < -((int32_t)DEN_WHEEL_POSITIONS / 2))
+        {
+            diff += (int32_t)DEN_WHEEL_POSITIONS;
+        }
+        else if (diff > ((int32_t)DEN_WHEEL_POSITIONS / 2))
+        {
+            diff -= (int32_t)DEN_WHEEL_POSITIONS;
+        }
+        if (diff > 0)
+        {
+            s_wheel_virt_pos = (uint8_t)(s_wheel_virt_pos + 1u);
+            if (s_wheel_virt_pos >= DEN_WHEEL_POSITIONS)
+            {
+                s_wheel_virt_pos = 0u;
+            }
+        }
+        else if (diff < 0)
+        {
+            if (s_wheel_virt_pos == 0u)
+            {
+                s_wheel_virt_pos = (uint8_t)(DEN_WHEEL_POSITIONS - 1u);
+            }
+            else
+            {
+                s_wheel_virt_pos = (uint8_t)(s_wheel_virt_pos - 1u);
+            }
+        }
+    }
+
+    return s_wheel_buttons | phase_bits[s_wheel_virt_pos & 3u];
 }

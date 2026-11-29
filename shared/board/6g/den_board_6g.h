@@ -28,4 +28,12 @@ den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on);
  * (donor firmware/target/arm/s5l8702/ipod6g/lcd-6g.c lcd_target_get_info). */
 const den_lcd_panel *den_board_6g_panel(void);
 
+/* Enable the S5L8702 clickwheel clock gate, port 14 pin mux, and controller
+ * (donor button-clickwheel.c s5l_clickwheel_init). */
+den_err den_board_6g_wheel_init(void);
+
+/* Poll the S5L8702 clickwheel RX FIFO and return the current button contacts
+ * and quadrature phase bits in den_wheel.h's DEN_WHEEL_RAW_* format. */
+uint32_t den_board_6g_wheel_read(void);
+
 #endif /* DEN_BOARD_6G_H_INCLUDED */

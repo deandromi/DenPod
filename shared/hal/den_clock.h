@@ -34,14 +34,15 @@
  * driver's `36 + 32` for bus 1 named gate 68 instead. SMx and SM1 are the two
  * SDRAM controllers' clocks, which the donor's syscon_preinit opens together
  * with timer and GPIO and nothing ever closes. */
-#define DEN_CLOCK_GATE_LCD   1u
-#define DEN_CLOCK_GATE_SMX   3u
-#define DEN_CLOCK_GATE_SM1   4u
-#define DEN_CLOCK_GATE_DMAC0 25u
-#define DEN_CLOCK_GATE_I2C0  36u
-#define DEN_CLOCK_GATE_TIMER 37u
-#define DEN_CLOCK_GATE_I2C1  38u
-#define DEN_CLOCK_GATE_GPIO  44u
+#define DEN_CLOCK_GATE_LCD    1u
+#define DEN_CLOCK_GATE_SMX    3u
+#define DEN_CLOCK_GATE_SM1    4u
+#define DEN_CLOCK_GATE_DMAC0  25u
+#define DEN_CLOCK_GATE_CWHEEL 33u
+#define DEN_CLOCK_GATE_I2C0   36u
+#define DEN_CLOCK_GATE_TIMER  37u
+#define DEN_CLOCK_GATE_I2C1   38u
+#define DEN_CLOCK_GATE_GPIO   44u
 
 /* Clear (enable) or set (disable) one gate. DEN_ERR_ARGUMENT for a gate number
  * this block does not have; there is no other failure a register write can

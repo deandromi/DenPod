@@ -697,6 +697,10 @@ static int case_board_preinit(void)
     CHECK_EQ(fp_i2c_register(0x1Bu), 0x01u);
     CHECK_EQ(den_board_6g_ata_power(&g_pmu, 0u), DEN_OK);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0x00u);
+
+    CHECK_EQ(den_board_6g_wheel_init(), DEN_OK);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_CWHEEL), 1);
+    CHECK_EQ(den_board_6g_wheel_read(), 0u);
     return 0;
 }
 
