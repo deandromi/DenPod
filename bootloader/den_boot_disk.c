@@ -53,9 +53,12 @@
 #define DEN_ATA_READY_DATA 0x00000001u
 #define DEN_ATA_PORT_SPIN_LIMIT 1000000u
 
-/* ATA's own device control: nIEN, so the controller generates no interrupt for a
- * transfer this image polls. */
-#define DEN_ATA_CONTROL_NIEN 0x00000002u
+/* The S5L8702 ATA controller's control register: BIT(0) enables the
+ * controller, and that is the write the donor makes (`storage_ata-6g.c`,
+ * `ATA_CONTROL = BIT(0)`). BIT(1) is the controller's clock-down status and is
+ * read back to see it stop, not written to stop it. nIEN is not here at all:
+ * it belongs to the task file's device-control register (`ATA_PIO_DAD`). */
+#define DEN_ATA_CONTROL_ENABLE 0x00000001u
 #define DEN_ATA_CFG_RESET 0x00000001u
 #define DEN_ATA_CFG_PIO16 0x00000040u
 #define DEN_ATA_SWRST_RESET 0x00000001u
@@ -424,7 +427,7 @@ static den_err ata_power(den_ata_clock clock, void *context)
     den_hw_write32(DEN_ATA_SWRST, 0u);
     wait_ms(clock, context, 90u);
 
-    den_hw_write32(DEN_ATA_CONTROL, DEN_ATA_CONTROL_NIEN);
+    den_hw_write32(DEN_ATA_CONTROL, DEN_ATA_CONTROL_ENABLE);
     wait_ms(clock, context, 200u);
 
     den_hw_write32(DEN_ATA_PIO_TIME, DEN_ATA_PIO_TIMING);

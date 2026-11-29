@@ -6,8 +6,10 @@
  * review by reading it should contain as little as possible.
  *
  * Facts this file depends on, and where they come from:
- *   the first stage jumps to DEN_BOARD_IMAGE_BASE (0x22020800) with the MMU
- *   off and no stack          Rockbox `boot.lds` MOVE_AREA, §1.4
+ *   `--bl-inst` installs the payload in NOR, and the first stage loads the
+ *   IM3 body at IRAM0 (0x22000000) and enters its first byte
+ *                                          Rockbox `ipod-s5l87xx.c`, §1.4
+ *   this image is linked for MOVE (0x22020800)  bootloader.ld, §1.4
  *   virtual 0x0 is mapped to DEN_BOARD_VECTOR_BASE  our own table, den_mmu.c
  *   the payload window ends at 0x22040000   §1.4, 129,024 bytes
  */
@@ -37,9 +39,10 @@ den_entry:
      * before there is a stack to interrupt onto. */
     msr     cpsr_c, #0xd3
 
-    /* Apple BootROM loads NOR IM3 payloads to IRAM0 (0x22000800), whereas this
-     * image is linked at MOVE (0x22020800). Compute the actual load address
-     * PC-relatively and copy [den_vectors .. _move_end] to MOVE before
+    /* The first stage loads the IM3 body at IRAM0 (0x22000000), whereas this
+     * image is linked at MOVE (0x22020800); Rockbox's ipod-s5l87xx.c loads the
+     * ONB body at IRAM0_ORIG for the same reason. Compute the actual load
+     * address PC-relatively and copy [den_vectors .. _move_end] to MOVE before
      * dereferencing any linked literal, matching donor crt0.S. */
 _rtpc:
     sub     r11, pc, #8

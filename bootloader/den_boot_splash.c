@@ -256,6 +256,21 @@ den_err den_boot_splash_open(den_boot_splash *splash)
         return DEN_ERR_STATE;
     }
 
+    /* The PMU and the light first, then the panel. The backlight is programmed
+     * and left off before den_lcd touches a register (§10.7), so no panel
+     * sequence — power-on included — can light an empty glass. */
+    err = den_pmu_init(&splash->pmu);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_backlight_init(&splash->backlight, &splash->pmu,
+                             (uint8_t)DEN_BOOT_SPLASH_LIGHT_LEVEL);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
     err = den_lcd_probe(&splash->lcd, panel, splash->lli,
                         (uint32_t)DEN_LCD_MAX_LLI);
     if (err != DEN_OK)
@@ -268,21 +283,6 @@ den_err den_boot_splash_open(den_boot_splash *splash)
         return err;
     }
     err = den_lcd_init_panel(&splash->lcd);
-    if (err != DEN_OK)
-    {
-        return err;
-    }
-
-    /* The PMU, then the light — programmed and left off (§10.7). The panel's
-     * init above is the donor's sequence and already ended before display-on;
-     * nothing here lights an empty glass. */
-    err = den_pmu_init(&splash->pmu);
-    if (err != DEN_OK)
-    {
-        return err;
-    }
-    err = den_backlight_init(&splash->backlight, &splash->pmu,
-                             (uint8_t)DEN_BOOT_SPLASH_LIGHT_LEVEL);
     if (err != DEN_OK)
     {
         return err;

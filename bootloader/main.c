@@ -21,6 +21,7 @@
  */
 #include <stdint.h>
 
+#include "den_backlight.h"
 #include "den_boot_disk.h"
 #include "den_boot_flow.h"
 #include "den_boot_splash.h"
@@ -155,17 +156,69 @@ static void boot_refuse(void)
  * den_board_6g_preinit() has programmed the MIU: touching 0x08800000 before
  * that is a write into a memory controller that is not listening. No libc and
  * no memset — this image links -nostdlib. The stores are volatile because the
- * cache must see them as real writes, not something the compiler may elide. */
-static void boot_zero_dram_bss(void)
+ * cache must see them as real writes, not something the compiler may elide.
+ *
+ * Two words are written and read back before the whole range is trusted: a
+ * mapping that faults or is not backed by answering memory should be a refusal,
+ * not a silent zeroing of whatever the address happens to return. With the
+ * D-cache on the read can be answered by the cache, so this proves the range is
+ * writable and reads back — a memory test would need the line written back and
+ * invalidated first. Returns 1 on success, 0 when the probe does not match. */
+static uint8_t boot_zero_dram_bss(void)
 {
+    volatile uint32_t *probe = (volatile uint32_t *)_dram_bss_start;
     uint32_t *p = _dram_bss_start;
     const uint32_t *end = _dram_bss_end;
+
+    if ((uint32_t)(end - p) >= 2u)
+    {
+        probe[0] = 0xA55AA55Au;
+        probe[1] = 0x5AA55AA5u;
+        if ((probe[0] != 0xA55AA55Au) || (probe[1] != 0x5AA55AA5u))
+        {
+            return 0u;
+        }
+    }
 
     while (p < end)
     {
         *(volatile uint32_t *)p = 0u;
         ++p;
     }
+    return 1u;
+}
+
+/* The pre-splash fatal paths have no picture to show, so the PMU's own light is
+ * the only output: program the driver, the dim step and the level exactly as
+ * den_backlight_init() would, then blink the light `blinks` times — 200 ms on,
+ * 200 ms off — and hold an extra 600 ms so the count can be read after the
+ * reset. The timing is boot_dwell() on the 1 MHz counter den_timer_init()
+ * already started; there is no second wait path. The count is the code: 1 the
+ * board preinit, 2 DRAM, 3 the panel open, 4 the first frame. */
+static void boot_fail_blink(uint32_t blinks)
+{
+    uint32_t i;
+
+    if (s_pre_pmu.initialised == 0u)
+    {
+        return;
+    }
+
+    (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LEDCTL,
+                        DEN_BACKLIGHT_LEDCTL_VALUE);
+    (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_DIMSTEP,
+                        DEN_BACKLIGHT_DIMSTEP_VALUE);
+    (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_BRIGHTNESS,
+                        (uint8_t)DEN_BOOT_SPLASH_LIGHT_LEVEL);
+
+    for (i = 0u; i < blinks; i++)
+    {
+        (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LIGHT_ON, 1u);
+        boot_dwell(200000u);
+        (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LIGHT_ON, 0u);
+        boot_dwell(200000u);
+    }
+    boot_dwell(600000u);
 }
 
 void den_main(void)
@@ -198,6 +251,7 @@ void den_main(void)
     }
     if (den_board_6g_preinit(&s_pre_pmu) != DEN_OK)
     {
+        boot_fail_blink(1u);
         den_power_reset();
     }
 
@@ -207,19 +261,28 @@ void den_main(void)
     den_mmu_build(_ttb_start);
     den_mmu_enable();
 
-    /* SDRAM is live and mapped; give the DMAC0 arena its defined initial state. */
-    boot_zero_dram_bss();
+    /* SDRAM is live and mapped; give the DMAC0 arena its defined initial state.
+     * A range that does not read back is a reset with two blinks, not a silent
+     * zeroing of memory that is not answering. */
+    if (boot_zero_dram_bss() == 0u)
+    {
+        boot_fail_blink(2u);
+        den_power_reset();
+    }
 
     /* The panel, and only a picture on it: the backlight is programmed off by
      * den_boot_splash_open() and comes on inside show(), after the frame
      * (§10.7). A panel that does not come up leaves nowhere to report, so the
-     * answer is a reset rather than a silent continue. */
+     * answer is a reset — with three blinks for the open and four for the first
+     * frame — rather than a silent continue. */
     if (den_boot_splash_open(&s_splash) != DEN_OK)
     {
+        boot_fail_blink(3u);
         den_power_reset();
     }
     if (den_boot_splash_show(&s_splash) != DEN_OK)
     {
+        boot_fail_blink(4u);
         den_power_reset();
     }
 

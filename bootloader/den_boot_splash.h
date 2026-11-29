@@ -35,9 +35,15 @@
 #define DEN_BOOT_SPLASH_LOGO_H (24u * DEN_BOOT_SPLASH_SCALE)
 #define DEN_BOOT_SPLASH_LOGO_PIXELS (DEN_BOOT_SPLASH_LOGO_W * DEN_BOOT_SPLASH_LOGO_H)
 
-/* A chosen number, labelled per §14.2: half of the PMU's 8-bit brightness range,
- * enough to see a splash on a bench. §5.5 owns the real setting. */
-#define DEN_BOOT_SPLASH_LIGHT_LEVEL 0x80u
+/* A chosen number, labelled per §14.2: Rockbox's own default for the chip, enough
+ * to see a splash on a bench. §5.5 owns the real setting.
+ *
+ * The PCF5063x's LEDOUT register (0x28) is six bits wide, 0x00..0x3F: Rockbox's
+ * ipod6g target header bounds the setting at MAX_BRIGHTNESS_SETTING 0x3F and
+ * defaults to DEFAULT_BRIGHTNESS_SETTING 0x20 (pcf5063x.h names 0x28 LEDOUT).
+ * This value was 0x80, which the chip truncated to 0x00 — no current, no
+ * light. */
+#define DEN_BOOT_SPLASH_LIGHT_LEVEL 0x20u
 
 /* A transfer that has not completed in this many polls is a refusal, not a
  * longer wait (§10.9). The host model completes in one or two. */
