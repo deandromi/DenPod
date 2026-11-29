@@ -160,13 +160,19 @@ static void boot_refuse(void)
  *
  * Two words are written and read back before the whole range is trusted: a
  * mapping that faults or is not backed by answering memory should be a refusal,
- * not a silent zeroing of whatever the address happens to return. With the
- * D-cache on the read can be answered by the cache, so this proves the range is
- * writable and reads back — a memory test would need the line written back and
- * invalidated first. Returns 1 on success, 0 when the probe does not match. */
+ * not a silent zeroing of whatever the address happens to return. The probe
+ * goes through the MMU's uncached alias, `_dram_bss_start + 0x40000000`
+ * (0x48800000), which den_mmu_build() maps back to the same 0x08800000 with the
+ * cache bits clear: the D-cache cannot answer the read back out of a line it
+ * just wrote, so the pattern has to come from real SDRAM. Nothing has touched
+ * the range before this point — the first access to these addresses is this
+ * probe — so there is no dirty line for the alias to disagree with. Returns 1
+ * on success, 0 when the probe does not match. */
 static uint8_t boot_zero_dram_bss(void)
 {
-    volatile uint32_t *probe = (volatile uint32_t *)_dram_bss_start;
+    volatile uint32_t *probe =
+        (volatile uint32_t *)((uintptr_t)_dram_bss_start +
+                              DEN_BOARD_UNCACHED_OFFSET);
     uint32_t *p = _dram_bss_start;
     const uint32_t *end = _dram_bss_end;
 
@@ -189,33 +195,30 @@ static uint8_t boot_zero_dram_bss(void)
 }
 
 /* The pre-splash fatal paths have no picture to show, so the PMU's own light is
- * the only output: program the driver, the dim step and the level exactly as
- * den_backlight_init() would, then blink the light `blinks` times — 200 ms on,
+ * the only output: den_backlight_init() programs the driver, the dim step and
+ * the level and leaves the light off, then blink it `blinks` times — 200 ms on,
  * 200 ms off — and hold an extra 600 ms so the count can be read after the
  * reset. The timing is boot_dwell() on the 1 MHz counter den_timer_init()
  * already started; there is no second wait path. The count is the code: 1 the
- * board preinit, 2 DRAM, 3 the panel open, 4 the first frame. */
+ * board preinit, 2 DRAM, 3 the panel open, 4 the first frame. The handle is a
+ * local on the IRAM1 stack — 16 bytes — because this diagnostic must not depend
+ * on .dram_bss, which is exactly what may have just failed. */
 static void boot_fail_blink(uint32_t blinks)
 {
+    den_backlight light;
     uint32_t i;
 
-    if (s_pre_pmu.initialised == 0u)
+    if (den_backlight_init(&light, &s_pre_pmu,
+                           (uint8_t)DEN_BOOT_SPLASH_LIGHT_LEVEL) != DEN_OK)
     {
         return;
     }
 
-    (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LEDCTL,
-                        DEN_BACKLIGHT_LEDCTL_VALUE);
-    (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_DIMSTEP,
-                        DEN_BACKLIGHT_DIMSTEP_VALUE);
-    (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_BRIGHTNESS,
-                        (uint8_t)DEN_BOOT_SPLASH_LIGHT_LEVEL);
-
     for (i = 0u; i < blinks; i++)
     {
-        (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LIGHT_ON, 1u);
+        (void)den_backlight_on(&light);
         boot_dwell(200000u);
-        (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LIGHT_ON, 0u);
+        (void)den_backlight_off(&light);
         boot_dwell(200000u);
     }
     boot_dwell(600000u);
