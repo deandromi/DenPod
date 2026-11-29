@@ -30,7 +30,8 @@
 #define HAIR RGB565(0xDAu, 0xD2u, 0xC2u)
 
 /* The refusal code's bands (den_boot_splash.c): 16x16 pips on a 24 px pitch,
- * the step band at y=160 from x=104, the detail band at y=184 from x=92. */
+ * the step band at y=160 from x=104, the detail band at y=184 from x=92, and
+ * the 8-pip diag band at y=208 from x=68. */
 #define CODE_PIP 16u
 #define CODE_PITCH 24u
 
@@ -44,6 +45,12 @@ static uint16_t detail_pip(uint32_t j)
 {
     return fp_pixel((uint16_t)(92u + (j * CODE_PITCH) + (CODE_PIP / 2u)),
                     (uint16_t)(184u + (CODE_PIP / 2u)));
+}
+
+static uint16_t diag_pip(uint32_t k)
+{
+    return fp_pixel((uint16_t)(68u + (k * CODE_PITCH) + (CODE_PIP / 2u)),
+                    (uint16_t)(208u + (CODE_PIP / 2u)));
 }
 
 /* A 320x240 panel at 8-bit commands: the model's default type, and the one the
@@ -213,13 +220,14 @@ static int case_code_pips(void)
     CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
 
     /* Nothing to draw a code on before a picture exists. */
-    CHECK_EQ(den_boot_splash_code(&splash, 1u, 0u, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_boot_splash_code(&splash, 1u, 0u, 0u, 0u), DEN_ERR_STATE);
 
     CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
     CHECK_EQ(den_boot_splash_error(&splash), DEN_OK);
 
-    /* Step 2 and detail 0x13 = 1,0,0,1,1 over bits 4..0, CE-ATA set. */
-    CHECK_EQ(den_boot_splash_code(&splash, 2u, 0x13u, 1u), DEN_OK);
+    /* Step 2, detail 0x13 = 1,0,0,1,1 over bits 4..0, CE-ATA set, and diag
+     * 0xA5 = 1,0,1,0,0,1,0,1 over bits 7..0. */
+    CHECK_EQ(den_boot_splash_code(&splash, 2u, 0x13u, 1u, 0xa5u), DEN_OK);
 
     /* The 48x48 mark is untouched: the error blue where the door was, the
      * normal-state arcs still gone, and the gap between the mark's window and
@@ -248,22 +256,40 @@ static int case_code_pips(void)
     CHECK_EQ(detail_pip(4u), ERROR_BLUE);
     CHECK_EQ(detail_pip(5u), ACCENT);
 
-    /* The white between the two bands is untouched. */
+    /* The white between the bands is untouched. */
     CHECK_EQ(fp_pixel(160u, 176u), WHITE);
     CHECK_EQ(fp_pixel(160u, 200u), WHITE);
+    CHECK_EQ(fp_pixel(160u, 204u), WHITE);
+
+    /* Diag band: 0xA5, MSB first, at x=68 on the same pitch. */
+    CHECK_EQ(diag_pip(0u), ERROR_BLUE);
+    CHECK_EQ(diag_pip(1u), HAIR);
+    CHECK_EQ(diag_pip(2u), ERROR_BLUE);
+    CHECK_EQ(diag_pip(3u), HAIR);
+    CHECK_EQ(diag_pip(4u), HAIR);
+    CHECK_EQ(diag_pip(5u), ERROR_BLUE);
+    CHECK_EQ(diag_pip(6u), HAIR);
+    CHECK_EQ(diag_pip(7u), ERROR_BLUE);
+    /* 8 pips of 16 px on a 24 px pitch are 184 px wide: 68..251, centred, and
+     * the 16 px from 224 to the bottom edge are still white. */
+    CHECK_EQ(fp_pixel(67u, 216u), WHITE);
+    CHECK_EQ(fp_pixel(252u, 216u), WHITE);
+    CHECK_EQ(fp_pixel(160u, 232u), WHITE);
 
     /* A second code replaces the first: every pip window is repainted, so no
      * blue or accent survives where the new code has none. */
-    CHECK_EQ(den_boot_splash_code(&splash, 5u, 0u, 0u), DEN_OK);
+    CHECK_EQ(den_boot_splash_code(&splash, 5u, 0u, 0u, 0x00u), DEN_OK);
     CHECK_EQ(step_pip(0u), ERROR_BLUE);
     CHECK_EQ(step_pip(4u), ERROR_BLUE);
     CHECK_EQ(detail_pip(0u), HAIR);
     CHECK_EQ(detail_pip(4u), HAIR);
     CHECK_EQ(detail_pip(5u), HAIR);
+    CHECK_EQ(diag_pip(0u), HAIR);
+    CHECK_EQ(diag_pip(7u), HAIR);
     CHECK_EQ(mark(12u, 5u), ERROR_BLUE);
 
     /* A NULL is a state, not a crash. */
-    CHECK_EQ(den_boot_splash_code(NULL, 1u, 0u, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_boot_splash_code(NULL, 1u, 0u, 0u, 0u), DEN_ERR_STATE);
     return 0;
 }
 

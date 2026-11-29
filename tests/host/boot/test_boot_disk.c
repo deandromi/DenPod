@@ -40,6 +40,11 @@ typedef struct fake_ata
     uint8_t atapi;
     uint8_t lba48;
     uint32_t flushes;
+    uint8_t flush_command;  /* the last opcode the flushes counted */
+    uint8_t flush_error;    /* the next flush answers with ERR */
+    uint8_t flush_stall;    /* the next flush never drops BSY */
+    uint8_t flush_failed;   /* the flush in flight is refusing */
+    uint8_t flush_stalled;  /* the flush in flight is stuck */
 } fake_ata;
 
 static void put16(uint8_t *bytes, unsigned int word_index, uint16_t value)
@@ -130,6 +135,16 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
 
         case DEN_ATA_REG_STATUS:
         case DEN_ATA_REG_ALT_STATUS:
+            /* A flush in flight can refuse or never finish; both are states a
+             * real drive reports after the command byte, not before it. */
+            if (fake->flush_stalled != 0u)
+            {
+                return 0x80u;               /* BSY, forever */
+            }
+            if (fake->flush_failed != 0u)
+            {
+                return 0x41u;               /* DRDY | ERR */
+            }
             if (fake->phase == 0u)
             {
                 return 0x40u;               /* DRDY */
@@ -209,6 +224,9 @@ static void fake_command(fake_ata *fake, uint8_t command)
         fake->phase = 0u;
         fake->remaining = 0u;
         fake->flushes++;
+        fake->flush_command = command;
+        fake->flush_failed = fake->flush_error;
+        fake->flush_stalled = fake->flush_stall;
     }
     fake->latches = 0u;
 }
@@ -340,6 +358,8 @@ static int case_read(void)
     CHECK_EQ(boot_disk.io.read(&boot_disk.io, 5u, 1u, sector), DEN_REFUSE_NONE);
     CHECK(memcmp(sector, &disk[5u * FAKE_SECTOR_BYTES],
                  FAKE_SECTOR_BYTES) == 0);
+    /* A read has nothing to make durable. */
+    CHECK_EQ(fake.flushes, 0u);
     return 0;
 }
 
@@ -364,10 +384,64 @@ static int case_write(void)
     CHECK_EQ(boot_disk.io.write(&boot_disk.io, 9u, 1u, source),
              DEN_REFUSE_NONE);
     CHECK(memcmp(&disk[9u * FAKE_SECTOR_BYTES], source, FAKE_SECTOR_BYTES) == 0);
+    /* A write is not durable until the drive's cache is flushed: one write,
+     * one FLUSH CACHE, and the 28-bit opcode on a 28-bit transfer. */
+    CHECK_EQ(fake.flushes, 1u);
+    CHECK_EQ(fake.flush_command, 0xe7u);
 
     CHECK_EQ(boot_disk.io.read(&boot_disk.io, 9u, 1u, read_back),
              DEN_REFUSE_NONE);
     CHECK(memcmp(read_back, source, FAKE_SECTOR_BYTES) == 0);
+    CHECK_EQ(fake.flushes, 1u);
+    return 0;
+}
+
+/* D1: the write seam ends in a cache flush, and every way that flush can fail
+ * is the write's refusal rather than a quiet "it is probably on the platter". */
+static int case_write_flush(void)
+{
+    static fake_ata fake;
+    static uint8_t disk[FAKE_DISK_SECTORS * FAKE_SECTOR_BYTES];
+    uint8_t source[FAKE_SECTOR_BYTES];
+    den_boot_disk boot_disk;
+    uint32_t i;
+
+    for (i = 0u; i < FAKE_SECTOR_BYTES; i++)
+    {
+        source[i] = (uint8_t)(0x5au ^ (uint8_t)i);
+    }
+    fill_pattern(disk);
+
+    /* An LBA48 drive below the 28-bit line writes with 0x30, but its flush is
+     * FLUSH CACHE EXT (0xEA): the opcode follows the drive, not the sector. */
+    fake_reset(&fake, disk, 1u, 512u);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, fake_port(&fake), fake_clock, NULL),
+             DEN_OK);
+    CHECK_EQ(boot_disk.io.write(&boot_disk.io, 7u, 1u, source),
+             DEN_REFUSE_NONE);
+    CHECK_EQ(fake.flushes, 1u);
+    CHECK_EQ(fake.flush_command, 0xeau);
+
+    /* The drive reports ERR for the flush: the bytes were written, but the
+     * write is refused because the cache was not committed. */
+    fake_reset(&fake, disk, 0u, 512u);
+    fake.flush_error = 1u;
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, fake_port(&fake), fake_clock, NULL),
+             DEN_OK);
+    CHECK_EQ(boot_disk.io.write(&boot_disk.io, 11u, 1u, source),
+             DEN_REFUSE_IO);
+    CHECK_EQ(fake.flushes, 1u);
+    CHECK(memcmp(&disk[11u * FAKE_SECTOR_BYTES], source, FAKE_SECTOR_BYTES) == 0);
+
+    /* The drive never finishes the flush: §10.9's deadline is the refusal,
+     * not a longer wait. */
+    fake_reset(&fake, disk, 0u, 512u);
+    fake.flush_stall = 1u;
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, fake_port(&fake), fake_clock, NULL),
+             DEN_OK);
+    CHECK_EQ(boot_disk.io.write(&boot_disk.io, 13u, 1u, source),
+             DEN_REFUSE_TIMEOUT);
+    CHECK_EQ(fake.flushes, 1u);
     return 0;
 }
 
@@ -458,6 +532,7 @@ static const struct den_test_case cases[] =
     { "bind and identify", case_bind },
     { "read one sector", case_read },
     { "write one sector", case_write },
+    { "write flushes and propagates flush failures", case_write_flush },
     { "chunked read", case_chunked_read },
     { "refusals", case_refusals }
 };

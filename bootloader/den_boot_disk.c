@@ -146,9 +146,11 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
     }
 
     /* A failed transfer may leave the 16-bit latch mid-word; the next
-     * transfer's first DATA byte must not inherit that half. */
+     * transfer's first DATA byte must not inherit that half. The port's own
+     * timeout flag is per call, so a previous transfer cannot taint this one. */
     disk->half = 0u;
     disk->word = 0u;
+    disk->port_timeout = 0u;
 
     while (done < count)
     {
@@ -161,6 +163,13 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
         }
         status = den_ata_read(&disk->ata, &disk->ident, sector + done, chunk,
                               into + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
+        /* The protocol can report OK on a word the controller never armed if
+         * the port gave up its READY handshake; the port's flag is the only
+         * place that fact survives. */
+        if (disk->port_timeout != 0u)
+        {
+            return DEN_REFUSE_TIMEOUT;
+        }
         if (status != DEN_ATA_OK)
         {
             return refusal_from_ata(status);
@@ -195,6 +204,31 @@ static den_ata_status write_blocking(den_boot_disk *disk, uint64_t sector,
     }
 }
 
+/* One cache flush, blocking: the drive owns the write cache, so a write is not
+ * on the medium until this returns. This mirrors the storage lane's
+ * den_disk_flush_sectors: begin_flush issues FLUSH CACHE (0xE7) or FLUSH CACHE
+ * EXT (0xEA) and den_ata_poll supplies §10.9's deadline. A boot record that is
+ * read back after a reset depends on this, not on the write command returning. */
+static den_ata_status flush_blocking(den_boot_disk *disk)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    status = den_ata_begin_flush(&request, &disk->ata, &disk->ident);
+    if (status != DEN_ATA_OK)
+    {
+        return status;
+    }
+    for (;;)
+    {
+        status = den_ata_poll(&request, &disk->ata);
+        if (status != DEN_ATA_BUSY)
+        {
+            return status;
+        }
+    }
+}
+
 static den_refusal disk_write(den_sector_io *self, uint64_t sector,
                               uint32_t count, const uint8_t *from)
 {
@@ -214,6 +248,7 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
      * must not become the low byte of this one. */
     disk->half = 0u;
     disk->word = 0u;
+    disk->port_timeout = 0u;
 
     while (done < count)
     {
@@ -226,11 +261,31 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         }
         status = write_blocking(disk, sector + done, chunk,
                                 from + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
+        if (disk->port_timeout != 0u)
+        {
+            return DEN_REFUSE_TIMEOUT;
+        }
         if (status != DEN_ATA_OK)
         {
             return refusal_from_ata(status);
         }
         done += chunk;
+    }
+
+    /* The drive's cache is not the medium. A record the next boot reads back
+     * must be on the platter before this returns, so every write ends in a
+     * flush and a failed flush is a refused write (§9.5's records). */
+    {
+        den_ata_status status = flush_blocking(disk);
+
+        if (disk->port_timeout != 0u)
+        {
+            return DEN_REFUSE_TIMEOUT;
+        }
+        if (status != DEN_ATA_OK)
+        {
+            return refusal_from_ata(status);
+        }
     }
     return DEN_REFUSE_NONE;
 }
@@ -249,6 +304,7 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
     disk->ready = 0u;
     disk->half = 0u;
     disk->word = 0u;
+    disk->port_timeout = 0u;
     disk->ata.port = port;
     disk->ata.clock = clock;
     disk->ata.clock_context = clock_context;
@@ -264,6 +320,12 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
     disk->word = 0u;
 
     status = den_ata_identify(&disk->ata, &disk->ident);
+    /* A settlement or data word the controller never armed is a dead port,
+     * whatever the protocol above made of the byte it received. */
+    if (disk->port_timeout != 0u)
+    {
+        return DEN_ERR_TIMEOUT;
+    }
     if (status != DEN_ATA_OK)
     {
         return error_from_ata(status);
@@ -291,7 +353,7 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
 
 /* --- the device port ------------------------------------------------------ */
 
-static uint16_t port_read_word(uint32_t address)
+static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
 {
     uint32_t spin;
 
@@ -301,6 +363,13 @@ static uint16_t port_read_word(uint32_t address)
         {
             break;
         }
+    }
+    if (spin == DEN_ATA_PORT_SPIN_LIMIT)
+    {
+        /* No arm means no access: reading the register anyway would latch
+         * whatever the controller last held. Record it and read nothing. */
+        disk->port_timeout = 1u;
+        return 0xffffu;
     }
     /* The arm read is the donor's: reading the register latches the word. */
     (void)den_hw_read32(address);
@@ -311,10 +380,17 @@ static uint16_t port_read_word(uint32_t address)
             break;
         }
     }
+    if (spin == DEN_ATA_PORT_SPIN_LIMIT)
+    {
+        /* The word was never asserted; RDATA is the previous transfer's. */
+        disk->port_timeout = 1u;
+        return 0xffffu;
+    }
     return (uint16_t)den_hw_read32(DEN_ATA_PIO_RDATA);
 }
 
-static void port_write_word(uint32_t address, uint16_t value)
+static void port_write_word(den_boot_disk *disk, uint32_t address,
+                            uint16_t value)
 {
     uint32_t spin;
 
@@ -324,6 +400,13 @@ static void port_write_word(uint32_t address, uint16_t value)
         {
             break;
         }
+    }
+    if (spin == DEN_ATA_PORT_SPIN_LIMIT)
+    {
+        /* An un-armed write is dropped by the controller, so the protocol
+         * would otherwise believe a task-file byte had landed. */
+        disk->port_timeout = 1u;
+        return;
     }
     den_hw_write32(address, (uint32_t)value);
 }
@@ -339,7 +422,7 @@ static uint8_t device_in8(void *context, enum den_ata_reg reg)
         case DEN_ATA_REG_DATA:
             if (disk->half == 0u)
             {
-                disk->word = port_read_word(DEN_ATA_PIO_DTR);
+                disk->word = port_read_word(disk, DEN_ATA_PIO_DTR);
                 disk->half = 1u;
                 return (uint8_t)(disk->word & 0xffu);
             }
@@ -347,26 +430,26 @@ static uint8_t device_in8(void *context, enum den_ata_reg reg)
             return (uint8_t)(disk->word >> 8);
 
         case DEN_ATA_REG_ERROR:
-            return (uint8_t)port_read_word(DEN_ATA_PIO_FED);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_FED);
         case DEN_ATA_REG_COUNT:
-            return (uint8_t)port_read_word(DEN_ATA_PIO_SCR);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_SCR);
         case DEN_ATA_REG_LBA0:
-            return (uint8_t)port_read_word(DEN_ATA_PIO_LLR);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_LLR);
         case DEN_ATA_REG_LBA1:
-            return (uint8_t)port_read_word(DEN_ATA_PIO_LMR);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_LMR);
         case DEN_ATA_REG_LBA2:
-            return (uint8_t)port_read_word(DEN_ATA_PIO_LHR);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_LHR);
         case DEN_ATA_REG_LBA3:
-            return (uint8_t)port_read_word(DEN_ATA_PIO_DVR);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_DVR);
         case DEN_ATA_REG_STATUS:
             /* The command/status register: a write is a command, a read is the
              * status. */
-            return (uint8_t)port_read_word(DEN_ATA_PIO_CSD);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_CSD);
         case DEN_ATA_REG_ALT_STATUS:
             /* Device control when written, the alternate status when read: on
              * this controller that is ATA_PIO_DAD, which is what the donor's
              * RDY/DRQ/ERR polls read (`storage_ata-6g.c:117-146`). */
-            return (uint8_t)port_read_word(DEN_ATA_PIO_DAD);
+            return (uint8_t)port_read_word(disk, DEN_ATA_PIO_DAD);
         case DEN_ATA_REG_LAST:
         default:
             return 0xffu;
@@ -387,33 +470,33 @@ static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
                 return;
             }
             disk->half = 0u;
-            port_write_word(DEN_ATA_PIO_DTR,
+            port_write_word(disk, DEN_ATA_PIO_DTR,
                             (uint16_t)(disk->word | ((uint16_t)value << 8)));
             return;
 
         case DEN_ATA_REG_ERROR:
-            port_write_word(DEN_ATA_PIO_FED, value);
+            port_write_word(disk, DEN_ATA_PIO_FED, value);
             return;
         case DEN_ATA_REG_COUNT:
-            port_write_word(DEN_ATA_PIO_SCR, value);
+            port_write_word(disk, DEN_ATA_PIO_SCR, value);
             return;
         case DEN_ATA_REG_LBA0:
-            port_write_word(DEN_ATA_PIO_LLR, value);
+            port_write_word(disk, DEN_ATA_PIO_LLR, value);
             return;
         case DEN_ATA_REG_LBA1:
-            port_write_word(DEN_ATA_PIO_LMR, value);
+            port_write_word(disk, DEN_ATA_PIO_LMR, value);
             return;
         case DEN_ATA_REG_LBA2:
-            port_write_word(DEN_ATA_PIO_LHR, value);
+            port_write_word(disk, DEN_ATA_PIO_LHR, value);
             return;
         case DEN_ATA_REG_LBA3:
-            port_write_word(DEN_ATA_PIO_DVR, value);
+            port_write_word(disk, DEN_ATA_PIO_DVR, value);
             return;
         case DEN_ATA_REG_STATUS:
-            port_write_word(DEN_ATA_PIO_CSD, value);
+            port_write_word(disk, DEN_ATA_PIO_CSD, value);
             return;
         case DEN_ATA_REG_ALT_STATUS:
-            port_write_word(DEN_ATA_PIO_DAD, value);
+            port_write_word(disk, DEN_ATA_PIO_DAD, value);
             return;
         case DEN_ATA_REG_LAST:
         default:
@@ -428,8 +511,9 @@ static void device_out8(void *context, enum den_ata_reg reg, uint8_t value)
  * did not arm (`ata_read_cbr(&ATA_PIO_DAD)`, `storage_ata-6g.c:117-146`). */
 static void device_settle(void *context)
 {
-    (void)context;
-    (void)port_read_word(DEN_ATA_PIO_DAD);
+    den_boot_disk *disk = (den_boot_disk *)context;
+
+    (void)port_read_word(disk, DEN_ATA_PIO_DAD);
 }
 
 /* Milliseconds of the caller's clock, waited out here. The clock wraps (§1.2),

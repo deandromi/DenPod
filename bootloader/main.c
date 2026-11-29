@@ -49,7 +49,7 @@
 #define DEN_BOOT_LOAD_MAX (DEN_BOARD_DRAM_BASE + DEN_BOARD_DRAM_SIZE - 1u)
 
 /* A chosen number (§14.2): long enough to photograph the refusal code drawn
- * under the mark — two bands of pips to read and focus — short enough that
+ * under the mark — three bands of pips to read and focus — short enough that
  * holding Menu+Select catches a cycle within seconds. §10.6's 300 ms budget is
  * for the jump, not for a refusal that is meant to be read. */
 #define DEN_BOOT_ERROR_DWELL_US 4000000u
@@ -142,6 +142,124 @@ static den_refusal boot_load_verified(den_sector_io *io,
     return DEN_REFUSE_NONE;
 }
 
+/* Does `buffer` begin with `magic`? No <string.h> in this image (§13.8), and a
+ * refusal diagnostic is not a place to grow a dependency. */
+static uint8_t bytes_match(const uint8_t *buffer, const char *magic,
+                           uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0u; i < count; i++)
+    {
+        if (buffer[i] != (uint8_t)magic[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static uint8_t sector_is_all(const uint8_t *sector, uint8_t value)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_SECTOR_BYTES; i++)
+    {
+        if (sector[i] != value)
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static uint8_t sector_any_nonzero(const uint8_t *sector)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_SECTOR_BYTES; i++)
+    {
+        if (sector[i] != 0u)
+        {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+/* The third band of a step-4 refusal: what the decision actually had in front
+ * of it, because "the decision refused" is the one refusal whose cause is not
+ * a return value. When a state was loaded, bits 7..0 are:
+ *
+ *   7     always 1, so a loaded state is never mistaken for the loaded=0 form
+ *   6..5  slot 0 state (0 empty, 1 trying, 2 good, 3 failed)
+ *   4..3  slot 0 attempts, 0..3
+ *   2..1  slot 1 state
+ *   0     active slot
+ *
+ * When no state loaded, the two record sectors are read raw and the bits are:
+ *
+ *   7     always 0, which distinguishes this form from the one above
+ *   6     the header read OK and starts with DENPBOOT
+ *   5     the state0 read OK and the whole sector is 0x00
+ *   4     the state0 read OK and the whole sector is 0xFF
+ *   3     the state0 read OK and starts with DENPSTAT
+ *   2     the state0 read OK and starts with EDPN (a byte-swapped read)
+ *   1     the state0 read OK and has any non-zero byte
+ *   0     always 1, a build sentinel so loaded=0 is never an all-grey band
+ *
+ * The reads are the seam's own `read` at the record sectors, after the state
+ * read already refused to call either copy valid. Their refusal is data here,
+ * not a second refusal: this function runs on the way to a refusal. */
+static uint8_t boot_step4_diag(void)
+{
+    uint8_t sector[DEN_SECTOR_BYTES];
+    uint8_t diag;
+
+    if (s_cache.loaded != 0u)
+    {
+        return (uint8_t)(0x80u
+                         | ((uint32_t)(s_state.slot_state[0] & 3u) << 5)
+                         | ((uint32_t)(s_state.attempts[0] & 3u) << 3)
+                         | ((uint32_t)(s_state.slot_state[1] & 3u) << 1)
+                         | (uint32_t)(s_state.active_slot & 1u));
+    }
+
+    diag = 0x01u;
+    if ((s_disk.io.read(&s_disk.io, DEN_RECORDS_SECTOR + DEN_SEC_HEADER, 1u,
+                        sector) == DEN_REFUSE_NONE)
+        && (bytes_match(sector, DEN_HEADER_MAGIC, 8u) != 0u))
+    {
+        diag = (uint8_t)(diag | 0x40u);
+    }
+
+    if (s_disk.io.read(&s_disk.io, DEN_RECORDS_SECTOR + DEN_SEC_STATE0, 1u,
+                       sector) == DEN_REFUSE_NONE)
+    {
+        if (sector_is_all(sector, 0x00u) != 0u)
+        {
+            diag = (uint8_t)(diag | 0x20u);
+        }
+        if (sector_is_all(sector, 0xffu) != 0u)
+        {
+            diag = (uint8_t)(diag | 0x10u);
+        }
+        if (bytes_match(sector, DEN_STATE_MAGIC, 8u) != 0u)
+        {
+            diag = (uint8_t)(diag | 0x08u);
+        }
+        if (bytes_match(sector, "EDPN", 4u) != 0u)
+        {
+            diag = (uint8_t)(diag | 0x04u);
+        }
+        if (sector_any_nonzero(sector) != 0u)
+        {
+            diag = (uint8_t)(diag | 0x02u);
+        }
+    }
+    return diag;
+}
+
 /* Every refusal ends in the same place: §5.3's error room, the code of this
  * refusal drawn under it, a dwell, and the SoC asked to start again. There is
  * no path from a refusal to a jump, which is what §10.3's "any one failing
@@ -152,15 +270,20 @@ static den_refusal boot_load_verified(den_sector_io *io,
  * 5 the load. `detail` is that failure's own number — a den_err enumerator for
  * the two HAL steps, a den_refusal for the three boot-flow ones — and
  * den_boot_splash_code() shows its low five bits. den_err's enumerators are
- * 1..6, so the detail is the value itself and not its negation. */
-static void boot_refuse(uint32_t step, uint32_t detail)
+ * 1..6, so the detail is the value itself and not its negation.
+ *
+ * `diag` is the third band, eight bits left to right (MSB first). Steps 1, 2,
+ * 3 and 5 set bit 0 alone, the build sentinel; step 4 passes the decision's
+ * evidence from boot_step4_diag(); step 0 is the unreachable fall-through and
+ * also carries the sentinel, so no refusal is an all-grey band by accident. */
+static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag)
     __attribute__((noreturn));
 
-static void boot_refuse(uint32_t step, uint32_t detail)
+static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag)
 {
     (void)den_boot_splash_error(&s_splash);
     (void)den_boot_splash_code(&s_splash, step, detail,
-                               den_boot_disk_ceata_strap());
+                               den_boot_disk_ceata_strap(), diag);
     boot_dwell(DEN_BOOT_ERROR_DWELL_US);
     den_power_reset();
 }
@@ -312,12 +435,12 @@ void den_main(void)
     err = den_board_6g_ata_power(&s_splash.pmu, 1u);
     if (err != DEN_OK)
     {
-        boot_refuse(1u, (uint32_t)err);
+        boot_refuse(1u, (uint32_t)err, 0x01u);
     }
     err = den_boot_disk_open(&s_disk, boot_clock_ms, NULL);
     if (err != DEN_OK)
     {
-        boot_refuse(2u, (uint32_t)err);
+        boot_refuse(2u, (uint32_t)err, 0x01u);
     }
 
     /* §10.5: which slot may be tried is the boot state's answer. A state that
@@ -325,7 +448,7 @@ void den_main(void)
     refusal = den_state_read(&s_disk.io, &s_state, &s_cache);
     if (refusal != DEN_REFUSE_NONE)
     {
-        boot_refuse(3u, refusal);
+        boot_refuse(3u, refusal, 0x01u);
     }
 
     context.board_id = DEN_BOOT_BOARD_ID;
@@ -336,13 +459,13 @@ void den_main(void)
                               &s_decision);
     if (refusal != DEN_REFUSE_NONE)
     {
-        boot_refuse(4u, refusal);
+        boot_refuse(4u, refusal, boot_step4_diag());
     }
 
     refusal = boot_load_verified(&s_disk.io, &s_decision.verified);
     if (refusal != DEN_REFUSE_NONE)
     {
-        boot_refuse(5u, refusal);
+        boot_refuse(5u, refusal, 0x01u);
     }
 
     /* §10.3's last step. The page is passed as the firmware's one argument and
@@ -352,7 +475,8 @@ void den_main(void)
     /* provably unreachable; a compiler that cannot see a 128-byte enum-free
      * struct does not know den_boot_jump does not return, and a fall-through
      * that reset instead of jumping would be the one boot that lies. Step 0 is
-     * not one of the five, so this shows the error mark with both bands clear
-     * and can be told apart from every refusal above. */
-    boot_refuse(0u, 0u);
+     * not one of the five, so this shows the error mark with the step and
+     * detail bands clear and only the diag sentinel lit, and it can be told
+     * apart from every refusal above. */
+    boot_refuse(0u, 0u, 0x01u);
 }

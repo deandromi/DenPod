@@ -33,6 +33,12 @@ typedef struct den_boot_disk
      * `self` above; this is its state). */
     uint16_t word;
     uint8_t half;
+
+    /* Set by the device port when either READY handshake reached
+     * DEN_ATA_PORT_SPIN_LIMIT. The protocol above cannot see the controller's
+     * READY register, so the adapter checks this after each call and refuses
+     * with a timeout instead of handing up a word the controller never armed. */
+    uint8_t port_timeout;
 } den_boot_disk;
 
 /* Bind an ATA port and identify the drive. Used by the image after power-up and

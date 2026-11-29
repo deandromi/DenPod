@@ -29,9 +29,12 @@
 
 #define SPLASH_S ((int32_t)DEN_BOOT_SPLASH_SCALE)
 
-/* The refusal code's two bands (den_boot_splash_code). The mark is 48x48 at
+/* The refusal code's three bands (den_boot_splash_code). The mark is 48x48 at
  * y=96..143, so the bands start at y=160 and leave 16 px of white above and
- * below them; both are centred on the panel's 160 px axis. A pip is 16x16 with
+ * below them: step y=160..175, detail y=184..199, diag y=208..223, with 16 px
+ * of white from 224 to the panel's bottom edge at 240. The diag band is 8 pips
+ * on the same 24 px pitch, 184 px wide, so its left edge is (320 - 184) / 2 =
+ * 68; all three are centred on the panel's 160 px axis. A pip is 16x16 with
  * 8 px of white between pips. */
 #define DEN_BOOT_CODE_PIP 16u
 #define DEN_BOOT_CODE_PITCH 24u
@@ -42,6 +45,9 @@
 #define DEN_BOOT_CODE_DETAIL_PIPS 5u
 #define DEN_BOOT_CODE_DETAIL_X 92u
 #define DEN_BOOT_CODE_DETAIL_Y 184u
+#define DEN_BOOT_CODE_DIAG_PIPS 8u
+#define DEN_BOOT_CODE_DIAG_X 68u
+#define DEN_BOOT_CODE_DIAG_Y 208u
 
 /* A rectangle in the logo's own buffer, clipped to it (the room's fill_clipped,
  * with the buffer's bounds instead of a frame's clip rectangle). */
@@ -374,7 +380,7 @@ den_err den_boot_splash_error(den_boot_splash *splash)
 }
 
 den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
-                             uint32_t detail, uint8_t ceata)
+                             uint32_t detail, uint8_t ceata, uint8_t diag)
 {
     uint32_t i;
     den_err err;
@@ -404,6 +410,23 @@ den_err den_boot_splash_code(den_boot_splash *splash, uint32_t step,
         err = code_pip(splash,
                        DEN_BOOT_CODE_DETAIL_X + (i * DEN_BOOT_CODE_PITCH),
                        DEN_BOOT_CODE_DETAIL_Y,
+                       (bit != 0u) ? SPLASH_ERROR : SPLASH_HAIR);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+
+    /* The diagnostic band, MSB first: eight bits left to right, so the same
+     * value reads the same way from any camera angle. */
+    for (i = 0u; i < DEN_BOOT_CODE_DIAG_PIPS; i++)
+    {
+        uint32_t bit =
+            ((uint32_t)diag >> (DEN_BOOT_CODE_DIAG_PIPS - 1u - i)) & 1u;
+
+        err = code_pip(splash,
+                       DEN_BOOT_CODE_DIAG_X + (i * DEN_BOOT_CODE_PITCH),
+                       DEN_BOOT_CODE_DIAG_Y,
                        (bit != 0u) ? SPLASH_ERROR : SPLASH_HAIR);
         if (err != DEN_OK)
         {
