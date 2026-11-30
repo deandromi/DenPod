@@ -169,9 +169,41 @@ void den_ui_router_init(den_ui_router *router);
 
 /* Apply a §5.6 accent to the router's palette and to the Settings row that
  * shows it. The palette is what den_ui_router_draw installs, so the change is
- * on the next frame and needs no redraw call here.
+ * on the next frame and needs no redraw call here. This works immediately
+ * after den_ui_router_init, and that is how a remembered accent (§4.7 row 7)
+ * is restored at boot.
  * DEN_ERR_ARGUMENT for a NULL router or an accent outside the table. */
 den_err den_ui_router_set_accent(den_ui_router *router, den_ui_accent accent);
+
+/* The accent the router currently draws with (§5.6, §4.7's eighth row). This
+ * is the value the firmware stores, so restoring a saved accent is read here
+ * and written with den_ui_router_set_accent above.
+ * DEN_UI_ACCENT_TERRACOTTA for a NULL router: the default is what a reader with
+ * no router would draw, so it is a value rather than a refusal. */
+den_ui_accent den_ui_router_accent(const den_ui_router *router);
+
+/* §4.7 row 5, read as the firmware's backlight timer wants it: the current
+ * "Backlight timeout" value in milliseconds, and 0 for "Always on" — the panel
+ * never dims on a timeout. The row cycles 5 s, 15 s, 30 s, 60 s and Always on,
+ * and this getter reads the row rather than a second copy of the cycle, so a
+ * changed cycle cannot drift from it. A NULL router, or a value the table does
+ * not know, returns DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS, the initial 15 s. */
+#define DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS 15000u
+uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router);
+
+/* §4.1's inline sleep timer. sleep_mode is the root's choice: Off, 15 minutes,
+ * 30 minutes or End of album. sleep_minutes is that choice in minutes for the
+ * two timed modes, and 0 for Off and for End of album, which is bounded by the
+ * album rather than by a clock — read sleep_mode to tell the two 0s apart.
+ * A NULL router reads as Off. */
+uint32_t den_ui_router_sleep_minutes(const den_ui_router *router);
+den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router);
+
+/* Cancel §4.1's sleep timer: the active option and the preview cursor return
+ * to Off, so the next frame shows "Off" and no row is tagged active. The
+ * firmware calls this when the timer fires or the album ends. A NULL router is
+ * a no-op. */
+void den_ui_router_clear_sleep(den_ui_router *router);
 
 /* Show a screen the product enters without a button: charging on a cable, sync
  * on the companion, error on a failure, now playing from a row. It pushes like

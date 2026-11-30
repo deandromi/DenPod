@@ -20,6 +20,30 @@
  */
 #include "den_ui_router.h"
 
+/* §4.7 row 5's cycle and the milliseconds each option means. One table serves
+ * both the Centre press that advances the row and the getter the firmware's
+ * timer reads, so the string a person sees and the number a timer uses cannot
+ * disagree. "Always on" is 0: no timeout at all, which is also why the getter
+ * can return 0 without meaning "unset". */
+typedef struct den_ui_router_backlight_option
+{
+    const char *label;
+    uint32_t ms;
+} den_ui_router_backlight_option;
+
+static const den_ui_router_backlight_option
+    den_ui_router_backlight_options[] = {
+        { "5 s", 5000u },
+        { "15 s", 15000u },
+        { "30 s", 30000u },
+        { "60 s", 60000u },
+        { "Always on", 0u }
+    };
+
+#define DEN_UI_ROUTER_BACKLIGHT_OPTIONS                                       \
+    ((uint32_t)(sizeof(den_ui_router_backlight_options) /                     \
+                sizeof(den_ui_router_backlight_options[0])))
+
 /* §4.7 rows 1-6 and the accent. "Equalizer" is a door and not a value, so its
  * value is NULL; the equaliser screen owns its preset name. The accent row's
  * value is written by set_accent and changes with every press. */
@@ -247,9 +271,6 @@ static uint8_t den_ui_router_str_eq(const char *a, const char *b)
 
 static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
 {
-    static const char *const timeouts[5] = {
-        "5 s", "15 s", "30 s", "60 s", "Always on"
-    };
     uint32_t i;
 
     switch (index)
@@ -288,17 +309,23 @@ static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
         }
         break;
     case DEN_UI_ROUTER_ROW_BACKLIGHT:
-        for (i = 0u; i < 5u; i++)
+        for (i = 0u; i < DEN_UI_ROUTER_BACKLIGHT_OPTIONS; i++)
         {
             if (den_ui_router_str_eq(router->setting_rows[index].value,
-                                     timeouts[i]) != 0u)
+                                     den_ui_router_backlight_options[i].label)
+                != 0u)
             {
-                uint32_t next_i = (i + 1u >= 5u) ? 0u : (i + 1u);
-                router->setting_rows[index].value = timeouts[next_i];
+                uint32_t next_i = (i + 1u >= DEN_UI_ROUTER_BACKLIGHT_OPTIONS)
+                                      ? 0u
+                                      : (i + 1u);
+
+                router->setting_rows[index].value =
+                    den_ui_router_backlight_options[next_i].label;
                 return;
             }
         }
-        router->setting_rows[index].value = timeouts[1];
+        router->setting_rows[index].value =
+            den_ui_router_backlight_options[1].label;
         break;
     case DEN_UI_ROUTER_ROW_VOLUME_LIMIT:
         router->setting_rows[index].value =
@@ -547,6 +574,78 @@ den_err den_ui_router_set_accent(den_ui_router *router, den_ui_accent accent)
     router->setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value =
         den_ui_settings_accent_name(accent);
     return DEN_OK;
+}
+
+den_ui_accent den_ui_router_accent(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return DEN_UI_ACCENT_TERRACOTTA;
+    }
+    return router->accent;
+}
+
+uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router)
+{
+    uint32_t i;
+
+    if (router == NULL)
+    {
+        return DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS;
+    }
+    for (i = 0u; i < DEN_UI_ROUTER_BACKLIGHT_OPTIONS; i++)
+    {
+        if (den_ui_router_str_eq(
+                router->setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+                den_ui_router_backlight_options[i].label) != 0u)
+        {
+            return den_ui_router_backlight_options[i].ms;
+        }
+    }
+    /* A value the table does not know is not a timeout the firmware should
+     * invent; the row's initial 15 s is the safe answer. */
+    return DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS;
+}
+
+uint32_t den_ui_router_sleep_minutes(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    switch ((den_ui_root_sleep)router->root.sleep_active)
+    {
+    case DEN_UI_SLEEP_15M:
+        return 15u;
+    case DEN_UI_SLEEP_30M:
+        return 30u;
+    case DEN_UI_SLEEP_ALBUM:
+        /* Bounded by the album, not by a clock: no minute count. sleep_mode
+         * tells this apart from Off. */
+        return 0u;
+    case DEN_UI_SLEEP_OFF:
+    default:
+        return 0u;
+    }
+}
+
+den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return DEN_UI_SLEEP_OFF;
+    }
+    return (den_ui_root_sleep)router->root.sleep_active;
+}
+
+void den_ui_router_clear_sleep(den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return;
+    }
+    router->root.sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
+    router->root.sleep_cursor = (uint8_t)DEN_UI_SLEEP_OFF;
 }
 
 den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)

@@ -384,6 +384,115 @@ static int test_settings_rows_and_track_to_now_playing(void)
     return 0;
 }
 
+static int test_backlight_timeout_ms(void)
+{
+    den_ui_router router;
+
+    /* The initial row is "15 s", and a NULL router falls back to the same
+     * default rather than an invented zero. */
+    den_ui_router_init(&router);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "15 s");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 15000u);
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(NULL),
+             DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS);
+
+    /* Drive the row through its whole cycle from Settings and read the timer
+     * after each press: the getter follows the row, not a second copy. */
+    den_ui_root_move(&router.root, 7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BACKLIGHT);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "30 s");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 30000u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "60 s");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 60000u);
+
+    /* "Always on" is 0: the panel never dims on a timeout. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+              "Always on");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 0u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "5 s");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 5000u);
+
+    /* A value outside the table is not turned into a made-up timeout. */
+    router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "nonsense";
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router),
+             DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS);
+    return 0;
+}
+
+static int test_accent_getter_and_set_after_init(void)
+{
+    den_ui_router router;
+    den_ui_palette ref;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_accent(&router), DEN_UI_ACCENT_TERRACOTTA);
+
+    /* §4.7 row 7 as a remembered setting: set right after init, then read
+     * back, with the row and the palette both following. */
+    CHECK_EQ(den_ui_router_set_accent(&router, DEN_UI_ACCENT_BLUE), DEN_OK);
+    CHECK_EQ(den_ui_router_accent(&router), DEN_UI_ACCENT_BLUE);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value, "Blue");
+    (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_BLUE);
+    CHECK_EQ(router.palette.rgb[DEN_UI_ACCENT], ref.rgb[DEN_UI_ACCENT]);
+
+    CHECK_EQ(den_ui_router_set_accent(&router, DEN_UI_ACCENT_INDIGO), DEN_OK);
+    CHECK_EQ(den_ui_router_accent(&router), DEN_UI_ACCENT_INDIGO);
+
+    /* A refused accent leaves the current one in place. */
+    CHECK_EQ(den_ui_router_set_accent(&router, (den_ui_accent)99),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_accent(&router), DEN_UI_ACCENT_INDIGO);
+
+    CHECK_EQ(den_ui_router_accent(NULL), DEN_UI_ACCENT_TERRACOTTA);
+    return 0;
+}
+
+static int test_sleep_timer_reads_and_clears(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 0u);
+
+    /* Root → Sleep timer → inline preview → 15 minutes, per §4.1. */
+    den_ui_root_move(&router.root, 6);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.root.focus, (uint8_t)DEN_UI_ROOT_FOCUS_PREVIEW);
+    den_ui_root_move(&router.root, 1);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_15M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 15u);
+
+    /* The two timed modes, then the two minute-less ones. */
+    router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_30M;
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 30u);
+    router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_ALBUM;
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_ALBUM);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 0u);
+
+    /* The firmware cancels when the timer fires; nothing stays tagged active. */
+    router.root.sleep_cursor = (uint8_t)DEN_UI_SLEEP_30M;
+    den_ui_router_clear_sleep(&router);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 0u);
+    CHECK_EQ(router.root.sleep_cursor, (uint8_t)DEN_UI_SLEEP_OFF);
+
+    den_ui_router_clear_sleep(NULL);
+    CHECK_EQ(den_ui_router_sleep_mode(NULL), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(den_ui_router_sleep_minutes(NULL), 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -393,7 +502,11 @@ static const struct den_test_case cases[] = {
     { "now_playing_menu_steps_back", test_now_playing_menu_steps_back },
     { "draw_guards_and_system_screens", test_draw_guards_and_system_screens },
     { "settings_rows_and_track_to_now_playing",
-      test_settings_rows_and_track_to_now_playing }
+      test_settings_rows_and_track_to_now_playing },
+    { "backlight_timeout_ms", test_backlight_timeout_ms },
+    { "accent_getter_and_set_after_init",
+      test_accent_getter_and_set_after_init },
+    { "sleep_timer_reads_and_clears", test_sleep_timer_reads_and_clears }
 };
 
 int main(void)
