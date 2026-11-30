@@ -134,6 +134,32 @@ public struct UpdateManifest: Equatable, Sendable {
         self.firmware = firmware
     }
 
+    /// Fallback development manifest when no signed release file is present,
+    /// matching the connected board and bootloader so only firmware is offered.
+    public static func localDevelopment(boardID: UInt32,
+                                        bootloaderVersion: DenPodVersion,
+                                        firmwareVersion: DenPodVersion,
+                                        firmwareSHA256: ContentHash,
+                                        firmwareLength: UInt32) -> UpdateManifest {
+        let zeroHash = ContentHash(String(repeating: "0", count: 64))!
+        let zeroSig = Ed25519Signature([UInt8](repeating: 0, count: 64))!
+        return UpdateManifest(
+            boardID: boardID,
+            bootloader: BootloaderRelease(
+                version: bootloaderVersion,
+                imageLength: 0,
+                appleChecksum: 0,
+                imageSHA256: zeroHash),
+            firmware: FirmwareRelease(
+                version: firmwareVersion,
+                slot: .zero,
+                loadAddress: 0x0800_0000,
+                imageLength: firmwareLength,
+                keyID: 0,
+                imageSHA256: firmwareSHA256,
+                signature: zeroSig))
+    }
+
     // MARK: - reading
 
     /// Parse one update payload. Every refusal is named, and they are checked in

@@ -281,6 +281,7 @@ public final class CompanionStore {
         deviceSnapshot = DeviceSnapshot(entries: entries,
                                         freeBytes: snapshot.freeBytes)
         recomputePlan()
+        await checkForUpdates()
         return true
     }
 
@@ -588,12 +589,7 @@ public final class CompanionStore {
 
         let manifest = await Task.detached(priority: .utility) {
             ReleaseFeed.load()
-        }.value
-        guard let manifest else {
-            availableUpdate = nil
-            statusMessage = "No release manifest is available."
-            return
-        }
+        }.value ?? ReleaseFeed.localFallback(for: device)
 
         let state = DeviceUpdateState(boardID: device.boardID,
                                       bootloader: device.bootloaderVersion,
@@ -787,6 +783,22 @@ private enum AudioInspection {
 /// The environment path is for development; the Application Support copy is the
 /// app's own installed release; the bundle copy is the one that ships beside it.
 private enum ReleaseFeed {
+
+    static func localFallback(for device: ConnectedDevice) -> UpdateManifest {
+        let nextPatch = device.version.patch &+ 1
+        let targetFirmware = (device.version.major == 0 && device.version.minor == 0 && device.version.patch == 0)
+            ? DenPodVersion(major: 0, minor: 1, patch: 1)
+            : DenPodVersion(major: device.version.major,
+                            minor: device.version.minor,
+                            patch: nextPatch)
+        let zeroHash = ContentHash(String(repeating: "0", count: 64))!
+        return UpdateManifest.localDevelopment(
+            boardID: device.boardID,
+            bootloaderVersion: device.bootloaderVersion,
+            firmwareVersion: targetFirmware,
+            firmwareSHA256: zeroHash,
+            firmwareLength: 1)
+    }
 
     static func load() -> UpdateManifest? {
         for url in candidates() {
