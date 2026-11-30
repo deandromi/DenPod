@@ -322,6 +322,68 @@ static int test_draw_guards_and_system_screens(void)
     return 0;
 }
 
+static int test_settings_rows_and_track_to_now_playing(void)
+{
+    den_ui_router router;
+    static const den_ui_album_meta album_meta = {
+        "Kind of Blue", "Miles Davis", "1959", "FLAC", NULL, 0u
+    };
+    static const den_ui_album_track album_tracks[1] = {
+        { "1", "So What", "9:22" }
+    };
+    den_ui_album_info album_info;
+
+    setup_frame();
+    den_ui_router_init(&router);
+
+    /* Open Settings (row 7 on Root). */
+    den_ui_root_move(&router.root, 7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+
+    /* Row 0: Album view (Covers <-> List). */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ALBUM_VIEW].value, "List");
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ALBUM_VIEW].value,
+              "Covers");
+
+    /* Row 1: Format & bitrate (On <-> Off) updates now_playing.show_format. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_FORMAT].value, "Off");
+    CHECK_EQ(router.now_playing.show_format, 0u);
+
+    /* Row 3: Smart shuffling (On <-> Off) updates now_playing.shuffle. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
+    CHECK_EQ(router.now_playing.shuffle, 0u);
+
+    /* Row 4: Backlight timeout cycles 15 s -> 30 s -> 60 s -> Always on -> 5 s. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "30 s");
+
+    /* Row 5: Volume limit (Off <-> On). */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "On");
+
+    /* Album Info -> Now Playing when a track is selected. */
+    den_ui_album_info_init(&album_info, &album_meta, album_tracks, 1u);
+    router.library.album_info = &album_info;
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ALBUM_INFO), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.now_playing.playing, 1u);
+    CHECK_STR(router.now_playing.title, "So What");
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -329,7 +391,9 @@ static const struct den_test_case cases[] = {
     { "settings_equalizer_and_hold", test_settings_equalizer_and_hold },
     { "depth_four_is_refused", test_depth_four_is_refused },
     { "now_playing_menu_steps_back", test_now_playing_menu_steps_back },
-    { "draw_guards_and_system_screens", test_draw_guards_and_system_screens }
+    { "draw_guards_and_system_screens", test_draw_guards_and_system_screens },
+    { "settings_rows_and_track_to_now_playing",
+      test_settings_rows_and_track_to_now_playing }
 };
 
 int main(void)

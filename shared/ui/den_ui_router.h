@@ -68,7 +68,13 @@
 /* §4.7's seven rows and §5.6's accent as the eighth. The router is the table's
  * owner, because the accent's live value is what the row shows. */
 #define DEN_UI_ROUTER_ROWS 8u
+#define DEN_UI_ROUTER_ROW_ALBUM_VIEW 0u
+#define DEN_UI_ROUTER_ROW_FORMAT 1u
 #define DEN_UI_ROUTER_ROW_EQUALIZER 2u
+#define DEN_UI_ROUTER_ROW_SHUFFLE 3u
+#define DEN_UI_ROUTER_ROW_BACKLIGHT 4u
+#define DEN_UI_ROUTER_ROW_VOLUME_LIMIT 5u
+#define DEN_UI_ROUTER_ROW_ABOUT 6u
 #define DEN_UI_ROUTER_ROW_ACCENT 7u
 
 /* Every screen §4.3 names. The order is the table's order, and the value is

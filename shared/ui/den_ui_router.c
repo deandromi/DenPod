@@ -227,6 +227,102 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
     }
 }
 
+static uint8_t den_ui_router_str_eq(const char *a, const char *b)
+{
+    if ((a == NULL) || (b == NULL))
+    {
+        return 0u;
+    }
+    while ((*a != '\0') && (*b != '\0'))
+    {
+        if (*a != *b)
+        {
+            return 0u;
+        }
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1u : 0u;
+}
+
+static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
+{
+    static const char *const timeouts[5] = {
+        "5 s", "15 s", "30 s", "60 s", "Always on"
+    };
+    uint32_t i;
+
+    switch (index)
+    {
+    case DEN_UI_ROUTER_ROW_ALBUM_VIEW:
+        router->setting_rows[index].value =
+            (den_ui_router_str_eq(router->setting_rows[index].value, "Covers") != 0u)
+                ? "List"
+                : "Covers";
+        break;
+    case DEN_UI_ROUTER_ROW_FORMAT:
+        if (den_ui_router_str_eq(router->setting_rows[index].value, "On") != 0u)
+        {
+            router->setting_rows[index].value = "Off";
+            router->now_playing.show_format = 0u;
+        }
+        else
+        {
+            router->setting_rows[index].value = "On";
+            router->now_playing.show_format = 1u;
+        }
+        break;
+    case DEN_UI_ROUTER_ROW_EQUALIZER:
+        (void)den_ui_router_push(router, DEN_UI_SCREEN_EQUALIZER);
+        break;
+    case DEN_UI_ROUTER_ROW_SHUFFLE:
+        if (den_ui_router_str_eq(router->setting_rows[index].value, "On") != 0u)
+        {
+            router->setting_rows[index].value = "Off";
+            router->now_playing.shuffle = 0u;
+        }
+        else
+        {
+            router->setting_rows[index].value = "On";
+            router->now_playing.shuffle = 1u;
+        }
+        break;
+    case DEN_UI_ROUTER_ROW_BACKLIGHT:
+        for (i = 0u; i < 5u; i++)
+        {
+            if (den_ui_router_str_eq(router->setting_rows[index].value,
+                                     timeouts[i]) != 0u)
+            {
+                uint32_t next_i = (i + 1u >= 5u) ? 0u : (i + 1u);
+                router->setting_rows[index].value = timeouts[next_i];
+                return;
+            }
+        }
+        router->setting_rows[index].value = timeouts[1];
+        break;
+    case DEN_UI_ROUTER_ROW_VOLUME_LIMIT:
+        router->setting_rows[index].value =
+            (den_ui_router_str_eq(router->setting_rows[index].value, "Off") != 0u)
+                ? "On"
+                : "Off";
+        break;
+    case DEN_UI_ROUTER_ROW_ACCENT:
+    {
+        /* §5.6's five accents, one press each, wrapping. The row's value
+         * and the palette follow in set_accent, so the next frame is the
+         * next colour and nothing else has to be repainted by hand. */
+        den_ui_accent next = router->accent;
+
+        den_ui_settings_cycle_accent(&next, 1);
+        (void)den_ui_router_set_accent(router, next);
+        break;
+    }
+    case DEN_UI_ROUTER_ROW_ABOUT:
+    default:
+        break;
+    }
+}
+
 static void den_ui_router_center(den_ui_router *router)
 {
     switch (router->active)
@@ -256,20 +352,7 @@ static void den_ui_router_center(den_ui_router *router)
         {
             break;
         }
-        if (index == DEN_UI_ROUTER_ROW_ACCENT)
-        {
-            /* §5.6's five accents, one press each, wrapping. The row's value
-             * and the palette follow in set_accent, so the next frame is the
-             * next colour and nothing else has to be repainted by hand. */
-            den_ui_accent next = router->accent;
-
-            den_ui_settings_cycle_accent(&next, 1);
-            (void)den_ui_router_set_accent(router, next);
-        }
-        else if (index == DEN_UI_ROUTER_ROW_EQUALIZER)
-        {
-            (void)den_ui_router_push(router, DEN_UI_SCREEN_EQUALIZER);
-        }
+        den_ui_router_toggle_setting(router, index);
         break;
     }
     case DEN_UI_SCREEN_EQUALIZER:
@@ -296,9 +379,74 @@ static void den_ui_router_center(den_ui_router *router)
         break;
     }
     case DEN_UI_SCREEN_ALBUM_INFO:
+    {
+        uint32_t idx = 0u;
+        const den_ui_album_info *info = router->library.album_info;
+
+        if ((info != NULL) && (den_ui_album_info_press_center(info, &idx) != 0u))
+        {
+            router->now_playing.title = info->tracks[idx].title;
+            router->now_playing.artist = info->meta.artist;
+            router->now_playing.album = info->meta.title;
+            router->now_playing.duration = info->tracks[idx].duration;
+            router->now_playing.cover_kind = info->meta.cover_kind;
+            router->now_playing.cover_112 = NULL;
+            router->now_playing.playing = 1u;
+            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
+        }
+        break;
+    }
     case DEN_UI_SCREEN_PLAYLIST_DETAIL:
+    {
+        uint32_t idx = 0u;
+        const den_ui_playlist_detail *pl = router->library.playlist_detail;
+
+        if ((pl != NULL) && (den_ui_playlist_detail_press_center(pl, &idx) != 0u))
+        {
+            router->now_playing.title = pl->tracks[idx].title;
+            router->now_playing.artist = pl->meta.title;
+            router->now_playing.album = pl->tracks[idx].meta;
+            router->now_playing.cover_kind = pl->meta.mosaic_kinds[0];
+            router->now_playing.cover_112 = NULL;
+            router->now_playing.playing = 1u;
+            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
+        }
+        break;
+    }
     case DEN_UI_SCREEN_PODCAST_DETAIL:
+    {
+        uint32_t idx = 0u;
+        const den_ui_podcast_detail *pod = router->library.podcast_detail;
+
+        if ((pod != NULL) && (den_ui_podcast_detail_press_center(pod, &idx) != 0u))
+        {
+            router->now_playing.title = pod->episodes[idx].title;
+            router->now_playing.artist = pod->meta.title;
+            router->now_playing.album = pod->episodes[idx].meta;
+            router->now_playing.cover_kind = pod->meta.cover_kind;
+            router->now_playing.cover_112 = NULL;
+            router->now_playing.playing = 1u;
+            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
+        }
+        break;
+    }
     case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
+    {
+        uint32_t idx = 0u;
+        const den_ui_audiobook_detail *ab = router->library.audiobook_detail;
+
+        if ((ab != NULL) && (den_ui_audiobook_detail_press_center(ab, &idx) != 0u))
+        {
+            router->now_playing.title = ab->chapters[idx].title;
+            router->now_playing.artist = ab->meta.author;
+            router->now_playing.album = ab->meta.title;
+            router->now_playing.cover_kind = ab->meta.cover_kind;
+            router->now_playing.cover_112 = NULL;
+            router->now_playing.playing = 1u;
+            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
+        }
+        break;
+    }
     case DEN_UI_SCREEN_CHARGING:
     case DEN_UI_SCREEN_SYNC:
     case DEN_UI_SCREEN_ERROR:
