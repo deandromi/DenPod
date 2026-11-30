@@ -36,9 +36,11 @@
 #include "den_gaps.h"
 #include "den_input.h"
 #include "den_pattern.h"
+#include "den_prefs.h"
 #include "den_test.h"
 #include "den_ui_router.h"
 #include "den_wheel.h"
+#include "state_media.h"
 
 /* A level the suite can tell apart from its neighbours. Not a product setting:
  * §5.5 owns brightness, and this number exists only here. */
@@ -674,6 +676,149 @@ static int case_accent_row_cycles_to_blue(void)
     return 0;
 }
 
+/* §4.7 row 5: the light goes out after the timeout, and the next contact
+ * brings it back without moving anything (§3.6: "wake without moving"). */
+static int case_backlight_timeout_and_wake(void)
+{
+    uint32_t timeout_ms;
+    uint8_t before;
+
+    CHECK_EQ(boot_the_app(), 0);
+    timeout_ms = den_ui_router_backlight_timeout_ms(&app.ui_router);
+    CHECK_EQ(timeout_ms, DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS);
+    CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(fp_get()->light_on, 1u);
+
+    den_fake_time_advance((timeout_ms * 1000u) + 1u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.light_off, 1u);
+    CHECK_EQ(fp_get()->light_on, 0u);
+
+    /* A press wakes the screen and is consumed: no screen moved. */
+    before = app.ui_router.root.selected;
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 1);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());          /* the debounce window opens */
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());          /* the edge: wake, not a press */
+    CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(app.ui_router.root.selected, before);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 0);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+
+    /* "Always on" is 0, and it means no timeout at all. */
+    app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "Always on";
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&app.ui_router), 0u);
+    den_fake_time_advance(120000000u); /* two minutes */
+    CHECK(pass_ok());
+    CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    return 0;
+}
+
+/* §4.1's sleep timer: a timed mode arms one deadline, the deadline fires once,
+ * and the timer is cleared by the same act. */
+static int case_sleep_timer_fires(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+
+    /* The Root's inline row writes this field; the case is about the timer, so
+     * it writes the field the row writes. */
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
+    CHECK(pass_ok());
+    CHECK(app.sleep_deadline_us != 0u);
+
+    den_fake_time_advance(15u * 60u * 1000000u);
+    CHECK(pass_ok());
+
+    CHECK_EQ(app.sleep_expired, 1u);
+    CHECK_EQ(app.light_off, 1u);
+    CHECK_EQ(fp_get()->light_on, 0u);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.sleep_deadline_us, 0u);
+
+    /* One fire, not one per pass: main.c consumes the flag (the test does the
+     * same here) and the cleared timer does not set it again. */
+    app.sleep_expired = 0u;
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    return 0;
+}
+
+/* Off and End of album both carry no minutes; changing to either cancels an
+ * armed deadline rather than letting the old one fire. */
+static int case_sleep_timer_cancels(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_30M;
+    CHECK(pass_ok());
+    CHECK(app.sleep_deadline_us != 0u);
+
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_ALBUM;
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_deadline_us, 0u);
+
+    den_fake_time_advance(30u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    return 0;
+}
+
+/* §5.6's accent is a setting: the program restores it at boot and appends it
+ * when it changes, through §9.5's log and no second format (§3.1.2). */
+static int case_accent_persists(void)
+{
+    static den_prefs store;
+    static den_prefs store_again;
+    struct den_state_media handle = tsm_handle();
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_TERRACOTTA);
+
+    /* The Settings press path is proved above; this writes the router directly
+     * so the case is about the store, and the next pass persists it. */
+    CHECK_EQ(den_ui_router_set_accent(&app.ui_router, DEN_UI_ACCENT_BLUE),
+             DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.accent_saved, DEN_UI_ACCENT_BLUE);
+    CHECK(store.writes >= 1u);
+    CHECK_EQ(app.prefs_faults, 0u);
+
+    /* A reboot is a second handle on the same partition. */
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store_again), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_BLUE);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ACCENT].value,
+              "Blue");
+    return 0;
+}
+
 /* Menu pops one level; Menu held clears the stack back to Root (§4.6). */
 static int case_menu_hold_returns_to_root(void)
 {
@@ -811,6 +956,10 @@ static const struct den_test_case cases[] = {
     {"the boot lands in the Root screen", case_boot_lands_in_root},
     {"a turn and Centre open Settings", case_wheel_and_centre_open_settings},
     {"the accent row cycles to Blue", case_accent_row_cycles_to_blue},
+    {"the backlight times out and wakes", case_backlight_timeout_and_wake},
+    {"the sleep timer fires once", case_sleep_timer_fires},
+    {"the sleep timer cancels", case_sleep_timer_cancels},
+    {"the accent persists across a boot", case_accent_persists},
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},
     {"the display flushes the new pixels", case_display_flushes_the_updated_pixels},
     {"all root library screens open and draw", case_all_root_screens_open_and_draw},

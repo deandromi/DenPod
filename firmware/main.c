@@ -101,6 +101,15 @@ void den_main(void)
         den_power_reset();
     }
 
+    /* §9.5's state partition, which is where §5.6's accent is remembered. It is
+     * deliberately unbound: this image composes no partition-map reader yet
+     * (den_gaps.c's "state partition opened" is still a gap), so there is no
+     * base and length to hand den_prefs. A guessed offset is how a state log
+     * lands on the music volume (§9.4), so the setting lives for the session
+     * and §5.6's default boots. den_app_set_prefs accepts NULL for exactly
+     * this build. */
+    (void)den_app_set_prefs(&s_app, NULL);
+
     /* §12.11's loop: one pass per poll, no sleep, no timer interrupt, and the
      * watchdog inside den_sched measuring each participant against the slice it
      * declared. The only error this loop can see is DEN_ERR_TIMEOUT, and only
@@ -120,6 +129,15 @@ void den_main(void)
         for (;;) {
             if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
                 den_power_reset();
+            }
+            /* §4.1's sleep timer fired: den_app has already cleared it, dropped
+             * the light and marked the flag. This tree has no power-off —
+             * den_power.h offers reset and nothing else, and writing a guessed
+             * PCF5063x register is how a rail is lost — so the request is
+             * consumed here and the dark panel is the sleep. A touch wakes it
+             * through den_app's input participant. */
+            if (s_app.sleep_expired != 0u) {
+                s_app.sleep_expired = 0u;
             }
             den_usb_bridge_poll(&s_usb);
             if ((s_usb.active != 0u) && (was_usb_active == 0u)) {

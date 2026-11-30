@@ -26,9 +26,11 @@
  *    sampled every DEN_USB_BRIDGE_VBUS_MS and not on every pass of §12.11's
  *    loop.
  *  - `den_msc`'s disk callbacks are synchronous per 4 KiB block and the
- *    connect path runs power-up and IDENTIFY once; every one of those is
- *    bounded by DEN_ATA_ANSWER_MS (§10.9). The loop yields between blocks
- *    (§12.12) and this file never waits on the host.
+ *    connect path runs power-up and IDENTIFY once; the steady-state callbacks
+ *    are bounded by DEN_ATA_ANSWER_MS (§10.9) and the one-time connect by
+ *    DEN_USB_BRIDGE_CONNECT_MS, because a spun-down 6G takes longer than two
+ *    seconds to answer IDENTIFY. The loop yields between blocks (§12.12) and
+ *    this file never waits on the host.
  *
  * `should_reset` is the program's answer and latches: after an eject, or after
  * a cable left with bytes written, the volume is not in a state the next boot
@@ -59,6 +61,15 @@
 /* A refused connect (no drive, a PHY that will not reset) is retried at human
  * speed, not at loop speed. */
 #define DEN_USB_BRIDGE_RETRY_MS 1000u
+
+/* How long the drive gets to answer the connect path, and why it is not
+ * DEN_ATA_ANSWER_MS (§10.9's 2 s): a 6G HDD that has been idle spins down, and
+ * spin-up plus IDENTIFY takes longer than two seconds — Rockbox gives the same
+ * operation ten. The steady-state loop keeps §10.9's limit, so a read or a
+ * write is still refused at two seconds; only the one-time connect gets the
+ * longer budget. Without it the bridge power-cycled AUTOLDO every retry and
+ * never reached den_usb_init after the device had been idle. */
+#define DEN_USB_BRIDGE_CONNECT_MS 10000u
 
 /*
  * Every call this file makes to the controller. The device build binds
@@ -119,9 +130,11 @@ typedef struct den_usb_bridge
 
     uint32_t last_vbus_ms;
     uint32_t next_try_ms;
+    den_err last_err;     /* the last connect outcome; DEN_OK after a connect */
 
     uint8_t vbus;         /* the last sample the PMU answered */
     uint8_t vbus_seen;    /* one sample has been taken */
+    uint8_t rail_on;      /* the ATA rail is powered and must be removed */
     uint8_t active;       /* the LUN is up and the loop drives the MSC */
     uint8_t usb_ready;    /* den_usb_init succeeded and stop is owed */
     uint8_t unsupported;  /* the OTG core is not there: no retry, ever */
@@ -154,6 +167,12 @@ den_err den_usb_bridge_init(den_usb_bridge *bridge, den_pmu *pmu,
  * It never waits on the host and never calls den_usb_poll from a callback. A
  * missing core (QEMU's S5L8702 model reads GHWCFG2 as zero) is remembered:
  * such a board is not asked again on every pass.
+ *
+ * A refused connect while the cable is attached keeps the ATA rail powered and
+ * retries at DEN_USB_BRIDGE_RETRY_MS; only a cable that has left (or a core
+ * that is not there) removes the rail. Cutting AUTOLDO between retries restarts
+ * the drive's spin-up and was the livelock that kept the bridge from ever
+ * reaching den_usb_init. The last outcome is in `last_err`.
  */
 void den_usb_bridge_poll(den_usb_bridge *bridge);
 

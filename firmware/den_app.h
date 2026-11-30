@@ -23,9 +23,12 @@
  * is evaluated here (§6.2), and the accent is the router's setting (§5.6).
  *
  * What it deliberately does not do: it does not touch a register (that is the
- * HAL, §12.3), it does not allocate (one instance is a static, §12.10), and it
- * does not decide when to sleep — there is no idle path to decide with, and
- * §10.6's third budget needs a device.
+ * HAL, §12.3) and it does not allocate (one instance is a static, §12.10). The
+ * two timers it does own are §4.7's backlight timeout and §4.1's sleep timer:
+ * both are the router's settings read back through its getters, and both act
+ * only by calling the light's own module. The sleep timer reports its expiry in
+ * `sleep_expired`; turning the device off is the program's (main.c), because
+ * the PMU's power-off is not a screen's act.
  *
  * **The include order below is a reading order, not a compile requirement.**
  * §12.15's one error vocabulary is shared/core/den_err.h, and every header
@@ -167,13 +170,21 @@ struct den_app
     den_ui_podcast_detail podcast_detail;
     den_ui_audiobook_detail audiobook_detail;
     den_input            input;      /* the wheel's one poller (§1.2) */
+    struct den_prefs    *prefs;      /* §9.5's state partition, or NULL */
     const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
     den_backlight       *light;          /* may be NULL: a build with no PMU */
     den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
+    den_time_t           last_activity_us; /* the light's idle timer (§4.7 row 5) */
+    den_time_t           sleep_deadline_us; /* §4.1's sleep timer, 0 when none */
     uint32_t             display_faults; /* begin/step failures; the suite reads it */
+    uint32_t             prefs_faults;   /* accent writes the log refused */
     uint8_t              ui_dirty;       /* a screen was drawn, not yet pushed */
     uint8_t              booted;      /* §10.8's order finished */
     uint8_t              menu_hold_fired; /* this press has already held (§4.6) */
+    uint8_t              light_off;   /* the backlight timeout put the light out */
+    uint8_t              sleep_expired; /* §4.1's timer fired; main.c acts on it */
+    uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
+    uint8_t              accent_saved; /* the accent last loaded or persisted */
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 
@@ -217,5 +228,13 @@ den_err den_app_poll(den_app *app);
 /* Switch the active screen from outside the input participant (e.g. USB Sync)
  * and mark the framebuffer dirty for the display participant. */
 den_err den_app_show_screen(den_app *app, den_ui_screen screen);
+
+/* Bind §9.5's state partition, or unbind it with NULL. A bound store is read
+ * once at boot (or immediately when this is called after the boot) to restore
+ * §5.6's accent, and written whenever the accent changes. A NULL store — the
+ * device today, because no partition-map reader is composed (den_gaps.c) — is
+ * not an error: the accent lives for the session and the default boots.
+ * DEN_ERR_ARGUMENT only for a NULL app. */
+den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs);
 
 #endif /* DEN_APP_H_INCLUDED */

@@ -397,6 +397,28 @@ static void bridge_rail_off(den_usb_bridge *b)
         b->usb_ready = 0u;
     }
     (void)den_board_6g_ata_power(b->pmu, 0u);
+    b->rail_on = 0u;
+}
+
+/* A connect that did not finish. The limit goes back to §10.9's answer budget
+ * before returning, so the steady-state MSC callbacks keep their two seconds.
+ *
+ * The rail is the point of this function. A spun-down 6G can take longer than
+ * one retry to answer IDENTIFY, and cutting AUTOLDO restarts that wait from
+ * zero: the old path power-cycled the drive every 1 s and never connected.
+ * While the cable is attached the drive stays powered across retries. Only a
+ * cable that has left, or a core that will never be there, removes the rail. */
+static den_err bridge_fail(den_usb_bridge *b, den_err err)
+{
+    b->last_err = err;
+    b->ata.limit_ms = DEN_ATA_ANSWER_MS;
+    if (b->usb_ready != 0u) {
+        (void)b->ops.stop(&b->usb);
+        b->usb_ready = 0u;
+    }
+    if ((b->vbus == 0u) || (err == DEN_ERR_UNSUPPORTED) || (b->unsupported != 0u))
+        bridge_rail_off(b);
+    return err;
 }
 
 /* The shroud: Apple's Disk Mode hides the firmware area, so LBA 0 of the LUN is
@@ -427,29 +449,33 @@ static den_err bridge_start(den_usb_bridge *b)
 
     err = den_board_6g_ata_power(b->pmu, 1u);
     if (err != DEN_OK)
-        return err;
+        return bridge_fail(b, err);
+    b->rail_on = 1u;
+
+    /* The one-time connect gets the drive's spin-up budget, not §10.9's answer
+     * budget. It is restored by bridge_fail or at the end of a successful
+     * start, so no MSC callback inherits it. */
+    b->ata.limit_ms = DEN_USB_BRIDGE_CONNECT_MS;
 
     err = den_ata_6g_power_up(&b->ata_dev, b->clock_ms, b->clock_ctx);
-    if (err != DEN_OK) {
-        bridge_rail_off(b);
-        return err;
-    }
+    if (err != DEN_OK)
+        return bridge_fail(b, err);
 
     status = den_ata_identify(&b->ata, &b->ident);
-    if (b->ata_dev.port_timeout != 0u) {
-        bridge_rail_off(b);
-        return DEN_ERR_TIMEOUT;
-    }
-    if (status != DEN_ATA_OK) {
-        bridge_rail_off(b);
-        return bridge_ata_error(status);
-    }
+    if (b->ata_dev.port_timeout != 0u)
+        return bridge_fail(b, DEN_ERR_TIMEOUT);
+    if (status != DEN_ATA_OK)
+        return bridge_fail(b, bridge_ata_error(status));
 
+    /* The shroud probe reads the MBR through den_ata_read, so it is part of
+     * the same one-time connect and runs under the same budget. */
     base = bridge_shrouded_base(b);
     /* A shroud that does not fit the drive it was read from is not a window:
      * expose the whole disk rather than a negative length. */
     if (base >= b->ident.sectors)
         base = 0u;
+
+    b->ata.limit_ms = DEN_ATA_ANSWER_MS;
 
     disk.sector_count_512 = b->ident.sectors - base;
     disk.base_sector_512 = base;
@@ -471,10 +497,8 @@ static den_err bridge_start(den_usb_bridge *b)
     transport.bulk_stall = bridge_bulk_stall;
 
     err = den_msc_init(&b->msc, &transport, &disk);
-    if (err != DEN_OK) {
-        bridge_rail_off(b);
-        return err;
-    }
+    if (err != DEN_OK)
+        return bridge_fail(b, err);
     /* The controller's packets are 64 bytes; the descriptor must say so. */
     den_msc_set_speed(&b->msc, false);
 
@@ -486,10 +510,10 @@ static den_err bridge_start(den_usb_bridge *b)
          * a second forever. */
         if (err == DEN_ERR_UNSUPPORTED)
             b->unsupported = 1u;
-        bridge_rail_off(b);
-        return err;
+        return bridge_fail(b, err);
     }
 
+    b->last_err = DEN_OK;
     b->usb_ready = 1u;
     b->active = 1u;
     b->ejected = 0u;
@@ -591,7 +615,16 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
     bridge_sample_vbus(b, now);
 
     if (b->active == 0u) {
-        if ((b->vbus == 0u) || (b->unsupported != 0u))
+        if (b->vbus == 0u) {
+            /* A failed connect keeps the rail up while the cable is attached;
+             * the pass that first sees the cable gone is the one that removes
+             * it. bridge_rail_off is idempotent, so the common unplugged case
+             * costs one branch and no I2C write. */
+            if (b->rail_on != 0u)
+                bridge_rail_off(b);
+            return;
+        }
+        if (b->unsupported != 0u)
             return;
         if (!bridge_deadline_reached(now, b->next_try_ms))
             return;

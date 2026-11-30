@@ -73,9 +73,15 @@ struct fake_drive
 
     uint8_t status;
     uint8_t mbr_present;
+
+    /* A spun-down 6G is BSY until it is ready; the model reports that as a
+     * millisecond on the suite's clock, so the connect budget can be shown
+     * doing its job (and the 2 s answer budget shown not to). */
+    uint32_t spin_up_until;
 };
 
 static struct fake_drive drive;
+static uint32_t now_ms;
 
 static void drive_put_word(uint8_t *data, uint32_t index, uint16_t value)
 {
@@ -217,6 +223,9 @@ static uint8_t drive_in8(void *context, enum den_ata_reg reg)
 
     if (reg == DEN_ATA_REG_DATA)
         return drive_data_in(d);
+    if (((reg == DEN_ATA_REG_STATUS) || (reg == DEN_ATA_REG_ALT_STATUS))
+        && (now_ms < d->spin_up_until))
+        return FD_BSY;
     if ((reg == DEN_ATA_REG_STATUS) || (reg == DEN_ATA_REG_ALT_STATUS))
         return d->status;
     if (reg < DEN_ATA_REG_LAST)
@@ -501,7 +510,6 @@ static void cable_bus_reset(void)
 
 static den_usb_bridge bridge;
 static den_pmu pmu;
-static uint32_t now_ms;
 static uint32_t next_tag = 0x11223344u;
 static uint32_t last_tag;
 
@@ -888,6 +896,57 @@ static int case_vbus_read_is_throttled(void)
     return 0;
 }
 
+/* Bug #1: after the device has been idle the 6G spins down, and spin-up plus
+ * IDENTIFY takes longer than §10.9's two-second answer budget. Five seconds is
+ * outside 2 s and inside DEN_USB_BRIDGE_CONNECT_MS, so the connect succeeding
+ * here is the budget doing its job. */
+static int case_slow_spin_up_connects(void)
+{
+    if (fresh() != 0)
+        return 1;
+    drive.spin_up_until = now_ms + 5000u;
+
+    cable_plug();
+    den_usb_bridge_poll(&bridge);
+
+    CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.last_err, DEN_OK);
+    CHECK_EQ(ata_model.powered, 1u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 1u);
+    /* The steady-state budget is back: the MSC callbacks keep §10.9's 2 s. */
+    CHECK_EQ(bridge.ata.limit_ms, DEN_ATA_ANSWER_MS);
+    return 0;
+}
+
+/* A connect that fails while the cable is attached must not cut AUTOLDO: the
+ * cut restarts the spin-up and is the livelock the fix removes. The cable
+ * leaving is what removes the rail. */
+static int case_failed_connect_keeps_the_rail(void)
+{
+    uint32_t writes;
+
+    if (fresh() != 0)
+        return 1;
+    drive.spin_up_until = 0xFFFFFFFFu; /* never ready */
+
+    cable_plug();
+    den_usb_bridge_poll(&bridge);
+
+    CHECK_EQ(bridge.active, 0u);
+    CHECK_EQ(bridge.last_err, DEN_ERR_TIMEOUT);
+    CHECK_EQ(bridge.rail_on, 1u);
+    CHECK_EQ(ata_model.powered, 1u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 1u);
+
+    cable_unplug();
+    writes = fp_i2c_get()->register_writes;
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.rail_on, 0u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
+    CHECK(fp_i2c_get()->register_writes > writes);
+    return 0;
+}
+
 static int case_missing_core_is_not_retried(void)
 {
     if (fresh() != 0)
@@ -920,6 +979,8 @@ int main(void)
         { "vbus drop without a write", case_vbus_drop_without_write_does_not_reset },
         { "vbus drop after a write", case_vbus_drop_after_write_restarts },
         { "vbus is read every 20 ms", case_vbus_read_is_throttled },
+        { "a slow spin-up still connects", case_slow_spin_up_connects },
+        { "a failed connect keeps the rail", case_failed_connect_keeps_the_rail },
         { "missing core is not retried", case_missing_core_is_not_retried }
     };
 

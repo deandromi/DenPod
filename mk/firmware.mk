@@ -53,10 +53,10 @@ FW_BUILD := build/firmware
 # tests/host/fake/ are named one by one for a second reason — this list is the
 # firmware's dependency on other lanes, and it should be readable as one.
 FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c \
-                 $(FW_DIR)/den_usb_bridge.c
+                 $(FW_DIR)/den_prefs.c $(FW_DIR)/den_usb_bridge.c
 FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
-FW_UNITS      := main den_app den_gaps den_usb_bridge
+FW_UNITS      := main den_app den_gaps den_prefs den_usb_bridge
 
 # The USB mass-storage bridge's dependencies, named as this lane's dependency
 # list and readable as one (§3.1): the OTG controller and the 6G ATA block are
@@ -66,7 +66,10 @@ FW_UNITS      := main den_app den_gaps den_usb_bridge
 FW_STORAGE_SRC := shared/hal/den_usb.c shared/hal/den_ata_6g.c \
                   shared/services/storage/den_ata.c \
                   shared/services/storage/den_block.c \
-                  shared/services/storage/den_msc.c
+                  shared/services/storage/den_disk.c \
+                  shared/services/storage/den_msc.c \
+                  shared/services/state/den_crc32c.c \
+                  shared/services/state/den_state_log.c
 
 # The UI lane's modules, named here because this fragment must stand alone: the
 # root Makefile includes mk/*.mk in sorted order, so mk/ui.mk is read *after*
@@ -119,7 +122,8 @@ $(FW_ATLAS_GUARD):
 
 
 
-FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_usb_bridge.c
+FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_prefs.c \
+                $(FW_TESTS)/test_usb_bridge.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
 # The clock case runs in its own binary. It links den_timer.c and the timer's
@@ -164,7 +168,8 @@ FW_SUITE_SRC := $(FW_SRC) $(FW_CORE_SRC) $(FW_HAL_SRC) $(FW_BOARD_SRC) \
 FW_SUITE_HEADS := $(wildcard shared/core/*.h shared/hal/*.h \
                              shared/board/6g/*.h shared/services/display/*.h \
                              shared/services/input/*.h \
-                             shared/services/storage/*.h shared/ui/*.h)
+                             shared/services/storage/*.h \
+                             shared/services/state/*.h shared/ui/*.h)
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += firmware-all
@@ -192,7 +197,8 @@ FW_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
 FW_HOST_INCLUDES := -Itests/host -Itests/host/fake -I$(FW_DIR) \
                     -Ishared/core -Ishared/hal -Ishared/board/6g \
                     -Ishared/services/display -Ishared/services/input \
-                    -Ishared/services/storage -Ishared/ui
+                    -Ishared/services/storage -Ishared/services/state \
+                    -Ishared/ui
 
 firmware-test: $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN)
 	@set -e; for binary in $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN); do ./$$binary; done
@@ -236,7 +242,7 @@ FW_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     -I$(FW_DIR) -Ishared/core -Ishared/hal \
                     -Ishared/board/6g -Ishared/services/display \
                     -Ishared/services/input -Ishared/services/storage \
-                    -Ishared/ui
+                    -Ishared/services/state -Ishared/ui
 
 FW_OBJS := $(patsubst %,$(FW_BUILD)/obj/%.o,$(FW_UNITS))
 

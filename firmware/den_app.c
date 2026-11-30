@@ -17,6 +17,19 @@
 
 #include <stddef.h>
 
+#include "den_prefs.h"
+
+/* One millisecond in den_time_t's microseconds. The timer header owns
+ * DEN_US_PER_MS and is main.c's to include (the lane's check keeps the clock
+ * adoption in one file); this is the same unit, local to the file that
+ * multiplies with it. */
+#define APP_US_PER_MS 1000u
+
+/* §4.1's timed sleep options, in the unit den_time_t counts. Both fit in 32
+ * bits (30 min is 1.8e9 µs) and in den_time.h's 35-minute wrap window, so the
+ * deadline is a plain den_time_t and no 64-bit arithmetic is involved. */
+#define APP_US_PER_MINUTE 60000000u
+
 /* The wheel a build with no board reader gets. §12.3 forbids an address in this
  * file, so the raw word arrives through den_wheel_read_fn; a build whose board
  * has no wheel reader yet answers "nothing closed, nothing turning" rather than
@@ -24,6 +37,132 @@
 static uint32_t app_wheel_idle(void)
 {
     return 0u;
+}
+
+/* Restore §5.6's accent from §9.5's log, when one is bound. The router's
+ * set_accent is the only writer of the palette and the Settings row, so a saved
+ * value goes through the same door a button press does. A store that answers
+ * "nothing" or a value outside the table leaves §5.6's terracotta default. */
+static void app_load_accent(den_app *app)
+{
+    uint8_t saved = 0u;
+
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_load_accent(app->prefs, &saved) != DEN_OK)
+    {
+        return;
+    }
+    if ((uint32_t)saved >= (uint32_t)DEN_UI_ACCENT_COUNT)
+    {
+        return;
+    }
+    if (den_ui_router_set_accent(&app->ui_router, (den_ui_accent)saved) == DEN_OK)
+    {
+        app->accent_saved = saved;
+    }
+}
+
+/* The accent changed: append it. The comparison is against the value last
+ * loaded or written, so an unchanged accent costs one byte compare per pass and
+ * the log is only touched by a person's press. A NULL store still updates the
+ * remembered value, which keeps the check from firing every pass. */
+static void app_persist_accent(den_app *app)
+{
+    uint8_t current = (uint8_t)den_ui_router_accent(&app->ui_router);
+
+    if (current == app->accent_saved)
+    {
+        return;
+    }
+    app->accent_saved = current;
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_save_accent(app->prefs, current) != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+}
+
+/* A person touched the device. The light comes back without moving anything
+ * (§3.6: "wake without moving" is the dark screen's rule), and the idle timer
+ * restarts from here. A sleep that already fired is cancelled by the same
+ * touch: with no power-off in this tree the panel is the sleep. */
+static void app_note_activity(den_app *app)
+{
+    app->last_activity_us = den_time_now();
+    if (app->light_off != 0u)
+    {
+        app->light_off = 0u;
+        if (app->light != NULL)
+        {
+            (void)den_backlight_on(app->light);
+        }
+    }
+    app->sleep_expired = 0u;
+}
+
+/* §4.7 row 5's backlight timeout and §4.1's sleep timer, once per loop pass.
+ * Both are settings the router owns; this function reads them through the
+ * router's getters and acts only through the light's module and the timer's
+ * own clear, so there is no second copy of either value (§3.1.2). */
+static void app_service_timers(den_app *app)
+{
+    den_ui_root_sleep mode;
+    uint32_t timeout_ms;
+    uint32_t minutes;
+
+    if (app->booted == 0u)
+    {
+        return;
+    }
+
+    timeout_ms = den_ui_router_backlight_timeout_ms(&app->ui_router);
+    if ((timeout_ms > 0u) && (app->light_off == 0u)
+        && (den_time_since(app->last_activity_us)
+            >= timeout_ms * APP_US_PER_MS))
+    {
+        if (app->light != NULL)
+        {
+            (void)den_backlight_off(app->light);
+        }
+        app->light_off = 1u;
+    }
+
+    /* Arm on a change of mode, and only then: re-arming every pass would make
+     * the timer a timeout on the last input rather than the choice a person
+     * made. Off and End of album both carry no minutes and clear the deadline;
+     * sleep_mode tells the two 0s apart, and this only needs the minutes. */
+    mode = den_ui_router_sleep_mode(&app->ui_router);
+    if ((uint8_t)mode != app->sleep_mode_seen)
+    {
+        app->sleep_mode_seen = (uint8_t)mode;
+        minutes = den_ui_router_sleep_minutes(&app->ui_router);
+        app->sleep_deadline_us = (minutes > 0u)
+                                     ? (den_time_now()
+                                        + (minutes * APP_US_PER_MINUTE))
+                                     : 0u;
+    }
+
+    if ((app->sleep_deadline_us != 0u)
+        && den_time_reached(den_time_now(), app->sleep_deadline_us))
+    {
+        app->sleep_deadline_us = 0u;
+        app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
+        den_ui_router_clear_sleep(&app->ui_router);
+        if (app->light != NULL)
+        {
+            (void)den_backlight_off(app->light);
+        }
+        app->light_off = 1u;
+        app->sleep_expired = 1u;
+        (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+        app->ui_dirty = 1u;
+    }
 }
 
 /* The pass that ends the boot. §4.1's Root screen is the first thing a person
@@ -62,6 +201,19 @@ static void app_enter_loop(den_app *app)
     app->ui_router.library.playlist_detail = &app->playlist_detail;
     app->ui_router.library.podcast_detail = &app->podcast_detail;
     app->ui_router.library.audiobook_detail = &app->audiobook_detail;
+
+    /* §5.6's accent, restored before the first frame is drawn so the person
+     * sees the setting they chose, not the default followed by a repaint. */
+    app->accent_saved = (uint8_t)den_ui_router_accent(&app->ui_router);
+    app_load_accent(app);
+
+    /* The light is on (den_bringup_boot left it on) and this pass is the first
+     * activity there has ever been, so both timers start from here. */
+    app->last_activity_us = den_time_now();
+    app->light_off = 0u;
+    app->sleep_expired = 0u;
+    app->sleep_deadline_us = 0u;
+    app->sleep_mode_seen = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
 
     (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
     app->ui_dirty = 1u;
@@ -148,6 +300,20 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     if (den_input_poll(&app->input, &ev) != DEN_OK)
     {
         return;
+    }
+
+    /* Any contact or turn is activity, including the hold switch's flip. A
+     * dark screen wakes without moving (§3.6), so the pass that brings the
+     * light back consumes the event and the next pass moves the selection. */
+    if ((ev.rows != 0) || (ev.pressed != 0u) || (ev.down != 0u)
+        || (ev.hold_changed != 0u))
+    {
+        if (app->light_off != 0u)
+        {
+            app_note_activity(app);
+            return;
+        }
+        app->last_activity_us = den_time_now();
     }
 
     if (ev.rows != 0)
@@ -291,11 +457,19 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
 
     app->panel_table = panel;
     app->light = light;
+    app->prefs = NULL;
     app->display_faults = 0u;
+    app->prefs_faults = 0u;
     app->booted = 0u;
     app->ui_dirty = 0u;
     app->menu_down_at = 0u;
+    app->last_activity_us = 0u;
+    app->sleep_deadline_us = 0u;
     app->menu_hold_fired = 0u;
+    app->light_off = 0u;
+    app->sleep_expired = 0u;
+    app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
+    app->accent_saved = (uint8_t)DEN_UI_ACCENT_TERRACOTTA;
     app->panel_error = DEN_OK;
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
@@ -391,6 +565,12 @@ den_err den_app_poll(den_app *app)
     }
 
     den_sched_pass(&app->sched);
+    /* The two things a pass does outside the participants: the accent is
+     * written when a press changed it, and the light and sleep timers are
+     * serviced. Both read the router's own getters; neither keeps a second
+     * copy of a setting (§3.1.2). */
+    app_persist_accent(app);
+    app_service_timers(app);
     return DEN_OK;
 }
 
@@ -417,5 +597,37 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen)
         return err;
     }
     app->ui_dirty = 1u;
+    return DEN_OK;
+}
+
+den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
+{
+    uint8_t before;
+
+    if (app == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    app->prefs = prefs;
+
+    if ((app->booted == 0u) || (prefs == NULL))
+    {
+        /* Before the boot the restore happens in app_enter_loop, where the
+         * router is initialised; unbinding has nothing to apply. */
+        return DEN_OK;
+    }
+
+    /* Bound after the boot: restore now, and repaint only if the picture
+     * actually changed. */
+    before = (uint8_t)den_ui_router_accent(&app->ui_router);
+    app->accent_saved = before;
+    app_load_accent(app);
+    if ((uint8_t)den_ui_router_accent(&app->ui_router) != before)
+    {
+        if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+        {
+            app->ui_dirty = 1u;
+        }
+    }
     return DEN_OK;
 }
