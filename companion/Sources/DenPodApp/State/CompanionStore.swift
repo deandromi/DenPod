@@ -159,6 +159,16 @@ public final class CompanionStore {
 
     public init(monitor: DeviceMonitor = DeviceMonitor()) {
         self.monitor = monitor
+
+        // §7.6: a cable going in has to change the window without a person
+        // pressing Refresh. The monitor calls this only when the device that
+        // is mounted actually changes, so the read below cannot loop.
+        monitor.onDeviceChange = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.refreshFromDevice()
+            }
+        }
     }
 
     // MARK: - computed state
@@ -188,6 +198,16 @@ public final class CompanionStore {
         if isSyncing { return .syncing(progress: syncProgress) }
         if deviceSnapshot.entries.isEmpty && stagedTracks.isEmpty { return .empty }
         return .connected
+    }
+
+    /// A DenPod the Mac sees over USB while its music volume is not mounted.
+    ///
+    /// This is the state §7.6 has to distinguish from "nothing is plugged in":
+    /// the device enumerated, but macOS has not mounted the volume the
+    /// companion reads. The window says so rather than showing "No DenPod".
+    public var attachedButUnmounted: AttachedDevice? {
+        guard monitor.connectedDevice == nil else { return nil }
+        return monitor.attachedDevice
     }
 
     // MARK: - reading the device
@@ -220,6 +240,10 @@ public final class CompanionStore {
             }
         } else if !interruptedWhileSyncing {
             interruptedResumeAvailable = false
+            if let attached = monitor.attachedDevice, !attached.isMounted {
+                statusMessage = "\(attached.name) is connected, but its music "
+                    + "volume is not mounted. Check Disk Utility."
+            }
         }
     }
 

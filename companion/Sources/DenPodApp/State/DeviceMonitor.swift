@@ -70,7 +70,38 @@ public struct ConnectedDevice: Equatable, Sendable {
     }
 }
 
-/// Watches `/Volumes` for a DenPod and reads what is on it.
+/// A DenPod or iPod the Mac can see on the USB bus.
+///
+/// `connectedDevice` is only set once a volume is mounted. This value exists
+/// for the other half of §7.6's connected state — the cable is in, macOS sees
+/// the device, and there is no music volume to read yet — so the window can say
+/// so instead of showing "No DenPod".
+public struct AttachedDevice: Equatable, Sendable {
+    /// The product name the device reports (`DenPod Classic`, `iPod`), or the
+    /// vendor name when there is none.
+    public let name: String
+
+    public let vendorID: UInt16
+    public let productID: UInt16
+
+    /// The BSD disk names the device's media children carry (`disk4`,
+    /// `disk4s1`, …). Empty when the device has no disk node yet.
+    public let bsdDisks: [String]
+
+    /// True when one of `bsdDisks` is the disk behind a mounted volume.
+    public let isMounted: Bool
+
+    public init(name: String, vendorID: UInt16, productID: UInt16,
+                bsdDisks: [String], isMounted: Bool) {
+        self.name = name
+        self.vendorID = vendorID
+        self.productID = productID
+        self.bsdDisks = bsdDisks
+        self.isMounted = isMounted
+    }
+}
+
+/// Watches `/Volumes` and the USB bus for a DenPod and reads what is on it.
 @Observable
 @MainActor
 public final class DeviceMonitor {
@@ -78,11 +109,20 @@ public final class DeviceMonitor {
     /// The device the window is currently showing, or nil when none is mounted.
     public private(set) var connectedDevice: ConnectedDevice?
 
+    /// A DenPod or iPod the USB bus can see, whether or not it is mounted.
+    public private(set) var attachedDevice: AttachedDevice?
+
     /// True while a scan is reading the volume list.
     public private(set) var isScanning: Bool = false
 
+    /// Called on the main actor when a device appears, disappears or is
+    /// replaced. The store uses it to read the new volume at once instead of
+    /// waiting for a person to press Refresh (§7.6).
+    @ObservationIgnored public var onDeviceChange: (@MainActor () -> Void)?
+
     @ObservationIgnored private let notifications: NotificationBag
     @ObservationIgnored private var isMonitoring = false
+    @ObservationIgnored private var pollTimer: Timer?
 
     public init() {
         notifications = NotificationBag(center: NSWorkspace.shared.notificationCenter)
@@ -117,17 +157,62 @@ public final class DeviceMonitor {
             notifications.add(token)
         }
 
+        startPolling()
         scanNow()
     }
 
+    /// A USB device that is present but not mounted posts no workspace
+    /// notification, so the monitor also asks the registry on a slow cycle.
+    /// The read is cheap, and a scan that finds the same device changes
+    /// nothing (and calls nothing).
+    private func startPolling() {
+        guard pollTimer == nil else { return }
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            Task { @MainActor in
+                self.scanNow()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
     // MARK: - the volume scan
+
+    /// What the window cares about changing: the mounted device's identity, and
+    /// whether a device is on the bus at all. A device that enumerates without
+    /// mounting changes this even though `connectedDevice` stays nil, which is
+    /// what lets the window say "connected, not mounted" without a refresh.
+    private struct Presence: Equatable {
+        let connectedID: String?
+        let attachedVendorID: UInt16?
+        let attachedProductID: UInt16?
+        let attachedIsMounted: Bool
+    }
+
+    private func presence() -> Presence {
+        Presence(connectedID: connectedDevice?.id,
+                 attachedVendorID: attachedDevice?.vendorID,
+                 attachedProductID: attachedDevice?.productID,
+                 attachedIsMounted: attachedDevice?.isMounted ?? false)
+    }
 
     /// Find the mounted DenPod, if there is one, and replace the connected value.
     public func scanNow() {
         guard !isScanning else { return }
         isScanning = true
-        defer { isScanning = false }
-        connectedDevice = DeviceScan.findConnectedDevice()
+        let previous = presence()
+        let result = DeviceScan.discover()
+        connectedDevice = result.connected
+        attachedDevice = result.attached
+        isScanning = false
+
+        if previous != presence() {
+            onDeviceChange?()
+        }
     }
 
     // MARK: - the snapshot
@@ -173,47 +258,167 @@ private enum DeviceScan {
 
     // MARK: finding
 
-    static func findConnectedDevice() -> ConnectedDevice? {
+    /// One mounted volume under `/Volumes`, with the few facts the scan needs.
+    private struct MountedVolume {
+        let url: URL
+        let name: String
+        let bsdDisk: String?
+        let isLocal: Bool
+    }
+
+    /// The two answers §7.6 needs: the mounted device to read, and whether the
+    /// USB bus can see a device even when nothing is mounted.
+    static func discover() -> (connected: ConnectedDevice?,
+                               attached: AttachedDevice?) {
+        let volumes = mountedVolumes()
+        let usbDevices = DeviceDiscovery.attachedDevices()
+            .filter(DeviceSignature.isDevice)
+        let usbRoots = Set(usbDevices.flatMap { $0.bsdNames.map(DeviceSignature.rootDisk) })
+
+        var best: (volume: MountedVolume, rank: Int)?
+        for volume in volumes {
+            let usbConfirmed = volume.bsdDisk.map(usbRoots.contains) ?? false
+
+            // A network volume that happens to be called `iPod` is not the
+            // device on the cable; a USB-confirmed volume is local by proof.
+            // The check comes before the directory read because a network
+            // volume's root can block.
+            if !volume.isLocal && !usbConfirmed { continue }
+
+            let topLevel = topLevelNames(of: volume.url)
+            let evidence = VolumeEvidence(
+                name: volume.name,
+                hasDenPodMarker: topLevel.contains(markerName),
+                hasDenPodIndex: topLevel.contains("denpod-index"),
+                hasIPodControl: topLevel.contains("ipod_control"),
+                usbConfirmed: usbConfirmed)
+
+            guard DeviceSignature.volumeIsDevice(evidence) else { continue }
+
+            let rank = DeviceSignature.rank(evidence)
+            if best == nil || rank > best!.rank {
+                best = (volume, rank)
+            }
+        }
+
+        let connected = best.map { choice in
+            device(at: choice.volume.url,
+                   fallbackName: usbName(for: choice.volume,
+                                         in: usbDevices))
+        }
+
+        let attachedDevices = usbDevices.map { usb -> AttachedDevice in
+            let mounted = volumes.contains { volume in
+                guard let disk = volume.bsdDisk else { return false }
+                return usb.bsdNames.map(DeviceSignature.rootDisk).contains(disk)
+            }
+            return AttachedDevice(
+                name: usb.productName ?? usb.vendorName ?? "DenPod",
+                vendorID: usb.vendorID,
+                productID: usb.productID,
+                bsdDisks: usb.bsdNames.sorted(),
+                isMounted: mounted)
+        }
+        let attached = attachedDevices.first(where: \.isMounted)
+            ?? attachedDevices.first
+
+        return (connected, attached)
+    }
+
+    /// Every mounted volume on the machine, not only the ones macOS chose to
+    /// show under `/Volumes`.
+    ///
+    /// `getmntinfo` sees a volume mounted with `nobrowse`, or mounted somewhere
+    /// other than `/Volumes`, which is exactly the case a person hits when
+    /// macOS refuses to mount a device normally. Only real disk volumes
+    /// (`/dev/diskN…`) are kept.
+    private static func mountedVolumes() -> [MountedVolume] {
+        var table: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&table, MNT_NOWAIT)
+        guard count > 0, let table else { return volumesUnderVolumes() }
+
+        var result: [MountedVolume] = []
+        for index in 0..<Int(count) {
+            var entry = table[index]
+            let source = cString(&entry.f_mntfromname)
+            guard source.hasPrefix("/dev/disk") else { continue }
+
+            let mountPath = cString(&entry.f_mntonname)
+            guard !mountPath.isEmpty else { continue }
+
+            let url = URL(fileURLWithPath: mountPath, isDirectory: true)
+            let name = (try? url.resourceValues(forKeys: [.volumeNameKey]))?
+                .volumeName ?? url.lastPathComponent
+            result.append(MountedVolume(
+                url: url,
+                name: name,
+                bsdDisk: DeviceSignature.rootDisk(
+                    String(source.dropFirst("/dev/".count))),
+                isLocal: entry.f_flags & UInt32(MNT_LOCAL) != 0))
+        }
+        return result
+    }
+
+    /// The `/Volumes` listing, for the unlikely case `getmntinfo` fails.
+    ///
+    /// Hidden entries are not skipped: a volume label is the person's, and a
+    /// leading dot is still a mounted disk. Entries that are not volumes (the
+    /// `.DS_Store` kind) are dropped by the resource values instead.
+    private static func volumesUnderVolumes() -> [MountedVolume] {
         let volumesRoot = URL(fileURLWithPath: "/Volumes", isDirectory: true)
-        let keys: [URLResourceKey] = [
+        let keys: Set<URLResourceKey> = [
             .volumeNameKey, .volumeIsLocalKey,
             .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
         ]
-        let keySet = Set(keys)
-        guard let volumes = try? FileManager.default.contentsOfDirectory(
+        guard let entries = try? FileManager.default.contentsOfDirectory(
             at: volumesRoot,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles]) else {
-            return nil
+            includingPropertiesForKeys: Array(keys),
+            options: []) else {
+            return []
         }
 
-        var marked: [URL] = []
-        var named: [URL] = []
-        for volume in volumes {
-            guard let values = try? volume.resourceValues(forKeys: keySet),
-                  values.volumeIsLocal != false else { continue }
-
-            if hasMarker(at: volume) {
-                marked.append(volume)
+        return entries.compactMap { url in
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.volumeName != nil
+                    || values.volumeTotalCapacity != nil else {
+                return nil
             }
-            if volume.lastPathComponent.caseInsensitiveCompare("iPod") == .orderedSame {
-                named.append(volume)
+            return MountedVolume(
+                url: url,
+                name: values.volumeName ?? url.lastPathComponent,
+                bsdDisk: bsdDisk(for: url),
+                isLocal: values.volumeIsLocal != false)
+        }
+    }
+
+    /// A fixed C string field (`f_mntfromname`, `f_mntonname`) as a `String`.
+    private static func cString<T>(_ value: inout T) -> String {
+        withUnsafePointer(to: &value) { pointer in
+            pointer.withMemoryRebound(to: CChar.self,
+                                      capacity: MemoryLayout<T>.size) {
+                String(cString: $0)
             }
         }
-
-        // A marker is stronger evidence than a name: the person may have another
-        // volume called iPod, and the device's own file is the thing we wrote.
-        let candidates = marked + named.filter { !marked.contains($0) }
-        guard let volume = candidates.first else { return nil }
-        return device(at: volume)
     }
 
-    static func hasMarker(at volume: URL) -> Bool {
-        let marker = volume.appendingPathComponent(markerName, isDirectory: false)
-        return FileManager.default.fileExists(atPath: marker.path)
+    /// The top-level names of a volume, lowercased, so `.denpod`,
+    /// `denpod-index` and `iPod_Control` are found on a case-sensitive
+    /// filesystem as well as HFS+'s default case-insensitive one.
+    private static func topLevelNames(of volume: URL) -> Set<String> {
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: volume.path) else { return [] }
+        return Set(names.map { $0.lowercased() })
     }
 
-    static func device(at volume: URL) -> ConnectedDevice {
+    private static func usbName(for volume: MountedVolume,
+                                in devices: [USBIdentity]) -> String? {
+        guard let disk = volume.bsdDisk else { return nil }
+        return devices.first { $0.bsdNames.map(DeviceSignature.rootDisk).contains(disk) }?
+            .productName
+    }
+
+    static func device(at volume: URL,
+                       fallbackName: String? = nil) -> ConnectedDevice {
         let keys: [URLResourceKey] = [
             .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
         ]
@@ -227,7 +432,7 @@ private enum DeviceScan {
 
         return ConnectedDevice(
             id: disk ?? volume.standardizedFileURL.path,
-            name: facts?.name ?? volumeName,
+            name: facts?.name ?? fallbackName ?? volumeName,
             mountURL: volume.standardizedFileURL,
             bsdDisk: disk,
             totalBytes: total,
@@ -254,12 +459,10 @@ private enum DeviceScan {
         }
         guard devicePath.hasPrefix("/dev/") else { return nil }
 
-        var name = String(devicePath.dropFirst("/dev/".count))
-        while let slice = name.range(of: #"s\d+$"#, options: .regularExpression) {
-            name.removeSubrange(slice)
-        }
+        let name = DeviceSignature.rootDisk(String(devicePath.dropFirst("/dev/".count)))
         return name.isEmpty ? nil : name
     }
+
 
     // MARK: what the device says about itself
 

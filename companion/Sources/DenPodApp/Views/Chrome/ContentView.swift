@@ -121,6 +121,26 @@ public struct ContentView: View {
 
     // MARK: - Toolbar
 
+    /// What the connected-device pill says, or nil when nothing is attached.
+    ///
+    /// A mounted device is §7.6's connected state. A device the USB bus can see
+    /// but macOS has not mounted is not the same thing, and the pill says so
+    /// instead of disappearing.
+    private var deviceStatus: (name: String, color: Color, help: String)? {
+        if let device = store.monitor.connectedDevice {
+            return (device.name,
+                    DenPodTheme.roomSync,
+                    "Connected to \(device.name)")
+        }
+        if let attached = store.attachedButUnmounted {
+            return (attached.name,
+                    DenPodTheme.muted,
+                    "\(attached.name) is connected over USB, but its music "
+                        + "volume is not mounted")
+        }
+        return nil
+    }
+
     /// Three native toolbar items: the two actions the window offers, and the
     /// connected-device pill.
     ///
@@ -130,14 +150,14 @@ public struct ContentView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            if let device = store.monitor.connectedDevice {
+            if let status = deviceStatus {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(DenPodTheme.roomSync)
+                            .fill(status.color)
                             .frame(width: 6, height: 6)
 
-                        Text(device.name)
+                        Text(status.name)
                             .font(DenPodTheme.metaFont)
                             .foregroundStyle(DenPodTheme.ink)
                             .lineLimit(1)
@@ -146,9 +166,9 @@ public struct ContentView: View {
                     .padding(.vertical, 5)
                     .glassEffect(.regular, in: Capsule())
                 }
-                .help("Connected to \(device.name)")
+                .help(status.help)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("Connected to \(device.name)")
+                .accessibilityLabel(status.help)
             }
         }
 

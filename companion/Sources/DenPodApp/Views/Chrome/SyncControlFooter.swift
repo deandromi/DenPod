@@ -190,11 +190,16 @@ public struct SyncControlFooter: View {
     }
 
     private var deviceTitle: String {
-        store.monitor.connectedDevice?.name ?? "No DenPod"
+        store.monitor.connectedDevice?.name
+            ?? store.attachedButUnmounted?.name
+            ?? "No DenPod"
     }
 
     private var statusSubtitle: String {
         if store.monitor.connectedDevice == nil {
+            if store.attachedButUnmounted != nil {
+                return "Connected — music volume not mounted"
+            }
             return "Connect via USB"
         }
         if let overflow = store.overflowBytes {
