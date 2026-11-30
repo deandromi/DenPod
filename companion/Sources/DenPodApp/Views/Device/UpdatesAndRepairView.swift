@@ -78,7 +78,7 @@ public struct UpdatesAndRepairView: View {
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .background(DenPodTheme.ground)
-        .task(id: store.monitor.connectedDevice?.id) {
+        .task(id: store.monitor.connectedDevice?.id ?? store.monitor.attachedDevice?.name) {
             await readDevice()
         }
         .onChange(of: store.availableUpdate) { _, _ in
@@ -144,10 +144,13 @@ public struct UpdatesAndRepairView: View {
     }
 
     private var headerSubtitle: String {
-        guard let device = store.monitor.connectedDevice else {
-            return "No device connected. Connect a DenPod with a cable."
+        if let device = store.monitor.connectedDevice {
+            return "\(device.name) · board \(boardText(device.boardID))"
         }
-        return "\(device.name) · board \(boardText(device.boardID))"
+        if let attached = store.monitor.attachedDevice {
+            return "\(attached.name) · USB connected (volume not mounted)"
+        }
+        return "No device connected. Connect a DenPod with a cable."
     }
 
     // MARK: - updates (§7.8)
@@ -160,6 +163,14 @@ public struct UpdatesAndRepairView: View {
 
             if let device = store.monitor.connectedDevice {
                 deviceVersions(device)
+            } else if let attached = store.monitor.attachedDevice {
+                VStack(alignment: .leading, spacing: 6) {
+                    infoLine("Device", attached.name)
+                    if let bsdDisk = attached.bsdDisks.first {
+                        infoLine("Disk", "/dev/\(bsdDisk)")
+                    }
+                    infoLine("Volume", "Not mounted")
+                }
             } else {
                 Text("Connect a DenPod to check for updates.")
                     .font(DenPodTheme.infoFont)
@@ -170,7 +181,7 @@ public struct UpdatesAndRepairView: View {
                 Button("Check for Updates") {
                     Task { await checkForUpdates() }
                 }
-                .disabled(store.monitor.connectedDevice == nil
+                .disabled((store.monitor.connectedDevice == nil && store.monitor.attachedDevice == nil)
                           || isCheckingForUpdates || isWorking || isReadingDevice)
 
                 if isCheckingForUpdates {

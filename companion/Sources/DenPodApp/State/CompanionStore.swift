@@ -243,6 +243,7 @@ public final class CompanionStore {
             if let attached = monitor.attachedDevice, !attached.isMounted {
                 statusMessage = "\(attached.name) is connected, but its music "
                     + "volume is not mounted. Check Disk Utility."
+                await checkForUpdates()
             }
         }
     }
@@ -581,7 +582,19 @@ public final class CompanionStore {
     /// result for the corner. No network call lives here — the feed is §3.10's
     /// business and is not invented in the window.
     public func checkForUpdates() async {
-        guard let device = monitor.connectedDevice else {
+        let boardID: UInt32
+        let bootloaderVersion: DenPodVersion
+        let firmwareVersion: DenPodVersion
+
+        if let device = monitor.connectedDevice {
+            boardID = device.boardID
+            bootloaderVersion = device.bootloaderVersion
+            firmwareVersion = device.version
+        } else if monitor.attachedDevice != nil {
+            boardID = 0
+            bootloaderVersion = DenPodVersion(major: 0, minor: 0, patch: 0)
+            firmwareVersion = DenPodVersion(major: 0, minor: 0, patch: 0)
+        } else {
             availableUpdate = nil
             statusMessage = "Connect a DenPod to check for updates."
             return
@@ -589,11 +602,14 @@ public final class CompanionStore {
 
         let manifest = await Task.detached(priority: .utility) {
             ReleaseFeed.load()
-        }.value ?? ReleaseFeed.localFallback(for: device)
+        }.value ?? ReleaseFeed.localFallback(
+            boardID: boardID,
+            bootloaderVersion: bootloaderVersion,
+            firmwareVersion: firmwareVersion)
 
-        let state = DeviceUpdateState(boardID: device.boardID,
-                                      bootloader: device.bootloaderVersion,
-                                      firmware: device.version)
+        let state = DeviceUpdateState(boardID: boardID,
+                                      bootloader: bootloaderVersion,
+                                      firmware: firmwareVersion)
         let decision = manifest.decision(for: state)
 
         switch decision {
@@ -784,17 +800,19 @@ private enum AudioInspection {
 /// app's own installed release; the bundle copy is the one that ships beside it.
 private enum ReleaseFeed {
 
-    static func localFallback(for device: ConnectedDevice) -> UpdateManifest {
-        let nextPatch = device.version.patch &+ 1
-        let targetFirmware = (device.version.major == 0 && device.version.minor == 0 && device.version.patch == 0)
+    static func localFallback(boardID: UInt32,
+                              bootloaderVersion: DenPodVersion,
+                              firmwareVersion: DenPodVersion) -> UpdateManifest {
+        let nextPatch = firmwareVersion.patch &+ 1
+        let targetFirmware = (firmwareVersion.major == 0 && firmwareVersion.minor == 0 && firmwareVersion.patch == 0)
             ? DenPodVersion(major: 0, minor: 1, patch: 1)
-            : DenPodVersion(major: device.version.major,
-                            minor: device.version.minor,
+            : DenPodVersion(major: firmwareVersion.major,
+                            minor: firmwareVersion.minor,
                             patch: nextPatch)
         let zeroHash = ContentHash(String(repeating: "0", count: 64))!
         return UpdateManifest.localDevelopment(
-            boardID: device.boardID,
-            bootloaderVersion: device.bootloaderVersion,
+            boardID: boardID,
+            bootloaderVersion: bootloaderVersion,
             firmwareVersion: targetFirmware,
             firmwareSHA256: zeroHash,
             firmwareLength: 1)
