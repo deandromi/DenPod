@@ -1,0 +1,273 @@
+// DenPod companion app tests — the claims the app makes before a device exists.
+//
+// Four areas, and each one is a document value rather than a preference:
+//
+//   * §5.6's five accents, in the document's order and with its exact values.
+//   * §5.3's room states: one value per state, and progress is part of the value.
+//   * §7.9's allowlist: a bare BSD identifier and nothing else; no shell
+//     metacharacters, no `/dev/` path, no traversal, no URL.
+//   * §7.6 and §7.7's store: nothing pending, nothing syncing, and the documented
+//     defaults before a person changes one.
+//
+// The app and the helper are executable targets; SwiftPM lets a test target
+// import them, which is why the allowlist can be tested without copying it into
+// the library or shipping a second implementation (§3.1.2).
+
+import XCTest
+import DenPodCompanion
+import DenPodApp
+import DenPodHelper
+
+@MainActor
+final class CompanionAppTests: XCTestCase {
+
+    // MARK: - §5.6: the accent is a set of five
+
+    func testAccentsAreTheFiveDocumentValuesInOrder() {
+        XCTAssertEqual(DenPodAccent.allCases,
+                       [.terracotta, .blue, .green, .red, .indigo])
+        XCTAssertEqual(DenPodAccent.allCases.map(\.hex),
+                       ["#B4552A", "#2E6FC6", "#3E8E4E", "#C63A2E", "#4A41FF"])
+    }
+
+    func testEachAccentCarriesItsOwnNameAndIdentifier() {
+        XCTAssertEqual(DenPodAccent.allCases.map(\.displayName),
+                       ["Terracotta", "Blue", "Green", "Red", "Indigo"])
+        XCTAssertEqual(DenPodAccent.allCases.map(\.id),
+                       ["terracotta", "blue", "green", "red", "indigo"])
+    }
+
+    func testTerracottaIsTheDefaultAccent() {
+        XCTAssertEqual(CompanionStore().accent, .terracotta)
+    }
+
+    // MARK: - §5.3: the room has one value per state
+
+    func testRoomStatesCompareByCaseAndProgress() {
+        XCTAssertEqual(VinylRoomState.idle, .idle)
+        XCTAssertEqual(VinylRoomState.connected, .connected)
+        XCTAssertEqual(VinylRoomState.empty, .empty)
+        XCTAssertEqual(VinylRoomState.error, .error)
+        XCTAssertEqual(VinylRoomState.syncing(progress: 0.25),
+                       .syncing(progress: 0.25))
+        XCTAssertNotEqual(VinylRoomState.syncing(progress: 0.25),
+                          .syncing(progress: 0.5))
+        XCTAssertEqual(VinylRoomState.charging(progress: 1),
+                       .charging(progress: 1))
+        XCTAssertNotEqual(VinylRoomState.charging(progress: 0.5),
+                          .syncing(progress: 0.5))
+    }
+
+    func testEveryRoomStateIsDistinct() {
+        let states: [VinylRoomState] = [
+            .idle, .connected, .empty, .error,
+            .syncing(progress: 0.5), .charging(progress: 0.5)
+        ]
+        for first in states.indices {
+            for second in states.indices where first != second {
+                XCTAssertNotEqual(states[first], states[second])
+            }
+        }
+    }
+
+    func testRoomStateCarriesTheProgressItWasGiven() {
+        guard case .syncing(let progress) = VinylRoomState.syncing(progress: 0.5) else {
+            XCTFail("syncing must carry its progress")
+            return
+        }
+        XCTAssertEqual(progress, 0.5)
+
+        guard case .charging(let charge) = VinylRoomState.charging(progress: 0.75) else {
+            XCTFail("charging must carry its progress")
+            return
+        }
+        XCTAssertEqual(charge, 0.75)
+    }
+
+    func testRoomStartsIdleAndStaysIdleWithoutADevice() {
+        let store = CompanionStore()
+        XCTAssertNil(store.monitor.connectedDevice)
+        XCTAssertEqual(store.roomState, .idle)
+
+        // §5.6's accent is a setting, not a device fact: changing it cannot move
+        // the room, because no device is connected.
+        store.accent = .indigo
+        XCTAssertEqual(store.roomState, .idle)
+    }
+
+    // MARK: - §7.9: the allowlist
+
+    func testBSDDiskIdentifiersAreBareAndNumeric() {
+        XCTAssertTrue(PrivilegedCommand.validateBSDDisk("disk7"))
+        XCTAssertTrue(PrivilegedCommand.validateBSDDisk("disk0"))
+        XCTAssertTrue(PrivilegedCommand.validateBSDDisk("disk123456"))
+
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("disk7s1"),
+                       "a slice is not a whole disk")
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("/dev/disk0"),
+                       "the caller supplies the identifier, not the path")
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("disk"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("disk-1"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("disk 7"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("disk7 "))
+        XCTAssertFalse(PrivilegedCommand.validateBSDDisk("disk٧"),
+                       "non-ASCII digits are not a second spelling of disk7")
+    }
+
+    func testBSDSliceIdentifiersRequireTheSliceSuffix() {
+        XCTAssertTrue(PrivilegedCommand.validateBSDSlice("disk7s1"))
+        XCTAssertTrue(PrivilegedCommand.validateBSDSlice("disk0s2"))
+
+        XCTAssertFalse(PrivilegedCommand.validateBSDSlice("disk7"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDSlice("/dev/disk7s1"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDSlice("disk7s"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDSlice("disks1"))
+        XCTAssertFalse(PrivilegedCommand.validateBSDSlice("disk7s1s2"))
+    }
+
+    func testShellMetacharactersAreNeverDiskIdentifiers() {
+        let hostile = [
+            "disk7; reboot",
+            "disk7 && reboot",
+            "disk7 | cat /etc/passwd",
+            "disk7$(id)",
+            "disk7`id`",
+            "disk7\nreboot",
+            "disk7\t",
+            "disk7'",
+            "disk7\"",
+            "disk7/../disk0",
+            "../disk7",
+            "/dev/disk7",
+            ""
+        ]
+        for value in hostile {
+            XCTAssertFalse(PrivilegedCommand.validateBSDDisk(value), value)
+            XCTAssertFalse(PrivilegedCommand.validateBSDSlice(value), value)
+        }
+    }
+
+    func testDiskCommandsProduceTheFixedArgumentVector() throws {
+        XCTAssertEqual(try PrivilegedCommand.unmountDisk(bsdDisk: "disk7").arguments(),
+                       ["/usr/sbin/diskutil", "unmountDisk", "/dev/disk7"])
+        XCTAssertEqual(try PrivilegedCommand.verifyVolume(bsdSlice: "disk7s1").arguments(),
+                       ["/usr/sbin/diskutil", "verifyVolume", "/dev/disk7s1"])
+        XCTAssertEqual(try PrivilegedCommand.repairVolume(bsdSlice: "disk7s1").arguments(),
+                       ["/usr/sbin/diskutil", "repairVolume", "/dev/disk7s1"])
+    }
+
+    func testInvalidDiskOrSliceThrowsBeforeAnArgumentVectorExists() {
+        XCTAssertThrowsError(try PrivilegedCommand.unmountDisk(bsdDisk: "/dev/disk7").arguments()) { error in
+            XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDDisk("/dev/disk7"))
+        }
+        XCTAssertThrowsError(try PrivilegedCommand.repairVolume(bsdSlice: "disk7").arguments()) { error in
+            XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDSlice("disk7"))
+        }
+    }
+
+    func testRawImageReadsTheRawDeviceIntoAnImgFile() throws {
+        let argv = try PrivilegedCommand
+            .rawImageDisk(bsdDisk: "disk7",
+                          destinationPath: "/tmp/denpod-disk7.img")
+            .arguments()
+        XCTAssertEqual(argv,
+                       ["/bin/dd", "if=/dev/rdisk7",
+                        "of=/tmp/denpod-disk7.img", "bs=1m"])
+    }
+
+    func testRawImageRefusesTraversalNetworkAndNonImageDestinations() {
+        let refused = [
+            "",
+            "backup.dmg",
+            "/tmp/../backup.img",
+            "backup..img",
+            "https://example.com/backup.img",
+            "/tmp/backup.img\n"
+        ]
+        for path in refused {
+            XCTAssertThrowsError(
+                try PrivilegedCommand.rawImageDisk(bsdDisk: "disk7",
+                                                   destinationPath: path).arguments(),
+                path)
+        }
+    }
+
+    func testDFUAcceptsOnlyTheThreeBootloaderExtensions() throws {
+        for path in ["/tmp/denpod.dfu", "/tmp/denpod.bin", "/tmp/denpod.img"] {
+            let argv = try PrivilegedCommand.dfuFlashBootloader(imagePath: path).arguments()
+            XCTAssertEqual(argv.first, "/opt/homebrew/bin/dfu-util")
+            XCTAssertEqual(Array(argv.suffix(2)), ["-D", path])
+        }
+    }
+
+    func testDFURefusesOtherFilesAndTraversal() {
+        let refused = [
+            "",
+            "/tmp/denpod.dmg",
+            "/tmp/../denpod.bin",
+            "denpod..bin",
+            "https://example.com/denpod.bin",
+            "/tmp/denpod.bin\n"
+        ]
+        for path in refused {
+            XCTAssertThrowsError(
+                try PrivilegedCommand.dfuFlashBootloader(imagePath: path).arguments(),
+                path)
+        }
+    }
+
+    // MARK: - §7.6/§7.7: the store before anything happens
+
+    func testStoreStartsEmptyAndIdle() {
+        let store = CompanionStore()
+        XCTAssertNil(store.monitor.connectedDevice)
+        XCTAssertEqual(store.roomState, .idle)
+
+        XCTAssertEqual(store.pendingCount, 0)
+        XCTAssertTrue(store.pendingBreakdown.isEmpty)
+        XCTAssertNil(store.overflowBytes)
+        XCTAssertNil(store.currentPlan)
+
+        XCTAssertTrue(store.stagedTracks.isEmpty)
+        XCTAssertTrue(store.deviceSnapshot.entries.isEmpty)
+        XCTAssertEqual(store.deviceSnapshot.freeBytes, 0)
+
+        XCTAssertFalse(store.isSyncing)
+        XCTAssertEqual(store.syncProgress, 0)
+        XCTAssertTrue(store.lastFailures.isEmpty)
+        XCTAssertFalse(store.interruptedResumeAvailable)
+        XCTAssertNil(store.availableUpdate)
+        XCTAssertNil(store.statusMessage)
+    }
+
+    func testStoreSettingsStartAtTheDocumentedDefaults() {
+        let store = CompanionStore()
+        XCTAssertEqual(store.accent, .terracotta)
+        XCTAssertEqual(store.density, .compact)
+        XCTAssertEqual(store.selectedSection, .albums)
+        XCTAssertNil(store.selectedTrackID)
+        XCTAssertTrue(store.showFormatAndBitrate)
+        XCTAssertFalse(store.smartShuffling)
+        XCTAssertFalse(store.scrobblingEnabled)
+        XCTAssertEqual(store.backlightTimeoutSeconds, 15)
+        XCTAssertFalse(store.volumeLimitEnabled)
+        XCTAssertEqual(store.equalizerPreset, "Off")
+        XCTAssertFalse(store.convertAllToAAC320)
+    }
+
+    func testConvertAllToAAC320IsOffAndCanBeTurnedOnAndOff() {
+        let store = CompanionStore()
+        XCTAssertFalse(store.convertAllToAAC320)
+        store.convertAllToAAC320 = true
+        XCTAssertTrue(store.convertAllToAAC320)
+        store.convertAllToAAC320 = false
+        XCTAssertFalse(store.convertAllToAAC320)
+    }
+
+    func testPendingCountIsThePlansCountAndZeroWithoutOne() {
+        let store = CompanionStore()
+        XCTAssertNil(store.currentPlan)
+        XCTAssertEqual(store.pendingCount, 0)
+        XCTAssertTrue(store.pendingBreakdown.isEmpty)
+    }
+}

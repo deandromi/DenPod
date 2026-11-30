@@ -1,0 +1,460 @@
+// DenPod companion — one object, read.
+//
+// §5.1: the detail page is the museum wall at reading distance. The cover is
+// the only saturated colour, the ground stays #FFFFFF, and nothing is drawn as
+// a card. §5.7 reserved a body style for credits, release notes and biography;
+// that space is here, empty until a person asks for it.
+//
+// §7.4 is the other half of the editorial button: it fetches text about the
+// music and never becomes a recommendation, a "more like this" or a store. The
+// view takes a provider rather than reaching for one, so a build with no
+// metadata database is a build where the button says so honestly.
+
+import Foundation
+import SwiftUI
+import DenPodCompanion
+
+// MARK: - What was chosen
+
+/// One item the library can open.
+///
+/// A track is one row; an album and an artist are groups of rows that share a
+/// page. The selection carries the tracks themselves, so the detail view can
+/// show the object without asking the store for a second copy of the library.
+public enum LibrarySelection: Hashable, Sendable {
+    case track(Track)
+    case album(title: String, artist: String, tracks: [Track])
+    case artist(name: String, tracks: [Track])
+
+    public var tracks: [Track] {
+        switch self {
+        case .track(let track):
+            return [track]
+        case .album(_, _, let tracks):
+            return tracks
+        case .artist(_, let tracks):
+            return tracks
+        }
+    }
+
+    public var primaryTrack: Track? { tracks.first }
+
+    public var kindLabel: String {
+        switch self {
+        case .track: return "Track"
+        case .album: return "Album"
+        case .artist: return "Artist"
+        }
+    }
+
+    public var isArtist: Bool {
+        if case .artist = self { return true }
+        return false
+    }
+
+    /// §7.5's place, spelled exactly as the document spells it.
+    public var isUnsortedPlace: Bool {
+        switch self {
+        case .track:
+            return false
+        case .album(let title, _, _):
+            return title == unsortedFolder
+        case .artist(let name, _):
+            return name == unsortedFolder
+        }
+    }
+}
+
+// MARK: - The detail page
+
+/// A track, album or artist at reading distance.
+///
+/// The cover comes from the file's own metadata first (§7.5); the placeholder
+/// is only for a file that has no art. The title is serif, the information is
+/// sans, and the editorial block is §5.7's reserved body style — clamped so a
+/// long note can never push the music off the page.
+public struct EditorialDetailView: View {
+    public let selection: LibrarySelection
+
+    @Environment(CompanionStore.self) private var store
+
+    @State private var loadedFacts: [ContentHash: TrackFacts] = [:]
+    @State private var editorialState: EditorialState = .reserved
+    @State private var isEditorialExpanded = false
+
+    private let notesProvider: (@Sendable (LibrarySelection) async -> String?)?
+    private let onRemove: (@MainActor () -> Void)?
+
+    /// - Parameters:
+    ///   - selection: the track, album or artist to show.
+    ///   - notesProvider: the on-request source of credits, release notes or a
+    ///     biography. `nil` means this build has no metadata database, and the
+    ///     button says nothing was found rather than inventing text.
+    ///   - onRemove: closes the page after the staged copy is removed.
+    public init(
+        selection: LibrarySelection,
+        notesProvider: (@Sendable (LibrarySelection) async -> String?)? = nil,
+        onRemove: (@MainActor () -> Void)? = nil
+    ) {
+        self.selection = selection
+        self.notesProvider = notesProvider
+        self.onRemove = onRemove
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                header
+
+                if selection.tracks.count > 1 {
+                    trackList
+                }
+
+                editorial
+            }
+        }
+        .background(DenPodTheme.ground)
+        .task(id: selection) {
+            await load()
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            LibraryCoverView(track: selection.primaryTrack, size: 220)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(selection.kindLabel)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+
+                Text(displayTitle)
+                    .font(DenPodTheme.headingFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isUnsorted {
+                    Text("Files with no metadata")
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.muted)
+
+                    if displayTitle != unsortedFolder {
+                        Text(unsortedFolder)
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                } else {
+                    if let artist = displayArtist, !artist.isEmpty {
+                        Text(artist)
+                            .font(DenPodTheme.infoFont)
+                            .foregroundStyle(DenPodTheme.ink)
+                    }
+
+                    if let album = displayAlbum, !album.isEmpty, album != displayTitle {
+                        Text(album)
+                            .font(DenPodTheme.infoFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                }
+
+                if let formatLine {
+                    Text(formatLine)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+
+                if let countLine {
+                    Text(countLine)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+
+                Button(removalLabel) {
+                    removeFromStaging()
+                }
+                .buttonStyle(.plain)
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .padding(.top, 4)
+            }
+        }
+        .padding(.horizontal, 32)
+        .padding(.top, 32)
+        .padding(.bottom, 26)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
+    }
+
+    private var displayTitle: String {
+        switch selection {
+        case .album(let title, _, _):
+            return title
+        case .artist(let name, _):
+            return name
+        case .track(let track):
+            return primaryFacts?.metadata.title ?? denPodDisplayFilename(track)
+        }
+    }
+
+    private var displayArtist: String? {
+        switch selection {
+        case .album(_, let artist, _):
+            return artist
+        case .artist:
+            return nil
+        case .track:
+            guard let metadata = primaryFacts?.metadata, !metadata.isEmpty else { return nil }
+            return metadata.artist ?? "Unknown Artist"
+        }
+    }
+
+    private var displayAlbum: String? {
+        switch selection {
+        case .album, .artist:
+            return nil
+        case .track:
+            guard let metadata = primaryFacts?.metadata, !metadata.isEmpty else { return nil }
+            return metadata.album
+        }
+    }
+
+    private var isUnsorted: Bool {
+        if selection.isUnsortedPlace { return true }
+        if case .track = selection, let metadata = primaryFacts?.metadata {
+            return metadata.isEmpty
+        }
+        return false
+    }
+
+    private var primaryFacts: TrackFacts? {
+        guard let track = selection.primaryTrack else { return nil }
+        return loadedFacts[track.contentHash]
+    }
+
+    private var formatLine: String? {
+        if selection.tracks.count > 1 {
+            return denPodAlbumFormatLine(
+                for: selection.tracks,
+                facts: loadedFacts,
+                showFormat: store.showFormatAndBitrate
+            )
+        }
+
+        guard store.showFormatAndBitrate,
+              let track = selection.primaryTrack,
+              let facts = loadedFacts[track.contentHash] else {
+            return nil
+        }
+
+        return denPodFormatLine(for: track, bitrateKbps: facts.bitrateKbps)
+    }
+
+    private var countLine: String? {
+        switch selection {
+        case .track:
+            return nil
+        case .album(_, _, let tracks):
+            return denPodCountText(tracks.count, singular: "track")
+        case .artist(_, let tracks):
+            let albums = Set(tracks.compactMap {
+                loadedFacts[$0.contentHash]?.metadata.album
+            }).count
+
+            var parts: [String] = []
+            if albums > 0 {
+                parts.append(denPodCountText(albums, singular: "album"))
+            }
+            parts.append(denPodCountText(tracks.count, singular: "track"))
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    private var removalLabel: String {
+        switch selection {
+        case .album: return "Remove Album from Staging"
+        case .artist: return "Remove Artist from Staging"
+        case .track: return "Remove from Staging"
+        }
+    }
+
+    // MARK: Tracks
+
+    private var trackList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Tracks")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .padding(.bottom, 10)
+
+            ForEach(selection.tracks, id: \.contentHash) { track in
+                trackRow(track)
+            }
+        }
+        .padding(.horizontal, 32)
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
+    }
+
+    private func trackRow(_ track: Track) -> some View {
+        let facts = loadedFacts[track.contentHash]
+        let metadata = facts?.metadata
+
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(metadata?.title ?? denPodDisplayFilename(track))
+                .font(DenPodTheme.nameFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .lineLimit(1)
+
+            if selection.isArtist, let album = metadata?.album, !album.isEmpty {
+                Text(album)
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 16)
+
+            if store.showFormatAndBitrate, let facts {
+                Text(denPodFormatLine(for: track, bitrateKbps: facts.bitrateKbps))
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    // MARK: Editorial
+
+    private var editorial: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Editorial")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            Text("Credits, release notes and biography.")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+
+            editorialBody
+
+            Button {
+                fetchEditorialNotes()
+            } label: {
+                Text(editorialState == .fetching ? "Fetching…" : "Fetch Editorial Notes")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+            }
+            .buttonStyle(.plain)
+            .disabled(editorialState == .fetching)
+        }
+        .padding(.horizontal, 32)
+        .padding(.vertical, 26)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var editorialBody: some View {
+        switch editorialState {
+        case .reserved:
+            Text("This space is reserved. Fetch editorial notes to fill it; nothing is fetched automatically.")
+                .font(DenPodTheme.bodySerifFont)
+                .foregroundStyle(DenPodTheme.muted)
+
+        case .fetching:
+            Text("Looking for editorial notes…")
+                .font(DenPodTheme.bodySerifFont)
+                .foregroundStyle(DenPodTheme.muted)
+
+        case .loaded(let text):
+            VStack(alignment: .leading, spacing: 8) {
+                Text(text)
+                    .font(DenPodTheme.bodySerifFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .lineSpacing(4)
+                    .lineLimit(isEditorialExpanded ? nil : 12)
+
+                if !isEditorialExpanded {
+                    Button("Show More") {
+                        isEditorialExpanded = true
+                    }
+                    .buttonStyle(.plain)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                }
+            }
+
+        case .unavailable:
+            Text("No editorial notes were found for this release.")
+                .font(DenPodTheme.bodySerifFont)
+                .foregroundStyle(DenPodTheme.muted)
+        }
+    }
+
+    // MARK: Reading and acting
+
+    @MainActor
+    private func load() async {
+        editorialState = .reserved
+        isEditorialExpanded = false
+
+        let root = store.monitor.connectedDevice?.mountURL
+        let facts = await LibraryMedia.allFacts(for: selection.tracks, deviceRoot: root)
+
+        if Task.isCancelled { return }
+        loadedFacts.merge(facts) { _, new in new }
+    }
+
+    private func fetchEditorialNotes() {
+        guard editorialState != .fetching else { return }
+        editorialState = .fetching
+
+        let requested = selection
+        let provider = notesProvider
+
+        Task {
+            let text: String?
+            if let provider {
+                text = await provider(requested)
+            } else {
+                text = nil
+            }
+
+            // The person may have moved to another object while the lookup ran.
+            guard requested == selection else { return }
+
+            let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            editorialState = trimmed.isEmpty ? .unavailable : .loaded(trimmed)
+        }
+    }
+
+    private func removeFromStaging() {
+        if let onRemove {
+            onRemove()
+            return
+        }
+
+        for track in selection.tracks {
+            store.removeStagedTrack(id: track.contentHash)
+        }
+    }
+}
+
+// MARK: - Editorial state
+
+private enum EditorialState: Equatable {
+    /// §5.7's space, empty and waiting.
+    case reserved
+
+    /// A person pressed the button; the lookup is running.
+    case fetching
+
+    /// Text about the music, never a recommendation.
+    case loaded(String)
+
+    /// The lookup ran and found nothing. The space stays empty.
+    case unavailable
+}
