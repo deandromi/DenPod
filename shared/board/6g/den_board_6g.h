@@ -24,9 +24,13 @@ den_err den_board_6g_preinit(den_pmu *pmu);
 /* Switch the 6G's ATA disk power rail (PCF50635 AUTOLDO, reg 0x1B). */
 den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on);
 
-/* Whether a USB host is applying VBUS, from the PCF50635's OOCSTAT (reg 0x01)
- * EXTON2 bit (0x04). The PMU reports a level, not an edge, so the caller polls
- * it from the same main-loop pass that polls the controller (§12.11). */
+/* Whether a USB host is applying VBUS, from the PCF50635's OOCSTAT (reg 0x12)
+ * EXTON2 bit (0x04). OOCSTAT is the OOC comparator's live, debounced level, not
+ * a latched edge (PCF50633 user manual, Table 14), so the caller may poll it at
+ * any time — including long after boot. The PMU's EXTON2 interrupt is only the
+ * edge notification; masking it does not stop OOCSTAT from following the pin,
+ * which is why the main loop reads the register instead of taking an interrupt
+ * (§12.11). */
 den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected);
 
 /* The panel this board is fitted with, chosen by the two ID straps on port 6

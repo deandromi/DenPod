@@ -749,6 +749,56 @@ static int case_stop_powers_down(void)
     return 0;
 }
 
+/* A cable leaves and comes back, and the controller is brought up a second time
+ * with the display, the wheel and the timer already running: that is the cable
+ * appearing after boot, which is the one path a cold boot never exercises.
+ *
+ * den_usb_stop() leaves the PHY shut down (PCGCCTL stopped, OPHYPWR all ones,
+ * ORSTCON shutdown) and both gates closed. The second den_usb_init() has to
+ * recover every one of those, re-enable the core's DMA, arm EP0 and clear the
+ * soft disconnect so the host sees a fresh attach. Nothing in the sequence may
+ * assume the core was cold, so the test starts from the state stop left. */
+static int case_reinit_after_stop_attaches(void)
+{
+    fresh();
+    CHECK_EQ(init_ok(), 0);
+    CHECK_EQ(den_usb_stop(&g_usb), DEN_OK);
+
+    /* The previous cycle really did leave the PHY down and the gates closed. */
+    CHECK_EQ(reg(R_PCGCCTL), 1u);
+    CHECK_EQ(s_phy[R_OPHYPWR >> 2], 0xFu);
+    CHECK_EQ(s_phy[R_ORSTCON >> 2], 7u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBOTG), 0);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBPHY), 0);
+
+    /* A second bring-up from that state is the hotplug path. */
+    CHECK_EQ(den_usb_init(&g_usb, &g_callbacks, &g_cap), DEN_OK);
+    CHECK_EQ(g_usb.initialised, 1u);
+    CHECK_EQ(g_usb.powered, 1u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBOTG), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBPHY), 1);
+    CHECK_EQ(reg(R_PCGCCTL), 0u);            /* PHY clock running again */
+    CHECK_EQ(s_phy[R_OPHYPWR >> 2], 0u);     /* no longer powered down */
+    CHECK_EQ(s_phy[R_OPHYUNK1 >> 2], 1u);
+    CHECK_EQ(s_phy[R_OPHYUNK2 >> 2], 0xE3Fu);
+    CHECK_EQ(s_phy[R_OPHYUNK3 >> 2], 0x600u);
+    CHECK_EQ(s_phy[R_ORSTCON >> 2], 0u);     /* reset released, not shutdown */
+    CHECK_EQ(reg(R_GAHBCFG) & B_GAHBCFG_DMAEN, B_GAHBCFG_DMAEN);
+    CHECK_EQ(reg(R_GINTMSK),
+             B_GINTSTS_USBRST | B_GINTSTS_ENUMDNE
+             | B_GINTSTS_IEPINT | B_GINTSTS_OEPINT);
+    CHECK_EQ(reg(R_DCTL) & B_DCTL_SDIS, 0u); /* re-attached to the host */
+    CHECK_EQ(reg(R_DOEPCTL(0)) & B_EPCTL_EPENA, B_EPCTL_EPENA);
+
+    /* And the host's reset on the new cable is answered as it was on the first. */
+    model_irq(B_GINTSTS_USBRST);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_cap.reset_calls, 1u);
+    CHECK_EQ(g_usb.resets, 1u);
+    CHECK_EQ(reg(R_DOEPCTL(0)) & B_EPCTL_EPENA, B_EPCTL_EPENA);
+    return 0;
+}
+
 static int case_guards(void)
 {
     static uint8_t byte = 0u;
@@ -841,6 +891,7 @@ int main(void)
         { "set configuration is the driver's", case_set_configuration_is_the_driver_s },
         { "bulk endpoints", case_bulk_endpoints },
         { "stop powers down", case_stop_powers_down },
+        { "re-init after stop attaches", case_reinit_after_stop_attaches },
         { "guards", case_guards },
         { "board reports vbus", case_board_reports_vbus }
     };

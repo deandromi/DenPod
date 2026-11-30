@@ -81,9 +81,11 @@
 
 #define DEN_PMU_REG_AUTOENA 0x1Bu
 
-/* OOCSTAT (PCF50635 reg 0x12) reports the external supply comparator's
- * latched state. The donor's ipod6g/pmu-6g.c names bit 2 `EXTON2` and uses it
- * as "a charger/host is present"; the USB path reads the same level. */
+/* OOCSTAT (PCF50635 reg 0x12) reports the external supply comparator's live,
+ * debounced level: bit 2 is `EXTON2`, "EXTON2 voltage is above threshold"
+ * (PCF50633 user manual, Table 14). The donor's ipod6g/pmu-6g.c names the same
+ * bit `EXTON2` and uses it as "a charger/host is present" — its runtime handler
+ * reads this register on both edges, so the same read is valid from a poll. */
 #define DEN_PMU_REG_OOCSTAT 0x12u
 #define DEN_PMU_OOCSTAT_EXTON2 0x04u
 
