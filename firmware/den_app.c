@@ -38,6 +38,31 @@ static void app_enter_loop(den_app *app)
 {
     den_ui_frame_bind(&app->ui_frame, &app->bringup.fb);
     den_ui_router_init(&app->ui_router);
+
+    den_ui_albums_init(&app->albums, NULL, 0u);
+    den_ui_artists_init(&app->artists, NULL, 0u);
+    den_ui_playlists_init(&app->playlists, NULL, 0u);
+    den_ui_podcasts_init(&app->podcasts, NULL, 0u);
+    den_ui_audiobooks_init(&app->audiobooks, NULL, 0u);
+    den_ui_recent_init(&app->recent, NULL, 0u);
+    den_ui_album_info_init(&app->album_info, NULL, NULL, 0u);
+    den_ui_artist_detail_init(&app->artist_detail, NULL, NULL, 0u);
+    den_ui_playlist_detail_init(&app->playlist_detail, NULL, NULL, 0u);
+    den_ui_podcast_detail_init(&app->podcast_detail, NULL, NULL, 0u);
+    den_ui_audiobook_detail_init(&app->audiobook_detail, NULL, NULL, 0u);
+
+    app->ui_router.library.albums = &app->albums;
+    app->ui_router.library.artists = &app->artists;
+    app->ui_router.library.playlists = &app->playlists;
+    app->ui_router.library.podcasts = &app->podcasts;
+    app->ui_router.library.audiobooks = &app->audiobooks;
+    app->ui_router.library.recent = &app->recent;
+    app->ui_router.library.album_info = &app->album_info;
+    app->ui_router.library.artist_detail = &app->artist_detail;
+    app->ui_router.library.playlist_detail = &app->playlist_detail;
+    app->ui_router.library.podcast_detail = &app->podcast_detail;
+    app->ui_router.library.audiobook_detail = &app->audiobook_detail;
+
     (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
     app->ui_dirty = 1u;
     app->booted = 1u;
@@ -366,5 +391,31 @@ den_err den_app_poll(den_app *app)
     }
 
     den_sched_pass(&app->sched);
+    return DEN_OK;
+}
+
+den_err den_app_show_screen(den_app *app, den_ui_screen screen)
+{
+    den_err err;
+
+    if (app == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (app->booted == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    err = den_ui_router_show(&app->ui_router, screen);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    app->ui_dirty = 1u;
     return DEN_OK;
 }

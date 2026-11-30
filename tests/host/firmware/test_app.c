@@ -758,6 +758,49 @@ static int case_display_flushes_the_updated_pixels(void)
     return 0;
 }
 
+static int case_all_root_screens_open_and_draw(void)
+{
+    static const den_ui_screen screens[6] = {
+        DEN_UI_SCREEN_ALBUMS,
+        DEN_UI_SCREEN_ARTISTS,
+        DEN_UI_SCREEN_PLAYLISTS,
+        DEN_UI_SCREEN_PODCASTS,
+        DEN_UI_SCREEN_AUDIOBOOKS,
+        DEN_UI_SCREEN_RECENT
+    };
+    uint32_t i;
+
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_ERR_STATE);
+    CHECK_EQ(boot(), DEN_OK);
+    (void)flush_to_idle();
+
+    /* Every library screen pointer is bound at boot, so opening any of them
+     * from Root draws cleanly instead of returning DEN_ERR_STATE. */
+    for (i = 0u; i < 6u; i++) {
+        CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+        CHECK(press(DEN_WHEEL_RAW_CENTRE));
+        CHECK_EQ(app.ui_router.active, screens[i]);
+        CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
+        CHECK(press(DEN_WHEEL_RAW_MENU));
+        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+        if (i + 1u < 6u) {
+            CHECK(detent(1));
+        }
+    }
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SYNC);
+    CHECK_EQ(app.ui_dirty, 1u);
+    (void)flush_to_idle();
+    CHECK_EQ(app.ui_dirty, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -770,6 +813,7 @@ static const struct den_test_case cases[] = {
     {"the accent row cycles to Blue", case_accent_row_cycles_to_blue},
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},
     {"the display flushes the new pixels", case_display_flushes_the_updated_pixels},
+    {"all root library screens open and draw", case_all_root_screens_open_and_draw},
 };
 
 int main(void)

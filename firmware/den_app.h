@@ -155,6 +155,17 @@ struct den_app
     den_watchdog         watchdog;
     den_ui_frame         ui_frame;   /* the surface the screens draw on (§5.4) */
     den_ui_router        ui_router;  /* which screen is in front (§4.3) */
+    den_ui_albums        albums;
+    den_ui_artists       artists;
+    den_ui_playlists     playlists;
+    den_ui_podcasts      podcasts;
+    den_ui_audiobooks    audiobooks;
+    den_ui_recent        recent;
+    den_ui_album_info    album_info;
+    den_ui_artist_detail artist_detail;
+    den_ui_playlist_detail playlist_detail;
+    den_ui_podcast_detail podcast_detail;
+    den_ui_audiobook_detail audiobook_detail;
     den_input            input;      /* the wheel's one poller (§1.2) */
     const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
     den_backlight       *light;          /* may be NULL: a build with no PMU */
@@ -202,5 +213,9 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
  * refused (§10.9: reaching a limit is a refusal, and it is sticky — the caller
  * decides whether to reset, and this module has no reset path). */
 den_err den_app_poll(den_app *app);
+
+/* Switch the active screen from outside the input participant (e.g. USB Sync)
+ * and mark the framebuffer dirty for the display participant. */
+den_err den_app_show_screen(den_app *app, den_ui_screen screen);
 
 #endif /* DEN_APP_H_INCLUDED */

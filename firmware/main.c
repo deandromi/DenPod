@@ -114,13 +114,24 @@ void den_main(void)
      * The bridge runs beside the screen. `should_reset` is its one answer to
      * the program: an ejected volume, or a cable that left with bytes written,
      * is a volume the next boot must not trust without reading it again. */
-    for (;;) {
-        if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
-            den_power_reset();
-        }
-        den_usb_bridge_poll(&s_usb);
-        if (s_usb.should_reset != 0u) {
-            den_power_reset();
+    {
+        uint8_t was_usb_active = 0u;
+
+        for (;;) {
+            if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
+                den_power_reset();
+            }
+            den_usb_bridge_poll(&s_usb);
+            if ((s_usb.active != 0u) && (was_usb_active == 0u)) {
+                was_usb_active = 1u;
+                (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_SYNC);
+            } else if ((s_usb.active == 0u) && (was_usb_active != 0u)) {
+                was_usb_active = 0u;
+                (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
+            }
+            if (s_usb.should_reset != 0u) {
+                den_power_reset();
+            }
         }
     }
 }
