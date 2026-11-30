@@ -38,6 +38,9 @@ public struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
+        .task {
+            await store.refreshFromDevice()
+        }
         .fileImporter(
             isPresented: $isImporting,
             allowedContentTypes: [.audio],
