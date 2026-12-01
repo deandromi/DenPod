@@ -118,6 +118,7 @@ typedef struct den_lcd
     den_lcd_stat stat;
     uint8_t initialised;    /* the panel has run its init sequence once */
     uint8_t display_on;
+    uint8_t powered;        /* controller clock and bus mode are live */
     uint8_t push_pending;
     uint8_t has_frame;      /* a push has completed since probe: GRAM holds a
                              * frame, so the light may be allowed on */
@@ -126,6 +127,17 @@ typedef struct den_lcd
 /* Bind the controller to a panel and an arena. No hardware is touched. */
 den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
                       den_dma_lli *lli_arena, uint32_t lli_count);
+
+/* Bind to a panel the bootloader already brought up, for a warm handoff from
+ * the bootloader to the firmware: probe's validation and binding, the clock
+ * gates and bus mode den_lcd_power_on installs, and nothing else. It never runs
+ * the panel's init sequence, never writes GRAM and never changes the display
+ * on/off state — the bootloader's picture and its lit panel are exactly what
+ * must survive. The driver's flags say so: initialised, display_on, has_frame
+ * and powered are all set, because the panel in front of us is already showing
+ * one. */
+den_err den_lcd_attach(den_lcd *lcd, const den_lcd_panel *panel,
+                       den_dma_lli *lli_arena, uint32_t lli_count);
 
 /* Clock gate, phase timing, command-mode select. Idempotent; no panel traffic,
  * so it may run before anything else in the boot order (§10.8). */

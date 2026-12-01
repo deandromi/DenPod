@@ -98,6 +98,16 @@
 #define DEN_PMU_OOCSHDWN_COLDBOOT 0x08u
 #define DEN_PMU_GPIO3CFG_MASK 0x07u
 
+/* Standby entry. OOCWAKE (0x0D) selects which external supplies can wake the
+ * PMU: EXTON1 is bit 0 and EXTON2 bit 1 (donor power-6g.c power_off() passes
+ * PCF5063X_OOCWAKE_EXTON2 | PCF5063X_OOCWAKE_EXTON1). OOCSHDWN (0x0C) bit 0 is
+ * GOSTDBY: writing it puts the chip into standby, which on this board is the
+ * power-off state (donor pmu-6g.c pmu_enter_standby() writes 1 there). */
+#define DEN_PMU_REG_OOCWAKE 0x0Du
+#define DEN_PMU_OOCWAKE_EXTON1 0x01u
+#define DEN_PMU_OOCWAKE_EXTON2 0x02u
+#define DEN_PMU_OOCSHDWN_GOSTDBY 0x01u
+
 /* --- panel 0: 8-bit command set ------------------------------------------- */
 
 static const uint16_t panel0_init[] =
@@ -587,6 +597,35 @@ den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on)
         return DEN_ERR_ARGUMENT;
     }
     return den_pmu_write(pmu, DEN_PMU_REG_AUTOENA, (on != 0u) ? 1u : 0u);
+}
+
+den_err den_board_6g_power_off(den_pmu *pmu)
+{
+    den_err err;
+
+    if ((pmu == NULL) || (pmu->initialised == 0u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    /* The disk is the one rail that must not spin back up from standby. */
+    err = den_board_6g_ata_power(pmu, 0u);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    err = den_pmu_write(pmu, DEN_PMU_REG_OOCWAKE,
+                        (uint8_t)(DEN_PMU_OOCWAKE_EXTON1
+                                  | DEN_PMU_OOCWAKE_EXTON2));
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    /* Last, because this is the write that removes the supply. */
+    return den_pmu_write(pmu, DEN_PMU_REG_OOCSHDWN,
+                         DEN_PMU_OOCSHDWN_GOSTDBY);
 }
 
 den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected)

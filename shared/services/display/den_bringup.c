@@ -116,6 +116,51 @@ den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
     return DEN_OK;
 }
 
+den_err den_bringup_attach(den_bringup *b, const den_lcd_panel *panel,
+                           den_backlight *light)
+{
+    den_err err;
+
+    if ((b == NULL) || (panel == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    den_selftest_init(&b->report);
+    b->light = light;
+    den_bar_init(&b->bar, 0u, 8u);
+
+    /* §12.8's working set, bound rather than allocated. */
+    den_fb_bind(&b->fb, b->pixels, &b->lcd);
+
+    b->report.panel_type = panel->type;
+    den_selftest_set(&b->report, DEN_SELFTEST_PANEL, DEN_STEP_PASS);
+
+    /* Bind to the panel and light that already exist. No seq_init, no GRAM
+     * write, no display-on/off and no backlight edge: every one of those would
+     * be visible on a panel the bootloader is still showing. */
+    err = den_lcd_attach(&b->lcd, panel, b->lli, DEN_LCD_MAX_LLI);
+    if (err != DEN_OK)
+    {
+        den_selftest_set(&b->report, DEN_SELFTEST_CLOCK, DEN_STEP_FAIL);
+        return err;
+    }
+
+    den_selftest_set(&b->report, DEN_SELFTEST_CLOCK, DEN_STEP_PASS);
+    den_selftest_set(&b->report, DEN_SELFTEST_MODE, DEN_STEP_PASS);
+    den_selftest_set(&b->report, DEN_SELFTEST_INIT, DEN_STEP_PASS);
+    den_selftest_set(&b->report, DEN_SELFTEST_FIRST_FRAME, DEN_STEP_PASS);
+    den_selftest_set(&b->report, DEN_SELFTEST_WINDOW, DEN_STEP_PASS);
+    den_selftest_set(&b->report, DEN_SELFTEST_DISPLAY_ON, DEN_STEP_PASS);
+
+    if (b->light != NULL)
+    {
+        den_selftest_set(&b->report, DEN_SELFTEST_BACKLIGHT, DEN_STEP_PASS);
+    }
+
+    return DEN_OK;
+}
+
 den_err den_bringup_solid(den_bringup *b, den_rgb565 colour)
 {
     den_fb_fill_all(&b->fb, colour);

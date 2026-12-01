@@ -47,6 +47,26 @@ den_err den_backlight_init(den_backlight *backlight, den_pmu *pmu, uint8_t level
     return DEN_OK;
 }
 
+den_err den_backlight_attach(den_backlight *backlight, den_pmu *pmu,
+                             uint8_t level)
+{
+    if ((backlight == NULL) || (pmu == NULL) || (pmu->initialised == 0u)) {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (level > (uint8_t)DEN_BACKLIGHT_LEVEL_MAX) {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    /* No writes at all: the PMU's LEDOUT and LEDENA are the bootloader's, and
+     * touching either would be the flash the handoff exists to avoid. */
+    backlight->pmu = pmu;
+    backlight->level = level;
+    backlight->on = 1u;
+    backlight->initialised = 1u;
+    backlight->edges = 0u;
+    return DEN_OK;
+}
+
 den_err den_backlight_on(den_backlight *backlight)
 {
     den_err err;

@@ -704,6 +704,167 @@ static int case_board_preinit(void)
     return 0;
 }
 
+/* --- the PMU's standby/power-off ------------------------------------------ */
+
+static int case_board_power_off(void)
+{
+    den_pmu uninit;
+    uint32_t writes_before;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    memset(&uninit, 0, sizeof uninit);
+
+    CHECK_EQ(den_board_6g_power_off(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_board_6g_power_off(&uninit), DEN_ERR_ARGUMENT);
+
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    fp_i2c_set_register(0x1Bu, 0x01u);  /* AUTOENA: the disk is running */
+    fp_i2c_set_register(0x0Du, 0xDFu);  /* OOCWAKE: the cold-boot table's value */
+    fp_i2c_set_register(0x0Cu, 0x08u);  /* OOCSHDWN: COLDBOOT set */
+
+    writes_before = fp_i2c_get()->register_writes;
+    CHECK_EQ(den_board_6g_power_off(&g_pmu), DEN_OK);
+
+    /* Exactly the three writes, in this order and with these values: the disk
+     * rail off, EXTON1|EXTON2 armed as the wake source, then GOSTDBY. */
+    CHECK_EQ(fp_i2c_get()->register_writes - writes_before, 3u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0x00u);
+    CHECK_EQ(fp_i2c_register(0x0Du), 0x03u);
+    CHECK_EQ(fp_i2c_register(0x0Cu), 0x01u);
+    return 0;
+}
+
+/* --- the warm handoff: attach must not touch what is already showing ------ */
+
+static int case_backlight_attach(void)
+{
+    uint32_t writes_before;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+
+    /* The bootloader's state: the light is on at a known brightness. */
+    fp_i2c_set_register(DEN_PMU_REG_LIGHT_ON, 1u);
+    fp_i2c_set_register(DEN_PMU_REG_BRIGHTNESS, 0x11u);
+    writes_before = fp_i2c_get()->register_writes;
+
+    CHECK_EQ(den_backlight_attach(NULL, &g_pmu, (uint8_t)TEST_LEVEL),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_backlight_attach(&g_light, NULL, (uint8_t)TEST_LEVEL),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_backlight_attach(&g_light, &g_pmu,
+                                  (uint8_t)(DEN_BACKLIGHT_LEVEL_MAX + 1u)),
+             DEN_ERR_ARGUMENT);
+
+    CHECK_EQ(den_backlight_attach(&g_light, &g_pmu, (uint8_t)TEST_LEVEL),
+             DEN_OK);
+    CHECK_EQ(g_light.initialised, 1u);
+    CHECK_EQ(g_light.on, 1u);
+    CHECK_EQ(g_light.level, (uint8_t)TEST_LEVEL);
+    CHECK(g_light.pmu == &g_pmu);
+
+    /* Not one byte on the bus, and the PMU still says what the bootloader
+     * said: an OFF write here is the black flash this path exists to avoid. */
+    CHECK_EQ(fp_i2c_get()->register_writes, writes_before);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_LIGHT_ON), 1u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x11u);
+    return 0;
+}
+
+static int case_lcd_attach(void)
+{
+    den_lcd lcd;
+    const den_lcd_panel *panel = den_board_6g_panel();
+    uint32_t hash;
+    uint32_t transfers;
+    uint32_t pixels;
+    uint32_t waits;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    hash = fp_hash();
+    transfers = fp_get()->dma_transfers;
+    pixels = fp_get()->pixels_written;
+    waits = fp_get()->wait_us;
+
+    memset(&lcd, 0, sizeof lcd);
+    CHECK_EQ(den_lcd_attach(NULL, panel, b.lli, DEN_LCD_MAX_LLI),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_attach(&lcd, NULL, b.lli, DEN_LCD_MAX_LLI),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_attach(&lcd, panel, NULL, DEN_LCD_MAX_LLI),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_attach(&lcd, panel, b.lli, 3u), DEN_ERR_ARGUMENT);
+
+    CHECK_EQ(den_lcd_attach(&lcd, panel, b.lli, DEN_LCD_MAX_LLI), DEN_OK);
+    CHECK_EQ(lcd.initialised, 1u);
+    CHECK_EQ(lcd.display_on, 1u);
+    CHECK_EQ(lcd.powered, 1u);
+    CHECK_EQ(lcd.has_frame, 1u);
+    CHECK(lcd.panel == panel);
+
+    /* The panel's init sequence did not run — the only delay is the one
+     * microsecond lcd_set_mode needs between the ready bit and the mode write;
+     * a cold init would be hundreds of milliseconds. GRAM was not written and
+     * no transfer was started: the bootloader's picture survived. */
+    CHECK((fp_get()->wait_us - waits) <= 1u);
+    CHECK_EQ(fp_hash(), hash);
+    CHECK_EQ(fp_get()->dma_transfers, transfers);
+    CHECK_EQ(fp_get()->pixels_written, pixels);
+    CHECK_EQ(fp_get()->display_on, 1u);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
+    return 0;
+}
+
+static int case_bringup_attach(void)
+{
+    uint32_t hash;
+    uint32_t writes_before;
+    uint32_t transfers;
+    const fp_state *st;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    hash = fp_hash();
+    transfers = fp_get()->dma_transfers;
+    writes_before = fp_i2c_get()->register_writes;
+
+    CHECK_EQ(den_bringup_attach(NULL, den_board_6g_panel(), &g_light),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_bringup_attach(&b, NULL, &g_light), DEN_ERR_ARGUMENT);
+
+    CHECK_EQ(den_bringup_attach(&b, den_board_6g_panel(), &g_light), DEN_OK);
+
+    st = fp_get();
+    /* Nothing was written to the panel or the PMU, and the glass is unchanged. */
+    CHECK_EQ(fp_hash(), hash);
+    CHECK_EQ(st->dma_transfers, transfers);
+    CHECK_EQ(st->pixels_written, DEN_FB_PIXELS);
+    CHECK_EQ(fp_i2c_get()->register_writes, writes_before);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_LIGHT_ON), 1u);
+    CHECK_EQ(st->display_on, 1u);
+    CHECK_EQ(st->light_on, 1u);
+    CHECK_EQ(st->faults_lit_without_frame, 0u);
+    CHECK_EQ(st->faults_light_before_picture, 0u);
+
+    /* The report claims exactly the steps the bootloader performed and no
+     * others; the dirty-row demonstration is still this program's to run. */
+    CHECK_EQ(b.report.panel_type, den_board_6g_panel()->type);
+    CHECK_EQ(den_selftest_passed(&b.report), 8u);
+    CHECK_EQ(den_selftest_failed(&b.report), 0u);
+    CHECK_EQ(b.report.step[DEN_SELFTEST_DIRTY_ROW], DEN_STEP_NOT_RUN);
+    CHECK_EQ(b.report.step[DEN_SELFTEST_BACKLIGHT], DEN_STEP_PASS);
+    CHECK_EQ(b.lcd.has_frame, 1u);
+    CHECK_EQ(b.lcd.initialised, 1u);
+    CHECK_EQ(b.lcd.display_on, 1u);
+    CHECK_EQ(b.light, &g_light);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -727,7 +888,11 @@ int main(void)
         { "no drawing during a flush", case_no_drawing_during_a_flush },
         { "clock arithmetic", case_clock_arithmetic },
         { "guards", case_guards },
-        { "6G cold-boot preinit and ATA rail", case_board_preinit }
+        { "6G cold-boot preinit and ATA rail", case_board_preinit },
+        { "6G standby power-off", case_board_power_off },
+        { "warm backlight attach", case_backlight_attach },
+        { "warm panel attach", case_lcd_attach },
+        { "warm bring-up attach", case_bringup_attach }
     };
 
     return den_test_run("hal/panel",

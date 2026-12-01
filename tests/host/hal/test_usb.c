@@ -83,6 +83,7 @@
 #define B_GINTSTS_USBRST (1u << 12)
 #define B_DCTL_SDIS (1u << 1)
 #define B_EPCTL_EPENA (1u << 31)
+#define B_EPCTL_SETD0PIDEF (1u << 28)
 #define B_EPCTL_STALL (1u << 21)
 #define B_EPCTL_EPTYP_MASK (0x3u << 18)
 #define B_EPCTL_USBAEP (1u << 15)
@@ -328,6 +329,11 @@ typedef struct test_capture
     uint32_t setup_data_len;
 
     uint8_t configuration;
+    /* What EP0 looked like *inside* the configured callback. A SET_CONFIGURATION
+     * answer is only race-free if the bulk endpoints were enabled before the
+     * status ZLP was armed, so the suite records both facts at the call. */
+    uint8_t configured_ep0_state;
+    uint32_t configured_diepctl;
 
     uint8_t in_ep;
     uint32_t in_len;
@@ -401,6 +407,8 @@ static void on_configured(void *ctx, uint8_t configuration)
 
     c->configured_calls++;
     c->configuration = configuration;
+    c->configured_ep0_state = c->usb->ep0_state;
+    c->configured_diepctl = *otg_slot(R_DIEPCTL(0));
 }
 
 static const den_usb_callbacks g_callbacks =
@@ -648,6 +656,13 @@ static int case_set_configuration_is_the_driver_s(void)
     CHECK_EQ(g_usb.configuration, 1u);
     CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_STATUS_IN);
 
+    /* The callback ran before the status ZLP was armed: at the call EP0 was
+     * still in SETUP and neither direction had EPENA. If it ran afterwards,
+     * a host that sent its first bulk packet on seeing the status would find
+     * the endpoint disabled. */
+    CHECK_EQ(g_cap.configured_ep0_state, DEN_USB_EP0_SETUP);
+    CHECK_EQ(g_cap.configured_diepctl & B_EPCTL_EPENA, 0u);
+
     model_ep0_in_complete();
     den_usb_poll(&g_usb);
 
@@ -727,6 +742,60 @@ static int case_bulk_endpoints(void)
     CHECK_EQ(reg(R_DIEPCTL(1)) & B_EPCTL_STALL, B_EPCTL_STALL);
     CHECK_EQ(den_usb_bulk_stall(&g_usb, 1u, DEN_USB_DIR_IN, 0u), DEN_OK);
     CHECK_EQ(reg(R_DIEPCTL(1)) & B_EPCTL_STALL, 0u);
+    return 0;
+}
+
+/* DSTS[2:1] = 00 is the core saying high speed. The bulk endpoint must then
+ * advertise the 512-byte maximum packet, reset its data toggle, and count
+ * packets at 512 bytes: (len + 511) >> 9, never a divide. */
+static int case_bulk_high_speed(void)
+{
+    static uint8_t tx[1000] __attribute__((aligned(4)));
+
+    fresh();
+    CHECK_EQ(init_ok(), 0);
+    CHECK_EQ(den_usb_bulk_max_packet(NULL), DEN_USB_BULK_MAX_PACKET_FS);
+
+    *otg_slot(R_DSTS) = 0u;
+    model_irq(B_GINTSTS_ENUMDNE);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.high_speed, 1u);
+    CHECK_EQ(den_usb_bulk_max_packet(&g_usb), DEN_USB_BULK_MAX_PACKET_HS);
+
+    CHECK_EQ(den_usb_ep_enable_bulk(&g_usb, 1u, DEN_USB_DIR_IN), DEN_OK);
+    CHECK_EQ(reg(R_DIEPCTL(1)) & 0x7FFu, DEN_USB_BULK_MAX_PACKET_HS);
+    CHECK_EQ(reg(R_DIEPCTL(1)) & B_EPCTL_SETD0PIDEF, B_EPCTL_SETD0PIDEF);
+
+    memset(tx, 0x5A, sizeof tx);
+    CHECK_EQ(den_usb_bulk_tx(&g_usb, 1u, tx, 1000u), DEN_OK);
+    CHECK_EQ((reg(R_DIEPTSIZ(1)) & B_TSIZ_PKTCNT_MASK) >> 19, 2u);
+    CHECK_EQ(reg(R_DIEPTSIZ(1)) & B_TSIZ_XFERSIZE_MASK, 1000u);
+    return 0;
+}
+
+/* DSTS[2:1] = 01 is full speed: 64-byte packets and the same toggle reset. */
+static int case_bulk_full_speed(void)
+{
+    static uint8_t tx[100] __attribute__((aligned(4)));
+
+    fresh();
+    CHECK_EQ(init_ok(), 0);
+
+    *otg_slot(R_DSTS) = 2u;
+    model_irq(B_GINTSTS_ENUMDNE);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.high_speed, 0u);
+    CHECK_EQ(den_usb_bulk_max_packet(&g_usb), DEN_USB_BULK_MAX_PACKET_FS);
+
+    CHECK_EQ(den_usb_ep_enable_bulk(&g_usb, 2u, DEN_USB_DIR_OUT), DEN_OK);
+    CHECK_EQ(reg(R_DOEPCTL(2)) & 0x7FFu, DEN_USB_BULK_MAX_PACKET_FS);
+    CHECK_EQ(reg(R_DOEPCTL(2)) & B_EPCTL_SETD0PIDEF, B_EPCTL_SETD0PIDEF);
+
+    memset(tx, 0x5A, sizeof tx);
+    CHECK_EQ(den_usb_bulk_tx(&g_usb, 1u, tx, 100u), DEN_ERR_STATE);
+    CHECK_EQ(den_usb_ep_enable_bulk(&g_usb, 1u, DEN_USB_DIR_IN), DEN_OK);
+    CHECK_EQ(den_usb_bulk_tx(&g_usb, 1u, tx, 100u), DEN_OK);
+    CHECK_EQ((reg(R_DIEPTSIZ(1)) & B_TSIZ_PKTCNT_MASK) >> 19, 2u);
     return 0;
 }
 
@@ -890,6 +959,8 @@ int main(void)
         { "ep0 ack and stall", case_ep0_ack_and_stall },
         { "set configuration is the driver's", case_set_configuration_is_the_driver_s },
         { "bulk endpoints", case_bulk_endpoints },
+        { "bulk high speed packet size", case_bulk_high_speed },
+        { "bulk full speed packet size", case_bulk_full_speed },
         { "stop powers down", case_stop_powers_down },
         { "re-init after stop attaches", case_reinit_after_stop_attaches },
         { "guards", case_guards },

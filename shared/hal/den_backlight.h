@@ -61,6 +61,14 @@ typedef struct den_backlight
  * initialised, and whatever the bus returned. */
 den_err den_backlight_init(den_backlight *backlight, den_pmu *pmu, uint8_t level);
 
+/* Bind to a light the bootloader already switched on, for a warm handoff. As
+ * with den_lcd_attach(), nothing is written: the PMU keeps the state the
+ * bootloader gave it, and the light stays lit while the firmware takes over.
+ * `initialised`, `on` and `level` describe that state; there is no OFF write and
+ * no OFF/ON toggle. */
+den_err den_backlight_attach(den_backlight *backlight, den_pmu *pmu,
+                             uint8_t level);
+
 /* On. The caller's obligation — checked by the panel model in the host suite —
  * is that the frame is already on the panel. */
 den_err den_backlight_on(den_backlight *backlight);

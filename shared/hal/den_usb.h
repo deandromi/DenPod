@@ -48,12 +48,16 @@
  * in both directions. */
 #define DEN_USB_BULK_EPS 2u
 
-/* The bulk packet size is fixed at the full-speed maximum, which is also legal
- * in high speed and keeps packet arithmetic a shift. The transfer cap is the
- * largest a caller can hand one DMA descriptor in this driver; it is well below
- * DIEPTSIZ's 19-bit size field and the 10-bit packet count. */
+/* The bulk packet size follows the negotiated speed: 64 bytes at full speed
+ * and 512 at high speed. DEN_USB_BULK_MAX_PACKET stays as the legacy
+ * full-speed name so callers that only know the 6G's cold path keep working.
+ * The transfer cap is the largest a caller can hand one DMA descriptor in this
+ * driver; it is well below DIEPTSIZ's 19-bit size field and the 10-bit packet
+ * count at either speed. */
 #define DEN_USB_EP0_MAX_PACKET 64u
-#define DEN_USB_BULK_MAX_PACKET 64u
+#define DEN_USB_BULK_MAX_PACKET_FS 64u
+#define DEN_USB_BULK_MAX_PACKET_HS 512u
+#define DEN_USB_BULK_MAX_PACKET DEN_USB_BULK_MAX_PACKET_FS
 #define DEN_USB_BULK_MAX_XFER 4096u
 
 /* Every hardware handshake in init and stop. Reaching it is DEN_ERR_TIMEOUT,
@@ -193,8 +197,14 @@ den_err den_usb_ep0_ack(den_usb *usb);
  * suite. Addresses above 127 are DEN_ERR_ARGUMENT. */
 den_err den_usb_set_address(den_usb *usb, uint8_t address);
 
-/* Configure EP1 or EP2 as bulk, 64-byte packets. IN endpoints get dedicated
- * transmit FIFO `ep`; OUT endpoints need no FIFO of their own. */
+/* The bulk maximum packet size for the speed the core negotiated: 512 bytes
+ * after a high-speed ENUMDNE, 64 otherwise. NULL and a never-enumerated device
+ * both answer the safe full-speed value. */
+uint32_t den_usb_bulk_max_packet(const den_usb *usb);
+
+/* Configure EP1 or EP2 as bulk, at the negotiated packet size. IN endpoints get
+ * dedicated transmit FIFO `ep`; OUT endpoints need no FIFO of their own. The
+ * data toggle is reset to DATA0 so a fresh configuration starts clean. */
 den_err den_usb_ep_enable_bulk(den_usb *usb, uint8_t ep, uint8_t dir);
 
 /* Arm one bulk transfer. The buffer contract is the header's: TX is cached and

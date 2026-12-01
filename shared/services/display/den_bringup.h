@@ -50,6 +50,15 @@ typedef struct den_bringup
 den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
                          den_backlight *light);
 
+/* The warm handoff from the bootloader: the panel is already initialised, its
+ * GRAM holds a frame, the display is on and — when `light` is not NULL — the
+ * backlight is lit. Bind the working set and report the steps the bootloader
+ * performed, without filling a black frame, without writing GRAM, and without
+ * touching the light. That is the zero-flash path between two programs on the
+ * same glass. */
+den_err den_bringup_attach(den_bringup *b, const den_lcd_panel *panel,
+                           den_backlight *light);
+
 /* Fill the screen with one colour and push every row. */
 den_err den_bringup_solid(den_bringup *b, den_rgb565 colour);
 

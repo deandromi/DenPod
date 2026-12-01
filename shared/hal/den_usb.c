@@ -443,11 +443,15 @@ static void usb_handle_setup(den_usb *usb)
             {
                 usb_reset_endpoints(usb);
             }
-            usb_ep0_status(usb);
+            /* The callback enables the bulk endpoints, and that must happen
+             * before the status ZLP is armed: the host is allowed to send the
+             * first bulk packet the moment it sees the status complete, and an
+             * endpoint enabled after that has already missed it. */
             if ((usb->cb != NULL) && (usb->cb->configured != NULL))
             {
                 usb->cb->configured(usb->cb_ctx, configuration);
             }
+            usb_ep0_status(usb);
             return;
         }
     }
@@ -913,10 +917,20 @@ den_err den_usb_set_address(den_usb *usb, uint8_t address)
     return DEN_OK;
 }
 
+uint32_t den_usb_bulk_max_packet(const den_usb *usb)
+{
+    if ((usb != NULL) && (usb->high_speed != 0u))
+    {
+        return DEN_USB_BULK_MAX_PACKET_HS;
+    }
+    return DEN_USB_BULK_MAX_PACKET_FS;
+}
+
 den_err den_usb_ep_enable_bulk(den_usb *usb, uint8_t ep, uint8_t dir)
 {
     den_usb_ep *state;
     uint32_t ctl;
+    uint32_t mps;
 
     if (usb == NULL)
     {
@@ -932,8 +946,9 @@ den_err den_usb_ep_enable_bulk(den_usb *usb, uint8_t ep, uint8_t dir)
         return DEN_ERR_ARGUMENT;
     }
 
-    ctl = USB_EPCTL_USBAEP | USB_EPCTL_EPTYP(USB_EPTYP_BULK)
-          | DEN_USB_BULK_MAX_PACKET;
+    mps = den_usb_bulk_max_packet(usb);
+    ctl = USB_EPCTL_USBAEP | USB_EPCTL_SETD0PIDEF
+          | USB_EPCTL_EPTYP(USB_EPTYP_BULK) | mps;
     if (dir == DEN_USB_DIR_IN)
     {
         ctl |= USB_EPCTL_DTXFNUM((uint32_t)ep);
@@ -959,6 +974,8 @@ den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
 {
     den_usb_ep *state;
     uint32_t packets;
+    uint32_t mps;
+    uint32_t shift;
 
     if (usb == NULL)
     {
@@ -985,9 +1002,12 @@ den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
         return DEN_ERR_BUSY;
     }
 
-    /* 64-byte packets and a 4096-byte cap, so the packet count is a shift and
-     * never a divide helper (§1.2). */
-    packets = (len + 63u) >> 6;
+    /* The packet size is 64 at full speed and 512 at high speed, and the
+     * transfer cap is 4096, so the count is a shift either way and never a
+     * divide helper (§1.2). */
+    mps = den_usb_bulk_max_packet(usb);
+    shift = (mps == DEN_USB_BULK_MAX_PACKET_HS) ? 9u : 6u;
+    packets = (len + (mps - 1u)) >> shift;
 
     usb_clean(usb, data, len);
     state->length = len;
@@ -1007,6 +1027,8 @@ den_err den_usb_bulk_rx(den_usb *usb, uint8_t ep, void *data, uint32_t len)
 {
     den_usb_ep *state;
     uint32_t packets;
+    uint32_t mps;
+    uint32_t shift;
 
     if (usb == NULL)
     {
@@ -1033,7 +1055,9 @@ den_err den_usb_bulk_rx(den_usb *usb, uint8_t ep, void *data, uint32_t len)
         return DEN_ERR_BUSY;
     }
 
-    packets = (len + 63u) >> 6;
+    mps = den_usb_bulk_max_packet(usb);
+    shift = (mps == DEN_USB_BULK_MAX_PACKET_HS) ? 9u : 6u;
+    packets = (len + (mps - 1u)) >> shift;
 
     /* Clean the lines before the core writes them: a dirty line evicted after
      * the DMA would overwrite what the host sent. */

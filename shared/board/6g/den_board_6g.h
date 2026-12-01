@@ -24,6 +24,14 @@ den_err den_board_6g_preinit(den_pmu *pmu);
 /* Switch the 6G's ATA disk power rail (PCF50635 AUTOLDO, reg 0x1B). */
 den_err den_board_6g_ata_power(den_pmu *pmu, uint8_t on);
 
+/* Enter the PMU's standby/power-off state with a wake on either external
+ * supply: cut the ATA rail, enable EXTON1 and EXTON2 in OOCWAKE (0x0D), then
+ * write GOSTDBY in OOCSHDWN (0x0C). The donor is ipod6g/power-6g.c power_off()
+ * and pmu-6g.c pmu_set_wake_condition()/pmu_enter_standby(). The last write
+ * removes the CPU's supply on a device; on the host it is only an I2C byte, so
+ * this stays unit-testable. */
+den_err den_board_6g_power_off(den_pmu *pmu);
+
 /* Whether a USB host is applying VBUS, from the PCF50635's OOCSTAT (reg 0x12)
  * EXTON2 bit (0x04). OOCSTAT is the OOC comparator's live, debounced level, not
  * a latched edge (PCF50633 user manual, Table 14), so the caller may poll it at

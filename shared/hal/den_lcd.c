@@ -281,6 +281,7 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
     lcd->chunk = 0u;
     lcd->initialised = 0u;
     lcd->display_on = 0u;
+    lcd->powered = 0u;
     lcd->push_pending = 0u;
     lcd->has_frame = 0u;
 
@@ -339,7 +340,39 @@ den_err den_lcd_power_on(den_lcd *lcd)
 
     /* The controller has to be in command mode before a panel hears anything. */
     err = lcd_set_mode(lcd, lcd_command_mode(lcd));
+    if (err == DEN_OK)
+    {
+        lcd->powered = 1u;
+    }
     return err;
+}
+
+den_err den_lcd_attach(den_lcd *lcd, const den_lcd_panel *panel,
+                       den_dma_lli *lli_arena, uint32_t lli_count)
+{
+    den_err err;
+
+    /* The same validation probe does, in the same order, so a warm handoff
+     * cannot accept arguments a cold boot refuses. */
+    err = den_lcd_probe(lcd, panel, lli_arena, lli_count);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    /* Clock gates and bus mode only. Everything the panel needs to keep its
+     * picture — init sequence, GRAM, display on — already happened before the
+     * handoff, and this function must not repeat any of it (§10.7). */
+    err = den_lcd_power_on(lcd);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    lcd->initialised = 1u;
+    lcd->display_on = 1u;
+    lcd->has_frame = 1u;
+    return DEN_OK;
 }
 
 den_err den_lcd_init_panel(den_lcd *lcd)
@@ -730,7 +763,12 @@ den_err den_lcd_sleep(den_lcd *lcd)
 
     /* The controller's clock is the last thing to go, so nothing can be written
      * into a gated peripheral. */
-    return den_clock_disable(DEN_CLOCK_GATE_LCD);
+    err = den_clock_disable(DEN_CLOCK_GATE_LCD);
+    if (err == DEN_OK)
+    {
+        lcd->powered = 0u;
+    }
+    return err;
 }
 
 den_err den_lcd_wake_prepare(den_lcd *lcd)
