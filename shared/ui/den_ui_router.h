@@ -77,6 +77,12 @@
 #define DEN_UI_ROUTER_ROW_ABOUT 6u
 #define DEN_UI_ROUTER_ROW_ACCENT 7u
 
+/* §4.7 row 7's text is the router's own, because a version string is formatted
+ * somewhere else and the row must still hold it after that caller returns.
+ * One short line is enough for "0.1.0" plus a build tag; a longer string is
+ * refused rather than silently cut. */
+#define DEN_UI_ROUTER_ABOUT_MAX 24u
+
 /* Every screen §4.3 names. The order is the table's order, and the value is
  * not an index into anything: the stack stores these names. */
 typedef enum den_ui_screen
@@ -150,6 +156,7 @@ typedef struct den_ui_router
     den_ui_root root;                     /* the four screens the router owns */
     den_ui_settings settings;
     den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
+    char about_value[DEN_UI_ROUTER_ABOUT_MAX]; /* §4.7 row 7's own text */
     den_ui_equalizer equalizer;
     den_ui_now_playing now_playing;
     den_ui_charging charging;
@@ -163,8 +170,9 @@ typedef struct den_ui_router
  * showing the accent's name, and every owned screen at its own default. The
  * library pointers are NULL: nothing has been loaded into them yet.
  *
- * The settings screen points at `router->setting_rows`, so a router that is
- * copied after init leaves that pointer behind. Initialise it where it lives. */
+ * The settings screen points at `router->setting_rows`, and the About row's
+ * value at `router->about_value`, so a router that is copied after init leaves
+ * those pointers behind. Initialise it where it lives. */
 void den_ui_router_init(den_ui_router *router);
 
 /* Apply a §5.6 accent to the router's palette and to the Settings row that
@@ -182,6 +190,52 @@ den_err den_ui_router_set_accent(den_ui_router *router, den_ui_accent accent);
  * no router would draw, so it is a value rather than a refusal. */
 den_ui_accent den_ui_router_accent(const den_ui_router *router);
 
+/* §4.7 row 4, "Smart shuffling", as the flag the now playing screen draws: 1
+ * when it is on and 0 when it is off. The setter writes the row's "On"/"Off"
+ * and `now_playing.shuffle` together, so the screen and the flag cannot
+ * disagree. A NULL router reads 0, the initial value; `enabled` above 1 is
+ * DEN_ERR_ARGUMENT and changes nothing. */
+uint8_t den_ui_router_shuffle(const den_ui_router *router);
+den_err den_ui_router_set_shuffle(den_ui_router *router, uint8_t enabled);
+
+/* §4.4's repeat mode, the three words den_ui_np_repeat names. The getter reads
+ * `now_playing.repeat` and reports OFF for a value outside the three rather
+ * than returning a fourth word; the setter refuses one with DEN_ERR_ARGUMENT.
+ * A NULL router reads OFF. */
+den_ui_np_repeat den_ui_router_repeat(const den_ui_router *router);
+den_err den_ui_router_set_repeat(den_ui_router *router,
+                                 den_ui_np_repeat repeat);
+
+/* §4.7 row 6, "Volume limit": 1 when it is on and 0 when it is off. The setter
+ * writes the row's "On"/"Off"; a NULL router reads 0 and `enabled` above 1 is
+ * DEN_ERR_ARGUMENT. */
+uint8_t den_ui_router_volume_limit(const den_ui_router *router);
+den_err den_ui_router_set_volume_limit(den_ui_router *router, uint8_t enabled);
+
+/* §4.4's equalizer preset, as an index into the seven names the companion's
+ * menu offers: "Off", "Flat", "Warm", "Rock", "Jazz", "Classical", "Vocal".
+ * Preset 0 is Off and leaves the equalizer's header without a name; the rest
+ * set `equalizer.preset_name`, which is what the screen shows. The getter
+ * reports 0 for a NULL router and for a name outside the table; a preset past
+ * the last is DEN_ERR_ARGUMENT. */
+#define DEN_UI_ROUTER_EQ_PRESETS 7u
+uint8_t den_ui_router_eq_preset(const den_ui_router *router);
+den_err den_ui_router_set_eq_preset(den_ui_router *router, uint8_t preset);
+
+/* §4.7 row 7, "About & version": the router copies `text` into its own
+ * `about_value` buffer, so a version string formatted into a caller's local at
+ * boot is still there when Settings is opened later. NULL, or text that does
+ * not fit DEN_UI_ROUTER_ABOUT_MAX including its terminator, is
+ * DEN_ERR_ARGUMENT and the old text stays. */
+den_err den_ui_router_set_about_value(den_ui_router *router, const char *text);
+
+/* The temporary volume overlay (§4.4): the level and whether it is showing.
+ * The wheel moves the same two fields; this is for a value that arrives from
+ * somewhere else, such as the companion or a remembered setting. `visible` is
+ * stored as 0 or 1, and a NULL router is a no-op. */
+void den_ui_router_set_volume(den_ui_router *router, uint8_t vol_255,
+                              uint8_t visible);
+
 /* §4.7 row 5, read as the firmware's backlight timer wants it: the current
  * "Backlight timeout" value in milliseconds, and 0 for "Always on" — the panel
  * never dims on a timeout. The row cycles 5 s, 15 s, 30 s, 60 s and Always on,
@@ -190,6 +244,19 @@ den_ui_accent den_ui_router_accent(const den_ui_router *router);
  * not know, returns DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS, the initial 15 s. */
 #define DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS 15000u
 uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router);
+
+/* The same row as an option index, 0..DEN_UI_ROUTER_BACKLIGHT_OPTIONS-1, in
+ * the cycle's order: 0 is "5 s", 1 is "15 s", and 4 is "Always on". This is
+ * what a companion stores and the firmware restores; the millisecond getter
+ * above turns it back into a timer. Both the getter and the setter read and
+ * write the row itself, so the cycle, the timer and the stored index cannot
+ * drift apart. NULL, or a row value outside the table, reads
+ * DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX, the initial 15 s; an index past the
+ * last is DEN_ERR_ARGUMENT. */
+#define DEN_UI_ROUTER_BACKLIGHT_OPTIONS 5u
+#define DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX 1u
+uint8_t den_ui_router_backlight_index(const den_ui_router *router);
+den_err den_ui_router_set_backlight_index(den_ui_router *router, uint8_t index);
 
 /* §4.1's inline sleep timer. sleep_mode is the root's choice: Off, 15 minutes,
  * 30 minutes or End of album. sleep_minutes is that choice in minutes for the

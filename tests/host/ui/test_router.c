@@ -493,6 +493,279 @@ static int test_sleep_timer_reads_and_clears(void)
     return 0;
 }
 
+static int test_backlight_index_get_set(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_backlight_index(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "15 s");
+
+    /* The index and the timer are one row, so every step of the cycle has one
+     * index and one millisecond value and neither getter can drift. */
+    CHECK_EQ(den_ui_router_set_backlight_index(&router, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_backlight_index(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "5 s");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 5000u);
+
+    CHECK_EQ(den_ui_router_set_backlight_index(&router, 4u), DEN_OK);
+    CHECK_EQ(den_ui_router_backlight_index(&router), 4u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+              "Always on");
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router), 0u);
+
+    /* Past the table is refused and the row stays where it was. */
+    CHECK_EQ(den_ui_router_set_backlight_index(&router, 5u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_backlight_index(&router), 4u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+              "Always on");
+
+    /* A row the cycle does not know reads as the initial 15 s, which is what
+     * the millisecond getter already answers. */
+    router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "nonsense";
+    CHECK_EQ(den_ui_router_backlight_index(&router),
+             DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX);
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&router),
+             DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS);
+
+    CHECK_EQ(den_ui_router_backlight_index(NULL),
+             DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX);
+    CHECK_EQ(den_ui_router_set_backlight_index(NULL, 0u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_shuffle_get_set(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_shuffle(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+
+    CHECK_EQ(den_ui_router_set_shuffle(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_shuffle(&router), 1u);
+    CHECK_EQ(router.now_playing.shuffle, 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+
+    /* Off through the setter, then back on with the row's own Centre press:
+     * both paths write one flag and one label, so they cannot disagree. */
+    CHECK_EQ(den_ui_router_set_shuffle(&router, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_shuffle(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
+
+    den_ui_root_move(&router.root, 7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_SHUFFLE);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+    CHECK_EQ(den_ui_router_shuffle(&router), 1u);
+
+    /* On and Off are the only two values; a third is refused unchanged. */
+    CHECK_EQ(den_ui_router_set_shuffle(&router, 2u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_shuffle(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+
+    CHECK_EQ(den_ui_router_shuffle(NULL), 0u);
+    CHECK_EQ(den_ui_router_set_shuffle(NULL, 0u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_repeat_get_set(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_OFF);
+
+    CHECK_EQ(den_ui_router_set_repeat(&router, DEN_UI_NP_REPEAT_ALL), DEN_OK);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ALL);
+    CHECK_EQ(router.now_playing.repeat, (uint8_t)DEN_UI_NP_REPEAT_ALL);
+
+    CHECK_EQ(den_ui_router_set_repeat(&router, DEN_UI_NP_REPEAT_ONE), DEN_OK);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ONE);
+
+    /* A fourth word and a byte past the enum are refused, and the current mode
+     * stays: the product has three words, so an unknown one is not silently
+     * turned into Off either. */
+    CHECK_EQ(den_ui_router_set_repeat(&router, (den_ui_np_repeat)3),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ONE);
+    CHECK_EQ(den_ui_router_set_repeat(&router, (den_ui_np_repeat)255),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ONE);
+
+    CHECK_EQ(den_ui_router_set_repeat(&router, DEN_UI_NP_REPEAT_OFF), DEN_OK);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_OFF);
+
+    /* A repeat field written behind the router's back reads as Off, not as a
+     * fourth word the caller would have to interpret. */
+    router.now_playing.repeat = 9u;
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_OFF);
+
+    CHECK_EQ(den_ui_router_repeat(NULL), DEN_UI_NP_REPEAT_OFF);
+    CHECK_EQ(den_ui_router_set_repeat(NULL, DEN_UI_NP_REPEAT_ALL),
+             DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_volume_limit_get_set(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_volume_limit(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "Off");
+
+    CHECK_EQ(den_ui_router_set_volume_limit(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "On");
+
+    CHECK_EQ(den_ui_router_set_volume_limit(&router, 2u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
+
+    CHECK_EQ(den_ui_router_set_volume_limit(&router, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "Off");
+
+    /* The Settings Centre press toggles the same row the setter writes. */
+    den_ui_root_move(&router.root, 7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
+
+    CHECK_EQ(den_ui_router_volume_limit(NULL), 0u);
+    CHECK_EQ(den_ui_router_set_volume_limit(NULL, 1u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_eq_preset_get_set(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_eq_preset(&router), 0u);
+    CHECK(router.equalizer.preset_name == NULL);
+
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, 2u), DEN_OK);
+    CHECK_EQ(den_ui_router_eq_preset(&router), 2u);
+    CHECK_STR(router.equalizer.preset_name, "Warm");
+
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, 6u), DEN_OK);
+    CHECK_EQ(den_ui_router_eq_preset(&router), 6u);
+    CHECK_STR(router.equalizer.preset_name, "Vocal");
+
+    /* Preset 0 is Off and is the absence of a name; the getter reads both that
+     * and a fresh equalizer as 0. */
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, 0u), DEN_OK);
+    CHECK(router.equalizer.preset_name == NULL);
+    CHECK_EQ(den_ui_router_eq_preset(&router), 0u);
+
+    /* Past the table is refused and the current preset stays. */
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, 1u), DEN_OK);
+    CHECK_STR(router.equalizer.preset_name, "Flat");
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, DEN_UI_ROUTER_EQ_PRESETS),
+             DEN_ERR_ARGUMENT);
+    CHECK_STR(router.equalizer.preset_name, "Flat");
+    CHECK_EQ(den_ui_router_eq_preset(&router), 1u);
+
+    /* A name outside the seven is Off, the same answer a reader with no preset
+     * gets. */
+    router.equalizer.preset_name = "Bogus";
+    CHECK_EQ(den_ui_router_eq_preset(&router), 0u);
+
+    CHECK_EQ(den_ui_router_eq_preset(NULL), 0u);
+    CHECK_EQ(den_ui_router_set_eq_preset(NULL, 0u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+static int test_about_value_is_copied(void)
+{
+    den_ui_router router;
+    char text[DEN_UI_ROUTER_ABOUT_MAX];
+    char longest[DEN_UI_ROUTER_ABOUT_MAX];
+    uint32_t i;
+
+    den_ui_router_init(&router);
+
+    /* The row points at the router's own buffer, and init has already put the
+     * first version in it. */
+    CHECK(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value ==
+          router.about_value);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value, "0.1.0");
+
+    /* The router owns the text: the caller's buffer can be reused the moment
+     * the call returns. */
+    text[0] = '1';
+    text[1] = '.';
+    text[2] = '2';
+    text[3] = '.';
+    text[4] = '3';
+    text[5] = '\0';
+    CHECK_EQ(den_ui_router_set_about_value(&router, text), DEN_OK);
+    text[0] = '9';
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value, "1.2.3");
+    CHECK(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value ==
+          router.about_value);
+
+    /* The longest string that fits is accepted whole and round-trips. */
+    for (i = 0u; i < (DEN_UI_ROUTER_ABOUT_MAX - 1u); i++)
+    {
+        longest[i] = 'x';
+    }
+    longest[DEN_UI_ROUTER_ABOUT_MAX - 1u] = '\0';
+    CHECK_EQ(den_ui_router_set_about_value(&router, longest), DEN_OK);
+    CHECK_STR(router.about_value, longest);
+
+    /* One byte more is refused rather than cut, and the old text stays. */
+    for (i = 0u; i < DEN_UI_ROUTER_ABOUT_MAX; i++)
+    {
+        longest[i] = 'y';
+    }
+    CHECK_EQ(den_ui_router_set_about_value(&router, longest),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(router.about_value[0], (char)'x');
+    CHECK_EQ(router.about_value[DEN_UI_ROUTER_ABOUT_MAX - 1u], (char)'\0');
+
+    /* An empty string is a value, not an absence: it clears the row without
+     * pointing it at anything that has gone away. */
+    CHECK_EQ(den_ui_router_set_about_value(&router, ""), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value, "");
+
+    CHECK_EQ(den_ui_router_set_about_value(NULL, "1.0.0"), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_set_about_value(&router, NULL), DEN_ERR_ARGUMENT);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value, "");
+    return 0;
+}
+
+static int test_volume_setter(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(router.now_playing.volume_255, 128u);
+    CHECK_EQ(router.now_playing.volume_visible, 0u);
+
+    den_ui_router_set_volume(&router, 200u, 1u);
+    CHECK_EQ(router.now_playing.volume_255, 200u);
+    CHECK_EQ(router.now_playing.volume_visible, 1u);
+
+    /* Any non-zero means showing; the field stays a flag, not the caller's
+     * byte. */
+    den_ui_router_set_volume(&router, 0u, 7u);
+    CHECK_EQ(router.now_playing.volume_255, 0u);
+    CHECK_EQ(router.now_playing.volume_visible, 1u);
+
+    den_ui_router_set_volume(&router, 255u, 0u);
+    CHECK_EQ(router.now_playing.volume_255, 255u);
+    CHECK_EQ(router.now_playing.volume_visible, 0u);
+
+    den_ui_router_set_volume(NULL, 1u, 1u); /* a no-op, not a crash */
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -506,7 +779,14 @@ static const struct den_test_case cases[] = {
     { "backlight_timeout_ms", test_backlight_timeout_ms },
     { "accent_getter_and_set_after_init",
       test_accent_getter_and_set_after_init },
-    { "sleep_timer_reads_and_clears", test_sleep_timer_reads_and_clears }
+    { "sleep_timer_reads_and_clears", test_sleep_timer_reads_and_clears },
+    { "backlight_index_get_set", test_backlight_index_get_set },
+    { "shuffle_get_set", test_shuffle_get_set },
+    { "repeat_get_set", test_repeat_get_set },
+    { "volume_limit_get_set", test_volume_limit_get_set },
+    { "eq_preset_get_set", test_eq_preset_get_set },
+    { "about_value_is_copied", test_about_value_is_copied },
+    { "volume_setter", test_volume_setter }
 };
 
 int main(void)

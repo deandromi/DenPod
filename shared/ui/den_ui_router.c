@@ -40,13 +40,29 @@ static const den_ui_router_backlight_option
         { "Always on", 0u }
     };
 
-#define DEN_UI_ROUTER_BACKLIGHT_OPTIONS                                       \
-    ((uint32_t)(sizeof(den_ui_router_backlight_options) /                     \
-                sizeof(den_ui_router_backlight_options[0])))
+/* The header's count and the table are one number: a sixth option added to one
+ * and not the other is a compile error, not a cycle that stops at five. */
+typedef char den_ui_router_backlight_options_are_counted
+    [((sizeof(den_ui_router_backlight_options) /
+       sizeof(den_ui_router_backlight_options[0])) ==
+      DEN_UI_ROUTER_BACKLIGHT_OPTIONS) ? 1 : -1];
+
+/* §4.4's preset names, in the companion menu's order. Index 0 is Off and is
+ * the absence of a name, which is why den_ui_equalizer_init leaves preset_name
+ * NULL: "Off" and "nothing shown in the header" are one state, and the getter
+ * maps both to 0. The other six are names the equalizer header draws. */
+static const char *const den_ui_router_eq_presets[DEN_UI_ROUTER_EQ_PRESETS] = {
+    "Off", "Flat", "Warm", "Rock", "Jazz", "Classical", "Vocal"
+};
+
+/* §4.7 row 7's first value. init copies it into router->about_value, so every
+ * later change is a copy and not a borrowed pointer. */
+static const char den_ui_router_about_default[] = "0.1.0";
 
 /* §4.7 rows 1-6 and the accent. "Equalizer" is a door and not a value, so its
  * value is NULL; the equaliser screen owns its preset name. The accent row's
- * value is written by set_accent and changes with every press. */
+ * value is written by set_accent and changes with every press. The About row's
+ * value is replaced by router->about_value in init. */
 static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Album view", "Covers", 0u },
     { "Format & bitrate", "On", 0u },
@@ -54,7 +70,7 @@ static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Smart shuffling", "On", 0u },
     { "Backlight timeout", "15 s", 0u },
     { "Volume limit", "Off", 0u },
-    { "About & version", "0.1.0", 0u },
+    { "About & version", den_ui_router_about_default, 0u },
     { "Accent colour", "Terracotta", 1u }
 };
 
@@ -526,6 +542,10 @@ void den_ui_router_init(den_ui_router *router)
     {
         router->setting_rows[i] = den_ui_router_rows[i];
     }
+    /* The About row's text is the router's, not the table's literal: the row
+     * points into this router so a later set_about_value needs no second copy
+     * and no borrowed pointer from a caller that has since returned. */
+    (void)den_ui_router_set_about_value(router, den_ui_router_about_default);
     den_ui_settings_init(&router->settings, router->setting_rows,
                          DEN_UI_ROUTER_ROWS);
     router->settings.count_text = "8 items";
@@ -585,6 +605,164 @@ den_ui_accent den_ui_router_accent(const den_ui_router *router)
     return router->accent;
 }
 
+uint8_t den_ui_router_shuffle(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    return (router->now_playing.shuffle != 0u) ? 1u : 0u;
+}
+
+den_err den_ui_router_set_shuffle(den_ui_router *router, uint8_t enabled)
+{
+    if ((router == NULL) || (enabled > 1u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->now_playing.shuffle = enabled;
+    router->setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value =
+        (enabled != 0u) ? "On" : "Off";
+    return DEN_OK;
+}
+
+den_ui_np_repeat den_ui_router_repeat(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return DEN_UI_NP_REPEAT_OFF;
+    }
+    switch ((den_ui_np_repeat)router->now_playing.repeat)
+    {
+    case DEN_UI_NP_REPEAT_ALL:
+        return DEN_UI_NP_REPEAT_ALL;
+    case DEN_UI_NP_REPEAT_ONE:
+        return DEN_UI_NP_REPEAT_ONE;
+    case DEN_UI_NP_REPEAT_OFF:
+    default:
+        return DEN_UI_NP_REPEAT_OFF;
+    }
+}
+
+den_err den_ui_router_set_repeat(den_ui_router *router, den_ui_np_repeat repeat)
+{
+    if (router == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    switch (repeat)
+    {
+    case DEN_UI_NP_REPEAT_OFF:
+    case DEN_UI_NP_REPEAT_ALL:
+    case DEN_UI_NP_REPEAT_ONE:
+        router->now_playing.repeat = (uint8_t)repeat;
+        return DEN_OK;
+    default:
+        return DEN_ERR_ARGUMENT;
+    }
+}
+
+uint8_t den_ui_router_volume_limit(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    return (den_ui_router_str_eq(
+                router->setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value,
+                "On") != 0u)
+               ? 1u
+               : 0u;
+}
+
+den_err den_ui_router_set_volume_limit(den_ui_router *router, uint8_t enabled)
+{
+    if ((router == NULL) || (enabled > 1u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value =
+        (enabled != 0u) ? "On" : "Off";
+    return DEN_OK;
+}
+
+uint8_t den_ui_router_eq_preset(const den_ui_router *router)
+{
+    uint32_t i;
+
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    for (i = 0u; i < DEN_UI_ROUTER_EQ_PRESETS; i++)
+    {
+        if (den_ui_router_str_eq(router->equalizer.preset_name,
+                                 den_ui_router_eq_presets[i]) != 0u)
+        {
+            return (uint8_t)i;
+        }
+    }
+    /* No name (Off) and a name outside the table are the same answer: the
+     * equalizer is not on one of the seven presets the companion offers. */
+    return 0u;
+}
+
+den_err den_ui_router_set_eq_preset(den_ui_router *router, uint8_t preset)
+{
+    if ((router == NULL) || (preset >= DEN_UI_ROUTER_EQ_PRESETS))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->equalizer.preset_name =
+        (preset == 0u) ? NULL : den_ui_router_eq_presets[preset];
+    return DEN_OK;
+}
+
+den_err den_ui_router_set_about_value(den_ui_router *router, const char *text)
+{
+    uint32_t i;
+
+    if ((router == NULL) || (text == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    /* The last byte the buffer holds is the terminator: a string that needs
+     * more than DEN_UI_ROUTER_ABOUT_MAX-1 characters is refused whole, so a
+     * version is never shown with its last character missing. */
+    for (i = 0u; i < (DEN_UI_ROUTER_ABOUT_MAX - 1u); i++)
+    {
+        if (text[i] == '\0')
+        {
+            break;
+        }
+    }
+    if (text[i] != '\0')
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    for (i = 0u; i < DEN_UI_ROUTER_ABOUT_MAX; i++)
+    {
+        router->about_value[i] = text[i];
+        if (text[i] == '\0')
+        {
+            break;
+        }
+    }
+    router->setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value = router->about_value;
+    return DEN_OK;
+}
+
+void den_ui_router_set_volume(den_ui_router *router, uint8_t vol_255,
+                              uint8_t visible)
+{
+    if (router == NULL)
+    {
+        return;
+    }
+    router->now_playing.volume_255 = vol_255;
+    router->now_playing.volume_visible = (visible != 0u) ? 1u : 0u;
+}
+
 uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router)
 {
     uint32_t i;
@@ -605,6 +783,37 @@ uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router)
     /* A value the table does not know is not a timeout the firmware should
      * invent; the row's initial 15 s is the safe answer. */
     return DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS;
+}
+
+uint8_t den_ui_router_backlight_index(const den_ui_router *router)
+{
+    uint32_t i;
+
+    if (router == NULL)
+    {
+        return (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
+    }
+    for (i = 0u; i < DEN_UI_ROUTER_BACKLIGHT_OPTIONS; i++)
+    {
+        if (den_ui_router_str_eq(
+                router->setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+                den_ui_router_backlight_options[i].label) != 0u)
+        {
+            return (uint8_t)i;
+        }
+    }
+    return (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
+}
+
+den_err den_ui_router_set_backlight_index(den_ui_router *router, uint8_t index)
+{
+    if ((router == NULL) || (index >= DEN_UI_ROUTER_BACKLIGHT_OPTIONS))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value =
+        den_ui_router_backlight_options[index].label;
+    return DEN_OK;
 }
 
 uint32_t den_ui_router_sleep_minutes(const den_ui_router *router)
