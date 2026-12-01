@@ -89,6 +89,50 @@
 #define DEN_PMU_REG_OOCSTAT 0x12u
 #define DEN_PMU_OOCSTAT_EXTON2 0x04u
 
+/* Battery and charge state. Register numbers and field values are
+ * `firmware/export/pcf5063x.h`; the channel's configuration is the donor's
+ * (`ipod6g/adc-6g.c`, ADC_BATTERY): BATSNS in subtractive mode, 4-sample
+ * average, 10-bit. */
+#define DEN_PMU_REG_MBCS1 0x4Bu
+#define DEN_PMU_REG_MBCS2 0x4Cu
+#define DEN_PMU_REG_ADCC3 0x52u
+#define DEN_PMU_REG_ADCC2 0x53u
+#define DEN_PMU_REG_ADCC1 0x54u
+#define DEN_PMU_REG_ADCS1 0x55u
+#define DEN_PMU_REG_ADCS3 0x57u
+
+#define DEN_PMU_ADCC1_BATSNS_SUBTR 0x10u
+#define DEN_PMU_ADCC1_AVERAGE_4 0x04u
+#define DEN_PMU_ADCC1_ADCSTART 0x01u
+#define DEN_PMU_ADCS3_ADCRDY 0x80u
+#define DEN_PMU_ADCS3_ADCDAT1L_MASK 0x03u
+
+#define DEN_PMU_MBCS1_ADAPTPRES 0x04u
+#define DEN_PMU_MBCS2_MBC_MASK 0x0Fu
+#define DEN_PMU_MBC_USB_PRE 0x01u
+#define DEN_PMU_MBC_USB_PRE_WAIT 0x02u
+#define DEN_PMU_MBC_USB_FAST 0x03u
+#define DEN_PMU_MBC_USB_FAST_WAIT 0x04u
+#define DEN_PMU_MBC_ADP_PRE 0x06u
+#define DEN_PMU_MBC_ADP_PRE_WAIT 0x07u
+#define DEN_PMU_MBC_ADP_FAST 0x08u
+#define DEN_PMU_MBC_ADP_FAST_WAIT 0x09u
+#define DEN_PMU_MBC_BAT_FULL 0x0Au
+
+/* The conversion's constants, from the donor's `pmu_adc_raw2mv()`: 2000 mV
+ * full scale for the subtractive channel, 2250 mV offset, 10-bit (1023 steps).
+ * The denominator is a compile-time constant, so the division is folded into a
+ * multiply and a shift and no object carries `__aeabi_uidiv`. */
+#define DEN_PMU_ADC_FULL_SCALE_MV 2000u
+#define DEN_PMU_ADC_SUBTR_OFFSET_MV 2250u
+#define DEN_PMU_ADC_10BIT_MAX 1023u
+
+/* How many times the ready bit is read before the ADC is declared dead. A
+ * 10-bit conversion at the PMU's ADC clock is well under a millisecond; the
+ * limit is two orders of magnitude past that, so reaching it means the chip is
+ * not converting, not that it is slow (§10.9). */
+#define DEN_BOARD_6G_ADC_POLLS 20000u
+
 /* The two registers that survived a hibernation, read before the cold-boot
  * table clears them. Donor ipod6g/pmu-6g.c pmu_is_hibernated(): the OF drives
  * GPIO3 low while the SDRAM is hibernated, and COLDBOOT in OOCSHDWN is clear
@@ -645,6 +689,189 @@ den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected)
     }
 
     *connected = ((status & DEN_PMU_OOCSTAT_EXTON2) != 0u) ? 1u : 0u;
+    return DEN_OK;
+}
+
+/* The donor's discharge curve, one point per 10%: `percent_to_volt_discharge`
+ * in `powermgmt-6g.c`. Each point also carries the segment's slope in 8.8
+ * fixed point, computed from the two voltages beside it so the interpolation
+ * below is a multiply and a shift — a divide by (v_hi - v_lo) would be a
+ * variable divisor and a libgcc call (§1.2). The slope of the last point is
+ * unused. */
+typedef struct den_board_6g_battery_point
+{
+    uint16_t millivolts;
+    uint16_t percent;
+    uint16_t slope256;
+} den_board_6g_battery_point;
+
+static const den_board_6g_battery_point den_board_6g_battery_curve[] =
+{
+    { 3500u,   0u, 15u }, /*  10% / 170 mV = 0.0588 %/mV */
+    { 3670u,  10u, 51u }, /*  10% /  50 mV = 0.2    %/mV */
+    { 3720u,  20u, 85u }, /*  10% /  30 mV = 0.333  %/mV */
+    { 3750u,  30u, 128u }, /* 10% /  20 mV = 0.5    %/mV */
+    { 3770u,  40u, 85u }, /*  10% /  30 mV = 0.333  %/mV */
+    { 3800u,  50u, 42u }, /*  10% /  60 mV = 0.166  %/mV */
+    { 3860u,  60u, 42u }, /*  10% /  60 mV = 0.166  %/mV */
+    { 3920u,  70u, 42u }, /*  10% /  60 mV = 0.166  %/mV */
+    { 3980u,  80u, 28u }, /*  10% /  90 mV = 0.111  %/mV */
+    { 4070u,  90u, 25u }, /*  10% / 100 mV = 0.1    %/mV */
+    { 4170u, 100u,  0u }
+};
+
+#define DEN_BOARD_6G_BATTERY_POINTS \
+    ((uint32_t)(sizeof den_board_6g_battery_curve \
+                / sizeof den_board_6g_battery_curve[0]))
+
+/* 2000 mV / 1023 is 1.955 mV per step; with the 2250 mV subtractive offset the
+ * full-scale reading is 4250 mV. Rounded, because a battery reading that always
+ * loses the last millivolt is a reading that reads low for its whole life. */
+static uint16_t den_board_6g_battery_mv(uint16_t raw)
+{
+    uint32_t mv = (((uint32_t)raw * DEN_PMU_ADC_FULL_SCALE_MV) + 511u)
+                  / DEN_PMU_ADC_10BIT_MAX;
+
+    return (uint16_t)(mv + DEN_PMU_ADC_SUBTR_OFFSET_MV);
+}
+
+static uint8_t den_board_6g_battery_percent(uint16_t millivolts)
+{
+    uint32_t i;
+
+    if (millivolts <= den_board_6g_battery_curve[0].millivolts)
+    {
+        return 0u;
+    }
+    if (millivolts
+        >= den_board_6g_battery_curve[DEN_BOARD_6G_BATTERY_POINTS - 1u]
+               .millivolts)
+    {
+        return 100u;
+    }
+
+    for (i = 0u; (i + 1u) < DEN_BOARD_6G_BATTERY_POINTS; i++)
+    {
+        const den_board_6g_battery_point *lo = &den_board_6g_battery_curve[i];
+        const den_board_6g_battery_point *hi = &den_board_6g_battery_curve[i + 1u];
+
+        if (millivolts < hi->millivolts)
+        {
+            uint32_t span = (uint32_t)millivolts - (uint32_t)lo->millivolts;
+            uint32_t percent = (uint32_t)lo->percent
+                             + ((span * (uint32_t)lo->slope256) >> 8);
+
+            return (uint8_t)percent;
+        }
+    }
+    return 100u;
+}
+
+den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out)
+{
+    den_err err;
+    uint8_t adcs1 = 0u;
+    uint8_t adcs3 = 0u;
+    uint8_t oocstat = 0u;
+    uint8_t mbcs1 = 0u;
+    uint8_t mbcs2 = 0u;
+    uint32_t budget;
+    uint16_t raw;
+    uint8_t usb_present;
+    uint8_t adapter_present;
+    uint8_t mbc;
+
+    if ((pmu == NULL) || (out == NULL) || (pmu->initialised == 0u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    /* Arm the channel: divider off, ratio off, BATSNS subtractive, four-sample
+     * average, 10-bit, start. Source: the donor's `pmu_read_adc()`. */
+    err = den_pmu_write(pmu, DEN_PMU_REG_ADCC3, 0u);
+    if (err == DEN_OK)
+    {
+        err = den_pmu_write(pmu, DEN_PMU_REG_ADCC2, 0u);
+    }
+    if (err == DEN_OK)
+    {
+        err = den_pmu_write(pmu, DEN_PMU_REG_ADCC1,
+                            (uint8_t)(DEN_PMU_ADCC1_BATSNS_SUBTR
+                                      | DEN_PMU_ADCC1_AVERAGE_4
+                                      | DEN_PMU_ADCC1_ADCSTART));
+    }
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    /* Bounded wait for ADCRDY, one read per poll. Source: the donor's loop,
+     * which has no bound at all (§10.9 is why this one does). */
+    for (budget = 0u; ; budget++)
+    {
+        if (budget >= DEN_BOARD_6G_ADC_POLLS)
+        {
+            return DEN_ERR_TIMEOUT;
+        }
+        err = den_pmu_read(pmu, DEN_PMU_REG_ADCS3, &adcs3);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+        if ((adcs3 & DEN_PMU_ADCS3_ADCRDY) != 0u)
+        {
+            break;
+        }
+    }
+
+    err = den_pmu_read(pmu, DEN_PMU_REG_ADCS1, &adcs1);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    raw = (uint16_t)(((uint32_t)adcs1 << 2)
+                     | (uint32_t)(adcs3 & DEN_PMU_ADCS3_ADCDAT1L_MASK));
+
+    /* The charge state machine and the supply comparators. */
+    err = den_pmu_read(pmu, DEN_PMU_REG_OOCSTAT, &oocstat);
+    if (err == DEN_OK)
+    {
+        err = den_pmu_read(pmu, DEN_PMU_REG_MBCS1, &mbcs1);
+    }
+    if (err == DEN_OK)
+    {
+        err = den_pmu_read(pmu, DEN_PMU_REG_MBCS2, &mbcs2);
+    }
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    usb_present = ((oocstat & DEN_PMU_OOCSTAT_EXTON2) != 0u) ? 1u : 0u;
+    adapter_present = ((mbcs1 & DEN_PMU_MBCS1_ADAPTPRES) != 0u) ? 1u : 0u;
+    mbc = (uint8_t)(mbcs2 & DEN_PMU_MBCS2_MBC_MASK);
+
+    out->millivolts = den_board_6g_battery_mv(raw);
+    out->percent = den_board_6g_battery_percent(out->millivolts);
+    out->usb_present = usb_present;
+
+    /* A charge phase is any state between "pre-charge" and "fast charge",
+     * whichever supply drives it; USB_SUSPEND (5) and HALT (11) are not
+     * charge phases and PLAY (0) is the idle state. */
+    out->charging = ((mbc == DEN_PMU_MBC_USB_PRE)
+                     || (mbc == DEN_PMU_MBC_USB_PRE_WAIT)
+                     || (mbc == DEN_PMU_MBC_USB_FAST)
+                     || (mbc == DEN_PMU_MBC_USB_FAST_WAIT)
+                     || (mbc == DEN_PMU_MBC_ADP_PRE)
+                     || (mbc == DEN_PMU_MBC_ADP_PRE_WAIT)
+                     || (mbc == DEN_PMU_MBC_ADP_FAST)
+                     || (mbc == DEN_PMU_MBC_ADP_FAST_WAIT))
+                    ? 1u : 0u;
+
+    /* "Full" only means something while something is supplying: without a
+     * cable the same MBC value can be a leftover from the last charge. */
+    out->full = ((mbc == DEN_PMU_MBC_BAT_FULL)
+                 && ((usb_present != 0u) || (adapter_present != 0u))) ? 1u : 0u;
     return DEN_OK;
 }
 

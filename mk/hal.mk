@@ -20,11 +20,12 @@
 # as in mk/firmware.mk:
 #
 #   clang, host          the panel, the bus, the wheel, the core, the input
-#                        service, the clock and the USB device, against the fake
-#                        HAL. Ten suites, and what they prove is `tested` (§14.5).
+#                        service, the clock, the USB device, the ATA block, the
+#                        codec, the I2S path and the battery. Thirteen suites, and
+#                        what they prove is `tested` (§14.5).
 #   the pinned compiler  §13.11. A host build with clang has not compiled the
 #                        code until the pinned one has: the sub-build compiles
-#                        15 units for arm926ej-s and refuses an object that
+#                        18 units for arm926ej-s and refuses an object that
 #                        carries a floating-point or divide helper.
 
 # --- the build's constitution (§13.8, §13.11) ------------------------------

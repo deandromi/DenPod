@@ -160,6 +160,28 @@ USB_SHARED = ../../../shared/hal/den_usb.c \
 USB_FAKES  = ../fake/den_fake_clock.c ../fake/den_fake_i2c.c \
              ../fake/den_fake_panel.c
 
+CODEC_SHARED = ../../../shared/hal/den_codec.c \
+               ../../../shared/hal/den_i2c.c \
+               ../../../shared/hal/den_pmu.c \
+               ../../../shared/hal/den_clock.c
+CODEC_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
+               ../fake/den_fake_clock.c
+
+# The I2S transmitter and its DMA: registers and a descriptor chain, no I2C and
+# no PMU. The suite's own file is the model of both blocks.
+I2S_SHARED = ../../../shared/hal/den_i2s.c \
+             ../../../shared/hal/den_clock.c
+I2S_FAKES  = ../fake/den_fake_clock.c
+
+# The battery: the board module, the bus and the PMU. The ADC is modelled in the
+# PMU model, so the driver's arm/poll/split-read sequence is what runs.
+BATTERY_SHARED = ../../../shared/board/6g/den_board_6g.c \
+                 ../../../shared/hal/den_i2c.c \
+                 ../../../shared/hal/den_pmu.c \
+                 ../../../shared/hal/den_clock.c
+BATTERY_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
+                 ../fake/den_fake_clock.c
+
 ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
            $(ARMBUILD)/den_bringup.o $(ARMBUILD)/den_hw_device.o \
@@ -168,7 +190,8 @@ ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_pmu.o \
            $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o \
            $(ARMBUILD)/den_timer.o $(ARMBUILD)/den_usb.o \
-           $(ARMBUILD)/den_ata_6g.o
+           $(ARMBUILD)/den_ata_6g.o $(ARMBUILD)/den_codec.o \
+           $(ARMBUILD)/den_i2s.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
@@ -250,14 +273,42 @@ $(BUILD)/den_test_usb: test_usb.c $(USB_SHARED) $(USB_FAKES) $(HEADERS) \
 	@mkdir -p $(BUILD)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ test_usb.c $(USB_SHARED) $(USB_FAKES)
 
+# --- the audio codec --------------------------------------------------------
+
+$(BUILD)/den_test_codec: den_test_codec.c $(CODEC_SHARED) $(CODEC_FAKES) \
+                         $(HEADERS) den_check.h ../fake/den_fake_clock.h \
+                         ../fake/den_fake_i2c.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_codec.c $(CODEC_SHARED) \
+	  $(CODEC_FAKES)
+
+# --- the I2S transmitter and its DMA ----------------------------------------
+
+$(BUILD)/den_test_i2s: den_test_i2s.c $(I2S_SHARED) $(I2S_FAKES) $(HEADERS) \
+                       den_check.h ../fake/den_fake_clock.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_i2s.c $(I2S_SHARED) \
+	  $(I2S_FAKES)
+
+# --- the battery ------------------------------------------------------------
+
+$(BUILD)/den_test_battery: den_test_battery.c $(BATTERY_SHARED) \
+                           $(BATTERY_FAKES) $(HEADERS) den_check.h \
+                           ../fake/den_fake_clock.h ../fake/den_fake_i2c.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_battery.c $(BATTERY_SHARED) \
+	  $(BATTERY_FAKES)
+
 # --- the targets -----------------------------------------------------------
 
 test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) \
       $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
-      $(BUILD)/test_ata_6g
+      $(BUILD)/test_ata_6g $(BUILD)/den_test_codec $(BUILD)/den_test_i2s \
+      $(BUILD)/den_test_battery
 	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c \
 	  $(CORE_TESTS) $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
-	  $(BUILD)/test_ata_6g; do \
+	  $(BUILD)/test_ata_6g $(BUILD)/den_test_codec $(BUILD)/den_test_i2s \
+	  $(BUILD)/den_test_battery; do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns
@@ -274,7 +325,7 @@ measure: $(BUILD)/den_measure_loop
 #
 # Every object also depends on the root's $(DEN_PIN_STAMP), which is the record
 # of which compiler is allowed to make it. The stamp is a prerequisite so the
-# refusal happens before the first object rather than after fifteen of them
+# refusal happens before the first object rather than after eighteen of them
 # (§13.11); its recipe is den-require-pinned in the root Makefile, and the path
 # is absolute because this file's working directory is the lane's.
 $(ARMBUILD)/%.o: ../../../shared/hal/%.c $(HEADERS) $(DEN_PIN_STAMP)
@@ -315,6 +366,8 @@ LANE_SRC = ../../../shared/hal/den_lcd.c \
            ../../../shared/hal/den_timer.c \
            ../../../shared/hal/den_usb.c \
            ../../../shared/hal/den_ata_6g.c \
+           ../../../shared/hal/den_codec.c \
+           ../../../shared/hal/den_i2s.c \
            ../../../shared/board/6g/den_board_6g.c \
            ../../../shared/services/display/den_fb.c \
            ../../../shared/services/display/den_pattern.c \

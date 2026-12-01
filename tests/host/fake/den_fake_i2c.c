@@ -20,6 +20,20 @@
 #define IIC_MODE_READ 0x80u
 
 #define PMU_ADDRESS 0xE6u
+#define CODEC_ADDRESS 0x94u
+
+#define PMU_REG_ADCC1 0x54u
+#define PMU_REG_ADCS1 0x55u
+#define PMU_REG_ADCS3 0x57u
+#define PMU_ADCC1_ADCSTART 0x01u
+#define PMU_ADCS3_ADCRDY 0x80u
+
+typedef enum device
+{
+    DEVICE_NONE = 0,
+    DEVICE_PMU,
+    DEVICE_CODEC
+} device;
 
 typedef enum phase
 {
@@ -39,11 +53,16 @@ typedef struct fp_i2c_model
     uint8_t  hang;      /* once addressed: busy for ever, never acknowledge */
 
     phase    ph;
+    device   dev;       /* which chip answered the address phase */
     uint8_t  data_pending; /* an IICDS byte waiting for its release write */
     uint8_t  data_index;   /* bytes since the address phase: 0 is the register */
     uint8_t  selected;  /* the slave answered the address phase */
-    uint8_t  reg;       /* the PMU register the next data byte touches */
+    uint8_t  reg;       /* the register the next data byte touches */
     uint8_t  regs[FP_I2C_REGS];
+    uint8_t  codec_regs[FP_I2C_REGS];
+
+    uint16_t adc_raw;         /* the next BATSNS conversion */
+    uint8_t  adc_never_ready; /* ADCRDY stays clear: the timeout fixture */
 
     fp_i2c_state st;
 } fp_i2c_model;
@@ -86,13 +105,51 @@ void fp_i2c_set_register(uint8_t reg, uint8_t value)
     m.regs[reg] = value;
 }
 
+uint8_t fp_i2c_codec_register(uint8_t reg)
+{
+    return m.codec_regs[reg];
+}
+
+void fp_i2c_set_codec_register(uint8_t reg, uint8_t value)
+{
+    m.codec_regs[reg] = value;
+}
+
+void fp_i2c_set_adc(uint16_t raw10)
+{
+    m.adc_raw = (uint16_t)(raw10 & 0x3FFu);
+    /* A new conversion is pending: the previous ready bit is no data. */
+    m.regs[PMU_REG_ADCS3] = 0u;
+}
+
+void fp_i2c_set_adc_never_ready(uint8_t on)
+{
+    m.adc_never_ready = (on != 0u) ? 1u : 0u;
+}
+
 const fp_i2c_state *fp_i2c_get(void)
 {
     return &m.st;
 }
 
-/* The address byte: 0xE6 for a write, 0xE7 for a read. Anything else is a chip
- * that is not on this board, which is the NAK the driver must report. */
+/* The PMU's ADC is a state machine with one edge: writing ADCC1 with ADCSTART
+ * set makes the next sample ready. The result is latched the way the chip
+ * latches it — the high eight bits in ADCS1 and the low two in ADCS3 beside
+ * ADCRDY — so the driver's split read is exercised, not bypassed. */
+static void pmu_adc_start(void)
+{
+    if (m.adc_never_ready != 0u)
+    {
+        m.regs[PMU_REG_ADCS3] = 0u;
+        return;
+    }
+    m.regs[PMU_REG_ADCS1] = (uint8_t)(m.adc_raw >> 2);
+    m.regs[PMU_REG_ADCS3] = (uint8_t)(PMU_ADCS3_ADCRDY | (m.adc_raw & 0x03u));
+}
+
+/* The address byte: 0xE6 for the PMU and 0x94 for the codec, either one plus
+ * its read bit. Anything else is a chip that is not on this board, which is the
+ * NAK the driver must report. */
 static void address_phase(uint32_t byte)
 {
     uint8_t slave = (uint8_t)(byte & 0xFEu);
@@ -103,8 +160,16 @@ static void address_phase(uint32_t byte)
     m.selected = 0u;
     m.st.nacked = 0u;
     m.data_index = 0u;
+    m.dev = DEVICE_NONE;
 
-    if ((m.nack_all == 0u) && (slave == PMU_ADDRESS)) {
+    if (m.nack_all == 0u) {
+        if (slave == PMU_ADDRESS) {
+            m.dev = DEVICE_PMU;
+        } else if (slave == CODEC_ADDRESS) {
+            m.dev = DEVICE_CODEC;
+        }
+    }
+    if (m.dev != DEVICE_NONE) {
         m.selected = 1u;
         m.ph = (m.st.reading != 0u) ? PHASE_READ_DATA : PHASE_WRITE_DATA;
     } else {
@@ -114,7 +179,7 @@ static void address_phase(uint32_t byte)
 }
 
 /* A data byte the driver put on the bus. The first one after the address phase
- * is the PMU's register number; the rest are values, auto-incremented the way
+ * is the chip's register number; the rest are values, auto-incremented the way
  * the chip does. */
 static void data_write(uint32_t byte)
 {
@@ -126,7 +191,7 @@ static void data_write(uint32_t byte)
     if (m.ph == PHASE_WRITE_DATA) {
         if (m.data_index == 0u) {
             m.reg = (uint8_t)(byte & 0xFFu);
-        } else {
+        } else if (m.dev == DEVICE_PMU) {
             m.regs[m.reg] = (uint8_t)(byte & 0xFFu);
             /* Register 0x29 is the light. The panel model judges whether it
              * was allowed to come on, so the cable between the two models is
@@ -134,8 +199,16 @@ static void data_write(uint32_t byte)
             if (m.reg == 0x29u) {
                 fp_note_light((uint8_t)(byte & 0xFFu));
             }
+            if ((m.reg == PMU_REG_ADCC1)
+                && ((byte & PMU_ADCC1_ADCSTART) != 0u)) {
+                pmu_adc_start();
+            }
             m.reg = (uint8_t)(m.reg + 1u);
             m.st.register_writes++;
+        } else {
+            m.codec_regs[m.reg] = (uint8_t)(byte & 0xFFu);
+            m.reg = (uint8_t)(m.reg + 1u);
+            m.st.codec_writes++;
         }
         m.data_index++;
         m.st.bytes++;
@@ -147,7 +220,11 @@ static uint32_t data_read(void)
     uint8_t value = 0u;
 
     if ((m.selected != 0u) && (m.ph == PHASE_READ_DATA)) {
-        value = m.regs[m.reg];
+        if (m.dev == DEVICE_CODEC) {
+            value = m.codec_regs[m.reg];
+        } else {
+            value = m.regs[m.reg];
+        }
         m.reg = (uint8_t)(m.reg + 1u);
         m.st.register_reads++;
         m.st.bytes++;

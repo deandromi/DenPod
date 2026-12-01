@@ -1,0 +1,308 @@
+/* Host suite: the PCF50635 battery reading and charge status.
+ *
+ * The PMU model (`den_fake_i2c.c`) answers at the register level, including the
+ * ADC's ready bit and its split 10-bit result, so the driver's arm/poll/read
+ * sequence is what runs. The four den_hw functions below answer the CPU-side
+ * addresses the bus and the clock gate use; nothing else is touched by
+ * `den_board_6g_battery`.
+ *
+ * The arithmetic is asserted against the donor's own formula
+ * (`pmu_adc_raw2mv`: raw * 2000 / 1023 + 2250) to the millivolt, and the
+ * percentage against the donor's discharge curve at its breakpoints and between
+ * them. The curve is nominal, not a measurement of this cell — that is still
+ * §14.3's and §14.7's bench item.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "den_board_6g.h"
+#include "den_check.h"
+#include "den_fake_clock.h"
+#include "den_fake_i2c.h"
+#include "den_pmu.h"
+
+/* --- the fake HAL --------------------------------------------------------- */
+
+#define FAKE_IIC_LO 0x3C600000u
+#define FAKE_IIC_HI 0x3C600100u
+#define FAKE_PWRCON_LO 0x3C500048u
+#define FAKE_PWRCON_HI 0x3C500050u
+#define FAKE_GPIO_LO 0x3CF00000u
+#define FAKE_GPIO_HI 0x3CF00200u
+
+static void unexpected(uint32_t address)
+{
+    fprintf(stderr, "battery suite: 0x%08x is outside the model\n",
+            (unsigned)address);
+    abort();
+}
+
+uint32_t den_hw_read32(uint32_t address)
+{
+    if ((address >= FAKE_IIC_LO) && (address < FAKE_IIC_HI)) {
+        return fp_i2c_read(address);
+    }
+    if ((address >= FAKE_PWRCON_LO) && (address < FAKE_PWRCON_HI)) {
+        return den_fake_clock_read(address);
+    }
+    if ((address >= FAKE_GPIO_LO) && (address < FAKE_GPIO_HI)) {
+        return 0u; /* no output pin matters to a battery reading */
+    }
+    unexpected(address);
+    return 0u;
+}
+
+void den_hw_write32(uint32_t address, uint32_t value)
+{
+    if ((address >= FAKE_IIC_LO) && (address < FAKE_IIC_HI)) {
+        fp_i2c_write(address, value);
+        return;
+    }
+    if ((address >= FAKE_PWRCON_LO) && (address < FAKE_PWRCON_HI)) {
+        den_fake_clock_write(address, value);
+        return;
+    }
+    if ((address >= FAKE_GPIO_LO) && (address < FAKE_GPIO_HI)) {
+        return;
+    }
+    unexpected(address);
+}
+
+void den_hw_clean_dcache(const void *base, uint32_t bytes)
+{
+    (void)base;
+    (void)bytes;
+}
+
+void den_hw_wait_us(uint32_t us)
+{
+    (void)us;
+}
+
+/* --- the fixture ---------------------------------------------------------- */
+
+#define REG_MBCS1 0x4Bu
+#define REG_MBCS2 0x4Cu
+#define REG_ADCC3 0x52u
+#define REG_ADCC2 0x53u
+#define REG_ADCC1 0x54u
+#define REG_OOCSTAT 0x12u
+
+#define OOCSTAT_EXTON2 0x04u
+#define MBCS1_ADAPTPRES 0x04u
+
+static den_pmu g_pmu;
+
+static void fresh(void)
+{
+    fp_i2c_reset();
+    den_fake_clock_reset();
+    memset(&g_pmu, 0, sizeof g_pmu);
+}
+
+static void boot(void)
+{
+    DEN_CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+}
+
+static void set_state(uint16_t raw, uint8_t oocstat, uint8_t mbcs1,
+                      uint8_t mbcs2)
+{
+    fp_i2c_set_adc(raw);
+    fp_i2c_set_adc_never_ready(0u);
+    fp_i2c_set_register(REG_OOCSTAT, oocstat);
+    fp_i2c_set_register(REG_MBCS1, mbcs1);
+    fp_i2c_set_register(REG_MBCS2, mbcs2);
+}
+
+static den_battery_status read_battery(void)
+{
+    den_battery_status status;
+
+    memset(&status, 0, sizeof status);
+    status.millivolts = 0xFFFFu;
+    status.percent = 0xFFu;
+    DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, &status), DEN_OK);
+    return status;
+}
+
+/* --- the ADC -------------------------------------------------------------- */
+
+static void case_conversion(void)
+{
+    den_battery_status status;
+
+    fresh();
+    boot();
+
+    /* Empty cell: 2250 mV from the subtractive offset alone. */
+    set_state(0u, 0u, 0u, 0u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.millivolts, 2250u);
+    DEN_CHECK_EQ(status.percent, 0u);
+
+    /* Full 10-bit scale: 2000 mV + 2250 mV. The low two bits come from ADCS3,
+     * so this also proves the split read is reassembled. */
+    set_state(1023u, 0u, 0u, 0u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.millivolts, 4250u);
+    DEN_CHECK_EQ(status.percent, 100u);
+
+    /* Mid-scale, against the donor's arithmetic: (800 * 2000) / 1023 + 2250
+     * = 3814 mV, which is 52% on the discharge curve. */
+    set_state(800u, 0u, 0u, 0u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.millivolts, 3814u);
+    DEN_CHECK_EQ(status.percent, 52u);
+
+    set_state(700u, 0u, 0u, 0u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.millivolts, 3619u);
+    DEN_CHECK_EQ(status.percent, 6u);
+
+    /* The channel is armed exactly as the donor arms it: BATSNS subtractive,
+     * four-sample average, 10-bit, start; divider and ratio off. */
+    DEN_CHECK_EQ(fp_i2c_register(REG_ADCC3), 0x00u);
+    DEN_CHECK_EQ(fp_i2c_register(REG_ADCC2), 0x00u);
+    DEN_CHECK_EQ(fp_i2c_register(REG_ADCC1), 0x15u);
+}
+
+static void case_curve_is_monotonic(void)
+{
+    uint32_t raw;
+    uint16_t previous_mv = 0u;
+    uint8_t previous_percent = 0u;
+
+    fresh();
+    boot();
+
+    for (raw = 0u; raw <= 1023u; raw++) {
+        den_battery_status status;
+
+        set_state((uint16_t)raw, 0u, 0u, 0u);
+        status = read_battery();
+
+        DEN_CHECK(status.millivolts >= previous_mv);
+        DEN_CHECK(status.percent >= previous_percent);
+        DEN_CHECK(status.percent <= 100u);
+
+        /* The curve reaches both ends of the stated Li-Ion range. */
+        if (status.millivolts <= 3400u) {
+            DEN_CHECK_EQ(status.percent, 0u);
+        }
+        if (status.millivolts >= 4180u) {
+            DEN_CHECK_EQ(status.percent, 100u);
+        }
+        previous_mv = status.millivolts;
+        previous_percent = status.percent;
+    }
+}
+
+/* --- charge status -------------------------------------------------------- */
+
+static void case_usb_present_and_charging(void)
+{
+    den_battery_status status;
+
+    fresh();
+    boot();
+
+    /* Cable in, fast charge: present, charging, not full. */
+    set_state(800u, OOCSTAT_EXTON2, 0u, 0x03u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.usb_present, 1u);
+    DEN_CHECK_EQ(status.charging, 1u);
+    DEN_CHECK_EQ(status.full, 0u);
+
+    /* The chip's own full state with the cable still in. */
+    set_state(800u, OOCSTAT_EXTON2, 0u, 0x0Au);
+    status = read_battery();
+    DEN_CHECK_EQ(status.usb_present, 1u);
+    DEN_CHECK_EQ(status.charging, 0u);
+    DEN_CHECK_EQ(status.full, 1u);
+
+    /* A wall adapter: no USB VBUS, but MBCS1 says an adapter is present and the
+     * state machine is in the adapter's fast-charge state. */
+    set_state(800u, 0u, MBCS1_ADAPTPRES, 0x08u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.usb_present, 0u);
+    DEN_CHECK_EQ(status.charging, 1u);
+    DEN_CHECK_EQ(status.full, 0u);
+
+    /* Nothing plugged in: play, and a stale "full" is not reported. */
+    set_state(800u, 0u, 0u, 0x00u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.usb_present, 0u);
+    DEN_CHECK_EQ(status.charging, 0u);
+    DEN_CHECK_EQ(status.full, 0u);
+
+    set_state(800u, 0u, 0u, 0x0Au);
+    status = read_battery();
+    DEN_CHECK_EQ(status.full, 0u);
+
+    /* Suspend and halt are states, not charge phases. */
+    set_state(800u, OOCSTAT_EXTON2, 0u, 0x05u);
+    status = read_battery();
+    DEN_CHECK_EQ(status.charging, 0u);
+
+    set_state(800u, OOCSTAT_EXTON2, 0u, 0x0Bu);
+    status = read_battery();
+    DEN_CHECK_EQ(status.charging, 0u);
+}
+
+/* --- refusals ------------------------------------------------------------- */
+
+static void case_timeout(void)
+{
+    den_battery_status status;
+    den_battery_status untouched;
+
+    fresh();
+    boot();
+    fp_i2c_set_adc(800u);
+    fp_i2c_set_adc_never_ready(1u);
+
+    memset(&status, 0, sizeof status);
+    status.millivolts = 0x1234u;
+    status.percent = 0x56u;
+    status.charging = 0x78u;
+    untouched = status;
+
+    DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, &status), DEN_ERR_TIMEOUT);
+    /* A refusal is not a reading: the caller's struct is untouched. */
+    DEN_CHECK_EQ(status.millivolts, untouched.millivolts);
+    DEN_CHECK_EQ(status.percent, untouched.percent);
+    DEN_CHECK_EQ(status.charging, untouched.charging);
+}
+
+static void case_guards_and_bus_errors(void)
+{
+    den_battery_status status;
+    den_pmu cold;
+
+    fresh();
+    boot();
+
+    DEN_CHECK_EQ(den_board_6g_battery(NULL, &status), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, NULL), DEN_ERR_ARGUMENT);
+
+    memset(&cold, 0, sizeof cold);
+    DEN_CHECK_EQ(den_board_6g_battery(&cold, &status), DEN_ERR_ARGUMENT);
+
+    /* And a NAK is the bus's refusal, not a zero measurement. */
+    fp_i2c_set_nack(1u);
+    DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, &status), DEN_ERR_UNSUPPORTED);
+}
+
+int main(void)
+{
+    case_conversion();
+    case_curve_is_monotonic();
+    case_usb_present_and_charging();
+    case_timeout();
+    case_guards_and_bus_errors();
+
+    return den_check_report("den_test_battery");
+}

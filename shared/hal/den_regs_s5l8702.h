@@ -6,6 +6,12 @@
  * s5l87xx.h`, `firmware/target/arm/s5l8702/`), which describe a chip rather
  * than a design (§12.5); where a meaning could not be confirmed the comment
  * says so.
+ *
+ * The audio blocks are named as plain addresses rather than DEN_REG32
+ * lvalues: `den_codec.c` and `den_i2s.c` reach them through
+ * `den_hw_read32`/`den_hw_write32`, which is the seam the host suite models
+ * (§12.17). A raw dereference here would be a second way to touch a register
+ * and only `den_hw_device.c` may have one.
  */
 #ifndef DEN_REGS_S5L8702_H
 #define DEN_REGS_S5L8702_H
@@ -58,6 +64,90 @@
  * the source rather than PCLK, bits 5:4 select interval mode (0).
  * Source: the bring-up carried from the donor in §16.6. */
 #define DEN_TECON_VALUE ((4u << 8) | (1u << 6) | (0u << 4))
+
+/* --- The audio codec's clock, reset and supply -------------------------- */
+
+/* CLKCON3 is the codec's MCLK divider on the S5L8702, at CLK_BASE + 0x0C.
+ * Source: `s5l87xx.h`, the S5L8702 branch of the clock block (CLKCON3 is
+ * CLK_BASE + 0x0C there; +0x10 is CLKCON4, and the S5L8700 branch's +0x10 is a
+ * different chip's register — this was checked, not assumed).
+ *
+ * The donor (`ipod6g/cscodec-6g.c`) calls the whole low half "the codec clock":
+ * clearing it selects OSC0 / 12 MHz with no division, and bit 15 masks the
+ * output off. The high half is other owners' and is preserved. */
+#define DEN_CLKCON3_ADDR 0x3C50000Cu
+#define DEN_CLKCON3_LOW_MASK 0xFFFFu
+#define DEN_CLKCON3_DISABLE_BIT 0x8000u
+
+/* Port 3 data, bit 3: the codec's active-low reset. Source: GPIO_BASE
+ * 0x3CF00000 with a 0x20-byte port stride (`s5l87xx.h` PDAT(i)), and the
+ * donor's `cscodec_reset()` which clears the bit to hold the codec in reset. */
+#define DEN_PDAT3_ADDR 0x3CF00064u
+#define DEN_PDAT3_CODEC_RESET_BIT (1u << 3)
+
+/* --- IIS (I2S) transmit interface --------------------------------------- */
+
+/* Source: `s5l87xx.h` I2S_BASE 0x3CA00000 and the register offsets beside it.
+ * Only the transmit side is named: the design plays and does not record
+ * (§11.1). The command values are the donor's (`pcm-s5l8702.c`):
+ * 0x0B100019 for 16-bit stereo transmit and 0xE/0xA to start/stop the clock
+ * domain; they are carried as chip knowledge (§16.6), not derived. */
+#define DEN_I2S_BASE 0x3CA00000u
+#define DEN_I2S_CLKCON (DEN_I2S_BASE + 0x00u)
+#define DEN_I2S_TXCON (DEN_I2S_BASE + 0x04u)
+#define DEN_I2S_TXCOM (DEN_I2S_BASE + 0x08u)
+#define DEN_I2S_TXDB0 (DEN_I2S_BASE + 0x10u)
+#define DEN_I2S_CLKDIV (DEN_I2S_BASE + 0x40u)
+
+#define DEN_I2S_CLKCON_ON 1u
+#define DEN_I2S_TXCON_16BIT_STEREO 0x0B100019u
+#define DEN_I2S_TXCOM_START 0x0000000Eu
+#define DEN_I2S_TXCOM_STOP 0x0000000Au
+
+/* MCLK, in hertz: the donor configures the codec for OSC0 / 12 MHz with
+ * MCLKDIV2 set, so the I2S divider is 12 MHz / rate. `pcm-s5l8702.c:210`. */
+#define DEN_I2S_MCLK_HZ 12000000u
+
+/* --- PL080 DMA controller 0, channel 2 ---------------------------------- */
+
+/* Source: `s5l87xx.h` DMA0_BASE 0x38200000, `pl080.h` channel base
+ * DMA0_BASE + 0x100 + 0x20 * n, and `pcm-s5l8702.c`, which gives the play
+ * channel priority 2 (hence channel 2) and destination peripheral IIS0 TX. */
+#define DEN_DMAC0_BASE 0x38200000u
+#define DEN_DMAC0_CONFIG (DEN_DMAC0_BASE + 0x30u)
+#define DEN_DMAC0_RAWINTTCSTS (DEN_DMAC0_BASE + 0x14u)
+#define DEN_DMAC0_INTTCCLR (DEN_DMAC0_BASE + 0x08u)
+
+#define DEN_DMAC0_CH2_BASE (DEN_DMAC0_BASE + 0x100u + (0x20u * 2u))
+#define DEN_DMAC0_CH2_SRCADDR (DEN_DMAC0_CH2_BASE + 0x00u)
+#define DEN_DMAC0_CH2_DSTADDR (DEN_DMAC0_CH2_BASE + 0x04u)
+#define DEN_DMAC0_CH2_LINK (DEN_DMAC0_CH2_BASE + 0x08u)
+#define DEN_DMAC0_CH2_CONTROL (DEN_DMAC0_CH2_BASE + 0x0Cu)
+#define DEN_DMAC0_CH2_CONFIG (DEN_DMAC0_CH2_BASE + 0x10u)
+
+/* --- The CS42L55 audio codec's register file ---------------------------- */
+
+/* The codec is a chip on the PMU's I2C bus at address 0x94, so these are
+ * sub-addresses rather than CPU addresses — but they are still the chip's
+ * register numbers, and every one of them lives here for the same reason a
+ * CPU register does: the driver names it, it does not spell it.
+ * Source: `firmware/export/cs42l55.h`, one line per register. */
+#define DEN_CODEC_REG_HIDDENCTL 0x00u
+#define DEN_CODEC_REG_PWRCTL1 0x02u
+#define DEN_CODEC_REG_PWRCTL2 0x03u
+#define DEN_CODEC_REG_CLKCTL1 0x04u
+#define DEN_CODEC_REG_CLKCTL2 0x05u
+#define DEN_CODEC_REG_CLSHCTL 0x06u
+#define DEN_CODEC_REG_MISCCTL 0x07u
+#define DEN_CODEC_REG_PGAACTL 0x0Bu
+#define DEN_CODEC_REG_PGABCTL 0x0Cu
+#define DEN_CODEC_REG_PLAYCTL 0x0Fu
+#define DEN_CODEC_REG_MSTAVOL 0x18u
+#define DEN_CODEC_REG_MSTBVOL 0x19u
+#define DEN_CODEC_REG_HPACTL 0x1Au
+#define DEN_CODEC_REG_HPBCTL 0x1Bu
+#define DEN_CODEC_REG_LINEACTL 0x1Cu
+#define DEN_CODEC_REG_LINEBCTL 0x1Du
 
 /* --- USB 2.0 OTG core and its PHY --------------------------------------- */
 

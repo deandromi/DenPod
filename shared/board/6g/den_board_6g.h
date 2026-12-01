@@ -41,6 +41,38 @@ den_err den_board_6g_power_off(den_pmu *pmu);
  * (§12.11). */
 den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected);
 
+/* One reading of the battery: the voltage the PMU measures, the percentage the
+ * voltage maps to, and what the charge state machine says.
+ *
+ * `millivolts` comes from the PCF50635's BATSNS channel in subtractive mode at
+ * 10-bit resolution, converted with the donor's own arithmetic
+ * (`pmu_adc_raw2mv()`: 2000 mV full scale, 2250 mV offset, divided by 1023).
+ * `percent` is the donor's discharge curve (`powermgmt-6g.c`
+ * `percent_to_volt_discharge`), interpolated between its eleven points, with
+ * 0% at 3500 mV and 100% at 4170 mV and the input clamped to the Li-Ion range
+ * 3400..4180 mV. Both are integer from end to end — no divide helper, no float
+ * (§1.2, §11.4).
+ *
+ * `usb_present` is OOCSTAT.EXTON2; `charging` and `full` are the charge state
+ * machine's MBC field in MBCS2, with MBCS1's adapter-present bit confirming
+ * that a "full" reading still has a supply behind it. The curve is the donor's
+ * nominal one, not a measurement of this cell: §14.3's battery item names the
+ * discharge measurement that will replace it. */
+typedef struct den_battery_status
+{
+    uint16_t millivolts;
+    uint8_t  percent;
+    uint8_t  charging;
+    uint8_t  full;
+    uint8_t  usb_present;
+} den_battery_status;
+
+/* Read the battery. Returns DEN_ERR_ARGUMENT for a missing PMU or output,
+ * DEN_ERR_STATE for a PMU that was not initialised, DEN_ERR_TIMEOUT when the
+ * ADC's ready bit never rose inside the bounded poll, and the bus's error if a
+ * register read failed. `out` is written only on success. */
+den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out);
+
 /* The panel this board is fitted with, chosen by the two ID straps on port 6
  * (donor firmware/target/arm/s5l8702/ipod6g/lcd-6g.c lcd_target_get_info). */
 const den_lcd_panel *den_board_6g_panel(void);
