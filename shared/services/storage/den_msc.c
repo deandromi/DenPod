@@ -102,6 +102,7 @@
 #define DEN_MSC_SCSI_READ_CAPACITY_10 0x25u
 #define DEN_MSC_SCSI_READ_10 0x28u
 #define DEN_MSC_SCSI_WRITE_10 0x2Au
+#define DEN_MSC_SCSI_VERIFY_10 0x2Fu
 #define DEN_MSC_SCSI_SYNCHRONIZE_CACHE_10 0x35u
 #define DEN_MSC_SCSI_MODE_SENSE_10 0x5Au
 #define DEN_MSC_SCSI_READ_16 0x88u
@@ -367,6 +368,16 @@ static void msc_fail(struct den_msc *msc, uint8_t key, uint8_t asc,
     msc_sense_set(msc, key, asc, ascq);
     msc->status = DEN_MSC_CSW_FAILED;
     msc->data_remaining = 0u;
+    /*
+     * BOT §6.7.2 Case 4 (Hi > Dn): the host is waiting for an IN data stage
+     * this command will not deliver. Stalling the IN pipe is how the host
+     * learns the data stage ended short; the CSW waits until the host clears
+     * the halt (den_msc_poll's STATUS phase).
+     */
+    if ((msc->direction_in != 0u) && (msc->data_expected != 0u)) {
+        msc->halted_in = 1u;
+        msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_IN, true);
+    }
     msc_status_begin(msc);
 }
 
@@ -530,8 +541,8 @@ static void msc_mode_sense_6(struct den_msc *msc, const uint8_t *cdb)
     msc->block[2] = msc->disk.read_only ? 0x80u : 0x00u; /* write protect */
     msc->block[3] = (uint8_t)(dbd ? 0u : 8u); /* block descriptor length */
     if (!dbd) {
-        msc->block[4] = 0u; /* density */
-        msc_put_be32(&msc->block[5], blocks);
+        msc_put_be32(&msc->block[4], blocks);
+        msc->block[8] = 0u; /* reserved */
         msc_put_be24(&msc->block[9], DEN_MSC_BLOCK_BYTES);
     }
     msc_data_in(msc, total);
@@ -553,8 +564,8 @@ static void msc_mode_sense_10(struct den_msc *msc, const uint8_t *cdb)
     msc->block[5] = 0u;
     msc_put_be16(&msc->block[6], (uint16_t)(dbd ? 0u : 8u));
     if (!dbd) {
-        msc->block[8] = 0u; /* density */
-        msc_put_be32(&msc->block[9], blocks);
+        msc_put_be32(&msc->block[8], blocks);
+        msc->block[12] = 0u; /* reserved */
         msc_put_be24(&msc->block[13], DEN_MSC_BLOCK_BYTES);
     }
     msc_data_in(msc, total);
@@ -746,6 +757,7 @@ static uint8_t msc_cdb_required(uint8_t opcode)
         return 16u;
     case DEN_MSC_SCSI_READ_10:
     case DEN_MSC_SCSI_WRITE_10:
+    case DEN_MSC_SCSI_VERIFY_10:
     case DEN_MSC_SCSI_MODE_SENSE_10:
     case DEN_MSC_SCSI_SYNCHRONIZE_CACHE_10:
     case DEN_MSC_SCSI_READ_CAPACITY_10:
@@ -847,6 +859,10 @@ static void msc_command(struct den_msc *msc)
 
     case DEN_MSC_SCSI_WRITE_16:
         msc_write_16(msc, cdb);
+        break;
+
+    case DEN_MSC_SCSI_VERIFY_10:
+        msc_no_data(msc);
         break;
 
     case DEN_MSC_SCSI_SYNCHRONIZE_CACHE_10:
@@ -967,6 +983,22 @@ static void msc_data_in_done(struct den_msc *msc, uint32_t length)
         msc->data_remaining = 0u;
 
     if (msc->data_remaining == 0u) {
+        /*
+         * BOT §6.7.2 Case 5 (Hi > Di, Di an exact multiple of the max packet
+         * size): the host asked for more than was sent, and the amount sent
+         * ended on a full packet, so the host cannot tell the data stage ended.
+         * Stalling the IN pipe marks the end; without it the host would take
+         * the 13-byte CSW as the next data packet.
+         */
+        if (msc->data_residue != 0u) {
+            uint32_t sent = msc->data_expected - msc->data_residue;
+            uint32_t mps = (msc->high_speed != 0u) ? 512u : 64u;
+
+            if ((sent != 0u) && ((sent & (mps - 1u)) == 0u)) {
+                msc->halted_in = 1u;
+                msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_IN, true);
+            }
+        }
         msc_status_begin(msc);
         return;
     }
@@ -1413,6 +1445,13 @@ den_err den_msc_poll(struct den_msc *msc)
             return DEN_OK;
 
         case DEN_MSC_PHASE_STATUS:
+            /*
+             * A stalled IN pipe is BOT's short-data signal (Cases 4 and 5).
+             * The CSW is the next thing the host reads only after it has
+             * cleared the halt, so hold the status stage until then.
+             */
+            if (msc->halted_in != 0u)
+                return DEN_OK;
             msc->busy = 1u;
             if (!msc->usb.bulk_tx(msc->usb.context, msc->csw,
                                   (uint32_t)DEN_MSC_CSW_BYTES)) {

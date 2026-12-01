@@ -404,7 +404,17 @@ static int run_bot_full(const uint8_t *cdb, uint8_t cdb_length,
         host_append(out, out_length);
 
     for (i = 0u; i < 512u; ++i) {
-        den_err error = den_msc_poll(&msc);
+        den_err error;
+
+        /*
+         * BOT §6.7.2 Cases 4 and 5 end a short IN data stage by stalling
+         * EP_IN. The host's CLEAR_FEATURE(ENDPOINT_HALT) is what lets the
+         * CSW follow, so a host model that never clears it would hang here.
+         */
+        if (fake_usb.halted_in != 0u)
+            CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+
+        error = den_msc_poll(&msc);
 
         if (fake_usb.tx_pending != 0u) {
             fake_tx_complete();
@@ -863,7 +873,8 @@ static int case_mode_sense(void)
     CHECK(fake_usb.device[0] == 11u);
     CHECK((fake_usb.device[2] & 0x80u) == 0u);
     CHECK(fake_usb.device[3] == 8u);
-    CHECK(get_be32(&fake_usb.device[5]) == 64u);
+    CHECK(get_be32(&fake_usb.device[4]) == 64u);
+    CHECK(fake_usb.device[8] == 0u);
     CHECK(get_be24(&fake_usb.device[9]) == 4096u);
 
     CHECK(run_bot(cdb10, 10u, 16u, true, NULL, 0u) == 0);
@@ -872,7 +883,8 @@ static int case_mode_sense(void)
     CHECK(get_be16(&fake_usb.device[0]) == 14u);
     CHECK((fake_usb.device[3] & 0x80u) == 0u);
     CHECK(get_be16(&fake_usb.device[6]) == 8u);
-    CHECK(get_be32(&fake_usb.device[9]) == 64u);
+    CHECK(get_be32(&fake_usb.device[8]) == 64u);
+    CHECK(fake_usb.device[12] == 0u);
     CHECK(get_be24(&fake_usb.device[13]) == 4096u);
 
     /* Write protect is the media's state, and MODE SENSE(10) puts it in the
@@ -1299,6 +1311,178 @@ static int case_shrouded_base(void)
     return 0;
 }
 
+/* --- BOT §6.7.2 short-data cases ----------------------------------------- */
+
+/*
+ * Case 4: the host expects an IN data stage and the command answers with none.
+ * The device stalls EP_IN and holds the CSW until the host clears the halt; the
+ * CSW that follows still carries the failure. This drives the machine without
+ * run_bot, because run_bot would clear the halt before the test could see it.
+ */
+static int case_bot_case_four(void)
+{
+    uint8_t cdb[6] = {0x12u, 0x01u, 0x01u, 0x00u, 8u, 0x00u}; /* INQUIRY pg 1 */
+    uint8_t cbw[31];
+    uint32_t tag = next_tag++;
+    uint8_t sense[18];
+    uint32_t guard;
+    int stalled = 0;
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+
+    host_reset();
+    fake_usb.device_length = 0u;
+    fake_usb.got_csw = 0u;
+    fake_usb.last_data_length = 0u;
+    fake_usb.current_tag = tag;
+    build_cbw(cbw, tag, 8u, true, 0u, cdb, 6u);
+    host_append(cbw, 31u);
+
+    for (guard = 0u; guard < 64u; ++guard) {
+        den_err error = den_msc_poll(&msc);
+
+        if (fake_usb.tx_pending != 0u) {
+            fake_tx_complete();
+            continue;
+        }
+        if (fake_usb.rx_pending != 0u) {
+            fake_rx_complete();
+            continue;
+        }
+        if (fake_usb.halted_in != 0u) {
+            stalled = 1;
+            break;
+        }
+        if ((error == DEN_ERR_STATE) || (error == DEN_ERR_ARGUMENT))
+            return -1;
+        if ((error == DEN_ERR_BUSY) || ((error == DEN_OK) && den_msc_idle(&msc)))
+            break;
+    }
+
+    CHECK(stalled == 1);
+    CHECK(fake_usb.got_csw == 0u);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.stall_in_calls == 1u);
+    CHECK(den_msc_idle(&msc) == false);
+
+    /* Only CLEAR_FEATURE(ENDPOINT_HALT) releases the CSW. */
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_in == 0u);
+    for (guard = 0u; (guard < 64u) && (fake_usb.got_csw == 0u); ++guard) {
+        (void)den_msc_poll(&msc);
+        if (fake_usb.tx_pending != 0u)
+            fake_tx_complete();
+        if (fake_usb.rx_pending != 0u)
+            fake_rx_complete();
+    }
+    CHECK(fake_usb.got_csw == 1u);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x05u);
+    CHECK(sense[12] == 0x24u);
+    return 0;
+}
+
+/*
+ * Case 5: the host asked for 4608 bytes, the device sends one 4096-byte block,
+ * and 4096 is an exact multiple of the 512-byte max packet size. The host
+ * cannot see a short packet, so the device must stall EP_IN before the CSW.
+ */
+static int case_bot_case_five(void)
+{
+    uint8_t cdb[10];
+    uint8_t cbw[31];
+    uint32_t tag = next_tag++;
+    uint32_t guard;
+    int stalled = 0;
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    fake_disk.patterned = 1u;
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x28u; /* READ(10), one block */
+    cdb[8] = 1u;
+
+    host_reset();
+    fake_usb.device_length = 0u;
+    fake_usb.got_csw = 0u;
+    fake_usb.last_data_length = 0u;
+    fake_usb.current_tag = tag;
+    build_cbw(cbw, tag, 4608u, true, 0u, cdb, 10u);
+    host_append(cbw, 31u);
+
+    for (guard = 0u; guard < 64u; ++guard) {
+        den_err error = den_msc_poll(&msc);
+
+        if (fake_usb.tx_pending != 0u) {
+            fake_tx_complete();
+            continue;
+        }
+        if (fake_usb.rx_pending != 0u) {
+            fake_rx_complete();
+            continue;
+        }
+        if (fake_usb.halted_in != 0u) {
+            stalled = 1;
+            break;
+        }
+        if ((error == DEN_ERR_STATE) || (error == DEN_ERR_ARGUMENT))
+            return -1;
+        if ((error == DEN_ERR_BUSY) || ((error == DEN_OK) && den_msc_idle(&msc)))
+            break;
+    }
+
+    CHECK(stalled == 1);
+    CHECK(fake_usb.got_csw == 0u);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.device_length == 4096u);
+
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_in == 0u);
+    for (guard = 0u; (guard < 64u) && (fake_usb.got_csw == 0u); ++guard) {
+        (void)den_msc_poll(&msc);
+        if (fake_usb.tx_pending != 0u)
+            fake_tx_complete();
+        if (fake_usb.rx_pending != 0u)
+            fake_rx_complete();
+    }
+    CHECK(fake_usb.got_csw == 1u);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(csw_residue() == 512u);
+    return 0;
+}
+
+static int case_verify_ten(void)
+{
+    uint8_t cdb[10] = {0x2Fu, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint8_t short_cdb[6] = {0x2Fu, 0u, 0u, 0u, 0u, 0u};
+    uint8_t sense[18];
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+
+    CHECK(run_bot(cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 0u);
+
+    /* A ten-byte CDB delivered in six is refused before the missing fields
+     * are read as whatever the previous command left in the CBW. */
+    CHECK(run_bot(short_cdb, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x05u);
+    CHECK(sense[12] == 0x24u);
+    return 0;
+}
+
 static const struct storage_case cases[] = {
     {"endpoint zero descriptors", case_descriptors},
     {"string descriptors", case_strings},
@@ -1316,7 +1500,10 @@ static const struct storage_case cases[] = {
     {"start stop eject and load", case_eject},
     {"prevent and allow removal", case_prevent_allow},
     {"invalid LUN and opcode", case_invalid_lun_and_opcode},
-    {"shrouded partition base", case_shrouded_base}
+    {"shrouded partition base", case_shrouded_base},
+    {"BOT case 4, short IN stalls before the CSW", case_bot_case_four},
+    {"BOT case 5, exact-MPS short IN stalls before the CSW", case_bot_case_five},
+    {"VERIFY(10) takes no data", case_verify_ten}
 };
 
 int main(void)

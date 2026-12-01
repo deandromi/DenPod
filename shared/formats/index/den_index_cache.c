@@ -21,6 +21,54 @@ static void copy_bytes(void *destination, const void *source, size_t length)
         to[i] = from[i];
 }
 
+/*
+ * `page % slots`, without a divide helper. A power-of-two slot count — the
+ * shape the reader's callers use — is a mask; any other count is a
+ * shift-subtract remainder, because the divisor is chosen at run time and 96
+ * has a factor of three. `slots` is never zero: den_index_cache_init refuses it.
+ */
+static unsigned int cache_slot(uint32_t page, unsigned int slots)
+{
+    if (slots == 0u)
+        return 0u;
+    if ((slots & (slots - 1u)) == 0u)
+        return (unsigned int)(page & (uint32_t)(slots - 1u));
+
+    {
+        uint32_t remainder = page;
+        while (remainder >= (uint32_t)slots)
+            remainder -= (uint32_t)slots;
+        return (unsigned int)remainder;
+    }
+}
+
+/*
+ * `numerator / denominator` for 64-bit values, by shift-subtract. The carrier
+ * bits make the loop correct even when `remainder << 1` would overflow; the
+ * hit total and the permille numerator stay nowhere near that, but a divide is
+ * a divide and this one has to be exact for every input (§13.9).
+ */
+static uint64_t u64_divide(uint64_t numerator, uint64_t denominator)
+{
+    uint64_t quotient = 0u;
+    uint64_t remainder = 0u;
+    unsigned int bit;
+
+    if (denominator == 0u)
+        return 0u;
+    for (bit = 64u; bit-- > 0u; ) {
+        uint64_t carry = remainder >> 63;
+
+        remainder = (remainder << 1) | ((numerator >> bit) & 1u);
+        quotient <<= 1;
+        if ((carry != 0u) || (remainder >= denominator)) {
+            remainder -= denominator;
+            quotient |= 1u;
+        }
+    }
+    return quotient;
+}
+
 int den_index_cache_init(struct den_index_cache *cache, uint8_t *pages,
                          uint32_t *tags, unsigned int slots)
 {
@@ -57,7 +105,7 @@ void den_index_cache_clear(struct den_index_cache *cache)
 static int load_page(struct den_index_cache *cache, struct den_index *index,
                      uint32_t page)
 {
-    unsigned int slot = (unsigned int)(page % cache->slots);
+    unsigned int slot = cache_slot(page, cache->slots);
     uint8_t *destination = cache->pages + (size_t)slot * DEN_INDEX_PAGE_BYTES;
 
     uint64_t offset = (uint64_t)page << DEN_INDEX_PAGE_SHIFT;
@@ -94,7 +142,7 @@ int den_index_cache_read(struct den_index_cache *cache,
         if (chunk > length)
             chunk = length;
 
-        unsigned int slot = (unsigned int)(page % cache->slots);
+        unsigned int slot = cache_slot(page, cache->slots);
         if (cache->tags[slot] != page) {
             int rc = load_page(cache, index, page);
             if (rc != DEN_INDEX_OK)
@@ -122,6 +170,8 @@ unsigned int den_index_cache_miss_permille(const struct den_index_cache *cache)
     uint64_t total = cache->hits + cache->misses;
     if (total == 0)
         return 0;
-    /* Permille, integer arithmetic, no float in an image (§13.6). */
-    return (unsigned int)((cache->misses * 1000u) / total);
+    /* Permille, integer arithmetic, no float in an image (§13.6). The divide
+     * is the shift-subtract helper above, so the object imports no
+     * __aeabi_uidivmod or __aeabi_uldivmod either (§13.9). */
+    return (unsigned int)u64_divide(cache->misses * 1000u, total);
 }

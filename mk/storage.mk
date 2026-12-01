@@ -229,17 +229,6 @@ STORAGE_ARM_CFLAGS = $(DEN_CODEGEN) -isystem $(STORAGE_GCC_INCLUDE) \
 
 STORAGE_ARM_OBJS = $(addprefix $(STORAGE_ARM_OUT)/,$(notdir $(STORAGE_DEVICE_C:.c=.o)))
 
-# The two objects that divide by design, named rather than skipped, so the divide
-# gate reaches the other twelve. A gate that exempts whatever it cannot pass has
-# stopped being a gate; a gate that names its exemptions, and reads them at the
-# end of the target with the reason beside them, is a list somebody has to edit
-# on purpose. §11.4 prices a divide at tens of cycles and permits it; §13.9
-# refuses one inside a decoder. Storage is neither, so the reason for each of
-# these two is written at the target, not assumed here.
-STORAGE_DIVIDING_OBJS = $(addprefix $(STORAGE_ARM_OUT)/, \
-                          den_index.o den_index_cache.o)
-STORAGE_CLEAN_OBJS = $(filter-out $(STORAGE_DIVIDING_OBJS),$(STORAGE_ARM_OBJS))
-
 # The lane's device sources live in four directories and no two share a basename,
 # so one pattern rule covers them and vpath finds the source the object rule asks
 # for. Every other prerequisite in this file is written with its directory, and
@@ -264,48 +253,35 @@ storage-device-check: $(STORAGE_ARM_OBJS) storage-selftest
 # target that ran the same recipe would be the copy that drifts.
 storage-checks: storage-device-check
 
-# §13.9's two symbol rules do not have the same scope, and this lane is where
-# that becomes visible. Its table refuses floating point "in any image" and
-# refuses a divide "inside a decoder" — storage is neither an image nor a
-# decoder, so the two arms are applied differently here, and the difference is
-# this lane's whole argument with that row:
+# §13.9's symbol rules are applied to every object in this lane now. Floating
+# point is refused in any image and a divide "inside a decoder"; storage is
+# neither an image nor a decoder, and its arithmetic is block counts, offsets,
+# checksums and a cache's slot selection — none of it needs either helper:
 #
 #   - DEN_FORBIDDEN_FLOAT gates every object. None of these sources has any
-#     business with a soft-float helper: the arithmetic in the lane is block
-#     counts, offsets and checksums, so a conversion appearing in it would be a
+#     business with a soft-float helper: a conversion appearing in it would be a
 #     bug and not a price (§1.2 has no FPU to pay it with).
-#   - DEN_FORBIDDEN_DIVIDE gates twelve of the fourteen. The two it does not are
-#     named in STORAGE_DIVIDING_OBJS, and naming them is what keeps the gate
-#     honest: a new divide in any other file, or in these two after a rewrite
-#     that was meant to remove it, is refused here instead of printed.
+#   - DEN_FORBIDDEN_DIVIDE gates every object too. den_index.o and
+#     den_index_cache.o once divided — a 96-byte seek entry (2^5 * 3) is not a
+#     mask, and a slot count or a hit total is not a constant — and they were
+#     exempted here while they did. The seek-table check is now one
+#     multiplication, the slot is a mask for a power-of-two count and a
+#     shift-subtract remainder otherwise, and the permille is a shift-subtract
+#     64-bit divide; both objects are back under the arm, and the exemption list
+#     is gone rather than empty.
 #
-# The two exceptions, with the reason each one is an exception and not work left
-# undone:
-#
-#   - den_index.o divides because DEN_INDEX_SEEK_TABLE_BYTES is twelve anchors of
-#     eight bytes: 96, which is 2^5 * 3. A mask cannot express a divisor with a
-#     factor of three, and the only divide-free form of that check —
-#     `seek_data_bytes != (uint64_t)seek_entries * DEN_INDEX_SEEK_TABLE_BYTES` —
-#     rewrites a validation expression in a format header. That is the owner's
-#     call, not a lane's, and the two helpers are what the old modulo costs.
-#   - den_index_cache.o divides by a slot count its caller chooses and by a hit
-#     total. Neither is a constant of the format, so neither has a shift.
-#
-# den_hfs_volume.o is the one that stopped dividing, and its shape is the one to
-# copy: the journal's transaction offsets are checked against a header size read
-# at run time, every size that can reach the check is a power of two between 512
-# and DEN_HFS_MAX_NODE_SIZE, and a power of two divides by a mask at its shift.
-# It was the *long* helper (__aeabi_uldivmod, a 64-bit dividend by a 32-bit
-# divisor) because of the widths and not because of the divide — §9.8's point,
-# visible in a symbol.
+# den_hfs_volume.o is the shape the rest copied: the journal's transaction
+# offsets are checked against a header size read at run time, every size that
+# can reach the check is a power of two between 512 and DEN_HFS_MAX_NODE_SIZE,
+# and a power of two divides by a mask at its shift. It was the *long* helper
+# (__aeabi_uldivmod, a 64-bit dividend by a 32-bit divisor) because of the
+# widths and not because of the divide — §9.8's point, visible in a symbol.
 #
 # Neither arm is restated here. DEN_FORBIDDEN is the union and
 # DEN_FORBIDDEN_FLOAT / DEN_FORBIDDEN_DIVIDE are its two halves, all three
 # defined once in the root Makefile (§3.1.2); a fragment that wrote its own
 # pattern would be the copy that drifts. The gates below read the arms, so this
-# fragment needs a root that has the split — with only the union there is nothing
-# to gate a permitted divide against, and the target says which value is missing
-# instead of guessing.
+# fragment needs a root that has the split.
 storage-selftest: $(STORAGE_ARM_OBJS)
 	@test -n '$(DEN_WARN)' && test -n '$(DEN_CODEGEN)' && \
 	 test -n '$(DEN_ARCH)' && test -n '$(DEN_PIN)' && \
@@ -313,8 +289,7 @@ storage-selftest: $(STORAGE_ARM_OBJS)
 	 { echo "selftest: a value of the constitution is missing (§13.8, §13.11):"; \
 	   echo "  DEN_WARN, DEN_CODEGEN, DEN_ARCH, DEN_PIN, and the two arms"; \
 	   echo "  DEN_FORBIDDEN_FLOAT and DEN_FORBIDDEN_DIVIDE, which the gates"; \
-	   echo "  below apply separately — a root that defines only the union"; \
-	   echo "  cannot tell this lane's permitted divide from one it must not have"; \
+	   echo "  below read — the union alone is not enough"; \
 	   exit 1; }
 	@mkdir -p $(STORAGE_SELFTEST)
 	@printf '\t.text\n\t.globl\tden_probe\nden_probe:\n\tbl\t__aeabi_i2d\n\tbx\tlr\n' \
@@ -355,24 +330,16 @@ storage-selftest: $(STORAGE_ARM_OBJS)
 	  fi; \
 	done
 	@echo "  ok  all $(words $(STORAGE_ARM_OBJS)) objects are free of the float family"
-	@for object in $(STORAGE_CLEAN_OBJS); do \
+	@for object in $(STORAGE_ARM_OBJS); do \
 	  found=$$($(STORAGE_NM) -u "$$object" | grep -Eo '$(DEN_FORBIDDEN_DIVIDE)' | sort -u | tr '\n' ' ' || true); \
 	  if [ -n "$$found" ]; then \
 	    echo "selftest: $$(basename $$object) imports a divide helper: $$found"; \
-	    echo "  a divide is permitted here (§11.4), which is why this lane"; \
-	    echo "  gates the arm at all — but it is permitted in the objects named"; \
-	    echo "  in STORAGE_DIVIDING_OBJS and nowhere else. Give this one a shift"; \
-	    echo "  or a mask, or name it there with its reason beside it."; \
+	    echo "  storage has no divide at all now: give this one a shift or a"; \
+	    echo "  mask, or the shift-subtract loop den_index_cache.c uses."; \
 	    exit 1; \
 	  fi; \
 	done
-	@echo "  ok  $(words $(STORAGE_CLEAN_OBJS)) of $(words $(STORAGE_ARM_OBJS)) objects are free of the divide family"
-	@for object in $(STORAGE_DIVIDING_OBJS); do \
-	  found=$$($(STORAGE_NM) -u "$$object" | grep -Eo '$(DEN_FORBIDDEN_DIVIDE)' | sort -u | tr '\n' ' ' || true); \
-	  echo "  dividing by design: $$(basename $$object):$$found"; \
-	done
-	@echo "  den_index.o: 96 is 2^5 * 3, so the seek-table check is not a mask"
-	@echo "  den_index_cache.o: a slot count and a hit total are not constants"
+	@echo "  ok  all $(words $(STORAGE_ARM_OBJS)) objects are free of the divide family"
 
 # The chain, not the parts: ATA's state machine under den_disk, den_disk under
 # the HFS+ reader, and the state log's media under den_disk's write window

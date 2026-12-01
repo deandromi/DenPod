@@ -146,9 +146,14 @@ static int parse_header(struct den_index *index, const uint8_t *header)
     if (index->header.seek_index_bytes !=
         (uint64_t)index->header.seek_entries * SEEK_ENTRY_BYTES)
         return DEN_INDEX_ERR_HEADER;
-    if (index->header.seek_data_bytes % DEN_INDEX_SEEK_TABLE_BYTES != 0 ||
-        index->header.seek_data_bytes / DEN_INDEX_SEEK_TABLE_BYTES !=
-            index->header.seek_entries)
+    /*
+     * One multiplication, no divide. `seek_entries` is 32 bits and the table
+     * entry is 96 bytes (2^5 * 3), so the product is below 2^39 and cannot
+     * overflow 64 bits; the equality is the same claim the old
+     * `bytes / 96 == entries` made, and it costs no __aeabi_uldivmod (§13.9).
+     */
+    if ((uint64_t)index->header.seek_entries * DEN_INDEX_SEEK_TABLE_BYTES !=
+        index->header.seek_data_bytes)
         return DEN_INDEX_ERR_HEADER;
 
     if (!region_within(index, index->header.records_offset,
