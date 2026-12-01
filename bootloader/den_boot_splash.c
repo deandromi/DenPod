@@ -2,9 +2,9 @@
  *
  * Two buffers, one window at a time, and no framebuffer: the panel's controller
  * pushes pixels from wherever the DMA is pointed, so a 640-byte row is enough to
- * clear a 320x240 panel and a 4,608-byte square is enough to hold the mark.
+ * clear a 320x240 panel and a 28,800-byte square is enough to hold the mark.
  *
- * The drawing is `shared/ui/den_ui_room.c`'s integer algorithm at scale 2,
+ * The drawing is `shared/ui/den_ui_room.c`'s integer algorithm at scale 5,
  * restated here because that layer needs den_fb and a 153,600-byte frame cannot
  * live in §1.4's MOVE window. The numbers are the design's, not this file's:
  * walls, ink, hairline, muted accent and accent come from §5.3, and the error
@@ -29,41 +29,41 @@
 
 #define SPLASH_S ((int32_t)DEN_BOOT_SPLASH_SCALE)
 
-/* The refusal code's three bands (den_boot_splash_code). The mark is 48x48 at
- * y=96..143, so the bands start at y=160 and leave 16 px of white above and
- * below them: step y=160..175, detail y=184..199, diag y=208..223, with 16 px
- * of white from 224 to the panel's bottom edge at 240. The diag band is 8 pips
- * on the same 24 px pitch, 184 px wide, so its left edge is (320 - 184) / 2 =
- * 68; all three are centred on the panel's 160 px axis. A pip is 16x16 with
- * 8 px of white between pips. */
-#define DEN_BOOT_CODE_PIP 16u
-#define DEN_BOOT_CODE_PITCH 24u
+/* The refusal code's three bands (den_boot_splash_code). The mark is 120x120 at
+ * y=60..179, so the bands start at y=186 and leave 6 px of white above them and
+ * 10 px below: step y=186..197, detail y=202..213, diag y=218..229, with y=230
+ * through the panel's bottom edge at 240 white. A pip is 12x12 on an 18 px
+ * pitch, so each band is centred on the panel's 160 px axis: the 5-pip step
+ * band is 84 px wide and starts at 118, the 5-pip detail band plus its CE-ATA
+ * strap is 102 px wide and starts at 109, and the 8-pip diag band is 138 px
+ * wide and starts at 91. */
+#define DEN_BOOT_CODE_PIP 12u
+#define DEN_BOOT_CODE_PITCH 18u
 #define DEN_BOOT_CODE_PIP_PIXELS (DEN_BOOT_CODE_PIP * DEN_BOOT_CODE_PIP)
 #define DEN_BOOT_CODE_STEP_PIPS 5u
-#define DEN_BOOT_CODE_STEP_X 104u
-#define DEN_BOOT_CODE_STEP_Y 160u
+#define DEN_BOOT_CODE_STEP_X 118u
+#define DEN_BOOT_CODE_STEP_Y 186u
 #define DEN_BOOT_CODE_DETAIL_PIPS 5u
-#define DEN_BOOT_CODE_DETAIL_X 92u
-#define DEN_BOOT_CODE_DETAIL_Y 184u
+#define DEN_BOOT_CODE_DETAIL_X 109u
+#define DEN_BOOT_CODE_DETAIL_Y 202u
 #define DEN_BOOT_CODE_DIAG_PIPS 8u
-#define DEN_BOOT_CODE_DIAG_X 68u
-#define DEN_BOOT_CODE_DIAG_Y 208u
+#define DEN_BOOT_CODE_DIAG_X 91u
+#define DEN_BOOT_CODE_DIAG_Y 218u
 
-/* The grid above the mark (den_boot_splash_grid). Eight rows of 8x8 pips on an
- * 11 px pitch, in two groups: the row's first byte at x=68, its second at
- * x=167. The y of each row is the design's table rather than a pitch — the fifth
- * row sits at 47, one pixel lower than a straight 11 px pitch would put it — and
- * the grid ends at y=88, eight pixels above the mark's window at 96. */
+/* The grid above the mark (den_boot_splash_grid). Eight rows of 5x5 pips on a
+ * 6 px vertical pitch, in two groups of eight on a 9 px horizontal pitch: the
+ * row's first byte at x=84, its second at x=166. The grid spans y=4..50, nine
+ * pixels above the mark's window at y=60. */
 #define DEN_BOOT_GRID_PIPS 8u
-#define DEN_BOOT_GRID_PIP 8u
-#define DEN_BOOT_GRID_PITCH 11u
-#define DEN_BOOT_GRID_LEFT 68u
-#define DEN_BOOT_GRID_RIGHT 167u
+#define DEN_BOOT_GRID_PIP 5u
+#define DEN_BOOT_GRID_PITCH 9u
+#define DEN_BOOT_GRID_LEFT 84u
+#define DEN_BOOT_GRID_RIGHT 166u
 #define DEN_BOOT_GRID_ROWS 8u
 #define DEN_BOOT_GRID_PIP_PIXELS (DEN_BOOT_GRID_PIP * DEN_BOOT_GRID_PIP)
 
 static const uint8_t den_boot_grid_y[DEN_BOOT_GRID_ROWS] = {
-    2u, 13u, 24u, 35u, 47u, 58u, 69u, 80u
+    4u, 10u, 16u, 22u, 28u, 34u, 40u, 46u
 };
 
 /* A rectangle in the logo's own buffer, clipped to it (the room's fill_clipped,
@@ -140,7 +140,7 @@ static void logo_line(den_boot_splash *splash, int32_t x0, int32_t y0,
     }
 }
 
-/* §5.3's Vinyl Corner Studio (L3a-1), 24x24 units at scale 2. */
+/* §5.3's Vinyl Corner Studio (L3a-1), 24x24 units at scale 5. */
 static void logo_draw(den_boot_splash *splash, den_boot_splash_state state)
 {
     uint16_t wall = (state == DEN_BOOT_SPLASH_ERROR) ? SPLASH_ERROR : SPLASH_INK;
@@ -225,7 +225,7 @@ static den_err push_wait(den_boot_splash *splash, const uint16_t *pixels,
 }
 
 /* One pip: a square of one colour, filled from the row buffer. The refusal
- * code's pips are 16x16 and the grid's are 8x8; both are inside the 320-pixel
+ * code's pips are 12x12 and the grid's are 5x5; both are inside the 320-pixel
  * buffer, so a pip is one window and one transfer rather than one per row. */
 static den_err draw_pip(den_boot_splash *splash, uint32_t x, uint32_t y,
                         uint32_t size, uint16_t color)
@@ -279,7 +279,7 @@ static den_err clear_white(den_boot_splash *splash)
     return DEN_OK;
 }
 
-/* The logo's own 48x48 window, centred on whatever panel the board reports. */
+/* The logo's own 120x120 window, centred on whatever panel the board reports. */
 static den_err paint_mark(den_boot_splash *splash, den_boot_splash_state state)
 {
     uint32_t x = ((uint32_t)splash->lcd.panel->width - DEN_BOOT_SPLASH_LOGO_W) / 2u;

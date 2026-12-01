@@ -4,11 +4,11 @@
  * picture that is already in its GRAM. The firmware has a 153,600-byte
  * framebuffer for that; this image does not. §1.4's MOVE window is 96,256 bytes
  * and the whole bootloader is smaller than one frame, so the splash is drawn
- * into two small buffers instead — a 48x48 logo and one 320-pixel row — and
+ * into two small buffers instead — a 120x120 logo and one 320-pixel row — and
  * pushed a window at a time.
  *
- * The mark is §5.3's Vinyl Corner Studio (L3a-1), drawn here at scale 2 so it is
- * 48x48. This module deliberately does not include `shared/ui/`: that layer
+ * The mark is §5.3's Vinyl Corner Studio (L3a-1), drawn here at scale 5 so it is
+ * 120x120. This module deliberately does not include `shared/ui/`: that layer
  * needs `den_fb`, and a second framebuffer in IRAM is the one thing that cannot
  * fit. The geometry and the colours are the same numbers `den_ui_room.c` uses,
  * and the host suite asserts the pixels that distinguish them.
@@ -16,7 +16,7 @@
  * The order is the module's, because §10.7 is about the order: GRAM first, then
  * display on, then the backlight. `den_boot_splash_error()` repaints only the
  * logo's own window, which is legal while the light is on because it changes
- * 2,304 pixels of an already-lit panel instead of lighting an empty one.
+ * 14,400 pixels of an already-lit panel instead of lighting an empty one.
  */
 #ifndef DEN_BOOT_SPLASH_H
 #define DEN_BOOT_SPLASH_H
@@ -29,8 +29,9 @@
 #include "den_lcd.h"
 #include "den_pmu.h"
 
-/* The mark is 24x24 units (§5.3); scale 2 makes it 48x48. */
-#define DEN_BOOT_SPLASH_SCALE 2u
+/* The mark is 24x24 units (§5.3); scale 5 makes it 120x120. The buffer lives in
+ * `.dram_bss`, not in MOVE, so the larger mark costs no IRAM. */
+#define DEN_BOOT_SPLASH_SCALE 5u
 #define DEN_BOOT_SPLASH_LOGO_W (24u * DEN_BOOT_SPLASH_SCALE)
 #define DEN_BOOT_SPLASH_LOGO_H (24u * DEN_BOOT_SPLASH_SCALE)
 #define DEN_BOOT_SPLASH_LOGO_PIXELS (DEN_BOOT_SPLASH_LOGO_W * DEN_BOOT_SPLASH_LOGO_H)
@@ -56,7 +57,9 @@ typedef enum den_boot_splash_state
 } den_boot_splash_state;
 
 /* Everything the picture needs, in one caller-owned arena (§12.10): no heap, and
- * no framebuffer. At 320x240 the two buffers below are 4,608 + 640 bytes. */
+ * no framebuffer. At 320x240 the two buffers below are 28,800 + 640 bytes, all
+ * of it in `.dram_bss` (the DMA arena), so the mark's size does not reach the
+ * MOVE window. */
 typedef struct den_boot_splash
 {
     den_lcd lcd;
@@ -77,7 +80,7 @@ typedef struct den_boot_splash
  * geometry this module draws for, or whatever the HAL returned. */
 den_err den_boot_splash_open(den_boot_splash *splash);
 
-/* Clear the panel's GRAM to white, draw the 48x48 mark in its centre, then turn
+/* Clear the panel's GRAM to white, draw the 120x120 mark in its centre, then turn
  * the display on and the backlight on — in that order, which is §10.7. */
 den_err den_boot_splash_show(den_boot_splash *splash);
 
@@ -87,23 +90,24 @@ den_err den_boot_splash_show(den_boot_splash *splash);
 den_err den_boot_splash_error(den_boot_splash *splash);
 
 /* The grid above the mark: eight rows of two bytes, MSB first, drawn as two
- * groups of eight 8x8 pips — the row's first byte at x=68, the second at x=167,
- * both on an 11 px pitch — at the eight y values the step-4 refusal's design
- * gives. Lit pips are the error blue, unlit ones the hairline grey, so a dark
- * cell and a bright one read the same in any light.
+ * groups of eight 5x5 pips — the row's first byte at x=84, the second at x=166,
+ * both on a 9 px pitch — at eight y values on a 6 px pitch (4..46), so the grid
+ * ends at y=50, nine pixels above the 120x120 mark's top at y=60. Lit pips are
+ * the error blue, unlit ones the hairline grey, so a dark cell and a bright one
+ * read the same in any light.
  *
  * It is the step-4 report's own bytes (den_boot_diag_report.rows): sixteen bytes
  * of sector content that no band of eight bits can carry, for the case where the
  * band says "the record is not where I looked" and this says what is there.
  *
  * Legal after den_boot_splash_show() for the same reason as the error mark. The
- * mark's own window (y=96..143) and the three bands are untouched; the grid ends
- * at y=88. Returns DEN_ERR_STATE for a NULL or a picture that has not been
+ * mark's own window (y=60..179) and the three bands are untouched; the grid ends
+ * at y=50. Returns DEN_ERR_STATE for a NULL or a picture that has not been
  * shown, or whatever a window or transfer returned. */
 den_err den_boot_splash_grid(den_boot_splash *splash,
                              const uint8_t rows[8][2]);
 
-/* The refusal code, below the mark: three bands of 16x16 pips that say which
+/* The refusal code, below the mark: three bands of 12x12 pips that say which
  * boot step refused, what it returned and what the decision saw, so a
  * photograph of a stuck device is a record instead of a guess (§14.7).
  *

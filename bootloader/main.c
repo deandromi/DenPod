@@ -22,9 +22,11 @@
 #include <stdint.h>
 
 #include "den_backlight.h"
+#include "den_boot_dfu.h"
 #include "den_boot_diag.h"
 #include "den_boot_disk.h"
 #include "den_boot_flow.h"
+#include "den_boot_info.h"
 #include "den_boot_splash.h"
 #include "den_board.h"
 #include "den_board_6g.h"
@@ -70,6 +72,15 @@ static den_boot_disk s_disk;
 static den_boot_state s_state;
 static den_boot_state_cache s_cache;
 static den_boot_decision s_decision;
+
+/* §12.15's hand-off page in its wire form. den_boot_decision carries the fields
+ * as a struct; the firmware is given the 128-byte encoded page, with its
+ * "DENPINFO" magic and CRC, because that is the one shape both programs agreed
+ * to and den_boot_info_decode() is what the other side will use. It lives in
+ * IRAM .bss beside the decision it is built from; den_boot_jump() cleans the
+ * D-cache before branching, so the page the firmware reads is the one written
+ * here. */
+static uint8_t s_info_page[DEN_BOOT_INFO_BYTES];
 
 /* The PMU handle used by the pre-MMU preinit. It must not live in .dram_bss:
  * den_board_6g_preinit() talks to the PMU over I2C and then programs the MIU,
@@ -350,6 +361,20 @@ void den_main(void)
         den_power_reset();
     }
 
+    /* §1.5's one recovery path, before anything this image could break. The
+     * wheel is up and the mark is already lit, so a Menu+Select hold parks the
+     * boot here — no ATA rail, no disk, no DRAM load, no jump — and lets the
+     * S5L8702's PMU run its own DFU countdown. A wheel that did not come up
+     * skips the check rather than refusing the boot: the repair gesture must
+     * not be the reason a boot fails, and a read of an uninitialised
+     * controller must not be mistaken for a held pair. Released contacts fall
+     * through to the normal order below. */
+    err = den_board_6g_wheel_init();
+    if (err == DEN_OK)
+    {
+        den_boot_dfu_wait(den_board_6g_wheel_read, den_timer_now_us);
+    }
+
     /* §10.8's "ATA and the panel come up together": the panel has a picture
      * before the disk is powered, so a disk that never answers is not a blank
      * screen. */
@@ -405,9 +430,18 @@ void den_main(void)
         boot_refuse(5u, refusal, 0x01u, NULL);
     }
 
-    /* §10.3's last step. The page is passed as the firmware's one argument and
-     * main.h's den_boot_jump() does not return. */
-    den_boot_jump(s_decision.verified.load_address, &s_decision.info);
+    /* §10.3's last step. The decision is encoded into §12.15's wire page —
+     * "DENPINFO", version, length, fields and CRC — and that page is the
+     * firmware's one argument; main.h's den_boot_jump() does not return. The
+     * encode cannot fail with two non-NULL arrays, but a page that was not
+     * written is a hand-off that lies, so it is refused like any other step-5
+     * failure (diag bit 1 instead of the sentinel). */
+    if (den_boot_info_encode(&s_decision.info,
+                             s_info_page) != DEN_REFUSE_NONE)
+    {
+        boot_refuse(5u, (uint32_t)DEN_REFUSE_ARGUMENT, 0x02u, NULL);
+    }
+    den_boot_jump(s_decision.verified.load_address, s_info_page);
 
     /* provably unreachable; a compiler that cannot see a 128-byte enum-free
      * struct does not know den_boot_jump does not return, and a fall-through
