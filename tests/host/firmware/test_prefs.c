@@ -118,15 +118,58 @@ static int case_corrupt_log_is_not_reformatted(void)
     return 0;
 }
 
+static int case_backlight_round_trips(void)
+{
+    uint8_t index = 0xFFu;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    /* Nothing stored yet: the caller keeps the router's 15 s. */
+    CHECK_EQ(den_prefs_load_backlight(&prefs, &index), DEN_ERR_STATE);
+
+    CHECK_EQ(den_prefs_save_backlight(&prefs, 3u), DEN_OK);
+    CHECK_EQ(prefs.writes, 1u);
+    CHECK_EQ(den_prefs_load_backlight(&prefs, &index), DEN_OK);
+    CHECK_EQ(index, 3u);
+
+    /* Both settings are independent keys in one log. */
+    CHECK_EQ(den_prefs_save_accent(&prefs, (uint8_t)DEN_UI_ACCENT_GREEN),
+             DEN_OK);
+    CHECK_EQ(den_prefs_save_backlight(&prefs, 4u), DEN_OK);
+    CHECK_EQ(den_prefs_load_backlight(&prefs, &index), DEN_OK);
+    CHECK_EQ(index, 4u);
+    {
+        uint8_t accent = 0u;
+
+        CHECK_EQ(den_prefs_load_accent(&prefs, &accent), DEN_OK);
+        CHECK_EQ(accent, DEN_UI_ACCENT_GREEN);
+    }
+
+    /* A reboot keeps both. */
+    {
+        struct den_state_media handle = tsm_handle();
+
+        CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+        CHECK_EQ(den_prefs_load_backlight(&prefs_again, &index), DEN_OK);
+        CHECK_EQ(index, 4u);
+    }
+    return 0;
+}
+
 static int case_null_arguments(void)
 {
     struct den_state_media handle = tsm_handle();
     uint8_t accent = 0u;
+    uint8_t index = 0u;
 
     CHECK_EQ(den_prefs_open_media(NULL, &handle), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_open_media(&prefs, NULL), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_load_accent(NULL, &accent), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_save_accent(NULL, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_backlight(NULL, &index), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_backlight(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_backlight(NULL, 1u), DEN_ERR_ARGUMENT);
     return 0;
 }
 
@@ -137,6 +180,7 @@ int main(void)
         { "the accent round-trips across a reboot", case_accent_round_trips },
         { "the last record wins", case_last_record_wins },
         { "a corrupt log is not reformatted", case_corrupt_log_is_not_reformatted },
+        { "the backlight index round-trips", case_backlight_round_trips },
         { "null arguments are refused", case_null_arguments }
     };
 

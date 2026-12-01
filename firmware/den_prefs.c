@@ -6,12 +6,17 @@
 
 struct prefs_visit
 {
-    uint8_t found;
+    uint8_t found_accent;
     uint8_t accent;
+    uint8_t found_backlight;
+    uint8_t backlight;
 };
 
 /* The log streams every valid record in order, so the last matching record is
- * the live one and simply overwrites the one before it. */
+ * the live one and simply overwrites the one before it. Both settings are one
+ * byte and one key each; a record for a key this build does not know is ignored,
+ * which is how a later firmware can add a setting without an older one
+ * refusing the partition. */
 static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
                                     const void *payload, uint32_t length)
 {
@@ -22,13 +27,47 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
     {
         return DEN_STATE_OK;
     }
-    if ((type == DEN_PREFS_TYPE_SETTING) && (key == DEN_PREFS_KEY_ACCENT)
-        && (length == 1u))
+    if ((type == DEN_PREFS_TYPE_SETTING) && (length == 1u))
     {
-        visit->found = 1u;
-        visit->accent = bytes[0];
+        if (key == DEN_PREFS_KEY_ACCENT)
+        {
+            visit->found_accent = 1u;
+            visit->accent = bytes[0];
+        }
+        else if (key == DEN_PREFS_KEY_BACKLIGHT)
+        {
+            visit->found_backlight = 1u;
+            visit->backlight = bytes[0];
+        }
     }
     return DEN_STATE_OK;
+}
+
+/* One append, with the one compaction this module performs when the active bank
+ * is full: a setting is small and the next boot should still find it. */
+static den_err prefs_append(den_prefs *prefs, uint32_t key, uint8_t value)
+{
+    den_state_status status;
+
+    status = den_state_log_append(&prefs->log, DEN_PREFS_TYPE_SETTING, key,
+                                  &value, 1u);
+    if (status == DEN_STATE_FULL)
+    {
+        status = den_state_log_compact(&prefs->log, prefs->scratch,
+                                       (uint32_t)sizeof prefs->scratch);
+        if (status == DEN_STATE_OK)
+        {
+            status = den_state_log_append(&prefs->log, DEN_PREFS_TYPE_SETTING,
+                                          key, &value, 1u);
+        }
+    }
+    if (status != DEN_STATE_OK)
+    {
+        prefs->faults++;
+        return DEN_ERR_STATE;
+    }
+    prefs->writes++;
+    return DEN_OK;
 }
 
 static void prefs_zero(den_prefs *prefs)
@@ -96,8 +135,10 @@ den_err den_prefs_load_accent(den_prefs *prefs, uint8_t *accent)
         return DEN_ERR_STATE;
     }
 
-    visit.found = 0u;
+    visit.found_accent = 0u;
     visit.accent = 0u;
+    visit.found_backlight = 0u;
+    visit.backlight = 0u;
     status = den_state_log_read(&prefs->log, prefs->scratch,
                                 (uint32_t)sizeof prefs->scratch, prefs_visit,
                                 &visit);
@@ -105,7 +146,7 @@ den_err den_prefs_load_accent(den_prefs *prefs, uint8_t *accent)
     {
         return DEN_ERR_STATE;
     }
-    if (visit.found == 0u)
+    if (visit.found_accent == 0u)
     {
         return DEN_ERR_STATE; /* nothing stored: the caller keeps its default */
     }
@@ -118,8 +159,6 @@ den_err den_prefs_load_accent(den_prefs *prefs, uint8_t *accent)
 
 den_err den_prefs_save_accent(den_prefs *prefs, uint8_t accent)
 {
-    den_state_status status;
-
     if (prefs == NULL)
     {
         return DEN_ERR_ARGUMENT;
@@ -128,29 +167,68 @@ den_err den_prefs_save_accent(den_prefs *prefs, uint8_t accent)
     {
         return DEN_ERR_STATE;
     }
-
-    status = den_state_log_append(&prefs->log, DEN_PREFS_TYPE_SETTING,
-                                  DEN_PREFS_KEY_ACCENT, &accent, 1u);
-    if (status == DEN_STATE_FULL)
+    if (prefs_append(prefs, DEN_PREFS_KEY_ACCENT, accent) != DEN_OK)
     {
-        /* The setting is small and the next boot should still find it, so the
-         * one compaction this module performs is here, at the log's own rule. */
-        status = den_state_log_compact(&prefs->log, prefs->scratch,
-                                       (uint32_t)sizeof prefs->scratch);
-        if (status == DEN_STATE_OK)
-        {
-            status = den_state_log_append(&prefs->log, DEN_PREFS_TYPE_SETTING,
-                                          DEN_PREFS_KEY_ACCENT, &accent, 1u);
-        }
-    }
-    if (status != DEN_STATE_OK)
-    {
-        prefs->faults++;
         return DEN_ERR_STATE;
     }
 
     prefs->have_accent = 1u;
     prefs->accent = accent;
-    prefs->writes++;
+    return DEN_OK;
+}
+
+den_err den_prefs_load_backlight(den_prefs *prefs, uint8_t *index)
+{
+    struct prefs_visit visit;
+    den_state_status status;
+
+    if ((prefs == NULL) || (index == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    visit.found_accent = 0u;
+    visit.accent = 0u;
+    visit.found_backlight = 0u;
+    visit.backlight = 0u;
+    status = den_state_log_read(&prefs->log, prefs->scratch,
+                                (uint32_t)sizeof prefs->scratch, prefs_visit,
+                                &visit);
+    if (status != DEN_STATE_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (visit.found_backlight == 0u)
+    {
+        return DEN_ERR_STATE; /* nothing stored: the caller keeps its default */
+    }
+
+    prefs->have_backlight = 1u;
+    prefs->backlight = visit.backlight;
+    *index = visit.backlight;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index)
+{
+    if (prefs == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (prefs_append(prefs, DEN_PREFS_KEY_BACKLIGHT, index) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    prefs->have_backlight = 1u;
+    prefs->backlight = index;
     return DEN_OK;
 }

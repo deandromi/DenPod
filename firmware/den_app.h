@@ -100,6 +100,14 @@
 
 typedef struct den_app den_app;
 
+/* The two bridges this program composes (firmware/den_library_bridge.h and
+ * den_playback_bridge.h). They are pointers here and not members on purpose:
+ * both include this header, and a copy of either inside den_app would leave its
+ * own internal pointers behind (the same reason the router's setting table is
+ * not copied). */
+struct den_library_bridge;
+struct den_playback_bridge;
+
 /* den_sched.h's first-member idiom, three times: the participant and the step
  * are the first members of their own structs, so each step function recovers its
  * state with a cast the language defines (C99 6.7.2.1p13). The typed pointer
@@ -171,6 +179,8 @@ struct den_app
     den_ui_audiobook_detail audiobook_detail;
     den_input            input;      /* the wheel's one poller (§1.2) */
     struct den_prefs    *prefs;      /* §9.5's state partition, or NULL */
+    struct den_library_bridge *library;   /* the index's UI tables, or NULL */
+    struct den_playback_bridge *playback; /* the audio path, or NULL */
     const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
     den_backlight       *light;          /* may be NULL: a build with no PMU */
     den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
@@ -180,11 +190,13 @@ struct den_app
     uint32_t             prefs_faults;   /* accent writes the log refused */
     uint8_t              ui_dirty;       /* a screen was drawn, not yet pushed */
     uint8_t              booted;      /* §10.8's order finished */
+    uint8_t              warm_boot;   /* the bootloader left the panel lit (§10.7) */
     uint8_t              menu_hold_fired; /* this press has already held (§4.6) */
     uint8_t              light_off;   /* the backlight timeout put the light out */
     uint8_t              sleep_expired; /* §4.1's timer fired; main.c acts on it */
     uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
     uint8_t              accent_saved; /* the accent last loaded or persisted */
+    uint8_t              backlight_saved; /* §4.7 row 5 index last loaded/persisted */
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 
@@ -236,5 +248,17 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen);
  * not an error: the accent lives for the session and the default boots.
  * DEN_ERR_ARGUMENT only for a NULL app. */
 den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs);
+
+/* Say that the bootloader handed over a lit panel (§10.7's warm handoff). The
+ * panel step then binds with den_bringup_attach and writes no frame, no GRAM,
+ * and no backlight edge; a cold boot keeps den_bringup_boot. Called before the
+ * first den_app_poll, and DEN_ERR_ARGUMENT only for a NULL app. */
+den_err den_app_set_warm_boot(den_app *app, uint8_t warm);
+
+/* Bind the library's UI tables and the audio path. Both are borrowed; NULL
+ * unbinds. Called after the boot, when main has opened the index and the
+ * decoders, so a build that has neither still boots. */
+den_err den_app_set_library(den_app *app, struct den_library_bridge *library);
+den_err den_app_set_playback(den_app *app, struct den_playback_bridge *playback);
 
 #endif /* DEN_APP_H_INCLUDED */

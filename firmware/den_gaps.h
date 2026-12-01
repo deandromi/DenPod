@@ -5,12 +5,13 @@
  *     panel and wheel up  ·  state partition opened
  *       → index opened  →  audio initialised  →  playback
  *
- * Every step but the panel has its module on `main` today, and none of them is
- * composed into this image, so none is registered with den_startup. The rest
- * are not stubbed: a stub of another lane's contract is a second implementation
- * of it (§3.1.2), and a step that returns success without doing the work is
- * worse than a step that is absent, because the self-test page and the
- * boot-state promotion both read it.
+ * Every step of §10.8 but the panel, the wheel reader, §9.5's partition,
+ * §9.9's index and the audio/playback path is composed today; the two that are
+ * not are §10.5's promotion (the bootloader program's) and the hardware DAC/I2S
+ * stage the composed audio path cannot reach. They are not stubbed: a stub of
+ * another lane's contract is a second implementation of it (§3.1.2), and a step
+ * that returns success without doing the work is worse than a step that is
+ * absent, because the self-test page and the boot-state promotion both read it.
  *
  * So the program carries its own list of what it did not compose, in the order
  * it would have opened it, and the suite compares that list against §10.8 and
@@ -44,10 +45,9 @@ typedef struct den_gap
     uint8_t     group;   /* §10.8's group, or DEN_GAP_NO_GROUP */
 } den_gap;
 
-/* The whole list, in §10.8's order. Six entries today: five steps of the order
- * (§10.8 names six positions, one of which is the panel this image does run)
- * and the promotion, which is not a step but is the one thing §10.5 asks of the
- * firmware and this image cannot do. */
+/* The whole list, in §10.8's order. Two entries today: §10.5's promotion, which
+ * is not a step of the order and belongs to the bootloader program, and the
+ * hardware audio output that the composed ring cannot reach yet. */
 uint32_t den_gap_count(void);
 
 /* NULL past the end, which is how a caller walks the list without a bound of

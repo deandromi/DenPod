@@ -217,22 +217,44 @@ static void bridge_config_eps(void *context, bool configured)
 static bool bridge_bulk_tx(void *context, const uint8_t *data, uint32_t length)
 {
     den_usb_bridge *b = (den_usb_bridge *)context;
+    uint32_t i;
 
-    if ((b == NULL) || (data == NULL) || (length == 0u))
+    if ((b == NULL) || (data == NULL) || (length == 0u)
+        || (length > DEN_MSC_BLOCK_BYTES))
         return false;
-    b->tx_src = data;
-    return b->ops.bulk_tx(&b->usb, 1u, data, length) == DEN_OK;
+    /* The core cleans and reads this buffer with its DMA, so it must be the
+     * struct's 32-byte-aligned copy, not den_msc's word-aligned staging
+     * block. */
+    for (i = 0u; i < length; ++i)
+        b->bulk_tx_buf[i] = data[i];
+    b->tx_src = b->bulk_tx_buf;
+    return b->ops.bulk_tx(&b->usb, 1u, b->bulk_tx_buf, length) == DEN_OK;
 }
 
 static bool bridge_bulk_rx(void *context, uint8_t *data, uint32_t length)
 {
     den_usb_bridge *b = (den_usb_bridge *)context;
+    uint32_t mps;
+    uint32_t dma_len;
 
-    if ((b == NULL) || (data == NULL) || (length == 0u))
+    if ((b == NULL) || (data == NULL) || (length == 0u)
+        || (length > DEN_MSC_BLOCK_BYTES))
         return false;
+
+    /* The core writes whole packets, so the DMA length is the transfer rounded
+     * up to the negotiated maximum packet size. The bounce buffer is one USB
+     * block, which is a multiple of both 64 and 512 — the cap is therefore a
+     * statement, not a second rounding. */
+    mps = den_usb_bulk_max_packet(&b->usb);
+    if ((mps == 0u) || ((mps & (mps - 1u)) != 0u))
+        return false;
+    dma_len = (length + (mps - 1u)) & ~(mps - 1u);
+    if (dma_len > DEN_MSC_BLOCK_BYTES)
+        dma_len = DEN_MSC_BLOCK_BYTES;
+
     b->rx_dst = data;
     b->rx_len = length;
-    if (b->ops.bulk_rx(&b->usb, 2u, data, length) != DEN_OK) {
+    if (b->ops.bulk_rx(&b->usb, 2u, b->bulk_rx_buf, dma_len) != DEN_OK) {
         b->rx_dst = NULL;
         b->rx_len = 0u;
         return false;
@@ -274,6 +296,9 @@ static void bridge_usb_setup(void *context, const den_usb_setup *setup,
     raw[5] = (uint8_t)(setup->wIndex >> 8);
     raw[6] = (uint8_t)(setup->wLength & 0xFFu);
     raw[7] = (uint8_t)(setup->wLength >> 8);
+    /* The speed can be observed here before the host asks for a descriptor,
+     * which is the first answer whose packet size depends on it. */
+    den_msc_set_speed(&b->msc, b->usb.high_speed != 0u);
     (void)den_msc_handle_setup(&b->msc, raw);
 }
 
@@ -334,6 +359,9 @@ static void bridge_configure_msc(den_usb_bridge *b, uint8_t configuration)
     setup[5] = 0x00u;
     setup[6] = 0x00u;
     setup[7] = 0x00u;
+    /* SET_CONFIGURATION is the last moment the speed is known before the first
+     * bulk transfer; den_msc's descriptor and the core's packets must agree. */
+    den_msc_set_speed(&b->msc, b->usb.high_speed != 0u);
     b->configuring = 1u;
     (void)den_msc_handle_setup(&b->msc, setup);
     b->configuring = 0u;
@@ -650,4 +678,12 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
         return;
     }
     (void)den_msc_poll(&b->msc);
+}
+
+void den_usb_bridge_shutdown(den_usb_bridge *bridge)
+{
+    if ((bridge == NULL) || (bridge->clock_ms == NULL))
+        return;
+    if (bridge->active != 0u)
+        bridge_stop(bridge, 0u);
 }

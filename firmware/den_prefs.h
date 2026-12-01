@@ -36,6 +36,7 @@
  * so a later setting is a new key and never a new format. */
 #define DEN_PREFS_TYPE_SETTING 1u
 #define DEN_PREFS_KEY_ACCENT 1u
+#define DEN_PREFS_KEY_BACKLIGHT 2u
 
 /* One live setting per slot, and this module writes at most two; sixteen is
  * room for a later handful without an arena that has to grow. */
@@ -53,6 +54,8 @@ typedef struct den_prefs
     uint8_t open;        /* the log opened on the medium */
     uint8_t have_accent; /* load_accent has answered at least once */
     uint8_t accent;      /* the last accent read or written */
+    uint8_t have_backlight; /* load_backlight has answered at least once */
+    uint8_t backlight;   /* §4.7 row 5's option index, 0..4 */
     uint32_t writes;     /* appends that reached the log */
     uint32_t faults;     /* appends the medium refused */
 } den_prefs;
@@ -88,5 +91,13 @@ den_err den_prefs_load_accent(den_prefs *prefs, uint8_t *accent);
  * before the next boot; a medium that refuses is a fault the caller may count
  * and ignore. DEN_ERR_STATE when the store is not open. */
 den_err den_prefs_save_accent(den_prefs *prefs, uint8_t accent);
+
+/* §4.7 row 5's "Backlight timeout", as the option's row index 0..4 — 5 s,
+ * 15 s, 30 s, 60 s, Always on. The index is what the UI row cycles, so storing
+ * the index and not the millisecond value keeps the setting stable if the
+ * table's numbers are ever corrected. DEN_ERR_STATE when nothing has been
+ * stored (the caller keeps its default) or the store is not open. */
+den_err den_prefs_load_backlight(den_prefs *prefs, uint8_t *index);
+den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index);
 
 #endif /* DEN_PREFS_H_INCLUDED */

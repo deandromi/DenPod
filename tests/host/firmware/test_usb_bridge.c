@@ -580,6 +580,23 @@ static int attach(void)
     return 0;
 }
 
+/* The same, for a host that enumerated at high speed: the negotiated maximum
+ * packet is 512 and everything that depends on it must agree. */
+static int attach_high_speed(void)
+{
+    if (fresh() != 0)
+        return 1;
+    bridge.usb.high_speed = 1u;
+    cable_plug();
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.active, 1u);
+    CHECK(cable.cb != NULL);
+    cable_configure(1u);
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(cable.rx_armed, 1u);
+    return 0;
+}
+
 static void issue_cbw(uint32_t data_length, uint8_t direction_in,
                       const uint8_t *cdb, uint8_t cdb_length)
 {
@@ -785,8 +802,7 @@ static int case_ep0_and_configuration(void)
     return 0;
 }
 
-static int case_bus_reset_reconfigures(void)
-{
+static int case_bus_reset_reconfigures(void){
     if (attach() != 0)
         return 1;
     CHECK_EQ(bridge.msc.configured, 1u);
@@ -807,14 +823,67 @@ static int case_bus_reset_reconfigures(void)
     return 0;
 }
 
+/* The negotiated speed reaches den_msc's descriptor, the DMA length, and the
+ * bounce buffers' alignment — the three places a mismatch shows up first. */
+static int case_high_speed_512_and_aligned(void)
+{
+    den_usb_setup setup;
+
+    if (attach_high_speed() != 0)
+        return 1;
+
+    /* 32-byte alignment is the core's DMA requirement, checked on the bytes
+     * themselves rather than on the declaration that asked for it. */
+    CHECK_EQ((uintptr_t)bridge.bulk_rx_buf % 32u, 0u);
+    CHECK_EQ((uintptr_t)bridge.bulk_tx_buf % 32u, 0u);
+    CHECK_EQ((uintptr_t)bridge.ep0_bounce % 32u, 0u);
+
+    CHECK_EQ(sizeof bridge.bulk_rx_buf, DEN_MSC_BLOCK_BYTES);
+    CHECK_EQ(sizeof bridge.bulk_tx_buf, DEN_MSC_BLOCK_BYTES);
+
+    CHECK_EQ(bridge.msc.high_speed, 1u);
+    CHECK_EQ(den_usb_bulk_max_packet(&bridge.usb), 512u);
+
+    /* The CBW is 31 bytes and the core may write a whole 512-byte packet. */
+    CHECK_EQ(cable.rx_len, 512u);
+
+    /* The descriptor the host reads says the same size, at both endpoint
+     * descriptors (config 9 + interface 9, then two 7-byte endpoints). */
+    memset(&setup, 0, sizeof setup);
+    setup.bmRequestType = 0x80u;
+    setup.bRequest = 0x06u; /* GET_DESCRIPTOR */
+    setup.wValue = 0x0200u; /* configuration */
+    setup.wLength = 32u;
+    cable_send_setup(&setup);
+    CHECK_EQ(cable.ep0_last_len, 32u);
+    CHECK_EQ(cable.ep0_last[22], 0x00u); /* 512 = 0x0200, little-endian */
+    CHECK_EQ(cable.ep0_last[23], 0x02u);
+    CHECK_EQ(cable.ep0_last[29], 0x00u);
+    CHECK_EQ(cable.ep0_last[30], 0x02u);
+
+    /* The whole command still crosses the bounce buffer: a READ's CBW is
+     * copied from the uncached alias into den_msc's own 31-byte staging block,
+     * and the data stage follows. */
+    return read_one_block();
+}
+
+/* Full speed is the other half of the same claim: 31 bytes round to 64. */
+static int case_full_speed_64(void)
+{
+    if (attach() != 0)
+        return 1;
+    CHECK_EQ(bridge.msc.high_speed, 0u);
+    CHECK_EQ(den_usb_bulk_max_packet(&bridge.usb), 64u);
+    CHECK_EQ(cable.rx_len, 64u);
+    return read_one_block();
+}
+
 static int case_read_10(void)
 {
     if (attach() != 0)
         return 1;
     return read_one_block();
-}
-
-static int case_write_10(void)
+}static int case_write_10(void)
 {
     if (attach() != 0)
         return 1;
@@ -973,6 +1042,9 @@ int main(void)
         { "connect without a shroud", case_connect_without_shroud },
         { "ep0 and configuration", case_ep0_and_configuration },
         { "bus reset reconfigures", case_bus_reset_reconfigures },
+        { "high speed is 512 bytes and 32-byte aligned",
+          case_high_speed_512_and_aligned },
+        { "full speed is 64 bytes", case_full_speed_64 },
         { "read(10) streams a block", case_read_10 },
         { "write(10) reaches the drive", case_write_10 },
         { "eject flushes and restarts", case_eject_flushes_and_restarts },

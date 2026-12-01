@@ -3,61 +3,21 @@
 
 #include <stddef.h>
 
-/* One entry per step of §10.8 that this image does not perform, plus §10.5's
- * promotion. The order is the order: a reader who walks this table walks the
- * boot that does not happen yet, and a suite compares it with the order the
- * program does run (test_app.c).
+/* One entry per promise this image still does not keep. The list shrank as the
+ * program grew: the panel, the wheel's reader, §9.5's partition, §9.9's index,
+ * the audio path and playback are composed today — main.c opens the drive and
+ * the index, den_app polls the wheel reader, and den_playback_bridge composes
+ * the decoders, ring, equaliser and model. What remains is the one hand-off §10.5
+ * puts outside this program and the one hardware stage the composed audio path
+ * cannot reach.
  *
  * A reason names two things and only two: the module that is landed, and the
  * registration or composition that is not. It may not say a module is missing,
- * because every module this table once called missing now exists — and the
- * sentence that said otherwise stayed green for as long as the suite compared
- * the table with a second copy of itself. The day a step is composed and
- * registered, its entry here is a duplicate the suite catches by name. */
+ * because every module this table once called missing now exists. The day a step
+ * is composed and registered, its entry here is a duplicate the suite catches by
+ * name. */
 static const den_gap gaps[] =
 {
-    {
-        "wheel up",
-        "§10.8, §1.2",
-        "hal",
-        "den_wheel and shared/services/input are landed and the loop's input "
-        "participant polls the wheel; what group 0 lacks is the board's raw "
-        "phase reader, so a bring-up step would have nothing to initialise and "
-        "the poll answers the idle stub",
-        0u
-    },
-    {
-        "state partition opened",
-        "§10.8, §9.5",
-        "storage",
-        "den_state_log and the storage modules are landed; this image binds no "
-        "ATA transport, opens no partition window and registers no state step",
-        0u
-    },
-    {
-        "index opened",
-        "§10.8, §12.13",
-        "storage",
-        "den_index and its page cache are landed; this image has no storage "
-        "transport and no index step",
-        1u
-    },
-    {
-        "audio initialised",
-        "§10.8, §11",
-        "audio",
-        "the six decoders, the ring, the equaliser and the gain stages are "
-        "landed; no step composes them into an audio path",
-        2u
-    },
-    {
-        "playback",
-        "§10.8, §12.2 layer 5",
-        "model",
-        "the library, the queue and the playback state are landed; no step "
-        "composes them with the index and the audio path",
-        3u
-    },
     {
         "self-test promotion",
         "§10.5, §14.8 case 2",
@@ -65,6 +25,16 @@ static const den_gap gaps[] =
         "den_bootstate_promote belongs to the bootloader program (§12.2); the "
         "firmware has no seam that calls it, and a second implementation is "
         "forbidden (§3.1.2)",
+        DEN_GAP_NO_GROUP
+    },
+    {
+        "hardware DAC/I2S output",
+        "§11.2, §11.7, §12.9",
+        "audio + hal",
+        "the six decoders, the ring and the equaliser are composed by "
+        "den_playback_bridge and produce interleaved samples; no step owns the "
+        "codec's I2S DMA, so the ring is consumed by the step rather than by a "
+        "DAC and §14.7's output measurement has not been taken",
         DEN_GAP_NO_GROUP
     }
 };

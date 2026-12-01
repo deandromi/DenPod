@@ -17,6 +17,8 @@
 
 #include <stddef.h>
 
+#include "den_library_bridge.h"
+#include "den_playback_bridge.h"
 #include "den_prefs.h"
 
 /* One millisecond in den_time_t's microseconds. The timer header owns
@@ -83,6 +85,93 @@ static void app_persist_accent(den_app *app)
         return;
     }
     if (den_prefs_save_accent(app->prefs, current) != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+}
+
+/* §4.7 row 5's five options, in the table's order. The router owns the strings
+ * (mk/ui's den_ui_router.c) and exposes the millisecond value but not the
+ * index, so this file keeps the labels the row displays. Comparing them is how
+ * a stored index reaches the row; a label the table no longer carries answers
+ * "unknown" and is not written, which is the safe direction for a setting whose
+ * cycle could change. */
+static const char *const app_backlight_labels[5] = {
+    "5 s", "15 s", "30 s", "60 s", "Always on"
+};
+
+static uint8_t app_backlight_index_of(const char *value)
+{
+    uint32_t i;
+
+    if (value == NULL)
+    {
+        return 0xFFu;
+    }
+    for (i = 0u; i < 5u; ++i)
+    {
+        const char *a = value;
+        const char *b = app_backlight_labels[i];
+
+        while ((*a != '\0') && (*a == *b))
+        {
+            ++a;
+            ++b;
+        }
+        if (*a == *b)
+        {
+            return (uint8_t)i;
+        }
+    }
+    return 0xFFu;
+}
+
+/* Restore §4.7 row 5 before the first frame is drawn, so the person sees the
+ * timeout they chose. A store that has no record, or one outside the five
+ * options, leaves the router's 15 s default alone. */
+static void app_load_backlight(den_app *app)
+{
+    uint8_t saved = 0u;
+
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_load_backlight(app->prefs, &saved) != DEN_OK)
+    {
+        return;
+    }
+    if (saved >= 5u)
+    {
+        return;
+    }
+    app->ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value =
+        app_backlight_labels[saved];
+    app->backlight_saved = saved;
+}
+
+/* The row changed: append its index. Compared against the value last loaded or
+ * written, so an idle pass costs one byte compare. */
+static void app_persist_backlight(den_app *app)
+{
+    uint8_t current =
+        app_backlight_index_of(
+            app->ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value);
+
+    if (current >= 5u)
+    {
+        return; /* a value this firmware does not know: nothing to store */
+    }
+    if (current == app->backlight_saved)
+    {
+        return;
+    }
+    app->backlight_saved = current;
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_save_backlight(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
     }
@@ -206,6 +295,11 @@ static void app_enter_loop(den_app *app)
      * sees the setting they chose, not the default followed by a repaint. */
     app->accent_saved = (uint8_t)den_ui_router_accent(&app->ui_router);
     app_load_accent(app);
+    /* §4.7 row 5 is the other remembered setting; restore it before the first
+     * frame for the same reason. */
+    app->backlight_saved = app_backlight_index_of(
+        app->ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value);
+    app_load_backlight(app);
 
     /* The light is on (den_bringup_boot left it on) and this pass is the first
      * activity there has ever been, so both timers start from here. */
@@ -249,7 +343,9 @@ static den_err panel_step(den_startup_step *self, den_time_t deadline)
         return DEN_ERR_STATE;
     }
 
-    err = den_bringup_boot(&app->bringup, app->panel_table, app->light);
+    err = (app->warm_boot != 0u)
+              ? den_bringup_attach(&app->bringup, app->panel_table, app->light)
+              : den_bringup_boot(&app->bringup, app->panel_table, app->light);
     if (err != DEN_OK)
     {
         app->panel_error = err;
@@ -332,7 +428,19 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
 
     if ((ev.pressed & DEN_INPUT_BTN_CENTRE) != 0u)
     {
+        den_ui_screen before = app->ui_router.active;
+
         app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+        /* §4.4/§4.5's "play from here": the router has just moved Album Info's
+         * selected track into Now Playing, and the audio path is told which row
+         * that was before the next pass. The router's own copy of the title is a
+         * pointer into the library's table, so nothing is parsed back out of it. */
+        if ((before == DEN_UI_SCREEN_ALBUM_INFO)
+            && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+            && (app->playback != NULL))
+        {
+            den_playback_bridge_select(app->playback, app->album_info.selected);
+        }
     }
     if ((ev.pressed & DEN_INPUT_BTN_PLAY) != 0u)
     {
@@ -341,10 +449,18 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     if ((ev.pressed & DEN_INPUT_BTN_PREV) != 0u)
     {
         app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
+        if (app->playback != NULL)
+        {
+            den_playback_bridge_prev(app->playback);
+        }
     }
     if ((ev.pressed & DEN_INPUT_BTN_NEXT) != 0u)
     {
         app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
+        if (app->playback != NULL)
+        {
+            den_playback_bridge_next(app->playback);
+        }
     }
     if ((ev.pressed & DEN_INPUT_BTN_MENU) != 0u)
     {
@@ -375,9 +491,19 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     /* One redraw per pass, and only when something moved: the draw marks its own
      * dirty rows, and the display participant below pushes them as bands. A pass
      * with no event marks nothing, which is what keeps an idle pass free of
-     * controller traffic (§12.16). */
+     * controller traffic (§12.16).
+     *
+     * The library's drill-down is refreshed *before* the draw: a Centre press
+     * has just pushed Album Info or Artist Detail, and the first frame of that
+     * screen must be the album or artist that was chosen, not the empty table
+     * the loop was holding. The bridge's service is idempotent, so the pass
+     * after this one costs a comparison. */
     if (handled != 0u)
     {
+        if (app->library != NULL)
+        {
+            (void)den_library_bridge_service(app->library);
+        }
         (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
         app->ui_dirty = 1u;
     }
@@ -458,9 +584,12 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->panel_table = panel;
     app->light = light;
     app->prefs = NULL;
+    app->library = NULL;
+    app->playback = NULL;
     app->display_faults = 0u;
     app->prefs_faults = 0u;
     app->booted = 0u;
+    app->warm_boot = 0u;
     app->ui_dirty = 0u;
     app->menu_down_at = 0u;
     app->last_activity_us = 0u;
@@ -470,6 +599,8 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->sleep_expired = 0u;
     app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
     app->accent_saved = (uint8_t)DEN_UI_ACCENT_TERRACOTTA;
+    /* §4.7 row 5's default is 15 s, option index 1. */
+    app->backlight_saved = 1u;
     app->panel_error = DEN_OK;
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
@@ -565,11 +696,32 @@ den_err den_app_poll(den_app *app)
     }
 
     den_sched_pass(&app->sched);
-    /* The two things a pass does outside the participants: the accent is
-     * written when a press changed it, and the light and sleep timers are
+    /* The library's drill-down is refreshed before the picture is promised:
+     * a Centre press inside the pass has just pushed Album Info or Artist
+     * Detail, and the screen must draw the album or artist that was selected,
+     * not the previous one. A refresh marks the frame dirty through the same
+     * "one redraw per pass" rule the input participant uses. */
+    if ((app->library != NULL)
+        && (den_library_bridge_service(app->library) != 0))
+    {
+        if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+        {
+            app->ui_dirty = 1u;
+        }
+    }
+    /* The audio path: UI play/pause mirrored into the model, one bounded decode
+     * step, and Now Playing's live metadata. No DAC is wired yet, so the step
+     * proves the composed path and the gap table still names the output. */
+    if (app->playback != NULL)
+    {
+        den_playback_bridge_service(app->playback);
+    }
+    /* The three things a pass does outside the participants: the settings are
+     * written when a press changed them, and the light and sleep timers are
      * serviced. Both read the router's own getters; neither keeps a second
      * copy of a setting (§3.1.2). */
     app_persist_accent(app);
+    app_persist_backlight(app);
     app_service_timers(app);
     return DEN_OK;
 }
@@ -622,6 +774,9 @@ den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
     before = (uint8_t)den_ui_router_accent(&app->ui_router);
     app->accent_saved = before;
     app_load_accent(app);
+    app->backlight_saved = app_backlight_index_of(
+        app->ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value);
+    app_load_backlight(app);
     if ((uint8_t)den_ui_router_accent(&app->ui_router) != before)
     {
         if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
@@ -629,5 +784,35 @@ den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
             app->ui_dirty = 1u;
         }
     }
+    return DEN_OK;
+}
+
+den_err den_app_set_warm_boot(den_app *app, uint8_t warm)
+{
+    if (app == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    app->warm_boot = (warm != 0u) ? 1u : 0u;
+    return DEN_OK;
+}
+
+den_err den_app_set_library(den_app *app, struct den_library_bridge *library)
+{
+    if (app == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    app->library = library;
+    return DEN_OK;
+}
+
+den_err den_app_set_playback(den_app *app, struct den_playback_bridge *playback)
+{
+    if (app == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    app->playback = playback;
     return DEN_OK;
 }

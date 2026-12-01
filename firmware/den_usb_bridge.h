@@ -15,9 +15,16 @@
  *
  * Four measured or fixed facts shape the state machine:
  *
- *  - `den_usb` fixes bulk packets at DEN_USB_BULK_MAX_PACKET == 64, so the LUN
- *    is the full-speed one and den_msc_set_speed(false) is called before the
- *    host reads the configuration descriptor.
+ *  - `den_usb` negotiates the speed: 64-byte bulk packets at full speed and 512
+ *    at high speed. den_msc_set_speed() is called from every path that can
+ *    observe a new negotiation — the setup handler, SET_CONFIGURATION and a bus
+ *    reset — so the descriptor the host reads and the packet size the DMA uses
+ *    are the same number.
+ *  - The controller's DMA requires 32-byte alignment, so every bulk transfer
+ *    runs through this struct's own aligned bounce buffers instead of the
+ *    caller's staging memory: `bulk_rx_buf` receives, `bulk_tx_buf` sends. A
+ *    read is rounded up to the negotiated maximum packet size because the core
+ *    may write a whole packet.
  *  - `den_usb` hands a bulk OUT completion the uncached alias (+0x40000000) of
  *    the DMA buffer (§12.4). `den_msc` reads its staging buffer through the
  *    cached pointer, so the completion is copied from the alias into the buffer
@@ -123,6 +130,13 @@ typedef struct den_usb_bridge
     uint32_t rx_len;
     const uint8_t *tx_src;
 
+    /* The DMA's bounce buffers. The core wants 32-byte-aligned memory, and the
+     * storage service's staging buffers are only word-aligned, so every bulk
+     * transfer passes through these two. One USB logical block is the largest
+     * transfer den_msc arms, so one block each is the whole arena. */
+    uint8_t bulk_rx_buf[DEN_MSC_BLOCK_BYTES] __attribute__((aligned(32)));
+    uint8_t bulk_tx_buf[DEN_MSC_BLOCK_BYTES] __attribute__((aligned(32)));
+
     /* EP0 replies are at most one packet and their sources are locals inside
      * den_msc, which are only byte-aligned. The core's DMA reads words, so
      * every reply passes through this aligned copy. */
@@ -175,5 +189,15 @@ den_err den_usb_bridge_init(den_usb_bridge *bridge, den_pmu *pmu,
  * reaching den_usb_init. The last outcome is in `last_err`.
  */
 void den_usb_bridge_poll(den_usb_bridge *bridge);
+
+/*
+ * Take the LUN down without asking the next boot to distrust the volume: the
+ * cache is flushed, the controller stopped and the ATA rail removed, exactly as
+ * a cable leaving does. The program calls this before it powers the device off
+ * (§4.1's sleep timer) so no transfer is in flight when the supply goes.
+ *
+ * A bridge that is not active, or one never bound to a clock, is a no-op.
+ */
+void den_usb_bridge_shutdown(den_usb_bridge *bridge);
 
 #endif /* DEN_USB_BRIDGE_H_INCLUDED */

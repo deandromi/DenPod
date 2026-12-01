@@ -180,17 +180,13 @@ static den_err planted_step(den_startup_step *self, den_time_t deadline)
 static int case_gaps(void)
 {
     static const char *const steps[] = {
-        "wheel up",
-        "state partition opened",
-        "index opened",
-        "audio initialised",
-        "playback",
         "self-test promotion",
+        "hardware DAC/I2S output",
     };
-    static const uint8_t groups[] = { 0u, 0u, 1u, 2u, 3u, DEN_GAP_NO_GROUP };
+    static const uint8_t groups[] = { DEN_GAP_NO_GROUP, DEN_GAP_NO_GROUP };
     den_startup planted;
     den_startup_step planted_gap = {
-        "index opened", 1u, planted_step, 1u, DEN_START_REFUSE
+        "hardware DAC/I2S output", 1u, planted_step, 1u, DEN_START_REFUSE
     };
     uint32_t grouped = 0u;
     uint32_t i;
@@ -224,19 +220,21 @@ static int case_gaps(void)
         CHECK(startup_has_step_named(&app.startup, gap->step) == 0);
     }
 
-    /* §10.8 names six positions and this image runs one of them. Count only the
-     * gaps that belong to the order — the promotion has no group — and the sum
-     * is the ratchet: a step registered without its gap leaving the table makes
-     * it exceed six, and a gap left behind after a registration duplicates a
-     * name above. */
-    CHECK_EQ((uint32_t)app.startup.count + grouped, 6u);
+    /* The order's positions are no longer counted against a six-entry table:
+     * the panel is the one step this image registers, and every other position
+     * of §10.8 is now composed outside den_startup (the wheel by the loop's
+     * input participant, the state partition, index and audio by main and the
+     * playback bridge). What the ratchet still says is that no gap claims a
+     * group, so a table entry cannot masquerade as a planned step. */
+    CHECK_EQ((uint32_t)app.startup.count, 1u);
+    CHECK_EQ(grouped, 0u);
 
     /* The ratchet is shown able to fail: a table with a step named like a gap
      * is exactly the state this case refuses. */
     CHECK_EQ(den_startup_init(&planted), DEN_OK);
     CHECK_EQ(den_startup_add(&planted, &planted_gap), DEN_OK);
-    CHECK_EQ(startup_has_step_named(&planted, "index opened"), 1);
-    CHECK_EQ(startup_has_step_named(&app.startup, "index opened"), 0);
+    CHECK_EQ(startup_has_step_named(&planted, "hardware DAC/I2S output"), 1);
+    CHECK_EQ(startup_has_step_named(&app.startup, "hardware DAC/I2S output"), 0);
 
     /* The vocabulary checks are shown able to fail too, on the sentence the
      * table used to carry. */
@@ -308,8 +306,67 @@ static int case_boot(void)
     return 0;
 }
 
-static int case_registered_steps(void)
+/* §10.7's warm handoff: the bootloader's panel is already lit and already shows
+ * a frame, so the second program must add nothing visible. The counter that
+ * proves it is the panel model's: no GRAM byte, no window, no DMA transfer, and
+ * no backlight edge across the attach. */
+static int case_warm_boot_attaches_without_a_flash(void)
 {
+    uint32_t pixels;
+    uint32_t windows;
+    uint32_t transfers;
+    uint32_t events;
+    uint32_t edges;
+
+    /* A cold boot first, because that is what leaves the model in the state a
+     * real bootloader hands over: display on, rows covered, light on. */
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    (void)flush_to_idle();
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(fp_get()->display_on, 1u);
+
+    pixels = fp_get()->pixels_written;
+    windows = fp_get()->windows;
+    transfers = fp_get()->dma_transfers;
+    events = fp_get()->events;
+    edges = light.edges;
+
+    /* The second program over the same lit panel. */
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
+    CHECK_EQ(den_app_set_warm_boot(&app, 1u), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.booted, 1u);
+    CHECK_EQ(app.panel_error, DEN_OK);
+
+    /* den_bringup_attach wrote nothing to the glass and toggled nothing. */
+    CHECK_EQ(fp_get()->pixels_written, pixels);
+    CHECK_EQ(fp_get()->windows, windows);
+    CHECK_EQ(fp_get()->dma_transfers, transfers);
+    CHECK_EQ(fp_get()->events, events);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(fp_get()->display_on, 1u);
+    CHECK_EQ(light.edges, edges);
+    CHECK_EQ(fp_get()->faults_light_before_picture, 0u);
+    CHECK_EQ(fp_get()->faults_lit_without_frame, 0u);
+
+    /* The attach's report says the steps the bootloader performed, and it does
+     * not claim the dirty-row demonstration. */
+    CHECK_EQ(den_selftest_passed(&app.bringup.report), 8u);
+    CHECK_EQ(app.bringup.report.step[DEN_SELFTEST_DIRTY_ROW], DEN_STEP_NOT_RUN);
+
+    /* The Root screen is still drawn into the framebuffer, so the next band is
+     * the product's picture and not an empty one. */
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), DEN_FB_H);
+    return 0;
+}
+
+static int case_registered_steps(void){
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
     CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
@@ -333,9 +390,11 @@ static int case_registered_steps(void)
           <= DEN_SCHED_PASS_DEADLINE_US);
 
     /* §10.8's deliberate rule: the index opens only after the panel has a
-     * picture. In the order's data that is a later group, and it is checked
-     * rather than described. den_gaps.c puts the index's gap in group 1. */
-    CHECK(den_gap_at(2u)->group > app.panel.step.group);
+     * picture. That ordering is main.c's (fw_open_library runs after the boot
+     * loop), and the gap table no longer carries an index entry to encode it;
+     * what remains checkable here is that no gap claims a startup group. */
+    CHECK_EQ(den_gap_at(0u) != NULL, 1u);
+    CHECK_EQ(den_gap_at(0u)->group, DEN_GAP_NO_GROUP);
     return 0;
 }
 
@@ -819,6 +878,54 @@ static int case_accent_persists(void)
     return 0;
 }
 
+/* §4.7 row 5 is the second remembered setting: the program restores it before
+ * the first frame and appends its option index when the row changes. */
+static int case_backlight_persists(void)
+{
+    static den_prefs store;
+    static den_prefs store_again;
+    struct den_state_media handle = tsm_handle();
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+              "15 s");
+
+    /* A 30 s timeout is option index 2; the next pass appends it. */
+    app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "30 s";
+    CHECK(pass_ok());
+    CHECK_EQ(app.backlight_saved, 2u);
+    CHECK(store.writes >= 1u);
+    CHECK_EQ(app.prefs_faults, 0u);
+
+    /* A reboot restores the row before the frame is drawn. */
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store_again), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
+              "30 s");
+    CHECK_EQ(app.backlight_saved, 2u);
+    CHECK_EQ(den_ui_router_backlight_timeout_ms(&app.ui_router), 30000u);
+    return 0;
+}
+
 /* Menu pops one level; Menu held clears the stack back to Root (§4.6). */
 static int case_menu_hold_returns_to_root(void)
 {
@@ -949,6 +1056,7 @@ static int case_all_root_screens_open_and_draw(void)
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
+    {"a warm handoff writes nothing", case_warm_boot_attaches_without_a_flash},
     {"the steps this image registers", case_registered_steps},
     {"a panel that will not come up", case_refuse_without_panel},
     {"one band per pass", case_loop_one_band_per_pass},
@@ -960,6 +1068,7 @@ static const struct den_test_case cases[] = {
     {"the sleep timer fires once", case_sleep_timer_fires},
     {"the sleep timer cancels", case_sleep_timer_cancels},
     {"the accent persists across a boot", case_accent_persists},
+    {"the backlight timeout persists", case_backlight_persists},
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},
     {"the display flushes the new pixels", case_display_flushes_the_updated_pixels},
     {"all root library screens open and draw", case_all_root_screens_open_and_draw},
