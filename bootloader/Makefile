@@ -124,10 +124,10 @@ IMAGE_C := bootloader/main.c \
            bootloader/den_boot_diag.c \
            bootloader/den_boot_dfu.c \
            bootloader/den_boot_flow.c \
-           bootloader/den_bootstate.c \
-           bootloader/den_boot_info.c \
+           shared/services/state/den_bootstate.c \
+           shared/services/state/den_boot_info.c \
            bootloader/den_verify.c \
-           bootloader/den_records.c \
+           shared/services/state/den_records.c \
            bootloader/den_sha256.c \
            bootloader/den_ed25519.c \
            bootloader/den_boot_key.c \
@@ -154,17 +154,17 @@ IMAGE_S := bootloader/entry.S
 # file's, so only the log is unlinked.
 UNLINKED_C := shared/services/state/den_state_log.c
 
-MODULE_UNITS := den_records den_bootstate den_verify den_boot_info \
-                den_boot_flow den_boot_diag den_boot_dfu den_sha256 den_ed25519 \
+MODULE_UNITS := den_verify den_boot_flow den_boot_diag den_boot_dfu den_sha256 den_ed25519 \
                 den_boot_key
+MODULE_STATE_UNITS := den_crc32c den_records den_bootstate den_boot_info
 MODULE_SRC := $(addprefix $(BOOT_DIR)/,$(addsuffix .c,$(MODULE_UNITS)))
 
 IMAGE_OBJS := $(addprefix $(BOOT_BUILD)/obj/,$(IMAGE_C:.c=.o)) \
               $(patsubst %.S,$(BOOT_BUILD)/obj/%.o,$(IMAGE_S))
 UNLINKED_OBJS := $(addprefix $(BOOT_BUILD)/obj/,$(UNLINKED_C:.c=.o))
 MODULE_OBJS := $(addprefix $(BOOT_BUILD)/modules/,$(addsuffix .o,$(MODULE_UNITS)))
-MODULE_STATE_OBJ := $(BOOT_BUILD)/modules/den_crc32c.o
-MODULE_DEVICE_OBJS := $(MODULE_OBJS) $(MODULE_STATE_OBJ)
+MODULE_STATE_OBJS := $(addprefix $(BOOT_BUILD)/modules/,$(addsuffix .o,$(MODULE_STATE_UNITS)))
+MODULE_DEVICE_OBJS := $(MODULE_OBJS) $(MODULE_STATE_OBJS)
 
 BOOT_ELF  := $(BOOT_BUILD)/bootloader.elf
 BOOT_IPOD := $(BOOT_BUILD)/bootloader-ipod6g.ipod
@@ -177,13 +177,12 @@ HOST_SRC   := tests/host/boot/den_fake_disk.c tests/host/boot/den_engine.c
 HOST_OBJS  := $(patsubst %.c,$(BOOT_BUILD)/host/%.o,$(notdir $(HOST_SRC)))
 SUITE_OBJ  := $(BOOT_BUILD)/host/den_boot_suite.o
 
-HOST_MODULE_OBJS := $(addprefix $(BOOT_BUILD)/host/,$(addsuffix .o,$(MODULE_UNITS))) \
-                    $(BOOT_BUILD)/host/den_crc32c.o
+HOST_MODULE_OBJS := $(addprefix $(BOOT_BUILD)/host/,$(addsuffix .o,$(MODULE_UNITS) $(MODULE_STATE_UNITS)))
 
 # The module suites compile their sources straight into each test binary, as
 # mk/boot.mk used to: no object here is shared with `host`, so `test` and
 # `host` can be built by two root targets without writing the same file.
-HOST_TEST_MODULES := $(ROOT)/bootloader/den_records.c \
+HOST_TEST_MODULES := $(ROOT)/shared/services/state/den_records.c \
                      $(ROOT)/shared/hal/den_mmu.c \
                      $(ROOT)/shared/services/state/den_crc32c.c \
                      $(ROOT)/shared/services/state/den_state_log.c
@@ -209,7 +208,7 @@ SPLASH_TEST_SRC := $(ROOT)/bootloader/den_boot_splash.c \
                    $(ROOT)/tests/host/fake/den_fake_i2c.c
 
 DISK_TEST_SRC := $(ROOT)/bootloader/den_boot_disk.c \
-                 $(ROOT)/bootloader/den_records.c \
+                 $(ROOT)/shared/services/state/den_records.c \
                  $(ROOT)/shared/services/state/den_crc32c.c \
                  $(ROOT)/shared/services/storage/den_ata.c \
                  $(ROOT)/shared/services/storage/den_block.c
@@ -278,7 +277,7 @@ $(BOOT_BUILD)/modules/%.o: $(BOOT_DIR)/%.c $(STAMP)
 	@mkdir -p $(dir $@)
 	$(BOOT_CC) $(BOOT_CFLAGS) -MMD -MP -c $< -o $@
 
-$(MODULE_STATE_OBJ): $(ROOT)/shared/services/state/den_crc32c.c $(STAMP)
+$(BOOT_BUILD)/modules/%.o: $(ROOT)/shared/services/state/%.c $(STAMP)
 	@mkdir -p $(dir $@)
 	$(BOOT_CC) $(BOOT_CFLAGS) -MMD -MP -c -o $@ $<
 
@@ -337,8 +336,7 @@ check-headers:
 	@missing=0; for f in $(MODULE_SRC); do h=$${f%.c}.h; \
 	  if [ ! -f "$$h" ]; then echo "missing header: $$h"; missing=1; fi; done; \
 	  for f in $(BOOT_DIR)/*.h; do c=$${f%.h}.c; \
-	  if [ ! -f "$$c" ] && [ "$$(basename $$f)" != "den_boot_types.h" ] \
-	     && [ "$$(basename $$f)" != "den_sector_io.h" ]; then \
+	  if [ ! -f "$$c" ]; then \
 	    echo "header without a module: $$f"; missing=1; fi; done; \
 	  if [ $$missing -ne 0 ]; then exit 1; fi; \
 	  echo "check-headers: ok ($(words $(MODULE_SRC)) modules)"
@@ -456,7 +454,7 @@ $(BOOT_BUILD)/host/%.o: $(ROOT)/shared/hal/%.c
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(BOOT_BUILD)/host/den_crc32c.o: $(ROOT)/shared/services/state/den_crc32c.c
+$(BOOT_BUILD)/host/%.o: $(ROOT)/shared/services/state/%.c
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -MMD -MP -c -o $@ $<
 

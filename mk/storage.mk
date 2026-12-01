@@ -205,6 +205,9 @@ STORAGE_DEVICE_C = $(STORAGE_DIR)/den_block.c \
                    $(STORAGE_DIR)/den_msc.c \
                    $(STATE_DIR)/den_crc32c.c \
                    $(STATE_DIR)/den_state_log.c \
+                   $(STATE_DIR)/den_records.c \
+                   $(STATE_DIR)/den_bootstate.c \
+                   $(STATE_DIR)/den_boot_info.c \
                    $(INDEX_DIR)/den_index.c \
                    $(INDEX_DIR)/den_index_cache.c \
                    $(STORAGE_HFS)/den_hfs_volume.c \
