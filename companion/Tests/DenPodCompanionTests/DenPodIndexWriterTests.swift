@@ -592,4 +592,191 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertEqual(index.record(0).durationMilliseconds, UInt32.max)
         XCTAssertEqual(index.record(0).bitrate, 255)
     }
+
+    // MARK: - track and disc numbers, from the file's own tags
+    //
+    // The record's two number fields are extracted from the container's own tag
+    // rather than from AVFoundation's common metadata, which has no key for any
+    // of them. Each fixture below is the smallest legal file of its kind, built
+    // byte by byte so the offsets under test are the format's, not a helper's.
+
+    private func id3v2(_ major: UInt8,
+                       frames: [(id: String, text: String)]) -> Data {
+        var body: [UInt8] = []
+        for frame in frames {
+            let payload = [UInt8(3)] + Array(frame.text.utf8)   // UTF-8 text
+            if major == 2 {
+                body += Array(frame.id.utf8)
+                body += [UInt8((payload.count >> 16) & 0xFF),
+                         UInt8((payload.count >> 8) & 0xFF),
+                         UInt8(payload.count & 0xFF)]
+            } else {
+                body += Array(frame.id.utf8)
+                if major == 4 {
+                    body += syncsafeBytes(payload.count)
+                } else {
+                    body += [UInt8((payload.count >> 24) & 0xFF),
+                             UInt8((payload.count >> 16) & 0xFF),
+                             UInt8((payload.count >> 8) & 0xFF),
+                             UInt8(payload.count & 0xFF)]
+                }
+                body += [0, 0]                                   // frame flags
+            }
+            body += payload
+        }
+        let header: [UInt8] = [0x49, 0x44, 0x33, major, 0, 0]
+            + syncsafeBytes(body.count)
+        return Data(header + body)
+    }
+
+    private func syncsafeBytes(_ value: Int) -> [UInt8] {
+        [UInt8((value >> 21) & 0x7F), UInt8((value >> 14) & 0x7F),
+         UInt8((value >> 7) & 0x7F), UInt8(value & 0x7F)]
+    }
+
+    private func flac(comments: [String]) -> Data {
+        var file: [UInt8] = Array("fLaC".utf8)
+        // One STREAMINFO block (type 0, 34 bytes), then the comment block last.
+        file += [0x00, 0x00, 0x00, 34]
+        file += [UInt8](repeating: 0, count: 34)
+
+        var comment: [UInt8] = []
+        let vendor = Array("DenPodTests".utf8)
+        comment += [UInt8(vendor.count & 0xFF),
+                    UInt8((vendor.count >> 8) & 0xFF), 0, 0]
+        comment += vendor
+        comment += [UInt8(comments.count & 0xFF),
+                    UInt8((comments.count >> 8) & 0xFF), 0, 0]
+        for entry in comments {
+            let bytes = Array(entry.utf8)
+            comment += [UInt8(bytes.count & 0xFF),
+                        UInt8((bytes.count >> 8) & 0xFF), 0, 0]
+            comment += bytes
+        }
+        file += [0x80 | 0x04,                                  // last, type 4
+                 UInt8((comment.count >> 16) & 0xFF),
+                 UInt8((comment.count >> 8) & 0xFF),
+                 UInt8(comment.count & 0xFF)]
+        file += comment
+        return Data(file)
+    }
+
+    private func atom(_ type: String, _ body: [UInt8]) -> [UInt8] {
+        let size = body.count + 8
+        return [UInt8((size >> 24) & 0xFF), UInt8((size >> 16) & 0xFF),
+                UInt8((size >> 8) & 0xFF), UInt8(size & 0xFF)]
+            + Array(type.utf8) + body
+    }
+
+    private func mp4(track: UInt16?, disc: UInt16?,
+                     asText: Bool = false) -> Data {
+        func binaryItem(_ number: UInt16) -> [UInt8] {
+            atom("data", [0, 0, 0, 0, 0, 0, 0, 0,
+                          0, 0,
+                          UInt8((number >> 8) & 0xFF), UInt8(number & 0xFF),
+                          0, 0, 0, 0])
+        }
+        func textItem(_ text: String) -> [UInt8] {
+            atom("data", [0, 0, 0, 1, 0, 0, 0, 0] + Array(text.utf8))
+        }
+
+        var ilst: [UInt8] = []
+        if let track {
+            ilst += atom("trkn", asText ? textItem("\(track)/12")
+                                        : binaryItem(track))
+        }
+        if let disc {
+            ilst += atom("disk", asText ? textItem("\(disc)/2")
+                                        : binaryItem(disc))
+        }
+        let meta = atom("meta", [0, 0, 0, 0] + atom("ilst", ilst))
+        let moov = atom("moov", atom("udta", meta))
+        let ftyp = atom("ftyp", Array("M4A ".utf8) + [0, 0, 0, 0]
+                                 + Array("M4A ".utf8))
+        return Data(ftyp + moov)
+    }
+
+    func testTrackAndDiscComeFromID3v23() {
+        let data = id3v2(3, frames: [("TRCK", "3/12"), ("TPOS", "2/2")])
+        let numbers = DenPodIndexWriter.numbers(in: data)
+        XCTAssertEqual(numbers.track, 3, "\"3/12\" is track 3")
+        XCTAssertEqual(numbers.disc, 2)
+    }
+
+    func testTrackAndDiscComeFromID3v24AndUTF16() {
+        var body: [UInt8] = [1, 0xFF, 0xFE]            // UTF-16 LE with BOM
+        for unit in "07".utf16 { body += [UInt8(unit & 0xFF), UInt8(unit >> 8)] }
+        let frame: [UInt8] = Array("TRCK".utf8)
+            + syncsafeBytes(body.count) + [0, 0] + body
+        let tag: [UInt8] = [0x49, 0x44, 0x33, 4, 0, 0]
+            + syncsafeBytes(frame.count)
+        let data = Data(tag + frame)
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: data).track, 7)
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: data).disc, 0)
+    }
+
+    func testTrackNumberComesFromID3v22() {
+        let data = id3v2(2, frames: [("TRK", "5"), ("TPA", "1")])
+        let numbers = DenPodIndexWriter.numbers(in: data)
+        XCTAssertEqual(numbers.track, 5)
+        XCTAssertEqual(numbers.disc, 1)
+    }
+
+    func testTrackAndDiscComeFromFLACVorbisComments() {
+        let data = flac(comments: ["ARTIST=Someone", "TRACKNUMBER=9",
+                                   "DISCNUMBER=2", "TITLE=Something"])
+        let numbers = DenPodIndexWriter.numbers(in: data)
+        XCTAssertEqual(numbers.track, 9)
+        XCTAssertEqual(numbers.disc, 2)
+    }
+
+    func testTrackAndDiscComeFromTheMP4BinaryTuple() {
+        let numbers = DenPodIndexWriter.numbers(in: mp4(track: 4, disc: 2))
+        XCTAssertEqual(numbers.track, 4)
+        XCTAssertEqual(numbers.disc, 2)
+    }
+
+    func testTrackAndDiscComeFromAnMP4StringTuple() {
+        let numbers = DenPodIndexWriter.numbers(in: mp4(track: 4, disc: 1,
+                                                       asText: true))
+        XCTAssertEqual(numbers.track, 4, "\"4/12\" is track 4")
+        XCTAssertEqual(numbers.disc, 1)
+    }
+
+    func testTagTextParsingTakesTheNumberBeforeTheSeparator() {
+        let cases: [(String, UInt16)] = [
+            ("3/12", 3), ("07", 7), (" 3 ", 3), ("0", 0), ("", 0),
+            ("abc", 0), ("12/3", 12), ("65535", 65_535), ("65536", 0),
+            ("3 of 12", 3),
+        ]
+        for (text, expected) in cases {
+            XCTAssertEqual(DenPodIndexWriter.number(fromTagText: text), expected,
+                           "\(text.debugDescription)")
+        }
+    }
+
+    func testAFileWithoutTheTagsCarriesZeroAndNeverAGuess() {
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: Data()), .none)
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: Data(repeating: 0xAA,
+                                                          count: 64)), .none)
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: flac(comments: [])), .none)
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: mp4(track: nil, disc: nil)), .none)
+        XCTAssertEqual(DenPodIndexWriter.numbers(in: id3v2(3, frames: [])), .none)
+    }
+
+    func testTheContainerIsRecognisedByItsMagicNotItsExtension() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodTagTests-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // A file named `.flac` whose bytes are an MP3 tag: the magic decides.
+        let misnamed = directory.appendingPathComponent("taged.flac")
+        try id3v2(3, frames: [("TRCK", "11/13")]).write(to: misnamed)
+        let numbers = DenPodIndexWriter.numbers(at: misnamed)
+        XCTAssertEqual(numbers.track, 11)
+        XCTAssertEqual(numbers.disc, 0)
+    }
 }

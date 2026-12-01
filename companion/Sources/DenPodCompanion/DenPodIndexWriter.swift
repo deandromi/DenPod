@@ -767,6 +767,358 @@ public enum DenPodIndexWriter {
         return values
     }
 
+    // MARK: - track and disc numbers, from the file's own tags
+
+    /// The two numbers §9.9's record carries beyond its text: which track of the
+    /// disc, and which disc of the album. Both are the file's own tag, read from
+    /// the container that holds it, and both are `0` when the file does not say —
+    /// §7.5's rule that a missing field is never an invented one.
+    ///
+    /// The three containers are read where the tag actually lives rather than
+    /// through AVFoundation's common metadata: `TRCK` and `TPOS` are ID3 frames,
+    /// `trkn` and `disk` are MP4 atoms, and `TRACKNUMBER` and `DISCNUMBER` are
+    /// Vorbis comments inside FLAC's metadata blocks. AVFoundation's
+    /// `commonKey` vocabulary has no key for any of them, which is why these
+    /// were zero until they were parsed here.
+    public struct DenPodTagNumbers: Hashable, Sendable {
+        public let track: UInt16
+        public let disc: UInt16
+
+        public init(track: UInt16 = 0, disc: UInt16 = 0) {
+            self.track = track
+            self.disc = disc
+        }
+
+        /// Neither tag present. The record then carries `0` in both fields, and
+        /// the album order falls back to path — never to a number nobody wrote.
+        public static let none = DenPodTagNumbers()
+
+        public var isEmpty: Bool { track == 0 && disc == 0 }
+
+        /// Two answers combined without letting a zero overwrite a number: the
+        /// first tag that said something is the one kept.
+        func merging(_ other: DenPodTagNumbers) -> DenPodTagNumbers {
+            DenPodTagNumbers(track: track == 0 ? other.track : track,
+                             disc: disc == 0 ? other.disc : disc)
+        }
+    }
+
+    /// The numbers in one file, dispatching on the container's own signature.
+    ///
+    /// A tag is not read from an extension: an `.m4a` whose first bytes say
+    /// `ID3` is an MP3-ish file and a `.flac` that does not begin `fLaC` is not
+    /// one. The dispatch is the magic, and an unrecognised file answers `.none`.
+    public static func numbers(in data: Data) -> DenPodTagNumbers {
+        if data.count >= 10,
+           data[data.startIndex] == 0x49,       // "ID3"
+           data[data.startIndex + 1] == 0x44,
+           data[data.startIndex + 2] == 0x33 {
+            return id3Numbers(in: data)
+        }
+        if data.count >= 4,
+           data[data.startIndex] == 0x66,       // "fLaC"
+           data[data.startIndex + 1] == 0x4C,
+           data[data.startIndex + 2] == 0x61,
+           data[data.startIndex + 3] == 0x43 {
+            return flacNumbers(in: data)
+        }
+        if isMP4(data) {
+            return mp4Numbers(in: data, in: data.startIndex..<data.endIndex)
+        }
+        return .none
+    }
+
+    /// The numbers in the file at `url`. The data is mapped, not copied: the
+    /// parser walks atoms and blocks by offset and never needs the whole file in
+    /// memory, which matters for the album-sized files §7.7 copies verbatim.
+    public static func numbers(at url: URL) -> DenPodTagNumbers {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return .none
+        }
+        return numbers(in: data)
+    }
+
+    /// `"3/12"` is track 3, `"07"` is track 7, and anything that does not begin
+    /// with a number is zero. The total after the separator is the disc's or the
+    /// album's business, not the record's; §9.9 carries one number.
+    public static func number(fromTagText text: String) -> UInt16 {
+        let head = text.split(separator: "/", maxSplits: 1,
+                              omittingEmptySubsequences: false).first
+            .map(String.init) ?? text
+        let trimmed = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        var digits = ""
+        for character in trimmed {
+            guard character.isASCII, character.isNumber else { break }
+            digits.append(character)
+        }
+        guard !digits.isEmpty, let value = UInt16(digits) else { return 0 }
+        return value
+    }
+
+    // MARK: - ID3v2 (MP3)
+
+    /// `TRCK` / `TPOS` from an ID3v2 tag: v2.2's three-character `TRK`/`TPA`,
+    /// and v2.3/v2.4's four-character frames. A frame whose body does not decode
+    /// is skipped rather than guessed at, and the walk stops at the first frame
+    /// id that is not one, which is how a tag with padding ends.
+    private static func id3Numbers(in data: Data) -> DenPodTagNumbers {
+        guard data.count >= 10 else { return .none }
+        let base = data.startIndex
+        let major = Int(data[base + 3])
+        let flags = data[base + 5]
+        // v2.3 and v2.4 use four syncsafe bytes; v2.2's size predates that and
+        // is a plain 32-bit big-endian number.
+        let declared = major == 2 ? Int(be32(data, at: base + 6))
+                                  : syncsafe(data, at: base + 6)
+        let end = min(data.endIndex, base + 10 + declared)
+        var cursor = base + 10
+
+        // An extended header sits before the frames; its size field includes or
+        // excludes itself depending on the major version. Both shapes are read.
+        if flags & 0x40 != 0 {
+            if major == 4 {
+                guard cursor + 4 <= end else { return .none }
+                cursor += syncsafe(data, at: cursor)
+            } else {
+                guard cursor + 4 <= end else { return .none }
+                let size = Int(be32(data, at: cursor)) + 4
+                guard size >= 4, cursor + size <= end else { return .none }
+                cursor += size
+            }
+        }
+
+        let headerBytes = major == 2 ? 6 : 10
+        let trackID = major == 2 ? "TRK" : "TRCK"
+        let discID = major == 2 ? "TPA" : "TPOS"
+        var track: UInt16 = 0
+        var disc: UInt16 = 0
+
+        while cursor + headerBytes <= end {
+            let idLength = major == 2 ? 3 : 4
+            let id = fourcc(data, at: cursor, length: idLength)
+            // Padding, or a frame id that is not four characters, ends the tag.
+            if id.isEmpty { break }
+
+            let size: Int
+            if major == 2 {
+                size = Int(be24(data, at: cursor + 3))
+            } else if major == 4 {
+                size = syncsafe(data, at: cursor + 4)
+            } else {
+                size = Int(be32(data, at: cursor + 4))
+            }
+            guard size >= 0 else { break }
+            let payloadStart = cursor + headerBytes
+            guard payloadStart + size <= end else { break }
+            let payload = payloadStart..<(payloadStart + size)
+
+            if id == trackID, track == 0 {
+                track = number(fromTagText: id3Text(data[payload]))
+            } else if id == discID, disc == 0 {
+                disc = number(fromTagText: id3Text(data[payload]))
+            }
+            if track != 0 && disc != 0 { break }
+            cursor = payloadStart + size
+        }
+
+        return DenPodTagNumbers(track: track, disc: disc)
+    }
+
+    /// A frame body: one encoding byte and then the text in that encoding.
+    /// ISO-8859-1, UTF-16 with a BOM, UTF-16BE and UTF-8 are the four ID3v2
+    /// allows; a NUL terminator is legal and is trimmed with the spaces.
+    private static func id3Text(_ bytes: Data) -> String {
+        guard let encoding = bytes.first else { return "" }
+        let body = bytes[bytes.startIndex + 1..<bytes.endIndex]
+        let decoded: String?
+        switch encoding {
+        case 0: decoded = String(data: body, encoding: .isoLatin1)
+        case 1: decoded = String(data: body, encoding: .utf16)
+        case 2: decoded = String(data: body, encoding: .utf16BigEndian)
+        case 3: decoded = String(data: body, encoding: .utf8)
+        default: decoded = nil
+        }
+        guard let text = decoded else { return "" }
+        return text.trimmingCharacters(
+            in: CharacterSet(charactersIn: "\u{0}").union(.whitespacesAndNewlines))
+    }
+
+    // MARK: - Vorbis comments (FLAC)
+
+    /// The FLAC metadata block chain from `fLaC` to the `VORBIS_COMMENT` block
+    /// (type 4), whose `TRACKNUMBER` and `DISCNUMBER` the record takes. FLAC's
+    /// comment block is the same one Ogg Vorbis uses; the walk is FLAC's because
+    /// that is the container §11.3 plays.
+    private static func flacNumbers(in data: Data) -> DenPodTagNumbers {
+        let base = data.startIndex
+        var cursor = base + 4
+        while cursor + 4 <= data.endIndex {
+            let header = data[cursor]
+            let isLast = header & 0x80 != 0
+            let type = header & 0x7F
+            let length = Int(be24(data, at: cursor + 1))
+            let start = cursor + 4
+            guard start + length <= data.endIndex else { break }
+            if type == 4 {
+                return vorbisNumbers(in: data, in: start..<(start + length))
+            }
+            if isLast { break }
+            cursor = start + length
+        }
+        return .none
+    }
+
+    /// `KEY=value` entries, each length-prefixed little-endian behind a vendor
+    /// string and an entry count. Keys are compared upper-cased: the spec writes
+    /// them that way, and a file from another tagger need not.
+    private static func vorbisNumbers(in data: Data,
+                                      in range: Range<Int>) -> DenPodTagNumbers {
+        var cursor = range.lowerBound
+        guard cursor + 4 <= range.upperBound else { return .none }
+        let vendorLength = Int(le32(data, at: cursor))
+        cursor += 4 + vendorLength
+        guard cursor + 4 <= range.upperBound else { return .none }
+        let count = Int(le32(data, at: cursor))
+        cursor += 4
+
+        var track: UInt16 = 0
+        var disc: UInt16 = 0
+        for _ in 0..<min(count, 4096) {
+            guard cursor + 4 <= range.upperBound else { break }
+            let length = Int(le32(data, at: cursor))
+            cursor += 4
+            guard length >= 0, cursor + length <= range.upperBound else { break }
+            let entry = String(decoding: data[cursor..<(cursor + length)],
+                               as: UTF8.self)
+            cursor += length
+
+            guard let separator = entry.firstIndex(of: "=") else { continue }
+            let key = entry[..<separator].uppercased()
+            let value = String(entry[entry.index(after: separator)...])
+            switch key {
+            case "TRACKNUMBER", "TRACK":
+                if track == 0 { track = number(fromTagText: value) }
+            case "DISCNUMBER", "DISC":
+                if disc == 0 { disc = number(fromTagText: value) }
+            default:
+                break
+            }
+            if track != 0 && disc != 0 { break }
+        }
+        return DenPodTagNumbers(track: track, disc: disc)
+    }
+
+    // MARK: - MP4 atoms (M4A)
+
+    /// The `moov/udta/meta/ilst` walk. `trkn` and `disk` are binary tuples —
+    /// two reserved bytes, the number, the total, two more — and a tagger that
+    /// wrote the pair as text is decoded as text. `meta` is a full box, so its
+    /// four version/flag bytes are skipped before its children.
+    private static func mp4Numbers(in data: Data, in range: Range<Int>) -> DenPodTagNumbers {
+        var result = DenPodTagNumbers()
+        guard range.lowerBound >= data.startIndex,
+              range.upperBound <= data.endIndex else { return result }
+        var cursor = range.lowerBound
+
+        while cursor + 8 <= range.upperBound {
+            let size32 = be32(data, at: cursor)
+            let type = fourcc(data, at: cursor + 4, length: 4)
+            var header = 8
+            var size = Int(size32)
+            if size32 == 1 {
+                guard cursor + 16 <= range.upperBound else { break }
+                let large = be64(data, at: cursor + 8)
+                guard large <= UInt64(Int.max) else { break }
+                size = Int(large)
+                header = 16
+            } else if size32 == 0 {
+                size = range.upperBound - cursor   // "to the end of the file"
+            }
+            guard size >= header, cursor + size <= range.upperBound else { break }
+            let payload = (cursor + header)..<(cursor + size)
+
+            switch type {
+            case "moov", "udta", "ilst":
+                result = result.merging(mp4Numbers(in: data, in: payload))
+            case "meta":
+                let children = payload.count > 4
+                    ? (payload.lowerBound + 4)..<payload.upperBound : payload
+                result = result.merging(mp4Numbers(in: data, in: children))
+            case "trkn":
+                if result.track == 0,
+                   let value = mp4ItemValue(data, in: payload) {
+                    result = DenPodTagNumbers(track: value, disc: result.disc)
+                }
+            case "disk":
+                if result.disc == 0,
+                   let value = mp4ItemValue(data, in: payload) {
+                    result = DenPodTagNumbers(track: result.track, disc: value)
+                }
+            default:
+                break
+            }
+            if result.track != 0 && result.disc != 0 { break }
+            cursor += size
+        }
+        return result
+    }
+
+    /// The number inside a `trkn`/`disk` atom: its `data` child, then the
+    /// payload. A type indicator of 1 means UTF-8 text; anything else is the
+    /// binary tuple, whose number is the third and fourth bytes.
+    private static func mp4ItemValue(_ data: Data, in payload: Range<Int>) -> UInt16? {
+        var cursor = payload.lowerBound
+        while cursor + 8 <= payload.upperBound {
+            let size = Int(be32(data, at: cursor))
+            let type = fourcc(data, at: cursor + 4, length: 4)
+            guard size >= 8, cursor + size <= payload.upperBound else { break }
+            if type == "data" {
+                // A `data` atom carries four bytes of type/flags and four of
+                // locale before the value; a body shorter than that is not one.
+                guard size >= 16 else { break }
+                let body = (cursor + 16)..<(cursor + size)
+                return mp4DataValue(data, in: body, type: be32(data, at: cursor + 8))
+            }
+            cursor += size
+        }
+        // Some writers store the tuple without a `data` child; the atom's body
+        // is then the value itself.
+        return mp4DataValue(data, in: payload, type: 0)
+    }
+
+    private static func mp4DataValue(_ data: Data, in range: Range<Int>,
+                                     type: UInt32) -> UInt16? {
+        guard range.lowerBound <= range.upperBound,
+              range.upperBound <= data.endIndex,
+              !range.isEmpty else { return nil }
+        let kind = type & 0x00FF_FFFF
+        if kind == 1 {
+            let text = String(decoding: data[range], as: UTF8.self)
+            return number(fromTagText: text)
+        }
+        // The binary tuple is two reserved bytes, the number, the total and two
+        // more: the number is at +2 however many of the pair were written, and a
+        // body with no reserved bytes starts with it.
+        let base = range.lowerBound
+        if range.count >= 8 {
+            return UInt16(be16(data, at: base + 2))
+        }
+        if range.count >= 2 {
+            return UInt16(be16(data, at: base))
+        }
+        return nil
+    }
+
+    /// `ftyp`, `moov`, `mdat`, `free`, `wide`, `skip`, `pnot` are the top-level
+    /// atoms a QuickTime/MP4 file may begin with. The signature is one of them
+    /// at offset 4, which is enough to tell an MP4 from anything else here.
+    private static func isMP4(_ data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        let type = fourcc(data, at: data.startIndex + 4, length: 4)
+        return ["ftyp", "moov", "mdat", "free", "wide", "skip", "pnot"]
+            .contains(type)
+    }
+
     // MARK: - format vocabulary
 
     /// `DEN_INDEX_FORMAT_*`. A format the device cannot decode is not given one
@@ -814,6 +1166,64 @@ public enum DenPodIndexWriter {
 
     private static func pageAlign(_ value: Int) -> Int {
         (value + pageBytes - 1) & ~(pageBytes - 1)
+    }
+
+    /// The four-character atom/frame name at `offset`. A name with a NUL in it
+    /// is not a name, and the caller's bounds are checked here so no walk has to
+    /// repeat it.
+    private static func fourcc(_ data: Data, at offset: Int, length: Int) -> String {
+        guard offset >= data.startIndex, length > 0,
+              offset + length <= data.endIndex else { return "" }
+        var name = ""
+        name.reserveCapacity(length)
+        for index in 0..<length {
+            let byte = data[offset + index]
+            if byte == 0 { return "" }
+            name.append(Character(UnicodeScalar(byte)))
+        }
+        return name
+    }
+
+    /// ID3v2's four syncsafe bytes: seven bits each, which is why a tag can
+    /// never claim more than 256 MB.
+    private static func syncsafe(_ data: Data, at offset: Int) -> Int {
+        guard offset + 4 <= data.endIndex else { return 0 }
+        return (Int(data[offset] & 0x7F) << 21)
+            | (Int(data[offset + 1] & 0x7F) << 14)
+            | (Int(data[offset + 2] & 0x7F) << 7)
+            | Int(data[offset + 3] & 0x7F)
+    }
+
+    private static func be16(_ data: Data, at offset: Int) -> UInt16 {
+        guard offset + 2 <= data.endIndex else { return 0 }
+        return (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private static func be24(_ data: Data, at offset: Int) -> UInt32 {
+        guard offset + 3 <= data.endIndex else { return 0 }
+        return (UInt32(data[offset]) << 16)
+            | (UInt32(data[offset + 1]) << 8)
+            | UInt32(data[offset + 2])
+    }
+
+    private static func be32(_ data: Data, at offset: Int) -> UInt32 {
+        guard offset + 4 <= data.endIndex else { return 0 }
+        return (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func be64(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(be32(data, at: offset)) << 32) | UInt64(be32(data, at: offset + 4))
+    }
+
+    private static func le32(_ data: Data, at offset: Int) -> UInt32 {
+        guard offset + 4 <= data.endIndex else { return 0 }
+        return UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
     }
 
     private static func textByteCount(of data: Data) -> Int {

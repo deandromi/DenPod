@@ -6,19 +6,31 @@
 # whose suite `make test` never runs is worse than a lane with no fragment.
 #
 #   make -f mk/companion.mk companion-test     from a clean .build
+#   make -f mk/companion.mk companion-app      a clickable DenPod.app
 #   make test                                  from the root, with every lane
+#
+# `companion-app` is the three products assembled the way LaunchServices expects:
+# `Contents/MacOS/DenPodApp`, `Contents/Helpers/DenPodHelper` and the bundle's
+# `Info.plist`, with the helper signed before the bundle that seals it. The
+# signature is ad-hoc (`--sign -`), because this is a development build and not
+# a distributed one; §7.9's real signing identity arrives with publication and
+# is not invented here.
 #
 # Swift is not the device's compiler (§13.11), so nothing here contributes to
 # §13.9's checks: no byte of this lane ends up in an image.
 
-COMPANION_DIR   = companion
-COMPANION_SWIFT ?= swift
-COMPANION_LOG   = build/companion-test.log
+COMPANION_DIR     = companion
+COMPANION_SWIFT  ?= swift
+COMPANION_CONFIG ?= debug
+COMPANION_LOG     = build/companion-test.log
+COMPANION_APP     = build/companion/DenPod.app
+COMPANION_PLIST   = $(COMPANION_DIR)/Packaging/Info.plist
 
 ALL_TARGETS   += companion-build
 TEST_TARGETS  += companion-test
+ALL_TARGETS   += companion-app
 
-.PHONY: companion-build companion-test companion-clean
+.PHONY: companion-build companion-test companion-app companion-clean
 
 companion-build:
 	@command -v $(COMPANION_SWIFT) >/dev/null || { \
@@ -40,5 +52,33 @@ companion-test:
 	  || { echo "companion: the suite produced no summary — $(COMPANION_LOG)"; \
 	       exit 1; }
 
+# The bundle §7.2's window is launched from. The two products are built by name
+# so a lane that removes one is told which name it broke, and `--show-bin-path`
+# is asked rather than guessed at: SwiftPM's output layout is its own.
+companion-app:
+	@command -v $(COMPANION_SWIFT) >/dev/null || { \
+	  echo "no $(COMPANION_SWIFT) on PATH; the companion needs a Swift toolchain"; \
+	  exit 1; }
+	@$(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
+	  --configuration $(COMPANION_CONFIG) --product DenPodApp
+	@$(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
+	  --configuration $(COMPANION_CONFIG) --product DenPodHelper
+	@bin="$$($(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
+	  --configuration $(COMPANION_CONFIG) --show-bin-path)"; \
+	rm -rf $(COMPANION_APP); \
+	mkdir -p $(COMPANION_APP)/Contents/MacOS \
+	         $(COMPANION_APP)/Contents/Helpers; \
+	cp "$$bin/DenPodApp" $(COMPANION_APP)/Contents/MacOS/DenPodApp; \
+	cp "$$bin/DenPodHelper" $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
+	cp $(COMPANION_PLIST) $(COMPANION_APP)/Contents/Info.plist; \
+	chmod 755 $(COMPANION_APP)/Contents/MacOS/DenPodApp \
+	          $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
+	plutil -lint $(COMPANION_APP)/Contents/Info.plist; \
+	codesign --force --sign - $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
+	codesign --force --sign - $(COMPANION_APP); \
+	codesign --verify --strict $(COMPANION_APP); \
+	echo "companion-app: $(COMPANION_APP)"
+
 companion-clean:
-	rm -rf $(COMPANION_DIR)/.build $(COMPANION_LOG)
+	rm -rf $(COMPANION_DIR)/.build build/companion $(COMPANION_LOG)
+

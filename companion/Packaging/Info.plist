@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  DenPod.app — §7.2's companion window, as a bundle macOS can open.
+
+  The identifier is the app's own and not a placeholder: `org.denpod.companion`.
+  The executable is the SwiftPM product's name, `DenPodApp`, because the bundle's
+  `Contents/MacOS/DenPodApp` is that binary copied in, and a mismatched name is a
+  bundle Finder offers and LaunchServices cannot launch.
+
+  `CFBundleName` is what the menu bar calls the app; `CFBundleDisplayName` is what
+  Finder shows. Both are "DenPod" — the product is one name (§15.12's clearance
+  is about publication, not about the bundle this development build carries).
+
+  `LSMinimumSystemVersion` is 15.0 as the packaging task settled. The package's
+  own deployment target is higher because §5's Liquid Glass needs macOS 26; this
+  plist is the bundle's declaration to LaunchServices, and the code's availability
+  is enforced by the compiler, not here.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>DenPod</string>
+    <key>CFBundleExecutable</key>
+    <string>DenPodApp</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.denpod.companion</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DenPod</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>

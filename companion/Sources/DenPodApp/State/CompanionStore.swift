@@ -617,11 +617,19 @@ public final class CompanionStore {
         }
 
         var records: [DenPodIndexTrack] = []
+        var covers: [(hash64: UInt64, source: URL)] = []
         records.reserveCapacity(deviceSnapshot.entries.count)
 
         for entry in deviceSnapshot.entries {
             if let track = stagedByPath[entry.path] {
-                records.append(await indexTrack(for: track, entry: entry))
+                let record = await indexTrack(for: track, entry: entry)
+                records.append(record)
+                // §9.10's covers are named by the record's own hash, so the
+                // cover written is the one the device will look up from the
+                // record it was just given.
+                if let source = stagedFiles[track.contentHash] {
+                    covers.append((record.contentHashLow, source))
+                }
             } else if let kept = previousByPath[entry.path] {
                 records.append(kept)
             } else {
@@ -633,13 +641,60 @@ public final class CompanionStore {
             let summary = try await Task.detached(priority: .utility) {
                 try DenPodIndexWriter.write(records, to: indexURL)
             }.value
+            let coverNote = await writeCovers(covers, to: device.mountURL)
             return " Index written: \(summary.records) record"
                 + (summary.records == 1 ? "" : "s")
-                + ", \(summary.bytes) bytes."
+                + ", \(summary.bytes) bytes." + coverNote
         } catch {
             return " The device index could not be written: "
                 + error.localizedDescription
         }
+    }
+
+    /// §9.10's covers: one `Covers/<hash>.rgb68` and one `.rgb112` per record
+    /// whose Mac source this session still holds, written after the index
+    /// because the file name is the record's own `content_hash`.
+    ///
+    /// The art is the file's own, or a `cover.jpg`/`cover.png`/`folder.jpg`
+    /// beside it — §7.5's order, with no database consulted. A track with no art
+    /// is skipped, because a missing cover is not a failure; a cover that cannot
+    /// be written is reported in the run's message rather than hidden behind
+    /// "Sync complete".
+    private func writeCovers(_ covers: [(hash64: UInt64, source: URL)],
+                             to mountURL: URL) async -> String {
+        guard !covers.isEmpty else { return "" }
+        return await Task.detached(priority: .utility) {
+            var written = 0
+            var failed = 0
+            for cover in covers {
+                // A file with no art is not a failure: §7.5 leaves it to the
+                // database lookup, which is the app's decision and not the
+                // sync's, so it costs a `continue` and no message.
+                guard let art = await CoverArt.imageData(for: cover.source) else {
+                    continue
+                }
+                guard let images = DenPodCoverWriter.coverData(from: art) else {
+                    failed += 1
+                    continue
+                }
+                do {
+                    try DenPodCoverWriter.write(images, hash64: cover.hash64,
+                                               to: mountURL)
+                    written += 1
+                } catch {
+                    failed += 1
+                }
+            }
+            guard written > 0 || failed > 0 else { return "" }
+            var note = written > 0
+                ? " \(written) cover" + (written == 1 ? "" : "s") + " written."
+                : ""
+            if failed > 0 {
+                note += " \(failed) cover"
+                    + (failed == 1 ? "" : "s") + " could not be written."
+            }
+            return note
+        }.value
     }
 
     /// One staged file's record, with the metadata its Mac source carries.
@@ -918,10 +973,15 @@ private enum AudioInspection {
     /// §9.9's record fields as the file's own tags state them.
     ///
     /// Common metadata covers title, artist and album across the containers the
-    /// device plays. Track and disc numbers are container-specific identifiers;
-    /// until the companion reads those per container, the record carries zero —
-    /// a wrong number is worse than a missing one, because it decides the order
-    /// of an album. The duration is the asset's own, in milliseconds.
+    /// device plays. Track and disc numbers are container-specific tags that
+    /// AVFoundation's `commonKey` vocabulary has no key for — ID3's `TRCK`/`TPOS`,
+    /// MP4's `trkn`/`disk` and FLAC's `TRACKNUMBER`/`DISCNUMBER` — so they are
+    /// read from the file's own bytes by `DenPodIndexWriter`, which is where the
+    /// record's two number fields are defined. A file that does not carry them
+    /// is zero, never a guess: a wrong number decides an album's order, and a
+    /// missing one falls back to the path.
+    ///
+    /// The duration is the asset's own, in milliseconds.
     static func indexFacts(for url: URL) async -> IndexFacts {
         await Task.detached(priority: .utility) {
             let asset = AVURLAsset(url: url)
@@ -931,6 +991,7 @@ private enum AudioInspection {
             var album = ""
             var year: UInt16 = 0
             var durationMilliseconds: UInt64 = 0
+            let numbers = DenPodIndexWriter.numbers(at: url)
 
             if let duration = try? await asset.load(.duration) {
                 let seconds = duration.seconds
@@ -965,8 +1026,8 @@ private enum AudioInspection {
                               artist: artist,
                               album: album,
                               year: year,
-                              track: 0,
-                              disc: 0,
+                              track: numbers.track,
+                              disc: numbers.disc,
                               durationMilliseconds: durationMilliseconds)
         }.value
     }
@@ -986,6 +1047,90 @@ private enum AudioInspection {
         case "dsf", "dff": return .dsd
         default: return .unknown
         }
+    }
+}
+
+// MARK: - §7.5's cover, in the order it prefers
+
+/// Where a cover's bytes come from, before anything is rendered.
+///
+/// §7.5: "Cover art comes from the file's own metadata first, and only for files
+/// that have none does the app look it up in a metadata database." The database
+/// is not consulted here at all — it is a network call with its own decision —
+/// so this is the first two rungs only: the file's own art, then a cover a person
+/// put beside the album. A file with neither returns nil and §7.5's `lookUp`
+/// stays available to the caller.
+private enum CoverArt {
+
+    static func imageData(for url: URL) async -> Data? {
+        if let embedded = await embeddedArtwork(for: url) { return embedded }
+        return folderArtwork(beside: url)
+    }
+
+    /// APIC in ID3, `covr` in iTunes/MP4, `artwork` in QuickTime. The common
+    /// `commonKeyArtwork` is tried first because it is the one key AVFoundation
+    /// maps across containers; the per-container keys catch art it did not.
+    private static func embeddedArtwork(for url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+
+        if let items = try? await asset.load(.commonMetadata) {
+            for item in items where item.commonKey == .commonKeyArtwork {
+                if let data = try? await item.load(.dataValue), !data.isEmpty {
+                    return data
+                }
+            }
+        }
+
+        let formats: [AVMetadataFormat] = [
+            .id3Metadata, .iTunesMetadata, .quickTimeMetadata,
+        ]
+        for format in formats {
+            guard let items = try? await asset.loadMetadata(for: format) else {
+                continue
+            }
+            for item in items {
+                guard let data = try? await item.load(.dataValue),
+                      isImage(data) else { continue }
+                return data
+            }
+        }
+        return nil
+    }
+
+    /// The formats' own metadata holds text and numbers too; only the artwork
+    /// item's bytes are an image, and its signature is what says so. The three
+    /// signatures cover what taggers write: JPEG, PNG and GIF, with BMP and TIFF
+    /// as the two older ones still found on disk.
+    private static func isImage(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        let b = [UInt8](data.prefix(4))
+        return (b[0] == 0xFF && b[1] == 0xD8)                     // JPEG
+            || (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47)
+            || (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46)     // GIF
+            || (b[0] == 0x42 && b[1] == 0x4D)                     // BMP
+            || (b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A)     // TIFF LE
+            || (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00)     // TIFF BE
+    }
+
+    /// A cover a person put beside the album. The three names are the ones a
+    /// folder of music actually uses; matching is case-insensitive so `Cover.PNG`
+    /// from another machine still counts.
+    private static func folderArtwork(beside url: URL) -> Data? {
+        let directory = url.deletingLastPathComponent()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+                  atPath: directory.path) else {
+            return nil
+        }
+        for wanted in ["cover.jpg", "cover.png", "folder.jpg"] {
+            guard let match = entries.first(where: {
+                $0.lowercased() == wanted
+            }) else { continue }
+            if let data = try? Data(contentsOf: directory
+                .appendingPathComponent(match)), !data.isEmpty {
+                return data
+            }
+        }
+        return nil
     }
 }
 
