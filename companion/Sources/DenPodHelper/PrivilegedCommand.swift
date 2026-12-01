@@ -8,17 +8,19 @@
 //
 // The shape below is the whole answer to that paragraph:
 //
-//   * Five cases, and no way to add a sixth from outside this module. There is no
+//   * Six cases, and no way to add a seventh from outside this module. There is no
 //     `run(String)` and no shell. `arguments()` returns an executable and an argv
 //     array, so a filename with a space, a quote or a `$` is one argument rather
 //     than syntax.
 //   * A BSD disk is `disk<digits>` and a slice is `disk<digits>s<digits>`, with
 //     ASCII digits only. `/dev/disk0` is not an identifier — the `/dev/` prefix is
-//     added here, after validation, so the caller can never choose the path.
+//     added here, after validation, so the caller can never choose the path — and
+//     `disk0` itself is refused by name: the startup disk is never a target.
 //   * The two paths are images, not commands: an `.img` destination for the raw
-//     read and a `.dfu`/`.bin`/`.img` bootloader for the flash. `..` is refused
-//     because the helper runs as root, and a URL is refused because §7.9 says the
-//     helper takes no arguments from the network.
+//     read, an `.img`/`.part` boot-partition image for the firmware write, and a
+//     `.dfu`/`.bin`/`.img` bootloader for the flash. `..` is refused because the
+//     helper runs as root, and a URL is refused because §7.9 says the helper
+//     takes no arguments from the network.
 //   * Every executable is an absolute path chosen here. The helper never searches
 //     `PATH`, so a planted `diskutil` earlier in a directory is not a way in.
 //
@@ -45,6 +47,14 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
     /// character, or a URL scheme.
     case invalidImagePath(String)
 
+    /// The disk is macOS's own startup disk. This is a refusal, not a validation
+    /// failure: `disk0` is a perfectly well-formed identifier and the one the
+    /// helper must never write, however it was spelled.
+    case refusedSystemDisk(String)
+
+    /// The sector the caller asked to write at is outside the boot-record area.
+    case invalidSeekSectors(UInt64)
+
     public var errorDescription: String? {
         switch self {
         case .invalidBSDDisk(let value):
@@ -53,6 +63,12 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
             return "not a BSD slice identifier (disk<digits>s<digits>): \(value)"
         case .invalidImagePath(let value):
             return "not an accepted image path: \(value)"
+        case .refusedSystemDisk(let value):
+            return "refusing to write the macOS startup disk: /dev/\(value)"
+        case .invalidSeekSectors(let value):
+            return "seek sector \(value) is outside the boot-record area "
+                + "(\(PrivilegedCommand.minimumFirmwareSeekSector)…"
+                + "\(PrivilegedCommand.maximumFirmwareSeekSector))"
         }
     }
 }
@@ -94,6 +110,30 @@ public enum PrivilegedCommand: Equatable, Sendable {
     /// §7.8's DFU step: flash a bootloader image.
     case dfuFlashBootloader(imagePath: String)
 
+    /// §9.6/§7.8's firmware step: write a boot-partition image at the record
+    /// area, sector by sector, through the raw device.
+    ///
+    /// `partImagePath` is the output of `tools/image/den_fw_pack.py
+    /// --part-origin records`: sector 0 of the file is the sector at
+    /// `seekSectors` on the disk. `seekSectors` is a parameter rather than a
+    /// constant because the boot partition's location is the assembly's, and the
+    /// caller that measured it is the one that should say it.
+    case installFirmwarePartition(bsdDisk: String,
+                                  partImagePath: String,
+                                  seekSectors: UInt64)
+
+    // MARK: - the firmware write's bounds
+
+    /// §9.6's record area begins at `DEN_RECORDS_SECTOR` (0x4000) from the start
+    /// of the boot partition; a writer that sought below it would write over the
+    /// partition table or the bootloader's own slot.
+    public static let minimumFirmwareSeekSector: UInt64 = 0x4000
+
+    /// No firmware write belongs above this sector: the record area is 8 MiB per
+    /// slot (§12.8), and a seek past 0x200000 puts the image outside any boot
+    /// partition this project defines.
+    public static let maximumFirmwareSeekSector: UInt64 = 0x200000
+
     // MARK: - validation
 
     /// `disk[0-9]+`, ASCII digits only.
@@ -119,6 +159,15 @@ public enum PrivilegedCommand: Equatable, Sendable {
     private static func isASCIIDigits(_ value: Substring) -> Bool {
         guard !value.isEmpty else { return false }
         return value.allSatisfy { $0 >= "0" && $0 <= "9" }
+    }
+
+    /// `disk0` in every spelling whose number is zero: `disk0`, `disk00`, and
+    /// so on. The startup disk is the one whole disk §7.9's helper must never
+    /// write, and it must not be reachable by a second spelling either.
+    public static func isSystemDisk(_ value: String) -> Bool {
+        guard validateBSDDisk(value) else { return false }
+        let digits = value.dropFirst(4)
+        return digits.drop(while: { $0 == "0" }).isEmpty
     }
 
     /// An image path the helper may write or read.
@@ -186,6 +235,34 @@ public enum PrivilegedCommand: Equatable, Sendable {
                 throw PrivilegedCommandError.invalidImagePath(imagePath)
             }
             return [Self.dfuUtilPath, "-a", "0", "-D", imagePath]
+
+        case .installFirmwarePartition(let bsdDisk, let partImagePath,
+                                       let seekSectors):
+            guard Self.validateBSDDisk(bsdDisk) else {
+                throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
+            }
+            // The macOS startup disk is never a firmware target. This is a
+            // refusal by name, not a failed match against a pattern.
+            guard !Self.isSystemDisk(bsdDisk) else {
+                throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
+            }
+            guard Self.validateImagePath(partImagePath,
+                                         allowedExtensions: ["img", "part"]) else {
+                throw PrivilegedCommandError.invalidImagePath(partImagePath)
+            }
+            guard seekSectors >= Self.minimumFirmwareSeekSector,
+                  seekSectors <= Self.maximumFirmwareSeekSector else {
+                throw PrivilegedCommandError.invalidSeekSectors(seekSectors)
+            }
+            // A `.part` from `--part-origin records` starts at the record area,
+            // so it is written at `seek`. `conv=sync` pads the last short block
+            // instead of leaving the device's tail undefined.
+            return [Self.ddPath,
+                    "if=\(partImagePath)",
+                    "of=/dev/r\(bsdDisk)",
+                    "bs=512",
+                    "seek=\(seekSectors)",
+                    "conv=sync"]
         }
     }
 }

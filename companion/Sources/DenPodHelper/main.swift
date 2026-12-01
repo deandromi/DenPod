@@ -22,6 +22,7 @@
 //   DenPodHelper repair    <slice>
 //   DenPodHelper raw-image <disk> <destination.img>
 //   DenPodHelper dfu-flash <bootloader.dfu|.bin|.img>
+//   DenPodHelper install-firmware <disk> <part.img|part.part> <seekSectors>
 
 import Darwin
 import Foundation
@@ -48,6 +49,9 @@ usage: DenPodHelper <command> [arguments]
   repair    <slice>                    diskutil repairVolume /dev/<slice>
   raw-image <disk> <destination.img>   dd if=/dev/r<disk> of=<destination.img>
   dfu-flash <image>                    dfu-util -a 0 -D <image>
+  install-firmware <disk> <part.img|part.part> <seekSectors>
+                                       dd if=<image> of=/dev/r<disk> bs=512
+                                       seek=<seekSectors> conv=sync
 """
 
 func emit(_ response: HelperResponse) {
@@ -114,6 +118,21 @@ case "dfu-flash":
         fail("usage: DenPodHelper dfu-flash <bootloader.dfu|.bin|.img>", subcommand: subcommand, code: 64)
     }
     command = .dfuFlashBootloader(imagePath: operands[0])
+
+case "install-firmware":
+    guard operands.count == 3 else {
+        fail("usage: DenPodHelper install-firmware <disk> <part.img|part.part> <seekSectors>",
+             subcommand: subcommand, code: 64)
+    }
+    // Decimal only. A sector number is not a shell expression and `0x4000` is
+    // not accepted here, because the helper parses exactly one spelling.
+    guard let seekSectors = UInt64(operands[2]) else {
+        fail("seekSectors must be a decimal sector number: \(operands[2])",
+             subcommand: subcommand, code: 64)
+    }
+    command = .installFirmwarePartition(bsdDisk: operands[0],
+                                        partImagePath: operands[1],
+                                        seekSectors: seekSectors)
 
 default:
     fail("unknown command: \(subcommand)\n\(usage)", subcommand: subcommand, code: 64)

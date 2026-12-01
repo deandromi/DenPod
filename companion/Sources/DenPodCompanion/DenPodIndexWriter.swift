@@ -1,0 +1,856 @@
+// DenPod companion — the writer for §9.9's index, byte for byte.
+//
+// The format is `shared/formats/index/den_index.h`'s, and this file is the
+// companion half of the same contract: the device reads what this writes, so
+// every offset, every width and every little-endian field below is mirrored
+// from that header and from `den_index.c`'s `parse_header`/`parse_record`
+// rather than re-invented here (§3.1.2: one contract, one owner).
+//
+// The on-disk header, of which the first 128 bytes are used:
+//
+//   0   u32 magic "DNIX"       32  u64 text offset
+//   4   u16 version            40  u64 orders offset
+//   6   u16 header bytes       48  u64 anchors offset
+//   8   u32 page bytes         56  u64 seek index offset
+//  12   u32 page shift         64  u64 seek data offset
+//  16   u32 record bytes       72  u32 seek entries
+//  20   u32 records            76  u32 flags
+//  24   u64 records offset     80  u64 records bytes
+//                              88  u64 text bytes
+//                              96  u64 orders bytes
+//                             104  u64 anchors bytes
+//                             112  u64 seek index bytes
+//                             120  u64 seek data bytes
+//
+// The regions start on §12.13's 4 KiB page boundaries — the same layout the
+// storage lane's `index_fixture.c` writes, and the reason a 64-byte record is
+// always inside one page. The 512-byte header is the first half of page zero.
+//
+// Four decisions this file makes, all of them §9.9's:
+//
+//   * **No seek tables.** `seek_entries` is 0 and both seek regions are empty.
+//     §11.9's sparse tables are the audio lane's measurement to make; a writer
+//     that invented entries would be claiming anchors nobody computed.
+//   * **Every sort is precomputed.** Artist, album, title and path are each a
+//     permutation of the records, written as `u32` little-endian positions. The
+//     device never compares two names while drawing.
+//   * **The A–Z anchors partition the sorted artist order.** Each anchor is
+//     `first` (a position in the artist order) and `count` (how many records that
+//     run holds). §9.9 says the A–Z `first` values are non-decreasing and the
+//     reader refuses a table that goes backwards; the last bucket is everything
+//     that is not a letter and carries no ladder letter (§6.2).
+//   * **`Unknown//Unsorted` is an ordinary record** with the flag §9.9 gives it,
+//     and it sorts after every anchored run. It is not a record of another shape.
+//
+// The text table is deduplicated and begins with a NUL at offset 0, so the
+// empty string is a real offset and a missing field is never a special case.
+
+import Foundation
+
+// MARK: - what the caller hands the writer
+
+/// One record of §9.9, in the terms the companion knows it.
+///
+/// `contentHash` is the file's SHA-256; the format stores its low eight bytes
+/// little-endian (the device does not need the rest, and §9.9 fixes the width).
+/// `bitrateKilobits` is in kbit/s as a person says it — 320 — and the record's
+/// one byte stores it in 8 kbit/s units, which is `parse_record`'s `bitrate`.
+public struct DenPodIndexTrack: Hashable, Sendable {
+    public let contentHash: ContentHash
+    public let path: String
+    public let artist: String
+    public let album: String
+    public let title: String
+    public let lengthBytes: UInt64
+    public let durationMilliseconds: UInt64
+    public let track: UInt16
+    public let disc: UInt16
+    public let year: UInt16
+    public let format: AudioFormat
+    public let bitrateKilobits: UInt16
+
+    public init(contentHash: ContentHash,
+                path: String,
+                artist: String = "",
+                album: String = "",
+                title: String = "",
+                lengthBytes: UInt64,
+                durationMilliseconds: UInt64 = 0,
+                track: UInt16 = 0,
+                disc: UInt16 = 0,
+                year: UInt16 = 0,
+                format: AudioFormat = .unknown,
+                bitrateKilobits: UInt16 = 0) {
+        self.contentHash = contentHash
+        self.path = path
+        self.artist = Self.trimmed(artist)
+        self.album = Self.trimmed(album)
+        self.title = Self.trimmed(title)
+        // The record's length and duration fields are u32; a longer value is a
+        // value the format cannot carry, so it is clamped here rather than
+        // silently wrapped by the byte writer.
+        self.lengthBytes = min(lengthBytes, UInt64(UInt32.max))
+        self.durationMilliseconds = min(durationMilliseconds, UInt64(UInt32.max))
+        self.track = track
+        self.disc = disc
+        self.year = year
+        self.format = format
+        self.bitrateKilobits = min(bitrateKilobits, 255 * 8)
+    }
+
+    private static func trimmed(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// §7.5's `Unknown//Unsorted`: no text at all. Whitespace-only fields were
+    /// normalised to empty in the initialiser, so this is the same decision
+    /// `TrackMetadata.isEmpty` makes for the file's own tags.
+    public var isUnsorted: Bool {
+        artist.isEmpty && album.isEmpty && title.isEmpty
+    }
+
+    /// The record's flags byte, built from the two facts the writer knows.
+    public var flags: UInt8 {
+        var value: UInt8 = 0
+        if !format.deviceDecodable {
+            value |= DenPodIndexWriter.flagUnplayable
+        }
+        if isUnsorted {
+            value |= DenPodIndexWriter.flagUnsorted
+        }
+        return value
+    }
+
+    /// The low eight bytes of the digest, little-endian — the record's
+    /// `content_hash`. The byte order is the digest's own: digest byte 0 is the
+    /// least significant byte of the stored value.
+    public var contentHashLow: UInt64 {
+        let digest = DenPodIndexWriter.hexBytes(contentHash.hex)
+        precondition(digest.count == 32, "ContentHash is always 32 bytes")
+        var value: UInt64 = 0
+        for index in 0..<8 {
+            value |= UInt64(digest[index]) << (8 * UInt64(index))
+        }
+        return value
+    }
+}
+
+// MARK: - the writer
+
+public enum DenPodIndexWriter {
+
+    // The format, spelled once. These are `den_index.h`'s constants, not
+    // preferences; a test reads the first 128 bytes and holds them to this.
+    public static let magic: UInt32 = 0x58494E44        // "DNIX"
+    public static let version: UInt16 = 1
+    public static let headerBytes = 512
+    public static let pageBytes = 4096
+    public static let pageShift = 12
+    public static let recordBytes = 64
+    public static let anchorCount = 27
+    public static let orderCount = 4
+    public static let anchorBytes = 8
+    public static let seekEntryBytes = 12
+
+    public static let orderArtist: UInt32 = 0
+    public static let orderAlbum: UInt32 = 1
+    public static let orderTitle: UInt32 = 2
+    public static let orderPath: UInt32 = 3
+
+    public static let flagUnplayable: UInt8 = 0x01
+    public static let flagUnsorted: UInt8 = 0x02
+    public static let flagSeekTable: UInt8 = 0x04
+
+    /// The name §9.9's index has at the root of the music volume. Device
+    /// discovery already reads this name as evidence of a DenPod.
+    public static let fileName = "denpod-index"
+
+    public struct Summary: Equatable, Sendable {
+        public let records: Int
+        public let bytes: Int
+        public let textBytes: Int
+
+        public init(records: Int, bytes: Int, textBytes: Int) {
+            self.records = records
+            self.bytes = bytes
+            self.textBytes = textBytes
+        }
+    }
+
+    public enum IndexError: Error, Equatable, LocalizedError {
+        case tooManyRecords
+        case textTableTooLarge
+        case notAnIndex(String)
+        case inconsistentHeader(String)
+        case verificationFailed(String)
+        case writeFailed(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .tooManyRecords:
+                return "an index cannot hold more than 2^32-1 records"
+            case .textTableTooLarge:
+                return "the index text table is larger than the format's u32 offsets"
+            case .notAnIndex(let detail):
+                return "not a DenPod index: \(detail)"
+            case .inconsistentHeader(let detail):
+                return "the index header is inconsistent: \(detail)"
+            case .verificationFailed(let detail):
+                return "the index did not read back as written: \(detail)"
+            case .writeFailed(let detail):
+                return "the index could not be written: \(detail)"
+            }
+        }
+    }
+
+    // MARK: - encoding
+
+    /// The whole file, as bytes. Nothing is written here; `write(_:to:)` is the
+    /// one place a file appears.
+    public static func encode(_ tracks: [DenPodIndexTrack]) throws -> Data {
+        guard tracks.count <= Int(UInt32.max) else { throw IndexError.tooManyRecords }
+        let records = tracks.count
+
+        // Grouping ids. Artist identity is the display name with a leading
+        // article ignored and case folded, which is §4.9's sort rule and also
+        // what makes "The Beatles" and "Beatles" one artist. Album identity is
+        // (artist, album name, year): §4.9's multi-disc album is one album, and
+        // two artists' same-titled albums stay apart.
+        var artistIDs: [String: UInt32] = [:]
+        var albumIDs: [AlbumIdentity: UInt32] = [:]
+        var nextArtistID: UInt32 = 0
+        var nextAlbumID: UInt32 = 0
+
+        var working: [Working] = []
+        working.reserveCapacity(records)
+
+        for track in tracks {
+            let artistSort = artistSortKey(track.artist)
+            let artistID: UInt32
+            if let found = artistIDs[artistSort] {
+                artistID = found
+            } else {
+                guard nextArtistID != UInt32.max else { throw IndexError.tooManyRecords }
+                artistID = nextArtistID
+                nextArtistID += 1
+                artistIDs[artistSort] = artistID
+            }
+
+            let identity = AlbumIdentity(artistID: artistID,
+                                         album: track.album.lowercased(),
+                                         year: track.year)
+            let albumID: UInt32
+            if let found = albumIDs[identity] {
+                albumID = found
+            } else {
+                guard nextAlbumID != UInt32.max else { throw IndexError.tooManyRecords }
+                albumID = nextAlbumID
+                nextAlbumID += 1
+                albumIDs[identity] = albumID
+            }
+
+            working.append(Working(
+                track: track,
+                artistID: artistID,
+                albumID: albumID,
+                artistSort: Array(artistSort.utf8),
+                artistText: Array(track.artist.utf8),
+                albumSort: Array(track.album.lowercased().utf8),
+                albumText: Array(track.album.utf8),
+                titleSort: Array(track.title.lowercased().utf8),
+                titleText: Array(track.title.utf8),
+                pathSort: Array(track.path.lowercased().utf8),
+                pathText: Array(track.path.utf8),
+                bucket: bucket(for: track, artistSort: artistSort)))
+        }
+
+        // The four orders, as record numbers.
+        let artistOrder = artistOrder(working)
+        let albumOrder = albumOrder(working)
+        let titleOrder = titleOrder(working)
+        let pathOrder = pathOrder(working)
+        let anchors = anchors(working)
+
+        // The text table: offset 0 is the empty string, so "" is always a real
+        // offset and never a special case.
+        var text: [UInt8] = [0]
+        var textOffsets: [String: UInt32] = ["": 0]
+
+        func textOffset(_ value: String) throws -> UInt32 {
+            if let found = textOffsets[value] { return found }
+            guard text.count <= Int(UInt32.max) else {
+                throw IndexError.textTableTooLarge
+            }
+            let offset = UInt32(text.count)
+            text.append(contentsOf: value.utf8)
+            text.append(0)
+            textOffsets[value] = offset
+            return offset
+        }
+
+        // The record bytes, 64 each, written field by field at `parse_record`'s
+        // offsets. Every byte the format does not define stays zero.
+        var recordBytesArea = [UInt8](repeating: 0,
+                                      count: records * recordBytes)
+        for (number, entry) in working.enumerated() {
+            let at = number * recordBytes
+            let track = entry.track
+
+            put64(&recordBytesArea, at + 0, track.contentHashLow)
+            put32(&recordBytesArea, at + 8, try textOffset(track.path))
+            put32(&recordBytesArea, at + 12, try textOffset(track.artist))
+            put32(&recordBytesArea, at + 16, try textOffset(track.album))
+            put32(&recordBytesArea, at + 20, try textOffset(track.title))
+            put32(&recordBytesArea, at + 24, UInt32(track.lengthBytes))
+            put32(&recordBytesArea, at + 28,
+                  UInt32(track.durationMilliseconds))
+            put16(&recordBytesArea, at + 32, track.track)
+            put16(&recordBytesArea, at + 34, track.disc)
+            put16(&recordBytesArea, at + 36, track.year)
+            recordBytesArea[at + 38] = formatByte(track.format)
+            // The format's one byte is in 8 kbit/s units: 320 kbit/s is 40.
+            recordBytesArea[at + 39] = UInt8(track.bitrateKilobits / 8)
+            recordBytesArea[at + 40] = track.flags
+            recordBytesArea[at + 41] = 0      // reserved
+            recordBytesArea[at + 42] = 0      // reserved
+            recordBytesArea[at + 43] = 0      // reserved
+            put32(&recordBytesArea, at + 44, entry.albumID)
+            put32(&recordBytesArea, at + 48, entry.artistID)
+        }
+
+        var orderBytes = [UInt8](repeating: 0,
+                                 count: records * Int(orderCount) * 4)
+        for (order, sequence) in [artistOrder, albumOrder, titleOrder, pathOrder]
+            .enumerated() {
+            let base = order * records * 4
+            for (position, number) in sequence.enumerated() {
+                put32(&orderBytes, base + position * 4, UInt32(number))
+            }
+        }
+
+        var anchorBytesArea = [UInt8](repeating: 0, count: anchorCount * anchorBytes)
+        for letter in 0..<anchorCount {
+            put32(&anchorBytesArea, letter * anchorBytes, anchors[letter].first)
+            put32(&anchorBytesArea, letter * anchorBytes + 4,
+                  anchors[letter].count)
+        }
+
+        // The regions, each on its own page boundary. `index_fixture.c` writes
+        // the same shape: page zero holds the 512-byte header, and every later
+        // region starts at a 4 KiB multiple so a record never straddles a page.
+        let recordsOffset = pageBytes
+        let recordsBytes = records * recordBytes
+        let textOffset = pageAlign(recordsOffset + recordsBytes)
+        let ordersOffset = pageAlign(textOffset + text.count)
+        let ordersBytes = records * Int(orderCount) * 4
+        let anchorsOffset = pageAlign(ordersOffset + ordersBytes)
+        let anchorsBytes = anchorCount * anchorBytes
+        let seekIndexOffset = anchorsOffset + pageAlign(anchorsBytes)
+        let seekDataOffset = seekIndexOffset        // no seek entries
+        let total = seekDataOffset
+
+        var file = [UInt8](repeating: 0, count: total)
+
+        // The header, first 128 bytes; the rest of the page stays zero.
+        put32(&file, 0, magic)
+        put16(&file, 4, version)
+        put16(&file, 6, UInt16(headerBytes))
+        put32(&file, 8, UInt32(pageBytes))
+        put32(&file, 12, UInt32(pageShift))
+        put32(&file, 16, UInt32(recordBytes))
+        put32(&file, 20, UInt32(records))
+        put64(&file, 24, UInt64(recordsOffset))
+        put64(&file, 32, UInt64(textOffset))
+        put64(&file, 40, UInt64(ordersOffset))
+        put64(&file, 48, UInt64(anchorsOffset))
+        put64(&file, 56, UInt64(seekIndexOffset))
+        put64(&file, 64, UInt64(seekDataOffset))
+        put32(&file, 72, 0)                 // seek entries
+        put32(&file, 76, 0)                 // flags
+        put64(&file, 80, UInt64(recordsBytes))
+        put64(&file, 88, UInt64(text.count))
+        put64(&file, 96, UInt64(ordersBytes))
+        put64(&file, 104, UInt64(anchorsBytes))
+        put64(&file, 112, 0)                // seek index bytes
+        put64(&file, 120, 0)                // seek data bytes
+
+        file.replaceSubrange(recordsOffset..<(recordsOffset + recordBytesArea.count),
+                             with: recordBytesArea)
+        file.replaceSubrange(textOffset..<(textOffset + text.count), with: text)
+        file.replaceSubrange(ordersOffset..<(ordersOffset + orderBytes.count),
+                             with: orderBytes)
+        file.replaceSubrange(anchorsOffset..<(anchorsOffset + anchorBytesArea.count),
+                             with: anchorBytesArea)
+
+        return Data(file)
+    }
+
+    // MARK: - writing
+
+    /// Write the index beside the volume's music, atomically.
+    ///
+    /// The bytes go to a temporary file in the same directory — same volume, so
+    /// the replace is a rename rather than a copy — and only after the whole file
+    /// exists is it moved into place. Then the file is read back and its size and
+    /// magic are checked: a write that cannot be read is not an index, and saying
+    /// so here keeps a silent half-file out of §9.9's path.
+    @discardableResult
+    public static func write(_ tracks: [DenPodIndexTrack],
+                             to url: URL) throws -> Summary {
+        let data = try encode(tracks)
+        let directory = url.deletingLastPathComponent()
+        let temporary = directory.appendingPathComponent(
+            ".\(fileName)-\(UUID().uuidString).tmp")
+
+        do {
+            try data.write(to: temporary, options: .withoutOverwriting)
+        } catch {
+            throw IndexError.writeFailed(error.localizedDescription)
+        }
+
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url,
+                                                          withItemAt: temporary)
+            } else {
+                try FileManager.default.moveItem(at: temporary, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw IndexError.writeFailed(error.localizedDescription)
+        }
+
+        // Readback: the size and the magic, from the file that is now in place.
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        } catch {
+            throw IndexError.verificationFailed(error.localizedDescription)
+        }
+        let size = (attributes[.size] as? NSNumber)?.intValue ?? -1
+        guard size == data.count else {
+            throw IndexError.verificationFailed(
+                "expected \(data.count) bytes, found \(size)")
+        }
+
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let header = try handle.read(upToCount: headerBytes) ?? Data()
+            guard header.count == headerBytes,
+                  read32(header, at: 0) == magic else {
+                throw IndexError.verificationFailed("the header magic did not read back")
+            }
+        } catch let error as IndexError {
+            throw error
+        } catch {
+            throw IndexError.verificationFailed(error.localizedDescription)
+        }
+
+        return Summary(records: tracks.count,
+                       bytes: data.count,
+                       textBytes: textByteCount(of: data))
+    }
+
+    // MARK: - reading back
+
+    /// The records of an index the companion wrote, for carrying metadata across
+    /// sessions.
+    ///
+    /// The format stores only the low eight bytes of each content hash, so the
+    /// returned `ContentHash` carries those bytes in a zero-padded digest. Its
+    /// low eight bytes — the only part the format has — are exact, and writing
+    /// the record again reproduces the same `content_hash`.
+    public static func readTracks(at url: URL) throws -> [DenPodIndexTrack] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url, options: .mappedIfSafe)
+        } catch {
+            throw IndexError.notAnIndex(error.localizedDescription)
+        }
+        return try readTracks(from: data)
+    }
+
+    public static func readTracks(from data: Data) throws -> [DenPodIndexTrack] {
+        guard data.count >= headerBytes else {
+            throw IndexError.notAnIndex("shorter than the 512-byte header")
+        }
+        guard read32(data, at: 0) == magic else {
+            throw IndexError.notAnIndex("the magic is not DNIX")
+        }
+        guard read16(data, at: 4) == version else {
+            throw IndexError.notAnIndex("unsupported version \(read16(data, at: 4))")
+        }
+        guard read16(data, at: 6) == UInt16(headerBytes),
+              read32(data, at: 8) == UInt32(pageBytes),
+              read32(data, at: 12) == UInt32(pageShift),
+              read32(data, at: 16) == UInt32(recordBytes) else {
+            throw IndexError.inconsistentHeader("page or record size")
+        }
+
+        let records = Int(read32(data, at: 20))
+        let recordsOffset = Int(read64(data, at: 24))
+        let textOffset = Int(read64(data, at: 32))
+        let textBytes = Int(read64(data, at: 88))
+        let recordsBytes = Int(read64(data, at: 80))
+
+        guard recordsBytes == records * recordBytes,
+              recordsOffset >= 0,
+              recordsOffset + recordsBytes <= data.count,
+              textOffset >= 0,
+              textBytes >= 0,
+              textOffset + textBytes <= data.count else {
+            throw IndexError.inconsistentHeader("a region is outside the file")
+        }
+
+        func text(at offset: UInt32) -> String? {
+            let index = Int(offset)
+            guard index < textBytes else { return nil }
+            var end = textOffset + index
+            let limit = textOffset + textBytes
+            while end < limit && data[end] != 0 { end += 1 }
+            guard end < limit else { return nil }
+            return String(decoding: data[(textOffset + index)..<end], as: UTF8.self)
+        }
+
+        var tracks: [DenPodIndexTrack] = []
+        tracks.reserveCapacity(records)
+        for number in 0..<records {
+            let at = recordsOffset + number * recordBytes
+            let low = read64(data, at: at)
+            guard let path = text(at: read32(data, at: at + 8)),
+                  let artist = text(at: read32(data, at: at + 12)),
+                  let album = text(at: read32(data, at: at + 16)),
+                  let title = text(at: read32(data, at: at + 20)) else {
+                throw IndexError.inconsistentHeader(
+                    "record \(number) names text outside the table")
+            }
+
+            let formatValue = data[at + 38]
+            let format: AudioFormat
+            switch formatValue {
+            case 1: format = .flac
+            case 2: format = .alac
+            case 3: format = .wav
+            case 4: format = .aiff
+            case 5: format = .mp3
+            case 6: format = .aacLC
+            default: format = .unknown
+            }
+
+            tracks.append(DenPodIndexTrack(
+                contentHash: contentHash(fromLow: low),
+                path: path,
+                artist: artist,
+                album: album,
+                title: title,
+                lengthBytes: UInt64(read32(data, at: at + 24)),
+                durationMilliseconds: UInt64(read32(data, at: at + 28)),
+                track: read16(data, at: at + 32),
+                disc: read16(data, at: at + 34),
+                year: read16(data, at: at + 36),
+                format: format,
+                bitrateKilobits: UInt16(data[at + 39]) * 8))
+        }
+        return tracks
+    }
+
+    // MARK: - the orders
+
+    private struct Working {
+        let track: DenPodIndexTrack
+        let artistID: UInt32
+        let albumID: UInt32
+        let artistSort: [UInt8]
+        let artistText: [UInt8]
+        let albumSort: [UInt8]
+        let albumText: [UInt8]
+        let titleSort: [UInt8]
+        let titleText: [UInt8]
+        let pathSort: [UInt8]
+        let pathText: [UInt8]
+        let bucket: Int
+    }
+
+    private struct AlbumIdentity: Hashable {
+        let artistID: UInt32
+        let album: String
+        let year: UInt16
+    }
+
+    /// §4.9: the display name, case folded, with one leading *The*, *A* or *An*
+    /// ignored. The articles are tried longest first so "An Apple" loses "An "
+    /// and not "A".
+    static func artistSortKey(_ artist: String) -> String {
+        var key = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        for article in ["the ", "an ", "a "] where key.hasPrefix(article) {
+            key.removeFirst(article.count)
+            break
+        }
+        return key.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A bucket of 0…25 for A–Z, 26 for anything that is not a letter, and 27
+    /// for §7.5's `Unknown//Unsorted`, which sorts after every anchored run.
+    private static func bucket(for track: DenPodIndexTrack,
+                               artistSort: String) -> Int {
+        if track.isUnsorted { return 27 }
+        guard let first = artistSort.utf8.first,
+              first >= UInt8(ascii: "a"), first <= UInt8(ascii: "z") else {
+            return 26
+        }
+        return Int(first - UInt8(ascii: "a"))
+    }
+
+    /// §6.2 prints a digit-leading name above the A, so bucket 26 comes first;
+    /// A–Z follow, and `Unknown//Unsorted` is last.
+    private static func bucketRank(_ bucket: Int) -> Int {
+        if bucket == 26 { return 0 }
+        if bucket == 27 { return 27 }
+        return bucket + 1
+    }
+
+    private static func artistOrder(_ working: [Working]) -> [Int] {
+        working.indices.sorted { left, right in
+            let a = working[left]
+            let b = working[right]
+            if bucketRank(a.bucket) != bucketRank(b.bucket) {
+                return bucketRank(a.bucket) < bucketRank(b.bucket)
+            }
+            if a.artistSort != b.artistSort {
+                return a.artistSort.lexicographicallyPrecedes(b.artistSort)
+            }
+            if a.artistID != b.artistID { return a.artistID < b.artistID }
+            if a.artistText != b.artistText {
+                return a.artistText.lexicographicallyPrecedes(b.artistText)
+            }
+            if a.track.year != b.track.year { return a.track.year < b.track.year }
+            if a.albumSort != b.albumSort {
+                return a.albumSort.lexicographicallyPrecedes(b.albumSort)
+            }
+            if a.albumID != b.albumID { return a.albumID < b.albumID }
+            if a.albumText != b.albumText {
+                return a.albumText.lexicographicallyPrecedes(b.albumText)
+            }
+            if a.track.disc != b.track.disc { return a.track.disc < b.track.disc }
+            if a.track.track != b.track.track { return a.track.track < b.track.track }
+            if a.pathSort != b.pathSort {
+                return a.pathSort.lexicographicallyPrecedes(b.pathSort)
+            }
+            return left < right
+        }
+    }
+
+    private static func albumOrder(_ working: [Working]) -> [Int] {
+        // Albums are groups, so a multi-disc album stays one contiguous run even
+        // though its disc numbers differ. The group's sort key is the first
+        // track's artist by §4.9's ordering, then release year, then album name.
+        var groups: [UInt32: [Int]] = [:]
+        for index in working.indices {
+            groups[working[index].albumID, default: []].append(index)
+        }
+
+        let sortedGroups = groups.values.sorted { left, right in
+            let a = representative(left, in: working)
+            let b = representative(right, in: working)
+            let aRank = groupIsUnsorted(left, working) ? 1 : 0
+            let bRank = groupIsUnsorted(right, working) ? 1 : 0
+            if aRank != bRank { return aRank < bRank }
+            if a.artistSort != b.artistSort {
+                return a.artistSort.lexicographicallyPrecedes(b.artistSort)
+            }
+            if a.track.year != b.track.year { return a.track.year < b.track.year }
+            if a.albumSort != b.albumSort {
+                return a.albumSort.lexicographicallyPrecedes(b.albumSort)
+            }
+            if a.albumText != b.albumText {
+                return a.albumText.lexicographicallyPrecedes(b.albumText)
+            }
+            return a.albumID < b.albumID
+        }
+
+        var order: [Int] = []
+        order.reserveCapacity(working.count)
+        for group in sortedGroups {
+            order.append(contentsOf: group.sorted { left, right in
+                let a = working[left]
+                let b = working[right]
+                if a.track.disc != b.track.disc { return a.track.disc < b.track.disc }
+                if a.track.track != b.track.track { return a.track.track < b.track.track }
+                if a.pathSort != b.pathSort {
+                    return a.pathSort.lexicographicallyPrecedes(b.pathSort)
+                }
+                return left < right
+            })
+        }
+        return order
+    }
+
+    private static func representative(_ group: [Int],
+                                       in working: [Working]) -> Working {
+        group.map { working[$0] }.min { left, right in
+            if left.artistSort != right.artistSort {
+                return left.artistSort.lexicographicallyPrecedes(right.artistSort)
+            }
+            return left.artistID < right.artistID
+        }!
+    }
+
+    private static func groupIsUnsorted(_ group: [Int], _ working: [Working]) -> Bool {
+        group.allSatisfy { working[$0].track.isUnsorted }
+    }
+
+    private static func titleOrder(_ working: [Working]) -> [Int] {
+        working.indices.sorted { left, right in
+            let a = working[left]
+            let b = working[right]
+            let aRank = a.track.isUnsorted ? 1 : 0
+            let bRank = b.track.isUnsorted ? 1 : 0
+            if aRank != bRank { return aRank < bRank }
+            if a.titleSort != b.titleSort {
+                return a.titleSort.lexicographicallyPrecedes(b.titleSort)
+            }
+            if a.titleText != b.titleText {
+                return a.titleText.lexicographicallyPrecedes(b.titleText)
+            }
+            if a.pathSort != b.pathSort {
+                return a.pathSort.lexicographicallyPrecedes(b.pathSort)
+            }
+            return left < right
+        }
+    }
+
+    private static func pathOrder(_ working: [Working]) -> [Int] {
+        working.indices.sorted { left, right in
+            let a = working[left]
+            let b = working[right]
+            let aRank = a.track.isUnsorted ? 1 : 0
+            let bRank = b.track.isUnsorted ? 1 : 0
+            if aRank != bRank { return aRank < bRank }
+            if a.pathSort != b.pathSort {
+                return a.pathSort.lexicographicallyPrecedes(b.pathSort)
+            }
+            if a.pathText != b.pathText {
+                return a.pathText.lexicographicallyPrecedes(b.pathText)
+            }
+            return left < right
+        }
+    }
+
+    private struct AnchorValue {
+        let first: UInt32
+        let count: UInt32
+    }
+
+    /// §9.9's anchors, over the artist order the device will read.
+    ///
+    /// Bucket 26 is written first because §6.2 sorts a digit-leading name above
+    /// the A; A–Z follow in order and `Unknown//Unsorted` sits after all of
+    /// them, so the anchored runs end at `records - unsorted`. An empty bucket
+    /// still exists: its `first` is the next run's start, which is exactly what
+    /// the ladder needs, and `count` is zero.
+    private static func anchors(_ working: [Working]) -> [AnchorValue] {
+        var counts = [Int](repeating: 0, count: anchorCount)
+        for index in working.indices where !working[index].track.isUnsorted {
+            counts[working[index].bucket] += 1
+        }
+
+        var values = [AnchorValue](repeating: AnchorValue(first: 0, count: 0),
+                                   count: anchorCount)
+        var first = 0
+        for bucket in [26] + Array(0...25) {
+            values[bucket] = AnchorValue(first: UInt32(first),
+                                         count: UInt32(counts[bucket]))
+            first += counts[bucket]
+        }
+        return values
+    }
+
+    // MARK: - format vocabulary
+
+    /// `DEN_INDEX_FORMAT_*`. A format the device cannot decode is not given one
+    /// of the six numbers: it is `UNKNOWN`, and the record's unplayable flag
+    /// says why.
+    public static func formatByte(_ format: AudioFormat) -> UInt8 {
+        switch format {
+        case .flac: return 1
+        case .alac: return 2
+        case .wav: return 3
+        case .aiff: return 4
+        case .mp3: return 5
+        case .aacLC: return 6
+        case .heAAC, .vorbis, .opus, .wma, .ape, .dsd, .unknown: return 0
+        }
+    }
+
+    // MARK: - byte helpers
+
+    public static func hexBytes(_ hex: String) -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(hex.count / 2)
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex)
+                ?? hex.endIndex
+            bytes.append(UInt8(hex[index..<next], radix: 16) ?? 0)
+            index = next
+        }
+        return bytes
+    }
+
+    /// The zero-padded digest `readTracks` builds from the eight bytes the
+    /// format stores. See its documentation for why this is not a second hash.
+    private static func contentHash(fromLow low: UInt64) -> ContentHash {
+        var hex = ""
+        hex.reserveCapacity(64)
+        for index in 0..<8 {
+            let byte = UInt8((low >> (8 * UInt64(index))) & 0xFF)
+            hex += String(format: "%02x", byte)
+        }
+        hex += String(repeating: "0", count: 64 - hex.count)
+        return ContentHash(hex)!
+    }
+
+    private static func pageAlign(_ value: Int) -> Int {
+        (value + pageBytes - 1) & ~(pageBytes - 1)
+    }
+
+    private static func textByteCount(of data: Data) -> Int {
+        guard data.count >= 96 else { return 0 }
+        return Int(read64(data, at: 88))
+    }
+
+    private static func put16(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt16) {
+        bytes[offset] = UInt8(value & 0xFF)
+        bytes[offset + 1] = UInt8((value >> 8) & 0xFF)
+    }
+
+    private static func put32(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt32) {
+        bytes[offset] = UInt8(value & 0xFF)
+        bytes[offset + 1] = UInt8((value >> 8) & 0xFF)
+        bytes[offset + 2] = UInt8((value >> 16) & 0xFF)
+        bytes[offset + 3] = UInt8((value >> 24) & 0xFF)
+    }
+
+    private static func put64(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt64) {
+        put32(&bytes, offset, UInt32(value & 0xFFFF_FFFF))
+        put32(&bytes, offset + 4, UInt32(value >> 32))
+    }
+
+    static func read16(_ bytes: Data, at offset: Int) -> UInt16 {
+        UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+    }
+
+    static func read32(_ bytes: Data, at offset: Int) -> UInt32 {
+        UInt32(bytes[offset]) |
+        (UInt32(bytes[offset + 1]) << 8) |
+        (UInt32(bytes[offset + 2]) << 16) |
+        (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    static func read64(_ bytes: Data, at offset: Int) -> UInt64 {
+        UInt64(read32(bytes, at: offset)) |
+        (UInt64(read32(bytes, at: offset + 4)) << 32)
+    }
+}

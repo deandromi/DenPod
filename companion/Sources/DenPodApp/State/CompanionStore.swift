@@ -535,6 +535,12 @@ public final class CompanionStore {
         // leave the window in the same honest state. `isSyncing` stays true until
         // the read is finished, so a second press cannot start on a stale plan.
         await reloadDevice()
+
+        // §9.9's index describes the same device the read just measured, so it
+        // is written after that read and before the run is called finished. A
+        // failure to write it is reported, not hidden behind "Sync complete".
+        let indexNote = interrupted ? "" : await writeDeviceIndex()
+
         isSyncing = false
 
         if interrupted {
@@ -542,16 +548,17 @@ public final class CompanionStore {
                 || pendingCount > 0
             statusMessage = interruptedResumeAvailable
                 ? "Sync interrupted. Reconnect the DenPod to continue."
-                : "Sync complete."
+                : "Sync complete." + indexNote
         } else if !lastFailures.isEmpty {
-            statusMessage = lastFailures.count == 1
+            statusMessage = (lastFailures.count == 1
                 ? "1 file could not be transferred."
-                : "\(lastFailures.count) files could not be transferred."
+                : "\(lastFailures.count) files could not be transferred.")
+                + indexNote
         } else {
             syncProgress = 1
             interruptedWhileSyncing = false
             interruptedResumeAvailable = false
-            statusMessage = "Sync complete."
+            statusMessage = "Sync complete." + indexNote
         }
     }
 
@@ -567,10 +574,128 @@ public final class CompanionStore {
         guard pendingCount > 0 else {
             interruptedWhileSyncing = false
             interruptedResumeAvailable = false
-            statusMessage = "Everything is already on the device."
+            // Nothing is waiting, but this is the point §9.9's file is allowed
+            // to catch up: the device was just read, and a volume that has never
+            // had an index (or one written by an older build) gets the current
+            // record from the same read.
+            let indexNote = await writeDeviceIndex()
+            statusMessage = "Everything is already on the device." + indexNote
             return
         }
         await startSync()
+    }
+
+    // MARK: - §9.9's index
+
+    /// Write `denpod-index` at the root of the music volume, from what the
+    /// device holds now.
+    ///
+    /// The records are the device's files (`deviceSnapshot`), not the staged
+    /// list: a track someone put on the volume by hand is part of the library
+    /// too, and §7.3 forbids the window keeping a second one. A file this
+    /// session wrote takes its metadata from the Mac source that produced it; a
+    /// file from an earlier session keeps the record the previous index held;
+    /// anything else is an ordinary `Unknown//Unsorted` record, which §9.9 says
+    /// is exactly what the flag is for.
+    ///
+    /// The return value is a sentence for `statusMessage`: empty on success so
+    /// the run's own message stays as written, or the failure with a reason.
+    private func writeDeviceIndex() async -> String {
+        guard let device = monitor.connectedDevice else { return "" }
+        let indexURL = device.mountURL
+            .appendingPathComponent(DenPodIndexWriter.fileName)
+
+        let previous = (try? DenPodIndexWriter.readTracks(at: indexURL)) ?? []
+        var previousByPath: [String: DenPodIndexTrack] = [:]
+        for record in previous {
+            previousByPath[record.path] = record
+        }
+
+        var stagedByPath: [String: Track] = [:]
+        for track in stagedTracks {
+            stagedByPath[track.path] = track
+        }
+
+        var records: [DenPodIndexTrack] = []
+        records.reserveCapacity(deviceSnapshot.entries.count)
+
+        for entry in deviceSnapshot.entries {
+            if let track = stagedByPath[entry.path] {
+                records.append(await indexTrack(for: track, entry: entry))
+            } else if let kept = previousByPath[entry.path] {
+                records.append(kept)
+            } else {
+                records.append(unknownIndexTrack(for: entry))
+            }
+        }
+
+        do {
+            let summary = try await Task.detached(priority: .utility) {
+                try DenPodIndexWriter.write(records, to: indexURL)
+            }.value
+            return " Index written: \(summary.records) record"
+                + (summary.records == 1 ? "" : "s")
+                + ", \(summary.bytes) bytes."
+        } catch {
+            return " The device index could not be written: "
+                + error.localizedDescription
+        }
+    }
+
+    /// One staged file's record, with the metadata its Mac source carries.
+    ///
+    /// The format comes from the device path's extension rather than the
+    /// source's: a file reduced or converted at sync is on the device in a
+    /// different container than the Mac file that produced it, and the index
+    /// describes the device (§7.7, §11.3).
+    private func indexTrack(for track: Track,
+                            entry: DeviceEntry) async -> DenPodIndexTrack {
+        let facts: IndexFacts
+        if let file = stagedFiles[track.contentHash] {
+            facts = await AudioInspection.indexFacts(for: file)
+        } else {
+            facts = IndexFacts(title: "", artist: "", album: "",
+                               year: 0, track: 0, disc: 0,
+                               durationMilliseconds: 0)
+        }
+
+        let format = AudioInspection.format(
+            forExtension: (entry.path as NSString).pathExtension)
+        let deviceHash = deviceFileHashByPath[entry.path] ?? track.contentHash
+
+        var bitrate: UInt16 = 0
+        if facts.durationMilliseconds > 0 {
+            let bitsPerSecond = Double(entry.bytes) * 8 * 1000
+                / Double(facts.durationMilliseconds)
+            bitrate = UInt16(clamping: Int((bitsPerSecond / 1000).rounded()))
+        }
+
+        return DenPodIndexTrack(contentHash: deviceHash,
+                                path: entry.path,
+                                artist: facts.artist,
+                                album: facts.album,
+                                title: facts.title,
+                                lengthBytes: entry.bytes,
+                                durationMilliseconds: facts.durationMilliseconds,
+                                track: facts.track,
+                                disc: facts.disc,
+                                year: facts.year,
+                                format: format,
+                                bitrateKilobits: bitrate)
+    }
+
+    /// A file the companion has no metadata for: §7.5's `Unknown//Unsorted`,
+    /// carrying its path, its bytes and its identity, and nothing invented.
+    /// The format still comes from the extension, so a file the device can
+    /// decode is not flagged unplayable just because its tags are missing.
+    private func unknownIndexTrack(for entry: DeviceEntry) -> DenPodIndexTrack {
+        let deviceHash = deviceFileHashByPath[entry.path] ?? entry.sourceHash
+        let format = AudioInspection.format(
+            forExtension: (entry.path as NSString).pathExtension)
+        return DenPodIndexTrack(contentHash: deviceHash,
+                                path: entry.path,
+                                lengthBytes: entry.bytes,
+                                format: format)
     }
 
     // MARK: - updates
@@ -698,6 +823,21 @@ private struct InspectedFile: Sendable {
     let bitDepth: UInt16
 }
 
+/// What §9.9's record takes from a Mac file's own tags and duration.
+///
+/// A field the file does not carry is empty or zero, never inferred: §9.9's
+/// `Unknown//Unsorted` exists for exactly the file whose tags are absent, and a
+/// made-up artist would put it in the wrong list.
+private struct IndexFacts: Sendable {
+    let title: String
+    let artist: String
+    let album: String
+    let year: UInt16
+    let track: UInt16
+    let disc: UInt16
+    let durationMilliseconds: UInt64
+}
+
 /// What a Mac file is, for the staged track.
 ///
 /// The hash is the file's identity (§7.7), so it is computed from the same
@@ -775,7 +915,63 @@ private enum AudioInspection {
         return (format, sampleRate, bitDepth)
     }
 
-    private static func format(forExtension pathExtension: String) -> AudioFormat {
+    /// §9.9's record fields as the file's own tags state them.
+    ///
+    /// Common metadata covers title, artist and album across the containers the
+    /// device plays. Track and disc numbers are container-specific identifiers;
+    /// until the companion reads those per container, the record carries zero —
+    /// a wrong number is worse than a missing one, because it decides the order
+    /// of an album. The duration is the asset's own, in milliseconds.
+    static func indexFacts(for url: URL) async -> IndexFacts {
+        await Task.detached(priority: .utility) {
+            let asset = AVURLAsset(url: url)
+
+            var title = ""
+            var artist = ""
+            var album = ""
+            var year: UInt16 = 0
+            var durationMilliseconds: UInt64 = 0
+
+            if let duration = try? await asset.load(.duration) {
+                let seconds = duration.seconds
+                if seconds.isFinite, seconds > 0 {
+                    durationMilliseconds = UInt64((seconds * 1000).rounded())
+                }
+            }
+
+            if let items = try? await asset.load(.commonMetadata) {
+                for item in items {
+                    guard let key = item.commonKey,
+                          let text = try? await item.load(.stringValue) else {
+                        continue
+                    }
+                    switch key {
+                    case .commonKeyTitle:
+                        title = text
+                    case .commonKeyArtist:
+                        artist = text
+                    case .commonKeyAlbumName:
+                        album = text
+                    case .commonKeyCreationDate:
+                        let digits = text.prefix(4)
+                        if digits.count == 4 { year = UInt16(digits) ?? 0 }
+                    default:
+                        break
+                    }
+                }
+            }
+
+            return IndexFacts(title: title,
+                              artist: artist,
+                              album: album,
+                              year: year,
+                              track: 0,
+                              disc: 0,
+                              durationMilliseconds: durationMilliseconds)
+        }.value
+    }
+
+    static func format(forExtension pathExtension: String) -> AudioFormat {
         switch pathExtension.lowercased() {
         case "flac": return .flac
         case "alac": return .alac

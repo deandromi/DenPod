@@ -53,6 +53,14 @@ public struct UpdatesAndRepairView: View {
     @State private var bootloaderFlashed = false
     @State private var updateResult: String?
 
+    // §7.8's firmware step. The image is chosen or detected once; the packed
+    // `.part` is kept so the same bytes go to a second target without a second
+    // pack, and the target disk is remembered only after a write succeeded.
+    @State private var firmwareImage: URL?
+    @State private var firmwarePackage: FirmwarePackage?
+    @State private var firmwareTargetDisk: String?
+    @State private var showingFirmwareDiskSheet = false
+
     @State private var isWorking = false
     @State private var isCheckingForUpdates = false
 
@@ -95,6 +103,17 @@ public struct UpdatesAndRepairView: View {
         .sheet(isPresented: $showingPrepareSheet) {
             if let target = formatTarget {
                 PrepareNewDeviceSheet(device: target)
+            }
+        }
+        .sheet(isPresented: $showingFirmwareDiskSheet) {
+            FirmwareDiskPickerSheet { disk in
+                showingFirmwareDiskSheet = false
+                Task { await writeFirmwareToChosenDisk(disk) }
+            }
+        }
+        .onAppear {
+            if firmwareImage == nil {
+                firmwareImage = FirmwarePacker.defaultImage()
             }
         }
     }
@@ -398,6 +417,10 @@ public struct UpdatesAndRepairView: View {
                 }
             }
 
+            if decision.steps.contains(.installFirmware) {
+                firmwareSelection
+            }
+
             HStack(spacing: 12) {
                 Button(runButtonTitle(decision: decision, flow: flow)) {
                     Task { await runUpdate(decision: decision, flow: flow) }
@@ -463,6 +486,205 @@ public struct UpdatesAndRepairView: View {
         updateResult = nil
     }
 
+    // MARK: - the firmware image and its target (§7.8, §9.6)
+
+    /// The image the flow will write: the person's choice, or the build the
+    /// workspace already had when the page appeared.
+    private var effectiveFirmwareImage: URL? {
+        firmwareImage
+    }
+
+    private var firmwareSelection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button(firmwareImage == nil
+                       ? "Choose Firmware Image…"
+                       : "Choose Another Firmware…") {
+                    chooseFirmwareImage()
+                }
+                .disabled(isWorking || isReadingDevice)
+
+                if let image = effectiveFirmwareImage {
+                    Text(image.lastPathComponent)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(image.deletingLastPathComponent().path)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                } else {
+                    Text("No firmware image found. Build `build/firmware/firmware.elf` or choose a packed `.part`.")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button("Write to SD Card / Disk…") {
+                    showingFirmwareDiskSheet = true
+                }
+                .disabled(isWorking || isReadingDevice)
+
+                if let firmwareTargetDisk {
+                    Text("Last target: /dev/\(firmwareTargetDisk)")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+            }
+
+            Text("A `.elf` is packed by tools/image/den_fw_pack.py with `--part-origin records` and the development key. A `.part` or `.img` must already begin with the `DENPBOOT` record header. The write targets the boot-record sector (0x4000) and never the macOS startup disk.")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 4)
+    }
+
+    private func chooseFirmwareImage() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the firmware image"
+        panel.prompt = "Choose"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = ["elf", "part", "img"].compactMap {
+            UTType(filenameExtension: $0)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        firmwareImage = url
+        firmwarePackage = nil
+        updateResult = nil
+    }
+
+    /// The whole firmware half of §7.8, in one place: prepare the image (pack an
+    /// ELF, or verify a `.part`), pick the disk, claim it, write the sectors.
+    ///
+    /// When no disk can be written — the usual case is a DenPod in USB sync
+    /// mode, where the boot partition is hidden behind the single LUN the
+    /// device presents — the packed image is kept and the disk sheet opens, so
+    /// the same bytes go to the iFlash card in one more click rather than being
+    /// packed again by hand.
+    private func installFirmware() async {
+        guard !isWorking else { return }
+        guard let image = effectiveFirmwareImage else {
+            updateResult = "Choose a firmware image first. A `.elf` is packed; a `.part` or `.img` is written as it is."
+            return
+        }
+
+        isWorking = true
+        defer { isWorking = false }
+
+        let package: FirmwarePackage
+        do {
+            package = try await FirmwarePacker.prepare(image)
+        } catch {
+            updateResult = "The firmware image could not be prepared: \(error.localizedDescription)"
+            return
+        }
+        firmwarePackage = package
+
+        if let disk = firmwareTargetDisk ?? writableDeviceDisk() {
+            await writeFirmware(package, to: disk)
+            return
+        }
+
+        showingFirmwareDiskSheet = true
+        let prepared = "The image is packed and verified: \(bytesText(package.bytes)) from "
+            + "\(package.source.lastPathComponent), SHA-256 \(package.sha256)."
+
+        if let attached = store.monitor.attachedDevice, !attached.isMounted {
+            updateResult = "\(attached.name) is in USB Sync Mode. Its boot partition is hidden by the disk the device presents, so the firmware cannot be written over this cable. "
+                + prepared
+                + " Choose “Write to SD Card / Disk…” and select the iFlash card."
+        } else if store.monitor.connectedDevice != nil {
+            updateResult = "The connected device did not report a whole disk, so no firmware target can be named. "
+                + prepared
+                + " Choose “Write to SD Card / Disk…” and select the card."
+        } else {
+            updateResult = "No writable disk is attached. "
+                + prepared
+                + " Insert the iFlash card, then choose “Write to SD Card / Disk…”."
+        }
+    }
+
+    /// A mounted DenPod is reachable; a device the Mac can see but has not
+    /// mounted is the shrouded sync-mode case and is never a raw write target.
+    private func writableDeviceDisk() -> String? {
+        guard store.monitor.connectedDevice != nil,
+              let disk = store.monitor.connectedDevice?.bsdDisk,
+              !FirmwareDisks.isSystemDisk(disk) else { return nil }
+        return disk
+    }
+
+    private func writeFirmwareToChosenDisk(_ disk: String) async {
+        guard !isWorking else { return }
+        isWorking = true
+        defer { isWorking = false }
+
+        let package: FirmwarePackage
+        if let existing = firmwarePackage {
+            package = existing
+        } else if let image = effectiveFirmwareImage {
+            do {
+                package = try await FirmwarePacker.prepare(image)
+                firmwarePackage = package
+            } catch {
+                updateResult = "The firmware image could not be prepared: \(error.localizedDescription)"
+                return
+            }
+        } else {
+            updateResult = "Choose a firmware image before writing to a disk."
+            return
+        }
+
+        await writeFirmware(package, to: disk)
+    }
+
+    private func writeFirmware(_ package: FirmwarePackage, to disk: String) async {
+        guard !FirmwareDisks.isSystemDisk(disk) else {
+            updateResult = "Refusing to write the macOS startup disk (/dev/\(disk))."
+            return
+        }
+
+        // Claim the whole disk first: writing raw sectors under a mounted
+        // volume is the failure this step exists to prevent.
+        let unmount = await DenPodHelperClient.run(["unmount", disk])
+        guard unmount.ok else {
+            updateResult = "The disk /dev/\(disk) could not be claimed before the write: \(unmount.displayText)"
+            return
+        }
+
+        let outcome = await DenPodHelperClient.run([
+            "install-firmware",
+            disk,
+            package.url.path,
+            String(FirmwarePacker.seekSectors),
+        ])
+        guard outcome.ok else {
+            updateResult = "The firmware was not written to /dev/\(disk): \(outcome.displayText)"
+            return
+        }
+
+        firmwareTargetDisk = disk
+        firmwarePackage = nil
+        // A packed temporary is ours to remove; a `.part` the person chose is
+        // theirs and stays where it is.
+        if package.url != package.source {
+            try? FileManager.default.removeItem(at: package.url)
+        }
+        updateResult = "Firmware written to /dev/\(disk) at sector "
+            + "\(FirmwarePacker.seekSectors): \(bytesText(package.bytes)) from "
+            + "\(package.source.lastPathComponent), SHA-256 \(package.sha256). "
+            + "The image carries the development key, and the device restarts "
+            + "into it."
+    }
+
+
     private func runUpdate(decision: UpdateDecision, flow: UpdateFlow) async {
         updateResult = nil
 
@@ -470,10 +692,7 @@ public struct UpdatesAndRepairView: View {
         // starts by itself; the second press is the firmware step, not a second
         // flash. The bootloader-only flow stops at the first half (§7.8).
         if flow == .both && bootloaderFlashed {
-            isWorking = true
-            defer { isWorking = false }
-            await store.checkForUpdates()
-            updateResult = "Firmware install: the connected path writes the image and sends the restart when it completes."
+            await installFirmware()
             return
         }
 
@@ -496,6 +715,11 @@ public struct UpdatesAndRepairView: View {
             } else {
                 updateResult = outcome.displayText
             }
+            return
+        }
+
+        if decision.steps.contains(.installFirmware) {
+            await installFirmware()
             return
         }
 
@@ -1431,4 +1655,403 @@ private func boardText(_ board: UInt32) -> String {
 private func bytesText(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes),
                               countStyle: .file)
+}
+
+// MARK: - the firmware image (§7.8, §9.6)
+
+/// A boot-partition image ready to write, and the facts the window reports.
+///
+/// `url` is what `DenPodHelper install-firmware` reads. For an ELF it is a
+/// temporary the companion packed; for a `.part`/`.img` the person chose it is
+/// that file. `source` names what the person actually picked, so the sentence
+/// after the write is about their file and not a random temporary.
+private struct FirmwarePackage: Sendable {
+    let url: URL
+    let source: URL
+    let bytes: UInt64
+    let sha256: String
+}
+
+private enum FirmwarePackerError: Error, LocalizedError, Sendable {
+    case unsupported(String)
+    case workspaceNotFound
+    case scriptNotFound(String)
+    case pythonNotFound
+    case packFailed(String)
+    case emptyImage
+    case notARecordsImage(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupported(let ext):
+            return "“\(ext.isEmpty ? "no extension" : ext)” is not a firmware image (.elf, .part or .img)"
+        case .workspaceNotFound:
+            return "the DenPod workspace (tools/image/den_fw_pack.py) was not found; choose a packed .part instead"
+        case .scriptNotFound(let path):
+            return "tools/image/den_fw_pack.py was not found at \(path)"
+        case .pythonNotFound:
+            return "/usr/bin/python3 is not installed"
+        case .packFailed(let detail):
+            return "den_fw_pack.py refused the ELF: \(detail)"
+        case .emptyImage:
+            return "the packed image is empty"
+        case .notARecordsImage(let detail):
+            return "the image does not begin with the DENPBOOT record header: \(detail)"
+        }
+    }
+}
+
+/// §7.8's firmware step, as the arithmetic: pack the ELF into §9.6's records,
+/// or verify that a chosen image already is one.
+///
+/// The pack is `tools/image/den_fw_pack.py --elf … --out-part … --part-origin
+/// records --dev`: `records` means sector 0 of the file is the record area, so
+/// the writer seeks to `0x4000` itself, and `--dev` is the development signing
+/// key §10.4 documents as public on purpose. A release flow differs only in the
+/// key, which is the owner's decision and not this window's.
+private enum FirmwarePacker {
+
+    /// §9.6's `DEN_RECORDS_SECTOR`, and the seek the helper writes at.
+    static let seekSectors: UInt64 = 0x4000
+
+    /// The workspace's own build, or an explicit path in the environment.
+    /// Searched relative to the process's directory and to the app bundle, so a
+    /// developer run from the repository and a bundled run both find it.
+    static func defaultImage() -> URL? {
+        let fileManager = FileManager.default
+        let environment = ProcessInfo.processInfo.environment
+        if let path = environment["DENPOD_FIRMWARE_ELF"], !path.isEmpty {
+            let url = URL(fileURLWithPath: path)
+            if fileManager.fileExists(atPath: url.path) { return url }
+        }
+        guard let root = workspaceRoot() else { return nil }
+        let elf = root.appendingPathComponent("build/firmware/firmware.elf")
+        return fileManager.fileExists(atPath: elf.path) ? elf : nil
+    }
+
+    static func workspaceRoot() -> URL? {
+        let fileManager = FileManager.default
+        var starts: [URL] = [
+            URL(fileURLWithPath: fileManager.currentDirectoryPath,
+                isDirectory: true),
+        ]
+        let environment = ProcessInfo.processInfo.environment
+        if let path = environment["DENPOD_WORKSPACE"], !path.isEmpty {
+            starts.insert(URL(fileURLWithPath: path, isDirectory: true), at: 0)
+        }
+        if let resources = Bundle.main.resourceURL { starts.append(resources) }
+        starts.append(Bundle.main.bundleURL.deletingLastPathComponent())
+
+        for start in starts {
+            var url = start
+            for _ in 0..<10 {
+                if fileManager.fileExists(
+                    atPath: url.appendingPathComponent(
+                        "tools/image/den_fw_pack.py").path) {
+                    return url
+                }
+                let parent = url.deletingLastPathComponent()
+                if parent.path == url.path { break }
+                url = parent
+            }
+        }
+        return nil
+    }
+
+    /// Prepare the image off the actor: packing runs `objcopy` and signs, and a
+    /// window that freezes while a subprocess runs is the one thing a connected
+    /// state must not do.
+    static func prepare(_ image: URL) async throws -> FirmwarePackage {
+        try await Task.detached(priority: .userInitiated) {
+            try prepareSynchronously(image)
+        }.value
+    }
+
+    private static func prepareSynchronously(_ image: URL) throws -> FirmwarePackage {
+        switch image.pathExtension.lowercased() {
+        case "elf":
+            return try pack(elf: image)
+        case "part", "img":
+            return try verify(image)
+        default:
+            throw FirmwarePackerError.unsupported(image.pathExtension)
+        }
+    }
+
+    private static func pack(elf: URL) throws -> FirmwarePackage {
+        guard let root = workspaceRoot() else {
+            throw FirmwarePackerError.workspaceNotFound
+        }
+        let script = root.appendingPathComponent("tools/image/den_fw_pack.py")
+        guard FileManager.default.fileExists(atPath: script.path) else {
+            throw FirmwarePackerError.scriptNotFound(script.path)
+        }
+        let python = URL(fileURLWithPath: "/usr/bin/python3")
+        guard FileManager.default.isExecutableFile(atPath: python.path) else {
+            throw FirmwarePackerError.pythonNotFound
+        }
+
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPod-Firmware-\(UUID().uuidString).part")
+
+        let process = Process()
+        process.executableURL = python
+        process.arguments = [
+            script.path,
+            "--elf", elf.path,
+            "--out-part", output.path,
+            "--part-origin", "records",
+            "--dev",
+        ]
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        do {
+            try process.run()
+        } catch {
+            throw FirmwarePackerError.packFailed(error.localizedDescription)
+        }
+        let stdout = String(
+            decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
+            as: UTF8.self)
+        let stderr = String(
+            decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+            as: UTF8.self)
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            let detail = [stderr, stdout]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+                ?? "exit \(process.terminationStatus)"
+            throw FirmwarePackerError.packFailed(detail)
+        }
+
+        let size = try fileSize(output)
+        guard size > 0 else { throw FirmwarePackerError.emptyImage }
+        let magic = try firstBytes(output, count: 8)
+        guard magic == Array("DENPBOOT".utf8) else {
+            throw FirmwarePackerError.notARecordsImage(
+                "the packed file does not start at the record area")
+        }
+        let hash = try ContentHash.of(fileAt: output)
+        return FirmwarePackage(url: output, source: elf, bytes: size,
+                               sha256: hash.hex)
+    }
+
+    private static func verify(_ image: URL) throws -> FirmwarePackage {
+        let size = try fileSize(image)
+        guard size > 0 else { throw FirmwarePackerError.emptyImage }
+        let magic = try firstBytes(image, count: 8)
+        guard magic == Array("DENPBOOT".utf8) else {
+            throw FirmwarePackerError.notARecordsImage(
+                "the file is a partition image or not firmware; pack the ELF "
+                + "or choose the records-origin .part")
+        }
+        let hash = try ContentHash.of(fileAt: image)
+        return FirmwarePackage(url: image, source: image, bytes: size,
+                               sha256: hash.hex)
+    }
+
+    private static func fileSize(_ url: URL) throws -> UInt64 {
+        let values = try url.resourceValues(forKeys: [.fileSizeKey])
+        return UInt64(values.fileSize ?? 0)
+    }
+
+    private static func firstBytes(_ url: URL, count: Int) throws -> [UInt8] {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: count) ?? Data()
+        return Array(data)
+    }
+}
+
+/// The whole disks the firmware write may target.
+///
+/// Only `/dev/disk<digits>` whole disks are considered, `disk0` is never in the
+/// list, and `diskutil info -plist` must answer that the disk is not internal
+/// (or is removable/ejectable). A disk whose facts cannot be read is left out:
+/// the safe answer to "may I write this?" when nothing is known is no.
+private enum FirmwareDisks {
+
+    struct Candidate: Identifiable, Equatable, Sendable {
+        let bsdDisk: String
+        let name: String
+        let bytes: UInt64
+
+        var id: String { bsdDisk }
+
+        var sizeText: String {
+            ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes),
+                                      countStyle: .file)
+        }
+    }
+
+    static func isSystemDisk(_ disk: String) -> Bool {
+        guard disk.hasPrefix("disk") else { return false }
+        let digits = disk.dropFirst(4)
+        guard !digits.isEmpty,
+              digits.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+        return digits.drop(while: { $0 == "0" }).isEmpty
+    }
+
+    static func externalWholeDisks() -> [Candidate] {
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: "/dev") else { return [] }
+
+        let disks = Set(names.filter { name in
+            guard name.hasPrefix("disk") else { return false }
+            let digits = name.dropFirst(4)
+            return !digits.isEmpty
+                && digits.allSatisfy { $0 >= "0" && $0 <= "9" }
+        })
+
+        var candidates: [Candidate] = []
+        for disk in disks.sorted(by: { number(of: $0) < number(of: $1) }) {
+            guard !isSystemDisk(disk) else { continue }
+            guard let info = diskInfo(disk) else { continue }
+
+            let internalDisk = (info["Internal"] as? NSNumber)?.boolValue ?? true
+            let removable = (info["RemovableMedia"] as? NSNumber)?.boolValue ?? false
+            let ejectable = (info["Ejectable"] as? NSNumber)?.boolValue ?? false
+            guard !internalDisk || removable || ejectable else { continue }
+
+            let name = info["MediaName"] as? String
+                ?? info["VolumeName"] as? String
+                ?? disk
+            let size = (info["Size"] as? NSNumber)?.uint64Value ?? 0
+            candidates.append(Candidate(bsdDisk: disk, name: name, bytes: size))
+        }
+        return candidates
+    }
+
+    private static func number(of disk: String) -> Int {
+        Int(disk.dropFirst(4)) ?? Int.max
+    }
+
+    private static func diskInfo(_ disk: String) -> [String: Any]? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        process.arguments = ["info", "-plist", disk]
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = Pipe()
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+
+        return (try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil)) as? [String: Any]
+    }
+}
+
+/// The one-click path for a device whose boot partition the cable cannot reach.
+/// The sheet names the disk it will write, refuses to confirm without one, and
+/// never offers `disk0`.
+private struct FirmwareDiskPickerSheet: View {
+    let onWrite: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var candidates: [FirmwareDisks.Candidate] = []
+    @State private var selected: String?
+    @State private var hasScanned = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Firmware")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                Text("Write to SD Card / Disk")
+                    .font(DenPodTheme.displayFont)
+                    .foregroundStyle(DenPodTheme.ink)
+            }
+            .padding(.bottom, 8)
+            .denPodBlockHairline()
+
+            Text("This writes the packed boot-partition image to the raw device at sector 0x4000. It overwrites the firmware record area and cannot be undone. The macOS startup disk is never offered.")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if candidates.isEmpty {
+                Text(hasScanned
+                     ? "No external disk is attached. Insert the iFlash card (or the SD card reader) and press Refresh."
+                     : "Looking for external disks…")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(candidates) { candidate in
+                        Button {
+                            selected = candidate.bsdDisk
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("/dev/\(candidate.bsdDisk)")
+                                        .font(DenPodTheme.nameFont)
+                                        .foregroundStyle(DenPodTheme.ink)
+                                    Text(candidate.name)
+                                        .font(DenPodTheme.metaFont)
+                                        .foregroundStyle(DenPodTheme.muted)
+                                }
+                                Spacer(minLength: 12)
+                                Text(candidate.sizeText)
+                                    .font(DenPodTheme.metaFont)
+                                    .foregroundStyle(DenPodTheme.muted)
+                            }
+                            .padding(.vertical, 8)
+                            .padding(.leading, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .denPodSelectionMark(isSelected: selected == candidate.bsdDisk,
+                                             accent: DenPodTheme.ink)
+                    }
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button("Refresh") {
+                    Task { await scan() }
+                }
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Write Firmware") {
+                    guard let selected else { return }
+                    onWrite(selected)
+                }
+                .disabled(selected == nil)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(28)
+        .frame(width: 560, alignment: .leading)
+        .background(DenPodTheme.ground)
+        .task { await scan() }
+    }
+
+    private func scan() async {
+        candidates = await Task.detached(priority: .userInitiated) {
+            FirmwareDisks.externalWholeDisks()
+        }.value
+        if let selected,
+           !candidates.contains(where: { $0.bsdDisk == selected }) {
+            self.selected = nil
+        }
+        hasScanned = true
+    }
 }
