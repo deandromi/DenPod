@@ -126,6 +126,7 @@ FW_LIBRARY_SRC := shared/formats/hfsplus/den_hfs_volume.c \
 FW_AUDIO_SRC := shared/services/audio/den_audio_fixed.c \
                 shared/services/audio/den_audio_ring.c \
                 shared/services/audio/den_audio_eq.c \
+                shared/services/audio/den_audio_rg.c \
                 shared/formats/decoders/den_pcm.c \
                 shared/formats/decoders/den_flac.c \
                 shared/formats/decoders/den_alac.c \
@@ -170,7 +171,8 @@ FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_prefs.c \
                 $(FW_TESTS)/test_battery.c \
                 $(FW_TESTS)/test_settings.c \
                 $(FW_TESTS)/test_spoken.c \
-                $(FW_TESTS)/test_promote.c
+                $(FW_TESTS)/test_promote.c \
+                $(FW_TESTS)/test_player_interactions.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
 # The clock case runs in its own binary. It links den_timer.c and the timer's

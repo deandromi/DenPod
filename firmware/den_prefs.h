@@ -48,6 +48,8 @@
  * so a later setting is a new key and never a new format. */
 #define DEN_PREFS_TYPE_SETTING 1u
 #define DEN_PREFS_TYPE_RESUME 2u
+#define DEN_PREFS_TYPE_QUEUE 3u
+#define DEN_PREFS_TYPE_FAILURE 4u
 
 #define DEN_PREFS_KEY_ACCENT 1u
 #define DEN_PREFS_KEY_BACKLIGHT 2u
@@ -56,10 +58,70 @@
 #define DEN_PREFS_KEY_VOLUME_LIMIT 5u
 #define DEN_PREFS_KEY_EQ_PRESET 6u
 #define DEN_PREFS_KEY_VOLUME 7u
+#define DEN_PREFS_KEY_ALBUM_VIEW 8u
+#define DEN_PREFS_KEY_SHOW_FORMAT 9u
+#define DEN_PREFS_KEY_REPLAYGAIN 10u
+#define DEN_PREFS_KEY_EQ_CUSTOM 11u
+#define DEN_PREFS_KEY_SETTINGS_TS 12u
+
+#define DEN_PREFS_KEY_QUEUE_STATE 1u
+#define DEN_PREFS_KEY_FAILURE_LAST 1u
+
+#define DEN_PREFS_QUEUE_MAX_TRACKS 120u
+#define DEN_PREFS_QUEUE_HEADER_BYTES 8u
+#define DEN_PREFS_EQ_CUSTOM_BYTES 6u
+#define DEN_PREFS_FAILURE_BYTES 16u
+
+#define DEN_PREFS_FAIL_SRC_BOOTLOADER 1u
+#define DEN_PREFS_FAIL_SRC_FIRMWARE 2u
+
+#define DEN_PREFS_SETTINGS_BIN_BYTES 64u
+#define DEN_PREFS_SETTINGS_BIN_MAGIC 0x54534E44u /* "DNST" LE */
+#define DEN_PREFS_SETTINGS_BIN_VERSION 1u
+#define DEN_PREFS_SETTINGS_FLAG_EQ_CUSTOM 0x0001u
 
 /* The resume payload: the hash's high word and the position, so the identity is
  * 64 bits even though the frame's key is 32. */
 #define DEN_PREFS_RESUME_BYTES 12u
+
+typedef struct den_prefs_eq_custom
+{
+    uint8_t active;
+    int8_t bands[5];
+} den_prefs_eq_custom;
+
+typedef struct den_prefs_queue_record
+{
+    uint16_t count;
+    uint16_t cursor;
+    uint32_t elapsed_ms;
+    uint64_t hashes[DEN_PREFS_QUEUE_MAX_TRACKS];
+} den_prefs_queue_record;
+
+typedef struct den_prefs_failure_record
+{
+    uint16_t source;
+    uint16_t code;
+    uint32_t detail;
+    uint64_t context;
+} den_prefs_failure_record;
+
+typedef struct den_prefs_settings_bin
+{
+    uint8_t accent;
+    uint8_t backlight_index;
+    uint8_t shuffle;
+    uint8_t repeat;
+    uint8_t volume_limit;
+    uint8_t eq_preset;
+    uint8_t volume_255;
+    uint8_t album_view_list;
+    uint8_t show_format;
+    uint8_t replaygain_mode;
+    uint8_t eq_custom_active;
+    int8_t eq_custom_db[5];
+    uint64_t updated_unix_s;
+} den_prefs_settings_bin;
 
 /* One live setting per slot, and a resume record per spoken track. Sixty-four
  * slots is room for the seven settings, the handful of open books a person is
@@ -158,5 +220,33 @@ den_err den_prefs_load_resume(den_prefs *prefs, uint64_t content_hash,
  * settings. */
 den_err den_prefs_save_resume(den_prefs *prefs, uint64_t content_hash,
                               uint32_t elapsed_ms);
+
+den_err den_prefs_load_album_view(den_prefs *prefs, uint8_t *is_list);
+den_err den_prefs_save_album_view(den_prefs *prefs, uint8_t is_list);
+
+den_err den_prefs_load_show_format(den_prefs *prefs, uint8_t *enabled);
+den_err den_prefs_save_show_format(den_prefs *prefs, uint8_t enabled);
+
+den_err den_prefs_load_replaygain(den_prefs *prefs, uint8_t *mode);
+den_err den_prefs_save_replaygain(den_prefs *prefs, uint8_t mode);
+
+den_err den_prefs_load_eq_custom(den_prefs *prefs, den_prefs_eq_custom *out);
+den_err den_prefs_save_eq_custom(den_prefs *prefs,
+                                 const den_prefs_eq_custom *eq);
+
+den_err den_prefs_load_settings_ts(den_prefs *prefs, uint64_t *ts);
+den_err den_prefs_save_settings_ts(den_prefs *prefs, uint64_t ts);
+
+den_err den_prefs_load_queue(den_prefs *prefs, den_prefs_queue_record *out);
+den_err den_prefs_save_queue(den_prefs *prefs,
+                             const den_prefs_queue_record *q);
+
+den_err den_prefs_log_failure(den_prefs *prefs, uint16_t source, uint16_t code,
+                              uint32_t detail, uint64_t context);
+den_err den_prefs_load_last_failure(den_prefs *prefs,
+                                    den_prefs_failure_record *out);
+
+den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
+                                      den_prefs_settings_bin *out);
 
 #endif /* DEN_PREFS_H_INCLUDED */

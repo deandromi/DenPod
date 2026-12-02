@@ -101,6 +101,12 @@
  * keyboards' long-press, and short enough that a person who means it is not
  * kept waiting. A device is what confirms it (§14.7). */
 #define DEN_APP_MENU_HOLD_US 750000u
+#define DEN_APP_PLAY_HOLD_US 750000u
+#define DEN_APP_CENTER_QUEUE_HOLD_US 750000u
+#define DEN_APP_SCRUB_HOLD_US 500000u
+#define DEN_APP_SCRUB_REPEAT_US 250000u
+#define DEN_APP_SAFE_MODE_HOLD_US 3000000u
+#define DEN_APP_SAFE_MODE_SECONDS 10u
 
 typedef struct den_app den_app;
 
@@ -206,6 +212,28 @@ struct den_app
     uint8_t              volume_limit_saved; /* §4.7 row 6, 0 or 1 */
     uint8_t              eq_preset_saved;    /* §4.4's preset index */
     uint8_t              volume_saved;       /* §4.4's knob, 0..255 */
+    uint8_t              album_view_saved;
+    uint8_t              show_format_saved;
+    uint8_t              replaygain_saved;
+    int8_t               eq_custom_saved[5];
+    uint8_t              eq_custom_active_saved;
+    uint64_t             settings_ts_saved;
+    den_time_t           play_down_at;
+    den_time_t           centre_down_at;
+    den_time_t           prev_down_at;
+    den_time_t           next_down_at;
+    den_time_t           scrub_last_at;
+    den_time_t           safe_mode_tick_at;
+    uint8_t              play_down;
+    uint8_t              play_hold_fired;
+    uint8_t              centre_down;
+    uint8_t              centre_hold_fired;
+    uint8_t              prev_down;
+    uint8_t              prev_scrub_active;
+    uint8_t              next_down;
+    uint8_t              next_scrub_active;
+    uint8_t              safe_mode_counting;
+    uint8_t              ladder_active;
     /* §3.6's charging screen. The text is the program's because the screen
      * borrows it, and the cached level is what tells "changed" from "same
      * reading" without a second copy of the PMU's answer. */
@@ -306,5 +334,9 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
  * without a drive. Errors: DEN_ERR_ARGUMENT for a NULL app, DEN_ERR_STATE when
  * the text the program would write does not fit DEN_UI_ROUTER_ABOUT_MAX. */
 den_err den_app_update_about(den_app *app);
+
+/* Decode and import Companion /.denpod/settings.bin when its timestamp is new. */
+den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
+                                    size_t length);
 
 #endif /* DEN_APP_H_INCLUDED */

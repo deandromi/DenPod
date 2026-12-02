@@ -1681,6 +1681,15 @@ void den_library_bridge_init(den_library_bridge *bridge, den_app *app)
     bridge->cover112_hash = 0u;
     bridge->cover112_valid = 0u;
     bridge->cover112_used = 0u;
+    bridge->lyric_count = 0u;
+    bridge->lrc_read = NULL;
+    bridge->lrc_context = NULL;
+    bridge->settings_read = NULL;
+    bridge->settings_context = NULL;
+    bridge->error_code[0] = '\0';
+    bridge->error_title[0] = '\0';
+    bridge->error_detail[0] = '\0';
+    bridge->degraded = 0u;
     for (i = 0u; i < DEN_LIBRARY_COVERS_MAX; ++i)
     {
         bridge->cover68_hash[i] = 0u;
@@ -1737,28 +1746,73 @@ den_err den_library_bridge_open_hfs(den_library_bridge *bridge,
     if ((bridge == NULL) || (storage == NULL))
         return DEN_ERR_ARGUMENT;
     bridge->has_filesystem = 0u;
+    bridge->degraded = 0u;
+    bridge->error_code[0] = '\0';
+    bridge->error_title[0] = '\0';
+    bridge->error_detail[0] = '\0';
+
     if (!den_storage_music_window(storage, &base, &length))
+    {
+        lb_copy(bridge->error_code, sizeof bridge->error_code, "E-07");
+        lb_copy(bridge->error_title, sizeof bridge->error_title,
+                "Music partition missing");
+        lb_copy(bridge->error_detail, sizeof bridge->error_detail,
+                "Code E-07 - No music volume found");
+        bridge->degraded = 1u;
         return DEN_ERR_STATE;
+    }
     if (den_disk_init(&bridge->disk, &storage->ata, &storage->ident, base,
                       length, NULL, NULL) != 0)
+    {
+        lb_copy(bridge->error_code, sizeof bridge->error_code, "E-04");
+        lb_copy(bridge->error_title, sizeof bridge->error_title,
+                "Disk read timeout");
+        lb_copy(bridge->error_detail, sizeof bridge->error_detail,
+                "Code E-04 - ATA storage init refused");
+        bridge->degraded = 1u;
         return DEN_ERR_STATE;
+    }
     if (den_hfs_filesystem_mount(&bridge->filesystem, den_disk_read,
                                  &bridge->disk, 0u, length,
                                  bridge->hfs_scratch,
                                  sizeof bridge->hfs_scratch)
         != DEN_HFS_OK)
+    {
+        lb_copy(bridge->error_code, sizeof bridge->error_code, "E-08");
+        lb_copy(bridge->error_title, sizeof bridge->error_title,
+                "Volume unreadable");
+        lb_copy(bridge->error_detail, sizeof bridge->error_detail,
+                "Code E-08 - HFS+ mount failed");
+        bridge->degraded = 1u;
         return DEN_ERR_STATE;
+    }
     if (den_hfs_filesystem_open_file(&bridge->filesystem, "/denpod-index",
                                      &bridge->index_file)
         != DEN_HFS_OK)
+    {
+        lb_copy(bridge->error_code, sizeof bridge->error_code, "E-09");
+        lb_copy(bridge->error_title, sizeof bridge->error_title,
+                "Index unavailable");
+        lb_copy(bridge->error_detail, sizeof bridge->error_detail,
+                "Code E-09 - /denpod-index missing");
+        bridge->degraded = 1u;
         return DEN_ERR_STATE;
+    }
 
     bridge->has_filesystem = 1u;
     err = den_library_bridge_open_index(bridge, den_hfs_index_read,
                                         &bridge->index_file,
                                         bridge->index_file.size);
     if (err != DEN_OK)
+    {
+        lb_copy(bridge->error_code, sizeof bridge->error_code, "E-09");
+        lb_copy(bridge->error_title, sizeof bridge->error_title,
+                "Index damaged");
+        lb_copy(bridge->error_detail, sizeof bridge->error_detail,
+                "Code E-09 - /denpod-index unreadable");
+        bridge->degraded = 1u;
         return err;
+    }
 
     /* §9.10's covers and the playlist directory are both beside the music, on
      * the same mounted volume; a directory that is absent is an empty screen. */
@@ -2084,6 +2138,15 @@ void den_library_bridge_close(den_library_bridge *bridge)
     bridge->cover112_hash = 0u;
     bridge->cover112_valid = 0u;
     bridge->cover112_used = 0u;
+    bridge->lyric_count = 0u;
+    bridge->lrc_read = NULL;
+    bridge->lrc_context = NULL;
+    bridge->settings_read = NULL;
+    bridge->settings_context = NULL;
+    bridge->error_code[0] = '\0';
+    bridge->error_title[0] = '\0';
+    bridge->error_detail[0] = '\0';
+    bridge->degraded = 0u;
     for (i = 0u; i < DEN_LIBRARY_COVERS_MAX; ++i)
     {
         bridge->cover68_hash[i] = 0u;
@@ -2094,4 +2157,408 @@ void den_library_bridge_close(den_library_bridge *bridge)
     {
         den_library_bridge_init(bridge, bridge->app);
     }
+}
+
+den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
+                                                uint64_t content_hash)
+{
+    uint32_t i;
+
+    if ((bridge == NULL) || (bridge->open == 0u) || (content_hash == 0u))
+        return DEN_MODEL_TRACK_NONE;
+    for (i = 0u; i < bridge->index.header.records; ++i)
+    {
+        struct den_index_record rec;
+        den_model_track trk = DEN_MODEL_TRACK_NONE;
+
+        if (den_index_record(&bridge->index, &bridge->cache, i, &rec)
+            != DEN_INDEX_OK)
+        {
+            break;
+        }
+        if (rec.content_hash == content_hash)
+        {
+            if (den_model_library_reference(&bridge->library, i, &trk)
+                == DEN_MODEL_LIBRARY_OK)
+            {
+                return trk;
+            }
+        }
+    }
+    return DEN_MODEL_TRACK_NONE;
+}
+
+int den_library_bridge_seek_anchor(den_library_bridge *bridge,
+                                   den_model_track track, unsigned int anchor,
+                                   uint64_t *out_offset)
+{
+    uint32_t rec_num = 0u;
+
+    if ((bridge == NULL) || (bridge->open == 0u) || (out_offset == NULL))
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_model_library_number(&bridge->library, track, &rec_num)
+        != DEN_MODEL_LIBRARY_OK)
+    {
+        return DEN_INDEX_ERR_NO_RECORD;
+    }
+    return den_index_seek_anchor(&bridge->index, &bridge->cache, rec_num,
+                                 anchor, out_offset);
+}
+
+static uint8_t lb_ladder_char(const char *label)
+{
+    char c;
+
+    if ((label == NULL) || (label[0] == '\0'))
+        return 0u;
+    c = label[0];
+    if ((c >= 'a') && (c <= 'z'))
+        c = (char)(c - ('a' - 'A'));
+    if ((c >= 'A') && (c <= 'Z'))
+        return (uint8_t)c;
+    return (uint8_t)'#';
+}
+
+uint8_t den_library_bridge_active_ladder_letter(
+    const den_library_bridge *bridge)
+{
+    den_ui_screen active;
+
+    if ((bridge == NULL) || (bridge->app == NULL))
+        return 0u;
+    active = bridge->app->ui_router.active;
+    switch (active)
+    {
+    case DEN_UI_SCREEN_ALBUMS:
+        if (bridge->app->albums.selected < bridge->app->albums.count)
+            return lb_ladder_char(
+                bridge->app->albums.items[bridge->app->albums.selected].title);
+        break;
+    case DEN_UI_SCREEN_ARTISTS:
+        if (bridge->app->artists.selected < bridge->app->artists.count)
+            return lb_ladder_char(
+                bridge->app->artists.items[bridge->app->artists.selected].name);
+        break;
+    case DEN_UI_SCREEN_PLAYLISTS:
+        if (bridge->app->playlists.selected < bridge->app->playlists.count)
+            return lb_ladder_char(
+                bridge->app->playlists.items[bridge->app->playlists.selected]
+                    .title);
+        break;
+    case DEN_UI_SCREEN_PODCASTS:
+        if (bridge->app->podcasts.selected < bridge->app->podcasts.count)
+            return lb_ladder_char(
+                bridge->app->podcasts.items[bridge->app->podcasts.selected]
+                    .title);
+        break;
+    case DEN_UI_SCREEN_AUDIOBOOKS:
+        if (bridge->app->audiobooks.selected < bridge->app->audiobooks.count)
+            return lb_ladder_char(
+                bridge->app->audiobooks.items[bridge->app->audiobooks.selected]
+                    .title);
+        break;
+    case DEN_UI_SCREEN_RECENT:
+        if (bridge->app->recent.selected < bridge->app->recent.count)
+            return lb_ladder_char(
+                bridge->app->recent.items[bridge->app->recent.selected].title);
+        break;
+    default:
+        break;
+    }
+    return 0u;
+}
+
+void den_library_bridge_set_lrc_reader(den_library_bridge *bridge,
+                                       den_library_lrc_read_fn fn,
+                                       void *context)
+{
+    if (bridge == NULL)
+        return;
+    bridge->lrc_read = fn;
+    bridge->lrc_context = context;
+}
+
+static int lb_parse_u32_digits(const char *s, size_t max_len, size_t *pos,
+                               uint32_t *out, uint32_t *digits)
+{
+    uint32_t v = 0u;
+    uint32_t n = 0u;
+
+    while ((*pos < max_len) && (s[*pos] >= '0') && (s[*pos] <= '9'))
+    {
+        if (n < 6u)
+        {
+            v = (v * 10u) + (uint32_t)(s[*pos] - '0');
+        }
+        n++;
+        (*pos)++;
+    }
+    if (n == 0u)
+        return 0;
+    *out = v;
+    *digits = n;
+    return 1;
+}
+
+static int lb_parse_lrc_tag(const char *s, size_t len, size_t *pos,
+                            uint32_t *out_ms)
+{
+    size_t p = *pos;
+    uint32_t mins = 0u;
+    uint32_t secs = 0u;
+    uint32_t frac = 0u;
+    uint32_t nd = 0u;
+    uint32_t frac_ms = 0u;
+
+    if ((p >= len) || (s[p] != '['))
+        return 0;
+    p++;
+    if (!lb_parse_u32_digits(s, len, &p, &mins, &nd))
+        return 0;
+    if ((p >= len) || (s[p] != ':'))
+        return 0;
+    p++;
+    if (!lb_parse_u32_digits(s, len, &p, &secs, &nd))
+        return 0;
+    if ((p < len) && ((s[p] == '.') || (s[p] == ':')))
+    {
+        p++;
+        if (!lb_parse_u32_digits(s, len, &p, &frac, &nd))
+            return 0;
+        if (nd == 1u)
+            frac_ms = frac * 100u;
+        else if (nd == 2u)
+            frac_ms = frac * 10u;
+        else
+            frac_ms = (nd == 3u) ? frac : 0u;
+    }
+    if ((p >= len) || (s[p] != ']'))
+        return 0;
+    p++;
+    *pos = p;
+    *out_ms = ((mins * 60u) + secs) * 1000u + frac_ms;
+    return 1;
+}
+
+static void lb_insert_lyric(den_library_bridge *b, uint32_t ms,
+                            const char *text, size_t tlen)
+{
+    uint32_t pos;
+    uint32_t i;
+
+    if (b->lyric_count >= DEN_LIBRARY_LYRIC_LINES_MAX)
+        return;
+    pos = b->lyric_count;
+    while ((pos > 0u) && (b->lyric_times_ms[pos - 1u] > ms))
+    {
+        pos--;
+    }
+    for (i = b->lyric_count; i > pos; --i)
+    {
+        b->lyric_times_ms[i] = b->lyric_times_ms[i - 1u];
+        lb_copy(b->lyric_lines[i], DEN_LIBRARY_LYRIC_LINE_BYTES,
+                b->lyric_lines[i - 1u]);
+    }
+    b->lyric_times_ms[pos] = ms;
+    {
+        size_t n = (tlen < (size_t)(DEN_LIBRARY_LYRIC_LINE_BYTES - 1u))
+                       ? tlen
+                       : (size_t)(DEN_LIBRARY_LYRIC_LINE_BYTES - 1u);
+        size_t k;
+
+        for (k = 0u; k < n; ++k)
+            b->lyric_lines[pos][k] = text[k];
+        b->lyric_lines[pos][n] = '\0';
+    }
+    b->lyric_count++;
+}
+
+int den_library_bridge_parse_lrc(den_library_bridge *bridge, const char *data,
+                                 size_t length)
+{
+    size_t pos = 0u;
+    uint32_t i;
+
+    if (bridge == NULL)
+        return DEN_ERR_ARGUMENT;
+    bridge->lyric_count = 0u;
+    if ((data == NULL) || (length == 0u))
+        return DEN_OK;
+
+    if ((length >= 3u) && ((uint8_t)data[0] == 0xEFu)
+        && ((uint8_t)data[1] == 0xBBu) && ((uint8_t)data[2] == 0xBFu))
+    {
+        pos = 3u;
+    }
+
+    while (pos < length)
+    {
+        size_t line_end = pos;
+        uint32_t tag_ms[4];
+        uint32_t tag_count = 0u;
+        size_t scan_p = pos;
+
+        while ((line_end < length) && (data[line_end] != '\n')
+               && (data[line_end] != '\r'))
+        {
+            line_end++;
+        }
+
+        while ((tag_count < 4u)
+               && lb_parse_lrc_tag(data, line_end, &scan_p,
+                                   &tag_ms[tag_count]))
+        {
+            tag_count++;
+        }
+
+        if (tag_count > 0u)
+        {
+            size_t tstart = scan_p;
+            size_t tend = line_end;
+            uint32_t t;
+
+            while ((tstart < tend)
+                   && ((data[tstart] == ' ') || (data[tstart] == '\t')))
+                tstart++;
+            while ((tend > tstart)
+                   && ((data[tend - 1u] == ' ') || (data[tend - 1u] == '\t')))
+                tend--;
+            if (tend > tstart)
+            {
+                for (t = 0u; t < tag_count; ++t)
+                {
+                    lb_insert_lyric(bridge, tag_ms[t], &data[tstart],
+                                    tend - tstart);
+                }
+            }
+        }
+
+        pos = line_end;
+        while ((pos < length)
+               && ((data[pos] == '\r') || (data[pos] == '\n')))
+        {
+            pos++;
+        }
+    }
+
+    for (i = 0u; i < bridge->lyric_count; ++i)
+    {
+        bridge->lyric_ptrs[i] = bridge->lyric_lines[i];
+    }
+    return DEN_OK;
+}
+
+int den_library_bridge_load_lrc(den_library_bridge *bridge,
+                                den_model_track track)
+{
+    char path[512];
+    char lrc_path[512];
+    uint32_t last_dot = 0u;
+    uint32_t last_slash = 0u;
+    uint32_t i = 0u;
+    size_t got = 0u;
+
+    if (bridge == NULL)
+        return DEN_ERR_ARGUMENT;
+    bridge->lyric_count = 0u;
+    if ((bridge->open == 0u) || (track == DEN_MODEL_TRACK_NONE))
+        return -1;
+    if (den_model_library_path(&bridge->library, track, path, sizeof path)
+        != DEN_MODEL_LIBRARY_OK)
+        return -1;
+
+    while ((path[i] != '\0') && (i + 5u < sizeof lrc_path))
+    {
+        lrc_path[i] = path[i];
+        if (path[i] == '/')
+            last_slash = i + 1u;
+        if (path[i] == '.')
+            last_dot = i;
+        ++i;
+    }
+    if ((last_dot > last_slash) && (last_dot + 5u <= sizeof lrc_path))
+        i = last_dot;
+    if (i + 5u > sizeof lrc_path)
+        return -1;
+    lrc_path[i] = '.';
+    lrc_path[i + 1u] = 'l';
+    lrc_path[i + 2u] = 'r';
+    lrc_path[i + 3u] = 'c';
+    lrc_path[i + 4u] = '\0';
+
+    if (bridge->lrc_read != NULL)
+    {
+        if (bridge->lrc_read(bridge->lrc_context, lrc_path, bridge->lrc_scratch,
+                             sizeof bridge->lrc_scratch, &got)
+            != 0)
+        {
+            return -1;
+        }
+    }
+    else if (bridge->has_filesystem != 0u)
+    {
+        if (den_hfs_filesystem_open_file(&bridge->filesystem, lrc_path,
+                                         &bridge->aux_file)
+            != DEN_HFS_OK)
+        {
+            return -1;
+        }
+        {
+            size_t want =
+                (bridge->aux_file.size < (uint64_t)sizeof bridge->lrc_scratch)
+                    ? (size_t)bridge->aux_file.size
+                    : sizeof bridge->lrc_scratch;
+            if (den_hfs_file_read(&bridge->aux_file, 0u, bridge->lrc_scratch,
+                                  want, &got)
+                != DEN_HFS_OK)
+            {
+                return -1;
+            }
+        }
+    }
+    else
+    {
+        return -1;
+    }
+    return den_library_bridge_parse_lrc(bridge, bridge->lrc_scratch, got);
+}
+
+void den_library_bridge_set_settings_reader(den_library_bridge *bridge,
+                                            den_library_settings_read_fn fn,
+                                            void *context)
+{
+    if (bridge == NULL)
+        return;
+    bridge->settings_read = fn;
+    bridge->settings_context = context;
+}
+
+int den_library_bridge_read_settings_bin(den_library_bridge *bridge,
+                                         uint8_t out[64], size_t *out_len)
+{
+    size_t got = 0u;
+
+    if ((bridge == NULL) || (out == NULL) || (out_len == NULL))
+        return -1;
+    *out_len = 0u;
+    if (bridge->settings_read != NULL)
+    {
+        if (bridge->settings_read(bridge->settings_context, out, 64u, &got)
+            != 0)
+            return -1;
+        *out_len = got;
+        return 0;
+    }
+    if (bridge->has_filesystem == 0u)
+        return -1;
+    if (den_hfs_filesystem_open_file(&bridge->filesystem, "/.denpod/settings.bin",
+                                     &bridge->aux_file)
+        != DEN_HFS_OK)
+        return -1;
+    if (bridge->aux_file.size != 64u)
+        return -1;
+    if (den_hfs_file_read(&bridge->aux_file, 0u, out, 64u, &got) != DEN_HFS_OK)
+        return -1;
+    *out_len = got;
+    return 0;
 }

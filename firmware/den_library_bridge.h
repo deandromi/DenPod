@@ -100,6 +100,16 @@
 #define DEN_LIBRARY_ALBUM_TRACK_META_BYTES 32u
 #define DEN_LIBRARY_META_BYTES 48u
 
+#define DEN_LIBRARY_LYRIC_LINES_MAX 32u
+#define DEN_LIBRARY_LYRIC_LINE_BYTES 64u
+#define DEN_LIBRARY_LRC_SCRATCH_BYTES 2048u
+
+typedef int (*den_library_lrc_read_fn)(void *context, const char *path,
+                                       void *buffer, size_t capacity,
+                                       size_t *out_size);
+typedef int (*den_library_settings_read_fn)(void *context, uint8_t *buffer,
+                                            size_t capacity, size_t *out_size);
+
 /* den_hfs_read_fn's shape, which is also what a bound audio file answers. */
 typedef int (*den_library_read_fn)(void *context, uint64_t offset, void *buffer,
                                    size_t length);
@@ -157,6 +167,7 @@ typedef struct den_library_bridge
     struct den_hfs_filesystem filesystem;
     struct den_hfs_file index_file;
     struct den_hfs_file track_file;
+    struct den_hfs_file aux_file;
     struct den_disk disk;
 
     /* Layer 5: the browse questions, borrowed from the two objects above. */
@@ -286,6 +297,21 @@ typedef struct den_library_bridge
     /* The playlist file's scratch: §9.10's m3u is read once into this and never
      * grows (§12.10). */
     char playlist_scratch[DEN_LIBRARY_PLAYLIST_BYTES];
+    char lrc_scratch[DEN_LIBRARY_LRC_SCRATCH_BYTES];
+
+    uint32_t lyric_times_ms[DEN_LIBRARY_LYRIC_LINES_MAX];
+    char lyric_lines[DEN_LIBRARY_LYRIC_LINES_MAX][DEN_LIBRARY_LYRIC_LINE_BYTES];
+    const char *lyric_ptrs[DEN_LIBRARY_LYRIC_LINES_MAX];
+    uint32_t lyric_count;
+    den_library_lrc_read_fn lrc_read;
+    void *lrc_context;
+    den_library_settings_read_fn settings_read;
+    void *settings_context;
+
+    char error_code[12];
+    char error_title[48];
+    char error_detail[64];
+    uint8_t degraded;
 
     uint32_t album_count;
     uint32_t artist_count;
@@ -431,5 +457,35 @@ den_err den_library_bridge_add_playlist_m3u(den_library_bridge *bridge,
  * is a screen with less to scroll, not a refused list. */
 den_err den_library_bridge_add_spoken(den_library_bridge *bridge,
                                       const den_library_spoken_source *source);
+
+/* Lookup track reference by 64-bit content hash, or DEN_MODEL_TRACK_NONE. */
+den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
+                                                uint64_t content_hash);
+
+/* Look up sparse seek anchor 0..11 via den_index_seek_anchor. */
+int den_library_bridge_seek_anchor(den_library_bridge *bridge,
+                                   den_model_track track, unsigned int anchor,
+                                   uint64_t *out_offset);
+
+/* Compute §6.5 Dynamic Letter Ladder glyph ('A'..'Z' or '#', 0 when empty)
+ * from the active browse screen's currently highlighted item. */
+uint8_t den_library_bridge_active_ladder_letter(
+    const den_library_bridge *bridge);
+
+/* Sidecar .lrc lyrics reader and parser. */
+void den_library_bridge_set_lrc_reader(den_library_bridge *bridge,
+                                       den_library_lrc_read_fn fn,
+                                       void *context);
+int den_library_bridge_parse_lrc(den_library_bridge *bridge, const char *data,
+                                 size_t length);
+int den_library_bridge_load_lrc(den_library_bridge *bridge,
+                                den_model_track track);
+
+/* Reader for /.denpod/settings.bin (Companion -> device settings sync). */
+void den_library_bridge_set_settings_reader(den_library_bridge *bridge,
+                                            den_library_settings_read_fn fn,
+                                            void *context);
+int den_library_bridge_read_settings_bin(den_library_bridge *bridge,
+                                         uint8_t out[64], size_t *out_len);
 
 #endif /* DEN_LIBRARY_BRIDGE_H_INCLUDED */

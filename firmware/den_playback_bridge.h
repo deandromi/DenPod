@@ -42,6 +42,7 @@
 #include "den_alac.h"
 #include "den_app.h"
 #include "den_audio_eq.h"
+#include "den_audio_rg.h"
 #include "den_audio_ring.h"
 #include "den_codec.h"
 #include "den_err.h"
@@ -73,9 +74,16 @@
  * the artist that follows it. */
 #define DEN_PLAYBACK_TEXT_BYTES 64u
 #define DEN_PLAYBACK_TIME_BYTES 12u
+#define DEN_PLAYBACK_HISTORY_MAX 32u
 
 typedef int (*den_playback_read_fn)(void *context, uint64_t offset,
                                     void *buffer, size_t length);
+
+typedef int (*den_playback_track_source_fn)(void *context,
+                                            den_model_track track,
+                                            den_playback_read_fn *out_read,
+                                            void **out_ctx,
+                                            uint64_t *out_length);
 
 struct den_library_bridge;
 
@@ -153,6 +161,38 @@ typedef struct den_playback_bridge
     char now_track_of[DEN_PLAYBACK_TIME_BYTES];
     char now_format[DEN_PLAYBACK_TEXT_BYTES];
 
+    den_playback_track_source_fn track_source;
+    void *track_source_context;
+
+    den_audio_rg track_rg;
+    uint8_t rg_mode_seen;
+    uint8_t rg_scanned;
+
+    den_model_track orig_slots[DEN_PLAYBACK_QUEUE_ROWS];
+    uint16_t orig_count;
+    uint8_t shuffle_seen;
+    uint32_t rng_state;
+
+    den_model_track history[DEN_PLAYBACK_HISTORY_MAX];
+    uint32_t history_numbers[DEN_PLAYBACK_HISTORY_MAX];
+    uint32_t history_count;
+
+    uint32_t current_album_id;
+    uint32_t consecutive_bad_tracks;
+    uint32_t pending_seek_ms;
+    uint8_t gapless_tail_chunks;
+    uint8_t gapless_pending;
+    uint8_t lyric_user_scrolled;
+    uint8_t eq_custom_seen;
+    uint8_t album_sleep_expired;
+    uint32_t lyric_last_active;
+
+    den_ui_np_queue_item ui_queue_items[DEN_PLAYBACK_QUEUE_ROWS];
+    char ui_queue_nums[DEN_PLAYBACK_QUEUE_ROWS][6];
+    char ui_queue_titles[DEN_PLAYBACK_QUEUE_ROWS][DEN_PLAYBACK_TEXT_BYTES];
+    char ui_queue_durs[DEN_PLAYBACK_QUEUE_ROWS][DEN_PLAYBACK_TIME_BYTES];
+    char ui_queue_count_text[24];
+
     int8_t eq_levels[DEN_AUDIO_EQ_BANDS];
     uint8_t eq_ready;
     uint8_t started;  /* a decoder is initialised for `format` */
@@ -224,5 +264,39 @@ void den_playback_bridge_prev(den_playback_bridge *bridge);
 
 /* The position inside the current track, in milliseconds. */
 uint32_t den_playback_bridge_elapsed(const den_playback_bridge *bridge);
+
+/* Optional host track-source resolver overriding den_library_bridge_track_source. */
+void den_playback_bridge_set_track_source(den_playback_bridge *bridge,
+                                          den_playback_track_source_fn fn,
+                                          void *context);
+
+/* Seek active stream to `target_ms` (uses VBR anchors for MP3 or decoder seek). */
+den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
+                                    uint32_t target_ms);
+
+/* §6.4 accelerating Prev/Next scrub step and release. */
+void den_playback_bridge_scrub_step(den_playback_bridge *bridge,
+                                    int32_t direction,
+                                    uint32_t hold_elapsed_ms);
+void den_playback_bridge_scrub_end(den_playback_bridge *bridge);
+
+/* §6.4 / §6.5 queue manipulation in Now Playing -> Queue view. */
+int den_playback_bridge_queue_pick_up(den_playback_bridge *bridge);
+int den_playback_bridge_queue_move_carry(den_playback_bridge *bridge,
+                                         int32_t steps);
+int den_playback_bridge_queue_drop(den_playback_bridge *bridge);
+int den_playback_bridge_queue_cancel(den_playback_bridge *bridge);
+int den_playback_bridge_queue_remove(den_playback_bridge *bridge);
+int den_playback_bridge_queue_play_from(den_playback_bridge *bridge);
+int den_playback_bridge_queue_play_or_append_track(den_playback_bridge *bridge,
+                                                   den_model_track track,
+                                                   uint8_t spoken);
+
+/* §6.8 queue persistence via 0xDF state log. */
+void den_playback_bridge_save_queue(den_playback_bridge *bridge);
+void den_playback_bridge_restore_queue(den_playback_bridge *bridge);
+
+/* Notify that the user manually scrolled the Lyrics view with the wheel. */
+void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge);
 
 #endif /* DEN_PLAYBACK_BRIDGE_H_INCLUDED */

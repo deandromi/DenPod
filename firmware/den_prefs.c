@@ -11,25 +11,50 @@
 
 #include <stddef.h>
 
-/* One scan's answers. A setting is one byte; a resume record is the hash's high
- * word and a position. `want_high` is what the loader compares the payload
- * against, so a key collision in the low 32 bits is answered as "no record for
- * this track" rather than as another track's position. */
+#include "den_crc32c.h"
+
+/* One scan's answers. */
 struct prefs_scan
 {
     uint16_t type;
     uint32_t key;
     uint32_t want_high;
+    uint8_t match_any_key;
     uint8_t found_byte;
     uint8_t byte;
     uint8_t found_resume;
     uint32_t elapsed_ms;
+    uint8_t found_eq_custom;
+    den_prefs_eq_custom eq_custom;
+    uint8_t found_u64;
+    uint64_t u64_val;
+    uint8_t found_queue;
+    den_prefs_queue_record *queue_out;
+    uint8_t found_failure;
+    den_prefs_failure_record failure_out;
 };
+
+static uint16_t prefs_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
 
 static uint32_t prefs_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
            | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t prefs_le64(const uint8_t *p)
+{
+    return (uint64_t)prefs_le32(&p[0])
+           | ((uint64_t)prefs_le32(&p[4]) << 32);
+}
+
+static void prefs_put16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)(value & 0xFFu);
+    p[1] = (uint8_t)((value >> 8) & 0xFFu);
 }
 
 static void prefs_put32(uint8_t *p, uint32_t value)
@@ -38,6 +63,25 @@ static void prefs_put32(uint8_t *p, uint32_t value)
     p[1] = (uint8_t)((value >> 8) & 0xFFu);
     p[2] = (uint8_t)((value >> 16) & 0xFFu);
     p[3] = (uint8_t)((value >> 24) & 0xFFu);
+}
+
+static void prefs_put64(uint8_t *p, uint64_t value)
+{
+    prefs_put32(&p[0], (uint32_t)(value & 0xFFFFFFFFu));
+    prefs_put32(&p[4], (uint32_t)(value >> 32));
+}
+
+static void prefs_scan_init(struct prefs_scan *scan, uint16_t type, uint32_t key)
+{
+    uint32_t i;
+    uint8_t *bytes = (uint8_t *)scan;
+
+    for (i = 0u; i < (uint32_t)sizeof *scan; ++i)
+    {
+        bytes[i] = 0u;
+    }
+    scan->type = type;
+    scan->key = key;
 }
 
 /* The log streams every valid record in order, so the last matching record is
@@ -54,11 +98,30 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
     {
         return DEN_STATE_OK;
     }
-    if ((type != scan->type) || (key != scan->key))
+    if ((type != scan->type)
+        || ((scan->match_any_key == 0u) && (key != scan->key)))
     {
         return DEN_STATE_OK;
     }
-    if ((type == DEN_PREFS_TYPE_SETTING) && (length == 1u))
+    if ((type == DEN_PREFS_TYPE_SETTING) && (key == DEN_PREFS_KEY_EQ_CUSTOM)
+        && (length == DEN_PREFS_EQ_CUSTOM_BYTES))
+    {
+        uint32_t i;
+
+        scan->found_eq_custom = 1u;
+        scan->eq_custom.active = (bytes[0] != 0u) ? 1u : 0u;
+        for (i = 0u; i < 5u; ++i)
+        {
+            scan->eq_custom.bands[i] = (int8_t)bytes[1u + i];
+        }
+    }
+    else if ((type == DEN_PREFS_TYPE_SETTING)
+             && (key == DEN_PREFS_KEY_SETTINGS_TS) && (length == 8u))
+    {
+        scan->found_u64 = 1u;
+        scan->u64_val = prefs_le64(bytes);
+    }
+    else if ((type == DEN_PREFS_TYPE_SETTING) && (length == 1u))
     {
         scan->found_byte = 1u;
         scan->byte = bytes[0];
@@ -71,6 +134,42 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
             scan->found_resume = 1u;
             scan->elapsed_ms = prefs_le32(&bytes[4]);
         }
+    }
+    else if ((type == DEN_PREFS_TYPE_QUEUE) && (scan->queue_out != NULL)
+             && (length >= DEN_PREFS_QUEUE_HEADER_BYTES))
+    {
+        uint16_t count = prefs_le16(&bytes[0]);
+        uint16_t cursor = prefs_le16(&bytes[2]);
+        uint32_t expected;
+
+        if (count <= DEN_PREFS_QUEUE_MAX_TRACKS)
+        {
+            expected = DEN_PREFS_QUEUE_HEADER_BYTES + ((uint32_t)count * 8u);
+            if (length == expected)
+            {
+                uint32_t i;
+
+                scan->found_queue = 1u;
+                scan->queue_out->count = count;
+                scan->queue_out->cursor = cursor;
+                scan->queue_out->elapsed_ms = prefs_le32(&bytes[4]);
+                for (i = 0u; i < (uint32_t)count; ++i)
+                {
+                    scan->queue_out->hashes[i] =
+                        prefs_le64(&bytes[DEN_PREFS_QUEUE_HEADER_BYTES
+                                          + (i * 8u)]);
+                }
+            }
+        }
+    }
+    else if ((type == DEN_PREFS_TYPE_FAILURE)
+             && (length == DEN_PREFS_FAILURE_BYTES))
+    {
+        scan->found_failure = 1u;
+        scan->failure_out.source = prefs_le16(&bytes[0]);
+        scan->failure_out.code = prefs_le16(&bytes[2]);
+        scan->failure_out.detail = prefs_le32(&bytes[4]);
+        scan->failure_out.context = prefs_le64(&bytes[8]);
     }
     return DEN_STATE_OK;
 }
@@ -128,13 +227,7 @@ static den_err prefs_load_byte(den_prefs *prefs, uint32_t key, uint8_t *value)
     {
         return DEN_ERR_ARGUMENT;
     }
-    scan.type = DEN_PREFS_TYPE_SETTING;
-    scan.key = key;
-    scan.want_high = 0u;
-    scan.found_byte = 0u;
-    scan.byte = 0u;
-    scan.found_resume = 0u;
-    scan.elapsed_ms = 0u;
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_SETTING, key);
     if (prefs_scan_log(prefs, &scan) != DEN_OK)
     {
         return DEN_ERR_STATE;
@@ -329,13 +422,9 @@ den_err den_prefs_load_resume(den_prefs *prefs, uint64_t content_hash,
     {
         return DEN_ERR_ARGUMENT;
     }
-    scan.type = DEN_PREFS_TYPE_RESUME;
-    scan.key = (uint32_t)(content_hash & 0xFFFFFFFFu);
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_RESUME,
+                    (uint32_t)(content_hash & 0xFFFFFFFFu));
     scan.want_high = (uint32_t)(content_hash >> 32);
-    scan.found_byte = 0u;
-    scan.byte = 0u;
-    scan.found_resume = 0u;
-    scan.elapsed_ms = 0u;
     if (prefs_scan_log(prefs, &scan) != DEN_OK)
     {
         return DEN_ERR_STATE;
@@ -367,4 +456,277 @@ den_err den_prefs_save_resume(den_prefs *prefs, uint64_t content_hash,
     return prefs_append(prefs, DEN_PREFS_TYPE_RESUME,
                         (uint32_t)(content_hash & 0xFFFFFFFFu), payload,
                         (uint32_t)sizeof payload);
+}
+
+den_err den_prefs_load_album_view(den_prefs *prefs, uint8_t *is_list)
+{
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_ALBUM_VIEW, is_list);
+}
+
+den_err den_prefs_save_album_view(den_prefs *prefs, uint8_t is_list)
+{
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_ALBUM_VIEW, is_list);
+}
+
+den_err den_prefs_load_show_format(den_prefs *prefs, uint8_t *enabled)
+{
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_SHOW_FORMAT, enabled);
+}
+
+den_err den_prefs_save_show_format(den_prefs *prefs, uint8_t enabled)
+{
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_SHOW_FORMAT, enabled);
+}
+
+den_err den_prefs_load_replaygain(den_prefs *prefs, uint8_t *mode)
+{
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_REPLAYGAIN, mode);
+}
+
+den_err den_prefs_save_replaygain(den_prefs *prefs, uint8_t mode)
+{
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_REPLAYGAIN, mode);
+}
+
+den_err den_prefs_load_eq_custom(den_prefs *prefs, den_prefs_eq_custom *out)
+{
+    struct prefs_scan scan;
+
+    if ((prefs == NULL) || (out == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_SETTING, DEN_PREFS_KEY_EQ_CUSTOM);
+    if (prefs_scan_log(prefs, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (scan.found_eq_custom == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    *out = scan.eq_custom;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_eq_custom(den_prefs *prefs,
+                                 const den_prefs_eq_custom *eq)
+{
+    uint8_t payload[DEN_PREFS_EQ_CUSTOM_BYTES];
+    uint32_t i;
+
+    if ((prefs == NULL) || (eq == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    payload[0] = (eq->active != 0u) ? 1u : 0u;
+    for (i = 0u; i < 5u; ++i)
+    {
+        payload[1u + i] = (uint8_t)eq->bands[i];
+    }
+    return prefs_append(prefs, DEN_PREFS_TYPE_SETTING, DEN_PREFS_KEY_EQ_CUSTOM,
+                        payload, (uint32_t)sizeof payload);
+}
+
+den_err den_prefs_load_settings_ts(den_prefs *prefs, uint64_t *ts)
+{
+    struct prefs_scan scan;
+
+    if ((prefs == NULL) || (ts == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_SETTING, DEN_PREFS_KEY_SETTINGS_TS);
+    if (prefs_scan_log(prefs, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (scan.found_u64 == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    *ts = scan.u64_val;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_settings_ts(den_prefs *prefs, uint64_t ts)
+{
+    uint8_t payload[8];
+
+    if (prefs == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    prefs_put64(payload, ts);
+    return prefs_append(prefs, DEN_PREFS_TYPE_SETTING, DEN_PREFS_KEY_SETTINGS_TS,
+                        payload, (uint32_t)sizeof payload);
+}
+
+den_err den_prefs_load_queue(den_prefs *prefs, den_prefs_queue_record *out)
+{
+    struct prefs_scan scan;
+
+    if ((prefs == NULL) || (out == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    out->count = 0u;
+    out->cursor = 0u;
+    out->elapsed_ms = 0u;
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_QUEUE, DEN_PREFS_KEY_QUEUE_STATE);
+    scan.queue_out = out;
+    if (prefs_scan_log(prefs, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (scan.found_queue == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    return DEN_OK;
+}
+
+den_err den_prefs_save_queue(den_prefs *prefs, const den_prefs_queue_record *q)
+{
+    uint8_t payload[DEN_PREFS_QUEUE_HEADER_BYTES
+                    + (DEN_PREFS_QUEUE_MAX_TRACKS * 8u)];
+    uint32_t len;
+    uint32_t i;
+
+    if ((prefs == NULL) || (q == NULL)
+        || (q->count > DEN_PREFS_QUEUE_MAX_TRACKS))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    prefs_put16(&payload[0], q->count);
+    prefs_put16(&payload[2], q->cursor);
+    prefs_put32(&payload[4], q->elapsed_ms);
+    for (i = 0u; i < (uint32_t)q->count; ++i)
+    {
+        prefs_put64(&payload[DEN_PREFS_QUEUE_HEADER_BYTES + (i * 8u)],
+                    q->hashes[i]);
+    }
+    len = DEN_PREFS_QUEUE_HEADER_BYTES + ((uint32_t)q->count * 8u);
+    return prefs_append(prefs, DEN_PREFS_TYPE_QUEUE, DEN_PREFS_KEY_QUEUE_STATE,
+                        payload, len);
+}
+
+den_err den_prefs_log_failure(den_prefs *prefs, uint16_t source, uint16_t code,
+                              uint32_t detail, uint64_t context)
+{
+    uint8_t payload[DEN_PREFS_FAILURE_BYTES];
+
+    if (prefs == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    prefs_put16(&payload[0], source);
+    prefs_put16(&payload[2], code);
+    prefs_put32(&payload[4], detail);
+    prefs_put64(&payload[8], context);
+    return prefs_append(prefs, DEN_PREFS_TYPE_FAILURE,
+                        DEN_PREFS_KEY_FAILURE_LAST, payload,
+                        (uint32_t)sizeof payload);
+}
+
+den_err den_prefs_load_last_failure(den_prefs *prefs,
+                                    den_prefs_failure_record *out)
+{
+    struct prefs_scan scan;
+
+    if ((prefs == NULL) || (out == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_FAILURE, DEN_PREFS_KEY_FAILURE_LAST);
+    scan.match_any_key = 1u;
+    if (prefs_scan_log(prefs, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (scan.found_failure == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    *out = scan.failure_out;
+    return DEN_OK;
+}
+
+den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
+                                      den_prefs_settings_bin *out)
+{
+    uint16_t version;
+    uint16_t flags;
+    uint32_t stored_crc;
+    uint32_t actual_crc;
+    uint32_t i;
+
+    if ((bytes == NULL) || (out == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (length != DEN_PREFS_SETTINGS_BIN_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs_le32(&bytes[0]) != DEN_PREFS_SETTINGS_BIN_MAGIC)
+    {
+        return DEN_ERR_STATE;
+    }
+    version = prefs_le16(&bytes[4]);
+    if (version != DEN_PREFS_SETTINGS_BIN_VERSION)
+    {
+        return DEN_ERR_STATE;
+    }
+    stored_crc = prefs_le32(&bytes[60]);
+    actual_crc = den_crc32c(0u, bytes, 60u);
+    if (stored_crc != actual_crc)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    flags = prefs_le16(&bytes[6]);
+    out->accent = bytes[8];
+    out->backlight_index = bytes[9];
+    out->shuffle = bytes[10];
+    out->repeat = bytes[11];
+    out->volume_limit = bytes[12];
+    out->eq_preset = bytes[13];
+    out->volume_255 = bytes[14];
+    out->album_view_list = bytes[15];
+    out->show_format = bytes[16];
+    out->replaygain_mode = bytes[17];
+    out->eq_custom_active =
+        ((flags & DEN_PREFS_SETTINGS_FLAG_EQ_CUSTOM) != 0u) ? 1u : 0u;
+    for (i = 0u; i < 5u; ++i)
+    {
+        int8_t g = (int8_t)bytes[18u + i];
+        if (g < -12)
+        {
+            g = -12;
+        }
+        else if (g > 12)
+        {
+            g = 12;
+        }
+        out->eq_custom_db[i] = g;
+    }
+    out->updated_unix_s = prefs_le64(&bytes[24]);
+    return DEN_OK;
 }

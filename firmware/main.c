@@ -180,6 +180,16 @@ static void fw_release_for_usb(uint32_t now)
     s_storage_released = 1u;
 }
 
+static void fw_import_companion_settings(void)
+{
+    uint8_t buf[DEN_PREFS_SETTINGS_BIN_BYTES];
+    size_t got = 0u;
+
+    if (den_library_bridge_read_settings_bin(&s_library, buf, &got) == 0) {
+        (void)den_app_import_settings_bin(&s_app, buf, got);
+    }
+}
+
 /* The cable has left and the bridge has stopped: take the drive back, re-read
  * its partitions (the companion may have changed them) and rebuild the index. */
 static void fw_reclaim_after_usb(void)
@@ -195,12 +205,22 @@ static void fw_reclaim_after_usb(void)
     {
         (void)den_app_set_library(&s_app, &s_library);
         den_playback_bridge_bind_library(&s_playback, &s_library);
+        fw_import_companion_settings();
+        den_playback_bridge_restore_queue(&s_playback);
+    }
+    else if (s_library.degraded != 0u)
+    {
+        s_app.ui_router.error.code_text = s_library.error_code;
+        s_app.ui_router.error.title = s_library.error_title;
+        s_app.ui_router.error.detail_text = s_library.error_detail;
+        s_app.ui_router.error.safe_mode_available = 1u;
+        (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
+                                    9u, 1u, 0u);
+        (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
     }
 }
 
-/* The index is group 1 in §10.8, so it opens after the panel has a picture. A
- * missing volume or index leaves the library bound to nothing; the screens then
- * open empty rather than the program refusing to boot. */
+/* The index is group 1 in §10.8, so it opens after the panel has a picture. */
 static void fw_open_library(void)
 {
     den_library_bridge_init(&s_library, &s_app);
@@ -320,6 +340,16 @@ void den_main(void)
     den_playback_bridge_init(&s_playback, &s_app);
     if (s_library.open != 0u) {
         den_playback_bridge_bind_library(&s_playback, &s_library);
+        fw_import_companion_settings();
+        den_playback_bridge_restore_queue(&s_playback);
+    } else if ((s_storage.open != 0u) && (s_library.degraded != 0u)) {
+        s_app.ui_router.error.code_text = s_library.error_code;
+        s_app.ui_router.error.title = s_library.error_title;
+        s_app.ui_router.error.detail_text = s_library.error_detail;
+        s_app.ui_router.error.safe_mode_available = 1u;
+        (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
+                                    9u, 0u, 0u);
+        (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
     }
 
     /* §11.2's last jump: the codec and the transmitter. Either can refuse and

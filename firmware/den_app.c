@@ -374,9 +374,134 @@ static void app_load_settings(den_app *app)
     app->volume_limit_saved = den_ui_router_volume_limit(&app->ui_router);
     app->eq_preset_saved = den_ui_router_eq_preset(&app->ui_router);
     app->volume_saved = app->ui_router.now_playing.volume_255;
+
+    {
+        uint8_t av = den_ui_router_album_view_list(&app->ui_router);
+        uint8_t sf = den_ui_router_show_format(&app->ui_router);
+        uint8_t rg = (uint8_t)den_ui_router_replaygain(&app->ui_router);
+        den_prefs_eq_custom eqc;
+        uint64_t ts = 0u;
+        uint32_t i;
+
+        if ((app->prefs != NULL)
+            && (den_prefs_load_album_view(app->prefs, &av) == DEN_OK)
+            && (av <= 1u))
+        {
+            (void)den_ui_router_set_album_view_list(&app->ui_router, av);
+        }
+        app->album_view_saved = den_ui_router_album_view_list(&app->ui_router);
+
+        if ((app->prefs != NULL)
+            && (den_prefs_load_show_format(app->prefs, &sf) == DEN_OK)
+            && (sf <= 1u))
+        {
+            (void)den_ui_router_set_show_format(&app->ui_router, sf);
+        }
+        app->show_format_saved = den_ui_router_show_format(&app->ui_router);
+
+        if ((app->prefs != NULL)
+            && (den_prefs_load_replaygain(app->prefs, &rg) == DEN_OK)
+            && (rg < (uint8_t)DEN_UI_RG_COUNT))
+        {
+            (void)den_ui_router_set_replaygain(&app->ui_router,
+                                               (den_ui_rg_mode)rg);
+        }
+        app->replaygain_saved = (uint8_t)den_ui_router_replaygain(&app->ui_router);
+
+        if ((app->prefs != NULL)
+            && (den_prefs_load_eq_custom(app->prefs, &eqc) == DEN_OK)
+            && (eqc.active != 0u))
+        {
+            (void)den_ui_router_set_eq_custom(&app->ui_router, eqc.bands);
+        }
+        app->eq_custom_active_saved = den_ui_router_is_eq_custom(&app->ui_router);
+        (void)den_ui_router_eq_bands(&app->ui_router, app->eq_custom_saved);
+        for (i = 0u; i < 5u; ++i)
+        {
+            app->eq_custom_saved[i] = app->ui_router.equalizer.levels_db[i];
+        }
+
+        if ((app->prefs != NULL)
+            && (den_prefs_load_settings_ts(app->prefs, &ts) == DEN_OK))
+        {
+            app->settings_ts_saved = ts;
+        }
+    }
 }
 
-/* The same seven, compared and appended. One callsite, once per loop pass. */
+static void app_persist_extra_settings(den_app *app)
+{
+    uint8_t av = den_ui_router_album_view_list(&app->ui_router);
+    uint8_t sf = den_ui_router_show_format(&app->ui_router);
+    uint8_t rg = (uint8_t)den_ui_router_replaygain(&app->ui_router);
+    uint8_t eq_act = den_ui_router_is_eq_custom(&app->ui_router);
+    int8_t bands[DEN_UI_EQ_BANDS];
+    uint8_t eq_diff = 0u;
+    uint32_t i;
+
+    if (av != app->album_view_saved)
+    {
+        app->album_view_saved = av;
+        if ((app->prefs != NULL)
+            && (den_prefs_save_album_view(app->prefs, av) != DEN_OK))
+        {
+            app->prefs_faults++;
+        }
+    }
+    if (sf != app->show_format_saved)
+    {
+        app->show_format_saved = sf;
+        if ((app->prefs != NULL)
+            && (den_prefs_save_show_format(app->prefs, sf) != DEN_OK))
+        {
+            app->prefs_faults++;
+        }
+    }
+    if (rg != app->replaygain_saved)
+    {
+        app->replaygain_saved = rg;
+        if ((app->prefs != NULL)
+            && (den_prefs_save_replaygain(app->prefs, rg) != DEN_OK))
+        {
+            app->prefs_faults++;
+        }
+    }
+    (void)den_ui_router_eq_bands(&app->ui_router, bands);
+    if (eq_act != app->eq_custom_active_saved)
+    {
+        eq_diff = 1u;
+    }
+    else if (eq_act != 0u)
+    {
+        for (i = 0u; i < 5u; ++i)
+        {
+            if (bands[i] != app->eq_custom_saved[i])
+            {
+                eq_diff = 1u;
+                break;
+            }
+        }
+    }
+    if (eq_diff != 0u)
+    {
+        den_prefs_eq_custom eqc;
+
+        app->eq_custom_active_saved = eq_act;
+        eqc.active = eq_act;
+        for (i = 0u; i < 5u; ++i)
+        {
+            app->eq_custom_saved[i] = bands[i];
+            eqc.bands[i] = bands[i];
+        }
+        if ((app->prefs != NULL)
+            && (den_prefs_save_eq_custom(app->prefs, &eqc) != DEN_OK))
+        {
+            app->prefs_faults++;
+        }
+    }
+}
+
+/* The same settings, compared and appended. One callsite, once per loop pass. */
 static void app_persist_settings(den_app *app)
 {
     app_persist_accent(app);
@@ -386,6 +511,7 @@ static void app_persist_settings(den_app *app)
     app_persist_volume_limit(app);
     app_persist_eq_preset(app);
     app_persist_volume(app);
+    app_persist_extra_settings(app);
 }
 
 /* A person touched the device. The light comes back without moving anything
@@ -462,6 +588,43 @@ static void app_service_timers(den_app *app)
         app->sleep_expired = 1u;
         (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
         app->ui_dirty = 1u;
+    }
+
+    if ((app->playback != NULL) && (app->playback->album_sleep_expired != 0u))
+    {
+        app->playback->album_sleep_expired = 0u;
+        app->sleep_deadline_us = 0u;
+        app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
+        den_ui_router_clear_sleep(&app->ui_router);
+        if (app->light != NULL)
+        {
+            (void)den_backlight_off(app->light);
+        }
+        app->light_off = 1u;
+        app->sleep_expired = 1u;
+        (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+        app->ui_dirty = 1u;
+    }
+
+    if (app->safe_mode_counting != 0u)
+    {
+        if (den_time_since(app->safe_mode_tick_at) >= 1000000u)
+        {
+            app->safe_mode_tick_at = den_time_now();
+            if (app->ui_router.error.safe_mode_countdown > 1u)
+            {
+                app->ui_router.error.safe_mode_countdown--;
+            }
+            else
+            {
+                app->safe_mode_counting = 0u;
+                app->ui_router.error.safe_mode_countdown = 0u;
+                den_ui_router_set_safe_mode(&app->ui_router, 1u);
+                (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ROOT);
+            }
+            (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+            app->ui_dirty = 1u;
+        }
     }
 }
 
@@ -621,84 +784,404 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
 
     if (ev.rows != 0)
     {
-        const den_ui_input_event event = (ev.rows > 0)
-                                             ? DEN_UI_INPUT_WHEEL_CW
-                                             : DEN_UI_INPUT_WHEEL_CCW;
-        int32_t left = (ev.rows > 0) ? ev.rows : -ev.rows;
-
-        while (left > 0)
-        {
-            app_dispatch(app, event, &handled);
-            left--;
-        }
-    }
-
-    if ((ev.pressed & DEN_INPUT_BTN_CENTRE) != 0u)
-    {
-        den_ui_screen before = app->ui_router.active;
-
-        app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
-        /* §4.4/§4.5's "play from here": the router has just moved Album Info's
-         * selected track into Now Playing, and the audio path is told which row
-         * that was before the next pass. The router's own copy of the title is a
-         * pointer into the library's table, so nothing is parsed back out of it. */
-        if ((before == DEN_UI_SCREEN_ALBUM_INFO)
-            && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+        if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+            && (app->ui_router.now_playing.view == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
+            && (app->ui_router.now_playing.queue_carrying != 0u)
             && (app->playback != NULL))
         {
-            den_playback_bridge_select(app->playback, app->album_info.selected);
+            if (den_playback_bridge_queue_move_carry(app->playback, ev.rows)
+                != 0)
+            {
+                handled = 1u;
+            }
         }
-        /* The three other drill-downs the router can push into Now Playing:
-         * the chosen row starts and the rest of the screen's list is the queue.
-         * A podcast or a chapter is spoken audio, so its position is resumed
-         * and remembered (§6.8). */
-        else if ((before == DEN_UI_SCREEN_PLAYLIST_DETAIL)
-                 && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                 && (app->playback != NULL))
+        else
         {
-            den_playback_bridge_select_playlist(app->playback,
-                                                app->playlist_detail.selected);
-        }
-        else if ((before == DEN_UI_SCREEN_PODCAST_DETAIL)
-                 && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                 && (app->playback != NULL))
-        {
-            den_playback_bridge_select_podcast(app->playback,
-                                               app->podcast_detail.selected);
-        }
-        else if ((before == DEN_UI_SCREEN_AUDIOBOOK_DETAIL)
-                 && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                 && (app->playback != NULL))
-        {
-            den_playback_bridge_select_audiobook(app->playback,
-                                                 app->audiobook_detail.selected);
+            const den_ui_input_event event = (ev.rows > 0)
+                                                 ? DEN_UI_INPUT_WHEEL_CW
+                                                 : DEN_UI_INPUT_WHEEL_CCW;
+            int32_t left = (ev.rows > 0) ? ev.rows : -ev.rows;
+
+            if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                && (app->ui_router.now_playing.view
+                    == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
+                && (app->playback != NULL))
+            {
+                den_playback_bridge_note_lyric_scroll(app->playback);
+            }
+            while (left > 0)
+            {
+                app_dispatch(app, event, &handled);
+                left--;
+            }
         }
     }
+
+    if ((ev.ladder != 0u) && (app->library != NULL))
+    {
+        uint8_t letter = den_library_bridge_active_ladder_letter(app->library);
+
+        den_ui_router_set_ladder(&app->ui_router, letter);
+        app->ladder_active = (letter != 0u) ? 1u : 0u;
+        if (letter != 0u)
+        {
+            handled = 1u;
+        }
+    }
+    else if (app->ladder_active != 0u)
+    {
+        den_ui_router_set_ladder(&app->ui_router, 0u);
+        app->ladder_active = 0u;
+        handled = 1u;
+    }
+
+    /* CENTRE button: defer release only inside Queue view (for drop/play-from
+     * vs hold-to-remove) and Error screen when Safe Mode is offered (for 3 s
+     * hold -> 10 s countdown). On every other screen fire immediately on edge. */
+    {
+        uint8_t defer_centre = 0u;
+
+        if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+            && (app->ui_router.now_playing.view
+                == (uint8_t)DEN_UI_NP_VIEW_QUEUE))
+        {
+            defer_centre = 1u;
+        }
+        else if ((app->ui_router.active == DEN_UI_SCREEN_ERROR)
+                 && (app->ui_router.error.safe_mode_available != 0u))
+        {
+            defer_centre = 1u;
+        }
+
+        if ((ev.pressed & DEN_INPUT_BTN_CENTRE) != 0u)
+        {
+            if (defer_centre != 0u)
+            {
+                app->centre_down = 1u;
+                app->centre_down_at = den_time_now();
+                app->centre_hold_fired = 0u;
+            }
+            else
+            {
+                den_ui_screen before = app->ui_router.active;
+
+                app->centre_down = 0u;
+                app->centre_hold_fired = 0u;
+                app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+                if ((before == DEN_UI_SCREEN_ALBUM_INFO)
+                    && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                    && (app->playback != NULL))
+                {
+                    den_playback_bridge_select(app->playback,
+                                               app->album_info.selected);
+                }
+                else if ((before == DEN_UI_SCREEN_PLAYLIST_DETAIL)
+                         && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                         && (app->playback != NULL))
+                {
+                    den_playback_bridge_select_playlist(
+                        app->playback, app->playlist_detail.selected);
+                }
+                else if ((before == DEN_UI_SCREEN_PODCAST_DETAIL)
+                         && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                         && (app->playback != NULL))
+                {
+                    den_playback_bridge_select_podcast(
+                        app->playback, app->podcast_detail.selected);
+                }
+                else if ((before == DEN_UI_SCREEN_AUDIOBOOK_DETAIL)
+                         && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                         && (app->playback != NULL))
+                {
+                    den_playback_bridge_select_audiobook(
+                        app->playback, app->audiobook_detail.selected);
+                }
+            }
+        }
+        else if (((ev.down & DEN_INPUT_BTN_CENTRE) != 0u)
+                 && (app->centre_down != 0u))
+        {
+            den_time_t held = den_time_since(app->centre_down_at);
+
+            if ((app->centre_hold_fired == 0u)
+                && (app->ui_router.active == DEN_UI_SCREEN_ERROR)
+                && (held >= DEN_APP_SAFE_MODE_HOLD_US))
+            {
+                app->centre_hold_fired = 1u;
+                app->safe_mode_counting = 1u;
+                app->ui_router.error.safe_mode_countdown =
+                    (uint8_t)DEN_APP_SAFE_MODE_SECONDS;
+                app->safe_mode_tick_at = den_time_now();
+                handled = 1u;
+            }
+            else if ((app->centre_hold_fired == 0u)
+                     && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                     && (app->ui_router.now_playing.view
+                         == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
+                     && (held >= DEN_APP_CENTER_QUEUE_HOLD_US))
+            {
+                app->centre_hold_fired = 1u;
+                if ((app->playback != NULL)
+                    && (app->ui_router.now_playing.queue_carrying == 0u))
+                {
+                    if (den_playback_bridge_queue_remove(app->playback) != 0)
+                    {
+                        handled = 1u;
+                    }
+                }
+            }
+        }
+        else if (app->centre_down != 0u)
+        {
+            if (app->centre_hold_fired == 0u)
+            {
+                if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                    && (app->ui_router.now_playing.view
+                        == (uint8_t)DEN_UI_NP_VIEW_QUEUE))
+                {
+                    if ((app->playback != NULL)
+                        && (app->ui_router.now_playing.queue_carrying != 0u))
+                    {
+                        (void)den_playback_bridge_queue_drop(app->playback);
+                        handled = 1u;
+                    }
+                    else if ((app->playback != NULL)
+                             && (app->ui_router.now_playing.queue_count > 0u))
+                    {
+                        (void)den_playback_bridge_queue_play_from(
+                            app->playback);
+                        handled = 1u;
+                    }
+                    else
+                    {
+                        app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+                    }
+                }
+                else
+                {
+                    app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+                }
+            }
+            app->centre_down = 0u;
+            app->centre_hold_fired = 0u;
+        }
+    }
+
+    /* PLAY button: short press toggles Play/Pause; hold picks up in Queue or
+     * queues/opens Now Playing from lists. */
     if ((ev.pressed & DEN_INPUT_BTN_PLAY) != 0u)
     {
-        app_dispatch(app, DEN_UI_INPUT_PLAY_PAUSE, &handled);
+        app->play_down = 1u;
+        app->play_down_at = den_time_now();
+        app->play_hold_fired = 0u;
     }
+    else if (((ev.down & DEN_INPUT_BTN_PLAY) != 0u) && (app->play_down != 0u))
+    {
+        if ((app->play_hold_fired == 0u)
+            && (den_time_since(app->play_down_at) >= DEN_APP_PLAY_HOLD_US))
+        {
+            app->play_hold_fired = 1u;
+            if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                && (app->ui_router.now_playing.view
+                    == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
+                && (app->playback != NULL))
+            {
+                if (den_playback_bridge_queue_pick_up(app->playback) != 0)
+                {
+                    handled = 1u;
+                }
+            }
+            else if ((app->ui_router.active == DEN_UI_SCREEN_ALBUM_INFO)
+                     && (app->library != NULL) && (app->playback != NULL)
+                     && (app->album_info.selected
+                         < app->library->album_track_count))
+            {
+                if (den_playback_bridge_queue_play_or_append_track(
+                        app->playback,
+                        app->library->album_refs[app->album_info.selected],
+                        0u)
+                    != 0)
+                {
+                    app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &handled);
+                }
+            }
+            else if ((app->ui_router.active == DEN_UI_SCREEN_PLAYLIST_DETAIL)
+                     && (app->library != NULL) && (app->playback != NULL)
+                     && (app->playlist_detail.selected
+                         < app->library->playlist_track_count))
+            {
+                if (den_playback_bridge_queue_play_or_append_track(
+                        app->playback,
+                        app->library
+                            ->playlist_data[app->library->playlist_loaded_index]
+                            .refs[app->playlist_detail.selected],
+                        0u)
+                    != 0)
+                {
+                    app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &handled);
+                }
+            }
+            else
+            {
+                app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &handled);
+            }
+        }
+    }
+    else if (app->play_down != 0u)
+    {
+        if (app->play_hold_fired == 0u)
+        {
+            app_dispatch(app, DEN_UI_INPUT_PLAY_PAUSE, &handled);
+        }
+        app->play_down = 0u;
+        app->play_hold_fired = 0u;
+    }
+
+    /* PREV button: short release fires Prev/3-second rule; hold >= 500 ms
+     * performs accelerating reverse scrub. */
     if ((ev.pressed & DEN_INPUT_BTN_PREV) != 0u)
     {
-        app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
-        if (app->playback != NULL)
+        app->prev_down = 1u;
+        app->prev_down_at = den_time_now();
+        app->prev_scrub_active = 0u;
+    }
+    else if (((ev.down & DEN_INPUT_BTN_PREV) != 0u) && (app->prev_down != 0u))
+    {
+        den_time_t held = den_time_since(app->prev_down_at);
+
+        if ((app->prev_scrub_active == 0u) && (held >= DEN_APP_SCRUB_HOLD_US))
         {
-            den_playback_bridge_prev(app->playback);
+            app->prev_scrub_active = 1u;
+            app->scrub_last_at = den_time_now();
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_scrub_step(app->playback, -1,
+                                               (uint32_t)(held / APP_US_PER_MS));
+                handled = 1u;
+            }
+        }
+        else if ((app->prev_scrub_active != 0u)
+                 && (den_time_since(app->scrub_last_at)
+                     >= DEN_APP_SCRUB_REPEAT_US))
+        {
+            app->scrub_last_at = den_time_now();
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_scrub_step(app->playback, -1,
+                                               (uint32_t)(held / APP_US_PER_MS));
+                handled = 1u;
+            }
         }
     }
+    else if (app->prev_down != 0u)
+    {
+        if (app->prev_scrub_active != 0u)
+        {
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_scrub_end(app->playback);
+            }
+            handled = 1u;
+        }
+        else
+        {
+            app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_prev(app->playback);
+                handled = 1u;
+            }
+        }
+        app->prev_down = 0u;
+        app->prev_scrub_active = 0u;
+    }
+
+    /* NEXT button: short release advances Next; hold >= 500 ms performs
+     * accelerating forward scrub. */
     if ((ev.pressed & DEN_INPUT_BTN_NEXT) != 0u)
     {
-        app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
-        if (app->playback != NULL)
+        app->next_down = 1u;
+        app->next_down_at = den_time_now();
+        app->next_scrub_active = 0u;
+    }
+    else if (((ev.down & DEN_INPUT_BTN_NEXT) != 0u) && (app->next_down != 0u))
+    {
+        den_time_t held = den_time_since(app->next_down_at);
+
+        if ((app->next_scrub_active == 0u) && (held >= DEN_APP_SCRUB_HOLD_US))
         {
-            den_playback_bridge_next(app->playback);
+            app->next_scrub_active = 1u;
+            app->scrub_last_at = den_time_now();
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_scrub_step(app->playback, 1,
+                                               (uint32_t)(held / APP_US_PER_MS));
+                handled = 1u;
+            }
+        }
+        else if ((app->next_scrub_active != 0u)
+                 && (den_time_since(app->scrub_last_at)
+                     >= DEN_APP_SCRUB_REPEAT_US))
+        {
+            app->scrub_last_at = den_time_now();
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_scrub_step(app->playback, 1,
+                                               (uint32_t)(held / APP_US_PER_MS));
+                handled = 1u;
+            }
         }
     }
+    else if (app->next_down != 0u)
+    {
+        if (app->next_scrub_active != 0u)
+        {
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_scrub_end(app->playback);
+            }
+            handled = 1u;
+        }
+        else
+        {
+            app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
+            if (app->playback != NULL)
+            {
+                den_playback_bridge_next(app->playback);
+                handled = 1u;
+            }
+        }
+        app->next_down = 0u;
+        app->next_scrub_active = 0u;
+    }
+
     if ((ev.pressed & DEN_INPUT_BTN_MENU) != 0u)
     {
-        app->menu_down_at = den_time_now();
-        app->menu_hold_fired = 0u;
-        app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
+        if (app->safe_mode_counting != 0u)
+        {
+            app->safe_mode_counting = 0u;
+            app->ui_router.error.safe_mode_countdown = 0u;
+            app->menu_down_at = den_time_now();
+            app->menu_hold_fired = 0u;
+            handled = 1u;
+        }
+        else if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                 && (app->ui_router.now_playing.view
+                     == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
+                 && (app->ui_router.now_playing.queue_carrying != 0u)
+                 && (app->playback != NULL))
+        {
+            (void)den_playback_bridge_queue_cancel(app->playback);
+            app->menu_down_at = den_time_now();
+            app->menu_hold_fired = 0u;
+            handled = 1u;
+        }
+        else
+        {
+            app->menu_down_at = den_time_now();
+            app->menu_hold_fired = 0u;
+            app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
+        }
     }
     else if ((ev.down & DEN_INPUT_BTN_MENU) != 0u)
     {
@@ -1155,6 +1638,73 @@ den_err den_app_update_about(den_app *app)
     }
     text[at] = '\0';
     return den_ui_router_set_about_value(&app->ui_router, text);
+}
+
+den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
+                                    size_t length)
+{
+    den_prefs_settings_bin bin;
+    den_err err;
+
+    if ((app == NULL) || (bytes == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    err = den_prefs_decode_settings_bin(bytes, length, &bin);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    if ((bin.updated_unix_s != 0u)
+        && (bin.updated_unix_s == app->settings_ts_saved))
+    {
+        return DEN_OK;
+    }
+
+    (void)den_ui_router_set_accent(&app->ui_router, (den_ui_accent)bin.accent);
+    (void)den_ui_router_set_backlight_index(&app->ui_router,
+                                            bin.backlight_index);
+    (void)den_ui_router_set_shuffle(&app->ui_router, bin.shuffle);
+    (void)den_ui_router_set_repeat(&app->ui_router,
+                                   (den_ui_np_repeat)bin.repeat);
+    (void)den_ui_router_set_volume_limit(&app->ui_router, bin.volume_limit);
+    den_ui_router_set_volume(&app->ui_router, bin.volume_255, 0u);
+    (void)den_ui_router_set_album_view_list(&app->ui_router,
+                                            bin.album_view_list);
+    (void)den_ui_router_set_show_format(&app->ui_router, bin.show_format);
+    (void)den_ui_router_set_replaygain(&app->ui_router,
+                                       (den_ui_rg_mode)bin.replaygain_mode);
+    if (bin.eq_custom_active != 0u)
+    {
+        (void)den_ui_router_set_eq_custom(&app->ui_router, bin.eq_custom_db);
+    }
+    else
+    {
+        (void)den_ui_router_set_eq_preset(&app->ui_router, bin.eq_preset);
+    }
+
+    app_persist_settings(app);
+    if (bin.updated_unix_s != 0u)
+    {
+        app->settings_ts_saved = bin.updated_unix_s;
+        if ((app->prefs != NULL)
+            && (den_prefs_save_settings_ts(app->prefs, bin.updated_unix_s)
+                != DEN_OK))
+        {
+            app->prefs_faults++;
+        }
+    }
+
+    if ((app->booted != 0u) && (app->ui_frame.fb != NULL))
+    {
+        if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+        {
+            app->ui_dirty = 1u;
+        }
+    }
+    return DEN_OK;
 }
 
 den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
