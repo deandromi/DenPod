@@ -90,6 +90,14 @@ den_err den_boot_disk_bind(den_boot_disk *disk, struct den_ata_port port,
  * returns 0 when no candidate holds a valid header. */
 uint8_t den_boot_disk_locate_records(den_boot_disk *disk);
 
+/* Raw physical 512-byte disk access bypassing base_sector (for whole-disk
+ * Service Mode and MBR inspection). */
+den_refusal den_boot_disk_raw_read(den_boot_disk *disk, uint64_t lba,
+                                   uint32_t count, uint8_t *into);
+den_refusal den_boot_disk_raw_write(den_boot_disk *disk, uint64_t lba,
+                                    uint32_t count, const uint8_t *from);
+den_refusal den_boot_disk_flush(den_boot_disk *disk);
+
 #ifndef DEN_BOOT_HOST
 /* Power the ATA block as the donor's ata_power_up() does, then bind the
  * controller's own port and identify the drive. `clock` must return

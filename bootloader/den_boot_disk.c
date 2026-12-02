@@ -131,10 +131,10 @@ static den_err error_from_ata(den_ata_status status)
 /* One read of `count` sectors, chunked to what one ATA command can name. The
  * record layer's longest read is four sectors, so the chunking is for a caller
  * that comes later and is not a second path today. */
-static den_refusal disk_read(den_sector_io *self, uint64_t sector,
-                             uint32_t count, uint8_t *into)
+static den_refusal disk_read_sectors(den_boot_disk *disk, uint64_t base,
+                                     uint64_t sector, uint32_t count,
+                                     uint8_t *into)
 {
-    den_boot_disk *disk = (den_boot_disk *)self;
     uint32_t done = 0u;
 
     if ((disk == NULL) || (into == NULL) || (count == 0u))
@@ -146,7 +146,8 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
         return DEN_REFUSE_STATE;
     }
     if ((sector > disk->ident.sectors)
-        || (disk->base_sector > (disk->ident.sectors - sector)))
+        || (base > (disk->ident.sectors - sector))
+        || ((uint64_t)count > (disk->ident.sectors - (base + sector))))
     {
         return DEN_REFUSE_ARGUMENT;
     }
@@ -168,7 +169,7 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
             chunk = DEN_BLOCK_MAX_SECTORS;
         }
         status = den_ata_read(&disk->ata, &disk->ident,
-                              disk->base_sector + sector + done, chunk,
+                              base + sector + done, chunk,
                               into + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
         /* The protocol can report OK on a word the controller never armed if
          * the port gave up its READY handshake; the port's flag is the only
@@ -184,6 +185,18 @@ static den_refusal disk_read(den_sector_io *self, uint64_t sector,
         done += chunk;
     }
     return DEN_REFUSE_NONE;
+}
+
+static den_refusal disk_read(den_sector_io *self, uint64_t sector,
+                             uint32_t count, uint8_t *into)
+{
+    den_boot_disk *disk = (den_boot_disk *)self;
+
+    if (disk == NULL)
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
+    return disk_read_sectors(disk, disk->base_sector, sector, count, into);
 }
 
 /* A write, blocking, because the record layer's `write` is one sector and its
@@ -236,10 +249,10 @@ static den_ata_status flush_blocking(den_boot_disk *disk)
     }
 }
 
-static den_refusal disk_write(den_sector_io *self, uint64_t sector,
-                              uint32_t count, const uint8_t *from)
+static den_refusal disk_write_sectors(den_boot_disk *disk, uint64_t base,
+                                      uint64_t sector, uint32_t count,
+                                      const uint8_t *from, uint8_t do_flush)
 {
-    den_boot_disk *disk = (den_boot_disk *)self;
     uint32_t done = 0u;
 
     if ((disk == NULL) || (from == NULL) || (count == 0u))
@@ -251,7 +264,8 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         return DEN_REFUSE_STATE;
     }
     if ((sector > disk->ident.sectors)
-        || (disk->base_sector > (disk->ident.sectors - sector)))
+        || (base > (disk->ident.sectors - sector))
+        || ((uint64_t)count > (disk->ident.sectors - (base + sector))))
     {
         return DEN_REFUSE_ARGUMENT;
     }
@@ -271,7 +285,7 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         {
             chunk = DEN_BLOCK_MAX_SECTORS;
         }
-        status = write_blocking(disk, disk->base_sector + sector + done, chunk,
+        status = write_blocking(disk, base + sector + done, chunk,
                                 from + ((size_t)done * DEN_BLOCK_SECTOR_BYTES));
         if (disk->port_timeout != 0u)
         {
@@ -284,9 +298,7 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         done += chunk;
     }
 
-    /* The drive's cache is not the medium. A record the next boot reads back
-     * must be on the platter before this returns, so every write ends in a
-     * flush and a failed flush is a refused write (§9.5's records). */
+    if (do_flush != 0u)
     {
         den_ata_status status = flush_blocking(disk);
 
@@ -298,6 +310,57 @@ static den_refusal disk_write(den_sector_io *self, uint64_t sector,
         {
             return refusal_from_ata(status);
         }
+    }
+    return DEN_REFUSE_NONE;
+}
+
+static den_refusal disk_write(den_sector_io *self, uint64_t sector,
+                              uint32_t count, const uint8_t *from)
+{
+    den_boot_disk *disk = (den_boot_disk *)self;
+
+    if (disk == NULL)
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
+    return disk_write_sectors(disk, disk->base_sector, sector, count, from, 1u);
+}
+
+den_refusal den_boot_disk_raw_read(den_boot_disk *disk, uint64_t lba,
+                                   uint32_t count, uint8_t *into)
+{
+    return disk_read_sectors(disk, 0u, lba, count, into);
+}
+
+den_refusal den_boot_disk_raw_write(den_boot_disk *disk, uint64_t lba,
+                                    uint32_t count, const uint8_t *from)
+{
+    return disk_write_sectors(disk, 0u, lba, count, from, 0u);
+}
+
+den_refusal den_boot_disk_flush(den_boot_disk *disk)
+{
+    den_ata_status status;
+
+    if (disk == NULL)
+    {
+        return DEN_REFUSE_ARGUMENT;
+    }
+    if (disk->ready == 0u)
+    {
+        return DEN_REFUSE_STATE;
+    }
+    disk->half = 0u;
+    disk->word = 0u;
+    disk->port_timeout = 0u;
+    status = flush_blocking(disk);
+    if (disk->port_timeout != 0u)
+    {
+        return DEN_REFUSE_TIMEOUT;
+    }
+    if (status != DEN_ATA_OK)
+    {
+        return refusal_from_ata(status);
     }
     return DEN_REFUSE_NONE;
 }

@@ -25,6 +25,7 @@
 #define SPLASH_MUTED      DEN_SPLASH(0x6Eu, 0x65u, 0x59u)
 #define SPLASH_ACCENT     DEN_SPLASH(0xB4u, 0x55u, 0x2Au)
 #define SPLASH_ERROR      DEN_SPLASH(0x2Eu, 0x5Bu, 0x88u)
+#define SPLASH_LOW_BATT   DEN_SPLASH(0xC6u, 0x3Au, 0x2Eu)
 #define SPLASH_WHITE      DEN_SPLASH(0xFFu, 0xFFu, 0xFFu)
 
 #define SPLASH_S ((int32_t)DEN_BOOT_SPLASH_SCALE)
@@ -143,9 +144,16 @@ static void logo_line(den_boot_splash *splash, int32_t x0, int32_t y0,
 /* §5.3's Vinyl Corner Studio (L3a-1), 24x24 units at scale 5. */
 static void logo_draw(den_boot_splash *splash, den_boot_splash_state state)
 {
-    uint16_t wall = (state == DEN_BOOT_SPLASH_ERROR) ? SPLASH_ERROR : SPLASH_INK;
-    uint16_t accent = (state == DEN_BOOT_SPLASH_ERROR) ? SPLASH_ERROR
-                                                       : SPLASH_ACCENT;
+    uint16_t wall = (state == DEN_BOOT_SPLASH_ERROR)
+                        ? SPLASH_ERROR
+                        : ((state == DEN_BOOT_SPLASH_LOW_BATTERY)
+                               ? SPLASH_LOW_BATT
+                               : SPLASH_INK);
+    uint16_t accent = (state == DEN_BOOT_SPLASH_ERROR)
+                          ? SPLASH_ERROR
+                          : ((state == DEN_BOOT_SPLASH_LOW_BATTERY)
+                                 ? SPLASH_LOW_BATT
+                                 : SPLASH_ACCENT);
     int32_t row;
 
     /* The whole window is the soft wall the mark sits on. */
@@ -395,6 +403,39 @@ den_err den_boot_splash_error(den_boot_splash *splash)
         return DEN_ERR_STATE;
     }
     return paint_mark(splash, DEN_BOOT_SPLASH_ERROR);
+}
+
+den_err den_boot_splash_low_battery(den_boot_splash *splash)
+{
+    if ((splash == NULL) || (splash->lit == 0u))
+    {
+        return DEN_ERR_STATE;
+    }
+    return paint_mark(splash, DEN_BOOT_SPLASH_LOW_BATTERY);
+}
+
+den_err den_boot_splash_blank(den_boot_splash *splash)
+{
+    uint32_t x;
+    uint32_t y;
+    den_err err;
+
+    if ((splash == NULL) || (splash->lit == 0u))
+    {
+        return DEN_ERR_STATE;
+    }
+    x = ((uint32_t)splash->lcd.panel->width - DEN_BOOT_SPLASH_LOGO_W) / 2u;
+    y = ((uint32_t)splash->lcd.panel->height - DEN_BOOT_SPLASH_LOGO_H) / 2u;
+    logo_fill(splash, 0, 0, (int32_t)DEN_BOOT_SPLASH_LOGO_W,
+              (int32_t)DEN_BOOT_SPLASH_LOGO_H, SPLASH_WHITE);
+    err = den_lcd_window(&splash->lcd, (uint16_t)x, (uint16_t)y,
+                         (uint16_t)DEN_BOOT_SPLASH_LOGO_W,
+                         (uint16_t)DEN_BOOT_SPLASH_LOGO_H);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    return push_wait(splash, splash->logo, DEN_BOOT_SPLASH_LOGO_PIXELS);
 }
 
 den_err den_boot_splash_grid(den_boot_splash *splash, const uint8_t rows[8][2])

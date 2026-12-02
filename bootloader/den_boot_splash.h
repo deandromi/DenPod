@@ -53,7 +53,8 @@
 typedef enum den_boot_splash_state
 {
     DEN_BOOT_SPLASH_NORMAL = 0, /* the accent mark of §5.3, with its arcs */
-    DEN_BOOT_SPLASH_ERROR       /* the blue mark of §5.3's error state */
+    DEN_BOOT_SPLASH_ERROR,      /* the blue mark of §5.3's error state */
+    DEN_BOOT_SPLASH_LOW_BATTERY /* the #C63A2E red mark for <10% battery cutoff */
 } den_boot_splash_state;
 
 /* Everything the picture needs, in one caller-owned arena (§12.10): no heap, and
@@ -88,6 +89,11 @@ den_err den_boot_splash_show(den_boot_splash *splash);
  * den_boot_splash_show() because the panel already holds a frame and the light
  * is already on; the rest of the screen is not redrawn. */
 den_err den_boot_splash_error(den_boot_splash *splash);
+
+/* Repaint the mark in #C63A2E (empty/critical red room) or blank the 120x120
+ * mark window to white for the §8 low-battery blink before power-off. */
+den_err den_boot_splash_low_battery(den_boot_splash *splash);
+den_err den_boot_splash_blank(den_boot_splash *splash);
 
 /* The grid above the mark: eight rows of two bytes, MSB first, drawn as two
  * groups of eight 5x5 pips — the row's first byte at x=84, the second at x=166,

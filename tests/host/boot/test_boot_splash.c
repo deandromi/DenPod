@@ -28,6 +28,7 @@
 #define INK RGB565(0x14u, 0x12u, 0x0Eu)
 #define ACCENT RGB565(0xB4u, 0x55u, 0x2Au)
 #define ERROR_BLUE RGB565(0x2Eu, 0x5Bu, 0x88u)
+#define LOW_BATT_RED RGB565(0xC6u, 0x3Au, 0x2Eu)
 #define HAIR RGB565(0xDAu, 0xD2u, 0xC2u)
 
 /* The refusal code's bands (den_boot_splash.c): 12x12 pips on an 18 px pitch,
@@ -444,11 +445,25 @@ static int case_layout_no_overlap(void)
     return 0;
 }
 
+static int case_low_battery_state(void)
+{
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_low_battery(&splash), DEN_OK);
+    CHECK_EQ(mark(12u, 5u), LOW_BATT_RED);
+    CHECK_EQ(mark(7u, 11u), LOW_BATT_RED);
+    CHECK_EQ(den_boot_splash_blank(&splash), DEN_OK);
+    CHECK_EQ(mark(12u, 5u), WHITE);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "picture before light", case_picture_before_light },
     { "mark geometry", case_mark_geometry },
     { "error state", case_error_state },
+    { "low battery red room blink", case_low_battery_state },
     { "refusal code pips", case_code_pips },
     { "step-4 grid", case_grid },
     { "layout has no overlap", case_layout_no_overlap },

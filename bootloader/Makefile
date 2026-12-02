@@ -124,10 +124,12 @@ IMAGE_C := bootloader/main.c \
            bootloader/den_boot_diag.c \
            bootloader/den_boot_dfu.c \
            bootloader/den_boot_flow.c \
+           bootloader/den_boot_service.c \
            shared/services/state/den_bootstate.c \
            shared/services/state/den_boot_info.c \
            bootloader/den_verify.c \
            shared/services/state/den_records.c \
+           shared/services/state/den_state_log.c \
            bootloader/den_sha256.c \
            bootloader/den_ed25519.c \
            bootloader/den_boot_key.c \
@@ -142,17 +144,15 @@ IMAGE_C := bootloader/main.c \
            shared/hal/den_pmu.c \
            shared/hal/den_power.c \
            shared/hal/den_timer.c \
+           shared/hal/den_usb.c \
            shared/services/state/den_crc32c.c \
            shared/services/storage/den_ata.c \
-           shared/services/storage/den_block.c
+           shared/services/storage/den_block.c \
+           shared/services/storage/den_msc.c
 
 IMAGE_S := bootloader/entry.S
 
-# Device code that is compiled and checked but not linked into this image: §9.5's
-# log has no transport in the boot chain, and dead code in the image would only
-# hide the ceiling (§1.4). The state *record* of §10.5 is den_records', not this
-# file's, so only the log is unlinked.
-UNLINKED_C := shared/services/state/den_state_log.c
+UNLINKED_C :=
 
 MODULE_UNITS := den_verify den_boot_flow den_boot_diag den_boot_dfu den_sha256 den_ed25519 \
                 den_boot_key
@@ -220,6 +220,18 @@ DIAG_TEST_SRC := $(ROOT)/bootloader/den_boot_diag.c
 # The DFU hold is a pure policy module over an injected wheel reader and clock,
 # so its suite links that one body and no HAL.
 DFU_TEST_SRC := $(ROOT)/bootloader/den_boot_dfu.c
+
+SERVICE_TEST_SRC := $(ROOT)/bootloader/den_boot_service.c \
+                    $(ROOT)/bootloader/den_boot_disk.c \
+                    $(SPLASH_TEST_SRC) \
+                    $(ROOT)/shared/services/state/den_state_log.c \
+                    $(ROOT)/shared/services/state/den_crc32c.c \
+                    $(ROOT)/shared/services/state/den_records.c \
+                    $(ROOT)/shared/services/storage/den_ata.c \
+                    $(ROOT)/shared/services/storage/den_block.c \
+                    $(ROOT)/shared/services/storage/den_msc.c \
+                    $(ROOT)/shared/hal/den_usb.c \
+                    $(ROOT)/tests/host/fake/den_fake_time.c
 
 # The splash's own suite brings the panel model; the probe's brings a sector
 # device. Both name their sources explicitly for the same reason.
@@ -489,6 +501,12 @@ $(BOOT_BUILD)/host/test_boot_dfu: $(ROOT)/tests/host/boot/test_boot_dfu.c \
                                   $(ROOT)/tests/host/den_test.h
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(DFU_TEST_SRC)
+
+$(BOOT_BUILD)/host/test_boot_service: $(ROOT)/tests/host/boot/test_boot_service.c \
+                                      $(SERVICE_TEST_SRC) \
+                                      $(ROOT)/tests/host/den_test.h
+	@mkdir -p $(BOOT_BUILD)/host
+	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(SERVICE_TEST_SRC)
 
 test: $(HOST_TESTS)
 	@fail=0; for test in $(HOST_TESTS); do \

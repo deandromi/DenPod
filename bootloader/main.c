@@ -27,6 +27,7 @@
 #include "den_boot_disk.h"
 #include "den_boot_flow.h"
 #include "den_boot_info.h"
+#include "den_boot_service.h"
 #include "den_boot_splash.h"
 #include "den_board.h"
 #include "den_board_6g.h"
@@ -68,6 +69,7 @@
  * by den_main() after den_board_6g_preinit() has brought SDRAM up — before that
  * the memory does not exist, so nothing here may touch it. */
 static den_boot_splash s_splash __attribute__((section(".dram_bss")));
+static den_boot_service s_service __attribute__((section(".dram_bss")));
 static den_boot_disk s_disk;
 static den_boot_state s_state;
 static den_boot_state_cache s_cache;
@@ -206,6 +208,18 @@ static uint8_t boot_step4_loaded_diag(void)
 static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
                         const uint8_t (*grid)[2]) __attribute__((noreturn));
 
+static uint8_t boot_vbus_read(void *context)
+{
+    uint8_t connected = 0u;
+
+    (void)context;
+    if (den_board_6g_usb_vbus(&s_splash.pmu, &connected) != DEN_OK)
+    {
+        return 0u;
+    }
+    return connected;
+}
+
 static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
                         const uint8_t (*grid)[2])
 {
@@ -216,6 +230,26 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
     }
     (void)den_boot_splash_code(&s_splash, step, detail,
                                den_boot_disk_ceata_strap(), diag);
+    if (s_disk.ready != 0u)
+    {
+        den_boot_service_media media = den_boot_service_disk_media(&s_disk);
+        uint16_t code = (uint16_t)(((step & 0xFFu) << 8) | (detail & 0xFFu));
+
+        (void)den_boot_service_log_refusal(&media, step, detail, diag);
+        boot_dwell(DEN_BOOT_ERROR_DWELL_US);
+        if (boot_vbus_read(NULL) != 0u)
+        {
+            if (den_boot_service_init(&s_service, &media, NULL,
+                                      den_board_6g_wheel_read,
+                                      den_timer_now_us, boot_vbus_read, NULL,
+                                      code)
+                == DEN_OK)
+            {
+                (void)den_boot_service_run(&s_service);
+            }
+        }
+        den_power_reset();
+    }
     boot_dwell(DEN_BOOT_ERROR_DWELL_US);
     den_power_reset();
 }
@@ -299,6 +333,7 @@ void den_main(void)
     den_verify_context context;
     den_refusal refusal;
     den_err err;
+    uint8_t want_service = 0u;
 
     /* §10.8 and Rockbox's system_preinit() order: the timer is registers only,
      * then the board's cold-boot preinit (clocks, GPIO, PMU rails, MIU SDRAM),
@@ -373,6 +408,25 @@ void den_main(void)
     if (err == DEN_OK)
     {
         den_boot_dfu_wait(den_board_6g_wheel_read, den_timer_now_us);
+        if ((den_board_6g_wheel_read() & DEN_BOOT_SERVICE_HOLD_RAW)
+            == DEN_BOOT_SERVICE_HOLD_RAW)
+        {
+            want_service = 1u;
+        }
+    }
+
+    /* §3.9 battery cutoff BEFORE spinning up ATA: below 10% without USB power
+     * or charging, blink #C63A2E red room for 5 s and power off cleanly. */
+    {
+        den_battery_status batt;
+
+        if ((den_board_6g_battery(&s_splash.pmu, &batt) == DEN_OK)
+            && (den_boot_service_low_battery_check(&batt) != 0u))
+        {
+            den_boot_service_low_battery_shutdown(&s_splash, &s_splash.pmu,
+                                                  boot_dwell);
+            den_power_reset();
+        }
     }
 
     /* §10.8's "ATA and the panel come up together": the panel has a picture
@@ -387,6 +441,34 @@ void den_main(void)
     if (err != DEN_OK)
     {
         boot_refuse(2u, (uint32_t)err, 0x01u, NULL);
+    }
+
+    if (want_service != 0u)
+    {
+        den_boot_service_media media = den_boot_service_disk_media(&s_disk);
+        uint32_t wait_start = den_timer_now_us();
+
+        (void)den_boot_splash_error(&s_splash);
+        (void)den_boot_splash_code(&s_splash, 0u, 0u,
+                                   den_boot_disk_ceata_strap(), 0x81u);
+        while ((boot_vbus_read(NULL) == 0u)
+               && (den_timer_elapsed_us(wait_start) < 15000000u))
+        {
+            if ((den_board_6g_wheel_read()
+                 & (DEN_WHEEL_RAW_MENU | DEN_WHEEL_RAW_CENTRE))
+                == (DEN_WHEEL_RAW_MENU | DEN_WHEEL_RAW_CENTRE))
+                break;
+        }
+        if ((boot_vbus_read(NULL) != 0u)
+            && (den_boot_service_init(&s_service, &media, NULL,
+                                      den_board_6g_wheel_read,
+                                      den_timer_now_us, boot_vbus_read, NULL,
+                                      0u)
+                == DEN_OK))
+        {
+            (void)den_boot_service_run(&s_service);
+        }
+        den_power_reset();
     }
 
     /* Apple's 6G/7G Disk Mode shrouds the leading firmware partition, so records
