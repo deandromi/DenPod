@@ -1483,6 +1483,148 @@ static int case_verify_ten(void)
     return 0;
 }
 
+static int unlock_hook_called = 0;
+static bool unlock_hook_allow = true;
+static bool unlock_hook_last_arg = false;
+
+static bool fake_write_unlock(void *context, bool unlock)
+{
+    (void)context;
+    ++unlock_hook_called;
+    unlock_hook_last_arg = unlock;
+    return unlock_hook_allow;
+}
+
+static int case_service_mode_vendor(void)
+{
+    uint8_t inquiry_cdb[6] = {0x12u, 0x00u, 0x00u, 0x00u, 36u, 0x00u};
+    uint8_t mode_sense6[6] = {0x1Au, 0x00u, 0x3Fu, 0x00u, 12u, 0x00u};
+    uint8_t status_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_STATUS,
+                              0u, 0u, 0u, 0u};
+    uint8_t unlock_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_UNLOCK,
+                              (uint8_t)'R', (uint8_t)'W', (uint8_t)'O',
+                              (uint8_t)'K'};
+    uint8_t relock_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_RELOCK,
+                              (uint8_t)'R', (uint8_t)'O', (uint8_t)'L',
+                              (uint8_t)'K'};
+    uint8_t write_cdb[10] = {0x2Au, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u};
+    uint8_t bad_magic_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                                 (uint8_t)'X', (uint8_t)'Y', (uint8_t)'Z',
+                                 (uint8_t)'W', DEN_MSC_VENDOR_UNLOCK,
+                                 (uint8_t)'R', (uint8_t)'W', (uint8_t)'O',
+                                 (uint8_t)'K'};
+    uint8_t sense[18];
+
+    if (msc_setup(true, 1024u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+
+    CHECK(den_msc_is_read_only(&msc) == true);
+    CHECK(den_msc_set_product(&msc, "DenPod Service") == DEN_OK);
+    den_msc_set_service_info(&msc, 0x0407u);
+
+    /* Product string and INQUIRY product field reflect Service Mode. */
+    CHECK(control(0x80u, 0x06u, 0x0302u, 0x0409u, 64u) == DEN_OK);
+    CHECK(descriptor_is_string(fake_usb.ep0, "DenPod Service"));
+    CHECK(run_bot(inquiry_cdb, 6u, 36u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(memcmp(&fake_usb.device[8], "DenPod  ", 8u) == 0);
+    CHECK(memcmp(&fake_usb.device[16], "DenPod Service  ", 16u) == 0);
+
+    /* Before allow_write_unlock is enabled, unlock is refused (DATA PROTECT)
+     * and writes remain blocked. */
+    CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x07u);
+    CHECK(sense[12] == 0x27u);
+    CHECK(den_msc_is_read_only(&msc) == true);
+
+    /* Enable write unlock with a callback; first test callback refusal. */
+    unlock_hook_called = 0;
+    unlock_hook_allow = false;
+    CHECK(den_msc_set_write_unlock(&msc, true, fake_write_unlock, NULL)
+          == DEN_OK);
+
+    CHECK(run_bot(bad_magic_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x05u);
+    CHECK(unlock_hook_called == 0);
+
+    CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(unlock_hook_called == 1);
+    CHECK(unlock_hook_last_arg == true);
+    CHECK(den_msc_is_read_only(&msc) == true);
+
+    /* Vendor status while still read-only. */
+    CHECK(run_bot(status_cdb, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 16u);
+    CHECK(memcmp(&fake_usb.device[0], "DENP", 4u) == 0);
+    CHECK(fake_usb.device[4] == 1u);
+    CHECK(fake_usb.device[5]
+          == (DEN_MSC_STATUS_FLAG_READ_ONLY | DEN_MSC_STATUS_FLAG_CAN_UNLOCK));
+    CHECK(get_le16(&fake_usb.device[6]) == 0x0407u);
+    CHECK(get_le32(&fake_usb.device[8]) == 1024u);
+    CHECK(get_le32(&fake_usb.device[12]) == 0u);
+
+    /* Allow unlock, confirm WRITE(10) succeeds and MODE SENSE WP clears. */
+    unlock_hook_allow = true;
+    CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(den_msc_is_read_only(&msc) == false);
+
+    CHECK(run_bot(mode_sense6, 6u, 12u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK((fake_usb.device[2] & 0x80u) == 0u);
+
+    memset(transfer, 0xA5, 4096u);
+    CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.write_requests == 1u);
+    CHECK(fake_disk.bytes[0] == 0xA5u);
+
+    /* Status now shows unlocked_once without read_only. */
+    CHECK(run_bot(status_cdb, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.device[5]
+          == (DEN_MSC_STATUS_FLAG_CAN_UNLOCK
+              | DEN_MSC_STATUS_FLAG_UNLOCKED_ONCE));
+
+    /* Relock restores read-only and refuses subsequent WRITE(10). */
+    CHECK(run_bot(relock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(unlock_hook_last_arg == false);
+    CHECK(den_msc_is_read_only(&msc) == true);
+
+    memset(transfer, 0x5Au, 4096u);
+    CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_disk.write_requests == 1u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x07u);
+
+    /* Direct read-only setter obeys write_512 presence. */
+    den_msc_set_read_only(&msc, false);
+    CHECK(den_msc_is_read_only(&msc) == false);
+    den_msc_set_read_only(&msc, true);
+    CHECK(den_msc_is_read_only(&msc) == true);
+    CHECK(den_msc_set_product(&msc, NULL) == DEN_OK);
+    CHECK(run_bot(inquiry_cdb, 6u, 36u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(memcmp(&fake_usb.device[16], "Classic         ", 16u) == 0);
+    return 0;
+}
+
 static const struct storage_case cases[] = {
     {"endpoint zero descriptors", case_descriptors},
     {"string descriptors", case_strings},
@@ -1503,7 +1645,9 @@ static const struct storage_case cases[] = {
     {"shrouded partition base", case_shrouded_base},
     {"BOT case 4, short IN stalls before the CSW", case_bot_case_four},
     {"BOT case 5, exact-MPS short IN stalls before the CSW", case_bot_case_five},
-    {"VERIFY(10) takes no data", case_verify_ten}
+    {"VERIFY(10) takes no data", case_verify_ten},
+    {"Service Mode vendor unlock, relock, status and identity",
+     case_service_mode_vendor}
 };
 
 int main(void)

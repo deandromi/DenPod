@@ -40,6 +40,18 @@
 /* 16 characters plus the terminator, which is the serial Apple prints. */
 #define DEN_MSC_SERIAL_MAX 17u
 #define DEN_MSC_SERIAL_DEFAULT "0000000000000001"
+#define DEN_MSC_PRODUCT_MAX 31u
+
+/* Vendor SCSI command for §8.6 / §8.10 service mode control & status. */
+#define DEN_MSC_SCSI_VENDOR_DENPOD 0xE0u
+#define DEN_MSC_VENDOR_UNLOCK 0x01u
+#define DEN_MSC_VENDOR_RELOCK 0x02u
+#define DEN_MSC_VENDOR_STATUS 0x03u
+#define DEN_MSC_VENDOR_STATUS_BYTES 16u
+
+#define DEN_MSC_STATUS_FLAG_READ_ONLY 0x01u
+#define DEN_MSC_STATUS_FLAG_CAN_UNLOCK 0x02u
+#define DEN_MSC_STATUS_FLAG_UNLOCKED_ONCE 0x04u
 
 /*
  * The USB side, as the eight things the transport must do. The callback
@@ -146,6 +158,13 @@ struct den_msc {
     uint8_t prevent;
     uint8_t halted_in;
     uint8_t halted_out;
+    uint8_t allow_write_unlock;
+    uint8_t unlocked_once;
+    uint8_t has_product_override;
+    uint16_t service_refusal_code;
+    char product_override[DEN_MSC_PRODUCT_MAX];
+    bool (*on_write_unlock)(void *context, bool unlock);
+    void *unlock_context;
 };
 
 /*
@@ -169,6 +188,29 @@ void den_msc_set_speed(struct den_msc *msc, bool high_speed);
 
 /* The serial string descriptor's text, up to 16 ASCII characters. */
 den_err den_msc_set_serial(struct den_msc *msc, const char *serial);
+
+/* Override the SCSI INQUIRY product field and USB product string descriptor
+ * (for §8.6 Service Mode identity, e.g. "DenPod Service"). Pass NULL or "" to
+ * restore the default ("Classic" / "DenPod Classic"). */
+den_err den_msc_set_product(struct den_msc *msc, const char *product);
+
+/* Enable or disable runtime write-unlock over vendor SCSI command 0xE0.
+ * When `allow` is true, `msc->disk.write_512` must be non-NULL. `callback` is
+ * optional; when non-NULL, returning false refuses the unlock. */
+den_err den_msc_set_write_unlock(struct den_msc *msc, bool allow,
+                                 bool (*on_write_unlock)(void *context,
+                                                         bool unlock),
+                                 void *context);
+
+/* Update runtime read-only state directly (reflected immediately in
+ * MODE SENSE write-protect bit, WRITE(10)/(16), and vendor status). */
+void den_msc_set_read_only(struct den_msc *msc, bool read_only);
+
+/* Record the refusal code reported by vendor SCSI status query 0x03. */
+void den_msc_set_service_info(struct den_msc *msc, uint16_t refusal_code);
+
+/* Current effective read-only state of the mounted LUN. */
+bool den_msc_is_read_only(const struct den_msc *msc);
 
 /*
  * One eight-byte SETUP packet from endpoint zero. Handles the standard device,

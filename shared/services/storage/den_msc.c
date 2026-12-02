@@ -497,7 +497,10 @@ static void msc_inquiry(struct den_msc *msc, const uint8_t *cdb)
         msc->block[3] = 0x02u; /* response data format */
         msc->block[4] = 31u;   /* additional length */
         msc_padded(&msc->block[8], "DenPod", 8u);
-        msc_padded(&msc->block[16], "Classic", 16u);
+        msc_padded(&msc->block[16],
+                   (msc->has_product_override != 0u) ? msc->product_override
+                                                     : "Classic",
+                   16u);
         msc_padded(&msc->block[32], "1.00", 4u);
         msc_data_in(msc, 36u);
         return;
@@ -748,6 +751,122 @@ static void msc_start_stop(struct den_msc *msc, const uint8_t *cdb)
     msc_no_data(msc);
 }
 
+static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
+                              bool host_out)
+{
+    uint8_t subcommand = cdb[5];
+
+    if ((cdb[1] != (uint8_t)'D') || (cdb[2] != (uint8_t)'E')
+        || (cdb[3] != (uint8_t)'N') || (cdb[4] != (uint8_t)'P')) {
+        if (host_out)
+            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                           DEN_MSC_ASC_INVALID_FIELD, 0u);
+        else
+            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                     DEN_MSC_ASC_INVALID_FIELD, 0u);
+        return;
+    }
+
+    switch (subcommand) {
+    case DEN_MSC_VENDOR_UNLOCK:
+        if (host_out || (msc->data_expected != 0u)) {
+            if (host_out)
+                msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                               DEN_MSC_ASC_INVALID_FIELD, 0u);
+            else
+                msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                         DEN_MSC_ASC_INVALID_FIELD, 0u);
+            return;
+        }
+        if ((cdb[6] != (uint8_t)'R') || (cdb[7] != (uint8_t)'W')
+            || (cdb[8] != (uint8_t)'O') || (cdb[9] != (uint8_t)'K')) {
+            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                     DEN_MSC_ASC_INVALID_FIELD, 0u);
+            return;
+        }
+        if ((msc->allow_write_unlock == 0u) || (msc->disk.write_512 == NULL)) {
+            msc_fail(msc, DEN_MSC_SENSE_DATA_PROTECT,
+                     DEN_MSC_ASC_WRITE_PROTECTED, 0u);
+            return;
+        }
+        if ((msc->on_write_unlock != NULL)
+            && !msc->on_write_unlock(msc->unlock_context, true)) {
+            msc_fail(msc, DEN_MSC_SENSE_DATA_PROTECT,
+                     DEN_MSC_ASC_WRITE_PROTECTED, 0u);
+            return;
+        }
+        msc->disk.read_only = false;
+        msc->unlocked_once = 1u;
+        msc_no_data(msc);
+        return;
+
+    case DEN_MSC_VENDOR_RELOCK:
+        if (host_out || (msc->data_expected != 0u)) {
+            if (host_out)
+                msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                               DEN_MSC_ASC_INVALID_FIELD, 0u);
+            else
+                msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                         DEN_MSC_ASC_INVALID_FIELD, 0u);
+            return;
+        }
+        if ((cdb[6] != (uint8_t)'R') || (cdb[7] != (uint8_t)'O')
+            || (cdb[8] != (uint8_t)'L') || (cdb[9] != (uint8_t)'K')) {
+            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                     DEN_MSC_ASC_INVALID_FIELD, 0u);
+            return;
+        }
+        if (msc->on_write_unlock != NULL)
+            (void)msc->on_write_unlock(msc->unlock_context, false);
+        msc->disk.read_only = true;
+        msc_no_data(msc);
+        return;
+
+    case DEN_MSC_VENDOR_STATUS: {
+        uint8_t flags = 0u;
+        if ((msc->direction_in == 0u)
+            || (msc->data_expected < DEN_MSC_VENDOR_STATUS_BYTES)) {
+            if (host_out)
+                msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                               DEN_MSC_ASC_INVALID_FIELD, 0u);
+            else
+                msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                         DEN_MSC_ASC_INVALID_FIELD, 0u);
+            return;
+        }
+        if (msc->disk.read_only)
+            flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_READ_ONLY);
+        if ((msc->allow_write_unlock != 0u) && (msc->disk.write_512 != NULL))
+            flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_CAN_UNLOCK);
+        if (msc->unlocked_once != 0u)
+            flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_UNLOCKED_ONCE);
+        msc_zero(msc->block, DEN_MSC_VENDOR_STATUS_BYTES);
+        msc->block[0] = (uint8_t)'D';
+        msc->block[1] = (uint8_t)'E';
+        msc->block[2] = (uint8_t)'N';
+        msc->block[3] = (uint8_t)'P';
+        msc->block[4] = 1u;
+        msc->block[5] = flags;
+        msc_put_le16(&msc->block[6], msc->service_refusal_code);
+        msc_put_le32(&msc->block[8],
+                     (uint32_t)(msc->disk.sector_count_512 & 0xFFFFFFFFu));
+        msc_put_le32(&msc->block[12],
+                     (uint32_t)(msc->disk.sector_count_512 >> 32));
+        msc_data_in(msc, DEN_MSC_VENDOR_STATUS_BYTES);
+        return;
+    }
+
+    default:
+        if (host_out)
+            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                           DEN_MSC_ASC_INVALID_FIELD, 0u);
+        else
+            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                     DEN_MSC_ASC_INVALID_FIELD, 0u);
+        return;
+    }
+}
+
 static uint8_t msc_cdb_required(uint8_t opcode)
 {
     switch (opcode) {
@@ -761,6 +880,7 @@ static uint8_t msc_cdb_required(uint8_t opcode)
     case DEN_MSC_SCSI_MODE_SENSE_10:
     case DEN_MSC_SCSI_SYNCHRONIZE_CACHE_10:
     case DEN_MSC_SCSI_READ_CAPACITY_10:
+    case DEN_MSC_SCSI_VENDOR_DENPOD:
         return 10u;
     case DEN_MSC_SCSI_READ_FORMAT_CAPACITIES:
     case DEN_MSC_SCSI_REPORT_LUNS:
@@ -885,6 +1005,10 @@ static void msc_command(struct den_msc *msc)
 
     case DEN_MSC_SCSI_REPORT_LUNS:
         msc_report_luns(msc);
+        break;
+
+    case DEN_MSC_SCSI_VENDOR_DENPOD:
+        msc_vendor_denpod(msc, cdb, host_out);
         break;
 
     default:
@@ -1120,6 +1244,13 @@ den_err den_msc_init(struct den_msc *msc, const struct den_msc_usb *usb,
     msc->prevent = 0u;
     msc->halted_in = 0u;
     msc->halted_out = 0u;
+    msc->allow_write_unlock = 0u;
+    msc->unlocked_once = 0u;
+    msc->has_product_override = 0u;
+    msc->service_refusal_code = 0u;
+    msc_zero((uint8_t *)msc->product_override, (uint32_t)DEN_MSC_PRODUCT_MAX);
+    msc->on_write_unlock = NULL;
+    msc->unlock_context = NULL;
     msc_sense_clear(msc);
     msc_copy((uint8_t *)msc->serial,
              (const uint8_t *)DEN_MSC_SERIAL_DEFAULT,
@@ -1146,6 +1277,64 @@ den_err den_msc_set_serial(struct den_msc *msc, const char *serial)
     }
     msc->serial[i] = '\0';
     return DEN_OK;
+}
+
+den_err den_msc_set_product(struct den_msc *msc, const char *product)
+{
+    uint32_t i = 0u;
+
+    if (msc == NULL)
+        return DEN_ERR_ARGUMENT;
+    if ((product == NULL) || (product[0] == '\0')) {
+        msc->has_product_override = 0u;
+        msc_zero((uint8_t *)msc->product_override,
+                 (uint32_t)DEN_MSC_PRODUCT_MAX);
+        return DEN_OK;
+    }
+    while ((i < (DEN_MSC_PRODUCT_MAX - 1u)) && (product[i] != '\0')) {
+        msc->product_override[i] = product[i];
+        ++i;
+    }
+    msc->product_override[i] = '\0';
+    msc->has_product_override = 1u;
+    return DEN_OK;
+}
+
+den_err den_msc_set_write_unlock(struct den_msc *msc, bool allow,
+                                 bool (*on_write_unlock)(void *context,
+                                                         bool unlock),
+                                 void *context)
+{
+    if (msc == NULL)
+        return DEN_ERR_ARGUMENT;
+    if (allow && (msc->disk.write_512 == NULL))
+        return DEN_ERR_ARGUMENT;
+    msc->allow_write_unlock = allow ? 1u : 0u;
+    msc->on_write_unlock = on_write_unlock;
+    msc->unlock_context = context;
+    return DEN_OK;
+}
+
+void den_msc_set_read_only(struct den_msc *msc, bool read_only)
+{
+    if (msc == NULL)
+        return;
+    if (!read_only && (msc->disk.write_512 == NULL))
+        return;
+    msc->disk.read_only = read_only;
+}
+
+void den_msc_set_service_info(struct den_msc *msc, uint16_t refusal_code)
+{
+    if (msc != NULL)
+        msc->service_refusal_code = refusal_code;
+}
+
+bool den_msc_is_read_only(const struct den_msc *msc)
+{
+    if (msc == NULL)
+        return true;
+    return msc->disk.read_only;
 }
 
 static bool msc_control_in(struct den_msc *msc, const uint8_t *data,
@@ -1214,7 +1403,10 @@ static den_err msc_get_descriptor(struct den_msc *msc, uint8_t type,
         } else if (index == 1u) {
             length = msc_string_descriptor(response, "DenPod");
         } else if (index == 2u) {
-            length = msc_string_descriptor(response, "DenPod Classic");
+            length = msc_string_descriptor(
+                response,
+                (msc->has_product_override != 0u) ? msc->product_override
+                                                  : "DenPod Classic");
         } else if (index == 3u) {
             length = msc_string_descriptor(response, msc->serial);
         } else {
