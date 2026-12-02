@@ -182,6 +182,8 @@ void den_aiff_init(den_aiff *a)
     a->have_comm = 0u;
     a->data_started = 0u;
     a->skip_left = 0u;
+    a->file_pos = 0u;
+    a->data_offset = 0u;
     a->comm_size = 0u;
     a->ssnd_size = 0u;
 }
@@ -192,11 +194,12 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
     uint32_t pos = 0u;
     uint8_t empty = 0u;
 
-#define DEN_AIFF_LEAVE(status)  \
-    do                          \
-    {                           \
-        *consumed = pos;        \
-        return (status);        \
+#define DEN_AIFF_LEAVE(status)           \
+    do                                   \
+    {                                    \
+        *consumed = pos;                 \
+        a->file_pos += (uint64_t)pos;    \
+        return (status);                 \
     } while (0)
 
     if (consumed == 0)
@@ -396,6 +399,10 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
             a->state = (offset != 0u) ? (uint8_t)DEN_AIFF_S_OFFSET
                                       : (uint8_t)DEN_AIFF_S_DATA;
             pos += 8u;
+            if (offset == 0u)
+            {
+                a->data_offset = a->file_pos + (uint64_t)pos;
+            }
             DEN_AIFF_LEAVE(DEN_AIFF_OK);
         }
 
@@ -405,6 +412,7 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
 
             if (a->skip_left == 0u)
             {
+                a->data_offset = a->file_pos + (uint64_t)pos;
                 a->state = (uint8_t)DEN_AIFF_S_DATA;
                 continue;
             }
@@ -421,6 +429,7 @@ int32_t den_aiff_feed(den_aiff *a, const uint8_t *bytes, uint32_t len,
             a->skip_left -= (uint64_t)take;
             if (a->skip_left == 0u)
             {
+                a->data_offset = a->file_pos + (uint64_t)pos;
                 a->state = (uint8_t)DEN_AIFF_S_DATA;
             }
             DEN_AIFF_LEAVE(DEN_AIFF_OK);
@@ -545,4 +554,29 @@ int32_t den_aiff_pull(den_aiff *a, int16_t *out, uint32_t max_pairs,
         a->has_frame = 0u;
     }
     return 1;
+}
+
+int32_t den_aiff_seek(den_aiff *a, uint32_t target_sample,
+                      uint64_t *out_file_offset)
+{
+    uint64_t byte_off;
+
+    if ((a == 0) || (out_file_offset == 0) || (a->data_started == 0u))
+    {
+        return DEN_AIFF_BAD;
+    }
+    if (target_sample > a->total_samples)
+    {
+        target_sample = a->total_samples;
+    }
+    byte_off = (uint64_t)target_sample << a->frame_shift;
+    *out_file_offset = a->data_offset + byte_off;
+    a->file_pos = *out_file_offset;
+    a->data_left = a->data_bytes - (uint32_t)byte_off;
+    a->state = (a->data_left > 0u) ? (uint8_t)DEN_AIFF_S_DATA
+                                   : (uint8_t)DEN_AIFF_S_TRAIL;
+    a->has_frame = 0u;
+    a->finished = 0u;
+    den_pcm_init(&a->pcm);
+    return DEN_AIFF_OK;
 }

@@ -925,3 +925,75 @@ int32_t den_alac_pull(den_alac *a, int16_t *out, uint32_t max_pairs,
     }
     return (n != 0u) ? 1 : 0;
 }
+
+static uint32_t den_alac_div_u32(uint32_t n, uint32_t d)
+{
+    uint32_t q = 0u;
+    uint32_t r = 0u;
+    int32_t bit;
+
+    if ((d & (d - 1u)) == 0u)
+    {
+        uint32_t shift = 0u;
+        uint32_t tmp = d;
+        while (tmp > 1u)
+        {
+            tmp >>= 1;
+            shift += 1u;
+        }
+        return n >> shift;
+    }
+    for (bit = 31; bit >= 0; bit--)
+    {
+        r = (r << 1) | ((n >> (uint32_t)bit) & 1u);
+        if (r >= d)
+        {
+            r -= d;
+            q |= 1u << (uint32_t)bit;
+        }
+    }
+    return q;
+}
+
+int32_t den_alac_seek(den_alac *a, uint32_t target_sample,
+                      uint64_t *out_file_offset, uint32_t *out_actual_sample)
+{
+    uint32_t packet;
+    uint32_t actual;
+    int32_t status;
+
+    if ((a == 0) || (out_file_offset == 0) || (out_actual_sample == 0) ||
+        (a->have_cookie == 0u) || (a->m4a.audio_started == 0u) ||
+        (a->frame_length == 0u))
+    {
+        return DEN_ALAC_BAD_LAYOUT;
+    }
+    if ((a->total_samples != 0u) && (target_sample > a->total_samples))
+    {
+        target_sample = a->total_samples;
+    }
+    packet = den_alac_div_u32(target_sample, a->frame_length);
+    if (packet > a->m4a.packet_count)
+    {
+        packet = a->m4a.packet_count;
+    }
+    status = den_m4a_seek_packet(&a->m4a, packet, out_file_offset);
+    if (status != DEN_M4A_OK)
+    {
+        return den_alac_map(status, a->bad_frames);
+    }
+
+    actual = packet * a->frame_length;
+    if ((a->total_samples != 0u) && (actual > a->total_samples))
+    {
+        actual = a->total_samples;
+    }
+    a->samples_decoded = actual;
+    a->frame_first_sample = (uint64_t)actual;
+    a->frame_samples = 0u;
+    a->frame_offset = 0u;
+    a->has_frame = 0u;
+    a->finished = 0u;
+    *out_actual_sample = actual;
+    return DEN_ALAC_OK;
+}

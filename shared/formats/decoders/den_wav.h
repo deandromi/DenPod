@@ -138,6 +138,8 @@ typedef struct
     uint8_t have_fmt;        /* a fmt chunk was accepted */
     uint8_t data_started;    /* a data chunk was accepted */
     uint64_t skip_left;      /* bytes left in the chunk being skipped */
+    uint64_t file_pos;       /* byte offset reached in input stream */
+    uint64_t data_offset;    /* byte offset where PCM payload begins */
     uint32_t fmt_size;       /* the fmt body waiting to be parsed */
 
     /* --- the staged block, already in the device's interleaved order: den_pcm
@@ -174,5 +176,11 @@ void den_wav_finish(den_wav *w);
  * output, and pull writes only what an earlier feed staged. */
 int32_t den_wav_pull(den_wav *w, int16_t *out, uint32_t max_pairs,
                      uint32_t *pairs);
+
+/* Seek to `target_sample` per channel (clamped to `total_samples`). Computes
+ * the byte offset into `*out_file_offset` for the caller to reposition its
+ * reader, resets staged/EOF state and keeps the parsed `fmt ` parameters. */
+int32_t den_wav_seek(den_wav *w, uint32_t target_sample,
+                     uint64_t *out_file_offset);
 
 #endif /* DEN_WAV_H */

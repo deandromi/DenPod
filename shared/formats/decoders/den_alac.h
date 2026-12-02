@@ -190,4 +190,10 @@ void den_alac_finish(den_alac *a);
 int32_t den_alac_pull(den_alac *a, int16_t *out, uint32_t max_pairs,
                       uint32_t *pairs);
 
+/* Seek to the packet containing `target_sample` (clamped to `total_samples`).
+ * Returns the exact M4A byte offset in `*out_file_offset` and the first sample
+ * index of that packet in `*out_actual_sample`. */
+int32_t den_alac_seek(den_alac *a, uint32_t target_sample,
+                      uint64_t *out_file_offset, uint32_t *out_actual_sample);
+
 #endif /* DEN_ALAC_H */

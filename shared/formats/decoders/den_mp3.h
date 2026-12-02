@@ -159,6 +159,8 @@ typedef struct
     uint32_t hold_head;     /* the tail holdback ring's oldest slot */
     uint32_t hold_len;      /* pairs in the ring */
     uint32_t scan_left;     /* resync bytes still allowed this episode */
+    uint64_t file_pos;      /* byte offset reached in input stream */
+    uint64_t audio_start_offset; /* byte offset of first audio frame after Xing */
 
     /* --- the ported decoder's own state; read for diagnostics, never
      *     written by a caller. Opaque because its shape is libmad's. --- */
@@ -193,5 +195,10 @@ void den_mp3_finish(den_mp3 *m);
  * refusal is reported by feed, never here. */
 int32_t den_mp3_pull(den_mp3 *m, int16_t *out, uint32_t max_pairs,
                      uint32_t *pairs);
+
+/* Reset decoder/reservoir/synthesis state for caller-directed byte seeking
+ * while keeping parsed header/duration fields. `target_sample` updates the
+ * output position counters. Returns DEN_MP3_OK or DEN_MP3_BAD_HEADER. */
+int32_t den_mp3_seek_reset(den_mp3 *m, uint32_t target_sample);
 
 #endif /* DEN_MP3_H */

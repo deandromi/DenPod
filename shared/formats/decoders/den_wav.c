@@ -105,6 +105,8 @@ void den_wav_init(den_wav *w)
     w->have_fmt = 0u;
     w->data_started = 0u;
     w->skip_left = 0u;
+    w->file_pos = 0u;
+    w->data_offset = 0u;
     w->fmt_size = 0u;
 }
 
@@ -114,11 +116,12 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
     uint32_t pos = 0u;
     uint8_t empty = 0u;
 
-#define DEN_WAV_LEAVE(status)   \
-    do                          \
-    {                           \
-        *consumed = pos;        \
-        return (status);        \
+#define DEN_WAV_LEAVE(status)            \
+    do                                   \
+    {                                    \
+        *consumed = pos;                 \
+        w->file_pos += (uint64_t)pos;    \
+        return (status);                 \
     } while (0)
 
     if (consumed == 0)
@@ -213,6 +216,7 @@ int32_t den_wav_feed(den_wav *w, const uint8_t *bytes, uint32_t len,
                 w->data_started = 1u;
                 w->state = (uint8_t)DEN_WAV_S_DATA;
                 pos += 8u;
+                w->data_offset = w->file_pos + (uint64_t)pos;
                 DEN_WAV_LEAVE(DEN_WAV_OK);
             }
 
@@ -405,4 +409,29 @@ int32_t den_wav_pull(den_wav *w, int16_t *out, uint32_t max_pairs,
         w->has_frame = 0u;
     }
     return 1;
+}
+
+int32_t den_wav_seek(den_wav *w, uint32_t target_sample,
+                     uint64_t *out_file_offset)
+{
+    uint64_t byte_off;
+
+    if ((w == 0) || (out_file_offset == 0) || (w->data_started == 0u))
+    {
+        return DEN_WAV_BAD;
+    }
+    if (target_sample > w->total_samples)
+    {
+        target_sample = w->total_samples;
+    }
+    byte_off = (uint64_t)target_sample << w->frame_shift;
+    *out_file_offset = w->data_offset + byte_off;
+    w->file_pos = *out_file_offset;
+    w->data_left = w->data_bytes - (uint32_t)byte_off;
+    w->state = (w->data_left > 0u) ? (uint8_t)DEN_WAV_S_DATA
+                                   : (uint8_t)DEN_WAV_S_TRAIL;
+    w->has_frame = 0u;
+    w->finished = 0u;
+    den_pcm_init(&w->pcm);
+    return DEN_WAV_OK;
 }

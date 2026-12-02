@@ -183,4 +183,10 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
  * grow is then judged as complete. */
 void den_m4a_finish(den_m4a *m);
 
+/* Reposition the container cursor to `target_packet` (clamped to
+ * `packet_count`) using parsed `stco`/`stsc`/`stsz` tables, returning the
+ * exact file byte offset in `*out_file_offset`. */
+int32_t den_m4a_seek_packet(den_m4a *m, uint32_t target_packet,
+                            uint64_t *out_file_offset);
+
 #endif /* DEN_M4A_H */

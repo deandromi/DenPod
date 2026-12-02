@@ -1263,10 +1263,12 @@ void den_flac_init(den_flac *f)
     f->meta_skip = 0u;
     f->bad_bytes = 0u;
     f->frame_offset = 0u;
+    f->file_pos = 0u;
+    f->first_frame_offset = 0u;
 }
 
-int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
-                      uint32_t *consumed)
+static int32_t den_flac_feed_inner(den_flac *f, const uint8_t *bytes,
+                                   uint32_t len, uint32_t *consumed)
 {
     uint32_t pos = 0u;
 
@@ -1372,6 +1374,10 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
             }
             f->state = (f->meta_last != 0u) ? (uint8_t)DEN_FLAC_S_FRAME
                                             : (uint8_t)DEN_FLAC_S_META_HEADER;
+            if (f->state == (uint8_t)DEN_FLAC_S_FRAME)
+            {
+                f->first_frame_offset = f->file_pos + (uint64_t)pos;
+            }
             /* one metadata block per feed: the unit is done */
             *consumed = pos;
             return DEN_FLAC_OK;
@@ -1392,6 +1398,10 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
             f->state = (f->meta_last != 0u) ? (uint8_t)DEN_FLAC_S_FRAME
                                             : (uint8_t)DEN_FLAC_S_META_HEADER;
             f->meta_last = 0u;
+            if (f->state == (uint8_t)DEN_FLAC_S_FRAME)
+            {
+                f->first_frame_offset = f->file_pos + (uint64_t)pos;
+            }
             /* one metadata block per feed: the unit is done */
             *consumed = pos;
             return DEN_FLAC_OK;
@@ -1415,6 +1425,40 @@ int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
         *consumed = pos;
         return DEN_FLAC_BAD; /* a state no caller can reach */
     }
+}
+
+int32_t den_flac_feed(den_flac *f, const uint8_t *bytes, uint32_t len,
+                      uint32_t *consumed)
+{
+    uint32_t used = 0u;
+    int32_t st;
+
+    if (consumed == 0)
+    {
+        return DEN_FLAC_BAD;
+    }
+    st = den_flac_feed_inner(f, bytes, len, &used);
+    *consumed = used;
+    if (f != 0)
+    {
+        f->file_pos += (uint64_t)used;
+    }
+    return st;
+}
+
+int32_t den_flac_seek_reset(den_flac *f)
+{
+    if ((f == 0) || (f->frame_bound == 0u) ||
+        (f->state != (uint8_t)DEN_FLAC_S_FRAME))
+    {
+        return DEN_FLAC_BAD;
+    }
+    f->has_frame = 0u;
+    f->finished = 0u;
+    f->frame_offset = 0u;
+    f->frame_samples = 0u;
+    f->bad_bytes = 0u;
+    return DEN_FLAC_OK;
 }
 
 void den_flac_finish(den_flac *f)

@@ -151,6 +151,8 @@ typedef struct
     uint8_t have_comm;       /* a COMM chunk was accepted */
     uint8_t data_started;    /* an SSND chunk was accepted */
     uint64_t skip_left;      /* bytes left in the chunk or offset being skipped */
+    uint64_t file_pos;       /* byte offset reached in input stream */
+    uint64_t data_offset;    /* byte offset where SSND sample bytes begin */
     uint32_t comm_size;      /* the COMM body waiting to be parsed */
     uint32_t ssnd_size;      /* the SSND size from its header */
 
@@ -188,5 +190,11 @@ void den_aiff_finish(den_aiff *a);
  * output, and pull writes only what an earlier feed staged. */
 int32_t den_aiff_pull(den_aiff *a, int16_t *out, uint32_t max_pairs,
                       uint32_t *pairs);
+
+/* Seek to `target_sample` per channel (clamped to `total_samples`). Computes
+ * the byte offset into `*out_file_offset` and resets staged/EOF state while
+ * keeping parsed COMM parameters. */
+int32_t den_aiff_seek(den_aiff *a, uint32_t target_sample,
+                      uint64_t *out_file_offset);
 
 #endif /* DEN_AIFF_H */

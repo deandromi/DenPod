@@ -118,6 +118,8 @@ typedef struct
     uint32_t meta_skip;  /* bytes left in the metadata block being skipped */
     uint32_t bad_bytes;  /* scanned garbage since the last good frame */
     uint32_t frame_offset; /* samples of the staged frame already pulled */
+    uint64_t file_pos;     /* byte offset reached in input stream */
+    uint64_t first_frame_offset; /* byte offset of first audio frame */
 
     /* --- the decoded frame, at the upstream 29-bit depth, and the frame
      *     copy the bit reader works from. den_flac_pull shifts down to 16
@@ -151,5 +153,9 @@ void den_flac_finish(den_flac *f);
  * `max_pairs` is zero, which is a legal empty request, not an error). */
 int32_t den_flac_pull(den_flac *f, int16_t *out, uint32_t max_pairs,
                       uint32_t *pairs);
+
+/* Reset staged/EOF/resync state for seeking while keeping parsed STREAMINFO.
+ * Returns DEN_FLAC_OK when STREAMINFO was already parsed, DEN_FLAC_BAD if not. */
+int32_t den_flac_seek_reset(den_flac *f);
 
 #endif /* DEN_FLAC_H */

@@ -17449,8 +17449,8 @@ void den_mp3_init(den_mp3 *m)
     den_mad_synth_init(&im->synth);
 }
 
-int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
-                     uint32_t *consumed)
+static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
+                                  uint32_t len, uint32_t *consumed)
 {
     den_mp3_header h;
     uint32_t limit;
@@ -17532,21 +17532,43 @@ int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
         status = den_mp3_header_parse(bytes, &h);
         if (status < 0)
         {
-            if (status != DEN_MP3_BAD_HEADER)
+            if ((status != DEN_MP3_BAD_HEADER) && (m->sample_rate == 0u))
             {
                 return status; /* a real header this decoder refuses */
             }
             *consumed = 1u;
             if (m->finished != 0u && len == 1u)
             {
+                if (m->sample_rate != 0u)
+                {
+                    den_mp3_eof(m);
+                    return DEN_MP3_DONE;
+                }
                 return DEN_MP3_BAD_HEADER;
             }
             return DEN_MP3_OK;
         }
+        if ((m->sample_rate != 0u) &&
+            ((h.sample_rate != m->sample_rate) ||
+             ((uint16_t)h.channels != m->channels)))
+        {
+            /* Post-seek resync hit compressed payload bytes resembling a sync
+             * word at another rate/channel mode; keep scanning instead of
+             * overwriting stream geometry. */
+            *consumed = 1u;
+            return DEN_MP3_OK;
+        }
 
-        m->sample_rate = h.sample_rate;
-        m->channels = (uint16_t)h.channels;
+        if (m->sample_rate == 0u)
+        {
+            m->sample_rate = h.sample_rate;
+            m->channels = (uint16_t)h.channels;
+        }
         m->bitrate = h.bitrate;
+        if (m->first_frame != 0u)
+        {
+            m->audio_start_offset = m->file_pos;
+        }
         m->state = (uint8_t)DEN_MP3_S_FRAME;
         /* fall through to the frame just validated */
     }
@@ -17631,6 +17653,7 @@ int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
             {
                 den_mp3_parse_xing(m, bytes, &h);
             }
+            m->audio_start_offset = m->file_pos + (uint64_t)h.frame_bytes;
             *consumed = h.frame_bytes;
             return DEN_MP3_OK;
         }
@@ -17650,6 +17673,65 @@ int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
         return DEN_MP3_OK;
     }
 
+    return DEN_MP3_OK;
+}
+
+int32_t den_mp3_feed(den_mp3 *m, const uint8_t *bytes, uint32_t len,
+                     uint32_t *consumed)
+{
+    uint32_t used = 0u;
+    int32_t status;
+
+    if (consumed == 0)
+    {
+        return DEN_MP3_BAD_HEADER;
+    }
+    status = den_mp3_feed_inner(m, bytes, len, &used);
+    *consumed = used;
+    if (m != 0)
+    {
+        m->file_pos += (uint64_t)used;
+    }
+    return status;
+}
+
+int32_t den_mp3_seek_reset(den_mp3 *m, uint32_t target_sample)
+{
+    den_mp3_impl *im;
+
+    if ((m == 0) || (m->sample_rate == 0u))
+    {
+        return DEN_MP3_BAD_HEADER;
+    }
+    if ((m->total_declared != 0u) && (target_sample > m->total_samples))
+    {
+        target_sample = m->total_samples;
+    }
+    im = den_mp3_impl_of(m);
+    den_mad_memset(im->main_data, 0, sizeof(im->main_data));
+    den_mad_memset(im->overlap, 0, sizeof(im->overlap));
+    den_mad_memset(im->sbsample, 0, sizeof(im->sbsample));
+    den_mad_memset(im->synth.filter, 0, sizeof(im->synth.filter));
+    im->synth.phase = 0u;
+    im->stream.md_len = 0u;
+    im->stream.sync = 0;
+
+    m->hold_head = 0u;
+    m->hold_len = 0u;
+    m->has_frame = 0u;
+    m->finished = 0u;
+    m->complete = 0u;
+    m->resyncing = 1u;
+    m->pending_bad = 0u;
+    m->first_frame = 0u;
+    m->lead_skip = ((target_sample == 0u) && (m->has_timing != 0u))
+                       ? (m->decoder_delay + 529u)
+                       : 0u;
+    m->state = (uint8_t)DEN_MP3_S_SCAN;
+    m->frame_samples = 0u;
+    m->frame_offset = 0u;
+    m->samples_out = target_sample;
+    m->decoded_samples = target_sample;
     return DEN_MP3_OK;
 }
 

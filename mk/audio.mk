@@ -52,18 +52,18 @@ AUDIO_BUILD  := build/audio
 # Explicit lists, not wildcards: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_ring.c \
-                $(AUDIO_DIR)/den_audio_eq.c \
+                $(AUDIO_DIR)/den_audio_eq.c $(AUDIO_DIR)/den_audio_rg.c \
                 $(AUDIO_DECODERS)/den_pcm.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
                 $(AUDIO_DECODERS)/den_m4a.c \
                 $(AUDIO_DECODERS)/m4a/den_m4a_atom.c \
                 $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
                 $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_DECODERS)/den_aac.c
-AUDIO_UNITS  := den_audio_fixed den_audio_ring den_audio_eq \
+AUDIO_UNITS  := den_audio_fixed den_audio_ring den_audio_eq den_audio_rg \
                 den_pcm den_flac den_alac den_m4a den_m4a_atom den_wav \
                 den_aiff den_mp3 den_aac
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_ring.h \
-                $(AUDIO_DIR)/den_audio_eq.h \
+                $(AUDIO_DIR)/den_audio_eq.h $(AUDIO_DIR)/den_audio_rg.h \
                 $(AUDIO_DECODERS)/den_decode.h $(AUDIO_DECODERS)/den_pcm.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
                 $(AUDIO_DECODERS)/den_m4a.h \
@@ -112,10 +112,12 @@ AAC_INTERNAL_HEADS := $(AUDIO_DECODERS)/aac/den_aac_analysis.h \
 
 AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c \
                  $(AUDIO_TESTS)/test_ring.c \
-                 $(AUDIO_TESTS)/test_eq.c $(AUDIO_TESTS)/test_chain.c \
+                 $(AUDIO_TESTS)/test_eq.c $(AUDIO_TESTS)/test_rg.c \
+                 $(AUDIO_TESTS)/test_chain.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
                  $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
-                 $(AUDIO_TESTS)/test_mp3.c $(AUDIO_TESTS)/test_aac.c
+                 $(AUDIO_TESTS)/test_mp3.c $(AUDIO_TESTS)/test_aac.c \
+                 $(AUDIO_TESTS)/test_seek.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------
@@ -355,16 +357,16 @@ $(AUDIO_FIXTURES)/%.o: $(AUDIO_FIXTURES)/%.s $(DEN_PIN_STAMP)
 	$(AUDIO_CC) -c $< -o $@
 
 audio-checks: $(AUDIO_OBJS) $(AUDIO_FIXTURES)/refused.o $(AUDIO_FIXTURES)/allowed.o
-	@echo "audio: the MP3 object exports only its four verbs"
+	@echo "audio: the MP3 object exports only its contract"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
-	      "den_mp3_feed den_mp3_finish den_mp3_init den_mp3_pull " || \
+	      "den_mp3_feed den_mp3_finish den_mp3_init den_mp3_pull den_mp3_seek_reset " || \
 	  { echo "audio: den_mp3.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_mp3.o; exit 1; }
-	@echo "audio: the m4a walk exports only its four verbs, across both objects"
+	@echo "audio: the m4a walk exports only its contract, across both objects"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
-	      "den_m4a_feed den_m4a_finish den_m4a_init " || \
+	      "den_m4a_feed den_m4a_finish den_m4a_init den_m4a_seek_packet " || \
 	  { echo "audio: den_m4a.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a.o; exit 1; }
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a_atom.o | \
@@ -373,10 +375,10 @@ audio-checks: $(AUDIO_OBJS) $(AUDIO_FIXTURES)/refused.o $(AUDIO_FIXTURES)/allowe
 	  { echo "audio: den_m4a_atom.o exports something that is not its half:"; \
 	    echo "       the internal seam is den_m4a_atom.h; a caller sees den_m4a.h"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_m4a_atom.o; exit 1; }
-	@echo "audio: the AAC decoder exports only its four verbs"
+	@echo "audio: the AAC decoder exports only its contract"
 	@test "$$($(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_aac.o | \
 	        awk '{print $$3}' | sort | tr '\n' ' ')" = \
-	      "den_aac_feed den_aac_finish den_aac_init den_aac_pull " || \
+	      "den_aac_feed den_aac_finish den_aac_init den_aac_pull den_aac_seek den_aac_seek_reset_adts " || \
 	  { echo "audio: den_aac.o exports something that is not its contract:"; \
 	    $(AUDIO_NM) -g --defined-only $(AUDIO_BUILD)/obj/den_aac.o; exit 1; }
 	@echo "audio: pinned compiler, from the shared stamp"
@@ -461,7 +463,8 @@ $(AUDIO_BUILD)/obj/den_aac.o: $(AUDIO_DECODERS)/den_aac.c $(AUDIO_HEADS) $(AAC_I
 	$(AUDIO_CC) $(AUDIO_DEVICE_CFLAGS) -c $< -o $@
 	$(AUDIO_OBJCOPY) --keep-global-symbol=den_aac_init \
 	  --keep-global-symbol=den_aac_feed --keep-global-symbol=den_aac_finish \
-	  --keep-global-symbol=den_aac_pull $@
+	  --keep-global-symbol=den_aac_pull --keep-global-symbol=den_aac_seek \
+	  --keep-global-symbol=den_aac_seek_reset_adts $@
 
 audio-size: $(AUDIO_OBJS)
 	$(AUDIO_SIZE) $(AUDIO_OBJS)

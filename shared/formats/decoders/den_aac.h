@@ -131,6 +131,7 @@ typedef struct
     uint32_t frame_samples;  /* samples per channel in the staged window */
     uint32_t frame_offset;   /* samples of the staged window already pulled */
     uint32_t frame_skip;     /* source offset in the decoder's frame */
+    uint32_t seek_trim_until; /* drop raw decoded samples strictly before this */
     uint32_t bad_frames;     /* frames refused since init, §11.14's counter */
     uint32_t packets;        /* packets seen in the container */
     uint16_t channels;       /* 1 or 2; anything else was refused */
@@ -165,5 +166,15 @@ void den_aac_finish(den_aac *a);
  * frame is staged (or `max_pairs` is zero, a legal empty request). */
 int32_t den_aac_pull(den_aac *a, int16_t *out, uint32_t max_pairs,
                      uint32_t *pairs);
+
+/* Seek a .m4a AAC-LC stream to `target_sample` using den_m4a's sample tables
+ * (plus one pre-roll packet to prime MDCT overlap). Returns byte offset in
+ * `*out_file_offset` and exact starting sample in `*out_actual_sample`. */
+int32_t den_aac_seek(den_aac *a, uint32_t target_sample,
+                     uint64_t *out_file_offset, uint32_t *out_actual_sample);
+
+/* Reset an ADTS AAC-LC decoder for caller-directed byte seeking while keeping
+ * AudioSpecificConfig state intact. */
+int32_t den_aac_seek_reset_adts(den_aac *a, uint32_t target_sample);
 
 #endif /* DEN_AAC_H */

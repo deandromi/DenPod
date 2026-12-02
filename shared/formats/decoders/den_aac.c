@@ -9000,10 +9000,18 @@ static void den_aac_stage(den_aac *a, uint32_t frame_len)
             a->total_samples = 0u;
         }
     }
+    if ((a->seek_trim_until != 0u) && (lo < a->seek_trim_until))
+    {
+        lo = a->seek_trim_until;
+    }
     if (hi <= lo)
     {
         a->has_frame = 0u;
         return;
+    }
+    if (end >= a->seek_trim_until)
+    {
+        a->seek_trim_until = 0u;
     }
     a->frame_skip = lo - start;
     a->frame_offset = 0u;
@@ -9222,6 +9230,7 @@ void den_aac_init(den_aac *a)
     a->frame_samples = 0u;
     a->frame_offset = 0u;
     a->frame_skip = 0u;
+    a->seek_trim_until = 0u;
     a->bad_frames = 0u;
     a->packets = 0u;
     a->channels = 0u;
@@ -9429,4 +9438,94 @@ int32_t den_aac_pull(den_aac *a, int16_t *out, uint32_t max_pairs,
         *pairs = n;
     }
     return (n != 0u) ? 1 : 0;
+}
+
+static void den_aac_reset_overlap(den_aac_impl *im)
+{
+    memset(im->dec.time_buf, 0, sizeof(im->dec.time_buf));
+    memset(im->dec.fb_intermed_buf, 0, sizeof(im->dec.fb_intermed_buf));
+    memset(im->dec.window_shape_prev, 0, sizeof(im->dec.window_shape_prev));
+}
+
+int32_t den_aac_seek(den_aac *a, uint32_t target_sample,
+                     uint64_t *out_file_offset, uint32_t *out_actual_sample)
+{
+    den_aac_impl *im;
+    uint32_t raw_target;
+    uint32_t packet;
+    uint32_t preroll;
+    int32_t st;
+
+    if ((a == 0) || (out_file_offset == 0) || (out_actual_sample == 0) ||
+        (a->is_adts != 0u) || (a->m4a.audio_started == 0u))
+    {
+        return DEN_AAC_BAD_LAYOUT;
+    }
+    im = den_aac_impl_of(a);
+    if (im->core_ready == 0u)
+    {
+        return DEN_AAC_BAD_CONFIG;
+    }
+    if ((a->total_samples != 0u) && (target_sample > a->total_samples))
+    {
+        target_sample = a->total_samples;
+    }
+    raw_target = target_sample + a->priming;
+    if (raw_target < target_sample)
+    {
+        raw_target = 0xffffffffu;
+    }
+    packet = raw_target >> 10;
+    if (packet > a->m4a.packet_count)
+    {
+        packet = a->m4a.packet_count;
+    }
+    preroll = (packet > 0u) ? (packet - 1u) : 0u;
+    st = den_m4a_seek_packet(&a->m4a, preroll, out_file_offset);
+    if (st != DEN_M4A_OK)
+    {
+        return den_aac_map_m4a(a, st);
+    }
+
+    den_aac_reset_overlap(im);
+    a->has_frame = 0u;
+    a->finished = 0u;
+    a->state = 2u;
+    a->frame_samples = 0u;
+    a->frame_offset = 0u;
+    a->frame_skip = 0u;
+    a->samples_decoded = preroll << 10;
+    a->samples_out = target_sample;
+    a->seek_trim_until = raw_target;
+    *out_actual_sample = target_sample;
+    return DEN_AAC_OK;
+}
+
+int32_t den_aac_seek_reset_adts(den_aac *a, uint32_t target_sample)
+{
+    den_aac_impl *im;
+
+    if ((a == 0) || (a->is_adts == 0u))
+    {
+        return DEN_AAC_BAD_LAYOUT;
+    }
+    im = den_aac_impl_of(a);
+    if (im->core_ready == 0u)
+    {
+        return DEN_AAC_BAD_CONFIG;
+    }
+    den_aac_reset_overlap(im);
+    im->adts_frame_len = 0u;
+    im->adts_header_len = 0u;
+    im->adts_lost = 0u;
+    a->has_frame = 0u;
+    a->finished = 0u;
+    a->state = 3u;
+    a->frame_samples = 0u;
+    a->frame_offset = 0u;
+    a->frame_skip = 0u;
+    a->seek_trim_until = 0u;
+    a->samples_decoded = target_sample;
+    a->samples_out = target_sample;
+    return DEN_AAC_OK;
 }

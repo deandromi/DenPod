@@ -986,3 +986,76 @@ void den_m4a_finish(den_m4a *m)
     }
     m->finished = 1u;
 }
+
+int32_t den_m4a_seek_packet(den_m4a *m, uint32_t target_packet,
+                            uint64_t *out_file_offset)
+{
+    uint32_t pkt = 0u;
+    uint32_t c = 0u;
+    uint32_t spc = 0u;
+    uint32_t frame_in_chunk = 0u;
+    uint64_t in_chunk_bytes = 0u;
+    uint32_t i;
+
+    if ((m == 0) || (out_file_offset == 0) || (m->audio_started == 0u) ||
+        (m->have_stco == 0u) || (m->have_stsc == 0u) || (m->have_stsz == 0u))
+    {
+        return DEN_M4A_BAD_LAYOUT;
+    }
+    if (target_packet >= m->packet_count)
+    {
+        m->packet_index = m->packet_count;
+        m->chunk_index = m->chunk_count;
+        m->samples_in_chunk = 0u;
+        m->frame_in_chunk = 0u;
+        m->packet_ready = 0u;
+        m->finished = 0u;
+        m->file_pos = m->mdat_end;
+        m->state = (uint8_t)DEN_M4A_S_AUDIO;
+        *out_file_offset = m->mdat_end;
+        return DEN_M4A_OK;
+    }
+
+    while (c < m->chunk_count)
+    {
+        spc = den_m4a_stsc_samples(m, c + 1u);
+        if (spc > (m->packet_count - pkt))
+        {
+            spc = m->packet_count - pkt;
+        }
+        if ((spc != 0u) && (target_packet < (pkt + spc)))
+        {
+            break;
+        }
+        pkt += spc;
+        c += 1u;
+    }
+    if ((c >= m->chunk_count) || (spc == 0u))
+    {
+        return DEN_M4A_BAD_LAYOUT;
+    }
+
+    frame_in_chunk = target_packet - pkt;
+    if (m->fixed_size != 0u)
+    {
+        in_chunk_bytes = (uint64_t)m->fixed_size * (uint64_t)frame_in_chunk;
+    }
+    else
+    {
+        for (i = pkt; i < target_packet; i++)
+        {
+            in_chunk_bytes += (uint64_t)m->packet_sizes[i];
+        }
+    }
+
+    *out_file_offset = m->chunk_offset[c] + in_chunk_bytes;
+    m->chunk_index = c;
+    m->samples_in_chunk = spc;
+    m->frame_in_chunk = frame_in_chunk;
+    m->packet_index = target_packet;
+    m->file_pos = *out_file_offset;
+    m->packet_ready = 0u;
+    m->finished = 0u;
+    m->state = (uint8_t)DEN_M4A_S_AUDIO;
+    return DEN_M4A_OK;
+}
