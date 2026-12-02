@@ -40,6 +40,7 @@ void den_ui_list_init(den_ui_list *list, const den_ui_list_item *items,
      * the edge, not a filled row. The other two stay for the sheets. */
     list->selection = (uint8_t)DEN_UI_SELECT_MARK;
     list->meta_style = (uint8_t)DEN_UI_META;
+    list->ladder_letter = 0u;
 }
 
 void den_ui_list_select(den_ui_list *list, uint32_t index)
@@ -168,6 +169,70 @@ static void ui_row(den_ui_frame *frame, const den_ui_list *list, uint32_t index,
     }
 }
 
+den_err den_ui_list_draw_ladder(den_ui_frame *frame, uint8_t letter)
+{
+    den_ui_rect box;
+    den_ui_rect border;
+    char glyph[2];
+    uint32_t gw;
+    const den_ui_font *font;
+    uint16_t gx;
+    uint16_t cap;
+    int16_t baseline;
+
+    if ((frame == NULL) || (frame->fb == NULL) || (frame->palette == NULL))
+    {
+        return DEN_ERR_STATE;
+    }
+    if (letter == 0u)
+    {
+        return DEN_OK;
+    }
+
+    box.x = 262u;
+    box.y = 94u;
+    box.w = 46u;
+    box.h = 48u;
+    (void)den_ui_fill(frame, box, DEN_UI_GROUND);
+
+    /* 1 px hairline enclosure + 3 px accent edge bar. */
+    border.x = box.x;
+    border.y = box.y;
+    border.w = box.w;
+    border.h = 1u;
+    (void)den_ui_fill(frame, border, DEN_UI_HAIRLINE_ROLE);
+    border.y = (uint16_t)(((uint32_t)box.y + (uint32_t)box.h) - 1u);
+    (void)den_ui_fill(frame, border, DEN_UI_HAIRLINE_ROLE);
+    border.x = (uint16_t)(((uint32_t)box.x + (uint32_t)box.w) - 1u);
+    border.y = box.y;
+    border.w = 1u;
+    border.h = box.h;
+    (void)den_ui_fill(frame, border, DEN_UI_HAIRLINE_ROLE);
+
+    border.x = box.x;
+    border.y = box.y;
+    border.w = 3u;
+    border.h = box.h;
+    (void)den_ui_fill(frame, border, DEN_UI_ACCENT);
+
+    glyph[0] = (char)letter;
+    glyph[1] = '\0';
+    gw = den_ui_type_width(DEN_UI_DISPLAY, glyph);
+    font = den_ui_type_font(DEN_UI_DISPLAY);
+    cap = (font != NULL) ? (uint16_t)font->cap : 24u;
+    {
+        uint32_t inner_w = (uint32_t)box.w - 4u;
+        gx = (gw < inner_w)
+                 ? (uint16_t)((uint32_t)box.x + 3u + ((inner_w - gw) >> 1))
+                 : (uint16_t)((uint32_t)box.x + 4u);
+    }
+    baseline =
+        (int16_t)((uint32_t)box.y + (((uint32_t)box.h + (uint32_t)cap) >> 1));
+    (void)den_ui_type_draw(frame, DEN_UI_DISPLAY, gx, baseline, glyph,
+                           DEN_UI_ACCENT);
+    return DEN_OK;
+}
+
 den_err den_ui_list_draw(den_ui_frame *frame, const den_ui_list *list)
 {
     uint32_t bottom;
@@ -204,6 +269,10 @@ den_err den_ui_list_draw(den_ui_frame *frame, const den_ui_list *list)
             visible = (uint32_t)DEN_UI_ROW;
         }
         ui_row(frame, list, index, (uint16_t)top, (uint16_t)visible);
+    }
+    if (list->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, list->ladder_letter);
     }
     return DEN_OK;
 }

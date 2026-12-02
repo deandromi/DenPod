@@ -176,11 +176,56 @@ static int test_np_draw_all_views(void)
     return 0;
 }
 
+static int test_np_lyrics_scroll_and_carry_scrub(void)
+{
+    static const char *const lyrics[8] = {
+        "Line 1", "Line 2", "Line 3", "Line 4",
+        "Line 5", "Line 6", "Line 7", "Line 8"
+    };
+    static const den_ui_np_queue_item q[2] = {
+        { "02", "Freddie Freeloader", "9:46" },
+        { "03", "Blue in Green", "5:37" }
+    };
+    den_ui_now_playing np;
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.lyrics = lyrics;
+    np.lyric_count = 8u;
+    np.view = (uint8_t)DEN_UI_NP_VIEW_LYRICS;
+
+    /* Wheel in LYRICS scrolls lyric_first without touching volume */
+    den_ui_now_playing_wheel(&np, 2);
+    CHECK_EQ(np.lyric_first, 2u);
+    CHECK_EQ(np.volume_255, 128u);
+    CHECK_EQ(np.volume_visible, 0u);
+    den_ui_now_playing_wheel(&np, 20);
+    CHECK_EQ(np.lyric_first, 3u);
+    den_ui_now_playing_wheel(&np, -10);
+    CHECK_EQ(np.lyric_first, 0u);
+
+    /* Scrub draw */
+    np.view = (uint8_t)DEN_UI_NP_VIEW_FULL;
+    np.scrub_active = 1u;
+    np.progress_255 = 128u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+
+    /* Queue carrying draw shows wider 5px accent bar and MOVING tint */
+    np.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
+    np.queue = q;
+    np.queue_count = 2u;
+    np.queue_carrying = 1u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(4u, 114u), palette.rgb[DEN_UI_ACCENT]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "np_guards", test_np_guards },
     { "np_stack_cycle_and_menu", test_np_stack_cycle_and_menu },
     { "np_wheel_volume_and_queue", test_np_wheel_volume_and_queue },
-    { "np_draw_all_views", test_np_draw_all_views }
+    { "np_draw_all_views", test_np_draw_all_views },
+    { "np_lyrics_scroll_and_carry_scrub", test_np_lyrics_scroll_and_carry_scrub }
 };
 
 int main(void)

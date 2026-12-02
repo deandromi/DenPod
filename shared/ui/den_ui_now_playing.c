@@ -336,6 +336,14 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         draw_clipped_text(frame, DEN_UI_META, text_x, 151u, text_w, mode_tag,
                           DEN_UI_ACCENT);
     }
+    if (np->scrub_active != 0u)
+    {
+        const char *scrub_tag = "Scrub";
+        uint32_t sw = den_ui_type_width(DEN_UI_META, scrub_tag);
+        uint16_t sx = (sw < text_w) ? (uint16_t)(NP_RIGHT_END - sw) : text_x;
+        (void)den_ui_type_draw(frame, DEN_UI_META, sx, 151u, scrub_tag,
+                               DEN_UI_ACCENT);
+    }
 
     /* NP-B: Warm linen transport deck (x=12, y=170, w=296, h=54) */
     draw_soft_card(frame, NP_MARGIN, 170u, 296u, 54u);
@@ -357,11 +365,21 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
     }
 
-    /* 6x6 playhead knob */
-    bar.x = (uint16_t)(((uint32_t)track_x + (uint32_t)fill_w) - 3u);
-    bar.y = 186u;
-    bar.w = 6u;
-    bar.h = 6u;
+    /* 6x6 playhead knob (8x8 while scrubbing) */
+    if (np->scrub_active != 0u)
+    {
+        bar.x = (uint16_t)(((uint32_t)track_x + (uint32_t)fill_w) - 4u);
+        bar.y = 185u;
+        bar.w = 8u;
+        bar.h = 8u;
+    }
+    else
+    {
+        bar.x = (uint16_t)(((uint32_t)track_x + (uint32_t)fill_w) - 3u);
+        bar.y = 186u;
+        bar.w = 6u;
+        bar.h = 6u;
+    }
     (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
 
     if (np->elapsed != NULL)
@@ -577,6 +595,13 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
 
     (void)den_ui_type_draw(frame, DEN_UI_META, NP_MARGIN, 100u, "UP NEXT",
                            DEN_UI_MUTED);
+    if (np->queue_carrying != 0u)
+    {
+        const char *mv = "MOVING";
+        uint32_t mw = den_ui_type_width(DEN_UI_META, mv);
+        (void)den_ui_type_draw(frame, DEN_UI_META, (uint16_t)(298u - mw), 100u,
+                               mv, DEN_UI_ACCENT);
+    }
 
     if ((np->queue_count == 0u) || (np->queue == NULL))
     {
@@ -607,9 +632,16 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         if (is_sel)
         {
             den_ui_rect bar;
+
+            if (np->queue_carrying != 0u)
+            {
+                den_rgb565 carry_bg = rgb888_to_565(0xF3u, 0xECu, 0xE2u);
+                fill_clipped_rgb(frame, NP_MARGIN, row_y, DEN_UI_COLUMN, 24u,
+                                 carry_bg);
+            }
             bar.x = 0u;
             bar.y = (uint16_t)(row_y + 3u);
-            bar.w = 3u;
+            bar.w = (np->queue_carrying != 0u) ? 5u : 3u;
             bar.h = 20u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
         }
@@ -657,6 +689,8 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->volume_visible = 0u;
     np->vinyl_phase = 0u;
     np->cover_kind = 0u;
+    np->queue_carrying = 0u;
+    np->scrub_active = 0u;
 
     np->title = NULL;
     np->artist = NULL;
@@ -738,6 +772,27 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
             np->queue_first =
                 (np->queue_selected - DEN_UI_NP_QUEUE_ROWS) + 1u;
         }
+        return;
+    }
+    if (np->view == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
+    {
+        uint32_t max_first = 0u;
+        int64_t next_first;
+
+        if (np->lyric_count > DEN_UI_NP_LYRIC_ROWS)
+        {
+            max_first = np->lyric_count - DEN_UI_NP_LYRIC_ROWS;
+        }
+        next_first = (int64_t)np->lyric_first + (int64_t)delta;
+        if (next_first < 0)
+        {
+            next_first = 0;
+        }
+        if ((uint64_t)next_first > (uint64_t)max_first)
+        {
+            next_first = (int64_t)max_first;
+        }
+        np->lyric_first = (uint32_t)next_first;
         return;
     }
 

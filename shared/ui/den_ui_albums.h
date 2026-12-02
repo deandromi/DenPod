@@ -36,6 +36,7 @@ typedef struct den_ui_albums
     uint32_t first_row;         /* top visible row index (3 items per row) */
     const char *count_text;     /* optional header meta, e.g. "142" */
     den_ui_room_state room_state;
+    uint8_t ladder_letter;      /* 0 = hidden, 'A'..'Z' or '#' */
 } den_ui_albums;
 
 void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,

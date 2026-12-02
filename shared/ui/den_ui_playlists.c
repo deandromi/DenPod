@@ -1,5 +1,6 @@
 /* den_ui_playlists.c — DenPod Playlists 3x2 cover/mosaic grid screen (PL3). */
 #include "den_ui_playlists.h"
+#include "den_ui_list.h"
 
 #define PLAYLISTS_GRID_X0 12u
 #define PLAYLISTS_GRID_Y0 42u
@@ -207,6 +208,7 @@ void den_ui_playlists_init(den_ui_playlists *playlists,
     playlists->first_row = 0u;
     playlists->count_text = NULL;
     playlists->room_state = DEN_UI_ROOM_QUIET;
+    playlists->ladder_letter = 0u;
 }
 
 void den_ui_playlists_move(den_ui_playlists *playlists, int32_t delta)
@@ -338,5 +340,9 @@ den_err den_ui_playlists_draw(den_ui_frame *frame,
         }
     }
 
+    if (playlists->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, playlists->ladder_letter);
+    }
     return DEN_OK;
 }

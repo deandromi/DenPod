@@ -23,6 +23,8 @@ typedef struct den_ui_error
     const char *detail_text; /* e.g. "Code E-04 - ATA sector retry exceeded" */
     const char *hint_text;   /* e.g. "Press Centre to retry or Menu" */
     uint8_t music_safe;      /* non-zero shows "Your music is safe" */
+    uint8_t safe_mode_available; /* non-zero hints Safe Mode hold */
+    uint8_t safe_mode_countdown; /* 0 = idle, 1..10 = countdown seconds */
 } den_ui_error;
 
 void den_ui_error_init(den_ui_error *err);

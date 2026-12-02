@@ -36,6 +36,7 @@ typedef struct den_ui_artists
     uint32_t first_row;
     const char *count_text;
     den_ui_room_state room_state;
+    uint8_t ladder_letter;
 } den_ui_artists;
 
 void den_ui_artists_init(den_ui_artists *artists,

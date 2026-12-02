@@ -47,11 +47,12 @@ typedef struct den_ui_list
 {
     const den_ui_list_item *items;
     uint32_t count;
-    uint32_t selected;  /* index into items */
-    uint32_t first;     /* the index drawn at `top` */
-    uint16_t top;       /* the y of the first row */
-    uint8_t selection;  /* den_ui_selection */
-    uint8_t meta_style; /* den_ui_style for the right-hand line */
+    uint32_t selected;    /* index into items */
+    uint32_t first;       /* the index drawn at `top` */
+    uint16_t top;         /* the y of the first row */
+    uint8_t selection;    /* den_ui_selection */
+    uint8_t meta_style;   /* den_ui_style for the right-hand line */
+    uint8_t ladder_letter;/* 0 = hidden, 'A'..'Z' or '#' for §6.5 ladder */
 } den_ui_list;
 
 void den_ui_list_init(den_ui_list *list, const den_ui_list_item *items,
@@ -69,6 +70,10 @@ void den_ui_list_ensure(den_ui_list *list, uint32_t rows);
 
 /* How many whole rows fit between `top` and the bottom of the frame's viewport. */
 uint32_t den_ui_list_rows(const den_ui_frame *frame, uint16_t top);
+
+/* Draw §6.5's 34 px dynamic letter ladder overlay in the right margin when
+ * `letter != 0`. */
+den_err den_ui_list_draw_ladder(den_ui_frame *frame, uint8_t letter);
 
 /* Draw the window. The row the viewport cuts is drawn cut, which is §5.4's
  * scroll cue: a row showing only its top means there is more below. */

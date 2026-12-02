@@ -71,8 +71,60 @@ static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Backlight timeout", "15 s", 0u },
     { "Volume limit", "Off", 0u },
     { "About & version", den_ui_router_about_default, 0u },
-    { "Accent colour", "Terracotta", 1u }
+    { "Accent colour", "Terracotta", 1u },
+    { "Repeat", "Off", 0u },
+    { "ReplayGain", "Off", 0u }
 };
+
+static const char *den_ui_router_repeat_label(den_ui_np_repeat repeat)
+{
+    switch (repeat)
+    {
+    case DEN_UI_NP_REPEAT_ALL:
+        return "All";
+    case DEN_UI_NP_REPEAT_ONE:
+        return "One";
+    case DEN_UI_NP_REPEAT_OFF:
+    default:
+        return "Off";
+    }
+}
+
+static const char *den_ui_router_rg_label(den_ui_rg_mode mode)
+{
+    switch (mode)
+    {
+    case DEN_UI_RG_TRACK:
+        return "Track";
+    case DEN_UI_RG_ALBUM:
+        return "Album";
+    case DEN_UI_RG_OFF:
+    default:
+        return "Off";
+    }
+}
+
+static uint8_t den_ui_router_screen_allowed(const den_ui_router *router,
+                                            den_ui_screen screen)
+{
+    if (router->safe_mode == 0u)
+    {
+        return 1u;
+    }
+    switch (screen)
+    {
+    case DEN_UI_SCREEN_ROOT:
+    case DEN_UI_SCREEN_ALBUMS:
+    case DEN_UI_SCREEN_ALBUM_INFO:
+    case DEN_UI_SCREEN_NOW_PLAYING:
+    case DEN_UI_SCREEN_CHARGING:
+    case DEN_UI_SCREEN_SYNC:
+    case DEN_UI_SCREEN_ERROR:
+        return 1u;
+    default:
+        return 0u;
+    }
+}
 
 /* §4.2, in one function. A full stack is not an error to hide by overwriting
  * the top: the screen that was there is the one below the fourth, and it is
@@ -255,6 +307,15 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
         break;
     case DEN_UI_SCREEN_EQUALIZER:
         den_ui_equalizer_adjust(&router->equalizer, (int8_t)delta);
+        router->equalizer.preset_name = "Custom";
+        router->eq_custom_active = 1u;
+        {
+            uint32_t band;
+            for (band = 0u; band < DEN_UI_EQ_BANDS; band++)
+            {
+                router->eq_custom_db[band] = router->equalizer.levels_db[band];
+            }
+        }
         break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         den_ui_now_playing_wheel(&router->now_playing, delta);
@@ -360,6 +421,38 @@ static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
         (void)den_ui_router_set_accent(router, next);
         break;
     }
+    case DEN_UI_ROUTER_ROW_REPEAT:
+    {
+        den_ui_np_repeat cur = den_ui_router_repeat(router);
+        den_ui_np_repeat next = DEN_UI_NP_REPEAT_OFF;
+
+        if (cur == DEN_UI_NP_REPEAT_OFF)
+        {
+            next = DEN_UI_NP_REPEAT_ALL;
+        }
+        else if (cur == DEN_UI_NP_REPEAT_ALL)
+        {
+            next = DEN_UI_NP_REPEAT_ONE;
+        }
+        (void)den_ui_router_set_repeat(router, next);
+        break;
+    }
+    case DEN_UI_ROUTER_ROW_REPLAYGAIN:
+    {
+        den_ui_rg_mode cur = den_ui_router_replaygain(router);
+        den_ui_rg_mode next = DEN_UI_RG_OFF;
+
+        if (cur == DEN_UI_RG_OFF)
+        {
+            next = DEN_UI_RG_TRACK;
+        }
+        else if (cur == DEN_UI_RG_TRACK)
+        {
+            next = DEN_UI_RG_ALBUM;
+        }
+        (void)den_ui_router_set_replaygain(router, next);
+        break;
+    }
     case DEN_UI_ROUTER_ROW_ABOUT:
     default:
         break;
@@ -380,7 +473,8 @@ static void den_ui_router_center(den_ui_router *router)
         {
             den_ui_screen target = den_ui_router_root_target((uint8_t)item);
 
-            if (target != DEN_UI_SCREEN_ROOT)
+            if ((target != DEN_UI_SCREEN_ROOT) &&
+                (den_ui_router_screen_allowed(router, target) != 0u))
             {
                 (void)den_ui_router_push(router, target);
             }
@@ -548,7 +642,7 @@ void den_ui_router_init(den_ui_router *router)
     (void)den_ui_router_set_about_value(router, den_ui_router_about_default);
     den_ui_settings_init(&router->settings, router->setting_rows,
                          DEN_UI_ROUTER_ROWS);
-    router->settings.count_text = "8 items";
+    router->settings.count_text = "10 items";
 
     /* The accent last among the owned state, because it writes the row's value
      * and the palette that draw will install. */
@@ -563,6 +657,13 @@ void den_ui_router_init(den_ui_router *router)
     den_ui_charging_init(&router->charging);
     den_ui_sync_init(&router->sync);
     den_ui_error_init(&router->error);
+
+    for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
+    {
+        router->eq_custom_db[i] = 0;
+    }
+    router->eq_custom_active = 0u;
+    router->safe_mode = 0u;
 
     router->library.albums = NULL;
     router->library.artists = NULL;
@@ -656,6 +757,8 @@ den_err den_ui_router_set_repeat(den_ui_router *router, den_ui_np_repeat repeat)
     case DEN_UI_NP_REPEAT_ALL:
     case DEN_UI_NP_REPEAT_ONE:
         router->now_playing.repeat = (uint8_t)repeat;
+        router->setting_rows[DEN_UI_ROUTER_ROW_REPEAT].value =
+            den_ui_router_repeat_label(repeat);
         return DEN_OK;
     default:
         return DEN_ERR_ARGUMENT;
@@ -709,13 +812,211 @@ uint8_t den_ui_router_eq_preset(const den_ui_router *router)
 
 den_err den_ui_router_set_eq_preset(den_ui_router *router, uint8_t preset)
 {
+    uint32_t i;
+
     if ((router == NULL) || (preset >= DEN_UI_ROUTER_EQ_PRESETS))
     {
         return DEN_ERR_ARGUMENT;
     }
+    router->eq_custom_active = 0u;
     router->equalizer.preset_name =
         (preset == 0u) ? NULL : den_ui_router_eq_presets[preset];
+    if (preset == 0u)
+    {
+        for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
+        {
+            router->equalizer.levels_db[i] = 0;
+            router->eq_custom_db[i] = 0;
+        }
+    }
     return DEN_OK;
+}
+
+uint8_t den_ui_router_album_view_list(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    return (den_ui_router_str_eq(
+                router->setting_rows[DEN_UI_ROUTER_ROW_ALBUM_VIEW].value,
+                "List") != 0u)
+               ? 1u
+               : 0u;
+}
+
+den_err den_ui_router_set_album_view_list(den_ui_router *router,
+                                          uint8_t is_list)
+{
+    if ((router == NULL) || (is_list > 1u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->setting_rows[DEN_UI_ROUTER_ROW_ALBUM_VIEW].value =
+        (is_list != 0u) ? "List" : "Covers";
+    return DEN_OK;
+}
+
+uint8_t den_ui_router_show_format(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 1u;
+    }
+    return (router->now_playing.show_format != 0u) ? 1u : 0u;
+}
+
+den_err den_ui_router_set_show_format(den_ui_router *router, uint8_t enabled)
+{
+    if ((router == NULL) || (enabled > 1u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->now_playing.show_format = enabled;
+    router->setting_rows[DEN_UI_ROUTER_ROW_FORMAT].value =
+        (enabled != 0u) ? "On" : "Off";
+    return DEN_OK;
+}
+
+den_ui_rg_mode den_ui_router_replaygain(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return DEN_UI_RG_OFF;
+    }
+    if (den_ui_router_str_eq(
+            router->setting_rows[DEN_UI_ROUTER_ROW_REPLAYGAIN].value,
+            "Track") != 0u)
+    {
+        return DEN_UI_RG_TRACK;
+    }
+    if (den_ui_router_str_eq(
+            router->setting_rows[DEN_UI_ROUTER_ROW_REPLAYGAIN].value,
+            "Album") != 0u)
+    {
+        return DEN_UI_RG_ALBUM;
+    }
+    return DEN_UI_RG_OFF;
+}
+
+den_err den_ui_router_set_replaygain(den_ui_router *router,
+                                       den_ui_rg_mode mode)
+{
+    if ((router == NULL) || ((uint32_t)mode >= (uint32_t)DEN_UI_RG_COUNT))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->setting_rows[DEN_UI_ROUTER_ROW_REPLAYGAIN].value =
+        den_ui_router_rg_label(mode);
+    return DEN_OK;
+}
+
+den_err den_ui_router_set_eq_custom(den_ui_router *router,
+                                      const int8_t bands_db[DEN_UI_EQ_BANDS])
+{
+    uint32_t i;
+
+    if ((router == NULL) || (bands_db == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
+    {
+        int8_t v = bands_db[i];
+        if (v < DEN_UI_EQ_MIN_DB)
+        {
+            v = DEN_UI_EQ_MIN_DB;
+        }
+        else if (v > DEN_UI_EQ_MAX_DB)
+        {
+            v = DEN_UI_EQ_MAX_DB;
+        }
+        router->eq_custom_db[i] = v;
+        router->equalizer.levels_db[i] = v;
+    }
+    router->eq_custom_active = 1u;
+    router->equalizer.preset_name = "Custom";
+    return DEN_OK;
+}
+
+uint8_t den_ui_router_is_eq_custom(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    return (router->eq_custom_active != 0u) ? 1u : 0u;
+}
+
+den_err den_ui_router_eq_bands(const den_ui_router *router,
+                                 int8_t out_db[DEN_UI_EQ_BANDS])
+{
+    uint32_t i;
+
+    if ((router == NULL) || (out_db == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
+    {
+        out_db[i] = router->equalizer.levels_db[i];
+    }
+    return DEN_OK;
+}
+
+void den_ui_router_set_safe_mode(den_ui_router *router, uint8_t enabled)
+{
+    if (router == NULL)
+    {
+        return;
+    }
+    router->safe_mode = (enabled != 0u) ? 1u : 0u;
+    if ((router->safe_mode != 0u) &&
+        (den_ui_router_screen_allowed(router, router->active) == 0u))
+    {
+        den_ui_router_hold(router);
+    }
+}
+
+uint8_t den_ui_router_safe_mode(const den_ui_router *router)
+{
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    return router->safe_mode;
+}
+
+void den_ui_router_set_ladder(den_ui_router *router, uint8_t letter)
+{
+    if (router == NULL)
+    {
+        return;
+    }
+    if (router->library.albums != NULL)
+    {
+        router->library.albums->ladder_letter = letter;
+    }
+    if (router->library.artists != NULL)
+    {
+        router->library.artists->ladder_letter = letter;
+    }
+    if (router->library.playlists != NULL)
+    {
+        router->library.playlists->ladder_letter = letter;
+    }
+    if (router->library.podcasts != NULL)
+    {
+        router->library.podcasts->ladder_letter = letter;
+    }
+    if (router->library.audiobooks != NULL)
+    {
+        router->library.audiobooks->ladder_letter = letter;
+    }
+    if (router->library.recent != NULL)
+    {
+        router->library.recent->ladder_letter = letter;
+    }
 }
 
 den_err den_ui_router_set_about_value(den_ui_router *router, const char *text)
@@ -876,6 +1177,10 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
     {
         return DEN_OK;
     }
+    if (den_ui_router_screen_allowed(router, screen) == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
     if (den_ui_router_push(router, screen) == 0u)
     {
         return DEN_ERR_STATE;
@@ -914,6 +1219,16 @@ den_err den_ui_router_handle_event(den_ui_router *router,
         router->now_playing.playing =
             (uint8_t)((router->now_playing.playing != 0u) ? 0u : 1u);
         break;
+    case DEN_UI_INPUT_PLAY_HOLD:
+        if ((router->active != DEN_UI_SCREEN_NOW_PLAYING) &&
+            (router->active != DEN_UI_SCREEN_CHARGING) &&
+            (router->active != DEN_UI_SCREEN_SYNC) &&
+            (router->active != DEN_UI_SCREEN_ERROR))
+        {
+            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
+        }
+        break;
+    case DEN_UI_INPUT_CENTER_HOLD:
     case DEN_UI_INPUT_PREV:
     case DEN_UI_INPUT_NEXT:
     case DEN_UI_INPUT_COUNT:

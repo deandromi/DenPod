@@ -57,6 +57,8 @@ typedef struct den_ui_now_playing
     uint8_t volume_visible;     /* non-zero while volume overlay is shown */
     uint8_t vinyl_phase;        /* 0..3 rotation phase for vinyl view */
     uint8_t cover_kind;         /* fallback palette index (0..5) */
+    uint8_t queue_carrying;     /* non-zero while reordering picked-up row */
+    uint8_t scrub_active;       /* non-zero while Prev/Next hold scrubs */
 
     const char *title;
     const char *artist;
@@ -91,8 +93,8 @@ void den_ui_now_playing_press_center(den_ui_now_playing *np);
  * or 1 if already at FULL (caller should leave Now Playing). */
 uint8_t den_ui_now_playing_press_menu(den_ui_now_playing *np);
 
-/* Handle wheel delta: adjusts volume in FULL/MINIMAL/LYRICS, or scrolls the
- * queue selection in QUEUE. */
+/* Handle wheel delta: adjusts volume in FULL/MINIMAL, scrolls lyrics in
+ * LYRICS, or scrolls the queue selection in QUEUE. */
 void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta);
 
 /* Draw the active Now Playing view into `frame`. */

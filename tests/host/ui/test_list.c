@@ -276,6 +276,22 @@ static int test_the_window_scrolls(void)
     return 0;
 }
 
+static int test_ladder_overlay(void)
+{
+    den_ui_list list;
+
+    reset();
+    den_ui_frame_set_palette(&frame, &palette);
+    CHECK_EQ(den_ui_list_draw_ladder(&frame, 0u), DEN_OK);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 0u);
+
+    den_ui_list_init(&list, items, 8u);
+    list.ladder_letter = (uint8_t)'M';
+    CHECK_EQ(den_ui_list_draw(&frame, &list), DEN_OK);
+    CHECK_EQ(pixel(263u, 110u), palette.rgb[DEN_UI_ACCENT]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"init", test_init},
     {"select is clamped", test_select_is_clamped},
@@ -289,7 +305,8 @@ static const struct den_test_case cases[] = {
     {"a long title stops before its time",
      test_a_long_title_stops_before_its_time},
     {"an empty list is not an error", test_an_empty_list_is_not_an_error},
-    {"the window scrolls", test_the_window_scrolls}
+    {"the window scrolls", test_the_window_scrolls},
+    {"ladder overlay", test_ladder_overlay}
 };
 
 int main(void)

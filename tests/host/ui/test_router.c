@@ -44,13 +44,17 @@ static int test_init_defaults(void)
     CHECK_EQ(router.stack[0], DEN_UI_SCREEN_ROOT);
     CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
 
-    CHECK_EQ(router.settings.count, 8u);
+    CHECK_EQ(router.settings.count, 10u);
     CHECK_STR(router.setting_rows[0].label, "Album view");
     CHECK_STR(router.setting_rows[2].label, "Equalizer");
     CHECK_STR(router.setting_rows[7].label, "Accent colour");
     CHECK_STR(router.setting_rows[7].value, "Terracotta");
     CHECK_EQ(router.setting_rows[7].show_accent_swatch, 1u);
-    CHECK_STR(router.settings.count_text, "8 items");
+    CHECK_STR(router.setting_rows[8].label, "Repeat");
+    CHECK_STR(router.setting_rows[8].value, "Off");
+    CHECK_STR(router.setting_rows[9].label, "ReplayGain");
+    CHECK_STR(router.setting_rows[9].value, "Off");
+    CHECK_STR(router.settings.count_text, "10 items");
 
     (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_TERRACOTTA);
     CHECK_EQ(router.palette.rgb[DEN_UI_ACCENT], ref.rgb[DEN_UI_ACCENT]);
@@ -766,6 +770,113 @@ static int test_volume_setter(void)
     return 0;
 }
 
+static int test_repeat_replaygain_custom_eq(void)
+{
+    den_ui_router router;
+    int8_t custom_in[DEN_UI_EQ_BANDS] = { 6, 3, -2, 15, -20 };
+    int8_t bands_out[DEN_UI_EQ_BANDS];
+
+    setup_frame();
+    den_ui_router_init(&router);
+
+    /* Album view and Show format setters + getters */
+    CHECK_EQ(den_ui_router_album_view_list(&router), 0u);
+    CHECK_EQ(den_ui_router_set_album_view_list(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_album_view_list(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ALBUM_VIEW].value, "List");
+    CHECK_EQ(den_ui_router_show_format(&router), 1u);
+    CHECK_EQ(den_ui_router_set_show_format(&router, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_show_format(&router), 0u);
+
+    /* Cycle Repeat and ReplayGain rows in Settings */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_REPEAT);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ALL);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_REPEAT].value, "All");
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ONE);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_REPEAT].value, "One");
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_OFF);
+
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_REPLAYGAIN);
+    CHECK_EQ(den_ui_router_replaygain(&router), DEN_UI_RG_OFF);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_replaygain(&router), DEN_UI_RG_TRACK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_REPLAYGAIN].value, "Track");
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_replaygain(&router), DEN_UI_RG_ALBUM);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_REPLAYGAIN].value, "Album");
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_replaygain(&router), DEN_UI_RG_OFF);
+
+    /* Custom 5-band EQ */
+    CHECK_EQ(den_ui_router_is_eq_custom(&router), 0u);
+    CHECK_EQ(den_ui_router_set_eq_custom(&router, custom_in), DEN_OK);
+    CHECK_EQ(den_ui_router_is_eq_custom(&router), 1u);
+    CHECK_STR(router.equalizer.preset_name, "Custom");
+    CHECK_EQ(den_ui_router_eq_bands(&router, bands_out), DEN_OK);
+    CHECK_EQ(bands_out[0], 6);
+    CHECK_EQ(bands_out[3], DEN_UI_EQ_MAX_DB);
+    CHECK_EQ(bands_out[4], DEN_UI_EQ_MIN_DB);
+
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, 2u), DEN_OK);
+    CHECK_EQ(den_ui_router_is_eq_custom(&router), 0u);
+    CHECK_STR(router.equalizer.preset_name, "Warm");
+
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_EQUALIZER);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_WHEEL_CW),
+             DEN_OK);
+    CHECK_EQ(den_ui_router_is_eq_custom(&router), 1u);
+    CHECK_STR(router.equalizer.preset_name, "Custom");
+    return 0;
+}
+
+static int test_play_hold_and_safe_mode_and_ladder(void)
+{
+    static const den_ui_album_item album_items[1] = {
+        { "Kind of Blue", "Miles Davis", NULL, 0u }
+    };
+    den_ui_router router;
+    den_ui_albums albums;
+
+    setup_frame();
+    den_ui_router_init(&router);
+    den_ui_albums_init(&albums, album_items, 1u);
+    router.library.albums = &albums;
+
+    /* Play hold from Root jumps directly to Now Playing */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_PLAY_HOLD),
+             DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD),
+             DEN_OK);
+
+    /* Safe Mode restricts navigation to Albums / AlbumInfo / NowPlaying */
+    den_ui_router_set_safe_mode(&router, 1u);
+    CHECK_EQ(den_ui_router_safe_mode(&router), 1u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS),
+             DEN_ERR_STATE);
+    den_ui_root_move(&router.root, 7); /* Settings on Root */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+
+    den_ui_root_move(&router.root, -7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUMS);
+
+    /* Letter ladder propagates to bound browse lists and draws */
+    den_ui_router_set_ladder(&router, (uint8_t)'K');
+    CHECK_EQ(albums.ladder_letter, (uint8_t)'K');
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(pixel_at(263u, 110u), router.palette.rgb[DEN_UI_ACCENT]);
+    den_ui_router_set_ladder(&router, 0u);
+    CHECK_EQ(albums.ladder_letter, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -786,7 +897,10 @@ static const struct den_test_case cases[] = {
     { "volume_limit_get_set", test_volume_limit_get_set },
     { "eq_preset_get_set", test_eq_preset_get_set },
     { "about_value_is_copied", test_about_value_is_copied },
-    { "volume_setter", test_volume_setter }
+    { "volume_setter", test_volume_setter },
+    { "repeat_replaygain_custom_eq", test_repeat_replaygain_custom_eq },
+    { "play_hold_and_safe_mode_and_ladder",
+      test_play_hold_and_safe_mode_and_ladder }
 };
 
 int main(void)

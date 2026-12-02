@@ -39,6 +39,7 @@ typedef struct den_ui_playlists
     uint32_t first_row;         /* top visible row index (3 items per row) */
     const char *count_text;     /* optional header meta, e.g. "8 lists" */
     den_ui_room_state room_state;
+    uint8_t ladder_letter;
 } den_ui_playlists;
 
 void den_ui_playlists_init(den_ui_playlists *playlists,

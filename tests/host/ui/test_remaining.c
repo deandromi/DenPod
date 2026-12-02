@@ -169,11 +169,45 @@ static int test_charging_sync_and_error(void)
     return 0;
 }
 
+static int test_error_safe_mode_countdown(void)
+{
+    den_ui_error er;
+    uint32_t countdown_ink = 0u;
+    uint16_t x;
+    uint8_t s;
+
+    setup_frame();
+    den_ui_error_init(&er);
+    er.code_text = "E-09";
+    er.title = "Index unavailable";
+    er.detail_text = "Cannot open library";
+    er.safe_mode_available = 1u;
+    CHECK_EQ(den_ui_error_draw(&frame, &er), DEN_OK);
+
+    for (s = 1u; s <= 10u; s++)
+    {
+        setup_frame();
+        er.safe_mode_countdown = s;
+        CHECK_EQ(den_ui_error_draw(&frame, &er), DEN_OK);
+    }
+
+    for (x = 80u; x < 240u; x++)
+    {
+        if (pixel_at(x, 195u) != palette.rgb[DEN_UI_GROUND])
+        {
+            countdown_ink++;
+        }
+    }
+    CHECK(countdown_ink > 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "recent_list_and_scroll", test_recent_list_and_scroll },
     { "settings_seven_rows", test_settings_seven_rows },
     { "equalizer_bands_and_clamp", test_equalizer_bands_and_clamp },
-    { "charging_sync_and_error", test_charging_sync_and_error }
+    { "charging_sync_and_error", test_charging_sync_and_error },
+    { "error_safe_mode_countdown", test_error_safe_mode_countdown }
 };
 
 int main(void)

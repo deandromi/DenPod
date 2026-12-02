@@ -1,5 +1,6 @@
 /* den_ui_albums.c — DenPod Albums 3x2 cover grid screen (A2). */
 #include "den_ui_albums.h"
+#include "den_ui_list.h"
 
 #define ALBUMS_MARGIN 12u
 #define ALBUMS_HEADER_Y 22u
@@ -282,6 +283,7 @@ void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,
     albums->first_row = 0u;
     albums->count_text = NULL;
     albums->room_state = DEN_UI_ROOM_QUIET;
+    albums->ladder_letter = 0u;
 }
 
 void den_ui_albums_select(den_ui_albums *albums, uint32_t index)
@@ -406,7 +408,8 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
 
             if (idx >= albums->count)
             {
-                return DEN_OK;
+                row = DEN_UI_ALBUMS_ROWS;
+                break;
             }
             cx = (uint16_t)(ALBUMS_GRID_X0 + (col * ALBUMS_COL_STEP));
             item = &albums->items[idx];
@@ -428,5 +431,9 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
         }
     }
 
+    if (albums->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, albums->ladder_letter);
+    }
     return DEN_OK;
 }

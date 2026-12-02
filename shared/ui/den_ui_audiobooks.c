@@ -1,5 +1,6 @@
 /* den_ui_audiobooks.c — DenPod Audiobooks 3x2 book grid screen (AB1). */
 #include "den_ui_audiobooks.h"
+#include "den_ui_list.h"
 
 #define AB_GRID_X0 12u
 #define AB_GRID_Y0 42u
@@ -125,6 +126,7 @@ void den_ui_audiobooks_init(den_ui_audiobooks *books,
     books->first_row = 0u;
     books->count_text = NULL;
     books->room_state = DEN_UI_ROOM_QUIET;
+    books->ladder_letter = 0u;
 }
 
 void den_ui_audiobooks_move(den_ui_audiobooks *books, int32_t delta)
@@ -259,5 +261,9 @@ den_err den_ui_audiobooks_draw(den_ui_frame *frame,
         }
     }
 
+    if (books->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, books->ladder_letter);
+    }
     return DEN_OK;
 }

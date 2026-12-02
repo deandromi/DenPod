@@ -1,5 +1,6 @@
 /* den_ui_recent.c — DenPod Recently added editorial list screen (RA2). */
 #include "den_ui_recent.h"
+#include "den_ui_list.h"
 
 #define RECENT_MARGIN 12u
 #define RECENT_Y0 42u
@@ -161,6 +162,7 @@ void den_ui_recent_init(den_ui_recent *recent, const den_ui_recent_item *items,
     recent->first = 0u;
     recent->count_text = NULL;
     recent->room_state = DEN_UI_ROOM_QUIET;
+    recent->ladder_letter = 0u;
 }
 
 void den_ui_recent_move(den_ui_recent *recent, int32_t delta)
@@ -303,5 +305,9 @@ den_err den_ui_recent_draw(den_ui_frame *frame, const den_ui_recent *recent)
                           title_role);
     }
 
+    if (recent->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, recent->ladder_letter);
+    }
     return DEN_OK;
 }

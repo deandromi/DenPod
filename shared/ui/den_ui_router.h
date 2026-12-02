@@ -65,9 +65,8 @@
 /* §4.2: root plus three levels, and never a fifth. */
 #define DEN_UI_ROUTER_DEPTH 4u
 
-/* §4.7's seven rows and §5.6's accent as the eighth. The router is the table's
- * owner, because the accent's live value is what the row shows. */
-#define DEN_UI_ROUTER_ROWS 8u
+/* §4.7's seven rows, §5.6's accent as the eighth, and Repeat + ReplayGain. */
+#define DEN_UI_ROUTER_ROWS 10u
 #define DEN_UI_ROUTER_ROW_ALBUM_VIEW 0u
 #define DEN_UI_ROUTER_ROW_FORMAT 1u
 #define DEN_UI_ROUTER_ROW_EQUALIZER 2u
@@ -76,6 +75,16 @@
 #define DEN_UI_ROUTER_ROW_VOLUME_LIMIT 5u
 #define DEN_UI_ROUTER_ROW_ABOUT 6u
 #define DEN_UI_ROUTER_ROW_ACCENT 7u
+#define DEN_UI_ROUTER_ROW_REPEAT 8u
+#define DEN_UI_ROUTER_ROW_REPLAYGAIN 9u
+
+typedef enum den_ui_rg_mode
+{
+    DEN_UI_RG_OFF = 0,
+    DEN_UI_RG_TRACK,
+    DEN_UI_RG_ALBUM,
+    DEN_UI_RG_COUNT
+} den_ui_rg_mode;
 
 /* §4.7 row 7's text is the router's own, because a version string is formatted
  * somewhere else and the row must still hold it after that caller returns.
@@ -124,6 +133,8 @@ typedef enum den_ui_input_event
     DEN_UI_INPUT_PLAY_PAUSE,
     DEN_UI_INPUT_PREV,
     DEN_UI_INPUT_NEXT,
+    DEN_UI_INPUT_PLAY_HOLD,
+    DEN_UI_INPUT_CENTER_HOLD,
     DEN_UI_INPUT_COUNT
 } den_ui_input_event;
 
@@ -162,6 +173,10 @@ typedef struct den_ui_router
     den_ui_charging charging;
     den_ui_sync sync;
     den_ui_error error;
+
+    int8_t eq_custom_db[DEN_UI_EQ_BANDS];
+    uint8_t eq_custom_active;
+    uint8_t safe_mode;
 
     den_ui_router_library library;        /* the caller's, by pointer */
 } den_ui_router;
@@ -221,6 +236,30 @@ den_err den_ui_router_set_volume_limit(den_ui_router *router, uint8_t enabled);
 #define DEN_UI_ROUTER_EQ_PRESETS 7u
 uint8_t den_ui_router_eq_preset(const den_ui_router *router);
 den_err den_ui_router_set_eq_preset(den_ui_router *router, uint8_t preset);
+
+/* Album view (0 = Covers, 1 = List), Format & bitrate, ReplayGain, and Custom EQ. */
+uint8_t den_ui_router_album_view_list(const den_ui_router *router);
+den_err den_ui_router_set_album_view_list(den_ui_router *router,
+                                          uint8_t is_list);
+
+uint8_t den_ui_router_show_format(const den_ui_router *router);
+den_err den_ui_router_set_show_format(den_ui_router *router, uint8_t enabled);
+
+den_ui_rg_mode den_ui_router_replaygain(const den_ui_router *router);
+den_err den_ui_router_set_replaygain(den_ui_router *router,
+                                       den_ui_rg_mode mode);
+
+den_err den_ui_router_set_eq_custom(den_ui_router *router,
+                                      const int8_t bands_db[DEN_UI_EQ_BANDS]);
+uint8_t den_ui_router_is_eq_custom(const den_ui_router *router);
+den_err den_ui_router_eq_bands(const den_ui_router *router,
+                                 int8_t out_db[DEN_UI_EQ_BANDS]);
+
+void den_ui_router_set_safe_mode(den_ui_router *router, uint8_t enabled);
+uint8_t den_ui_router_safe_mode(const den_ui_router *router);
+
+/* Forward §6.5's dynamic letter ladder glyph (0 hides) to bound browse lists. */
+void den_ui_router_set_ladder(den_ui_router *router, uint8_t letter);
 
 /* §4.7 row 7, "About & version": the router copies `text` into its own
  * `about_value` buffer, so a version string formatted into a caller's local at

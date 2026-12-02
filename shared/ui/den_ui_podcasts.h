@@ -38,6 +38,7 @@ typedef struct den_ui_podcasts
     uint32_t first_row;
     const char *count_text;
     den_ui_room_state room_state;
+    uint8_t ladder_letter;
 } den_ui_podcasts;
 
 void den_ui_podcasts_init(den_ui_podcasts *podcasts,

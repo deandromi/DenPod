@@ -27,6 +27,8 @@ void den_ui_error_init(den_ui_error *err)
     err->detail_text = NULL;
     err->hint_text = "Press Centre to retry or Menu to return";
     err->music_safe = 1u;
+    err->safe_mode_available = 0u;
+    err->safe_mode_countdown = 0u;
 }
 
 den_err den_ui_error_draw(den_ui_frame *frame, const den_ui_error *err)
@@ -71,6 +73,30 @@ den_err den_ui_error_draw(den_ui_frame *frame, const den_ui_error *err)
     }
 
     draw_centered(frame, DEN_UI_META, 184, err->detail_text, DEN_UI_MUTED);
+    if ((err->safe_mode_countdown >= 1u) && (err->safe_mode_countdown <= 10u))
+    {
+        static const char *const countdown_labels[11] = {
+            NULL,
+            "Safe mode in 1 s",
+            "Safe mode in 2 s",
+            "Safe mode in 3 s",
+            "Safe mode in 4 s",
+            "Safe mode in 5 s",
+            "Safe mode in 6 s",
+            "Safe mode in 7 s",
+            "Safe mode in 8 s",
+            "Safe mode in 9 s",
+            "Safe mode in 10 s"
+        };
+        draw_centered(frame, DEN_UI_META, 200,
+                      countdown_labels[err->safe_mode_countdown],
+                      DEN_UI_ACCENT);
+    }
+    else if (err->safe_mode_available != 0u)
+    {
+        draw_centered(frame, DEN_UI_META, 200,
+                      "Hold Centre 3 s for Safe Mode", DEN_UI_MUTED);
+    }
     draw_centered(frame, DEN_UI_META, 216, err->hint_text, DEN_UI_MUTED);
 
     return DEN_OK;

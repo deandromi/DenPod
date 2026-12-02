@@ -1,5 +1,6 @@
 /* den_ui_artists.c — DenPod Artists 3x2 monogram grid with A-Z rail (AR3). */
 #include "den_ui_artists.h"
+#include "den_ui_list.h"
 
 #define ARTISTS_MARGIN 12u
 #define ARTISTS_GRID_X0 12u
@@ -212,6 +213,7 @@ void den_ui_artists_init(den_ui_artists *artists,
     artists->first_row = 0u;
     artists->count_text = NULL;
     artists->room_state = DEN_UI_ROOM_QUIET;
+    artists->ladder_letter = 0u;
 }
 
 void den_ui_artists_select(den_ui_artists *artists, uint32_t index)
@@ -308,7 +310,8 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
 
             if (idx >= artists->count)
             {
-                return DEN_OK;
+                row = DEN_UI_ARTISTS_ROWS;
+                break;
             }
             cx = (uint16_t)(ARTISTS_GRID_X0 + (col * ARTISTS_COL_STEP));
             item = &artists->items[idx];
@@ -330,5 +333,9 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
         }
     }
 
+    if (artists->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, artists->ladder_letter);
+    }
     return DEN_OK;
 }

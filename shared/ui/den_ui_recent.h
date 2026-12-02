@@ -35,6 +35,7 @@ typedef struct den_ui_recent
     uint32_t first;
     const char *count_text;
     den_ui_room_state room_state;
+    uint8_t ladder_letter;
 } den_ui_recent;
 
 void den_ui_recent_init(den_ui_recent *recent, const den_ui_recent_item *items,

@@ -1,5 +1,6 @@
 /* den_ui_podcasts.c — DenPod Podcasts 3x2 show grid screen (PC1). */
 #include "den_ui_podcasts.h"
+#include "den_ui_list.h"
 
 #define PC_GRID_X0 12u
 #define PC_GRID_Y0 42u
@@ -98,6 +99,7 @@ void den_ui_podcasts_init(den_ui_podcasts *podcasts,
     podcasts->first_row = 0u;
     podcasts->count_text = NULL;
     podcasts->room_state = DEN_UI_ROOM_QUIET;
+    podcasts->ladder_letter = 0u;
 }
 
 void den_ui_podcasts_move(den_ui_podcasts *podcasts, int32_t delta)
@@ -239,5 +241,9 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
         }
     }
 
+    if (podcasts->ladder_letter != 0u)
+    {
+        (void)den_ui_list_draw_ladder(frame, podcasts->ladder_letter);
+    }
     return DEN_OK;
 }
