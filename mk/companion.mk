@@ -24,13 +24,15 @@ COMPANION_SWIFT  ?= swift
 COMPANION_CONFIG ?= debug
 COMPANION_LOG     = build/companion-test.log
 COMPANION_APP     = build/companion/DenPod.app
+COMPANION_DMG     = build/companion/DenPod.dmg
 COMPANION_PLIST   = $(COMPANION_DIR)/Packaging/Info.plist
+COMPANION_DMG_SH  = $(COMPANION_DIR)/Packaging/make_dmg.sh
 
 ALL_TARGETS   += companion-build
 TEST_TARGETS  += companion-test
 ALL_TARGETS   += companion-app
 
-.PHONY: companion-build companion-test companion-app companion-clean
+.PHONY: companion-build companion-test companion-app companion-dmg companion-clean
 
 companion-build:
 	@command -v $(COMPANION_SWIFT) >/dev/null || { \
@@ -78,6 +80,9 @@ companion-app:
 	codesign --force --sign - $(COMPANION_APP); \
 	codesign --verify --strict $(COMPANION_APP); \
 	echo "companion-app: $(COMPANION_APP)"
+
+companion-dmg: companion-app
+	@sh $(COMPANION_DMG_SH) $(COMPANION_APP) $(COMPANION_DMG)
 
 companion-clean:
 	rm -rf $(COMPANION_DIR)/.build build/companion $(COMPANION_LOG)

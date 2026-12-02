@@ -68,6 +68,7 @@ public struct DenPodIndexTrack: Hashable, Sendable {
     public let year: UInt16
     public let format: AudioFormat
     public let bitrateKilobits: UInt16
+    public let seekAnchors: [UInt64]?
 
     public init(contentHash: ContentHash,
                 path: String,
@@ -80,7 +81,8 @@ public struct DenPodIndexTrack: Hashable, Sendable {
                 disc: UInt16 = 0,
                 year: UInt16 = 0,
                 format: AudioFormat = .unknown,
-                bitrateKilobits: UInt16 = 0) {
+                bitrateKilobits: UInt16 = 0,
+                seekAnchors: [UInt64]? = nil) {
         self.contentHash = contentHash
         self.path = path
         self.artist = Self.trimmed(artist)
@@ -96,6 +98,12 @@ public struct DenPodIndexTrack: Hashable, Sendable {
         self.year = year
         self.format = format
         self.bitrateKilobits = min(bitrateKilobits, 255 * 8)
+        if let anchors = seekAnchors,
+           anchors.count == DenPodIndexWriter.seekAnchorCount {
+            self.seekAnchors = anchors
+        } else {
+            self.seekAnchors = nil
+        }
     }
 
     private static func trimmed(_ text: String) -> String {
@@ -109,7 +117,7 @@ public struct DenPodIndexTrack: Hashable, Sendable {
         artist.isEmpty && album.isEmpty && title.isEmpty
     }
 
-    /// The record's flags byte, built from the two facts the writer knows.
+    /// The record's flags byte, built from the facts the writer knows.
     public var flags: UInt8 {
         var value: UInt8 = 0
         if !format.deviceDecodable {
@@ -117,6 +125,9 @@ public struct DenPodIndexTrack: Hashable, Sendable {
         }
         if isUnsorted {
             value |= DenPodIndexWriter.flagUnsorted
+        }
+        if seekAnchors?.count == DenPodIndexWriter.seekAnchorCount {
+            value |= DenPodIndexWriter.flagSeekTable
         }
         return value
     }
@@ -151,6 +162,8 @@ public enum DenPodIndexWriter {
     public static let orderCount = 4
     public static let anchorBytes = 8
     public static let seekEntryBytes = 12
+    public static let seekAnchorCount = 12
+    public static let seekTableBytes = seekAnchorCount * 8
 
     public static let orderArtist: UInt32 = 0
     public static let orderAlbum: UInt32 = 1
@@ -335,6 +348,35 @@ public enum DenPodIndexWriter {
                   anchors[letter].count)
         }
 
+        // Optional seek tables for VBR MP3 tracks (`DEN_INDEX_FLAG_SEEK_TABLE`).
+        // Entries are emitted in ascending record order so `den_index.c` can
+        // binary-search `seek_index`. `seek_data_bytes` must equal
+        // `seek_entries * 96` (`seekAnchorCount * 8`).
+        var seekTables: [(record: UInt32, anchors: [UInt64])] = []
+        for (number, entry) in working.enumerated() {
+            if let trackAnchors = entry.track.seekAnchors,
+               trackAnchors.count == seekAnchorCount {
+                seekTables.append((record: UInt32(number), anchors: trackAnchors))
+            }
+        }
+        let seekEntries = seekTables.count
+        let seekIndexBytes = seekEntries * seekEntryBytes
+        let seekDataBytes = seekEntries * seekTableBytes
+
+        var seekIndexArea = [UInt8](repeating: 0, count: seekIndexBytes)
+        var seekDataArea = [UInt8](repeating: 0, count: seekDataBytes)
+        for (slot, table) in seekTables.enumerated() {
+            let entryAt = slot * seekEntryBytes
+            let dataOffset = slot * seekTableBytes
+            put32(&seekIndexArea, entryAt + 0, table.record)
+            put32(&seekIndexArea, entryAt + 4, UInt32(dataOffset))
+            put16(&seekIndexArea, entryAt + 8, UInt16(seekAnchorCount))
+            put16(&seekIndexArea, entryAt + 10, 0)
+            for (anchorIdx, byteOffset) in table.anchors.enumerated() {
+                put64(&seekDataArea, dataOffset + anchorIdx * 8, byteOffset)
+            }
+        }
+
         // The regions, each on its own page boundary. `index_fixture.c` writes
         // the same shape: page zero holds the 512-byte header, and every later
         // region starts at a 4 KiB multiple so a record never straddles a page.
@@ -346,8 +388,13 @@ public enum DenPodIndexWriter {
         let anchorsOffset = pageAlign(ordersOffset + ordersBytes)
         let anchorsBytes = anchorCount * anchorBytes
         let seekIndexOffset = anchorsOffset + pageAlign(anchorsBytes)
-        let seekDataOffset = seekIndexOffset        // no seek entries
-        let total = seekDataOffset
+        let seekDataOffset = seekEntries == 0
+            ? seekIndexOffset
+            : pageAlign(seekIndexOffset + seekIndexBytes)
+        let total = seekEntries == 0
+            ? seekDataOffset
+            : seekDataOffset + seekDataBytes
+        let headerFlags: UInt32 = seekEntries > 0 ? UInt32(flagSeekTable) : 0
 
         var file = [UInt8](repeating: 0, count: total)
 
@@ -365,14 +412,14 @@ public enum DenPodIndexWriter {
         put64(&file, 48, UInt64(anchorsOffset))
         put64(&file, 56, UInt64(seekIndexOffset))
         put64(&file, 64, UInt64(seekDataOffset))
-        put32(&file, 72, 0)                 // seek entries
-        put32(&file, 76, 0)                 // flags
+        put32(&file, 72, UInt32(seekEntries))
+        put32(&file, 76, headerFlags)
         put64(&file, 80, UInt64(recordsBytes))
         put64(&file, 88, UInt64(text.count))
         put64(&file, 96, UInt64(ordersBytes))
         put64(&file, 104, UInt64(anchorsBytes))
-        put64(&file, 112, 0)                // seek index bytes
-        put64(&file, 120, 0)                // seek data bytes
+        put64(&file, 112, UInt64(seekIndexBytes))
+        put64(&file, 120, UInt64(seekDataBytes))
 
         file.replaceSubrange(recordsOffset..<(recordsOffset + recordBytesArea.count),
                              with: recordBytesArea)
@@ -381,6 +428,12 @@ public enum DenPodIndexWriter {
                              with: orderBytes)
         file.replaceSubrange(anchorsOffset..<(anchorsOffset + anchorBytesArea.count),
                              with: anchorBytesArea)
+        if seekEntries > 0 {
+            file.replaceSubrange(seekIndexOffset..<(seekIndexOffset + seekIndexArea.count),
+                                 with: seekIndexArea)
+            file.replaceSubrange(seekDataOffset..<(seekDataOffset + seekDataArea.count),
+                                 with: seekDataArea)
+        }
 
         return Data(file)
     }
@@ -491,16 +544,45 @@ public enum DenPodIndexWriter {
         let records = Int(read32(data, at: 20))
         let recordsOffset = Int(read64(data, at: 24))
         let textOffset = Int(read64(data, at: 32))
+        let seekIndexOffset = Int(read64(data, at: 56))
+        let seekDataOffset = Int(read64(data, at: 64))
+        let seekEntries = Int(read32(data, at: 72))
         let textBytes = Int(read64(data, at: 88))
         let recordsBytes = Int(read64(data, at: 80))
+        let seekIndexBytes = Int(read64(data, at: 112))
+        let seekDataBytes = Int(read64(data, at: 120))
 
         guard recordsBytes == records * recordBytes,
               recordsOffset >= 0,
               recordsOffset + recordsBytes <= data.count,
               textOffset >= 0,
               textBytes >= 0,
-              textOffset + textBytes <= data.count else {
+              textOffset + textBytes <= data.count,
+              seekIndexBytes == seekEntries * seekEntryBytes,
+              seekDataBytes == seekEntries * seekTableBytes,
+              seekIndexOffset >= 0,
+              seekIndexOffset + seekIndexBytes <= data.count,
+              seekDataOffset >= 0,
+              seekDataOffset + seekDataBytes <= data.count else {
             throw IndexError.inconsistentHeader("a region is outside the file")
+        }
+
+        var seekAnchorsByRecord: [Int: [UInt64]] = [:]
+        for slot in 0..<seekEntries {
+            let entryAt = seekIndexOffset + slot * seekEntryBytes
+            let recordIndex = Int(read32(data, at: entryAt))
+            let tableOffset = Int(read32(data, at: entryAt + 4))
+            let anchorTotal = Int(read16(data, at: entryAt + 8))
+            guard anchorTotal == seekAnchorCount,
+                  tableOffset + seekTableBytes <= seekDataBytes else {
+                throw IndexError.inconsistentHeader("seek table entry outside seek_data")
+            }
+            var anchors: [UInt64] = []
+            anchors.reserveCapacity(seekAnchorCount)
+            for idx in 0..<seekAnchorCount {
+                anchors.append(read64(data, at: seekDataOffset + tableOffset + idx * 8))
+            }
+            seekAnchorsByRecord[recordIndex] = anchors
         }
 
         func text(at offset: UInt32) -> String? {
@@ -550,7 +632,8 @@ public enum DenPodIndexWriter {
                 disc: read16(data, at: at + 34),
                 year: read16(data, at: at + 36),
                 format: format,
-                bitrateKilobits: UInt16(data[at + 39]) * 8))
+                bitrateKilobits: UInt16(data[at + 39]) * 8,
+                seekAnchors: seekAnchorsByRecord[number]))
         }
         return tracks
     }

@@ -160,5 +160,23 @@ final class DeviceDetectionTests: XCTestCase {
         XCTAssertNil(store.monitor.connectedDevice)
         XCTAssertNil(store.monitor.attachedDevice)
         XCTAssertNil(store.attachedButUnmounted)
+        XCTAssertFalse(store.isServiceMode)
+    }
+
+    func testServiceModeUSBProductIsRecognizedAsDenPodAndServiceMode() {
+        let serviceUSB = USBIdentity(vendorID: 0x1209,
+                                     productID: 0x0001,
+                                     vendorName: "DenPod",
+                                     productName: "DenPod Service")
+        XCTAssertTrue(DeviceSignature.isDenPod(serviceUSB))
+        XCTAssertTrue(DeviceSignature.isDevice(serviceUSB))
+        XCTAssertTrue(DeviceSignature.isServiceMode(serviceUSB))
+
+        let normalUSB = USBIdentity(vendorID: 0x1209,
+                                    productID: 0x0001,
+                                    vendorName: "DenPod",
+                                    productName: "DenPod Classic")
+        XCTAssertTrue(DeviceSignature.isDenPod(normalUSB))
+        XCTAssertFalse(DeviceSignature.isServiceMode(normalUSB))
     }
 }

@@ -111,6 +111,19 @@ enum DeviceSignature {
         isDenPod(device) || isIPod(device)
     }
 
+    /// True when the USB device advertises `"DenPod Service"` (boot/recovery
+    /// whole-disk read-only MSC mode).
+    static func isServiceMode(_ device: USBIdentity) -> Bool {
+        guard let productName = device.productName else { return false }
+        let normalized = normalize(productName)
+        if normalized.contains("denpodservice") {
+            return true
+        }
+        return (device.vendorID == denPodVendorID
+            && device.productID == denPodProductID
+            && normalized.contains("service"))
+    }
+
     // MARK: - the volume's evidence
 
     /// `DEANDRO'S IPOD`, `DENPOD`, `iPod nano` — a name that says what it is.

@@ -206,7 +206,10 @@ final class DenPodIndexInteropTests: XCTestCase {
     }
 
     private func expectation(for fixtures: [Fixture]) -> String {
-        let tracks = fixtures.map(\.track)
+        expectation(forTracks: fixtures.map(\.track))
+    }
+
+    private func expectation(forTracks tracks: [DenPodIndexTrack]) -> String {
         var lines: [String] = []
 
         lines.append("TRACKS \(tracks.count)")
@@ -233,6 +236,11 @@ final class DenPodIndexInteropTests: XCTestCase {
                 + "|\(DenPodIndexWriter.formatByte(track.format))"
                 + "|\(track.bitrateKilobits / 8)"
                 + "|\(String(format: "%016llx", track.contentHashLow))")
+            if let anchors = track.seekAnchors,
+               anchors.count == DenPodIndexWriter.seekAnchorCount {
+                lines.append("SEEK \(number)|"
+                    + anchors.map(String.init).joined(separator: "|"))
+            }
         }
 
         // The anchors: bucket 26 first (a digit sorts above the A, §6.2), then
@@ -278,6 +286,93 @@ final class DenPodIndexInteropTests: XCTestCase {
         process.waitUntilExit()
         return Run(status: process.terminationStatus,
                    output: String(decoding: data, as: UTF8.self))
+    }
+
+    func testSeekTablesForMP3MatchCReaderAnchors() throws {
+        let root = repositoryRoot
+        let indexSource = root.appendingPathComponent("shared/formats/index/den_index.c")
+        let cacheSource = root.appendingPathComponent("shared/formats/index/den_index_cache.c")
+        let modelSource = root.appendingPathComponent("shared/model/den_model_library.c")
+        guard FileManager.default.fileExists(atPath: indexSource.path) else { return }
+
+        let (mp3Data, _) = MP3SeekTableTests.syntheticMP3Data(id3PayloadBytes: 24, frameCount: 36)
+        guard let mp3Anchors = MP3SeekTableBuilder.anchors(from: mp3Data) else {
+            XCTFail("expected MP3 seek anchors")
+            return
+        }
+
+        let tracks = [
+            DenPodIndexTrack(
+                contentHash: Fixture.hash(1),
+                path: "Music/Boards of Canada/Geogaddi/01 Ready Lets Go.flac",
+                artist: "Boards of Canada",
+                album: "Geogaddi",
+                title: "Ready Lets Go",
+                lengthBytes: 12_000_000,
+                durationMilliseconds: 59_000,
+                track: 1, disc: 1, year: 2002,
+                format: .flac, bitrateKilobits: 900,
+                seekAnchors: nil
+            ),
+            DenPodIndexTrack(
+                contentHash: Fixture.hash(2),
+                path: "Music/Boards of Canada/Geogaddi/02 Music Is Math.mp3",
+                artist: "Boards of Canada",
+                album: "Geogaddi",
+                title: "Music Is Math",
+                lengthBytes: UInt64(mp3Data.count),
+                durationMilliseconds: 321_000,
+                track: 2, disc: 1, year: 2002,
+                format: .mp3, bitrateKilobits: 160,
+                seekAnchors: mp3Anchors
+            ),
+            DenPodIndexTrack(
+                contentHash: Fixture.hash(3),
+                path: "Music/Burial/Untrue/03 Archangel.mp3",
+                artist: "Burial",
+                album: "Untrue",
+                title: "Archangel",
+                lengthBytes: UInt64(mp3Data.count),
+                durationMilliseconds: 238_000,
+                track: 3, disc: 1, year: 2007,
+                format: .mp3, bitrateKilobits: 192,
+                seekAnchors: mp3Anchors
+            ),
+        ]
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodSeekInterop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let indexURL = directory.appendingPathComponent(DenPodIndexWriter.fileName)
+        _ = try DenPodIndexWriter.write(tracks, to: indexURL)
+
+        let roundTripped = try DenPodIndexWriter.readTracks(at: indexURL)
+        XCTAssertEqual(roundTripped[0].seekAnchors, nil)
+        XCTAssertEqual(roundTripped[1].seekAnchors, mp3Anchors)
+        XCTAssertEqual(roundTripped[2].seekAnchors, mp3Anchors)
+
+        let expectedURL = directory.appendingPathComponent("expected.txt")
+        try Data(expectation(forTracks: tracks).utf8).write(to: expectedURL)
+
+        let verifierURL = directory.appendingPathComponent("verify.c")
+        try Data(Self.verifierSource.utf8).write(to: verifierURL)
+        let executable = directory.appendingPathComponent("verify")
+
+        let compile = try run(URL(fileURLWithPath: "/usr/bin/cc"), [
+            "-std=c99", "-Wall", "-Wextra", "-O1",
+            "-I", indexSource.deletingLastPathComponent().path,
+            "-I", modelSource.deletingLastPathComponent().path,
+            "-o", executable.path,
+            verifierURL.path,
+            indexSource.path, cacheSource.path, modelSource.path,
+        ])
+        XCTAssertEqual(compile.status, 0, "cc failed:\n\(compile.output)")
+        guard compile.status == 0 else { return }
+
+        let verify = try run(executable, [indexURL.path, expectedURL.path])
+        XCTAssertEqual(verify.status, 0, "C reader disagreed on seek tables:\n\(verify.output)")
     }
 
     // MARK: - the claim
@@ -557,6 +652,29 @@ final class DenPodIndexInteropTests: XCTestCase {
                     (unsigned)record.year, (unsigned)record.duration_ms,
                     (unsigned)record.format, (unsigned)record.bitrate,
                     (unsigned long long)record.content_hash);
+            if ((record.flags & DEN_INDEX_FLAG_SEEK_TABLE) != 0u)
+            {
+                uint64_t seek_pos[DEN_INDEX_SEEK_ANCHORS];
+                unsigned int ai;
+                for (ai = 0u; ai < DEN_INDEX_SEEK_ANCHORS; ++ai)
+                {
+                    rc = den_index_seek_anchor(&index, &cache, number, ai,
+                                               &seek_pos[ai]);
+                    if (rc != DEN_INDEX_OK)
+                        return failure("den_index_seek_anchor refused a flagged track");
+                }
+                appendf(&out, "SEEK %u", number);
+                for (ai = 0u; ai < DEN_INDEX_SEEK_ANCHORS; ++ai)
+                    appendf(&out, "|%llu", (unsigned long long)seek_pos[ai]);
+                appendf(&out, "\n");
+            }
+            else
+            {
+                uint64_t unused = 0u;
+                if (den_index_seek_anchor(&index, &cache, number, 0u, &unused) !=
+                    DEN_INDEX_ERR_NO_SEEK_TABLE)
+                    return failure("expected DEN_INDEX_ERR_NO_SEEK_TABLE");
+            }
         }
 
         for (bucket = 0; bucket < DEN_INDEX_ANCHOR_COUNT; ++bucket)

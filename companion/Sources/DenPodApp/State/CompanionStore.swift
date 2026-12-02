@@ -105,6 +105,20 @@ public final class CompanionStore {
     public var backlightTimeoutSeconds: Int = 15
     public var volumeLimitEnabled: Bool = false
     public var equalizerPreset: String = "Off"
+    public var repeatMode: DeviceSettings.RepeatMode = .off
+    public var replayGainMode: DeviceSettings.ReplayGainMode = .off
+    public var albumViewList: Bool = false
+    public var eqCustomActive: Bool = false
+    public var eqCustomBands: [Int8] = [0, 0, 0, 0, 0]
+    public var metadataLookupEnabled: Bool = false
+
+    // MARK: - playlists, podcasts and Service Mode
+
+    public var playlists: [DenPodPlaylist] = []
+    public var podcastFeeds: [PodcastFeed] = []
+    public private(set) var serviceModeStatus: ServiceModeStatus?
+    public private(set) var serviceModeAwaitingConfirm: Bool = false
+    public private(set) var settingsAndPlaylistsDirty: Bool = false
 
     // MARK: - the staged library and the device
 
@@ -156,9 +170,13 @@ public final class CompanionStore {
     /// above is applied. A removal or a rename is verified by the executor against
     /// the bytes on the disk, which for a reduced file is not the source hash.
     @ObservationIgnored private var deviceFileHashByPath: [String: ContentHash] = [:]
+    @ObservationIgnored private let serviceModeTransport: any ServiceModeTransport
+    @ObservationIgnored private var settingsUpdatedUnixSeconds: UInt64 = 0
 
-    public init(monitor: DeviceMonitor = DeviceMonitor()) {
+    public init(monitor: DeviceMonitor = DeviceMonitor(),
+                serviceModeTransport: any ServiceModeTransport = DefaultServiceModeTransport()) {
         self.monitor = monitor
+        self.serviceModeTransport = serviceModeTransport
 
         // §7.6: a cable going in has to change the window without a person
         // pressing Refresh. The monitor calls this only when the device that
@@ -210,6 +228,162 @@ public final class CompanionStore {
         return monitor.attachedDevice
     }
 
+    public var isServiceMode: Bool {
+        monitor.connectedDevice?.isServiceMode == true
+            || monitor.attachedDevice?.isServiceMode == true
+    }
+
+    public var serviceModeReadOnly: Bool {
+        serviceModeStatus?.isReadOnly ?? isServiceMode
+    }
+
+    public var serviceRefusalCode: UInt16? {
+        guard let code = serviceModeStatus?.refusalCode, code != 0 else { return nil }
+        return code
+    }
+
+    public var deviceSettings: DeviceSettings {
+        let accentIdx = UInt8(DenPodAccent.allCases.firstIndex(of: accent) ?? 0)
+        return DeviceSettings(
+            accentIndex: accentIdx,
+            backlight: DeviceSettings.BacklightTimeout(seconds: backlightTimeoutSeconds),
+            shuffle: smartShuffling,
+            repeatMode: repeatMode,
+            volumeLimit: volumeLimitEnabled,
+            eqPreset: DeviceSettings.EQPreset(displayName: equalizerPreset),
+            volume255: 200,
+            albumViewList: albumViewList,
+            showFormat: showFormatAndBitrate,
+            replayGain: replayGainMode,
+            eqCustomActive: eqCustomActive,
+            eqCustomDB: eqCustomBands,
+            updatedUnixSeconds: settingsUpdatedUnixSeconds
+        )
+    }
+
+    public func markSettingsChanged() {
+        settingsUpdatedUnixSeconds = UInt64(Date().timeIntervalSince1970)
+        settingsAndPlaylistsDirty = true
+    }
+
+    public func applyDeviceSettings(_ settings: DeviceSettings) {
+        let index = Int(settings.accentIndex)
+        if DenPodAccent.allCases.indices.contains(index) {
+            accent = DenPodAccent.allCases[index]
+        }
+        backlightTimeoutSeconds = settings.backlight.seconds
+        smartShuffling = settings.shuffle
+        repeatMode = settings.repeatMode
+        volumeLimitEnabled = settings.volumeLimit
+        equalizerPreset = settings.eqPreset.displayName
+        albumViewList = settings.albumViewList
+        showFormatAndBitrate = settings.showFormat
+        replayGainMode = settings.replayGain
+        eqCustomActive = settings.eqCustomActive
+        eqCustomBands = DeviceSettings.clampedEQBands(settings.eqCustomDB)
+        settingsUpdatedUnixSeconds = settings.updatedUnixSeconds
+        settingsAndPlaylistsDirty = false
+    }
+
+    public func setEQBand(_ index: Int, decibels: Int8) {
+        guard (0..<DeviceSettings.eqBandCount).contains(index) else { return }
+        var updated = DeviceSettings.clampedEQBands(eqCustomBands)
+        updated[index] = min(max(decibels, DeviceSettings.eqMinDB), DeviceSettings.eqMaxDB)
+        eqCustomBands = updated
+        eqCustomActive = true
+        markSettingsChanged()
+    }
+
+    public func resetCustomEQ() {
+        eqCustomBands = [0, 0, 0, 0, 0]
+        eqCustomActive = false
+        markSettingsChanged()
+    }
+
+    public func addPlaylist(name: String, trackPaths: [String] = []) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let sanitized = try? PlaylistCodec.sanitizeName(trimmed),
+              !playlists.contains(where: { $0.name.caseInsensitiveCompare(sanitized) == .orderedSame }) else {
+            return
+        }
+        let cleaned = trackPaths.compactMap { try? PlaylistCodec.normalizeTrackPath($0) }
+        playlists.append(DenPodPlaylist(name: sanitized, trackPaths: cleaned))
+        playlists.sort {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        settingsAndPlaylistsDirty = true
+    }
+
+    public func addTrack(_ path: String, toPlaylist named: String) {
+        guard let normalizedPath = try? PlaylistCodec.normalizeTrackPath(path),
+              let index = playlists.firstIndex(where: { $0.name == named }) else {
+            return
+        }
+        if !playlists[index].trackPaths.contains(normalizedPath) {
+            playlists[index].trackPaths.append(normalizedPath)
+            settingsAndPlaylistsDirty = true
+        }
+    }
+
+    public func deletePlaylist(id: String) {
+        let before = playlists.count
+        playlists.removeAll { $0.id == id }
+        if playlists.count != before {
+            settingsAndPlaylistsDirty = true
+        }
+    }
+
+    public func refreshServiceModeStatus() async {
+        guard isServiceMode else {
+            serviceModeStatus = nil
+            serviceModeAwaitingConfirm = false
+            return
+        }
+        do {
+            let status = try await serviceModeTransport.queryStatus()
+            serviceModeStatus = status
+            if !status.isReadOnly {
+                serviceModeAwaitingConfirm = false
+            }
+        } catch {
+            serviceModeStatus = ServiceModeStatus(isReadOnly: true,
+                                                  canUnlock: true,
+                                                  unlockedOnce: false,
+                                                  refusalCode: 0)
+        }
+    }
+
+    public func requestServiceWriteUnlock() async {
+        guard isServiceMode else { return }
+        serviceModeAwaitingConfirm = true
+        do {
+            let status = try await serviceModeTransport.requestWriteUnlock()
+            serviceModeStatus = status
+            serviceModeAwaitingConfirm = status.isReadOnly
+            statusMessage = status.isReadOnly
+                ? "Hold Centre on the DenPod to confirm write unlock."
+                : "Write access unlocked for this repair session."
+        } catch let error as ServiceModeError where error == .hardwareConfirmationPending {
+            statusMessage = error.errorDescription
+        } catch {
+            serviceModeAwaitingConfirm = false
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    public func relockServiceMode() async {
+        guard isServiceMode else { return }
+        do {
+            let status = try await serviceModeTransport.relock()
+            serviceModeStatus = status
+            serviceModeAwaitingConfirm = false
+            statusMessage = "DenPod returned to read-only Service Mode."
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
     // MARK: - reading the device
 
     /// Read the connected device and compute the plan from what it holds.
@@ -255,6 +429,8 @@ public final class CompanionStore {
         guard let device = monitor.connectedDevice else {
             deviceSnapshot = DeviceSnapshot(entries: [], freeBytes: 0)
             currentPlan = nil
+            serviceModeStatus = nil
+            serviceModeAwaitingConfirm = false
             return false
         }
 
@@ -281,7 +457,19 @@ public final class CompanionStore {
 
         deviceSnapshot = DeviceSnapshot(entries: entries,
                                         freeBytes: snapshot.freeBytes)
+        if !settingsAndPlaylistsDirty {
+            let loadedState = await Task.detached(priority: .utility) {
+                let settings = try? DeviceSettingsStore.read(from: device.mountURL)
+                let lists = (try? PlaylistDirectory.readAll(from: device.mountURL)) ?? []
+                return (settings, lists)
+            }.value
+            if let settings = loadedState.0 {
+                applyDeviceSettings(settings)
+            }
+            playlists = loadedState.1
+        }
         recomputePlan()
+        await refreshServiceModeStatus()
         await checkForUpdates()
         return true
     }
@@ -423,8 +611,23 @@ public final class CompanionStore {
             statusMessage = "Connect a DenPod to sync."
             return
         }
-        guard let plan = currentPlan, !plan.isEmpty else {
+        if isServiceMode && serviceModeReadOnly {
+            statusMessage = "DenPod is in read-only Service Mode. Unlock write access first."
+            return
+        }
+        guard let plan = currentPlan else {
             statusMessage = "Nothing is waiting."
+            return
+        }
+        if plan.isEmpty {
+            if settingsAndPlaylistsDirty {
+                let note = await writeSettingsAndPlaylists(to: device.mountURL)
+                statusMessage = note.isEmpty
+                    ? "Settings and playlists synced."
+                    : "Settings sync failed:" + note
+            } else {
+                statusMessage = "Nothing is waiting."
+            }
             return
         }
         if case let .exceeds(bytes) = plan.fit {
@@ -540,6 +743,8 @@ public final class CompanionStore {
         // is written after that read and before the run is called finished. A
         // failure to write it is reported, not hidden behind "Sync complete".
         let indexNote = interrupted ? "" : await writeDeviceIndex()
+        let configNote = interrupted ? "" : await writeSettingsAndPlaylists(to: device.mountURL)
+        let extraNotes = indexNote + configNote
 
         isSyncing = false
 
@@ -548,17 +753,17 @@ public final class CompanionStore {
                 || pendingCount > 0
             statusMessage = interruptedResumeAvailable
                 ? "Sync interrupted. Reconnect the DenPod to continue."
-                : "Sync complete." + indexNote
+                : "Sync complete." + extraNotes
         } else if !lastFailures.isEmpty {
             statusMessage = (lastFailures.count == 1
                 ? "1 file could not be transferred."
                 : "\(lastFailures.count) files could not be transferred.")
-                + indexNote
+                + extraNotes
         } else {
             syncProgress = 1
             interruptedWhileSyncing = false
             interruptedResumeAvailable = false
-            statusMessage = "Sync complete." + indexNote
+            statusMessage = "Sync complete." + extraNotes
         }
     }
 
@@ -622,7 +827,8 @@ public final class CompanionStore {
 
         for entry in deviceSnapshot.entries {
             if let track = stagedByPath[entry.path] {
-                let record = await indexTrack(for: track, entry: entry)
+                let record = await indexTrack(for: track, entry: entry,
+                                              mountURL: device.mountURL)
                 records.append(record)
                 // §9.10's covers are named by the record's own hash, so the
                 // cover written is the one the device will look up from the
@@ -633,7 +839,8 @@ public final class CompanionStore {
             } else if let kept = previousByPath[entry.path] {
                 records.append(kept)
             } else {
-                records.append(unknownIndexTrack(for: entry))
+                records.append(unknownIndexTrack(for: entry,
+                                                mountURL: device.mountURL))
             }
         }
 
@@ -649,6 +856,25 @@ public final class CompanionStore {
             return " The device index could not be written: "
                 + error.localizedDescription
         }
+    }
+
+    private func writeSettingsAndPlaylists(to mountURL: URL) async -> String {
+        let settingsToWrite = deviceSettings
+        let playlistsToSync = playlists
+        let errorNote: String? = await Task.detached(priority: .utility) {
+            do {
+                try DeviceSettingsStore.write(settingsToWrite, to: mountURL)
+                try PlaylistDirectory.sync(playlistsToSync, to: mountURL)
+                return nil
+            } catch {
+                return " " + error.localizedDescription
+            }
+        }.value
+        if let errorNote {
+            return errorNote
+        }
+        settingsAndPlaylistsDirty = false
+        return ""
     }
 
     /// §9.10's covers: one `Covers/<hash>.rgb68` and one `.rgb112` per record
@@ -704,7 +930,8 @@ public final class CompanionStore {
     /// different container than the Mac file that produced it, and the index
     /// describes the device (§7.7, §11.3).
     private func indexTrack(for track: Track,
-                            entry: DeviceEntry) async -> DenPodIndexTrack {
+                            entry: DeviceEntry,
+                            mountURL: URL) async -> DenPodIndexTrack {
         let facts: IndexFacts
         if let file = stagedFiles[track.contentHash] {
             facts = await AudioInspection.indexFacts(for: file)
@@ -725,6 +952,18 @@ public final class CompanionStore {
             bitrate = UInt16(clamping: Int((bitsPerSecond / 1000).rounded()))
         }
 
+        let seekAnchors: [UInt64]?
+        if format == .mp3 {
+            let deviceURL = mountURL.appendingPathComponent(entry.path)
+            let fallbackURL = stagedFiles[track.contentHash]
+            seekAnchors = await Task.detached(priority: .utility) {
+                MP3SeekTableBuilder.anchors(at: deviceURL)
+                    ?? fallbackURL.flatMap(MP3SeekTableBuilder.anchors(at:))
+            }.value
+        } else {
+            seekAnchors = nil
+        }
+
         return DenPodIndexTrack(contentHash: deviceHash,
                                 path: entry.path,
                                 artist: facts.artist,
@@ -736,21 +975,27 @@ public final class CompanionStore {
                                 disc: facts.disc,
                                 year: facts.year,
                                 format: format,
-                                bitrateKilobits: bitrate)
+                                bitrateKilobits: bitrate,
+                                seekAnchors: seekAnchors)
     }
 
     /// A file the companion has no metadata for: §7.5's `Unknown//Unsorted`,
     /// carrying its path, its bytes and its identity, and nothing invented.
     /// The format still comes from the extension, so a file the device can
     /// decode is not flagged unplayable just because its tags are missing.
-    private func unknownIndexTrack(for entry: DeviceEntry) -> DenPodIndexTrack {
+    private func unknownIndexTrack(for entry: DeviceEntry,
+                                   mountURL: URL) -> DenPodIndexTrack {
         let deviceHash = deviceFileHashByPath[entry.path] ?? entry.sourceHash
         let format = AudioInspection.format(
             forExtension: (entry.path as NSString).pathExtension)
+        let seekAnchors: [UInt64]? = format == .mp3
+            ? MP3SeekTableBuilder.anchors(at: mountURL.appendingPathComponent(entry.path))
+            : nil
         return DenPodIndexTrack(contentHash: deviceHash,
                                 path: entry.path,
                                 lengthBytes: entry.bytes,
-                                format: format)
+                                format: format,
+                                seekAnchors: seekAnchors)
     }
 
     // MARK: - updates

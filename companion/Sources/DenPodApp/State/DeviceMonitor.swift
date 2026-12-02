@@ -53,10 +53,14 @@ public struct ConnectedDevice: Equatable, Sendable {
     /// The short code §8.5 records when the device is in the room, if any.
     public let failureCode: String?
 
+    /// True when the connected device enumerated as `"DenPod Service"`.
+    public let isServiceMode: Bool
+
     public init(id: String, name: String, mountURL: URL, bsdDisk: String?,
                 totalBytes: UInt64, freeBytes: UInt64,
                 version: DenPodVersion, bootloaderVersion: DenPodVersion,
-                boardID: UInt32, failureCode: String?) {
+                boardID: UInt32, failureCode: String?,
+                isServiceMode: Bool = false) {
         self.id = id
         self.name = name
         self.mountURL = mountURL
@@ -67,6 +71,7 @@ public struct ConnectedDevice: Equatable, Sendable {
         self.bootloaderVersion = bootloaderVersion
         self.boardID = boardID
         self.failureCode = failureCode
+        self.isServiceMode = isServiceMode
     }
 }
 
@@ -91,13 +96,18 @@ public struct AttachedDevice: Equatable, Sendable {
     /// True when one of `bsdDisks` is the disk behind a mounted volume.
     public let isMounted: Bool
 
+    /// True when the USB product string reports Service Mode (`DenPod Service`).
+    public let isServiceMode: Bool
+
     public init(name: String, vendorID: UInt16, productID: UInt16,
-                bsdDisks: [String], isMounted: Bool) {
+                bsdDisks: [String], isMounted: Bool,
+                isServiceMode: Bool = false) {
         self.name = name
         self.vendorID = vendorID
         self.productID = productID
         self.bsdDisks = bsdDisks
         self.isMounted = isMounted
+        self.isServiceMode = isServiceMode
     }
 }
 
@@ -123,6 +133,7 @@ public final class DeviceMonitor {
     @ObservationIgnored private let notifications: NotificationBag
     @ObservationIgnored private var isMonitoring = false
     @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var usesMockDevices = false
 
     public init() {
         notifications = NotificationBag(center: NSWorkspace.shared.notificationCenter)
@@ -166,7 +177,7 @@ public final class DeviceMonitor {
     /// The read is cheap, and a scan that finds the same device changes
     /// nothing (and calls nothing).
     private func startPolling() {
-        guard pollTimer == nil else { return }
+        guard !usesMockDevices, pollTimer == nil else { return }
         let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
@@ -191,18 +202,31 @@ public final class DeviceMonitor {
         let attachedVendorID: UInt16?
         let attachedProductID: UInt16?
         let attachedIsMounted: Bool
+        let attachedIsServiceMode: Bool
     }
 
     private func presence() -> Presence {
         Presence(connectedID: connectedDevice?.id,
                  attachedVendorID: attachedDevice?.vendorID,
                  attachedProductID: attachedDevice?.productID,
-                 attachedIsMounted: attachedDevice?.isMounted ?? false)
+                 attachedIsMounted: attachedDevice?.isMounted ?? false,
+                 attachedIsServiceMode: attachedDevice?.isServiceMode ?? false)
+    }
+
+    /// Test hook allowing unit tests to inject a simulated mounted volume or USB identity.
+    public func setDevicesForTesting(connected: ConnectedDevice?, attached: AttachedDevice?) {
+        usesMockDevices = true
+        let previous = presence()
+        connectedDevice = connected
+        attachedDevice = attached
+        if previous != presence() {
+            onDeviceChange?()
+        }
     }
 
     /// Find the mounted DenPod, if there is one, and replace the connected value.
     public func scanNow() {
-        guard !isScanning else { return }
+        guard !isScanning, !usesMockDevices else { return }
         isScanning = true
         let previous = presence()
         let result = DeviceScan.discover()
@@ -302,9 +326,11 @@ private enum DeviceScan {
         }
 
         let connected = best.map { choice in
-            device(at: choice.volume.url,
-                   fallbackName: usbName(for: choice.volume,
-                                         in: usbDevices))
+            let matchingUSB = usbIdentity(for: choice.volume, in: usbDevices)
+            let isService = matchingUSB.map(DeviceSignature.isServiceMode) ?? false
+            return device(at: choice.volume.url,
+                          fallbackName: matchingUSB?.productName,
+                          isServiceMode: isService)
         }
 
         let attachedDevices = usbDevices.map { usb -> AttachedDevice in
@@ -317,7 +343,8 @@ private enum DeviceScan {
                 vendorID: usb.vendorID,
                 productID: usb.productID,
                 bsdDisks: usb.bsdNames.sorted(),
-                isMounted: mounted)
+                isMounted: mounted,
+                isServiceMode: DeviceSignature.isServiceMode(usb))
         }
         let attached = attachedDevices.first(where: \.isMounted)
             ?? attachedDevices.first
@@ -410,15 +437,15 @@ private enum DeviceScan {
         return Set(names.map { $0.lowercased() })
     }
 
-    private static func usbName(for volume: MountedVolume,
-                                in devices: [USBIdentity]) -> String? {
+    private static func usbIdentity(for volume: MountedVolume,
+                                    in devices: [USBIdentity]) -> USBIdentity? {
         guard let disk = volume.bsdDisk else { return nil }
-        return devices.first { $0.bsdNames.map(DeviceSignature.rootDisk).contains(disk) }?
-            .productName
+        return devices.first { $0.bsdNames.map(DeviceSignature.rootDisk).contains(disk) }
     }
 
     static func device(at volume: URL,
-                       fallbackName: String? = nil) -> ConnectedDevice {
+                       fallbackName: String? = nil,
+                       isServiceMode: Bool = false) -> ConnectedDevice {
         let keys: [URLResourceKey] = [
             .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
         ]
@@ -429,10 +456,14 @@ private enum DeviceScan {
         let volumeName = values?.volumeName ?? volume.lastPathComponent
         let disk = bsdDisk(for: volume)
         let facts = readFacts(from: volume)
+        let resolvedName = facts?.name ?? fallbackName ?? volumeName
+        let serviceFlag = isServiceMode || (fallbackName.map {
+            $0.localizedCaseInsensitiveContains("DenPod Service")
+        } ?? false)
 
         return ConnectedDevice(
             id: disk ?? volume.standardizedFileURL.path,
-            name: facts?.name ?? fallbackName ?? volumeName,
+            name: resolvedName,
             mountURL: volume.standardizedFileURL,
             bsdDisk: disk,
             totalBytes: total,
@@ -441,7 +472,8 @@ private enum DeviceScan {
             bootloaderVersion: version(from: facts?.bootloaderVersion)
                 ?? unknownVersion,
             boardID: facts?.boardID ?? 0,
-            failureCode: facts?.failureCode)
+            failureCode: facts?.failureCode,
+            isServiceMode: serviceFlag)
     }
 
     /// The whole disk behind the mount, from `statfs`'s device path. A partition

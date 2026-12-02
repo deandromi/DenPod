@@ -1,0 +1,180 @@
+// DenPod companion — M3U / M3U8 playlists synchronised to `/Playlists/*.m3u`.
+
+import Foundation
+
+/// A named playlist referencing relative device paths such as `Music/Album/01 Track.flac`.
+public struct DenPodPlaylist: Codable, Equatable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var trackPaths: [String]
+
+    public init(id: String? = nil, name: String, trackPaths: [String] = []) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = id ?? trimmed
+        self.name = trimmed
+        self.trackPaths = trackPaths
+    }
+}
+
+public enum PlaylistError: Error, Equatable, LocalizedError {
+    case invalidPlaylistName(String)
+    case unsafeTrackPath(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPlaylistName(let name):
+            return "invalid playlist name: \"\(name)\""
+        case .unsafeTrackPath(let path):
+            return "unsafe playlist track path: \"\(path)\""
+        }
+    }
+}
+
+public enum PlaylistCodec {
+    public static func sanitizeName(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            throw PlaylistError.invalidPlaylistName(raw)
+        }
+        return trimmed
+    }
+
+    public static func normalizeTrackPath(_ raw: String) throws -> String {
+        var cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+
+        guard !cleaned.isEmpty, !cleaned.contains("\0") else {
+            throw PlaylistError.unsafeTrackPath(raw)
+        }
+
+        while cleaned.hasPrefix("/") {
+            cleaned.removeFirst()
+        }
+        while cleaned.hasPrefix("./") {
+            cleaned.removeFirst(2)
+        }
+
+        let parts = cleaned.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else {
+            throw PlaylistError.unsafeTrackPath(raw)
+        }
+        for part in parts {
+            if part.isEmpty || part == "." || part == ".." {
+                throw PlaylistError.unsafeTrackPath(raw)
+            }
+        }
+        return parts.map(String.init).joined(separator: "/")
+    }
+
+    public static func parseM3U(_ text: String, name: String) throws -> DenPodPlaylist {
+        let safeName = try sanitizeName(name)
+        var paths: [String] = []
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                continue
+            }
+            paths.append(try normalizeTrackPath(trimmed))
+        }
+        return DenPodPlaylist(name: safeName, trackPaths: paths)
+    }
+
+    public static func encodeM3U(_ playlist: DenPodPlaylist) throws -> String {
+        _ = try sanitizeName(playlist.name)
+        var lines: [String] = ["#EXTM3U"]
+        lines.reserveCapacity(playlist.trackPaths.count + 1)
+        for path in playlist.trackPaths {
+            lines.append(try normalizeTrackPath(path))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+}
+
+/// Reads and writes `.m3u` files under `mountURL/Playlists`.
+public enum PlaylistDirectory {
+    public static let folderName = "Playlists"
+
+    public static func directoryURL(for mountURL: URL) -> URL {
+        mountURL.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    public static func readAll(from mountURL: URL) throws -> [DenPodPlaylist] {
+        let dir = directoryURL(for: mountURL)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+            return []
+        }
+
+        let items = try fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        var playlists: [DenPodPlaylist] = []
+        for url in items {
+            let ext = url.pathExtension.lowercased()
+            guard ext == "m3u" || ext == "m3u8" else { continue }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                continue
+            }
+            let content = try String(contentsOf: url, encoding: .utf8)
+            let name = url.deletingPathExtension().lastPathComponent
+            playlists.append(try PlaylistCodec.parseM3U(content, name: name))
+        }
+
+        playlists.sort {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        return playlists
+    }
+
+    public static func sync(_ playlists: [DenPodPlaylist], to mountURL: URL) throws {
+        let dir = directoryURL(for: mountURL)
+        let fm = FileManager.default
+
+        if playlists.isEmpty {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+                return
+            }
+        } else {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        var expectedNames = Set<String>()
+        for playlist in playlists {
+            let safeName = try PlaylistCodec.sanitizeName(playlist.name)
+            let fileName = "\(safeName).m3u"
+            expectedNames.insert(fileName.lowercased())
+            let encoded = try PlaylistCodec.encodeM3U(playlist)
+            let target = dir.appendingPathComponent(fileName)
+            try Data(encoded.utf8).write(to: target, options: .atomic)
+        }
+
+        if let existing = try? fm.contentsOfDirectory(at: dir,
+                                                     includingPropertiesForKeys: nil,
+                                                     options: [.skipsHiddenFiles]) {
+            for url in existing {
+                let ext = url.pathExtension.lowercased()
+                guard ext == "m3u" || ext == "m3u8" else { continue }
+                if !expectedNames.contains(url.lastPathComponent.lowercased()) {
+                    try fm.removeItem(at: url)
+                }
+            }
+        }
+    }
+}

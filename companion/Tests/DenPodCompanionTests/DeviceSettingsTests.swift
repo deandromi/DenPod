@@ -1,0 +1,228 @@
+import XCTest
+@testable import DenPodCompanion
+
+final class DeviceSettingsTests: XCTestCase {
+
+    private var repositoryRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    func testBinaryEncodingMatchesFirmwareLayoutAndCRC32C() throws {
+        let settings = DeviceSettings(
+            accentIndex: 3,
+            backlight: .seconds30,
+            shuffle: true,
+            repeatMode: .one,
+            volumeLimit: true,
+            eqPreset: .jazz,
+            volume255: 180,
+            albumViewList: true,
+            showFormat: false,
+            replayGain: .album,
+            eqCustomActive: true,
+            eqCustomDB: [-6, -2, 0, 5, 11],
+            updatedUnixSeconds: 1_760_000_123
+        )
+
+        let data = settings.encodeBinary()
+        XCTAssertEqual(data.count, 64)
+        let bytes = [UInt8](data)
+
+        // "DNST" LE
+        XCTAssertEqual(Array(bytes[0..<4]), [0x44, 0x4E, 0x53, 0x54])
+        XCTAssertEqual(bytes[4], 1)
+        XCTAssertEqual(bytes[5], 0)
+        XCTAssertEqual(bytes[6], 1) // eqCustomActive flag
+        XCTAssertEqual(bytes[7], 0)
+        XCTAssertEqual(bytes[8], 3) // red accent
+        XCTAssertEqual(bytes[9], 2) // 30s backlight
+        XCTAssertEqual(bytes[10], 1) // shuffle
+        XCTAssertEqual(bytes[11], 2) // repeat one
+        XCTAssertEqual(bytes[12], 1) // volume limit
+        XCTAssertEqual(bytes[13], 4) // jazz
+        XCTAssertEqual(bytes[14], 180)
+        XCTAssertEqual(bytes[15], 1) // album view list
+        XCTAssertEqual(bytes[16], 0) // show format false
+        XCTAssertEqual(bytes[17], 2) // replayGain album
+        XCTAssertEqual(Int8(bitPattern: bytes[18]), -6)
+        XCTAssertEqual(Int8(bitPattern: bytes[19]), -2)
+        XCTAssertEqual(Int8(bitPattern: bytes[20]), 0)
+        XCTAssertEqual(Int8(bitPattern: bytes[21]), 5)
+        XCTAssertEqual(Int8(bitPattern: bytes[22]), 11)
+        XCTAssertEqual(bytes[23], 0)
+
+        let decoded = try DeviceSettings.decodeBinary(data)
+        XCTAssertEqual(decoded, settings)
+    }
+
+    func testDecodeRejectsCorruptedCRC() throws {
+        var bytes = [UInt8](DeviceSettings().encodeBinary())
+        bytes[14] ^= 0x01
+        XCTAssertThrowsError(try DeviceSettings.decodeBinary(Data(bytes))) { error in
+            guard case DeviceSettings.CodecError.checksumMismatch = error else {
+                XCTFail("expected checksumMismatch, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testEQBandsClampToTwelveDecibels() {
+        let clamped = DeviceSettings.clampedEQBands([-20, -12, 0, 12, 25])
+        XCTAssertEqual(clamped, [-12, -12, 0, 12, 12])
+    }
+
+    func testStoreWritesBothJSONAndBinaryAtomically() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodSettings-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let settings = DeviceSettings(
+            accentIndex: 4,
+            backlight: .alwaysOn,
+            shuffle: true,
+            repeatMode: .all,
+            volumeLimit: false,
+            eqPreset: .rock,
+            volume255: 210,
+            albumViewList: false,
+            showFormat: true,
+            replayGain: .track,
+            eqCustomActive: true,
+            eqCustomDB: [-3, 1, 2, -4, 6],
+            updatedUnixSeconds: 99_999
+        )
+
+        try DeviceSettingsStore.write(settings, to: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: DeviceSettingsStore.jsonURL(for: dir).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: DeviceSettingsStore.binaryURL(for: dir).path))
+
+        let loaded = try DeviceSettingsStore.read(from: dir)
+        XCTAssertEqual(loaded, settings)
+    }
+
+    func testFirmwareCDecoderMatchesSwiftBinaryOutput() throws {
+        let root = repositoryRoot
+        let prefsSource = root.appendingPathComponent("firmware/den_prefs.c")
+        let crcSource = root.appendingPathComponent("shared/services/state/den_crc32c.c")
+        let logSource = root.appendingPathComponent("shared/services/state/den_state_log.c")
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodPrefsInterop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let settings = DeviceSettings(
+            accentIndex: 2,
+            backlight: .seconds60,
+            shuffle: true,
+            repeatMode: .one,
+            volumeLimit: true,
+            eqPreset: .classical,
+            volume255: 142,
+            albumViewList: true,
+            showFormat: true,
+            replayGain: .album,
+            eqCustomActive: true,
+            eqCustomDB: [-12, -5, 3, 7, 12],
+            updatedUnixSeconds: 1_735_689_600
+        )
+
+        let binURL = workDir.appendingPathComponent("settings.bin")
+        try settings.encodeBinary().write(to: binURL)
+
+        let harness = """
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include "den_prefs.h"
+
+        int den_disk_open_state(struct den_disk_state *state, const struct den_ata *ata,
+                                const struct den_ata_ident *ident, den_offset_t base,
+                                den_offset_t length, void (*yield)(void *context),
+                                void *yield_context)
+        {
+            (void)state; (void)ata; (void)ident; (void)base; (void)length;
+            (void)yield; (void)yield_context;
+            return -1;
+        }
+
+        int main(int argc, char **argv)
+        {
+            FILE *f;
+            uint8_t buf[64];
+            den_prefs_settings_bin out;
+            if (argc != 2) return 2;
+            f = fopen(argv[1], "rb");
+            if (!f) return 3;
+            if (fread(buf, 1, 64, f) != 64) { fclose(f); return 4; }
+            fclose(f);
+            if (den_prefs_decode_settings_bin(buf, 64, &out) != DEN_OK) return 5;
+            printf("%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%d,%d,%d,%d,%d|%llu\\n",
+                   (unsigned)out.accent,
+                   (unsigned)out.backlight_index,
+                   (unsigned)out.shuffle,
+                   (unsigned)out.repeat,
+                   (unsigned)out.volume_limit,
+                   (unsigned)out.eq_preset,
+                   (unsigned)out.volume_255,
+                   (unsigned)out.album_view_list,
+                   (unsigned)out.show_format,
+                   (unsigned)out.replaygain_mode,
+                   (unsigned)out.eq_custom_active,
+                   (int)out.eq_custom_db[0],
+                   (int)out.eq_custom_db[1],
+                   (int)out.eq_custom_db[2],
+                   (int)out.eq_custom_db[3],
+                   (int)out.eq_custom_db[4],
+                   (unsigned long long)out.updated_unix_s);
+            return 0;
+        }
+        """
+
+        let driverURL = workDir.appendingPathComponent("driver.c")
+        let exeURL = workDir.appendingPathComponent("driver")
+        try Data(harness.utf8).write(to: driverURL)
+
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = [
+            "-std=c99", "-Wall", "-Wextra", "-O1",
+            "-I", root.appendingPathComponent("firmware").path,
+            "-I", root.appendingPathComponent("shared/core").path,
+            "-I", root.appendingPathComponent("shared/services/state").path,
+            "-I", root.appendingPathComponent("shared/services/storage").path,
+            "-I", root.appendingPathComponent("shared/hal").path,
+            "-o", exeURL.path,
+            driverURL.path,
+            prefsSource.path,
+            crcSource.path,
+            logSource.path,
+        ]
+        let ccPipe = Pipe()
+        cc.standardOutput = ccPipe
+        cc.standardError = ccPipe
+        try cc.run()
+        let ccOut = String(decoding: ccPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        cc.waitUntilExit()
+        XCTAssertEqual(cc.terminationStatus, 0, "cc failed:\n\(ccOut)")
+        guard cc.terminationStatus == 0 else { return }
+
+        let run = Process()
+        run.executableURL = exeURL
+        run.arguments = [binURL.path]
+        let runPipe = Pipe()
+        run.standardOutput = runPipe
+        run.standardError = runPipe
+        try run.run()
+        let runOut = String(decoding: runPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        run.waitUntilExit()
+
+        XCTAssertEqual(run.terminationStatus, 0, "driver failed: \(runOut)")
+        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600")
+    }
+}

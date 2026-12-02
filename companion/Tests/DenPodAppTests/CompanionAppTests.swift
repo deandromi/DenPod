@@ -270,4 +270,67 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertEqual(store.pendingCount, 0)
         XCTAssertTrue(store.pendingBreakdown.isEmpty)
     }
+
+    func testStoreSettingsEQAndPlaylistsSyncToVolumeAndServiceModeGuardsWrites() async throws {
+        struct MockServiceTransport: ServiceModeTransport {
+            func queryStatus() async throws -> ServiceModeStatus {
+                ServiceModeStatus(isReadOnly: true, canUnlock: true, unlockedOnce: false, refusalCode: 7)
+            }
+            func requestWriteUnlock() async throws -> ServiceModeStatus {
+                ServiceModeStatus(isReadOnly: false, canUnlock: true, unlockedOnce: true, refusalCode: 0)
+            }
+            func relock() async throws -> ServiceModeStatus {
+                ServiceModeStatus(isReadOnly: true, canUnlock: true, unlockedOnce: true, refusalCode: 0)
+            }
+        }
+
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor, serviceModeTransport: MockServiceTransport())
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodStoreSync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let serviceDevice = ConnectedDevice(
+            id: "mock-disk",
+            name: "DenPod Service",
+            mountURL: dir,
+            bsdDisk: "disk99",
+            totalBytes: 100_000_000,
+            freeBytes: 50_000_000,
+            version: DenPodVersion(major: 0, minor: 1, patch: 0),
+            bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+            boardID: 1,
+            failureCode: nil,
+            isServiceMode: true
+        )
+        monitor.setDevicesForTesting(connected: serviceDevice, attached: nil)
+        await store.refreshFromDevice()
+
+        XCTAssertTrue(store.isServiceMode)
+        XCTAssertTrue(store.serviceModeReadOnly)
+        XCTAssertEqual(store.serviceRefusalCode, 7)
+
+        store.accent = .blue
+        store.setEQBand(2, decibels: 6)
+        store.addPlaylist(name: "Favorites", trackPaths: ["Music/Track.flac"])
+        await store.startSync()
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: DeviceSettingsStore.binaryURL(for: dir).path))
+
+        await store.requestServiceWriteUnlock()
+        XCTAssertFalse(store.serviceModeReadOnly)
+
+        await store.startSync()
+        let readBack = try DeviceSettingsStore.read(from: dir)
+        XCTAssertEqual(readBack?.accentIndex, 1) // blue
+        XCTAssertEqual(readBack?.eqCustomActive, true)
+        XCTAssertEqual(readBack?.eqCustomDB, [0, 0, 6, 0, 0])
+        let lists = try PlaylistDirectory.readAll(from: dir)
+        XCTAssertEqual(lists.map(\.name), ["Favorites"])
+
+        await store.relockServiceMode()
+        XCTAssertTrue(store.serviceModeReadOnly)
+    }
 }
