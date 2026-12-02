@@ -35,6 +35,7 @@
 #include "den_ata_6g.h"
 #include "den_err.h"
 #include "den_pmu.h"
+#include "den_sector_io.h"
 
 /* The one-time connect's budget, shared with the USB bridge's reason: a 6G that
  * has been idle spins down and IDENTIFY takes longer than §10.9's answer time. */
@@ -103,5 +104,27 @@ int den_storage_music_window(const den_storage *storage, uint64_t *base,
                              uint64_t *length);
 int den_storage_state_window(const den_storage *storage, uint64_t *base,
                              uint64_t *length);
+
+/* §10.5's promotion, on a caller's sector seam: read the boot state, mark
+ * `slot` good if it is trying (a no-op when it is already good), and write the
+ * new state back. This is the record layer's own contract reached through
+ * den_bootstate_promote; nothing here re-implements it (§3.1.2).
+ *
+ * The refusals are mapped to §12.15's one vocabulary: DEN_REFUSE_NONE is
+ * DEN_OK, ARGUMENT is DEN_ERR_ARGUMENT, TIMEOUT is DEN_ERR_TIMEOUT, and every
+ * other refusal — a record that does not validate, a slot with no image — is
+ * DEN_ERR_STATE. Errors: DEN_ERR_ARGUMENT, DEN_ERR_TIMEOUT, DEN_ERR_STATE. */
+den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot);
+
+/* The same on an open drive: locate §9.6's boot records the way the bootloader
+ * does (base 0, the MBR's partition starts and ends, the known Apple 6G/7G
+ * shrouded boundaries, each with its ±8-sector 4 KiB neighbours), promote the
+ * slot, and flush the drive's cache so the promotion is on the medium.
+ *
+ * This is the firmware's half of §10.5: the image being tested says it works,
+ * and only then is the slot it came from marked good. Errors: DEN_ERR_STATE
+ * when the drive is not open or the records are not found, and the mapping
+ * above for the promotion itself. */
+den_err den_storage_promote_slot(den_storage *storage, uint32_t slot);
 
 #endif /* DEN_STORAGE_H_INCLUDED */

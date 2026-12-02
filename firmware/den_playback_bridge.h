@@ -9,19 +9,22 @@
  *   - which format byte selects which decoder,
  *   - how a file becomes a feed window and a feed window becomes ring chunks,
  *   - when the UI's play/pause bit, its equaliser curve and its Next/Prev
- *     buttons reach the model.
+ *     buttons reach the model,
+ *   - which end of the ring reaches the CS42L55, and when the master mute is
+ *     the pause (§11.2, §11.10).
  *
  * What it deliberately does not do: it does not allocate (§12.10 — every
  * buffer is a member), it does not start a thread (§12.18), it does not read a
- * disk itself (the caller supplies a byte-range reader), and it does not drive
- * a DAC. The I2S codec's DMA is not wired in this image, so `den_gaps.c` still
- * names hardware output as the gap; the ring is filled and consumed here so the
- * composed path is real and testable, not because a speaker hears it.
+ * disk itself (the caller supplies a byte-range reader), and it does not touch
+ * a codec register except through den_codec.h. The DAC and the I2S are
+ * borrowed by den_playback_bridge_bind_audio; a host suite binds neither and
+ * the ring is then consumed by the step, which is the shape this module had
+ * before the hardware landed.
  *
  * One bounded step per pass (§11.13, §12.12): a step feeds at most one unit,
- * pulls at most one unit, publishes one chunk, or consumes one chunk. It never
- * loops until the file ends, and it never waits on the drive beyond the caller's
- * own read callback.
+ * pulls at most one unit, publishes one chunk, or hands one chunk to the DMA.
+ * It never loops until the file ends, and it never waits on the drive beyond
+ * the caller's own read callback.
  *
  * No floating point and no divide helper: the two ratios this file needs (a
  * chunk's duration in milliseconds and a progress byte) are computed by a
@@ -40,13 +43,16 @@
 #include "den_app.h"
 #include "den_audio_eq.h"
 #include "den_audio_ring.h"
+#include "den_codec.h"
 #include "den_err.h"
 #include "den_flac.h"
+#include "den_i2s.h"
 #include "den_index.h" /* the format byte's vocabulary, DEN_INDEX_FORMAT_* */
 #include "den_mp3.h"
 #include "den_model_playback.h"
 #include "den_model_queue.h"
 #include "den_model_track.h"
+#include "den_time.h"
 #include "den_wav.h"
 
 /* The queue's arena. A run longer than this keeps the first rows; the queue's
@@ -114,6 +120,29 @@ typedef struct den_playback_bridge
     uint32_t playing_number; /* one-based row for "n of m" */
     uint32_t duration_ms;    /* the current track's length, from the library */
     den_model_track current;
+    uint64_t current_hash;   /* §9.10's content hash, for a cover and a resume */
+
+    /* The DAC and the wire (§11.2, §11.10). Both are borrowed and may be NULL:
+     * a host suite drives the composed path to the ring and stops there. */
+    den_codec *codec;
+    den_i2s *i2s;
+
+    /* The chunk being handed to the DMA, and how much of it has been accepted.
+     * A ring chunk is popped only once `den_i2s_write` has taken every pair,
+     * because the ring's contract is that a published chunk is still the
+     * consumer's until it is released (§12.9). */
+    uint32_t i2s_out_pos;
+    uint32_t i2s_chunk;
+    uint8_t i2s_draining;
+
+    /* §4.4's transient volume bar: two seconds after the last turn. */
+    den_time_t vol_overlay_until_us;
+    uint8_t vol_visible_seen;
+    uint8_t audio_unmuted;   /* the codec's mute is released and I2S is running */
+    uint8_t last_vol_255;    /* the knob last written to the codec */
+    uint8_t last_vol_limit;  /* the ceiling last written */
+    uint8_t eq_preset_seen;  /* §4.4's preset last applied to the curve */
+    uint8_t current_spoken;  /* the track is a podcast or an audiobook */
 
     char now_title[DEN_PLAYBACK_TEXT_BYTES];
     char now_artist[DEN_PLAYBACK_TEXT_BYTES];
@@ -143,6 +172,14 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app);
 void den_playback_bridge_bind_library(den_playback_bridge *bridge,
                                       struct den_library_bridge *library);
 
+/* Borrow the DAC and the I2S transmitter. NULL unbinds either; both NULL leaves
+ * the composed path ending at the ring, which is what the host suite drives and
+ * what this image did before the codec landed. A bound pair is started, muted,
+ * stopped and re-rated by the bridge: the codec's master mute is the pause
+ * (§11.10), and the I2S is started only when a track begins. */
+void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
+                                    den_codec *codec, den_i2s *i2s);
+
 /* Start one file. `format` is DEN_INDEX_FORMAT_*; `read` answers exact byte
  * ranges and is the only thing this module knows about storage. Refused for a
  * format with no decoder, a NULL reader, or a zero length. Stops whatever was
@@ -160,6 +197,17 @@ void den_playback_bridge_stop(den_playback_bridge *bridge);
  * an index past the loaded album (the caller's screen already refuses both). */
 void den_playback_bridge_select(den_playback_bridge *bridge,
                                 uint32_t track_index);
+
+/* The same from §4.3's three other drill-downs. The row that was chosen plays
+ * and the rest of the screen's list is the queue; `spoken` also marks the run
+ * for §6.8's resume record, so a podcast episode or a chapter remembers where
+ * it stopped. The album form above keeps the queue behaviour it always had. */
+void den_playback_bridge_select_playlist(den_playback_bridge *bridge,
+                                         uint32_t track_index);
+void den_playback_bridge_select_podcast(den_playback_bridge *bridge,
+                                        uint32_t track_index);
+void den_playback_bridge_select_audiobook(den_playback_bridge *bridge,
+                                          uint32_t track_index);
 
 /* One pass: mirror the UI's play/pause bit and equaliser curve into the model,
  * advance one bounded decode step, and update Now Playing's live text. */

@@ -1,0 +1,461 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* test_audio_output.c — §11.2's last jump: the ring, the I2S and the CS42L55.
+ *
+ * The models are the ones the HAL lane already owns: den_fake_i2c.c answers the
+ * codec at 0x94 and the PMU at 0xE6, den_fake_clock.c answers the gate, and the
+ * I2S and DMAC0 channel-2 registers are outside every model and read as zero —
+ * which is the controller saying "the half retired", so `den_i2s_write` moves
+ * one half per call and the bridge's drain is exercised without a second model.
+ *
+ * What a green run says is that the bridge starts the output in den_codec.h's
+ * order, mutes on pause, rejoins the ring only when a chunk is fully accepted,
+ * mirrors the wheel to the analog stage, applies a preset to the curve, and
+ * remembers a spoken track's position. It does not say a speaker makes a sound
+ * (§14.5 — tested, not run; §14.7 owns the output measurement).
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "den_audio_eq.h"
+#include "den_codec.h"
+#include "den_fake_i2c.h"
+#include "den_fake_time.h"
+#include "den_i2s.h"
+#include "den_playback_bridge.h"
+#include "den_pmu.h"
+#include "den_prefs.h"
+#include "den_test.h"
+#include "state_media.h"
+
+#define TEST_FRAMES 6000u
+#define TEST_DATA_BYTES (TEST_FRAMES * 4u)
+
+struct wav_source
+{
+    uint8_t bytes[44u + TEST_DATA_BYTES];
+    uint32_t size;
+    uint32_t reads;
+};
+
+static den_app app;
+static den_pmu pmu;
+static den_codec codec;
+static den_i2s i2s;
+static den_playback_bridge bridge;
+static den_prefs store;
+static struct wav_source source;
+
+static void put16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)(value & 0xFFu);
+    p[1] = (uint8_t)(value >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value & 0xFFu);
+    p[1] = (uint8_t)((value >> 8) & 0xFFu);
+    p[2] = (uint8_t)((value >> 16) & 0xFFu);
+    p[3] = (uint8_t)((value >> 24) & 0xFFu);
+}
+
+static void source_build(void)
+{
+    uint32_t i;
+
+    memset(&source, 0, sizeof source);
+    memcpy(source.bytes, "RIFF", 4u);
+    put32(&source.bytes[4], 36u + TEST_DATA_BYTES);
+    memcpy(&source.bytes[8], "WAVE", 4u);
+    memcpy(&source.bytes[12], "fmt ", 4u);
+    put32(&source.bytes[16], 16u);
+    put16(&source.bytes[20], 1u);      /* PCM */
+    put16(&source.bytes[22], 2u);      /* stereo */
+    put32(&source.bytes[24], 44100u);  /* rate */
+    put32(&source.bytes[28], 176400u); /* byte rate */
+    put16(&source.bytes[32], 4u);      /* block align */
+    put16(&source.bytes[34], 16u);     /* bits per sample */
+    memcpy(&source.bytes[36], "data", 4u);
+    put32(&source.bytes[40], TEST_DATA_BYTES);
+
+    for (i = 0u; i < TEST_FRAMES; ++i)
+    {
+        put16(&source.bytes[44u + i * 4u], (uint16_t)(i & 0x7FFFu));
+        put16(&source.bytes[46u + i * 4u], (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
+    }
+    source.size = (uint32_t)sizeof source.bytes;
+}
+
+static int wav_read(void *context, uint64_t offset, void *buffer, size_t length)
+{
+    struct wav_source *s = (struct wav_source *)context;
+
+    if ((offset > (uint64_t)s->size)
+        || ((uint64_t)length > (uint64_t)s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    ++s->reads;
+    return 0;
+}
+
+/* A board with the chips up, a state partition formatted, and the bridge bound
+ * to both halves of the output. The PMU is initialised the way main.c does it,
+ * so the codec's supply and the bus are the device's own sequence. */
+static int fresh(void)
+{
+    struct den_state_media handle = tsm_handle();
+
+    fp_i2c_reset();
+    den_fake_time_reset();
+    (void)den_time_init(den_fake_time_read);
+    memset(&app, 0, sizeof app);
+    memset(&pmu, 0, sizeof pmu);
+    memset(&codec, 0, sizeof codec);
+    memset(&i2s, 0, sizeof i2s);
+    memset(&bridge, 0, sizeof bridge);
+    source_build();
+
+    CHECK_EQ(den_pmu_init(&pmu), DEN_OK);
+
+    /* The codec is handed to the bridge in the state den_codec_init leaves it:
+     * initialised, at 44.1 kHz, master mute engaged. Its own bring-up writes
+     * CLKCON3 and PDAT3, which the panel model does not answer (the HAL lane's
+     * codec suite owns that sequence against its own model), and this case is
+     * the bridge's composition — every later codec call is a bus write the
+     * shared I2C model answers at 0x94. */
+    codec.pmu = &pmu;
+    codec.sample_rate_hz = 44100u;
+    codec.initialised = 1u;
+    codec.muted = 1u;
+
+    CHECK_EQ(den_i2s_init(&i2s, 44100u), DEN_OK);
+    CHECK_EQ(codec.initialised, 1u);
+    CHECK_EQ(i2s.initialised, 1u);
+    /* The master mute is engaged: silence until a start. */
+    CHECK_EQ(codec.muted, 1u);
+
+    den_playback_bridge_init(&bridge, &app);
+    den_playback_bridge_bind_audio(&bridge, &codec, &i2s);
+    /* §4.4's knob at the firmware's own default, and the flag the bridge
+     * mirrors: a new bridge starts believing nothing is playing. */
+    den_ui_router_set_volume(&app.ui_router, 160u, 0u);
+    app.ui_router.now_playing.playing = 1u;
+    /* The select path names the row that plays; a direct play from a suite
+     * names it here so the pause/resume branch has a track to talk about. */
+    bridge.current = (den_model_track)0x40u;
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    return 0;
+}
+
+static int case_start_is_muted_then_unmuted(void)
+{
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+
+    /* The order of den_codec.h: the codec was muted for the rate change and is
+     * unmuted only after the volume is written. The transmitter is running. */
+    CHECK_EQ(codec.sample_rate_hz, 44100u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(i2s.sample_rate_hz, 44100u);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(bridge.audio_unmuted, 1u);
+    CHECK_EQ(codec.volume, app.ui_router.now_playing.volume_255);
+    CHECK_EQ(codec.volume, 160u); /* the boot default, restored from a store */
+    return 0;
+}
+
+static int case_the_ring_is_drained_by_the_dma(void)
+{
+    uint32_t passes = 0u;
+    uint32_t peak = 0u;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+
+    while ((bridge.running != 0u) && (passes < 20000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak) {
+            peak = elapsed;
+        }
+        ++passes;
+    }
+
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.refused, 0u);
+    /* Every frame crossed den_i2s_write, and the bridge's own counter of pairs
+     * handed over is the codec path's. The model accepts one half per call, so
+     * a bridge that popped a chunk on a single consume would lose frames and
+     * this count would be a fraction of 3,000. */
+    CHECK(i2s.frames_submitted >= TEST_FRAMES);
+    /* The model's clock advanced while the chunks drained; the stop that ends
+     * the run zeroes it, so the peak is the evidence. */
+    CHECK(peak > 0u);
+    return 0;
+}
+
+static int case_pause_mutes_and_resume_unmutes(void)
+{
+    uint32_t paused_elapsed = 0u;
+    uint32_t i;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    /* Bounded latency check: the first chunk reaches I2S immediately without
+     * waiting to fill all four ring chunks, and advances elapsed for music. */
+    for (i = 0u; (i < 16u) && (den_playback_bridge_elapsed(&bridge) == 0u);
+         ++i) {
+        den_playback_bridge_service(&bridge);
+    }
+    paused_elapsed = den_playback_bridge_elapsed(&bridge);
+    CHECK(paused_elapsed > 0u);
+    CHECK(i2s.dma_starts > 0u);
+
+    /* Pausing a music track mutes + stops I2S, preserving elapsed_ms rather
+     * than resetting the song clock back to 0:00. */
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(i2s.running, 0u);
+    CHECK_EQ(bridge.audio_unmuted, 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), paused_elapsed);
+
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(bridge.audio_unmuted, 1u);
+    CHECK(den_playback_bridge_elapsed(&bridge) >= paused_elapsed);
+
+    /* Progress calculation must stay overflow-free even for 10-hour files
+     * where elapsed * 255 exceeds 32 bits (18,000,000 * 255 = 4.59e9). */
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    bridge.duration_ms = 36000000u;
+    CHECK_EQ(den_model_playback_seek(&bridge.playback, 18000000u), 1);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(app.ui_router.now_playing.progress_255, 127u);
+
+    den_playback_bridge_stop(&bridge);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(i2s.running, 0u);
+    CHECK_EQ(bridge.audio_unmuted, 0u);
+    return 0;
+}
+
+static int case_the_wheel_reaches_the_analog_stage(void)
+{
+    uint8_t volume = 0u;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+
+    /* The Now Playing wheel writes both fields; the bridge mirrors them on the
+     * next pass and appends the setting once (updating volume_saved so app
+     * persistence does not append a duplicate). */
+    {
+        uint32_t writes_before = store.writes;
+
+        app.ui_router.now_playing.volume_255 = 200u;
+        app.ui_router.now_playing.volume_visible = 1u;
+        den_playback_bridge_service(&bridge);
+        CHECK_EQ(codec.volume, 200u);
+        CHECK_EQ(bridge.last_vol_255, 200u);
+        CHECK_EQ(app.volume_saved, 200u);
+        CHECK_EQ(store.writes, writes_before + 1u);
+        CHECK_EQ(den_prefs_load_volume(&store, &volume), DEN_OK);
+        CHECK_EQ(volume, 200u);
+    }
+
+    /* §4.4's two seconds: the bar clears itself and the picture is marked. */
+    CHECK_EQ(app.ui_router.now_playing.volume_visible, 1u);
+    den_fake_time_advance(2000001u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(app.ui_router.now_playing.volume_visible, 0u);
+    CHECK_EQ(bridge.vol_overlay_until_us, 0u);
+
+    /* A volume limit is the ceiling, and the codec's mapping is the HAL's. */
+    CHECK_EQ(den_ui_router_set_volume_limit(&app.ui_router, 1u), DEN_OK);
+    app.ui_router.now_playing.volume_255 = 250u;
+    app.ui_router.now_playing.volume_visible = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(codec.limit_enabled, 1u);
+    CHECK_EQ(codec.volume, 250u);
+    /* The register is an attenuation: a ceiling means at least 20 dB of it,
+     * so the limited value is the smaller number. */
+    CHECK(den_codec_volume_register(250u, 1u) <=
+          den_codec_volume_register(250u, 0u));
+    return 0;
+}
+
+static int case_a_preset_is_the_screen_and_the_stage(void)
+{
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+
+    /* Preset 3 is Rock. The bridge copies its five gains into the screen's
+     * mirror and the stage, so the faders a person sees are the curve that
+     * runs. */
+    CHECK_EQ(den_ui_router_set_eq_preset(&app.ui_router, 3u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.eq_preset_seen, 3u);
+    CHECK_EQ(app.ui_router.equalizer.levels_db[0], 4);
+    CHECK_EQ(app.ui_router.equalizer.levels_db[2], -1);
+    CHECK_EQ(den_audio_eq_is_bypassed(&bridge.eq), 0);
+
+    /* Off is a flat curve and a bypassed stage (§11.11: no multiply). */
+    CHECK_EQ(den_ui_router_set_eq_preset(&app.ui_router, 0u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.eq_preset_seen, 0u);
+    CHECK_EQ(app.ui_router.equalizer.levels_db[0], 0);
+    CHECK_EQ(den_audio_eq_is_bypassed(&bridge.eq), 1);
+    return 0;
+}
+
+static int case_a_spoken_track_remembers_its_position(void)
+{
+    uint32_t saved = 0xFFFFFFFFu;
+    uint32_t elapsed;
+    const uint64_t hash = 0x1234567890ABCDEFull;
+
+    if (fresh() != 0)
+        return 1;
+    /* The select path sets these three fields before play; the case writes
+     * them so the pause/stop/resume logic can be driven without a filesystem
+     * behind the library (the suite's door to the same state). */
+    bridge.current = (den_model_track)0x40u;
+    bridge.current_hash = hash;
+    bridge.current_spoken = 1u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    bridge.current_hash = hash;
+    bridge.current_spoken = 1u;
+    {
+        uint32_t i;
+
+        /* Until a chunk has actually been consumed, the model's clock is zero
+         * and there is no position to remember; the bound keeps the case from
+         * hanging on a stalled ring. */
+        for (i = 0u; (i < 200u)
+                    && (den_playback_bridge_elapsed(&bridge) == 0u)
+                    && (bridge.running != 0u);
+             ++i) {
+            den_playback_bridge_service(&bridge);
+        }
+    }
+
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(den_prefs_load_resume(&store, hash, &saved), DEN_OK);
+    CHECK(saved > 0u);
+
+    /* Resume seeks the clock to the record the pause wrote: the model's stop
+     * zeroes elapsed, and a spoken track's position is not the session's to
+     * forget. */
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    elapsed = den_playback_bridge_elapsed(&bridge);
+    CHECK(elapsed >= saved);
+
+    /* A stop writes the position too, and a track with no spoken flag leaves
+     * the store alone. */
+    den_playback_bridge_stop(&bridge);
+    {
+        uint32_t again = 0u;
+
+        CHECK_EQ(den_prefs_load_resume(&store, hash, &again), DEN_OK);
+        CHECK(again >= saved);
+    }
+    bridge.current_hash = 0u;
+    bridge.current_spoken = 0u;
+    den_playback_bridge_stop(&bridge);
+    CHECK_EQ(store.faults, 0u);
+    return 0;
+}
+
+static int case_a_missing_output_is_not_a_refusal(void)
+{
+    if (fresh() != 0)
+        return 1;
+    den_playback_bridge_bind_audio(&bridge, NULL, NULL);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+
+    /* Both NULL is the host path that stops at the ring: the decoder still
+     * runs, the model still advances, and no register is touched. */
+    {
+        uint32_t passes = 0u;
+
+        while ((bridge.running != 0u) && (passes < 20000u))
+        {
+            den_playback_bridge_service(&bridge);
+            ++passes;
+        }
+        CHECK(passes < 20000u);
+        CHECK_EQ(bridge.refused, 0u);
+    }
+
+    /* An uninitialised half is skipped the same way as a NULL one. */
+    memset(&codec, 0, sizeof codec);
+    memset(&i2s, 0, sizeof i2s);
+    den_playback_bridge_bind_audio(&bridge, &codec, &i2s);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.audio_unmuted, 0u);
+    return 0;
+}
+
+int main(void)
+{
+    static const struct den_test_case cases[] = {
+        { "a start mutes the codec, sets the rate and unmutes it",
+          case_start_is_muted_then_unmuted },
+        { "the ring is drained by the DMA, not dropped",
+          case_the_ring_is_drained_by_the_dma },
+        { "pause mutes and stops; resume starts and unmutes",
+          case_pause_mutes_and_resume_unmutes },
+        { "the wheel reaches the analog stage and the store",
+          case_the_wheel_reaches_the_analog_stage },
+        { "a preset is the screen's curve and the stage's",
+          case_a_preset_is_the_screen_and_the_stage },
+        { "a spoken track remembers its position",
+          case_a_spoken_track_remembers_its_position },
+        { "no output is a quiet device, not a refusal",
+          case_a_missing_output_is_not_a_refusal }
+    };
+
+    if (tsm_init() != 0)
+        return 1;
+    return den_test_run("audio_output", cases,
+                        (int)(sizeof cases / sizeof cases[0]));
+}

@@ -16,8 +16,11 @@
 
 #include "den_block.h"
 #include "den_board_6g.h"
+#include "den_bootstate.h"
 #include "den_disk.h"
 #include "den_msc.h"
+#include "den_records.h"
+#include "den_sector_io.h"
 #include "den_state_log.h"
 
 /* The task file as bytes; the 6G HAL owns the 16-bit latch and the READY
@@ -288,4 +291,260 @@ int den_storage_state_window(const den_storage *storage, uint64_t *base,
     *base = storage->state_base;
     *length = storage->state_length;
     return 1;
+}
+
+/* --- §10.5's promotion ----------------------------------------------------
+ *
+ * The record layer asks for whole 512-byte sectors and nothing else
+ * (den_sector_io.h), so this is the firmware's implementation of that seam:
+ * a base sector that moves while the search runs, and the drive underneath.
+ * The base is what turns the record layer's partition-relative sector numbers
+ * into the drive's absolute ones.
+ */
+typedef struct storage_record_io
+{
+    den_sector_io io;      /* first, the seam the record layer holds */
+    den_storage *storage;
+    uint64_t base_sector;
+} storage_record_io;
+
+static den_refusal storage_record_read(den_sector_io *self, uint64_t sector,
+                                       uint32_t count, uint8_t *into)
+{
+    storage_record_io *records = (storage_record_io *)self;
+    den_storage *s;
+    den_ata_status status;
+    uint64_t lba;
+
+    if ((records == NULL) || (records->storage == NULL) || (into == NULL)
+        || (count == 0u))
+        return DEN_REFUSE_ARGUMENT;
+    s = records->storage;
+    if (s->open == 0u)
+        return DEN_REFUSE_STATE;
+
+    lba = records->base_sector + sector;
+    if (lba < records->base_sector)
+        return DEN_REFUSE_RANGE;
+    if (!den_block_range_within((den_lba_t)lba, count, s->ident.sectors))
+        return DEN_REFUSE_RANGE;
+
+    den_ata_6g_latch_clear(&s->ata_dev);
+    status = den_ata_read(&s->ata, &s->ident, (den_lba_t)lba, count, into);
+    if ((status == DEN_ATA_TIMEOUT) || (s->ata_dev.port_timeout != 0u))
+        return DEN_REFUSE_TIMEOUT;
+    if (status != DEN_ATA_OK)
+        return DEN_REFUSE_IO;
+    return DEN_REFUSE_NONE;
+}
+
+/* A record write is one command polled to completion: the record layer writes
+ * a 512-byte sector and waits for it, exactly as den_state_write's contract
+ * says. There is no yield here because the promotion runs once, after the boot,
+ * with a screen already painted. */
+static den_refusal storage_record_write(den_sector_io *self, uint64_t sector,
+                                        uint32_t count, const uint8_t *from)
+{
+    storage_record_io *records = (storage_record_io *)self;
+    den_storage *s;
+    struct den_ata_request request;
+    den_ata_status status;
+    uint64_t lba;
+
+    if ((records == NULL) || (records->storage == NULL) || (from == NULL)
+        || (count == 0u))
+        return DEN_REFUSE_ARGUMENT;
+    s = records->storage;
+    if (s->open == 0u)
+        return DEN_REFUSE_STATE;
+
+    lba = records->base_sector + sector;
+    if (lba < records->base_sector)
+        return DEN_REFUSE_RANGE;
+    if (!den_block_range_within((den_lba_t)lba, count, s->ident.sectors))
+        return DEN_REFUSE_RANGE;
+
+    den_ata_6g_latch_clear(&s->ata_dev);
+    status = den_ata_begin_write(&request, &s->ata, &s->ident,
+                                 (den_lba_t)lba, count, from);
+    if ((status == DEN_ATA_TIMEOUT) || (s->ata_dev.port_timeout != 0u))
+        return DEN_REFUSE_TIMEOUT;
+    if (status != DEN_ATA_OK)
+        return DEN_REFUSE_IO;
+    for (;;)
+    {
+        status = den_ata_poll(&request, &s->ata);
+        if ((status == DEN_ATA_TIMEOUT) || (s->ata_dev.port_timeout != 0u))
+            return DEN_REFUSE_TIMEOUT;
+        if (status == DEN_ATA_OK)
+            break;
+        if (status != DEN_ATA_BUSY)
+            return DEN_REFUSE_IO;
+    }
+    return DEN_REFUSE_NONE;
+}
+
+den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_refusal refusal;
+
+    if ((io == NULL) || (io->read == NULL) || (io->write == NULL)
+        || (io->sector_bytes != DEN_BLOCK_SECTOR_BYTES) || (slot > 1u))
+        return DEN_ERR_ARGUMENT;
+
+    refusal = den_state_read(io, &state, &cache);
+    if (refusal == DEN_REFUSE_NONE)
+        refusal = den_bootstate_promote(io, &state, &cache, slot);
+
+    switch (refusal)
+    {
+    case DEN_REFUSE_NONE:
+        return DEN_OK;
+    case DEN_REFUSE_ARGUMENT:
+        return DEN_ERR_ARGUMENT;
+    case DEN_REFUSE_TIMEOUT:
+        return DEN_ERR_TIMEOUT;
+    default:
+        /* A record that does not validate, a coherent state that cannot be
+         * written, a slot with no image: the state partition's answer, not a
+         * bus answer. */
+        return DEN_ERR_STATE;
+    }
+}
+
+/* One candidate base, accepted when its header validates. The bound is the
+ * bootloader's: the records have to fit between `base` and the drive's end. */
+static uint8_t storage_try_record_base(storage_record_io *records, uint64_t base)
+{
+    den_boot_header header;
+
+    if (base > records->storage->ident.sectors)
+        return 0u;
+    if ((records->storage->ident.sectors - base)
+        <= (uint64_t)(DEN_RECORDS_SECTOR + DEN_SEC_STATE1))
+        return 0u;
+    records->base_sector = base;
+    return (den_header_read(&records->io, &header) == DEN_REFUSE_NONE) ? 1u
+                                                                       : 0u;
+}
+
+/* A candidate and its ±1 4 KiB block neighbours (±8 512-byte sectors): Apple
+ * Disk Mode may map USB block 0 to the partition boundary or synthesize a
+ * virtual MBR in front of it (bootloader/den_boot_disk.c's own comment). */
+static uint8_t storage_try_record_near(storage_record_io *records,
+                                       uint64_t candidate)
+{
+    if (storage_try_record_base(records, candidate) != 0u)
+        return 1u;
+    if ((candidate >= 8u)
+        && (storage_try_record_base(records, candidate - 8u) != 0u))
+        return 1u;
+    if ((records->storage->ident.sectors >= 8u)
+        && (candidate <= (records->storage->ident.sectors - 8u))
+        && (storage_try_record_base(records, candidate + 8u) != 0u))
+        return 1u;
+    return 0u;
+}
+
+/* §9.6's records, found the way §10.3's bootloader finds them: base 0, then
+ * each MBR entry's start and end in 512-byte and 4 KiB units, then the known
+ * Apple 6G/7G shrouded boundaries. The two lists are the bootloader's numbers
+ * because they are facts about Apple's partition layouts, not a second policy
+ * (§3.1.2: the bootloader owns the layout and this is the same list). */
+static uint8_t storage_locate_records(storage_record_io *records)
+{
+    static const uint64_t shrouded_bases[] = {
+        0x000601f8u, 0x00060000u, 0x000603f0u,
+        0x000201f8u, 0x00020000u, 0x000203f0u,
+        0x000401f8u, 0x00040000u, 0x000403f0u,
+        0x000801f8u, 0x00080000u,
+        0x000101f8u, 0x00010000u,
+        0x000301f8u, 0x00030000u,
+        0x000501f8u, 0x00050000u,
+        0x000701f8u, 0x00070000u,
+        0x000013f0u, 0x0001f000u, 0x000001f8u
+    };
+    uint8_t mbr[DEN_BLOCK_SECTOR_BYTES];
+    uint32_t i;
+
+    records->base_sector = 0u;
+    if (storage_try_record_base(records, 0u) != 0u)
+        return 1u;
+
+    records->base_sector = 0u;
+    if ((records->io.read(&records->io, 0u, 1u, mbr) == DEN_REFUSE_NONE)
+        && (mbr[DEN_BLOCK_SECTOR_BYTES - 2u] == 0x55u)
+        && (mbr[DEN_BLOCK_SECTOR_BYTES - 1u] == 0xAAu))
+    {
+        for (i = 0u; i < DEN_STORAGE_MBR_ENTRIES; ++i)
+        {
+            const uint8_t *entry = &mbr[DEN_STORAGE_MBR_BASE
+                                        + (i * DEN_STORAGE_MBR_STRIDE)];
+            uint64_t start = (uint64_t)get_le32(&entry[8]);
+            uint64_t count = (uint64_t)get_le32(&entry[12]);
+            uint64_t end;
+
+            if ((start == 0u) && (count == 0u))
+                continue;
+            end = start + count;
+            if ((storage_try_record_near(records, start) != 0u)
+                || (storage_try_record_near(records, start << 3) != 0u)
+                || (storage_try_record_near(records, end) != 0u)
+                || (storage_try_record_near(records, end << 3) != 0u))
+                return 1u;
+        }
+    }
+
+    for (i = 0u;
+         i < (uint32_t)(sizeof shrouded_bases / sizeof shrouded_bases[0]);
+         ++i)
+    {
+        if (storage_try_record_near(records, shrouded_bases[i]) != 0u)
+            return 1u;
+    }
+
+    records->base_sector = 0u;
+    return 0u;
+}
+
+/* A flush after the promotion, best effort and only meaningful once the drive
+ * has answered IDENTIFY (the same rule den_storage_release follows). */
+static void storage_flush(den_storage *s)
+{
+    struct den_ata_request request;
+
+    if (s->ready == 0u)
+        return;
+    if (den_ata_begin_flush(&request, &s->ata, &s->ident) != DEN_ATA_OK)
+        return;
+    while (den_ata_poll(&request, &s->ata) == DEN_ATA_BUSY)
+    {
+    }
+}
+
+den_err den_storage_promote_slot(den_storage *storage, uint32_t slot)
+{
+    storage_record_io records;
+    den_err err;
+
+    if (storage == NULL)
+        return DEN_ERR_ARGUMENT;
+    if ((storage->open == 0u) || (storage->ready == 0u))
+        return DEN_ERR_STATE;
+
+    records.io.read = storage_record_read;
+    records.io.write = storage_record_write;
+    records.io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
+    records.storage = storage;
+    records.base_sector = 0u;
+
+    if (storage_locate_records(&records) == 0u)
+        return DEN_ERR_STATE;
+
+    err = den_storage_promote_io(&records.io, slot);
+    if (err == DEN_OK)
+        storage_flush(storage);
+    return err;
 }

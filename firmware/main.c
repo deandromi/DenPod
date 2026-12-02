@@ -22,6 +22,9 @@
  * understand, and the boot is cold. */
 #include "den_backlight.h"
 #include "den_board_6g.h"
+#include "den_boot_info.h"
+#include "den_codec.h"
+#include "den_i2s.h"
 #include "den_timer.h"
 #include "den_app.h"
 #include "den_library_bridge.h"
@@ -48,9 +51,30 @@ static den_prefs      s_prefs;
 static den_library_bridge s_library;
 static den_playback_bridge s_playback;
 
+/* §11.2's last jump, in .bss: the CS42L55 and the S5L8702's IIS transmitter.
+ * Both are brought up after the panel has a picture, because a codec that is
+ * powered but never un-muted costs nothing and a dark screen costs a boot. */
+static den_codec      s_codec;
+static den_i2s        s_i2s;
+
+/* What den_start copies out of the page before it zeroes .bss (see its own
+ * comment there). The raw bytes are kept so den_main can decode them once the
+ * clock and the PMU are up, and `valid` says whether the page decoded. */
+static uint8_t        s_boot_info_raw[DEN_BOOT_INFO_BYTES];
+static uint8_t        s_have_boot_info;
+static uint8_t        s_boot_info_valid;
+static den_boot_info  s_boot_info;
+
 /* Written after den_start has zeroed .bss, from the page the bootloader passed.
  * A static would be zeroed by the loop; this is why it is assigned last. */
 static uint8_t s_warm_boot;
+
+/* §3.6's battery reading: the PMU's ADC is polled once every two seconds, which
+ * is the screen's own cadence and not a display refresh. */
+#define DEN_MAIN_BATTERY_MS 2000u
+
+static uint32_t s_battery_ms;
+static uint8_t s_battery_seen;
 
 /* The bridge's clock, in milliseconds, from the counter the bootloader started.
  * `den_timer_now_us()` is a register read (den_timer.h) and DEN_US_PER_MS is a
@@ -62,6 +86,22 @@ static uint32_t fw_clock_ms(void *context)
 {
     (void)context;
     return (uint32_t)(den_timer_now_us() / DEN_US_PER_MS);
+}
+
+/* §3.6's charging screen, on the PMU's own cadence: one ADC conversion every
+ * two seconds, and the screen decides for itself whether the cable owns it. A
+ * refused reading is not an error: the previous one stays on the screen. */
+static void fw_poll_battery(uint32_t now)
+{
+    den_battery_status batt;
+
+    if ((s_battery_seen != 0u)
+        && ((uint32_t)(now - s_battery_ms) < DEN_MAIN_BATTERY_MS))
+        return;
+    s_battery_seen = 1u;
+    s_battery_ms = now;
+    if (den_board_6g_battery(&s_pmu, &batt) == DEN_OK)
+        (void)den_app_update_battery(&s_app, &batt, s_usb.active);
 }
 
 /* The ends of .bss, from firmware.ld. They are addresses, not objects: the
@@ -182,6 +222,18 @@ void den_main(void)
         den_power_reset();
     }
 
+    /* §10.5's page: decode it once. The magic alone said "the panel is lit";
+     * the decoded page says whether the image was verified and which slot it
+     * came from, which is the fact promotion needs. A page that does not decode
+     * is not one this build wrote, and the boot stays cold (§10.7). */
+    if (s_have_boot_info != 0u) {
+        if (den_boot_info_decode(s_boot_info_raw, &s_boot_info)
+            == DEN_REFUSE_NONE) {
+            s_boot_info_valid = 1u;
+            s_warm_boot = 1u;
+        }
+    }
+
     /* The PMU, bound and not initialised: den_pmu_init touches the bus
      * controller — idempotent by its own contract — and writes no register of
      * the power chip. Writing a PMU register this early is how a device loses a
@@ -251,6 +303,16 @@ void den_main(void)
         fw_bind_prefs();
     }
 
+    /* §10.5's promotion, and only after the program's own self-test: the panel
+     * came up, the wheel polls, the clock and the PMU answered — the image has
+     * proven itself, so the slot the bootloader started it from is marked good.
+     * A page that was not verified, or a drive that did not open, is no
+     * promotion; a refusal is counted by den_storage and the device boots on. */
+    if ((s_boot_info_valid != 0u) && (s_boot_info.verified != 0u)
+        && (s_storage.open != 0u)) {
+        (void)den_storage_promote_slot(&s_storage, s_boot_info.slot);
+    }
+
     /* §10.8 group 1 and the audio path: the panel has a picture, so the index
      * may open. The playback bridge is composed even when the index is absent —
      * an empty queue is the stopped state, not an error. */
@@ -258,6 +320,23 @@ void den_main(void)
     den_playback_bridge_init(&s_playback, &s_app);
     if (s_library.open != 0u) {
         den_playback_bridge_bind_library(&s_playback, &s_library);
+    }
+
+    /* §11.2's last jump: the codec and the transmitter. Either can refuse and
+     * the other is still bound; both refusing leaves the composed path ending
+     * at the ring, which is a quiet device and not a failed boot (§11.7's
+     * output is measured on a bench, not here). */
+    {
+        den_codec *codec = NULL;
+        den_i2s *i2s = NULL;
+
+        if (den_codec_init(&s_codec, &s_pmu) == DEN_OK) {
+            codec = &s_codec;
+        }
+        if (den_i2s_init(&s_i2s, 44100u) == DEN_OK) {
+            i2s = &s_i2s;
+        }
+        den_playback_bridge_bind_audio(&s_playback, codec, i2s);
     }
     (void)den_app_set_playback(&s_app, &s_playback);
 
@@ -272,6 +351,8 @@ void den_main(void)
      * is a volume the next boot must not trust without reading it again. */
     {
         uint8_t was_usb_active = 0u;
+
+        fw_poll_battery(fw_clock_ms(NULL));
 
         for (;;) {
             uint32_t now = fw_clock_ms(NULL);
@@ -292,6 +373,8 @@ void den_main(void)
             if (s_app.sleep_expired != 0u) {
                 s_app.sleep_expired = 0u;
                 den_playback_bridge_stop(&s_playback);
+                (void)den_codec_power_off(&s_codec);
+                (void)den_i2s_stop(&s_i2s);
                 den_usb_bridge_shutdown(&s_usb);
                 den_storage_release(&s_storage);
                 (void)den_board_6g_power_off(&s_pmu);
@@ -311,6 +394,10 @@ void den_main(void)
             if (s_usb.should_reset != 0u) {
                 den_power_reset();
             }
+
+            /* §3.6's cable, after USB data state settles so a host connection
+             * enters Sync first and Charging stays for wall adapters. */
+            fw_poll_battery(now);
         }
     }
 }
@@ -336,12 +423,25 @@ void den_start(const void *boot_info)
         'D', 'E', 'N', 'P', 'I', 'N', 'F', 'O'
     };
     volatile uint32_t *word;
+    uint8_t page[DEN_BOOT_INFO_BYTES];
     uint8_t warm = 0u;
     uint32_t i;
 
-    if (boot_info != NULL) {
-        const uint8_t *page = (const uint8_t *)boot_info;
+    for (i = 0u; i < (uint32_t)sizeof page; ++i) {
+        page[i] = 0u;
+    }
 
+    if (boot_info != NULL) {
+        const uint8_t *bytes = (const uint8_t *)boot_info;
+
+        /* The whole page is copied *before* .bss is zeroed: it lives outside
+         * this image, but the copy is a local and the loop below cannot reach
+         * it. A page that decodes is the warm handoff's own proof; the magic
+         * is kept as the fallback a page from an older bootloader still reads
+         * as (§10.7). */
+        for (i = 0u; i < (uint32_t)sizeof page; ++i) {
+            page[i] = bytes[i];
+        }
         warm = 1u;
         for (i = 0u; i < 8u; ++i) {
             if (page[i] != magic[i]) {
@@ -357,6 +457,11 @@ void den_start(const void *boot_info)
     }
 
     s_warm_boot = warm;
+    s_have_boot_info = (boot_info != NULL) ? 1u : 0u;
+    s_boot_info_valid = 0u;
+    for (i = 0u; i < (uint32_t)sizeof page; ++i) {
+        s_boot_info_raw[i] = page[i];
+    }
 
     den_main();
 

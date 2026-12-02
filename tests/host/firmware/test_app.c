@@ -25,6 +25,7 @@
  *                 the panel model
  */
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "den_app.h"
@@ -35,11 +36,14 @@
 #include "den_fake_wheel.h"
 #include "den_gaps.h"
 #include "den_input.h"
+#include "den_library_bridge.h"
 #include "den_pattern.h"
+#include "den_playback_bridge.h"
 #include "den_prefs.h"
 #include "den_test.h"
 #include "den_ui_router.h"
 #include "den_wheel.h"
+#include "index_fixture.h"
 #include "state_media.h"
 
 /* A level the suite can tell apart from its neighbours. Not a product setting:
@@ -114,47 +118,6 @@ static uint32_t flush_to_idle(void)
 
 /* --- the gaps ------------------------------------------------------------- */
 
-/* The table once explained each gap with a module that did not exist: "has no
- * reader", "is not landed", "does not exist". Every one of those modules has
- * since landed, so the sentence became the opposite of the truth while the
- * suite stayed green — it compared the table with a second copy of the same
- * table. A reason may now name only the missing registration or composition;
- * these two checks refuse the old vocabulary where the prose could hide a
- * stale row. */
-static int reason_claims_a_missing_module(const char *reason)
-{
-    static const char *const claims[] = {
-        "does not exist",
-        "not landed",
-        "no module",
-        "nothing to run",
-        "no reader on main",
-    };
-    size_t i;
-
-    for (i = 0u; i < sizeof claims / sizeof claims[0]; i++) {
-        if (strstr(reason, claims[i]) != NULL) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int reason_names_a_composition(const char *reason)
-{
-    static const char *const words[] = {
-        "step", "register", "participant", "compose", "transport", "seam",
-    };
-    size_t i;
-
-    for (i = 0u; i < sizeof words / sizeof words[0]; i++) {
-        if (strstr(reason, words[i]) != NULL) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /* The ratchet's assertion, as a function: is a step with this name already in
  * the startup table? It must answer 0 for every gap, and the planted fixture
  * below shows it answers 1 when a registration and the table disagree. */
@@ -179,69 +142,33 @@ static den_err planted_step(den_startup_step *self, den_time_t deadline)
 
 static int case_gaps(void)
 {
-    static const char *const steps[] = {
-        "self-test promotion",
-        "hardware DAC/I2S output",
-    };
-    static const uint8_t groups[] = { DEN_GAP_NO_GROUP, DEN_GAP_NO_GROUP };
     den_startup planted;
     den_startup_step planted_gap = {
         "hardware DAC/I2S output", 1u, planted_step, 1u, DEN_START_REFUSE
     };
-    uint32_t grouped = 0u;
-    uint32_t i;
 
     fresh();
     CHECK_EQ(wire_light(), DEN_OK);
     CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
                           den_fake_wheel_read), DEN_OK);
 
-    CHECK_EQ(den_gap_count(), sizeof steps / sizeof steps[0]);
-    CHECK(den_gap_at(den_gap_count()) == NULL);
+    /* The list is empty, and the empty list is the claim: §10.8's promotion is
+     * called from main.c after the program's self-test, and the hardware
+     * DAC/I2S is composed by den_playback_bridge through den_codec and den_i2s.
+     * Every index past the end is NULL, and there is no zero-length array. */
+    CHECK_EQ(den_gap_count(), 0u);
+    CHECK(den_gap_at(0u) == NULL);
+    CHECK(den_gap_at(1u) == NULL);
 
-    for (i = 0u; i < den_gap_count(); i++) {
-        const den_gap *gap = den_gap_at(i);
-
-        CHECK(gap != NULL);
-        CHECK_STR(gap->step, steps[i]);
-        CHECK_EQ(gap->group, groups[i]);
-        /* A gap with no section or no owner is a gap nobody can route. */
-        CHECK(gap->section != NULL && gap->section[0] != '\0');
-        CHECK(gap->owner != NULL && gap->owner[0] != '\0');
-        CHECK(gap->reason != NULL && gap->reason[0] != '\0');
-        CHECK(reason_names_a_composition(gap->reason));
-        CHECK(!reason_claims_a_missing_module(gap->reason));
-        if (gap->group != DEN_GAP_NO_GROUP) {
-            grouped++;
-        }
-        /* A gap and a registered step with one name is two answers to one
-         * question: either the step is composed and the gap is stale, or the
-         * registration is a stub (§3.1.2). */
-        CHECK(startup_has_step_named(&app.startup, gap->step) == 0);
-    }
-
-    /* The order's positions are no longer counted against a six-entry table:
-     * the panel is the one step this image registers, and every other position
-     * of §10.8 is now composed outside den_startup (the wheel by the loop's
-     * input participant, the state partition, index and audio by main and the
-     * playback bridge). What the ratchet still says is that no gap claims a
-     * group, so a table entry cannot masquerade as a planned step. */
-    CHECK_EQ((uint32_t)app.startup.count, 1u);
-    CHECK_EQ(grouped, 0u);
-
-    /* The ratchet is shown able to fail: a table with a step named like a gap
-     * is exactly the state this case refuses. */
+    /* The ratchet still refuses the state it was built for: a step whose name
+     * is a gap's is either a stale gap or a stub. With no gaps the comparison
+     * is trivial, so the demonstration uses the planted table and the name the
+     * table used to carry. */
     CHECK_EQ(den_startup_init(&planted), DEN_OK);
     CHECK_EQ(den_startup_add(&planted, &planted_gap), DEN_OK);
     CHECK_EQ(startup_has_step_named(&planted, "hardware DAC/I2S output"), 1);
     CHECK_EQ(startup_has_step_named(&app.startup, "hardware DAC/I2S output"), 0);
-
-    /* The vocabulary checks are shown able to fail too, on the sentence the
-     * table used to carry. */
-    CHECK_EQ(reason_names_a_composition("shared/model is not landed"), 0);
-    CHECK_EQ(reason_claims_a_missing_module("shared/model is not landed"), 1);
-    CHECK_EQ(reason_names_a_composition("no step composes the model"), 1);
-    CHECK_EQ(reason_claims_a_missing_module("no step composes the model"), 0);
+    CHECK_EQ((uint32_t)app.startup.count, 1u);
     return 0;
 }
 
@@ -392,9 +319,10 @@ static int case_registered_steps(void){
     /* §10.8's deliberate rule: the index opens only after the panel has a
      * picture. That ordering is main.c's (fw_open_library runs after the boot
      * loop), and the gap table no longer carries an index entry to encode it;
-     * what remains checkable here is that no gap claims a startup group. */
-    CHECK_EQ(den_gap_at(0u) != NULL, 1u);
-    CHECK_EQ(den_gap_at(0u)->group, DEN_GAP_NO_GROUP);
+     * what remains checkable here is that the table is empty, so no step can
+     * masquerade as a planned one. */
+    CHECK_EQ(den_gap_count(), 0u);
+    CHECK(den_gap_at(0u) == NULL);
     return 0;
 }
 
@@ -1053,6 +981,135 @@ static int case_all_root_screens_open_and_draw(void)
     return 0;
 }
 
+/* --- Centre on a collection screen starts that collection ----------------- */
+
+struct app_fixture_source
+{
+    const uint8_t *bytes;
+    uint64_t size;
+};
+
+static struct app_fixture_source fixture_source;
+
+static int app_fixture_read(void *context, uint64_t offset, void *buffer,
+                            size_t length)
+{
+    struct app_fixture_source *s = (struct app_fixture_source *)context;
+
+    if ((offset > s->size) || ((uint64_t)length > s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    return 0;
+}
+
+static den_model_track fixture_track(uint32_t position)
+{
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+
+    (void)den_model_library_order_track(&app.library->library,
+                                        DEN_MODEL_LIBRARY_ORDER_PATH, position,
+                                        &track);
+    return track;
+}
+
+static int add_fixture_spoken(den_model_track track, uint64_t hash,
+                              const char *path, const char *album)
+{
+    den_library_spoken_source row;
+
+    row.track = track;
+    row.content_hash = hash;
+    row.path = path;
+    row.album = album;
+    return (den_library_bridge_add_spoken(app.library, &row) == DEN_OK) ? 0
+                                                                       : 1;
+}
+
+/* §4.3's three other drill-downs: Centre on the selected row pushes Now
+ * Playing *and* tells the audio path which row it was. The file itself is
+ * absent on the host, so the queue is the evidence. */
+static int case_centre_on_a_collection_queues_its_run(void)
+{
+    struct index_fixture fixture;
+    den_library_bridge library;
+    den_playback_bridge playback;
+    den_model_track playing = DEN_MODEL_TRACK_NONE;
+    char data[512];
+    char path[128];
+    uint32_t at = 0u;
+    uint32_t i;
+
+    CHECK_EQ(boot_the_app(), 0);
+    memset(&library, 0, sizeof library);
+    memset(&playback, 0, sizeof playback);
+    den_library_bridge_init(&library, &app);
+    if (index_fixture_build(&fixture, 60u, 0u, 0u) != 0)
+        return 1;
+    fixture_source.bytes = fixture.bytes;
+    fixture_source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&library, app_fixture_read,
+                                           &fixture_source, fixture_source.size),
+             DEN_OK);
+    /* The program is pointed at the open library before any of the case's rows
+     * are built from it (fixture_track reads through app.library). */
+    app.library = &library;
+
+    for (i = 0u; i < 3u; ++i) {
+        index_fixture_path(i, path, sizeof path);
+        at += (uint32_t)snprintf(&data[at], sizeof data - at, "%s\n", path);
+    }
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&library, "Run", data, at),
+             DEN_OK);
+    if (add_fixture_spoken(fixture_track(3u), 0xDEADBEEF00000001ull,
+                           "Podcasts/Show/ep.mp3", "Show") != 0)
+        return 1;
+    if (add_fixture_spoken(fixture_track(4u), 0xDEADBEEF00000002ull,
+                           "Audiobooks/Book/ch.mp3", "Book") != 0)
+        return 1;
+
+    den_playback_bridge_init(&playback, &app);
+    den_playback_bridge_bind_library(&playback, &library);
+    app.playback = &playback;
+
+    /* A playlist: row 1 plays, and the playlist's rows are the queue. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_PLAYLIST_DETAIL), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.playlist_detail.track_count, 3u);
+    app.playlist_detail.selected = 1u;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(den_model_queue_playing(&playback.queue, &playing), 1);
+    CHECK_EQ(playing, fixture_track(1u));
+    CHECK_EQ(playback.playing_number, 2u);
+    CHECK_EQ(playback.current_spoken, 0u);
+
+    /* A podcast: row 0 plays, and the run is spoken. The Root is one hold
+     * away; §4.2's stack is four deep, so each collection starts from it. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_PODCAST_DETAIL), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.podcast_detail.episode_count, 1u);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(den_model_queue_playing(&playback.queue, &playing), 1);
+    CHECK_EQ(playing, fixture_track(3u));
+    CHECK_EQ(playback.current_spoken, 1u);
+
+    /* An audiobook: same door, its own list. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_AUDIOBOOK_DETAIL), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.audiobook_detail.chapter_count, 1u);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(den_model_queue_playing(&playback.queue, &playing), 1);
+    CHECK_EQ(playing, fixture_track(4u));
+    CHECK_EQ(playback.current_spoken, 1u);
+
+    app.library = NULL;
+    app.playback = NULL;
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -1072,6 +1129,8 @@ static const struct den_test_case cases[] = {
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},
     {"the display flushes the new pixels", case_display_flushes_the_updated_pixels},
     {"all root library screens open and draw", case_all_root_screens_open_and_draw},
+    {"Centre on a collection queues its run",
+     case_centre_on_a_collection_queues_its_run},
 };
 
 int main(void)

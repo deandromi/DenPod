@@ -4,24 +4,36 @@
  * The state partition is an append-only log (shared/services/state/den_state_log.h)
  * and this module is the firmware's one reader and writer of it. It exists so a
  * setting is not a second copy of the format: the log owns the frames, the CRC
- * and the banks; this file owns the record's meaning — one type, one key, and a
- * one-byte payload — and nothing else.
+ * and the banks; this file owns the record's meaning — a type, a key and a
+ * payload — and nothing else.
  *
- * The partition's window is not known to this image yet. §10.8's "state
- * partition opened" is still a gap (den_gaps.c): no partition-map reader is
- * composed, so main.c has no base and length to hand this module. The seam is
- * here, tested, and unbound; a setting therefore lives for the session until the
- * window exists. That is a deliberate absence, not a silent fallback: opening a
- * guessed offset on the disk is how a state log overwrites the music volume
- * (§9.4).
+ * Seven settings, one record each, and one kind of record that is not a setting:
  *
- * The record is:
+ *   type 1 (setting)        key 1 accent          one byte, den_ui_accent
+ *                           key 2 backlight       one byte, option index 0..4
+ *                           key 3 shuffle         one byte, 0 or 1
+ *                           key 4 repeat          one byte, den_ui_np_repeat
+ *                           key 5 volume_limit    one byte, 0 or 1
+ *                           key 6 eq_preset       one byte, 0..6
+ *                           key 7 volume          one byte, the knob 0..255
+ *   type 2 (resume)         key: the low 32 bits of the track's content_hash,
+ *                           payload 12 bytes: the hash's high 32 bits, then the
+ *                           elapsed position in milliseconds, little-endian
  *
- *   type DEN_PREFS_TYPE_SETTING (1) · key DEN_PREFS_KEY_ACCENT (1)
- *   payload one byte, the den_ui_accent value
+ * The resume record carries the whole 64-bit hash in its payload because the
+ * log's key is 32 bits (§9.5's frame, and the companion reads the same frame).
+ * Matching the key alone would let two tracks whose hashes share a low word
+ * resume each other, so the loader compares the high word from the payload too:
+ * a 12-byte record is a 64-bit identity, not a 32-bit one with a position
+ * attached.
  *
  * A reader keeps the last record for the key, which is the log's own live-set
  * rule; this module does not need an index to read a handful of settings.
+ *
+ * A store is optional. main.c opens §9.5's partition when the MBR names one and
+ * binds this module; a device whose partition is absent keeps its settings for
+ * the session, which is a deliberate absence and not a silent fallback (§9.4:
+ * never format on device).
  */
 #ifndef DEN_PREFS_H_INCLUDED
 #define DEN_PREFS_H_INCLUDED
@@ -35,12 +47,25 @@
 /* The record vocabulary. A type is a namespace, a key is a setting inside it,
  * so a later setting is a new key and never a new format. */
 #define DEN_PREFS_TYPE_SETTING 1u
+#define DEN_PREFS_TYPE_RESUME 2u
+
 #define DEN_PREFS_KEY_ACCENT 1u
 #define DEN_PREFS_KEY_BACKLIGHT 2u
+#define DEN_PREFS_KEY_SHUFFLE 3u
+#define DEN_PREFS_KEY_REPEAT 4u
+#define DEN_PREFS_KEY_VOLUME_LIMIT 5u
+#define DEN_PREFS_KEY_EQ_PRESET 6u
+#define DEN_PREFS_KEY_VOLUME 7u
 
-/* One live setting per slot, and this module writes at most two; sixteen is
- * room for a later handful without an arena that has to grow. */
-#define DEN_PREFS_INDEX_SLOTS 16u
+/* The resume payload: the hash's high word and the position, so the identity is
+ * 64 bits even though the frame's key is 32. */
+#define DEN_PREFS_RESUME_BYTES 12u
+
+/* One live setting per slot, and a resume record per spoken track. Sixty-four
+ * slots is room for the seven settings, the handful of open books a person is
+ * reading, and a compaction with slack; a log whose live set is larger is
+ * refused by compaction rather than silently truncated. */
+#define DEN_PREFS_INDEX_SLOTS 64u
 
 typedef struct den_prefs
 {
@@ -99,5 +124,39 @@ den_err den_prefs_save_accent(den_prefs *prefs, uint8_t accent);
  * stored (the caller keeps its default) or the store is not open. */
 den_err den_prefs_load_backlight(den_prefs *prefs, uint8_t *index);
 den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index);
+
+/* §4.7 row 4's "Smart shuffling", one byte: 1 is on. DEN_ERR_STATE when nothing
+ * has been stored or the store is not open. */
+den_err den_prefs_load_shuffle(den_prefs *prefs, uint8_t *enabled);
+den_err den_prefs_save_shuffle(den_prefs *prefs, uint8_t enabled);
+
+/* §4.4's repeat mode, as den_ui_np_repeat's value. The store does not know the
+ * screen's enumeration; it keeps the byte and the caller refuses a fourth value
+ * exactly as den_ui_router_set_repeat does. */
+den_err den_prefs_load_repeat(den_prefs *prefs, uint8_t *repeat);
+den_err den_prefs_save_repeat(den_prefs *prefs, uint8_t repeat);
+
+/* §4.7 row 6's "Volume limit", one byte: 1 is on. */
+den_err den_prefs_load_volume_limit(den_prefs *prefs, uint8_t *enabled);
+den_err den_prefs_save_volume_limit(den_prefs *prefs, uint8_t enabled);
+
+/* §4.4's equalizer preset, 0..6 (0 is Off). */
+den_err den_prefs_load_eq_preset(den_prefs *prefs, uint8_t *preset);
+den_err den_prefs_save_eq_preset(den_prefs *prefs, uint8_t preset);
+
+/* §4.4's volume knob, 0..255. */
+den_err den_prefs_load_volume(den_prefs *prefs, uint8_t *volume);
+den_err den_prefs_save_volume(den_prefs *prefs, uint8_t volume);
+
+/* A spoken track's position, keyed by the record's 64-bit content hash. DEN_OK
+ * and the last stored position; DEN_ERR_STATE when nothing has been stored for
+ * this hash or the store is not open. */
+den_err den_prefs_load_resume(den_prefs *prefs, uint64_t content_hash,
+                              uint32_t *elapsed_ms);
+
+/* Append one resume record. Same compaction rule and same refusals as the
+ * settings. */
+den_err den_prefs_save_resume(den_prefs *prefs, uint64_t content_hash,
+                              uint32_t elapsed_ms);
 
 #endif /* DEN_PREFS_H_INCLUDED */

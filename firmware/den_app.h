@@ -13,7 +13,8 @@
  *                  dirty rows, one band per pass (§12.12, §12.16)
  *   the wheel      den_input (§6.2's curve, §6.4's buttons, §6.6's hold), which
  *                  owns the one poll of den_wheel the HAL allows (§1.2)
- *   the gaps       den_gaps.c, the steps this image does not run
+ *   the gaps       den_gaps.c, the steps this image does not run — empty today,
+ *                  and the suite's ratchet keeps it that way
  *
  * The router and the input service are both layer 3 and neither knows the other:
  * this file is the seam that turns a `den_input_event` into a
@@ -44,6 +45,9 @@
 #include <stdint.h>
 
 #include "den_gaps.h" /* <stdint.h> only */
+
+/* --- the board, for the battery reading (§12.6) -------------------------- */
+#include "den_board_6g.h"
 
 /* --- the panel and the HAL it drives ------------------------------------- */
 #include "den_backlight.h"
@@ -197,11 +201,27 @@ struct den_app
     uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
     uint8_t              accent_saved; /* the accent last loaded or persisted */
     uint8_t              backlight_saved; /* §4.7 row 5 index last loaded/persisted */
+    uint8_t              shuffle_saved; /* §4.7 row 4, 0 or 1 */
+    uint8_t              repeat_saved;  /* §4.4's repeat word */
+    uint8_t              volume_limit_saved; /* §4.7 row 6, 0 or 1 */
+    uint8_t              eq_preset_saved;    /* §4.4's preset index */
+    uint8_t              volume_saved;       /* §4.4's knob, 0..255 */
+    /* §3.6's charging screen. The text is the program's because the screen
+     * borrows it, and the cached level is what tells "changed" from "same
+     * reading" without a second copy of the PMU's answer. */
+    char                 battery_percent_text[8];
+    uint8_t              battery_charging_auto; /* the screen was entered by the cable */
+    uint8_t              battery_seen;          /* a reading has been displayed */
+    uint8_t              battery_percent_255;   /* the bar, 0..255 */
+    uint8_t              battery_charging;      /* the state machine's word */
+    uint8_t              battery_full;          /* the state machine's full bit */
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 
 /* Build the one instance. Registers exactly the steps this image composes: the
- * panel's bring-up and the input participant, with the rest named in den_gaps.c.
+ * panel's bring-up and the input participant; den_gaps.c is the (empty) list of
+ * §10.8 steps this image does not run, and the suite's ratchet compares it
+ * against this table.
  *
  * `wheel_read` is the raw word from the board — the injection §12.3 requires, so
  * this file contains no address. **NULL means an idle wheel**: the stub answers
@@ -260,5 +280,31 @@ den_err den_app_set_warm_boot(den_app *app, uint8_t warm);
  * decoders, so a build that has neither still boots. */
 den_err den_app_set_library(den_app *app, struct den_library_bridge *library);
 den_err den_app_set_playback(den_app *app, struct den_playback_bridge *playback);
+
+/* §3.6's charging screen, one PMU reading at a time. Formats the percentage
+ * ("84%") without a divide helper, maps it to the bar's 0..255, mirrors Now
+ * Playing's title, artist and state into the screen's bottom bar, and decides
+ * whether the cable owns the screen:
+ *
+ *   - a cable that is charging (or a full battery still on the adapter) while
+ *     the Root is in front shows Charging and remembers that it did;
+ *   - the screen that shows a cable's state leaves for the Root when the cable
+ *     is gone, and only if the program was the one that entered it;
+ *   - a screen the person opened is not taken by the cable, which is
+ *     `usb_data_active`: the Sync screen owns the cable and Charging stays out.
+ *
+ * `ui_dirty` is raised when the visible text or bar actually changes, so an
+ * idle pass over the same reading costs one comparison. Errors:
+ * DEN_ERR_ARGUMENT for a NULL app or reading, DEN_ERR_STATE before the boot
+ * (there is no router to show a screen on). */
+den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
+                               uint8_t usb_data_active);
+
+/* §4.7 row 7's own text. The program sets it once at boot ("0.1.0") and again
+ * when a library is bound or unbound, because the row's second half is the
+ * track count. Exposed for the settings suite, which checks the two forms
+ * without a drive. Errors: DEN_ERR_ARGUMENT for a NULL app, DEN_ERR_STATE when
+ * the text the program would write does not fit DEN_UI_ROUTER_ABOUT_MAX. */
+den_err den_app_update_about(den_app *app);
 
 #endif /* DEN_APP_H_INCLUDED */

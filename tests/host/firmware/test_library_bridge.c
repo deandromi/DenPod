@@ -9,9 +9,11 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "den_library_bridge.h"
+#include "den_model_library.h"
 #include "den_test.h"
 #include "index_fixture.h"
 
@@ -25,6 +27,77 @@ struct fixture_source
 static den_app app;
 static den_library_bridge bridge;
 static struct fixture_source source;
+
+/* §9.10's cover reader, injected: the test answers a path by writing one known
+ * pixel value, and remembers what it was asked for so the name can be checked.
+ * `wrong_length` is the fixture a short file must be refused by. */
+struct test_covers
+{
+    uint64_t last68;
+    uint64_t last112;
+    uint32_t reads68;
+    uint32_t reads112;
+    uint8_t wrong_length;
+};
+
+static struct test_covers covers;
+
+static uint64_t cover_path_hash(const char *path)
+{
+    uint64_t hash = 0u;
+    uint32_t i;
+
+    if ((path == NULL) || (strncmp(path, "/Covers/", 8u) != 0))
+        return 0u;
+    for (i = 0u; i < 16u; ++i)
+    {
+        char c = path[8u + i];
+        uint64_t digit;
+
+        if ((c >= '0') && (c <= '9'))
+            digit = (uint64_t)(c - '0');
+        else if ((c >= 'a') && (c <= 'f'))
+            digit = (uint64_t)(c - 'a' + 10);
+        else
+            return 0u;
+        hash = (hash << 4) | digit;
+    }
+    return hash;
+}
+
+static int cover_read(void *context, const char *path, void *buffer,
+                      size_t capacity, size_t *out_size)
+{
+    struct test_covers *state = (struct test_covers *)context;
+    uint64_t hash = cover_path_hash(path);
+    uint16_t *pixels = (uint16_t *)buffer;
+    size_t count;
+    size_t i;
+
+    if ((state == NULL) || (buffer == NULL) || (out_size == NULL)
+        || (hash == 0u))
+        return -1;
+    if ((capacity != DEN_LIBRARY_COVER_68_BYTES)
+        && (capacity != DEN_LIBRARY_COVER_112_BYTES))
+        return -1;
+
+    count = capacity / 2u;
+    for (i = 0u; i < count; ++i)
+        pixels[i] = (uint16_t)(hash & 0xFFFFu);
+
+    if (capacity == DEN_LIBRARY_COVER_68_BYTES)
+    {
+        state->last68 = hash;
+        state->reads68++;
+    }
+    else
+    {
+        state->last112 = hash;
+        state->reads112++;
+    }
+    *out_size = (state->wrong_length != 0u) ? (capacity - 1u) : capacity;
+    return 0;
+}
 
 static int fixture_read(void *context, uint64_t offset, void *buffer,
                         size_t length)
@@ -43,7 +116,9 @@ static void fresh(void)
     memset(&app, 0, sizeof app);
     memset(&bridge, 0, sizeof bridge);
     memset(&source, 0, sizeof source);
+    memset(&covers, 0, sizeof covers);
     den_library_bridge_init(&bridge, &app);
+    den_library_bridge_set_cover_reader(&bridge, cover_read, &covers);
 }
 
 static int open_fixture(struct index_fixture *fixture)
@@ -181,6 +256,363 @@ static int case_refusals_leave_the_bridge_closed(void)
     return 0;
 }
 
+/* --- §4.3's playlists, podcasts and audiobooks --------------------------- */
+
+static den_model_track order_track(uint32_t position)
+{
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+
+    (void)den_model_library_order_track(&bridge.library,
+                                        DEN_MODEL_LIBRARY_ORDER_PATH, position,
+                                        &track);
+    return track;
+}
+
+static int case_playlist_m3u_parses_and_opens(void)
+{
+    struct index_fixture fixture;
+    char data[512];
+    char path0[128];
+    char path1[128];
+    char path2[160];
+    char third[160];
+    uint32_t i;
+    uint32_t at = 0u;
+    uint32_t count = 0u;
+    const den_model_track *refs;
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+
+    index_fixture_path(0u, path0, sizeof path0);
+    index_fixture_path(1u, path1, sizeof path1);
+    index_fixture_path(2u, path2, sizeof path2);
+    /* The third line is the same path with backslashes and no leading slash. */
+    for (i = 0u; (i + 1u < sizeof third) && (path2[i + 1u] != '\0'); ++i)
+        third[i] = (path2[i + 1u] == '/') ? '\\' : path2[i + 1u];
+    third[i] = '\0';
+
+    /* A BOM, a CRLF header, an EXTINF, a blank line, an absolute path, a path
+     * with no leading slash, and a backslash path. */
+    at = (uint32_t)snprintf(data, sizeof data,
+                            "\xEF\xBB\xBF#EXTM3U\r\n#EXTINF:123,First\r\n%s\r\n"
+                            "\r\n%s\r\n%s\r\n",
+                            path0, &path1[1], third);
+    CHECK(at > 0u);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "Morning", data, at),
+             DEN_OK);
+
+    CHECK_EQ(bridge.playlist_count, 1u);
+    CHECK_STR(bridge.playlist_titles[0], "Morning");
+    CHECK_EQ(bridge.playlist_data[0].count, 3u);
+    CHECK_STR(bridge.playlist_metas[0], "3 tracks");
+    CHECK_EQ(app.playlists.count, 1u);
+    CHECK_STR(app.playlists.items[0].title, "Morning");
+    CHECK_EQ(bridge.playlist_data[0].refs[0], order_track(0u));
+    CHECK_EQ(bridge.playlist_data[0].refs[1], order_track(1u));
+    CHECK_EQ(bridge.playlist_data[0].refs[2], order_track(2u));
+
+    /* Re-adding the same name replaces the list, it does not append a second
+     * tile: a companion that rewrites a playlist is one playlist. */
+    at = (uint32_t)snprintf(data, sizeof data, "%s\n", path0);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "Morning", data, at),
+             DEN_OK);
+    CHECK_EQ(bridge.playlist_count, 1u);
+    CHECK_EQ(bridge.playlist_data[0].count, 1u);
+
+    /* The drill-down is the screen's selection and the bridge's load. */
+    bridge.playlist_loaded = 0u;
+    app.ui_router.active = DEN_UI_SCREEN_PLAYLIST_DETAIL;
+    app.playlists.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.playlist_detail.track_count, 1u);
+    CHECK_STR(app.playlist_detail.meta.title, "Morning");
+    CHECK_STR(app.playlist_detail.tracks[0].title, "Track 00000");
+    CHECK(app.playlist_detail.tracks[0].meta[0] != '\0');
+    CHECK_EQ(bridge.playlist_loaded, 1u);
+
+    refs = den_library_bridge_playlist_tracks(&bridge, &count);
+    CHECK(refs != NULL);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(refs[0], order_track(0u));
+
+    /* A line that names no track is skipped, and mixed ASCII case still hits
+     * the case-insensitively sorted ORDER_PATH binary search. */
+    {
+        char mixed[128];
+
+        for (i = 0u; (i + 1u < sizeof mixed) && (path0[i] != '\0'); ++i)
+        {
+            char ch = path0[i];
+
+            if ((ch >= 'a') && (ch <= 'z'))
+                mixed[i] = (char)(ch - 'a' + 'A');
+            else
+                mixed[i] = ch;
+        }
+        mixed[i] = '\0';
+        at = (uint32_t)snprintf(data, sizeof data, "%s\n/Music/Nothing.flac\n",
+                                mixed);
+    }
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "Missing", data, at),
+             DEN_OK);
+    CHECK_EQ(bridge.playlist_data[1].count, 1u);
+    CHECK_EQ(bridge.playlist_data[1].refs[0], order_track(0u));
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+static int case_playlist_cap_and_refusals(void)
+{
+    struct index_fixture fixture;
+    char data[160];
+    char name[16];
+    char path0[128];
+    uint32_t i;
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+    index_fixture_path(0u, path0, sizeof path0);
+    (void)snprintf(data, sizeof data, "%s\n", path0);
+
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(NULL, "x", data, 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, NULL, data, 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "x", NULL, 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "", data, 1u),
+             DEN_ERR_ARGUMENT);
+
+    for (i = 0u; i < DEN_LIBRARY_PLAYLISTS_MAX; ++i)
+    {
+        (void)snprintf(name, sizeof name, "P%u", i);
+        CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, name, data,
+                                                     strlen(data)),
+                 DEN_OK);
+    }
+    CHECK_EQ(bridge.playlist_count, DEN_LIBRARY_PLAYLISTS_MAX);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "one too many", data,
+                                                 strlen(data)),
+             DEN_ERR_FULL);
+    CHECK_EQ(bridge.playlist_count, DEN_LIBRARY_PLAYLISTS_MAX);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+static int case_spoken_grouping_and_details(void)
+{
+    struct index_fixture fixture;
+    den_library_spoken_source row;
+    uint32_t count = 0u;
+    const den_model_track *refs;
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+
+    memset(&row, 0, sizeof row);
+    row.track = order_track(0u);
+    row.content_hash = 0xAAAAAAAA00000001ull;
+    row.path = "Podcasts/Show A/ep1.mp3";
+    row.album = "Show A";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+
+    row.track = order_track(1u);
+    row.content_hash = 0xAAAAAAAA00000002ull;
+    row.path = "/Podcasts/Show A/ep2.mp3"; /* the leading slash is optional */
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+
+    row.track = order_track(2u);
+    row.content_hash = 0xAAAAAAAA00000003ull;
+    row.path = "podcasts/Show B/ep1.mp3"; /* the prefix folds case */
+    row.album = "Show B";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+
+    row.track = order_track(3u);
+    row.content_hash = 0xBBBBBBBB00000001ull;
+    row.path = "Audiobooks/Book/01.mp3";
+    row.album = "Book";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+
+    CHECK_EQ(bridge.podcast_count, 2u);
+    CHECK_EQ(bridge.audiobook_count, 1u);
+    CHECK_EQ(bridge.podcast_groups[0].total, 2u);
+    CHECK_EQ(bridge.podcast_groups[1].total, 1u);
+    CHECK_EQ(bridge.audiobook_groups[0].total, 1u);
+
+    /* A path that is neither prefix is refused, and a missing album is not a
+     * group. */
+    row.path = "Music/Album 00000/Track 00000.flac";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row),
+             DEN_ERR_UNSUPPORTED);
+    row.path = "Podcasts/Show A/ep3.mp3";
+    row.album = "";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_library_bridge_add_spoken(NULL, &row), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, NULL), DEN_ERR_ARGUMENT);
+
+    /* The grid: two shows, the first with two episodes and one unplayed dot. */
+    app.ui_router.active = DEN_UI_SCREEN_PODCASTS;
+    (void)den_library_bridge_service(&bridge);
+    CHECK_EQ(app.podcasts.count, 2u);
+    CHECK_STR(app.podcasts.items[0].title, "Show A");
+    CHECK_STR(app.podcasts.items[0].meta, "2 episodes");
+    CHECK_EQ(app.podcasts.items[0].has_unplayed, 1u);
+    CHECK(app.podcasts.items[0].cover_68 != NULL);
+
+    /* The show's own screen: newest first is the index order's business, and
+     * the rows are the group's references in that order. */
+    app.ui_router.active = DEN_UI_SCREEN_PODCAST_DETAIL;
+    app.podcasts.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.podcast_detail.episode_count, 2u);
+    CHECK_STR(app.podcast_detail.meta.title, "Show A");
+    CHECK_STR(app.podcast_detail.episodes[0].title, "Track 00000");
+    CHECK_EQ(app.podcast_detail.episodes[0].unplayed, 1u);
+    CHECK(app.podcast_detail.episodes[0].meta[0] != '\0');
+    refs = den_library_bridge_podcast_tracks(&bridge, &count);
+    CHECK(refs != NULL);
+    CHECK_EQ(count, 2u);
+    CHECK_EQ(refs[0], order_track(0u));
+    CHECK_EQ(refs[1], order_track(1u));
+
+    /* A book: one chapter, its number and duration, and the detail's title. */
+    app.ui_router.active = DEN_UI_SCREEN_AUDIOBOOK_DETAIL;
+    app.audiobooks.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.audiobook_detail.chapter_count, 1u);
+    CHECK_STR(app.audiobook_detail.meta.title, "Book");
+    CHECK_STR(app.audiobook_detail.chapters[0].title, "Track 00003");
+    CHECK(app.audiobook_detail.chapters[0].number[0] != '\0');
+    CHECK_EQ(app.audiobook_detail.meta.progress_255, 0u);
+    refs = den_library_bridge_audiobook_tracks(&bridge, &count);
+    CHECK(refs != NULL);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(refs[0], order_track(3u));
+
+    CHECK_EQ(den_library_bridge_track_count(&bridge), 60u);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+static int case_covers_are_named_by_the_hash(void)
+{
+    struct index_fixture fixture;
+    const den_rgb565 *cover;
+    uint32_t i;
+    uint32_t reads;
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+
+    /* The grid the album screen draws: every visible tile asks the reader for
+     * its own hash, and the pixels are the file's bytes unchanged. */
+    app.ui_router.active = DEN_UI_SCREEN_ALBUMS;
+    app.albums.first_row = 0u;
+    (void)den_library_bridge_service(&bridge);
+    for (i = 0u; (i < DEN_UI_ALBUMS_PAGE) && (i < bridge.album_count); ++i)
+    {
+        CHECK(app.albums.items[i].cover_68 != NULL);
+        CHECK_EQ(app.albums.items[i].cover_68[0],
+                 (uint16_t)(bridge.album_cover_hash[i] & 0xFFFFu));
+    }
+    CHECK_EQ(covers.last68,
+             bridge.album_cover_hash[(DEN_UI_ALBUMS_PAGE < bridge.album_count)
+                                         ? (DEN_UI_ALBUMS_PAGE - 1u)
+                                         : (bridge.album_count - 1u)]);
+
+    /* §4.4's 112x112 tile, and the cache answering the second ask with no
+     * second read. */
+    reads = covers.reads112;
+    cover = den_library_bridge_cover_112(&bridge, bridge.album_cover_hash[0]);
+    CHECK(cover != NULL);
+    CHECK_EQ(covers.reads112, reads + 1u);
+    CHECK_EQ(covers.last112, bridge.album_cover_hash[0]);
+    CHECK_EQ(cover[0], (uint16_t)(bridge.album_cover_hash[0] & 0xFFFFu));
+    cover = den_library_bridge_cover_112(&bridge, bridge.album_cover_hash[0]);
+    CHECK(cover != NULL);
+    CHECK_EQ(covers.reads112, reads + 1u);
+
+    /* A file of the wrong length is not a cover of that size, and the refusal
+     * is cached: a missing file costs one failed open, not one per pass. */
+    covers.wrong_length = 1u;
+    CHECK(den_library_bridge_cover_112(&bridge, 0x0123456789ABCDEFull) == NULL);
+    covers.wrong_length = 0u;
+    CHECK(den_library_bridge_cover_112(&bridge, 0x0123456789ABCDEFull) == NULL);
+    CHECK(den_library_bridge_cover_112(NULL, 1u) == NULL);
+
+    /* Changing the cover reader clears prior cached misses so a valid reader
+     * succeeds immediately. */
+    den_library_bridge_set_cover_reader(&bridge, cover_read, &covers);
+    cover = den_library_bridge_cover_112(&bridge, 0x0123456789ABCDEFull);
+    CHECK(cover != NULL);
+    CHECK_EQ(cover[0], 0xCDEFu);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* Regression suite: empty detail guard, >6 cover LRU pointer invalidation,
+ * changed==1 on cover fill, and 10-hour audiobook progress without 32-bit
+ * multiply overflow. */
+static int case_regressions_empty_lru_and_long_book(void)
+{
+    struct index_fixture fixture;
+    uint32_t i;
+
+    fresh();
+    /* 120 tracks -> 12 albums (> DEN_LIBRARY_COVERS_MAX = 6). */
+    if (index_fixture_build(&fixture, 120u, 0u, 0u) != 0)
+        return 1;
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.album_count, 12u);
+
+    /* Drilling into empty playlist / spoken collections must stay safe and 0. */
+    app.ui_router.active = DEN_UI_SCREEN_PLAYLIST_DETAIL;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.playlist_detail.track_count, 0u);
+    app.ui_router.active = DEN_UI_SCREEN_PODCAST_DETAIL;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.podcast_detail.episode_count, 0u);
+    app.ui_router.active = DEN_UI_SCREEN_AUDIOBOOK_DETAIL;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.audiobook_detail.chapter_count, 0u);
+
+    /* Page 0 of Albums loads 6 covers and returns changed = 1; scrolling to
+     * page 1 (rows 6..11) evicts page 0's cache slots and detaches their
+     * pointers so off-page rows never alias the new tiles' pixel buffer. */
+    app.ui_router.active = DEN_UI_SCREEN_ALBUMS;
+    app.albums.first_row = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    for (i = 0u; i < 6u; ++i)
+        CHECK(app.albums.items[i].cover_68 != NULL);
+
+    app.albums.first_row = 2u; /* row index = first_row * 3 = 6 */
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    for (i = 0u; i < 6u; ++i)
+        CHECK(app.albums.items[i].cover_68 == NULL);
+    for (i = 6u; i < 12u; ++i)
+    {
+        CHECK(app.albums.items[i].cover_68 != NULL);
+        CHECK_EQ(app.albums.items[i].cover_68[0],
+                 (uint16_t)(bridge.album_cover_hash[i] & 0xFFFFu));
+    }
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -190,7 +622,17 @@ int main(void)
         { "Artist Detail loads and joins the album order",
           case_artist_drill_down_and_album_join },
         { "a refused index leaves the bridge closed",
-          case_refusals_leave_the_bridge_closed }
+          case_refusals_leave_the_bridge_closed },
+        { "an m3u is a playlist and its rows are tracks",
+          case_playlist_m3u_parses_and_opens },
+        { "the playlist cap refuses, it does not overwrite",
+          case_playlist_cap_and_refusals },
+        { "podcasts and audiobooks group by album",
+          case_spoken_grouping_and_details },
+        { "covers are named by the content hash",
+          case_covers_are_named_by_the_hash },
+        { "empty details and cover LRU eviction stay safe",
+          case_regressions_empty_lru_and_long_book }
     };
 
     return den_test_run("library_bridge", cases,

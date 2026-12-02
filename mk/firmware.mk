@@ -72,7 +72,10 @@ FW_STORAGE_SRC := shared/hal/den_usb.c shared/hal/den_ata_6g.c \
                   shared/services/storage/den_disk.c \
                   shared/services/storage/den_msc.c \
                   shared/services/state/den_crc32c.c \
-                  shared/services/state/den_state_log.c
+                  shared/services/state/den_state_log.c \
+                  shared/services/state/den_records.c \
+                  shared/services/state/den_bootstate.c \
+                  shared/services/state/den_boot_info.c
 
 # The UI lane's modules, named here because this fragment must stand alone: the
 # root Makefile includes mk/*.mk in sorted order, so mk/ui.mk is read *after*
@@ -162,7 +165,12 @@ $(FW_ATLAS_GUARD):
 FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_prefs.c \
                 $(FW_TESTS)/test_usb_bridge.c \
                 $(FW_TESTS)/test_library_bridge.c \
-                $(FW_TESTS)/test_playback_bridge.c
+                $(FW_TESTS)/test_playback_bridge.c \
+                $(FW_TESTS)/test_audio_output.c \
+                $(FW_TESTS)/test_battery.c \
+                $(FW_TESTS)/test_settings.c \
+                $(FW_TESTS)/test_spoken.c \
+                $(FW_TESTS)/test_promote.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
 # The clock case runs in its own binary. It links den_timer.c and the timer's
@@ -183,7 +191,8 @@ FW_CORE_SRC    := shared/core/den_sched.c shared/core/den_startup.c \
                   shared/core/den_watchdog.c shared/core/den_time.c
 FW_HAL_SRC     := shared/hal/den_lcd.c shared/hal/den_i2c.c \
                   shared/hal/den_clock.c shared/hal/den_pmu.c \
-                  shared/hal/den_backlight.c
+                  shared/hal/den_backlight.c shared/hal/den_codec.c \
+                  shared/hal/den_i2s.c
 FW_BOARD_SRC   := shared/board/6g/den_board_6g.c
 FW_DISPLAY_SRC := shared/services/display/den_fb.c \
                   shared/services/display/den_pattern.c \
@@ -335,6 +344,7 @@ FW_IMAGE_DEVICE_SRC := \
     shared/hal/den_lcd.c shared/hal/den_i2c.c shared/hal/den_clock.c \
     shared/hal/den_pmu.c shared/hal/den_backlight.c shared/hal/den_timer.c \
     shared/hal/den_power.c shared/hal/den_hw_device.c \
+    shared/hal/den_codec.c shared/hal/den_i2s.c \
     shared/hal/den_wheel.c \
     shared/board/6g/den_board_6g.c \
     shared/services/display/den_fb.c \

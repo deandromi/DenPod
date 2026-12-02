@@ -28,8 +28,9 @@
  * screen shows the selected album", and it needs no second copy of a selection
  * in this module.
  *
- * No floating point, no divide, no allocation: the only arithmetic is a count
- * and a millisecond-to-"m:ss" conversion whose divisors are constants.
+ * No floating point, no divide helper, no allocation: the one runtime ratio (a
+ * spoken track's progress byte) is the shift/subtract loop in the .c, and every
+ * other divisor is a constant the compiler folds.
  */
 #ifndef DEN_LIBRARY_BRIDGE_H_INCLUDED
 #define DEN_LIBRARY_BRIDGE_H_INCLUDED
@@ -61,6 +62,30 @@
 #define DEN_LIBRARY_TRACKS_MAX 96u
 #define DEN_LIBRARY_RECENT_MAX 16u
 
+/* §4.3's three drill-downs that are not an album: a playlist is a file
+ * (§9.10's `.m3u`), a podcast is a show directory, and an audiobook is a book
+ * directory. The caps are chosen (§14.2): the index carries no count for any of
+ * them, and a bounded window is the honest cost of never allocating. */
+#define DEN_LIBRARY_PLAYLISTS_MAX 32u
+#define DEN_LIBRARY_PLAYLIST_TRACKS_MAX 96u
+#define DEN_LIBRARY_PLAYLIST_BYTES 16384u
+#define DEN_LIBRARY_PODCASTS_MAX 32u
+#define DEN_LIBRARY_PODCAST_EPISODES_MAX 64u
+#define DEN_LIBRARY_AUDIOBOOKS_MAX 32u
+#define DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX 64u
+
+/* §9.10's covers: six 68x68 tiles for the grids (3x2, §4.3) and one 112x112 for
+ * §4.4's Now Playing. The exact lengths are the companion's
+ * (DenPodCoverWriter.swift): 68 * 68 * 2 = 9,248 and 112 * 112 * 2 = 25,088,
+ * little-endian uint16_t RGB565, so the bytes are the panel's own. */
+#define DEN_LIBRARY_COVERS_MAX 6u
+#define DEN_LIBRARY_COVER_68_SIZE 68u
+#define DEN_LIBRARY_COVER_68_BYTES \
+    (DEN_LIBRARY_COVER_68_SIZE * DEN_LIBRARY_COVER_68_SIZE * 2u)
+#define DEN_LIBRARY_COVER_112_SIZE 112u
+#define DEN_LIBRARY_COVER_112_BYTES \
+    (DEN_LIBRARY_COVER_112_SIZE * DEN_LIBRARY_COVER_112_SIZE * 2u)
+
 /* Per-field text buffers. A name longer than its buffer is refused by the
  * library (its BUFFER refusal), and this bridge keeps an empty string: a
  * truncated path is a different track (§9.9's own words), so no string is
@@ -78,6 +103,49 @@
 /* den_hfs_read_fn's shape, which is also what a bound audio file answers. */
 typedef int (*den_library_read_fn)(void *context, uint64_t offset, void *buffer,
                                    size_t length);
+
+/* §9.10's cover reader, injectable so a host suite can answer without a volume.
+ * `path` is the one the bridge built ("/Covers/<16 hex>.rgb68"), `capacity` the
+ * slot's exact length, and `out_size` the bytes the file actually had. Returns
+ * 0 on success and negative on any refusal; the bridge also refuses a length
+ * that is not exactly the size the tile needs, because a short file is not a
+ * cover of that size (DenPodCoverWriter.swift writes the length, not a header). */
+typedef int (*den_library_cover_read_fn)(void *context, const char *path,
+                                         void *buffer, size_t capacity,
+                                         size_t *out_size);
+
+/* One playlist file, parsed: the track references it resolved, and the first
+ * track's hash for the tile's cover. */
+typedef struct den_library_playlist
+{
+    den_model_track refs[DEN_LIBRARY_PLAYLIST_TRACKS_MAX];
+    uint32_t count;
+    uint64_t cover_hash;
+} den_library_playlist;
+
+/* One show or one book: the run of tracks that share its album name. `total` is
+ * what the walk found, `count` what the arena holds. */
+typedef struct den_library_spoken_group
+{
+    den_model_track refs[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+    uint32_t count;
+    uint32_t total;
+    uint32_t unplayed;
+    uint64_t cover_hash;
+} den_library_spoken_group;
+
+/* One row for den_library_bridge_add_spoken: the shape both the index walk and
+ * a host suite produce. `album` is the show or book that groups the row, and
+ * `content_hash` is the cover's identity (§9.10). The bridge classifies the
+ * path and refuses one that is neither a podcast nor an audiobook, so the
+ * prefix rule is tested through the same door the index uses. */
+typedef struct den_library_spoken_source
+{
+    den_model_track track;
+    uint64_t content_hash;
+    const char *path;
+    const char *album;
+} den_library_spoken_source;
 
 typedef struct den_library_bridge
 {
@@ -108,6 +176,7 @@ typedef struct den_library_bridge
     struct den_model_library_entry artist_entries[DEN_LIBRARY_ARTISTS_MAX];
     den_model_track album_refs[DEN_LIBRARY_TRACKS_MAX];
     uint32_t artist_album_global[DEN_LIBRARY_TRACKS_MAX];
+    uint64_t album_cover_hash[DEN_LIBRARY_ALBUMS_MAX];
 
     /* The screens' tables. The strings are the buffers below; a row's
      * `const char *` points into this struct and lives as long as it does. */
@@ -134,6 +203,9 @@ typedef struct den_library_bridge
     char album_count_text[16];
     char artist_count_text[16];
     char recent_count_text[16];
+    char playlist_count_text[16];
+    char podcast_count_text[16];
+    char audiobook_count_text[16];
     char album_meta_title[DEN_LIBRARY_META_BYTES];
     char album_meta_artist[DEN_LIBRARY_META_BYTES];
     char album_meta_line1[DEN_LIBRARY_META_BYTES];
@@ -145,13 +217,92 @@ typedef struct den_library_bridge
     den_ui_album_meta album_meta;
     den_ui_artist_meta artist_meta;
 
+    /* --- §4.3's playlists, podcasts and audiobooks ----------------------- */
+    den_ui_playlist_item playlist_items[DEN_LIBRARY_PLAYLISTS_MAX];
+    den_library_playlist playlist_data[DEN_LIBRARY_PLAYLISTS_MAX];
+    char playlist_titles[DEN_LIBRARY_PLAYLISTS_MAX][DEN_LIBRARY_ALBUM_TITLE_BYTES];
+    char playlist_metas[DEN_LIBRARY_PLAYLISTS_MAX][DEN_LIBRARY_ARTIST_META_BYTES];
+
+    den_ui_playlist_meta playlist_meta;
+    den_ui_playlist_track playlist_tracks[DEN_LIBRARY_PLAYLIST_TRACKS_MAX];
+    char playlist_meta_title[DEN_LIBRARY_META_BYTES];
+    char playlist_meta_line1[DEN_LIBRARY_META_BYTES];
+    char playlist_meta_line2[DEN_LIBRARY_META_BYTES];
+    char playlist_track_numbers[DEN_LIBRARY_PLAYLIST_TRACKS_MAX]
+                               [DEN_LIBRARY_TRACK_NUMBER_BYTES];
+    char playlist_track_titles[DEN_LIBRARY_PLAYLIST_TRACKS_MAX]
+                              [DEN_LIBRARY_TRACK_TITLE_BYTES];
+    char playlist_track_metas[DEN_LIBRARY_PLAYLIST_TRACKS_MAX]
+                             [DEN_LIBRARY_ALBUM_TRACK_META_BYTES];
+
+    den_ui_podcast_item podcasts[DEN_LIBRARY_PODCASTS_MAX];
+    den_library_spoken_group podcast_groups[DEN_LIBRARY_PODCASTS_MAX];
+    char podcast_titles[DEN_LIBRARY_PODCASTS_MAX][DEN_LIBRARY_ALBUM_TITLE_BYTES];
+    char podcast_metas[DEN_LIBRARY_PODCASTS_MAX][DEN_LIBRARY_ARTIST_META_BYTES];
+    den_ui_podcast_meta podcast_meta;
+    den_ui_podcast_episode podcast_episodes[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+    char podcast_meta_title[DEN_LIBRARY_META_BYTES];
+    char podcast_meta_line1[DEN_LIBRARY_META_BYTES];
+    char podcast_meta_line2[DEN_LIBRARY_META_BYTES];
+    char podcast_episode_titles[DEN_LIBRARY_PODCAST_EPISODES_MAX]
+                               [DEN_LIBRARY_TRACK_TITLE_BYTES];
+    char podcast_episode_metas[DEN_LIBRARY_PODCAST_EPISODES_MAX]
+                              [DEN_LIBRARY_ALBUM_TRACK_META_BYTES];
+
+    den_ui_audiobook_item audiobooks[DEN_LIBRARY_AUDIOBOOKS_MAX];
+    den_library_spoken_group audiobook_groups[DEN_LIBRARY_AUDIOBOOKS_MAX];
+    char audiobook_titles[DEN_LIBRARY_AUDIOBOOKS_MAX][DEN_LIBRARY_ALBUM_TITLE_BYTES];
+    char audiobook_authors[DEN_LIBRARY_AUDIOBOOKS_MAX][DEN_LIBRARY_ARTIST_META_BYTES];
+    den_ui_audiobook_meta audiobook_meta;
+    den_ui_audiobook_chapter audiobook_chapters[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
+    char audiobook_meta_title[DEN_LIBRARY_META_BYTES];
+    char audiobook_meta_author[DEN_LIBRARY_META_BYTES];
+    char audiobook_meta_remaining[DEN_LIBRARY_META_BYTES];
+    char audiobook_chapter_numbers[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX]
+                                  [DEN_LIBRARY_TRACK_NUMBER_BYTES];
+    char audiobook_chapter_titles[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX]
+                                 [DEN_LIBRARY_TRACK_TITLE_BYTES];
+    char audiobook_chapter_metas[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX]
+                                [DEN_LIBRARY_ALBUM_TRACK_META_BYTES];
+
+    /* §9.10's covers: six 68x68 tiles and one 112x112, with the hash each slot
+     * holds and a counter for the least recently used. A slot whose hash
+     * matches but whose `valid` is 0 is a cached refusal, so a missing cover
+     * costs one failed open and not one per pass. */
+    den_rgb565 cover68[DEN_LIBRARY_COVERS_MAX]
+                      [DEN_LIBRARY_COVER_68_SIZE * DEN_LIBRARY_COVER_68_SIZE];
+    uint64_t cover68_hash[DEN_LIBRARY_COVERS_MAX];
+    uint8_t cover68_valid[DEN_LIBRARY_COVERS_MAX];
+    uint32_t cover68_age[DEN_LIBRARY_COVERS_MAX];
+    uint32_t cover_age_counter;
+    den_rgb565 cover112[DEN_LIBRARY_COVER_112_SIZE * DEN_LIBRARY_COVER_112_SIZE];
+    uint64_t cover112_hash;
+    uint8_t cover112_valid;
+    uint8_t cover112_used;
+    den_library_cover_read_fn cover_read;
+    void *cover_context;
+    struct den_hfs_file cover_file;
+
+    /* The playlist file's scratch: §9.10's m3u is read once into this and never
+     * grows (§12.10). */
+    char playlist_scratch[DEN_LIBRARY_PLAYLIST_BYTES];
+
     uint32_t album_count;
     uint32_t artist_count;
     uint32_t recent_count;
     uint32_t album_track_count;
+    uint32_t playlist_count;
+    uint32_t podcast_count;
+    uint32_t audiobook_count;
+    uint32_t playlist_track_count;
+    uint32_t podcast_episode_count;
+    uint32_t audiobook_chapter_count;
 
     uint32_t album_loaded_index;
     uint32_t artist_loaded_index;
+    uint32_t playlist_loaded_index;
+    uint32_t podcast_loaded_index;
+    uint32_t audiobook_loaded_index;
 
     /* The cache's storage, §12.13's 32 KiB and its tags. Aligned because a tag
      * is compared as a word. */
@@ -166,6 +317,9 @@ typedef struct den_library_bridge
     uint8_t has_filesystem;
     uint8_t album_loaded;
     uint8_t artist_loaded;
+    uint8_t playlist_loaded;
+    uint8_t podcast_loaded;
+    uint8_t audiobook_loaded;
     uint8_t last_screen; /* den_ui_screen of the previous service pass */
 } den_library_bridge;
 
@@ -217,5 +371,65 @@ int den_library_bridge_track_source(den_library_bridge *bridge,
                                     den_model_track track,
                                     den_library_read_fn *read, void **context,
                                     uint64_t *length);
+
+/* The track reference behind the loaded Playlist Detail, Podcast Detail or
+ * Audiobook Detail, in the screen's order. `count` is the number of rows; NULL
+ * before that screen is loaded. These are the playback bridge's queue sources,
+ * shaped exactly like den_library_bridge_album_tracks so the queue cannot
+ * disagree with the screen about which row is which. */
+const den_model_track *den_library_bridge_playlist_tracks(
+    const den_library_bridge *bridge, uint32_t *count);
+const den_model_track *den_library_bridge_podcast_tracks(
+    const den_library_bridge *bridge, uint32_t *count);
+const den_model_track *den_library_bridge_audiobook_tracks(
+    const den_library_bridge *bridge, uint32_t *count);
+
+/* The index's whole track count, for §4.7 row 7's second half. Zero when the
+ * bridge is not open. */
+uint32_t den_library_bridge_track_count(const den_library_bridge *bridge);
+
+/* §9.10's cover reader for a host suite (or a future in-memory volume). NULL
+ * restores the default: the mounted volume's `/Covers` directory. */
+void den_library_bridge_set_cover_reader(den_library_bridge *bridge,
+                                         den_library_cover_read_fn fn,
+                                         void *context);
+
+/* The 112x112 tile for one content hash, or NULL when no cover of that size
+ * exists. The pointer is the cache slot's and lives until another hash evicts
+ * it; the playback bridge copies nothing and points Now Playing at it. */
+const den_rgb565 *den_library_bridge_cover_112(den_library_bridge *bridge,
+                                               uint64_t content_hash);
+
+/* Parse one `.m3u`/`.m3u8` playlist and add it to the Playlists screen. The
+ * data is the caller's (a host suite injects the bytes; open_hfs reads the file
+ * into playlist_scratch first), so no filesystem is needed to test the parser.
+ *
+ * Lines are `\r\n` or `\n`; empty lines, `#` comments (`#EXTM3U`, `#EXTINF`)
+ * and a UTF-8 BOM are skipped; backslashes become `/`; a path resolves against
+ * the index's track paths with or without a leading `/`. A line that names no
+ * track in the index is skipped, because a playlist that will not resolve is a
+ * playlist with a missing file and not a refusal of the whole list. `name` is
+ * the title the tile shows (the file's name, extension stripped).
+ *
+ * Errors: DEN_ERR_ARGUMENT (a NULL bridge, name or data, or a zero name), and
+ * DEN_ERR_FULL when the screen already holds DEN_LIBRARY_PLAYLISTS_MAX lists
+ * (the list is kept, not replaced, because the index's order is the companion's
+ * and a silent replacement would hide a name collision). */
+den_err den_library_bridge_add_playlist_m3u(den_library_bridge *bridge,
+                                            const char *name, const char *data,
+                                            size_t length);
+
+/* One podcast episode or audiobook chapter, from the index walk or a suite. The
+ * path decides the kind: `Podcasts/…` and `Audiobooks/…`, with or without the
+ * leading `/`, case-insensitive in the prefix. The group is the album name, so
+ * one show's episodes or one book's chapters are one tile.
+ *
+ * Errors: DEN_ERR_ARGUMENT (a NULL source, an empty album, or a track of 0),
+ * DEN_ERR_UNSUPPORTED (a path that is neither prefix), DEN_ERR_FULL (the
+ * screen's group cap is reached). A group that already holds the episode cap
+ * keeps counting `total` and keeps its first rows, so a chapter beyond the cap
+ * is a screen with less to scroll, not a refused list. */
+den_err den_library_bridge_add_spoken(den_library_bridge *bridge,
+                                      const den_library_spoken_source *source);
 
 #endif /* DEN_LIBRARY_BRIDGE_H_INCLUDED */
