@@ -34,7 +34,7 @@ public struct ContentView: View {
         } detail: {
             detail
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(DenPodTheme.ground)
+                .background(DenPodTheme.canvas)
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
@@ -126,45 +126,61 @@ public struct ContentView: View {
     /// A mounted device is §7.6's connected state. A device the USB bus can see
     /// but macOS has not mounted is not the same thing, and the pill says so
     /// instead of disappearing.
-    private var deviceStatus: (name: String, color: Color, help: String)? {
+    private var deviceStatus: (name: String, color: Color, help: String, isService: Bool)? {
         if let device = store.monitor.connectedDevice {
+            if store.isServiceMode {
+                let lockText = store.serviceModeReadOnly ? "Read-Only" : "Write Unlocked"
+                return ("\(device.name) · Service (\(lockText))",
+                        store.serviceModeReadOnly ? DenPodTheme.roomError : DenPodTheme.roomSync,
+                        "DenPod Service Mode (\(lockText))",
+                        true)
+            }
             return (device.name,
                     DenPodTheme.roomSync,
-                    "Connected to \(device.name)")
+                    "Connected to \(device.name)",
+                    false)
         }
         if let attached = store.attachedButUnmounted {
+            if store.isServiceMode {
+                return ("\(attached.name) · Service Mode",
+                        DenPodTheme.roomError,
+                        "DenPod Service Mode attached over USB",
+                        true)
+            }
             return (attached.name,
                     DenPodTheme.muted,
                     "\(attached.name) is connected over USB, but its music "
-                        + "volume is not mounted")
+                        + "volume is not mounted",
+                    false)
         }
         return nil
     }
 
-    /// Three native toolbar items: the two actions the window offers, and the
-    /// connected-device pill.
-    ///
-    /// The pill is the one glass shape this file draws. It is `.glassEffect`
-    /// on a `Capsule`, inside a `GlassEffectContainer`, so it is the platform's
-    /// glass and not a blurred background.
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
             if let status = deviceStatus {
                 GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(status.color)
-                            .frame(width: 6, height: 6)
+                    Button {
+                        if status.isService {
+                            store.selectedSection = .updatesAndRepair
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(status.color)
+                                .frame(width: 7, height: 7)
 
-                        Text(status.name)
-                            .font(DenPodTheme.metaFont)
-                            .foregroundStyle(DenPodTheme.ink)
-                            .lineLimit(1)
+                            Text(status.name)
+                                .font(DenPodTheme.metaFont)
+                                .foregroundStyle(DenPodTheme.ink)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassEffect(.regular.interactive(), in: Capsule())
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .glassEffect(.regular, in: Capsule())
+                    .buttonStyle(.plain)
                 }
                 .help(status.help)
                 .accessibilityElement(children: .combine)

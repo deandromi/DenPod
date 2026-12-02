@@ -71,19 +71,28 @@ public enum DenPodAccent: String, CaseIterable, Identifiable, Sendable {
 /// §5.6's roles, §5.2's families and §5.4's marks, in one table.
 public enum DenPodTheme {
 
-    // MARK: - §5.6: colour roles
+    // MARK: - macOS 26 adaptive colour roles
 
-    /// The panel's last step: pure white, not a warm near-white.
-    public static let ground = Color(hex: 0xFFFFFF)
+    /// Adaptive window ground that follows Light and Dark appearances.
+    public static let ground = Color(nsColor: .windowBackgroundColor)
 
-    /// 18.7:1 against the ground.
-    public static let ink = Color(hex: 0x14120E)
+    /// Primary canvas backdrop for detail panes.
+    public static let canvas = Color(nsColor: .windowBackgroundColor)
 
-    /// 5.7:1 — meta text only, never a name.
-    public static let muted = Color(hex: 0x6E6559)
+    /// Elevated control surface for grouped settings and cards.
+    public static let surface = Color(nsColor: .controlBackgroundColor)
 
-    /// Visible, never a line you notice.
-    public static let hairline = Color(hex: 0xDAD2C2)
+    /// Primary label colour.
+    public static let ink = Color.primary
+
+    /// Secondary metadata label colour.
+    public static let muted = Color.secondary
+
+    /// Subtle structural divider.
+    public static let hairline = Color(nsColor: .separatorColor)
+
+    /// Crisp white doorway and vinyl label cutout behind room tints.
+    public static let roomCutout = Color.white
 
     /// §5.3's empty room.
     public static let roomEmpty = Color(hex: 0xC63A2E)

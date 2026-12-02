@@ -401,16 +401,16 @@ private struct RoomLineLayer: View {
         // built in wall-local coordinates; `geometry.rect` would apply the
         // screen scale and then the wall shear a second time.
         let frame = Path(CGRect(x: 33, y: 18, width: 6, height: 8)).applying(wall)
-        context.fill(frame, with: .color(DenPodTheme.ground.opacity(0.06)))
+        context.fill(frame, with: .color(DenPodTheme.roomCutout.opacity(0.06)))
         context.stroke(frame,
-                       with: .color(DenPodTheme.ground.opacity(0.55)),
+                       with: .color(DenPodTheme.roomCutout.opacity(0.55)),
                        lineWidth: 0.7)
 
         var ledge = Path()
         ledge.move(to: CGPoint(x: 31, y: 28))
         ledge.addLine(to: CGPoint(x: 41, y: 28))
         context.stroke(ledge.applying(wall),
-                       with: .color(DenPodTheme.ground.opacity(0.30)),
+                       with: .color(DenPodTheme.roomCutout.opacity(0.30)),
                        lineWidth: 0.6)
     }
 
@@ -561,7 +561,7 @@ private struct RoomStateLayer: View {
     private var tint: Color {
         switch state {
         case .idle:
-            return DenPodTheme.ground
+            return DenPodTheme.roomCutout
         case .connected:
             return accent.color
         case .empty:
@@ -599,7 +599,7 @@ private struct RoomStateLayer: View {
                              geometry: RoomGeometry,
                              pulse: Double) {
         let doorway = geometry.doorway
-        context.fill(doorway, with: .color(DenPodTheme.ground))
+        context.fill(doorway, with: .color(DenPodTheme.roomCutout))
         context.fill(doorway,
                      with: .color(tint.opacity(tintOpacity(pulse: pulse))))
         context.stroke(doorway,
@@ -611,7 +611,7 @@ private struct RoomStateLayer: View {
                                  geometry: RoomGeometry,
                                  pulse: Double) {
         let label = Path(ellipseIn: geometry.rect(51, 76, 6, 3))
-        context.fill(label, with: .color(DenPodTheme.ground))
+        context.fill(label, with: .color(DenPodTheme.roomCutout))
         context.fill(label,
                      with: .color(labelTint.opacity(tintOpacity(pulse: pulse))))
         context.stroke(label,

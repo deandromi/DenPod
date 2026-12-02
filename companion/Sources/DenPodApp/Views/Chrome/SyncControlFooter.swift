@@ -1,11 +1,4 @@
-// DenPod companion — §7.6 & §8.10's bottom-left corner: the room and the sync control.
-//
-// Liquid Glass owns the chrome (§7.2), so this footer sits inside a native
-// `GlassEffectContainer` with `.glassEffect(.regular.interactive(), in: ...)`.
-// Above the control sit the two calm interruptions §7.7 and §7.8 allow: an
-// available update banner and an interrupted-sync resume banner. Below them
-// sit the room (§8.10), the single pending count across all kinds (§7.6), and
-// the one-press Sync button with its `#3E8E4E` fill progress.
+// DenPod companion — macOS 26 Liquid Glass footer with room state and sync controls.
 
 import SwiftUI
 import DenPodCompanion
@@ -20,6 +13,10 @@ public struct SyncControlFooter: View {
     public var body: some View {
         GlassEffectContainer(spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
+                if store.isServiceMode {
+                    serviceModeBanner
+                }
+
                 if store.availableUpdate != nil {
                     updateBanner
                 }
@@ -34,6 +31,42 @@ public struct SyncControlFooter: View {
     }
 
     // MARK: - Banners above the sync control
+
+    private var serviceModeBanner: some View {
+        Button {
+            store.selectedSection = .updatesAndRepair
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: store.serviceModeReadOnly
+                      ? "lock.shield.fill"
+                      : "lock.open.fill")
+                    .foregroundStyle(store.serviceModeReadOnly
+                                     ? DenPodTheme.roomError
+                                     : DenPodTheme.roomSync)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.serviceModeReadOnly
+                         ? "Service Mode · Read-Only"
+                         : "Service Mode · Write Unlocked")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                    if let code = store.serviceRefusalCode {
+                        Text(String(format: "Status code 0x%04X", code))
+                            .font(.caption2)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(DenPodTheme.muted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 12))
+    }
 
     private var updateBanner: some View {
         Button {
@@ -124,9 +157,9 @@ public struct SyncControlFooter: View {
                     Text(store.isSyncing ? "Syncing…" : "Sync")
                         .font(DenPodTheme.infoFont)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 4)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .tint(store.isSyncing ? DenPodTheme.roomSync : store.accent.color)
                 .disabled(!canStartSync)
 
@@ -137,7 +170,7 @@ public struct SyncControlFooter: View {
                         Image(systemName: "exclamationmark.triangle")
                             .foregroundStyle(DenPodTheme.roomEmpty)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
                     .help("View failed transfers")
                     .popover(isPresented: $showingFailures) {
                         failuresPopover
@@ -186,7 +219,8 @@ public struct SyncControlFooter: View {
         store.monitor.connectedDevice != nil
             && !store.isSyncing
             && store.overflowBytes == nil
-            && store.pendingCount > 0
+            && !(store.isServiceMode && store.serviceModeReadOnly)
+            && (store.pendingCount > 0 || store.settingsAndPlaylistsDirty)
     }
 
     private var deviceTitle: String {
@@ -196,6 +230,9 @@ public struct SyncControlFooter: View {
     }
 
     private var statusSubtitle: String {
+        if store.isServiceMode && store.serviceModeReadOnly {
+            return "Service Mode · Read-only"
+        }
         if store.monitor.connectedDevice == nil {
             if store.attachedButUnmounted != nil {
                 return "Connected — music volume not mounted"
@@ -209,10 +246,13 @@ public struct SyncControlFooter: View {
             let pct = Int((store.syncProgress * 100).rounded())
             return "Syncing · \(pct)%"
         }
-        if store.pendingCount == 0 {
-            return "Up to date"
+        if store.pendingCount > 0 {
+            return "\(store.pendingCount) pending"
         }
-        return "\(store.pendingCount) pending"
+        if store.settingsAndPlaylistsDirty {
+            return "Settings or playlists updated"
+        }
+        return "Up to date"
     }
 
     private var statusColor: Color {
@@ -221,6 +261,9 @@ public struct SyncControlFooter: View {
         }
         if store.isSyncing {
             return DenPodTheme.roomSync
+        }
+        if store.isServiceMode && store.serviceModeReadOnly {
+            return DenPodTheme.roomError
         }
         return DenPodTheme.muted
     }

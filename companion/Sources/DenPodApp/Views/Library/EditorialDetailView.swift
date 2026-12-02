@@ -113,7 +113,7 @@ public struct EditorialDetailView: View {
                 editorial
             }
         }
-        .background(DenPodTheme.ground)
+        .background(DenPodTheme.canvas)
         .task(id: selection) {
             await load()
         }
@@ -344,11 +344,10 @@ public struct EditorialDetailView: View {
             Button {
                 fetchEditorialNotes()
             } label: {
-                Text(editorialState == .fetching ? "Fetching…" : "Fetch Editorial Notes")
+                Text(editorialState == .fetching ? "Fetching…" : "Look Up Metadata")
                     .font(DenPodTheme.infoFont)
-                    .foregroundStyle(DenPodTheme.ink)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
             .disabled(editorialState == .fetching)
         }
         .padding(.horizontal, 32)
@@ -387,8 +386,8 @@ public struct EditorialDetailView: View {
                 }
             }
 
-        case .unavailable:
-            Text("No editorial notes were found for this release.")
+        case .unavailable(let reason):
+            Text(reason)
                 .font(DenPodTheme.bodySerifFont)
                 .foregroundStyle(DenPodTheme.muted)
         }
@@ -414,20 +413,44 @@ public struct EditorialDetailView: View {
 
         let requested = selection
         let provider = notesProvider
+        let lookupEnabled = store.metadataLookupEnabled
+        let artistQuery = displayArtist ?? ""
+        let titleQuery = displayTitle
 
         Task {
-            let text: String?
             if let provider {
-                text = await provider(requested)
-            } else {
-                text = nil
+                let text = await provider(requested)
+                guard requested == selection else { return }
+                let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                editorialState = trimmed.isEmpty
+                    ? .unavailable("No editorial notes were found for this release.")
+                    : .loaded(trimmed)
+                return
             }
 
-            // The person may have moved to another object while the lookup ran.
-            guard requested == selection else { return }
+            guard lookupEnabled else {
+                guard requested == selection else { return }
+                editorialState = .unavailable("Online metadata lookup is turned off in Settings.")
+                return
+            }
 
-            let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            editorialState = trimmed.isEmpty ? .unavailable : .loaded(trimmed)
+            let client = MetadataLookupClient(isEnabled: true)
+            do {
+                let summary = try await client.fetchWikipediaSummary(title: titleQuery)
+                guard requested == selection else { return }
+                editorialState = .loaded(summary.extract)
+            } catch {
+                if !artistQuery.isEmpty,
+                   let releases = try? await client.searchRelease(artist: artistQuery, album: titleQuery),
+                   let first = releases.first {
+                    guard requested == selection else { return }
+                    let datePart = first.date.map { " (\($0))" } ?? ""
+                    editorialState = .loaded("MusicBrainz release: \(first.title)\(datePart) by \(first.artist).")
+                } else {
+                    guard requested == selection else { return }
+                    editorialState = .unavailable("No online notes were found for this item.")
+                }
+            }
         }
     }
 
@@ -446,15 +469,15 @@ public struct EditorialDetailView: View {
 // MARK: - Editorial state
 
 private enum EditorialState: Equatable {
-    /// §5.7's space, empty and waiting.
+    /// Empty and waiting.
     case reserved
 
-    /// A person pressed the button; the lookup is running.
+    /// Lookup in progress.
     case fetching
 
-    /// Text about the music, never a recommendation.
+    /// Text about the music.
     case loaded(String)
 
-    /// The lookup ran and found nothing. The space stays empty.
-    case unavailable
+    /// Unavailable or turned off.
+    case unavailable(String)
 }

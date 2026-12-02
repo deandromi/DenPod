@@ -534,6 +534,9 @@ public struct LibraryBrowserView: View {
     @State private var isInspectorPresented = false
     @State private var isImporterPresented = false
     @State private var importError: String?
+    @State private var newPlaylistName = ""
+    @State private var feedURLInput = ""
+    @State private var isFetchingFeed = false
 
     public init(section: SidebarSection) {
         self.section = section
@@ -551,16 +554,24 @@ public struct LibraryBrowserView: View {
                     .padding(.top, 8)
             }
 
-            if sectionTracks.isEmpty {
-                emptyState
-            } else if isLoadingFacts {
-                loadingState
+            if section == .playlists {
+                playlistsWorkspace
             } else {
-                list
+                if section == .podcasts {
+                    podcastsBar
+                }
+
+                if sectionTracks.isEmpty && (section != .podcasts || store.podcastFeeds.isEmpty) {
+                    emptyState
+                } else if isLoadingFacts {
+                    loadingState
+                } else if !sectionTracks.isEmpty {
+                    list
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(DenPodTheme.ground)
+        .background(DenPodTheme.canvas)
         .task(id: sectionTracks) {
             await loadFacts()
         }
@@ -625,9 +636,8 @@ public struct LibraryBrowserView: View {
         } label: {
             Label("Add Audio Files…", systemImage: "plus")
                 .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.ink)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.glass)
         .help("Add audio files to the library")
     }
 
@@ -638,9 +648,14 @@ public struct LibraryBrowserView: View {
         case .albums: return denPodCountText(rows.count, singular: "album")
         case .artists: return denPodCountText(rows.count, singular: "artist")
         case .tracks: return denPodCountText(sectionTracks.count, singular: "track")
-        case .podcasts: return denPodCountText(rows.count, singular: "podcast")
+        case .podcasts:
+            let feedCount = store.podcastFeeds.count
+            if feedCount > 0 {
+                return "\(denPodCountText(feedCount, singular: "feed")) · \(denPodCountText(rows.count, singular: "episode"))"
+            }
+            return denPodCountText(rows.count, singular: "podcast")
         case .audiobooks: return denPodCountText(rows.count, singular: "audiobook")
-        case .playlists: return denPodCountText(0, singular: "playlist")
+        case .playlists: return denPodCountText(store.playlists.count, singular: "playlist")
         case .games: return denPodCountText(sectionTracks.count, singular: "game")
         case .settings, .updatesAndRepair: return ""
         }
@@ -668,16 +683,160 @@ public struct LibraryBrowserView: View {
                 Button {
                     isImporterPresented = true
                 } label: {
-                    Text("Add Audio Files…")
+                    Label("Add Audio Files…", systemImage: "plus")
                         .font(DenPodTheme.infoFont)
-                        .foregroundStyle(DenPodTheme.ink)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glassProminent)
+                .tint(store.accent.color)
                 .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
+    }
+
+    // MARK: Playlists & Podcasts
+
+    private var playlistsWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 10) {
+                    TextField("New playlist name", text: $newPlaylistName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 280)
+
+                    Button("Create Playlist") {
+                        let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty else { return }
+                        store.addPlaylist(name: name)
+                        newPlaylistName = ""
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(store.accent.color)
+                    .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if store.playlists.isEmpty {
+                    Text("No playlists yet. Create one above to sync /Playlists/*.m3u on the DenPod.")
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .padding(.top, 12)
+                } else {
+                    let availablePaths = Array(
+                        Set(store.stagedTracks.map(\.path) + store.deviceSnapshot.entries.map(\.path))
+                    ).sorted()
+
+                    ForEach(store.playlists) { playlist in
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(playlist.name)
+                                        .font(DenPodTheme.headingFont)
+                                        .foregroundStyle(DenPodTheme.ink)
+                                    Text(denPodCountText(playlist.trackPaths.count, singular: "track"))
+                                        .font(DenPodTheme.metaFont)
+                                        .foregroundStyle(DenPodTheme.muted)
+                                }
+
+                                Spacer()
+
+                                if !availablePaths.isEmpty {
+                                    Menu("Add Track") {
+                                        ForEach(availablePaths, id: \.self) { path in
+                                            Button(path) {
+                                                store.addTrack(path, toPlaylist: playlist.name)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.glass)
+                                }
+
+                                Button("Delete", role: .destructive) {
+                                    store.deletePlaylist(id: playlist.id)
+                                }
+                                .buttonStyle(.glass)
+                            }
+
+                            if playlist.trackPaths.isEmpty {
+                                Text("Empty playlist")
+                                    .font(DenPodTheme.metaFont)
+                                    .foregroundStyle(DenPodTheme.muted)
+                            } else {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(playlist.trackPaths, id: \.self) { path in
+                                        Text(path)
+                                            .font(DenPodTheme.metaFont)
+                                            .foregroundStyle(DenPodTheme.ink)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+                        }
+                    }
+                }
+            }
+            .padding(28)
+        }
+    }
+
+    private var podcastsBar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                TextField("Podcast RSS feed URL (https://…)", text: $feedURLInput)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 360)
+
+                Button(isFetchingFeed ? "Fetching…" : "Add Feed") {
+                    let raw = feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let url = URL(string: raw), !isFetchingFeed else {
+                        importError = "Enter a valid podcast RSS URL."
+                        return
+                    }
+                    importError = nil
+                    isFetchingFeed = true
+                    Task { @MainActor in
+                        defer { isFetchingFeed = false }
+                        do {
+                            let feed = try await PodcastFeedClient().fetchFeed(url: url)
+                            if !store.podcastFeeds.contains(where: { $0.feedURL == feed.feedURL }) {
+                                store.podcastFeeds.append(feed)
+                            }
+                            feedURLInput = ""
+                        } catch {
+                            importError = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.glass)
+                .disabled(feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isFetchingFeed)
+            }
+
+            if !store.podcastFeeds.isEmpty {
+                ForEach(store.podcastFeeds) { feed in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(feed.title)
+                            .font(DenPodTheme.nameFont)
+                            .foregroundStyle(DenPodTheme.ink)
+                        Text(denPodCountText(feed.episodes.count, singular: "episode"))
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 14)
     }
 
     private var loadingState: some View {
@@ -1033,7 +1192,7 @@ public struct LibraryBrowserView: View {
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(DenPodTheme.ground)
+                .background(DenPodTheme.canvas)
         }
     }
 

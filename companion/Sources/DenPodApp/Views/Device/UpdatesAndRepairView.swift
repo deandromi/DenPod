@@ -85,7 +85,7 @@ public struct UpdatesAndRepairView: View {
             .padding(.vertical, 32)
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(DenPodTheme.ground)
+        .background(DenPodTheme.canvas)
         .task(id: store.monitor.connectedDevice?.id ?? store.monitor.attachedDevice?.name) {
             await readDevice()
         }
@@ -258,7 +258,7 @@ public struct UpdatesAndRepairView: View {
                 .foregroundStyle(DenPodTheme.ink)
             switch refusal {
             case let .wrongBoard(manifest, device):
-                Text("The release is for board \(boardText(manifest)); the connected device reports \(boardText(device)). The check refused it before any flow was offered (§10.3 step 3).")
+                Text("The release is for board \(boardText(manifest)); the connected device reports \(boardText(device)). The safety check rejected the mismatch.")
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -388,8 +388,8 @@ public struct UpdatesAndRepairView: View {
             }
 
             Text(flow == .both
-                 ? "After the flash the device starts by itself. Keep the cable connected; the firmware install is the next step of this flow."
-                 : "The flow stops after the flash. No restart and no firmware change, as §7.8 requires.")
+                 ? "After the flash the device starts by itself. Keep the cable connected for the firmware install step."
+                 : "This flow stops after the bootloader flash. No automatic restart or firmware write occurs.")
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -729,18 +729,20 @@ public struct UpdatesAndRepairView: View {
         updateResult = "Firmware only. The install runs through the connected path; the app sends the restart when the write completes."
     }
 
-    // MARK: - repair (§8.7)
+    // MARK: - repair
 
     private var repairSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Repair")
+            Text("Repair & Service Mode")
                 .font(DenPodTheme.headingFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            Text("Five steps, in this order and no other. The repair is refused until a raw image of the whole disk has been written and read back identically; that image is the way back if the repair goes wrong.")
+            Text("Five ordered steps protect the volume: claim the disk, capture and hash a full raw backup, unlock write access on the iPod, run the repair, and relock.")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
+
+            serviceModeCard
 
             if let code = repairTarget?.failureCode
                 ?? store.monitor.connectedDevice?.failureCode {
@@ -766,6 +768,98 @@ public struct UpdatesAndRepairView: View {
         .denPodBlockHairline()
     }
 
+    private var serviceModeCard: some View {
+        let step1Done = store.isServiceMode || repairTarget != nil
+        let step2Done = rawImage != nil
+        let step3Done = store.isServiceMode && !store.serviceModeReadOnly
+        let step4Done = repairOutcome != nil
+        let step5Done = repairOutcome != nil && (!store.isServiceMode || store.serviceModeReadOnly)
+
+        let steps: [(String, Bool)] = [
+            ("1. Service Mode", step1Done),
+            ("2. Verify Backup", step2Done),
+            ("3. Unlock iPod", step3Done),
+            ("4. Write & Verify", step4Done),
+            ("5. Relock", step5Done)
+        ]
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: store.isServiceMode
+                      ? (store.serviceModeReadOnly ? "lock.shield.fill" : "lock.open.fill")
+                      : "shield")
+                    .foregroundStyle(store.isServiceMode
+                                     ? (store.serviceModeReadOnly ? DenPodTheme.roomError : DenPodTheme.roomSync)
+                                     : DenPodTheme.muted)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(serviceModeHeading)
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                    if let code = store.serviceRefusalCode {
+                        Text(String(format: "Device refusal code: 0x%04X", code))
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                }
+
+                Spacer()
+
+                if store.isServiceMode {
+                    if store.serviceModeReadOnly {
+                        Button("Request Write Unlock") {
+                            Task { @MainActor in
+                                await store.requestServiceWriteUnlock()
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(store.accent.color)
+                    } else {
+                        Button("Relock Read-Only") {
+                            Task { @MainActor in
+                                await store.relockServiceMode()
+                            }
+                        }
+                        .buttonStyle(.glass)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                ForEach(Array(steps.enumerated()), id: \.offset) { _, item in
+                    HStack(spacing: 5) {
+                        Image(systemName: item.1 ? "checkmark.circle.fill" : "circle")
+                            .font(.caption)
+                            .foregroundStyle(item.1 ? store.accent.color : DenPodTheme.muted)
+                        Text(item.0)
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(item.1 ? DenPodTheme.ink : DenPodTheme.muted)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(16)
+        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+        }
+    }
+
+    private var serviceModeHeading: String {
+        guard store.isServiceMode else {
+            return "Service Mode not active"
+        }
+        if store.serviceModeReadOnly {
+            return store.serviceModeAwaitingConfirm
+                ? "Read-Only — Hold Centre on the DenPod to confirm Write Unlock"
+                : "DenPod Service Mode (Read-Only Protection Active)"
+        }
+        return "DenPod Service Mode (Write Access Unlocked)"
+    }
+
     private func failureRecord(_ code: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Failure record")
@@ -775,7 +869,7 @@ public struct UpdatesAndRepairView: View {
                 .font(.system(size: 15, weight: .regular, design: .monospaced))
                 .foregroundStyle(DenPodTheme.ink)
                 .textSelection(.enabled)
-            Text("Read from the device's own record (§8.5), not retyped from the screen.")
+            Text("Read directly from the device's saved status record.")
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
         }
@@ -837,6 +931,8 @@ public struct UpdatesAndRepairView: View {
                         Button("Run repairVolume (\(slice))") {
                             Task { await runRepair(slice: slice) }
                         }
+                        .buttonStyle(.glassProminent)
+                        .tint(store.accent.color)
                         .disabled(!claimedDisk || rawImage == nil
                                   || isWorking || isReadingDevice)
                     } else {
@@ -846,7 +942,7 @@ public struct UpdatesAndRepairView: View {
                     }
 
                     if rawImage == nil {
-                        Text("Repair is refused until a verified raw image exists (§8.7, step 2).")
+                        Text("Repair stays locked until a verified raw backup image exists.")
                             .font(DenPodTheme.metaFont)
                             .foregroundStyle(DenPodTheme.ink)
                     }
@@ -1369,7 +1465,7 @@ private struct PrepareNewDeviceSheet: View {
             .padding(32)
             .frame(maxWidth: 640, alignment: .leading)
         }
-        .background(DenPodTheme.ground)
+        .background(DenPodTheme.canvas)
     }
 
     private var header: some View {
@@ -2040,7 +2136,7 @@ private struct FirmwareDiskPickerSheet: View {
         }
         .padding(28)
         .frame(width: 560, alignment: .leading)
-        .background(DenPodTheme.ground)
+        .background(DenPodTheme.canvas)
         .task { await scan() }
     }
 

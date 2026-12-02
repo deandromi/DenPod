@@ -333,4 +333,24 @@ final class CompanionAppTests: XCTestCase {
         await store.relockServiceMode()
         XCTAssertTrue(store.serviceModeReadOnly)
     }
+
+    func testAdaptiveThemeTokensAndLiquidGlassViewsInstantiate() {
+        XCTAssertEqual(DenPodAccent.allCases.count, 5)
+        _ = DenPodTheme.ground
+        _ = DenPodTheme.canvas
+        _ = DenPodTheme.surface
+        _ = DenPodTheme.ink
+        _ = DenPodTheme.muted
+        _ = DenPodTheme.hairline
+        XCTAssertEqual(DenPodTheme.roomCutout, .white)
+
+        let store = CompanionStore()
+        _ = ContentView().environment(store)
+        _ = SyncControlFooter().environment(store)
+        _ = DeviceSettingsView().environment(store)
+        _ = UpdatesAndRepairView().environment(store)
+        for section in SidebarSection.allCases {
+            _ = LibraryBrowserView(section: section).environment(store)
+        }
+    }
 }

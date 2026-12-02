@@ -1,27 +1,5 @@
-// DenPod companion — §4.7's settings, §5.6's five accents, and §7's boundaries.
-//
-// §7.10 says the device cannot change anything without the app, and §4.7 says
-// which seven settings exist. This file is the window where they are edited. It
-// is deliberately one column and no cards: §5's museum rules own the content, and
-// §7.2's Liquid Glass owns the chrome around it. Nothing here imitates glass or
-// draws a panel; a setting is a name, a sentence and a control on white.
-//
-// Three things are not settings and are written down anyway:
-//
-//   * **The accent is a set of five** (§5.6). The owner asked that every accent
-//     already drawn stay available, so all five swatches are visible with their
-//     exact hex values; the selected one is marked with a 3 px ink bar, not a
-//     filled block.
-//   * **Scrobbling lives here and nowhere else** (§4.7, §7.4). It is off until a
-//     person turns it on, it sends listening history and nothing else, and the
-//     device never runs it.
-//   * **The refusals are part of the screen** (§7.4). No account, no telemetry,
-//     no store, no second library, no drag-and-drop bypass. A settings page that
-//     quietly omits them would make the app look like every other one.
-//
-// The type ladder is the macOS one, not the device's (§7.2): Playfair for names
-// and headings, the system sans for information. No light weights and no
-// uppercase letter-spaced micro-labels.
+// DenPod companion — macOS 26 adaptive settings view with 5 accents, custom 5-band EQ,
+// playback, display/sync controls, and opt-in online services.
 
 import Foundation
 import SwiftUI
@@ -36,36 +14,191 @@ public struct DeviceSettingsView: View {
         @Bindable var store = store
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 20) {
                 header
-                appearanceSection(accent: $store.accent,
-                                  density: $store.density)
-                playbackSection(showFormat: $store.showFormatAndBitrate,
-                                equalizer: $store.equalizerPreset,
-                                smartShuffling: $store.smartShuffling,
-                                backlight: $store.backlightTimeoutSeconds,
-                                volumeLimit: $store.volumeLimitEnabled)
-                syncSection(convertAll: $store.convertAllToAAC320,
-                            scrobbling: $store.scrobblingEnabled)
-                boundariesSection
-                aboutSection
-                footer
+
+                settingsGroup("Appearance") {
+                    settingRow("Accent colour",
+                               detail: "Applies across the companion window and synced to the DenPod display.") {
+                        accentPicker(selection: accentBinding(for: store))
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Mac library density",
+                               detail: "Compact lists rows only; Standard adds artwork; Covers displays an artwork grid.") {
+                        Picker("Mac library density", selection: $store.density) {
+                            Text("Compact").tag(LibraryDensity.compact)
+                            Text("Standard").tag(LibraryDensity.standard)
+                            Text("Covers").tag(LibraryDensity.covers)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 260)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Device album view",
+                               detail: "Choose whether Albums open as a cover grid or list rows on the iPod.") {
+                        Picker("Device album view", selection: albumViewBinding(for: store)) {
+                            Text("Covers").tag(false)
+                            Text("List").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 180)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Format & bitrate badge",
+                               detail: "Displays codec and bitrate details on the Now Playing screen.") {
+                        toggle("Format & bitrate", isOn: showFormatBinding(for: store))
+                    }
+                }
+
+                settingsGroup("Playback & Equalizer") {
+                    settingRow("Shuffle",
+                               detail: "Shuffles playback order within the current collection.") {
+                        toggle("Shuffle", isOn: shuffleBinding(for: store))
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Repeat",
+                               detail: "Cycles between Off, Repeat All, and Repeat One track.") {
+                        Picker("Repeat", selection: repeatBinding(for: store)) {
+                            ForEach(DeviceSettings.RepeatMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("ReplayGain",
+                               detail: "Normalizes playback loudness using embedded track or album gain tags.") {
+                        Picker("ReplayGain", selection: replayGainBinding(for: store)) {
+                            ForEach(DeviceSettings.ReplayGainMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Volume limit",
+                               detail: "Caps maximum headphone output level.") {
+                        toggle("Volume limit", isOn: volumeLimitBinding(for: store))
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Equalizer preset",
+                               detail: "Select a built-in tone curve or enable Custom 5-band tuning below.") {
+                        Picker("Equalizer preset", selection: eqPresetBinding(for: store)) {
+                            ForEach(Self.equalizerPresets, id: \.self) { preset in
+                                Text(preset).tag(preset)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 180)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    customEQSection(store: store)
+                }
+
+                settingsGroup("Display & Sync") {
+                    settingRow("Backlight timeout",
+                               detail: "How long the screen stays lit after the last wheel turn.") {
+                        Picker("Backlight timeout", selection: backlightBinding(for: store)) {
+                            ForEach(Self.backlightOptions, id: \.self) { seconds in
+                                Text(seconds == 0 ? "Always on" : "\(seconds) s")
+                                    .tag(seconds)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 150)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Convert everything to AAC 320",
+                               detail: "Transcodes all synced files to AAC 320 kbps to maximize storage capacity.") {
+                        toggle("Convert to AAC 320", isOn: $store.convertAllToAAC320)
+                    }
+
+                    if store.monitor.connectedDevice != nil {
+                        Divider().background(DenPodTheme.hairline)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Device configuration")
+                                    .font(DenPodTheme.infoFont)
+                                    .foregroundStyle(DenPodTheme.ink)
+                                Text(store.settingsAndPlaylistsDirty
+                                     ? "Pending changes will be written to .denpod/settings.bin."
+                                     : "In sync with the attached device.")
+                                    .font(DenPodTheme.metaFont)
+                                    .foregroundStyle(DenPodTheme.muted)
+                            }
+                            Spacer()
+                            Button("Sync Settings Now") {
+                                Task { @MainActor in
+                                    await store.startSync()
+                                }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(store.accent.color)
+                            .disabled(store.isSyncing || (store.isServiceMode && store.serviceModeReadOnly))
+                        }
+                    }
+                }
+
+                settingsGroup("Online Services") {
+                    settingRow("Metadata & artwork lookup",
+                               detail: "Off by default. Lets you request MusicBrainz release info and Wikipedia liner notes on demand.") {
+                        toggle("Metadata lookup", isOn: $store.metadataLookupEnabled)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Scrobbling",
+                               detail: "Off by default. Sends playback history only to your chosen ListenBrainz or Last.fm service.") {
+                        toggle("Scrobbling", isOn: $store.scrobblingEnabled)
+                    }
+                }
+
+                settingsGroup("About Device") {
+                    aboutContent
+                }
             }
             .frame(maxWidth: 860, alignment: .leading)
-            .padding(.horizontal, 36)
-            .padding(.vertical, 32)
+            .padding(.horizontal, 32)
+            .padding(.vertical, 28)
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(DenPodTheme.ground)
+        .background(DenPodTheme.canvas)
         .task {
             store.monitor.startMonitoring()
         }
     }
 
-    // MARK: - header
+    // MARK: - Header & Group Chrome
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("Device")
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
@@ -74,7 +207,7 @@ public struct DeviceSettingsView: View {
                 .font(DenPodTheme.displayFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            Text("The device's settings, edited here. Nothing is written until the next sync, and the device has no way to change them by itself (§7.10).")
+            Text("Changes are stored with your synced settings and written to the DenPod on the next sync.")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -82,75 +215,66 @@ public struct DeviceSettingsView: View {
             if let status = store.statusMessage, !status.isEmpty {
                 Text(status)
                     .font(DenPodTheme.metaFont)
-                    .foregroundStyle(DenPodTheme.muted)
+                    .foregroundStyle(store.accent.color)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
             }
         }
-        .padding(.bottom, 20)
-        .denPodBlockHairline()
+        .padding(.bottom, 4)
     }
 
-    // MARK: - appearance (§5.5, §5.6)
-
-    private func appearanceSection(accent: Binding<DenPodAccent>,
-                                   density: Binding<LibraryDensity>) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Appearance")
+    private func settingsGroup<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
                 .font(DenPodTheme.headingFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            settingRow("Accent colour",
-                       detail: "One accent per screen at most. These are the five values §5.6 settled, with the hex the panel receives.") {
-                accentPicker(selection: accent)
+            VStack(alignment: .leading, spacing: 14) {
+                content()
             }
-
-            settingRow("Album view",
-                       detail: "Compact is the default and survives a large library. Standard adds a cover to each row. Covers is the 3 × 2 wall.") {
-                Picker("Album view", selection: density) {
-                    Text("Compact").tag(LibraryDensity.compact)
-                    Text("Standard").tag(LibraryDensity.standard)
-                    Text("Covers").tag(LibraryDensity.covers)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 260)
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
             }
         }
-        .padding(.bottom, 24)
-        .denPodBlockHairline()
     }
 
+    // MARK: - Accent Swatches & 5-Band EQ
+
     private func accentPicker(selection: Binding<DenPodAccent>) -> some View {
-        HStack(alignment: .top, spacing: 18) {
+        HStack(alignment: .top, spacing: 14) {
             ForEach(DenPodAccent.allCases) { accent in
                 let isSelected = selection.wrappedValue == accent
                 Button {
                     selection.wrappedValue = accent
                 } label: {
                     VStack(spacing: 6) {
-                        Rectangle()
+                        Circle()
                             .fill(accent.color)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28)
                             .overlay {
-                                Rectangle()
-                                    .stroke(DenPodTheme.hairline, lineWidth: 1)
+                                Circle()
+                                    .stroke(isSelected ? DenPodTheme.ink : DenPodTheme.hairline,
+                                            lineWidth: isSelected ? 2.5 : 1)
+                                    .padding(-3)
                             }
-
-                        Rectangle()
-                            .fill(isSelected ? DenPodTheme.ink : Color.clear)
-                            .frame(width: 24, height: 3)
 
                         Text(accent.displayName)
                             .font(DenPodTheme.metaFont)
-                            .foregroundStyle(isSelected
-                                             ? DenPodTheme.ink
-                                             : DenPodTheme.muted)
+                            .foregroundStyle(isSelected ? DenPodTheme.ink : DenPodTheme.muted)
 
                         Text(accent.hex)
-                            .font(DenPodTheme.metaFont)
+                            .font(.caption2.monospaced())
                             .foregroundStyle(DenPodTheme.muted)
                     }
-                    .frame(width: 74)
+                    .frame(width: 68)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(accent.displayName), \(accent.hex)")
@@ -158,146 +282,186 @@ public struct DeviceSettingsView: View {
         }
     }
 
-    // MARK: - playback (§4.7 rows 2–6)
+    private func customEQSection(store: CompanionStore) -> some View {
+        @Bindable var bindableStore = store
 
-    private func playbackSection(showFormat: Binding<Bool>,
-                                 equalizer: Binding<String>,
-                                 smartShuffling: Binding<Bool>,
-                                 backlight: Binding<Int>,
-                                 volumeLimit: Binding<Bool>) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Playback")
-                .font(DenPodTheme.headingFont)
-                .foregroundStyle(DenPodTheme.ink)
-
-            settingRow("Format & bitrate on Now Playing",
-                       detail: "Shows the format and bitrate beside the playing track. Off keeps the screen to the music.") {
-                toggle("Format & bitrate on Now Playing", isOn: showFormat)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Custom 5-band equalizer")
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                    Text("Adjust -12 to +12 dB per frequency band.")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+                Spacer()
+                toggle("Custom EQ", isOn: Binding(
+                    get: { bindableStore.eqCustomActive },
+                    set: {
+                        bindableStore.eqCustomActive = $0
+                        bindableStore.markSettingsChanged()
+                    }
+                ))
+                Button("Reset Flat") {
+                    bindableStore.resetCustomEQ()
+                }
+                .buttonStyle(.glass)
             }
 
-            settingRow("Equalizer",
-                       detail: "The preset the device's equalizer opens with. The device's own screen can still move the five bands.") {
-                Picker("Equalizer", selection: equalizer) {
-                    ForEach(Self.equalizerPresets, id: \.self) { preset in
-                        Text(preset).tag(preset)
+            VStack(spacing: 8) {
+                ForEach(0..<Self.eqBandLabels.count, id: \.self) { index in
+                    let value = store.eqCustomBands.indices.contains(index)
+                        ? store.eqCustomBands[index] : 0
+                    HStack(spacing: 12) {
+                        Text(Self.eqBandLabels[index])
+                            .font(DenPodTheme.metaFont.monospacedDigit())
+                            .foregroundStyle(DenPodTheme.muted)
+                            .frame(width: 56, alignment: .leading)
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(value) },
+                                set: { store.setEQBand(index, decibels: Int8($0.rounded())) }
+                            ),
+                            in: -12...12,
+                            step: 1
+                        )
+                        .tint(store.accent.color)
+
+                        Text(String(format: "%+d dB", value))
+                            .font(DenPodTheme.metaFont.monospacedDigit())
+                            .foregroundStyle(DenPodTheme.ink)
+                            .frame(width: 52, alignment: .trailing)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 180)
-            }
-
-            settingRow("Smart shuffling",
-                       detail: "Shuffles within the library's structure rather than uniformly across every track.") {
-                toggle("Smart shuffling", isOn: smartShuffling)
-            }
-
-            settingRow("Backlight timeout",
-                       detail: "How long the screen stays lit after the last turn.") {
-                Picker("Backlight timeout", selection: backlight) {
-                    ForEach(Self.backlightOptions, id: \.self) { seconds in
-                        Text(seconds == 0 ? "Always on" : "\(seconds) s")
-                            .tag(seconds)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 140)
-            }
-
-            settingRow("Volume limit",
-                       detail: "Caps the maximum output volume. The wheel still works below the cap.") {
-                toggle("Volume limit", isOn: volumeLimit)
             }
         }
-        .padding(.bottom, 24)
-        .denPodBlockHairline()
     }
 
-    // MARK: - sync (§7.7)
-
-    private func syncSection(convertAll: Binding<Bool>,
-                             scrobbling: Binding<Bool>) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Sync")
-                .font(DenPodTheme.headingFont)
-                .foregroundStyle(DenPodTheme.ink)
-
-            settingRow("Convert everything to AAC 320",
-                       detail: "Converts every file during a sync, including files the device could already play. It trades quality for space; leave it off to keep the original where the device can decode it.") {
-                toggle("Convert everything to AAC 320", isOn: convertAll)
+    @ViewBuilder
+    private var aboutContent: some View {
+        if let device = store.monitor.connectedDevice {
+            infoRow("Device", device.name)
+            infoRow("Board", String(format: "0x%08X", device.boardID))
+            infoRow("Bootloader", device.bootloaderVersion.description)
+            infoRow("Firmware", device.version.description)
+            if let disk = device.bsdDisk {
+                infoRow("Disk", "/dev/\(disk)")
             }
-
-            settingRow("Scrobbling",
-                       detail: "Off until you turn it on. Sends listening history and nothing else, to a service you choose. It lives here, never on the device.") {
-                toggle("Scrobbling", isOn: scrobbling)
+            if store.isServiceMode {
+                infoRow("Mode", store.serviceModeReadOnly
+                        ? "Service Mode (Read-Only)"
+                        : "Service Mode (Write Unlocked)")
             }
-        }
-        .padding(.bottom, 24)
-        .denPodBlockHairline()
-    }
-
-    // MARK: - boundaries (§7.4)
-
-    private var boundariesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Boundaries")
-                .font(DenPodTheme.headingFont)
-                .foregroundStyle(DenPodTheme.ink)
-
-            Text("No account. No telemetry, crash reporting or analytics. No store, catalogue, recommendation or “people also listened to”. No second library. No drag-and-drop path onto the device: music reaches it only through this app, so the app can answer whether a file will play before the sync.")
+        } else {
+            Text("No DenPod connected.")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text("Scrobbling is the one named exception. It is off until you turn it on, for a service you choose, and it sends listening history only. The device never sends anything.")
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.bottom, 24)
-        .denPodBlockHairline()
     }
 
-    // MARK: - about (§4.7 row 7)
+    // MARK: - Bindings marking dirty settings
 
-    private var aboutSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("About")
-                .font(DenPodTheme.headingFont)
-                .foregroundStyle(DenPodTheme.ink)
-
-            if let device = store.monitor.connectedDevice {
-                infoRow("Device", device.name)
-                infoRow("Board", String(format: "0x%08X", device.boardID))
-                infoRow("Bootloader", device.bootloaderVersion.description)
-                infoRow("Firmware", device.version.description)
-                if let disk = device.bsdDisk {
-                    infoRow("Disk", "/dev/\(disk)")
-                }
-            } else {
-                Text("No device connected.")
-                    .font(DenPodTheme.infoFont)
-                    .foregroundStyle(DenPodTheme.muted)
+    private func accentBinding(for store: CompanionStore) -> Binding<DenPodAccent> {
+        Binding(
+            get: { store.accent },
+            set: {
+                store.accent = $0
+                store.markSettingsChanged()
             }
-        }
-        .padding(.bottom, 24)
-        .denPodBlockHairline()
+        )
     }
 
-    private var footer: some View {
-        Text("Settings are kept with the window's library and written to the device on the next sync. §7.10: the device can play without the companion, but it cannot reconfigure itself.")
-            .font(DenPodTheme.metaFont)
-            .foregroundStyle(DenPodTheme.muted)
-            .fixedSize(horizontal: false, vertical: true)
+    private func albumViewBinding(for store: CompanionStore) -> Binding<Bool> {
+        Binding(
+            get: { store.albumViewList },
+            set: {
+                store.albumViewList = $0
+                store.markSettingsChanged()
+            }
+        )
     }
 
-    // MARK: - rows
+    private func showFormatBinding(for store: CompanionStore) -> Binding<Bool> {
+        Binding(
+            get: { store.showFormatAndBitrate },
+            set: {
+                store.showFormatAndBitrate = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
 
-    private func settingRow<Control: View>(_ title: String,
-                                           detail: String,
-                                           @ViewBuilder control: () -> Control) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 24) {
+    private func shuffleBinding(for store: CompanionStore) -> Binding<Bool> {
+        Binding(
+            get: { store.smartShuffling },
+            set: {
+                store.smartShuffling = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func repeatBinding(for store: CompanionStore) -> Binding<DeviceSettings.RepeatMode> {
+        Binding(
+            get: { store.repeatMode },
+            set: {
+                store.repeatMode = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func replayGainBinding(for store: CompanionStore) -> Binding<DeviceSettings.ReplayGainMode> {
+        Binding(
+            get: { store.replayGainMode },
+            set: {
+                store.replayGainMode = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func volumeLimitBinding(for store: CompanionStore) -> Binding<Bool> {
+        Binding(
+            get: { store.volumeLimitEnabled },
+            set: {
+                store.volumeLimitEnabled = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func eqPresetBinding(for store: CompanionStore) -> Binding<String> {
+        Binding(
+            get: { store.equalizerPreset },
+            set: {
+                store.equalizerPreset = $0
+                store.eqCustomActive = false
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func backlightBinding(for store: CompanionStore) -> Binding<Int> {
+        Binding(
+            get: { store.backlightTimeoutSeconds },
+            set: {
+                store.backlightTimeoutSeconds = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func settingRow<Control: View>(
+        _ title: String,
+        detail: String,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(alignment: .center, spacing: 24) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(DenPodTheme.infoFont)
@@ -319,7 +483,7 @@ public struct DeviceSettingsView: View {
             Text(isOn.wrappedValue ? "On" : "Off")
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
-                .frame(width: 22, alignment: .trailing)
+                .frame(width: 24, alignment: .trailing)
 
             Toggle(title, isOn: isOn)
                 .labelsHidden()
@@ -341,17 +505,13 @@ public struct DeviceSettingsView: View {
         }
     }
 
-    // MARK: - values
-
-    /// The presets the menu offers. "Off" and "Warm" are the two names §4.7 and
-    /// the device's equalizer header already use; the rest are ordinary preset
-    /// names, not a second preset format. The device's own screen can move the
-    /// five bands after a preset is chosen.
     private static let equalizerPresets: [String] = [
         "Off", "Flat", "Warm", "Rock", "Jazz", "Classical", "Vocal"
     ]
 
-    /// §4.7 row 5's five choices. Zero is the "Always on" sentinel; the store's
-    /// default is 15 seconds.
     private static let backlightOptions: [Int] = [5, 15, 30, 60, 0]
+
+    private static let eqBandLabels: [String] = [
+        "60 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz"
+    ]
 }
