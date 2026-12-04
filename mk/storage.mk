@@ -61,6 +61,7 @@ STORAGE_HEADERS = $(STORAGE_TESTS)/storage_test.h
 
 STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
+                   $(STORAGE_OUT)/test_powercut_state \
                    $(STORAGE_OUT)/test_ata \
                    $(STORAGE_OUT)/test_index \
                    $(STORAGE_OUT)/test_disk \
@@ -139,6 +140,13 @@ $(STORAGE_OUT)/test_state_log: $(STORAGE_TESTS)/test_state_log.c \
                                $(STATE_DIR)/den_crc32c.c $(STORAGE_HEADERS) \
                                $(STATE_DIR)/den_state_log.h \
                                $(STATE_DIR)/den_crc32c.h | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
+
+$(STORAGE_OUT)/test_powercut_state: $(STORAGE_TESTS)/test_powercut_state.c \
+                                    $(STATE_DIR)/den_state_log.c \
+                                    $(STATE_DIR)/den_crc32c.c $(STORAGE_HEADERS) \
+                                    $(STATE_DIR)/den_state_log.h \
+                                    $(STATE_DIR)/den_crc32c.h | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
 $(STORAGE_OUT)/test_ata: $(STORAGE_TESTS)/test_ata.c \
