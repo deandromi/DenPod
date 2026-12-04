@@ -16,15 +16,24 @@
   own deployment target is higher because §5's Liquid Glass needs macOS 26; this
   plist is the bundle's declaration to LaunchServices, and the code's availability
   is enforced by the compiler, not here.
+
+  `CFBundleIconFile` names `Contents/Resources/AppIcon.icns`, which
+  `Packaging/make_icon.py` draws from §5.3's mark. `ATSApplicationFontsPath`
+  names the `Fonts` directory beside it, so CoreText can find §5.2's Playfair
+  Display and IBM Plex Sans before `FontRegistrar` registers them by hand.
 -->
 <plist version="1.0">
 <dict>
+    <key>ATSApplicationFontsPath</key>
+    <string>Fonts</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
     <string>DenPod</string>
     <key>CFBundleExecutable</key>
     <string>DenPodApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.denpod.companion</string>
     <key>CFBundleInfoDictionaryVersion</key>

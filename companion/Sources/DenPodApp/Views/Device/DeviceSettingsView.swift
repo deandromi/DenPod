@@ -178,6 +178,74 @@ public struct DeviceSettingsView: View {
                                detail: "Off by default. Sends playback history only to your chosen ListenBrainz or Last.fm service.") {
                         toggle("Scrobbling", isOn: $store.scrobblingEnabled)
                     }
+
+                    if store.scrobblingEnabled {
+                        Divider().background(DenPodTheme.hairline)
+
+                        settingRow("Scrobble service",
+                                   detail: "Credentials are stored securely in macOS Keychain.") {
+                            Picker("Scrobble service", selection: $store.scrobbleProvider) {
+                                ForEach(ScrobbleProviderKind.allCases) { provider in
+                                    Text(provider.displayName).tag(provider)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 220)
+                        }
+
+                        if store.scrobbleProvider == .listenBrainz {
+                            settingRow("ListenBrainz token",
+                                       detail: "User token from your ListenBrainz profile.") {
+                                SecureField("Token", text: $store.listenBrainzToken)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                            }
+                        } else {
+                            settingRow("Last.fm API key",
+                                       detail: "Application API key.") {
+                                SecureField("API key", text: $store.lastFMAPIKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                            }
+                            settingRow("Last.fm session key",
+                                       detail: "Authorized session token.") {
+                                SecureField("Session key", text: $store.lastFMSessionKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                            }
+                            settingRow("Last.fm API secret",
+                                       detail: "Shared secret for request signing.") {
+                                SecureField("API secret", text: $store.lastFMAPISecret)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 240)
+                            }
+                        }
+
+                        HStack(spacing: 12) {
+                            Text(store.pendingScrobbleCount > 0
+                                 ? "\(store.pendingScrobbleCount) pending play(s) on device"
+                                 : "No pending plays on device")
+                                .font(DenPodTheme.metaFont)
+                                .foregroundStyle(DenPodTheme.muted)
+
+                            Spacer()
+
+                            Button("Save to Keychain") {
+                                store.saveScrobbleCredentials()
+                            }
+                            .buttonStyle(.glass)
+
+                            Button("Flush Scrobbles") {
+                                Task { @MainActor in
+                                    await store.flushPendingScrobbles()
+                                }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .tint(store.accent.color)
+                            .disabled(store.pendingScrobbleCount == 0 || store.monitor.connectedDevice == nil)
+                        }
+                    }
                 }
 
                 settingsGroup("About Device") {

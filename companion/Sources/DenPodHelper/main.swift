@@ -52,6 +52,9 @@ usage: DenPodHelper <command> [arguments]
   install-firmware <disk> <part.img|part.part> <seekSectors>
                                        dd if=<image> of=/dev/r<disk> bs=512
                                        seek=<seekSectors> conv=sync
+  service-status <disk>                SCSI 0xE0 status query on DenPod disk
+  service-unlock <disk>                SCSI 0xE0 write-unlock on DenPod disk
+  service-relock <disk>                SCSI 0xE0 relock read-only on DenPod disk
 """
 
 func emit(_ response: HelperResponse) {
@@ -134,11 +137,57 @@ case "install-firmware":
                                         partImagePath: operands[1],
                                         seekSectors: seekSectors)
 
+case "service-status":
+    guard operands.count == 1 else {
+        fail("usage: DenPodHelper service-status <disk>", subcommand: subcommand, code: 64)
+    }
+    command = .serviceStatus(bsdDisk: operands[0])
+
+case "service-unlock":
+    guard operands.count == 1 else {
+        fail("usage: DenPodHelper service-unlock <disk>", subcommand: subcommand, code: 64)
+    }
+    command = .serviceUnlock(bsdDisk: operands[0])
+
+case "service-relock":
+    guard operands.count == 1 else {
+        fail("usage: DenPodHelper service-relock <disk>", subcommand: subcommand, code: 64)
+    }
+    command = .serviceRelock(bsdDisk: operands[0])
+
 default:
     fail("unknown command: \(subcommand)\n\(usage)", subcommand: subcommand, code: 64)
 }
 
 // MARK: - validate
+
+switch command {
+case .serviceStatus, .serviceUnlock, .serviceRelock:
+    do {
+        let target = try command.validatedServiceTarget()
+        let payload = try SCSIPassthrough.execute(bsdDisk: target.bsdDisk,
+                                                  action: target.action)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let payloadData = try encoder.encode(payload)
+        let payloadJSON = String(decoding: payloadData, as: UTF8.self)
+        emit(HelperResponse(ok: true,
+                            subcommand: subcommand,
+                            executable: "IOKit.scsi",
+                            arguments: [target.action.rawValue, target.bsdDisk],
+                            exitCode: 0,
+                            stdout: payloadJSON,
+                            stderr: "",
+                            error: nil))
+        exit(0)
+    } catch let error as PrivilegedCommandError {
+        fail(error.localizedDescription, subcommand: subcommand, code: 64)
+    } catch {
+        fail(error.localizedDescription, subcommand: subcommand, code: 1)
+    }
+default:
+    break
+}
 
 let argv: [String]
 do {

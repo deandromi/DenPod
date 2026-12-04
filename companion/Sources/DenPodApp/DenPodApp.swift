@@ -19,7 +19,13 @@ import UniformTypeIdentifiers
 public struct DenPodApp: App {
     @State private var store = CompanionStore()
 
-    public init() {}
+    public init() {
+        // §5.2's two families travel in the bundle rather than in the OS, so
+        // they have to be handed to CoreText before the first `Font.custom` in
+        // `DenPodTheme` is resolved. Registration is idempotent and quiet when
+        // there is no app bundle, which is the `swift test` case.
+        FontRegistrar.registerBundledFonts()
+    }
 
     public var body: some Scene {
         WindowGroup {

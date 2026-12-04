@@ -80,6 +80,20 @@ public enum LibraryDensity: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum ScrobbleProviderKind: String, CaseIterable, Identifiable, Sendable {
+    case listenBrainz
+    case lastFM
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .listenBrainz: return "ListenBrainz"
+        case .lastFM: return "Last.fm"
+        }
+    }
+}
+
 /// The window's state: settings, the staged library, the device and the sync.
 @Observable
 @MainActor
@@ -116,6 +130,13 @@ public final class CompanionStore {
 
     public var playlists: [DenPodPlaylist] = []
     public var podcastFeeds: [PodcastFeed] = []
+    public var scrobbleProvider: ScrobbleProviderKind = .listenBrainz
+    public var listenBrainzToken: String = ""
+    public var lastFMAPIKey: String = ""
+    public var lastFMSessionKey: String = ""
+    public var lastFMAPISecret: String = ""
+    public private(set) var pendingScrobbleCount: Int = 0
+    public private(set) var downloadingEpisodeIDs: Set<String> = []
     public private(set) var serviceModeStatus: ServiceModeStatus?
     public private(set) var serviceModeAwaitingConfirm: Bool = false
     public private(set) var settingsAndPlaylistsDirty: Bool = false
@@ -171,12 +192,22 @@ public final class CompanionStore {
     /// the bytes on the disk, which for a reduced file is not the source hash.
     @ObservationIgnored private var deviceFileHashByPath: [String: ContentHash] = [:]
     @ObservationIgnored private let serviceModeTransport: any ServiceModeTransport
+    @ObservationIgnored private let secretStore: any SecretStore
     @ObservationIgnored private var settingsUpdatedUnixSeconds: UInt64 = 0
 
     public init(monitor: DeviceMonitor = DeviceMonitor(),
-                serviceModeTransport: any ServiceModeTransport = DefaultServiceModeTransport()) {
+                serviceModeTransport: (any ServiceModeTransport)? = nil,
+                secretStore: any SecretStore = KeychainSecretStore()) {
         self.monitor = monitor
-        self.serviceModeTransport = serviceModeTransport
+        self.secretStore = secretStore
+        self.serviceModeTransport = serviceModeTransport ?? HelperServiceModeTransport {
+            monitor.connectedDevice?.bsdDisk
+                ?? monitor.attachedDevice?.bsdDisks.first.map(DeviceSignature.rootDisk)
+        }
+        self.listenBrainzToken = secretStore.read(account: "listenbrainz.token") ?? ""
+        self.lastFMAPIKey = secretStore.read(account: "lastfm.apiKey") ?? ""
+        self.lastFMSessionKey = secretStore.read(account: "lastfm.sessionKey") ?? ""
+        self.lastFMAPISecret = secretStore.read(account: "lastfm.apiSecret") ?? ""
 
         // §7.6: a cable going in has to change the window without a person
         // pressing Refresh. The monitor calls this only when the device that
@@ -384,6 +415,121 @@ public final class CompanionStore {
         }
     }
 
+    public func saveScrobbleCredentials() {
+        do {
+            if listenBrainzToken.isEmpty {
+                try secretStore.delete(account: "listenbrainz.token")
+            } else {
+                try secretStore.write(listenBrainzToken, account: "listenbrainz.token")
+            }
+            if lastFMAPIKey.isEmpty {
+                try secretStore.delete(account: "lastfm.apiKey")
+            } else {
+                try secretStore.write(lastFMAPIKey, account: "lastfm.apiKey")
+            }
+            if lastFMSessionKey.isEmpty {
+                try secretStore.delete(account: "lastfm.sessionKey")
+            } else {
+                try secretStore.write(lastFMSessionKey, account: "lastfm.sessionKey")
+            }
+            if lastFMAPISecret.isEmpty {
+                try secretStore.delete(account: "lastfm.apiSecret")
+            } else {
+                try secretStore.write(lastFMAPISecret, account: "lastfm.apiSecret")
+            }
+            statusMessage = "Scrobble credentials saved to Keychain."
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func flushPendingScrobbles(
+        transport: any HTTPTransport = URLSessionHTTPTransport()
+    ) async -> Int {
+        guard scrobblingEnabled,
+              let mountURL = monitor.connectedDevice?.mountURL else {
+            return 0
+        }
+
+        let entries: [ScrobbleEntry]
+        do {
+            entries = try await Task.detached(priority: .utility) {
+                try ScrobbleHistoryStore.read(from: mountURL)
+            }.value
+        } catch {
+            statusMessage = "Could not read device scrobble history: \(error.localizedDescription)"
+            return 0
+        }
+
+        pendingScrobbleCount = entries.count
+        guard !entries.isEmpty else { return 0 }
+
+        let service: ScrobbleService
+        switch scrobbleProvider {
+        case .listenBrainz:
+            guard !listenBrainzToken.isEmpty else {
+                statusMessage = "Enter a ListenBrainz user token to flush scrobbles."
+                return 0
+            }
+            service = .listenBrainz(token: listenBrainzToken)
+        case .lastFM:
+            guard !lastFMAPIKey.isEmpty, !lastFMSessionKey.isEmpty, !lastFMAPISecret.isEmpty else {
+                statusMessage = "Enter Last.fm credentials to flush scrobbles."
+                return 0
+            }
+            service = .lastFM(apiKey: lastFMAPIKey,
+                              sessionKey: lastFMSessionKey,
+                              apiSecret: lastFMAPISecret)
+        }
+
+        let client = ScrobbleClient(isEnabled: true, service: service, transport: transport)
+        for entry in entries {
+            client.enqueue(entry)
+        }
+
+        do {
+            let sent = try await client.flushPending()
+            try await Task.detached(priority: .utility) {
+                try ScrobbleHistoryStore.clear(at: mountURL)
+            }.value
+            pendingScrobbleCount = 0
+            statusMessage = "Scrobbled \(sent) play" + (sent == 1 ? "." : "s.")
+            return sent
+        } catch {
+            statusMessage = "Scrobble failed: \(error.localizedDescription)"
+            return 0
+        }
+    }
+
+    public func downloadAndStagePodcastEpisode(
+        _ episode: PodcastEpisode,
+        client: PodcastFeedClient = PodcastFeedClient()
+    ) async {
+        guard !downloadingEpisodeIDs.contains(episode.id) else { return }
+        downloadingEpisodeIDs.insert(episode.id)
+        defer { downloadingEpisodeIDs.remove(episode.id) }
+
+        let rawExt = episode.enclosureURL.pathExtension
+        let ext = rawExt.isEmpty ? "mp3" : rawExt
+        let safeStem = episode.title
+            .map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == " " ? $0 : "_" }
+            .reduce("") { $0 + String($1) }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = (safeStem.isEmpty ? "episode" : safeStem) + ".\(ext)"
+
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPod-Podcasts", isDirectory: true)
+        let dest = stagingDir.appendingPathComponent(fileName)
+
+        do {
+            _ = try await client.downloadEpisode(episode, to: dest)
+            await addFiles(urls: [dest], kind: .podcasts)
+        } catch {
+            statusMessage = "Podcast download failed: \(error.localizedDescription)"
+        }
+    }
+
     // MARK: - reading the device
 
     /// Read the connected device and compute the plan from what it holds.
@@ -431,6 +577,7 @@ public final class CompanionStore {
             currentPlan = nil
             serviceModeStatus = nil
             serviceModeAwaitingConfirm = false
+            pendingScrobbleCount = 0
             return false
         }
 
@@ -461,12 +608,18 @@ public final class CompanionStore {
             let loadedState = await Task.detached(priority: .utility) {
                 let settings = try? DeviceSettingsStore.read(from: device.mountURL)
                 let lists = (try? PlaylistDirectory.readAll(from: device.mountURL)) ?? []
-                return (settings, lists)
+                let scrobbleCount = (try? ScrobbleHistoryStore.read(from: device.mountURL).count) ?? 0
+                return (settings, lists, scrobbleCount)
             }.value
             if let settings = loadedState.0 {
                 applyDeviceSettings(settings)
             }
             playlists = loadedState.1
+            pendingScrobbleCount = loadedState.2
+        } else {
+            pendingScrobbleCount = await Task.detached(priority: .utility) {
+                (try? ScrobbleHistoryStore.read(from: device.mountURL).count) ?? 0
+            }.value
         }
         recomputePlan()
         await refreshServiceModeStatus()
@@ -744,7 +897,14 @@ public final class CompanionStore {
         // failure to write it is reported, not hidden behind "Sync complete".
         let indexNote = interrupted ? "" : await writeDeviceIndex()
         let configNote = interrupted ? "" : await writeSettingsAndPlaylists(to: device.mountURL)
-        let extraNotes = indexNote + configNote
+        var scrobbleNote = ""
+        if !interrupted && scrobblingEnabled && pendingScrobbleCount > 0 {
+            let sent = await flushPendingScrobbles()
+            if sent > 0 {
+                scrobbleNote = " \(sent) scrobble" + (sent == 1 ? "" : "s") + " sent."
+            }
+        }
+        let extraNotes = indexNote + configNote + scrobbleNote
 
         isSyncing = false
 

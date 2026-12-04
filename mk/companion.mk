@@ -69,10 +69,20 @@ companion-app:
 	  --configuration $(COMPANION_CONFIG) --show-bin-path)"; \
 	rm -rf $(COMPANION_APP); \
 	mkdir -p $(COMPANION_APP)/Contents/MacOS \
-	         $(COMPANION_APP)/Contents/Helpers; \
+	         $(COMPANION_APP)/Contents/Helpers \
+	         $(COMPANION_APP)/Contents/Resources/Fonts; \
 	cp "$$bin/DenPodApp" $(COMPANION_APP)/Contents/MacOS/DenPodApp; \
 	cp "$$bin/DenPodHelper" $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
 	cp $(COMPANION_PLIST) $(COMPANION_APP)/Contents/Info.plist; \
+	if command -v python3 >/dev/null && [ -f $(COMPANION_DIR)/Packaging/make_icon.py ]; then \
+	  python3 $(COMPANION_DIR)/Packaging/make_icon.py $(COMPANION_APP)/Contents/Resources/AppIcon.icns; \
+	fi; \
+	for font in "build/ui/gen/fonts/Playfair[opsz,wdth,wght].ttf" \
+	            "build/ui/gen/fonts/IBMPlexSans[wdth,wght].ttf"; do \
+	  if [ -f "$$font" ]; then \
+	    cp "$$font" $(COMPANION_APP)/Contents/Resources/Fonts/; \
+	  fi; \
+	done; \
 	chmod 755 $(COMPANION_APP)/Contents/MacOS/DenPodApp \
 	          $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
 	plutil -lint $(COMPANION_APP)/Contents/Info.plist; \

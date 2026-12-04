@@ -821,17 +821,56 @@ public struct LibraryBrowserView: View {
 
             if !store.podcastFeeds.isEmpty {
                 ForEach(store.podcastFeeds) { feed in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(feed.title)
-                            .font(DenPodTheme.nameFont)
-                            .foregroundStyle(DenPodTheme.ink)
-                        Text(denPodCountText(feed.episodes.count, singular: "episode"))
-                            .font(DenPodTheme.metaFont)
-                            .foregroundStyle(DenPodTheme.muted)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(feed.title)
+                                    .font(DenPodTheme.nameFont)
+                                    .foregroundStyle(DenPodTheme.ink)
+                                Text(denPodCountText(feed.episodes.count, singular: "episode"))
+                                    .font(DenPodTheme.metaFont)
+                                    .foregroundStyle(DenPodTheme.muted)
+                            }
+                            Spacer()
+                        }
+
+                        if !feed.episodes.isEmpty {
+                            Divider().background(DenPodTheme.hairline.opacity(0.6))
+                            ForEach(Array(feed.episodes.prefix(8))) { episode in
+                                let isDownloading = store.downloadingEpisodeIDs.contains(episode.id)
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(episode.title)
+                                            .font(DenPodTheme.infoFont)
+                                            .foregroundStyle(DenPodTheme.ink)
+                                            .lineLimit(1)
+                                        if let duration = episode.durationSeconds {
+                                            Text("\(duration / 60)m \(duration % 60)s")
+                                                .font(.caption2)
+                                                .foregroundStyle(DenPodTheme.muted)
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    Button(isDownloading ? "Downloading…" : "Download & Stage") {
+                                        Task { @MainActor in
+                                            await store.downloadAndStagePodcastEpisode(episode)
+                                        }
+                                    }
+                                    .buttonStyle(.glass)
+                                    .disabled(isDownloading)
+                                }
+                            }
+                        }
                     }
-                    .padding(12)
+                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+                    }
                 }
             }
         }

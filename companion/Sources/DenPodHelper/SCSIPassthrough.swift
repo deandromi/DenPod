@@ -1,0 +1,388 @@
+// DenPod helper — direct IOKit SCSITaskDeviceInterface passthrough for
+// Service Mode vendor SCSI command `0xE0` (`shared/services/storage/den_msc.c`).
+
+import Foundation
+import IOKit
+import IOKit.scsi
+
+public struct ServiceModeStatusPayload: Codable, Equatable, Sendable {
+    public let version: UInt8
+    public let isReadOnly: Bool
+    public let canUnlock: Bool
+    public let unlockedOnce: Bool
+    public let refusalCode: UInt16
+    public let awaitingHardwareConfirm: Bool
+
+    public init(
+        version: UInt8,
+        isReadOnly: Bool,
+        canUnlock: Bool,
+        unlockedOnce: Bool,
+        refusalCode: UInt16,
+        awaitingHardwareConfirm: Bool = false
+    ) {
+        self.version = version
+        self.isReadOnly = isReadOnly
+        self.canUnlock = canUnlock
+        self.unlockedOnce = unlockedOnce
+        self.refusalCode = refusalCode
+        self.awaitingHardwareConfirm = awaitingHardwareConfirm
+    }
+}
+
+public enum SCSIPassthroughError: Error, Equatable, LocalizedError {
+    case diskNotFound(String)
+    case notADenPodDevice(String)
+    case scsiInterfaceUnavailable(String)
+    case exclusiveAccessDenied(Int32)
+    case taskFailed(String)
+    case writeProtectedAwaitingConfirm
+    case malformedStatusResponse
+
+    public var errorDescription: String? {
+        switch self {
+        case .diskNotFound(let disk):
+            return "BSD disk /dev/\(disk) not found in IORegistry"
+        case .notADenPodDevice(let disk):
+            return "refusing SCSI passthrough on /dev/\(disk): not a DenPod USB device"
+        case .scsiInterfaceUnavailable(let detail):
+            return "SCSI task interface unavailable: \(detail)"
+        case .exclusiveAccessDenied(let code):
+            return "could not obtain exclusive SCSI access (IOReturn \(code)); unmount the volume first"
+        case .taskFailed(let detail):
+            return "SCSI 0xE0 command failed: \(detail)"
+        case .writeProtectedAwaitingConfirm:
+            return "Device refused unlock (DATA_PROTECT): hold Centre on the DenPod to confirm"
+        case .malformedStatusResponse:
+            return "device returned malformed 0xE0 status payload"
+        }
+    }
+}
+
+public enum SCSIPassthrough {
+    public static let opcode: UInt8 = 0xE0
+    public static let signature: [UInt8] = [0x44, 0x45, 0x4E, 0x50] // "DENP"
+    public static let statusBytes = 16
+
+    private static let denPodVendorID: UInt16 = 0x1209
+    private static let denPodProductID: UInt16 = 0x0001
+
+    public static func cdb(for action: SCSIServiceAction) -> [UInt8] {
+        switch action {
+        case .unlock:
+            return [opcode, 0x44, 0x45, 0x4E, 0x50, 0x01, 0x52, 0x57, 0x4F, 0x4B]
+        case .relock:
+            return [opcode, 0x44, 0x45, 0x4E, 0x50, 0x02, 0x52, 0x4F, 0x4C, 0x4B]
+        case .status:
+            return [opcode, 0x44, 0x45, 0x4E, 0x50, 0x03, 0x00, 0x00, 0x00, 0x00]
+        }
+    }
+
+    public static func decodeStatusPayload(
+        _ data: Data,
+        awaitingHardwareConfirm: Bool = false
+    ) throws -> ServiceModeStatusPayload {
+        guard data.count == statusBytes else {
+            throw SCSIPassthroughError.malformedStatusResponse
+        }
+        let bytes = [UInt8](data)
+        guard Array(bytes[0..<4]) == signature else {
+            throw SCSIPassthroughError.malformedStatusResponse
+        }
+        let version = bytes[4]
+        let flags = bytes[5]
+        let refusal = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+        return ServiceModeStatusPayload(
+            version: version,
+            isReadOnly: (flags & 0x01) != 0,
+            canUnlock: (flags & 0x02) != 0,
+            unlockedOnce: (flags & 0x04) != 0,
+            refusalCode: refusal,
+            awaitingHardwareConfirm: awaitingHardwareConfirm
+        )
+    }
+
+    public static func execute(bsdDisk: String, action: SCSIServiceAction) throws -> ServiceModeStatusPayload {
+        let media = try findMedia(bsdDisk: bsdDisk)
+        defer { IOObjectRelease(media) }
+
+        guard ancestorHasDenPodUSBIdentity(media) else {
+            throw SCSIPassthroughError.notADenPodDevice(bsdDisk)
+        }
+
+        let scsiService = try findSCSITaskService(belowOrAbove: media)
+        defer { IOObjectRelease(scsiService) }
+
+        return try sendCommands(to: scsiService, action: action)
+    }
+
+    // MARK: - IORegistry traversal
+
+    private static func findMedia(bsdDisk: String) throws -> io_service_t {
+        guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdDisk) else {
+            throw SCSIPassthroughError.diskNotFound(bsdDisk)
+        }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else {
+            throw SCSIPassthroughError.diskNotFound(bsdDisk)
+        }
+        return service
+    }
+
+    private static func ancestorHasDenPodUSBIdentity(_ entry: io_registry_entry_t) -> Bool {
+        var current = entry
+        IOObjectRetain(current)
+        var depth = 0
+        while current != 0 && depth < 16 {
+            let vid = uint16Property(current, "idVendor")
+            let pid = uint16Property(current, "idProduct")
+            if vid == denPodVendorID && pid == denPodProductID {
+                IOObjectRelease(current)
+                return true
+            }
+            if let product = stringProperty(current, "USB Product Name")?.lowercased(),
+               product.contains("denpod") {
+                IOObjectRelease(current)
+                return true
+            }
+            if let vendor = stringProperty(current, "USB Vendor Name")?.lowercased(),
+               vendor.contains("denpod") {
+                IOObjectRelease(current)
+                return true
+            }
+
+            var parent: io_registry_entry_t = 0
+            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            if kr != KERN_SUCCESS {
+                return false
+            }
+            current = parent
+            depth += 1
+        }
+        if current != 0 {
+            IOObjectRelease(current)
+        }
+        return false
+    }
+
+    private static func findSCSITaskService(belowOrAbove entry: io_registry_entry_t) throws -> io_service_t {
+        var current = entry
+        IOObjectRetain(current)
+        var depth = 0
+        while current != 0 && depth < 16 {
+            if IOObjectConformsTo(current, "IOSCSIPeripheralDeviceNub") != 0
+                || IOObjectConformsTo(current, "IOSCSIPeripheralDeviceType00") != 0 {
+                return current
+            }
+            var parent: io_registry_entry_t = 0
+            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            if kr != KERN_SUCCESS {
+                break
+            }
+            current = parent
+            depth += 1
+        }
+        if current != 0 {
+            IOObjectRelease(current)
+        }
+        throw SCSIPassthroughError.scsiInterfaceUnavailable("no IOSCSIPeripheralDeviceNub ancestor")
+    }
+
+    // MARK: - CFPlugIn / SCSITaskDeviceInterface
+
+    private static func cfUUID(
+        _ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8,
+        _ b4: UInt8, _ b5: UInt8, _ b6: UInt8, _ b7: UInt8,
+        _ b8: UInt8, _ b9: UInt8, _ b10: UInt8, _ b11: UInt8,
+        _ b12: UInt8, _ b13: UInt8, _ b14: UInt8, _ b15: UInt8
+    ) -> CFUUID {
+        CFUUIDGetConstantUUIDWithBytes(
+            nil, b0, b1, b2, b3, b4, b5, b6, b7,
+            b8, b9, b10, b11, b12, b13, b14, b15
+        )
+    }
+
+    private static func plugInTypeID() -> CFUUID {
+        cfUUID(
+            0x7D, 0x66, 0x67, 0x8E, 0x08, 0xA2, 0x11, 0xD5,
+            0xA1, 0xB8, 0x00, 0x30, 0x65, 0x7D, 0x05, 0x2A
+        )
+    }
+
+    private static func cfPlugInInterfaceID() -> CFUUID {
+        cfUUID(
+            0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4,
+            0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F
+        )
+    }
+
+    private static func scsiDeviceInterfaceID() -> CFUUID {
+        cfUUID(
+            0x1B, 0xBC, 0x41, 0x32, 0x08, 0xA5, 0x11, 0xD5,
+            0x90, 0xED, 0x00, 0x30, 0x65, 0x7D, 0x05, 0x2A
+        )
+    }
+
+    private static func sendCommands(
+        to service: io_service_t,
+        action: SCSIServiceAction
+    ) throws -> ServiceModeStatusPayload {
+        var plugInInterface: UnsafeMutablePointer<UnsafeMutablePointer<IOCFPlugInInterface>?>?
+        var score: Int32 = 0
+        let kr = IOCreatePlugInInterfaceForService(
+            service,
+            plugInTypeID(),
+            cfPlugInInterfaceID(),
+            &plugInInterface,
+            &score
+        )
+        guard kr == kIOReturnSuccess, let plugIn = plugInInterface,
+              let plugInVtbl = plugIn.pointee else {
+            throw SCSIPassthroughError.scsiInterfaceUnavailable("IOCreatePlugInInterfaceForService returned \(kr)")
+        }
+        defer { _ = plugInVtbl.pointee.Release(plugIn) }
+
+        var rawDevicePtr: LPVOID?
+        let qi = withUnsafeMutablePointer(to: &rawDevicePtr) { outPtr in
+            plugInVtbl.pointee.QueryInterface(
+                plugIn,
+                CFUUIDGetUUIDBytes(scsiDeviceInterfaceID()),
+                outPtr
+            )
+        }
+        guard qi == S_OK, let devicePtr = rawDevicePtr else {
+            throw SCSIPassthroughError.scsiInterfaceUnavailable("QueryInterface for SCSITaskDeviceInterface returned \(qi)")
+        }
+
+        let scsiDevice = devicePtr.assumingMemoryBound(
+            to: UnsafeMutablePointer<SCSITaskDeviceInterface>?.self
+        )
+        guard let scsiDeviceVtbl = scsiDevice.pointee else {
+            throw SCSIPassthroughError.scsiInterfaceUnavailable("empty SCSITaskDeviceInterface")
+        }
+        defer { _ = scsiDeviceVtbl.pointee.Release(scsiDevice) }
+
+        let exclusiveKR = scsiDeviceVtbl.pointee.ObtainExclusiveAccess(scsiDevice)
+        guard exclusiveKR == kIOReturnSuccess else {
+            throw SCSIPassthroughError.exclusiveAccessDenied(exclusiveKR)
+        }
+        defer { _ = scsiDeviceVtbl.pointee.ReleaseExclusiveAccess(scsiDevice) }
+
+        var awaitingConfirm = false
+        if action != .status {
+            let result = try runOneTask(device: scsiDevice, vtbl: scsiDeviceVtbl, cdb: cdb(for: action), readBytes: 0)
+            if action == .unlock && result.taskStatus == kSCSITaskStatus_CHECK_CONDITION {
+                let senseKey = result.sense.SENSE_KEY & 0x0F
+                if senseKey == 0x07 { // DATA_PROTECT
+                    awaitingConfirm = true
+                } else {
+                    throw SCSIPassthroughError.taskFailed("CHECK_CONDITION sense=0x\(String(senseKey, radix: 16))")
+                }
+            } else if result.taskStatus != kSCSITaskStatus_GOOD {
+                throw SCSIPassthroughError.taskFailed("SCSI status \(result.taskStatus.rawValue)")
+            }
+        }
+
+        let statusResult = try runOneTask(
+            device: scsiDevice,
+            vtbl: scsiDeviceVtbl,
+            cdb: cdb(for: .status),
+            readBytes: statusBytes
+        )
+        guard statusResult.taskStatus == kSCSITaskStatus_GOOD else {
+            throw SCSIPassthroughError.taskFailed("status query failed with \(statusResult.taskStatus.rawValue)")
+        }
+        return try decodeStatusPayload(statusResult.data, awaitingHardwareConfirm: awaitingConfirm)
+    }
+
+    private static func runOneTask(
+        device: UnsafeMutablePointer<UnsafeMutablePointer<SCSITaskDeviceInterface>?>,
+        vtbl: UnsafeMutablePointer<SCSITaskDeviceInterface>,
+        cdb: [UInt8],
+        readBytes: Int
+    ) throws -> (taskStatus: SCSITaskStatus, sense: SCSI_Sense_Data, data: Data) {
+        guard let task = vtbl.pointee.CreateSCSITask(device),
+              let taskVtbl = task.pointee else {
+            throw SCSIPassthroughError.scsiInterfaceUnavailable("CreateSCSITask returned nil")
+        }
+        defer { _ = taskVtbl.pointee.Release(task) }
+
+        var cdbBuffer = [UInt8](repeating: 0, count: 16)
+        for index in 0..<min(cdb.count, 16) {
+            cdbBuffer[index] = cdb[index]
+        }
+        let setCDB = cdbBuffer.withUnsafeMutableBufferPointer { buf in
+            taskVtbl.pointee.SetCommandDescriptorBlock(task, buf.baseAddress, UInt8(cdb.count))
+        }
+        guard setCDB == kIOReturnSuccess else {
+            throw SCSIPassthroughError.taskFailed("SetCommandDescriptorBlock returned \(setCDB)")
+        }
+
+        _ = taskVtbl.pointee.SetTimeoutDuration(task, 5000)
+
+        var inBuffer = [UInt8](repeating: 0, count: readBytes)
+        if readBytes > 0 {
+            let sgSet = inBuffer.withUnsafeMutableBytes { rawBuf -> IOReturn in
+                var sg = SCSITaskSGElement(
+                    address: IOVirtualAddress(UInt(bitPattern: rawBuf.baseAddress)),
+                    length: IOByteCount(readBytes)
+                )
+                return taskVtbl.pointee.SetScatterGatherEntries(
+                    task,
+                    &sg,
+                    1,
+                    UInt64(readBytes),
+                    UInt8(kSCSIDataTransfer_FromTargetToInitiator)
+                )
+            }
+            guard sgSet == kIOReturnSuccess else {
+                throw SCSIPassthroughError.taskFailed("SetScatterGatherEntries returned \(sgSet)")
+            }
+        } else {
+            let sgSet = taskVtbl.pointee.SetScatterGatherEntries(
+                task,
+                nil,
+                0,
+                0,
+                UInt8(kSCSIDataTransfer_NoDataTransfer)
+            )
+            guard sgSet == kIOReturnSuccess else {
+                throw SCSIPassthroughError.taskFailed("SetScatterGatherEntries(no-data) returned \(sgSet)")
+            }
+        }
+
+        var sense = SCSI_Sense_Data()
+        var status = kSCSITaskStatus_No_Status
+        var transferred: UInt64 = 0
+        let execKR = taskVtbl.pointee.ExecuteTaskSync(task, &sense, &status, &transferred)
+        guard execKR == kIOReturnSuccess else {
+            throw SCSIPassthroughError.taskFailed("ExecuteTaskSync returned \(execKR)")
+        }
+
+        let payload = readBytes > 0
+            ? Data(inBuffer.prefix(Int(min(transferred, UInt64(readBytes)))))
+            : Data()
+        return (status, sense, payload)
+    }
+
+    private static func uint16Property(_ entry: io_registry_entry_t, _ key: String) -> UInt16? {
+        guard let cf = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() else {
+            return nil
+        }
+        if let num = cf as? NSNumber {
+            return num.uint16Value
+        }
+        if let data = cf as? Data, data.count >= 2 {
+            return UInt16(data[0]) | (UInt16(data[1]) << 8)
+        }
+        return nil
+    }
+
+    private static func stringProperty(_ entry: io_registry_entry_t, _ key: String) -> String? {
+        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String
+    }
+}

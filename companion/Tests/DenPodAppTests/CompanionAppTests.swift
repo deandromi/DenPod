@@ -353,4 +353,110 @@ final class CompanionAppTests: XCTestCase {
             _ = LibraryBrowserView(section: section).environment(store)
         }
     }
+
+    func testHelperServiceModeTransportParsesStatusAndConfirmState() async throws {
+        let unlockedJSON = #"{"version":1,"isReadOnly":false,"canUnlock":true,"unlockedOnce":true,"refusalCode":0,"awaitingHardwareConfirm":false}"#
+        let transport = HelperServiceModeTransport(
+            diskProvider: { "disk9" },
+            helperRunner: { args in
+                XCTAssertEqual(args.last, "disk9")
+                return (true, unlockedJSON, nil)
+            }
+        )
+        let status = try await transport.requestWriteUnlock()
+        XCTAssertFalse(status.isReadOnly)
+        XCTAssertTrue(status.unlockedOnce)
+
+        let confirmJSON = #"{"version":1,"isReadOnly":true,"canUnlock":true,"unlockedOnce":false,"refusalCode":0,"awaitingHardwareConfirm":true}"#
+        let confirmTransport = HelperServiceModeTransport(
+            diskProvider: { "disk9" },
+            helperRunner: { _ in (true, confirmJSON, nil) }
+        )
+        do {
+            _ = try await confirmTransport.requestWriteUnlock()
+            XCTFail("expected hardwareConfirmationPending")
+        } catch let error as ServiceModeError {
+            XCTAssertEqual(error, .hardwareConfirmationPending)
+        }
+    }
+
+    func testScrobbleKeychainFlushAndPodcastEpisodeDownloadToStage() async throws {
+        final class MockTransport: HTTPTransport, @unchecked Sendable {
+            let wavData: Data
+            var requests: [URLRequest] = []
+            init(wavData: Data) { self.wavData = wavData }
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                requests.append(request)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if request.url?.pathExtension == "wav" {
+                    return (wavData, resp)
+                }
+                return (Data(#"{"status":"ok"}"#.utf8), resp)
+            }
+        }
+
+        // Minimal 1-second 44.1kHz stereo 16-bit PCM WAV header + silence.
+        var wav = Data("RIFF".utf8)
+        let dataSize: UInt32 = 4096
+        let riffSize = UInt32(36 + dataSize)
+        wav.append(contentsOf: withUnsafeBytes(of: riffSize.littleEndian, Array.init))
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        wav.append(contentsOf: [16, 0, 0, 0, 1, 0, 2, 0])
+        wav.append(contentsOf: [0x44, 0xAC, 0x00, 0x00, 0x10, 0xB1, 0x02, 0x00])
+        wav.append(contentsOf: [4, 0, 16, 0])
+        wav.append(contentsOf: "data".utf8)
+        wav.append(contentsOf: withUnsafeBytes(of: dataSize.littleEndian, Array.init))
+        wav.append(Data(count: Int(dataSize)))
+
+        let transport = MockTransport(wavData: wav)
+        let secrets = InMemorySecretStore()
+        let monitor = DeviceMonitor()
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodStoreScrobble-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try ScrobbleHistoryStore.append(
+            ScrobbleEntry(artist: "Artist", track: "Track", playedAtUnixSeconds: 1_760_000_100),
+            to: dir
+        )
+
+        let store = CompanionStore(monitor: monitor, secretStore: secrets)
+        store.listenBrainzToken = "my-secret-token"
+        store.saveScrobbleCredentials()
+        XCTAssertEqual(secrets.read(account: "listenbrainz.token"), "my-secret-token")
+
+        let device = ConnectedDevice(
+            id: "mock-scrobble",
+            name: "DenPod Classic",
+            mountURL: dir,
+            bsdDisk: "disk12",
+            totalBytes: 100_000_000,
+            freeBytes: 50_000_000,
+            version: DenPodVersion(major: 0, minor: 1, patch: 0),
+            bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+            boardID: 1,
+            failureCode: nil
+        )
+        monitor.setDevicesForTesting(connected: device, attached: nil)
+        await store.refreshFromDevice()
+        XCTAssertEqual(store.pendingScrobbleCount, 1)
+
+        store.scrobblingEnabled = true
+        let sent = await store.flushPendingScrobbles(transport: transport)
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(store.pendingScrobbleCount, 0)
+        XCTAssertTrue(try ScrobbleHistoryStore.read(from: dir).isEmpty)
+
+        let episode = PodcastEpisode(
+            title: "Episode One",
+            guid: "ep-1",
+            enclosureURL: URL(string: "https://example.com/ep1.wav")!
+        )
+        let client = PodcastFeedClient(transport: transport)
+        await store.downloadAndStagePodcastEpisode(episode, client: client)
+        XCTAssertEqual(store.stagedTracks.count, 1)
+        XCTAssertEqual(store.stagedTracks.first?.kind, .podcasts)
+    }
 }

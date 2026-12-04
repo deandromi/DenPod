@@ -55,6 +55,10 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
     /// The sector the caller asked to write at is outside the boot-record area.
     case invalidSeekSectors(UInt64)
 
+    /// Service Mode SCSI commands execute in-process via IOKit rather than
+    /// launching an external child executable.
+    case scsiExecutedInProcess(String)
+
     public var errorDescription: String? {
         switch self {
         case .invalidBSDDisk(let value):
@@ -69,6 +73,8 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
             return "seek sector \(value) is outside the boot-record area "
                 + "(\(PrivilegedCommand.minimumFirmwareSeekSector)…"
                 + "\(PrivilegedCommand.maximumFirmwareSeekSector))"
+        case .scsiExecutedInProcess(let subcommand):
+            return "\(subcommand) uses in-process IOKit SCSI passthrough"
         }
     }
 }
@@ -121,6 +127,15 @@ public enum PrivilegedCommand: Equatable, Sendable {
     case installFirmwarePartition(bsdDisk: String,
                                   partImagePath: String,
                                   seekSectors: UInt64)
+
+    /// Service Mode SCSI 0xE0 status query against a validated DenPod disk.
+    case serviceStatus(bsdDisk: String)
+
+    /// Service Mode SCSI 0xE0 write-unlock request against a validated DenPod disk.
+    case serviceUnlock(bsdDisk: String)
+
+    /// Service Mode SCSI 0xE0 relock request against a validated DenPod disk.
+    case serviceRelock(bsdDisk: String)
 
     // MARK: - the firmware write's bounds
 
@@ -263,6 +278,46 @@ public enum PrivilegedCommand: Equatable, Sendable {
                     "bs=512",
                     "seek=\(seekSectors)",
                     "conv=sync"]
+
+        case .serviceStatus(let bsdDisk),
+             .serviceUnlock(let bsdDisk),
+             .serviceRelock(let bsdDisk):
+            _ = try validateServiceDisk(bsdDisk)
+            throw PrivilegedCommandError.scsiExecutedInProcess("service")
         }
     }
+
+    /// Validates a target disk identifier for in-process SCSI `0xE0` commands.
+    public func validatedServiceTarget() throws -> (bsdDisk: String, action: SCSIServiceAction) {
+        switch self {
+        case .serviceStatus(let disk):
+            return (try Self.validateServiceDisk(disk), .status)
+        case .serviceUnlock(let disk):
+            return (try Self.validateServiceDisk(disk), .unlock)
+        case .serviceRelock(let disk):
+            return (try Self.validateServiceDisk(disk), .relock)
+        default:
+            throw PrivilegedCommandError.invalidBSDDisk("")
+        }
+    }
+
+    private func validateServiceDisk(_ bsdDisk: String) throws -> String {
+        try Self.validateServiceDisk(bsdDisk)
+    }
+
+    private static func validateServiceDisk(_ bsdDisk: String) throws -> String {
+        guard validateBSDDisk(bsdDisk) else {
+            throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
+        }
+        guard !isSystemDisk(bsdDisk) else {
+            throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
+        }
+        return bsdDisk
+    }
+}
+
+public enum SCSIServiceAction: String, Equatable, Sendable {
+    case status
+    case unlock
+    case relock
 }

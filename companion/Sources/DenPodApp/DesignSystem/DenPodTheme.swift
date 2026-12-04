@@ -106,35 +106,41 @@ public enum DenPodTheme {
     // MARK: - §5.2 and §7.2: two families, one division of labour
 
     /// The screen's title, in Playfair when available.
-    public static let displayFont = playfair(28, weight: .bold)
+    public static var displayFont: Font { playfair(28, weight: .bold) }
 
     /// A section heading; regular is allowed, semibold gives it a Mac weight.
-    public static let headingFont = playfair(20, weight: .semibold)
+    public static var headingFont: Font { playfair(20, weight: .semibold) }
 
     /// An album, artist or track name.
-    public static let nameFont = playfair(16, weight: .regular)
+    public static var nameFont: Font { playfair(16, weight: .regular) }
 
     /// Times, counts, lengths, labels — the machine's voice.
-    public static let infoFont = plexSans(13, weight: .regular)
+    public static var infoFont: Font { plexSans(13, weight: .regular) }
 
     /// The smallest line, and the one that stays muted.
-    public static let metaFont = plexSans(11.5, weight: .medium)
+    public static var metaFont: Font { plexSans(11.5, weight: .medium) }
 
     /// §5.7's reserved editorial style, at the Mac's size rather than 12 px.
-    public static let bodySerifFont = playfair(14, weight: .regular)
+    public static var bodySerifFont: Font { playfair(14, weight: .regular) }
 
     // MARK: - Font resolution
 
     private static func playfair(_ size: CGFloat, weight: Font.Weight) -> Font {
         let names: [String]
         if weight == .bold {
-            names = ["PlayfairDisplay-Bold", "PlayfairDisplay-Black"]
+            names = [
+                "PlayfairDisplay-Bold", "PlayfairDisplay-Black",
+                "Playfair-Bold", "Playfair-Black"
+            ]
         } else if weight == .semibold {
-            names = ["PlayfairDisplay-SemiBold", "PlayfairDisplay-Medium"]
+            names = [
+                "PlayfairDisplay-SemiBold", "PlayfairDisplay-Medium",
+                "Playfair-SemiBold", "Playfair-Medium"
+            ]
         } else {
-            names = ["PlayfairDisplay-Regular"]
+            names = ["PlayfairDisplay-Regular", "Playfair-Regular"]
         }
-        return font(names: names, family: "Playfair Display",
+        return font(names: names, families: ["Playfair Display", "Playfair"],
                     size: size, weight: weight, design: .serif)
     }
 
@@ -142,7 +148,7 @@ public enum DenPodTheme {
         let names = weight == .medium
             ? ["IBMPlexSans-Medium", "IBMPlexSans-SemiBold"]
             : ["IBMPlexSans-Regular", "IBMPlexSans"]
-        return font(names: names, family: "IBM Plex Sans",
+        return font(names: names, families: ["IBM Plex Sans"],
                     size: size, weight: weight, design: .default)
     }
 
@@ -150,12 +156,12 @@ public enum DenPodTheme {
     /// weight when only the variable face is present, and the system's own
     /// serif or sans when neither is. `NSFont` is asked rather than guessed, so
     /// a missing licence file cannot silently produce the wrong design.
-    private static func font(names: [String], family: String, size: CGFloat,
+    private static func font(names: [String], families: [String], size: CGFloat,
                              weight: Font.Weight, design: Font.Design) -> Font {
         for name in names where NSFont(name: name, size: size) != nil {
             return .custom(name, size: size)
         }
-        if NSFont(name: family, size: size) != nil {
+        for family in families where NSFont(name: family, size: size) != nil {
             return .custom(family, size: size).weight(weight)
         }
         return .system(size: size, weight: weight, design: design)
