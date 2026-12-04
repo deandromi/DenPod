@@ -172,7 +172,8 @@ FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_prefs.c \
                 $(FW_TESTS)/test_settings.c \
                 $(FW_TESTS)/test_spoken.c \
                 $(FW_TESTS)/test_promote.c \
-                $(FW_TESTS)/test_player_interactions.c
+                $(FW_TESTS)/test_player_interactions.c \
+                $(FW_TESTS)/test_full_screen_pass.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
 # The clock case runs in its own binary. It links den_timer.c and the timer's
