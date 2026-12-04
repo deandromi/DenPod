@@ -187,9 +187,11 @@ HOST_TEST_MODULES := $(ROOT)/shared/services/state/den_records.c \
                      $(ROOT)/shared/services/state/den_crc32c.c \
                      $(ROOT)/shared/services/state/den_state_log.c
 
-HOST_TEST_SRC := $(wildcard $(ROOT)/tests/host/boot/test_*.c)
+HOST_TEST_SRC := $(filter-out $(ROOT)/tests/host/boot/test_boot_powercut.c, \
+                    $(wildcard $(ROOT)/tests/host/boot/test_*.c))
 HOST_TESTS := $(patsubst $(ROOT)/tests/host/boot/%.c,$(BOOT_BUILD)/host/%, \
-                $(HOST_TEST_SRC))
+                $(HOST_TEST_SRC)) \
+              $(BOOT_BUILD)/host/test_boot_powercut
 
 # Two suites bring their own bodies: the splash runs the real HAL against the
 # panel model, and the disk runs the real ATA protocol against a model port.
@@ -220,6 +222,13 @@ DIAG_TEST_SRC := $(ROOT)/bootloader/den_boot_diag.c
 # The DFU hold is a pure policy module over an injected wheel reader and clock,
 # so its suite links that one body and no HAL.
 DFU_TEST_SRC := $(ROOT)/bootloader/den_boot_dfu.c
+
+# The power-cut sweep drives the boot state and the record layer under it, so its
+# suite names those bodies: den_bootstate is not in HOST_TEST_MODULES, and linking
+# it into every other suite would grow suites that never call it.
+POWERCUT_TEST_SRC := $(ROOT)/shared/services/state/den_bootstate.c \
+                     $(ROOT)/shared/services/state/den_records.c \
+                     $(ROOT)/shared/services/state/den_crc32c.c
 
 SERVICE_TEST_SRC := $(ROOT)/bootloader/den_boot_service.c \
                     $(ROOT)/bootloader/den_boot_disk.c \
@@ -501,6 +510,12 @@ $(BOOT_BUILD)/host/test_boot_dfu: $(ROOT)/tests/host/boot/test_boot_dfu.c \
                                   $(ROOT)/tests/host/den_test.h
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(DFU_TEST_SRC)
+
+$(BOOT_BUILD)/host/test_boot_powercut: $(ROOT)/tests/host/boot/test_boot_powercut.c \
+                                       $(POWERCUT_TEST_SRC) \
+                                       $(ROOT)/tests/host/den_test.h
+	@mkdir -p $(BOOT_BUILD)/host
+	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(POWERCUT_TEST_SRC)
 
 $(BOOT_BUILD)/host/test_boot_service: $(ROOT)/tests/host/boot/test_boot_service.c \
                                       $(SERVICE_TEST_SRC) \
