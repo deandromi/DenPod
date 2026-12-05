@@ -1691,6 +1691,45 @@ static int case_cbw_direction_mismatch_stalls(void)
     return 0;
 }
 
+static int case_large_lun_block_count_saturates(void)
+{
+    uint8_t cdb6[6] = {0x1Au, 0x00u, 0x3Fu, 0x00u, 12u, 0x00u};
+    uint8_t cdb10[10] = {0x5Au, 0x00u, 0x3Fu, 0x00u, 0u,
+                         0u,    0u,    0u,    16u,   0x00u};
+    uint8_t format[12];
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    msc.disk.sector_count_512 = 0x100000005ull * 8ull;
+
+    CHECK(run_bot(cdb6, 6u, 12u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 12u);
+    CHECK(get_be32(&fake_usb.device[4]) == 0xFFFFFFFFu);
+    CHECK(fake_usb.device[8] == 0u);
+    CHECK(get_be24(&fake_usb.device[9]) == 4096u);
+
+    CHECK(run_bot(cdb10, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 16u);
+    CHECK(get_be32(&fake_usb.device[8]) == 0xFFFFFFFFu);
+    CHECK(fake_usb.device[12] == 0u);
+    CHECK(get_be24(&fake_usb.device[13]) == 4096u);
+
+    memset(format, 0, sizeof(format));
+    format[0] = 0x23u;
+    format[8] = 0x0Cu;
+    CHECK(run_bot(format, 12u, 12u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 12u);
+    CHECK(get_be32(&fake_usb.device[4]) == 0xFFFFFFFFu);
+    CHECK(fake_usb.device[8] == 0x02u);
+    CHECK(get_be24(&fake_usb.device[9]) == 4096u);
+    return 0;
+}
+
 static const struct storage_case cases[] = {
     {"endpoint zero descriptors", case_descriptors},
     {"string descriptors", case_strings},
@@ -1715,7 +1754,9 @@ static const struct storage_case cases[] = {
     {"Service Mode vendor unlock, relock, status and identity",
      case_service_mode_vendor},
     {"CBW direction mismatch stalls both bulk pipes",
-     case_cbw_direction_mismatch_stalls}
+     case_cbw_direction_mismatch_stalls},
+    {"large LUN block counts saturate 32-bit MSC descriptors",
+     case_large_lun_block_count_saturates}
 };
 
 int main(void)

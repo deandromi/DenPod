@@ -426,6 +426,13 @@ static uint64_t msc_block_count(const struct den_msc *msc)
     return msc->disk.sector_count_512 >> DEN_MSC_BLOCK_SHIFT;
 }
 
+static uint32_t msc_block_count_32(const struct den_msc *msc)
+{
+    uint64_t blocks = msc_block_count(msc);
+
+    return (blocks > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)blocks;
+}
+
 static bool msc_lba_range(const struct den_msc *msc, uint64_t lba,
                           uint64_t blocks)
 {
@@ -536,7 +543,7 @@ static void msc_mode_sense_6(struct den_msc *msc, const uint8_t *cdb)
 {
     bool dbd = (cdb[1] & 0x08u) != 0u;
     uint32_t total = dbd ? 4u : 12u;
-    uint32_t blocks = (uint32_t)msc_block_count(msc);
+    uint32_t blocks = msc_block_count_32(msc);
 
     msc_zero(msc->block, total);
     msc->block[0] = (uint8_t)(total - 1u); /* mode data length */
@@ -555,7 +562,7 @@ static void msc_mode_sense_10(struct den_msc *msc, const uint8_t *cdb)
 {
     bool dbd = (cdb[1] & 0x08u) != 0u;
     uint32_t total = dbd ? 8u : 16u;
-    uint32_t blocks = (uint32_t)msc_block_count(msc);
+    uint32_t blocks = msc_block_count_32(msc);
 
     msc_zero(msc->block, total);
     msc_put_be16(&msc->block[0], (uint16_t)(total - 2u));
@@ -608,7 +615,7 @@ static void msc_read_capacity_16(struct den_msc *msc, const uint8_t *cdb)
 
 static void msc_read_format_capacities(struct den_msc *msc)
 {
-    uint32_t blocks = (uint32_t)msc_block_count(msc);
+    uint32_t blocks = msc_block_count_32(msc);
 
     msc_zero(msc->block, 12u);
     msc_put_be32(&msc->block[0], 8u); /* capacity list length */
