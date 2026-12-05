@@ -186,6 +186,15 @@ FW_CLOCK_SRC      := shared/core/den_startup.c shared/core/den_time.c \
                      tests/host/hal/den_fake_timer.c \
                      tests/host/fake/den_fake_clock.c
 
+# The host simulator library that DenPod.app dlopens to drive the real C
+# firmware over the fake HAL. Host-only (clang), so macOS 26 companion builds
+# can build it with zero dependency on the pinned ARM cross-compiler.
+FW_SIM_SRC      := $(FW_TESTS)/den_host_sim.c
+FW_SIM_HEAD     := $(FW_TESTS)/den_host_sim.h
+FW_SIM_DYLIB    := $(FW_BUILD)/libdenpod_sim.dylib
+FW_SIM_TEST_C   := $(FW_TESTS)/test_host_sim.c
+FW_SIM_TEST_BIN := $(FW_BUILD)/test_host_sim
+
 # What the suite links: the program's own sources, the modules it calls, and the
 # models that answer the register seam. den_hw_device.c is deliberately absent —
 # it is the device body of den_hw.h, and the host links den_hw_host.c instead
@@ -235,7 +244,7 @@ CHECK_TARGETS += firmware-checks
 TEST_TARGETS  += firmware-test
 
 .PHONY: firmware-all firmware firmware-test firmware-checks firmware-selftest \
-        firmware-image firmware-size firmware-clean
+        firmware-image firmware-sim firmware-size firmware-clean
 
 firmware-all: firmware-checks firmware-test firmware-image
 
@@ -260,8 +269,25 @@ FW_HOST_INCLUDES := -Itests/host -Itests/host/fake -Itests/host/storage -I$(FW_D
                     -Ishared/formats/index -Ishared/model \
                     -Ishared/services/audio -Ishared/formats/decoders
 
-firmware-test: $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN)
-	@set -e; for binary in $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN); do ./$$binary; done
+firmware-test: $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN) $(FW_SIM_TEST_BIN)
+	@set -e; for binary in $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN) $(FW_SIM_TEST_BIN); do ./$$binary; done
+
+firmware-sim: $(FW_SIM_DYLIB)
+
+$(FW_SIM_DYLIB): $(FW_SIM_SRC) $(FW_SIM_HEAD) $(FW_SUITE_SRC) $(FW_HEADS) \
+                 $(FW_SUITE_HEADS) | $(FW_ATLAS_GUARD)
+	@mkdir -p $(FW_BUILD)
+	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) -I$(FW_TESTS) -fPIC \
+	  -dynamiclib -install_name @rpath/libdenpod_sim.dylib \
+	  $(FW_SIM_SRC) $(FW_SUITE_SRC) $(FW_ATLAS) -lpthread -o $@
+
+$(FW_SIM_TEST_BIN): $(FW_SIM_TEST_C) $(FW_SIM_SRC) $(FW_SIM_HEAD) \
+                    $(FW_SUITE_SRC) $(FW_HEADS) $(FW_SUITE_HEADS) \
+                    tests/host/den_test.h | $(FW_ATLAS_GUARD)
+	@mkdir -p $(FW_BUILD)
+	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) -I$(FW_TESTS) \
+	  $(FW_SIM_TEST_C) $(FW_SIM_SRC) $(FW_SUITE_SRC) $(FW_ATLAS) \
+	  -lpthread -o $@
 
 $(FW_BUILD)/%: $(FW_TESTS)/%.c $(FW_SUITE_SRC) $(FW_HEADS) $(FW_SUITE_HEADS) \
                tests/host/den_test.h | $(FW_ATLAS_GUARD)
@@ -293,7 +319,7 @@ FW_CC   := $(DEN_CC)
 FW_NM   := $(DEN_TOOLCHAIN)/arm-elf-eabi-nm
 FW_SIZE := $(DEN_TOOLCHAIN)/arm-elf-eabi-size
 
-FW_GCC_INCLUDE := $(shell $(FW_CC) -print-file-name=include)
+FW_GCC_INCLUDE = $(if $(wildcard $(FW_CC)),$(shell $(FW_CC) -print-file-name=include),)
 
 FW_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     -fno-tree-loop-distribute-patterns \

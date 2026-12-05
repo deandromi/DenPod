@@ -7,7 +7,7 @@
  * and the banks; this file owns the record's meaning — a type, a key and a
  * payload — and nothing else.
  *
- * Seven settings, one record each, and one kind of record that is not a setting:
+ * Seven settings, one record each, and the records that are not settings:
  *
  *   type 1 (setting)        key 1 accent          one byte, den_ui_accent
  *                           key 2 backlight       one byte, option index 0..4
@@ -19,6 +19,11 @@
  *   type 2 (resume)         key: the low 32 bits of the track's content_hash,
  *                           payload 12 bytes: the hash's high 32 bits, then the
  *                           elapsed position in milliseconds, little-endian
+ *   type 5 (scrobble)       key: (sequence - 1) mod 32, payload 24 bytes:
+ *                           content hash, played ms, duration ms, sequence,
+ *                           flags, all little-endian. A 32-slot ring keeps the
+ *                           scrobble live set bounded, so compaction's index of
+ *                           128 slots has room for the settings beside it.
  *
  * The resume record carries the whole 64-bit hash in its payload because the
  * log's key is 32 bits (§9.5's frame, and the companion reads the same frame).
@@ -50,6 +55,7 @@
 #define DEN_PREFS_TYPE_RESUME 2u
 #define DEN_PREFS_TYPE_QUEUE 3u
 #define DEN_PREFS_TYPE_FAILURE 4u
+#define DEN_PREFS_TYPE_SCROBBLE 5u
 
 #define DEN_PREFS_KEY_ACCENT 1u
 #define DEN_PREFS_KEY_BACKLIGHT 2u
@@ -71,6 +77,14 @@
 #define DEN_PREFS_QUEUE_HEADER_BYTES 8u
 #define DEN_PREFS_EQ_CUSTOM_BYTES 6u
 #define DEN_PREFS_FAILURE_BYTES 16u
+
+/* §9.5's scrobble record: the companion's 0xDF copy reads exactly these bytes.
+ * The ring is 32 slots because the log is append-only and compaction's live set
+ * is one record per (type, key): a fixed 32-record window is what keeps the
+ * scrobbles from crowding the settings out of DEN_PREFS_INDEX_SLOTS. */
+#define DEN_PREFS_SCROBBLE_BYTES 24u
+#define DEN_PREFS_SCROBBLE_RING_SLOTS 32u
+#define DEN_PREFS_SCROBBLE_FLAG_SPOKEN 0x00000001u
 
 #define DEN_PREFS_FAIL_SRC_BOOTLOADER 1u
 #define DEN_PREFS_FAIL_SRC_FIRMWARE 2u
@@ -106,6 +120,15 @@ typedef struct den_prefs_failure_record
     uint64_t context;
 } den_prefs_failure_record;
 
+typedef struct den_prefs_scrobble_record
+{
+    uint64_t content_hash;
+    uint32_t played_ms;
+    uint32_t duration_ms;
+    uint32_t sequence;
+    uint32_t flags;
+} den_prefs_scrobble_record;
+
 typedef struct den_prefs_settings_bin
 {
     uint8_t accent;
@@ -123,11 +146,12 @@ typedef struct den_prefs_settings_bin
     uint64_t updated_unix_s;
 } den_prefs_settings_bin;
 
-/* One live setting per slot, and a resume record per spoken track. Sixty-four
- * slots is room for the seven settings, the handful of open books a person is
- * reading, and a compaction with slack; a log whose live set is larger is
- * refused by compaction rather than silently truncated. */
-#define DEN_PREFS_INDEX_SLOTS 64u
+/* One live record per slot: a setting, a resume record per spoken track, and
+ * the 32-slot scrobble ring. One hundred and twenty-eight slots is room for all
+ * of them and a compaction with slack; a log whose live set is larger is refused
+ * by compaction rather than silently truncated. The count is a power of two
+ * because den_state_log_compact indexes with a mask. */
+#define DEN_PREFS_INDEX_SLOTS 128u
 
 typedef struct den_prefs
 {
@@ -145,6 +169,8 @@ typedef struct den_prefs
     uint8_t backlight;   /* §4.7 row 5's option index, 0..4 */
     uint32_t writes;     /* appends that reached the log */
     uint32_t faults;     /* appends the medium refused */
+    uint32_t scrobble_next_seq; /* the next 1-based scrobble sequence */
+    uint8_t scrobble_seq_loaded; /* next_seq recovered from the log */
 } den_prefs;
 
 /* Open the store on a state partition window. The window's base and length are
@@ -245,6 +271,26 @@ den_err den_prefs_log_failure(den_prefs *prefs, uint16_t source, uint16_t code,
                               uint32_t detail, uint64_t context);
 den_err den_prefs_load_last_failure(den_prefs *prefs,
                                     den_prefs_failure_record *out);
+
+/* Append one scrobble. The sequence is recovered from the log on the first
+ * append after open, so a reboot continues numbering rather than starting at
+ * one again. The key is (sequence - 1) mod 32, which is the ring's slot, and the
+ * payload is exactly DEN_PREFS_SCROBBLE_BYTES of little-endian fields.
+ *
+ * Errors: DEN_ERR_ARGUMENT (NULL, or a zero content hash — a scrobble names a
+ * track), DEN_ERR_STATE (the store is not open, or the medium refused). */
+den_err den_prefs_log_scrobble(den_prefs *prefs, uint64_t content_hash,
+                               uint32_t played_ms, uint32_t duration_ms,
+                               uint32_t flags);
+
+/* Read the 32-slot scrobble ring, oldest sequence first. Only the latest record
+ * for each ring key is live, which is the log's own live-set rule; `*out_count`
+ * is what was written, and a smaller capacity keeps the oldest entries. Errors:
+ * DEN_ERR_ARGUMENT (NULL prefs or count, or a NULL out with capacity > 0),
+ * DEN_ERR_STATE (the store is not open). */
+den_err den_prefs_load_scrobbles(den_prefs *prefs,
+                                 den_prefs_scrobble_record *out,
+                                 uint32_t capacity, uint32_t *out_count);
 
 den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
                                       den_prefs_settings_bin *out);

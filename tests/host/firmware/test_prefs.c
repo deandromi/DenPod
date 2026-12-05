@@ -286,12 +286,216 @@ static int case_resume_round_trips_and_does_not_collide(void)
     return 0;
 }
 
+/* The scrobble record is the companion's 0xDF copy as well as the device's
+ * history, so its bytes are a promise: 24, little-endian, in the order
+ * den_prefs.h names. A round-trip would pass a swapped pair of fields; this
+ * visitor reads the frame the log actually wrote. */
+static den_state_status verify_scrobble_layout_visitor(void *context,
+                                                       uint16_t type,
+                                                       uint32_t key,
+                                                       const void *payload,
+                                                       uint32_t length)
+{
+    uint32_t *checked = (uint32_t *)context;
+    const uint8_t *bytes = (const uint8_t *)payload;
+
+    if ((type == DEN_PREFS_TYPE_SCROBBLE)
+        && (length == DEN_PREFS_SCROBBLE_BYTES) && (payload != NULL))
+    {
+        if ((key == 0u) && (bytes[0] == 0x11u) && (bytes[1] == 0x22u)
+            && (bytes[2] == 0x33u) && (bytes[3] == 0x44u)
+            && (bytes[4] == 0x55u) && (bytes[5] == 0x66u)
+            && (bytes[6] == 0x77u) && (bytes[7] == 0x88u)
+            && (bytes[8] == 0x01u) && (bytes[9] == 0x02u)
+            && (bytes[10] == 0x03u) && (bytes[11] == 0x04u)
+            && (bytes[12] == 0x05u) && (bytes[13] == 0x06u)
+            && (bytes[14] == 0x07u) && (bytes[15] == 0x08u)
+            && (bytes[16] == 0x01u) && (bytes[17] == 0x00u)
+            && (bytes[18] == 0x00u) && (bytes[19] == 0x00u)
+            && (bytes[20] == 0x09u) && (bytes[21] == 0x0Au)
+            && (bytes[22] == 0x0Bu) && (bytes[23] == 0x0Cu))
+        {
+            (*checked)++;
+        }
+    }
+    return DEN_STATE_OK;
+}
+
+static int case_scrobble_payload_is_little_endian(void)
+{
+    uint32_t checked = 0u;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, 0x8877665544332211ull,
+                                    0x04030201u, 0x08070605u, 0x0C0B0A09u),
+             DEN_OK);
+    CHECK_EQ(den_state_log_read(&prefs.log, prefs.scratch,
+                                (uint32_t)sizeof prefs.scratch,
+                                verify_scrobble_layout_visitor, &checked),
+             DEN_STATE_OK);
+    CHECK_EQ(checked, 1u);
+    CHECK_EQ(DEN_PREFS_SCROBBLE_BYTES, 24u);
+    return 0;
+}
+
+static int case_scrobble_round_trips(void)
+{
+    den_prefs_scrobble_record out[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    const uint64_t first = 0x1111222233334444ull;
+    const uint64_t second = 0x5555666677778888ull;
+    uint32_t count = 0xFFu;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    /* An empty ring is an answer, not an error. */
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, 0u);
+
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, first, 120000u, 240000u,
+                                    DEN_PREFS_SCROBBLE_FLAG_SPOKEN),
+             DEN_OK);
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, second, 180000u, 200000u, 0u),
+             DEN_OK);
+    CHECK_EQ(prefs.writes, 2u);
+
+    count = 0u;
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, 2u);
+    CHECK_EQ(out[0].content_hash, first);
+    CHECK_EQ(out[0].played_ms, 120000u);
+    CHECK_EQ(out[0].duration_ms, 240000u);
+    CHECK_EQ(out[0].sequence, 1u);
+    CHECK_EQ(out[0].flags, DEN_PREFS_SCROBBLE_FLAG_SPOKEN);
+    CHECK_EQ(out[1].content_hash, second);
+    CHECK_EQ(out[1].played_ms, 180000u);
+    CHECK_EQ(out[1].duration_ms, 200000u);
+    CHECK_EQ(out[1].sequence, 2u);
+    CHECK_EQ(out[1].flags, 0u);
+
+    /* A smaller capacity returns the oldest and still says how many. */
+    count = 0u;
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out, 1u, &count), DEN_OK);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(out[0].sequence, 1u);
+    return 0;
+}
+
+static int case_scrobble_sequence_survives_reopen(void)
+{
+    struct den_state_media handle = tsm_handle();
+    den_prefs_scrobble_record out[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint32_t count = 0u;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, 0xA1u, 1000u, 200000u, 0u),
+             DEN_OK);
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, 0xA2u, 2000u, 200000u, 0u),
+             DEN_OK);
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, 0xA3u, 3000u, 200000u, 0u),
+             DEN_OK);
+    CHECK_EQ(prefs.scrobble_next_seq, 4u);
+    CHECK_EQ(prefs.scrobble_seq_loaded, 1u);
+
+    /* A reboot is a second handle; the first append after it recovers the
+     * highest sequence the log holds rather than restarting at one. */
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(prefs_again.scrobble_seq_loaded, 0u);
+    CHECK_EQ(den_prefs_log_scrobble(&prefs_again, 0xA4u, 4000u, 200000u, 0u),
+             DEN_OK);
+    CHECK_EQ(prefs_again.scrobble_next_seq, 5u);
+
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs_again, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, 4u);
+    CHECK_EQ(out[0].sequence, 1u);
+    CHECK_EQ(out[1].sequence, 2u);
+    CHECK_EQ(out[2].sequence, 3u);
+    CHECK_EQ(out[3].sequence, 4u);
+    CHECK_EQ(out[3].content_hash, 0xA4u);
+    return 0;
+}
+
+static int case_scrobble_ring_keeps_the_last_32(void)
+{
+    den_prefs_scrobble_record out[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint32_t count = 0u;
+    uint32_t i;
+
+    if (formatted_store() != 0)
+        return 1;
+    for (i = 1u; i <= 40u; ++i)
+    {
+        CHECK_EQ(den_prefs_log_scrobble(&prefs, 0x1000u + i, i * 1000u,
+                                        200000u, 0u),
+                 DEN_OK);
+    }
+
+    /* Sequences 9..40 survive: the ring has 32 keys and each append reuses
+     * (sequence - 1) mod 32. */
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, DEN_PREFS_SCROBBLE_RING_SLOTS);
+    for (i = 0u; i < count; ++i)
+    {
+        CHECK_EQ(out[i].sequence, i + 9u);
+        CHECK_EQ(out[i].content_hash, 0x1000u + i + 9u);
+    }
+
+    /* Compaction keeps one record per key, so the ring is still 32 and the
+     * index of 128 slots has room for it. */
+    CHECK_EQ(den_state_log_compact(&prefs.log, prefs.scratch,
+                                   (uint32_t)sizeof prefs.scratch),
+             DEN_STATE_OK);
+    count = 0u;
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, DEN_PREFS_SCROBBLE_RING_SLOTS);
+    CHECK_EQ(out[0].sequence, 9u);
+    CHECK_EQ(out[31].sequence, 40u);
+
+    /* And the next record continues the numbering, dropping the oldest. */
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, 0x2000u, 41000u, 200000u, 0u),
+             DEN_OK);
+    count = 0u;
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, DEN_PREFS_SCROBBLE_RING_SLOTS);
+    CHECK_EQ(out[0].sequence, 10u);
+    CHECK_EQ(out[31].sequence, 41u);
+    return 0;
+}
+
+static int case_scrobble_zero_hash_is_refused(void)
+{
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_log_scrobble(&prefs, 0u, 1u, 2u, 0u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(prefs.writes, 0u);
+    return 0;
+}
+
 static int case_null_arguments(void)
 {
     struct den_state_media handle = tsm_handle();
     uint8_t accent = 0u;
     uint8_t index = 0u;
     uint32_t elapsed = 0u;
+    den_prefs_scrobble_record scrobble;
+    uint32_t scrobble_count = 0u;
 
     CHECK_EQ(den_prefs_open_media(NULL, &handle), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_open_media(&prefs, NULL), DEN_ERR_ARGUMENT);
@@ -305,6 +509,14 @@ static int case_null_arguments(void)
     CHECK_EQ(den_prefs_load_resume(NULL, 1u, &elapsed), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_load_resume(&prefs, 1u, NULL), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_save_resume(NULL, 1u, 0u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_log_scrobble(NULL, 1u, 0u, 0u, 0u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_scrobbles(NULL, &scrobble, 1u, &scrobble_count),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, NULL, 1u, &scrobble_count),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, &scrobble, 1u, NULL),
+             DEN_ERR_ARGUMENT);
     return 0;
 }
 
@@ -319,6 +531,15 @@ int main(void)
         { "the five new settings round-trip", case_settings_round_trip },
         { "a resume position is per track, not per key word",
           case_resume_round_trips_and_does_not_collide },
+        { "a scrobble round-trips", case_scrobble_round_trips },
+        { "the scrobble payload is little-endian",
+          case_scrobble_payload_is_little_endian },
+        { "scrobble sequences survive a reboot",
+          case_scrobble_sequence_survives_reopen },
+        { "the scrobble ring keeps the last 32",
+          case_scrobble_ring_keeps_the_last_32 },
+        { "a zero scrobble hash is refused",
+          case_scrobble_zero_hash_is_refused },
         { "null arguments are refused", case_null_arguments }
     };
 

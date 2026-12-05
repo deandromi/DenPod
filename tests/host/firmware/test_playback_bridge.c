@@ -13,7 +13,9 @@
 #include <string.h>
 
 #include "den_playback_bridge.h"
+#include "den_prefs.h"
 #include "den_test.h"
+#include "state_media.h"
 
 #define TEST_FRAMES 3000u
 #define TEST_DATA_BYTES (TEST_FRAMES * 4u)
@@ -28,6 +30,7 @@ struct wav_source
 static den_app app;
 static den_playback_bridge bridge;
 static struct wav_source source;
+static den_prefs prefs;
 
 static void put16(uint8_t *p, uint16_t value)
 {
@@ -88,6 +91,32 @@ static void fresh(void)
     memset(&bridge, 0, sizeof bridge);
     source_build();
     den_playback_bridge_init(&bridge, &app);
+}
+
+/* A formatted state partition and the bridge bound to it, which is what a
+ * device with a partition and a library has. */
+static int open_store(void)
+{
+    struct den_state_media handle = tsm_handle();
+
+    if (tsm_format() != 0)
+        return 1;
+    if (den_prefs_open_media(&prefs, &handle) != DEN_OK)
+        return 1;
+    app.prefs = &prefs;
+    return 0;
+}
+
+static uint32_t scrobble_count(void)
+{
+    den_prefs_scrobble_record out[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint32_t count = 0u;
+
+    if (den_prefs_load_scrobbles(&prefs, out,
+                                 DEN_PREFS_SCROBBLE_RING_SLOTS, &count)
+        != DEN_OK)
+        return 0xFFFFFFFFu;
+    return count;
 }
 
 static int case_wav_decodes_through_the_ring(void)
@@ -203,6 +232,126 @@ static int case_refusals(void)
     return 0;
 }
 
+/* §9.5's scrobble: a music track of at least 30 s appends one record when half
+ * of it has reached the ring, and never a second one, whatever pause and resume
+ * do afterwards. */
+static int case_scrobble_logs_once_past_half(void)
+{
+    den_prefs_scrobble_record out[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint32_t count = 0u;
+    uint32_t logged_ms;
+    uint32_t passes;
+
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+
+    /* Four minutes long, 119.99 s heard: the first chunk that reaches the ring
+     * crosses half. Without a library this suite sets the hash and duration
+     * that pb_set_metadata would have set. */
+    bridge.current_hash = 0x123456789ABCDEF0ull;
+    bridge.duration_ms = 240000u;
+    bridge.scrobble_played_ms = 119990u;
+
+    for (passes = 0u; (passes < 2000u) && (bridge.scrobble_logged == 0u);
+         ++passes)
+    {
+        den_playback_bridge_service(&bridge);
+    }
+    CHECK_EQ(bridge.scrobble_logged, 1u);
+    CHECK(bridge.scrobble_played_ms >= 120000u);
+    CHECK(bridge.scrobble_played_ms < 240000u);
+    logged_ms = bridge.scrobble_played_ms;
+
+    /* Pause and resume do not append a second record, and neither does the
+     * rest of the track. */
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.scrobble_logged, 1u);
+
+    for (passes = 0u; (passes < 20000u) && (bridge.running != 0u); ++passes)
+    {
+        den_playback_bridge_service(&bridge);
+    }
+    CHECK(passes < 20000u);
+
+    CHECK_EQ(den_prefs_load_scrobbles(&prefs, out,
+                                      DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(out[0].content_hash, 0x123456789ABCDEF0ull);
+    CHECK_EQ(out[0].played_ms, logged_ms);
+    CHECK_EQ(out[0].duration_ms, 240000u);
+    CHECK_EQ(out[0].sequence, 1u);
+    CHECK_EQ(out[0].flags, 0u);
+    return 0;
+}
+
+static int case_spoken_tracks_are_not_scrobbled(void)
+{
+    uint32_t peak = 0u;
+    uint32_t passes;
+
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    bridge.current_hash = 0x2222333344445555ull;
+    bridge.duration_ms = 240000u;
+    bridge.current_spoken = 1u;
+    bridge.scrobble_played_ms = 239000u;
+
+    for (passes = 0u; (passes < 20000u) && (bridge.running != 0u); ++passes)
+    {
+        den_playback_bridge_service(&bridge);
+        if (bridge.scrobble_played_ms > peak)
+            peak = bridge.scrobble_played_ms;
+    }
+    CHECK(passes < 20000u);
+    /* The counter moved, so the hook ran; a podcast resumes instead (§6.8). */
+    CHECK(peak > 239000u);
+    CHECK_EQ(bridge.scrobble_logged, 0u);
+    CHECK_EQ(scrobble_count(), 0u);
+    return 0;
+}
+
+static int case_short_tracks_are_not_scrobbled(void)
+{
+    uint32_t passes;
+
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    bridge.current_hash = 0x3333444455556666ull;
+    bridge.duration_ms = 29000u;
+    /* Past the 30 s floor the zero-duration branch uses: a track shorter than
+     * 30 s is not scrobbled at all, whatever reached the ring. */
+    bridge.scrobble_played_ms = 60000u;
+
+    for (passes = 0u; (passes < 20000u) && (bridge.running != 0u); ++passes)
+    {
+        den_playback_bridge_service(&bridge);
+        if (bridge.scrobble_played_ms != 60000u)
+            break;
+    }
+    CHECK(bridge.scrobble_played_ms > 60000u);
+    CHECK_EQ(bridge.scrobble_logged, 0u);
+    CHECK_EQ(scrobble_count(), 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -210,9 +359,17 @@ int main(void)
         { "pause and resume follow the UI", case_pause_and_resume_follow_the_ui },
         { "the equaliser follows the UI curve",
           case_equaliser_follows_the_ui_curve },
-        { "refusals are named", case_refusals }
+        { "refusals are named", case_refusals },
+        { "a scrobble is logged once past half",
+          case_scrobble_logs_once_past_half },
+        { "a spoken track is not scrobbled",
+          case_spoken_tracks_are_not_scrobbled },
+        { "a short track is not scrobbled",
+          case_short_tracks_are_not_scrobbled }
     };
 
+    if (tsm_init() != 0)
+        return 1;
     return den_test_run("playback_bridge", cases,
                         (int)(sizeof cases / sizeof cases[0]));
 }

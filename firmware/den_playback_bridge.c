@@ -1069,6 +1069,8 @@ static void pb_play_current(den_playback_bridge *b)
         pb_resume_save(b);
 
     b->current = track;
+    b->scrobble_played_ms = 0u;
+    b->scrobble_logged = 0u;
     if (den_playback_bridge_play(b, info.format, read, context, length)
         != DEN_OK)
     {
@@ -1152,6 +1154,8 @@ static void pb_on_ring_pop(den_playback_bridge *b)
             uint32_t new_rate;
 
             b->gapless_pending = 0u;
+            b->scrobble_played_ms = 0u;
+            b->scrobble_logged = 0u;
             (void)den_model_playback_start(&b->playback);
             pb_set_metadata(b);
             pb_load_track_lrc(b);
@@ -1283,6 +1287,8 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     {
         b->gapless_tail_chunks = 0u;
         b->gapless_pending = 0u;
+        b->scrobble_played_ms = 0u;
+        b->scrobble_logged = 0u;
         (void)den_model_playback_start(&b->playback);
         pb_set_metadata(b);
         pb_load_track_lrc(b);
@@ -1297,19 +1303,71 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     return 1;
 }
 
+/* --- §9.5's scrobble record ---------------------------------------------- */
+
+/* One record per track, appended when the person has heard half of it or four
+ * minutes of a longer one. The counter is the milliseconds that reached the
+ * ring, so a seek is not a listen and a pause costs nothing; a podcast or an
+ * audiobook is §6.8's resume instead, and a track shorter than 30 seconds is
+ * not scrobbled at all. Everything is integer and the halving is a shift: a
+ * runtime divide would be __aeabi_uidiv (§1.2). */
+static void pb_maybe_scrobble(den_playback_bridge *b, uint32_t delta_ms)
+{
+    uint8_t trigger = 0u;
+
+    if (b == NULL)
+        return;
+    if (b->scrobble_played_ms > (UINT32_MAX - delta_ms))
+    {
+        b->scrobble_played_ms = UINT32_MAX;
+    }
+    else
+    {
+        b->scrobble_played_ms += delta_ms;
+    }
+
+    if ((b->scrobble_logged != 0u) || (b->current_hash == 0u)
+        || (b->current_spoken != 0u) || (b->app == NULL)
+        || (b->app->prefs == NULL))
+    {
+        return;
+    }
+    if (b->duration_ms >= 30000u)
+    {
+        if ((b->scrobble_played_ms >= 240000u)
+            || (b->scrobble_played_ms >= (b->duration_ms >> 1u)))
+        {
+            trigger = 1u;
+        }
+    }
+    else if (b->duration_ms == 0u)
+    {
+        if (b->scrobble_played_ms >= 30000u)
+        {
+            trigger = 1u;
+        }
+    }
+    if (trigger != 0u)
+    {
+        b->scrobble_logged = 1u;
+        (void)den_prefs_log_scrobble(b->app->prefs, b->current_hash,
+                                     b->scrobble_played_ms, b->duration_ms,
+                                     0u);
+    }
+}
+
 static void pb_consume(den_playback_bridge *b)
 {
     uint32_t read_index;
+    uint32_t rate;
+    uint32_t ms;
 
     if (den_audio_ring_next_read(&b->ring, &read_index) != 1)
         return;
-    {
-        uint32_t rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
-        uint32_t ms = pb_udiv64((uint64_t)b->chunk_pairs[read_index] * 1000u,
-                                rate);
-
-        den_model_playback_advance(&b->playback, ms);
-    }
+    rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
+    ms = pb_udiv64((uint64_t)b->chunk_pairs[read_index] * 1000u, rate);
+    den_model_playback_advance(&b->playback, ms);
+    pb_maybe_scrobble(b, ms);
     (void)den_audio_ring_consume(&b->ring);
     pb_on_ring_pop(b);
 }
@@ -1350,8 +1408,12 @@ static void pb_drain_i2s(den_playback_bridge *b)
     }
 
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
-    den_model_playback_advance(&b->playback,
-                               pb_udiv64((uint64_t)pairs * 1000u, rate));
+    {
+        uint32_t ms = pb_udiv64((uint64_t)pairs * 1000u, rate);
+
+        den_model_playback_advance(&b->playback, ms);
+        pb_maybe_scrobble(b, ms);
+    }
     (void)den_audio_ring_consume(&b->ring);
     b->i2s_out_pos = 0u;
     b->i2s_draining = 0u;
@@ -1543,6 +1605,8 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->last_vol_limit = 0u;
     bridge->eq_preset_seen = 0u;
     bridge->current_spoken = 0u;
+    bridge->scrobble_played_ms = 0u;
+    bridge->scrobble_logged = 0u;
     bridge->started = 0u;
     bridge->running = 0u;
     bridge->finished = 0u;
@@ -1611,6 +1675,8 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
     bridge->gapless_tail_chunks = 0u;
     bridge->gapless_pending = 0u;
     bridge->pending_seek_ms = 0u;
+    bridge->scrobble_played_ms = 0u;
+    bridge->scrobble_logged = 0u;
     bridge->rg_scanned = 0u;
     den_audio_rg_init(&bridge->track_rg);
     (void)den_audio_ring_init(&bridge->ring, DEN_PLAYBACK_RING_CHUNKS);
@@ -1642,6 +1708,8 @@ static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
     b->gapless_pending = 0u;
     b->pending_seek_ms = 0u;
     b->current_hash = 0u;
+    b->scrobble_played_ms = 0u;
+    b->scrobble_logged = 0u;
     (void)den_model_playback_stop(&b->playback);
     pb_audio_silence(b);
 }

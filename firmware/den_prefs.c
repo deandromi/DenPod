@@ -34,6 +34,17 @@ struct prefs_scan
     den_prefs_failure_record failure_out;
 };
 
+/* The scrobble ring's one scan: `records` and `occupied` are the caller's
+ * 32-entry table (NULL when only the highest sequence is wanted), and
+ * `max_seq` is the newest sequence seen anywhere in the log. */
+struct prefs_scrobble_scan
+{
+    den_prefs_scrobble_record *records;
+    uint8_t *occupied;
+    uint32_t max_seq;
+    uint8_t found;
+};
+
 static uint16_t prefs_le16(const uint8_t *p)
 {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -82,6 +93,62 @@ static void prefs_scan_init(struct prefs_scan *scan, uint16_t type, uint32_t key
     }
     scan->type = type;
     scan->key = key;
+}
+
+static void prefs_scrobble_scan_init(struct prefs_scrobble_scan *scan,
+                                     den_prefs_scrobble_record *records,
+                                     uint8_t *occupied)
+{
+    uint8_t *bytes = (uint8_t *)scan;
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)sizeof *scan; ++i)
+    {
+        bytes[i] = 0u;
+    }
+    scan->records = records;
+    scan->occupied = occupied;
+}
+
+/* Every valid scrobble is also a candidate for the highest sequence; only a
+ * caller with a table gets the records themselves. `max_seq` is the answer
+ * den_prefs_log_scrobble needs after a reboot, and it is scanned here rather
+ * than kept in the log's header because the payload owns the meaning. */
+static den_state_status prefs_visit_scrobble(void *context, uint16_t type,
+                                             uint32_t key,
+                                             const void *payload,
+                                             uint32_t length)
+{
+    struct prefs_scrobble_scan *scan = (struct prefs_scrobble_scan *)context;
+    const uint8_t *bytes = (const uint8_t *)payload;
+    uint32_t sequence;
+
+    if ((scan == NULL) || (payload == NULL))
+    {
+        return DEN_STATE_OK;
+    }
+    if ((type != DEN_PREFS_TYPE_SCROBBLE)
+        || (length != DEN_PREFS_SCROBBLE_BYTES))
+    {
+        return DEN_STATE_OK;
+    }
+    sequence = prefs_le32(&bytes[16]);
+    if ((scan->found == 0u) || (sequence > scan->max_seq))
+    {
+        scan->max_seq = sequence;
+        scan->found = 1u;
+    }
+    if ((scan->records != NULL) && (scan->occupied != NULL)
+        && (key < DEN_PREFS_SCROBBLE_RING_SLOTS))
+    {
+        scan->records[key].content_hash = prefs_le64(&bytes[0]);
+        scan->records[key].played_ms = prefs_le32(&bytes[8]);
+        scan->records[key].duration_ms = prefs_le32(&bytes[12]);
+        scan->records[key].sequence = sequence;
+        scan->records[key].flags = prefs_le32(&bytes[20]);
+        scan->occupied[key] = 1u;
+    }
+    return DEN_STATE_OK;
 }
 
 /* The log streams every valid record in order, so the last matching record is
@@ -174,7 +241,8 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
     return DEN_STATE_OK;
 }
 
-static den_err prefs_scan_log(den_prefs *prefs, struct prefs_scan *scan)
+static den_err prefs_read_log(den_prefs *prefs, den_state_visit visit,
+                              void *context)
 {
     den_state_status status;
 
@@ -183,13 +251,18 @@ static den_err prefs_scan_log(den_prefs *prefs, struct prefs_scan *scan)
         return DEN_ERR_STATE;
     }
     status = den_state_log_read(&prefs->log, prefs->scratch,
-                                (uint32_t)sizeof prefs->scratch, prefs_visit,
-                                scan);
+                                (uint32_t)sizeof prefs->scratch, visit,
+                                context);
     if (status != DEN_STATE_OK)
     {
         return DEN_ERR_STATE;
     }
     return DEN_OK;
+}
+
+static den_err prefs_scan_log(den_prefs *prefs, struct prefs_scan *scan)
+{
+    return prefs_read_log(prefs, prefs_visit, scan);
 }
 
 /* One append, with the one compaction this module performs when the active bank
@@ -665,6 +738,119 @@ den_err den_prefs_load_last_failure(den_prefs *prefs,
         return DEN_ERR_STATE;
     }
     *out = scan.failure_out;
+    return DEN_OK;
+}
+
+den_err den_prefs_log_scrobble(den_prefs *prefs, uint64_t content_hash,
+                               uint32_t played_ms, uint32_t duration_ms,
+                               uint32_t flags)
+{
+    uint8_t payload[DEN_PREFS_SCROBBLE_BYTES];
+    struct prefs_scrobble_scan scan;
+    den_err err;
+    uint32_t sequence;
+    uint32_t key;
+
+    if ((prefs == NULL) || (content_hash == 0u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (prefs->scrobble_seq_loaded == 0u)
+    {
+        prefs_scrobble_scan_init(&scan, NULL, NULL);
+        if (prefs_read_log(prefs, prefs_visit_scrobble, &scan) != DEN_OK)
+        {
+            return DEN_ERR_STATE;
+        }
+        prefs->scrobble_next_seq = scan.max_seq + 1u;
+        prefs->scrobble_seq_loaded = 1u;
+    }
+
+    sequence = prefs->scrobble_next_seq;
+    prefs_put64(&payload[0], content_hash);
+    prefs_put32(&payload[8], played_ms);
+    prefs_put32(&payload[12], duration_ms);
+    prefs_put32(&payload[16], sequence);
+    prefs_put32(&payload[20], flags);
+    key = (sequence - 1u) & (DEN_PREFS_SCROBBLE_RING_SLOTS - 1u);
+    err = prefs_append(prefs, DEN_PREFS_TYPE_SCROBBLE, key, payload,
+                       DEN_PREFS_SCROBBLE_BYTES);
+    if (err == DEN_OK)
+    {
+        prefs->scrobble_next_seq = sequence + 1u;
+    }
+    return err;
+}
+
+den_err den_prefs_load_scrobbles(den_prefs *prefs,
+                                 den_prefs_scrobble_record *out,
+                                 uint32_t capacity, uint32_t *out_count)
+{
+    struct prefs_scrobble_scan scan;
+    den_prefs_scrobble_record table[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint8_t occupied[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint8_t *table_bytes = (uint8_t *)table;
+    uint32_t count = 0u;
+    uint32_t written;
+    uint32_t i;
+
+    if ((prefs == NULL) || (out_count == NULL)
+        || ((capacity > 0u) && (out == NULL)))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    for (i = 0u; i < (uint32_t)sizeof table; ++i)
+    {
+        table_bytes[i] = 0u;
+    }
+    for (i = 0u; i < DEN_PREFS_SCROBBLE_RING_SLOTS; ++i)
+    {
+        occupied[i] = 0u;
+    }
+    prefs_scrobble_scan_init(&scan, table, occupied);
+    if (prefs_read_log(prefs, prefs_visit_scrobble, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+
+    /* The visitor leaves one record per key; compact those to the front, then
+     * order them by sequence. Insertion sort rather than recursion: 32 entries
+     * and no call stack beyond this frame (§13.6). */
+    for (i = 0u; i < DEN_PREFS_SCROBBLE_RING_SLOTS; ++i)
+    {
+        if (occupied[i] != 0u)
+        {
+            table[count] = table[i];
+            ++count;
+        }
+    }
+    for (i = 1u; i < count; ++i)
+    {
+        den_prefs_scrobble_record hold = table[i];
+        uint32_t j = i;
+
+        while ((j > 0u) && (table[j - 1u].sequence > hold.sequence))
+        {
+            table[j] = table[j - 1u];
+            --j;
+        }
+        table[j] = hold;
+    }
+
+    written = (count < capacity) ? count : capacity;
+    for (i = 0u; i < written; ++i)
+    {
+        out[i] = table[i];
+    }
+    *out_count = written;
     return DEN_OK;
 }
 

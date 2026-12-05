@@ -152,6 +152,13 @@ typedef struct den_playback_bridge
     uint8_t eq_preset_seen;  /* §4.4's preset last applied to the curve */
     uint8_t current_spoken;  /* the track is a podcast or an audiobook */
 
+    /* §9.5's scrobble record: the milliseconds of the current track that
+     * reached the ring, and whether its one record has been appended. The
+     * counter is what the person heard, not the model's clock, so a seek does
+     * not count and a pause keeps the total. */
+    uint32_t scrobble_played_ms;
+    uint8_t scrobble_logged;
+
     char now_title[DEN_PLAYBACK_TEXT_BYTES];
     char now_artist[DEN_PLAYBACK_TEXT_BYTES];
     char now_album[DEN_PLAYBACK_TEXT_BYTES];
