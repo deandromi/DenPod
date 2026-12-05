@@ -91,6 +91,7 @@
  * truncated path is a different track (§9.9's own words), so no string is
  * silently shortened. */
 #define DEN_LIBRARY_ALBUM_TITLE_BYTES 48u
+#define DEN_LIBRARY_SPOKEN_KEY_BYTES 256u
 #define DEN_LIBRARY_ALBUM_ARTIST_BYTES 48u
 #define DEN_LIBRARY_ARTIST_NAME_BYTES 40u
 #define DEN_LIBRARY_ARTIST_META_BYTES 16u
@@ -142,6 +143,9 @@ typedef struct den_library_spoken_group
     uint32_t total;
     uint32_t unplayed;
     uint64_t cover_hash;
+    char key[DEN_LIBRARY_SPOKEN_KEY_BYTES];
+    uint32_t key_len;
+    uint32_t key_hash;
 } den_library_spoken_group;
 
 /* One row for den_library_bridge_add_spoken: the shape both the index walk and

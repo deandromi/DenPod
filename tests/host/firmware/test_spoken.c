@@ -289,6 +289,59 @@ static int case_no_library_is_a_no_op(void)
     return 0;
 }
 
+static int case_long_spoken_titles_group_together(void)
+{
+    static const char show_a[] =
+        "The Extremely Long Spoken Podcast Show Title Exceeding Forty-Eight Bytes Part A";
+    static const char show_b[] =
+        "The Extremely Long Spoken Podcast Show Title Exceeding Forty-Eight Bytes Part B";
+    static const char book_a[] =
+        "An Unabridged Classic Audiobook Title That Runs Well Past Forty-Eight Bytes In Length";
+    struct index_fixture fixture;
+
+    if (open_fixture(&fixture) != 0)
+        return 1;
+
+    /* Reset fixture albums/tracks and group directly through add_spoken(). */
+    library.podcast_count = 0u;
+    library.audiobook_count = 0u;
+
+    if (add_spoken(order_track(0u), 0xD000000000000000ull,
+                   "Podcasts/LongA/e1.mp3", show_a)
+        != 0)
+        return 1;
+    if (add_spoken(order_track(1u), 0xD000000000000001ull,
+                   "Podcasts/LongA/e2.mp3", show_a)
+        != 0)
+        return 1;
+    if (add_spoken(order_track(2u), 0xD000000000000002ull,
+                   "Podcasts/LongB/e1.mp3", show_b)
+        != 0)
+        return 1;
+
+    CHECK_EQ(library.podcast_count, 2u);
+    CHECK_EQ(library.podcast_groups[0].total, 2u);
+    CHECK_EQ(library.podcast_groups[0].count, 2u);
+    CHECK_EQ(library.podcast_groups[1].total, 1u);
+    CHECK_EQ(library.podcast_groups[1].count, 1u);
+
+    if (add_spoken(order_track(3u), 0xD000000000000003ull,
+                   "Audiobooks/LongBook/ch01.m4b", book_a)
+        != 0)
+        return 1;
+    if (add_spoken(order_track(4u), 0xD000000000000004ull,
+                   "Audiobooks/LongBook/ch02.m4b", book_a)
+        != 0)
+        return 1;
+
+    CHECK_EQ(library.audiobook_count, 1u);
+    CHECK_EQ(library.audiobook_groups[0].total, 2u);
+    CHECK_EQ(library.audiobook_groups[0].count, 2u);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -301,7 +354,9 @@ int main(void)
           case_an_audiobook_is_spoken_and_remembers_progress },
         { "an episode with no record is unplayed",
           case_a_podcast_marks_unplayed },
-        { "no library is a no-op", case_no_library_is_a_no_op }
+        { "no library is a no-op", case_no_library_is_a_no_op },
+        { "long spoken titles group by full album key",
+          case_long_spoken_titles_group_together }
     };
 
     return den_test_run("spoken", cases,

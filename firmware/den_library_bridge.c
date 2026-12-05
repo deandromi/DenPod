@@ -605,25 +605,63 @@ static uint32_t *lb_group_count_ptr(den_library_bridge *b, uint8_t kind)
     return (kind == 1u) ? &b->podcast_count : &b->audiobook_count;
 }
 
+static void lb_spoken_key_meta(const char *text, uint32_t *out_len,
+                               uint32_t *out_hash)
+{
+    uint32_t len = 0u;
+    uint32_t hash = 0x811C9DC5u;
+
+    if (text != NULL)
+    {
+        while (text[len] != '\0')
+        {
+            hash ^= (uint32_t)(uint8_t)text[len];
+            hash *= 0x01000193u;
+            ++len;
+        }
+    }
+    *out_len = len;
+    *out_hash = hash;
+}
+
+static uint8_t lb_spoken_key_matches(const den_library_spoken_group *group,
+                                     const char *text, uint32_t len,
+                                     uint32_t hash)
+{
+    uint32_t i;
+
+    if ((group->key_len != len) || (group->key_hash != hash))
+        return 0u;
+    for (i = 0u; (i + 1u < DEN_LIBRARY_SPOKEN_KEY_BYTES) && (text[i] != '\0');
+         ++i)
+    {
+        if (group->key[i] != text[i])
+            return 0u;
+    }
+    return (i == len) ? ((group->key[i] == '\0') ? 1u : 0u) : 1u;
+}
+
 static den_err lb_add_spoken_group(den_library_bridge *b, uint8_t kind,
                                    const den_library_spoken_source *source)
 {
     den_library_spoken_group *group;
     uint32_t *count;
     uint32_t i;
+    uint32_t key_len = 0u;
+    uint32_t key_hash = 0u;
     uint32_t limit = (kind == 1u) ? DEN_LIBRARY_PODCASTS_MAX
                                   : DEN_LIBRARY_AUDIOBOOKS_MAX;
     uint32_t episode_limit = (kind == 1u)
                                  ? DEN_LIBRARY_PODCAST_EPISODES_MAX
                                  : DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX;
 
+    lb_spoken_key_meta(source->album, &key_len, &key_hash);
     count = lb_group_count_ptr(b, kind);
     for (i = 0u; i < *count; ++i)
     {
-        const char *title = (kind == 1u) ? b->podcast_titles[i]
-                                         : b->audiobook_titles[i];
-
-        if (lb_same(title, source->album) != 0u)
+        if (lb_spoken_key_matches(lb_group_at(b, kind, i), source->album,
+                                  key_len, key_hash)
+            != 0u)
             break;
     }
 
@@ -636,6 +674,9 @@ static den_err lb_add_spoken_group(den_library_bridge *b, uint8_t kind,
         group->total = 0u;
         group->unplayed = 0u;
         group->cover_hash = source->content_hash;
+        lb_copy(group->key, DEN_LIBRARY_SPOKEN_KEY_BYTES, source->album);
+        group->key_len = key_len;
+        group->key_hash = key_hash;
         if (kind == 1u)
         {
             lb_copy(b->podcast_titles[*count], DEN_LIBRARY_ALBUM_TITLE_BYTES,
@@ -743,7 +784,7 @@ static void lb_build_spoken(den_library_bridge *b)
         struct den_model_library_track_info info;
         den_library_spoken_source source;
         char path[512];
-        char album[DEN_LIBRARY_ALBUM_TITLE_BYTES];
+        char album[DEN_LIBRARY_SPOKEN_KEY_BYTES];
 
         if (den_model_library_order_track(&b->library,
                                           DEN_MODEL_LIBRARY_ORDER_PATH, position,
