@@ -39,12 +39,24 @@ jobs:
     # macOS 26 is needed for Liquid Glass: Package.swift pins .macOS(.v26) (§5, §7.2)
     # and SwiftPM will not even build the manifest below it.
     runs-on: macos-26
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: The Homebrew cask is valid Ruby
         run: ruby -c companion/Packaging/denpod.rb
+
+      # TranscoderTests needs ffmpeg on PATH; companion-app and the atlas need
+      # Pillow and fonttools. The venv is put on GITHUB_PATH for the steps below.
+      - name: Install companion host dependencies
+        run: |
+          set -euo pipefail
+          brew install ffmpeg
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
 
       # `companion-dmg` depends on `companion-app`, which depends on the SwiftPM
       # build, so this one line is the suite, the clickable bundle and the image
@@ -85,7 +97,10 @@ jobs:
           # rockboxdev.sh's macOS dependencies, named by the Rockbox build
           # instructions: greadlink (coreutils), gsed (gnu-sed) and makeinfo
           # (texinfo). gcc, make, bison, flex, patch and bzip2 ship with the runner.
-          brew install coreutils gnu-sed texinfo
+          # The script's own configure step also needs the autotools, and gcc's
+          # configure needs gmp, mpfr and libmpc; without them it aborts before
+          # it builds anything.
+          brew install automake autoconf libtool coreutils gnu-sed texinfo gmp mpfr libmpc
           export HOMEBREW_PREFIX="$(brew --prefix)"
 
           # Only tools/ is needed — rockboxdev.sh and toolchain-patches/ — so the
@@ -103,6 +118,18 @@ jobs:
             --dlwhere="$RUNNER_TEMP/rbdev-dl" \
             --builddir="$RUNNER_TEMP/rbdev-build" \
             --makeflags="-j$(sysctl -n hw.physicalcpu)"
+
+      # These are the host suites' tools, not the toolchain's, so this step is
+      # unconditional: a cached toolchain still needs them. tests/host/audio
+      # shells out to ffmpeg, flac and lame; tests/host/ui/gen_atlas.py needs
+      # Pillow and fonttools, and the venv is put on GITHUB_PATH below.
+      - name: Install host test dependencies
+        run: |
+          set -euo pipefail
+          brew install ffmpeg flac lame
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
 
       # The pin is checked here, once, before any lane is asked to build. This is
       # the same refusal Makefile's den-require-pinned macro performs (§13.11): a

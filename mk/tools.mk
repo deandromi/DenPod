@@ -9,7 +9,7 @@
 #
 #   make -f mk/tools.mk tools-gates    the gates and the verdict
 #   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
-#   make -f mk/tools.mk tools-repro    §14.11: two builds, one image, compared
+#   make -f mk/tools.mk tools-repro    §14.11: two builds, two images, compared
 #   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
@@ -120,25 +120,34 @@ tools-test:
 
 # §14.11: **the pinned toolchain produces a byte-identical image**, and that is a
 # test rather than a habit. Build the same sources twice into two build
-# directories that share no object, then compare the two images.
+# directories that share no object, then compare the two images. It is done twice:
+# the boot program's image and the firmware's, because either one can acquire a
+# timestamp or an ordering that the other does not.
 #
 # Two builds in one directory would prove nothing — the second would find every
 # object up to date and pass by doing no work — so the output directory is the
-# variable, not the target. `BOOT_BUILD=` is mk/boot.mk's own override and the
-# only seam this fragment needs into the boot lane: the image, its pinned
-# compiler and its flags stay that lane's file (§3.1), and nothing here builds an
-# image itself.
+# variable, not the target. `BOOT_BUILD=` is mk/boot.mk's own override and
+# `FW_BUILD=` is mk/firmware.mk's; they are the only seams this fragment needs
+# into those lanes: the images, their pinned compilers and their flags stay those
+# lanes' files (§3.1), and nothing here builds an image itself.
+#
+# The atlas is generated once, before either firmware build, and shared: it is an
+# input, not an output of the comparison, so regenerating it per side would be a
+# comparison of two generators rather than of one image.
 #
 # This target builds the working tree, not HEAD, unlike the gates above. It is the
 # one thing here that is not insulated from another lane's unsaved edits; the boot
-# image links only bootloader/ and layers 1-3, so in practice it is the boot lane
-# and the hal lane that can change its answer mid-session.
-TOOLS_BOOT_MK     ?= mk/boot.mk
-TOOLS_REPRO_BUILD ?= build/tools/repro
-TOOLS_REPRO_IMAGE ?= bootloader-ipod6g.ipod
+# image links only bootloader/ and layers 1-3, and the firmware image links most
+# of the tree, so a lane's unsaved edit can change its answer mid-session.
+TOOLS_BOOT_MK       ?= mk/boot.mk
+TOOLS_FW_MK         ?= mk/firmware.mk
+TOOLS_UI_MK         ?= mk/ui.mk
+TOOLS_REPRO_BUILD   ?= build/tools/repro
+TOOLS_REPRO_IMAGE   ?= bootloader-ipod6g.ipod
+TOOLS_REPRO_FW_IMAGE ?= firmware.bin
 
 # The repro starts with the shared pin: $(DEN_PIN_STAMP) is the stamp the root's
-# den-require-pinned rule writes, and it is checked once before two builds are
+# den-require-pinned rule writes, and it is checked once before four builds are
 # spent. Nothing else is handed down, because there is nothing to hand down —
 # bootloader/Makefile reads this same root in constitution-only mode, so the
 # compiler, the pin, the flags and the pattern it builds with are one copy, not a
@@ -147,15 +156,15 @@ TOOLS_REPRO_IMAGE ?= bootloader-ipod6g.ipod
 # assignment nothing reads is ignored in silence, so they were decoration that
 # read like wiring.
 #
-# The boot program's own stamp stays inside $(BOOT_BUILD) deliberately, and this
-# is the target that says why: BOOT_BUILD is §14.11's seam, and the point of the
-# comparison is two build directories that share no object and no stamp. A stamp
-# at one fixed path would be the single file the two sides shared, and a shared
-# stamp is how two builds become one.
+# Each program's own stamp stays inside its $(BOOT_BUILD)/$(FW_BUILD)
+# deliberately, and this is the target that says why: those variables are §14.11's
+# seam, and the point of the comparison is two build directories that share no
+# object and no stamp. A stamp at one fixed path would be the single file the two
+# sides shared, and a shared stamp is how two builds become one.
 tools-repro: $(DEN_PIN_STAMP)
 	@rm -rf $(TOOLS_REPRO_BUILD)
 	@for side in a b; do \
-	  dir=$(TOOLS_REPRO_BUILD)/$$side; \
+	  dir=$(TOOLS_REPRO_BUILD)/boot-$$side; \
 	  if ! $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image \
 	         BOOT_BUILD=$$dir \
 	         >/dev/null; then \
@@ -172,8 +181,33 @@ tools-repro: $(DEN_PIN_STAMP)
 	  fi; \
 	done
 	@$(TOOLS_PYTHON) $(TOOLS_REPRO)/den_repro.py \
-	  --a $(TOOLS_REPRO_BUILD)/a/$(TOOLS_REPRO_IMAGE) \
-	  --b $(TOOLS_REPRO_BUILD)/b/$(TOOLS_REPRO_IMAGE)
+	  --a $(TOOLS_REPRO_BUILD)/boot-a/$(TOOLS_REPRO_IMAGE) \
+	  --b $(TOOLS_REPRO_BUILD)/boot-b/$(TOOLS_REPRO_IMAGE)
+	@if ! $(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null; then \
+	  echo "repro: REFUSED — the ui atlas did not generate (§5.8), so the firmware"; \
+	  echo "       image cannot be built twice. The generator's own output is above."; \
+	  exit 1; \
+	fi
+	@for side in a b; do \
+	  dir=$(TOOLS_REPRO_BUILD)/fw-$$side; \
+	  if ! $(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image \
+	         FW_BUILD=$$dir \
+	         >/dev/null; then \
+	    echo "repro: REFUSED — the firmware image did not build in $$side (§14.11), so"; \
+	    echo "       there is nothing to compare. The compiler's own output is above:"; \
+	    echo "       a pin mismatch there is §13.11, not a repro failure."; \
+	    exit 1; \
+	  fi; \
+	  if [ ! -f "$$dir/$(TOOLS_REPRO_FW_IMAGE)" ]; then \
+	    echo "repro: REFUSED — $$dir holds no $(TOOLS_REPRO_FW_IMAGE)."; \
+	    echo "       $(TOOLS_FW_MK) named the image differently; TOOLS_REPRO_FW_IMAGE"; \
+	    echo "       in this fragment has to follow it."; \
+	    exit 1; \
+	  fi; \
+	done
+	@$(TOOLS_PYTHON) $(TOOLS_REPRO)/den_repro.py \
+	  --a $(TOOLS_REPRO_BUILD)/fw-a/$(TOOLS_REPRO_FW_IMAGE) \
+	  --b $(TOOLS_REPRO_BUILD)/fw-b/$(TOOLS_REPRO_FW_IMAGE)
 
 # For the lane that has just fixed one of its own findings: what to delete from
 # expected.txt. Reads the same run, so the answer cannot drift from the verdict.
