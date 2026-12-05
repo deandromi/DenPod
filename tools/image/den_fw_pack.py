@@ -326,7 +326,8 @@ def image_sector_for(slot, records_sector=RECORDS_SECTOR):
 
 
 def records_for(payload, board_id, load_address, seed, slot_state=TRYING,
-                apple_sector=0, apple_bytes=0, records_sector=RECORDS_SECTOR):
+                apple_sector=0, apple_bytes=0, records_sector=RECORDS_SECTOR,
+                key_id=KEY_ID):
     """Every record of a one-slot installation, and the digest they describe."""
     digest = hashlib.sha256(payload).digest()
     return {
@@ -334,7 +335,7 @@ def records_for(payload, board_id, load_address, seed, slot_state=TRYING,
                                apple_bytes=apple_bytes),
         "manifest": manifest_block(0, image_sector_for(0, records_sector),
                                    len(payload), digest, board_id, load_address,
-                                   seed),
+                                   seed, key_id=key_id),
         # One copy, and one only. den_state_read refuses two readable copies of the
         # same generation as an ambiguity, and the write path never produces them:
         # on a partition with nothing readable, den_state_write writes copy 0 and
@@ -479,11 +480,14 @@ def run(args):
                         % (parser.out_bin, len(payload))))
 
     if parser.out_part:
+        if not (0 <= parser.key_id <= 0xFFFF):
+            raise SystemExit("REFUSED: --key-id must fit in 16 bits (0..0xffff)")
         seed, key_note = seed_from(parser)
         records = records_for(payload, parser.board_id, parser.load_address,
                               seed, slot_state=parser.slot_state,
                               apple_sector=parser.apple_sector,
-                              apple_bytes=parser.apple_bytes)
+                              apple_bytes=parser.apple_bytes,
+                              key_id=parser.key_id)
         image = part_image(records, payload, origin=parser.part_origin)
         with open(parser.out_part, "wb") as handle:
             handle.write(image)
@@ -857,6 +861,25 @@ def selftest():
                               manifest_signing_bytes(block)), \
                 "a custom seed must not verify against the development key"
         case("a caller-supplied seed signs a manifest only its key accepts", custom_key)
+
+        def custom_key_id():
+            image = work.path("custom-key-id.img")
+            seed = hashlib.sha256(b"release key with explicit key id").digest()
+            assert main(["--bin", work.payload_path, "--out-part", image,
+                         "--privkey-hex", seed.hex(),
+                         "--key-id", "0x1234", "--quiet"]) == 0
+            with open(image, "rb") as handle:
+                block = handle.read()[_RECORDS_AT + _SECTOR:_RECORDS_AT + 2 * _SECTOR]
+            assert block[32:34] == b"\x34\x12", \
+                "manifest key_id did not record --key-id 0x1234"
+            assert _u(block, 508, 4) == _crc_over(block), "custom key_id crc32c"
+            assert verify(public_key(seed), block[68:132],
+                          manifest_signing_bytes(block)), "custom key_id signature"
+            _refusal(lambda: main(["--bin", work.payload_path,
+                                   "--out-part", work.path("bad-key-id.img"),
+                                   "--dev", "--key-id", "0x10000", "--quiet"]),
+                     "--key-id must fit in 16 bits")
+        case("--key-id sets the manifest key label and refuses >16-bit ids", custom_key_id)
 
         def deterministic():
             assert work.pack() == work.pack(), "two packs of one payload differ"
