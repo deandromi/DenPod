@@ -236,13 +236,44 @@ static int test_depth_four_is_refused(void)
     CHECK_EQ(router.depth, 4u);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
 
-    /* A fifth screen is refused, not stacked, and the fourth is still there. */
-    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING),
+    /* A fifth browsing screen is still refused and leaves depth 4 intact. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS),
              DEN_ERR_STATE);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
     CHECK_EQ(router.depth, 4u);
 
-    /* One Menu is one level. */
+    /* Centre on a track at depth 4 must reach Now Playing and set playing. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(router.now_playing.playing, 1u);
+    CHECK_STR(router.now_playing.title, "So What");
+
+    /* Menu from Now Playing steps back to Artist Detail at depth 3. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
+    CHECK_EQ(router.depth, 3u);
+
+    /* Re-enter Album Info at depth 4, verify PLAY_HOLD and system screens
+     * (Sync / Error) can still open at depth 4 without overflow. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
+    CHECK_EQ(router.depth, 4u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_PLAY_HOLD),
+             DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.depth, 4u);
+
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SYNC);
+    CHECK_EQ(router.depth, 4u);
+
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ERROR);
+    CHECK_EQ(router.depth, 4u);
+
+    /* One Menu pops back to Artist Detail at depth 3. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
     CHECK_EQ(router.depth, 3u);
@@ -312,12 +343,18 @@ static int test_draw_guards_and_system_screens(void)
     CHECK_EQ(den_ui_router_show(&router, (den_ui_screen)99), DEN_ERR_ARGUMENT);
 
     /* Charging, sync and error are entered by the product and drawn like any
-     * other screen; the stack still bounds them. */
+     * other screen; at depth 4, anywhere/system screens replace the top slot
+     * while a fifth browsing screen is still refused. */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_CHARGING), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
-    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_ERR_STATE);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ERROR);
+    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS),
+             DEN_ERR_STATE);
 
     /* Show the root is Menu held, and it clears everything. */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);

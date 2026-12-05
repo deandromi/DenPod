@@ -312,10 +312,11 @@ den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router);
 void den_ui_router_clear_sleep(den_ui_router *router);
 
 /* Show a screen the product enters without a button: charging on a cable, sync
- * on the companion, error on a failure, now playing from a row. It pushes like
- * any other screen, so §4.2 applies — a full stack refuses the fifth and
- * DEN_ERR_STATE says so. DEN_UI_SCREEN_ROOT is Menu held and never a push.
- * DEN_ERR_ARGUMENT for a NULL router or a name outside the table. */
+ * on the companion, error on a failure, now playing from a row. Browsing screens
+ * past depth 4 return DEN_ERR_STATE (§4.2); anywhere/system screens (Now
+ * Playing, Charging, Sync, Error) replace the top slot at depth 4 so playback
+ * and cable/error transitions cannot be dropped. DEN_UI_SCREEN_ROOT is Menu held
+ * and never a push. DEN_ERR_ARGUMENT for a NULL router or an out-of-range id. */
 den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen);
 
 /* Forward one button. The wheel moves what the active screen moves — a list's

@@ -142,6 +142,30 @@ static uint8_t den_ui_router_push(den_ui_router *router, den_ui_screen screen)
     return 1u;
 }
 
+static uint8_t den_ui_router_is_anywhere(den_ui_screen screen)
+{
+    return (uint8_t)((screen == DEN_UI_SCREEN_NOW_PLAYING)
+                     || (screen == DEN_UI_SCREEN_CHARGING)
+                     || (screen == DEN_UI_SCREEN_SYNC)
+                     || (screen == DEN_UI_SCREEN_ERROR));
+}
+
+/* Push when below the depth limit, or replace the top slot when already at
+ * depth 4 so "Now playing — anywhere" (§4.3) and cable/error screens are never
+ * dropped on the deepest browsing path. */
+static uint8_t den_ui_router_push_or_replace(den_ui_router *router,
+                                             den_ui_screen screen)
+{
+    if (router->depth < DEN_UI_ROUTER_DEPTH)
+    {
+        return den_ui_router_push(router, screen);
+    }
+    router->depth = DEN_UI_ROUTER_DEPTH;
+    router->stack[DEN_UI_ROUTER_DEPTH - 1u] = screen;
+    router->active = screen;
+    return 1u;
+}
+
 static void den_ui_router_pop(den_ui_router *router)
 {
     if (router->depth <= 1u)
@@ -520,7 +544,9 @@ static void den_ui_router_center(den_ui_router *router)
         uint32_t idx = 0u;
         const den_ui_album_info *info = router->library.album_info;
 
-        if ((info != NULL) && (den_ui_album_info_press_center(info, &idx) != 0u))
+        if ((info != NULL) && (den_ui_album_info_press_center(info, &idx) != 0u)
+            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
+                != 0u))
         {
             router->now_playing.title = info->tracks[idx].title;
             router->now_playing.artist = info->meta.artist;
@@ -529,7 +555,6 @@ static void den_ui_router_center(den_ui_router *router)
             router->now_playing.cover_kind = info->meta.cover_kind;
             router->now_playing.cover_112 = NULL;
             router->now_playing.playing = 1u;
-            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
         }
         break;
     }
@@ -538,7 +563,10 @@ static void den_ui_router_center(den_ui_router *router)
         uint32_t idx = 0u;
         const den_ui_playlist_detail *pl = router->library.playlist_detail;
 
-        if ((pl != NULL) && (den_ui_playlist_detail_press_center(pl, &idx) != 0u))
+        if ((pl != NULL)
+            && (den_ui_playlist_detail_press_center(pl, &idx) != 0u)
+            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
+                != 0u))
         {
             router->now_playing.title = pl->tracks[idx].title;
             router->now_playing.artist = pl->meta.title;
@@ -546,7 +574,6 @@ static void den_ui_router_center(den_ui_router *router)
             router->now_playing.cover_kind = pl->meta.mosaic_kinds[0];
             router->now_playing.cover_112 = NULL;
             router->now_playing.playing = 1u;
-            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
         }
         break;
     }
@@ -555,7 +582,10 @@ static void den_ui_router_center(den_ui_router *router)
         uint32_t idx = 0u;
         const den_ui_podcast_detail *pod = router->library.podcast_detail;
 
-        if ((pod != NULL) && (den_ui_podcast_detail_press_center(pod, &idx) != 0u))
+        if ((pod != NULL)
+            && (den_ui_podcast_detail_press_center(pod, &idx) != 0u)
+            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
+                != 0u))
         {
             router->now_playing.title = pod->episodes[idx].title;
             router->now_playing.artist = pod->meta.title;
@@ -563,7 +593,6 @@ static void den_ui_router_center(den_ui_router *router)
             router->now_playing.cover_kind = pod->meta.cover_kind;
             router->now_playing.cover_112 = NULL;
             router->now_playing.playing = 1u;
-            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
         }
         break;
     }
@@ -572,7 +601,10 @@ static void den_ui_router_center(den_ui_router *router)
         uint32_t idx = 0u;
         const den_ui_audiobook_detail *ab = router->library.audiobook_detail;
 
-        if ((ab != NULL) && (den_ui_audiobook_detail_press_center(ab, &idx) != 0u))
+        if ((ab != NULL)
+            && (den_ui_audiobook_detail_press_center(ab, &idx) != 0u)
+            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
+                != 0u))
         {
             router->now_playing.title = ab->chapters[idx].title;
             router->now_playing.artist = ab->meta.author;
@@ -580,7 +612,6 @@ static void den_ui_router_center(den_ui_router *router)
             router->now_playing.cover_kind = ab->meta.cover_kind;
             router->now_playing.cover_112 = NULL;
             router->now_playing.playing = 1u;
-            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
         }
         break;
     }
@@ -1181,6 +1212,14 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
     {
         return DEN_ERR_STATE;
     }
+    if (den_ui_router_is_anywhere(screen) != 0u)
+    {
+        if (den_ui_router_push_or_replace(router, screen) == 0u)
+        {
+            return DEN_ERR_STATE;
+        }
+        return DEN_OK;
+    }
     if (den_ui_router_push(router, screen) == 0u)
     {
         return DEN_ERR_STATE;
@@ -1225,7 +1264,8 @@ den_err den_ui_router_handle_event(den_ui_router *router,
             (router->active != DEN_UI_SCREEN_SYNC) &&
             (router->active != DEN_UI_SCREEN_ERROR))
         {
-            (void)den_ui_router_push(router, DEN_UI_SCREEN_NOW_PLAYING);
+            (void)den_ui_router_push_or_replace(router,
+                                                DEN_UI_SCREEN_NOW_PLAYING);
         }
         break;
     case DEN_UI_INPUT_CENTER_HOLD:
