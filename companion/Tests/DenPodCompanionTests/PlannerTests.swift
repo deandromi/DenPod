@@ -674,6 +674,38 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(second.pendingCount, 0)
     }
 
+    func testAdditiveModePreservesUnlistedDeviceEntriesAndProtectsTheirPaths() {
+        let existing = entry(1, path: "Music/Existing.flac", bytes: 4_000)
+        let dupA = entry(2, path: "Music/DupA.flac", bytes: 1_000)
+        let dupB = entry(2, path: "Music/DupB.flac", bytes: 1_000)
+
+        // Empty staging against existing tracks schedules 0 removals.
+        let emptySessionPlan = SyncPlanner.plan(
+            library: [],
+            device: snapshot([existing], free: 10_000),
+            removeUnlistedDeviceEntries: false)
+        XCTAssertTrue(emptySessionPlan.items.isEmpty)
+        XCTAssertEqual(emptySessionPlan.pendingCount, 0)
+        XCTAssertEqual(emptySessionPlan.freedBytes, 0)
+
+        // New track at a distinct path copies cleanly without removing `existing`;
+        // colliding case-insensitively onto `existing` is refused rather than overwritten.
+        let added = track(3, path: "Music/Added.flac", bytes: 1_500)
+        let colliding = track(4, path: "Music/existing.flac", bytes: 900)
+        let partialSessionPlan = SyncPlanner.plan(
+            library: [added, colliding],
+            device: snapshot([existing, dupA, dupB], free: 10_000),
+            removeUnlistedDeviceEntries: false)
+
+        XCTAssertEqual(partialSessionPlan.items.map(\.action), [.remove, .copy])
+        XCTAssertEqual(partialSessionPlan.items[0].path, "Music/DupB.flac")
+        XCTAssertEqual(partialSessionPlan.items[1].path, "Music/Added.flac")
+        XCTAssertEqual(partialSessionPlan.refusals, [
+            .transferOntoHeldPath(heldPath: "Music/Existing.flac",
+                                  path: "Music/existing.flac"),
+        ])
+    }
+
     // MARK: - the hash
 
     func testContentHashRefusesAnythingThatIsNotSixtyFourLowercaseHex() {

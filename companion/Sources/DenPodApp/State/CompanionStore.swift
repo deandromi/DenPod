@@ -828,7 +828,8 @@ public final class CompanionStore {
             return
         }
         let planned = SyncPlanner.plan(library: stagedTracks,
-                                       device: deviceSnapshot)
+                                       device: deviceSnapshot,
+                                       removeUnlistedDeviceEntries: false)
         currentPlan = verified(planned)
     }
 

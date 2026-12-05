@@ -24,9 +24,14 @@ public enum SyncPlanner {
     ///   - transformedBytes: for tracks whose [`Transformation`] is not
     ///     `.none`, what the rewritten file will occupy. A missing entry means
     ///     the size is not known yet, and the plan says so rather than guess.
+    ///   - removeUnlistedDeviceEntries: when `true` (the default mirror-library
+    ///     mode), device entries absent from `library` are scheduled for
+    ///     removal. Pass `false` for additive session staging so pre-existing
+    ///     device tracks and their paths stay intact.
     public static func plan(library: [Track],
                             device: DeviceSnapshot,
-                            transformedBytes: [ContentHash: UInt64] = [:])
+                            transformedBytes: [ContentHash: UInt64] = [:],
+                            removeUnlistedDeviceEntries: Bool = true)
         -> SyncPlan
     {
         // One entry per source hash. A second device file claiming the same
@@ -113,6 +118,11 @@ public enum SyncPlanner {
         // would be truncated before the sync could report either. See
         // `PlanRefusal.transferOntoHeldPath`.
         var occupied = heldPaths
+        if !removeUnlistedDeviceEntries {
+            for entry in bySource.values.sorted(by: { $0.path < $1.path }) {
+                occupied.append(entry.path)
+            }
+        }
         copies = admitted(copies, occupied: &occupied,
                           refusing: PlanRefusal.transferOntoHeldPath,
                           refusals: &refusals)
@@ -134,10 +144,14 @@ public enum SyncPlanner {
                            refusals: &refusals)
 
         // Whatever the device still holds was not consumed by a library track:
-        // the library does not have it any more, or it is a duplicate.
+        // remove unlisted entries only when `removeUnlistedDeviceEntries` is
+        // true; leftover duplicates from interrupted syncs are always removed.
         var removals: [PlanItem] = []
         var freed: UInt64 = 0
-        for entry in bySource.values.sorted(by: { $0.path < $1.path }) + duplicates {
+        let removalCandidates = removeUnlistedDeviceEntries
+            ? bySource.values.sorted(by: { $0.path < $1.path }) + duplicates
+            : duplicates
+        for entry in removalCandidates {
             removals.append(PlanItem(action: .remove, sourceHash: entry.sourceHash,
                                       path: entry.path, bytes: 0,
                                       kind: entry.kind))

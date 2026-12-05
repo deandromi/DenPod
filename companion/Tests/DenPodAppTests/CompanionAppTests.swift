@@ -516,4 +516,39 @@ final class CompanionAppTests: XCTestCase {
         let parsed = try DenPodIndexWriter.readTracks(from: encoded)
         XCTAssertEqual(parsed.map(\.format), [.aacLC, .alac])
     }
+
+    func testConnectedDeviceWithExistingTracksDoesNotScheduleRemovals() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodKeepExisting-\(UUID().uuidString)", isDirectory: true)
+        let musicDir = dir.appendingPathComponent("Music", isDirectory: true)
+        try FileManager.default.createDirectory(at: musicDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let existingFile = musicDir.appendingPathComponent("Existing.flac")
+        try Data("existing-device-track-bytes".utf8).write(to: existingFile)
+
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor, secretStore: InMemorySecretStore())
+        let device = ConnectedDevice(
+            id: "mock-existing",
+            name: "DenPod Classic",
+            mountURL: dir,
+            bsdDisk: "disk14",
+            totalBytes: 100_000_000,
+            freeBytes: 50_000_000,
+            version: DenPodVersion(major: 0, minor: 1, patch: 0),
+            bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+            boardID: 1,
+            failureCode: nil
+        )
+        monitor.setDevicesForTesting(connected: device, attached: nil)
+
+        await store.refreshFromDevice()
+        XCTAssertEqual(store.deviceSnapshot.entries.count, 1)
+        XCTAssertEqual(store.pendingCount, 0)
+        XCTAssertEqual(store.currentPlan?.items.isEmpty, true)
+
+        await store.startSync()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: existingFile.path))
+    }
 }
