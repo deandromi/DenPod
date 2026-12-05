@@ -979,12 +979,53 @@ static void sim_import_settings(void)
 
 /* --- the library's two modes -------------------------------------------- */
 
+static void sim_reset_playback_state(void)
+{
+    den_ui_now_playing *np = &s_app.ui_router.now_playing;
+
+    den_playback_bridge_stop(&s_playback);
+    den_playback_bridge_bind_library(&s_playback, NULL);
+    (void)den_app_set_library(&s_app, NULL);
+    den_playback_bridge_init(&s_playback, &s_app);
+    den_playback_bridge_bind_audio(&s_playback, &s_codec, &s_i2s);
+
+    np->view = (uint8_t)DEN_UI_NP_VIEW_FULL;
+    np->playing = 0u;
+    np->progress_255 = 0u;
+    np->volume_visible = 0u;
+    np->vinyl_phase = 0u;
+    np->cover_kind = 0u;
+    np->queue_carrying = 0u;
+    np->scrub_active = 0u;
+    np->title = NULL;
+    np->artist = NULL;
+    np->album = NULL;
+    np->track_of = NULL;
+    np->elapsed = NULL;
+    np->duration = NULL;
+    np->remaining = NULL;
+    np->format = NULL;
+    np->cover_112 = NULL;
+    np->lyrics = NULL;
+    np->lyric_count = 0u;
+    np->lyric_first = 0u;
+    np->lyric_active = 0u;
+    np->queue = NULL;
+    np->queue_count = 0u;
+    np->queue_selected = 0u;
+    np->queue_first = 0u;
+    np->queue_count_text = NULL;
+
+    s_pcm_read = 0u;
+    s_pcm_count = 0u;
+}
+
 static int sim_open_demo_library(void)
 {
     sim_close_track_file();
     s_host_active = 0u;
 
-    den_playback_bridge_stop(&s_playback);
+    sim_reset_playback_state();
     den_library_bridge_close(&s_library);
     den_library_bridge_init(&s_library, &s_app);
     den_playback_bridge_set_track_source(&s_playback, sim_demo_track_source,
@@ -1193,7 +1234,7 @@ int den_sim_load_volume(const char *root_dir)
     s_host_active = 1u;
 
     sim_close_track_file();
-    den_playback_bridge_stop(&s_playback);
+    sim_reset_playback_state();
     den_library_bridge_close(&s_library);
     den_library_bridge_init(&s_library, &s_app);
 

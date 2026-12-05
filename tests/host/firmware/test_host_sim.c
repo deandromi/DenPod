@@ -17,14 +17,20 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "den_host_sim.h"
 #include "den_state_log.h"
 #include "den_test.h"
 #include "den_ui_router.h"
+#include "index_fixture.h"
 
 #define TEST_STATE_PATH "/tmp/denpod-sim-state-test.img"
+#define TEST_VOL_DIR "/tmp/denpod-sim-vol-test"
+#define TEST_VOL_INDEX "/tmp/denpod-sim-vol-test/denpod-index"
 #define TEST_PCM_FRAMES 4096u
 
 static uint8_t s_rgba[DEN_SIM_RGBA_BYTES];
@@ -207,6 +213,67 @@ static int case_stop_cleans_up_and_restarts(void)
     return 0;
 }
 
+static int case_load_volume_clears_stale_demo_playback(void)
+{
+    den_sim_status status;
+    struct index_fixture fx;
+    FILE *file;
+
+    den_sim_stop();
+    CHECK_EQ(den_sim_start(), 0);
+
+    /* Navigate Root -> Albums -> Album Info -> track 2 -> Now Playing. */
+    den_sim_button(DEN_SIM_BTN_CENTRE, 1);
+    den_sim_button(DEN_SIM_BTN_CENTRE, 0);
+    den_sim_button(DEN_SIM_BTN_CENTRE, 1);
+    den_sim_button(DEN_SIM_BTN_CENTRE, 0);
+    den_sim_wheel_turn(1);
+    den_sim_button(DEN_SIM_BTN_CENTRE, 1);
+    den_sim_button(DEN_SIM_BTN_CENTRE, 0);
+    den_sim_advance_us(200000u);
+
+    den_sim_get_state(&status);
+    CHECK_EQ(status.playing, 1u);
+    CHECK(status.title[0] != '\0');
+    CHECK(status.pcm_buffered_frames > 0u);
+
+    if (index_fixture_build(&fx, 10u, 0u, 0u) != 0)
+        return 1;
+    (void)remove(TEST_VOL_INDEX);
+    (void)rmdir(TEST_VOL_DIR);
+    CHECK_EQ(mkdir(TEST_VOL_DIR, 0700), 0);
+    file = fopen(TEST_VOL_INDEX, "wb");
+    CHECK(file != NULL);
+    CHECK_EQ(fwrite(fx.bytes, 1u, fx.size, file), fx.size);
+    CHECK_EQ(fclose(file), 0);
+
+    CHECK_EQ(den_sim_load_volume(TEST_VOL_DIR), 0);
+    den_sim_get_state(&status);
+    CHECK_EQ(status.playing, 0u);
+    CHECK_EQ(status.title[0], '\0');
+    CHECK_EQ(status.artist[0], '\0');
+    CHECK_EQ(status.album[0], '\0');
+    CHECK_EQ(status.format[0], '\0');
+    CHECK_EQ(status.pcm_buffered_frames, 0u);
+    CHECK_EQ(status.elapsed_ms, 0u);
+    CHECK_EQ(status.duration_ms, 0u);
+    CHECK_EQ(status.screen, (uint32_t)DEN_UI_SCREEN_ROOT);
+
+    /* Pressing Play on the fresh volume does not resurrect the demo track. */
+    den_sim_button(DEN_SIM_BTN_PLAY, 1);
+    den_sim_button(DEN_SIM_BTN_PLAY, 0);
+    den_sim_advance_us(100000u);
+    den_sim_get_state(&status);
+    CHECK_EQ(status.playing, 0u);
+    CHECK_EQ(status.pcm_buffered_frames, 0u);
+
+    den_sim_stop();
+    index_fixture_free(&fx);
+    CHECK_EQ(remove(TEST_VOL_INDEX), 0);
+    CHECK_EQ(rmdir(TEST_VOL_DIR), 0);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -219,7 +286,9 @@ int main(void)
         { "the state image is a valid DNB1 partition",
           case_state_image_is_a_valid_dnb1 },
         { "stop cleans up and the library restarts",
-          case_stop_cleans_up_and_restarts }
+          case_stop_cleans_up_and_restarts },
+        { "load volume clears stale demo playback and Now Playing state",
+          case_load_volume_clears_stale_demo_playback }
     };
 
     return den_test_run("host_sim", cases,
