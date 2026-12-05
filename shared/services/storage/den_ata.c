@@ -480,7 +480,9 @@ static den_ata_status den_ata_transfer_ready(
         return DEN_ATA_PARAM;
     if (ident->sector_bytes != 512u)
         return DEN_ATA_UNSUPPORTED;
-    if (ident->lba48 == 0u && sector >= DEN_ATA_LBA28_LIMIT)
+    if (ident->lba48 == 0u
+        && (ident->sectors > DEN_ATA_LBA28_LIMIT
+            || !den_block_range_within(sector, count, DEN_ATA_LBA28_LIMIT)))
         return DEN_ATA_PARAM;
     return DEN_ATA_OK;
 }

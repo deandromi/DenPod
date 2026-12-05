@@ -900,6 +900,32 @@ static int test_flush_uses_e7_on_a_28_bit_drive(void)
     return 0;
 }
 
+static int test_read_28_bit_drive_refuses_crossing_28_bit_line(void)
+{
+    struct den_ata_request request;
+
+    setup();
+    den_fake_ata_set_28bit_drive(&fake, 0x10000000ull);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.lba48, 0);
+    CHECK_U64(ident.sectors, 0x10000000ull);
+
+    /* Last single sector below 2^28 succeeds on LBA28. */
+    CHECK(den_ata_read(&ata, &ident, 0x0fffffffull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(fake.last_command, 0x20u);
+
+    /* Multi-sector request starting below 2^28 but crossing 2^28 is refused
+     * even if a bad ident claims sectors > DEN_ATA_LBA28_LIMIT without LBA48. */
+    ident.sectors = 0x10000001ull;
+    fake.accesses = 0u;
+    CHECK(den_ata_begin(&request, &ata, &ident, 0x0fffffffull, 2u, buffer)
+          == DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_PARAM);
+    CHECK_U64(fake.accesses, 0);
+    return 0;
+}
+
 int main(void)
 {
     static const struct storage_case cases[] = {
@@ -965,6 +991,8 @@ int main(void)
           test_flush_uses_e7_without_flush_ext },
         { "flush: 0xE7 on a 28-bit drive",
           test_flush_uses_e7_on_a_28_bit_drive },
+        { "read: 28-bit drive refuses crossing 28-bit line",
+          test_read_28_bit_drive_refuses_crossing_28_bit_line },
     };
     return storage_run("ata", cases, (int)(sizeof(cases) / sizeof(cases[0])));
 }
