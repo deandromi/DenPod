@@ -581,6 +581,37 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertThrowsError(try DenPodIndexWriter.readTracks(at: url))
     }
 
+    func testReadTracksRefusesOverflowingHeaderOffsetsWithoutTrapping() throws {
+        let base = try DenPodIndexWriter.encode([])
+        let fields = [24, 32, 56, 64, 80, 88, 112, 120]
+
+        for offset in fields {
+            var corrupted = base
+            corrupted.replaceSubrange(offset..<(offset + 8),
+                                      with: [UInt8](repeating: 0xFF, count: 8))
+            XCTAssertThrowsError(try DenPodIndexWriter.readTracks(from: corrupted)) { error in
+                guard case DenPodIndexWriter.IndexError.inconsistentHeader = error else {
+                    XCTFail("expected inconsistentHeader for offset \(offset), got \(error)")
+                    return
+                }
+            }
+        }
+
+        // Near-Int.max offset paired with valid length must throw instead of trapping on +.
+        var sumOverflow = base
+        let nearMax = UInt64(Int.max) - 8
+        let nearMaxBytes = withUnsafeBytes(of: nearMax.littleEndian) { Array($0) }
+        sumOverflow.replaceSubrange(32..<40, with: nearMaxBytes)
+        let textLenBytes = withUnsafeBytes(of: UInt64(16).littleEndian) { Array($0) }
+        sumOverflow.replaceSubrange(88..<96, with: textLenBytes)
+        XCTAssertThrowsError(try DenPodIndexWriter.readTracks(from: sumOverflow)) { error in
+            guard case DenPodIndexWriter.IndexError.inconsistentHeader = error else {
+                XCTFail("expected inconsistentHeader on sum overflow, got \(error)")
+                return
+            }
+        }
+    }
+
     func testClampingKeepsTheFormatWidths() throws {
         let long = DenPodIndexTrack(contentHash: hash(1),
                                     path: "Music/a.flac",

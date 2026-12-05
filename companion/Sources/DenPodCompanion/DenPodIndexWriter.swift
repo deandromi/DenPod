@@ -541,29 +541,37 @@ public enum DenPodIndexWriter {
             throw IndexError.inconsistentHeader("page or record size")
         }
 
-        let records = Int(read32(data, at: 20))
-        let recordsOffset = Int(read64(data, at: 24))
-        let textOffset = Int(read64(data, at: 32))
-        let seekIndexOffset = Int(read64(data, at: 56))
-        let seekDataOffset = Int(read64(data, at: 64))
-        let seekEntries = Int(read32(data, at: 72))
-        let textBytes = Int(read64(data, at: 88))
-        let recordsBytes = Int(read64(data, at: 80))
-        let seekIndexBytes = Int(read64(data, at: 112))
-        let seekDataBytes = Int(read64(data, at: 120))
+        guard let records = Int(exactly: read32(data, at: 20)),
+              let recordsOffset = Int(exactly: read64(data, at: 24)),
+              let textOffset = Int(exactly: read64(data, at: 32)),
+              let seekIndexOffset = Int(exactly: read64(data, at: 56)),
+              let seekDataOffset = Int(exactly: read64(data, at: 64)),
+              let seekEntries = Int(exactly: read32(data, at: 72)),
+              let textBytes = Int(exactly: read64(data, at: 88)),
+              let recordsBytes = Int(exactly: read64(data, at: 80)),
+              let seekIndexBytes = Int(exactly: read64(data, at: 112)),
+              let seekDataBytes = Int(exactly: read64(data, at: 120)) else {
+            throw IndexError.inconsistentHeader("a region is outside the file")
+        }
 
-        guard recordsBytes == records * recordBytes,
-              recordsOffset >= 0,
-              recordsOffset + recordsBytes <= data.count,
-              textOffset >= 0,
-              textBytes >= 0,
-              textOffset + textBytes <= data.count,
-              seekIndexBytes == seekEntries * seekEntryBytes,
-              seekDataBytes == seekEntries * seekTableBytes,
-              seekIndexOffset >= 0,
-              seekIndexOffset + seekIndexBytes <= data.count,
-              seekDataOffset >= 0,
-              seekDataOffset + seekDataBytes <= data.count else {
+        let expectedRecordsBytes = records.multipliedReportingOverflow(by: recordBytes)
+        let expectedSeekIndexBytes = seekEntries.multipliedReportingOverflow(by: seekEntryBytes)
+        let expectedSeekDataBytes = seekEntries.multipliedReportingOverflow(by: seekTableBytes)
+
+        func fits(_ offset: Int, _ length: Int) -> Bool {
+            offset >= 0 && length >= 0 && offset <= data.count && length <= data.count - offset
+        }
+
+        guard !expectedRecordsBytes.overflow,
+              recordsBytes == expectedRecordsBytes.partialValue,
+              fits(recordsOffset, recordsBytes),
+              fits(textOffset, textBytes),
+              !expectedSeekIndexBytes.overflow,
+              seekIndexBytes == expectedSeekIndexBytes.partialValue,
+              !expectedSeekDataBytes.overflow,
+              seekDataBytes == expectedSeekDataBytes.partialValue,
+              fits(seekIndexOffset, seekIndexBytes),
+              fits(seekDataOffset, seekDataBytes) else {
             throw IndexError.inconsistentHeader("a region is outside the file")
         }
 
@@ -574,7 +582,9 @@ public enum DenPodIndexWriter {
             let tableOffset = Int(read32(data, at: entryAt + 4))
             let anchorTotal = Int(read16(data, at: entryAt + 8))
             guard anchorTotal == seekAnchorCount,
-                  tableOffset + seekTableBytes <= seekDataBytes else {
+                  tableOffset >= 0,
+                  tableOffset <= seekDataBytes,
+                  seekTableBytes <= seekDataBytes - tableOffset else {
                 throw IndexError.inconsistentHeader("seek table entry outside seek_data")
             }
             var anchors: [UInt64] = []
