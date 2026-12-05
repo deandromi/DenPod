@@ -352,6 +352,28 @@ static int case_short_tracks_are_not_scrobbled(void)
     return 0;
 }
 
+static int case_repeat_mapping_matches_ui_router(void)
+{
+    fresh();
+    den_ui_router_init(&app.ui_router);
+
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_OFF),
+             DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(den_model_playback_repeat(&bridge.playback), DEN_MODEL_REPEAT_OFF);
+
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(den_model_playback_repeat(&bridge.playback), DEN_MODEL_REPEAT_ALL);
+
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ONE),
+             DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(den_model_playback_repeat(&bridge.playback), DEN_MODEL_REPEAT_ONE);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -365,7 +387,9 @@ int main(void)
         { "a spoken track is not scrobbled",
           case_spoken_tracks_are_not_scrobbled },
         { "a short track is not scrobbled",
-          case_short_tracks_are_not_scrobbled }
+          case_short_tracks_are_not_scrobbled },
+        { "repeat mapping matches UI router",
+          case_repeat_mapping_matches_ui_router }
     };
 
     if (tsm_init() != 0)

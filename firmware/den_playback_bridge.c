@@ -1833,6 +1833,22 @@ void den_playback_bridge_select_audiobook(den_playback_bridge *bridge,
     pb_select_run(bridge, refs, count, track_index, 1u);
 }
 
+/* Explicit mapping between the UI repeat vocabulary (OFF=0, ALL=1, ONE=2) and
+ * the model repeat vocabulary (OFF=0, ONE=1, ALL=2). */
+static den_model_repeat pb_model_repeat(den_ui_np_repeat ui)
+{
+    switch (ui)
+    {
+    case DEN_UI_NP_REPEAT_ALL:
+        return DEN_MODEL_REPEAT_ALL;
+    case DEN_UI_NP_REPEAT_ONE:
+        return DEN_MODEL_REPEAT_ONE;
+    case DEN_UI_NP_REPEAT_OFF:
+    default:
+        return DEN_MODEL_REPEAT_OFF;
+    }
+}
+
 void den_playback_bridge_service(den_playback_bridge *bridge)
 {
     if (bridge == NULL)
@@ -1851,7 +1867,7 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
         pb_sync_shuffle(bridge);
         (void)den_model_playback_set_repeat(
             &bridge->playback,
-            (den_model_repeat)den_ui_router_repeat(&bridge->app->ui_router));
+            pb_model_repeat(den_ui_router_repeat(&bridge->app->ui_router)));
         pb_service_volume(bridge);
 
         if (ui != bridge->ui_playing)
