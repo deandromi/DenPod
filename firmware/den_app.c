@@ -1157,12 +1157,13 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
 
     if ((ev.pressed & DEN_INPUT_BTN_MENU) != 0u)
     {
+        app->menu_down = 1u;
+        app->menu_down_at = den_time_now();
+        app->menu_hold_fired = 0u;
         if (app->safe_mode_counting != 0u)
         {
             app->safe_mode_counting = 0u;
             app->ui_router.error.safe_mode_countdown = 0u;
-            app->menu_down_at = den_time_now();
-            app->menu_hold_fired = 0u;
             handled = 1u;
         }
         else if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
@@ -1172,24 +1173,22 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
                  && (app->playback != NULL))
         {
             (void)den_playback_bridge_queue_cancel(app->playback);
-            app->menu_down_at = den_time_now();
-            app->menu_hold_fired = 0u;
             handled = 1u;
         }
         else
         {
-            app->menu_down_at = den_time_now();
-            app->menu_hold_fired = 0u;
             app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
         }
     }
     else if ((ev.down & DEN_INPUT_BTN_MENU) != 0u)
     {
-        /* A Menu already down at the first poll has no press edge to time from;
-         * the first pass that sees it down is the earliest honest start. */
-        if (app->menu_down_at == 0u)
+        /* A Menu down edge consumed by waking the backlight (or held at boot)
+         * has no press edge here; anchor the hold timer on this first poll. */
+        if (app->menu_down == 0u)
         {
+            app->menu_down = 1u;
             app->menu_down_at = den_time_now();
+            app->menu_hold_fired = 0u;
         }
         if ((app->menu_hold_fired == 0u)
             && (den_time_since(app->menu_down_at) >= DEN_APP_MENU_HOLD_US))
@@ -1200,6 +1199,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     }
     else
     {
+        app->menu_down = 0u;
+        app->menu_down_at = 0u;
         app->menu_hold_fired = 0u;
     }
 
@@ -1309,6 +1310,7 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->menu_down_at = 0u;
     app->last_activity_us = 0u;
     app->sleep_deadline_us = 0u;
+    app->menu_down = 0u;
     app->menu_hold_fired = 0u;
     app->light_off = 0u;
     app->sleep_expired = 0u;

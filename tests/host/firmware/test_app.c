@@ -1110,6 +1110,63 @@ static int case_centre_on_a_collection_queues_its_run(void)
     return 0;
 }
 
+/* A prior short Menu press leaves a past timestamp if release does not clear it;
+ * waking the dark screen with a short Menu press consumes the press edge and
+ * must not treat the following held poll as an instant MENU_HOLD to Root. */
+static int case_short_menu_after_wake_does_not_hold(void)
+{
+    uint32_t timeout_ms;
+
+    CHECK_EQ(boot_the_app(), 0);
+    timeout_ms = den_ui_router_backlight_timeout_ms(&app.ui_router);
+
+    /* Root -> Settings -> Equalizer (depth 3). */
+    CHECK(to_root_settings_row());
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK(detent(1));
+    CHECK(detent(1));
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_EQUALIZER);
+
+    /* Short Menu press & release, then return to Equalizer. */
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_EQUALIZER);
+
+    /* Wait past the backlight timeout so the next Menu press wakes the glass. */
+    den_fake_time_advance((timeout_ms * 1000u) + 1u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.light_off, 1u);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 1);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.light_off, 0u);
+
+    /* One more short poll while still holding Menu (< 750 ms): must stay on
+     * Equalizer and must NOT jump to Root via a stale menu_down_at. */
+    den_fake_time_advance(10000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_EQUALIZER);
+    CHECK_EQ(app.menu_hold_fired, 0u);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 0);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_EQUALIZER);
+
+    /* A subsequent normal short Menu press pops one level to Settings. */
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -1131,6 +1188,8 @@ static const struct den_test_case cases[] = {
     {"all root library screens open and draw", case_all_root_screens_open_and_draw},
     {"Centre on a collection queues its run",
      case_centre_on_a_collection_queues_its_run},
+    {"short Menu after wake does not trigger hold",
+     case_short_menu_after_wake_does_not_hold},
 };
 
 int main(void)

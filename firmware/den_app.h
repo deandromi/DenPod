@@ -201,6 +201,7 @@ struct den_app
     uint8_t              ui_dirty;       /* a screen was drawn, not yet pushed */
     uint8_t              booted;      /* §10.8's order finished */
     uint8_t              warm_boot;   /* the bootloader left the panel lit (§10.7) */
+    uint8_t              menu_down;   /* Menu button currently held across polls */
     uint8_t              menu_hold_fired; /* this press has already held (§4.6) */
     uint8_t              light_off;   /* the backlight timeout put the light out */
     uint8_t              sleep_expired; /* §4.1's timer fired; main.c acts on it */
