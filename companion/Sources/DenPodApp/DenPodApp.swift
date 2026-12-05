@@ -14,6 +14,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import DenPodCompanion
 
 @main
 public struct DenPodApp: App {
@@ -50,6 +51,39 @@ public struct DenPodApp: App {
                     }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+            }
+
+            SimulatorCommands()
+        }
+
+        Window("DenPod Simulator", id: "denpod-simulator") {
+            DeviceSimulatorView(
+                onImportStateImage: { url in
+                    await store.importStateLogScrobbles(from: url)
+                },
+                stagedLibraryLoader: { controller in
+                    await controller.loadStagedLibrary(
+                        tracks: store.stagedTracks,
+                        stagedFiles: store.simulatorStagedFiles,
+                        playlists: store.playlists,
+                        settings: store.deviceSettings
+                    )
+                }
+            )
+            .environment(store)
+        }
+        .defaultSize(width: 980, height: 780)
+    }
+
+    private struct SimulatorCommands: Commands {
+        @Environment(\.openWindow) private var openWindow
+
+        var body: some Commands {
+            CommandGroup(after: .sidebar) {
+                Button("Open Device Simulator") {
+                    openWindow(id: "denpod-simulator")
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
             }
         }
     }

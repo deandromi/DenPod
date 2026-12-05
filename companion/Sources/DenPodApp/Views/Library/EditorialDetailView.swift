@@ -81,6 +81,8 @@ public struct EditorialDetailView: View {
     @State private var loadedFacts: [ContentHash: TrackFacts] = [:]
     @State private var editorialState: EditorialState = .reserved
     @State private var isEditorialExpanded = false
+    @State private var isFetchingCover = false
+    @State private var coverStatusMessage: String?
 
     private let notesProvider: (@Sendable (LibrarySelection) async -> String?)?
     private let onRemove: (@MainActor () -> Void)?
@@ -341,14 +343,32 @@ public struct EditorialDetailView: View {
 
             editorialBody
 
-            Button {
-                fetchEditorialNotes()
-            } label: {
-                Text(editorialState == .fetching ? "Fetching…" : "Look Up Metadata")
-                    .font(DenPodTheme.infoFont)
+            HStack(spacing: 10) {
+                Button {
+                    fetchEditorialNotes()
+                } label: {
+                    Text(editorialState == .fetching ? "Fetching…" : "Look Up Metadata")
+                        .font(DenPodTheme.infoFont)
+                }
+                .buttonStyle(.glass)
+                .disabled(editorialState == .fetching)
+
+                Button {
+                    fetchCoverArt()
+                } label: {
+                    Text(isFetchingCover ? "Fetching Cover…" : "Fetch Cover Art")
+                        .font(DenPodTheme.infoFont)
+                }
+                .buttonStyle(.glass)
+                .disabled(isFetchingCover || selection.isUnsortedPlace)
             }
-            .buttonStyle(.glass)
-            .disabled(editorialState == .fetching)
+
+            if let coverStatusMessage {
+                Text(coverStatusMessage)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 32)
         .padding(.vertical, 26)
@@ -395,10 +415,35 @@ public struct EditorialDetailView: View {
 
     // MARK: Reading and acting
 
+    private var editorialCacheKey: String {
+        switch selection {
+        case .album(let title, let artist, _):
+            return "album::\(artist)::\(title)"
+        case .artist(let name, _):
+            return "artist::\(name)"
+        case .track(let track):
+            return "track::\(track.contentHash.hex)"
+        }
+    }
+
     @MainActor
     private func load() async {
-        editorialState = .reserved
+        let cacheKey = editorialCacheKey
+        if let cachedText = store.editorialCache.loadEditorial(key: cacheKey),
+           !cachedText.isEmpty {
+            editorialState = .loaded(cachedText)
+        } else {
+            editorialState = .reserved
+        }
         isEditorialExpanded = false
+        isFetchingCover = false
+        coverStatusMessage = nil
+
+        if let cachedCover = store.editorialCache.loadCoverData(forKey: cacheKey) {
+            for track in selection.tracks where store.fetchedCovers[track.contentHash] == nil {
+                store.fetchedCovers[track.contentHash] = cachedCover
+            }
+        }
 
         let root = store.monitor.connectedDevice?.mountURL
         let facts = await LibraryMedia.allFacts(for: selection.tracks, deviceRoot: root)
@@ -412,6 +457,7 @@ public struct EditorialDetailView: View {
         editorialState = .fetching
 
         let requested = selection
+        let cacheKey = editorialCacheKey
         let provider = notesProvider
         let lookupEnabled = store.metadataLookupEnabled
         let artistQuery = displayArtist ?? ""
@@ -422,9 +468,12 @@ public struct EditorialDetailView: View {
                 let text = await provider(requested)
                 guard requested == selection else { return }
                 let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                editorialState = trimmed.isEmpty
-                    ? .unavailable("No editorial notes were found for this release.")
-                    : .loaded(trimmed)
+                if !trimmed.isEmpty {
+                    try? store.editorialCache.saveEditorial(trimmed, forKey: cacheKey)
+                    editorialState = .loaded(trimmed)
+                } else {
+                    editorialState = .unavailable("No editorial notes were found for this release.")
+                }
                 return
             }
 
@@ -438,18 +487,96 @@ public struct EditorialDetailView: View {
             do {
                 let summary = try await client.fetchWikipediaSummary(title: titleQuery)
                 guard requested == selection else { return }
-                editorialState = .loaded(summary.extract)
+                let text = summary.extract.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    try? store.editorialCache.saveEditorial(text, forKey: cacheKey)
+                    editorialState = .loaded(text)
+                } else {
+                    editorialState = .unavailable("No online notes were found for this item.")
+                }
             } catch {
                 if !artistQuery.isEmpty,
                    let releases = try? await client.searchRelease(artist: artistQuery, album: titleQuery),
                    let first = releases.first {
                     guard requested == selection else { return }
                     let datePart = first.date.map { " (\($0))" } ?? ""
-                    editorialState = .loaded("MusicBrainz release: \(first.title)\(datePart) by \(first.artist).")
+                    let text = "MusicBrainz release: \(first.title)\(datePart) by \(first.artist)."
+                    try? store.editorialCache.saveEditorial(text, forKey: cacheKey)
+                    editorialState = .loaded(text)
                 } else {
                     guard requested == selection else { return }
                     editorialState = .unavailable("No online notes were found for this item.")
                 }
+            }
+        }
+    }
+
+    private func fetchCoverArt() {
+        guard !isFetchingCover else { return }
+        guard store.metadataLookupEnabled else {
+            coverStatusMessage = "Online metadata lookup is turned off in Settings."
+            return
+        }
+
+        let requested = selection
+        let cacheKey = editorialCacheKey
+        let artistQuery: String
+        let albumQuery: String
+        switch selection {
+        case .album(let title, let artist, _):
+            artistQuery = artist
+            albumQuery = title
+        case .artist(let name, _):
+            artistQuery = name
+            albumQuery = primaryFacts?.metadata.album ?? ""
+        case .track:
+            artistQuery = displayArtist ?? ""
+            albumQuery = displayAlbum ?? displayTitle
+        }
+
+        guard !albumQuery.isEmpty || !artistQuery.isEmpty else {
+            coverStatusMessage = "Not enough metadata to search for cover art."
+            return
+        }
+
+        isFetchingCover = true
+        coverStatusMessage = nil
+
+        Task {
+            defer {
+                if requested == selection {
+                    isFetchingCover = false
+                }
+            }
+
+            let client = MetadataLookupClient(isEnabled: true)
+            do {
+                let releases = try await client.searchRelease(artist: artistQuery, album: albumQuery)
+                guard requested == selection else { return }
+                guard let release = releases.first(where: { $0.coverArtURL != nil }) ?? releases.first else {
+                    coverStatusMessage = "No matching release was found for cover art."
+                    return
+                }
+
+                if let coverURL = release.coverArtURL {
+                    _ = try await store.editorialCache.fetchAndCacheCover(from: coverURL, forKey: cacheKey)
+                    if let cached = store.editorialCache.loadCoverData(forKey: cacheKey) {
+                        guard requested == selection else { return }
+                        for track in requested.tracks {
+                            store.fetchedCovers[track.contentHash] = cached
+                        }
+                        coverStatusMessage = "Cover art fetched and cached for \(release.title)."
+                        return
+                    }
+                }
+
+                let data = try await client.fetchFrontCoverArt(releaseMBID: release.releaseMBID)
+                guard requested == selection else { return }
+                try store.cacheFetchedCover(data, for: requested.tracks, cacheKey: cacheKey)
+                coverStatusMessage = "Cover art fetched and cached for \(release.title)."
+            } catch {
+                guard requested == selection else { return }
+                coverStatusMessage = error.localizedDescription
             }
         }
     }

@@ -23,6 +23,7 @@
 //   DenPodHelper raw-image <disk> <destination.img>
 //   DenPodHelper dfu-flash <bootloader.dfu|.bin|.img>
 //   DenPodHelper install-firmware <disk> <part.img|part.part> <seekSectors>
+//   DenPodHelper prepare-new-device <disk> <volumeName> <backupSha256>
 
 import Darwin
 import Foundation
@@ -55,6 +56,9 @@ usage: DenPodHelper <command> [arguments]
   service-status <disk>                SCSI 0xE0 status query on DenPod disk
   service-unlock <disk>                SCSI 0xE0 write-unlock on DenPod disk
   service-relock <disk>                SCSI 0xE0 relock read-only on DenPod disk
+  prepare-new-device <disk> <volumeName> <backupSha256>
+                                       diskutil partitionDisk /dev/<disk> MBR
+                                       DENBOOT 128M DENSTATE 64M JHFS+ <volumeName>
 """
 
 func emit(_ response: HelperResponse) {
@@ -154,6 +158,15 @@ case "service-relock":
         fail("usage: DenPodHelper service-relock <disk>", subcommand: subcommand, code: 64)
     }
     command = .serviceRelock(bsdDisk: operands[0])
+
+case "prepare-new-device":
+    guard operands.count == 3 else {
+        fail("usage: DenPodHelper prepare-new-device <disk> <volumeName> <backupSha256>",
+             subcommand: subcommand, code: 64)
+    }
+    command = .prepareNewDevice(bsdDisk: operands[0],
+                                volumeName: operands[1],
+                                verifiedBackupSHA256: operands[2])
 
 default:
     fail("unknown command: \(subcommand)\n\(usage)", subcommand: subcommand, code: 64)

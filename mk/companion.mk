@@ -19,14 +19,15 @@
 # Swift is not the device's compiler (§13.11), so nothing here contributes to
 # §13.9's checks: no byte of this lane ends up in an image.
 
-COMPANION_DIR     = companion
-COMPANION_SWIFT  ?= swift
-COMPANION_CONFIG ?= debug
-COMPANION_LOG     = build/companion-test.log
-COMPANION_APP     = build/companion/DenPod.app
-COMPANION_DMG     = build/companion/DenPod.dmg
-COMPANION_PLIST   = $(COMPANION_DIR)/Packaging/Info.plist
-COMPANION_DMG_SH  = $(COMPANION_DIR)/Packaging/make_dmg.sh
+COMPANION_DIR       = companion
+COMPANION_SWIFT    ?= swift
+COMPANION_CONFIG   ?= debug
+COMPANION_LOG       = build/companion-test.log
+COMPANION_APP       = build/companion/DenPod.app
+COMPANION_DMG       = build/companion/DenPod.dmg
+COMPANION_PLIST     = $(COMPANION_DIR)/Packaging/Info.plist
+COMPANION_DMG_SH    = $(COMPANION_DIR)/Packaging/make_dmg.sh
+COMPANION_SIM_DYLIB = build/firmware/libdenpod_sim.dylib
 
 ALL_TARGETS   += companion-build
 TEST_TARGETS  += companion-test
@@ -44,8 +45,10 @@ companion-test:
 	@command -v $(COMPANION_SWIFT) >/dev/null || { \
 	  echo "no $(COMPANION_SWIFT) on PATH; the companion needs a Swift toolchain"; \
 	  exit 1; }
+	@$(MAKE) --no-print-directory -f mk/firmware.mk firmware-sim
 	@mkdir -p $(dir $(COMPANION_LOG))
-	@$(COMPANION_SWIFT) test --package-path $(COMPANION_DIR) \
+	@DENPOD_SIM_DYLIB="$(abspath $(COMPANION_SIM_DYLIB))" \
+	  $(COMPANION_SWIFT) test --package-path $(COMPANION_DIR) \
 	  > $(COMPANION_LOG) 2>&1 \
 	  || { grep -a -E 'error:|failed|XCTAssert' $(COMPANION_LOG) | head -40; \
 	       echo "companion: FAILED — $(COMPANION_LOG)"; exit 1; }
@@ -61,6 +64,7 @@ companion-app:
 	@command -v $(COMPANION_SWIFT) >/dev/null || { \
 	  echo "no $(COMPANION_SWIFT) on PATH; the companion needs a Swift toolchain"; \
 	  exit 1; }
+	@$(MAKE) --no-print-directory -f mk/firmware.mk firmware-sim
 	@$(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
 	  --configuration $(COMPANION_CONFIG) --product DenPodApp
 	@$(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
@@ -70,9 +74,11 @@ companion-app:
 	rm -rf $(COMPANION_APP); \
 	mkdir -p $(COMPANION_APP)/Contents/MacOS \
 	         $(COMPANION_APP)/Contents/Helpers \
+	         $(COMPANION_APP)/Contents/Frameworks \
 	         $(COMPANION_APP)/Contents/Resources/Fonts; \
 	cp "$$bin/DenPodApp" $(COMPANION_APP)/Contents/MacOS/DenPodApp; \
 	cp "$$bin/DenPodHelper" $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
+	cp $(COMPANION_SIM_DYLIB) $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	cp $(COMPANION_PLIST) $(COMPANION_APP)/Contents/Info.plist; \
 	if command -v python3 >/dev/null && [ -f $(COMPANION_DIR)/Packaging/make_icon.py ]; then \
 	  python3 $(COMPANION_DIR)/Packaging/make_icon.py $(COMPANION_APP)/Contents/Resources/AppIcon.icns; \
@@ -84,8 +90,10 @@ companion-app:
 	  fi; \
 	done; \
 	chmod 755 $(COMPANION_APP)/Contents/MacOS/DenPodApp \
-	          $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
+	          $(COMPANION_APP)/Contents/Helpers/DenPodHelper \
+	          $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	plutil -lint $(COMPANION_APP)/Contents/Info.plist; \
+	codesign --force --sign - $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	codesign --force --sign - $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
 	codesign --force --sign - $(COMPANION_APP); \
 	codesign --verify --strict $(COMPANION_APP); \

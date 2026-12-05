@@ -12,12 +12,14 @@
 //   * a valid request produces exactly the `dd` the helper documents.
 
 import XCTest
+import DenPodApp
 import DenPodHelper
 
 final class PrivilegedCommandFirmwareTests: XCTestCase {
 
     private let image = "/Users/dean/DenPod/build/firmware/denpod-firmware.part"
     private let seek: UInt64 = 0x4000
+    private let backupDigest = String(repeating: "9f", count: 32)
 
     // MARK: - the fixed argument vector
 
@@ -232,5 +234,304 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         XCTAssertFalse(decoded.canUnlock)
         XCTAssertTrue(decoded.unlockedOnce)
         XCTAssertEqual(decoded.refusalCode, 0x002A)
+    }
+
+    // MARK: - §8.8's one format: the first-install partition vector
+
+    func testPrepareNewDeviceProducesTheFixedPartitionVector() throws {
+        let argv = try PrivilegedCommand
+            .prepareNewDevice(bsdDisk: "disk7",
+                              volumeName: "DENPOD",
+                              verifiedBackupSHA256: backupDigest)
+            .arguments()
+
+        XCTAssertEqual(argv, [
+            "/usr/sbin/diskutil",
+            "partitionDisk",
+            "/dev/disk7",
+            "MBR",
+            "Free Space", "DENBOOT", "128M",
+            "Free Space", "DENSTATE", "64M",
+            "JHFS+", "DENPOD", "R",
+        ])
+        XCTAssertEqual(argv.count, 13,
+                       "one executable and twelve arguments, no shell")
+        XCTAssertEqual(argv.filter { $0 == "Free Space" }.count, 2,
+                       "boot and state stay unformatted; only the music volume is JHFS+")
+    }
+
+    func testPrepareNewDeviceKeepsTheVolumeNameAsOneArgument() throws {
+        let spaced = "My iPod 2"
+        let argv = try PrivilegedCommand
+            .prepareNewDevice(bsdDisk: "disk7",
+                              volumeName: spaced,
+                              verifiedBackupSHA256: backupDigest)
+            .arguments()
+        XCTAssertEqual(argv[11], spaced)
+        XCTAssertEqual(argv[10], "JHFS+")
+        XCTAssertEqual(argv[12], "R")
+    }
+
+    // MARK: - §8.8 refuses the startup disk and every malformed target
+
+    func testPrepareNewDeviceRefusesTheSystemDiskInEverySpelling() {
+        for disk in ["disk0", "disk00", "disk000"] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDevice(bsdDisk: disk,
+                                      volumeName: "DENPOD",
+                                      verifiedBackupSHA256: backupDigest)
+                    .arguments(),
+                disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .refusedSystemDisk(disk))
+            }
+        }
+    }
+
+    func testPrepareNewDeviceRefusesInvalidDiskIdentifiers() {
+        for disk in ["/dev/disk7", "disk7s1", "disk", "disk 7", "disk7 ",
+                     "disk٧", "", "disk7\n"] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDevice(bsdDisk: disk,
+                                      volumeName: "DENPOD",
+                                      verifiedBackupSHA256: backupDigest)
+                    .arguments(),
+                disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .invalidBSDDisk(disk))
+            }
+        }
+    }
+
+    func testPrepareNewDeviceRefusesUnsafeVolumeNames() {
+        let refused = [
+            "",
+            "   ",
+            String(repeating: "A", count: 32),
+            "DENPOD/2",
+            "DENPOD:2",
+            "..",
+            "DEN..POD",
+            #"DFA "POD""#,
+            "DFA 'POD'",
+            #"DFA\POD"#,
+            "DFA$POD",
+            "DFA`POD`",
+            "DFA;POD",
+            "DFA|POD",
+            "DFA&POD",
+            "DFA<POD>",
+            " DENPOD",
+            "DENPOD ",
+            "DENPOD\n",
+            "DENPOD\t",
+        ]
+        for name in refused {
+            XCTAssertFalse(PrivilegedCommand.validateVolumeName(name), name)
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDevice(bsdDisk: "disk7",
+                                      volumeName: name,
+                                      verifiedBackupSHA256: backupDigest)
+                    .arguments(),
+                name) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .invalidVolumeName(name))
+            }
+        }
+    }
+
+    func testPrepareNewDeviceAcceptsAHFSPlusLengthPrintableName() throws {
+        let longest = String(repeating: "A", count: 31)
+        XCTAssertTrue(PrivilegedCommand.validateVolumeName(longest))
+        XCTAssertEqual(
+            try PrivilegedCommand
+                .prepareNewDevice(bsdDisk: "disk7",
+                                  volumeName: longest,
+                                  verifiedBackupSHA256: backupDigest)
+                .arguments()[11],
+            longest)
+
+        for name in ["DENPOD", "Music-2026", "D.E.N. Pod", "My iPod 2"] {
+            XCTAssertTrue(PrivilegedCommand.validateVolumeName(name), name)
+            XCTAssertNoThrow(
+                try PrivilegedCommand
+                    .prepareNewDevice(bsdDisk: "disk7",
+                                      volumeName: name,
+                                      verifiedBackupSHA256: backupDigest)
+                    .arguments(),
+                name)
+        }
+    }
+
+    func testPrepareNewDeviceRefusesADigestThatIsNot64LowercaseHex() {
+        XCTAssertTrue(PrivilegedCommand.validateSHA256Hex(backupDigest))
+
+        let refused = [
+            "",
+            String(repeating: "a", count: 63),
+            String(repeating: "a", count: 65),
+            String(repeating: "A", count: 64),
+            String(repeating: "g", count: 64),
+            String(repeating: "a", count: 63) + " ",
+            String(repeating: "a", count: 63) + "\n",
+            "0x" + String(repeating: "a", count: 62),
+        ]
+        for digest in refused {
+            XCTAssertFalse(PrivilegedCommand.validateSHA256Hex(digest), digest)
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDevice(bsdDisk: "disk7",
+                                      volumeName: "DENPOD",
+                                      verifiedBackupSHA256: digest)
+                    .arguments(),
+                digest) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .invalidBackupDigest(digest))
+            }
+        }
+    }
+
+    // MARK: - the runner the app pages share
+
+    func testRequiresElevationClassifiesEverySubcommand() {
+        for subcommand in ["raw-image", "install-firmware", "dfu-flash",
+                           "prepare-new-device", "repair",
+                           "service-status", "service-unlock", "service-relock"] {
+            XCTAssertTrue(DenPodHelperRunner.requiresElevation(subcommand: subcommand),
+                          subcommand)
+        }
+        for subcommand in ["unmount", "verify"] {
+            XCTAssertFalse(DenPodHelperRunner.requiresElevation(subcommand: subcommand),
+                           subcommand)
+        }
+        XCTAssertFalse(DenPodHelperRunner.requiresElevation(subcommand: nil))
+    }
+
+    func testShellQuoteMakesOneWordOfAnything() {
+        XCTAssertEqual(DenPodHelperRunner.shellQuote(""), "''")
+        XCTAssertEqual(DenPodHelperRunner.shellQuote("DENPOD"), "'DENPOD'")
+        XCTAssertEqual(DenPodHelperRunner.shellQuote("/Users/dean/My Music"),
+                       "'/Users/dean/My Music'")
+        XCTAssertEqual(DenPodHelperRunner.shellQuote("$HOME; `id`"),
+                       "'$HOME; `id`'")
+        XCTAssertEqual(DenPodHelperRunner.shellQuote("it's"),
+                       "'it'\\''s'")
+        XCTAssertEqual(DenPodHelperRunner.shellQuote(#"say "hi""#),
+                       #"'say "hi"'"#)
+    }
+
+    func testAppleScriptCommandQuotesTheWholeCommandLine() {
+        let script = DenPodHelperRunner.appleScriptCommand(
+            helperPath: "/Applications/DenPod.app/Contents/Helpers/DenPodHelper",
+            arguments: ["repair", "disk7s2"])
+
+        XCTAssertEqual(script,
+                       #"do shell script "'/Applications/DenPod.app/Contents/Helpers/DenPodHelper' 'repair' 'disk7s2'" with administrator privileges"#)
+    }
+
+    func testAppleScriptCommandEscapesTheTwoCharactersAppleScriptParses() {
+        // `'` becomes the shell's `'\''`; every `\` in that spelling and every
+        // `"` in the argument then has to be escaped once more for AppleScript.
+        let script = DenPodHelperRunner.appleScriptCommand(
+            helperPath: "/bin/echo",
+            arguments: [#"Dean's "Pod""#])
+
+        XCTAssertEqual(script,
+                       #"do shell script "'/bin/echo' 'Dean'\\''s \"Pod\"'" with administrator privileges"#)
+    }
+
+    // MARK: - decoding a helper run
+
+    func testDecodeOutcomeReadsTheHelperEnvelope() {
+        let reply = #"{"arguments":["unmountDisk","/dev/disk7"],"error":null,"executable":"/usr/sbin/diskutil","exitCode":0,"ok":true,"stderr":"","stdout":"Unmounting disk7\n"}"#
+        let outcome = DenPodHelperRunner.decodeOutcome(
+            outData: Data(reply.utf8),
+            errData: Data(),
+            terminationStatus: 0)
+
+        XCTAssertTrue(outcome.ok)
+        XCTAssertEqual(outcome.stdout, "Unmounting disk7\n")
+        XCTAssertEqual(outcome.stderr, "")
+        XCTAssertNil(outcome.error)
+        XCTAssertEqual(outcome.exitCode, 0)
+        XCTAssertEqual(outcome.displayText, "Unmounting disk7")
+    }
+
+    func testDecodeOutcomeKeepsTheHelpersRefusal() {
+        let reply = #"{"arguments":null,"error":"refusing to write the macOS startup disk: /dev/disk0","executable":null,"exitCode":null,"ok":false,"stderr":null,"stdout":null}"#
+        let outcome = DenPodHelperRunner.decodeOutcome(
+            outData: Data(reply.utf8),
+            errData: Data(),
+            terminationStatus: 64)
+
+        XCTAssertFalse(outcome.ok)
+        XCTAssertEqual(outcome.error,
+                       "refusing to write the macOS startup disk: /dev/disk0")
+        XCTAssertEqual(outcome.displayText,
+                       "refusing to write the macOS startup disk: /dev/disk0")
+        XCTAssertEqual(outcome.exitCode, 64)
+    }
+
+    func testDecodeOutcomeNamesACancelledAuthorisation() {
+        for message in ["execution error: User canceled. (-128)",
+                        "execution error: (-128)"] {
+            let outcome = DenPodHelperRunner.decodeOutcome(
+                outData: Data(),
+                errData: Data(message.utf8),
+                terminationStatus: 1)
+
+            XCTAssertFalse(outcome.ok)
+            XCTAssertEqual(outcome.error,
+                           "Administrator authorization was cancelled.")
+            XCTAssertEqual(outcome.displayText,
+                           "Administrator authorization was cancelled.")
+        }
+    }
+
+    func testDecodeOutcomeFallsBackToTheRawStreams() {
+        let succeeded = DenPodHelperRunner.decodeOutcome(
+            outData: Data("PONG\n".utf8),
+            errData: Data(),
+            terminationStatus: 0)
+        XCTAssertTrue(succeeded.ok)
+        XCTAssertEqual(succeeded.stdout, "PONG\n")
+        XCTAssertNil(succeeded.error)
+        XCTAssertEqual(succeeded.exitCode, 0)
+        XCTAssertEqual(succeeded.displayText, "PONG")
+
+        let failed = DenPodHelperRunner.decodeOutcome(
+            outData: Data(),
+            errData: Data("required executable is not installed\n".utf8),
+            terminationStatus: 69)
+        XCTAssertFalse(failed.ok)
+        XCTAssertEqual(failed.error, "required executable is not installed")
+        XCTAssertEqual(failed.exitCode, 69)
+        XCTAssertEqual(failed.displayText, "required executable is not installed")
+    }
+
+    func testOutcomeDisplayTextPrefersTheNamedError() {
+        let named = DenPodHelperRunner.Outcome(ok: false,
+                                               stdout: "out",
+                                               stderr: "err",
+                                               error: "why",
+                                               exitCode: 1)
+        XCTAssertEqual(named.displayText, "why")
+
+        let quietSuccess = DenPodHelperRunner.Outcome(ok: true,
+                                                      stdout: "",
+                                                      stderr: "",
+                                                      error: nil,
+                                                      exitCode: 0)
+        XCTAssertEqual(quietSuccess.displayText, "Done.")
+
+        let silentFailure = DenPodHelperRunner.Outcome(ok: false,
+                                                       stdout: "",
+                                                       stderr: "",
+                                                       error: nil,
+                                                       exitCode: 1)
+        XCTAssertEqual(silentFailure.displayText, "The helper failed.")
     }
 }

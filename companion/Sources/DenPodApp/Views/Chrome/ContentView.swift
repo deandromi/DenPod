@@ -15,6 +15,7 @@ import UniformTypeIdentifiers
 
 public struct ContentView: View {
     @Environment(CompanionStore.self) private var store
+    @Environment(\.openWindow) private var openWindow
 
     @State private var isImporting = false
 
@@ -189,6 +190,13 @@ public struct ContentView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                openWindow(id: "denpod-simulator")
+            } label: {
+                Label("Simulator", systemImage: "display")
+            }
+            .help("Open the interactive DenPod host simulator")
+
             Button {
                 isImporting = true
             } label: {

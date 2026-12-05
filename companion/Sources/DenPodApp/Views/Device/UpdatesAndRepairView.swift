@@ -651,15 +651,22 @@ public struct UpdatesAndRepairView: View {
             return
         }
 
+        if let refusal = verifyUpdateArtifact(at: package.source,
+                                              fallbackURL: package.url,
+                                              role: .firmware) {
+            updateResult = refusal
+            return
+        }
+
         // Claim the whole disk first: writing raw sectors under a mounted
         // volume is the failure this step exists to prevent.
-        let unmount = await DenPodHelperClient.run(["unmount", disk])
+        let unmount = await DenPodHelperRunner.run(["unmount", disk])
         guard unmount.ok else {
             updateResult = "The disk /dev/\(disk) could not be claimed before the write: \(unmount.displayText)"
             return
         }
 
-        let outcome = await DenPodHelperClient.run([
+        let outcome = await DenPodHelperRunner.run([
             "install-firmware",
             disk,
             package.url.path,
@@ -698,10 +705,14 @@ public struct UpdatesAndRepairView: View {
 
         if decision.steps.contains(.dfuBootloader) {
             guard let image = bootloaderImage else { return }
+            if let refusal = verifyUpdateArtifact(at: image, role: .bootloader) {
+                updateResult = refusal
+                return
+            }
             isWorking = true
             defer { isWorking = false }
 
-            let outcome = await DenPodHelperClient.run(["dfu-flash", image.path])
+            let outcome = await DenPodHelperRunner.run(["dfu-flash", image.path])
             if outcome.ok {
                 bootloaderFlashed = true
                 switch flow {
@@ -1060,7 +1071,7 @@ public struct UpdatesAndRepairView: View {
         repairError = nil
         defer { isWorking = false }
 
-        let outcome = await DenPodHelperClient.run(["unmount", disk])
+        let outcome = await DenPodHelperRunner.run(["unmount", disk])
         if outcome.ok {
             claimedDisk = true
         } else {
@@ -1077,7 +1088,7 @@ public struct UpdatesAndRepairView: View {
         repairError = nil
         defer { isWorking = false }
 
-        let outcome = await DenPodHelperClient.run(["repair", slice])
+        let outcome = await DenPodHelperRunner.run(["repair", slice])
         let combined = [outcome.stdout, outcome.stderr]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -1211,6 +1222,40 @@ public struct UpdatesAndRepairView: View {
         case .firmwareOnly: return "Firmware only"
         case .bootloaderOnly: return "Bootloader only"
         case .both: return "Both"
+        }
+    }
+
+    private func verifyUpdateArtifact(at url: URL,
+                                      fallbackURL: URL? = nil,
+                                      role: UpdateImageRole) -> String? {
+        guard let manifest = store.activeManifest else { return nil }
+        let expectedHash = manifest.imageSHA256(for: role)
+        let expectedLength = manifest.imageLength(for: role)
+        if expectedHash.hex == String(repeating: "0", count: 64) || expectedLength == 0 {
+            return nil
+        }
+
+        let primary: UpdateDownload
+        do {
+            primary = try manifest.checkDownload(at: url, for: role)
+        } catch {
+            return "The \(role.rawValue) image could not be verified: \(error.localizedDescription)"
+        }
+
+        switch primary {
+        case .verified:
+            return nil
+        case let .refused(refusal):
+            if let fallbackURL, fallbackURL != url,
+               case .verified? = try? manifest.checkDownload(at: fallbackURL, for: role) {
+                return nil
+            }
+            switch refusal {
+            case let .length(_, expected, actual):
+                return "Refused \(role.rawValue) image: expected \(expected) bytes, found \(actual) bytes."
+            case let .digest(_, expected, actual):
+                return "Refused \(role.rawValue) image: SHA-256 \(actual.hex.prefix(12))… does not match release \(expected.hex.prefix(12))…."
+            }
         }
     }
 
@@ -1366,7 +1411,7 @@ private struct RawImageCaptureControl: View {
         error = nil
         defer { isWorking = false }
 
-        let outcome = await DenPodHelperClient.run(["raw-image", bsdDisk, url.path])
+        let outcome = await DenPodHelperRunner.run(["raw-image", bsdDisk, url.path])
         guard outcome.ok else {
             error = outcome.displayText
             return
@@ -1412,7 +1457,7 @@ private struct PrepareNewDeviceSheet: View {
     @State private var typedName = ""
     @State private var isWorking = false
     @State private var error: String?
-    @State private var formatStaged = false
+    @State private var formatResult: String?
 
     var body: some View {
         ScrollView {
@@ -1440,8 +1485,8 @@ private struct PrepareNewDeviceSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if formatStaged {
-                    Text("All three gates are satisfied. The request is staged for the privileged helper's first-install erase. The helper's fixed allowlist does not carry that command yet, so nothing has been written.")
+                if let formatResult {
+                    Text(formatResult)
                         .font(DenPodTheme.metaFont)
                         .foregroundStyle(DenPodTheme.ink)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1449,11 +1494,11 @@ private struct PrepareNewDeviceSheet: View {
 
                 HStack(alignment: .firstTextBaseline, spacing: 16) {
                     Button("Format \(device.name)") {
-                        stageFormat()
+                        Task { await runFormat() }
                     }
                     .buttonStyle(.bordered)
                     .tint(DenPodTheme.roomEmpty)
-                    .disabled(!gatesAreMet)
+                    .disabled(!gatesAreMet || isWorking)
 
                     Button("Cancel") {
                         dismiss()
@@ -1574,7 +1619,7 @@ private struct PrepareNewDeviceSheet: View {
         error = nil
         defer { isWorking = false }
 
-        let outcome = await DenPodHelperClient.run(["unmount", disk])
+        let outcome = await DenPodHelperRunner.run(["unmount", disk])
         if outcome.ok {
             claimed = true
         } else {
@@ -1582,110 +1627,26 @@ private struct PrepareNewDeviceSheet: View {
         }
     }
 
-    private func stageFormat() {
-        guard gatesAreMet else { return }
-        formatStaged = true
-    }
-}
+    private func runFormat() async {
+        guard gatesAreMet,
+              let disk = device.bsdDisk,
+              let verified = rawImage else { return }
+        isWorking = true
+        error = nil
+        formatResult = nil
+        defer { isWorking = false }
 
-// MARK: - the helper client
-
-/// §7.9's executable, as this page sees it: an argv array in, one JSON object out.
-///
-/// The helper owns the allowlist; this client only chooses among the fixed
-/// subcommands the helper documents and never assembles a shell string. A missing
-/// helper is a named failure rather than a silent no-op, because a repair that
-/// did not run must not look like one that did.
-private enum DenPodHelperClient {
-
-    struct Outcome: Sendable {
-        let ok: Bool
-        let stdout: String
-        let stderr: String
-        let error: String?
-        let exitCode: Int32?
-
-        var displayText: String {
-            if let error, !error.isEmpty { return error }
-            let errorText = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !errorText.isEmpty { return errorText }
-            let output = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !output.isEmpty { return output }
-            return ok ? "Done." : "The helper failed."
+        let outcome = await DenPodHelperRunner.run([
+            "prepare-new-device",
+            disk,
+            device.name,
+            verified.hash,
+        ])
+        if outcome.ok {
+            formatResult = "Device formatted and partitioned for DenPod (\(outcome.displayText)). Verified raw image SHA-256: \(verified.hash)."
+        } else {
+            error = outcome.displayText
         }
-    }
-
-    private struct Reply: Decodable, Sendable {
-        let ok: Bool
-        let exitCode: Int32?
-        let stdout: String?
-        let stderr: String?
-        let error: String?
-    }
-
-    static func run(_ arguments: [String]) async -> Outcome {
-        guard let helper = locate() else {
-            return Outcome(ok: false,
-                           stdout: "",
-                           stderr: "",
-                           error: "DenPodHelper was not found beside the app.",
-                           exitCode: nil)
-        }
-        return await Task.detached(priority: .userInitiated) {
-            execute(helper: helper, arguments: arguments)
-        }.value
-    }
-
-    private static func locate() -> URL? {
-        var candidates: [URL] = []
-        if let executable = Bundle.main.executableURL {
-            candidates.append(executable.deletingLastPathComponent()
-                .appendingPathComponent("DenPodHelper"))
-        }
-        candidates.append(Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/DenPodHelper"))
-        candidates.append(Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/DenPodHelper"))
-        candidates.append(URL(fileURLWithPath: "/usr/local/libexec/DenPodHelper"))
-
-        return candidates.first {
-            FileManager.default.isExecutableFile(atPath: $0.path)
-        }
-    }
-
-    private static func execute(helper: URL, arguments: [String]) -> Outcome {
-        let process = Process()
-        process.executableURL = helper
-        process.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        do {
-            try process.run()
-        } catch {
-            return Outcome(ok: false,
-                           stdout: "",
-                           stderr: "",
-                           error: "Could not start DenPodHelper: \(error.localizedDescription)",
-                           exitCode: nil)
-        }
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let stdout = String(decoding: outData, as: UTF8.self)
-        let stderr = String(decoding: errData, as: UTF8.self)
-        let reply = try? JSONDecoder().decode(Reply.self, from: outData)
-
-        return Outcome(ok: reply?.ok ?? (process.terminationStatus == 0),
-                       stdout: reply?.stdout ?? stdout,
-                       stderr: reply?.stderr ?? stderr,
-                       error: reply?.error,
-                       exitCode: reply?.exitCode ?? process.terminationStatus)
     }
 }
 

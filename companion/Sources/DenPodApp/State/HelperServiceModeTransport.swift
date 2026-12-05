@@ -5,14 +5,14 @@ import DenPodCompanion
 
 public struct HelperServiceModeTransport: ServiceModeTransport {
     private let diskProvider: @MainActor @Sendable () -> String?
-    private let helperRunner: @Sendable ([String]) -> (ok: Bool, stdout: String, error: String?)
+    private let helperRunner: (@Sendable ([String]) -> (ok: Bool, stdout: String, error: String?))?
 
     public init(
         diskProvider: @escaping @MainActor @Sendable () -> String? = { nil },
         helperRunner: (@Sendable ([String]) -> (ok: Bool, stdout: String, error: String?))? = nil
     ) {
         self.diskProvider = diskProvider
-        self.helperRunner = helperRunner ?? Self.defaultHelperRun
+        self.helperRunner = helperRunner
     }
 
     public func queryStatus() async throws -> ServiceModeStatus {
@@ -40,9 +40,19 @@ public struct HelperServiceModeTransport: ServiceModeTransport {
                                      refusalCode: 0)
         }
 
-        let outcome = await Task.detached(priority: .userInitiated) { [helperRunner] in
-            helperRunner([subcommand, disk])
-        }.value
+        let outcome: (ok: Bool, stdout: String, error: String?)
+        if let helperRunner {
+            outcome = await Task.detached(priority: .userInitiated) {
+                helperRunner([subcommand, disk])
+            }.value
+        } else {
+            let runnerOutcome = await DenPodHelperRunner.run([subcommand, disk])
+            outcome = (
+                ok: runnerOutcome.ok,
+                stdout: runnerOutcome.stdout,
+                error: runnerOutcome.error ?? (runnerOutcome.ok ? nil : runnerOutcome.displayText)
+            )
+        }
 
         guard outcome.ok else {
             let message = outcome.error ?? "Service Mode helper command failed"
@@ -100,43 +110,5 @@ public struct HelperServiceModeTransport: ServiceModeTransport {
             return nested
         }
         return nil
-    }
-
-    private static func defaultHelperRun(_ arguments: [String]) -> (ok: Bool, stdout: String, error: String?) {
-        var candidates: [URL] = []
-        if let exec = Bundle.main.executableURL {
-            candidates.append(exec.deletingLastPathComponent().appendingPathComponent("DenPodHelper"))
-        }
-        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DenPodHelper"))
-        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/DenPodHelper"))
-        candidates.append(URL(fileURLWithPath: "/usr/local/libexec/DenPodHelper"))
-
-        guard let helper = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
-            return (false, "", "DenPodHelper executable not found")
-        }
-
-        let proc = Process()
-        proc.executableURL = helper
-        proc.arguments = arguments
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        do {
-            try proc.run()
-        } catch {
-            return (false, "", error.localizedDescription)
-        }
-
-        let outText = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        proc.waitUntilExit()
-
-        if let data = outText.data(using: .utf8),
-           let env = try? JSONDecoder().decode(HelperEnvelope.self, from: data) {
-            return (env.ok, env.stdout ?? outText, env.error)
-        }
-        return (proc.terminationStatus == 0, outText, errText.isEmpty ? nil : errText)
     }
 }

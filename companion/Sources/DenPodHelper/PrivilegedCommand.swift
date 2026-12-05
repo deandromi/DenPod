@@ -8,10 +8,10 @@
 //
 // The shape below is the whole answer to that paragraph:
 //
-//   * Six cases, and no way to add a seventh from outside this module. There is no
-//     `run(String)` and no shell. `arguments()` returns an executable and an argv
-//     array, so a filename with a space, a quote or a `$` is one argument rather
-//     than syntax.
+//   * A fixed set of cases, and no way to add one from outside this module. There
+//     is no `run(String)` and no shell. `arguments()` returns an executable and an
+//     argv array, so a filename with a space, a quote or a `$` is one argument
+//     rather than syntax.
 //   * A BSD disk is `disk<digits>` and a slice is `disk<digits>s<digits>`, with
 //     ASCII digits only. `/dev/disk0` is not an identifier — the `/dev/` prefix is
 //     added here, after validation, so the caller can never choose the path — and
@@ -28,6 +28,11 @@
 // (unmount), read the volume (verify), replay the journal (repair). The raw image
 // is `/bin/dd` against the raw device, because §8.7 step 2 wants the whole disk
 // as it sits, before `fsck_hfs` touches anything.
+//
+// The fourth `diskutil` command is §8.8's one format, `partitionDisk`, and it is
+// the only case that writes a partition table. It exists because a device that has
+// never been set up has nothing to repair, and it is held behind a volume name and
+// the digest of a verified raw backup the caller must already have taken.
 
 import Foundation
 
@@ -46,6 +51,15 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
     /// The value is not an accepted image path, or contains `..`, a control
     /// character, or a URL scheme.
     case invalidImagePath(String)
+
+    /// The value is not an acceptable volume name for §8.8's one format: empty,
+    /// longer than 31 characters, or carrying a character that is syntax to a
+    /// shell, a path or `diskutil` rather than a name.
+    case invalidVolumeName(String)
+
+    /// The value is not a 64-character lowercase hex SHA-256 digest of the raw
+    /// backup §8.8 requires before the one format may run.
+    case invalidBackupDigest(String)
 
     /// The disk is macOS's own startup disk. This is a refusal, not a validation
     /// failure: `disk0` is a perfectly well-formed identifier and the one the
@@ -67,6 +81,10 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
             return "not a BSD slice identifier (disk<digits>s<digits>): \(value)"
         case .invalidImagePath(let value):
             return "not an accepted image path: \(value)"
+        case .invalidVolumeName(let value):
+            return "not an acceptable volume name: \(value)"
+        case .invalidBackupDigest(let value):
+            return "not a validated raw-backup digest (64 lowercase hex characters): \(value)"
         case .refusedSystemDisk(let value):
             return "refusing to write the macOS startup disk: /dev/\(value)"
         case .invalidSeekSectors(let value):
@@ -127,6 +145,12 @@ public enum PrivilegedCommand: Equatable, Sendable {
     case installFirmwarePartition(bsdDisk: String,
                                   partImagePath: String,
                                   seekSectors: UInt64)
+
+    /// §8.8's single exception: first-install MBR + boot (128M) + state (64M)
+    /// + JHFS+ music volume, allowed ONLY with a validated 64-hex raw-backup digest.
+    case prepareNewDevice(bsdDisk: String,
+                          volumeName: String,
+                          verifiedBackupSHA256: String)
 
     /// Service Mode SCSI 0xE0 status query against a validated DenPod disk.
     case serviceStatus(bsdDisk: String)
@@ -204,6 +228,44 @@ public enum PrivilegedCommand: Equatable, Sendable {
         return allowedExtensions.contains(extensionName)
     }
 
+    /// A volume name §8.8's one format may write.
+    ///
+    /// This is HFS+'s own limit (31 characters) plus the characters that stop
+    /// being a name and start being something else: `/` and `:` are path syntax,
+    /// `..` is a climb, and quotes, `\`, `$`, `` ` ``, `;`, `|`, `&`, `<` and `>`
+    /// are all syntax to a shell or to `diskutil` a reader might later copy the
+    /// invocation into. Only printable ASCII survives, so a newline or a
+    /// lookalike character cannot hide inside a name.
+    public static func validateVolumeName(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 31 else { return false }
+        guard value.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
+            return false
+        }
+        guard value.first != " ", value.last != " " else { return false }
+        guard !value.contains("..") else { return false }
+        let refused: Set<Character> = ["/", ":", "\"", "'", "\\", "$", "`", ";", "|", "&", "<", ">"]
+        return !value.contains(where: { refused.contains($0) })
+    }
+
+    /// A 64-character lowercase-hex SHA-256 digest, the proof of §8.7's raw
+    /// backup that §8.8 requires before the one format may run.
+    ///
+    /// Uppercase is refused because the app and the helper compare digests as
+    /// exact strings, and two spellings of one digest is two ways to disagree
+    /// about whether a backup matches.
+    public static func validateSHA256Hex(_ value: String) -> Bool {
+        let scalars = value.unicodeScalars
+        guard scalars.count == 64 else { return false }
+        return scalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x30...0x39, 0x61...0x66:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     // MARK: - the argument vector
 
     /// The exact executable and arguments, never a shell string.
@@ -278,6 +340,38 @@ public enum PrivilegedCommand: Equatable, Sendable {
                     "bs=512",
                     "seek=\(seekSectors)",
                     "conv=sync"]
+
+        case .prepareNewDevice(let bsdDisk, let volumeName,
+                               let verifiedBackupSHA256):
+            guard Self.validateBSDDisk(bsdDisk) else {
+                throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
+            }
+            // The startup disk is refused here for the same reason the firmware
+            // write refuses it, and more so: this command replaces the partition
+            // table of the whole device.
+            guard !Self.isSystemDisk(bsdDisk) else {
+                throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
+            }
+            guard Self.validateVolumeName(volumeName) else {
+                throw PrivilegedCommandError.invalidVolumeName(volumeName)
+            }
+            // §8.8: the verified raw backup comes first, with no exception. The
+            // digest is the proof it exists, so its absence is a refusal and not
+            // a warning.
+            guard Self.validateSHA256Hex(verifiedBackupSHA256) else {
+                throw PrivilegedCommandError.invalidBackupDigest(verifiedBackupSHA256)
+            }
+            // §8.8's one layout, as one argv: MBR, an unformatted 128M boot
+            // partition, an unformatted 64M state partition, and the rest of the
+            // disk as the JHFS+ music volume. `R` means the remaining space, so
+            // the helper never has to know the device's capacity.
+            return [Self.diskutilPath,
+                    "partitionDisk",
+                    "/dev/\(bsdDisk)",
+                    "MBR",
+                    "Free Space", "DENBOOT", "128M",
+                    "Free Space", "DENSTATE", "64M",
+                    "JHFS+", volumeName, "R"]
 
         case .serviceStatus(let bsdDisk),
              .serviceUnlock(let bsdDisk),

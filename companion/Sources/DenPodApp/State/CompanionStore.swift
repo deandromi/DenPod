@@ -136,10 +136,17 @@ public final class CompanionStore {
     public var lastFMSessionKey: String = ""
     public var lastFMAPISecret: String = ""
     public private(set) var pendingScrobbleCount: Int = 0
+    public private(set) var lastScrobbledSequence: UInt32 = 0
+    public private(set) var importedScrobbles: [ScrobbleEntry] = []
+    public private(set) var lastStateLogFailure: StateLogFailure?
+    public var fetchedCovers: [ContentHash: Data] = [:]
     public private(set) var downloadingEpisodeIDs: Set<String> = []
     public private(set) var serviceModeStatus: ServiceModeStatus?
     public private(set) var serviceModeAwaitingConfirm: Bool = false
     public private(set) var settingsAndPlaylistsDirty: Bool = false
+    public let editorialCache = EditorialCacheStore()
+    public private(set) var activeManifest: UpdateManifest?
+    public var updateFeedURL: String = ProcessInfo.processInfo.environment["DENPOD_UPDATE_URL"] ?? ""
 
     // MARK: - the staged library and the device
 
@@ -266,6 +273,19 @@ public final class CompanionStore {
 
     public var serviceModeReadOnly: Bool {
         serviceModeStatus?.isReadOnly ?? isServiceMode
+    }
+
+    public var simulatorStagedFiles: [ContentHash: URL] {
+        stagedFiles
+    }
+
+    public func cacheFetchedCover(_ data: Data,
+                                  for tracks: [Track],
+                                  cacheKey: String) throws {
+        try editorialCache.saveCoverData(data, forKey: cacheKey)
+        for track in tracks {
+            fetchedCovers[track.contentHash] = data
+        }
     }
 
     public var serviceRefusalCode: UInt16? {
@@ -447,21 +467,22 @@ public final class CompanionStore {
     public func flushPendingScrobbles(
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) async -> Int {
-        guard scrobblingEnabled,
-              let mountURL = monitor.connectedDevice?.mountURL else {
-            return 0
+        guard scrobblingEnabled else { return 0 }
+        let mountURL = monitor.connectedDevice?.mountURL
+
+        var mountedEntries: [ScrobbleEntry] = []
+        if let mountURL {
+            do {
+                mountedEntries = try await Task.detached(priority: .utility) {
+                    try ScrobbleHistoryStore.read(from: mountURL)
+                }.value
+            } catch {
+                statusMessage = "Could not read device scrobble history: \(error.localizedDescription)"
+                return 0
+            }
         }
 
-        let entries: [ScrobbleEntry]
-        do {
-            entries = try await Task.detached(priority: .utility) {
-                try ScrobbleHistoryStore.read(from: mountURL)
-            }.value
-        } catch {
-            statusMessage = "Could not read device scrobble history: \(error.localizedDescription)"
-            return 0
-        }
-
+        let entries = mountedEntries + importedScrobbles
         pendingScrobbleCount = entries.count
         guard !entries.isEmpty else { return 0 }
 
@@ -490,9 +511,12 @@ public final class CompanionStore {
 
         do {
             let sent = try await client.flushPending()
-            try await Task.detached(priority: .utility) {
-                try ScrobbleHistoryStore.clear(at: mountURL)
-            }.value
+            if let mountURL {
+                try await Task.detached(priority: .utility) {
+                    try ScrobbleHistoryStore.clear(at: mountURL)
+                }.value
+            }
+            importedScrobbles.removeAll()
             pendingScrobbleCount = 0
             statusMessage = "Scrobbled \(sent) play" + (sent == 1 ? "." : "s.")
             return sent
@@ -500,6 +524,100 @@ public final class CompanionStore {
             statusMessage = "Scrobble failed: \(error.localizedDescription)"
             return 0
         }
+    }
+
+    public func importStateLogScrobbles(from stateImageURL: URL) async -> String {
+        let snapshot: StateLogSnapshot
+        do {
+            snapshot = try await Task.detached(priority: .utility) {
+                try StateLogReader.read(from: stateImageURL)
+            }.value
+        } catch {
+            let message = "Could not read 0xDF state log: \(error.localizedDescription)"
+            statusMessage = message
+            return message
+        }
+
+        lastStateLogFailure = snapshot.lastFailure
+
+        var tracks: [DenPodIndexTrack] = []
+        if let mountURL = monitor.connectedDevice?.mountURL {
+            let indexURL = mountURL.appendingPathComponent(DenPodIndexWriter.fileName)
+            let mountedTracks = await Task.detached(priority: .utility) {
+                (try? DenPodIndexWriter.readTracks(at: indexURL)) ?? []
+            }.value
+            tracks.append(contentsOf: mountedTracks)
+        }
+
+        var seenLowHashes = Set(tracks.map(\.contentHashLow))
+        for track in stagedTracks {
+            guard let file = stagedFiles[track.contentHash] else {
+                continue
+            }
+            let facts = await AudioInspection.indexFacts(for: file)
+            let record = DenPodIndexTrack(
+                contentHash: track.contentHash,
+                path: track.path,
+                artist: facts.artist,
+                album: facts.album,
+                title: facts.title,
+                lengthBytes: track.bytes,
+                durationMilliseconds: facts.durationMilliseconds,
+                track: facts.track,
+                disc: facts.disc,
+                year: facts.year,
+                format: track.format
+            )
+            if seenLowHashes.insert(record.contentHashLow).inserted {
+                tracks.append(record)
+            }
+        }
+
+        let imported = StateLogReader.scrobbleEntries(
+            from: snapshot,
+            indexTracks: tracks,
+            afterSequence: lastScrobbledSequence
+        )
+        if imported.maxSequence > lastScrobbledSequence {
+            lastScrobbledSequence = imported.maxSequence
+        }
+
+        if !imported.entries.isEmpty {
+            if let mountURL = monitor.connectedDevice?.mountURL {
+                do {
+                    try await Task.detached(priority: .utility) {
+                        for entry in imported.entries {
+                            try ScrobbleHistoryStore.append(entry, to: mountURL)
+                        }
+                    }.value
+                    let mountedCount = (try? ScrobbleHistoryStore.read(from: mountURL).count) ?? 0
+                    pendingScrobbleCount = mountedCount + importedScrobbles.count
+                } catch {
+                    importedScrobbles.append(contentsOf: imported.entries)
+                    pendingScrobbleCount += imported.entries.count
+                }
+            } else {
+                importedScrobbles.append(contentsOf: imported.entries)
+                pendingScrobbleCount = importedScrobbles.count
+            }
+
+            let count = imported.entries.count
+            let message = "Imported \(count) scrobble" + (count == 1 ? "" : "s")
+                + " from 0xDF bank \(snapshot.activeBank) (seq \(imported.maxSequence))."
+            statusMessage = message
+            return message
+        }
+
+        let message: String
+        if snapshot.scrobbles.isEmpty {
+            message = "Read 0xDF bank \(snapshot.activeBank): no scrobble records found."
+        } else {
+            message = "Read 0xDF bank \(snapshot.activeBank): \(snapshot.scrobbles.count) scrobble"
+                + (snapshot.scrobbles.count == 1 ? "" : "s")
+                + " (seq \(imported.maxSequence)), 0 new matched tracks."
+        }
+        statusMessage = message
+        return message
     }
 
     public func downloadAndStagePodcastEpisode(
@@ -577,7 +695,7 @@ public final class CompanionStore {
             currentPlan = nil
             serviceModeStatus = nil
             serviceModeAwaitingConfirm = false
-            pendingScrobbleCount = 0
+            pendingScrobbleCount = importedScrobbles.count
             return false
         }
 
@@ -615,11 +733,12 @@ public final class CompanionStore {
                 applyDeviceSettings(settings)
             }
             playlists = loadedState.1
-            pendingScrobbleCount = loadedState.2
+            pendingScrobbleCount = loadedState.2 + importedScrobbles.count
         } else {
-            pendingScrobbleCount = await Task.detached(priority: .utility) {
+            let mountedCount = await Task.detached(priority: .utility) {
                 (try? ScrobbleHistoryStore.read(from: device.mountURL).count) ?? 0
             }.value
+            pendingScrobbleCount = mountedCount + importedScrobbles.count
         }
         recomputePlan()
         await refreshServiceModeStatus()
@@ -982,7 +1101,7 @@ public final class CompanionStore {
         }
 
         var records: [DenPodIndexTrack] = []
-        var covers: [(hash64: UInt64, source: URL)] = []
+        var covers: [(hash64: UInt64, source: URL?, fallbackData: Data?)] = []
         records.reserveCapacity(deviceSnapshot.entries.count)
 
         for entry in deviceSnapshot.entries {
@@ -993,8 +1112,10 @@ public final class CompanionStore {
                 // §9.10's covers are named by the record's own hash, so the
                 // cover written is the one the device will look up from the
                 // record it was just given.
-                if let source = stagedFiles[track.contentHash] {
-                    covers.append((record.contentHashLow, source))
+                let source = stagedFiles[track.contentHash]
+                let fallbackData = fetchedCovers[track.contentHash]
+                if source != nil || fallbackData != nil {
+                    covers.append((record.contentHashLow, source, fallbackData))
                 }
             } else if let kept = previousByPath[entry.path] {
                 records.append(kept)
@@ -1046,17 +1167,23 @@ public final class CompanionStore {
     /// is skipped, because a missing cover is not a failure; a cover that cannot
     /// be written is reported in the run's message rather than hidden behind
     /// "Sync complete".
-    private func writeCovers(_ covers: [(hash64: UInt64, source: URL)],
+    private func writeCovers(_ covers: [(hash64: UInt64, source: URL?, fallbackData: Data?)],
                              to mountURL: URL) async -> String {
         guard !covers.isEmpty else { return "" }
         return await Task.detached(priority: .utility) {
             var written = 0
             var failed = 0
             for cover in covers {
-                // A file with no art is not a failure: §7.5 leaves it to the
-                // database lookup, which is the app's decision and not the
-                // sync's, so it costs a `continue` and no message.
-                guard let art = await CoverArt.imageData(for: cover.source) else {
+                // §7.5 priority: file's own embedded art or folder art first,
+                // then opt-in cached cover art fetched by user request.
+                var art: Data? = nil
+                if let source = cover.source {
+                    art = await CoverArt.imageData(for: source)
+                }
+                if art == nil {
+                    art = cover.fallbackData
+                }
+                guard let art else {
                     continue
                 }
                 guard let images = DenPodCoverWriter.coverData(from: art) else {
@@ -1180,17 +1307,32 @@ public final class CompanionStore {
             bootloaderVersion = DenPodVersion(major: 0, minor: 0, patch: 0)
             firmwareVersion = DenPodVersion(major: 0, minor: 0, patch: 0)
         } else {
+            activeManifest = nil
             availableUpdate = nil
             statusMessage = "Connect a DenPod to check for updates."
             return
         }
 
-        let manifest = await Task.detached(priority: .utility) {
-            ReleaseFeed.load()
-        }.value ?? ReleaseFeed.localFallback(
-            boardID: boardID,
-            bootloaderVersion: bootloaderVersion,
-            firmwareVersion: firmwareVersion)
+        var fetchedManifest: UpdateManifest? = nil
+        let trimmedFeedURL = updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFeedURL.isEmpty,
+           let feedURL = URL(string: trimmedFeedURL),
+           feedURL.scheme == "https" || feedURL.scheme == "http" {
+            fetchedManifest = try? await UpdateFeedClient().fetchManifest(from: feedURL)
+        }
+
+        let manifest: UpdateManifest
+        if let fetchedManifest {
+            manifest = fetchedManifest
+        } else {
+            manifest = await Task.detached(priority: .utility) {
+                ReleaseFeed.load()
+            }.value ?? ReleaseFeed.localFallback(
+                boardID: boardID,
+                bootloaderVersion: bootloaderVersion,
+                firmwareVersion: firmwareVersion)
+        }
+        activeManifest = manifest
 
         let state = DeviceUpdateState(boardID: boardID,
                                       bootloader: bootloaderVersion,

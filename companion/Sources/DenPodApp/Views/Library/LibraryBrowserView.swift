@@ -341,6 +341,10 @@ struct LibraryCoverView: View {
     @State private var image: NSImage?
     @State private var didFinish = false
 
+    private var fetchedCoverByteCount: Int {
+        track.flatMap { store.fetchedCovers[$0.contentHash]?.count } ?? 0
+    }
+
     var body: some View {
         ZStack {
             Rectangle()
@@ -360,7 +364,7 @@ struct LibraryCoverView: View {
         .frame(width: size, height: size)
         .clipped()
         .accessibilityLabel(Text(image == nil ? "No cover art" : "Cover art"))
-        .task(id: track?.contentHash.hex) {
+        .task(id: "\(track?.contentHash.hex ?? ""):\(fetchedCoverByteCount)") {
             image = nil
             didFinish = false
 
@@ -370,7 +374,12 @@ struct LibraryCoverView: View {
             }
 
             let root = store.monitor.connectedDevice?.mountURL
-            image = await LibraryMedia.artwork(for: track, deviceRoot: root)
+            let embedded = await LibraryMedia.artwork(for: track, deviceRoot: root)
+            if let embedded {
+                image = embedded
+            } else if let cached = store.fetchedCovers[track.contentHash] {
+                image = NSImage(data: cached)
+            }
             didFinish = true
         }
     }
