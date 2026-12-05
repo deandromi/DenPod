@@ -34,6 +34,7 @@
 // never been set up has nothing to repair, and it is held behind a volume name and
 // the digest of a verified raw backup the caller must already have taken.
 
+import CryptoKit
 import Foundation
 
 /// Why a `PrivilegedCommand` cannot be turned into an argument vector.
@@ -61,6 +62,14 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
     /// backup §8.8 requires before the one format may run.
     case invalidBackupDigest(String)
 
+    /// The raw backup path is missing, relative, a symlink, contains `..`, or
+    /// is empty on disk.
+    case invalidBackupFile(String)
+
+    /// The raw backup file exists on disk, but its SHA-256 digest does not
+    /// match the verified digest supplied to `prepare-new-device`.
+    case backupDigestMismatch(expected: String, actual: String)
+
     /// The disk is macOS's own startup disk. This is a refusal, not a validation
     /// failure: `disk0` is a perfectly well-formed identifier and the one the
     /// helper must never write, however it was spelled.
@@ -85,6 +94,10 @@ public enum PrivilegedCommandError: Error, Equatable, Sendable, LocalizedError {
             return "not an acceptable volume name: \(value)"
         case .invalidBackupDigest(let value):
             return "not a validated raw-backup digest (64 lowercase hex characters): \(value)"
+        case .invalidBackupFile(let path):
+            return "not a readable non-empty raw backup file: \(path)"
+        case .backupDigestMismatch(let expected, let actual):
+            return "raw backup SHA-256 (\(actual)) does not match verified digest (\(expected))"
         case .refusedSystemDisk(let value):
             return "refusing to write the macOS startup disk: /dev/\(value)"
         case .invalidSeekSectors(let value):
@@ -147,10 +160,12 @@ public enum PrivilegedCommand: Equatable, Sendable {
                                   seekSectors: UInt64)
 
     /// §8.8's single exception: first-install MBR + boot (128M) + state (64M)
-    /// + JHFS+ music volume, allowed ONLY with a validated 64-hex raw-backup digest.
+    /// + JHFS+ music volume, allowed ONLY when a non-empty regular backup file on
+    /// disk hashes to the supplied 64-hex SHA-256 digest.
     case prepareNewDevice(bsdDisk: String,
                           volumeName: String,
-                          verifiedBackupSHA256: String)
+                          verifiedBackupSHA256: String,
+                          verifiedBackupPath: String)
 
     /// Service Mode SCSI 0xE0 status query against a validated DenPod disk.
     case serviceStatus(bsdDisk: String)
@@ -266,6 +281,46 @@ public enum PrivilegedCommand: Equatable, Sendable {
         }
     }
 
+    /// §8.8: verify that a real, regular, non-empty raw backup file exists at
+    /// `path` and hashes to `expectedSHA256` before formatting may proceed.
+    public static func verifyBackupFile(at path: String, expectedSHA256: String) throws {
+        guard !path.isEmpty,
+              path.hasPrefix("/"),
+              !path.contains("://"),
+              !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !(path as NSString).pathComponents.contains("..") else {
+            throw PrivilegedCommandError.invalidBackupFile(path)
+        }
+
+        let url = URL(fileURLWithPath: path)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let values = try? url.resourceValues(forKeys: keys),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true,
+              let size = values.fileSize,
+              size > 0 else {
+            throw PrivilegedCommandError.invalidBackupFile(path)
+        }
+
+        let actual: String
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+            actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch {
+            throw PrivilegedCommandError.invalidBackupFile(path)
+        }
+
+        guard actual == expectedSHA256 else {
+            throw PrivilegedCommandError.backupDigestMismatch(expected: expectedSHA256,
+                                                              actual: actual)
+        }
+    }
+
     // MARK: - the argument vector
 
     /// The exact executable and arguments, never a shell string.
@@ -342,7 +397,8 @@ public enum PrivilegedCommand: Equatable, Sendable {
                     "conv=sync"]
 
         case .prepareNewDevice(let bsdDisk, let volumeName,
-                               let verifiedBackupSHA256):
+                               let verifiedBackupSHA256,
+                               let verifiedBackupPath):
             guard Self.validateBSDDisk(bsdDisk) else {
                 throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
             }
@@ -355,12 +411,14 @@ public enum PrivilegedCommand: Equatable, Sendable {
             guard Self.validateVolumeName(volumeName) else {
                 throw PrivilegedCommandError.invalidVolumeName(volumeName)
             }
-            // §8.8: the verified raw backup comes first, with no exception. The
-            // digest is the proof it exists, so its absence is a refusal and not
-            // a warning.
+            // §8.8: the verified raw backup comes first, with no exception.
+            // Both the expected SHA-256 format and the backup file on disk
+            // are verified before partitioning may run.
             guard Self.validateSHA256Hex(verifiedBackupSHA256) else {
                 throw PrivilegedCommandError.invalidBackupDigest(verifiedBackupSHA256)
             }
+            try Self.verifyBackupFile(at: verifiedBackupPath,
+                                      expectedSHA256: verifiedBackupSHA256)
             // §8.8's one layout, as one argv: MBR, an unformatted 128M boot
             // partition, an unformatted 64M state partition, and the rest of the
             // disk as the JHFS+ music volume. `R` means the remaining space, so

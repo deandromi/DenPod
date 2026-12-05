@@ -1696,6 +1696,7 @@ private struct PrepareNewDeviceSheet: View {
             disk,
             device.name,
             verified.hash,
+            verified.path,
         ])
         if outcome.ok {
             formatResult = "Device formatted and partitioned for DenPod (\(outcome.displayText)). Verified raw image SHA-256: \(verified.hash)."

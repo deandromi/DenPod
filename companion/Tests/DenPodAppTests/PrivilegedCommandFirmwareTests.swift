@@ -11,6 +11,7 @@
 //   * the seek is inside the boot-record area §9.6 defines, and nowhere else;
 //   * a valid request produces exactly the `dd` the helper documents.
 
+import CryptoKit
 import XCTest
 import DenPodApp
 import DenPodHelper
@@ -19,7 +20,27 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
 
     private let image = "/Users/dean/DenPod/build/firmware/denpod-firmware.part"
     private let seek: UInt64 = 0x4000
-    private let backupDigest = String(repeating: "9f", count: 32)
+    private var backupDir: URL!
+    private var backupPath = ""
+    private var backupDigest = ""
+
+    override func setUpWithError() throws {
+        backupDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodBackupGate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        let url = backupDir.appendingPathComponent("raw-backup.img")
+        let bytes = Data("denpod-verified-raw-backup-image-fixture".utf8)
+        try bytes.write(to: url)
+        backupPath = url.path
+        backupDigest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    override func tearDownWithError() throws {
+        if let backupDir {
+            try? FileManager.default.removeItem(at: backupDir)
+        }
+        backupDir = nil
+    }
 
     // MARK: - the fixed argument vector
 
@@ -242,7 +263,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         let argv = try PrivilegedCommand
             .prepareNewDevice(bsdDisk: "disk7",
                               volumeName: "DENPOD",
-                              verifiedBackupSHA256: backupDigest)
+                              verifiedBackupSHA256: backupDigest,
+                              verifiedBackupPath: backupPath)
             .arguments()
 
         XCTAssertEqual(argv, [
@@ -265,7 +287,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         let argv = try PrivilegedCommand
             .prepareNewDevice(bsdDisk: "disk7",
                               volumeName: spaced,
-                              verifiedBackupSHA256: backupDigest)
+                              verifiedBackupSHA256: backupDigest,
+                              verifiedBackupPath: backupPath)
             .arguments()
         XCTAssertEqual(argv[11], spaced)
         XCTAssertEqual(argv[10], "JHFS+")
@@ -280,7 +303,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                 try PrivilegedCommand
                     .prepareNewDevice(bsdDisk: disk,
                                       volumeName: "DENPOD",
-                                      verifiedBackupSHA256: backupDigest)
+                                      verifiedBackupSHA256: backupDigest,
+                                      verifiedBackupPath: backupPath)
                     .arguments(),
                 disk) { error in
                 XCTAssertEqual(error as? PrivilegedCommandError,
@@ -296,7 +320,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                 try PrivilegedCommand
                     .prepareNewDevice(bsdDisk: disk,
                                       volumeName: "DENPOD",
-                                      verifiedBackupSHA256: backupDigest)
+                                      verifiedBackupSHA256: backupDigest,
+                                      verifiedBackupPath: backupPath)
                     .arguments(),
                 disk) { error in
                 XCTAssertEqual(error as? PrivilegedCommandError,
@@ -334,7 +359,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                 try PrivilegedCommand
                     .prepareNewDevice(bsdDisk: "disk7",
                                       volumeName: name,
-                                      verifiedBackupSHA256: backupDigest)
+                                      verifiedBackupSHA256: backupDigest,
+                                      verifiedBackupPath: backupPath)
                     .arguments(),
                 name) { error in
                 XCTAssertEqual(error as? PrivilegedCommandError,
@@ -350,7 +376,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
             try PrivilegedCommand
                 .prepareNewDevice(bsdDisk: "disk7",
                                   volumeName: longest,
-                                  verifiedBackupSHA256: backupDigest)
+                                  verifiedBackupSHA256: backupDigest,
+                                  verifiedBackupPath: backupPath)
                 .arguments()[11],
             longest)
 
@@ -360,7 +387,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                 try PrivilegedCommand
                     .prepareNewDevice(bsdDisk: "disk7",
                                       volumeName: name,
-                                      verifiedBackupSHA256: backupDigest)
+                                      verifiedBackupSHA256: backupDigest,
+                                      verifiedBackupPath: backupPath)
                     .arguments(),
                 name)
         }
@@ -385,12 +413,59 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                 try PrivilegedCommand
                     .prepareNewDevice(bsdDisk: "disk7",
                                       volumeName: "DENPOD",
-                                      verifiedBackupSHA256: digest)
+                                      verifiedBackupSHA256: digest,
+                                      verifiedBackupPath: backupPath)
                     .arguments(),
                 digest) { error in
                 XCTAssertEqual(error as? PrivilegedCommandError,
                                .invalidBackupDigest(digest))
             }
+        }
+    }
+
+    func testPrepareNewDeviceRefusesMissingEmptyAndTraversalBackupPaths() throws {
+        let emptyURL = backupDir.appendingPathComponent("empty.img")
+        try Data().write(to: emptyURL)
+
+        let linkURL = backupDir.appendingPathComponent("symlink.img")
+        try FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: backupPath)
+
+        let badPaths = [
+            "",
+            "relative/backup.img",
+            backupDir.appendingPathComponent("../raw-backup.img").path,
+            backupDir.appendingPathComponent("does-not-exist.img").path,
+            emptyURL.path,
+            linkURL.path,
+            backupDir.path,
+        ]
+        for badPath in badPaths {
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDevice(bsdDisk: "disk7",
+                                      volumeName: "DENPOD",
+                                      verifiedBackupSHA256: backupDigest,
+                                      verifiedBackupPath: badPath)
+                    .arguments(),
+                badPath) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .invalidBackupFile(badPath))
+            }
+        }
+    }
+
+    func testPrepareNewDeviceRefusesBackupDigestMismatch() {
+        let wrongDigest = String(repeating: "a", count: 64)
+        XCTAssertThrowsError(
+            try PrivilegedCommand
+                .prepareNewDevice(bsdDisk: "disk7",
+                                  volumeName: "DENPOD",
+                                  verifiedBackupSHA256: wrongDigest,
+                                  verifiedBackupPath: backupPath)
+                .arguments()) { error in
+            XCTAssertEqual(
+                error as? PrivilegedCommandError,
+                .backupDigestMismatch(expected: wrongDigest, actual: backupDigest))
         }
     }
 
