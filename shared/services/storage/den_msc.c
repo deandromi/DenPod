@@ -890,6 +890,8 @@ static uint8_t msc_cdb_required(uint8_t opcode)
     }
 }
 
+static void msc_pipe_stall(struct den_msc *msc);
+
 static void msc_command(struct den_msc *msc)
 {
     const uint8_t *cdb = &msc->cbw[15];
@@ -920,6 +922,42 @@ static void msc_command(struct den_msc *msc)
             msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                      DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
+    }
+
+    if (msc->data_expected != 0u) {
+        switch (opcode) {
+        case DEN_MSC_SCSI_REQUEST_SENSE:
+        case DEN_MSC_SCSI_INQUIRY:
+        case DEN_MSC_SCSI_MODE_SENSE_6:
+        case DEN_MSC_SCSI_MODE_SENSE_10:
+        case DEN_MSC_SCSI_READ_FORMAT_CAPACITIES:
+        case DEN_MSC_SCSI_READ_CAPACITY_10:
+        case DEN_MSC_SCSI_READ_CAPACITY_16:
+        case DEN_MSC_SCSI_READ_10:
+        case DEN_MSC_SCSI_READ_16:
+        case DEN_MSC_SCSI_REPORT_LUNS:
+            if (msc->direction_in == 0u) {
+                msc_pipe_stall(msc);
+                return;
+            }
+            break;
+        case DEN_MSC_SCSI_WRITE_10:
+        case DEN_MSC_SCSI_WRITE_16:
+            if (msc->direction_in != 0u) {
+                msc_pipe_stall(msc);
+                return;
+            }
+            break;
+        case DEN_MSC_SCSI_TEST_UNIT_READY:
+        case DEN_MSC_SCSI_VERIFY_10:
+        case DEN_MSC_SCSI_SYNCHRONIZE_CACHE_10:
+        case DEN_MSC_SCSI_PREVENT_ALLOW:
+        case DEN_MSC_SCSI_START_STOP_UNIT:
+            msc_pipe_stall(msc);
+            return;
+        default:
+            break;
+        }
     }
 
     switch (opcode) {

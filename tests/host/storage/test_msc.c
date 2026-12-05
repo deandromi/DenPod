@@ -1625,6 +1625,72 @@ static int case_service_mode_vendor(void)
     return 0;
 }
 
+static int case_cbw_direction_mismatch_stalls(void)
+{
+    uint8_t cbw[31];
+    uint8_t write_cdb[10] = {0x2Au, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u};
+    uint8_t read_cdb[10] = {0x28u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u};
+    uint8_t tur_cdb[6] = {0x00u, 0u, 0u, 0u, 0u, 0u};
+
+    /* WRITE(10) claiming Data-IN must stall both bulk pipes and not arm RX. */
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    host_reset();
+    build_cbw(cbw, next_tag++, 4096u, true, 0u, write_cdb, 10u);
+    host_append(cbw, 31u);
+    CHECK(den_msc_poll(&msc) == DEN_OK);
+    CHECK(fake_usb.rx_pending == 1u);
+    fake_rx_complete();
+    CHECK(den_msc_idle(&msc) == false);
+    CHECK(den_msc_poll(&msc) == DEN_ERR_STATE);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+    CHECK(fake_usb.stall_in_calls == 1u);
+    CHECK(fake_usb.stall_out_calls == 1u);
+    CHECK(fake_usb.rx_pending == 0u);
+    CHECK(fake_disk.write_requests == 0u);
+
+    /* READ(10) claiming Data-OUT must stall both bulk pipes and not arm TX. */
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    host_reset();
+    build_cbw(cbw, next_tag++, 4096u, false, 0u, read_cdb, 10u);
+    host_append(cbw, 31u);
+    CHECK(den_msc_poll(&msc) == DEN_OK);
+    CHECK(fake_usb.rx_pending == 1u);
+    fake_rx_complete();
+    CHECK(den_msc_idle(&msc) == false);
+    CHECK(den_msc_poll(&msc) == DEN_ERR_STATE);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+    CHECK(fake_usb.stall_in_calls == 1u);
+    CHECK(fake_usb.stall_out_calls == 1u);
+    CHECK(fake_usb.tx_pending == 0u);
+
+    /* TEST UNIT READY with non-zero transfer length must stall both pipes. */
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    host_reset();
+    build_cbw(cbw, next_tag++, 512u, false, 0u, tur_cdb, 6u);
+    host_append(cbw, 31u);
+    CHECK(den_msc_poll(&msc) == DEN_OK);
+    CHECK(fake_usb.rx_pending == 1u);
+    fake_rx_complete();
+    CHECK(den_msc_idle(&msc) == false);
+    CHECK(den_msc_poll(&msc) == DEN_ERR_STATE);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+    CHECK(fake_usb.stall_in_calls == 1u);
+    CHECK(fake_usb.stall_out_calls == 1u);
+    return 0;
+}
+
 static const struct storage_case cases[] = {
     {"endpoint zero descriptors", case_descriptors},
     {"string descriptors", case_strings},
@@ -1647,7 +1713,9 @@ static const struct storage_case cases[] = {
     {"BOT case 5, exact-MPS short IN stalls before the CSW", case_bot_case_five},
     {"VERIFY(10) takes no data", case_verify_ten},
     {"Service Mode vendor unlock, relock, status and identity",
-     case_service_mode_vendor}
+     case_service_mode_vendor},
+    {"CBW direction mismatch stalls both bulk pipes",
+     case_cbw_direction_mismatch_stalls}
 };
 
 int main(void)
