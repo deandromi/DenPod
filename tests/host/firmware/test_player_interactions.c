@@ -62,6 +62,7 @@ static uint8_t mp3_dummy[24576];
 struct test_source_map
 {
     den_model_track bad_track;
+    den_model_track unopenable_track;
     den_model_track rg_track;
     den_model_track mp3_track;
     den_model_track wav_a_track;
@@ -258,6 +259,12 @@ static int map_track_source(void *context, den_model_track track,
         *out_len = 64u;
         return 0;
     }
+    if ((m->unopenable_track != DEN_MODEL_TRACK_NONE)
+        && (track == m->unopenable_track))
+    {
+        ++m->fail_calls;
+        return -1;
+    }
     if ((m->rg_track != DEN_MODEL_TRACK_NONE) && (track == m->rg_track))
     {
         *out_read = wav_read_cb;
@@ -369,6 +376,7 @@ static int boot_full_env(uint8_t with_prefs)
     memset(&library, 0, sizeof library);
     memset(&playback, 0, sizeof playback);
     memset(&src_map, 0, sizeof src_map);
+    src_map.unopenable_track = DEN_MODEL_TRACK_NONE;
 
     fp_register_region(app.bringup.pixels, (uint32_t)sizeof app.bringup.pixels);
     fp_register_region(app.bringup.lli, (uint32_t)sizeof app.bringup.lli);
@@ -1067,6 +1075,66 @@ static int case_app_hold_timers_and_safe_mode(void)
     return 0;
 }
 
+/* --- Case 8: Gapless validates next track before mutating queue/history -- */
+static int case_gapless_skips_unopenable_track_without_corruption(void)
+{
+    den_model_track trk_a;
+    den_model_track trk_b;
+    den_model_track trk_c;
+    uint32_t passes;
+
+    if (boot_full_env(1u) != 0)
+        return 1;
+    if (open_fixture_library(30u) != 0)
+        return 1;
+
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 300);
+    build_wav(&wav_b, WAV_SMALL_FRAMES, 600);
+
+    trk_a = den_library_bridge_find_by_hash(&library, 0x100001003ULL);
+    trk_b = den_library_bridge_find_by_hash(&library, 0x10000100aULL);
+    trk_c = den_library_bridge_find_by_hash(&library, 0x100001011ULL);
+    CHECK(trk_a != DEN_MODEL_TRACK_NONE);
+    CHECK(trk_b != DEN_MODEL_TRACK_NONE);
+    CHECK(trk_c != DEN_MODEL_TRACK_NONE);
+
+    src_map.bad_track = DEN_MODEL_TRACK_NONE;
+    src_map.rg_track = DEN_MODEL_TRACK_NONE;
+    src_map.mp3_track = DEN_MODEL_TRACK_NONE;
+    src_map.wav_a_track = trk_a;
+    src_map.unopenable_track = trk_b;
+    src_map.wav_b_track = trk_c;
+
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, trk_a,
+                                                            0u),
+             1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, trk_b,
+                                                            0u),
+             1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, trk_c,
+                                                            0u),
+             1);
+
+    app.ui_router.now_playing.playing = 1u;
+    for (passes = 0u; passes < 1500u; ++passes)
+    {
+        den_playback_bridge_service(&playback);
+        if (playback.current == trk_c)
+            break;
+    }
+
+    CHECK_EQ(playback.current, trk_c);
+    CHECK_EQ(playback.started, 1u);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(playback.playing_number, 3u);
+    CHECK_EQ(playback.history_count, 1u);
+    CHECK_EQ(playback.history[0], trk_a);
+    CHECK(src_map.fail_calls >= 1u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1083,7 +1151,9 @@ int main(void)
         { "custom EQ, ReplayGain scan, lyrics lock and bad-track failure log",
           case_playback_eq_replaygain_lyrics_and_bad_track },
         { "app hold timers and Error 3s + 10s Safe Mode countdown",
-          case_app_hold_timers_and_safe_mode }
+          case_app_hold_timers_and_safe_mode },
+        { "gapless skips unopenable track without queue/history corruption",
+          case_gapless_skips_unopenable_track_without_corruption }
     };
 
     return den_test_run("player_interactions", cases,

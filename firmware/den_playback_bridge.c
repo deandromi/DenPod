@@ -1045,21 +1045,31 @@ static void pb_play_current(den_playback_bridge *b)
     den_library_read_fn read = NULL;
     void *context = NULL;
     uint64_t length = 0u;
+    uint8_t has_source;
 
     if ((b->library == NULL) || (den_model_queue_playing(&b->queue, &track) != 1))
     {
         pb_stop_stream(b, 1u);
         return;
     }
+    has_source = ((b->track_source != NULL) || (b->library->has_filesystem != 0u))
+                     ? 1u
+                     : 0u;
     if (den_library_bridge_track_info(b->library, track, &info) != 0)
     {
-        pb_stop_stream(b, 1u);
+        if (has_source != 0u)
+            pb_on_track_failure(b, 0u, 3u, (uint64_t)track);
+        else
+            pb_stop_stream(b, 1u);
         return;
     }
     if (pb_resolve_track_source(b, track, &read, &context, &length) != 0)
     {
         /* A host suite without an audio source keeps queue & screen intact. */
-        pb_stop_stream(b, 1u);
+        if (has_source != 0u)
+            pb_on_track_failure(b, (uint16_t)info.format, 4u, info.content_hash);
+        else
+            pb_stop_stream(b, 1u);
         return;
     }
 
@@ -1100,16 +1110,21 @@ static void pb_play_current(den_playback_bridge *b)
 static void pb_advance_to_next(den_playback_bridge *b)
 {
     den_ui_np_repeat rep = DEN_UI_NP_REPEAT_OFF;
+    den_model_track prev = b->current;
+    uint32_t prev_num = b->playing_number;
 
     if (b->app != NULL)
         rep = den_ui_router_repeat(&b->app->ui_router);
 
-    if ((b->library != NULL) && (b->current != DEN_MODEL_TRACK_NONE))
-        pb_push_history(b, b->current, b->playing_number);
-
     if ((b->library != NULL) && (den_model_queue_advance(&b->queue) == 1)
         && (den_model_queue_count(&b->queue) != 0u))
     {
+        if (prev != DEN_MODEL_TRACK_NONE)
+        {
+            pb_push_history(b, prev, prev_num);
+            pb_resume_save(b);
+            b->current = DEN_MODEL_TRACK_NONE;
+        }
         if (b->playing_number != 0u)
             ++b->playing_number;
         den_model_playback_start(&b->playback);
@@ -1120,6 +1135,12 @@ static void pb_advance_to_next(den_playback_bridge *b)
         && (b->orig_count > 0u)
         && (den_model_queue_set(&b->queue, b->orig_slots, b->orig_count) == 1))
     {
+        if (prev != DEN_MODEL_TRACK_NONE)
+        {
+            pb_push_history(b, prev, prev_num);
+            pb_resume_save(b);
+            b->current = DEN_MODEL_TRACK_NONE;
+        }
         if (b->shuffle_seen != 0u)
         {
             uint16_t c = den_model_queue_count(&b->queue);
@@ -1187,7 +1208,7 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     void *context = NULL;
     uint64_t length = 0u;
     uint32_t tail;
-    uint8_t wrapped_all = 0u;
+    uint8_t transition = 0u;
 
     if ((b->library == NULL) || (den_model_queue_carrying(&b->queue) != 0))
         return 0;
@@ -1205,65 +1226,62 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
         if (sleep_mode == DEN_UI_SLEEP_ALBUM)
             return 0;
         next_track = b->current;
+        transition = 0u;
+    }
+    else if (den_model_queue_next(&b->queue, &next_track) == 1)
+    {
+        if (sleep_mode == DEN_UI_SLEEP_ALBUM)
+        {
+            struct den_model_library_track_info next_info;
+            if ((den_library_bridge_track_info(b->library, next_track,
+                                               &next_info)
+                 == 0)
+                && (next_info.album_id != b->current_album_id))
+            {
+                return 0;
+            }
+        }
+        transition = 1u;
+    }
+    else if ((rep == DEN_UI_NP_REPEAT_ALL) && (b->orig_count > 0u)
+             && (sleep_mode != DEN_UI_SLEEP_ALBUM))
+    {
+        if (b->shuffle_seen != 0u)
+            return 0;
+        next_track = b->orig_slots[0];
+        transition = 2u;
     }
     else
     {
-        if (den_model_queue_next(&b->queue, &next_track) == 1)
-        {
-            if (sleep_mode == DEN_UI_SLEEP_ALBUM)
-            {
-                struct den_model_library_track_info next_info;
-                if ((den_library_bridge_track_info(b->library, next_track,
-                                                   &next_info)
-                     == 0)
-                    && (next_info.album_id != b->current_album_id))
-                {
-                    return 0;
-                }
-            }
-            if (b->current != DEN_MODEL_TRACK_NONE)
-                pb_push_history(b, b->current, b->playing_number);
-            (void)den_model_queue_advance(&b->queue);
-            if (b->playing_number != 0u)
-                ++b->playing_number;
-        }
-        else if ((rep == DEN_UI_NP_REPEAT_ALL) && (b->orig_count > 0u)
-                 && (sleep_mode != DEN_UI_SLEEP_ALBUM))
-        {
-            wrapped_all = 1u;
-            if (b->current != DEN_MODEL_TRACK_NONE)
-                pb_push_history(b, b->current, b->playing_number);
-            if (den_model_queue_set(&b->queue, b->orig_slots, b->orig_count)
-                != 1)
-                return 0;
-            if (b->shuffle_seen != 0u)
-            {
-                uint16_t c = den_model_queue_count(&b->queue);
-                uint32_t i;
-                for (i = (uint32_t)(c - 1u); i > 0u; --i)
-                {
-                    uint32_t j = pb_rand_u32(b, i + 1u);
-                    den_model_track tmp = b->slots[i];
-
-                    b->slots[i] = b->slots[j];
-                    b->slots[j] = tmp;
-                }
-            }
-            b->playing_number = 1u;
-            if (den_model_queue_playing(&b->queue, &next_track) != 1)
-                return 0;
-        }
-        else
-        {
-            return 0;
-        }
+        return 0;
     }
 
-    (void)wrapped_all;
     if (den_library_bridge_track_info(b->library, next_track, &info) != 0)
+        return 0;
+    if ((info.format == DEN_INDEX_FORMAT_UNKNOWN)
+        || (info.format > DEN_INDEX_FORMAT_AAC))
         return 0;
     if (pb_resolve_track_source(b, next_track, &read, &context, &length) != 0)
         return 0;
+    if ((read == NULL) || (length == 0u))
+        return 0;
+
+    if (transition == 1u)
+    {
+        if (b->current != DEN_MODEL_TRACK_NONE)
+            pb_push_history(b, b->current, b->playing_number);
+        (void)den_model_queue_advance(&b->queue);
+        if (b->playing_number != 0u)
+            ++b->playing_number;
+    }
+    else if (transition == 2u)
+    {
+        if (b->current != DEN_MODEL_TRACK_NONE)
+            pb_push_history(b, b->current, b->playing_number);
+        if (den_model_queue_set(&b->queue, b->orig_slots, b->orig_count) != 1)
+            return 0;
+        b->playing_number = 1u;
+    }
 
     if ((b->current != DEN_MODEL_TRACK_NONE) && (b->current != next_track))
         pb_resume_save(b);
