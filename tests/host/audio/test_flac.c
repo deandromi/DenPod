@@ -690,6 +690,47 @@ static int test_one_metadata_unit_per_call(void)
     return 0;
 }
 
+static int test_refuses_36bit_total_samples(void)
+{
+    static den_flac decoder;
+    uint8_t hdr[42];
+    uint32_t consumed = 0u;
+
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = (uint8_t)'f';
+    hdr[1] = (uint8_t)'L';
+    hdr[2] = (uint8_t)'a';
+    hdr[3] = (uint8_t)'C';
+    hdr[4] = 0x80u;
+    hdr[5] = 0x00u;
+    hdr[6] = 0x00u;
+    hdr[7] = 0x22u;
+    /* STREAMINFO: min/max block 4096, 44100 Hz, 2 ch, 16 bps, 0x100000001 samples. */
+    hdr[8 + 0] = 0x10u;
+    hdr[8 + 2] = 0x10u;
+    hdr[8 + 10] = 0x0Au;
+    hdr[8 + 11] = 0xC4u;
+    hdr[8 + 12] = 0x42u;
+    hdr[8 + 13] = 0xF1u;
+    hdr[8 + 17] = 0x01u;
+
+    den_flac_init(&decoder);
+    CHECK_EQ(den_flac_feed(&decoder, hdr, (uint32_t)sizeof(hdr), &consumed),
+             (int32_t)DEN_FLAC_BAD);
+
+    /* Clearing the upper 4 bits yields a valid 32-bit total_samples count. */
+    hdr[8 + 13] = 0xF0u;
+    den_flac_init(&decoder);
+    consumed = 0u;
+    CHECK_EQ(den_flac_feed(&decoder, hdr, (uint32_t)sizeof(hdr), &consumed),
+             (int32_t)DEN_FLAC_OK);
+    CHECK_EQ(decoder.sample_rate, 44100u);
+    CHECK_EQ(decoder.channels, 2u);
+    CHECK_EQ(decoder.bps, 16u);
+    CHECK_EQ(decoder.total_samples, 1u);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -702,6 +743,8 @@ int main(int argc, char **argv)
         { "not a flac stream", test_not_a_flac_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },
+        { "refuses 36-bit total_samples above 32 bits",
+          test_refuses_36bit_total_samples },
     };
 
     if (argc > 1)

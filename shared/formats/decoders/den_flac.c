@@ -1084,8 +1084,12 @@ static int32_t den_flac_take_streaminfo(den_flac *f, const uint8_t *b)
     bps = ((((uint32_t)b[12] & 0x01u) << 4) |
            (((uint32_t)b[13] & 0xf0u) >> 4)) + 1u;
 
-    /* totalsamples is a 36-bit field; the high four bits are refused with
-     * the stream, as upstream refuses them, by taking the low 32. */
+    /* totalsamples is a 36-bit field; the high four bits exceed the
+     * 32-bit duration/seek counter and must be refused explicitly. */
+    if ((b[13] & 0x0fu) != 0u)
+    {
+        return DEN_FLAC_BAD;
+    }
     f->total_samples = ((uint32_t)b[14] << 24) | ((uint32_t)b[15] << 16) |
                        ((uint32_t)b[16] << 8) | (uint32_t)b[17];
 
