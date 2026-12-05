@@ -55,6 +55,7 @@ static uint32_t s_ch_dst;
 static uint32_t s_ch_link;
 static uint32_t s_ch_control;
 static uint32_t s_writes;
+static uint32_t s_gated_writes;
 static uint32_t s_e_clears; /* Enable 1 -> 0 transitions: a re-arm's first half */
 static uint32_t s_cache_bytes;
 static uint32_t s_cache_calls;
@@ -114,16 +115,22 @@ void den_hw_write32(uint32_t address, uint32_t value)
     s_writes++;
     switch (address) {
         case R_I2S_CLKCON:
-            s_clkcon = value;
-            return;
         case R_I2S_TXCON:
-            s_txcon = value;
-            return;
         case R_I2S_TXCOM:
-            s_txcom = value;
-            return;
         case R_I2S_CLKDIV:
-            s_clkdiv = value;
+            if (!den_fake_clock_enabled(DEN_I2S_CLOCK_GATE)) {
+                s_gated_writes++;
+                return;
+            }
+            if (address == R_I2S_CLKCON) {
+                s_clkcon = value;
+            } else if (address == R_I2S_TXCON) {
+                s_txcon = value;
+            } else if (address == R_I2S_TXCOM) {
+                s_txcom = value;
+            } else {
+                s_clkdiv = value;
+            }
             return;
         case R_DMAC_CONFIG:
             s_dmac_config = value;
@@ -194,6 +201,7 @@ static void fresh(void)
     s_ch_link = 0u;
     s_ch_control = 0u;
     s_writes = 0u;
+    s_gated_writes = 0u;
     s_e_clears = 0u;
     s_cache_bytes = 0u;
     s_cache_calls = 0u;
@@ -467,6 +475,43 @@ static void case_rate_change(void)
     DEN_CHECK_EQ(den_i2s_stop(&g_i2s), DEN_OK);
     DEN_CHECK_EQ(den_i2s_set_rate(&g_i2s, 44100u), DEN_OK);
     DEN_CHECK_EQ(s_clkdiv, 272u);
+    DEN_CHECK_EQ(s_gated_writes, 0u);
+}
+
+static void case_restart_ungates_clock(void)
+{
+    /* Pause/resume without rate change: stop gates the block, start must
+     * re-enable the clock gate before touching CLKCON or TXCOM. */
+    fresh();
+    DEN_CHECK_EQ(den_i2s_init(&g_i2s, 44100u), DEN_OK);
+    DEN_CHECK_EQ(den_i2s_start(&g_i2s), DEN_OK);
+    DEN_CHECK_EQ(den_i2s_stop(&g_i2s), DEN_OK);
+    DEN_CHECK(!den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+
+    DEN_CHECK_EQ(den_i2s_start(&g_i2s), DEN_OK);
+    DEN_CHECK(den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK_EQ(s_clkcon, 1u);
+    DEN_CHECK_EQ(s_txcom, 0xEu);
+    DEN_CHECK_EQ(s_gated_writes, 0u);
+    fill_frames(100);
+    DEN_CHECK_EQ(den_i2s_write(&g_i2s, g_frames, 128u), 128u);
+
+    /* Track change with rate change after stop: set_rate then start must both
+     * run with the gate enabled. */
+    complete();
+    DEN_CHECK_EQ(den_i2s_stop(&g_i2s), DEN_OK);
+    DEN_CHECK(!den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK_EQ(den_i2s_set_rate(&g_i2s, 48000u), DEN_OK);
+    DEN_CHECK(den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK_EQ(s_clkdiv, 250u);
+    DEN_CHECK_EQ(s_gated_writes, 0u);
+
+    DEN_CHECK_EQ(den_i2s_start(&g_i2s), DEN_OK);
+    DEN_CHECK_EQ(s_clkcon, 1u);
+    DEN_CHECK_EQ(s_txcom, 0xEu);
+    DEN_CHECK_EQ(s_gated_writes, 0u);
+    fill_frames(200);
+    DEN_CHECK_EQ(den_i2s_write(&g_i2s, g_frames, 128u), 128u);
 }
 
 int main(void)
@@ -480,6 +525,7 @@ int main(void)
     case_write_counts_an_underrun_once();
     case_write_clamps_and_guards();
     case_rate_change();
+    case_restart_ungates_clock();
 
     return den_check_report("den_test_i2s");
 }

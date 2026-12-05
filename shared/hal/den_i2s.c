@@ -232,6 +232,10 @@ den_err den_i2s_set_rate(den_i2s *i2s, uint32_t sample_rate_hz)
         return DEN_ERR_STATE;
     }
 
+    err = den_clock_enable(DEN_I2S_CLOCK_GATE);
+    if (err != DEN_OK) {
+        return err;
+    }
     den_hw_write32(DEN_I2S_CLKDIV, divider);
     i2s->sample_rate_hz = sample_rate_hz;
     return DEN_OK;
@@ -239,11 +243,18 @@ den_err den_i2s_set_rate(den_i2s *i2s, uint32_t sample_rate_hz)
 
 den_err den_i2s_start(den_i2s *i2s)
 {
+    den_err err;
+
     if ((i2s == NULL) || (i2s->initialised == 0u)) {
         return DEN_ERR_STATE;
     }
     if (i2s->running != 0u) {
         return DEN_OK;
+    }
+
+    err = den_clock_enable(DEN_I2S_CLOCK_GATE);
+    if (err != DEN_OK) {
+        return err;
     }
 
     /* A fresh start does not inherit a half from a previous run. */
