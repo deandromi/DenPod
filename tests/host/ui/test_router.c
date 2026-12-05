@@ -358,9 +358,15 @@ static int test_settings_rows_and_track_to_now_playing(void)
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_FORMAT].value, "Off");
     CHECK_EQ(router.now_playing.show_format, 0u);
 
-    /* Row 3: Smart shuffling (On <-> Off) updates now_playing.shuffle. */
+    /* Row 3: Smart shuffling starts Off matching now_playing.shuffle == 0 and
+     * toggles On <-> Off. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
+    CHECK_EQ(router.now_playing.shuffle, 0u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+    CHECK_EQ(router.now_playing.shuffle, 1u);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
     CHECK_EQ(router.now_playing.shuffle, 0u);
@@ -545,19 +551,9 @@ static int test_shuffle_get_set(void)
 
     den_ui_router_init(&router);
     CHECK_EQ(den_ui_router_shuffle(&router), 0u);
-    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
-
-    CHECK_EQ(den_ui_router_set_shuffle(&router, 1u), DEN_OK);
-    CHECK_EQ(den_ui_router_shuffle(&router), 1u);
-    CHECK_EQ(router.now_playing.shuffle, 1u);
-    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
-
-    /* Off through the setter, then back on with the row's own Centre press:
-     * both paths write one flag and one label, so they cannot disagree. */
-    CHECK_EQ(den_ui_router_set_shuffle(&router, 0u), DEN_OK);
-    CHECK_EQ(den_ui_router_shuffle(&router), 0u);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
 
+    /* Pressing Centre from fresh init toggles Off -> On -> Off consistently. */
     den_ui_root_move(&router.root, 7);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
@@ -565,11 +561,25 @@ static int test_shuffle_get_set(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
     CHECK_EQ(den_ui_router_shuffle(&router), 1u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
+    CHECK_EQ(den_ui_router_shuffle(&router), 0u);
+
+    CHECK_EQ(den_ui_router_set_shuffle(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_shuffle(&router), 1u);
+    CHECK_EQ(router.now_playing.shuffle, 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+
+    /* Off through the setter: both paths write one flag and one label, so they
+     * cannot disagree. */
+    CHECK_EQ(den_ui_router_set_shuffle(&router, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_shuffle(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
 
     /* On and Off are the only two values; a third is refused unchanged. */
     CHECK_EQ(den_ui_router_set_shuffle(&router, 2u), DEN_ERR_ARGUMENT);
-    CHECK_EQ(den_ui_router_shuffle(&router), 1u);
-    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
+    CHECK_EQ(den_ui_router_shuffle(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
 
     CHECK_EQ(den_ui_router_shuffle(NULL), 0u);
     CHECK_EQ(den_ui_router_set_shuffle(NULL, 0u), DEN_ERR_ARGUMENT);

@@ -67,7 +67,7 @@ static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Album view", "Covers", 0u },
     { "Format & bitrate", "On", 0u },
     { "Equalizer", NULL, 0u },
-    { "Smart shuffling", "On", 0u },
+    { "Smart shuffling", "Off", 0u },
     { "Backlight timeout", "15 s", 0u },
     { "Volume limit", "Off", 0u },
     { "About & version", den_ui_router_about_default, 0u },
