@@ -117,4 +117,8 @@ uint32_t fp_hash(void);
  * must survive more than one, because the real one is not instant. */
 void fp_set_dma_polls(uint32_t polls);
 
+/* Inject a PL080 DMA bus error (RAWINTERRSTS bit 0) on the next transfer enable,
+ * without copying pixels into GRAM. */
+void fp_set_dma_error(uint8_t on);
+
 #endif /* DEN_FAKE_PANEL_H_INCLUDED */

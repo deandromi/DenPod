@@ -57,6 +57,9 @@ typedef struct den_fb
     den_lcd *lcd;
     uint32_t dirty[DEN_FB_DIRTY_WORDS];
     uint16_t next_row;     /* where the flush resumes looking */
+    uint16_t band_y0;      /* start row of the DMA band currently in flight */
+    uint16_t band_y1;      /* exclusive end row of the band in flight */
+    uint8_t band_active;   /* non-zero while a DMA band has not yet retired */
     uint8_t flushing;
     den_fb_stat stat;
 } den_fb;

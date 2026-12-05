@@ -28,7 +28,20 @@ den_err den_bringup_flush(den_bringup *b)
          * but leaving `flushing` set would also refuse every later draw and
          * every later flush, turning one slow frame into a framebuffer that
          * never draws again (§12.16). */
+        if (b->fb.band_active != 0u)
+        {
+            uint32_t row;
+
+            for (row = b->fb.band_y0; (row < b->fb.band_y1) && (row < DEN_FB_H); row++)
+            {
+                b->fb.dirty[row >> 5] |= (1u << (row & 31u));
+            }
+            b->fb.band_active = 0u;
+            b->fb.band_y0 = 0u;
+            b->fb.band_y1 = 0u;
+        }
         b->fb.flushing = 0u;
+        b->fb.next_row = 0u;
         return DEN_ERR_TIMEOUT;
     }
     return DEN_OK;

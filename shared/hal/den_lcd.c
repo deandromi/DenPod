@@ -276,6 +276,7 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
 
     lcd->panel = panel;
     lcd->t_start = 0u;
+    lcd->push_polls = 0u;
     lcd->lli = lli_arena;
     lcd->lli_count = lli_count;
     lcd->chunk = 0u;
@@ -652,6 +653,7 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
     den_hw_write32(DEN_DMA_CH_CONFIG, DEN_DMA_CFG_ENABLE);
 
     lcd->chunk = used;
+    lcd->push_polls = 0u;
     lcd->push_pending = 1u;
     lcd->t_start = den_time_now();
 
@@ -702,6 +704,16 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
     if (((cfg & DEN_DMA_CH_ACTIVE) != 0u)
         || ((den_hw_read32(DEN_DMA_RAWINTTCSTS) & 1u) == 0u))
     {
+        lcd->push_polls++;
+        if (lcd->push_polls >= DEN_LCD_POLL_LIMIT)
+        {
+            den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
+            den_hw_write32(DEN_DMA_INTTCCLR, 1u);
+            den_hw_write32(DEN_DMA_INTERRCLR, 1u);
+            lcd->push_pending = 0u;
+            *done = 1u;
+            return DEN_ERR_TIMEOUT;
+        }
         *done = 0u;
         return DEN_OK;
     }

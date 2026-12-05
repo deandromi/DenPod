@@ -31,6 +31,9 @@ void den_fb_bind(den_fb *fb, den_rgb565 *pixels, den_lcd *lcd)
     fb->pixels = pixels;
     fb->lcd = lcd;
     fb->next_row = 0u;
+    fb->band_y0 = 0u;
+    fb->band_y1 = 0u;
+    fb->band_active = 0u;
     fb->flushing = 0u;
 
     for (i = 0u; i < DEN_FB_DIRTY_WORDS; i++)
@@ -92,6 +95,11 @@ void den_fb_mark_rect(den_fb *fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h
 static uint8_t fb_row_is_dirty(const den_fb *fb, uint16_t y)
 {
     return (uint8_t)((fb->dirty[y >> 5] >> (y & 31u)) & 1u);
+}
+
+static void fb_set_row(den_fb *fb, uint16_t y)
+{
+    fb->dirty[y >> 5] |= (1u << (y & 31u));
 }
 
 static void fb_clear_row(den_fb *fb, uint16_t y)
@@ -174,6 +182,9 @@ den_err den_fb_flush_begin(den_fb *fb)
 
     fb->flushing = 1u;
     fb->next_row = 0u;
+    fb->band_y0 = 0u;
+    fb->band_y1 = 0u;
+    fb->band_active = 0u;
     return DEN_OK;
 }
 
@@ -224,7 +235,19 @@ den_err den_fb_flush_step(den_fb *fb, uint8_t *done)
     err = den_lcd_push_poll(fb->lcd, &finished);
     if (err != DEN_OK)
     {
+        if (fb->band_active != 0u)
+        {
+            for (row = fb->band_y0; row < fb->band_y1; row++)
+            {
+                fb_set_row(fb, (uint16_t)row);
+            }
+            fb->band_active = 0u;
+            fb->band_y0 = 0u;
+            fb->band_y1 = 0u;
+        }
         fb->flushing = 0u;
+        fb->next_row = 0u;
+        *done = 0u;
         return err;
     }
     if (finished == 0u)
@@ -232,6 +255,7 @@ den_err den_fb_flush_step(den_fb *fb, uint8_t *done)
         *done = 0u;
         return DEN_OK;
     }
+    fb->band_active = 0u;
 
     if (fb_next_band(fb, fb->next_row, &y0, &y1) == 0u)
     {
@@ -246,6 +270,7 @@ den_err den_fb_flush_step(den_fb *fb, uint8_t *done)
     if (err != DEN_OK)
     {
         fb->flushing = 0u;
+        *done = 0u;
         return err;
     }
 
@@ -255,15 +280,20 @@ den_err den_fb_flush_step(den_fb *fb, uint8_t *done)
     if (err != DEN_OK)
     {
         fb->flushing = 0u;
+        *done = 0u;
         return err;
     }
 
-    /* The rows are committed: they are in the DMA's hands and must not be
-     * written again until the poll says the band is done. */
+    /* The rows are cleared from dirty so partial steps match the queue
+     * contract, while band_y0..band_y1 retains ownership until poll retires
+     * the transfer cleanly. */
     for (row = y0; row < y1; row++)
     {
         fb_clear_row(fb, (uint16_t)row);
     }
+    fb->band_y0 = y0;
+    fb->band_y1 = y1;
+    fb->band_active = 1u;
 
     fb->stat.bands++;
     fb->stat.rows += (uint32_t)(y1 - y0);

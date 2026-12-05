@@ -115,6 +115,7 @@ typedef struct den_lcd
     uint32_t lli_count;
     uint32_t chunk;         /* descriptors in the transfer in flight */
     uint32_t t_start;
+    uint32_t push_polls;    /* polls spent waiting for the active DMA band */
     den_lcd_stat stat;
     uint8_t initialised;    /* the panel has run its init sequence once */
     uint8_t display_on;

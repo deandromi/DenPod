@@ -82,6 +82,8 @@ typedef struct fp_model
     uint32_t dma_polls_setting;
     uint8_t dma_active;
     uint8_t dma_raw_tc;     /* DMACRAWINTTCSTS bit 0: the transfer retired */
+    uint8_t dma_raw_err;    /* DMACRAWINTERRSTS bit 0: bus error latched */
+    uint8_t dma_error_next; /* inject bus error on next channel enable */
     uint8_t dma_last_tc_irq; /* DMACCxControl.I of the last descriptor: the
                               * terminal count request was enabled for it */
 
@@ -201,6 +203,11 @@ const fp_state *fp_get(void)
 void fp_set_dma_polls(uint32_t polls)
 {
     m.dma_polls_setting = polls;
+}
+
+void fp_set_dma_error(uint8_t on)
+{
+    m.dma_error_next = (on != 0u) ? 1u : 0u;
 }
 
 void fp_reset(void)
@@ -644,7 +651,7 @@ uint32_t fp_read(uint32_t addr)
         }
         if (addr == R_DMA_RAWINTERRSTS)
         {
-            return 0u;      /* no bus error is modelled */
+            return (uint32_t)m.dma_raw_err;
         }
         if (addr == R_DMA_CONFIG)
         {
@@ -755,7 +762,15 @@ void fp_write(uint32_t addr, uint32_t value)
             {
                 m.dma_active = 1u;
                 m.dma_polls_left = m.dma_polls_setting;
-                dma_run();
+                if (m.dma_error_next != 0u)
+                {
+                    m.dma_raw_err = 1u;
+                    m.dma_error_next = 0u;
+                }
+                else
+                {
+                    dma_run();
+                }
             }
             else if ((value & CFG_ENABLE) == 0u)
             {
@@ -776,7 +791,10 @@ void fp_write(uint32_t addr, uint32_t value)
         }
         else if (addr == R_DMA_INTERRCLR)
         {
-            /* Acknowledged, and nothing was in error to clear. */
+            if ((value & 1u) != 0u)
+            {
+                m.dma_raw_err = 0u;
+            }
         }
         return;
     }

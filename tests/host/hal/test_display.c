@@ -865,6 +865,78 @@ static int case_bringup_attach(void)
     return 0;
 }
 
+static int case_wedged_dma_times_out_and_keeps_rows_dirty(void)
+{
+    uint32_t step;
+    uint8_t done = 0u;
+    den_err err = DEN_OK;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    den_fb_fill_rect(&b.fb, 0u, 20u, (uint16_t)DEN_FB_W, 4u,
+                     (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);
+
+    fp_set_dma_polls(0xFFFFFFFFu);
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
+
+    for (step = 0u; step < DEN_BRINGUP_MAX_FLUSH_STEPS; step++)
+    {
+        err = den_fb_flush_step(&b.fb, &done);
+        if (err != DEN_OK)
+        {
+            break;
+        }
+    }
+
+    CHECK_EQ(err, DEN_ERR_TIMEOUT);
+    CHECK_EQ(b.fb.flushing, 0u);
+    CHECK_EQ(b.lcd.push_pending, 0u);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);
+
+    /* UI drawing must still be accepted after timeout, and a working channel
+     * must deliver all 5 dirty rows to GRAM. */
+    den_fb_fill_rect(&b.fb, 0u, 24u, (uint16_t)DEN_FB_W, 1u,
+                     (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 5u);
+
+    fp_set_dma_polls(1u);
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 0u);
+    CHECK_EQ(fp_pixel(0u, 20u), DEN_RGB565_WHITE);
+    CHECK_EQ(fp_pixel(0u, 24u), DEN_RGB565_WHITE);
+    return 0;
+}
+
+static int case_dma_bus_error_preserves_dirty_rows(void)
+{
+    uint8_t done = 0u;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    den_fb_fill_rect(&b.fb, 0u, 40u, (uint16_t)DEN_FB_W, 4u,
+                     (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);
+
+    fp_set_dma_error(1u);
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
+    CHECK_EQ(den_fb_flush_step(&b.fb, &done), DEN_OK);
+    CHECK_EQ(done, 0u);
+    CHECK_EQ(den_fb_flush_step(&b.fb, &done), DEN_ERR_STATE);
+
+    CHECK_EQ(b.fb.flushing, 0u);
+    CHECK_EQ(b.lcd.push_pending, 0u);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);
+    CHECK_EQ(fp_pixel(0u, 40u), DEN_RGB565_BLACK);
+
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 0u);
+    CHECK_EQ(fp_pixel(0u, 40u), DEN_RGB565_WHITE);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -892,7 +964,11 @@ int main(void)
         { "6G standby power-off", case_board_power_off },
         { "warm backlight attach", case_backlight_attach },
         { "warm panel attach", case_lcd_attach },
-        { "warm bring-up attach", case_bringup_attach }
+        { "warm bring-up attach", case_bringup_attach },
+        { "wedged DMA times out and keeps rows dirty",
+          case_wedged_dma_times_out_and_keeps_rows_dirty },
+        { "DMA bus error preserves dirty rows",
+          case_dma_bus_error_preserves_dirty_rows }
     };
 
     return den_test_run("hal/panel",
