@@ -125,7 +125,7 @@ static void logo_line(den_boot_splash *splash, int32_t x0, int32_t y0,
             break;
         }
         {
-            int32_t e2 = err << 1;
+            int32_t e2 = err + err;
 
             if (e2 >= dy)
             {
