@@ -31,6 +31,7 @@
 // accent appears once per screen at most — the active flow's selection mark.
 
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import SwiftUI
@@ -651,9 +652,8 @@ public struct UpdatesAndRepairView: View {
             return
         }
 
-        if let refusal = verifyUpdateArtifact(at: package.source,
-                                              fallbackURL: package.url,
-                                              role: .firmware) {
+        if let manifest = store.activeManifest,
+           let refusal = Self.verifyFirmwarePart(at: package.url, against: manifest) {
             updateResult = refusal
             return
         }
@@ -1222,6 +1222,61 @@ public struct UpdatesAndRepairView: View {
         case .firmwareOnly: return "Firmware only"
         case .bootloaderOnly: return "Bootloader only"
         case .both: return "Both"
+        }
+    }
+
+    internal static func verifyFirmwarePart(at partURL: URL,
+                                            against manifest: UpdateManifest) -> String? {
+        let expectedHash = manifest.imageSHA256(for: .firmware)
+        let expectedLength = manifest.imageLength(for: .firmware)
+        if expectedHash.hex == String(repeating: "0", count: 64) || expectedLength == 0 {
+            return nil
+        }
+
+        do {
+            let handle = try FileHandle(forReadingFrom: partURL)
+            defer { try? handle.close() }
+
+            let totalSize = try handle.seekToEnd()
+            try handle.seek(toOffset: 512)
+            guard let sector1 = try handle.read(upToCount: BootManifestRecord.sectorBytes),
+                  sector1.count == BootManifestRecord.sectorBytes else {
+                return "The firmware .part is too short to hold a boot manifest record."
+            }
+
+            let record = try BootManifestRecord.decode([UInt8](sector1))
+            guard record.imageLength == expectedLength else {
+                return "Refused firmware image: record length \(record.imageLength) bytes, expected \(expectedLength) bytes."
+            }
+
+            let payloadOffset: UInt64 = 256 * UInt64(BootManifestRecord.sectorBytes)
+            let requiredEnd = payloadOffset + UInt64(expectedLength)
+            guard totalSize >= requiredEnd else {
+                return "Refused firmware image: .part is truncated (\(totalSize) bytes, need \(requiredEnd) bytes)."
+            }
+
+            try handle.seek(toOffset: payloadOffset)
+            var remaining = Int(expectedLength)
+            var hasher = SHA256()
+            while remaining > 0 {
+                let toRead = min(64 * 1024, remaining)
+                guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                    return "Refused firmware image: unexpected end of payload while hashing."
+                }
+                hasher.update(data: chunk)
+                remaining -= chunk.count
+            }
+
+            let actualHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            if actualHex != record.imageSHA256.hex {
+                return "Refused firmware image: payload SHA-256 \(actualHex.prefix(12))… disagrees with boot manifest \(record.imageSHA256.hex.prefix(12))…."
+            }
+            if actualHex != expectedHash.hex {
+                return "Refused firmware image: payload SHA-256 \(actualHex.prefix(12))… does not match release \(expectedHash.hex.prefix(12))…."
+            }
+            return nil
+        } catch {
+            return "The firmware image could not be verified: \(error.localizedDescription)"
         }
     }
 

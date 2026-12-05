@@ -13,6 +13,7 @@
 // import them, which is why the allowlist can be tested without copying it into
 // the library or shipping a second implementation (§3.1.2).
 
+import CryptoKit
 import XCTest
 @testable import DenPodCompanion
 @testable import DenPodApp
@@ -550,5 +551,80 @@ final class CompanionAppTests: XCTestCase {
 
         await store.startSync()
         XCTAssertTrue(FileManager.default.fileExists(atPath: existingFile.path))
+    }
+
+    func testVerifyFirmwarePartChecksEmbeddedPayloadLengthAndDigest() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodPartVerify-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payloadBytes: [UInt8] = Array("DENPOD-RAW-PAYLOAD-704-BYTES-0123456789".utf8)
+            + [UInt8](repeating: 0x5A, count: 665)
+        let digest = SHA256.hash(data: Data(payloadBytes))
+        let payloadHash = ContentHash(digest.map { String(format: "%02x", $0) }.joined())!
+        let signature = Ed25519Signature((0..<64).map { UInt8($0 &+ 1) })!
+
+        let bootManifest = BootManifestRecord(
+            slot: .zero,
+            boardID: 0x06,
+            loadAddress: 0x0800_0000,
+            imageLength: UInt32(payloadBytes.count),
+            imageSector: 0x4100,
+            keyID: 0x64B1,
+            imageSHA256: payloadHash,
+            signature: signature
+        )
+        let manifest = UpdateManifest(
+            boardID: 0x06,
+            bootloader: UpdateManifest.BootloaderRelease(
+                version: DenPodVersion(major: 0, minor: 1, patch: 0),
+                imageLength: 1024,
+                appleChecksum: 1,
+                imageSHA256: payloadHash
+            ),
+            firmware: UpdateManifest.FirmwareRelease(
+                version: DenPodVersion(major: 0, minor: 1, patch: 1),
+                slot: .zero,
+                loadAddress: 0x0800_0000,
+                imageLength: UInt32(payloadBytes.count),
+                keyID: 0x64B1,
+                imageSHA256: payloadHash,
+                signature: signature
+            )
+        )
+
+        var part = Data(repeating: 0, count: 256 * 512)
+        part.replaceSubrange(0..<8, with: Array("DENPBOOT".utf8))
+        part.replaceSubrange(512..<1024, with: bootManifest.encoded())
+        part.append(contentsOf: payloadBytes)
+        part.append(contentsOf: [UInt8](repeating: 0, count: 512 - (payloadBytes.count % 512)))
+
+        let partURL = dir.appendingPathComponent("valid.part")
+        try part.write(to: partURL)
+        XCTAssertNil(UpdatesAndRepairView.verifyFirmwarePart(at: partURL, against: manifest))
+
+        // Corrupt 1 payload byte -> refused.
+        var tampered = part
+        tampered[256 * 512] ^= 0xFF
+        let tamperedURL = dir.appendingPathComponent("tampered.part")
+        try tampered.write(to: tamperedURL)
+        XCTAssertNotNil(UpdatesAndRepairView.verifyFirmwarePart(at: tamperedURL, against: manifest))
+
+        // Release expecting a different payload length -> refused.
+        let wrongLenManifest = UpdateManifest(
+            boardID: 0x06,
+            bootloader: manifest.bootloader,
+            firmware: UpdateManifest.FirmwareRelease(
+                version: manifest.firmware.version,
+                slot: .zero,
+                loadAddress: 0x0800_0000,
+                imageLength: UInt32(payloadBytes.count + 16),
+                keyID: 0x64B1,
+                imageSHA256: payloadHash,
+                signature: signature
+            )
+        )
+        XCTAssertNotNil(UpdatesAndRepairView.verifyFirmwarePart(at: partURL, against: wrongLenManifest))
     }
 }
