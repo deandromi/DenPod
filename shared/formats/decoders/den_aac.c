@@ -9162,7 +9162,13 @@ static int32_t den_aac_adts(den_aac *a, const uint8_t *bytes, uint32_t len,
 
         if (len < 7u)
         {
-            return (a->finished != 0u) ? DEN_AAC_BAD_LAYOUT : DEN_AAC_MORE;
+            if (a->finished != 0u)
+            {
+                return ((len == 0u) && (a->packets != 0u))
+                           ? DEN_AAC_DONE
+                           : DEN_AAC_BAD_LAYOUT;
+            }
+            return DEN_AAC_MORE;
         }
         if ((bytes[0] != 0xffu) || ((bytes[1] & 0xf6u) != 0xf0u))
         {

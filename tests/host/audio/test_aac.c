@@ -707,6 +707,66 @@ static int test_init_is_fresh(void)
     return 0;
 }
 
+static int decode_adts_all_frames(den_aac *a, const uint8_t *buf, uint32_t len,
+                                  uint32_t *out_pairs)
+{
+    uint32_t off = 0u;
+
+    den_aac_init(a);
+    *out_pairs = 0u;
+    while (off < len)
+    {
+        uint32_t consumed = 0u;
+        int32_t st = den_aac_feed(a, buf + off, len - off, &consumed);
+
+        if (st != DEN_AAC_OK)
+            return 1;
+        off += consumed;
+        while (a->has_frame != 0u)
+        {
+            uint32_t pairs = 0u;
+
+            if (den_aac_pull(a, s_out + (2u * (*out_pairs)), PULL_CHUNK,
+                             &pairs) != 1)
+                return 1;
+            *out_pairs += pairs;
+            if (*out_pairs > MAX_OUT_PAIRS)
+                return 1;
+        }
+        if (consumed == 0u)
+            return 1;
+    }
+    return 0;
+}
+
+static int test_adts_clean_eof(void)
+{
+    static const uint8_t tail[3] = { 1u, 2u, 3u };
+    uint32_t len = 0u;
+    uint32_t out_pairs = 0u;
+    uint32_t consumed = 0u;
+
+    if (!read_file("adts_stereo_44_128.aac", s_file, MAX_FILE, &len))
+        return 1;
+
+    CHECK_EQ(decode_adts_all_frames(&s_decoder, s_file, len, &out_pairs), 0);
+    CHECK(out_pairs > 0u);
+    CHECK(s_decoder.packets > 0u);
+
+    den_aac_finish(&s_decoder);
+    CHECK_EQ(den_aac_feed(&s_decoder, 0, 0u, &consumed),
+             (int32_t)DEN_AAC_DONE);
+    CHECK_EQ(consumed, 0u);
+    CHECK_EQ(s_decoder.state, 4u);
+
+    /* Non-empty short trailing bytes at EOF must still fail layout check. */
+    CHECK_EQ(decode_adts_all_frames(&s_decoder, s_file, len, &out_pairs), 0);
+    den_aac_finish(&s_decoder);
+    CHECK_EQ(den_aac_feed(&s_decoder, tail, (uint32_t)sizeof(tail), &consumed),
+             (int32_t)DEN_AAC_BAD_LAYOUT);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -717,6 +777,7 @@ int main(int argc, char **argv)
         { "not an AAC stream", test_not_a_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },
+        { "adts clean EOF returns DONE after finish", test_adts_clean_eof },
     };
 
     if (argc > 1)
