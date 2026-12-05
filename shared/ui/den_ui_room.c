@@ -73,7 +73,7 @@ static void room_line_rgb(den_ui_frame *frame, int32_t ox, int32_t oy,
             break;
         }
         {
-            int32_t e2 = err << 1;
+            int32_t e2 = err + err;
             if (e2 >= dy)
             {
                 err += dy;
