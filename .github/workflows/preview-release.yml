@@ -1,0 +1,230 @@
+# preview-release.yml — single daily rolling prerelease for ShedPod.
+#
+# Updates one prerelease tagged `preview`: updates only its title and release
+# assets on every run while preserving the existing release description (and
+# creating the initial install instructions only if the release does not exist).
+
+name: ShedPod Daily Preview Release
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: shedpod-preview-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-companion:
+    name: companion package (macos-26)
+    runs-on: macos-26
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Python packaging tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
+
+      - name: Build release app bundle and DMG
+        run: make -f mk/companion.mk companion-app companion-dmg COMPANION_CONFIG=release
+
+      - name: Stage companion release asset
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-companion"
+          cp build/companion/DenPod.dmg "$RUNNER_TEMP/release-companion/ShedPod-macOS.dmg"
+
+      - name: Upload companion asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: companion-assets
+          path: ${{ runner.temp }}/release-companion
+          retention-days: 1
+          if-no-files-found: error
+
+  build-device:
+    name: bootloader and firmware images (macos-15)
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache the pinned toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.rockbox-toolchain
+          key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build the pinned toolchain (cache miss only)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          brew install automake autoconf libtool coreutils gnu-sed texinfo gmp mpfr libmpc
+          export HOMEBREW_PREFIX="$(brew --prefix)"
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/Rockbox/rockbox.git "$RUNNER_TEMP/rockbox"
+          git -C "$RUNNER_TEMP/rockbox" sparse-checkout set tools
+          bash "$RUNNER_TEMP/rockbox/tools/rockboxdev.sh" \
+            --target=a \
+            --prefix="$HOME/.rockbox-toolchain" \
+            --dlwhere="$RUNNER_TEMP/rbdev-dl" \
+            --builddir="$RUNNER_TEMP/rbdev-build" \
+            --makeflags="-j$(sysctl -n hw.physicalcpu)"
+
+      - name: Install atlas Python tools
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify the pinned compiler
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          echo "$HOME/.rockbox-toolchain/bin" >> "$GITHUB_PATH"
+          version="$(arm-elf-eabi-gcc -dumpversion)"
+          identity="$(arm-elf-eabi-gcc --version | head -1)"
+          echo "toolchain: $identity"
+          if [ "$version" != "9.5.0" ]; then
+            echo "REFUSED: arm-elf-eabi-gcc is $version, the pin is 9.5.0"
+            exit 1
+          fi
+
+      - name: Build device images and pack firmware partition
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          make -f mk/boot.mk boot-image
+          make -f mk/firmware.mk firmware-image
+          mkdir -p "$RUNNER_TEMP/release-device"
+          cp build/bootloader/bootloader-ipod6g.ipod \
+            "$RUNNER_TEMP/release-device/ShedPod-bootloader-ipod6g.ipod"
+          cp build/firmware/firmware.bin \
+            "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g.bin"
+          python3 tools/image/den_fw_pack.py \
+            --elf build/firmware/firmware.elf \
+            --objcopy "$HOME/.rockbox-toolchain/bin/arm-elf-eabi-objcopy" \
+            --out-part "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g-dev.part" \
+            --part-origin records \
+            --dev
+
+      - name: Upload device assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-assets
+          path: ${{ runner.temp }}/release-device
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: update preview release
+    needs:
+      - build-companion
+      - build-device
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum ShedPod-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update single rolling preview release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="preview"
+          DATE_UTC="$(date -u +%Y-%m-%d)"
+          SHORT_SHA="$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
+          RELEASE_TITLE="ShedPod Preview — ${DATE_UTC} (${SHORT_SHA})"
+
+          if gh api "repos/${GH_REPO}/git/refs/tags/${TAG}" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${TAG}" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true >/dev/null
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Update title and files only; keep the existing release body untouched.
+            gh release edit "$TAG" \
+              --prerelease \
+              --latest=false \
+              --title "$RELEASE_TITLE"
+
+            existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset; do
+              [ -z "$asset" ] && continue
+              if [ ! -e "dist/$asset" ]; then
+                gh release delete-asset "$TAG" "$asset" --yes
+              fi
+            done <<< "$existing_assets"
+
+            gh release upload "$TAG" dist/* --clobber
+          else
+            cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          ## ShedPod Preview
+
+          Automated daily preview build of **ShedPod**.
+
+          > **Warning:** Built and verified against host test suites and checks, **not yet run on physical hardware**. The macOS companion app is ad-hoc signed and the `.part` image is signed with the development key. Always create a verified full raw disk backup before writing to a device.
+
+          ### Files
+
+          - `ShedPod-macOS.dmg` — macOS companion app (includes interactive firmware simulator)
+          - `ShedPod-bootloader-ipod6g.ipod` — iPod Classic 6th Gen bootloader DFU image
+          - `ShedPod-firmware-ipod6g-dev.part` — Dev-signed firmware partition image (records-origin at sector `0x4000`, ready for Updates & Repair)
+          - `ShedPod-firmware-ipod6g.bin` — Raw firmware binary payload (`0x08000000`)
+          - `SHA256SUMS.txt` — SHA-256 checksums for all release assets
+
+          ### Install Instructions
+
+          #### 1. Companion App (macOS 26 Tahoe)
+          1. Verify checksums:
+             ```sh
+             shasum -a 256 -c SHA256SUMS.txt
+             ```
+          2. Open `ShedPod-macOS.dmg` and drag the companion app (`DenPod.app`) into `/Applications`.
+          3. Clear the macOS quarantine attribute once on the ad-hoc signed bundle:
+             ```sh
+             xattr -dr com.apple.quarantine /Applications/DenPod.app
+             ```
+          4. Launch the app. You can also test the firmware without hardware via the built-in **Simulator** window.
+
+          #### 2. iPod Classic (6th Generation) Firmware
+          1. **Back up first:** Use the companion app to take and verify a full raw backup before modifying the device.
+          2. **Flash the bootloader:** Put the iPod into DFU mode and load `ShedPod-bootloader-ipod6g.ipod`.
+          3. **Install the firmware:** In the companion app, open **Updates & Repair**, select `ShedPod-firmware-ipod6g-dev.part`, and flash it to the boot record area (sector `0x4000`). (`ShedPod-firmware-ipod6g.bin` is provided as the raw payload if you pack or verify images manually.)
+          EOF
+
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
