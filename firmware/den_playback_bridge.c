@@ -1670,6 +1670,10 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
     bridge->refused = 0u;
     bridge->started = 1u;
     bridge->running = 1u;
+    bridge->ui_playing = ((bridge->app != NULL)
+                          && (bridge->app->ui_router.now_playing.playing != 0u))
+                             ? 1u
+                             : 0u;
     bridge->i2s_out_pos = 0u;
     bridge->i2s_draining = 0u;
     bridge->gapless_tail_chunks = 0u;
@@ -1697,6 +1701,7 @@ static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
         pb_resume_save(b);
     b->started = 0u;
     b->running = 0u;
+    b->ui_playing = 0u;
     b->finished = 0u;
     b->read = NULL;
     b->read_context = NULL;
@@ -1719,6 +1724,8 @@ void den_playback_bridge_stop(den_playback_bridge *bridge)
     if (bridge == NULL)
         return;
     pb_stop_stream(bridge, 1u);
+    if (bridge->app != NULL)
+        bridge->app->ui_router.now_playing.playing = 0u;
 }
 
 static void pb_select_run(den_playback_bridge *bridge,
@@ -1782,7 +1789,11 @@ static void pb_select_run(den_playback_bridge *bridge,
     pb_play_current(bridge);
     den_playback_bridge_save_queue(bridge);
     if (bridge->app != NULL)
-        bridge->app->ui_router.now_playing.playing = 1u;
+    {
+        uint8_t active = (bridge->started != 0u) ? 1u : 0u;
+        bridge->app->ui_router.now_playing.playing = active;
+        bridge->ui_playing = active;
+    }
 }
 
 void den_playback_bridge_select(den_playback_bridge *bridge,
@@ -1893,8 +1904,17 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
                 }
                 else
                 {
-                    (void)den_model_playback_start(&bridge->playback);
-                    pb_resume_restore(bridge);
+                    pb_play_current(bridge);
+                    if (bridge->started != 0u)
+                    {
+                        bridge->running = 1u;
+                        bridge->ui_playing = 1u;
+                    }
+                    else
+                    {
+                        bridge->ui_playing = 0u;
+                        bridge->app->ui_router.now_playing.playing = 0u;
+                    }
                 }
             }
         }

@@ -12,9 +12,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "den_library_bridge.h"
 #include "den_playback_bridge.h"
 #include "den_prefs.h"
 #include "den_test.h"
+#include "index_fixture.h"
 #include "state_media.h"
 
 #define TEST_FRAMES 3000u
@@ -27,10 +29,19 @@ struct wav_source
     uint32_t reads;
 };
 
+struct index_source
+{
+    const uint8_t *bytes;
+    uint64_t size;
+};
+
 static den_app app;
 static den_playback_bridge bridge;
+static den_library_bridge lib;
 static struct wav_source source;
+static struct index_source idx_source;
 static den_prefs prefs;
+static int s_toggle_source_fail;
 
 static void put16(uint8_t *p, uint16_t value)
 {
@@ -374,6 +385,102 @@ static int case_repeat_mapping_matches_ui_router(void)
     return 0;
 }
 
+static int idx_read_cb(void *context, uint64_t offset, void *buffer,
+                       size_t length)
+{
+    struct index_source *s = (struct index_source *)context;
+
+    if ((offset > s->size) || ((uint64_t)length > s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    return 0;
+}
+
+static int toggle_track_source(void *context, den_model_track track,
+                               den_playback_read_fn *out_read, void **out_ctx,
+                               uint64_t *out_len)
+{
+    (void)context;
+    (void)track;
+    if (s_toggle_source_fail != 0)
+        return -1;
+    *out_read = wav_read;
+    *out_ctx = &source;
+    *out_len = (uint64_t)source.size;
+    return 0;
+}
+
+static int case_stopped_stream_restarts_from_ui(void)
+{
+    struct index_fixture fx;
+    den_model_track trk;
+
+    fresh();
+    memset(&lib, 0, sizeof lib);
+    memset(&idx_source, 0, sizeof idx_source);
+    den_ui_router_init(&app.ui_router);
+    den_library_bridge_init(&lib, &app);
+
+    if (index_fixture_build(&fx, 30u, 0u, 0u) != 0)
+        return 1;
+    idx_source.bytes = fx.bytes;
+    idx_source.size = (uint64_t)fx.size;
+    CHECK_EQ(den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
+                                           idx_source.size),
+             DEN_OK);
+    trk = den_library_bridge_find_by_hash(&lib, 0x100001003ULL);
+    CHECK(trk != DEN_MODEL_TRACK_NONE);
+
+    den_playback_bridge_bind_library(&bridge, &lib);
+    den_playback_bridge_set_track_source(&bridge, toggle_track_source, NULL);
+    s_toggle_source_fail = 1;
+
+    /* Initial selection fails to open the source: started == 0, UI stays paused. */
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, trk, 0u),
+             1);
+    CHECK_EQ(bridge.current, trk);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+
+    /* Pressing Play while the source still fails must revert UI to paused. */
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(bridge.ui_playing, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+
+    /* Once the source recovers, toggling UI Play opens and pumps the stream. */
+    s_toggle_source_fail = 0;
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(bridge.ui_playing, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    CHECK(source.reads > 0u);
+
+    /* Explicit den_playback_bridge_stop() clears UI play and stays stopped
+     * until UI Play is toggled back on. */
+    den_playback_bridge_stop(&bridge);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(bridge.ui_playing, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -389,7 +496,9 @@ int main(void)
         { "a short track is not scrobbled",
           case_short_tracks_are_not_scrobbled },
         { "repeat mapping matches UI router",
-          case_repeat_mapping_matches_ui_router }
+          case_repeat_mapping_matches_ui_router },
+        { "stopped stream restarts from UI",
+          case_stopped_stream_restarts_from_ui }
     };
 
     if (tsm_init() != 0)
