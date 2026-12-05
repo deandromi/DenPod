@@ -19,7 +19,7 @@
 import CoreGraphics
 import XCTest
 import DenPodCompanion
-import DenPodApp
+@testable import DenPodApp
 
 final class SimulatorBridgeTests: XCTestCase {
 
@@ -317,6 +317,61 @@ final class SimulatorControllerTests: XCTestCase {
         XCTAssertEqual(controller.mountedVolumeLabel, "Staged Library")
         XCTAssertTrue(controller.status.booted)
         XCTAssertEqual(controller.status.screen, SimScreen.root.rawValue)
+    }
+
+    func testWheelMathMapsQuadrantsAnglesAndScrollDirection() {
+        // Quadrants in SwiftUI coords (+x right, +y down).
+        XCTAssertEqual(IPodWheelMath.quadrant(dx: 0, dy: -80), .menu)
+        XCTAssertEqual(IPodWheelMath.quadrant(dx: 80, dy: 0), .next)
+        XCTAssertEqual(IPodWheelMath.quadrant(dx: 0, dy: 80), .play)
+        XCTAssertEqual(IPodWheelMath.quadrant(dx: -80, dy: 0), .prev)
+
+        // Clockwise sweep across +/- pi emits +1 detents; CCW emits -1.
+        var remainder: Double = 0
+        XCTAssertEqual(
+            IPodWheelMath.angularDetents(from: -.pi / 2, to: 0, remainder: &remainder),
+            6
+        )
+        XCTAssertEqual(
+            IPodWheelMath.angularDetents(from: .pi - 0.15, to: -.pi + 0.15, remainder: &remainder),
+            1
+        )
+        remainder = 0
+        XCTAssertEqual(
+            IPodWheelMath.angularDetents(from: 0, to: -.pi / 2, remainder: &remainder),
+            -6
+        )
+
+        // Scrolling down (negative macOS deltaY) moves down the list (+1).
+        var scrollRem: CGFloat = 0
+        XCTAssertEqual(
+            IPodWheelMath.scrollDetents(deltaY: -1, hasPreciseDeltas: false, remainder: &scrollRem),
+            1
+        )
+        XCTAssertEqual(
+            IPodWheelMath.scrollDetents(deltaY: -6, hasPreciseDeltas: true, remainder: &scrollRem),
+            0
+        )
+        XCTAssertEqual(
+            IPodWheelMath.scrollDetents(deltaY: -6, hasPreciseDeltas: true, remainder: &scrollRem),
+            1
+        )
+        XCTAssertEqual(
+            IPodWheelMath.scrollDetents(deltaY: 12, hasPreciseDeltas: true, remainder: &scrollRem),
+            -1
+        )
+    }
+
+    func testDeviceSimulatorViewInstantiatesOnMainActor() {
+        let controller = DenPodSimulatorController()
+        let view = DeviceSimulatorView(controller: controller)
+        _ = view
+        let wiredView = DeviceSimulatorView(
+            controller: controller,
+            onImportStateImage: { _ in "ok" },
+            stagedLibraryLoader: { _ in "loaded" }
+        )
+        _ = wiredView
     }
 
     // MARK: - a tiny, valid WAV for the staging round trip

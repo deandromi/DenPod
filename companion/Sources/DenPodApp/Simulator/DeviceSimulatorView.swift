@@ -1,40 +1,106 @@
-// DenPod companion — the interactive simulator window, drawn as a museum
-// object rather than as a dashboard.
+// DenPod companion — the interactive simulator window, kept down to the
+// iPod Classic itself.
 //
-// The screen is the firmware's own 320x240 panel, scaled to 640x480 with
-// nearest-neighbour interpolation: §5's pixels are meant to be counted, not
-// smoothed. The wheel below it is a real click wheel — a circular drag turns
-// it, each labelled contact presses and releases, a two-finger scroll spins it,
-// and the keyboard has the same five contacts on its keys.
+// The 6th/7th-generation anodized aluminum enclosure houses the firmware's own
+// 320x240 LCD with nearest-neighbour pixel rendering and a unified Click Wheel
+// that accepts circular drags, direct quadrant taps/holds, two-finger scroll
+// gestures and keyboard shortcuts. Hardware scenarios, volume loading, audio
+// mute and live telemetry tuck cleanly into compact toolbar popovers so the
+// window stays minimal.
 //
-// The panel on the right is inspection, not decoration: it names the screen,
-// the backlight, the rate, the volume, the track, the `0xDF` scrobbles and the
-// watchdog. A footer says what §14.5 says: this is a host simulator over the
-// fake HAL, `tested` and not `run` on a device.
-//
-// Nothing in this file invents a colour or a type size. The palette and the
-// families are `DenPodTheme`'s (§5.6, §5.2), and the screen is drawn by the
-// firmware, not here.
+// Everything drawn inside the glass bezel comes straight from the firmware over
+// the fake HAL (`tested` and never `run` on hardware — DenPod.md §14.5).
 
 import AppKit
 import SwiftUI
 import DenPodCompanion
 
+/// The anodized front finish for the iPod Classic enclosure.
+public enum IPodClassicFinish: String, CaseIterable, Identifiable, Sendable {
+    case silver
+    case black
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .silver: return "Silver"
+        case .black: return "Black"
+        }
+    }
+}
+
+/// Pure geometric and input conversions for the Click Wheel and scroll trackpad.
+///
+/// Kept side-effect-free so wheel quadrants, circular scrubbing across the +/-pi
+/// seam, and scroll direction stay straightforward to verify in unit tests.
+internal enum IPodWheelMath {
+
+    /// Map a point relative to the wheel center (SwiftUI coords: +x right,
+    /// +y down) to the closest outer-ring button contact.
+    static func quadrant(dx: CGFloat, dy: CGFloat) -> SimButton {
+        if abs(dy) >= abs(dx) {
+            return dy <= 0 ? .menu : .play
+        }
+        return dx >= 0 ? .next : .prev
+    }
+
+    /// Convert consecutive angles (radians) into signed detents (+1 clockwise,
+    /// -1 counter-clockwise), accumulating fractional motion in `remainder`.
+    static func angularDetents(from lastAngle: Double,
+                               to angle: Double,
+                               remainder: inout Double,
+                               detentsPerRevolution: Double = 24) -> Int32 {
+        let stepAngle = 2 * Double.pi / detentsPerRevolution
+        var delta = angle - lastAngle
+        while delta > .pi { delta -= 2 * .pi }
+        while delta < -.pi { delta += 2 * .pi }
+        remainder += delta
+
+        let steps = Int((remainder / stepAngle).rounded(.towardZero))
+        guard steps != 0 else { return 0 }
+        remainder -= Double(steps) * stepAngle
+        return Int32(clamping: steps)
+    }
+
+    /// Convert macOS `NSEvent.scrollingDeltaY` into list detents (+1 down, -1 up),
+    /// negating `deltaY` so scrolling downward moves down the iPod's menu.
+    static func scrollDetents(deltaY: CGFloat,
+                              hasPreciseDeltas: Bool,
+                              remainder: inout CGFloat,
+                              pointsPerDetent: CGFloat = 10) -> Int32 {
+        let raw = -deltaY
+        guard hasPreciseDeltas else {
+            return Int32(raw.rounded(.towardZero))
+        }
+        remainder += raw
+        let steps = Int((remainder / pointsPerDetent).rounded(.towardZero))
+        guard steps != 0 else { return 0 }
+        remainder -= CGFloat(steps) * pointsPerDetent
+        return Int32(clamping: steps)
+    }
+}
+
 /// The simulator's window content.
 ///
-/// The volume-source buttons are wired through `onLoadStagedLibrary` because
-/// the staged files live in `CompanionStore`, which this view does not own.
-/// The coordinator can pass a closure that calls
-/// `controller.loadStagedLibrary(tracks:stagedFiles:playlists:settings:)`; when
-/// no closure is supplied the button says so rather than pretending.
+/// The volume-source actions are wired through `onLoadStagedLibrary` /
+/// `stagedLibraryLoader` because staged tracks live in `CompanionStore`.
 @MainActor
 public struct DeviceSimulatorView: View {
 
     @State private var controller: DenPodSimulatorController
     private let onLoadStagedLibrary: (() async -> String)?
 
-    @State private var panelNote: String?
+    @State private var finish: IPodClassicFinish = .silver
+    @State private var showingOptions = false
+    @State private var toastMessage: String?
+    @State private var toastTask: Task<Void, Never>?
     @FocusState private var keyboardFocused: Bool
+
+    private static let bodyWidth: CGFloat = 388
+    private static let bodyHeight: CGFloat = 646
+    private static let wheelDiameter: CGFloat = 246
+    private static let centreDiameter: CGFloat = 86
 
     public init(controller: DenPodSimulatorController? = nil,
                 onLoadStagedLibrary: (() async -> String)? = nil,
@@ -61,58 +127,148 @@ public struct DeviceSimulatorView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            HStack(alignment: .top, spacing: 30) {
-                simulator
-                Divider()
-                    .overlay(DenPodTheme.hairline)
-                controls
+        ZStack(alignment: .bottom) {
+            ipodClassic
+                .padding(.horizontal, 22)
+                .padding(.top, 8)
+                .padding(.bottom, 22)
+
+            if let toastMessage {
+                Text(toastMessage)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+                    }
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .allowsHitTesting(false)
             }
-            .padding(28)
-            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(DenPodTheme.canvas)
+        .background(DenPodTheme.ground.ignoresSafeArea())
+        .background(SimulatorScrollWheelCapture { detents in
+            handleWheelTurn(detents)
+        })
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    controller.audioMuted.toggle()
+                    showToast(controller.audioMuted ? "Audio muted." : "Audio unmuted.")
+                } label: {
+                    Label(controller.audioMuted ? "Unmute" : "Mute",
+                          systemImage: controller.audioMuted
+                          ? "speaker.slash" : "speaker.wave.2")
+                }
+                .help(controller.audioMuted ? "Unmute simulator audio" : "Mute simulator audio")
+
+                Menu {
+                    Section(controller.mountedVolumeLabel) {
+                        Button("Load Staged Library") {
+                            loadStagedLibrary()
+                        }
+                        .disabled(!controller.isRunning || onLoadStagedLibrary == nil)
+
+                        Button("Open Volume Folder…") {
+                            chooseVolumeFolder()
+                        }
+                        .disabled(!controller.isRunning)
+
+                        Button("Reset to Demo Library") {
+                            controller.reset()
+                            showToast("Demo library loaded.")
+                        }
+                        .disabled(!controller.isRunning)
+                    }
+
+                    Divider()
+
+                    Button(scrobbleMenuLabel) {
+                        importScrobbles()
+                    }
+                    .disabled(!controller.isRunning)
+                } label: {
+                    Label("Library", systemImage: "music.note.list")
+                }
+                .help("Load a volume or import 0xDF scrobbles")
+
+                Button {
+                    showingOptions.toggle()
+                } label: {
+                    Label("Options", systemImage: "slider.horizontal.3")
+                }
+                .help("Shell finish, scenarios, and live telemetry")
+                .popover(isPresented: $showingOptions, arrowEdge: .top) {
+                    optionsPopover
+                }
+            }
+        }
         .focusable()
         .focused($keyboardFocused)
         .focusEffectDisabled()
         .onKeyPress(.upArrow) {
-            controller.turnWheel(-1)
+            handleWheelTurn(-1)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            controller.turnWheel(1)
+            handleWheelTurn(1)
             return .handled
         }
         .onKeyPress(.return) {
-            controller.tapButton(.centre)
+            handleButtonTap(.centre)
             return .handled
         }
         .onKeyPress(.escape) {
-            controller.tapButton(.menu)
+            handleButtonTap(.menu)
             return .handled
         }
-        .onKeyPress(.leftArrow) {
-            controller.tapButton(.menu)
+        .onKeyPress(.delete) {
+            handleButtonTap(.menu)
+            return .handled
+        }
+        .onKeyPress(KeyEquivalent("m")) {
+            handleButtonTap(.menu)
+            return .handled
+        }
+        .onKeyPress(KeyEquivalent("M")) {
+            handleButtonTap(.menu)
             return .handled
         }
         .onKeyPress(.space) {
-            controller.tapButton(.play)
+            handleButtonTap(.play)
             return .handled
         }
-        .onKeyPress(.rightArrow) {
-            controller.tapButton(.next)
+        .onKeyPress(.leftArrow) {
+            handleButtonTap(.prev)
             return .handled
         }
         .onKeyPress(KeyEquivalent("[")) {
-            controller.tapButton(.prev)
+            handleButtonTap(.prev)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            handleButtonTap(.next)
+            return .handled
+        }
+        .onKeyPress(KeyEquivalent("]")) {
+            handleButtonTap(.next)
             return .handled
         }
         .onKeyPress(KeyEquivalent("h")) {
-            controller.toggleHold()
+            toggleHoldFromUser()
             return .handled
         }
         .onKeyPress(KeyEquivalent("H")) {
-            controller.toggleHold()
+            toggleHoldFromUser()
             return .handled
         }
         .onAppear {
@@ -120,252 +276,294 @@ public struct DeviceSimulatorView: View {
             keyboardFocused = true
         }
         .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
             controller.releaseAllButtons()
             controller.stop()
         }
     }
 
-    // MARK: - the object
-
-    private var simulator: some View {
-        VStack(spacing: 24) {
-            screen
-            SimulatorClickWheel(
-                onTurn: { detents in controller.turnWheel(detents) },
-                onPress: { button, down in
-                    controller.setButton(button, down: down)
-                })
-            .accessibilityLabel("Click wheel")
-        }
-        .frame(width: 640)
-        .background(SimulatorScrollWheelCapture { detents in
-            controller.turnWheel(detents)
-        })
+    private var scrobbleMenuLabel: String {
+        let count = controller.status.scrobbleCount
+        return count > 0
+            ? "Import 0xDF Scrobbles (\(count))"
+            : "Import 0xDF Scrobbles"
     }
 
-    private var screen: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.black)
+    // MARK: - iPod Classic 6G/7G shell
 
-            if let image = controller.screenImage {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .interpolation(.none)
-                    .frame(width: 640, height: 480)
-                    .accessibilityHidden(true)
-            } else {
-                VStack(spacing: 10) {
-                    Text(controller.loadError == nil
-                         ? "The simulator is starting."
-                         : "The simulator could not start.")
-                        .font(DenPodTheme.nameFont)
-                        .foregroundStyle(.white)
-                    if let error = controller.loadError {
-                        Text(error)
-                            .font(DenPodTheme.metaFont)
-                            .foregroundStyle(.white.opacity(0.7))
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 520)
-                    }
+    private var ipodClassic: some View {
+        ZStack(alignment: .top) {
+            IPodHoldSwitch(isLocked: controller.holdActive, finish: finish)
+                .offset(x: -112, y: -5.5)
+
+            anodizedEnclosure
+                .frame(width: Self.bodyWidth, height: Self.bodyHeight)
+                .shadow(color: .black.opacity(0.20), radius: 22, y: 12)
+                .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+
+            Color.clear
+                .frame(width: 52, height: 22)
+                .contentShape(Rectangle())
+                .offset(x: -112, y: -7)
+                .onTapGesture {
+                    keyboardFocused = true
+                    toggleHoldFromUser()
                 }
+                .help(controller.holdActive ? "Unlock Hold switch (H)" : "Lock Hold switch (H)")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Hold switch")
+                .accessibilityValue(controller.holdActive ? "Locked" : "Unlocked")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { toggleHoldFromUser() }
+        }
+        .padding(.top, 7)
+    }
+
+    private var anodizedEnclosure: some View {
+        ZStack {
+            // Polished chamfered aluminum perimeter rim.
+            RoundedRectangle(cornerRadius: 45, style: .continuous)
+                .fill(LinearGradient(
+                    colors: finish.chamferGradient,
+                    startPoint: .top,
+                    endPoint: .bottom))
+
+            // Main anodized aluminum faceplate with curved 6G edge shading.
+            RoundedRectangle(cornerRadius: 43.5, style: .continuous)
+                .fill(LinearGradient(
+                    colors: finish.bodyGradient,
+                    startPoint: .top,
+                    endPoint: .bottom))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 43.5, style: .continuous)
+                        .fill(LinearGradient(
+                            stops: [
+                                .init(color: finish.edgeShade, location: 0.0),
+                                .init(color: .clear, location: 0.055),
+                                .init(color: .clear, location: 0.945),
+                                .init(color: finish.edgeShade, location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 43.5, style: .continuous)
+                        .strokeBorder(LinearGradient(
+                            colors: [
+                                finish.topSpecular,
+                                .clear,
+                                finish.bottomShade,
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom),
+                            lineWidth: 1)
+                }
+                .padding(2)
+
+            VStack(spacing: 0) {
+                glassScreenAssembly
+                    .padding(.top, 28)
+
+                Spacer()
+                    .frame(height: 48)
+
+                IPodClickWheel(
+                    diameter: Self.wheelDiameter,
+                    centreDiameter: Self.centreDiameter,
+                    finish: finish,
+                    onTurn: { detents in
+                        keyboardFocused = true
+                        handleWheelTurn(detents)
+                    },
+                    onTap: { button in
+                        keyboardFocused = true
+                        handleButtonTap(button)
+                    },
+                    onPress: { button, down in
+                        keyboardFocused = true
+                        handleButtonPress(button, down: down)
+                    })
+                    .accessibilityLabel("Click wheel")
+
+                Spacer(minLength: 0)
             }
+            .frame(width: Self.bodyWidth, height: Self.bodyHeight)
         }
-        .frame(width: 640, height: 480)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .padding(6)
-        .background {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.black)
+    }
+
+    private var glassScreenAssembly: some View {
+        ZStack {
+            // Subtle recessed pocket in the aluminum face.
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(finish.bezelPocketColor)
+
+            // Flush obsidian glass surround (332 x 252).
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(hex: 0x0B0C0F))
+                .frame(width: 332, height: 252)
+                .overlay {
+                    lcdPanel
+                        .frame(width: 320, height: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 2.5, style: .continuous))
+                }
+                .overlay {
+                    // Subtle optical glass sheen along the upper edge.
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [.white.opacity(0.065), .clear],
+                            startPoint: .topLeading,
+                            endPoint: .center))
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.white.opacity(finish == .silver ? 0.16 : 0.08),
+                                      lineWidth: 0.75)
+                }
         }
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(DenPodTheme.hairline, lineWidth: 1)
-        }
+        .frame(width: 334, height: 254)
         .contentShape(Rectangle())
         .onTapGesture { keyboardFocused = true }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("DenPod screen, \(controller.status.screenName)")
     }
 
-    // MARK: - the panel
+    @ViewBuilder
+    private var lcdPanel: some View {
+        ZStack {
+            Color.black
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            volumeSource
-            sectionHairline
-            switches
-            sectionHairline
-            scenarios
-            sectionHairline
-            telemetry
-            sectionHairline
-            footer
+            if let image = controller.screenImage {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.none)
+                    .frame(width: 320, height: 240)
+                    .accessibilityHidden(true)
+
+                if controller.isRunning && !controller.status.backlightOn {
+                    Color.black.opacity(0.65)
+                        .transition(.opacity)
+                        .animation(.easeInOut(duration: 0.25),
+                                   value: controller.status.backlightOn)
+                        .allowsHitTesting(false)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Text(controller.loadError == nil
+                         ? "Starting DenPod…"
+                         : "Simulator unavailable")
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(.white.opacity(0.9))
+
+                    if let error = controller.loadError {
+                        Text(error)
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(.white.opacity(0.62))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 276)
+                    }
+                }
+                .padding(16)
+            }
         }
-        .frame(width: 340, alignment: .leading)
     }
 
-    private var volumeSource: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Volume Source")
-            Text(controller.mountedVolumeLabel)
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.muted)
+    // MARK: - Compact Options Popover
 
-            Button("Load Staged Library") {
-                loadStagedLibrary()
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!controller.isRunning)
+    private var optionsPopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Shell Finish")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
 
-            HStack(spacing: 8) {
-                Button("Open Volume Folder…") {
-                    chooseVolumeFolder()
+                Picker("Finish", selection: $finish) {
+                    ForEach(IPodClassicFinish.allCases) { choice in
+                        Text(choice.displayName).tag(choice)
+                    }
                 }
-                .disabled(!controller.isRunning)
-
-                Button("Reset to Demo") {
-                    panelNote = nil
-                    controller.reset()
-                }
-                .disabled(!controller.isRunning)
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
 
-            if let note = panelNote ?? controller.lastActionNote {
-                Text(note)
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Hardware Scenarios")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6),
+                                    GridItem(.flexible(), spacing: 6)],
+                          spacing: 6) {
+                    scenarioButton("Normal 92%") {
+                        controller.setBattery(percent: 92,
+                                              usbPresent: false,
+                                              charging: false)
+                        controller.jumpToScreen(.root)
+                        showToast("Battery 92%, normal.")
+                    }
+                    scenarioButton("Charging") {
+                        controller.setBattery(percent: 50,
+                                              usbPresent: true,
+                                              charging: true)
+                        controller.jumpToScreen(.charging)
+                        showToast("USB charging connected.")
+                    }
+                    scenarioButton("Low 5%") {
+                        controller.setBattery(percent: 5,
+                                              usbPresent: false,
+                                              charging: false)
+                        showToast("Battery set to 5%.")
+                    }
+                    scenarioButton("Error Screen") {
+                        controller.jumpToScreen(.error)
+                        showToast("Error screen shown.")
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Live Telemetry")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+
+                infoRow("Screen", controller.status.screenName
+                        + (controller.holdActive ? " (Hold)" : ""))
+                infoRow("Track", controller.status.title.isEmpty
+                        ? "—"
+                        : (controller.status.artist.isEmpty
+                           ? controller.status.title
+                           : "\(controller.status.title) · \(controller.status.artist)"))
+                infoRow("Audio", controller.status.format.isEmpty
+                        ? "\(controller.status.sampleRateHz) Hz"
+                        : "\(controller.status.format) · \(controller.status.sampleRateHz) Hz")
+                infoRow("Volume", "\(controller.status.volume255) / 255"
+                        + (controller.status.muted || controller.audioMuted ? " (muted)" : ""))
+                infoRow("Battery", "\(controller.status.batteryPercent)%")
+                infoRow("0xDF scrobbles", "\(controller.status.scrobbleCount)")
+                infoRow("Watchdog slips", "\(controller.status.watchdogSlips)")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("↑↓ Scroll · ↩ Select · Esc/M Menu · Space Play · ←→ Skip · H Hold")
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Text("Host simulator over fake HAL — tested, not run on device (§14.5).")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private var switches: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Audio & Switches")
-            Toggle("Mute speaker", isOn: Binding(
-                get: { controller.audioMuted },
-                set: { value in
-                    panelNote = nil
-                    controller.audioMuted = value
-                }))
-                .font(DenPodTheme.infoFont)
-            Toggle("Hold switch", isOn: Binding(
-                get: { controller.holdActive },
-                set: { _ in
-                    panelNote = nil
-                    controller.toggleHold()
-                }))
-                .font(DenPodTheme.infoFont)
-        }
-    }
-
-    private var scenarios: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Hardware Scenarios")
-            scenarioButton("Normal (92%)") {
-                panelNote = nil
-                controller.setBattery(percent: 92,
-                                      usbPresent: false,
-                                      charging: false)
-                controller.jumpToScreen(.root)
-            }
-            scenarioButton("Charging USB") {
-                panelNote = nil
-                controller.setBattery(percent: 50,
-                                      usbPresent: true,
-                                      charging: true)
-                controller.jumpToScreen(.charging)
-            }
-            scenarioButton("Low Battery (5%)") {
-                panelNote = nil
-                controller.setBattery(percent: 5,
-                                      usbPresent: false,
-                                      charging: false)
-            }
-            scenarioButton("Safe Mode Test (Error Screen)") {
-                panelNote = nil
-                controller.jumpToScreen(.error)
-            }
-        }
-    }
-
-    private var telemetry: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            sectionTitle("Live Telemetry")
-            telemetryRow("Screen", controller.status.screenName)
-            telemetryRow("Backlight", controller.status.backlightOn ? "on" : "off")
-            telemetryRow("Sample rate", "\(controller.status.sampleRateHz) Hz")
-            telemetryRow("Volume", "\(controller.status.volume255) / 255"
-                + (controller.status.muted ? " (muted)" : ""))
-            telemetryRow("Battery", "\(controller.status.batteryPercent)%")
-            telemetryRow("Title", controller.status.title.isEmpty
-                ? "—" : controller.status.title)
-            telemetryRow("Artist", controller.status.artist.isEmpty
-                ? "—" : controller.status.artist)
-            telemetryRow("Album", controller.status.album.isEmpty
-                ? "—" : controller.status.album)
-            telemetryRow("Format", controller.status.format.isEmpty
-                ? "—" : controller.status.format)
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("0xDF scrobbles")
-                    .font(DenPodTheme.infoFont)
-                    .foregroundStyle(DenPodTheme.muted)
-                Spacer(minLength: 8)
-                Text("\(controller.status.scrobbleCount)")
-                    .font(DenPodTheme.infoFont)
-                    .monospacedDigit()
-            }
-
-            Button("Import 0xDF Scrobbles") {
-                importScrobbles()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(!controller.isRunning)
-
-            telemetryRow("Watchdog slips",
-                         controller.status.watchdogSlips == 0
-                         ? "0"
-                         : "\(controller.status.watchdogSlips)")
-        }
-    }
-
-    private var footer: some View {
-        Text("Host simulator over fake HAL (tested, not run on device — DenPod.md §14.5).")
-            .font(DenPodTheme.metaFont)
-            .foregroundStyle(DenPodTheme.muted)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var sectionHairline: some View {
-        Rectangle()
-            .fill(DenPodTheme.hairline)
-            .frame(height: 1)
-    }
-
-    private func sectionTitle(_ text: String) -> some View {
-        Text(text)
-            .font(DenPodTheme.headingFont)
-            .foregroundStyle(DenPodTheme.ink)
-    }
-
-    private func telemetryRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label)
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.muted)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.ink)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(2)
-                .truncationMode(.tail)
-        }
+        .padding(16)
+        .frame(width: 288, alignment: .leading)
     }
 
     private func scenarioButton(_ title: String,
@@ -373,20 +571,81 @@ public struct DeviceSimulatorView: View {
         Button(title, action: action)
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .disabled(!controller.isRunning)
     }
 
-    // MARK: - actions
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    // MARK: - Input & Feedback Actions
+
+    private func handleWheelTurn(_ detents: Int32) {
+        guard detents != 0 else { return }
+        if controller.holdActive {
+            showHoldLockedToast()
+        }
+        controller.turnWheel(detents)
+    }
+
+    private func handleButtonTap(_ button: SimButton) {
+        if controller.holdActive && button != .hold {
+            showHoldLockedToast()
+        }
+        controller.tapButton(button)
+    }
+
+    private func handleButtonPress(_ button: SimButton, down: Bool) {
+        if down && controller.holdActive && button != .hold {
+            showHoldLockedToast()
+        }
+        controller.setButton(button, down: down)
+    }
+
+    private func toggleHoldFromUser() {
+        controller.toggleHold()
+        showToast(controller.holdActive ? "Hold is locked." : "Hold unlocked.")
+    }
+
+    private func showHoldLockedToast() {
+        showToast("Hold is on — click the top-left switch or press H.")
+    }
+
+    private func showToast(_ message: String) {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            toastMessage = message
+        }
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.24)) {
+                toastMessage = nil
+            }
+        }
+    }
 
     private func loadStagedLibrary() {
         guard let action = onLoadStagedLibrary else {
-            panelNote = "The staged library is not wired yet. "
-                + "Load a volume folder or reset to the demo."
+            showToast("Open from the main app to load staged tracks.")
             return
         }
         Task { @MainActor in
             let note = await action()
-            panelNote = note.isEmpty ? controller.lastActionNote : note
+            let text = note.isEmpty ? (controller.lastActionNote ?? "Staged library loaded.") : note
+            showToast(text)
         }
     }
 
@@ -398,186 +657,443 @@ public struct DeviceSimulatorView: View {
         panel.prompt = "Load Volume"
         panel.message = "Choose a DenPod volume folder; it must contain denpod-index."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        panelNote = nil
         _ = controller.loadVolume(at: url)
-        panelNote = controller.lastActionNote
+        if let note = controller.lastActionNote {
+            showToast(note)
+        }
     }
 
     private func importScrobbles() {
         guard let url = controller.exportStateImageToTemp() else {
-            panelNote = controller.lastActionNote
+            if let note = controller.lastActionNote {
+                showToast(note)
+            }
             return
         }
         Task { @MainActor in
             defer { try? FileManager.default.removeItem(at: url) }
             if let reader = controller.onImportStateImage {
                 let note = await reader(url)
-                panelNote = note.isEmpty
-                    ? "The 0xDF reader returned no note." : note
+                showToast(note.isEmpty ? "0xDF reader returned no note." : note)
             } else {
-                panelNote = "No 0xDF scrobble reader is wired to this simulator."
+                showToast("No 0xDF scrobble reader is wired.")
             }
         }
     }
 }
 
-// MARK: - the wheel
+// MARK: - Finish Palette
 
-/// The click wheel, at the device's proportion but drawn in the Mac's palette.
-///
-/// The ring is a circular `DragGesture`: the angle between two drag positions
-/// becomes detents, clockwise downward like the product's own list. The five
-/// labelled contacts are press-and-release views, so the firmware's own
-/// 750 ms Menu and 3 s Centre timers see a real down interval while the display
-/// pump keeps the fake clock moving.
-private struct SimulatorClickWheel: View {
+private extension IPodClassicFinish {
 
+    var chamferGradient: [Color] {
+        switch self {
+        case .silver:
+            return [Color(hex: 0xF7F8FA), Color(hex: 0xC8CCD3), Color(hex: 0x9FA4AD)]
+        case .black:
+            return [Color(hex: 0x4A4E56), Color(hex: 0x26292E), Color(hex: 0x121417)]
+        }
+    }
+
+    var bodyGradient: [Color] {
+        switch self {
+        case .silver:
+            return [Color(hex: 0xECEEF1), Color(hex: 0xDFE2E7), Color(hex: 0xD2D6DC)]
+        case .black:
+            return [Color(hex: 0x33363C), Color(hex: 0x25272C), Color(hex: 0x1C1E22)]
+        }
+    }
+
+    var edgeShade: Color {
+        switch self {
+        case .silver: return Color.black.opacity(0.085)
+        case .black:  return Color.black.opacity(0.28)
+        }
+    }
+
+    var topSpecular: Color {
+        switch self {
+        case .silver: return Color.white.opacity(0.85)
+        case .black:  return Color.white.opacity(0.22)
+        }
+    }
+
+    var bottomShade: Color {
+        switch self {
+        case .silver: return Color.black.opacity(0.18)
+        case .black:  return Color.black.opacity(0.55)
+        }
+    }
+
+    var bezelPocketColor: Color {
+        switch self {
+        case .silver: return Color.black.opacity(0.14)
+        case .black:  return Color.black.opacity(0.45)
+        }
+    }
+
+    var wheelWellColor: Color {
+        switch self {
+        case .silver: return Color(hex: 0xBFC4CC)
+        case .black:  return Color(hex: 0x101215)
+        }
+    }
+
+    var wheelSurfaceGradient: [Color] {
+        switch self {
+        case .silver:
+            return [Color(hex: 0xFAFAFC), Color(hex: 0xF0F1F4)]
+        case .black:
+            return [Color(hex: 0x1D1F24), Color(hex: 0x15171B)]
+        }
+    }
+
+    var wheelGlyphColor: Color {
+        switch self {
+        case .silver: return Color(hex: 0x7A7F87)
+        case .black:  return Color(hex: 0xB4BAC2)
+        }
+    }
+
+    var centreButtonGradient: [Color] {
+        switch self {
+        case .silver:
+            return [Color(hex: 0xE5E7EB), Color(hex: 0xCFD3D9)]
+        case .black:
+            return [Color(hex: 0x2D3036), Color(hex: 0x1C1E22)]
+        }
+    }
+
+    var centreRingColor: Color {
+        switch self {
+        case .silver: return Color(hex: 0xB8BDC6)
+        case .black:  return Color(hex: 0x0C0D10)
+        }
+    }
+
+    var activeWedgeTint: Color {
+        switch self {
+        case .silver: return Color.black.opacity(0.065)
+        case .black:  return Color.white.opacity(0.07)
+        }
+    }
+}
+
+// MARK: - Top-Left Hold Switch
+
+private struct IPodHoldSwitch: View {
+    let isLocked: Bool
+    let finish: IPodClassicFinish
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            // Orange indicator revealed when the slider moves into Hold.
+            Capsule()
+                .fill(isLocked ? Color(hex: 0xEB6B1E) : Color(hex: 0x3E4147))
+                .frame(width: 34, height: 4)
+                .offset(y: 2.5)
+
+            // Brushed slider cap protruding above the top-left aluminum rim.
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .fill(LinearGradient(
+                    colors: finish == .silver
+                        ? [Color(hex: 0xD8DCE2), Color(hex: 0x9CA2AB)]
+                        : [Color(hex: 0x676C75), Color(hex: 0x3B3F46)],
+                    startPoint: .top,
+                    endPoint: .bottom))
+                .frame(width: 22, height: 7)
+                .overlay {
+                    HStack(spacing: 2.5) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            Rectangle()
+                                .fill(Color.black.opacity(0.28))
+                                .frame(width: 1, height: 3.5)
+                        }
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5)
+                }
+                .offset(x: isLocked ? 6.5 : -6.5)
+        }
+        .frame(width: 48, height: 18, alignment: .top)
+        .animation(.snappy(duration: 0.16), value: isLocked)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Unified Click Wheel
+
+/// One seamless circular gesture recognizer covering both the Select button
+/// and the outer ring so scrubbing can start anywhere on the wheel — even right
+/// over MENU or Play/Pause — without accidentally clicking a button.
+private struct IPodClickWheel: View {
+
+    let diameter: CGFloat
+    let centreDiameter: CGFloat
+    let finish: IPodClassicFinish
     let onTurn: (Int32) -> Void
+    let onTap: (SimButton) -> Void
     let onPress: (SimButton, Bool) -> Void
 
-    @State private var lastAngle: Double?
-    @State private var accumulatedAngle: Double = 0
+    private enum TouchMode {
+        case centre
+        case ringCandidate(start: CGPoint, button: SimButton)
+        case scrubbing(lastAngle: Double, remainder: Double)
+        case ringButton(SimButton)
+    }
 
-    private static let diameter: CGFloat = 224
-    private static let centreDiameter: CGFloat = 88
-    private static let detentAngle = 2 * Double.pi / 24
+    @State private var touchMode: TouchMode?
+    @State private var holdTask: Task<Void, Never>?
+    @State private var pressedQuadrant: SimButton?
+    @State private var centreDown = false
+
+    private var centreRadius: CGFloat { centreDiameter / 2 }
+    private var wheelRadius: CGFloat { diameter / 2 }
 
     var body: some View {
         ZStack {
+            // Fine recessed groove around the click wheel.
             Circle()
-                .fill(DenPodTheme.surface)
+                .fill(finish.wheelWellColor)
+                .frame(width: diameter + 2.5, height: diameter + 2.5)
+
+            // Matte Click Wheel surface.
+            Circle()
+                .fill(LinearGradient(
+                    colors: finish.wheelSurfaceGradient,
+                    startPoint: .top,
+                    endPoint: .bottom))
+                .frame(width: diameter, height: diameter)
                 .overlay {
-                    Circle().stroke(DenPodTheme.hairline, lineWidth: 1)
+                    if let quadrant = pressedQuadrant {
+                        QuadrantWedgeHighlight(button: quadrant, diameter: diameter)
+                            .fill(finish.activeWedgeTint)
+                            .allowsHitTesting(false)
+                    }
                 }
-                .contentShape(Circle())
-                .gesture(ringDrag)
+                .overlay {
+                    Circle()
+                        .strokeBorder(Color.black.opacity(finish == .silver ? 0.08 : 0.45),
+                                      lineWidth: 0.75)
+                }
 
-            SimulatorPressButton(label: "MENU", width: 64, height: 24) { down in
-                onPress(.menu, down)
-            }
-            .offset(y: -86)
+            // Authentic borderless wheel labels & transport glyphs.
+            Text("MENU")
+                .font(.system(size: 11.5, weight: .semibold, design: .default))
+                .tracking(0.8)
+                .foregroundStyle(finish.wheelGlyphColor)
+                .scaleEffect(pressedQuadrant == .menu ? 0.94 : 1.0)
+                .offset(y: -wheelRadius + 24)
+                .allowsHitTesting(false)
 
-            SimulatorPressButton(label: "PREV", width: 54, height: 24) { down in
-                onPress(.prev, down)
-            }
-            .offset(x: -82)
+            Image(systemName: "forward.end.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(finish.wheelGlyphColor)
+                .scaleEffect(pressedQuadrant == .next ? 0.92 : 1.0)
+                .offset(x: wheelRadius - 24)
+                .allowsHitTesting(false)
 
-            SimulatorPressButton(label: "NEXT", width: 54, height: 24) { down in
-                onPress(.next, down)
-            }
-            .offset(x: 82)
+            Image(systemName: "backward.end.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(finish.wheelGlyphColor)
+                .scaleEffect(pressedQuadrant == .prev ? 0.92 : 1.0)
+                .offset(x: -wheelRadius + 24)
+                .allowsHitTesting(false)
 
-            SimulatorPressButton(label: "PLAY", width: 58, height: 24) { down in
-                onPress(.play, down)
-            }
-            .offset(y: 86)
+            Image(systemName: "playpause.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(finish.wheelGlyphColor)
+                .scaleEffect(pressedQuadrant == .play ? 0.92 : 1.0)
+                .offset(y: wheelRadius - 24)
+                .allowsHitTesting(false)
 
-            SimulatorPressButton(label: "SELECT",
-                                 width: Self.centreDiameter,
-                                 height: Self.centreDiameter,
-                                 circular: true) { down in
-                onPress(.centre, down)
+            // Match-anodized Center Select button.
+            ZStack {
+                Circle()
+                    .fill(finish.centreRingColor)
+                    .frame(width: centreDiameter + 2, height: centreDiameter + 2)
+
+                Circle()
+                    .fill(LinearGradient(
+                        colors: finish.centreButtonGradient,
+                        startPoint: .top,
+                        endPoint: .bottom))
+                    .frame(width: centreDiameter, height: centreDiameter)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                Color.white.opacity(finish == .silver ? 0.55 : 0.14),
+                                lineWidth: 0.75)
+                    }
+                    .overlay {
+                        if centreDown {
+                            Circle()
+                                .fill(Color.black.opacity(0.08))
+                        }
+                    }
+                    .scaleEffect(centreDown ? 0.96 : 1.0)
             }
+            .allowsHitTesting(false)
         }
-        .frame(width: Self.diameter, height: Self.diameter)
+        .frame(width: diameter + 4, height: diameter + 4)
+        .contentShape(Circle())
+        .gesture(wheelGesture)
+        .onDisappear {
+            releaseAnyActiveContact()
+        }
     }
 
-    private var ringDrag: some Gesture {
-        DragGesture(minimumDistance: 2)
+    private var wheelGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
-                let centre = CGPoint(x: Self.diameter / 2,
-                                     y: Self.diameter / 2)
-                let dx = value.location.x - centre.x
-                let dy = value.location.y - centre.y
-                guard (dx * dx + dy * dy).squareRoot() > 32 else { return }
+                let center = CGPoint(x: (diameter + 4) / 2, y: (diameter + 4) / 2)
+                let dx = value.location.x - center.x
+                let dy = value.location.y - center.y
+                let radius = hypot(dx, dy)
 
-                let angle = atan2(dy, dx)
-                defer { lastAngle = angle }
-                guard let last = lastAngle else { return }
+                if touchMode == nil {
+                    if radius <= centreRadius {
+                        touchMode = .centre
+                        centreDown = true
+                        onPress(.centre, true)
+                    } else if radius <= wheelRadius + 2 {
+                        let button = IPodWheelMath.quadrant(dx: dx, dy: dy)
+                        touchMode = .ringCandidate(start: value.location, button: button)
+                        pressedQuadrant = button
+                        scheduleHoldTimer()
+                    }
+                    return
+                }
 
-                var delta = angle - last
-                if delta > .pi { delta -= 2 * .pi }
-                if delta < -.pi { delta += 2 * .pi }
-                accumulatedAngle += delta
+                guard case let .ringCandidate(start, _) = touchMode else {
+                    if case .scrubbing(let lastAngle, var remainder) = touchMode,
+                       radius > 12 {
+                        let angle = atan2(Double(dy), Double(dx))
+                        let detents = IPodWheelMath.angularDetents(
+                            from: lastAngle,
+                            to: angle,
+                            remainder: &remainder)
+                        touchMode = .scrubbing(lastAngle: angle, remainder: remainder)
+                        if detents != 0 {
+                            onTurn(detents)
+                        }
+                    }
+                    return
+                }
 
-                while abs(accumulatedAngle) >= Self.detentAngle {
-                    let direction: Int32 = accumulatedAngle > 0 ? 1 : -1
-                    accumulatedAngle -= Double(direction) * Self.detentAngle
-                    onTurn(direction)
+                let travel = hypot(value.location.x - start.x, value.location.y - start.y)
+                if travel > 8 {
+                    holdTask?.cancel()
+                    holdTask = nil
+                    pressedQuadrant = nil
+
+                    let startAngle = atan2(Double(start.y - center.y),
+                                           Double(start.x - center.x))
+                    let currentAngle = atan2(Double(dy), Double(dx))
+                    var remainder: Double = 0
+                    let detents = IPodWheelMath.angularDetents(
+                        from: startAngle,
+                        to: currentAngle,
+                        remainder: &remainder)
+                    touchMode = .scrubbing(lastAngle: currentAngle, remainder: remainder)
+                    if detents != 0 {
+                        onTurn(detents)
+                    }
                 }
             }
             .onEnded { _ in
-                lastAngle = nil
-                accumulatedAngle = 0
+                holdTask?.cancel()
+                holdTask = nil
+
+                switch touchMode {
+                case .centre:
+                    centreDown = false
+                    onPress(.centre, false)
+                case let .ringCandidate(_, button):
+                    pressedQuadrant = nil
+                    onTap(button)
+                case let .ringButton(button):
+                    pressedQuadrant = nil
+                    onPress(button, false)
+                case .scrubbing, .none:
+                    pressedQuadrant = nil
+                }
+                touchMode = nil
             }
+    }
+
+    private func scheduleHoldTimer() {
+        holdTask?.cancel()
+        holdTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(130))
+            guard !Task.isCancelled else { return }
+            if case let .ringCandidate(_, button) = touchMode {
+                touchMode = .ringButton(button)
+                pressedQuadrant = button
+                onPress(button, true)
+            }
+        }
+    }
+
+    private func releaseAnyActiveContact() {
+        holdTask?.cancel()
+        holdTask = nil
+        switch touchMode {
+        case .centre:
+            centreDown = false
+            onPress(.centre, false)
+        case let .ringButton(button):
+            pressedQuadrant = nil
+            onPress(button, false)
+        default:
+            pressedQuadrant = nil
+            centreDown = false
+        }
+        touchMode = nil
     }
 }
 
-/// One press-and-release contact. The action is called with `true` on mouse
-/// down and `false` on the matching up, including when the view disappears
-/// mid-press so no contact is left closed.
-private struct SimulatorPressButton: View {
+private struct QuadrantWedgeHighlight: Shape {
+    let button: SimButton
+    let diameter: CGFloat
 
-    let label: String
-    let width: CGFloat
-    let height: CGFloat
-    var circular = false
-    let action: (Bool) -> Void
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let outerR = diameter / 2
+        let innerR: CGFloat = 44
 
-    @State private var isDown = false
+        let startDeg: Double
+        switch button {
+        case .menu: startDeg = -135
+        case .next: startDeg = -45
+        case .play: startDeg = 45
+        case .prev: startDeg = 135
+        default:    startDeg = -135
+        }
+        let endDeg = startDeg + 90
 
-    var body: some View {
-        Text(label)
-            .font(DenPodTheme.metaFont)
-            .foregroundStyle(DenPodTheme.ink)
-            .frame(width: width, height: height)
-            .background {
-                if circular {
-                    Circle().fill(DenPodTheme.canvas)
-                } else {
-                    Capsule().fill(DenPodTheme.canvas)
-                }
-            }
-            .overlay {
-                if circular {
-                    Circle().stroke(DenPodTheme.hairline, lineWidth: 1)
-                } else {
-                    Capsule().stroke(DenPodTheme.hairline, lineWidth: 1)
-                }
-            }
-            .scaleEffect(isDown ? 0.96 : 1)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard !isDown else { return }
-                        isDown = true
-                        action(true)
-                    }
-                    .onEnded { _ in
-                        guard isDown else { return }
-                        isDown = false
-                        action(false)
-                    })
-            .onDisappear {
-                if isDown {
-                    isDown = false
-                    action(false)
-                }
-            }
-            .accessibilityLabel(label)
+        var p = Path()
+        p.addArc(center: center,
+                 radius: outerR,
+                 startAngle: .degrees(startDeg),
+                 endAngle: .degrees(endDeg),
+                 clockwise: false)
+        p.addArc(center: center,
+                 radius: innerR,
+                 startAngle: .degrees(endDeg),
+                 endAngle: .degrees(startDeg),
+                 clockwise: true)
+        p.closeSubpath()
+        return p
     }
 }
 
-// MARK: - scroll wheel capture
+// MARK: - Scroll Wheel Capture
 
-/// A transparent AppKit view whose reason for existing is `scrollWheel(with:)`.
-///
-/// The view itself is placed behind the simulator's content, so it must not
-/// steal mouse clicks (`hitTest` returns nil for that); the coordinator also
-/// watches the window's local scroll events and only forwards those whose
-/// location is inside this view. The result is one Magic Mouse or trackpad
-/// flick spinning the wheel without a click landing anywhere it should not.
+/// Transparent AppKit view capturing trackpad & mouse wheel scroll events
+/// inside the simulator window without intercepting clicks (`hitTest` == nil).
 private struct SimulatorScrollWheelCapture: NSViewRepresentable {
 
     let onDetents: (Int32) -> Void
@@ -619,7 +1135,6 @@ private struct SimulatorScrollWheelCapture: NSViewRepresentable {
             onScroll?(event)
         }
 
-        /// Clicks belong to the SwiftUI content above this background view.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override var isOpaque: Bool { false }
@@ -660,21 +1175,13 @@ private struct SimulatorScrollWheelCapture: NSViewRepresentable {
         }
 
         func deliver(_ event: NSEvent) {
-            let raw = event.scrollingDeltaY
-            guard event.hasPreciseScrollingDeltas else {
-                let detents = Int32(raw.rounded(.towardZero))
-                if detents != 0 { onDetents(detents) }
-                return
+            let detents = IPodWheelMath.scrollDetents(
+                deltaY: event.scrollingDeltaY,
+                hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+                remainder: &preciseRemainder)
+            if detents != 0 {
+                onDetents(detents)
             }
-
-            // A trackpad reports points, not notches. Accumulate them so a
-            // slow drag still crosses the 12-point detent instead of rounding
-            // every one of its events to zero.
-            preciseRemainder += raw
-            let detents = Int(preciseRemainder / 12)
-            guard detents != 0 else { return }
-            preciseRemainder -= CGFloat(detents) * 12
-            onDetents(Int32(detents))
         }
 
         func stop() {

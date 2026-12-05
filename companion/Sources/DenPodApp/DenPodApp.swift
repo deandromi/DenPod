@@ -72,7 +72,9 @@ public struct DenPodApp: App {
             )
             .environment(store)
         }
-        .defaultSize(width: 980, height: 780)
+        .defaultSize(width: 432, height: 702)
+        .windowResizability(.contentSize)
+        .windowBackgroundDragBehavior(.enabled)
     }
 
     private struct SimulatorCommands: Commands {
