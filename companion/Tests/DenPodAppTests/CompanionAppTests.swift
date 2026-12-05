@@ -14,8 +14,8 @@
 // the library or shipping a second implementation (§3.1.2).
 
 import XCTest
-import DenPodCompanion
-import DenPodApp
+@testable import DenPodCompanion
+@testable import DenPodApp
 import DenPodHelper
 
 @MainActor
@@ -458,5 +458,62 @@ final class CompanionAppTests: XCTestCase {
         await store.downloadAndStagePodcastEpisode(episode, client: client)
         XCTAssertEqual(store.stagedTracks.count, 1)
         XCTAssertEqual(store.stagedTracks.first?.kind, .podcasts)
+    }
+
+    func testConvertedTracksUseTargetM4APathAndPlayableIndexFormat() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodConvertPath-\(UUID().uuidString)", isDirectory: true)
+        let dupDir = dir.appendingPathComponent("dup", isDirectory: true)
+        try FileManager.default.createDirectory(at: dupDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wmaURL = dir.appendingPathComponent("tone.wma")
+        let dupWmaURL = dupDir.appendingPathComponent("tone.wma")
+        let apeURL = dir.appendingPathComponent("lossless.ape")
+        let flacURL = dir.appendingPathComponent("native.flac")
+
+        try Data("wma-1".utf8).write(to: wmaURL)
+        try Data("wma-2".utf8).write(to: dupWmaURL)
+        try Data("ape-1".utf8).write(to: apeURL)
+        try Data("flac-1".utf8).write(to: flacURL)
+
+        let store = CompanionStore(monitor: DeviceMonitor(), secretStore: InMemorySecretStore())
+        await store.addFiles(urls: [wmaURL, dupWmaURL, apeURL, flacURL], kind: .music)
+
+        XCTAssertEqual(store.stagedTracks.count, 4)
+        XCTAssertEqual(store.stagedTracks[0].path, "Music/tone.m4a")
+        XCTAssertEqual(store.stagedTracks[1].path, "Music/tone 2.m4a")
+        XCTAssertEqual(store.stagedTracks[2].path, "Music/lossless.m4a")
+        XCTAssertEqual(store.stagedTracks[3].path, "Music/native.flac")
+
+        let wmaFmt = CompanionStore.resolvedIndexFormat(
+            for: store.stagedTracks[0], entryPath: store.stagedTracks[0].path)
+        let apeFmt = CompanionStore.resolvedIndexFormat(
+            for: store.stagedTracks[2], entryPath: store.stagedTracks[2].path)
+        let flacFmt = CompanionStore.resolvedIndexFormat(
+            for: store.stagedTracks[3], entryPath: store.stagedTracks[3].path)
+
+        XCTAssertEqual(wmaFmt, .aacLC)
+        XCTAssertEqual(apeFmt, .alac)
+        XCTAssertEqual(flacFmt, .flac)
+
+        let records = [
+            DenPodIndexTrack(contentHash: store.stagedTracks[0].contentHash,
+                             path: store.stagedTracks[0].path,
+                             artist: "Artist", album: "Album", title: "Lossy Converted",
+                             lengthBytes: 1000, format: wmaFmt),
+            DenPodIndexTrack(contentHash: store.stagedTracks[2].contentHash,
+                             path: store.stagedTracks[2].path,
+                             artist: "Artist", album: "Album", title: "Lossless Converted",
+                             lengthBytes: 2000, format: apeFmt),
+        ]
+        XCTAssertEqual(DenPodIndexWriter.formatByte(records[0].format), 6)
+        XCTAssertEqual(records[0].flags & DenPodIndexWriter.flagUnplayable, 0)
+        XCTAssertEqual(DenPodIndexWriter.formatByte(records[1].format), 2)
+        XCTAssertEqual(records[1].flags & DenPodIndexWriter.flagUnplayable, 0)
+
+        let encoded = try DenPodIndexWriter.encode(records)
+        let parsed = try DenPodIndexWriter.readTracks(from: encoded)
+        XCTAssertEqual(parsed.map(\.format), [.aacLC, .alac])
     }
 }

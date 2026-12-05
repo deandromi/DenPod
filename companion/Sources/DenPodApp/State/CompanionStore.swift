@@ -781,7 +781,8 @@ public final class CompanionStore {
             }
 
             let path = destinationPath(for: url, kind: kind,
-                                       hash: facts.hash)
+                                       hash: facts.hash,
+                                       format: facts.format)
             let track = Track(contentHash: facts.hash,
                               path: path,
                               bytes: facts.bytes,
@@ -1228,8 +1229,7 @@ public final class CompanionStore {
                                durationMilliseconds: 0)
         }
 
-        let format = AudioInspection.format(
-            forExtension: (entry.path as NSString).pathExtension)
+        let format = Self.resolvedIndexFormat(for: track, entryPath: entry.path)
         let deviceHash = deviceFileHashByPath[entry.path] ?? track.contentHash
 
         var bitrate: UInt16 = 0
@@ -1371,16 +1371,55 @@ public final class CompanionStore {
 
     // MARK: - destination paths
 
-    private func destinationPath(for url: URL, kind: LibraryKind,
-                                 hash: ContentHash) -> String {
-        let folder = Self.folder(for: kind)
-        let original = url.lastPathComponent
-        let base = url.deletingPathExtension().lastPathComponent
-        let extensionName = url.pathExtension
-        let safeBase = base.isEmpty ? "track-\(hash.hex.prefix(8))" : base
+    internal static func resolvedIndexFormat(for track: Track,
+                                             entryPath: String) -> AudioFormat {
+        if track.format.deviceDecodable {
+            return track.format
+        }
+        if track.format != .unknown {
+            return TranscodePolicy.conversionContainer(for: track.format)
+        }
+        return AudioInspection.format(
+            forExtension: (entryPath as NSString).pathExtension)
+    }
 
-        var candidate = "\(folder)/"
-            + (original.isEmpty ? safeBase : original)
+    internal static func plannedDestinationExtension(for urlExtension: String,
+                                                      kind: LibraryKind,
+                                                      format: AudioFormat) -> String {
+        if kind != .games && kind != .settings && !format.deviceDecodable {
+            switch TranscodePolicy.conversionContainer(for: format) {
+            case .alac, .aacLC:
+                return "m4a"
+            case .mp3:
+                return "mp3"
+            case .flac:
+                return "flac"
+            case .wav:
+                return "wav"
+            case .aiff:
+                return "aiff"
+            case .vorbis, .opus, .heAAC, .wma, .ape, .dsd, .unknown:
+                break
+            }
+        }
+        return urlExtension
+    }
+
+    private func destinationPath(for url: URL, kind: LibraryKind,
+                                 hash: ContentHash,
+                                 format: AudioFormat = .unknown) -> String {
+        let folder = Self.folder(for: kind)
+        let base = url.deletingPathExtension().lastPathComponent
+        let extensionName = Self.plannedDestinationExtension(
+            for: url.pathExtension,
+            kind: kind,
+            format: format)
+        let safeBase = base.isEmpty ? "track-\(hash.hex.prefix(8))" : base
+        let initialName = extensionName.isEmpty
+            ? safeBase
+            : "\(safeBase).\(extensionName)"
+
+        var candidate = "\(folder)/\(initialName)"
         var counter = 2
         while stagedTracks.contains(where: {
             $0.path.caseInsensitiveCompare(candidate) == .orderedSame
