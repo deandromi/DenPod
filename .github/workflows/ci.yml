@@ -121,12 +121,13 @@ jobs:
 
       # These are the host suites' tools, not the toolchain's, so this step is
       # unconditional: a cached toolchain still needs them. tests/host/audio
-      # shells out to ffmpeg, flac and lame; tests/host/ui/gen_atlas.py needs
-      # Pillow and fonttools, and the venv is put on GITHUB_PATH below.
+      # shells out to ffmpeg, flac and lame; tools/qemu runs qemu-system-arm;
+      # tests/host/ui/gen_atlas.py and tools/render need Pillow and fonttools,
+      # and the venv is put on GITHUB_PATH below.
       - name: Install host test dependencies
         run: |
           set -euo pipefail
-          brew install ffmpeg flac lame
+          brew install ffmpeg flac lame qemu
           python3 -m venv "$RUNNER_TEMP/pyvenv"
           "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
           echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
