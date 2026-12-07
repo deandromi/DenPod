@@ -13,6 +13,7 @@
 #   make -f mk/tools.mk tools-stack    §13.5: static ARM926EJ-S stack depth check
 #   make -f mk/tools.mk tools-gallery  §5: 26-frame visual gallery & pixel baseline
 #   make -f mk/tools.mk tools-qemu     §14.5: bare-metal ARM926EJ-S QEMU check
+#   make -f mk/tools.mk tools-fuzz     ASan/UBSan mutational fuzzing (11 parsers)
 #   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
@@ -50,13 +51,15 @@ TOOLS_TESTS  := tests/host/tools
 TOOLS_REPRO  := tools/repro
 TOOLS_RENDER ?= tools/render
 TOOLS_QEMU   ?= tools/qemu
+TOOLS_FUZZ   ?= tools/fuzz
+TOOLS_FUZZ_ITERS ?= 500
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += tools-gates
 CHECK_TARGETS += tools-gates tools-repro tools-stack tools-gallery tools-qemu
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-fuzz
 
 tools: tools-gates
 
@@ -88,6 +91,9 @@ tools-qemu: $(DEN_PIN_STAMP)
 	@[ -f build/bootloader/bootloader.elf ] || $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image >/dev/null
 	@[ -f build/firmware/firmware.elf ] || ( $(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null && $(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image >/dev/null )
 	@$(TOOLS_PYTHON) $(TOOLS_QEMU)/den_qemu_run.py
+
+tools-fuzz:
+	@$(TOOLS_PYTHON) $(TOOLS_FUZZ)/run_fuzz.py --iters $(TOOLS_FUZZ_ITERS) --seed 42
 
 # The gates' and the comparison's own tests: that the verdict distinguishes
 # known/new/changed/fixed, that the checks' registry is the one list of checks and
