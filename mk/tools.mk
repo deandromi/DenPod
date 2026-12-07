@@ -10,6 +10,7 @@
 #   make -f mk/tools.mk tools-gates    the gates and the verdict
 #   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
 #   make -f mk/tools.mk tools-repro    §14.11: two builds, two images, compared
+#   make -f mk/tools.mk tools-stack    §13.5: static ARM926EJ-S stack depth check
 #   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
@@ -48,10 +49,10 @@ TOOLS_REPRO  := tools/repro
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += tools-gates
-CHECK_TARGETS += tools-gates tools-repro
+CHECK_TARGETS += tools-gates tools-repro tools-stack
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack
 
 tools: tools-gates
 
@@ -71,6 +72,9 @@ TOOLS_AT ?= auto
 
 tools-gates:
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_gates.py --at $(TOOLS_AT)
+
+tools-stack: $(DEN_PIN_STAMP)
+	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_stack.py
 
 # The gates' and the comparison's own tests: that the verdict distinguishes
 # known/new/changed/fixed, that the checks' registry is the one list of checks and
