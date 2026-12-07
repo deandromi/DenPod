@@ -1,0 +1,161 @@
+{
+  "frames": {
+    "00_root": {
+      "label": "Root",
+      "sha256": "1831d43ecee7aa679b80c50ad3c3347dedf6a99ac956bbdcd4482a85f8020113",
+      "sim_hash": 3234941134,
+      "unique_colors": 55
+    },
+    "01_albums": {
+      "label": "Albums",
+      "sha256": "9ca936255ea68fbd8124f1dd41069595c05205559c39561b900938ed2714cbb2",
+      "sim_hash": 2587512322,
+      "unique_colors": 67
+    },
+    "02_album_info": {
+      "label": "Album Info",
+      "sha256": "e6689a9de4e44845572f5ebaea6ee6df3d16a4bb1f9947383d03e0a1b70849b3",
+      "sim_hash": 3243969703,
+      "unique_colors": 53
+    },
+    "03_artists": {
+      "label": "Artists",
+      "sha256": "2ac2b9f3b7db3c9924e1eafc9fa1f86990a3e28413d03874fea640cc7c5f4b5f",
+      "sim_hash": 2335565497,
+      "unique_colors": 72
+    },
+    "04_artist_detail": {
+      "label": "Artist Detail",
+      "sha256": "8d12d0edffa3ab7ba94cdf40865c9cf5939209aa320c42957f6f0c7ea837de3d",
+      "sim_hash": 3058134169,
+      "unique_colors": 62
+    },
+    "05_playlists": {
+      "label": "Playlists",
+      "sha256": "321e98c8fdf748c59ca1b7f4f3f4123009176fcf01e28debdebff9964bd58c83",
+      "sim_hash": 1202612286,
+      "unique_colors": 20
+    },
+    "06_playlist_detail": {
+      "label": "Playlist Detail",
+      "sha256": "66c9aa24f954b18b17bbb0f424e1958d42ed6852f915b84c3a47dcf07f939b08",
+      "sim_hash": 1173275709,
+      "unique_colors": 33
+    },
+    "07_podcasts": {
+      "label": "Podcasts",
+      "sha256": "66c9aa24f954b18b17bbb0f424e1958d42ed6852f915b84c3a47dcf07f939b08",
+      "sim_hash": 1173275709,
+      "unique_colors": 33
+    },
+    "08_podcast_detail": {
+      "label": "Podcast Detail",
+      "sha256": "cf5ae7c2247f127172bbd23817dc4ef8984728872bc2927ce173bb370cf3aec8",
+      "sim_hash": 3400150533,
+      "unique_colors": 54
+    },
+    "09_audiobooks": {
+      "label": "Audiobooks",
+      "sha256": "db0dce7750dca53030a9b2b7ca958d9a2523cc95fd4ef19cb045d69b4c146be4",
+      "sim_hash": 3355201695,
+      "unique_colors": 38
+    },
+    "10_audiobook_detail": {
+      "label": "Audiobook Detail",
+      "sha256": "3022892430c9d1f2feb0c01c8c7ab96c8cb9f83b53afd170c6a7a92ae466b385",
+      "sim_hash": 3494158917,
+      "unique_colors": 54
+    },
+    "11_recent": {
+      "label": "Recent",
+      "sha256": "6cfc0a37afa6c512da42451282ba5e9b43f09fc9c0d31a0162d6e745cfde3264",
+      "sim_hash": 921371472,
+      "unique_colors": 66
+    },
+    "12_settings": {
+      "label": "Settings",
+      "sha256": "61a69b03466b13b3685ef270d1537f8d078fc5b0ba3d7a8c575fe2bcd4bc12a0",
+      "sim_hash": 4069200741,
+      "unique_colors": 53
+    },
+    "13_equalizer": {
+      "label": "Equalizer",
+      "sha256": "62653ced921815baba7c4855f2f9dd7188fee6a13cb65fc086af76a053d64905",
+      "sim_hash": 2430204816,
+      "unique_colors": 49
+    },
+    "14_now_playing": {
+      "label": "Now Playing",
+      "sha256": "953f245f7eeee9c8c1cdbbeb58c5e53b6f52f372de6a02da531b9dd5ad24c4a3",
+      "sim_hash": 1008977433,
+      "unique_colors": 50
+    },
+    "15_charging": {
+      "label": "Charging",
+      "sha256": "6b40fb9d7cd4c9b339f58132682c1fa5706e9fa687e79c07f55b76fca97ed761",
+      "sim_hash": 660182588,
+      "unique_colors": 51
+    },
+    "16_sync": {
+      "label": "Sync",
+      "sha256": "7a8f6fae3e422982eea4ea18857f5836188520a6ae218b4cdf4179c76fd5ca9d",
+      "sim_hash": 4153483265,
+      "unique_colors": 38
+    },
+    "17_error": {
+      "label": "Error",
+      "sha256": "31e5c058e4b225c4ec65925672b29bfd03de6c734c9d3a81357cbcd7ae32eab0",
+      "sim_hash": 184002901,
+      "unique_colors": 51
+    },
+    "accent_0": {
+      "label": "Accent: Terracotta",
+      "sha256": "788dac170f65492e18fdb09a14d51f5ba6bcc9fcac2659636fa44d956c1ad529",
+      "sim_hash": 568857873,
+      "unique_colors": 52
+    },
+    "accent_1": {
+      "label": "Accent: Blue",
+      "sha256": "1e2d7331754dd16b0d3fea11311acd3013f3d31aff283db49846dda2e84755d5",
+      "sim_hash": 3925113025,
+      "unique_colors": 52
+    },
+    "accent_2": {
+      "label": "Accent: Green",
+      "sha256": "66e2cabd6782a276209f827b4a466f5dd8a1b0dbf17dd8de02ac0db26f0d712e",
+      "sim_hash": 2948483962,
+      "unique_colors": 51
+    },
+    "accent_3": {
+      "label": "Accent: Red",
+      "sha256": "cb170e54703f53a103ce41b365ec13f6a45be8de50833505e234483564d2f309",
+      "sim_hash": 4067520640,
+      "unique_colors": 52
+    },
+    "accent_4": {
+      "label": "Accent: Indigo",
+      "sha256": "73f7421f95ea78630e1766d13ac2a330b1993e2f4e182a061f9c5b842a141f28",
+      "sim_hash": 2699175378,
+      "unique_colors": 52
+    },
+    "state_backlight_off": {
+      "label": "Backlight off",
+      "sha256": "adf61e4172326e4ad5764e8797a5fc1b015eba19730e0d404a6c8391fc931827",
+      "sim_hash": 1087457486,
+      "unique_colors": 1
+    },
+    "state_hold": {
+      "label": "Hold switch engaged",
+      "sha256": "1831d43ecee7aa679b80c50ad3c3347dedf6a99ac956bbdcd4482a85f8020113",
+      "sim_hash": 3234941134,
+      "unique_colors": 55
+    },
+    "state_low_battery": {
+      "label": "Low battery",
+      "sha256": "1831d43ecee7aa679b80c50ad3c3347dedf6a99ac956bbdcd4482a85f8020113",
+      "sim_hash": 3234941134,
+      "unique_colors": 55
+    }
+  },
+  "version": 1
+}

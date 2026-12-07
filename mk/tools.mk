@@ -11,6 +11,7 @@
 #   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
 #   make -f mk/tools.mk tools-repro    §14.11: two builds, two images, compared
 #   make -f mk/tools.mk tools-stack    §13.5: static ARM926EJ-S stack depth check
+#   make -f mk/tools.mk tools-gallery  §5: 26-frame visual gallery & pixel baseline
 #   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
@@ -46,13 +47,14 @@ TOOLS_PYTHON ?= python3
 TOOLS_CHECKS := tools/checks
 TOOLS_TESTS  := tests/host/tools
 TOOLS_REPRO  := tools/repro
+TOOLS_RENDER ?= tools/render
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += tools-gates
-CHECK_TARGETS += tools-gates tools-repro tools-stack
+CHECK_TARGETS += tools-gates tools-repro tools-stack tools-gallery
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery
 
 tools: tools-gates
 
@@ -75,6 +77,10 @@ tools-gates:
 
 tools-stack: $(DEN_PIN_STAMP)
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_stack.py
+
+tools-gallery:
+	@[ -f build/ui/gen/den_ui_atlas.c ] || $(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null
+	@$(TOOLS_PYTHON) $(TOOLS_RENDER)/den_screen_gallery.py --auto-build --check-baseline $(TOOLS_RENDER)/baseline_hashes.json
 
 # The gates' and the comparison's own tests: that the verdict distinguishes
 # known/new/changed/fixed, that the checks' registry is the one list of checks and
