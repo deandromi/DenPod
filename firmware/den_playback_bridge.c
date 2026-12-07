@@ -1011,12 +1011,12 @@ static int pb_resolve_track_source(den_playback_bridge *b, den_model_track track
                                            out_len);
 }
 
-static void pb_advance_to_next(den_playback_bridge *b);
-
 static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
 
-static void pb_on_track_failure(den_playback_bridge *b, uint16_t code,
-                                uint32_t detail, uint64_t ctx)
+/* Log one track failure and return 1 when the queue still has an untried
+ * track to advance to, or 0 when playback should stop and refuse. */
+static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
+                                   uint32_t detail, uint64_t ctx)
 {
     uint16_t count = den_model_queue_count(&b->queue);
 
@@ -1029,85 +1029,18 @@ static void pb_on_track_failure(den_playback_bridge *b, uint16_t code,
     if ((b->library != NULL) && (count > 1u)
         && (b->consecutive_bad_tracks < (uint32_t)count))
     {
-        pb_advance_to_next(b);
-        return;
+        return 1;
     }
     b->refused = 1u;
     den_playback_bridge_stop(b);
     if (b->app != NULL)
         b->app->ui_router.now_playing.playing = 0u;
+    return 0;
 }
 
-static void pb_play_current(den_playback_bridge *b)
-{
-    den_model_track track = DEN_MODEL_TRACK_NONE;
-    struct den_model_library_track_info info;
-    den_library_read_fn read = NULL;
-    void *context = NULL;
-    uint64_t length = 0u;
-    uint8_t has_source;
-
-    if ((b->library == NULL) || (den_model_queue_playing(&b->queue, &track) != 1))
-    {
-        pb_stop_stream(b, 1u);
-        return;
-    }
-    has_source = ((b->track_source != NULL) || (b->library->has_filesystem != 0u))
-                     ? 1u
-                     : 0u;
-    if (den_library_bridge_track_info(b->library, track, &info) != 0)
-    {
-        if (has_source != 0u)
-            pb_on_track_failure(b, 0u, 3u, (uint64_t)track);
-        else
-            pb_stop_stream(b, 1u);
-        return;
-    }
-    if (pb_resolve_track_source(b, track, &read, &context, &length) != 0)
-    {
-        /* A host suite without an audio source keeps queue & screen intact. */
-        if (has_source != 0u)
-            pb_on_track_failure(b, (uint16_t)info.format, 4u, info.content_hash);
-        else
-            pb_stop_stream(b, 1u);
-        return;
-    }
-
-    /* A different track begins: the one leaving keeps its position if it was
-     * spoken audio (§6.8). */
-    if ((b->current != DEN_MODEL_TRACK_NONE) && (b->current != track))
-        pb_resume_save(b);
-
-    b->current = track;
-    b->scrobble_played_ms = 0u;
-    b->scrobble_logged = 0u;
-    if (den_playback_bridge_play(b, info.format, read, context, length)
-        != DEN_OK)
-    {
-        uint16_t count = den_model_queue_count(&b->queue);
-        if ((b->app != NULL) && (b->app->prefs != NULL))
-        {
-            (void)den_prefs_log_failure(b->app->prefs,
-                                        DEN_PREFS_FAIL_SRC_FIRMWARE,
-                                        (uint16_t)info.format, 1u,
-                                        info.content_hash);
-        }
-        b->consecutive_bad_tracks++;
-        if ((count > 1u) && (b->consecutive_bad_tracks < (uint32_t)count))
-        {
-            pb_advance_to_next(b);
-            return;
-        }
-        b->current = DEN_MODEL_TRACK_NONE;
-        pb_stop_stream(b, 1u);
-        return;
-    }
-    pb_load_track_lrc(b);
-    pb_sync_queue_ui(b);
-    pb_resume_restore(b);
-}
-
-static void pb_advance_to_next(den_playback_bridge *b)
+/* Advance the queue (or wrap under Repeat All) without starting playback.
+ * Returns 1 when a next track is staged at row 0, or 0 when playback stopped. */
+static int pb_advance_queue_step(den_playback_bridge *b)
 {
     den_ui_np_repeat rep = DEN_UI_NP_REPEAT_OFF;
     den_model_track prev = b->current;
@@ -1128,8 +1061,7 @@ static void pb_advance_to_next(den_playback_bridge *b)
         if (b->playing_number != 0u)
             ++b->playing_number;
         den_model_playback_start(&b->playback);
-        pb_play_current(b);
-        return;
+        return 1;
     }
     if ((b->library != NULL) && (rep == DEN_UI_NP_REPEAT_ALL)
         && (b->orig_count > 0u)
@@ -1156,13 +1088,115 @@ static void pb_advance_to_next(den_playback_bridge *b)
         }
         b->playing_number = 1u;
         den_model_playback_start(&b->playback);
-        pb_play_current(b);
-        return;
+        return 1;
     }
     pb_stop_stream(b, 1u);
     pb_sync_queue_ui(b);
     if (b->app != NULL)
         b->app->ui_router.now_playing.playing = 0u;
+    return 0;
+}
+
+static void pb_play_current(den_playback_bridge *b)
+{
+    for (;;)
+    {
+        den_model_track track = DEN_MODEL_TRACK_NONE;
+        struct den_model_library_track_info info;
+        den_library_read_fn read = NULL;
+        void *context = NULL;
+        uint64_t length = 0u;
+        uint8_t has_source;
+
+        if ((b->library == NULL)
+            || (den_model_queue_playing(&b->queue, &track) != 1))
+        {
+            pb_stop_stream(b, 1u);
+            return;
+        }
+        has_source = ((b->track_source != NULL)
+                      || (b->library->has_filesystem != 0u))
+                         ? 1u
+                         : 0u;
+        if (den_library_bridge_track_info(b->library, track, &info) != 0)
+        {
+            if (has_source != 0u)
+            {
+                if ((pb_record_track_failure(b, 0u, 3u, (uint64_t)track) != 0)
+                    && (pb_advance_queue_step(b) != 0))
+                {
+                    continue;
+                }
+                return;
+            }
+            pb_stop_stream(b, 1u);
+            return;
+        }
+        if (pb_resolve_track_source(b, track, &read, &context, &length) != 0)
+        {
+            /* A host suite without an audio source keeps queue & screen intact. */
+            if (has_source != 0u)
+            {
+                if ((pb_record_track_failure(b, (uint16_t)info.format, 4u,
+                                             info.content_hash)
+                     != 0)
+                    && (pb_advance_queue_step(b) != 0))
+                {
+                    continue;
+                }
+                return;
+            }
+            pb_stop_stream(b, 1u);
+            return;
+        }
+
+        /* A different track begins: the one leaving keeps its position if it was
+         * spoken audio (§6.8). */
+        if ((b->current != DEN_MODEL_TRACK_NONE) && (b->current != track))
+            pb_resume_save(b);
+
+        b->current = track;
+        b->scrobble_played_ms = 0u;
+        b->scrobble_logged = 0u;
+        if (den_playback_bridge_play(b, info.format, read, context, length)
+            != DEN_OK)
+        {
+            uint16_t count = den_model_queue_count(&b->queue);
+            if ((b->app != NULL) && (b->app->prefs != NULL))
+            {
+                (void)den_prefs_log_failure(b->app->prefs,
+                                            DEN_PREFS_FAIL_SRC_FIRMWARE,
+                                            (uint16_t)info.format, 1u,
+                                            info.content_hash);
+            }
+            b->consecutive_bad_tracks++;
+            if ((count > 1u) && (b->consecutive_bad_tracks < (uint32_t)count)
+                && (pb_advance_queue_step(b) != 0))
+            {
+                continue;
+            }
+            b->current = DEN_MODEL_TRACK_NONE;
+            pb_stop_stream(b, 1u);
+            return;
+        }
+        pb_load_track_lrc(b);
+        pb_sync_queue_ui(b);
+        pb_resume_restore(b);
+        return;
+    }
+}
+
+static void pb_advance_to_next(den_playback_bridge *b)
+{
+    if (pb_advance_queue_step(b) != 0)
+        pb_play_current(b);
+}
+
+static void pb_on_track_failure(den_playback_bridge *b, uint16_t code,
+                                uint32_t detail, uint64_t ctx)
+{
+    if (pb_record_track_failure(b, code, detail, ctx) != 0)
+        pb_advance_to_next(b);
 }
 
 static void pb_on_ring_pop(den_playback_bridge *b)

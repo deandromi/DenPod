@@ -481,6 +481,84 @@ static int case_stopped_stream_restarts_from_ui(void)
     return 0;
 }
 
+static den_model_track s_partial_ok_track = DEN_MODEL_TRACK_NONE;
+
+static int partial_track_source(void *context, den_model_track track,
+                                den_playback_read_fn *out_read, void **out_ctx,
+                                uint64_t *out_len)
+{
+    (void)context;
+    if (track != s_partial_ok_track)
+        return -1;
+    *out_read = wav_read;
+    *out_ctx = &source;
+    *out_len = (uint64_t)source.size;
+    return 0;
+}
+
+static int case_failing_queue_advances_iteratively(void)
+{
+    struct index_fixture fx;
+    den_model_track queue[5];
+    uint32_t i;
+
+    fresh();
+    memset(&lib, 0, sizeof lib);
+    memset(&idx_source, 0, sizeof idx_source);
+    den_ui_router_init(&app.ui_router);
+    den_library_bridge_init(&lib, &app);
+
+    if (index_fixture_build(&fx, 30u, 0u, 0u) != 0)
+        return 1;
+    idx_source.bytes = fx.bytes;
+    idx_source.size = (uint64_t)fx.size;
+    CHECK_EQ(den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
+                                           idx_source.size),
+             DEN_OK);
+
+    {
+        static const uint32_t ids[5] = { 3u, 4u, 5u, 10u, 6u };
+        for (i = 0u; i < 5u; ++i)
+        {
+            queue[i] = den_library_bridge_find_by_hash(
+                &lib, 0x100001000ULL + (uint64_t)ids[i]);
+            CHECK(queue[i] != DEN_MODEL_TRACK_NONE);
+        }
+    }
+
+    den_playback_bridge_bind_library(&bridge, &lib);
+    den_playback_bridge_set_track_source(&bridge, partial_track_source, NULL);
+
+    /* Case 1: start on track 0, append tracks 1..4, then skip failing 1 & 2. */
+    s_partial_ok_track = queue[0];
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, queue[0],
+                                                          0u),
+             1);
+    for (i = 1u; i < 5u; ++i)
+    {
+        CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, queue[i],
+                                                              0u),
+                 1);
+    }
+    s_partial_ok_track = queue[3];
+    den_playback_bridge_next(&bridge);
+    CHECK_EQ(bridge.current, queue[3]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+
+    /* Case 2: fail remaining track 4; bridge stops cleanly and sets refused. */
+    s_partial_ok_track = DEN_MODEL_TRACK_NONE;
+    den_playback_bridge_next(&bridge);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -498,7 +576,9 @@ int main(void)
         { "repeat mapping matches UI router",
           case_repeat_mapping_matches_ui_router },
         { "stopped stream restarts from UI",
-          case_stopped_stream_restarts_from_ui }
+          case_stopped_stream_restarts_from_ui },
+        { "failing queue advances iteratively",
+          case_failing_queue_advances_iteratively }
     };
 
     if (tsm_init() != 0)
