@@ -62,6 +62,7 @@ STORAGE_HEADERS = $(STORAGE_TESTS)/storage_test.h
 STORAGE_BINARIES = $(STORAGE_OUT)/test_block_arith \
                    $(STORAGE_OUT)/test_state_log \
                    $(STORAGE_OUT)/test_powercut_state \
+                   $(STORAGE_OUT)/test_powercut_matrix \
                    $(STORAGE_OUT)/test_ata \
                    $(STORAGE_OUT)/test_index \
                    $(STORAGE_OUT)/test_disk \
@@ -89,10 +90,11 @@ STORAGE_MEASURES = $(STORAGE_OUT)/measure_index
 TEST_TARGETS += storage-test
 CHECK_TARGETS += storage-device-check
 
-.PHONY: storage-test storage-hfs-test storage-images storage-measure \
-        storage-clean storage-device-check storage-checks storage-selftest
+.PHONY: storage-test storage-hfs-test storage-fsck-test storage-images \
+        storage-measure storage-clean storage-device-check storage-checks \
+        storage-selftest
 
-storage-test: $(STORAGE_BINARIES) storage-hfs-test
+storage-test: $(STORAGE_BINARIES) storage-hfs-test storage-fsck-test
 	@set -e; for binary in $(STORAGE_BINARIES); do ./$$binary; done
 
 $(STORAGE_IMAGE_STAMP): $(STORAGE_TESTS)/make-images.sh \
@@ -118,6 +120,16 @@ storage-hfs-test: $(STORAGE_IMAGE_STAMP)
 	$(STORAGE_LOCKED) $(MAKE) -C $(STORAGE_TESTS) \
 	  IMAGES=$(abspath $(STORAGE_IMAGES)) \
 	  CFLAGS="$(STORAGE_CFLAGS) -Wstrict-prototypes" test
+
+# §14.9's fsck half: the composite-disk crash suite, then macOS's fsck_hfs on
+# every music volume it leaves behind, with the SHA-256 of each copy required to
+# equal its source's. It takes the image lock because it reads the fixtures and
+# attaches devices, the same way make-images.sh does.
+storage-fsck-test: $(STORAGE_IMAGE_STAMP) $(STORAGE_OUT)/test_crash_fsck
+	$(STORAGE_LOCKED) $(abspath $(STORAGE_TESTS))/run_fsck_crash.sh \
+	  $(abspath $(STORAGE_IMAGES)) \
+	  $(abspath $(STORAGE_OUT))/fsck-work \
+	  $(abspath $(STORAGE_OUT)/test_crash_fsck)
 
 storage-measure: $(STORAGE_MEASURES)
 	@set -e; for binary in $(STORAGE_MEASURES); do ./$$binary; done
@@ -147,6 +159,24 @@ $(STORAGE_OUT)/test_powercut_state: $(STORAGE_TESTS)/test_powercut_state.c \
                                     $(STATE_DIR)/den_crc32c.c $(STORAGE_HEADERS) \
                                     $(STATE_DIR)/den_state_log.h \
                                     $(STATE_DIR)/den_crc32c.h | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
+
+# The deeper matrix of §14.8: multi-sector payloads, a bank reused by a second
+# compaction, a failed flush, and the boot state's two writes swept over both
+# copies and three backgrounds. It is the one suite that needs the record layer
+# and the boot-state policy beside the log, so it links all four modules.
+$(STORAGE_OUT)/test_powercut_matrix: $(STORAGE_TESTS)/test_powercut_matrix.c \
+                                     $(STATE_DIR)/den_state_log.c \
+                                     $(STATE_DIR)/den_crc32c.c \
+                                     $(STATE_DIR)/den_records.c \
+                                     $(STATE_DIR)/den_bootstate.c \
+                                     $(STORAGE_HEADERS) \
+                                     $(STATE_DIR)/den_state_log.h \
+                                     $(STATE_DIR)/den_crc32c.h \
+                                     $(STATE_DIR)/den_records.h \
+                                     $(STATE_DIR)/den_bootstate.h \
+                                     $(STATE_DIR)/den_boot_types.h \
+                                     $(STATE_DIR)/den_sector_io.h | $(STORAGE_OUT)
 	$(CC) $(STORAGE_CPPFLAGS) $(STORAGE_CFLAGS) $(filter %.c,$^) -o $@
 
 $(STORAGE_OUT)/test_ata: $(STORAGE_TESTS)/test_ata.c \
@@ -351,6 +381,33 @@ storage-selftest: $(STORAGE_ARM_OBJS)
 	  fi; \
 	done
 	@echo "  ok  all $(words $(STORAGE_ARM_OBJS)) objects are free of the divide family"
+
+# §14.8's crash cases on one composite disk: boot records, the state partition
+# and a real HFS+ volume, cut through in the same byte array. It links the
+# record layer, the boot-state policy and the whole HFS+ reader, because the
+# volume is mounted and read between the cuts.
+$(STORAGE_OUT)/test_crash_fsck: $(STORAGE_TESTS)/test_crash_fsck.c \
+                                $(STORAGE_TESTS)/test_support.c \
+                                $(STATE_DIR)/den_state_log.c \
+                                $(STATE_DIR)/den_crc32c.c \
+                                $(STATE_DIR)/den_records.c \
+                                $(STATE_DIR)/den_bootstate.c \
+                                $(STORAGE_HFS)/den_hfs_filesystem.c \
+                                $(STORAGE_HFS)/den_hfs_volume.c \
+                                $(STORAGE_HFS)/den_hfs_btree.c \
+                                $(STORAGE_HFS)/den_hfs_extents.c \
+                                $(STORAGE_HFS)/den_hfs_catalog.c \
+                                $(STORAGE_HFS)/den_hfs_unicode.c \
+                                $(STORAGE_HFS)/den_hfs_unicode_data.c \
+                                $(STORAGE_HEADERS) \
+                                $(STORAGE_TESTS)/test_support.h \
+                                $(STATE_DIR)/den_state_log.h \
+                                $(STATE_DIR)/den_records.h \
+                                $(STATE_DIR)/den_bootstate.h \
+                                $(STATE_DIR)/den_boot_types.h \
+                                $(STATE_DIR)/den_sector_io.h | $(STORAGE_OUT)
+	$(CC) $(STORAGE_CPPFLAGS) -I$(STORAGE_HFS) $(STORAGE_CFLAGS) \
+	  $(filter %.c,$^) -o $@
 
 # The chain, not the parts: ATA's state machine under den_disk, den_disk under
 # the HFS+ reader, and the state log's media under den_disk's write window

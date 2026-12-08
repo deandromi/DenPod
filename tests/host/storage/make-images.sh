@@ -224,13 +224,28 @@ shutil.copyfile(os.path.join(out, 'good.hfs'), os.path.join(out, 'good.pristine'
 PY
 
 # The evidence that the images are ones macOS agrees with (§14.9): macOS's own
-# checker, on a read-only device node, with the output kept.
+# checker, on a read-only device node, with the output kept. A refusal is a
+# failure: this check used to end in `|| true`, so a volume fsck rejected was
+# recorded as evidence that it was fine. -f is needed because a journaled
+# volume is otherwise reported as "no checking performed" rather than checked.
 check_volume() {
     device=$(hdiutil attach -nomount -nobrowse "$1" 2>/dev/null | awk 'NR==1 {print $1}')
     if [ -z "$device" ]; then
-        return 0
+        echo "error: $1 could not be attached" >&2
+        return 1
     fi
-    fsck_hfs -n "$device" > "$2" 2>&1 || true
+    if ! fsck_hfs -n -f "$device" > "$2" 2>&1; then
+        cat "$2" >&2
+        hdiutil detach "$device" >/dev/null 2>&1 || true
+        echo "error: fsck_hfs refused $1 (§14.9)" >&2
+        return 1
+    fi
+    if ! grep -q 'appears to be OK' "$2"; then
+        cat "$2" >&2
+        hdiutil detach "$device" >/dev/null 2>&1 || true
+        echo "error: fsck_hfs did not confirm $1 is OK (§14.9)" >&2
+        return 1
+    fi
     hdiutil detach "$device" >/dev/null 2>&1 || true
 }
 
