@@ -766,52 +766,199 @@ den_err den_library_bridge_add_spoken(den_library_bridge *bridge,
     return DEN_OK;
 }
 
-/* One walk of the path order, producing one spoken source per record. The path
- * order is a precomputed permutation, so this is the index's order and not a
- * second sort; a record that is not under `Podcasts/` or `Audiobooks/` is
- * refused by add_spoken and costs one prefix compare. */
+/* Lexicographical prefix comparison matching `DenPodIndexWriter` `pathSort`
+ * (ASCII case-folded without stripping a leading '/'). Returns 0 while `path`
+ * begins with lowercase `prefix`, < 0 before, > 0 after. */
+static int lb_raw_lower_cmp_prefix(const char *path, const char *prefix)
+{
+    size_t i = 0u;
+
+    while (prefix[i] != '\0')
+    {
+        unsigned char a = (unsigned char)lb_lower(path[i]);
+        unsigned char b = (unsigned char)prefix[i];
+
+        if (a != b)
+            return (a < b) ? -1 : 1;
+        ++i;
+    }
+    return 0;
+}
+
+/* First position in ORDER_PATH where `DEN_INDEX_FLAG_UNSORTED` is set, or
+ * `total` if every track is sorted. Both segments are internally sorted by
+ * pathSort. Returns 0 on success and -1 on a read refusal. */
+static int lb_find_unsorted_start(den_library_bridge *b, uint32_t total,
+                                  uint32_t *out_sorted_end)
+{
+    uint32_t lo = 0u;
+    uint32_t hi = total;
+
+    while (lo < hi)
+    {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        den_model_track track = DEN_MODEL_TRACK_NONE;
+        struct den_model_library_track_info info;
+
+        if (den_model_library_order_track(&b->library,
+                                          DEN_MODEL_LIBRARY_ORDER_PATH, mid,
+                                          &track)
+            != DEN_MODEL_LIBRARY_OK)
+            return -1;
+        if (den_model_library_track(&b->library, track, &info)
+            != DEN_MODEL_LIBRARY_OK)
+            return -1;
+        if ((info.flags & DEN_INDEX_FLAG_UNSORTED) != 0u)
+            hi = mid;
+        else
+            lo = mid + 1u;
+    }
+    *out_sorted_end = lo;
+    return 0;
+}
+
+/* Compare the path at `position` in ORDER_PATH against lowercase `prefix`.
+ * Returns 0 on success with the comparison in `*out_cmp`, or -1 on error. */
+static int lb_path_cmp_prefix_at(den_library_bridge *b, uint32_t position,
+                                 const char *prefix, int *out_cmp)
+{
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+    char path[512];
+
+    if (den_model_library_order_track(&b->library, DEN_MODEL_LIBRARY_ORDER_PATH,
+                                      position, &track)
+        != DEN_MODEL_LIBRARY_OK)
+        return -1;
+    if (den_model_library_path(&b->library, track, path, sizeof path)
+        != DEN_MODEL_LIBRARY_OK)
+        return -1;
+    *out_cmp = lb_raw_lower_cmp_prefix(path, prefix);
+    return 0;
+}
+
+/* Try to register ORDER_PATH[`position`] as a spoken track. When `prefix` is
+ * non-NULL, `*out_prefix_matches` receives 0 when the run has ended; when NULL,
+ * `lb_spoken_kind` filters the path. Returns 0 on read stop, 1 otherwise. */
+static int lb_try_add_spoken_at(den_library_bridge *b, uint32_t position,
+                                const char *prefix, uint8_t *out_prefix_matches)
+{
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+    struct den_model_library_track_info info;
+    den_library_spoken_source source;
+    char path[512];
+    char album[DEN_LIBRARY_SPOKEN_KEY_BYTES];
+
+    if (out_prefix_matches != NULL)
+        *out_prefix_matches = 1u;
+
+    if (den_model_library_order_track(&b->library, DEN_MODEL_LIBRARY_ORDER_PATH,
+                                      position, &track)
+        != DEN_MODEL_LIBRARY_OK)
+        return 0;
+    if (den_model_library_path(&b->library, track, path, sizeof path)
+        != DEN_MODEL_LIBRARY_OK)
+        return 1;
+    if (prefix != NULL)
+    {
+        if (lb_raw_lower_cmp_prefix(path, prefix) != 0)
+        {
+            if (out_prefix_matches != NULL)
+                *out_prefix_matches = 0u;
+            return 0;
+        }
+    }
+    else if (lb_spoken_kind(path) == 0u)
+    {
+        return 1;
+    }
+    if (den_model_library_track(&b->library, track, &info)
+        != DEN_MODEL_LIBRARY_OK)
+        return 1;
+
+    album[0] = '\0';
+    (void)den_model_library_album_name(&b->library, track, album, sizeof album);
+    if (album[0] == '\0')
+        lb_copy(album, sizeof album, "Unknown show");
+
+    source.track = track;
+    source.content_hash = info.content_hash;
+    source.path = path;
+    source.album = album;
+    (void)den_library_bridge_add_spoken(b, &source);
+    return 1;
+}
+
+/* Binary-search [seg_lo, seg_hi) in ORDER_PATH for `prefix`, then walk only
+ * the matching contiguous run and register every spoken track in it. */
+static void lb_scan_spoken_prefix(den_library_bridge *b, uint32_t seg_lo,
+                                  uint32_t seg_hi, const char *prefix)
+{
+    uint32_t lo = seg_lo;
+    uint32_t hi = seg_hi;
+    uint32_t pos;
+
+    while (lo < hi)
+    {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        int cmp = 0;
+
+        if (lb_path_cmp_prefix_at(b, mid, prefix, &cmp) != 0)
+            return;
+        if (cmp < 0)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+
+    for (pos = lo; pos < seg_hi; ++pos)
+    {
+        uint8_t matches = 0u;
+
+        if ((lb_try_add_spoken_at(b, pos, prefix, &matches) == 0)
+            || (matches == 0u))
+            break;
+    }
+}
+
+/* Discover spoken tracks (`Podcasts/` and `Audiobooks/`) without scanning the
+ * full library on large collections: binary-search the sorted and unsorted
+ * halves of ORDER_PATH for each spoken prefix. Small libraries (<= 64) keep a
+ * direct linear walk so tiny synthetic fixtures of any order still work. */
 static void lb_build_spoken(den_library_bridge *b)
 {
     uint32_t total = b->library.counts.tracks;
-    uint32_t position;
 
     b->podcast_count = 0u;
     b->audiobook_count = 0u;
 
-    for (position = 0u; position < total; ++position)
+    if (total <= 64u)
     {
-        den_model_track track = DEN_MODEL_TRACK_NONE;
-        struct den_model_library_track_info info;
-        den_library_spoken_source source;
-        char path[512];
-        char album[DEN_LIBRARY_SPOKEN_KEY_BYTES];
+        uint32_t position;
 
-        if (den_model_library_order_track(&b->library,
-                                          DEN_MODEL_LIBRARY_ORDER_PATH, position,
-                                          &track)
-            != DEN_MODEL_LIBRARY_OK)
-            break;
-        if (den_model_library_path(&b->library, track, path,
-                                   sizeof path)
-            != DEN_MODEL_LIBRARY_OK)
-            continue;
-        if (lb_spoken_kind(path) == 0u)
-            continue;
-        if (den_model_library_track(&b->library, track, &info)
-            != DEN_MODEL_LIBRARY_OK)
-            continue;
+        for (position = 0u; position < total; ++position)
+        {
+            if (lb_try_add_spoken_at(b, position, NULL, NULL) == 0)
+                break;
+        }
+    }
+    else
+    {
+        uint32_t sorted_end = total;
+        static const char *const prefixes[4] = {
+            "/audiobooks/", "/podcasts/", "audiobooks/", "podcasts/"
+        };
+        uint32_t p;
 
-        album[0] = '\0';
-        (void)den_model_library_album_name(&b->library, track, album,
-                                           sizeof album);
-        if (album[0] == '\0')
-            lb_copy(album, sizeof album, "Unknown show");
-
-        source.track = track;
-        source.content_hash = info.content_hash;
-        source.path = path;
-        source.album = album;
-        (void)den_library_bridge_add_spoken(b, &source);
+        if (lb_find_unsorted_start(b, total, &sorted_end) == 0)
+        {
+            for (p = 0u; p < 4u; ++p)
+                lb_scan_spoken_prefix(b, 0u, sorted_end, prefixes[p]);
+            if (sorted_end < total)
+            {
+                for (p = 0u; p < 4u; ++p)
+                    lb_scan_spoken_prefix(b, sorted_end, total, prefixes[p]);
+            }
+        }
     }
 
     lb_count_text(b->podcast_count_text,

@@ -140,9 +140,9 @@ static int case_open_populates_the_lists(void)
         return 1;
 
     CHECK_EQ(bridge.open, 1u);
-    /* §12.13's eight slots: 32 KiB of pages, and the count is the header's. */
+    /* §12.13's sixty-four slots: 256 KiB of pages, and the count is the header's. */
     CHECK_EQ(sizeof bridge.cache_pages, DEN_LIBRARY_CACHE_BYTES);
-    CHECK_EQ(DEN_LIBRARY_CACHE_BYTES, 32768u);
+    CHECK_EQ(DEN_LIBRARY_CACHE_BYTES, 262144u);
     CHECK_EQ(bridge.cache.slots, DEN_LIBRARY_CACHE_SLOTS);
     CHECK_EQ(bridge.library.counts.tracks, 60u);
 
@@ -646,6 +646,73 @@ static int case_five_thousand_tracks_stay_whole(void)
     return 0;
 }
 
+static void patch_fixture_path(uint8_t *file, uint32_t rec, const char *new_path)
+{
+    uint64_t records_off = 4096u;
+    uint64_t text_off = 0u;
+    uint32_t path_off = 0u;
+    uint8_t *r;
+    uint8_t *t;
+    uint32_t i;
+
+    for (i = 0u; i < 8u; ++i)
+        text_off |= (uint64_t)file[32u + i] << (i * 8u);
+    r = file + records_off + (size_t)rec * DEN_INDEX_RECORD_BYTES;
+    path_off = (uint32_t)r[8] | ((uint32_t)r[9] << 8) | ((uint32_t)r[10] << 16)
+               | ((uint32_t)r[11] << 24);
+    t = file + text_off + path_off;
+    (void)snprintf((char *)t, 36u, "%s", new_path);
+}
+
+static void swap_order_path_pair(uint8_t *file, uint32_t records, uint32_t pos_a,
+                                 uint32_t pos_b)
+{
+    uint64_t orders_off = 0u;
+    uint8_t *base;
+    uint32_t i;
+    uint8_t tmp[4];
+
+    for (i = 0u; i < 8u; ++i)
+        orders_off |= (uint64_t)file[40u + i] << (i * 8u);
+    base = file + orders_off + (size_t)DEN_INDEX_ORDER_PATH * records * 4u;
+    memcpy(tmp, base + pos_a * 4u, 4u);
+    memcpy(base + pos_a * 4u, base + pos_b * 4u, 4u);
+    memcpy(base + pos_b * 4u, tmp, 4u);
+}
+
+/* >64 sorted + unsorted spoken discovery via ORDER_PATH binary search, and
+ * bounded page reads (well below an O(N) scan of every record). */
+static int case_large_library_spoken_and_bounded_reads(void)
+{
+    struct index_fixture fixture;
+
+    fresh();
+    CHECK_EQ(sizeof bridge.cache_pages, 64u * DEN_INDEX_PAGE_BYTES);
+    /* 260 records: [0, 240) sorted, [240, 260) unsorted. */
+    if (index_fixture_build(&fixture, 260u, 20u, 0u) != 0)
+        return 1;
+    /* Sorted half: "/Audiobooks/" < "/Music/..." < "/Podcasts/" < "audiobooks/" < "podcasts/". */
+    patch_fixture_path(fixture.bytes, 0u, "/Audiobooks/Book A/01.m4b");
+    patch_fixture_path(fixture.bytes, 229u, "/Podcasts/Show A/ep01.mp3");
+    swap_order_path_pair(fixture.bytes, 260u, 229u, 237u);
+    patch_fixture_path(fixture.bytes, 238u, "audiobooks/Book B/01.m4b");
+    patch_fixture_path(fixture.bytes, 239u, "podcasts/Show B/ep01.mp3");
+    /* Unsorted tail [240, 260): placed at end so unsorted segment stays sorted. */
+    patch_fixture_path(fixture.bytes, 259u, "/Podcasts/Unsorted/ep1.mp3");
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.podcast_count, 3u);
+    CHECK_EQ(bridge.audiobook_count, 2u);
+    /* 260 records use far fewer reads than scanning all tracks via random probes. */
+    CHECK(source.reads < 180u);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -667,7 +734,9 @@ int main(void)
         { "empty details and cover LRU eviction stay safe",
           case_regressions_empty_lru_and_long_book },
         { "5,000 tracks stay whole past a 16-bit count",
-          case_five_thousand_tracks_stay_whole }
+          case_five_thousand_tracks_stay_whole },
+        { "large library discovers spoken prefixes with bounded reads",
+          case_large_library_spoken_and_bounded_reads }
     };
 
     return den_test_run("library_bridge", cases,

@@ -15,8 +15,8 @@
  *   open_index a host suite (or a future in-memory volume): the same reader
  *              over a byte-range callback, with no filesystem at all.
  *
- * The index cache is a static arena here — eight 4 KiB pages, §12.13's slot
- * count, which is 32 KiB exactly — and so are the item tables. There is no
+ * The index cache is a static arena here — sixty-four 4 KiB pages (§12.13's
+ * page cache, 256 KiB in NOLOAD .bss) — and so are the item tables. There is no
  * heap on the device (§12.10); the caps below are the arena's size and are
  * labelled as chosen, not derived, because the index does not carry an upper
  * bound the firmware can read.
@@ -48,8 +48,8 @@
 #include "den_model_track.h"
 #include "den_storage.h"
 
-/* §12.13: eight direct-mapped slots over 4 KiB pages = 32 KiB of cache. */
-#define DEN_LIBRARY_CACHE_SLOTS 8u
+/* §12.13: sixty-four direct-mapped slots over 4 KiB pages = 256 KiB in .bss. */
+#define DEN_LIBRARY_CACHE_SLOTS 64u
 #define DEN_LIBRARY_CACHE_BYTES \
     (DEN_LIBRARY_CACHE_SLOTS * DEN_INDEX_PAGE_BYTES)
 

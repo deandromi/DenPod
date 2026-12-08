@@ -1031,7 +1031,7 @@ static int add_fixture_spoken(den_model_track track, uint64_t hash,
 static int case_centre_on_a_collection_queues_its_run(void)
 {
     struct index_fixture fixture;
-    den_library_bridge library;
+    static den_library_bridge library;
     den_playback_bridge playback;
     den_model_track playing = DEN_MODEL_TRACK_NONE;
     char data[512];
