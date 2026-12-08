@@ -813,6 +813,197 @@ static int case_a_slow_participant_is_named(void)
     return 0;
 }
 
+/* --- the 33 ms deadline under load ---------------------------------------- */
+
+/* The load walk's bound and cadence. 600 passes at 250 us is 150 ms of
+ * simulated time: long enough for several detent bursts, the full A-Z ladder,
+ * the four-screen tour and a decoder that keeps running; short enough that the
+ * suite stays a suite. */
+#define LOAD_STEPS 600u
+#define LOAD_STEP_US 250u
+#define LOAD_DRAIN_MAX 4096u
+
+/* §6.7's promise is 33 ms from a wheel tick to a changed pixel, and §11.13
+ * keeps it true while a decoder is busy. This case drives all three at once:
+ * a real WAV decoding through the bound codec and I2S, the display flushing
+ * bands continuously, and one wheel/button/screen/ladder change per pass. The
+ * latency is simulated time from the injection to the moment den_fb has no
+ * dirty row and no band in flight, and the worst one must fit §6.7's budget. */
+static int case_input_queue_holds_33ms_under_load(void)
+{
+    static const den_ui_screen tour[4] = {
+        DEN_UI_SCREEN_ALBUMS, DEN_UI_SCREEN_ARTISTS,
+        DEN_UI_SCREEN_NOW_PLAYING, DEN_UI_SCREEN_SETTINGS
+    };
+    uint32_t step;
+    uint32_t worst_us = 0u;
+
+    CHECK_EQ(boot_the_app(), 0);
+    populate_library();
+    wav_build();
+
+    /* The output composed exactly as the audio case composes it. */
+    codec.pmu = &pmu;
+    codec.sample_rate_hz = 44100u;
+    codec.initialised = 1u;
+    codec.muted = 1u;
+    CHECK_EQ(den_i2s_init(&i2s, 44100u), DEN_OK);
+    den_playback_bridge_init(&bridge, &app);
+    den_playback_bridge_bind_audio(&bridge, &codec, &i2s);
+    app.playback = &bridge;
+    den_ui_router_set_volume(&app.ui_router, 160u, 0u);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ALBUMS), DEN_OK);
+    CHECK(flush_to_idle());
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, pcm_read,
+                                      &wav_source, (uint64_t)wav_source.size),
+             DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+
+    for (step = 0u; step < LOAD_STEPS; ++step)
+    {
+        uint32_t injected_at = den_fake_time_read();
+        uint32_t passes = 0u;
+        uint32_t elapsed;
+
+        /* The decoder never idles: the short PCM stream is restarted when it
+         * ends, so every pass has live audio work beside the display's. */
+        if (bridge.running == 0u)
+        {
+            CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                              pcm_read, &wav_source,
+                                              (uint64_t)wav_source.size),
+                     DEN_OK);
+            app.ui_router.now_playing.playing = 1u;
+        }
+
+        /* One quadrature transition per pass: a detent is four passes, a
+         * four-detent burst is sixteen, and the burst reverses after that. */
+        den_fake_wheel_quarter(((step / 16u) % 2u == 0u) ? 1 : -1);
+
+        /* A contact held for forty passes: ten milliseconds at this cadence,
+         * past den_wheel's 8 ms debounce. Centre and Menu alternate, so the
+         * walk both drills in and pops out. */
+        switch (step % 160u)
+        {
+        case 0u:
+            den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 1);
+            break;
+        case 40u:
+            den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 0);
+            break;
+        case 80u:
+            den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 1);
+            break;
+        case 120u:
+            den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 0);
+            break;
+        default:
+            break;
+        }
+
+        /* §6.5's ladder, swept across all 26 anchors: the whole list redraws
+         * with the margin letter, which is a picture change of its own. */
+        if ((step % 24u) == 0u)
+        {
+            uint8_t letter = (uint8_t)('A' + (uint8_t)((step / 24u) % 26u));
+
+            den_ui_router_set_ladder(&app.ui_router, letter);
+            CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router),
+                     DEN_OK);
+        }
+
+        /* The screen tour, so the load crosses Albums, Artists, Now Playing
+         * (whose Centre presses cycle §4.4's sub-views) and Settings. Popping
+         * to the root first keeps the router's four-place stack from filling:
+         * a push every 96 passes would otherwise outrun the Menu presses. */
+        if ((step % 96u) == 0u)
+        {
+            while (app.ui_router.depth > 1u)
+            {
+                (void)den_ui_router_handle_event(&app.ui_router,
+                                                 DEN_UI_INPUT_MENU);
+            }
+            CHECK_EQ(den_app_show_screen(&app, tour[(step / 96u) % 4u]),
+                     DEN_OK);
+        }
+
+        den_fake_time_advance(LOAD_STEP_US);
+        CHECK_EQ(den_app_poll(&app), DEN_OK);
+
+        /* Drain the display: every band the change made, timed. */
+        while (((den_fb_dirty_rows(&app.bringup.fb) != 0u)
+                || (app.bringup.fb.flushing != 0u))
+               && (passes < LOAD_DRAIN_MAX))
+        {
+            den_fake_time_advance(LOAD_STEP_US);
+            CHECK_EQ(den_app_poll(&app), DEN_OK);
+            ++passes;
+        }
+        CHECK(passes < LOAD_DRAIN_MAX);
+
+        elapsed = den_fake_time_read() - injected_at;
+        if (elapsed > worst_us)
+            worst_us = elapsed;
+    }
+
+    /* §6.7: the wheel's answer reached the glass inside 33 ms, every time,
+     * while the decoder and the panel were both busy. */
+    CHECK(worst_us <= 33000u);
+    CHECK_EQ(den_watchdog_pass_slips(&app.watchdog), 0u);
+    CHECK_EQ(den_watchdog_slice_slips(&app.watchdog), 0u);
+    CHECK_EQ(app.display_faults, 0u);
+    CHECK_EQ(bridge.refused, 0u);
+    return 0;
+}
+
+/* The negative half of §12.11: a pass whose participants together spend more
+ * than §6.7's 33 ms is *reported* as a pass slip, not silently averaged away.
+ * Two planted participants spend 20 ms each and declare 25, so neither is a
+ * slice slip on its own; the pass is 40 ms and is the report. */
+static void slow_half_a(den_sched_participant *self, den_time_t deadline)
+{
+    (void)self;
+    (void)deadline;
+    den_fake_time_advance(20000u);
+}
+
+static void slow_half_b(den_sched_participant *self, den_time_t deadline)
+{
+    (void)self;
+    (void)deadline;
+    den_fake_time_advance(20000u);
+}
+
+static int case_pass_overrun_past_33ms_is_reported(void)
+{
+    den_sched_participant a;
+    den_sched_participant b;
+    const den_watchdog_report *slip;
+
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK_EQ(den_watchdog_pass_slips(&app.watchdog), 0u);
+
+    a.name = "slow_half_a";
+    a.slice_us = 25000u;
+    a.step = slow_half_a;
+    b.name = "slow_half_b";
+    b.slice_us = 25000u;
+    b.step = slow_half_b;
+    CHECK_EQ(den_sched_add(&app.sched, &a), DEN_OK);
+    CHECK_EQ(den_sched_add(&app.sched, &b), DEN_OK);
+
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+
+    CHECK(den_watchdog_pass_slips(&app.watchdog) >= 1u);
+    CHECK_EQ(den_watchdog_slice_slips(&app.watchdog), 0u);
+    slip = den_watchdog_slip(&app.watchdog, 0u);
+    CHECK(slip != NULL);
+    CHECK_EQ(slip->kind, (uint8_t)DEN_WATCHDOG_PASS);
+    CHECK(slip->actual_us > 33000u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "all eighteen screens draw and come back",
       case_all_eighteen_screens },
@@ -821,7 +1012,11 @@ static const struct den_test_case cases[] = {
     { "the audio path runs under the screens",
       case_audio_plays_under_the_screens },
     { "a participant that overruns is named",
-      case_a_slow_participant_is_named }
+      case_a_slow_participant_is_named },
+    { "input to pixel holds 33 ms under load",
+      case_input_queue_holds_33ms_under_load },
+    { "a pass over 33 ms is reported",
+      case_pass_overrun_past_33ms_is_reported }
 };
 
 int main(void)

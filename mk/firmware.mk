@@ -244,7 +244,7 @@ CHECK_TARGETS += firmware-checks
 TEST_TARGETS  += firmware-test
 
 .PHONY: firmware-all firmware firmware-test firmware-checks firmware-selftest \
-        firmware-image firmware-sim firmware-size firmware-clean
+        firmware-image firmware-sim firmware-size firmware-measure firmware-clean
 
 firmware-all: firmware-checks firmware-test firmware-image
 
@@ -273,6 +273,16 @@ firmware-test: $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN) $(FW_SIM_TEST_BIN)
 	@set -e; for binary in $(FW_TESTS_BIN) $(FW_CLOCK_TEST_BIN) $(FW_SIM_TEST_BIN); do ./$$binary; done
 
 firmware-sim: $(FW_SIM_DYLIB)
+
+# --- the scale measurement -------------------------------------------------
+# §3.9 question 1: what 200,000 tracks cost. It is slow on purpose (a 200,000-
+# record fixture is built and opened), so it is its own target and never part
+# of firmware-test, which keeps the 5,000-track guard in test_library_bridge.c
+# instead. The generic $(FW_BUILD)/% rule builds it from the suite's sources.
+FW_MEASURE_BIN := $(FW_BUILD)/measure_library_scale
+
+firmware-measure: $(FW_MEASURE_BIN)
+	./$(FW_MEASURE_BIN)
 
 $(FW_SIM_DYLIB): $(FW_SIM_SRC) $(FW_SIM_HEAD) $(FW_SUITE_SRC) $(FW_HEADS) \
                  $(FW_SUITE_HEADS) | $(FW_ATLAS_GUARD)

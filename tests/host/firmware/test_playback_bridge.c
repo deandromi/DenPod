@@ -39,6 +39,7 @@ static den_app app;
 static den_playback_bridge bridge;
 static den_library_bridge lib;
 static struct wav_source source;
+static struct wav_source corrupt[3];
 static struct index_source idx_source;
 static den_prefs prefs;
 static int s_toggle_source_fail;
@@ -559,6 +560,259 @@ static int case_failing_queue_advances_iteratively(void)
     return 0;
 }
 
+/* --- the failing-run budget ----------------------------------------------
+ *
+ * One run of tracks, some of which refuse. The last case is the regression the
+ * budget exists for: `consecutive_bad_tracks` was compared against the queue's
+ * shrinking count, so N bad tracks stopped playback after about N/2 tries.
+ */
+
+/* One track and the source it resolves to. A track absent from the table is a
+ * track whose source refuses, which is the first failure the bridge sees. */
+static den_model_track s_map_tracks[8];
+static struct wav_source *s_map_sources[8];
+static uint32_t s_map_count;
+static uint32_t s_attempts;
+
+static int mapped_track_source(void *context, den_model_track track,
+                               den_playback_read_fn *out_read, void **out_ctx,
+                               uint64_t *out_len)
+{
+    uint32_t i;
+
+    (void)context;
+    s_attempts++;
+    for (i = 0u; i < s_map_count; ++i)
+    {
+        if (s_map_tracks[i] == track)
+        {
+            *out_read = wav_read;
+            *out_ctx = s_map_sources[i];
+            *out_len = (uint64_t)s_map_sources[i]->size;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void map_source(den_model_track track, struct wav_source *src)
+{
+    if (s_map_count < (uint32_t)(sizeof s_map_tracks / sizeof s_map_tracks[0]))
+    {
+        s_map_tracks[s_map_count] = track;
+        s_map_sources[s_map_count] = src;
+        s_map_count++;
+    }
+}
+
+static int open_run_index(struct index_fixture *fx, uint32_t records)
+{
+    fresh();
+    memset(&lib, 0, sizeof lib);
+    memset(&idx_source, 0, sizeof idx_source);
+    den_ui_router_init(&app.ui_router);
+    den_library_bridge_init(&lib, &app);
+    s_map_count = 0u;
+    s_attempts = 0u;
+
+    if (index_fixture_build(fx, records, 0u, 0u) != 0)
+        return 1;
+    idx_source.bytes = fx->bytes;
+    idx_source.size = (uint64_t)fx->size;
+    CHECK_EQ(den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
+                                           idx_source.size),
+             DEN_OK);
+    den_playback_bridge_bind_library(&bridge, &lib);
+    den_playback_bridge_set_track_source(&bridge, mapped_track_source, NULL);
+    return 0;
+}
+
+/* Put `run` in the queue with `at` playing, through the model's own set and
+ * play_from, then let the program's service start it. Reaching into the bridge
+ * is deliberate: the suite is driving a queue position a screen would have
+ * produced, and the public entry points all start at row 0. */
+static int start_run(const den_model_track *run, uint32_t count, uint32_t at)
+{
+    uint32_t i;
+
+    bridge.orig_count = (uint16_t)count;
+    for (i = 0u; i < count; ++i)
+        bridge.orig_slots[i] = run[i];
+    bridge.history_count = 0u;
+    bridge.consecutive_bad_tracks = 0u;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, run, (uint16_t)count), 1);
+    CHECK_EQ(den_model_queue_play_from(&bridge.queue, (uint16_t)at), 1);
+    bridge.current = run[at];
+    bridge.playing_number = at + 1u;
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    return 0;
+}
+
+static int fill_run(den_model_track *run, uint32_t count, uint32_t first)
+{
+    uint32_t i;
+
+    for (i = 0u; i < count; ++i)
+    {
+        run[i] = den_library_bridge_find_by_hash(
+            &lib, 0x100001000ULL + (uint64_t)(first + i));
+        CHECK(run[i] != DEN_MODEL_TRACK_NONE);
+    }
+    return 0;
+}
+
+static int case_repeat_off_skips_every_bad_track(void)
+{
+    struct index_fixture fx;
+    den_model_track run[4];
+
+    if (open_run_index(&fx, 4u) != 0)
+        return 1;
+    if (fill_run(run, 4u, 0u) != 0)
+        return 1;
+    map_source(run[3], &source); /* record 3 is the WAV */
+
+    CHECK_EQ(start_run(run, 4u, 0u), 0);
+    /* All four were tried: three refusals and the one that played. */
+    CHECK_EQ(s_attempts, 4u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.current, run[3]);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+static int case_repeat_off_all_bad_stops_cleanly(void)
+{
+    struct index_fixture fx;
+    den_model_track run[4];
+
+    if (open_run_index(&fx, 4u) != 0)
+        return 1;
+    if (fill_run(run, 4u, 0u) != 0)
+        return 1;
+    /* Nothing maps: every track's source refuses. */
+
+    CHECK_EQ(start_run(run, 4u, 0u), 0);
+    CHECK_EQ(s_attempts, 4u); /* the whole run, not half of it */
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+static int case_repeat_all_all_bad_stops_cleanly(void)
+{
+    struct index_fixture fx;
+    den_model_track run[4];
+
+    if (open_run_index(&fx, 4u) != 0)
+        return 1;
+    if (fill_run(run, 4u, 0u) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    CHECK_EQ(start_run(run, 4u, 0u), 0);
+    /* One full turn of the run: the wrap does not make a bad run immortal. */
+    CHECK_EQ(s_attempts, 4u);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+static int case_repeat_all_wraps_to_a_good_track(void)
+{
+    struct index_fixture fx;
+    den_model_track run[4];
+
+    if (open_run_index(&fx, 10u) != 0)
+        return 1;
+    /* Records 3..6: 3 is WAV (good), 4..6 refuse. Start on record 5. */
+    if (fill_run(run, 4u, 3u) != 0)
+        return 1;
+    map_source(run[0], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    CHECK_EQ(start_run(run, 4u, 2u), 0);
+    /* bad2, bad3, then the wrap plays good0. */
+    CHECK_EQ(s_attempts, 3u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.current, run[0]);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* A WAV whose data chunk is not a whole number of frames: the decoder refuses
+ * it while feeding, after the RIFF and fmt walk. The three refusals come from
+ * three different tracks and the fourth WAV is whole, so the queue has to be
+ * walked to its end rather than stop at the second refusal. */
+static void corrupt_wav_build(struct wav_source *s)
+{
+    memset(s, 0, sizeof *s);
+    memcpy(s->bytes, "RIFF", 4u);
+    put32(&s->bytes[4], 36u + TEST_DATA_BYTES);
+    memcpy(&s->bytes[8], "WAVE", 4u);
+    memcpy(&s->bytes[12], "fmt ", 4u);
+    put32(&s->bytes[16], 16u);
+    put16(&s->bytes[20], 1u);
+    put16(&s->bytes[22], 2u);
+    put32(&s->bytes[24], 44100u);
+    put32(&s->bytes[28], 176400u);
+    put16(&s->bytes[32], 4u);
+    put16(&s->bytes[34], 16u);
+    memcpy(&s->bytes[36], "data", 4u);
+    put32(&s->bytes[40], TEST_DATA_BYTES - 1u); /* half a sample short */
+    s->size = 44u + TEST_DATA_BYTES;
+}
+
+static int case_mid_decode_refusals_skip_the_queue(void)
+{
+    struct index_fixture fx;
+    den_model_track run[4];
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    /* Records 3, 10, 17 and 24 all carry the WAV format byte (i % 7 == 3). */
+    for (i = 0u; i < 4u; ++i)
+    {
+        run[i] = den_library_bridge_find_by_hash(
+            &lib, 0x100001000ULL + (uint64_t)(3u + i * 7u));
+        CHECK(run[i] != DEN_MODEL_TRACK_NONE);
+    }
+    corrupt_wav_build(&corrupt[0]);
+    corrupt_wav_build(&corrupt[1]);
+    corrupt_wav_build(&corrupt[2]);
+    map_source(run[0], &corrupt[0]);
+    map_source(run[1], &corrupt[1]);
+    map_source(run[2], &corrupt[2]);
+    map_source(run[3], &source);
+
+    CHECK_EQ(start_run(run, 4u, 0u), 0);
+    for (i = 0u; (i < 400u) && (bridge.current != run[3]); ++i)
+        den_playback_bridge_service(&bridge);
+
+    CHECK_EQ(bridge.current, run[3]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(s_attempts, 4u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -578,7 +832,17 @@ int main(void)
         { "stopped stream restarts from UI",
           case_stopped_stream_restarts_from_ui },
         { "failing queue advances iteratively",
-          case_failing_queue_advances_iteratively }
+          case_failing_queue_advances_iteratively },
+        { "Repeat Off tries every bad track before the good one",
+          case_repeat_off_skips_every_bad_track },
+        { "Repeat Off tries a whole all-bad run and stops",
+          case_repeat_off_all_bad_stops_cleanly },
+        { "Repeat All tries a whole all-bad run once",
+          case_repeat_all_all_bad_stops_cleanly },
+        { "Repeat All wraps past bad tracks to the first good one",
+          case_repeat_all_wraps_to_a_good_track },
+        { "a mid-decode refusal skips the stream, not the queue",
+          case_mid_decode_refusals_skip_the_queue }
     };
 
     if (tsm_init() != 0)

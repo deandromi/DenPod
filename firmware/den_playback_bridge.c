@@ -1014,11 +1014,22 @@ static int pb_resolve_track_source(den_playback_bridge *b, den_model_track track
 static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
 
 /* Log one track failure and return 1 when the queue still has an untried
- * track to advance to, or 0 when playback should stop and refuse. */
+ * track to advance to, or 0 when playback should stop and refuse.
+ *
+ * The budget is the run's length, not the rows left: every advance shrinks
+ * `count`, so comparing the failures against it stopped a run of N bad tracks
+ * after about N/2 of them. Under Repeat All the run wraps and `orig_count` is
+ * its length; under Off and One nothing wraps, but the whole arena is still
+ * the honest ceiling and the `count > 1u` test is what refuses to advance
+ * past the last row. When nothing is left, the failure is refused and the
+ * bridge stops with the UI's play bit cleared. */
 static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
                                    uint32_t detail, uint64_t ctx)
 {
     uint16_t count = den_model_queue_count(&b->queue);
+    den_ui_np_repeat rep =
+        (b->app != NULL) ? den_ui_router_repeat(&b->app->ui_router)
+                         : DEN_UI_NP_REPEAT_OFF;
 
     if ((b->app != NULL) && (b->app->prefs != NULL))
     {
@@ -1026,8 +1037,21 @@ static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
                                     code, detail, ctx);
     }
     b->consecutive_bad_tracks++;
-    if ((b->library != NULL) && (count > 1u)
-        && (b->consecutive_bad_tracks < (uint32_t)count))
+    if (rep == DEN_UI_NP_REPEAT_ALL)
+    {
+        uint32_t limit = (b->orig_count > count) ? (uint32_t)b->orig_count
+                                                 : (uint32_t)count;
+
+        if (limit > DEN_PLAYBACK_QUEUE_ROWS)
+            limit = DEN_PLAYBACK_QUEUE_ROWS;
+        if ((b->library != NULL) && ((count > 1u) || (b->orig_count > 1u))
+            && (b->consecutive_bad_tracks < limit))
+        {
+            return 1;
+        }
+    }
+    else if ((b->library != NULL) && (count > 1u)
+             && (b->consecutive_bad_tracks < DEN_PLAYBACK_QUEUE_ROWS))
     {
         return 1;
     }
@@ -1035,6 +1059,7 @@ static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
     den_playback_bridge_stop(b);
     if (b->app != NULL)
         b->app->ui_router.now_playing.playing = 0u;
+    b->consecutive_bad_tracks = 0u;
     return 0;
 }
 
@@ -1161,22 +1186,14 @@ static void pb_play_current(den_playback_bridge *b)
         if (den_playback_bridge_play(b, info.format, read, context, length)
             != DEN_OK)
         {
-            uint16_t count = den_model_queue_count(&b->queue);
-            if ((b->app != NULL) && (b->app->prefs != NULL))
-            {
-                (void)den_prefs_log_failure(b->app->prefs,
-                                            DEN_PREFS_FAIL_SRC_FIRMWARE,
-                                            (uint16_t)info.format, 1u,
-                                            info.content_hash);
-            }
-            b->consecutive_bad_tracks++;
-            if ((count > 1u) && (b->consecutive_bad_tracks < (uint32_t)count)
+            if ((pb_record_track_failure(b, (uint16_t)info.format, 1u,
+                                         info.content_hash)
+                 != 0)
                 && (pb_advance_queue_step(b) != 0))
             {
                 continue;
             }
             b->current = DEN_MODEL_TRACK_NONE;
-            pb_stop_stream(b, 1u);
             return;
         }
         pb_load_track_lrc(b);
@@ -1585,8 +1602,14 @@ static void pb_step(den_playback_bridge *b)
     if (consumed > 0u)
         b->window_pos += consumed;
 
-    if (status == DEN_DEC_REFUSED)
+    if ((status < 0) && (status != DEN_DEC_STAGED))
     {
+        /* Every negative status but STAGED is a statement about the stream:
+         * den_decode.h's named refusals sit below the shared base and each
+         * decoder returns its own, so comparing only against
+         * DEN_DEC_REFUSED would let a named refusal (-2..-9) fall through
+         * and spin on a window that never advances. STAGED is the caller's
+         * bug and is never reached here, because this pulls before feeding. */
         pb_on_track_failure(b, (uint16_t)b->format, 2u, b->current_hash);
         return;
     }
@@ -1776,6 +1799,7 @@ void den_playback_bridge_stop(den_playback_bridge *bridge)
     if (bridge == NULL)
         return;
     pb_stop_stream(bridge, 1u);
+    bridge->consecutive_bad_tracks = 0u;
     if (bridge->app != NULL)
         bridge->app->ui_router.now_playing.playing = 0u;
 }
@@ -1980,6 +2004,9 @@ void den_playback_bridge_next(den_playback_bridge *bridge)
 {
     if ((bridge == NULL) || (den_model_queue_count(&bridge->queue) == 0u))
         return;
+    /* A person's Next ends the failing run: the count belongs to one attempt
+     * at one queue, not to the bridge's life. */
+    bridge->consecutive_bad_tracks = 0u;
     pb_advance_to_next(bridge);
     den_playback_bridge_save_queue(bridge);
 }
@@ -1990,6 +2017,7 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
         return;
     if (bridge->current == DEN_MODEL_TRACK_NONE)
         return;
+    bridge->consecutive_bad_tracks = 0u;
     if (den_model_playback_elapsed(&bridge->playback) >= 3000u)
     {
         if (bridge->started != 0u)
@@ -2316,6 +2344,7 @@ int den_playback_bridge_queue_play_from(den_playback_bridge *bridge)
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
+    bridge->consecutive_bad_tracks = 0u;
     model_row =
         (uint16_t)(bridge->app->ui_router.now_playing.queue_selected + 1u);
     if (bridge->current != DEN_MODEL_TRACK_NONE)

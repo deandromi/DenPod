@@ -613,6 +613,39 @@ static int case_regressions_empty_lru_and_long_book(void)
     return 0;
 }
 
+/* Scale guard, fast: 5,000 tracks is past every uint16_t that used to be a
+ * count on this path, and small enough that firmware-test stays quick. The
+ * 200,000-track measurement is `firmware-measure` (measure_library_scale.c). */
+static int case_five_thousand_tracks_stay_whole(void)
+{
+    struct index_fixture fixture;
+    den_model_track last;
+
+    fresh();
+    if (index_fixture_build(&fixture, 5000u, 0u, 0u) != 0)
+        return 1;
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(den_library_bridge_track_count(&bridge), 5000u);
+    CHECK_EQ(bridge.library.counts.tracks, 5000u);
+    CHECK_EQ(bridge.library.counts.albums, 500u);
+    CHECK_EQ(bridge.library.counts.artists, 26u);
+    /* The arena caps the rows a screen draws; the header keeps the truth. */
+    CHECK_EQ(bridge.album_count, DEN_LIBRARY_ALBUMS_MAX);
+    CHECK_EQ(bridge.artist_count, 26u);
+    CHECK_STR(bridge.album_count_text, "500");
+    CHECK_STR(bridge.artist_count_text, "26");
+    /* The last record is reachable by its identity: a count that wrapped at
+     * 16 bits would never find it. */
+    last = den_library_bridge_find_by_hash(&bridge, 0x100001000ULL + 4999u);
+    CHECK(last != DEN_MODEL_TRACK_NONE);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -632,7 +665,9 @@ int main(void)
         { "covers are named by the content hash",
           case_covers_are_named_by_the_hash },
         { "empty details and cover LRU eviction stay safe",
-          case_regressions_empty_lru_and_long_book }
+          case_regressions_empty_lru_and_long_book },
+        { "5,000 tracks stay whole past a 16-bit count",
+          case_five_thousand_tracks_stay_whole }
     };
 
     return den_test_run("library_bridge", cases,
