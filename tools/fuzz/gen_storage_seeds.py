@@ -5,7 +5,7 @@
 Writes one directory per fuzz target under <out_dir> (default
 build/tools/fuzz/seeds):
 
-    hfs/  index/  state_log/  msc/
+    hfs/  hfs_btree/  index/  state_log/  msc/
 
 Nothing here shells out: every seed is assembled from bytes, so the same
 <out_dir> always receives the same files and the generator works on any host
@@ -18,6 +18,11 @@ instead of in a field the reader refuses at the first check:
              an empty extents-overflow B-tree, and a catalog B-tree with the
              root folder, a Music/Album/track.flac chain and their thread
              records.
+  hfs_btree  the B-tree harness's two forks (catalog, extents overflow) as
+             four 4096-byte nodes each: a valid header/index/leaf tree, a leaf
+             chain that points back at itself, an offset table that describes
+             nothing, a fork that continues in overflow extents, and
+             case-folded/decomposed Unicode catalog keys.
   index      a DNIX v1 index file: two records, their text, four orders,
              27 anchors and no seek tables.
   state_log  a DNB1 bank header, one CRC-valid DNS1 frame and the clean end;
@@ -135,8 +140,11 @@ def hfs_volume_header():
     return bytes(header)
 
 
-def hfs_btree_node(kind, height, records):
-    node = bytearray(HFS_NODE)
+def hfs_btree_node(kind, height, records, node_size=HFS_NODE, next_node=0,
+                   prev_node=0):
+    node = bytearray(node_size)
+    put32(node, 0, next_node)
+    put32(node, 4, prev_node)
     node[8] = kind & 0xFF
     node[9] = height
     put16(node, 10, len(records))
@@ -148,20 +156,20 @@ def hfs_btree_node(kind, height, records):
         at += len(record)
     offsets.append(at)
     for i, offset in enumerate(offsets):
-        put16(node, HFS_NODE - 2 * (i + 1), offset)
+        put16(node, node_size - 2 * (i + 1), offset)
     return bytes(node)
 
 
 def hfs_header_record(depth, root, leaf_records, first_leaf, last_leaf,
-                      total_nodes):
+                      total_nodes, node_size=HFS_NODE, max_key=516):
     header = bytearray(106)
     put16(header, 0, depth)
     put32(header, 2, root)
     put32(header, 6, leaf_records)
     put32(header, 10, first_leaf)
     put32(header, 14, last_leaf)
-    put16(header, 18, HFS_NODE)
-    put16(header, 20, 516)              # HFS+ catalog key maximum
+    put16(header, 18, node_size)
+    put16(header, 20, max_key)          # HFS+ catalog key maximum
     put32(header, 22, total_nodes)
     put32(header, 26, 0)
     return bytes(header)
@@ -240,6 +248,227 @@ def hfs_seed():
     image[6 * HFS_BLOCK:7 * HFS_BLOCK] = extents_header
     image[10 * HFS_BLOCK:10 * HFS_BLOCK + 100] = bytes(range(100))
     return bytes(image)
+
+
+# --- the B-tree harness's own seeds ---------------------------------------
+#
+# fuzz_hfs_btree.c lays the input out as two forks: the first half is the
+# catalog tree, the second half the extents-overflow tree, each four 4096-byte
+# nodes with data[0] = 3 selecting that node size. These seeds fill both
+# regions with a header, an index and leaves -- and, deliberately, with the
+# states the harness's loop caps exist for: a leaf chain that points back at
+# itself, an offset table that does not describe its node, and a fork whose
+# extents continue in the overflow records. The header fields are rebuilt by
+# the harness, so only the node bodies matter here.
+
+BTREE_NODE = 4096
+BTREE_NODES = 4
+BTREE_REGION = BTREE_NODE * BTREE_NODES
+
+
+def btree_header(root, leaf_records, first_leaf, last_leaf, depth=1):
+    return hfs_btree_node(
+        1, 0,
+        [hfs_header_record(depth, root, leaf_records, first_leaf, last_leaf,
+                           BTREE_NODES, node_size=BTREE_NODE, max_key=1302)],
+        node_size=BTREE_NODE)
+
+
+def btree_region(nodes):
+    region = bytearray(BTREE_REGION)
+    for i, node in enumerate(nodes):
+        if node is not None:
+            region[i * BTREE_NODE:(i + 1) * BTREE_NODE] = node
+    return bytes(region)
+
+
+def btree_seed(catalog, extents):
+    image = bytearray(2 * BTREE_REGION)
+    image[0] = 3                       # data[0]: node size selector -> 4096
+    image[:BTREE_REGION] = catalog
+    image[BTREE_REGION:] = extents
+    return bytes(image)
+
+
+def btree_leaf(records, next_node=0, prev_node=0):
+    return hfs_btree_node(0xFF, 1, records, node_size=BTREE_NODE,
+                         next_node=next_node, prev_node=prev_node)
+
+
+def btree_catalog_index(child, parent=1, name=""):
+    units = name.encode("utf-16-be")
+    key = be32(parent) + be16(len(units) // 2) + units
+    return hfs_btree_node(0, 1, [be16(len(key)) + key + be32(child)],
+                         node_size=BTREE_NODE)
+
+
+def hfs_extents_record(fork_type, file_id, start_block, extents):
+    key = bytes([fork_type & 0xFF, 0]) + be32(file_id) + be32(start_block)
+    payload = b"".join(be32(start) + be32(count) for start, count in extents)
+    return be16(len(key)) + key + payload
+
+
+def btree_extents_index(child, fork_type=0, file_id=1, start=0):
+    key = bytes([fork_type & 0xFF, 0]) + be32(file_id) + be32(start)
+    return hfs_btree_node(0, 1, [be16(len(key)) + key + be32(child)],
+                         node_size=BTREE_NODE)
+
+
+def hfs_file_payload_extents(cnid, size, blocks, extents):
+    out = bytearray(248)
+    put16(out, 0, HFS_FILE)
+    put32(out, 8, cnid)
+    put32(out, 12, 0x11111111)
+    put32(out, 16, 0x22222222)
+    put16(out, 42, 0o100644)
+    out[88:168] = hfs_fork(size, blocks, extents)
+    out[168:248] = hfs_fork(0, 0, [])
+    return bytes(out)
+
+
+def btree_valid_seed():
+    catalog_records = [
+        hfs_catalog_record(1, "DenPod", hfs_folder_payload(2)),
+        hfs_catalog_record(2, "", hfs_thread_payload(HFS_FOLDER_THREAD, 1,
+                                                    "DenPod")),
+        hfs_catalog_record(2, "Music", hfs_folder_payload(16)),
+        hfs_catalog_record(16, "", hfs_thread_payload(HFS_FOLDER_THREAD, 2,
+                                                     "Music")),
+        hfs_catalog_record(16, "track.flac",
+                           hfs_file_payload(17, 4096, 1, 8)),
+    ]
+    extents_records = [
+        hfs_extents_record(0, 17, 8, [(1, 1), (2, 1), (0, 0)]),
+        hfs_extents_record(0, 17, 10, [(3, 2)]),
+        hfs_extents_record(0xFF, 17, 12, [(5, 1)]),
+    ]
+    catalog = btree_region([
+        btree_header(2, len(catalog_records), 1, 3),
+        btree_leaf(catalog_records),
+        btree_catalog_index(1),
+        btree_leaf([hfs_catalog_record(17, "",
+                                       hfs_thread_payload(HFS_FILE_THREAD, 16,
+                                                          "track.flac"))]),
+    ])
+    extents = btree_region([
+        btree_header(2, len(extents_records), 1, 3),
+        btree_leaf(extents_records),
+        btree_extents_index(1),
+        btree_leaf([hfs_extents_record(0, 18, 0, [(6, 1)])]),
+    ])
+    return btree_seed(catalog, extents)
+
+
+def btree_cyclic_seed():
+    catalog = btree_region([
+        btree_header(1, 6, 1, 3),
+        btree_leaf([hfs_catalog_record(2, "", hfs_thread_payload(
+            HFS_FOLDER_THREAD, 1, "DenPod"))], next_node=2),
+        btree_leaf([hfs_catalog_record(2, "loop", hfs_folder_payload(3))],
+                   next_node=1, prev_node=1),
+        btree_leaf([hfs_catalog_record(2, "tail", hfs_folder_payload(4))],
+                   next_node=2),
+    ])
+    extents = btree_region([
+        btree_header(1, 3, 1, 3),
+        btree_leaf([hfs_extents_record(0, 17, 0, [(1, 1)])], next_node=2),
+        btree_leaf([hfs_extents_record(0, 17, 1, [(2, 1)])], next_node=1),
+        btree_leaf([hfs_extents_record(0, 17, 2, [(3, 1)])], next_node=2),
+    ])
+    return btree_seed(catalog, extents)
+
+
+def btree_bad_offsets_node():
+    node = bytearray(BTREE_NODE)
+    node[8] = 0xFF                     # leaf
+    node[9] = 1
+    put16(node, 10, 4)
+    put16(node, BTREE_NODE - 2, 0)      # record 0 starts before the descriptor
+    put16(node, BTREE_NODE - 4, 13)     # record 1 too
+    put16(node, BTREE_NODE - 6, BTREE_NODE)  # record 2 at the very end
+    put16(node, BTREE_NODE - 8, BTREE_NODE - 1)  # record 3 end before start
+    put16(node, BTREE_NODE - 10, 14)
+    return bytes(node)
+
+
+def btree_huge_count_node():
+    node = bytearray(BTREE_NODE)
+    node[8] = 0xFF
+    put16(node, 10, 0xFFFF)             # more records than the node can hold
+    return bytes(node)
+
+
+def btree_bad_offsets_seed():
+    catalog = btree_region([
+        btree_header(1, 1, 1, 2),
+        btree_bad_offsets_node(),
+        btree_huge_count_node(),
+        btree_leaf([hfs_catalog_record(2, "x", hfs_folder_payload(3))]),
+    ])
+    extents = btree_region([
+        btree_header(1, 2, 1, 2),
+        btree_bad_offsets_node(),
+        btree_huge_count_node(),
+        btree_leaf([hfs_extents_record(0, 17, 0, [(1, 1)])]),
+    ])
+    return btree_seed(catalog, extents)
+
+
+def btree_overflow_seed():
+    file_extents = [(1, 1), (2, 1), (3, 1), (4, 1),
+                    (5, 1), (6, 1), (7, 1), (8, 1)]
+    catalog_records = [
+        hfs_catalog_record(1, "DenPod", hfs_folder_payload(2)),
+        hfs_catalog_record(2, "", hfs_thread_payload(HFS_FOLDER_THREAD, 1,
+                                                    "DenPod")),
+        hfs_catalog_record(2, "fragmented.bin",
+                           hfs_file_payload_extents(21, 12 * HFS_BLOCK, 12,
+                                                    file_extents)),
+    ]
+    extents_records = [
+        hfs_extents_record(0, 21, 8, [(9, 1), (10, 1), (11, 1), (12, 1)]),
+        hfs_extents_record(0, 21, 12, [(13, 1)]),
+        hfs_extents_record(0xFF, 21, 8, [(14, 1)]),
+        hfs_extents_record(0, 22, 0, [(15, 1)]),
+    ]
+    catalog = btree_region([
+        btree_header(2, len(catalog_records), 1, 3),
+        btree_leaf(catalog_records),
+        btree_catalog_index(1),
+        btree_leaf([hfs_catalog_record(21, "", hfs_thread_payload(
+            HFS_FILE_THREAD, 2, "fragmented.bin"))]),
+    ])
+    extents = btree_region([
+        btree_header(2, len(extents_records), 1, 3),
+        btree_leaf(extents_records),
+        btree_extents_index(1),
+        btree_leaf([hfs_extents_record(0, 23, 0, [(16, 1)])]),
+    ])
+    return btree_seed(catalog, extents)
+
+
+def btree_unicode_seed():
+    names = ["caf\u00e9", "cafe\u0301", "CAF\u00c9", "\u0130stanbul",
+             "\ufb01le", "\u00c4", "\u00e4", "A", "\uff21"]
+    records = [hfs_catalog_record(2, "", hfs_thread_payload(
+        HFS_FOLDER_THREAD, 1, "DenPod"))]
+    for i, name in enumerate(names):
+        records.append(hfs_catalog_record(2, name, hfs_folder_payload(100 + i)))
+    catalog = btree_region([
+        btree_header(2, len(records), 1, 3),
+        btree_leaf(records),
+        btree_catalog_index(1),
+        btree_leaf([hfs_catalog_record(100, "", hfs_thread_payload(
+            HFS_FOLDER_THREAD, 2, "caf\u00e9"))]),
+    ])
+    extents = btree_region([
+        btree_header(1, 2, 1, 3),
+        btree_leaf([hfs_extents_record(0, 100, 0, [(1, 1)]),
+                    hfs_extents_record(0, 100, 1, [(2, 1)])]),
+        btree_extents_index(1, 0, 100, 0),
+        btree_leaf([hfs_extents_record(0xFF, 100, 0, [(3, 1)])]),
+    ])
+    return btree_seed(catalog, extents)
 
 
 # --- index ----------------------------------------------------------------
@@ -454,6 +683,13 @@ def msc_seed():
 
 GROUPS = (
     ("hfs", lambda: {"minimal_hfsplus.img": hfs_seed()}),
+    ("hfs_btree", lambda: {
+        "valid_tree.bin": btree_valid_seed(),
+        "cyclic_links.bin": btree_cyclic_seed(),
+        "bad_offsets.bin": btree_bad_offsets_seed(),
+        "fragmented_overflow.bin": btree_overflow_seed(),
+        "unicode_keys.bin": btree_unicode_seed(),
+    }),
     ("index", lambda: {"minimal_index.dnix": index_seed()}),
     ("state_log", lambda: {
         "log_frame.bin": state_log_seed(),

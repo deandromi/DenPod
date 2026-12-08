@@ -1,0 +1,12 @@
+# AAC: ADTS syncs, the MP4 wrapping and the AudioSpecificConfig
+"\xff\xf1"
+"\xff\xf9"
+"\xff\xf0"
+"\xff\xf8"
+"mp4a"
+"esds"
+"stsd"
+"aacC"
+"\x12\x10"
+"\x11\x90"
+"\x00\x00\x00\x00"

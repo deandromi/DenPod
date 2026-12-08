@@ -1,0 +1,10 @@
+# DNB1 state log, DNS1 frames and the boot partition's records
+"DNB1"
+"DNS1"
+"DENPBOOT"
+"DENPMANI"
+"DENPSTAT"
+"\x01\x00"
+"\x00\x00\x00\x00"
+"\x00\x00\x00\x01"
+"\xff\xff\xff\xff"

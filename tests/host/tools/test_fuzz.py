@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""test_fuzz.py -- the eleven fuzz targets and both seed generators.
+"""test_fuzz.py -- the twelve fuzz targets, both seed generators, the driver's
+dictionary and a multi-seed campaign.
 
-Four claims, each proved in both directions where a direction exists:
+The claims, each proved in both directions where a direction exists:
 
   1. every target compiles under the exact ASan+UBSan flags and survives a
-     short mutation run against its generated corpus;
-  2. the two generators fill all eleven corpus directories with non-empty
+     short mutation run against its generated corpus, `hfs_btree` included;
+  2. the two generators fill all twelve corpus directories with non-empty
      seeds -- a corpus that is silently empty would make (1) a green run that
-     fuzzed nothing;
+     fuzzed nothing -- and the B-tree corpus really contains the crafted
+     states (a cyclic leaf chain, an invalid offset table);
   3. a target with an intentional heap overflow is *refused*: the sanitizer
      reports it and the run exits non-zero. A harness that cannot fail is in
      an unknown state (AGENTS.md §5);
@@ -16,13 +18,20 @@ Four claims, each proved in both directions where a direction exists:
      source is copied to a scratch directory with its ten-second alarm
      shortened to one, linked against a harness that never returns, and the
      offending input is found in --crash-dir. Patching a copy keeps this under
-     two seconds; the repository's driver is untouched.
+     two seconds; the repository's driver is untouched;
+  5. --dict is parsed (a summary count of the tokens), and dictionary
+     mutations really reach the harness (a token that random bytes cannot
+     produce is seen by a probe harness);
+  6. --seeds and --jobs run every (target, seed) pair and the JSON summary
+     carries both the old keys and the per-seed aggregate.
 
 Run: python3 -m unittest tests/host/tools/test_fuzz.py -v
      (or `make -f mk/tools.mk tools-test`)
 """
 
 import importlib.util
+import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -32,6 +41,47 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RUNNER = ROOT / "tools" / "fuzz" / "run_fuzz.py"
 DRIVER = ROOT / "tools" / "fuzz" / "den_fuzz_main.c"
+
+ACCEPT_SOURCE = """
+#include <stddef.h>
+#include <stdint.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    (void)data;
+    (void)size;
+    return 0;
+}
+"""
+
+# Reports the token only when the whole eight bytes arrive in one piece: random
+# mutations of a one-byte corpus cannot produce it, a dictionary insert can.
+PROBE_SOURCE = r"""
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static const char token[] = "ZZZZZZZZ";
+    size_t i;
+
+    for (i = 0u; i + sizeof token - 1u <= size; ++i)
+    {
+        size_t j;
+
+        for (j = 0u; j < sizeof token - 1u; ++j)
+            if (data[i + j] != (uint8_t)token[j])
+                break;
+        if (j == sizeof token - 1u)
+        {
+            printf("DICT-TOKEN-SEEN\n");
+            return 0;
+        }
+    }
+    return 0;
+}
+"""
 
 
 def load_runner():
@@ -61,7 +111,9 @@ class FuzzTargets(unittest.TestCase):
     def tearDownClass(cls):
         cls.scratch.cleanup()
 
-    def test_all_eleven_targets_build_and_survive_a_smoke_run(self):
+    def test_all_twelve_targets_build_and_survive_a_smoke_run(self):
+        self.assertEqual(12, len(run_fuzz.TARGET_NAMES))
+        self.assertIn("hfs_btree", run_fuzz.TARGET_NAMES)
         self.assertEqual(run_fuzz.TARGET_NAMES, list(self.binaries))
         results = run_fuzz.run_targets(
             run_fuzz.TARGET_NAMES, build_dir=self.build_dir,
@@ -86,6 +138,25 @@ class FuzzTargets(unittest.TestCase):
             for path in files:
                 self.assertGreater(path.stat().st_size, 0,
                                    "%s: %s is empty" % (name, path.name))
+
+    def test_hfs_btree_seeds_include_a_cycle_and_a_bad_offset_table(self):
+        directory = self.seed_dir / "hfs_btree"
+        names = {path.name for path in directory.iterdir() if path.is_file()}
+        crafted = ("valid_tree.bin", "cyclic_links.bin", "bad_offsets.bin",
+                   "fragmented_overflow.bin", "unicode_keys.bin")
+        for expected in crafted:
+            self.assertIn(expected, names)
+        with tempfile.TemporaryDirectory() as scratch:
+            corpus = Path(scratch) / "hfs_btree"
+            corpus.mkdir(parents=True)
+            for name in crafted:
+                shutil.copy(directory / name, corpus / name)
+            result = run_fuzz.run_binary(
+                "hfs_btree", self.binaries["hfs_btree"],
+                seed_dir=Path(scratch), iters=20, seed=3, timeout=120,
+                quiet=True)
+            self.assertTrue(result.ok, result.output)
+            self.assertIn("ok", result.output)
 
     def test_a_target_with_an_intentional_bug_is_refused(self):
         source = """
@@ -156,6 +227,92 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             self.assertIn("watchdog", result.output)
             self.assertTrue((crashes / "hang" / "timeout.bin").exists(),
                             "the offending input was not saved")
+
+    def test_the_driver_parses_a_dictionary(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            dictionary = scratch / "sample.dict"
+            dictionary.write_text(
+                "# a comment\n"
+                "\n"
+                '"RIFF"\n'
+                '"WAVE\\x00"\n'
+                '"\\xff\\xf8"\n')
+            accept = scratch / "accept.c"
+            accept.write_text(ACCEPT_SOURCE)
+            binary = run_fuzz.compile_sources([accept, DRIVER],
+                                              scratch / "accept",
+                                              includes=[run_fuzz.FUZZ_DIR])
+            plain = run_fuzz.run_binary("accept", binary, iters=0, seed=1,
+                                        timeout=60, quiet=True)
+            self.assertTrue(plain.ok, plain.output)
+            self.assertIn("dict=0", plain.output)
+            loaded = run_fuzz.run_binary("accept", binary, iters=0, seed=1,
+                                         dictionary=dictionary, timeout=60,
+                                         quiet=True)
+            self.assertTrue(loaded.ok, loaded.output)
+            self.assertIn("dict=3", loaded.output)
+
+    def test_dictionary_mutations_reach_the_harness(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            dictionary = scratch / "probe.dict"
+            dictionary.write_text('"ZZZZZZZZ"\n')
+            probe = scratch / "probe.c"
+            probe.write_text(PROBE_SOURCE)
+            binary = run_fuzz.compile_sources([probe, DRIVER],
+                                              scratch / "probe",
+                                              includes=[run_fuzz.FUZZ_DIR])
+            result = run_fuzz.run_binary("probe", binary, iters=4000, seed=1,
+                                         max_len=64, dictionary=dictionary,
+                                         timeout=120, quiet=True)
+            self.assertTrue(result.ok, result.output)
+            self.assertIn("DICT-TOKEN-SEEN", result.output)
+
+    def test_a_target_with_a_dictionary_gets_it_automatically(self):
+        results = run_fuzz.run_targets(
+            ["msc"], build_dir=self.build_dir, seed_dir=self.seed_dir,
+            crash_dir=self.crash_dir, iters=1, seed=1, quiet=True)
+        self.assertEqual(1, len(results))
+        self.assertIsNotNone(results[0].dictionary)
+        self.assertEqual("msc.dict", Path(results[0].dictionary).name)
+
+        plain = run_fuzz.run_targets(
+            ["msc"], build_dir=self.build_dir, seed_dir=self.seed_dir,
+            crash_dir=self.crash_dir, iters=1, seed=1, quiet=True,
+            use_dict=False)
+        self.assertIsNone(plain[0].dictionary)
+
+    def test_seeds_parse_as_a_comma_separated_list(self):
+        self.assertEqual([1, 2, 3], run_fuzz.parse_seeds("1,2,3"))
+        self.assertEqual([7], run_fuzz.parse_seeds("7"))
+        with self.assertRaises(run_fuzz.FuzzError):
+            run_fuzz.parse_seeds("1,x")
+        with self.assertRaises(run_fuzz.FuzzError):
+            run_fuzz.parse_seeds("")
+
+    def test_a_multi_seed_parallel_campaign_writes_aggregate_json(self):
+        document_path = self.build_dir.parent / "campaign.json"
+        code = run_fuzz.main([
+            "--target", "msc", "--iters", "3", "--seeds", "42,43",
+            "--jobs", "2", "--build-dir", str(self.build_dir),
+            "--json", str(document_path), "--quiet",
+        ])
+        self.assertEqual(0, code)
+        document = json.loads(document_path.read_text())
+        self.assertEqual(["msc"], document["targets"])
+        self.assertEqual(3, document["iters"])
+        self.assertEqual(42, document["seed"])
+        self.assertEqual([42, 43], document["seeds"])
+        self.assertEqual(6, document["total_iterations"])
+        self.assertEqual(2, len(document["results"]))
+        self.assertTrue(all(result["ok"] for result in document["results"]))
+        self.assertEqual({42, 43},
+                         {result["seed"] for result in document["results"]})
+        self.assertEqual(2, len(document["per_seed"]))
+        self.assertEqual(2, len(document["runs"]))
+        self.assertIn("msc", document["dict_used"])
+        self.assertTrue(document["dict_used"]["msc"].endswith("msc.dict"))
 
 
 if __name__ == "__main__":

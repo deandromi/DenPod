@@ -25,6 +25,10 @@
  *
  *     den_fuzz_main --name wav --corpus seeds/wav --iters 10000 --seed 1
  *
+ * A libFuzzer-style dictionary (--dict) adds two mutations that write a
+ * format's own tokens -- magic words, atom names, sync pairs -- instead of
+ * random bytes, so a mutation lands inside a structure instead of erasing it.
+ *
  * Exit status is 0 only when every seed replayed and every mutation finished.
  */
 
@@ -53,9 +57,23 @@ typedef struct
     size_t   len;
 } den_fuzz_blob;
 
+/* The dictionary's bounds: the driver's, not the file's. */
+#define FUZZ_DICT_TOKENS 256u
+#define FUZZ_DICT_TOKEN_MAX 64u
+#define FUZZ_DICT_LINE 1024u
+
+/* One dictionary token. */
+typedef struct
+{
+    uint8_t bytes[FUZZ_DICT_TOKEN_MAX];
+    size_t  len;
+} den_fuzz_token;
+
 static den_fuzz_blob *g_corpus;
 static size_t g_corpus_count;
 static size_t g_corpus_cap;
+static den_fuzz_token g_dict[FUZZ_DICT_TOKENS];
+static size_t g_dict_count;
 static uint64_t g_rng = 1u;
 
 /* What the watchdog needs to describe the input it interrupted. */
@@ -192,6 +210,133 @@ static void corpus_dir(const char *dir)
         corpus_file(path);
     }
     closedir(handle);
+}
+
+/* --- the dictionary ----------------------------------------------------- */
+
+static int hex_digit(int c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+/*
+ * One libFuzzer dictionary line: a quoted token with \\, \", \xNN, \n, \t
+ * and \r escapes. Everything else -- a blank line, a comment, a line that is
+ * not a quoted string -- is ignored, and a token longer than the driver's
+ * bound is truncated rather than refused, so a dictionary is bounded by
+ * construction instead of by its author's care.
+ */
+static void dict_line(const char *line)
+{
+    const char *at = line;
+    uint8_t token[FUZZ_DICT_TOKEN_MAX];
+    size_t len = 0u;
+
+    while (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n')
+    {
+        ++at;
+    }
+    if (*at != '"')
+    {
+        return;
+    }
+    ++at;
+    while (*at != '\0' && *at != '"')
+    {
+        uint8_t byte;
+
+        if (*at != '\\')
+        {
+            byte = (uint8_t)*at;
+            ++at;
+        }
+        else
+        {
+            ++at;
+            if (*at == 'x' || *at == 'X')
+            {
+                int high;
+                int low;
+
+                if (at[1] == '\0' || at[2] == '\0')
+                {
+                    return;
+                }
+                high = hex_digit(at[1]);
+                low = hex_digit(at[2]);
+                if (high < 0 || low < 0)
+                {
+                    return;
+                }
+                byte = (uint8_t)((high << 4) | low);
+                at += 3;
+            }
+            else if (*at == 'n')
+            {
+                byte = (uint8_t)'\n';
+                ++at;
+            }
+            else if (*at == 't')
+            {
+                byte = (uint8_t)'\t';
+                ++at;
+            }
+            else if (*at == 'r')
+            {
+                byte = (uint8_t)'\r';
+                ++at;
+            }
+            else if (*at == '\0')
+            {
+                return;
+            }
+            else
+            {
+                byte = (uint8_t)*at;
+                ++at;
+            }
+        }
+        if (len < FUZZ_DICT_TOKEN_MAX)
+        {
+            token[len++] = byte;
+        }
+    }
+    if (len == 0u || g_dict_count >= FUZZ_DICT_TOKENS)
+    {
+        return;
+    }
+    memcpy(g_dict[g_dict_count].bytes, token, len);
+    g_dict[g_dict_count].len = len;
+    g_dict_count += 1u;
+}
+
+static void dict_load(const char *path)
+{
+    FILE *file = fopen(path, "r");
+    char line[FUZZ_DICT_LINE];
+
+    if (file == NULL)
+    {
+        fprintf(stderr, "den_fuzz: cannot open dictionary %s\n", path);
+        exit(2);
+    }
+    while (fgets(line, sizeof line, file) != NULL)
+    {
+        dict_line(line);
+    }
+    fclose(file);
 }
 
 /* --- the watchdog ------------------------------------------------------- */
@@ -436,6 +581,51 @@ static void mutate_truncate(uint8_t *buf, size_t *len)
     *len = rng_below(*len);
 }
 
+/* Write one dictionary token over the bytes from a random position. */
+static void mutate_dict_overwrite(uint8_t *buf, size_t *len)
+{
+    const den_fuzz_token *token;
+    size_t pos;
+    size_t n;
+
+    if (*len == 0u || g_dict_count == 0u)
+    {
+        return;
+    }
+    token = &g_dict[rng_below(g_dict_count)];
+    pos = rng_below(*len);
+    n = token->len;
+    if (n > *len - pos)
+    {
+        n = *len - pos;
+    }
+    memcpy(buf + pos, token->bytes, n);
+}
+
+/* Splice one dictionary token in at a random position. */
+static void mutate_dict_insert(uint8_t *buf, size_t *len, size_t max_len)
+{
+    const den_fuzz_token *token;
+    size_t room = max_len - *len;
+    size_t pos;
+    size_t n;
+
+    if (room == 0u || g_dict_count == 0u)
+    {
+        return;
+    }
+    token = &g_dict[rng_below(g_dict_count)];
+    n = token->len;
+    if (n > room)
+    {
+        n = room;
+    }
+    pos = (*len == 0u) ? 0u : rng_below(*len + 1u);
+    memmove(buf + pos + n, buf + pos, *len - pos);
+    memcpy(buf + pos, token->bytes, n);
+    *len += n;
+}
+
 static void mutate_crossover(uint8_t *buf, size_t *len, size_t max_len)
 {
     const den_fuzz_blob *other;
@@ -465,7 +655,9 @@ static void mutate_crossover(uint8_t *buf, size_t *len, size_t max_len)
 
 static void mutate_once(uint8_t *buf, size_t *len, size_t max_len)
 {
-    switch (rng_below(9u))
+    size_t choices = (g_dict_count == 0u) ? 9u : 11u;
+
+    switch (rng_below(choices))
     {
     case 0u: mutate_bit(buf, len); break;
     case 1u: mutate_byte(buf, len); break;
@@ -475,7 +667,9 @@ static void mutate_once(uint8_t *buf, size_t *len, size_t max_len)
     case 5u: mutate_insert(buf, len, max_len); break;
     case 6u: mutate_delete(buf, len); break;
     case 7u: mutate_truncate(buf, len); break;
-    default: mutate_crossover(buf, len, max_len); break;
+    case 8u: mutate_crossover(buf, len, max_len); break;
+    case 9u: mutate_dict_overwrite(buf, len); break;
+    default: mutate_dict_insert(buf, len, max_len); break;
     }
 }
 
@@ -484,14 +678,16 @@ static void mutate_once(uint8_t *buf, size_t *len, size_t max_len)
 static void usage(const char *program)
 {
     fprintf(stderr,
-            "usage: %s [--name label] [--corpus dir] [--iters n] "
-            "[--seed s] [--max-len bytes] [--crash-dir dir]\n", program);
+            "usage: %s [--name label] [--corpus dir] [--dict file] "
+            "[--iters n] [--seed s] [--max-len bytes] [--crash-dir dir]\n",
+            program);
 }
 
 int main(int argc, char **argv)
 {
     const char *label = "fuzz";
     const char *corpus = NULL;
+    const char *dictionary = NULL;
     const char *crash_dir = NULL;
     size_t iters = 1000u;
     size_t max_len = 65536u;
@@ -509,6 +705,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--corpus") == 0 && (i + 1) < argc)
         {
             corpus = argv[++i];
+        }
+        else if (strcmp(argv[i], "--dict") == 0 && (i + 1) < argc)
+        {
+            dictionary = argv[++i];
         }
         else if (strcmp(argv[i], "--iters") == 0 && (i + 1) < argc)
         {
@@ -539,6 +739,10 @@ int main(int argc, char **argv)
     }
 
     g_rng = (seed == 0u) ? 1u : seed;
+    if (dictionary != NULL)
+    {
+        dict_load(dictionary);
+    }
     corpus_builtin();
     if (corpus != NULL)
     {
@@ -588,9 +792,9 @@ int main(int argc, char **argv)
         run_one(work, len);
     }
 
-    printf("%s: corpus=%lu iters=%lu seed=%llu ok\n",
+    printf("%s: corpus=%lu iters=%lu seed=%llu dict=%lu ok\n",
            label, (unsigned long)g_corpus_count, (unsigned long)iters,
-           (unsigned long long)seed);
+           (unsigned long long)seed, (unsigned long)g_dict_count);
     free(work);
     return 0;
 }
