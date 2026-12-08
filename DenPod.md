@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 52 · a4e6431 · 2026-11-29
+> Revision: 53 · b57656e · 2026-12-08
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -631,6 +631,22 @@ can reach it again, and the music is still there.
    roughly 5 MB a track, 1 TB holds about 200,000 items; at roughly 30 MB a
    track, 4 TB holds about 130,000. Either way this is a few hundred thousand,
    not twenty thousand. Settled by one number per medium.
+
+   Measured on host (`2026-12-08`, *tested* — never *run*, §14.5; question stays
+   `OPEN` pending owner decision per §14.4): `make -f mk/storage.mk
+   storage-measure` over 250,000 records (37.8 MiB DNIX) opened in 1,000 ns
+   (2 bypass reads, 728 bytes), browsed all 250,000 positions in 13,612,000 ns
+   (17,000,000 bytes through the 64-slot cache, 215 permille miss, 0 out of
+   order), and ran its first anchor seek in 2,000 ns (6 reads); `swift test
+   --package-path companion --filter IndexScaleTests` built and verified 200,000
+   Swift-written records through the C reader in 0.6 s (24,020,000 bytes,
+   2 bypass reads, 246 permille miss on an 8-slot cache); and `make -f
+   mk/firmware.mk firmware-measure` opened 200,000 tracks (30.21 MiB index,
+   `sizeof(den_library_bridge)` = 321,776 bytes) in 87 ms (87,374 µs) and
+   browsed 135 UI passes in worst 5,866 µs / average 233 µs with zero watchdog
+   slips — while measuring that the firmware bridge's full-library open scan
+   over the 8-slot cache caused 442,500 reader calls (1,812,472,536 bytes), whose
+   real ATA disk timing waits for a device run (§14.7).
 2. **What the device may never ask of a person** (§3.7) was left open. Proposal:
    never format, never erase, never "repair", never open a terminal, never
    install a driver. Settled by approval or replacement of that list.
@@ -3252,6 +3268,16 @@ image linked it: **712 bytes**, sha256
 `967ce14e66d98d37993dd0c7e2e6f5c7f61197dcb0f5fd03a7e6d5dc2625f496`, 128,320
 spare — and 95,552 bytes of the 96,256-byte MOVE window still free, which is
 the number the linker now asserts and prints.
+
+Measured on 2026-12-08 at `b57656e`: `make -f mk/tools.mk tools-repro` builds
+both images twice from clean directories with `arm-elf-eabi-gcc 9.5.0` and
+compares each pair byte for byte — `bootloader-ipod6g.ipod` is **61,536 bytes**,
+sha256 `1c9249cb2f1c2769d56248f33c53da48898df3690eb86ffe18630236a6a1a39d`
+(61,532 linked bytes with 34,724 spare in `MOVE`; 61,528 payload bytes with
+67,496 spare under §1.4's ceiling), and `firmware.bin` at `0x08000000` is
+**487,604 bytes**, sha256
+`f8e666ae2bdde09de38065f6aab9e543dce5b9e4a1a7a3d6f792dad81a8f3cf7` (7,901,004
+spare under `DEN_IMAGE_MAX_BYTES`).
 
 Without it, every size in this document is a size somebody once saw, and §14.6's
 image hashes mean nothing because two people would produce two different ones.
