@@ -15,6 +15,7 @@ final class DeviceSettingsTests: XCTestCase {
         let settings = DeviceSettings(
             accentIndex: 3,
             backlight: .seconds30,
+            brightness: .high,
             shuffle: true,
             repeatMode: .one,
             volumeLimit: true,
@@ -53,10 +54,65 @@ final class DeviceSettingsTests: XCTestCase {
         XCTAssertEqual(Int8(bitPattern: bytes[20]), 0)
         XCTAssertEqual(Int8(bitPattern: bytes[21]), 5)
         XCTAssertEqual(Int8(bitPattern: bytes[22]), 11)
-        XCTAssertEqual(bytes[23], 0)
+        XCTAssertEqual(bytes[23], 3) // 75% brightness
 
         let decoded = try DeviceSettings.decodeBinary(data)
         XCTAssertEqual(decoded, settings)
+    }
+
+    func testBrightnessCasesCarryTheirPercentLevelAndOptionIndex() {
+        let cases = DeviceSettings.BacklightBrightness.allCases
+        XCTAssertEqual(cases, [.low, .medium, .high, .max])
+        XCTAssertEqual(cases.map(\.rawValue), [1, 2, 3, 4])
+        XCTAssertEqual(cases.map(\.percent), [25, 50, 75, 100])
+        XCTAssertEqual(cases.map(\.level), [0x10, 0x20, 0x30, 0x3F])
+        XCTAssertEqual(cases.map(\.optionIndex), [0, 1, 2, 3])
+        XCTAssertEqual(cases.map(\.displayName), ["25%", "50%", "75%", "100%"])
+        XCTAssertEqual(DeviceSettings.BacklightBrightness(percent: 75), .high)
+        XCTAssertEqual(DeviceSettings.BacklightBrightness(percent: 1), .medium)
+    }
+
+    func testBrightnessRoundTripsThroughBinaryAndJSON() throws {
+        let settings = DeviceSettings(brightness: .max)
+        XCTAssertEqual(try DeviceSettings.decodeBinary(settings.encodeBinary()).brightness,
+                       .max)
+
+        let json = try JSONEncoder().encode(settings)
+        XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: json).brightness,
+                       .max)
+    }
+
+    func testReservedZeroBrightnessByteDecodesAsMedium() throws {
+        var bytes = [UInt8](DeviceSettings(brightness: .medium).encodeBinary())
+        XCTAssertEqual(bytes[23], 2)
+        bytes[23] = 0
+        let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
+        RecordBytes.put(crc, into: &bytes, at: 60)
+
+        XCTAssertEqual(try DeviceSettings.decodeBinary(Data(bytes)).brightness, .medium)
+    }
+
+    func testDecodeRejectsABrightnessByteAboveFour() throws {
+        var bytes = [UInt8](DeviceSettings().encodeBinary())
+        bytes[23] = 5
+        let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
+        RecordBytes.put(crc, into: &bytes, at: 60)
+
+        XCTAssertThrowsError(try DeviceSettings.decodeBinary(Data(bytes))) { error in
+            XCTAssertEqual(error as? DeviceSettings.CodecError,
+                           .invalidField("brightness"))
+        }
+    }
+
+    func testJSONWithoutBrightnessDefaultsToMedium() throws {
+        let encoded = try JSONEncoder().encode(DeviceSettings(brightness: .max))
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "brightness")
+        let data = try JSONSerialization.data(withJSONObject: object)
+
+        XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: data).brightness,
+                       .medium)
     }
 
     func testDecodeRejectsCorruptedCRC() throws {

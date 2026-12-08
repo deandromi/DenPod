@@ -82,6 +82,8 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
         let monitor = DeviceMonitor()
         let store = CompanionStore(monitor: monitor,
                                    secretStore: InMemorySecretStore())
+        // No network in a unit test: the empty URL keeps checkForUpdates offline.
+        store.updateFeedURL = ""
         monitor.setDevicesForTesting(connected: device(freeBytes: freeBytes),
                                      attached: nil)
         return store
@@ -246,6 +248,8 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
         let monitor = DeviceMonitor()
         let store = CompanionStore(monitor: monitor,
                                    secretStore: InMemorySecretStore())
+        // No network in a unit test: the empty URL keeps checkForUpdates offline.
+        store.updateFeedURL = ""
         // The machine's own volume has gigabytes free; the suite describes a
         // device with 100 bytes instead.
         monitor.setSnapshotForTesting(DeviceSnapshot(entries: [], freeBytes: 100))
@@ -404,6 +408,8 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
         let monitor = DeviceMonitor()
         let store = CompanionStore(monitor: monitor,
                                    secretStore: InMemorySecretStore())
+        // No network in a unit test: the release below is the only source.
+        store.updateFeedURL = ""
         let release = UpdateManifest.localDevelopment(
             boardID: releaseBoard,
             bootloaderVersion: releaseBootloader,

@@ -2,12 +2,20 @@ cask "denpod" do
   version "0.1.0"
   sha256 :no_check
 
-  url "https://denpod.org/downloads/DenPod-#{version}.dmg"
+  url "https://github.com/deandromi/DenPod/releases/download/preview/ShedPod-macOS.dmg"
   name "DenPod"
   desc "Companion app for DenPod custom iPod Classic firmware"
-  homepage "https://denpod.org"
+  homepage "https://github.com/deandromi/DenPod"
 
   depends_on macos: ">= :tahoe"
 
   app "DenPod.app"
+
+  caveats <<~EOS
+    DenPod is ad-hoc signed: there is no Apple Developer ID certificate yet.
+    macOS quarantines it after download, so clear the attribute once before
+    the first launch:
+
+      xattr -dr com.apple.quarantine /Applications/DenPod.app
+  EOS
 end

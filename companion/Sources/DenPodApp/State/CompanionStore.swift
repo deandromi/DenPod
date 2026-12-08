@@ -121,6 +121,7 @@ public final class CompanionStore {
     public var smartShuffling: Bool = false
     public var scrobblingEnabled: Bool = false
     public var backlightTimeoutSeconds: Int = 15
+    public var backlightBrightness: DeviceSettings.BacklightBrightness = .medium
     public var volumeLimitEnabled: Bool = false
     public var equalizerPreset: String = "Off"
     public var repeatMode: DeviceSettings.RepeatMode = .off
@@ -150,7 +151,16 @@ public final class CompanionStore {
     public private(set) var settingsAndPlaylistsDirty: Bool = false
     public let editorialCache = EditorialCacheStore()
     public private(set) var activeManifest: UpdateManifest?
-    public var updateFeedURL: String = ProcessInfo.processInfo.environment["DENPOD_UPDATE_URL"] ?? ""
+
+    /// Where §7.8's startup check looks for a release when the environment does
+    /// not point somewhere else: the preview manifest published with the
+    /// project's GitHub releases.
+    public static let defaultUpdateFeedURL =
+        "https://github.com/deandromi/DenPod/releases/download/preview/denpod-update-manifest"
+
+    public var updateFeedURL: String =
+        ProcessInfo.processInfo.environment["DENPOD_UPDATE_URL"]
+        ?? CompanionStore.defaultUpdateFeedURL
 
     // MARK: - the staged library and the device
 
@@ -311,6 +321,7 @@ public final class CompanionStore {
         return DeviceSettings(
             accentIndex: accentIdx,
             backlight: DeviceSettings.BacklightTimeout(seconds: backlightTimeoutSeconds),
+            brightness: backlightBrightness,
             shuffle: smartShuffling,
             repeatMode: repeatMode,
             volumeLimit: volumeLimitEnabled,
@@ -336,6 +347,7 @@ public final class CompanionStore {
             accent = DenPodAccent.allCases[index]
         }
         backlightTimeoutSeconds = settings.backlight.seconds
+        backlightBrightness = settings.brightness
         smartShuffling = settings.shuffle
         repeatMode = settings.repeatMode
         volumeLimitEnabled = settings.volumeLimit

@@ -3,7 +3,7 @@
 <!--
   DenPod.app — §7.2's companion window, as a bundle macOS can open.
 
-  The identifier is the app's own and not a placeholder: `org.denpod.companion`.
+  The identifier is the app's own and not a placeholder: `org.denpod.Companion`.
   The executable is the SwiftPM product's name, `DenPodApp`, because the bundle's
   `Contents/MacOS/DenPodApp` is that binary copied in, and a mismatched name is a
   bundle Finder offers and LaunchServices cannot launch.
@@ -35,7 +35,7 @@
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>org.denpod.companion</string>
+    <string>org.denpod.Companion</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -43,7 +43,7 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1</string>
+    <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>

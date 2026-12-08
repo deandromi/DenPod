@@ -23,7 +23,7 @@ public enum SecretStoreError: Error, Equatable, LocalizedError {
 public struct KeychainSecretStore: SecretStore {
     public let service: String
 
-    public init(service: String = "org.denpod.companion") {
+    public init(service: String = "org.denpod.Companion") {
         self.service = service
     }
 
@@ -100,6 +100,6 @@ public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
     }
 
     public func delete(account: String) throws {
-        lock.withLock { storage.removeValue(forKey: account) }
+        _ = lock.withLock { storage.removeValue(forKey: account) }
     }
 }

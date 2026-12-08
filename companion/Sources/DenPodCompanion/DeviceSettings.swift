@@ -82,6 +82,55 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// The backlight's four brightness steps.
+    ///
+    /// The raw value is the byte `settings.bin` stores at offset 23 (`1…4`);
+    /// `level` is the firmware's own PWM step for it. `optionIndex` is the
+    /// 0-based position a picker shows, the same order the firmware's backlight
+    /// option list uses.
+    public enum BacklightBrightness: UInt8, Codable, Equatable, Sendable,
+                                      CaseIterable, Identifiable {
+        case low = 1
+        case medium = 2
+        case high = 3
+        case max = 4
+
+        public var id: UInt8 { rawValue }
+
+        public var level: UInt8 {
+            switch self {
+            case .low: return 0x10
+            case .medium: return 0x20
+            case .high: return 0x30
+            case .max: return 0x3F
+            }
+        }
+
+        public var percent: Int {
+            switch self {
+            case .low: return 25
+            case .medium: return 50
+            case .high: return 75
+            case .max: return 100
+            }
+        }
+
+        /// 0…3, matching the firmware's backlight option index.
+        public var optionIndex: Int { Int(rawValue) - 1 }
+
+        public var displayName: String { "\(percent)%" }
+
+        public init(percent: Int) {
+            switch percent {
+            case 25: self = .low
+            case 50: self = .medium
+            case 75: self = .high
+            case 100: self = .max
+            default: self = .medium
+            }
+        }
+    }
+
     public enum EQPreset: UInt8, Codable, CaseIterable, Identifiable, Sendable {
         case off = 0
         case flat = 1
@@ -145,6 +194,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
 
     public var accentIndex: UInt8
     public var backlight: BacklightTimeout
+    public var brightness: BacklightBrightness
     public var shuffle: Bool
     public var repeatMode: RepeatMode
     public var volumeLimit: Bool
@@ -160,6 +210,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public init(
         accentIndex: UInt8 = 0,
         backlight: BacklightTimeout = .seconds15,
+        brightness: BacklightBrightness = .medium,
         shuffle: Bool = false,
         repeatMode: RepeatMode = .off,
         volumeLimit: Bool = false,
@@ -174,6 +225,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     ) {
         self.accentIndex = min(accentIndex, 4)
         self.backlight = backlight
+        self.brightness = brightness
         self.shuffle = shuffle
         self.repeatMode = repeatMode
         self.volumeLimit = volumeLimit
@@ -185,6 +237,46 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         self.eqCustomActive = eqCustomActive
         self.eqCustomDB = Self.clampedEQBands(eqCustomDB)
         self.updatedUnixSeconds = updatedUnixSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accentIndex
+        case backlight
+        case brightness
+        case shuffle
+        case repeatMode
+        case volumeLimit
+        case eqPreset
+        case volume255
+        case albumViewList
+        case showFormat
+        case replayGain
+        case eqCustomActive
+        case eqCustomDB
+        case updatedUnixSeconds
+    }
+
+    /// `settings.json` is read from volumes written by older companions, so a
+    /// missing `brightness` key keeps the firmware's middle step instead of
+    /// failing the whole decode. `encode(to:)` stays synthesised and always
+    /// writes the key.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accentIndex = try container.decode(UInt8.self, forKey: .accentIndex)
+        backlight = try container.decode(BacklightTimeout.self, forKey: .backlight)
+        brightness = try container.decodeIfPresent(BacklightBrightness.self,
+                                                   forKey: .brightness) ?? .medium
+        shuffle = try container.decode(Bool.self, forKey: .shuffle)
+        repeatMode = try container.decode(RepeatMode.self, forKey: .repeatMode)
+        volumeLimit = try container.decode(Bool.self, forKey: .volumeLimit)
+        eqPreset = try container.decode(EQPreset.self, forKey: .eqPreset)
+        volume255 = try container.decode(UInt8.self, forKey: .volume255)
+        albumViewList = try container.decode(Bool.self, forKey: .albumViewList)
+        showFormat = try container.decode(Bool.self, forKey: .showFormat)
+        replayGain = try container.decode(ReplayGainMode.self, forKey: .replayGain)
+        eqCustomActive = try container.decode(Bool.self, forKey: .eqCustomActive)
+        eqCustomDB = try container.decode([Int8].self, forKey: .eqCustomDB)
+        updatedUnixSeconds = try container.decode(UInt64.self, forKey: .updatedUnixSeconds)
     }
 
     public static func clampedEQBands(_ bands: [Int8]) -> [Int8] {
@@ -217,7 +309,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         for index in 0..<Self.eqBandCount {
             block[18 + index] = UInt8(bitPattern: clampedBands[index])
         }
-        block[23] = 0
+        block[23] = brightness.rawValue
         RecordBytes.put(updatedUnixSeconds, into: &block, at: 24)
 
         let crc = RecordCRC32C.checksum(block[0..<60], seed: 0)
@@ -260,6 +352,16 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         guard let replayGain = ReplayGainMode(rawValue: block[17]) else {
             throw CodecError.invalidField("replayGain")
         }
+        let brightness: BacklightBrightness
+        if block[23] == 0 {
+            // Byte 23 was reserved zero before the setting existed; an old
+            // settings.bin therefore means the firmware's middle step.
+            brightness = .medium
+        } else if let value = BacklightBrightness(rawValue: block[23]) {
+            brightness = value
+        } else {
+            throw CodecError.invalidField("brightness")
+        }
 
         let flags = RecordBytes.u16(block, at: 6)
         var bands = [Int8](repeating: 0, count: eqBandCount)
@@ -271,6 +373,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         return DeviceSettings(
             accentIndex: block[8],
             backlight: backlight,
+            brightness: brightness,
             shuffle: block[10] != 0,
             repeatMode: repeatMode,
             volumeLimit: block[12] != 0,

@@ -134,6 +134,20 @@ public struct DeviceSettingsView: View {
 
                     Divider().background(DenPodTheme.hairline)
 
+                    settingRow("Brightness",
+                               detail: "Screen backlight intensity.") {
+                        Picker("Brightness", selection: brightnessBinding(for: store)) {
+                            ForEach(DeviceSettings.BacklightBrightness.allCases) { brightness in
+                                Text(brightness.displayName).tag(brightness)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 150)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
                     settingRow("Convert everything to AAC 320",
                                detail: "Transcodes all synced files to AAC 320 kbps to maximize storage capacity.") {
                         toggle("Convert to AAC 320", isOn: $store.convertAllToAAC320)
@@ -517,6 +531,17 @@ public struct DeviceSettingsView: View {
             get: { store.backlightTimeoutSeconds },
             set: {
                 store.backlightTimeoutSeconds = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func brightnessBinding(for store: CompanionStore)
+        -> Binding<DeviceSettings.BacklightBrightness> {
+        Binding(
+            get: { store.backlightBrightness },
+            set: {
+                store.backlightBrightness = $0
                 store.markSettingsChanged()
             }
         )

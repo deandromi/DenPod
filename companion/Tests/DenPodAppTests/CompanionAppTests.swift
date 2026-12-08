@@ -251,6 +251,7 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertFalse(store.smartShuffling)
         XCTAssertFalse(store.scrobblingEnabled)
         XCTAssertEqual(store.backlightTimeoutSeconds, 15)
+        XCTAssertEqual(store.backlightBrightness, .medium)
         XCTAssertFalse(store.volumeLimitEnabled)
         XCTAssertEqual(store.equalizerPreset, "Off")
         XCTAssertFalse(store.convertAllToAAC320)
@@ -272,6 +273,16 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertTrue(store.pendingBreakdown.isEmpty)
     }
 
+    func testDefaultUpdateFeedIsTheGitHubPreviewManifest() throws {
+        let feed = CompanionStore.defaultUpdateFeedURL
+        XCTAssertFalse(feed.isEmpty)
+        let url = try XCTUnwrap(URL(string: feed))
+        XCTAssertEqual(url.scheme, "https")
+        XCTAssertEqual(url.host, "github.com")
+        XCTAssertEqual(url.path,
+                       "/deandromi/DenPod/releases/download/preview/denpod-update-manifest")
+    }
+
     func testStoreSettingsEQAndPlaylistsSyncToVolumeAndServiceModeGuardsWrites() async throws {
         struct MockServiceTransport: ServiceModeTransport {
             func queryStatus() async throws -> ServiceModeStatus {
@@ -287,6 +298,8 @@ final class CompanionAppTests: XCTestCase {
 
         let monitor = DeviceMonitor()
         let store = CompanionStore(monitor: monitor, serviceModeTransport: MockServiceTransport())
+        // No network in a unit test: the empty URL keeps checkForUpdates offline.
+        store.updateFeedURL = ""
 
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("DenPodStoreSync-\(UUID().uuidString)", isDirectory: true)
@@ -314,6 +327,7 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertEqual(store.serviceRefusalCode, 7)
 
         store.accent = .blue
+        store.backlightBrightness = .high
         store.setEQBand(2, decibels: 6)
         store.addPlaylist(name: "Favorites", trackPaths: ["Music/Track.flac"])
         await store.startSync()
@@ -326,6 +340,7 @@ final class CompanionAppTests: XCTestCase {
         await store.startSync()
         let readBack = try DeviceSettingsStore.read(from: dir)
         XCTAssertEqual(readBack?.accentIndex, 1) // blue
+        XCTAssertEqual(readBack?.brightness, .high)
         XCTAssertEqual(readBack?.eqCustomActive, true)
         XCTAssertEqual(readBack?.eqCustomDB, [0, 0, 6, 0, 0])
         let lists = try PlaylistDirectory.readAll(from: dir)
@@ -424,6 +439,8 @@ final class CompanionAppTests: XCTestCase {
         )
 
         let store = CompanionStore(monitor: monitor, secretStore: secrets)
+        // No network in a unit test: the empty URL keeps checkForUpdates offline.
+        store.updateFeedURL = ""
         store.listenBrainzToken = "my-secret-token"
         store.saveScrobbleCredentials()
         XCTAssertEqual(secrets.read(account: "listenbrainz.token"), "my-secret-token")
@@ -530,6 +547,8 @@ final class CompanionAppTests: XCTestCase {
 
         let monitor = DeviceMonitor()
         let store = CompanionStore(monitor: monitor, secretStore: InMemorySecretStore())
+        // No network in a unit test: the empty URL keeps checkForUpdates offline.
+        store.updateFeedURL = ""
         let device = ConnectedDevice(
             id: "mock-existing",
             name: "DenPod Classic",
