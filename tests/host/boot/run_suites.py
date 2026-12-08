@@ -13,6 +13,7 @@ What this file proves, and what it does not:
 Run it with `make host` from bootloader/.
 """
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -203,6 +204,115 @@ def refusal_truncated_image(suite):
     disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
     engine = new_engine(suite, disk)
     suite.equal(engine.number("decide"), RANGE, "a manifest does not vouch for another area")
+    engine.close()
+
+
+def refusal_truncated_on_the_medium(suite):
+    suite.scenario("refusal: the medium truncates the image -> io")
+    # The manifest is intact and claims its 4096 bytes; the second half of the
+    # image sectors do not answer. A verifier that hashes as it reads has half a
+    # digest when the read fails, and must refuse rather than jump to it.
+    disk = good_disk()
+    engine = new_engine(suite, disk)
+    engine.send("readfail %d 4 %d" % (bi.image_sector(0) + 4, IO))
+    suite.equal(engine.number("decide"), IO, "a read failure inside the image is io")
+    suite.equal(state_of(engine)["reason"], IO, "the reason is recorded, not recited")
+    engine.send("readok")
+    suite.equal(engine.number("decide"), OK,
+                "and the same image verifies once the medium answers again")
+    engine.close()
+
+
+def refusal_zero_length_image(suite):
+    suite.scenario("refusal: a manifest claiming zero bytes -> range")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0, size=0)
+    disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), RANGE, "zero bytes is not an image")
+    engine.close()
+
+
+def refusal_format_version(suite):
+    suite.scenario("refusal: wrong format version in the header -> version")
+    disk = bi.Disk()
+    disk.header(version=2)
+    disk.install(0)
+    disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), VERSION,
+                "a partition this bootloader does not understand")
+    engine.close()
+
+    suite.scenario("refusal: wrong format version in the manifest -> version")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0, manifest_kwargs={"version": 2})
+    disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), VERSION, "a manifest from another format")
+    engine.close()
+
+
+def refusal_manifest_magic(suite):
+    suite.scenario("refusal: bad manifest magic -> magic")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0, manifest_kwargs={"magic": b"NOTMANI"})
+    disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), MAGIC,
+                "the manifest is checked before its contents")
+    engine.close()
+
+
+def refusal_flipped_signature(suite):
+    suite.scenario("refusal: one flipped signature bit -> signature, not key")
+    image = bi.firmware_image(4096)
+    digest = hashlib.sha256(image).digest()
+    good = bi.manifest(0, bi.image_sector(0), 4096, digest)
+    signature = bytearray(good[68:132])
+    signature[7] ^= 0x01
+    disk = bi.Disk()
+    disk.header()
+    disk.put_image(0, image)
+    disk.put(bi.manifest_sector(0),
+             bi.manifest(0, bi.image_sector(0), 4096, digest,
+                         signature=bytes(signature)))
+    disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), SIGNATURE,
+                "a valid key and key id, a signature that does not verify")
+    engine.close()
+
+
+def refusal_corrupt_ends(suite):
+    # The digest is over the whole image, so both ends have to be inside it: a
+    # loop that started one byte late or stopped one byte early would pass a
+    # middle-of-image test and miss these two.
+    for end, at in [("first", 0), ("last", -1)]:
+        suite.scenario("refusal: corrupt %s image byte -> digest" % end)
+        disk = good_disk()
+        payload = bytearray(bi.firmware_image(4096))
+        payload[at] ^= 0xFF
+        disk.put_image(0, bytes(payload))
+        engine = new_engine(suite, disk)
+        suite.equal(engine.number("decide"), DIGEST,
+                    "the %s byte is inside the digest" % end)
+        engine.close()
+
+
+def refusal_both_slots_failed(suite):
+    suite.scenario("refusal: both slots failed -> no image")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0)
+    disk.install(1)
+    disk.state(0, 1, 0, [bi.FAILED, bi.FAILED], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), NO_IMAGE, "no slot may be tried")
+    suite.equal(state_of(engine)["reason"], NO_IMAGE, "and the reason is on the record")
     engine.close()
 
 
@@ -518,6 +628,13 @@ def main():
         refusal_wrong_key,
         refusal_boot_state,
         refusal_records,
+        refusal_format_version,
+        refusal_manifest_magic,
+        refusal_flipped_signature,
+        refusal_corrupt_ends,
+        refusal_zero_length_image,
+        refusal_truncated_on_the_medium,
+        refusal_both_slots_failed,
         three_starts_then_fallback,
         fallback_survives_a_cut_during_the_count,
         promotion_by_the_thing_being_tested,

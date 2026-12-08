@@ -16,8 +16,11 @@
 #include <string.h>
 
 #include "den_boot_disk.h"
+#include "den_boot_key.h"
 #include "den_records.h"
+#include "den_sha256.h"
 #include "den_test.h"
+#include "den_verify.h"
 
 #define FAKE_SECTOR_BYTES 512u
 #define FAKE_IDENTIFY_BYTES 512u
@@ -46,6 +49,12 @@ typedef struct fake_ata
     uint8_t flush_stall;    /* the next flush never drops BSY */
     uint8_t flush_failed;   /* the flush in flight is refusing */
     uint8_t flush_stalled;  /* the flush in flight is stuck */
+
+    /* A drive that refuses reads at or past this LBA, the way a medium with a
+     * bad patch does: the command is accepted and the transfer errors. Zero
+     * means every read answers. */
+    uint64_t read_error_lba;
+    uint8_t read_failed;    /* the read in flight is refusing */
 } fake_ata;
 
 static void put16(uint8_t *bytes, unsigned int word_index, uint16_t value)
@@ -71,11 +80,11 @@ static void put_string(uint8_t *bytes, unsigned int first_word,
 }
 
 static void fake_identify_build(fake_ata *fake, uint8_t lba48,
-                                uint16_t sector_bytes)
+                                uint16_t sector_bytes, uint32_t sectors)
 {
     memset(fake->identify, 0, sizeof fake->identify);
     fake->identify[0] = 0x00u;                  /* not removable */
-    put16(fake->identify, 60u, (uint16_t)(FAKE_DISK_SECTORS & 0xffffu));
+    put16(fake->identify, 60u, (uint16_t)(sectors & 0xffffu));
     put16(fake->identify, 61u, 0u);
     if (lba48 != 0u)
     {
@@ -88,7 +97,7 @@ static void fake_identify_build(fake_ata *fake, uint8_t lba48,
          * the extended flush, which is what an LBA48 drive is. */
         put16(fake->identify, 83u, (uint16_t)((1u << 10) | (1u << 13)));
         put16(fake->identify, 86u, (uint16_t)(1u << 10));
-        put16(fake->identify, 100u, (uint16_t)(FAKE_DISK_SECTORS & 0xffffu));
+        put16(fake->identify, 100u, (uint16_t)(sectors & 0xffffu));
         put16(fake->identify, 101u, 0u);
     }
     if (sector_bytes != (uint16_t)FAKE_SECTOR_BYTES)
@@ -152,6 +161,10 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
             if (fake->flush_failed != 0u)
             {
                 return 0x41u;               /* DRDY | ERR */
+            }
+            if ((fake->read_failed != 0u) && (fake->phase != 0u))
+            {
+                return 0x41u;               /* DRDY | ERR: the read is refusing */
             }
             if (fake->phase == 0u)
             {
@@ -223,6 +236,9 @@ static void fake_command(fake_ata *fake, uint8_t command)
         fake->lba = lba;
         fake->remaining = count * FAKE_SECTOR_BYTES;
         fake->phase = (command == 0x30u || command == 0x34u) ? 3u : 2u;
+        fake->read_failed =
+            ((fake->phase == 2u) && (fake->read_error_lba != 0u)
+             && (lba >= fake->read_error_lba)) ? 1u : 0u;
         fake->latches = 0u;
         return;
     }
@@ -309,15 +325,21 @@ static uint32_t fake_clock(void *context)
     return fake_ms;
 }
 
-static void fake_reset(fake_ata *fake, uint8_t *disk, uint8_t lba48,
-                       uint16_t sector_bytes)
+static void fake_reset_sized(fake_ata *fake, uint8_t *disk, uint8_t lba48,
+                             uint16_t sector_bytes, uint32_t sectors)
 {
     memset(fake, 0, sizeof *fake);
     fake->disk = disk;
-    fake->sectors = FAKE_DISK_SECTORS;
+    fake->sectors = sectors;
     fake->lba48 = lba48;
     fake_ms = 0u;
-    fake_identify_build(fake, lba48, sector_bytes);
+    fake_identify_build(fake, lba48, sector_bytes, sectors);
+}
+
+static void fake_reset(fake_ata *fake, uint8_t *disk, uint8_t lba48,
+                       uint16_t sector_bytes)
+{
+    fake_reset_sized(fake, disk, lba48, sector_bytes, FAKE_DISK_SECTORS);
 }
 
 /* A pattern that differs by sector and by position, so a skipped sector or a
@@ -1062,6 +1084,161 @@ static int case_locate_records(void)
     return 0;
 }
 
+/* --- the loader path: §10.3 over records read through the ATA port -------
+ *
+ * The cases above prove the seam moves sectors; this proves the verifier runs
+ * on what it moved. The records are written through den_boot_disk's own io and
+ * read back by den_verify_slot through the same port, so the bytes cross the
+ * PIO handshake in both directions -- the ATA-to-SDRAM path, not a memory fake.
+ *
+ * The disk is sized for the real record layout (DEN_RECORDS_SECTOR plus the
+ * first image slot), which is why this one case allocates: every other case
+ * needs a few hundred sectors.
+ */
+#define LOADER_DISK_SECTORS (DEN_RECORDS_SECTOR + DEN_SEC_IMAGE0 + 64u)
+#define LOADER_IMAGE_SECTORS 8u
+#define LOADER_IMAGE_BYTES (LOADER_IMAGE_SECTORS * FAKE_SECTOR_BYTES)
+#define LOADER_BOARD 1u
+#define LOADER_LOAD 0x08000000u
+
+/* The image the baseline manifest describes. A manifest is signed over the
+ * image's digest, so this pattern is part of the fixture: changing it changes
+ * the digest and the signature below stops verifying, which the baseline check
+ * reports rather than hides. */
+static void loader_image(uint8_t *out, uint32_t length)
+{
+    uint32_t i;
+
+    for (i = 0u; i < length; i++)
+    {
+        out[i] = (uint8_t)((i * 37u) + (i >> 8));
+    }
+}
+
+/* ed25519 by the development key (den_boot_key.c) over
+ * den_manifest_signing_bytes() of the baseline manifest: slot 0, board
+ * LOADER_BOARD, load LOADER_LOAD, LOADER_IMAGE_BYTES at
+ * den_slot_image_sector(0), key id DEN_BOOT_KEY_ID, and the SHA-256 of
+ * loader_image(). It was produced by bootimage.py's dev seed; if a field, the
+ * pattern or the key changes, regenerate it and the baseline check will say so. */
+static const uint8_t loader_signature[64] = {
+    0x60u, 0xDAu, 0xD1u, 0x93u, 0xC6u, 0x45u, 0x08u, 0xC9u,
+    0x58u, 0x5Au, 0xACu, 0x07u, 0x2Bu, 0x5Du, 0x51u, 0x69u,
+    0x86u, 0x04u, 0xCBu, 0x47u, 0x1Eu, 0x09u, 0x2Cu, 0x80u,
+    0x65u, 0x1Du, 0x3Du, 0x27u, 0x6Eu, 0x7Au, 0xB4u, 0x6Du,
+    0x88u, 0xBCu, 0xB5u, 0x21u, 0xF7u, 0x4Fu, 0x09u, 0xF8u,
+    0x30u, 0xF0u, 0xF2u, 0x29u, 0x52u, 0xA1u, 0xC1u, 0xA7u,
+    0xC0u, 0xE7u, 0x83u, 0xA5u, 0x1Du, 0x60u, 0x17u, 0x43u,
+    0x65u, 0x3Bu, 0xCEu, 0xCDu, 0x4Du, 0x0Fu, 0xAEu, 0x0Fu,
+};
+
+static int case_loader_path(void)
+{
+    static fake_ata fake;
+    uint8_t *disk =
+        (uint8_t *)malloc((size_t)LOADER_DISK_SECTORS * FAKE_SECTOR_BYTES);
+    uint8_t image[LOADER_IMAGE_BYTES];
+    uint8_t digest[DEN_SHA256_BYTES];
+    den_boot_disk boot_disk;
+    den_boot_header header;
+    den_manifest manifest;
+    den_verify_context context;
+    den_verified verified;
+    uint32_t image_sector = (uint32_t)den_slot_image_sector(0u);
+
+    CHECK(disk != NULL);
+    memset(disk, 0, (size_t)LOADER_DISK_SECTORS * FAKE_SECTOR_BYTES);
+    fake_reset_sized(&fake, disk, 0u, 512u, LOADER_DISK_SECTORS);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, fake_port(&fake), fake_clock, NULL),
+             DEN_OK);
+
+    /* A partition with a valid header and a complete, signed installation. */
+    memset(&header, 0, sizeof header);
+    header.board_id = LOADER_BOARD;
+    header.image_capacity = DEN_IMAGE_MAX_BYTES;
+    CHECK_EQ(den_header_write(&boot_disk.io, &header), DEN_REFUSE_NONE);
+
+    loader_image(image, LOADER_IMAGE_BYTES);
+    CHECK_EQ(boot_disk.io.write(&boot_disk.io, image_sector,
+                                LOADER_IMAGE_SECTORS, image),
+             DEN_REFUSE_NONE);
+    den_sha256_hash(image, LOADER_IMAGE_BYTES, digest);
+
+    memset(&manifest, 0, sizeof manifest);
+    manifest.slot = 0u;
+    manifest.board_id = LOADER_BOARD;
+    manifest.load_address = LOADER_LOAD;
+    manifest.image_length = LOADER_IMAGE_BYTES;
+    manifest.image_sector = image_sector;
+    manifest.key_id = DEN_BOOT_KEY_ID;
+    memcpy(manifest.image_sha256, digest, DEN_SHA256_BYTES);
+    memcpy(manifest.signature, loader_signature, 64u);
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+
+    context.board_id = LOADER_BOARD;
+    context.window.load_min = LOADER_LOAD;
+    context.window.load_max = 0x0FFFFFFFu;
+
+    /* The baseline: the image came off the ATA port and both the digest and
+     * the signature held. */
+    memset(&verified, 0, sizeof verified);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_NONE);
+    CHECK_EQ(verified.slot, 0u);
+    CHECK_EQ(verified.load_address, LOADER_LOAD);
+    CHECK_EQ(verified.image_length, LOADER_IMAGE_BYTES);
+    CHECK(memcmp(verified.image_sha256, digest, DEN_SHA256_BYTES) == 0);
+
+    /* A corrupt image: one byte the manifest did not describe. */
+    disk[(image_sector * FAKE_SECTOR_BYTES) + 100u] ^= 0x01u;
+    memset(&verified, 0xA5, sizeof verified);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_DIGEST);
+    CHECK_EQ(verified.slot, 0xA5A5A5A5u);   /* a refusal verifies nothing */
+    disk[(image_sector * FAKE_SECTOR_BYTES) + 100u] ^= 0x01u;
+
+    /* A manifest for another board. */
+    manifest.board_id = LOADER_BOARD + 1u;
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_BOARD);
+    manifest.board_id = LOADER_BOARD;
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+
+    /* A manifest naming another key. */
+    manifest.key_id = (uint16_t)(DEN_BOOT_KEY_ID ^ 0xffffu);
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_KEY);
+    manifest.key_id = DEN_BOOT_KEY_ID;
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+
+    /* A signature that does not verify: the key label is right and the
+     * arithmetic fails, which is a different refusal from the one above. */
+    manifest.signature[0] ^= 0x01u;
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_SIGNATURE);
+    manifest.signature[0] ^= 0x01u;
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+
+    /* The drive stops answering half way through the image. */
+    fake.read_error_lba = (uint64_t)image_sector + 4u;
+    memset(&verified, 0xA5, sizeof verified);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_IO);
+    CHECK_EQ(verified.slot, 0xA5A5A5A5u);
+    fake.read_error_lba = 0u;
+
+    /* And it was the transport, not the bytes: with the drive answering again
+     * the same image verifies. */
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_NONE);
+
+    free(disk);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "bind and identify", case_bind },
@@ -1071,7 +1248,8 @@ static const struct den_test_case cases[] =
     { "chunked read", case_chunked_read },
     { "PIO port handshake, latch and timeouts", case_port_bridge },
     { "refusals", case_refusals },
-    { "locate records across shrouded offsets", case_locate_records }
+    { "locate records across shrouded offsets", case_locate_records },
+    { "verification through the loader path", case_loader_path }
 };
 
 int main(void)

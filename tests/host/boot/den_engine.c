@@ -16,6 +16,8 @@
  *   uncut
  *   ioerr <code>                 force a transport error on every write
  *   iofail <count> <code>        force `count` write errors, then the transport heals
+ *   readfail <first> <count> <code>  refuse reads overlapping that sector range
+ *   readok                       the medium answers again
  *   decide                       one boot: select, verify, hand off
  *   verify <slot>                §10.3 over one slot, without selecting
  *   promote <slot>               the firmware's self-test passed
@@ -49,6 +51,27 @@ static den_boot_state g_state;
 static den_boot_state_cache g_cache;
 static den_boot_decision g_decision;
 static den_verify_context g_context;
+
+/* The suite can make a range of the medium unreadable: the engine owns the disk,
+ * so it wraps the fake's read instead of teaching the boot code that a disk can
+ * lie. That is how a physically truncated image is simulated -- the manifest is
+ * intact and claims its full length, and the sectors past a point refuse. */
+static den_refusal (*g_disk_read)(den_sector_io *, uint64_t, uint32_t, uint8_t *);
+static uint64_t g_read_fail_first;
+static uint32_t g_read_fail_count;
+static den_refusal g_read_fail_code;
+static uint8_t g_read_fail_armed;
+
+static den_refusal engine_read(den_sector_io *self, uint64_t sector,
+                               uint32_t count, uint8_t *into)
+{
+    if ((g_read_fail_armed != 0u)
+        && (sector < (g_read_fail_first + (uint64_t)g_read_fail_count))
+        && ((sector + (uint64_t)count) > g_read_fail_first)) {
+        return g_read_fail_code;
+    }
+    return g_disk_read(self, sector, count, into);
+}
 
 static void show_state(void)
 {
@@ -98,6 +121,8 @@ int main(void)
         return 2;
     }
     den_fake_disk_init(&g_disk, g_bytes, MAX_SECTORS);
+    g_disk_read = g_disk.io.read;
+    g_disk.io.read = engine_read;
     g_context.board_id = 0u;
     g_context.window.load_min = 0u;
     g_context.window.load_max = 0xFFFFFFFFu;
@@ -170,6 +195,20 @@ int main(void)
                 den_fake_disk_fail_writes(&g_disk, count, (den_refusal)code);
                 printf("iofail %u %u\n", count, code);
             }
+        } else if (strcmp(word, "readfail") == 0) {
+            unsigned long long first = 0u;
+            unsigned count = 0u;
+            unsigned code = 0u;
+            if (sscanf(line, "%31s %llu %u %u", word, &first, &count, &code) == 4) {
+                g_read_fail_first = (uint64_t)first;
+                g_read_fail_count = (uint32_t)count;
+                g_read_fail_code = (den_refusal)code;
+                g_read_fail_armed = 1u;
+                printf("readfail %llu %u %u\n", first, count, code);
+            }
+        } else if (strcmp(word, "readok") == 0) {
+            g_read_fail_armed = 0u;
+            printf("readok ok\n");
         } else if (strcmp(word, "reload") == 0) {
             /* A fresh power-on: nothing is remembered but what is on the disk. */
             memset(&g_state, 0, sizeof g_state);
