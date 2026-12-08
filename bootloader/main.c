@@ -7,13 +7,14 @@
  * order, den_boot_splash_show().
  *
  * §10.10 is why the disk is the only thing consulted about what comes next:
- * this image does not know whether there is music. It verifies the image the
- * manifest names and jumps to the address the manifest gives. **Nothing here
- * copies the image to that address** — den_verify hashes it where it sits on
- * disk, and §10.3's list does not name a load step — so the jump lands on
- * whatever the manifest's `load_address` holds. That is the design as written,
- * and whether a loader belongs in this image is the owner's decision, not this
- * branch's.
+ * this image does not know whether there is music. den_boot_decide() verifies
+ * the slot manifest and the payload on disk against it first (den_verify_slot());
+ * only a verified decision reaches boot_load_verified(), which copies that
+ * image from its disk slot into `s_decision.verified.load_address` in SDRAM;
+ * and den_boot_jump() then cleans the caches and branches there with the
+ * boot-info page as the firmware's one argument. The jump lands on the address
+ * the manifest names because this image put the verified bytes there, not
+ * because something else was already there.
  *
  * A refusal is the room of §5.3 in its error state, a brief dwell so it can be
  * seen, and a reset (§10.5's fallback ends here; §8.3 owns what the firmware
