@@ -15,6 +15,7 @@
 #   make -f mk/tools.mk tools-qemu     §14.5: 14-subsystem bare-metal ARM926EJ-S QEMU check
 #   make -f mk/tools.mk tools-fuzz     ASan/UBSan mutational fuzzing (12 parsers)
 #   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
+#   make -f mk/tools.mk tools-release-local  the local bundle in build/release/
 #
 # All three go through the root as well: `tools-gates` and `tools-repro` are in
 # CHECK_TARGETS and `tools-test` is in TEST_TARGETS, so `make checks` and `make test`
@@ -59,7 +60,7 @@ ALL_TARGETS   += tools-gates
 CHECK_TARGETS += tools-gates tools-repro tools-stack tools-gallery tools-qemu
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-fuzz
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-fuzz tools-release-local
 
 tools: tools-gates
 
@@ -110,6 +111,11 @@ tools-fuzz:
 # shown; on failure the whole log is, because the traceback is the useful part.
 TOOLS_TEST_LOG ?= build/tools/tools-test.log
 
+# The image tools' suite is named here as well as found by the discovery
+# pattern below: if it is renamed or lost, make says so instead of quietly
+# running one suite fewer.
+TOOLS_IMAGE_TESTS := $(TOOLS_TESTS)/test_image_tools.py
+
 # The suite receives the same constitution the root build runs with, so
 # test_constitution.py checks the wiring rather than a copy of the text. The
 # values are defined either way: when this fragment is invoked alone it read
@@ -126,7 +132,7 @@ TOOLS_CONSTITUTION_ENV = DEN_WARN='$(DEN_WARN)' DEN_CODEGEN='$(DEN_CODEGEN)' \
                          DEN_FORBIDDEN_DIVIDE='$(DEN_FORBIDDEN_DIVIDE)' \
                          DEN_TOOLCHAIN='$(DEN_TOOLCHAIN)' DEN_CC='$(DEN_CC)'
 
-tools-test:
+tools-test: $(TOOLS_IMAGE_TESTS)
 	@mkdir -p $(dir $(TOOLS_TEST_LOG))
 	@$(TOOLS_CONSTITUTION_ENV) \
 	  $(TOOLS_PYTHON) -m unittest discover -s $(TOOLS_TESTS) -p 'test_*.py' -v \
@@ -231,6 +237,83 @@ tools-repro: $(DEN_PIN_STAMP)
 	@$(TOOLS_PYTHON) $(TOOLS_REPRO)/den_repro.py \
 	  --a $(TOOLS_REPRO_BUILD)/fw-a/$(TOOLS_REPRO_FW_IMAGE) \
 	  --b $(TOOLS_REPRO_BUILD)/fw-b/$(TOOLS_REPRO_FW_IMAGE)
+
+# --- the local release bundle ---------------------------------------------
+# What one machine can assemble without a device, in one directory:
+#
+#   make -f mk/tools.mk tools-release-local
+#   make -f mk/tools.mk tools-release-local DEN_RELEASE_KEY_DIR=~/denpod-release-key
+#
+# The first form signs with the development key (--dev). It is a preview, not a
+# release: the bootloader it builds carries that same public key, so the pair is
+# self-consistent and nothing about it is secret. The second signs with the
+# owner's seed and runs bootloader/check_key.py --release first, because a
+# bootloader compiled with the development key cannot verify a release-signed
+# part. That gate checks the bytes, not the id. The tree's den_boot_key.c must
+# still hold the public half of DEN_RELEASE_KEY_DIR's seed; the gate refuses the
+# development key but cannot know which release key you meant.
+#
+# The .part keeps its -dev name in both forms: it is the same preview layout,
+# and only the signature differs.
+#
+# The manifest's key id is the bootloader's own label, read from
+# den_boot_key.h: the bootloader refuses a manifest that names another id
+# before it verifies anything (§10.4), so a release signed with the right key
+# and the wrong label would be refused by the very bootloader it installs.
+# check_key.py stays the authority for the release gate; this only carries the
+# number the manifest has to repeat.
+#
+# It is deliberately absent from ALL_TARGETS/CHECK_TARGETS/TEST_TARGETS. It
+# writes a bundle and signs it, and `make` must never do that as a side effect.
+# The versions default to 0.0.0 because §15.6's version has no single home in
+# the tree yet; a real release passes the two variables.
+TOOLS_RELEASE_DIR          ?= build/release
+TOOLS_RELEASE_BOOT_BUILD   ?= build/bootloader
+TOOLS_RELEASE_FW_BUILD     ?= build/firmware
+TOOLS_RELEASE_BOOT_VERSION ?= 0.0.0
+TOOLS_RELEASE_FW_VERSION   ?= 0.0.0
+TOOLS_RELEASE_KEY_ID       ?= $(shell sed -n \
+  's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' bootloader/den_boot_key.h)
+TOOLS_RELEASE_ARTIFACTS    := bootloader-ipod6g.ipod firmware.bin \
+                             firmware-ipod6g-dev.part denpod-update-manifest
+
+ifneq ($(strip $(DEN_RELEASE_KEY_DIR)),)
+TOOLS_RELEASE_SIGN := --privkey-hex "$$(cat $(DEN_RELEASE_KEY_DIR)/release.seed.hex)"
+else
+TOOLS_RELEASE_SIGN := --dev
+endif
+
+tools-release-local:
+	@mkdir -p $(TOOLS_RELEASE_DIR)
+	@if [ -n "$(strip $(DEN_RELEASE_KEY_DIR))" ]; then \
+	  $(TOOLS_PYTHON) bootloader/check_key.py --release || exit 1; \
+	fi
+	$(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image \
+	  BOOT_BUILD=$(TOOLS_RELEASE_BOOT_BUILD)
+	$(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image \
+	  FW_BUILD=$(TOOLS_RELEASE_FW_BUILD)
+	@cp $(TOOLS_RELEASE_BOOT_BUILD)/bootloader-ipod6g.ipod \
+	  $(TOOLS_RELEASE_DIR)/bootloader-ipod6g.ipod
+	@cp $(TOOLS_RELEASE_FW_BUILD)/firmware.bin $(TOOLS_RELEASE_DIR)/firmware.bin
+	@if [ -z "$(TOOLS_RELEASE_KEY_ID)" ]; then \
+	  echo "release: REFUSED — no DEN_BOOT_KEY_ID in bootloader/den_boot_key.h"; \
+	  exit 1; \
+	fi
+	@$(TOOLS_PYTHON) tools/image/den_fw_pack.py \
+	  --bin $(TOOLS_RELEASE_DIR)/firmware.bin \
+	  --out-part $(TOOLS_RELEASE_DIR)/firmware-ipod6g-dev.part \
+	  --key-id $(TOOLS_RELEASE_KEY_ID) \
+	  $(TOOLS_RELEASE_SIGN) --quiet
+	@$(TOOLS_PYTHON) tools/image/den_update_manifest.py \
+	  --part $(TOOLS_RELEASE_DIR)/firmware-ipod6g-dev.part \
+	  --bootloader $(TOOLS_RELEASE_DIR)/bootloader-ipod6g.ipod \
+	  --firmware $(TOOLS_RELEASE_DIR)/firmware.bin \
+	  --boot-version $(TOOLS_RELEASE_BOOT_VERSION) \
+	  --fw-version $(TOOLS_RELEASE_FW_VERSION) \
+	  --out $(TOOLS_RELEASE_DIR)/denpod-update-manifest
+	@cd $(TOOLS_RELEASE_DIR) && shasum -a 256 $(TOOLS_RELEASE_ARTIFACTS) \
+	  > SHA256SUMS.txt
+	@cat $(TOOLS_RELEASE_DIR)/SHA256SUMS.txt
 
 # For the lane that has just fixed one of its own findings: what to delete from
 # expected.txt. Reads the same run, so the answer cannot drift from the verdict.
