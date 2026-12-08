@@ -57,12 +57,13 @@
  * the first record then speaks for the album. The filter reads no other track.
  *
  * COUNTS. The index header carries the track count and nothing about artists,
- * albums or formats, so opening the library reads every record twice — once in
- * artist order, once in album order — and keeps three counts and one count per
- * format. That is the library's open cost, not the index's: den_index_open
- * still reads only the header and the anchors (§12.13). The library is opened
- * when browsing starts, not at boot. The ladder's 26 entry indices ride the
- * same artist walk, so they add no read to that cost.
+ * albums or formats, so opening the library counts artists and albums by
+ * galloping run boundaries in artist and album order (`run_end`), and tallies
+ * format counts in one sequential pass over the records. That is the
+ * library's open cost, not the index's: den_index_open still reads only the
+ * header and the anchors (§12.13). The library is opened when browsing starts,
+ * not at boot. The ladder's 26 entry indices ride the same artist walk, so
+ * they add no read to that cost.
  *
  * THE LADDER. §6.2's A-Z anchors are the writer's, precomputed into the index
  * (§9.9), and each is a record position in the artist order. A screen scrolls
@@ -260,7 +261,8 @@ struct den_model_library
  * and this call refuses a null or unready one before it reads.
  *
  * The header and the anchors are already decoded by den_index_open; this call
- * reads every record twice through the cache, as the note above says. Returns
+ * computes the counts and ladder through the cache, as the note above says.
+ * Returns
  * DEN_MODEL_LIBRARY_OK, or
  * DEN_MODEL_LIBRARY_ERR_ARGUMENT for a null pointer or an unready cache, or
  * DEN_MODEL_LIBRARY_ERR_INDEX_OPEN when `index` was never opened or its

@@ -5,8 +5,9 @@
  * What this file adds to the index reader is one decision and the walks and
  * questions around it:
  *  - the reference encoding (record file offset + 1, so 0 stays "no track"),
- *  - the counts, built at open by walking the artist order and the album order
- *    once each, because the format carries no artist, album or format count,
+ *  - the counts, built at open by jumping the runs of the artist and album
+ *    orders and reading the records once in file order for the format tally,
+ *    because the format carries no artist, album or format count,
  *  - the grouped lists, which collapse a run of equal ids in an order into
  *    one entry. The library never compares two names and never sorts: §9.9
  *    says the companion has already done that, and the order array is the
@@ -200,6 +201,84 @@ static int read_position(struct den_model_library *library, unsigned int order,
 }
 
 /*
+ * One past the last record of the run that starts at `start` in `order`: the
+ * first position whose entry_id is not `target_id`, or `records` when the run
+ * reaches the end of the order. The caller has just read the record at `start`
+ * and knows its id, so `start` is a member and never a guess, and `start` is
+ * below the record count.
+ *
+ * Gallop, then bisect: probes at start + 1, + 2, + 4 ... find a bound in
+ * O(log run) reads, and the bisection between the last member and the first
+ * non-member costs the same again. A linear scan is O(run), which the artist
+ * walk paid once per record of the file. The predicate is monotone because
+ * §9.9's writer keeps a run contiguous; that is what makes the skipped
+ * positions safe to assume members.
+ */
+static int run_end(struct den_model_library *library, unsigned int order,
+                   den_model_library_kind kind, uint32_t start,
+                   uint32_t target_id, uint32_t *end)
+{
+    struct den_index_record record;
+    uint32_t records = library->index->header.records;
+    uint32_t lo = start;             /* last position known to be a member */
+    uint32_t span = records - start; /* positions from lo to the end */
+    uint32_t step = 1u;
+    uint32_t hi;
+    int rc;
+
+    /*
+     * The step is clamped to the span before it is added, so no probe can wrap,
+     * and the doubling below never leaves the span, so `step` cannot wrap
+     * either: a run longer than 2^31 would otherwise double to zero.
+     */
+    for (;;)
+    {
+        uint32_t probe;
+
+        if (step >= span)
+        {
+            hi = records;
+            break;
+        }
+        probe = lo + step;
+        rc = read_position(library, order, probe, NULL, &record);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+        if (entry_id(&record, kind) != target_id)
+        {
+            hi = probe;
+            break;
+        }
+        lo = probe;
+        span -= step;
+        if (step >= span || step > span - step)
+            step = span; /* the next probe lands on the end and is clamped */
+        else
+            step <<= 1;
+    }
+
+    /*
+     * Bisect (lo, hi): lo is a member, hi is the end or a non-member. Every
+     * midpoint is strictly between them, so it is a position that exists.
+     */
+    while (hi - lo > 1u)
+    {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+
+        rc = read_position(library, order, mid, NULL, &record);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+        if (entry_id(&record, kind) == target_id)
+            lo = mid;
+        else
+            hi = mid;
+    }
+
+    *end = hi;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
  * One grouped entry: the run of equal ids that begins at `position` of `order`,
  * read as den_model_library_entry, plus two facts the walks' callers need:
  *
@@ -219,11 +298,9 @@ static int entry_step(struct den_model_library *library, unsigned int order,
                       uint32_t *artist_id)
 {
     struct den_index_record record;
-    uint32_t records = library->index->header.records;
-    uint32_t following;
+    uint32_t following = 0;
     uint32_t number = 0;
     uint32_t id;
-    uint32_t count = 1;
     den_model_track first;
     int rc;
 
@@ -234,21 +311,13 @@ static int entry_step(struct den_model_library *library, unsigned int order,
     id = entry_id(&record, kind);
     first = reference_for(library, number);
     *artist_id = record.artist_id;
-    following = position + 1u;
 
-    while (following < records)
-    {
-        rc = read_position(library, order, following, NULL, &record);
-        if (rc != DEN_MODEL_LIBRARY_OK)
-            return rc;
-        if (entry_id(&record, kind) != id)
-            break;
-        ++count;
-        ++following;
-    }
+    rc = run_end(library, order, kind, position, id, &following);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return rc;
 
     entry->id = id;
-    entry->tracks = count;
+    entry->tracks = following - position;
     entry->first = position;
     entry->track = first;
     *next = following;
@@ -257,18 +326,21 @@ static int entry_step(struct den_model_library *library, unsigned int order,
 
 /*
  * The counts: the header's record count, the runs of each grouping id in its
- * order, and one tally per format byte. Both walks read every record, which is
- * the open cost the header documents. The format tally rides the artist walk
- * because that walk already sees every record and §9.9 guarantees its order is
- * a permutation of them.
+ * order, and one tally per format byte. A run costs one read at its start and
+ * then run_end's jump, so the two grouped walks are O(runs log run) reads; the
+ * format tally is the one pass that reads every record, and it reads them in
+ * file order, where 64-byte records share a 4 KiB page instead of one random
+ * page per track.
  *
- * The ladder rides that same walk. Anchors are record positions, and the screen
- * scrolls to entry indices of the grouped artist list, so when a new artist
- * entry starts at `position` it answers every letter whose anchor run starts at
- * or before that position and has not been answered. An empty bucket's first
- * position is the next run's start, so a letter with no artist gets the first
- * artist after it; a letter whose anchor is past the last record stays
- * unanswered here and is clamped to the last entry below.
+ * The ladder rides the artist walk. Anchors are record positions, and the
+ * screen scrolls to entry indices of the grouped artist list, so when a new
+ * artist entry starts at `position` it answers every letter whose anchor run
+ * starts at or before that position and has not been answered. That check ran
+ * at every run start before and runs at every run start now -- `groups` changes
+ * nowhere else -- so the answers are the same ones, bit for bit. An empty
+ * bucket's first position is the next run's start, so a letter with no artist
+ * gets the first artist after it; a letter whose anchor is past the last record
+ * stays unanswered here and is clamped to the last entry below.
  */
 static int count_kinds(struct den_model_library *library,
                        struct den_model_library_counts *counts,
@@ -278,11 +350,10 @@ static int count_kinds(struct den_model_library *library,
     struct den_index_anchor anchor;
     uint32_t records = library->index->header.records;
     uint32_t position;
-    uint32_t previous = 0;
     uint32_t groups = 0;
     uint32_t letter;
+    uint32_t number;
     unsigned int format;
-    int have = 0;
     int rc;
 
     counts->tracks = records;
@@ -292,35 +363,34 @@ static int count_kinds(struct den_model_library *library,
         ladder[letter] = 0;
     letter = 0; /* the loop ends at the bound; the walk below starts at A */
 
-    for (position = 0; position < records; ++position)
+    for (position = 0; position < records; )
     {
         rc = read_position(library, DEN_INDEX_ORDER_ARTIST, position, NULL,
                            &record);
         if (rc != DEN_MODEL_LIBRARY_OK)
             return rc;
 
-        if (!have || record.artist_id != previous)
+        /* The ladder's anchors are the writer's; ask the index for each
+         * pending letter rather than reading its table, so the model keeps no
+         * second path into layer 4's state. */
+        while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS)
         {
-            /* The ladder's anchors are the writer's; ask the index for each
-             * pending letter rather than reading its table, so the model keeps
-             * no second path into layer 4's state. */
-            while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS)
-            {
-                rc = den_index_anchor(library->index, (unsigned int)letter,
-                                      &anchor);
-                if (rc != DEN_INDEX_OK)
-                    return library_error(library, rc);
-                if (anchor.first > position)
-                    break;
-                ladder[letter] = groups;
-                ++letter;
-            }
-            ++groups;
-            previous = record.artist_id;
-            have = 1;
+            rc = den_index_anchor(library->index, (unsigned int)letter,
+                                  &anchor);
+            if (rc != DEN_INDEX_OK)
+                return library_error(library, rc);
+            if (anchor.first > position)
+                break;
+            ladder[letter] = groups;
+            ++letter;
         }
-        if (record.format < DEN_MODEL_LIBRARY_FORMAT_COUNT)
-            ++counts->formats[record.format];
+        ++groups;
+
+        rc = run_end(library, DEN_INDEX_ORDER_ARTIST,
+                     DEN_MODEL_LIBRARY_ARTISTS, position, record.artist_id,
+                     &position);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
     }
     counts->artists = groups;
 
@@ -333,22 +403,30 @@ static int count_kinds(struct den_model_library *library,
         ++letter;
     }
 
+    /* The format tally, in file order: one strictly increasing record number
+     * per iteration, so consecutive reads are consecutive 64-byte records. */
+    for (number = 0; number < records; ++number)
+    {
+        rc = den_index_record(library->index, library->cache, number, &record);
+        if (rc != DEN_INDEX_OK)
+            return library_error(library, rc);
+        if (record.format < DEN_MODEL_LIBRARY_FORMAT_COUNT)
+            ++counts->formats[record.format];
+    }
+
     groups = 0;
-    previous = 0;
-    have = 0;
-    for (position = 0; position < records; ++position)
+    for (position = 0; position < records; )
     {
         rc = read_position(library, DEN_INDEX_ORDER_ALBUM, position, NULL,
                            &record);
         if (rc != DEN_MODEL_LIBRARY_OK)
             return rc;
 
-        if (!have || record.album_id != previous)
-        {
-            ++groups;
-            previous = record.album_id;
-            have = 1;
-        }
+        ++groups;
+        rc = run_end(library, DEN_INDEX_ORDER_ALBUM, DEN_MODEL_LIBRARY_ALBUMS,
+                     position, record.album_id, &position);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
     }
     counts->albums = groups;
     return DEN_MODEL_LIBRARY_OK;

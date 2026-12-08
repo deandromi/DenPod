@@ -28,6 +28,14 @@
  *      off the end and not a crash.
  *   7. A walk's cursor moves only when it returns an entry, so a read refused
  *      mid-run leaves it on the last entry and the same call can be retried.
+ *   8. The run-jumping walks answer exactly what a linear walk did: the
+ *      counts, the ladder and every grouped entry are held against an oracle
+ *      in this file that reads the orders one record at a time, over
+ *      single-track runs, long runs, empty letter buckets, an Unsorted tail
+ *      and an album run longer than a page.
+ *   9. The jumps are bounded: a 5,000-track index opened through an 8-page
+ *      cache costs fewer misses than the record count, where a linear walk
+ *      of one random page per record could not.
  */
 #include "den_test.h"
 
@@ -375,7 +383,7 @@ static int test_a_refused_next_leaves_the_view_where_it_was(void)
     struct den_model_library_entry before;
     struct den_model_library_entry entry;
     struct den_model_library_entry after;
-    den_model_track fourth;
+    den_model_track probed;
     uint32_t number = 0;
     uint32_t start;
 
@@ -390,15 +398,15 @@ static int test_a_refused_next_leaves_the_view_where_it_was(void)
     start = view.position;
     CHECK(start > 1u);
 
-    /* The fourth record of the next artist's run is on a page the walk has not
-     * read: it is four artist cycles (4 * 26 records) from the run's first. A
-     * failure there lands in the middle of the run, after the old code had
-     * already moved its cursor. */
+    /* A record inside the next artist's run, past its first: the run is 8
+     * records here, and the run jump probes start + 1, + 2, + 4 before it
+     * bisects, so the record at start + 4 is a read the walk must make. A
+     * failure there lands in the middle of the run, not on its first read. */
     CHECK_EQ(den_model_library_order_track(&small,
                                            DEN_MODEL_LIBRARY_ORDER_ARTIST,
-                                           start + 3u, &fourth),
+                                           start + 4u, &probed),
              DEN_MODEL_LIBRARY_OK);
-    CHECK_EQ(den_model_library_number(&small, fourth, &number),
+    CHECK_EQ(den_model_library_number(&small, probed, &number),
              DEN_MODEL_LIBRARY_OK);
 
     local_file.fail_offset = small.index->header.records_offset +
@@ -624,6 +632,421 @@ static int test_null_and_bad_vocabulary_are_refusals(void)
     return 0;
 }
 
+/*
+ * The oracle for the counts and the ladder: the linear walk the library used
+ * to make, written from the reader's public calls and sharing no code with the
+ * module under test. A run jump that skips a run, merges two, or resolves a
+ * letter at the wrong entry disagrees here before it can agree with itself.
+ */
+static int reference_counts(struct den_model_library *lib,
+                            struct den_model_library_counts *counts,
+                            uint32_t *ladder)
+{
+    struct den_index_record record;
+    struct den_index_anchor anchor;
+    uint32_t records = lib->index->header.records;
+    uint32_t position;
+    uint32_t previous = 0;
+    uint32_t groups = 0;
+    uint32_t letter;
+    unsigned int format;
+    int have = 0;
+    int rc;
+
+    counts->tracks = records;
+    for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
+        counts->formats[format] = 0u;
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+        ladder[letter] = 0u;
+    letter = 0;
+
+    for (position = 0; position < records; ++position)
+    {
+        uint32_t number = 0;
+
+        rc = den_index_order_position(lib->index, lib->cache,
+                                      DEN_INDEX_ORDER_ARTIST, position,
+                                      &number);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        rc = den_index_record(lib->index, lib->cache, number, &record);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+
+        if (!have || record.artist_id != previous)
+        {
+            while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS)
+            {
+                rc = den_index_anchor(lib->index, (unsigned int)letter,
+                                      &anchor);
+                if (rc != DEN_INDEX_OK)
+                    return rc;
+                if (anchor.first > position)
+                    break;
+                ladder[letter] = groups;
+                ++letter;
+            }
+            ++groups;
+            previous = record.artist_id;
+            have = 1;
+        }
+        if (record.format < DEN_MODEL_LIBRARY_FORMAT_COUNT)
+            ++counts->formats[record.format];
+    }
+    counts->artists = groups;
+
+    while (letter < DEN_MODEL_LIBRARY_LADDER_LETTERS)
+    {
+        ladder[letter] = groups == 0u ? 0u : groups - 1u;
+        ++letter;
+    }
+
+    groups = 0;
+    previous = 0;
+    have = 0;
+    for (position = 0; position < records; ++position)
+    {
+        uint32_t number = 0;
+
+        rc = den_index_order_position(lib->index, lib->cache,
+                                      DEN_INDEX_ORDER_ALBUM, position,
+                                      &number);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        rc = den_index_record(lib->index, lib->cache, number, &record);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+
+        if (!have || record.album_id != previous)
+        {
+            ++groups;
+            previous = record.album_id;
+            have = 1;
+        }
+    }
+    counts->albums = groups;
+    return 0;
+}
+
+/* The library's counts, stored ladder and public ladder answers against the
+ * oracle, entry by entry. */
+static int check_counts_parity(struct den_model_library *lib)
+{
+    struct den_model_library_counts expected;
+    struct den_model_library_counts actual;
+    uint32_t ladder[DEN_MODEL_LIBRARY_LADDER_LETTERS];
+    uint32_t letter;
+
+    CHECK_EQ(reference_counts(lib, &expected, ladder), 0);
+    CHECK_EQ(den_model_library_counts(lib, &actual), DEN_MODEL_LIBRARY_OK);
+
+    CHECK_EQ(actual.tracks, expected.tracks);
+    CHECK_EQ(actual.artists, expected.artists);
+    CHECK_EQ(actual.albums, expected.albums);
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++letter)
+        CHECK_EQ(actual.formats[letter], expected.formats[letter]);
+
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    {
+        uint32_t answer = 0xabcdefu;
+
+        CHECK_EQ(lib->ladder[letter], ladder[letter]);
+        CHECK_EQ(den_model_library_letter_entry(lib, (char)('A' + letter),
+                                                &answer),
+                 actual.artists == 0u ? DEN_MODEL_LIBRARY_ERR_RANGE
+                                      : DEN_MODEL_LIBRARY_OK);
+        if (actual.artists == 0u)
+            CHECK_EQ(answer, 0xabcdefu);
+        else
+            CHECK_EQ(answer, ladder[letter]);
+    }
+    return 0;
+}
+
+/* Every entry of one grouped list against a run-by-run read of the same order:
+ * id, length, first position and first track. The run scan advances, so the
+ * whole list is still O(records) reads. */
+static int check_next_parity(struct den_model_library *lib,
+                             den_model_library_kind kind)
+{
+    struct den_model_library_view view;
+    struct den_model_library_entry entry;
+    struct den_index_record record;
+    unsigned int order = kind == DEN_MODEL_LIBRARY_ARTISTS
+                             ? DEN_INDEX_ORDER_ARTIST
+                             : DEN_INDEX_ORDER_ALBUM;
+    uint32_t records = lib->index->header.records;
+    uint32_t position = 0;
+
+    CHECK_EQ(den_model_library_begin(lib, kind, &view), DEN_MODEL_LIBRARY_OK);
+    while (position < records)
+    {
+        uint32_t number = 0;
+        uint32_t first = 0;
+        uint32_t id;
+        uint32_t scan = position;
+        den_model_track expected;
+
+        CHECK_EQ(den_index_order_position(lib->index, lib->cache, order,
+                                          position, &number),
+                 DEN_INDEX_OK);
+        CHECK_EQ(den_index_record(lib->index, lib->cache, number, &record),
+                 DEN_INDEX_OK);
+        id = kind == DEN_MODEL_LIBRARY_ARTISTS ? record.artist_id
+                                              : record.album_id;
+
+        while (scan < records)
+        {
+            uint32_t at = 0;
+
+            CHECK_EQ(den_index_order_position(lib->index, lib->cache, order,
+                                              scan, &at),
+                     DEN_INDEX_OK);
+            CHECK_EQ(den_index_record(lib->index, lib->cache, at, &record),
+                     DEN_INDEX_OK);
+            if ((kind == DEN_MODEL_LIBRARY_ARTISTS ? record.artist_id
+                                                   : record.album_id) != id)
+                break;
+            ++scan;
+        }
+
+        CHECK_EQ(den_model_library_next(lib, &view, &entry), 1);
+        CHECK_EQ(entry.id, id);
+        CHECK_EQ(entry.tracks, scan - position);
+        CHECK_EQ(entry.first, position);
+
+        CHECK_EQ(den_index_order_position(lib->index, lib->cache, order,
+                                          position, &first),
+                 DEN_INDEX_OK);
+        CHECK_EQ(den_model_library_reference(lib, first, &expected),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.track, expected);
+
+        position = scan;
+    }
+    CHECK_EQ(den_model_library_next(lib, &view, &entry), 0);
+    return 0;
+}
+
+static int test_the_counts_and_ladder_are_the_linear_walk(void)
+{
+    uint32_t letter;
+
+    CHECK(ensure_library() == 0);
+    CHECK_EQ(check_counts_parity(&library), 0);
+    CHECK_EQ(check_next_parity(&library, DEN_MODEL_LIBRARY_ARTISTS), 0);
+    CHECK_EQ(check_next_parity(&library, DEN_MODEL_LIBRARY_ALBUMS), 0);
+
+    /* One artist per letter in this fixture, so the concrete answer is the
+     * letter's own entry index; the oracle above would catch a jump that
+     * landed one run off, this catches the whole ladder shifting. */
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+        CHECK_EQ(library.ladder[letter], letter);
+    return 0;
+}
+
+static int test_an_anchor_inside_a_run_resolves_to_the_next_entry(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_model_library shifted;
+    uint8_t *anchors;
+    uint32_t letter;
+    uint32_t answer = 0;
+
+    /* 260 records, ten per artist. Every A-Z anchor is moved one record into
+     * its artist's run: the table is the companion's, and nothing says an
+     * anchor is a run start. A letter whose anchor sits inside a run must
+     * answer the entry after it, and the last letter, with no run after it,
+     * clamps to the last entry. */
+    CHECK(index_fixture_build(&local, 260u, 0u, 0u) == 0);
+    memset(&local_file, 0, sizeof(local_file));
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+
+    anchors = local.bytes + probe.header.anchors_offset;
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    {
+        store32(anchors + letter * 8u, letter * 10u + 1u);
+        store32(anchors + letter * 8u + 4u, 9u);
+    }
+
+    CHECK(reopen_local(&shifted, &local_file) == 0);
+    CHECK_EQ(shifted.counts.artists, 26u);
+    CHECK_EQ(check_counts_parity(&shifted), 0);
+
+    for (letter = 0; letter + 1u < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    {
+        CHECK_EQ(den_model_library_letter_entry(&shifted,
+                                                (char)('A' + letter),
+                                                &answer),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(answer, letter + 1u);
+    }
+    CHECK_EQ(den_model_library_letter_entry(&shifted, 'Z', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 25u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_short_and_long_runs_agree_with_the_walk(void)
+{
+    /* 1 is a run of one; 10 is one full album; 25 leaves Z empty; 26 is one
+     * track per artist; 27 and 52 are uneven multiples of the 26 artists. */
+    static const uint32_t sizes[] = { 1u, 2u, 9u, 10u, 25u, 26u, 27u, 51u,
+                                      52u };
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_model_library small;
+    size_t i;
+
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
+    {
+        CHECK(open_local(&small, &local, &local_file, sizes[i]) == 0);
+        CHECK_EQ(small.counts.tracks, sizes[i]);
+        CHECK_EQ(check_counts_parity(&small), 0);
+        CHECK_EQ(check_next_parity(&small, DEN_MODEL_LIBRARY_ARTISTS), 0);
+        CHECK_EQ(check_next_parity(&small, DEN_MODEL_LIBRARY_ALBUMS), 0);
+        index_fixture_free(&local);
+    }
+    return 0;
+}
+
+static int test_a_long_run_is_jumped_and_the_cache_stays_bounded(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_model_library large;
+    struct den_model_library_view view;
+    struct den_model_library_entry entry;
+    uint64_t misses;
+
+    /* 5,000 tracks: 26 artist runs of 192 or 193 records, and 500 album runs
+     * of 10. The artist runs are past every probe a linear scan would stop at,
+     * and the cache has 8 pages for a file of hundreds. */
+    CHECK(open_local(&large, &local, &local_file, 5000u) == 0);
+    misses = large.cache->misses;
+
+    CHECK_EQ(large.counts.tracks, 5000u);
+    CHECK_EQ(large.counts.artists, 26u);
+    CHECK_EQ(large.counts.albums, 500u);
+    CHECK_EQ(check_counts_parity(&large), 0);
+    CHECK_EQ(check_next_parity(&large, DEN_MODEL_LIBRARY_ARTISTS), 0);
+    CHECK_EQ(check_next_parity(&large, DEN_MODEL_LIBRARY_ALBUMS), 0);
+
+    CHECK_EQ(den_model_library_begin(&large, DEN_MODEL_LIBRARY_ARTISTS, &view),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_next(&large, &view, &entry), 1);
+    CHECK_EQ(entry.id, 0u);
+    CHECK_EQ(entry.tracks, 193u); /* 5000 = 26 * 192 + 8 */
+
+    /* The open cost, on the cache it ran through: a miss per page touched at
+     * worst, and the walks touch O(runs log run) pages, so it stays well below
+     * one miss per track -- a linear random walk is at least that. */
+    CHECK(misses < 2500u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_an_unsorted_tail_agrees_with_the_walk(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_model_library tail;
+    struct den_model_library_counts counts;
+    uint32_t format;
+    uint32_t total = 0;
+
+    /* 37 of 200 records are Unsorted: the artist order writes them last in
+     * file order, so their artist ids cycle and the runs are short -- the
+     * opposite extreme from the long-run case -- and the album order gets
+     * them after the sorted albums. */
+    CHECK(index_fixture_build(&local, 200u, 37u, 0u) == 0);
+    memset(&local_file, 0, sizeof(local_file));
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+
+    /* And one record carries a format byte outside the vocabulary: it is
+     * counted nowhere, and the walk must not treat it as a bucket. */
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+    local.bytes[probe.header.records_offset +
+                5u * DEN_INDEX_RECORD_BYTES + 38u] = 250u;
+
+    CHECK(reopen_local(&tail, &local_file) == 0);
+    CHECK_EQ(tail.counts.tracks, 200u);
+    CHECK_EQ(check_counts_parity(&tail), 0);
+    CHECK_EQ(check_next_parity(&tail, DEN_MODEL_LIBRARY_ARTISTS), 0);
+    CHECK_EQ(check_next_parity(&tail, DEN_MODEL_LIBRARY_ALBUMS), 0);
+
+    CHECK_EQ(den_model_library_counts(&tail, &counts), DEN_MODEL_LIBRARY_OK);
+    for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
+        total += counts.formats[format];
+    CHECK_EQ(total, 199u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+static int test_one_album_run_longer_than_a_page(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_model_library long_album;
+    struct den_model_library_view view;
+    struct den_model_library_entry entry;
+    uint8_t *record_bytes;
+    uint8_t *album_order;
+    uint32_t i;
+
+    CHECK(index_fixture_build(&local, 400u, 0u, 0u) == 0);
+    memset(&local_file, 0, sizeof(local_file));
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    CHECK_EQ(den_index_open(&probe, memory_read, &local_file,
+                            (uint64_t)local_file.size),
+             DEN_INDEX_OK);
+
+    /* Records 0..149 become album 39 -- 150 tracks, more than two pages of
+     * records -- and the album order is rewritten to hold them first; the rest
+     * follows in file order, where every remaining album id still forms one
+     * contiguous run. The artist order is untouched. */
+    record_bytes = local.bytes + probe.header.records_offset;
+    album_order = local.bytes + probe.header.orders_offset +
+                  (size_t)DEN_INDEX_ORDER_ALBUM * 400u * 4u;
+    for (i = 0; i < 150u; ++i)
+        store32(record_bytes + (size_t)i * DEN_INDEX_RECORD_BYTES + 44u, 39u);
+    for (i = 0; i < 400u; ++i)
+        store32(album_order + (size_t)i * 4u, i);
+
+    CHECK(reopen_local(&long_album, &local_file) == 0);
+    CHECK_EQ(long_album.counts.tracks, 400u);
+    CHECK_EQ(long_album.counts.albums, 26u); /* 39 twice, then 15..38 */
+    CHECK_EQ(check_counts_parity(&long_album), 0);
+    CHECK_EQ(check_next_parity(&long_album, DEN_MODEL_LIBRARY_ALBUMS), 0);
+
+    CHECK_EQ(den_model_library_begin(&long_album, DEN_MODEL_LIBRARY_ALBUMS,
+                                     &view),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_next(&long_album, &view, &entry), 1);
+    CHECK_EQ(entry.id, 39u);
+    CHECK_EQ(entry.tracks, 150u);
+    CHECK_EQ(entry.first, 0u);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -632,6 +1055,18 @@ int main(void)
           test_the_artist_list_is_the_display_name_order },
         { "the album list is one entry per album",
           test_the_album_list_is_one_entry_per_album },
+        { "the counts and ladder are the linear walk",
+          test_the_counts_and_ladder_are_the_linear_walk },
+        { "an anchor inside a run resolves to the next entry",
+          test_an_anchor_inside_a_run_resolves_to_the_next_entry },
+        { "short and long runs agree with the walk",
+          test_short_and_long_runs_agree_with_the_walk },
+        { "a long run is jumped and the cache stays bounded",
+          test_a_long_run_is_jumped_and_the_cache_stays_bounded },
+        { "an unsorted tail agrees with the walk",
+          test_an_unsorted_tail_agrees_with_the_walk },
+        { "one album run longer than a page",
+          test_one_album_run_longer_than_a_page },
         { "an order position resolves to its record",
           test_an_order_position_resolves_to_its_record },
         { "the reference round trips in both directions",
