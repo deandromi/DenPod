@@ -249,7 +249,6 @@ void den_ui_albums_draw_az_rail(den_ui_frame *frame, const char *active_label)
 static void sync_first_row(den_ui_albums *albums)
 {
     uint32_t first_idx;
-    uint32_t end_idx;
 
     if (albums->count == 0u)
     {
@@ -262,11 +261,14 @@ static void sync_first_row(den_ui_albums *albums)
         albums->first_row--;
         first_idx -= DEN_UI_ALBUMS_COLS;
     }
-    end_idx = (albums->first_row + DEN_UI_ALBUMS_ROWS) * DEN_UI_ALBUMS_COLS;
-    while (albums->selected >= end_idx)
+    /* The page is first_idx .. first_idx + PAGE. Comparing the distance rather
+     * than first_idx + PAGE cannot wrap in the last page of the index space;
+     * the add is only reached while the distance is still a whole page, so it
+     * cannot pass UINT32_MAX either. */
+    while ((albums->selected - first_idx) >= DEN_UI_ALBUMS_PAGE)
     {
         albums->first_row++;
-        end_idx += DEN_UI_ALBUMS_COLS;
+        first_idx += DEN_UI_ALBUMS_COLS;
     }
 }
 

@@ -172,7 +172,6 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 static void sync_first_row(den_ui_playlists *playlists)
 {
     uint32_t first_idx;
-    uint32_t end_idx;
 
     if (playlists->count == 0u)
     {
@@ -183,15 +182,15 @@ static void sync_first_row(den_ui_playlists *playlists)
     while (playlists->selected < first_idx)
     {
         playlists->first_row--;
-        first_idx = playlists->first_row * DEN_UI_PLAYLISTS_COLS;
+        first_idx -= DEN_UI_PLAYLISTS_COLS;
     }
-    end_idx = (playlists->first_row + DEN_UI_PLAYLISTS_ROWS) *
-              DEN_UI_PLAYLISTS_COLS;
-    while (playlists->selected >= end_idx)
+    /* Distance, not first_idx + a page: the sum wraps in the last page of the
+     * index space. See den_ui_albums.c's copy of this arithmetic. */
+    while ((playlists->selected - first_idx) >=
+           (DEN_UI_PLAYLISTS_COLS * DEN_UI_PLAYLISTS_ROWS))
     {
         playlists->first_row++;
-        end_idx = (playlists->first_row + DEN_UI_PLAYLISTS_ROWS) *
-                  DEN_UI_PLAYLISTS_COLS;
+        first_idx += DEN_UI_PLAYLISTS_COLS;
     }
 }
 

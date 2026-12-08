@@ -44,8 +44,10 @@ static void sync_first(den_ui_settings *settings)
     {
         settings->first = settings->selected;
     }
-    if (settings->selected >= (settings->first + DEN_UI_SETTINGS_ROWS))
+    if ((settings->selected - settings->first) >= DEN_UI_SETTINGS_ROWS)
     {
+        /* The distance, not first + rows: the sum wraps in the last rows of
+         * the index space. */
         settings->first = settings->selected - DEN_UI_SETTINGS_ROWS + 1u;
     }
 }

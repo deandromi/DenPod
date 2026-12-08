@@ -90,7 +90,6 @@ static void draw_progress_bar(den_ui_frame *frame, uint16_t x, uint16_t y,
 static void sync_first_row(den_ui_audiobooks *books)
 {
     uint32_t first_idx;
-    uint32_t end_idx;
 
     if (books->count == 0u)
     {
@@ -101,15 +100,15 @@ static void sync_first_row(den_ui_audiobooks *books)
     while (books->selected < first_idx)
     {
         books->first_row--;
-        first_idx = books->first_row * DEN_UI_AUDIOBOOKS_COLS;
+        first_idx -= DEN_UI_AUDIOBOOKS_COLS;
     }
-    end_idx = (books->first_row + DEN_UI_AUDIOBOOKS_ROWS) *
-              DEN_UI_AUDIOBOOKS_COLS;
-    while (books->selected >= end_idx)
+    /* Distance, not first_idx + a page: the sum wraps in the last page of the
+     * index space. See den_ui_albums.c's copy of this arithmetic. */
+    while ((books->selected - first_idx) >=
+           (DEN_UI_AUDIOBOOKS_COLS * DEN_UI_AUDIOBOOKS_ROWS))
     {
         books->first_row++;
-        end_idx = (books->first_row + DEN_UI_AUDIOBOOKS_ROWS) *
-                  DEN_UI_AUDIOBOOKS_COLS;
+        first_idx += DEN_UI_AUDIOBOOKS_COLS;
     }
 }
 

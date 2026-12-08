@@ -767,7 +767,9 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
         {
             np->queue_first = np->queue_selected;
         }
-        if (np->queue_selected >= (np->queue_first + DEN_UI_NP_QUEUE_ROWS))
+        /* The distance, not first + rows: the sum wraps in the last rows of
+         * the index space and the window would jump backwards. */
+        if ((np->queue_selected - np->queue_first) >= DEN_UI_NP_QUEUE_ROWS)
         {
             np->queue_first =
                 (np->queue_selected - DEN_UI_NP_QUEUE_ROWS) + 1u;

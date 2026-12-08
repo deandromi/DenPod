@@ -278,10 +278,20 @@ static void ui_blit(den_ui_frame *frame, const den_ui_font *font,
 }
 
 /* Mark the union of what the glyphs touched, once. A per-glyph mark would count
- * the same row eight times for no extra safety. */
+ * the same row eight times for no extra safety.
+ *
+ * The mark is the viewport's too, not only the panel's: ui_blit skips every
+ * pixel outside frame->clip, so a row outside it was never written and marking
+ * it would hand §12.16's dirty path a row with nothing on it. The clip is what a
+ * list narrows to one column, so this is the ordinary case, not an edge. */
 static void ui_mark(den_ui_frame *frame, int32_t x0, int32_t y0, int32_t x1,
                     int32_t y1)
 {
+    const int32_t cx0 = (int32_t)frame->clip.x;
+    const int32_t cy0 = (int32_t)frame->clip.y;
+    const int32_t cx1 = cx0 + (int32_t)frame->clip.w - 1;
+    const int32_t cy1 = cy0 + (int32_t)frame->clip.h - 1;
+
     if ((x1 < x0) || (y1 < y0))
     {
         return;
@@ -301,6 +311,22 @@ static void ui_mark(den_ui_frame *frame, int32_t x0, int32_t y0, int32_t x1,
     if (y1 >= (int32_t)DEN_FB_H)
     {
         y1 = (int32_t)DEN_FB_H - 1;
+    }
+    if (x0 < cx0)
+    {
+        x0 = cx0;
+    }
+    if (y0 < cy0)
+    {
+        y0 = cy0;
+    }
+    if (x1 > cx1)
+    {
+        x1 = cx1;
+    }
+    if (y1 > cy1)
+    {
+        y1 = cy1;
     }
     if ((x1 >= x0) && (y1 >= y0))
     {

@@ -140,7 +140,7 @@ static void sync_first(den_ui_artist_detail *detail)
     {
         detail->first = detail->selected;
     }
-    if (detail->selected >= (detail->first + DEN_UI_ARTIST_DETAIL_ROWS))
+    if ((detail->selected - detail->first) >= DEN_UI_ARTIST_DETAIL_ROWS)
     {
         detail->first = (detail->selected - DEN_UI_ARTIST_DETAIL_ROWS) + 1u;
     }

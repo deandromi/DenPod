@@ -17,6 +17,39 @@ static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
                         ((uint16_t)(b >> 3)));
 }
 
+static void fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
+                             uint16_t w, uint16_t h, den_rgb565 color)
+{
+    uint16_t x0 = x;
+    uint16_t y0 = y;
+    uint16_t x1 = (uint16_t)(x + w);
+    uint16_t y1 = (uint16_t)(y + h);
+    uint16_t cx1 = (uint16_t)(frame->clip.x + frame->clip.w);
+    uint16_t cy1 = (uint16_t)(frame->clip.y + frame->clip.h);
+
+    if (x0 < frame->clip.x)
+    {
+        x0 = frame->clip.x;
+    }
+    if (y0 < frame->clip.y)
+    {
+        y0 = frame->clip.y;
+    }
+    if (x1 > cx1)
+    {
+        x1 = cx1;
+    }
+    if (y1 > cy1)
+    {
+        y1 = cy1;
+    }
+    if ((x1 > x0) && (y1 > y0))
+    {
+        den_fb_fill_rect(frame->fb, x0, y0, (uint16_t)(x1 - x0),
+                         (uint16_t)(y1 - y0), color);
+    }
+}
+
 static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
                               uint16_t x, uint16_t y, uint16_t max_w,
                               const char *text, den_ui_role role)
@@ -99,7 +132,9 @@ void den_ui_artists_draw_tile_68(den_ui_frame *frame, uint16_t x, uint16_t y,
         return;
     }
 
-    den_fb_fill_rect(frame->fb, x, y, DEN_UI_ARTISTS_TILE_SIZE,
+    /* Through the viewport, not straight at the framebuffer: a tile clipped by
+     * a narrowed frame must not mark a row it never wrote (§12.16). */
+    fill_clipped_rgb(frame, x, y, DEN_UI_ARTISTS_TILE_SIZE,
                      DEN_UI_ARTISTS_TILE_SIZE, soft);
 
     /* 1px hairline border */
@@ -179,7 +214,6 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 static void sync_first_row(den_ui_artists *artists)
 {
     uint32_t first_idx;
-    uint32_t end_idx;
 
     if (artists->count == 0u)
     {
@@ -192,11 +226,13 @@ static void sync_first_row(den_ui_artists *artists)
         artists->first_row--;
         first_idx -= DEN_UI_ARTISTS_COLS;
     }
-    end_idx = (artists->first_row + DEN_UI_ARTISTS_ROWS) * DEN_UI_ARTISTS_COLS;
-    while (artists->selected >= end_idx)
+    /* Distance, not first_idx + a page: the sum wraps in the last page of the
+     * index space. See den_ui_albums.c's copy of this arithmetic. */
+    while ((artists->selected - first_idx) >=
+           (DEN_UI_ARTISTS_COLS * DEN_UI_ARTISTS_ROWS))
     {
         artists->first_row++;
-        end_idx += DEN_UI_ARTISTS_COLS;
+        first_idx += DEN_UI_ARTISTS_COLS;
     }
 }
 

@@ -162,7 +162,7 @@ static void sync_first(den_ui_podcast_detail *detail)
     {
         detail->first = detail->selected;
     }
-    if (detail->selected >= (detail->first + DEN_UI_PODCAST_DETAIL_ROWS))
+    if ((detail->selected - detail->first) >= DEN_UI_PODCAST_DETAIL_ROWS)
     {
         detail->first = detail->selected - DEN_UI_PODCAST_DETAIL_ROWS + 1u;
     }

@@ -50,7 +50,7 @@ static void sync_first(den_ui_album_info *info)
     {
         info->first = info->selected;
     }
-    if (info->selected >= (info->first + DEN_UI_ALBUM_INFO_ROWS))
+    if ((info->selected - info->first) >= DEN_UI_ALBUM_INFO_ROWS)
     {
         info->first = (info->selected - DEN_UI_ALBUM_INFO_ROWS) + 1u;
     }

@@ -63,7 +63,6 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 static void sync_first_row(den_ui_podcasts *podcasts)
 {
     uint32_t first_idx;
-    uint32_t end_idx;
 
     if (podcasts->count == 0u)
     {
@@ -74,15 +73,15 @@ static void sync_first_row(den_ui_podcasts *podcasts)
     while (podcasts->selected < first_idx)
     {
         podcasts->first_row--;
-        first_idx = podcasts->first_row * DEN_UI_PODCASTS_COLS;
+        first_idx -= DEN_UI_PODCASTS_COLS;
     }
-    end_idx = (podcasts->first_row + DEN_UI_PODCASTS_ROWS) *
-              DEN_UI_PODCASTS_COLS;
-    while (podcasts->selected >= end_idx)
+    /* Distance, not first_idx + a page: the sum wraps in the last page of the
+     * index space. See den_ui_albums.c's copy of this arithmetic. */
+    while ((podcasts->selected - first_idx) >=
+           (DEN_UI_PODCASTS_COLS * DEN_UI_PODCASTS_ROWS))
     {
         podcasts->first_row++;
-        end_idx = (podcasts->first_row + DEN_UI_PODCASTS_ROWS) *
-                  DEN_UI_PODCASTS_COLS;
+        first_idx += DEN_UI_PODCASTS_COLS;
     }
 }
 

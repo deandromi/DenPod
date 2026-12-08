@@ -143,7 +143,7 @@ static void sync_first(den_ui_recent *recent)
     {
         recent->first = recent->selected;
     }
-    if (recent->selected >= (recent->first + DEN_UI_RECENT_ROWS))
+    if ((recent->selected - recent->first) >= DEN_UI_RECENT_ROWS)
     {
         recent->first = recent->selected - DEN_UI_RECENT_ROWS + 1u;
     }

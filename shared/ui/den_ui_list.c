@@ -65,8 +65,11 @@ void den_ui_list_ensure(den_ui_list *list, uint32_t rows)
     {
         list->first = list->selected;
     }
-    else if (list->selected >= (list->first + rows))
+    else if ((list->selected - list->first) >= rows)
     {
+        /* The distance, not first + rows: the sum wraps for a window in the
+         * last rows of a 32-bit index space, and the wrapped compare would
+         * slide the window backwards over a selected row already visible. */
         list->first = (list->selected - rows) + 1u;
     }
 }
@@ -155,13 +158,28 @@ static void ui_row(den_ui_frame *frame, const den_ui_list *list, uint32_t index,
          * its advance by a pixel or two. The clip is what keeps that overhang
          * out of the time: without it a wide final letter is drawn into the gap
          * and the row reads as one run-on string. §3.2 is not involved — this
-         * is the viewport doing what a viewport is for. */
+         * is the viewport doing what a viewport is for.
+         *
+         * The row's clip is the intersection with the caller's, never a
+         * replacement: a list whose top is above the viewport still counts its
+         * rows from `first`, and a row that replaced the viewport would draw
+         * its title above it and mark rows the viewport never showed. */
         const den_ui_rect saved = frame->clip;
+        const uint32_t right = (uint32_t)DEN_UI_MARGIN + available;
+        const uint32_t clip_right = (uint32_t)saved.x + (uint32_t)saved.w;
+        const uint32_t bottom = (uint32_t)top + (uint32_t)visible;
+        const uint32_t clip_bottom = (uint32_t)saved.y + (uint32_t)saved.h;
+        const uint16_t nx = (saved.x > (uint16_t)DEN_UI_MARGIN)
+                                ? saved.x
+                                : (uint16_t)DEN_UI_MARGIN;
+        const uint16_t ny = (saved.y > top) ? saved.y : top;
+        const uint32_t nr = (right < clip_right) ? right : clip_right;
+        const uint32_t nb = (bottom < clip_bottom) ? bottom : clip_bottom;
 
-        frame->clip.x = (uint16_t)DEN_UI_MARGIN;
-        frame->clip.y = top;
-        frame->clip.w = (uint16_t)available;
-        frame->clip.h = visible;
+        frame->clip.x = nx;
+        frame->clip.y = ny;
+        frame->clip.w = (uint16_t)((nr > nx) ? (nr - nx) : 0u);
+        frame->clip.h = (uint16_t)((nb > ny) ? (nb - ny) : 0u);
         (void)den_ui_type_draw_width(frame, DEN_UI_NAME,
                                      (uint16_t)DEN_UI_MARGIN, baseline,
                                      item->title, title_role, available);

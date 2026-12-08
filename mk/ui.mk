@@ -132,7 +132,7 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
 UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
               $(UI_TESTS)/test_list.c $(UI_TESTS)/test_root.c \
               $(UI_TESTS)/test_albums.c $(UI_TESTS)/test_now_playing.c \
-              $(UI_TESTS)/test_artists.c \
+              $(UI_TESTS)/test_artists.c $(UI_TESTS)/test_ui_stress.c \
               $(UI_TESTS)/render_frame.c $(UI_TESTS)/render_type.c \
               $(UI_TESTS)/render_list.c $(UI_TESTS)/render_album.c \
               $(UI_TESTS)/render_home.c $(UI_TESTS)/render_root.c
@@ -179,13 +179,14 @@ ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
          $(UI_BUILD)/test_root $(UI_BUILD)/test_albums \
          $(UI_BUILD)/test_now_playing $(UI_BUILD)/test_artists \
          $(UI_BUILD)/test_playlists $(UI_BUILD)/test_spoken \
-         $(UI_BUILD)/test_remaining $(UI_BUILD)/test_router
+         $(UI_BUILD)/test_remaining $(UI_BUILD)/test_router \
+         $(UI_BUILD)/test_ui_stress
 	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type \
 	  $(UI_BUILD)/test_list $(UI_BUILD)/test_root \
 	  $(UI_BUILD)/test_albums $(UI_BUILD)/test_now_playing \
 	  $(UI_BUILD)/test_artists $(UI_BUILD)/test_playlists \
 	  $(UI_BUILD)/test_spoken $(UI_BUILD)/test_remaining \
-	  $(UI_BUILD)/test_router; do ./$$suite; done
+	  $(UI_BUILD)/test_router $(UI_BUILD)/test_ui_stress; do ./$$suite; done
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
@@ -245,6 +246,12 @@ $(UI_BUILD)/test_remaining: $(UI_TESTS)/test_remaining.c $(UI_SRC) \
 $(UI_BUILD)/test_router: $(UI_TESTS)/test_router.c $(UI_SRC) \
                          $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
                          tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_ui_stress: $(UI_TESTS)/test_ui_stress.c $(UI_SRC) \
+                            $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                            tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 
