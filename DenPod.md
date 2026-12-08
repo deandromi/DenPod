@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 53 · b57656e · 2026-12-08
+> Revision: 54 · 7b52a5d · 2026-12-08
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -642,11 +642,13 @@ can reach it again, and the music is still there.
    Swift-written records through the C reader in 0.6 s (24,020,000 bytes,
    2 bypass reads, 246 permille miss on an 8-slot cache); and `make -f
    mk/firmware.mk firmware-measure` opened 200,000 tracks (30.21 MiB index,
-   `sizeof(den_library_bridge)` = 321,776 bytes) in 87 ms (87,374 µs) and
-   browsed 135 UI passes in worst 5,866 µs / average 233 µs with zero watchdog
-   slips — while measuring that the firmware bridge's full-library open scan
-   over the 8-slot cache caused 442,500 reader calls (1,812,472,536 bytes), whose
-   real ATA disk timing waits for a device run (§14.7).
+   `sizeof(den_library_bridge)` = 551,376 bytes with 64 cache slots;
+   galloping `run_end` + sequential format tally in `den_model_library`,
+   binary-searched `ORDER_PATH` spoken scan in `den_library_bridge`) in
+   **4 ms (4,290 µs)** with **12,195 reader calls (49,943,256 bytes; down from
+   442,500 calls / 1,812,472,536 bytes at 87 ms prior to optimization)** and
+   browsed 135 UI passes in worst 2,867 µs / average 139 µs with zero watchdog
+   slips; real ATA disk timing still waits for a device run (§14.7).
 2. **What the device may never ask of a person** (§3.7) was left open. Proposal:
    never format, never erase, never "repair", never open a terminal, never
    install a driver. Settled by approval or replacement of that list.
@@ -3278,6 +3280,17 @@ sha256 `1c9249cb2f1c2769d56248f33c53da48898df3690eb86ffe18630236a6a1a39d`
 **487,604 bytes**, sha256
 `f8e666ae2bdde09de38065f6aab9e543dce5b9e4a1a7a3d6f792dad81a8f3cf7` (7,901,004
 spare under `DEN_IMAGE_MAX_BYTES`).
+
+Measured again on 2026-12-08 at `7b52a5d` (after 64-slot index cache, §15.7 About
+row with embedded `DEN_BUILD_HASH`, and backlight brightness persistence): both
+images stay byte-identical across clean two-directory builds —
+`bootloader-ipod6g.ipod` unchanged at **61,536 bytes**, sha256
+`1c9249cb2f1c2769d56248f33c53da48898df3690eb86ffe18630236a6a1a39d`, and
+`firmware.bin` at **489,484 bytes**, sha256
+`77f524068d448133707381fd1a47380efabd3948b4993512049a888074d10407` (`7,899,124`
+spare under `DEN_IMAGE_MAX_BYTES`; because `firmware.bin` embeds the commit's
+7-character build hash per §15.7, clean rebuilds at subsequent commits produce a
+matching per-commit SHA-256 while remaining byte-identical within that commit).
 
 Without it, every size in this document is a size somebody once saw, and §14.6's
 image hashes mean nothing because two people would produce two different ones.

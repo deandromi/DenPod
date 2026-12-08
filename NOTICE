@@ -1,0 +1,100 @@
+NOTICE
+
+DenPod is distributed under GPL-2.0-or-later; LICENSE carries the text. This
+file records the third-party work carried in the tree, its origin and its
+authors, as DenPod.md §15.9 requires. Every entry is quoted from the header
+comment of the carried file or from the font file itself.
+
+
+DECODERS
+
+The decoder modules in shared/formats/decoders/ are ports. The Rockbox commit
+they record is:
+
+    Rockbox master be8d9fe1cd0b5116b72f835d48134bd4ae5b19bf
+
+FLAC - den_flac.c
+    Origin: Rockbox lib/rbcodec/codecs/libffmpegFLAC, whose head is
+    7b7a2dde98cbf17a3bdd24a75e137d20efd3aef6 ("libffmpegFLAC: harden the
+    frame decoder against corruption").
+    Carried: decoder.c, golomb.h, ffmpeg_get_bits.h and flac.c (the codec
+    entry), with the arithmetic kept as written.
+
+ALAC - den_alac.c
+    Origin: Rockbox lib/rbcodec/codecs/libalac, whose head is
+    d65530a07581a1d97f3e17668597e5af0f87cd13 ("alac: ARM assembly for the
+    adaptive predictor, orders 4 to 8"), on top of
+    43704e06701eed76d9291af49a8d43d8cbfb0e10 and
+    1c0d1f5cff8883711305368001a7ec1fc5338555.
+    The frame arithmetic is the reverse-engineered Apple ALAC decoder by
+    David Hammerton, imported into Rockbox in 2005 and corrected in those
+    commits.
+    Carried: libalac/alac.c, libalac/decomp.h and the order of operations of
+    codecs/alac.c.
+
+MPEG-4 audio container - den_m4a.c and m4a/den_m4a_atom.c
+    Origin: Rockbox libm4a/demux.c and libm4a/m4a.h, the knowledge of how an
+    .m4a carries audio. The atom walk and the sample tables were rewritten
+    here as a fed state machine with fixed-size tables.
+
+MP3 (MPEG-1 Layer III) - den_mp3.c
+    Origin: Rockbox lib/rbcodec/codecs/libmad (libmad 0.15.1b, imported
+    2005-02-15), driven by lib/rbcodec/codecs/mpa.c; the Xing/Info and
+    LAME-tag parser is lib/rbcodec/metadata/mp3data.c get_xing_info().
+    Copyright (C) 2000-2004 Underbit Technologies, Inc., as the carried
+    libmad files state.
+
+AAC-LC - den_aac.c
+    Origin: Rockbox lib/rbcodec/codecs/libfaad (fixed-point FAAD2, imported
+    2005-10-31), driven by lib/rbcodec/codecs/aac.c, with the IMDCT/FFT in
+    lib/rbcodec/codecs/lib/{mdct.c,fft-ffmpeg.c,mdct_lookup.c}.
+    The carried fragments keep their own copyright headers, among them:
+      - FAAD2 headers: "Copyright (C) 2003[-2004] M. Bakker, Ahead Software
+        AG, http://www.nero.com";
+      - den_aac_fft.h: "Copyright (c) 2002 The FFmpeg Project";
+      - den_aac_mdct_lookup.h: the OggVorbis Tremor tables, "Copyright
+        1994-2002 by the Xiph.Org Foundation";
+      - den_aac_codeclib_misc.h: Tremor's multiply helpers, marked
+        BSD-3-Clause.
+
+WAV, AIFF and PCM staging - den_wav.c, den_aiff.c, den_pcm.c
+    No Rockbox code is carried: the RIFF and IFF walks and the shared 16-bit
+    stage were written for this repository.
+
+
+HARDWARE REGISTER KNOWLEDGE
+
+shared/hal/ and shared/board/ credit Rockbox for the S5L8702 register
+knowledge (DenPod.md §16.6). Register sequences are read, understood where
+they can be, and adapted into den_-prefixed HAL functions; where §16.6 says a
+sequence is carried as code (the board bring-up and the ATA/block path), it is
+carried as code. The files name their donors, among them:
+    den_mmu.c        Rockbox firmware/target/arm/mmu-arm.S
+    den_i2c.c        Rockbox i2c-s5l8702.c
+    den_clock.c      Rockbox PWRCON definitions
+    board/6g/den_board.h    Rockbox s5l87xx.h, system-s5l8702.c
+    board/6g/den_board_6g.c Rockbox SDRAM controller bring-up
+
+
+TYPEFACES
+
+Two families are bundled in the companion app and rasterised into the device's
+font atlas by tests/host/ui/gen_atlas.py. Both are SIL Open Font License 1.1.
+
+Playfair (variable; DenPod.md §5.2 calls it the 2023 family), Version 2.203
+    Designer: Claus Eggers Sørensen
+    Copyright 2005 The Playfair Project Authors
+    (https://github.com/clauseggers/Playfair)
+    Source: google/fonts ofl/playfair, pinned by sha256
+    33cfecbc9948cf9eafe54dc9f36d19a03b393cf12221b20be235926d1ca1db61
+
+IBM Plex Sans (variable), Version 3.201
+    Copyright 2019 IBM Corp. All rights reserved.
+    Designers named in the font: Mike Abbink, Paul van der Laan and Pieter
+    van Rosmalen (Bold Monday)
+    Source: google/fonts ofl/ibmplexsans, pinned by sha256
+    3b031aa4216174205bd8471f88a49b91f093169e9e87bd5262242bc5967fe2e3
+
+The fonts' own name tables state: "This Font Software is licensed under the
+SIL Open Font License, Version 1.1." The licence and its FAQ are at
+https://openfontlicense.org.

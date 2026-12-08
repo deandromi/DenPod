@@ -341,7 +341,7 @@ Stop and report; do not try one more write:
 
 ## 8. Status today
 
-`DenPod.md` revision 53: §0–§16 written and settled, §17 and both appendices
+`DenPod.md` revision 54: §0–§16 written and settled, §17 and both appendices
 rejected, §3 open with three questions (§3.9). The owner opened the ui lane on
 2026-11-28 (AGENTS.md §3.2), so `shared/ui/` is a lane and no longer a plan.
 
@@ -360,11 +360,11 @@ remains waiting on hardware).
 | storage — disk | 120 cases: block arithmetic 9, state log 23, powercut state 3, powercut matrix 4, ATA 46, index 12, MSC 23; 18 device objects clean | clang, host, and pinned compiler 9.5.0 |
 | storage — HFS+ | 509 checks across unicode, volume, btree, catalog, file and disk (byte-identical `good.hfs`), plus 473,306 §14.8 crash/fsck checks with 6/6 post-crash `fsck_hfs -n -f` OK | clang, host, and macOS `fsck_hfs` |
 | audio | 12 suites, 96 cases; six corpora exact against their own oracles; the chain 410,130 pairs with zero stalls; twelve objects | clang, host, and the pinned compiler |
-| model | 48 cases: queue 15, playback 11, library 13, lists 9 | clang, host |
-| firmware | 14 binaries, 123 cases (including 200k-scale guard & 33 ms input-to-pixel load check); `firmware-measure` at 200,000 tracks; 487,604-byte `firmware.bin` at `0x08000000` (7,901,004 spare) | clang, host, and pinned compiler 9.5.0 |
-| companion | 387 tests (279 `DenPodCompanionTests` + 108 `DenPodAppTests`) | swift test |
-| ui | 12 suites, 96 cases (frame, type, list, root, albums, now_playing, artists, playlists, spoken, remaining, router, ui_stress; worst frame 32 µs); 23 modules compiled with the pinned compiler | clang, host; pinned compiler for the objects |
-| tools | 122 tests (`tools-test`); `den_gates.py --at HEAD` (`102` device sources, `0` known/new/fixed); `den_stack` (`5,792/16,384` boot, `9,288/65,536` fw); 34-frame gallery baseline; 14-subsystem ARM926EJ-S QEMU (`SCTLR.A=1`); 12-parser ASan+UBSan fuzz suite with dicts (300,000-iteration campaign 60/60 passed); reproducible builds | python, clang ASan+UBSan, QEMU, and pinned compiler 9.5.0 |
+| model | 54 cases: queue 15, playback 11, library 19, lists 9 | clang, host, and pinned compiler 9.5.0 |
+| firmware | 14 binaries, 126 cases (including 200k-scale guard, 33 ms load check, §15.7 About & brightness PMU); `firmware-measure` at 200,000 tracks (`4 ms`, `12,195` reads / `49.9 MB`); 489,484-byte `firmware.bin` at `0x08000000` (7,899,124 spare) | clang, host, and pinned compiler 9.5.0 |
+| companion | 393 tests (284 `DenPodCompanionTests` + 109 `DenPodAppTests`), 0 warnings in release | swift test |
+| ui | 12 suites, 98 cases (frame, type, list, root, albums, now_playing, artists, playlists, spoken, remaining, router, ui_stress; worst frame 32 µs); 23 modules compiled with the pinned compiler | clang, host; pinned compiler for the objects |
+| tools | 143 tests (`tools-test`); `den_gates.py --at HEAD` (`102` device sources, `0` known/new/fixed); `den_stack` (`5,792/16,384` boot, `9,280/65,536` fw); 34-frame gallery baseline; 14-subsystem ARM926EJ-S QEMU (`SCTLR.A=1`); 12-parser ASan+UBSan fuzz suite with dicts (300,000-iteration campaign 60/60 passed); reproducible builds + `tools-release-local` (`den_key_gen.py`, `den_update_manifest.py`) | python, clang ASan+UBSan, QEMU, and pinned compiler 9.5.0 |
 
 **What was red, and how it stopped being red:** `make checks` reported five
 refusals, all from the layer rule of §12.2. Layer 2 was split across
