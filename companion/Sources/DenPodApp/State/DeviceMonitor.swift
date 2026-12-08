@@ -135,8 +135,23 @@ public final class DeviceMonitor {
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var usesMockDevices = false
 
+    /// A snapshot to answer instead of walking the volume, set only by the suite.
+    ///
+    /// The connected device's free space is normally read from the mounted
+    /// volume, which on the machine running the tests is the boot disk with
+    /// gigabytes to spare. A test that needs a nearly full DenPod cannot produce
+    /// one, so it describes the device instead. nil in the app, where the volume
+    /// is the answer.
+    @ObservationIgnored private var snapshotForTesting: DeviceSnapshot?
+
     public init() {
         notifications = NotificationBag(center: NSWorkspace.shared.notificationCenter)
+    }
+
+    /// Test hook: answer `readDeviceSnapshot` with this, or resume reading the
+    /// volume when it is nil.
+    public func setSnapshotForTesting(_ snapshot: DeviceSnapshot?) {
+        snapshotForTesting = snapshot
     }
 
     // MARK: - watching
@@ -250,7 +265,8 @@ public final class DeviceMonitor {
     /// the sync as well as during it).
     public func readDeviceSnapshot(from device: ConnectedDevice)
         async -> DeviceSnapshot {
-        await Task.detached(priority: .utility) {
+        if let snapshotForTesting { return snapshotForTesting }
+        return await Task.detached(priority: .utility) {
             DeviceScan.snapshot(of: device)
         }.value
     }

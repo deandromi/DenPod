@@ -1245,6 +1245,17 @@ public struct UpdatesAndRepairView: View {
             }
 
             let record = try BootManifestRecord.decode([UInt8](sector1))
+            // §7.8/§10.3: a firmware for another board is refused, not
+            // attempted. The update decision already refuses a wrong-board
+            // release, but this is the last check before sectors are written and
+            // it holds the record the bytes actually carry, so it compares them
+            // again rather than trusting that the two came from one source.
+            guard record.boardID == manifest.boardID else {
+                return "Refused firmware image: boot manifest is for board \(record.boardID), the release is for board \(manifest.boardID)."
+            }
+            guard record.slot == manifest.firmware.slot else {
+                return "Refused firmware image: boot manifest is for slot \(record.slot.rawValue), the release is for slot \(manifest.firmware.slot.rawValue)."
+            }
             guard record.imageLength == expectedLength else {
                 return "Refused firmware image: record length \(record.imageLength) bytes, expected \(expectedLength) bytes."
             }

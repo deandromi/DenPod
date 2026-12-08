@@ -28,10 +28,16 @@ public enum SyncPlanner {
     ///     mode), device entries absent from `library` are scheduled for
     ///     removal. Pass `false` for additive session staging so pre-existing
     ///     device tracks and their paths stay intact.
+    ///   - convertAllToAAC320: §7.7's blanket switch. When `true`, a file the
+    ///     device can already play is `.convert`ed instead of copied or reduced.
+    ///     It is a planner input and not a field on a line: the plan still says
+    ///     only "a different container", and `TranscodePolicy` decides the
+    ///     target from the source as it does for every conversion.
     public static func plan(library: [Track],
                             device: DeviceSnapshot,
                             transformedBytes: [ContentHash: UInt64] = [:],
-                            removeUnlistedDeviceEntries: Bool = true)
+                            removeUnlistedDeviceEntries: Bool = true,
+                            convertAllToAAC320: Bool = false)
         -> SyncPlan
     {
         // One entry per source hash. A second device file claiming the same
@@ -84,6 +90,21 @@ public enum SyncPlanner {
                                                 kind: track.kind))
                     }
                 }
+                continue
+            }
+
+            // §7.7's blanket switch: a file the device already plays is
+            // re-encoded anyway, because the person wants the space. It is
+            // checked before the ordinary transformation so a file that would
+            // only have been reduced is converted instead, and it is checked
+            // after the held match so a file already on the device is not
+            // planned twice under one content hash.
+            if convertAllToAAC320, track.blanketConversionApplies {
+                conversions.append(PlanItem(action: .convert,
+                                             sourceHash: track.contentHash,
+                                             path: track.path,
+                                             bytes: transformedBytes[track.contentHash],
+                                             kind: track.kind))
                 continue
             }
 

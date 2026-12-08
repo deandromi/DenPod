@@ -63,6 +63,16 @@ public struct Track: Hashable, Sendable {
         if rate == nil && depth == nil { return .none }
         return .reduce(rate: rate, depth: depth)
     }
+
+    /// Does §7.7's blanket "convert everything to AAC 320" switch apply here?
+    ///
+    /// It is the audio the device can already play: the switch exists to spend
+    /// the bytes differently, and a file that is already being converted has
+    /// nothing left to change. Games and settings are not audio and go across as
+    /// they are.
+    public var blanketConversionApplies: Bool {
+        kind != .games && kind != .settings && format.deviceDecodable
+    }
 }
 
 /// One file the device already holds.

@@ -112,7 +112,11 @@ public final class CompanionStore {
 
     // MARK: - settings
 
-    public var convertAllToAAC320: Bool = false
+    public var convertAllToAAC320: Bool = false {
+        didSet {
+            if oldValue != convertAllToAAC320 { recomputePlan() }
+        }
+    }
     public var showFormatAndBitrate: Bool = true
     public var smartShuffling: Bool = false
     public var scrobblingEnabled: Bool = false
@@ -174,6 +178,15 @@ public final class CompanionStore {
 
     public private(set) var availableUpdate: UpdateDecision?
     public private(set) var statusMessage: String?
+
+    /// Where the startup check's release description comes from.
+    ///
+    /// nil in the app: `checkForUpdates()` then reads `updateFeedURL` (§3.10's
+    /// feed) and falls back to the manifest installed beside the app. The suite
+    /// sets it so §7.8's flows are decided from a release it wrote, rather than
+    /// from whatever this machine happens to have installed.
+    @ObservationIgnored
+    public var releaseManifestProvider: (@Sendable () async -> UpdateManifest?)? = nil
 
     // MARK: - private state
 
@@ -829,7 +842,8 @@ public final class CompanionStore {
         }
         let planned = SyncPlanner.plan(library: stagedTracks,
                                        device: deviceSnapshot,
-                                       removeUnlistedDeviceEntries: false)
+                                       removeUnlistedDeviceEntries: false,
+                                       convertAllToAAC320: convertAllToAAC320)
         currentPlan = verified(planned)
     }
 
@@ -1325,6 +1339,9 @@ public final class CompanionStore {
         let manifest: UpdateManifest
         if let fetchedManifest {
             manifest = fetchedManifest
+        } else if let provider = releaseManifestProvider,
+                  let provided = await provider() {
+            manifest = provided
         } else {
             manifest = await Task.detached(priority: .utility) {
                 ReleaseFeed.load()
