@@ -1069,4 +1069,106 @@ static const uint8_t qemu_aac_m4a_stream[4401] = {
     0xc0u, 0xc0u, 0xf8u, 0x21u, 0x60u, 0x03u, 0x40u, 0x68u, 0x1cu
 };
 
+/*
+ * The two uncompressed streams are built rather than stored, and they are built
+ * here rather than in the smoke test so that the ARM run and the host reference
+ * that produced the expected PCM CRCs decode *the same bytes*. A second copy of
+ * these two functions in the reference would be a second definition of the
+ * buffer the CRCs are supposed to describe.
+ *
+ * No memcpy: the device build includes no <string.h>, and this header is
+ * included before the one module that declares its own memcpy.
+ */
+static inline void qemu_stream_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static inline void qemu_stream_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static inline void qemu_stream_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static inline void qemu_stream_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static inline void qemu_stream_bytes(uint8_t *p, const char *s, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0u; i < n; ++i)
+        p[i] = (uint8_t)s[i];
+}
+
+static inline uint32_t qemu_build_wav(uint8_t *buf, uint32_t pairs)
+{
+    uint32_t data_bytes = pairs * 4u;
+    uint32_t i;
+
+    qemu_stream_bytes(buf + 0, "RIFF", 4u);
+    qemu_stream_le32(buf + 4, 36u + data_bytes);
+    qemu_stream_bytes(buf + 8, "WAVEfmt ", 8u);
+    qemu_stream_le32(buf + 16, 16u);
+    qemu_stream_le16(buf + 20, 1u);         /* PCM */
+    qemu_stream_le16(buf + 22, 2u);         /* stereo */
+    qemu_stream_le32(buf + 24, 44100u);
+    qemu_stream_le32(buf + 28, 44100u * 4u);
+    qemu_stream_le16(buf + 32, 4u);
+    qemu_stream_le16(buf + 34, 16u);
+    qemu_stream_bytes(buf + 36, "data", 4u);
+    qemu_stream_le32(buf + 40, data_bytes);
+    for (i = 0u; i < pairs; ++i) {
+        int16_t l = (int16_t)(1000 + (int32_t)i * 37);
+        int16_t r = (int16_t)(-l);
+        qemu_stream_le16(buf + 44u + i * 4u, (uint16_t)l);
+        qemu_stream_le16(buf + 44u + i * 4u + 2u, (uint16_t)r);
+    }
+    return 44u + data_bytes;
+}
+
+static inline uint32_t qemu_build_aiff(uint8_t *buf, uint32_t pairs)
+{
+    static const uint8_t ext_44100[10] = {
+        0x40u, 0x0eu, 0xacu, 0x44u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    uint32_t ssnd_payload = pairs * 4u;
+    uint32_t form_size = 4u + 8u + 18u + 8u + 8u + ssnd_payload;
+    uint32_t i;
+
+    qemu_stream_bytes(buf + 0, "FORM", 4u);
+    qemu_stream_be32(buf + 4, form_size);
+    qemu_stream_bytes(buf + 8, "AIFFCOMM", 8u);
+    qemu_stream_be32(buf + 16, 18u);
+    qemu_stream_be16(buf + 20, 2u);
+    qemu_stream_be32(buf + 22, pairs);
+    qemu_stream_be16(buf + 26, 16u);
+    for (i = 0u; i < 10u; ++i)
+        buf[28u + i] = ext_44100[i];
+    qemu_stream_bytes(buf + 38, "SSND", 4u);
+    qemu_stream_be32(buf + 42, 8u + ssnd_payload);
+    qemu_stream_be32(buf + 46, 0u);         /* offset */
+    qemu_stream_be32(buf + 50, 0u);         /* blockSize */
+    for (i = 0u; i < pairs; ++i) {
+        int16_t l = (int16_t)(500 + (int32_t)i * 19);
+        int16_t r = (int16_t)(-l);
+        qemu_stream_be16(buf + 54u + i * 4u, (uint16_t)l);
+        qemu_stream_be16(buf + 54u + i * 4u + 2u, (uint16_t)r);
+    }
+    return 54u + ssnd_payload;
+}
+
 #endif /* DEN_QEMU_AUDIO_STREAMS_H */

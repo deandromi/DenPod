@@ -16,8 +16,8 @@ constitution (DEN_WARN, DEN_CODEGEN, DEN_ARCH from the root Makefile, through
 den_gates.py -- one copy, not a second one here):
 
   qemu_align_trap.elf     the negative self-test: an unaligned ldr must trap
-  qemu_arm926_smoke.elf    nine subsystems of device modules, linked as the
-                          device links them, must print ALL PASS (9/9)
+  qemu_arm926_smoke.elf    fourteen subsystems of device modules, linked as the
+                          device links them, must print ALL PASS (14/14)
 
 Then it reads the real DenPod ELFs (build/bootloader/bootloader.elf and
 build/firmware/firmware.elf) and checks the facts a header can state: ELF32
@@ -97,6 +97,12 @@ SMOKE_SOURCES = (
     "bootloader/den_sha256.c",
     "bootloader/den_ed25519.c",
     "bootloader/den_boot_key.c",
+    "bootloader/den_verify.c",
+    "bootloader/den_boot_flow.c",
+    "shared/core/den_sched.c",
+    "shared/core/den_watchdog.c",
+    "shared/core/den_startup.c",
+    "shared/core/den_time.c",
     "shared/services/state/den_crc32c.c",
     "shared/services/state/den_records.c",
     "shared/services/state/den_bootstate.c",
@@ -108,6 +114,10 @@ SMOKE_SOURCES = (
     "shared/formats/hfsplus/den_hfs_volume.c",
     "shared/formats/hfsplus/den_hfs_unicode.c",
     "shared/formats/hfsplus/den_hfs_unicode_data.c",
+    "shared/formats/hfsplus/den_hfs_btree.c",
+    "shared/formats/hfsplus/den_hfs_extents.c",
+    "shared/formats/hfsplus/den_hfs_catalog.c",
+    "shared/formats/hfsplus/den_hfs_filesystem.c",
     "shared/services/audio/den_audio_fixed.c",
     "shared/services/audio/den_audio_ring.c",
     "shared/services/audio/den_audio_eq.c",
@@ -123,14 +133,17 @@ SMOKE_SOURCES = (
     "shared/formats/decoders/m4a/den_m4a_atom.c",
     "shared/model/den_model_queue.c",
     "shared/model/den_model_playback.c",
+    "shared/model/den_model_library.c",
     "shared/services/storage/den_block.c",
+    "shared/services/storage/den_ata.c",
+    "shared/services/storage/den_disk.c",
     "shared/services/storage/den_msc.c",
 )
 
 ELF_NAMES = ("qemu_align_trap.elf", "qemu_arm926_smoke.elf")
 
-SMOKE_PASS = "QEMU-ARM926: ALL PASS (9/9 subsystems)"
-SMOKE_MARKERS = tuple("[%d/9]" % number for number in range(1, 10))
+SMOKE_PASS = "QEMU-ARM926: ALL PASS (14/14 subsystems)"
+SMOKE_MARKERS = tuple("[%d/14]" % number for number in range(1, 15))
 ABORT_FSR = "fsr=0x00000001"
 
 
@@ -387,8 +400,9 @@ def build_elfs(root, toolchain, build_dir=DEFAULT_BUILD_DIR, jobs=None):
     return elfs, built
 
 
-def verify_elf_symbols(nm, elf, float_symbols=den_check.FLOAT_SYMBOLS):
-    """No undefined symbol and no soft-float helper, from nm itself."""
+def verify_elf_symbols(nm, elf, float_symbols=den_check.FLOAT_SYMBOLS,
+                       divide_symbols=den_check.DIVIDE_SYMBOLS):
+    """No undefined symbol, no soft-float helper and no divide helper, from nm."""
     undefined = _must_run([nm, "-u", elf]).stdout.splitlines()
     undefined = [line for line in undefined if line.strip()]
     if undefined:
@@ -406,6 +420,11 @@ def verify_elf_symbols(nm, elf, float_symbols=den_check.FLOAT_SYMBOLS):
         raise QemuCheckError(
             "%s carries soft-float helper%s: %s"
             % (elf, "" if len(found) == 1 else "s", " ".join(found)))
+    divided = sorted(names & set(divide_symbols))
+    if divided:
+        raise QemuCheckError(
+            "%s carries divide helper%s: %s"
+            % (elf, "" if len(divided) == 1 else "s", " ".join(divided)))
 
 
 # --- the real DenPod ELFs --------------------------------------------------
@@ -643,6 +662,13 @@ def check_smoke(result):
         raise QemuCheckError(
             "qemu_arm926_smoke.elf did not print %r:\n%s"
             % (SMOKE_PASS, result.output))
+    for marker in SMOKE_MARKERS:
+        if marker not in result.output:
+            # The final line is printed by one function, so it alone cannot
+            # prove every subsystem ran: the markers are the evidence.
+            raise QemuCheckError(
+                "qemu_arm926_smoke.elf printed no %s marker:\n%s"
+                % (marker, result.output))
     return _line_with(result.output, SMOKE_PASS)
 
 
@@ -726,7 +752,7 @@ def run(args):
 
     for name in ELF_NAMES:
         verify_elf_symbols(tools["arm-elf-eabi-nm"], elfs[name])
-        print("%s: PASS no undefined symbols, no soft-float helper"
+        print("%s: PASS no undefined symbols, no soft-float or divide helper"
               % name)
 
     if not args.no_image_check:

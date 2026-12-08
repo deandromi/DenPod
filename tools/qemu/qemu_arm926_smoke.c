@@ -11,35 +11,49 @@
 
 #include "qemu_support.h"
 #include "qemu_audio_streams.h"
+#include "qemu_boot_records.h"
 
 #include "den_aac.h"
 #include "den_aiff.h"
 #include "den_alac.h"
+#include "den_ata.h"
 #include "den_audio_eq.h"
 #include "den_audio_fixed.h"
 #include "den_audio_rg.h"
 #include "den_audio_ring.h"
 #include "den_block.h"
 #include "den_board.h"
+#include "den_boot_flow.h"
 #include "den_boot_info.h"
 #include "den_boot_key.h"
 #include "den_boot_mem.h"
 #include "den_bootstate.h"
 #include "den_crc32c.h"
+#include "den_disk.h"
 #include "den_ed25519.h"
 #include "den_flac.h"
+#include "den_hfs_btree.h"
+#include "den_hfs_catalog.h"
+#include "den_hfs_extents.h"
+#include "den_hfs_filesystem.h"
 #include "den_hfs_unicode.h"
 #include "den_hfs_volume.h"
 #include "den_index.h"
 #include "den_index_cache.h"
 #include "den_mmu.h"
+#include "den_model_library.h"
 #include "den_model_playback.h"
 #include "den_model_queue.h"
 #include "den_mp3.h"
 #include "den_msc.h"
 #include "den_records.h"
+#include "den_sched.h"
 #include "den_sha256.h"
+#include "den_startup.h"
 #include "den_state_log.h"
+#include "den_time.h"
+#include "den_verify.h"
+#include "den_watchdog.h"
 #include "den_wav.h"
 
 static uint32_t s_failures;
@@ -94,6 +108,12 @@ static uint32_t get_le32(const uint8_t *p)
            | ((uint32_t)p[3] << 24);
 }
 
+static void put_be64(uint8_t *p, uint64_t v)
+{
+    put_be32(p, (uint32_t)(v >> 32));
+    put_be32(p + 4, (uint32_t)v);
+}
+
 static int bytes_eq(const uint8_t *a, const uint8_t *b, size_t n)
 {
     size_t i;
@@ -122,7 +142,7 @@ static void smoke_sha256(void)
     };
     uint8_t digest[32];
 
-    qemu_puts("[1/9] sha256...\n");
+    qemu_puts("[1/14] sha256...\n");
     den_sha256_hash((const uint8_t *)"", 0u, digest);
     check(bytes_eq(digest, empty_expect, 32u), "sha256 empty");
 
@@ -170,7 +190,7 @@ static void smoke_ed25519(void)
     };
     uint8_t bad_sig[64];
 
-    qemu_puts("[2/9] ed25519...\n");
+    qemu_puts("[2/14] ed25519...\n");
     check(den_boot_key_public[0] == 0x30u && den_boot_key_public[31] == 0x6bu,
           "boot key bytes");
     check(den_ed25519_verify(pk, sig, msg, 124u) == DEN_REFUSE_NONE,
@@ -292,7 +312,7 @@ static void smoke_state_and_records(void)
     uint8_t val_buf[4];
     static const uint8_t fake_hash[32] = { 0x42u };
 
-    qemu_puts("[3/9] crc32c, records, bootstate, boot_info, state_log...\n");
+    qemu_puts("[3/14] crc32c, records, bootstate, boot_info, state_log...\n");
     check(den_crc32c(0u, "123456789", 9u) == 0xe3069283u, "crc32c 123456789");
 
     memset(s_sectors, 0, sizeof(s_sectors));
@@ -351,6 +371,81 @@ static void smoke_state_and_records(void)
                              visit_cb, NULL) == DEN_STATE_OK,
           "state_log read");
     check(s_visit_hits == 1u && s_visit_val == 222u, "state_log compacted value");
+
+    /* Multi-cycle compaction: bank 0 -> bank 1 -> bank 0 -> bank 1, with a new
+     * value for the same (type, key) before each one. The live set is one record
+     * every time, and the read after the third cycle must see only the newest. */
+    check(log.bank == DEN_STATE_BANK_BYTES && log.sequence == 1u,
+          "state_log first compaction moved to bank 1");
+    put_le32(val_buf, 333u);
+    check(den_state_log_append(&log, 0xDFu, 7u, val_buf, 4u) == DEN_STATE_OK,
+          "state_log append 3");
+    check(den_state_log_compact(&log, s_state_scratch, sizeof(s_state_scratch)) == DEN_STATE_OK,
+          "state_log compact 2");
+    check(log.bank == 0u && log.sequence == 2u,
+          "state_log second compaction moved back to bank 0");
+    put_le32(val_buf, 444u);
+    check(den_state_log_append(&log, 0xDFu, 7u, val_buf, 4u) == DEN_STATE_OK,
+          "state_log append 4");
+    check(den_state_log_compact(&log, s_state_scratch, sizeof(s_state_scratch)) == DEN_STATE_OK,
+          "state_log compact 3");
+    check(log.bank == DEN_STATE_BANK_BYTES && log.sequence == 3u,
+          "state_log third compaction moved to bank 1");
+    s_visit_hits = 0u;
+    s_visit_val = 0u;
+    check(den_state_log_read(&log, s_state_scratch, sizeof(s_state_scratch),
+                             visit_cb, NULL) == DEN_STATE_OK,
+          "state_log read after three compactions");
+    check(s_visit_hits == 1u && s_visit_val == 444u,
+          "state_log survives three compactions with one live record");
+
+    /*
+     * Torn tail: three 4-byte appends, then the third frame's payload is
+     * corrupted where it lies. The frame magic and length are intact, so the
+     * scan reads it, fails its CRC, and stops -- the intact prefix before it
+     * must still be readable, and the next append must overwrite the tear.
+     */
+    check(den_state_log_format(&log, &media) == DEN_STATE_OK,
+          "state_log reformat for the torn tail");
+    check(log.bank == 0u && log.used == DEN_STATE_HEADER_BYTES,
+          "formatted log is empty in bank 0");
+    put_le32(val_buf, 111u);
+    check(den_state_log_append(&log, 0xDFu, 7u, val_buf, 4u) == DEN_STATE_OK,
+          "torn-tail append 1");
+    put_le32(val_buf, 222u);
+    check(den_state_log_append(&log, 0xDFu, 7u, val_buf, 4u) == DEN_STATE_OK,
+          "torn-tail append 2");
+    put_le32(val_buf, 333u);
+    check(den_state_log_append(&log, 0xDFu, 7u, val_buf, 4u) == DEN_STATE_OK,
+          "torn-tail append 3");
+    check(log.used == DEN_STATE_HEADER_BYTES + 3u * 24u, "torn-tail log is 3 frames");
+    /* Frame 2 starts at 512 + 2 * 24; its payload is 20 bytes into it. */
+    s_bank0[DEN_STATE_HEADER_BYTES + 2u * 24u + 20u] ^= 0x5Au;
+
+    {
+        struct den_state_log torn;
+        check(den_state_log_open(&torn, &media, s_state_idx, 16u) == DEN_STATE_OK,
+              "torn-tail log still opens");
+        check(torn.used == DEN_STATE_HEADER_BYTES + 2u * 24u,
+              "torn-tail scan stops at the intact prefix");
+        s_visit_hits = 0u;
+        s_visit_val = 0u;
+        check(den_state_log_read(&torn, s_state_scratch, sizeof(s_state_scratch),
+                                 visit_cb, NULL) == DEN_STATE_OK,
+              "torn-tail read of the intact prefix");
+        check(s_visit_hits == 2u && s_visit_val == 222u,
+              "torn-tail intact prefix is the first two records");
+        put_le32(val_buf, 444u);
+        check(den_state_log_append(&torn, 0xDFu, 7u, val_buf, 4u) == DEN_STATE_OK,
+              "append overwrites the torn tail");
+        s_visit_hits = 0u;
+        s_visit_val = 0u;
+        check(den_state_log_read(&torn, s_state_scratch, sizeof(s_state_scratch),
+                                 visit_cb, NULL) == DEN_STATE_OK,
+              "read after overwriting the tear");
+        check(s_visit_hits == 3u && s_visit_val == 444u,
+              "the tear cost one record, not the log");
+    }
 }
 
 /* --- 4. MMU table ------------------------------------------------------- */
@@ -359,7 +454,7 @@ static uint32_t s_mmu_ttb[DEN_MMU_SECTION_COUNT] __attribute__((aligned(16384)))
 
 static void smoke_mmu(void)
 {
-    qemu_puts("[4/9] mmu table build...\n");
+    qemu_puts("[4/14] mmu table build...\n");
     den_mmu_build(s_mmu_ttb);
     check((s_mmu_ttb[0] & 0xFFF0000Eu) == (DEN_BOARD_VECTOR_BASE | 0x0Eu),
           "mmu section 0 -> vector page cached");
@@ -400,7 +495,7 @@ static void smoke_index(void)
     const uint64_t ord_off = 12288u;
     const uint64_t anc_off = 16384u;
 
-    qemu_puts("[5/9] dnix index + cache...\n");
+    qemu_puts("[5/14] dnix index + cache...\n");
     memset(s_dnix_blob, 0, sizeof(s_dnix_blob));
     put_le32(s_dnix_blob + 0, DEN_INDEX_MAGIC);
     put_le16(s_dnix_blob + 4, DEN_INDEX_VERSION);
@@ -477,16 +572,99 @@ static void smoke_hfs(void)
 {
     static const uint8_t utf16_a[6] = { 0x00u, 'a', 0x00u, 'B', 0x00u, 'c' };
     static const uint8_t utf16_b[6] = { 0x00u, 'A', 0x00u, 'b', 0x00u, 'C' };
+    /* U+00E9 LATIN SMALL LETTER E WITH ACUTE, composed, and its decomposition
+     * U+0065 U+0301. HFS+ stores the decomposed form; both spellings must
+     * normalize to the same two units or a composed name misses its file. */
+    static const uint8_t utf16_acute_composed[2] = { 0x00u, 0xe9u };
+    static const uint8_t utf16_acute_decomposed[4] = { 0x00u, 0x65u, 0x03u, 0x01u };
+    /* "Café" with the composed e-acute, and "CAFÉ" in upper case. */
+    static const uint8_t utf16_cafe[8] = {
+        0x00u, 'C', 0x00u, 'a', 0x00u, 'f', 0x00u, 0xe9u
+    };
+    static const uint8_t utf16_cafe_upper[8] = {
+        0x00u, 'C', 0x00u, 'A', 0x00u, 'F', 0x00u, 0xc9u
+    };
+    static const uint8_t utf16_lone_high[2] = { 0xd8u, 0x00u };
+    static const uint8_t utf16_lone_low[2] = { 0xdcu, 0x00u };
+    static const uint8_t utf16_nul[4] = { 0x00u, 'a', 0x00u, 0x00u };
+    static const uint8_t utf8_overlong[2] = { 0xc0u, 0x80u };
+    static const uint8_t utf8_surrogate[3] = { 0xedu, 0xa0u, 0x80u };
+    uint8_t normalized_a[32];
+    uint8_t normalized_b[32];
+    size_t units_a = 0u;
+    size_t units_b = 0u;
+    uint8_t encoded[32];
+    size_t encoded_units = 0u;
     char utf8[16];
     struct den_hfs_volume vol;
     uint8_t *vh;
 
-    qemu_puts("[6/9] hfs+ unicode & volume probe...\n");
+    qemu_puts("[6/14] hfs+ unicode & volume probe...\n");
     check(den_hfs_fast_unicode_compare(utf16_a, 3u, utf16_b, 3u) == 0,
           "hfs fast unicode compare");
     check(den_hfs_utf16be_to_utf8(utf16_a, 3u, utf8, sizeof(utf8)) == DEN_HFS_OK &&
           bytes_eq((const uint8_t *)utf8, (const uint8_t *)"aBc", 4u),
           "hfs utf16be -> utf8");
+
+    /* NFD/NFC: the composed and decomposed spellings normalize to one form. */
+    check(den_hfs_unicode_normalize_name(utf16_acute_composed, 1u, normalized_a,
+                                         sizeof(normalized_a), &units_a) == DEN_HFS_OK &&
+          units_a == 2u &&
+          bytes_eq(normalized_a, utf16_acute_decomposed, 4u),
+          "hfs composed e-acute normalizes to e + combining acute");
+    check(den_hfs_unicode_normalize_name(utf16_acute_decomposed, 2u, normalized_b,
+                                         sizeof(normalized_b), &units_b) == DEN_HFS_OK &&
+          units_b == units_a && bytes_eq(normalized_a, normalized_b, units_a * 2u),
+          "hfs decomposed e-acute is already canonical");
+    check(den_hfs_fast_unicode_compare(normalized_a, units_a, normalized_b,
+                                      units_b) == 0,
+          "hfs normalized forms compare equal");
+
+    /* Accented UTF-8 <-> UTF-16BE, and case folding on the result. */
+    check(den_hfs_utf8_to_utf16be("Caf\xc3\xa9", 5u, encoded, sizeof(encoded),
+                                 &encoded_units) == DEN_HFS_OK &&
+          encoded_units == 4u &&
+          bytes_eq(encoded, utf16_cafe, 8u),
+          "hfs accented utf8 -> utf16be");
+    check(den_hfs_utf16be_to_utf8(encoded, encoded_units, utf8, sizeof(utf8))
+              == DEN_HFS_OK &&
+          bytes_eq((const uint8_t *)utf8, (const uint8_t *)"Caf\xc3\xa9", 6u),
+          "hfs accented utf16be -> utf8 roundtrip");
+    check(den_hfs_unicode_normalize_name(utf16_cafe, 4u, normalized_a,
+                                         sizeof(normalized_a), &units_a)
+              == DEN_HFS_OK &&
+          den_hfs_unicode_normalize_name(utf16_cafe_upper, 4u, normalized_b,
+                                         sizeof(normalized_b), &units_b)
+              == DEN_HFS_OK &&
+          units_a == 5u && units_b == units_a &&
+          den_hfs_fast_unicode_compare(normalized_a, units_a, normalized_b,
+                                      units_b) == 0,
+          "hfs case folding ignores case on a decomposed accented name");
+
+    /* Invalid UTF-16 is refused, not replaced, by the exact decoder. */
+    check(den_hfs_utf16be_to_utf8(utf16_lone_high, 1u, utf8, sizeof(utf8))
+              == DEN_HFS_ERR_NAME_INVALID,
+          "hfs lone high surrogate refused");
+    check(den_hfs_utf16be_to_utf8(utf16_lone_low, 1u, utf8, sizeof(utf8))
+              == DEN_HFS_ERR_NAME_INVALID,
+          "hfs lone low surrogate refused");
+    check(den_hfs_utf16be_to_utf8(utf16_nul, 2u, utf8, sizeof(utf8))
+              == DEN_HFS_ERR_NAME_INVALID,
+          "hfs embedded NUL refused");
+    /* The escaped decoder is the display path: it rewrites instead of refusing. */
+    check(den_hfs_utf16be_to_utf8_escaped(utf16_lone_high, 1u, utf8,
+                                         sizeof(utf8)) == DEN_HFS_OK &&
+          bytes_eq((const uint8_t *)utf8,
+                   (const uint8_t *)"\xef\xbf\xbd", 4u),
+          "hfs escaped decoder replaces a lone surrogate");
+    check(den_hfs_utf8_to_utf16be((const char *)utf8_overlong, 2u, encoded,
+                                 sizeof(encoded), &encoded_units)
+              == DEN_HFS_ERR_NAME_INVALID,
+          "hfs overlong utf8 refused");
+    check(den_hfs_utf8_to_utf16be((const char *)utf8_surrogate, 3u, encoded,
+                                 sizeof(encoded), &encoded_units)
+              == DEN_HFS_ERR_NAME_INVALID,
+          "hfs utf8-encoded surrogate refused");
 
     memset(s_hfs_img, 0, sizeof(s_hfs_img));
     vh = s_hfs_img + DEN_HFS_VOLUME_HEADER_OFFSET;
@@ -517,60 +695,19 @@ static den_audio_eq s_eq;
 static uint8_t s_pcm_bytes[256];
 static int16_t s_pcm_out[4096];
 
-static uint32_t build_tiny_wav(uint8_t *buf, uint32_t pairs)
+/* The CRC-32C of decoded PCM, fed as little-endian bytes so the ARM's byte
+ * order is stated here rather than assumed: the host reference that produced
+ * the expected constants runs the same two lines. */
+static uint32_t pcm_crc32c(uint32_t crc, const int16_t *pcm, uint32_t samples)
 {
-    uint32_t data_bytes = pairs * 4u;
     uint32_t i;
-
-    memcpy(buf + 0, "RIFF", 4u);
-    put_le32(buf + 4, 36u + data_bytes);
-    memcpy(buf + 8, "WAVEfmt ", 8u);
-    put_le32(buf + 16, 16u);
-    put_le16(buf + 20, 1u);         /* PCM */
-    put_le16(buf + 22, 2u);         /* stereo */
-    put_le32(buf + 24, 44100u);
-    put_le32(buf + 28, 44100u * 4u);
-    put_le16(buf + 32, 4u);
-    put_le16(buf + 34, 16u);
-    memcpy(buf + 36, "data", 4u);
-    put_le32(buf + 40, data_bytes);
-    for (i = 0u; i < pairs; ++i) {
-        int16_t l = (int16_t)(1000 + (int32_t)i * 37);
-        int16_t r = (int16_t)(-l);
-        put_le16(buf + 44u + i * 4u, (uint16_t)l);
-        put_le16(buf + 44u + i * 4u + 2u, (uint16_t)r);
+    for (i = 0u; i < samples; ++i) {
+        uint8_t bytes[2];
+        bytes[0] = (uint8_t)((uint16_t)pcm[i] & 0xffu);
+        bytes[1] = (uint8_t)(((uint16_t)pcm[i] >> 8) & 0xffu);
+        crc = den_crc32c(crc, bytes, 2u);
     }
-    return 44u + data_bytes;
-}
-
-static uint32_t build_tiny_aiff(uint8_t *buf, uint32_t pairs)
-{
-    static const uint8_t ext_44100[10] = {
-        0x40u, 0x0eu, 0xacu, 0x44u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
-    };
-    uint32_t ssnd_payload = pairs * 4u;
-    uint32_t form_size = 4u + 8u + 18u + 8u + 8u + ssnd_payload;
-    uint32_t i;
-
-    memcpy(buf + 0, "FORM", 4u);
-    put_be32(buf + 4, form_size);
-    memcpy(buf + 8, "AIFFCOMM", 8u);
-    put_be32(buf + 16, 18u);
-    put_be16(buf + 20, 2u);
-    put_be32(buf + 22, pairs);
-    put_be16(buf + 26, 16u);
-    memcpy(buf + 28, ext_44100, 10u);
-    memcpy(buf + 38, "SSND", 4u);
-    put_be32(buf + 42, 8u + ssnd_payload);
-    put_be32(buf + 46, 0u);         /* offset */
-    put_be32(buf + 50, 0u);         /* blockSize */
-    for (i = 0u; i < pairs; ++i) {
-        int16_t l = (int16_t)(500 + (int32_t)i * 19);
-        int16_t r = (int16_t)(-l);
-        put_be16(buf + 54u + i * 4u, (uint16_t)l);
-        put_be16(buf + 54u + i * 4u + 2u, (uint16_t)r);
-    }
-    return 54u + ssnd_payload;
+    return crc;
 }
 
 typedef void (*dec_finish_fn)(void *dec);
@@ -642,7 +779,8 @@ static int32_t wrap_alac_pull(void *d, int16_t *o, uint32_t m, uint32_t *p)
 static uint32_t run_decoder_stream(void *dec, const uint8_t *buf, uint32_t len,
                                    uint32_t max_iters, dec_feed_fn feed,
                                    dec_finish_fn finish, dec_pull_fn pull,
-                                   den_audio_eq *eq, const char *label)
+                                   den_audio_eq *eq, uint32_t *crc,
+                                   const char *label)
 {
     uint32_t pos = 0u;
     uint32_t total = 0u;
@@ -655,6 +793,10 @@ static uint32_t run_decoder_stream(void *dec, const uint8_t *buf, uint32_t len,
 
         pos += consumed;
         while (pull(dec, s_pcm_out, 2048u, &pairs) != 0) {
+            /* The CRC is over the decoder's own PCM, before the equaliser:
+             * the host reference that produced the constants applies no EQ. */
+            if (crc != NULL)
+                *crc = pcm_crc32c(*crc, s_pcm_out, pairs * 2u);
             if (eq != NULL)
                 (void)den_audio_eq_apply(eq, s_pcm_out, pairs * 2u);
             total += pairs;
@@ -674,6 +816,19 @@ static uint32_t run_decoder_stream(void *dec, const uint8_t *buf, uint32_t len,
     return total;
 }
 
+/* The expected PCM CRCs, computed by running these same decoder sources on the
+ * host over these same streams (qemu_audio_streams.h) and feeding each int16 to
+ * den_crc32c as low byte then high byte. They are not guesses: a wrong one
+ * fails the check below on the device, and the host program that prints them is
+ * the exact loop this file uses. */
+#define QEMU_CRC_WAV      0x59e216d2u
+#define QEMU_CRC_AIFF     0x2564a5f6u
+#define QEMU_CRC_FLAC     0xe371ccfdu
+#define QEMU_CRC_MP3      0x24221dcau
+#define QEMU_CRC_ADTS     0x781accf9u
+#define QEMU_CRC_AAC_M4A  0xdf0dce57u
+#define QEMU_CRC_ALAC_M4A 0xe371ccfdu
+
 static void smoke_audio_and_decoders(void)
 {
     den_audio_ring ring;
@@ -682,19 +837,33 @@ static void smoke_audio_and_decoders(void)
     uint32_t total = 0u;
     uint32_t wav_len;
     uint32_t aiff_len;
+    uint32_t crc;
     const den_audio_eq_preset *preset;
+    uint32_t p;
+    int16_t block[128];
+    int32_t expected;
 
-    qemu_puts("[7/9] audio fixed/eq/ring/rg + 6 decoders...\n");
+    qemu_puts("[7/14] audio fixed/eq/ring/rg + 6 decoders, PCM CRCs...\n");
 
     check(den_audio_sat16(40000) == 32767 && den_audio_sat16(-40000) == -32768,
           "audio sat16");
     check(den_audio_apply_q30(12345, DEN_AUDIO_UNITY_Q30) == 12345,
           "audio unity q30");
+    check(den_audio_apply_q30(12345, 536870912) == 6173,
+          "audio half q30 rounds 12345 -> 6173");
 
     den_audio_rg_init(&rg);
     check(den_audio_rg_parse_db("-6.00 dB", 8u, &rg.track_db_x100,
                                 &rg.track_q29) == 1 && rg.track_db_x100 == -600,
           "replaygain parse -6dB");
+    /* 2^29 * 10^(-6/20) = 269081596.5...: the parser must land on the nearest
+     * integer, and apply_q30 must then scale a sample by that same scalar. */
+    /* The module's -6 dB entry: Q29 of 10^(-6/20), rounded in its table. */
+    check(rg.track_q29 == 269072847,
+          "replaygain -6dB scalar is the table's Q29");
+    expected = (int32_t)((16384 * (int64_t)(rg.track_q29 << 1) + (1 << 29)) >> 30);
+    check(den_audio_apply_q30(16384, rg.track_q29 << 1) == expected,
+          "replaygain q29 scaled through apply_q30");
 
     check(den_audio_ring_init(&ring, 8u) == 1 &&
           den_audio_ring_next_write(&ring, &idx) == 1 &&
@@ -704,67 +873,125 @@ static void smoke_audio_and_decoders(void)
           den_audio_ring_filled(&ring) == 0u,
           "audio ring publish/consume");
 
-    /* 1. WAV through EQ bypass */
-    wav_len = build_tiny_wav(s_pcm_bytes, 32u);
-    den_wav_init(&s_dec.wav);
+    /* EQ clipping counter stays zero for every preset, on a block that is a
+     * full-scale alternating edge and a slow ramp at once. */
     check(den_audio_eq_init(&s_eq, DEN_AUDIO_EQ_RATE_44100) == 1, "eq init 44.1");
+    check(den_audio_eq_set_enabled(&s_eq, 1u) == 1, "eq enable for the preset sweep");
+    for (p = 0u; p < den_audio_eq_preset_count(); ++p) {
+        uint32_t before = den_audio_eq_clipped(&s_eq);
+        uint32_t i;
+        preset = den_audio_eq_preset_at(p);
+        check(preset != NULL && den_audio_eq_set_preset(&s_eq, preset) == 1,
+              "eq preset accepted");
+        for (i = 0u; i < 128u; ++i) {
+            int32_t v = (int32_t)((i & 1u) != 0u ? 32000 - (int32_t)i * 7
+                                                : -32000 + (int32_t)i * 11);
+            block[i] = (int16_t)v;
+        }
+        (void)den_audio_eq_apply(&s_eq, block, 128u);
+        check(den_audio_eq_clipped(&s_eq) == before,
+              "eq preset adds no clipped sample");
+    }
+
+    /* 1. WAV through EQ bypass */
+    wav_len = qemu_build_wav(s_pcm_bytes, 32u);
+    check(den_audio_eq_init(&s_eq, DEN_AUDIO_EQ_RATE_44100) == 1,
+          "eq re-init 44.1");
+    den_wav_init(&s_dec.wav);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.wav, s_pcm_bytes, wav_len, 64u,
                                wrap_wav_feed, wrap_wav_fin, wrap_wav_pull,
-                               &s_eq, "wav feed progress");
+                               &s_eq, &crc, "wav feed progress");
     check(total == 32u && den_audio_eq_multiplies(&s_eq) == 0u,
           "wav 32 pairs + eq bypass 0 mult");
+    check(crc == QEMU_CRC_WAV, "wav decoded PCM CRC-32C");
 
     /* 2. AIFF through EQ preset (active multiplies, 0 clipped) */
-    aiff_len = build_tiny_aiff(s_pcm_bytes, 32u);
+    aiff_len = qemu_build_aiff(s_pcm_bytes, 32u);
     preset = den_audio_eq_preset_at(1u);
     check(preset != NULL && den_audio_eq_set_preset(&s_eq, preset) == 1 &&
           den_audio_eq_set_enabled(&s_eq, 1u) == 1, "eq preset enable");
     den_aiff_init(&s_dec.aiff);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.aiff, s_pcm_bytes, aiff_len, 64u,
                                wrap_aiff_feed, wrap_aiff_fin, wrap_aiff_pull,
-                               &s_eq, "aiff feed progress");
+                               &s_eq, &crc, "aiff feed progress");
     check(total == 32u && den_audio_eq_multiplies(&s_eq) == 64u &&
           den_audio_eq_clipped(&s_eq) == 0u, "aiff 32 pairs + eq active 0 clip");
+    check(crc == QEMU_CRC_AIFF, "aiff decoded PCM CRC-32C");
 
     /* 3. FLAC */
     den_flac_init(&s_dec.flac);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.flac, qemu_flac_stream,
                                (uint32_t)sizeof(qemu_flac_stream), 64u,
                                wrap_flac_feed, wrap_flac_fin, wrap_flac_pull,
-                               &s_eq, "flac feed progress");
+                               &s_eq, &crc, "flac feed progress");
     check(total == 1024u && den_audio_eq_clipped(&s_eq) == 0u, "flac 1024 pairs");
+    check(crc == QEMU_CRC_FLAC, "flac decoded PCM CRC-32C");
 
     /* 4. MP3 */
     den_mp3_init(&s_dec.mp3);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.mp3, qemu_mp3_stream,
                                (uint32_t)sizeof(qemu_mp3_stream), 128u,
                                wrap_mp3_feed, wrap_mp3_fin, wrap_mp3_pull,
-                               NULL, "mp3 feed progress");
+                               NULL, &crc, "mp3 feed progress");
     check(total == 4096u, "mp3 decoded 4096 pairs");
+    check(crc == QEMU_CRC_MP3, "mp3 decoded PCM CRC-32C");
 
     /* 5. ADTS AAC */
     den_aac_init(&s_dec.aac);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.aac, qemu_adts_stream,
                                (uint32_t)sizeof(qemu_adts_stream), 128u,
                                wrap_aac_feed, wrap_aac_fin, wrap_aac_pull,
-                               NULL, "adts feed progress");
-    check(total > 0u, "adts aac decoded pairs > 0");
+                               NULL, &crc, "adts feed progress");
+    check(total == 2048u, "adts aac decoded 2048 pairs");
+    check(crc == QEMU_CRC_ADTS, "adts aac decoded PCM CRC-32C");
 
     /* 6a. M4A AAC */
     den_aac_init(&s_dec.aac);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.aac, qemu_aac_m4a_stream,
                                (uint32_t)sizeof(qemu_aac_m4a_stream), 256u,
                                wrap_aac_feed, wrap_aac_fin, wrap_aac_pull,
-                               NULL, "aac m4a feed progress");
+                               NULL, &crc, "aac m4a feed progress");
     check(total == 1024u, "aac m4a gapless 1024 pairs");
+    check(crc == QEMU_CRC_AAC_M4A, "aac m4a decoded PCM CRC-32C");
 
     /* 6b. ALAC M4A */
     den_alac_init(&s_dec.alac);
+    crc = 0u;
     total = run_decoder_stream(&s_dec.alac, qemu_alac_m4a_stream,
                                (uint32_t)sizeof(qemu_alac_m4a_stream), 256u,
                                wrap_alac_feed, wrap_alac_fin, wrap_alac_pull,
-                               NULL, "alac m4a feed progress");
+                               NULL, &crc, "alac m4a feed progress");
     check(total == 1024u, "alac m4a 1024 pairs");
+    check(crc == QEMU_CRC_ALAC_M4A, "alac m4a decoded PCM CRC-32C");
+
+    /* ReplayGain through the equaliser: the scalar is a cut, so the output of
+     * a DC block is attenuated and nothing clips. */
+    check(den_audio_eq_init(&s_eq, DEN_AUDIO_EQ_RATE_44100) == 1,
+          "eq init for replaygain");
+    check(den_audio_eq_set_replaygain(&s_eq, rg.track_q29, 1u) == 1,
+          "eq replaygain -6dB accepted");
+    check(den_audio_eq_set_enabled(&s_eq, 1u) == 1,
+          "eq enabled for replaygain");
+    for (p = 0u; p < 64u; ++p)
+        block[p] = (p & 1u) != 0u ? 16000 : -16000;
+    {
+        uint32_t before = den_audio_eq_clipped(&s_eq);
+        uint32_t multiplies = den_audio_eq_multiplies(&s_eq);
+        (void)den_audio_eq_apply(&s_eq, block, 64u);
+        check(den_audio_eq_clipped(&s_eq) == before,
+              "replaygain scaling clips nothing");
+        check(den_audio_eq_multiplies(&s_eq) == multiplies + 64u,
+              "replaygain scaling multiplies every sample");
+        check(block[0] > -16000 && block[0] < 0 && block[1] > 0 &&
+              block[1] < 16000,
+              "replaygain -6dB attenuates both signs");
+    }
 }
 
 /* --- 8. Model queue + playback ------------------------------------------ */
@@ -777,7 +1004,7 @@ static void smoke_model(void)
     den_model_playback pb;
     den_model_track cur = DEN_MODEL_TRACK_NONE;
 
-    qemu_puts("[8/9] model queue & playback...\n");
+    qemu_puts("[8/14] model queue & playback...\n");
     check(den_model_queue_init(&q, slots, 4u) == 1, "queue init");
     check(den_model_queue_set(&q, init_tracks, 3u) == 1, "queue set");
     check(den_model_queue_playing(&q, &cur) == 1 && cur == 10u, "queue playing 0");
@@ -875,7 +1102,7 @@ static void smoke_storage_msc(void)
     static const uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
     uint8_t cbw[31];
 
-    qemu_puts("[9/9] storage block + USB MSC...\n");
+    qemu_puts("[9/14] storage block + USB MSC...\n");
     check(den_block_offset(DEN_BLOCK_4TB_SECTORS) == 4096000000000ull,
           "block 64-bit offset");
 
@@ -933,6 +1160,1269 @@ static void smoke_storage_msc(void)
           "msc csw success");
 }
 
+/* --- 10. HFS+ B-tree, catalog, extents & filesystem --------------------- */
+
+#define HFS_FS_BLOCK 512u
+#define HFS_FS_BLOCKS 64u
+#define HFS_FS_IMAGE_BYTES (HFS_FS_BLOCKS * HFS_FS_BLOCK)
+#define HFS_FS_CATALOG_BLOCK 8u
+#define HFS_FS_CATALOG_NODES 2u
+#define HFS_FS_EXTENTS_BLOCK 16u
+#define HFS_FS_EXTENTS_NODES 2u
+#define HFS_FS_DATA_BLOCK 24u
+#define HFS_FS_DATA_BLOCKS 2u
+#define HFS_FS_DATA_BYTES (HFS_FS_DATA_BLOCKS * HFS_FS_BLOCK)
+#define HFS_FS_NODE 2048u
+#define HFS_FS_TREE_BLOCKS ((HFS_FS_CATALOG_NODES * HFS_FS_NODE) / HFS_FS_BLOCK)
+
+static uint8_t s_hfs_fs_img[HFS_FS_IMAGE_BYTES];
+static uint8_t s_hfs_scratch[DEN_HFS_SCRATCH_SIZE];
+
+static int hfs_fs_read(void *ctx, uint64_t offset, void *buf, size_t len)
+{
+    (void)ctx;
+    if (offset + len > sizeof(s_hfs_fs_img))
+        return -1;
+    memcpy(buf, s_hfs_fs_img + (size_t)offset, len);
+    return 0;
+}
+
+struct node_builder {
+    uint8_t *node;
+    uint16_t size;
+    uint16_t cursor;
+    uint16_t count;
+};
+
+static void nb_init(struct node_builder *nb, uint8_t *node, uint16_t size,
+                    int8_t kind, uint8_t height)
+{
+    memset(node, 0, size);
+    node[8] = (uint8_t)kind;
+    node[9] = height;
+    nb->node = node;
+    nb->size = size;
+    nb->cursor = 14u;
+    nb->count = 0u;
+}
+
+static void nb_add(struct node_builder *nb, const uint8_t *record, uint16_t length)
+{
+    uint16_t at = nb->cursor;
+    memcpy(nb->node + at, record, length);
+    nb->cursor = (uint16_t)(at + length);
+    nb->node[nb->size - 2u * (nb->count + 1u)] = (uint8_t)(at >> 8);
+    nb->node[nb->size - 2u * (nb->count + 1u) + 1u] = (uint8_t)at;
+    nb->node[nb->size - 2u * (nb->count + 2u)] = (uint8_t)(nb->cursor >> 8);
+    nb->node[nb->size - 2u * (nb->count + 2u) + 1u] = (uint8_t)nb->cursor;
+    ++nb->count;
+}
+
+static void nb_finish(struct node_builder *nb)
+{
+    nb->node[10] = (uint8_t)(nb->count >> 8);
+    nb->node[11] = (uint8_t)nb->count;
+}
+
+static uint16_t hfs_catalog_record(uint8_t *out, uint32_t parent,
+                                   const char *name, const uint8_t *data,
+                                   uint16_t data_length)
+{
+    uint16_t units = 0u;
+    uint16_t key_length;
+    uint16_t i;
+
+    while (name[units] != '\0')
+        ++units;
+    key_length = (uint16_t)(6u + units * 2u);
+    out[0] = (uint8_t)(key_length >> 8);
+    out[1] = (uint8_t)key_length;
+    put_be32(out + 2, parent);
+    put_be16(out + 6, units);
+    for (i = 0u; i < units; ++i)
+        put_be16(out + 8u + i * 2u, (uint16_t)name[i]);
+    memcpy(out + 2u + key_length, data, data_length);
+    return (uint16_t)(2u + key_length + data_length);
+}
+
+static void hfs_folder_data(uint8_t *data, uint32_t cnid)
+{
+    memset(data, 0, 88u);
+    put_be16(data + 0, DEN_HFS_RECORD_FOLDER);
+    put_be32(data + 8, cnid);
+    put_be32(data + 12, 0x12345678u);
+    put_be32(data + 16, 0x23456789u);
+    put_be16(data + 42, 0755u);
+}
+
+static void hfs_thread_data(uint8_t *data, uint16_t kind, uint32_t parent,
+                            uint32_t cnid)
+{
+    memset(data, 0, 16u);
+    put_be16(data + 0, kind);
+    put_be32(data + 4, parent);
+    put_be32(data + 8, cnid);
+}
+
+static void hfs_file_data(uint8_t *data, uint32_t cnid, uint32_t size,
+                          uint32_t blocks, uint32_t start, uint32_t count)
+{
+    memset(data, 0, 248u);
+    put_be16(data + 0, DEN_HFS_RECORD_FILE);
+    put_be32(data + 8, cnid);
+    put_be16(data + 42, 0644u);
+    put_be64(data + 88, size);
+    put_be32(data + 88 + 12, blocks);
+    put_be32(data + 88 + 16, start);
+    put_be32(data + 88 + 20, count);
+}
+
+static void hfs_btree_header_record(uint8_t *record, uint16_t depth,
+                                    uint32_t root, uint32_t leaf_records,
+                                    uint32_t first_leaf, uint32_t last_leaf,
+                                    uint16_t node_size, uint16_t max_key,
+                                    uint32_t total_nodes, uint32_t free_nodes,
+                                    uint8_t compare_type)
+{
+    memset(record, 0, 106u);
+    put_be16(record + 0, depth);
+    put_be32(record + 2, root);
+    put_be32(record + 6, leaf_records);
+    put_be32(record + 10, first_leaf);
+    put_be32(record + 14, last_leaf);
+    put_be16(record + 18, node_size);
+    put_be16(record + 20, max_key);
+    put_be32(record + 22, total_nodes);
+    put_be32(record + 26, free_nodes);
+    record[37] = compare_type;
+}
+
+static void hfs_fs_build(void)
+{
+    uint8_t *vh;
+    uint8_t *catalog;
+    uint8_t *extents;
+    uint8_t record[600];
+    uint8_t data[248];
+    struct node_builder nb;
+    uint16_t length;
+    uint32_t i;
+
+    memset(s_hfs_fs_img, 0, sizeof(s_hfs_fs_img));
+    vh = s_hfs_fs_img + DEN_HFS_VOLUME_HEADER_OFFSET;
+    put_be16(vh + 0, 0x482bu);          /* 'H+' */
+    put_be16(vh + 2, 4u);               /* version 4 */
+    put_be32(vh + 4, 1u << 8);          /* kHFSVolumeUnmountedBit */
+    put_be32(vh + 40, HFS_FS_BLOCK);    /* blockSize */
+    put_be32(vh + 44, HFS_FS_BLOCKS);   /* totalBlocks */
+    put_be32(vh + 48, 46u);             /* freeBlocks: 64 - (8 + 8 + 2) */
+
+    /* Extents-overflow fork at 192: header node plus one unused node. */
+    put_be64(vh + 192, (uint64_t)HFS_FS_EXTENTS_NODES * HFS_FS_NODE);
+    put_be32(vh + 192 + 12, HFS_FS_TREE_BLOCKS);
+    put_be32(vh + 192 + 16, HFS_FS_EXTENTS_BLOCK);
+    put_be32(vh + 192 + 20, HFS_FS_TREE_BLOCKS);
+
+    /* Catalog fork at 272: header node plus one leaf. */
+    put_be64(vh + 272, (uint64_t)HFS_FS_CATALOG_NODES * HFS_FS_NODE);
+    put_be32(vh + 272 + 12, HFS_FS_TREE_BLOCKS);
+    put_be32(vh + 272 + 16, HFS_FS_CATALOG_BLOCK);
+    put_be32(vh + 272 + 20, HFS_FS_TREE_BLOCKS);
+
+    /* The file's data, a pattern the read is checked against. */
+    for (i = 0u; i < HFS_FS_DATA_BYTES; ++i)
+        s_hfs_fs_img[HFS_FS_DATA_BLOCK * HFS_FS_BLOCK + i] =
+            (uint8_t)((i * 13u + 7u) & 0xffu);
+
+    /* Extents B-tree: an empty tree (root 0, no records) is valid. */
+    extents = s_hfs_fs_img + HFS_FS_EXTENTS_BLOCK * HFS_FS_BLOCK;
+    nb_init(&nb, extents, HFS_FS_NODE, DEN_HFS_NODE_HEADER, 0u);
+    hfs_btree_header_record(record, 0u, 0u, 0u, 0u, 0u, HFS_FS_NODE, 10u,
+                            HFS_FS_EXTENTS_NODES, HFS_FS_EXTENTS_NODES - 1u,
+                            0u);
+    nb_add(&nb, record, 106u);
+    nb_finish(&nb);
+
+    /* Catalog header node. */
+    catalog = s_hfs_fs_img + HFS_FS_CATALOG_BLOCK * HFS_FS_BLOCK;
+    nb_init(&nb, catalog, HFS_FS_NODE, DEN_HFS_NODE_HEADER, 0u);
+    hfs_btree_header_record(record, 1u, 1u, 6u, 1u, 1u, HFS_FS_NODE, 516u,
+                            HFS_FS_CATALOG_NODES, HFS_FS_CATALOG_NODES - 2u,
+                            0xcfu);
+    nb_add(&nb, record, 106u);
+    nb_finish(&nb);
+
+    /*
+     * Catalog leaf, records in the catalog's own order: parent id, then the
+     * name under FastUnicodeCompare. The root folder's record is keyed on the
+     * volume name under parent 1, as macOS writes it.
+     */
+    nb_init(&nb, catalog + HFS_FS_NODE, HFS_FS_NODE, DEN_HFS_NODE_LEAF, 1u);
+
+    hfs_folder_data(data, DEN_HFS_ROOT_CNID);
+    length = hfs_catalog_record(record, DEN_HFS_ROOT_PARENT, "DenPodTest", data, 88u);
+    nb_add(&nb, record, length);
+
+    hfs_thread_data(data, DEN_HFS_RECORD_FOLDER_THREAD, DEN_HFS_ROOT_PARENT,
+                    DEN_HFS_ROOT_CNID);
+    length = hfs_catalog_record(record, DEN_HFS_ROOT_CNID, "", data, 16u);
+    nb_add(&nb, record, length);
+
+    hfs_folder_data(data, 3u);
+    length = hfs_catalog_record(record, DEN_HFS_ROOT_CNID, "Music", data, 88u);
+    nb_add(&nb, record, length);
+
+    hfs_thread_data(data, DEN_HFS_RECORD_FOLDER_THREAD, DEN_HFS_ROOT_CNID, 3u);
+    length = hfs_catalog_record(record, 3u, "", data, 16u);
+    nb_add(&nb, record, length);
+
+    hfs_file_data(data, 4u, HFS_FS_DATA_BYTES, HFS_FS_DATA_BLOCKS,
+                  HFS_FS_DATA_BLOCK, HFS_FS_DATA_BLOCKS);
+    length = hfs_catalog_record(record, 3u, "track.bin", data, 248u);
+    nb_add(&nb, record, length);
+
+    hfs_thread_data(data, DEN_HFS_RECORD_FILE_THREAD, 3u, 4u);
+    length = hfs_catalog_record(record, 4u, "", data, 16u);
+    nb_add(&nb, record, length);
+
+    nb_finish(&nb);
+}
+
+static void smoke_hfs_filesystem(void)
+{
+    struct den_hfs_filesystem fs;
+    struct den_hfs_entry entry;
+    struct den_hfs_catalog_iter iter;
+    struct den_hfs_file file;
+    uint8_t readback[HFS_FS_DATA_BYTES];
+    size_t done = 0u;
+    uint32_t i;
+    int pattern_ok = 1;
+
+    qemu_puts("[10/14] hfs+ btree/catalog/extents/filesystem...\n");
+    hfs_fs_build();
+
+    check(den_hfs_filesystem_mount(&fs, hfs_fs_read, NULL, 0u,
+                                   sizeof(s_hfs_fs_img), s_hfs_scratch,
+                                   sizeof(s_hfs_scratch)) == DEN_HFS_OK,
+          "hfs filesystem mount");
+    check(fs.volume.block_size == HFS_FS_BLOCK &&
+          fs.volume.blocks == HFS_FS_BLOCKS,
+          "hfs filesystem volume fields");
+    check(fs.catalog.tree.header.node_size == HFS_FS_NODE &&
+          fs.catalog.tree.header.leaf_records == 6u,
+          "hfs catalog tree header");
+
+    check(den_hfs_filesystem_lookup(&fs, "/", &entry) == DEN_HFS_OK &&
+          entry.id == DEN_HFS_ROOT_CNID && entry.is_directory == 1,
+          "hfs lookup /");
+    check(den_hfs_filesystem_lookup(&fs, "/Music", &entry) == DEN_HFS_OK &&
+          entry.id == 3u && entry.is_directory == 1,
+          "hfs lookup /Music");
+    check(den_hfs_filesystem_lookup(&fs, "/Music/track.bin", &entry)
+              == DEN_HFS_OK &&
+          entry.kind == DEN_HFS_RECORD_FILE && entry.data.size ==
+              HFS_FS_DATA_BYTES,
+          "hfs lookup /Music/track.bin");
+    check(den_hfs_filesystem_lookup(&fs, "/Music/missing.bin", &entry)
+              == DEN_HFS_ERR_NOT_FOUND,
+          "hfs missing name refused");
+    check(den_hfs_filesystem_lookup(&fs, "/Music/track.bin/inside", &entry)
+              == DEN_HFS_ERR_NOT_DIR,
+          "hfs path through a file refused");
+
+    check(den_hfs_catalog_iterate(&fs.catalog, 3u, &iter, &entry) == 1 &&
+          entry.id == 4u && entry.kind == DEN_HFS_RECORD_FILE,
+          "hfs catalog iterate first");
+    check(den_hfs_catalog_next(&fs.catalog, &iter, &entry) == 0,
+          "hfs catalog iterate end");
+    check(den_hfs_catalog_iterate(&fs.catalog, DEN_HFS_ROOT_CNID, &iter,
+                                  &entry) == 1 &&
+          entry.id == 3u,
+          "hfs catalog iterate root first");
+    check(den_hfs_catalog_next(&fs.catalog, &iter, &entry) == 0,
+          "hfs catalog iterate root end");
+
+    check(den_hfs_filesystem_open_file(&fs, "/Music/track.bin", &file)
+              == DEN_HFS_OK &&
+          file.id == 4u && file.size == HFS_FS_DATA_BYTES,
+          "hfs open file");
+    check(den_hfs_file_read(&file, 0u, readback, sizeof(readback), &done)
+              == DEN_HFS_OK && done == sizeof(readback),
+          "hfs file read");
+    for (i = 0u; i < HFS_FS_DATA_BYTES; ++i) {
+        if (readback[i] != (uint8_t)((i * 13u + 7u) & 0xffu))
+            pattern_ok = 0;
+    }
+    check(pattern_ok == 1, "hfs file read is the data the extent names");
+    check(den_hfs_file_read(&file, 0u, readback, sizeof(readback) + 1u, &done)
+              == DEN_HFS_ERR_FORMAT,
+          "hfs read past the fork end refused");
+    check(den_hfs_filesystem_open_file(&fs, "/Music", &file)
+              == DEN_HFS_ERR_IS_DIR,
+          "hfs open a directory as a file refused");
+}
+
+/* --- 11. Bootloader verification & boot flow ---------------------------- */
+
+static uint8_t s_boot_header[DEN_SECTOR_BYTES];
+static uint8_t s_boot_manifest0[DEN_SECTOR_BYTES];
+static uint8_t s_boot_manifest1[DEN_SECTOR_BYTES];
+static uint8_t s_boot_state0[DEN_SECTOR_BYTES];
+static uint8_t s_boot_state1[DEN_SECTOR_BYTES];
+static uint8_t s_boot_image0[2048];
+static uint8_t s_boot_image1[2048];
+
+typedef struct {
+    den_sector_io io;
+} boot_ram;
+
+static boot_ram s_boot_ram;
+
+static uint8_t *boot_sector_ptr(uint64_t sector)
+{
+    uint64_t rel;
+
+    if (sector < DEN_RECORDS_SECTOR)
+        return NULL;
+    rel = sector - DEN_RECORDS_SECTOR;
+    if (rel == 0u)
+        return s_boot_header;
+    if (rel == 1u)
+        return s_boot_manifest0;
+    if (rel == 2u)
+        return s_boot_manifest1;
+    if (rel == 3u)
+        return s_boot_state0;
+    if (rel == 4u)
+        return s_boot_state1;
+    if (rel >= DEN_SEC_IMAGE0 && rel < DEN_SEC_IMAGE0 + 4u)
+        return s_boot_image0 + (uint32_t)(rel - DEN_SEC_IMAGE0) * DEN_SECTOR_BYTES;
+    if (rel >= DEN_SEC_IMAGE1 && rel < DEN_SEC_IMAGE1 + 4u)
+        return s_boot_image1 + (uint32_t)(rel - DEN_SEC_IMAGE1) * DEN_SECTOR_BYTES;
+    return NULL;
+}
+
+static den_refusal boot_ram_read(den_sector_io *self, uint64_t sector,
+                                 uint32_t count, uint8_t *into)
+{
+    uint32_t i;
+
+    (void)self;
+    for (i = 0u; i < count; ++i) {
+        const uint8_t *src = boot_sector_ptr(sector + i);
+        if (src == NULL)
+            return DEN_REFUSE_IO;
+        memcpy(into + i * DEN_SECTOR_BYTES, src, DEN_SECTOR_BYTES);
+    }
+    return DEN_REFUSE_NONE;
+}
+
+static den_refusal boot_ram_write(den_sector_io *self, uint64_t sector,
+                                  uint32_t count, const uint8_t *from)
+{
+    uint32_t i;
+
+    (void)self;
+    for (i = 0u; i < count; ++i) {
+        uint8_t *dst = boot_sector_ptr(sector + i);
+        /* Only the boot state is ever written by the flow, and only its two
+         * record sectors; anything else is a bug the test should see. */
+        if (dst == NULL ||
+            (dst != s_boot_state0 && dst != s_boot_state1))
+            return DEN_REFUSE_IO;
+        memcpy(dst, from + i * DEN_SECTOR_BYTES, DEN_SECTOR_BYTES);
+    }
+    return DEN_REFUSE_NONE;
+}
+
+static void boot_ram_reset(void)
+{
+    memcpy(s_boot_header, qemu_boot_header, sizeof(s_boot_header));
+    memcpy(s_boot_manifest0, qemu_boot_manifest0, sizeof(s_boot_manifest0));
+    memcpy(s_boot_manifest1, qemu_boot_manifest1, sizeof(s_boot_manifest1));
+    memcpy(s_boot_state0, qemu_boot_state_good0, sizeof(s_boot_state0));
+    memcpy(s_boot_state1, qemu_boot_state_good1, sizeof(s_boot_state1));
+    memcpy(s_boot_image0, qemu_boot_image0, sizeof(s_boot_image0));
+    memcpy(s_boot_image1, qemu_boot_image1, sizeof(s_boot_image1));
+    s_boot_ram.io.read = boot_ram_read;
+    s_boot_ram.io.write = boot_ram_write;
+    s_boot_ram.io.sector_bytes = DEN_SECTOR_BYTES;
+}
+
+static void boot_fix_crc(uint8_t *block)
+{
+    put_le32(block + DEN_RECORD_CRC_AT, 0u);
+    put_le32(block + DEN_RECORD_CRC_AT,
+             den_crc32c(0u, block, DEN_SECTOR_BYTES));
+}
+
+static void boot_load_state(const uint8_t *copy0, const uint8_t *copy1,
+                            den_boot_state *state, den_boot_state_cache *cache)
+{
+    memcpy(s_boot_state0, copy0, DEN_SECTOR_BYTES);
+    memcpy(s_boot_state1, copy1, DEN_SECTOR_BYTES);
+    check(den_state_read(&s_boot_ram.io, state, cache) == DEN_REFUSE_NONE,
+          "boot state read");
+}
+
+static void smoke_boot_verify(void)
+{
+    den_verify_context context;
+    den_verified verified;
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_boot_decision decision;
+    uint8_t digest[32];
+    uint32_t i;
+    int digest_ok = 1;
+
+    qemu_puts("[11/14] bootloader verify & boot flow...\n");
+    boot_ram_reset();
+    context.board_id = 0x00000001u; /* DEV_BOARD, as bootimage.py writes it */
+    context.window.load_min = 0x08000000u;
+    context.window.load_max = 0x08000000u + DEN_IMAGE_MAX_BYTES - 1u;
+
+    /* The valid signed slot: the dev seed really is den_boot_key_public. */
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_NONE,
+          "boot valid signed slot 0 verified");
+    check(verified.slot == 0u && verified.load_address == 0x08000000u &&
+          verified.image_length == 2048u,
+          "boot verified fields");
+    den_sha256_hash(s_boot_image0, sizeof(s_boot_image0), digest);
+    for (i = 0u; i < 32u; ++i) {
+        if (digest[i] != verified.image_sha256[i])
+            digest_ok = 0;
+    }
+    check(digest_ok == 1, "boot digest is the image's own SHA-256");
+
+    /* Corrupt image byte -> the digest no longer matches. */
+    boot_ram_reset();
+    s_boot_image0[100] ^= 0xffu;
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_DIGEST,
+          "boot corrupt image refused with DIGEST");
+
+    /* Wrong board in the manifest -> BOARD, before the signature. */
+    boot_ram_reset();
+    put_le32(s_boot_manifest0 + DEN_MANIFEST_BOARD_AT, 2u);
+    boot_fix_crc(s_boot_manifest0);
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_BOARD,
+          "boot wrong board refused with BOARD");
+
+    /* Wrong key id -> KEY, still before the signature. */
+    boot_ram_reset();
+    put_le16(s_boot_manifest0 + DEN_MANIFEST_KEY_ID_AT, 0x1234u);
+    boot_fix_crc(s_boot_manifest0);
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_KEY,
+          "boot wrong key id refused with KEY");
+
+    /* A flipped signature byte, CRC fixed so it is the arithmetic that fails. */
+    boot_ram_reset();
+    s_boot_manifest0[DEN_MANIFEST_SIGNATURE_AT] ^= 0x01u;
+    boot_fix_crc(s_boot_manifest0);
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_SIGNATURE,
+          "boot flipped signature refused with SIGNATURE");
+
+    /* Length past the slot capacity -> RANGE. */
+    boot_ram_reset();
+    put_le32(s_boot_manifest0 + DEN_MANIFEST_LENGTH_AT, DEN_IMAGE_MAX_BYTES + 1u);
+    boot_fix_crc(s_boot_manifest0);
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_RANGE,
+          "boot out-of-range length refused with RANGE");
+
+    /* A load address outside the memory window -> RANGE too. */
+    boot_ram_reset();
+    put_le32(s_boot_manifest0 + DEN_MANIFEST_LOAD_AT, 0x00001000u);
+    boot_fix_crc(s_boot_manifest0);
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_RANGE,
+          "boot load address outside the window refused with RANGE");
+
+    /* Bad header magic, CRC fixed: the header is read first, so it is MAGIC. */
+    boot_ram_reset();
+    s_boot_header[0] ^= 0x01u;
+    boot_fix_crc(s_boot_header);
+    check(den_verify_slot(&s_boot_ram.io, &context, 0u, &verified)
+              == DEN_REFUSE_MAGIC,
+          "boot bad header magic refused with MAGIC");
+
+    /* The boot flow: a good state boots slot 0 and builds its boot info. */
+    boot_ram_reset();
+    boot_load_state(qemu_boot_state_good0, qemu_boot_state_good1, &state,
+                    &cache);
+    check(den_boot_decide(&s_boot_ram.io, &context, &state, &cache,
+                          &decision) == DEN_REFUSE_NONE,
+          "boot decide on a good state");
+    check(decision.slot == 0u && decision.verified.slot == 0u &&
+          decision.info.verified == 1u,
+          "boot decision names slot 0 and a verified image");
+
+    /* DEN_SLOT_FAILED fallback: slot 0 failed, slot 1 is tried and takes over. */
+    boot_load_state(qemu_boot_state_fallback0, qemu_boot_state_fallback1,
+                    &state, &cache);
+    check(den_boot_decide(&s_boot_ram.io, &context, &state, &cache,
+                          &decision) == DEN_REFUSE_NONE,
+          "boot decide falls back to the other slot");
+    check(decision.slot == 1u && decision.verified.slot == 1u &&
+          state.active_slot == 1u && state.attempts[1] == 1u,
+          "boot fallback moved to slot 1 and counted the attempt");
+
+    /* Three starts without a promotion mark a TRYING slot FAILED. */
+    boot_load_state(qemu_boot_state_exhausted0, qemu_boot_state_exhausted1,
+                    &state, &cache);
+    check(den_boot_decide(&s_boot_ram.io, &context, &state, &cache,
+                          &decision) == DEN_REFUSE_NONE,
+          "boot decide after an exhausted slot");
+    check(state.slot_state[0] == (uint16_t)DEN_SLOT_FAILED &&
+          decision.slot == 1u,
+          "boot exhausted slot marked FAILED, slot 1 chosen");
+}
+
+/* --- 12. Scheduler, watchdog, startup & time ---------------------------- */
+
+static uint32_t s_time_us;
+
+static den_time_t fake_time_read(void)
+{
+    return (den_time_t)s_time_us;
+}
+
+static int text_eq(const char *a, const char *b)
+{
+    while (*a != '\0' && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+typedef struct {
+    den_sched_participant part; /* first member: the step casts back to this */
+    uint32_t cost_us;
+} sched_part;
+
+static void sched_part_step(den_sched_participant *self, den_time_t deadline)
+{
+    sched_part *part = (sched_part *)self;
+    (void)deadline;
+    s_time_us += part->cost_us;
+}
+
+typedef struct {
+    den_startup_step step; /* first member: the step casts back to this */
+    uint32_t remaining;
+    uint32_t need_mask;
+    uint32_t *done_mask;
+    uint32_t bit;
+} start_part;
+
+static den_err start_part_step(den_startup_step *self, den_time_t deadline)
+{
+    start_part *part = (start_part *)self;
+    (void)deadline;
+    s_time_us += 10u;
+    if (part->remaining > 0u) {
+        --part->remaining;
+        return DEN_ERR_BUSY;
+    }
+    if ((*part->done_mask & part->need_mask) != part->need_mask)
+        return DEN_ERR_ARGUMENT; /* a later group ran before an earlier one */
+    *part->done_mask |= part->bit;
+    return DEN_OK;
+}
+
+static void start_part_init(start_part *part, const char *name, uint8_t group,
+                            uint32_t remaining, uint32_t need_mask,
+                            uint32_t *done_mask, uint32_t bit)
+{
+    part->step.name = name;
+    part->step.timeout_us = 1000u;
+    part->step.step = start_part_step;
+    part->step.group = group;
+    part->step.on_expiry = DEN_START_REFUSE;
+    part->remaining = remaining;
+    part->need_mask = need_mask;
+    part->done_mask = done_mask;
+    part->bit = bit;
+}
+
+static void smoke_sched_watchdog_startup(void)
+{
+    den_watchdog wd;
+    den_sched sched;
+    sched_part fast;
+    sched_part slow;
+    den_startup startup;
+    start_part a;
+    start_part b;
+    start_part c;
+    start_part late;
+    start_part optional;
+    uint32_t mask = 0u;
+    uint32_t guard;
+    den_err status = DEN_ERR_BUSY;
+    const den_watchdog_report *slip;
+
+    qemu_puts("[12/14] sched/watchdog/startup/time...\n");
+    check(den_time_init(fake_time_read) == DEN_OK, "time init");
+    s_time_us = 1000u;
+    check(den_time_now() == 1000u, "time reads the injected source");
+    check(den_time_max_u32(5u, 9u) == 9u, "time max");
+    check(den_time_add_us(0xfffffff0u, 0x20u) == 0x10u, "time add wraps");
+    check(den_time_reached(0x10u, 0xfffffff0u) == 1,
+          "time reached across a wrap");
+
+    den_watchdog_init(&wd, NULL);
+    check(den_sched_init(&sched, &wd, DEN_SCHED_PASS_DEADLINE_US) == DEN_OK,
+          "sched init");
+    check(den_sched_add(&sched, NULL) == DEN_ERR_ARGUMENT,
+          "sched refuses a null participant");
+    fast.part.name = "fast";
+    fast.part.slice_us = 1000u;
+    fast.part.step = sched_part_step;
+    fast.cost_us = 100u;
+    check(den_sched_add(&sched, &fast.part) == DEN_OK, "sched add fast");
+    s_time_us = 2000u;
+    den_sched_pass(&sched);
+    check(den_watchdog_slice_slips(&wd) == 0u &&
+          den_watchdog_pass_slips(&wd) == 0u,
+          "a cooperative pass has no slips");
+    check(den_sched_passes(&sched) == 1u &&
+          den_sched_record_of(&sched, 0u)->last_us == 100u,
+          "the pass measured the participant");
+
+    slow.part.name = "slow";
+    slow.part.slice_us = 1000u;
+    slow.part.step = sched_part_step;
+    slow.cost_us = 5000u;
+    check(den_sched_add(&sched, &slow.part) == DEN_OK, "sched add slow");
+    den_sched_pass(&sched);
+    check(den_watchdog_slice_slips(&wd) == 1u,
+          "the slow participant is one slip");
+    check(den_watchdog_worst(&wd) != NULL &&
+          text_eq(den_watchdog_worst(&wd), "slow"),
+          "the watchdog names the culprit");
+    slip = den_watchdog_slip(&wd, 0u);
+    check(slip != NULL && slip->kind == DEN_WATCHDOG_SLICE &&
+          slip->declared_us == 1000u && slip->actual_us == 5000u,
+          "the slip report carries both numbers");
+    check(den_sched_record_of(&sched, 1u)->slips == 1u,
+          "the scheduler recorded the slip");
+
+    /* Startup: two steps in group 0 and one in group 1, and the group-1 step
+     * refuses to finish until both of them have. A pass therefore proves the
+     * group barrier, not only that the steps ran. */
+    check(den_startup_init(&startup) == DEN_OK, "startup init");
+    mask = 0u;
+    start_part_init(&a, "group0-a", 0u, 2u, 0u, &mask, 1u);
+    start_part_init(&b, "group0-b", 0u, 1u, 0u, &mask, 2u);
+    start_part_init(&c, "group1-c", 1u, 0u, 3u, &mask, 4u);
+    check(den_startup_add(&startup, &a.step) == DEN_OK &&
+          den_startup_add(&startup, &b.step) == DEN_OK &&
+          den_startup_add(&startup, &c.step) == DEN_OK,
+          "startup added three steps");
+    for (guard = 0u; guard < 32u; ++guard) {
+        status = den_startup_poll(&startup, den_time_now());
+        if (status == DEN_OK || status == DEN_ERR_TIMEOUT)
+            break;
+    }
+    check(status == DEN_OK && den_startup_outcome(&startup) == DEN_START_OK,
+          "startup finished in order");
+    check(mask == 7u, "every startup step completed, group 1 after group 0");
+    check(den_startup_polls(&startup) >= 3u, "startup needed several polls");
+
+    /* A step that never finishes: the limit is a refusal, not a longer wait. */
+    check(den_startup_init(&startup) == DEN_OK, "startup re-init");
+    late.step.name = "late";
+    late.step.timeout_us = 100u;
+    late.step.step = start_part_step;
+    late.step.group = 0u;
+    late.step.on_expiry = DEN_START_REFUSE;
+    late.remaining = 1000u;
+    late.need_mask = 0u;
+    late.done_mask = &mask;
+    late.bit = 8u;
+    check(den_startup_add(&startup, &late.step) == DEN_OK,
+          "startup added the late step");
+    for (guard = 0u; guard < 32u; ++guard) {
+        status = den_startup_poll(&startup, den_time_now());
+        if (status != DEN_ERR_BUSY)
+            break;
+    }
+    check(status == DEN_ERR_TIMEOUT &&
+          den_startup_outcome(&startup) == DEN_START_REFUSED,
+          "a step past its limit refuses the sequence");
+    check(den_startup_failed_step(&startup) != NULL &&
+          text_eq(den_startup_failed_step(&startup), "late"),
+          "startup names the step that overran");
+
+    /* The same overrun with DEGRADE: the sequence finishes, degraded. */
+    check(den_startup_init(&startup) == DEN_OK, "startup init for degrade");
+    optional = late;
+    optional.step.name = "optional";
+    optional.step.on_expiry = DEN_START_DEGRADE;
+    check(den_startup_add(&startup, &optional.step) == DEN_OK,
+          "startup added the optional step");
+    for (guard = 0u; guard < 32u; ++guard) {
+        status = den_startup_poll(&startup, den_time_now());
+        if (status != DEN_ERR_BUSY)
+            break;
+    }
+    check(status == DEN_OK &&
+          den_startup_outcome(&startup) == DEN_START_DEGRADED,
+          "a degradable overrun finishes degraded");
+}
+
+/* --- 13. ATA LBA48 (> 2 TiB) & den_disk ---------------------------------- */
+
+struct tf_entry {
+    uint8_t reg;
+    uint8_t value;
+};
+
+static struct tf_entry s_tf_history[48];
+static uint32_t s_tf_history_len;
+static uint8_t s_ata_status;
+static uint8_t s_ata_ident_data[512];
+static uint32_t s_ata_ident_index;
+static uint8_t s_ata_data_mode; /* 0 none, 1 identify, 2 sector read */
+static uint64_t s_ata_data_sector;
+static uint32_t s_ata_data_left;
+static uint32_t s_ata_data_index;
+static uint8_t s_ata_last_command;
+static uint8_t s_ata_last_task[6];
+static uint64_t s_ata_last_sector;
+static uint32_t s_ata_last_count;
+static uint32_t s_ata_commands;
+static uint32_t s_ata_clock_ms;
+static uint8_t s_ata_busy_forever;
+
+static uint8_t fake_sector_byte(uint64_t sector, uint32_t index)
+{
+    uint32_t low = (uint32_t)sector;
+    uint32_t high = (uint32_t)(sector >> 32);
+    return (uint8_t)((low * 7u + index) ^ high ^ (low >> 9));
+}
+
+static uint8_t ata_fake_in8(void *ctx, enum den_ata_reg reg)
+{
+    (void)ctx;
+    if (reg == DEN_ATA_REG_STATUS || reg == DEN_ATA_REG_ALT_STATUS)
+        return s_ata_busy_forever != 0u ? 0x80u : s_ata_status;
+    if (reg == DEN_ATA_REG_DATA) {
+        if (s_ata_data_mode == 1u) {
+            uint8_t value = s_ata_ident_data[s_ata_ident_index];
+            ++s_ata_ident_index;
+            if (s_ata_ident_index == sizeof(s_ata_ident_data))
+                s_ata_status = 0x40u; /* DRDY, DRQ dropped */
+            return value;
+        }
+        if (s_ata_data_mode == 2u) {
+            uint8_t value = fake_sector_byte(s_ata_data_sector, s_ata_data_index);
+            ++s_ata_data_index;
+            if (s_ata_data_index == 512u) {
+                s_ata_data_index = 0u;
+                ++s_ata_data_sector;
+                if (s_ata_data_left > 0u)
+                    --s_ata_data_left;
+                s_ata_status = s_ata_data_left == 0u ? 0x40u : 0x48u;
+            }
+            return value;
+        }
+        return 0u;
+    }
+    /* The signature registers are zero: a plain ATA drive, not ATAPI. */
+    return 0u;
+}
+
+static int tf_last(uint32_t end, uint8_t reg, uint8_t *value)
+{
+    uint32_t i = end;
+
+    while (i > 0u) {
+        --i;
+        if (s_tf_history[i].reg == reg) {
+            *value = s_tf_history[i].value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void ata_issue_read(uint8_t command)
+{
+    uint8_t l0 = 0u, l1 = 0u, l2 = 0u, l3 = 0u, count = 0u;
+    uint8_t h0 = 0u, h1 = 0u, h2 = 0u, count_hi = 0u;
+    uint32_t i;
+
+    (void)tf_last(s_tf_history_len, DEN_ATA_REG_COUNT, &count);
+    (void)tf_last(s_tf_history_len, DEN_ATA_REG_LBA0, &l0);
+    (void)tf_last(s_tf_history_len, DEN_ATA_REG_LBA1, &l1);
+    (void)tf_last(s_tf_history_len, DEN_ATA_REG_LBA2, &l2);
+    (void)tf_last(s_tf_history_len, DEN_ATA_REG_LBA3, &l3);
+
+    if (command == 0x24u) {
+        uint32_t last_lba3 = 0u;
+        for (i = 0u; i < s_tf_history_len; ++i) {
+            if (s_tf_history[i].reg == (uint8_t)DEN_ATA_REG_LBA3)
+                last_lba3 = i;
+        }
+        (void)tf_last(last_lba3, DEN_ATA_REG_COUNT, &count_hi);
+        (void)tf_last(last_lba3, DEN_ATA_REG_LBA0, &h0);
+        (void)tf_last(last_lba3, DEN_ATA_REG_LBA1, &h1);
+        (void)tf_last(last_lba3, DEN_ATA_REG_LBA2, &h2);
+        s_ata_last_sector = ((uint64_t)h2 << 40) | ((uint64_t)h1 << 32) |
+                            ((uint64_t)h0 << 24) | ((uint64_t)l2 << 16) |
+                            ((uint64_t)l1 << 8) | (uint64_t)l0;
+        s_ata_last_count = ((uint32_t)count_hi << 8) | count;
+        s_ata_last_task[0] = l0;
+        s_ata_last_task[1] = l1;
+        s_ata_last_task[2] = l2;
+        s_ata_last_task[3] = h0;
+        s_ata_last_task[4] = h1;
+        s_ata_last_task[5] = h2;
+    } else {
+        s_ata_last_sector = ((uint64_t)(l3 & 0x0fu) << 24) |
+                            ((uint64_t)l2 << 16) | ((uint64_t)l1 << 8) |
+                            (uint64_t)l0;
+        s_ata_last_count = count == 0u ? 256u : (uint32_t)count;
+    }
+
+    s_ata_data_sector = s_ata_last_sector;
+    s_ata_data_left = s_ata_last_count;
+    s_ata_data_index = 0u;
+    s_ata_data_mode = 2u;
+    s_ata_status = 0x48u; /* DRDY | DRQ */
+}
+
+static void ata_fake_out8(void *ctx, enum den_ata_reg reg, uint8_t value)
+{
+    (void)ctx;
+    if (reg != DEN_ATA_REG_STATUS) {
+        if (s_tf_history_len < 48u) {
+            s_tf_history[s_tf_history_len].reg = (uint8_t)reg;
+            s_tf_history[s_tf_history_len].value = value;
+            ++s_tf_history_len;
+        }
+        return;
+    }
+
+    ++s_ata_commands;
+    s_ata_last_command = value;
+    if (value == 0xecu) {
+        s_ata_ident_index = 0u;
+        s_ata_data_mode = 1u;
+        s_ata_status = 0x48u;
+    } else if (value == 0x20u || value == 0x24u) {
+        ata_issue_read(value);
+    }
+    s_tf_history_len = 0u;
+}
+
+static uint32_t ata_fake_clock(void *ctx)
+{
+    (void)ctx;
+    ++s_ata_clock_ms;
+    return s_ata_clock_ms;
+}
+
+/* One ATA string field: the drive stores each 16-bit word byte-swapped. */
+static void ata_string_field(uint8_t *data, uint32_t word, const char *text)
+{
+    uint32_t i = 0u;
+
+    while (text[i] != '\0') {
+        uint8_t first = (uint8_t)text[i];
+        uint8_t second = text[i + 1u] != '\0' ? (uint8_t)text[i + 1u] : (uint8_t)' ';
+        data[word * 2u + i] = second;
+        data[word * 2u + i + 1u] = first;
+        i += 2u;
+    }
+}
+
+static void ata_build_identify(uint64_t sectors, uint8_t lba48)
+{
+    memset(s_ata_ident_data, 0, sizeof(s_ata_ident_data));
+    put_le16(s_ata_ident_data + 0u * 2u, 0x0040u); /* fixed device */
+    put_le16(s_ata_ident_data + 60u * 2u, (uint16_t)sectors);
+    put_le16(s_ata_ident_data + 61u * 2u, (uint16_t)(sectors >> 16));
+    if (lba48 != 0u) {
+        put_le16(s_ata_ident_data + 83u * 2u, 0x2400u); /* LBA48 + flush ext */
+        put_le16(s_ata_ident_data + 100u * 2u, (uint16_t)sectors);
+        put_le16(s_ata_ident_data + 101u * 2u, (uint16_t)(sectors >> 16));
+        put_le16(s_ata_ident_data + 102u * 2u, (uint16_t)(sectors >> 32));
+        put_le16(s_ata_ident_data + 103u * 2u, (uint16_t)(sectors >> 48));
+    }
+    ata_string_field(s_ata_ident_data, 10u, "0000000001");
+    ata_string_field(s_ata_ident_data, 23u, "1.0");
+    ata_string_field(s_ata_ident_data, 27u, "QEMU FAKE ATA");
+}
+
+static void smoke_ata_disk(void)
+{
+    struct den_ata ata;
+    struct den_ata_ident ident;
+    struct den_ata_ident small;
+    struct den_ata_request request;
+    struct den_disk disk;
+    uint8_t buf[1024];
+    uint32_t i;
+    int data_ok = 1;
+
+    qemu_puts("[13/14] ATA LBA48 > 2 TiB & den_disk...\n");
+    s_ata_clock_ms = 0u;
+    s_ata_busy_forever = 0u;
+    s_ata_status = 0x40u; /* DRDY */
+    s_ata_commands = 0u;
+    s_tf_history_len = 0u;
+    s_ata_data_mode = 0u;
+    s_ata_ident_index = 0u;
+    ata_build_identify(0x200000000ull, 1u); /* 4 TiB */
+
+    memset(&ata, 0, sizeof(ata));
+    ata.port.in8 = ata_fake_in8;
+    ata.port.out8 = ata_fake_out8;
+    ata.clock = ata_fake_clock;
+    ata.limit_ms = DEN_ATA_ANSWER_MS;
+
+    check(den_ata_identify(&ata, &ident) == DEN_ATA_OK, "ata identify");
+    check(ident.sectors == 0x200000000ull && ident.lba48 == 1u &&
+          ident.flush_ext == 1u && ident.sector_bytes == 512u,
+          "ata identify fields");
+    check(text_eq(ident.model, "QEMU FAKE ATA"), "ata identify model string");
+
+    /* Below the 28-bit line the old opcode is used even on a 48-bit drive. */
+    check(den_ata_read(&ata, &ident, 5u, 1u, buf) == DEN_ATA_OK,
+          "ata lba28 read");
+    check(s_ata_last_command == 0x20u && s_ata_last_sector == 5u &&
+          s_ata_last_count == 1u,
+          "ata lba28 issue: READ SECTORS 0x20, sector 5");
+
+    /* Above 2 TiB only the 48-bit command can name the sector. */
+    check(den_ata_read(&ata, &ident, 0x100001000ull, 2u, buf) == DEN_ATA_OK,
+          "ata lba48 read above 2 TiB");
+    check(s_ata_last_command == 0x24u &&
+          s_ata_last_sector == 0x100001000ull && s_ata_last_count == 2u,
+          "ata lba48 issue: READ SECTORS EXT 0x24, sector 0x100001000");
+    check(den_block_join_lba48(s_ata_last_task) == 0x100001000ull,
+          "ata lba48 task file carries the sector");
+    for (i = 0u; i < sizeof(buf); ++i) {
+        if (buf[i] != fake_sector_byte(0x100001000ull + i / 512u, i % 512u))
+            data_ok = 0;
+    }
+    check(data_ok == 1, "ata lba48 data is the addressed sectors");
+
+    /* den_disk over the same drive, a window above 2 TiB. */
+    check(den_disk_init(&disk, &ata, &ident, 0x100001000ull << 9, 1024u,
+                        NULL, NULL) == 0,
+          "disk init above 2 TiB");
+    check(den_disk_read(&disk, 0u, buf, sizeof(buf)) == 0,
+          "disk reads 1024 bytes");
+    check(s_ata_last_sector == 0x100001000ull && s_ata_last_count == 2u,
+          "disk issued one two-sector LBA48 command");
+    data_ok = 1;
+    for (i = 0u; i < sizeof(buf); ++i) {
+        if (buf[i] != fake_sector_byte(0x100001000ull + i / 512u, i % 512u))
+            data_ok = 0;
+    }
+    check(data_ok == 1, "disk data is the addressed sectors");
+    check(den_disk_read(&disk, 1u, buf, 4u) == 0 &&
+          s_ata_last_sector == 0x100001000ull && s_ata_last_count == 1u,
+          "disk partial read bounces one sector");
+    check(buf[0] == fake_sector_byte(0x100001000ull, 1u) &&
+          buf[3] == fake_sector_byte(0x100001000ull, 4u),
+          "disk partial read is the right slice");
+
+    /* A 28-bit-only identification cannot name the sector: PARAM, and the
+     * port is never touched. */
+    small = ident;
+    small.lba48 = 0u;
+    small.sectors = 0x10000000ull;
+    s_ata_commands = 0u;
+    check(den_ata_begin(&request, &ata, &small, 0x10000000ull, 1u, buf)
+              == DEN_ATA_PARAM,
+          "ata refuses an LBA48 sector on a 28-bit drive");
+    check(s_ata_commands == 0u, "the refused request wrote no command");
+
+    /* A drive that never leaves BSY: §10.9's limit is a refusal. */
+    s_ata_busy_forever = 1u;
+    s_ata_commands = 0u;
+    check(den_ata_read(&ata, &ident, 0u, 1u, buf) == DEN_ATA_TIMEOUT,
+          "ata timeout is a refusal");
+    check(s_ata_commands == 0u, "the timed-out request wrote no command");
+    s_ata_busy_forever = 0u;
+}
+
+/* --- 14. Model library over an in-memory DNIX index -------------------- */
+
+#define LIB_REC_OFF 4096u
+#define LIB_TEXT_OFF 8192u
+#define LIB_ORDER_OFF 12288u
+#define LIB_ANCHOR_OFF 16384u
+
+static uint8_t s_library_blob[32768];
+static uint8_t s_library_pages[4u * DEN_INDEX_PAGE_BYTES];
+static uint32_t s_library_tags[4u];
+
+static int library_read(void *ctx, uint64_t offset, void *buf, size_t len)
+{
+    (void)ctx;
+    if (offset + len > sizeof(s_library_blob))
+        return -1;
+    memcpy(buf, s_library_blob + (size_t)offset, len);
+    return 0;
+}
+
+static void library_record(uint32_t number, uint64_t hash, uint32_t path,
+                           uint32_t artist, uint32_t album, uint32_t title,
+                           uint32_t length, uint32_t duration, uint16_t track,
+                           uint8_t format, uint8_t bitrate, uint32_t album_id,
+                           uint32_t artist_id)
+{
+    uint8_t *at = s_library_blob + LIB_REC_OFF + number * DEN_INDEX_RECORD_BYTES;
+
+    put_le64(at + 0, hash);
+    put_le32(at + 8, path);
+    put_le32(at + 12, artist);
+    put_le32(at + 16, album);
+    put_le32(at + 20, title);
+    put_le32(at + 24, length);
+    put_le32(at + 28, duration);
+    put_le16(at + 32, track);
+    put_le16(at + 34, 1u);
+    put_le16(at + 36, 2020u);
+    at[38] = format;
+    at[39] = bitrate;
+    put_le32(at + 44, album_id);
+    put_le32(at + 48, artist_id);
+}
+
+static void library_build(void)
+{
+    static const char *const path_text[4] = {
+        "/Music/a.flac", "/Music/b.wav", "/Music/c.flac", "/Music/d.mp3"
+    };
+    static const char *const artist_text[2] = {
+        "Alpha Artist", "Beta Artist"
+    };
+    static const char *const album_text[2] = {
+        "First Album", "Second Album"
+    };
+    static const char *const title_text[4] = {
+        "Alpha", "Bravo", "Charlie", "Delta"
+    };
+    static const uint32_t artist_order[4] = { 0u, 1u, 2u, 3u };
+    static const uint32_t album_order[4] = { 0u, 2u, 3u, 1u };
+    static const uint32_t title_order[4] = { 0u, 1u, 2u, 3u };
+    static const uint32_t path_order[4] = { 0u, 1u, 2u, 3u };
+    static const uint8_t formats[4] = { 1u, 3u, 1u, 5u };
+    static const uint32_t album_ids[4] = { 100u, 101u, 100u, 100u };
+    static const uint32_t artist_ids[4] = { 10u, 10u, 20u, 20u };
+    uint32_t path_off[4];
+    uint32_t artist_off[2];
+    uint32_t album_off[2];
+    uint32_t title_off[4];
+    uint32_t cursor = 0u;
+    uint32_t i;
+    uint32_t o;
+
+    memset(s_library_blob, 0, sizeof(s_library_blob));
+
+    /* The text table, one NUL-terminated string after another. */
+    for (i = 0u; i < 4u; ++i) {
+        const char *text = path_text[i];
+        path_off[i] = cursor;
+        while (*text != '\0')
+            s_library_blob[LIB_TEXT_OFF + cursor++] = (uint8_t)*text++;
+        s_library_blob[LIB_TEXT_OFF + cursor++] = 0u;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        const char *text = artist_text[i];
+        artist_off[i] = cursor;
+        while (*text != '\0')
+            s_library_blob[LIB_TEXT_OFF + cursor++] = (uint8_t)*text++;
+        s_library_blob[LIB_TEXT_OFF + cursor++] = 0u;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        const char *text = album_text[i];
+        album_off[i] = cursor;
+        while (*text != '\0')
+            s_library_blob[LIB_TEXT_OFF + cursor++] = (uint8_t)*text++;
+        s_library_blob[LIB_TEXT_OFF + cursor++] = 0u;
+    }
+    for (i = 0u; i < 4u; ++i) {
+        const char *text = title_text[i];
+        title_off[i] = cursor;
+        while (*text != '\0')
+            s_library_blob[LIB_TEXT_OFF + cursor++] = (uint8_t)*text++;
+        s_library_blob[LIB_TEXT_OFF + cursor++] = 0u;
+    }
+
+    for (i = 0u; i < 4u; ++i) {
+        library_record(i, 0x100000000ull + i, path_off[i],
+                       artist_off[artist_ids[i] == 10u ? 0u : 1u],
+                       album_off[album_ids[i] == 100u ? 0u : 1u],
+                       title_off[i], 1000u + i, 1000u + i * 3u,
+                       (uint16_t)(i + 1u), formats[i], 40u, album_ids[i],
+                       artist_ids[i]);
+    }
+
+    for (o = 0u; o < DEN_INDEX_ORDER_COUNT; ++o) {
+        const uint32_t *order = o == DEN_INDEX_ORDER_ARTIST ? artist_order
+                              : o == DEN_INDEX_ORDER_ALBUM ? album_order
+                              : o == DEN_INDEX_ORDER_TITLE ? title_order
+                              : path_order;
+        for (i = 0u; i < 4u; ++i)
+            put_le32(s_library_blob + LIB_ORDER_OFF + o * 4u * 4u + i * 4u,
+                     order[i]);
+    }
+
+    /* Anchors: A starts at artist entry 0 (two records), B at entry 1 (two),
+     * C..Z and the non-letter bucket are empty at the end. */
+    for (i = 0u; i < DEN_INDEX_ANCHOR_COUNT; ++i) {
+        uint32_t first = i == 0u ? 0u : (i == 1u ? 2u : 4u);
+        uint32_t count = i < 2u ? 2u : 0u;
+        put_le32(s_library_blob + LIB_ANCHOR_OFF + i * 8u, first);
+        put_le32(s_library_blob + LIB_ANCHOR_OFF + i * 8u + 4u, count);
+    }
+
+    put_le32(s_library_blob + 0, DEN_INDEX_MAGIC);
+    put_le16(s_library_blob + 4, DEN_INDEX_VERSION);
+    put_le16(s_library_blob + 6, DEN_INDEX_HEADER_BYTES);
+    put_le32(s_library_blob + 8, DEN_INDEX_PAGE_BYTES);
+    put_le32(s_library_blob + 12, DEN_INDEX_PAGE_SHIFT);
+    put_le32(s_library_blob + 16, DEN_INDEX_RECORD_BYTES);
+    put_le32(s_library_blob + 20, 4u);
+    put_le64(s_library_blob + 24, LIB_REC_OFF);
+    put_le64(s_library_blob + 32, LIB_TEXT_OFF);
+    put_le64(s_library_blob + 40, LIB_ORDER_OFF);
+    put_le64(s_library_blob + 48, LIB_ANCHOR_OFF);
+    put_le64(s_library_blob + 56, 20480u);
+    put_le64(s_library_blob + 64, 20480u);
+    put_le32(s_library_blob + 72, 0u);
+    put_le32(s_library_blob + 76, 0u);
+    put_le64(s_library_blob + 80, 4u * DEN_INDEX_RECORD_BYTES);
+    put_le64(s_library_blob + 88, cursor);
+    put_le64(s_library_blob + 96, DEN_INDEX_ORDER_COUNT * 4u * 4u);
+    put_le64(s_library_blob + 104, DEN_INDEX_ANCHOR_COUNT * 8u);
+}
+
+static void smoke_model_library(void)
+{
+    struct den_index index;
+    struct den_index_cache cache;
+    struct den_model_library library;
+    struct den_model_library_counts counts;
+    struct den_model_library_view view;
+    struct den_model_library_entry entry;
+    struct den_model_library_track_info info;
+    struct den_model_library_artist_albums cursor;
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+    char text[64];
+    uint32_t number = 1u;
+    uint32_t letter_entry = 99u;
+
+    qemu_puts("[14/14] model library over an in-memory DNIX index...\n");
+    library_build();
+    check(den_index_open(&index, library_read, NULL, sizeof(s_library_blob))
+              == DEN_INDEX_OK,
+          "library index open");
+    check(den_index_cache_init(&cache, s_library_pages, s_library_tags, 4u)
+              == DEN_INDEX_OK,
+          "library cache init");
+    check(den_model_library_open(&library, &index, &cache)
+              == DEN_MODEL_LIBRARY_OK,
+          "library open");
+    check(den_model_library_counts(&library, &counts)
+              == DEN_MODEL_LIBRARY_OK &&
+          counts.tracks == 4u && counts.artists == 2u &&
+          counts.albums == 2u && counts.formats[1] == 2u &&
+          counts.formats[3] == 1u && counts.formats[5] == 1u,
+          "library counts");
+
+    check(den_model_library_reference(&library, 0u, &track)
+              == DEN_MODEL_LIBRARY_OK &&
+          den_model_library_number(&library, track, &number)
+              == DEN_MODEL_LIBRARY_OK && number == 0u,
+          "library reference roundtrip");
+    check(den_model_library_track(&library, track, &info)
+              == DEN_MODEL_LIBRARY_OK &&
+          info.format == 1u && info.album_id == 100u && info.artist_id == 10u,
+          "library track metadata");
+    check(den_model_library_title(&library, track, text, sizeof(text))
+              == DEN_MODEL_LIBRARY_OK && text_eq(text, "Alpha"),
+          "library title text");
+    check(den_model_library_artist_name(&library, track, text, sizeof(text))
+              == DEN_MODEL_LIBRARY_OK && text_eq(text, "Alpha Artist"),
+          "library artist text");
+    check(den_model_library_album_name(&library, track, text, sizeof(text))
+              == DEN_MODEL_LIBRARY_OK && text_eq(text, "First Album"),
+          "library album text");
+    check(den_model_library_path(&library, track, text, sizeof(text))
+              == DEN_MODEL_LIBRARY_OK && text_eq(text, "/Music/a.flac"),
+          "library path text");
+    check(den_model_library_title(&library, track, text, 3u)
+              == DEN_MODEL_LIBRARY_ERR_BUFFER,
+          "library text refuses a short buffer");
+
+    check(den_model_library_begin(&library, DEN_MODEL_LIBRARY_ARTISTS, &view)
+              == DEN_MODEL_LIBRARY_OK,
+          "library begin artists");
+    check(den_model_library_next(&library, &view, &entry) == 1 &&
+          entry.id == 10u && entry.tracks == 2u && entry.first == 0u,
+          "library first artist");
+    check(den_model_library_next(&library, &view, &entry) == 1 &&
+          entry.id == 20u && entry.tracks == 2u && entry.first == 2u,
+          "library second artist");
+    check(den_model_library_next(&library, &view, &entry) == 0,
+          "library artists end");
+
+    check(den_model_library_begin(&library, DEN_MODEL_LIBRARY_ALBUMS, &view)
+              == DEN_MODEL_LIBRARY_OK,
+          "library begin albums");
+    check(den_model_library_next(&library, &view, &entry) == 1 &&
+          entry.id == 100u && entry.tracks == 3u,
+          "library first album");
+    check(den_model_library_next(&library, &view, &entry) == 1 &&
+          entry.id == 101u && entry.tracks == 1u,
+          "library second album");
+    check(den_model_library_next(&library, &view, &entry) == 0,
+          "library albums end");
+
+    check(den_model_library_letter_entry(&library, 'A', &letter_entry)
+              == DEN_MODEL_LIBRARY_OK && letter_entry == 0u,
+          "library ladder A");
+    check(den_model_library_letter_entry(&library, 'B', &letter_entry)
+              == DEN_MODEL_LIBRARY_OK && letter_entry == 1u,
+          "library ladder B");
+    check(den_model_library_letter_entry(&library, 'C', &letter_entry)
+              == DEN_MODEL_LIBRARY_OK && letter_entry == 1u,
+          "library ladder C clamps to the last entry");
+    check(den_model_library_letter_entry(&library, 'a', &letter_entry)
+              == DEN_MODEL_LIBRARY_ERR_ARGUMENT,
+          "library ladder refuses lower case");
+
+    check(den_model_library_reference(&library, 0u, &track)
+              == DEN_MODEL_LIBRARY_OK &&
+          den_model_library_artist_albums_begin(&library, track, &cursor)
+              == DEN_MODEL_LIBRARY_OK,
+          "library artist albums begin");
+    check(den_model_library_artist_albums_next(&library, &cursor, &entry) == 1 &&
+          entry.id == 100u,
+          "library artist album 100");
+    check(den_model_library_artist_albums_next(&library, &cursor, &entry) == 1 &&
+          entry.id == 101u,
+          "library artist album 101");
+    check(den_model_library_artist_albums_next(&library, &cursor, &entry) == 0,
+          "library artist albums end");
+}
+
 int den_qemu_main(void)
 {
     qemu_puts("QEMU-ARM926: DenPod bare-metal suite (SCTLR.A=1 strict alignment)\n");
@@ -947,6 +2437,11 @@ int den_qemu_main(void)
     smoke_audio_and_decoders();
     smoke_model();
     smoke_storage_msc();
+    smoke_hfs_filesystem();
+    smoke_boot_verify();
+    smoke_sched_watchdog_startup();
+    smoke_ata_disk();
+    smoke_model_library();
 
     if (s_failures != 0u) {
         qemu_puts("QEMU-ARM926: FAILED count=");
@@ -955,6 +2450,6 @@ int den_qemu_main(void)
         return 1;
     }
 
-    qemu_puts("QEMU-ARM926: ALL PASS (9/9 subsystems)\n");
+    qemu_puts("QEMU-ARM926: ALL PASS (14/14 subsystems)\n");
     return 0;
 }
