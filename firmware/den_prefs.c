@@ -436,6 +436,36 @@ den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index)
     return err;
 }
 
+den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index)
+{
+    den_err err;
+
+    err = prefs_load_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
+    if (err == DEN_OK)
+    {
+        prefs->have_brightness = 1u;
+        prefs->brightness = *index;
+    }
+    return err;
+}
+
+den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index)
+{
+    den_err err;
+
+    if (index >= 4u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    err = prefs_save_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
+    if (err == DEN_OK)
+    {
+        prefs->have_brightness = 1u;
+        prefs->brightness = index;
+    }
+    return err;
+}
+
 den_err den_prefs_load_shuffle(den_prefs *prefs, uint8_t *enabled)
 {
     return prefs_load_byte(prefs, DEN_PREFS_KEY_SHUFFLE, enabled);
@@ -912,6 +942,19 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
             g = 12;
         }
         out->eq_custom_db[i] = g;
+    }
+    /* Byte 23 is BacklightBrightness (0 legacy/unset -> 1 = 50%, 1..4 -> 0..3). */
+    if (bytes[23] == 0u)
+    {
+        out->brightness_index = 1u;
+    }
+    else if (bytes[23] <= 4u)
+    {
+        out->brightness_index = (uint8_t)(bytes[23] - 1u);
+    }
+    else
+    {
+        return DEN_ERR_ARGUMENT;
     }
     out->updated_unix_s = prefs_le64(&bytes[24]);
     return DEN_OK;

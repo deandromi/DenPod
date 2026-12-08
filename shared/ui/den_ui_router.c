@@ -1,11 +1,11 @@
-/* den_ui_router.c — the stack, the eight Settings rows and the accent.
+/* den_ui_router.c — the stack, the Settings rows and the accent.
  *
  * Three jobs, none of them drawing:
  *
- *   the rows    §4.7's seven, in §4.7's order, plus §5.6's accent as the eighth
- *               because the accent became a setting on 2026-11-28. The values
- *               are the first version's, and the accent row's value is the
- *               accent's name rather than a copy of it.
+ *   the rows    §4.7's seven, in §4.7's order, plus §5.6's accent, Repeat,
+ *               ReplayGain and Brightness. The values are the first version's,
+ *               and the accent row's value is the accent's name rather than a
+ *               copy of it.
  *   the accent  a setting and not a colour: den_ui_frame's table holds the
  *               values, this module holds the index, and cycling is the same
  *               helper the Settings screen already exposes.
@@ -47,6 +47,30 @@ typedef char den_ui_router_backlight_options_are_counted
        sizeof(den_ui_router_backlight_options[0])) ==
       DEN_UI_ROUTER_BACKLIGHT_OPTIONS) ? 1 : -1];
 
+/* §4.7's "Brightness" row and the PCF5063x level each label means. The levels
+ * are the chip's six-bit backlight register: 0x20 is the firmware's default
+ * (DEN_MAIN_LIGHT_LEVEL), and 0x3F is its maximum. */
+typedef struct den_ui_router_brightness_option
+{
+    const char *label;
+    uint8_t level;
+} den_ui_router_brightness_option;
+
+static const den_ui_router_brightness_option
+    den_ui_router_brightness_options[] = {
+        { "25%", 0x10u },
+        { "50%", 0x20u },
+        { "75%", 0x30u },
+        { "100%", 0x3Fu }
+    };
+
+/* The same count rule as the backlight table: one number in two places is a
+ * compile error, not a cycle that stops early. */
+typedef char den_ui_router_brightness_options_are_counted
+    [((sizeof(den_ui_router_brightness_options) /
+       sizeof(den_ui_router_brightness_options[0])) ==
+      DEN_UI_ROUTER_BRIGHTNESS_OPTIONS) ? 1 : -1];
+
 /* §4.4's preset names, in the companion menu's order. Index 0 is Off and is
  * the absence of a name, which is why den_ui_equalizer_init leaves preset_name
  * NULL: "Off" and "nothing shown in the header" are one state, and the getter
@@ -55,14 +79,18 @@ static const char *const den_ui_router_eq_presets[DEN_UI_ROUTER_EQ_PRESETS] = {
     "Off", "Flat", "Warm", "Rock", "Jazz", "Classical", "Vocal"
 };
 
-/* §4.7 row 7's first value. init copies it into router->about_value, so every
- * later change is a copy and not a borrowed pointer. */
-static const char den_ui_router_about_default[] = "0.1.0";
+/* §4.7 row 7's first value: the name, the version and the licence (§15.7).
+ * A build hash is appended by whoever has one. init copies this into
+ * router->about_value, so every later change is a copy and not a borrowed
+ * pointer. */
+static const char den_ui_router_about_default[] =
+    "DenPod 0.1.0 GPL-2.0-or-later";
 
-/* §4.7 rows 1-6 and the accent. "Equalizer" is a door and not a value, so its
- * value is NULL; the equaliser screen owns its preset name. The accent row's
- * value is written by set_accent and changes with every press. The About row's
- * value is replaced by router->about_value in init. */
+/* §4.7 rows 1-6, the accent, Repeat, ReplayGain and Brightness. "Equalizer" is
+ * a door and not a value, so its value is NULL; the equaliser screen owns its
+ * preset name. The accent row's value is written by set_accent and changes
+ * with every press. The About row's value is replaced by router->about_value
+ * in init, and the Brightness row's by the brightness table. */
 static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Album view", "Covers", 0u },
     { "Format & bitrate", "On", 0u },
@@ -70,10 +98,11 @@ static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Smart shuffling", "Off", 0u },
     { "Backlight timeout", "15 s", 0u },
     { "Volume limit", "Off", 0u },
-    { "About & version", den_ui_router_about_default, 0u },
+    { "About", den_ui_router_about_default, 0u },
     { "Accent colour", "Terracotta", 1u },
     { "Repeat", "Off", 0u },
-    { "ReplayGain", "Off", 0u }
+    { "ReplayGain", "Off", 0u },
+    { "Brightness", "50%", 0u }
 };
 
 static const char *den_ui_router_repeat_label(den_ui_np_repeat repeat)
@@ -477,6 +506,19 @@ static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
         (void)den_ui_router_set_replaygain(router, next);
         break;
     }
+    case DEN_UI_ROUTER_ROW_BRIGHTNESS:
+    {
+        /* One press is one option, wrapping: the same shape as the
+         * backlight row above, and no modulo, so the no-divide rule holds
+         * even for a constant divisor. */
+        uint8_t next = den_ui_router_brightness_index(router);
+
+        next = (uint8_t)((next + 1u >= DEN_UI_ROUTER_BRIGHTNESS_OPTIONS)
+                             ? 0u
+                             : (next + 1u));
+        (void)den_ui_router_set_brightness_index(router, next);
+        break;
+    }
     case DEN_UI_ROUTER_ROW_ABOUT:
     default:
         break;
@@ -671,9 +713,12 @@ void den_ui_router_init(den_ui_router *router)
      * points into this router so a later set_about_value needs no second copy
      * and no borrowed pointer from a caller that has since returned. */
     (void)den_ui_router_set_about_value(router, den_ui_router_about_default);
+    /* Brightness starts at 50%, index 1: written through the setter so the
+     * label and the index have one source even if the row literal changes. */
+    (void)den_ui_router_set_brightness_index(router, 1u);
     den_ui_settings_init(&router->settings, router->setting_rows,
                          DEN_UI_ROUTER_ROWS);
-    router->settings.count_text = "10 items";
+    router->settings.count_text = "11 items";
 
     /* The accent last among the owned state, because it writes the row's value
      * and the palette that draw will install. */
@@ -1146,6 +1191,50 @@ den_err den_ui_router_set_backlight_index(den_ui_router *router, uint8_t index)
     router->setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value =
         den_ui_router_backlight_options[index].label;
     return DEN_OK;
+}
+
+uint8_t den_ui_router_brightness_index(const den_ui_router *router)
+{
+    uint32_t i;
+
+    if (router == NULL)
+    {
+        return 1u;
+    }
+    for (i = 0u; i < DEN_UI_ROUTER_BRIGHTNESS_OPTIONS; i++)
+    {
+        if (den_ui_router_str_eq(
+                router->setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value,
+                den_ui_router_brightness_options[i].label) != 0u)
+        {
+            return (uint8_t)i;
+        }
+    }
+    /* A row outside the table is the initial 50%, not an invented level. */
+    return 1u;
+}
+
+den_err den_ui_router_set_brightness_index(den_ui_router *router, uint8_t index)
+{
+    if ((router == NULL) || (index >= DEN_UI_ROUTER_BRIGHTNESS_OPTIONS))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    router->setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value =
+        den_ui_router_brightness_options[index].label;
+    return DEN_OK;
+}
+
+uint8_t den_ui_router_brightness_level(const den_ui_router *router)
+{
+    uint8_t index;
+
+    if (router == NULL)
+    {
+        return 0x20u;
+    }
+    index = den_ui_router_brightness_index(router);
+    return den_ui_router_brightness_options[index].level;
 }
 
 uint32_t den_ui_router_sleep_minutes(const den_ui_router *router)

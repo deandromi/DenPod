@@ -31,14 +31,16 @@
  * ladder, and deliberately not 0: a first boot at silence looks like a fault. */
 #define APP_VOLUME_DEFAULT 160u
 
-/* The firmware's own version, as §15.6's string without the product name: the
- * Settings row already says "About & version", and the row's second half is the
- * library's size. Chosen by the owner as the first 0.x. */
+/* §15.7's About row carries name, version, build hash and licence on one
+ * Settings row; device builds supply DEN_BUILD_HASH from git HEAD while host
+ * simulations default to "dev" so baseline snapshots stay commit-independent. */
 #define APP_VERSION_TEXT "0.1.0"
+#ifndef DEN_BUILD_HASH
+#define DEN_BUILD_HASH "dev"
+#endif
 
-/* The longest About row the program writes: the version, a separator that the
- * atlas draws, and a count. One byte more than DEN_UI_ROUTER_ABOUT_MAX is a
- * refusal, which is why the formatter checks instead of trusting the bound. */
+/* One line for §15.7's About row. Refused by den_ui_router_set_about_value if
+ * it ever exceeds DEN_UI_ROUTER_ABOUT_MAX. */
 #define APP_ABOUT_BYTES DEN_UI_ROUTER_ABOUT_MAX
 
 /* §4.1's timed sleep options, in the unit den_time_t counts. Both fit in 32
@@ -145,6 +147,58 @@ static void app_persist_backlight(den_app *app)
         return;
     }
     if (den_prefs_save_backlight(app->prefs, current) != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+}
+
+static void app_apply_brightness(den_app *app)
+{
+    if (app->light != NULL)
+    {
+        (void)den_backlight_level(
+            app->light, den_ui_router_brightness_level(&app->ui_router));
+    }
+}
+
+static void app_load_brightness(den_app *app)
+{
+    uint8_t saved = 1u;
+
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_load_brightness(app->prefs, &saved) != DEN_OK)
+    {
+        return;
+    }
+    if (den_ui_router_set_brightness_index(&app->ui_router, saved) == DEN_OK)
+    {
+        app->brightness_saved = saved;
+        app_apply_brightness(app);
+    }
+}
+
+static void app_persist_brightness(den_app *app)
+{
+    uint8_t current = den_ui_router_brightness_index(&app->ui_router);
+
+    if (current >= DEN_UI_ROUTER_BRIGHTNESS_OPTIONS)
+    {
+        return;
+    }
+    if (current == app->brightness_saved)
+    {
+        return;
+    }
+    app->brightness_saved = current;
+    app_apply_brightness(app);
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_save_brightness(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
     }
@@ -360,6 +414,8 @@ static void app_load_settings(den_app *app)
     app_load_accent(app);
     app->backlight_saved = den_ui_router_backlight_index(&app->ui_router);
     app_load_backlight(app);
+    app->brightness_saved = den_ui_router_brightness_index(&app->ui_router);
+    app_load_brightness(app);
 
     /* The "last loaded" copies are what a persist compares against, so they are
      * taken after the loads rather than before: a restore is not a change. */
@@ -506,6 +562,7 @@ static void app_persist_settings(den_app *app)
 {
     app_persist_accent(app);
     app_persist_backlight(app);
+    app_persist_brightness(app);
     app_persist_shuffle(app);
     app_persist_repeat(app);
     app_persist_volume_limit(app);
@@ -1318,6 +1375,7 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->accent_saved = (uint8_t)DEN_UI_ACCENT_TERRACOTTA;
     /* §4.7 row 5's default is 15 s, option index DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX. */
     app->backlight_saved = (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
+    app->brightness_saved = 1u;
     app->shuffle_saved = 0u;
     app->repeat_saved = (uint8_t)DEN_UI_NP_REPEAT_OFF;
     app->volume_limit_saved = 0u;
@@ -1331,10 +1389,9 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->battery_percent_text[0] = '\0';
     app->panel_error = DEN_OK;
 
-    /* §4.7 row 7 before there is a library: the version alone. The row's buffer
-     * lives in the router, which app_enter_loop initialises, and the value is
-     * written again there so the text survives the router's own init. */
-    (void)den_ui_router_set_about_value(&app->ui_router, APP_VERSION_TEXT);
+    /* §15.7 About row: name, version, build hash and licence. Also rewritten
+     * in app_enter_loop after den_ui_router_init(). */
+    (void)den_app_update_about(app);
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
      * the expiry is a refusal: a panel that will not come up is the one thing
@@ -1630,14 +1687,11 @@ den_err den_app_update_about(den_app *app)
         return DEN_ERR_ARGUMENT;
     }
 
+    at = app_append(text, (uint32_t)sizeof text, at, "DenPod ");
     at = app_append(text, (uint32_t)sizeof text, at, APP_VERSION_TEXT);
-    if (app->library != NULL)
-    {
-        at = app_append(text, (uint32_t)sizeof text, at, " - ");
-        at += app_decimal(&text[at], (uint32_t)sizeof text - at,
-                          den_library_bridge_track_count(app->library));
-        at = app_append(text, (uint32_t)sizeof text, at, " trk");
-    }
+    at = app_append(text, (uint32_t)sizeof text, at, " ");
+    at = app_append(text, (uint32_t)sizeof text, at, DEN_BUILD_HASH);
+    at = app_append(text, (uint32_t)sizeof text, at, " GPL-2.0-or-later");
     text[at] = '\0';
     return den_ui_router_set_about_value(&app->ui_router, text);
 }
@@ -1668,6 +1722,9 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     (void)den_ui_router_set_accent(&app->ui_router, (den_ui_accent)bin.accent);
     (void)den_ui_router_set_backlight_index(&app->ui_router,
                                             bin.backlight_index);
+    (void)den_ui_router_set_brightness_index(&app->ui_router,
+                                             bin.brightness_index);
+    app_apply_brightness(app);
     (void)den_ui_router_set_shuffle(&app->ui_router, bin.shuffle);
     (void)den_ui_router_set_repeat(&app->ui_router,
                                    (den_ui_np_repeat)bin.repeat);

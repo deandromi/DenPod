@@ -69,6 +69,7 @@
 #define DEN_PREFS_KEY_REPLAYGAIN 10u
 #define DEN_PREFS_KEY_EQ_CUSTOM 11u
 #define DEN_PREFS_KEY_SETTINGS_TS 12u
+#define DEN_PREFS_KEY_BRIGHTNESS 13u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
@@ -143,6 +144,7 @@ typedef struct den_prefs_settings_bin
     uint8_t replaygain_mode;
     uint8_t eq_custom_active;
     int8_t eq_custom_db[5];
+    uint8_t brightness_index;
     uint64_t updated_unix_s;
 } den_prefs_settings_bin;
 
@@ -167,6 +169,8 @@ typedef struct den_prefs
     uint8_t accent;      /* the last accent read or written */
     uint8_t have_backlight; /* load_backlight has answered at least once */
     uint8_t backlight;   /* §4.7 row 5's option index, 0..4 */
+    uint8_t have_brightness; /* load_brightness has answered at least once */
+    uint8_t brightness;  /* Brightness option index, 0..3 (default 1 = 50%) */
     uint32_t writes;     /* appends that reached the log */
     uint32_t faults;     /* appends the medium refused */
     uint32_t scrobble_next_seq; /* the next 1-based scrobble sequence */
@@ -212,6 +216,10 @@ den_err den_prefs_save_accent(den_prefs *prefs, uint8_t accent);
  * stored (the caller keeps its default) or the store is not open. */
 den_err den_prefs_load_backlight(den_prefs *prefs, uint8_t *index);
 den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index);
+
+/* Settings row 10 "Brightness", as option index 0..3 (25%, 50%, 75%, 100%). */
+den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index);
+den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index);
 
 /* §4.7 row 4's "Smart shuffling", one byte: 1 is on. DEN_ERR_STATE when nothing
  * has been stored or the store is not open. */

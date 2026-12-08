@@ -11,6 +11,7 @@
 #include "den_fb.h"
 #include "den_test.h"
 #include "den_ui_router.h"
+#include "den_ui_type.h"
 
 static den_rgb565 pixels[DEN_FB_PIXELS];
 static den_fb fb;
@@ -44,9 +45,12 @@ static int test_init_defaults(void)
     CHECK_EQ(router.stack[0], DEN_UI_SCREEN_ROOT);
     CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
 
-    CHECK_EQ(router.settings.count, 10u);
+    CHECK_EQ(router.settings.count, 11u);
     CHECK_STR(router.setting_rows[0].label, "Album view");
     CHECK_STR(router.setting_rows[2].label, "Equalizer");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].label, "About");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
+              "DenPod 0.1.0 GPL-2.0-or-later");
     CHECK_STR(router.setting_rows[7].label, "Accent colour");
     CHECK_STR(router.setting_rows[7].value, "Terracotta");
     CHECK_EQ(router.setting_rows[7].show_accent_swatch, 1u);
@@ -54,7 +58,10 @@ static int test_init_defaults(void)
     CHECK_STR(router.setting_rows[8].value, "Off");
     CHECK_STR(router.setting_rows[9].label, "ReplayGain");
     CHECK_STR(router.setting_rows[9].value, "Off");
-    CHECK_STR(router.settings.count_text, "10 items");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].label,
+              "Brightness");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "50%");
+    CHECK_STR(router.settings.count_text, "11 items");
 
     (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_TERRACOTTA);
     CHECK_EQ(router.palette.rgb[DEN_UI_ACCENT], ref.rgb[DEN_UI_ACCENT]);
@@ -745,7 +752,8 @@ static int test_about_value_is_copied(void)
      * first version in it. */
     CHECK(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value ==
           router.about_value);
-    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value, "0.1.0");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
+              "DenPod 0.1.0 GPL-2.0-or-later");
 
     /* The router owns the text: the caller's buffer can be reused the moment
      * the call returns. */
@@ -788,6 +796,112 @@ static int test_about_value_is_copied(void)
     CHECK_EQ(den_ui_router_set_about_value(NULL, "1.0.0"), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_ui_router_set_about_value(&router, NULL), DEN_ERR_ARGUMENT);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value, "");
+    return 0;
+}
+
+static int test_about_row_fits(void)
+{
+    /* den_ui_settings.c draws a value only when it fits left of the label:
+     * right_edge is DEN_FB_W - ST_MARGIN (12), the value starts at
+     * right_edge - val_w, and the label gets what remains after another 8 px
+     * gap at ST_LABEL_X (14). §15.7's About row is the longest text the row
+     * ever holds, so it is the one that must not be truncated. */
+    static const char *const values[] = {
+        "DenPod 0.1.0 GPL-2.0-or-later",
+        "DenPod 0.1.0 18a8cdd GPL-2.0-or-later",
+        "DenPod 0.1.0 dev GPL-2.0-or-later"
+    };
+    uint32_t label_w = den_ui_type_width(DEN_UI_NAME, "About");
+    uint32_t i;
+
+    CHECK(label_w > 0u);
+    for (i = 0u; i < (uint32_t)(sizeof(values) / sizeof(values[0])); i++)
+    {
+        uint32_t right_edge = DEN_FB_W - 12u;
+        uint32_t val_w = den_ui_type_width(DEN_UI_META, values[i]);
+
+        /* The value is drawn at all ... */
+        CHECK(val_w < (right_edge - 14u - 16u));
+        /* ... and the label is not clipped after it. */
+        CHECK(((right_edge - val_w) - 8u - 14u) > label_w);
+    }
+    return 0;
+}
+
+static int test_brightness_cycle_and_level(void)
+{
+    static const char *const labels[DEN_UI_ROUTER_BRIGHTNESS_OPTIONS] = {
+        "25%", "50%", "75%", "100%"
+    };
+    static const uint8_t levels[DEN_UI_ROUTER_BRIGHTNESS_OPTIONS] = {
+        0x10u, 0x20u, 0x30u, 0x3Fu
+    };
+    den_ui_router router;
+    uint32_t i;
+
+    den_ui_router_init(&router);
+
+    /* The initial row is 50%, the firmware's default level (0x20). */
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "50%");
+    CHECK_EQ(den_ui_router_brightness_index(&router), 1u);
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x20u);
+
+    /* Every option maps its label to one PCF5063x level and back. */
+    for (i = 0u; i < DEN_UI_ROUTER_BRIGHTNESS_OPTIONS; i++)
+    {
+        CHECK_EQ(den_ui_router_set_brightness_index(&router, (uint8_t)i),
+                 DEN_OK);
+        CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value,
+                  labels[i]);
+        CHECK_EQ(den_ui_router_brightness_index(&router), i);
+        CHECK_EQ(den_ui_router_brightness_level(&router), levels[i]);
+    }
+
+    /* Past the table is refused and the row stays where it was. */
+    CHECK_EQ(den_ui_router_brightness_index(&router), 3u);
+    CHECK_EQ(den_ui_router_set_brightness_index(
+                 &router, DEN_UI_ROUTER_BRIGHTNESS_OPTIONS),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_brightness_index(&router), 3u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "100%");
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x3Fu);
+
+    /* Centre on the row cycles one option per press and wraps after 100%. */
+    den_ui_root_move(&router.root, 7);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BRIGHTNESS);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "25%");
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x10u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "50%");
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x20u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "75%");
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x30u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "100%");
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x3Fu);
+
+    /* Init is a reset: a row left at 25% comes back to 50%. */
+    CHECK_EQ(den_ui_router_set_brightness_index(&router, 0u), DEN_OK);
+    den_ui_router_init(&router);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "50%");
+    CHECK_EQ(den_ui_router_brightness_index(&router), 1u);
+
+    /* A row the table does not know reads as the initial 50%. */
+    router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value = "nonsense";
+    CHECK_EQ(den_ui_router_brightness_index(&router), 1u);
+    CHECK_EQ(den_ui_router_brightness_level(&router), 0x20u);
+
+    CHECK_EQ(den_ui_router_brightness_index(NULL), 1u);
+    CHECK_EQ(den_ui_router_brightness_level(NULL), 0x20u);
+    CHECK_EQ(den_ui_router_set_brightness_index(NULL, 0u), DEN_ERR_ARGUMENT);
     return 0;
 }
 
@@ -944,6 +1058,8 @@ static const struct den_test_case cases[] = {
     { "volume_limit_get_set", test_volume_limit_get_set },
     { "eq_preset_get_set", test_eq_preset_get_set },
     { "about_value_is_copied", test_about_value_is_copied },
+    { "about_row_fits", test_about_row_fits },
+    { "brightness_cycle_and_level", test_brightness_cycle_and_level },
     { "volume_setter", test_volume_setter },
     { "repeat_replaygain_custom_eq", test_repeat_replaygain_custom_eq },
     { "play_hold_and_safe_mode_and_ladder",

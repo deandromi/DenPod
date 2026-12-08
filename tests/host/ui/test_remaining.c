@@ -82,7 +82,7 @@ static int test_settings_seven_rows(void)
         { "Smart shuffling", "On", 0u },
         { "Backlight timeout", "15 s", 0u },
         { "Volume limit", "Off", 0u },
-        { "About & version", "0.1.0", 0u },
+        { "About", "DenPod 0.1.0 GPL-2.0-or-later", 0u },
         { "Accent colour", "Terracotta", 1u }
     };
     den_ui_settings settings;

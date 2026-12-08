@@ -150,9 +150,11 @@ static int case_all_seven_are_restored(void)
     CHECK_EQ(den_ui_router_eq_preset(&app.ui_router), 3u);
     CHECK_EQ(app.ui_router.now_playing.volume_255, 200u);
 
-    /* §4.7 row 7 before a library is bound: the version alone. */
+    /* §15.7 About row: name, version, build hash and licence. */
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].label,
+              "About");
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "0.1.0");
+              "DenPod 0.1.0 dev GPL-2.0-or-later");
     return 0;
 }
 
@@ -236,15 +238,107 @@ static int case_a_bound_library_names_the_count(void)
 
     CHECK_EQ(den_app_set_library(&app, &library), DEN_OK);
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "0.1.0 - 60 trk");
+              "DenPod 0.1.0 dev GPL-2.0-or-later");
 
-    /* Unbinding puts the version back and nothing else: the row is the
-     * program's, and a library that closes is not a failure. */
+    /* Unbinding keeps §15.7's row text unchanged. */
     CHECK_EQ(den_app_set_library(&app, NULL), DEN_OK);
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "0.1.0");
+              "DenPod 0.1.0 dev GPL-2.0-or-later");
 
     index_fixture_free(&fixture);
+    return 0;
+}
+
+static uint32_t test_crc32c(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    size_t i;
+
+    for (i = 0u; i < len; ++i)
+    {
+        uint32_t bit;
+        crc ^= (uint32_t)data[i];
+        for (bit = 0u; bit < 8u; ++bit)
+        {
+            uint32_t mask = (crc & 1u) ? 0x82F63B78u : 0u;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+static void build_test_settings_bin(uint8_t out[DEN_PREFS_SETTINGS_BIN_BYTES],
+                                    uint8_t byte23, uint64_t ts)
+{
+    uint32_t crc;
+    uint32_t i;
+
+    memset(out, 0, DEN_PREFS_SETTINGS_BIN_BYTES);
+    out[0] = (uint8_t)(DEN_PREFS_SETTINGS_BIN_MAGIC & 0xFFu);
+    out[1] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 8) & 0xFFu);
+    out[2] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 16) & 0xFFu);
+    out[3] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 24) & 0xFFu);
+    out[4] = (uint8_t)DEN_PREFS_SETTINGS_BIN_VERSION;
+    out[8] = (uint8_t)DEN_UI_ACCENT_BLUE;
+    out[9] = 2u;
+    out[11] = (uint8_t)DEN_UI_NP_REPEAT_OFF;
+    out[13] = 0u;
+    out[14] = 160u;
+    out[17] = (uint8_t)DEN_UI_RG_OFF;
+    out[23] = byte23;
+    for (i = 0u; i < 8u; ++i)
+        out[24u + i] = (uint8_t)((ts >> (i * 8u)) & 0xFFu);
+    crc = test_crc32c(out, 60u);
+    out[60] = (uint8_t)(crc & 0xFFu);
+    out[61] = (uint8_t)((crc >> 8) & 0xFFu);
+    out[62] = (uint8_t)((crc >> 16) & 0xFFu);
+    out[63] = (uint8_t)((crc >> 24) & 0xFFu);
+}
+
+static int case_brightness_persists_and_writes_pmu(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t bin[DEN_PREFS_SETTINGS_BIN_BYTES];
+    uint8_t value = 99u;
+
+    if (seed_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_save_brightness(&store, 0u), DEN_OK); /* 25% -> 0x10 */
+    if (boot_with_store(&store) != 0)
+        return 1;
+
+    CHECK_EQ(den_ui_router_brightness_index(&app.ui_router), 0u);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value,
+              "25%");
+    CHECK_EQ(den_ui_router_brightness_level(&app.ui_router), 0x10u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x10u);
+
+    /* Changing brightness applies level immediately to PMU 0x28 and persists. */
+    CHECK_EQ(den_ui_router_set_brightness_index(&app.ui_router, 3u), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x3Fu);
+
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_brightness(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 3u);
+
+    if (boot_with_store(&store_again) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_brightness_index(&app.ui_router), 3u);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value,
+              "100%");
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x3Fu);
+
+    /* settings.bin byte 23 == 3 -> 75% (index 2, PMU 0x30); byte 23 == 0 -> 50% (index 1, PMU 0x20). */
+    build_test_settings_bin(bin, 3u, 1001ULL);
+    CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
+    CHECK_EQ(den_ui_router_brightness_index(&app.ui_router), 2u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x30u);
+
+    build_test_settings_bin(bin, 0u, 1002ULL);
+    CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
+    CHECK_EQ(den_ui_router_brightness_index(&app.ui_router), 1u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 0x20u);
     return 0;
 }
 
@@ -254,8 +348,10 @@ int main(void)
         { "all seven settings are restored at boot", case_all_seven_are_restored },
         { "a change is stored and survives a reboot",
           case_changes_are_stored_and_restored },
-        { "a bound library names the track count",
-          case_a_bound_library_names_the_count }
+        { "About row names product, version, hash and licence",
+          case_a_bound_library_names_the_count },
+        { "brightness restores, persists and writes PMU register 0x28",
+          case_brightness_persists_and_writes_pmu }
     };
 
     return den_test_run("settings", cases,

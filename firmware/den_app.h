@@ -208,6 +208,7 @@ struct den_app
     uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
     uint8_t              accent_saved; /* the accent last loaded or persisted */
     uint8_t              backlight_saved; /* §4.7 row 5 index last loaded/persisted */
+    uint8_t              brightness_saved; /* Brightness index last loaded/persisted */
     uint8_t              shuffle_saved; /* §4.7 row 4, 0 or 1 */
     uint8_t              repeat_saved;  /* §4.4's repeat word */
     uint8_t              volume_limit_saved; /* §4.7 row 6, 0 or 1 */

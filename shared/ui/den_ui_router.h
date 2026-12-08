@@ -22,10 +22,10 @@
  *                          opens; Menu pops one level; Menu held goes to the
  *                          root. At the root Menu does nothing, which §4.6
  *                          writes out loud.
- *   §4.7, Settings.        Seven rows, plus the eighth §5.6 promised when the
- *                          accent became a setting: "Accent colour". Centre on
- *                          it cycles all five accents live; Centre on
- *                          "Equalizer" pushes the equalizer.
+ *   §4.7, Settings.        The seven rows, plus the ones the product grew:
+ *                          the accent (§5.6), Repeat, ReplayGain and
+ *                          Brightness. Centre on a value row cycles it;
+ *                          Centre on "Equalizer" pushes the equalizer.
  *
  * The library screens are not owned here. A list of 250,000 albums belongs to
  * whoever loaded it, and the router holds a pointer to the same struct the
@@ -65,8 +65,8 @@
 /* §4.2: root plus three levels, and never a fifth. */
 #define DEN_UI_ROUTER_DEPTH 4u
 
-/* §4.7's seven rows, §5.6's accent as the eighth, and Repeat + ReplayGain. */
-#define DEN_UI_ROUTER_ROWS 10u
+/* §4.7's seven rows, §5.6's accent, Repeat, ReplayGain and Brightness. */
+#define DEN_UI_ROUTER_ROWS 11u
 #define DEN_UI_ROUTER_ROW_ALBUM_VIEW 0u
 #define DEN_UI_ROUTER_ROW_FORMAT 1u
 #define DEN_UI_ROUTER_ROW_EQUALIZER 2u
@@ -77,6 +77,7 @@
 #define DEN_UI_ROUTER_ROW_ACCENT 7u
 #define DEN_UI_ROUTER_ROW_REPEAT 8u
 #define DEN_UI_ROUTER_ROW_REPLAYGAIN 9u
+#define DEN_UI_ROUTER_ROW_BRIGHTNESS 10u
 
 typedef enum den_ui_rg_mode
 {
@@ -88,9 +89,10 @@ typedef enum den_ui_rg_mode
 
 /* §4.7 row 7's text is the router's own, because a version string is formatted
  * somewhere else and the row must still hold it after that caller returns.
- * One short line is enough for "0.1.0" plus a build tag; a longer string is
- * refused rather than silently cut. */
-#define DEN_UI_ROUTER_ABOUT_MAX 24u
+ * §15.7 asks for the name, the version, the build hash and the licence, so the
+ * buffer holds "DenPod 0.1.0 18a8cdd GPL-2.0-or-later" and a little more; a
+ * longer string is refused rather than silently cut. */
+#define DEN_UI_ROUTER_ABOUT_MAX 64u
 
 /* Every screen §4.3 names. The order is the table's order, and the value is
  * not an index into anything: the stack stores these names. */
@@ -181,7 +183,7 @@ typedef struct den_ui_router
     den_ui_router_library library;        /* the caller's, by pointer */
 } den_ui_router;
 
-/* Root, §5.6's terracotta accent, the eight settings rows with "Accent colour"
+/* Root, §5.6's terracotta accent, the eleven settings rows with "Accent colour"
  * showing the accent's name, and every owned screen at its own default. The
  * library pointers are NULL: nothing has been loaded into them yet.
  *
@@ -261,7 +263,7 @@ uint8_t den_ui_router_safe_mode(const den_ui_router *router);
 /* Forward §6.5's dynamic letter ladder glyph (0 hides) to bound browse lists. */
 void den_ui_router_set_ladder(den_ui_router *router, uint8_t letter);
 
-/* §4.7 row 7, "About & version": the router copies `text` into its own
+/* §4.7 row 7, "About": the router copies `text` into its own
  * `about_value` buffer, so a version string formatted into a caller's local at
  * boot is still there when Settings is opened later. NULL, or text that does
  * not fit DEN_UI_ROUTER_ABOUT_MAX including its terminator, is
@@ -296,6 +298,24 @@ uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router);
 #define DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX 1u
 uint8_t den_ui_router_backlight_index(const den_ui_router *router);
 den_err den_ui_router_set_backlight_index(den_ui_router *router, uint8_t index);
+
+/* §4.7's "Brightness" row: the panel level the backlight dims to. The row
+ * cycles four labels, each one PCF5063x level:
+ *
+ *   0  "25%"    0x10
+ *   1  "50%"    0x20   the initial value, and the firmware's default level
+ *   2  "75%"    0x30
+ *   3  "100%"   0x3F   the chip's maximum, six bits
+ *
+ * The index getter reads the row itself, so the label a person sees and the
+ * number the PMU is given cannot drift; a row outside the table reads 1, the
+ * initial value. The level getter is that index through the table, 0x20 for a
+ * NULL router. The setter refuses NULL and an index past the last with
+ * DEN_ERR_ARGUMENT and changes nothing. */
+#define DEN_UI_ROUTER_BRIGHTNESS_OPTIONS 4u
+uint8_t den_ui_router_brightness_index(const den_ui_router *router);
+den_err den_ui_router_set_brightness_index(den_ui_router *router, uint8_t index);
+uint8_t den_ui_router_brightness_level(const den_ui_router *router);
 
 /* §4.1's inline sleep timer. sleep_mode is the root's choice: Off, 15 minutes,
  * 30 minutes or End of album. sleep_minutes is that choice in minutes for the

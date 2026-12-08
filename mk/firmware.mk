@@ -258,8 +258,11 @@ firmware: firmware-all
 # static string helper is unused by a suite that never compares a string. The
 # same exemption mk/audio.mk and mk/boot.mk carry, with the same reason: it
 # applies to the suite's translation unit and not to the modules.
+FW_GIT_HASH := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo dev)
+
 FW_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) \
                   -Wno-unused-function \
+                  -DDEN_BUILD_HASH=\"dev\" \
                   -fwrapv -fno-strict-aliasing
 FW_HOST_INCLUDES := -Itests/host -Itests/host/fake -Itests/host/storage -I$(FW_DIR) \
                     -Ishared/core -Ishared/hal -Ishared/board/6g \
@@ -333,6 +336,7 @@ FW_GCC_INCLUDE = $(if $(wildcard $(FW_CC)),$(shell $(FW_CC) -print-file-name=inc
 
 FW_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     -fno-tree-loop-distribute-patterns \
+                    -DDEN_BUILD_HASH=\"$(FW_GIT_HASH)\" \
                     -isystem $(FW_GCC_INCLUDE) \
                     $(DEN_WARN) \
                     $(DEN_ARCH) \

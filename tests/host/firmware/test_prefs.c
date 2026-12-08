@@ -520,6 +520,75 @@ static int case_null_arguments(void)
     return 0;
 }
 
+static int case_brightness_and_settings_bin_byte23(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t idx = 0xFFu;
+    uint8_t bin[DEN_PREFS_SETTINGS_BIN_BYTES];
+    den_prefs_settings_bin out;
+    uint32_t crc;
+    uint32_t i;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    CHECK_EQ(den_prefs_load_brightness(&prefs, &idx), DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_save_brightness(&prefs, 4u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_brightness(&prefs, 2u), DEN_OK);
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_brightness(&prefs_again, &idx), DEN_OK);
+    CHECK_EQ(idx, 2u);
+
+    CHECK_EQ(den_prefs_load_brightness(NULL, &idx), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_brightness(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_brightness(NULL, 1u), DEN_ERR_ARGUMENT);
+
+    for (i = 0u; i <= 5u; ++i)
+    {
+        uint32_t bit;
+        size_t b;
+
+        memset(bin, 0, sizeof bin);
+        bin[0] = (uint8_t)(DEN_PREFS_SETTINGS_BIN_MAGIC & 0xFFu);
+        bin[1] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 8) & 0xFFu);
+        bin[2] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 16) & 0xFFu);
+        bin[3] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 24) & 0xFFu);
+        bin[4] = (uint8_t)DEN_PREFS_SETTINGS_BIN_VERSION;
+        bin[23] = (uint8_t)i;
+        crc = 0xFFFFFFFFu;
+        for (b = 0u; b < 60u; ++b)
+        {
+            crc ^= (uint32_t)bin[b];
+            for (bit = 0u; bit < 8u; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78u : 0u);
+        }
+        crc = ~crc;
+        bin[60] = (uint8_t)(crc & 0xFFu);
+        bin[61] = (uint8_t)((crc >> 8) & 0xFFu);
+        bin[62] = (uint8_t)((crc >> 16) & 0xFFu);
+        bin[63] = (uint8_t)((crc >> 24) & 0xFFu);
+
+        if (i == 0u)
+        {
+            CHECK_EQ(den_prefs_decode_settings_bin(bin, sizeof bin, &out),
+                     DEN_OK);
+            CHECK_EQ(out.brightness_index, 1u);
+        }
+        else if (i <= 4u)
+        {
+            CHECK_EQ(den_prefs_decode_settings_bin(bin, sizeof bin, &out),
+                     DEN_OK);
+            CHECK_EQ(out.brightness_index, (uint8_t)(i - 1u));
+        }
+        else
+        {
+            CHECK_EQ(den_prefs_decode_settings_bin(bin, sizeof bin, &out),
+                     DEN_ERR_ARGUMENT);
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -529,6 +598,8 @@ int main(void)
         { "a corrupt log is not reformatted", case_corrupt_log_is_not_reformatted },
         { "the backlight index round-trips", case_backlight_round_trips },
         { "the five new settings round-trip", case_settings_round_trip },
+        { "brightness and settings.bin byte 23 round-trip and refuse >4",
+          case_brightness_and_settings_bin_byte23 },
         { "a resume position is per track, not per key word",
           case_resume_round_trips_and_does_not_collide },
         { "a scrobble round-trips", case_scrobble_round_trips },
