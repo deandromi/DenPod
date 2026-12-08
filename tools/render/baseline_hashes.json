@@ -12,6 +12,12 @@
       "sim_hash": 2587512322,
       "unique_colors": 67
     },
+    "01b_albums_letter_ladder": {
+      "label": "Albums: letter ladder",
+      "sha256": "ba5ebbd8fb895a36ae3042dbfd1402d5f664a9cb18a6800af5ca425b9efdb804",
+      "sim_hash": 98203015,
+      "unique_colors": 67
+    },
     "02_album_info": {
       "label": "Album Info",
       "sha256": "e6689a9de4e44845572f5ebaea6ee6df3d16a4bb1f9947383d03e0a1b70849b3",
@@ -78,10 +84,28 @@
       "sim_hash": 4069200741,
       "unique_colors": 53
     },
+    "12b_settings_lower": {
+      "label": "Settings: lower rows",
+      "sha256": "8aa3e64f3fa38a12cffc483dd7e39fe39e70af6f034377cb20354ac7ecd28111",
+      "sim_hash": 3045917166,
+      "unique_colors": 52
+    },
+    "12c_settings_album_list": {
+      "label": "Settings: Album view List",
+      "sha256": "4aa687961d655cc770abedc03907ac0e85b8701cd6ff3aafaaa4ae14d75b78fe",
+      "sim_hash": 491082735,
+      "unique_colors": 53
+    },
     "13_equalizer": {
       "label": "Equalizer",
       "sha256": "62653ced921815baba7c4855f2f9dd7188fee6a13cb65fc086af76a053d64905",
       "sim_hash": 2430204816,
+      "unique_colors": 49
+    },
+    "13b_equalizer_custom": {
+      "label": "Equalizer: Custom curve",
+      "sha256": "eef22e0ef7d7a960d6fe4f8a923b21da1d18f505d8e50db2a81a5aee3b8bf9a4",
+      "sim_hash": 522594087,
       "unique_colors": 49
     },
     "14_now_playing": {
@@ -89,6 +113,30 @@
       "sha256": "953f245f7eeee9c8c1cdbbeb58c5e53b6f52f372de6a02da531b9dd5ad24c4a3",
       "sim_hash": 1008977433,
       "unique_colors": 50
+    },
+    "14b_np_minimal": {
+      "label": "Now Playing: Minimal",
+      "sha256": "61d33dd95847e05caea06fef7291bc0296ebdbeda13d758a242b10731fe9092d",
+      "sim_hash": 1596790984,
+      "unique_colors": 39
+    },
+    "14c_np_lyrics": {
+      "label": "Now Playing: Lyrics",
+      "sha256": "421b08cf12c87fc8108dbab854187fe490e4b537afe65f31cfafecbdbb186883",
+      "sim_hash": 312821766,
+      "unique_colors": 26
+    },
+    "14d_np_queue": {
+      "label": "Now Playing: Queue",
+      "sha256": "37528acc86fa29d6a70c576c5bb73e7bb8a235273efe5390d2a8bb293cb1b6b0",
+      "sim_hash": 56775830,
+      "unique_colors": 63
+    },
+    "14e_np_volume": {
+      "label": "Now Playing: Volume",
+      "sha256": "44e24ed829de9d477fc15839f03b2655fe65a0b2fe654db57c48f0bd5251a61c",
+      "sim_hash": 1979681836,
+      "unique_colors": 56
     },
     "15_charging": {
       "label": "Charging",

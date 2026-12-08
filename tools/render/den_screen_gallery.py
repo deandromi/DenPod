@@ -409,6 +409,57 @@ def capture_gallery(sim: Simulator) -> list:
     if hashlib.sha256(raw).hexdigest() != first_sha:
         raise RuntimeError("the accent cycle did not return to its first frame")
 
+    # --- sub-views and states beyond the eighteen screens -------------------
+    # Everything below is captured after the frames above, so no existing
+    # frame's timing changes. Each state is still reached by wheel detents
+    # and button edges, never by a direct write into the router.
+
+    # §6.5's letter ladder: one burst of seven detents covers more than six
+    # rows inside the input service's 400 ms window, so the overlay appears.
+    show(sim, ALBUMS)
+    sim.wheel(7)
+    capture_frame(sim, frames, "01b_albums_letter_ladder",
+                  "Albums: letter ladder")
+
+    # §4.7's ten Settings rows with seven visible: the last rows need a scroll.
+    show(sim, SETTINGS)
+    sim.wheel(4)
+    capture_frame(sim, frames, "12b_settings_lower", "Settings: lower rows")
+    sim.wheel(-9)
+    # Album view is a persisted preference and the Albums screen draws a cover
+    # grid in both values, so the row's own text is the state to capture.
+    sim.press(DEN_SIM_BTN_CENTRE)
+    sim.advance(SETTLE_US)
+    capture_frame(sim, frames, "12c_settings_album_list",
+                  "Settings: Album view List")
+    sim.press(DEN_SIM_BTN_CENTRE)  # back to Covers
+    sim.advance(SETTLE_US)
+
+    # §4.4's equalizer: moving a band is what turns the header into "Custom".
+    show(sim, EQUALIZER)
+    sim.wheel(6)
+    sim.press(DEN_SIM_BTN_CENTRE)  # the next band
+    sim.wheel(-4)
+    sim.press(DEN_SIM_BTN_CENTRE)
+    sim.wheel(3)
+    capture_frame(sim, frames, "13b_equalizer_custom",
+                  "Equalizer: Custom curve")
+
+    # §4.4's Now Playing stack: Centre steps Full -> Minimal -> Lyrics ->
+    # Queue and Menu steps back to Full without leaving the screen. The track
+    # was paused above, so nothing here waits on playback timing.
+    show(sim, NOW_PLAYING)
+    sim.press(DEN_SIM_BTN_CENTRE)
+    capture_frame(sim, frames, "14b_np_minimal", "Now Playing: Minimal")
+    sim.press(DEN_SIM_BTN_CENTRE)
+    capture_frame(sim, frames, "14c_np_lyrics", "Now Playing: Lyrics")
+    sim.press(DEN_SIM_BTN_CENTRE)
+    capture_frame(sim, frames, "14d_np_queue", "Now Playing: Queue")
+    sim.press(DEN_SIM_BTN_MENU)  # Queue -> Full, still Now Playing
+    sim.wheel(10)  # the transient volume bar, drawn only in Full
+    capture_frame(sim, frames, "14e_np_volume", "Now Playing: Volume")
+    sim.wheel(-10)
+
     return frames
 
 

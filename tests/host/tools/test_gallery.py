@@ -50,7 +50,21 @@ SCREEN_IDS = [
 ]
 STATE_IDS = ["state_hold", "state_low_battery", "state_backlight_off"]
 ACCENT_IDS = [f"accent_{index}" for index in range(5)]
-EXPECTED_IDS = SCREEN_IDS + STATE_IDS + ACCENT_IDS
+# The sub-views and states captured after the eighteen screens, in capture
+# order: the Albums letter ladder, two deeper Settings states, an adjusted
+# equalizer curve, and Now Playing's Minimal/Lyrics/Queue views plus the
+# volume overlay.
+EXTRA_IDS = [
+    "01b_albums_letter_ladder",
+    "12b_settings_lower",
+    "12c_settings_album_list",
+    "13b_equalizer_custom",
+    "14b_np_minimal",
+    "14c_np_lyrics",
+    "14d_np_queue",
+    "14e_np_volume",
+]
+EXPECTED_IDS = SCREEN_IDS + STATE_IDS + ACCENT_IDS + EXTRA_IDS
 
 
 def ensure_dylib() -> None:
@@ -140,6 +154,40 @@ class GalleryTest(unittest.TestCase):
     def test_the_five_accents_are_five_different_frames(self) -> None:
         hashes = {self.frames[frame_id]["sha256"] for frame_id in ACCENT_IDS}
         self.assertEqual(len(hashes), len(ACCENT_IDS))
+
+    def test_expanded_states_differ_from_the_screen_they_extend(self) -> None:
+        bases = {
+            "01b_albums_letter_ladder": "01_albums",
+            "12b_settings_lower": "12_settings",
+            "12c_settings_album_list": "12_settings",
+            "13b_equalizer_custom": "13_equalizer",
+            "14b_np_minimal": "14_now_playing",
+            "14c_np_lyrics": "14_now_playing",
+            "14d_np_queue": "14_now_playing",
+            "14e_np_volume": "14_now_playing",
+        }
+        self.assertEqual(set(bases), set(EXTRA_IDS))
+        for extra, base in bases.items():
+            self.assertNotEqual(
+                self.frames[extra]["sha256"],
+                self.frames[base]["sha256"],
+                f"{extra} is the same picture as {base}",
+            )
+
+        # Every added frame is a different picture, and the four Now Playing
+        # views in particular are four of them.
+        hashes = [self.frames[frame_id]["sha256"] for frame_id in EXTRA_IDS]
+        self.assertEqual(len(set(hashes)), len(hashes))
+        np_ids = [
+            "14_now_playing",
+            "14b_np_minimal",
+            "14c_np_lyrics",
+            "14d_np_queue",
+        ]
+        self.assertEqual(
+            len({self.frames[frame_id]["sha256"] for frame_id in np_ids}),
+            len(np_ids),
+        )
 
     def test_two_captures_are_byte_identical(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

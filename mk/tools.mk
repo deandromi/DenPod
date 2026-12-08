@@ -11,7 +11,7 @@
 #   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
 #   make -f mk/tools.mk tools-repro    §14.11: two builds, two images, compared
 #   make -f mk/tools.mk tools-stack    §13.5: static ARM926EJ-S stack depth check
-#   make -f mk/tools.mk tools-gallery  §5: 26-frame visual gallery & pixel baseline
+#   make -f mk/tools.mk tools-gallery  §5: 34-frame visual gallery & pixel baseline
 #   make -f mk/tools.mk tools-qemu     §14.5: 14-subsystem bare-metal ARM926EJ-S QEMU check
 #   make -f mk/tools.mk tools-fuzz     ASan/UBSan mutational fuzzing (12 parsers)
 #   make -f mk/tools.mk tools-pin      §13.11: the compiler identity, recorded
