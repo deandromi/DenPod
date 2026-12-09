@@ -7,9 +7,7 @@
 
 *Your music, your iPod, your rules, without the hassle.*
 
-A bootloader, firmware, and macOS companion for the iPod Classic (6th generation), written from scratch. Native HFS+, no FAT32 workarounds, no cloud, a handy companion app and extra features that Apple forgot about.
-
-Turns out a 2007 music player doesn't need a subscription tier, a "for you" tab, or a legacy VM to sync — it just needs software that remembers where you paused.
+A bootloader, firmware, and macOS companion app for the iPod Classic (6th generation), written from scratch. Native HFS+, no FAT32 workarounds, no cloud, a handy companion app and extra features that Apple forgot about. A music player doesn't need advertisements, recaps of your listening history or a tendency to promote you artists through algorithmic nonsense!
 
 ## Status
 
