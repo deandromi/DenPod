@@ -59,18 +59,12 @@ static void den_pcm_stage(den_pcm *p, const uint8_t *bytes, uint32_t frames,
 
 void den_pcm_init(den_pcm *p)
 {
-    uint32_t i;
-
     if (p == 0)
     {
         return;
     }
     p->frames = 0u;
     p->offset = 0u;
-    for (i = 0u; i < (2u * DEN_PCM_MAX_BLOCK); i++)
-    {
-        p->pair[i] = 0;
-    }
 }
 
 void den_pcm_stage_le(den_pcm *p, const uint8_t *bytes, uint32_t frames,

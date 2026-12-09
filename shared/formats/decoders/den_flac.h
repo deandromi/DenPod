@@ -53,10 +53,9 @@
  * FRAME is none of those: it is skipped silently and counted in
  * `bad_frames`, per §11.14, and playback continues around it.
  *
- * Memory: one `den_flac` is about 78 KiB, almost all of it the two decoded
- * channels (36,864 bytes) and the frame copy buffer (40,968 bytes, sized
- * for a 36,864-byte frame plus the ~1 KiB a corrupt Rice run may read past
- * its end before a guard trips, plus 8 bytes of zero padding the bit reader
+ * Memory: one `den_flac` is about 72 KiB, almost all of it the two decoded
+ * channels (36,864 bytes) and the frame copy buffer (36,872 bytes, sized
+ * for a 36,864-byte frame plus 8 bytes of zero padding the bit reader
  * needs). The caller owns the storage (§12.10: no heap), and the struct is
  * in this header so the caller can place it in an arena without asking
  * this module for anything.

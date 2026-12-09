@@ -859,6 +859,37 @@ static int test_m4a_probe(void)
     return 0;
 }
 
+static int test_m4a_second_sample_entry_refused(void)
+{
+    uint8_t file[256];
+    den_m4a m;
+    uint32_t consumed = 0u;
+    uint32_t pos = 0u;
+    uint32_t stsd_size = 8u + 8u + 36u + 36u;
+    uint32_t stbl_size = 8u + stsd_size;
+    uint32_t minf_size = 8u + stbl_size;
+    uint32_t mdia_size = 8u + minf_size;
+    uint32_t trak_size = 8u + mdia_size;
+    uint32_t moov_size = 8u + trak_size;
+
+    memset(file, 0, sizeof(file));
+    put_be32(file + pos, moov_size); memcpy(file + pos + 4u, "moov", 4u); pos += 8u;
+    put_be32(file + pos, trak_size); memcpy(file + pos + 4u, "trak", 4u); pos += 8u;
+    put_be32(file + pos, mdia_size); memcpy(file + pos + 4u, "mdia", 4u); pos += 8u;
+    put_be32(file + pos, minf_size); memcpy(file + pos + 4u, "minf", 4u); pos += 8u;
+    put_be32(file + pos, stbl_size); memcpy(file + pos + 4u, "stbl", 4u); pos += 8u;
+    put_be32(file + pos, stsd_size); memcpy(file + pos + 4u, "stsd", 4u); pos += 8u;
+    put_be32(file + pos, 0u);        /* version/flags */
+    put_be32(file + pos + 4u, 2u);   /* entry_count = 2 */
+    pos += 8u;
+    put_be32(file + pos, 36u);       memcpy(file + pos + 4u, "mp4a", 4u); pos += 36u;
+    put_be32(file + pos, 36u);       memcpy(file + pos + 4u, "mp4a", 4u); pos += 36u;
+
+    den_m4a_init(&m);
+    CHECK_EQ(den_m4a_feed(&m, file, pos, &consumed), (int32_t)DEN_M4A_BAD_CODEC);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -869,6 +900,8 @@ int main(int argc, char **argv)
         { "a damaged frame is skipped and counted", test_damaged_frame_is_skipped },
         { "m4a table slices account their bytes", test_m4a_slice_accounting },
         { "m4a probe recognises an atom window", test_m4a_probe },
+        { "second sample entry of same codec is refused",
+          test_m4a_second_sample_entry_refused },
         { "not an m4a stream", test_not_an_m4a },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },

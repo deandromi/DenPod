@@ -318,7 +318,8 @@ int32_t den_m4a_sample_entry(den_m4a *m, const uint8_t *w,
                              uint32_t len, uint32_t pos,
                              uint32_t *channels, uint32_t *rate)
 {
-    if ((len - pos) < 10u)
+    (void)m;
+    if ((len - pos) < 28u)
     {
         return 0;
     }
@@ -328,7 +329,6 @@ int32_t den_m4a_sample_entry(den_m4a *m, const uint8_t *w,
     }
     *channels = (uint32_t)den_m4a_be16(w + pos + 16u);
     *rate = den_m4a_be32(w + pos + 24u) >> 16;
-    (void)m;
     return 1;
 }
 

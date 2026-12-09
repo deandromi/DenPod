@@ -446,7 +446,9 @@ static int32_t den_flac_decode_residuals(den_flac_frame *s, int32_t *decoded,
         if (tmp == rice_esc)
         {
             tmp = (int32_t)den_get_bits(&gb, 5);
-            if (((samples - i) * (uint32_t)tmp) > (uint32_t)den_bits_left(&gb))
+            if ((den_bits_left(&gb) <= 0) ||
+                (((int64_t)(samples - i) * (int64_t)tmp) >
+                 (int64_t)den_bits_left(&gb)))
             {
                 return -3;
             }
@@ -1104,10 +1106,15 @@ static int32_t den_flac_take_streaminfo(den_flac *f, const uint8_t *b)
     f->sample_rate = rate;
     f->channels = (uint16_t)channels;
     f->bps = (uint16_t)bps;
-    f->frame_bound =
-        (max_framesize != 0u)
-            ? max_framesize
-            : ((((uint32_t)f->max_blocksize * 2u * 16u) + 7u) >> 3) + 64u;
+    {
+        uint32_t bound =
+            ((((uint32_t)f->max_blocksize * 2u * 17u) + 7u) >> 3) + 64u;
+        if (bound > DEN_FLAC_FRAME_BYTES)
+        {
+            bound = DEN_FLAC_FRAME_BYTES;
+        }
+        f->frame_bound = (max_framesize != 0u) ? max_framesize : bound;
+    }
     return DEN_FLAC_OK;
 }
 
@@ -1198,7 +1205,7 @@ static int32_t den_flac_feed_frame(den_flac *f, const uint8_t *w, uint32_t wlen,
         }
         result = den_flac_try_frame(f, copy, &frame_bytes);
 
-        if ((result == 0) && (frame_bytes > 0u) && (frame_bytes <= wlen))
+        if ((result == 0) && (frame_bytes > 0u) && (frame_bytes <= copy))
         {
             f->bad_bytes = 0u;
             f->has_frame = 1u;

@@ -59,8 +59,10 @@ static INLINE void ComplexMult(real_t *y1, real_t *y2,
                                real_t x1, real_t x2,
                                real_t c1, real_t c2)
 {
-    *y1 = (_MulHigh(x1, c1) + _MulHigh(x2, c2)) << (FRAC_SIZE - FRAC_BITS);
-    *y2 = (_MulHigh(x2, c1) - _MulHigh(x1, c2)) << (FRAC_SIZE - FRAC_BITS);
+    uint32_t re = (uint32_t)(_MulHigh(x1, c1) + _MulHigh(x2, c2));
+    uint32_t im = (uint32_t)(_MulHigh(x2, c1) - _MulHigh(x1, c2));
+    *y1 = (real_t)(re << (FRAC_SIZE - FRAC_BITS));
+    *y2 = (real_t)(im << (FRAC_SIZE - FRAC_BITS));
 }
 
 #endif /* DEN_AAC_FIXED_H */

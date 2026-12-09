@@ -53,20 +53,7 @@ uint32_t random_int(void);
 void den_aac_random_reset(void);
 void den_aac_reset_elements(void);
 
-#define BS_LOG2 0
-#define BS_CLZ 1
-#define BS_SHORT 2
-#define BS_0_0 4
-unsigned int den_aac_bs_generic(unsigned int v, int mode);
-#define bs_generic den_aac_bs_generic
-#define wl_min_lzc(x) bs_generic((x), BS_LOG2 | BS_0_0)
-
 #ifdef FIXED_POINT
-#define LOG2_MIN_INF REAL_CONST(-10000)
-int32_t log2_int(uint32_t val);
-int32_t log2_fix(uint32_t val);
-uint32_t pow2_int(real_t val);
-uint32_t pow2_fix(real_t val);
 #define DIV_R(A, B) den_aac_div_r((A), (B))
 real_t den_aac_div_r(real_t numerator, real_t denominator);
 #endif

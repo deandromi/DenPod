@@ -383,7 +383,6 @@ void den_m4a_init(den_m4a *m)
     m->packet_index = 0u;
     m->packet_bytes = 0u;
     m->fixed_size = 0u;
-    m->cookie_len = 0u;
     m->config_len = 0u;
     m->state = (uint8_t)DEN_M4A_S_HEADER;
     m->file_pos = 0u;
@@ -393,7 +392,6 @@ void den_m4a_init(den_m4a *m)
     m->table_left = 0u;
     m->table_index = 0u;
     m->table_sum = 0u;
-    m->atom_type = 0u;
     m->chunk_index = 0u;
     m->chunk_count = 0u;
     m->samples_in_chunk = 0u;
@@ -464,7 +462,6 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
             {
                 m->cookie[i] = bytes[pos + i];
             }
-            m->cookie_len = DEN_M4A_MAX_COOKIE;
             m->have_cookie = 1u;
             pos += DEN_M4A_MAX_COOKIE;
             m->state = (uint8_t)DEN_M4A_S_HEADER;
@@ -638,7 +635,6 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
         }
 
         pos += header;
-        m->atom_type = type;
 
         if ((type == DEN_M4A_MOOV) || (type == DEN_M4A_TRAK) ||
             (type == DEN_M4A_MDIA) || (type == DEN_M4A_MINF) ||
@@ -767,10 +763,7 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 m->sample_rate = rate;
                 m->bps = 16u;
             }
-            else if (((type == DEN_M4A_ALAC) &&
-                      (m->codec != DEN_M4A_CODEC_ALAC)) ||
-                     ((type == DEN_M4A_MP4A) &&
-                      (m->codec != DEN_M4A_CODEC_AAC)))
+            else
             {
                 DEN_M4A_LEAVE(DEN_M4A_BAD_CODEC);
             }

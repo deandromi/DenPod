@@ -767,6 +767,109 @@ static int test_adts_clean_eof(void)
     return 0;
 }
 
+static void write_adts_header(uint8_t *hdr, uint32_t frame_len)
+{
+    hdr[0] = 0xffu;
+    hdr[1] = 0xf1u;
+    hdr[2] = 0x50u; /* LC, 44100 Hz */
+    hdr[3] = (uint8_t)(0x40u | ((frame_len >> 11) & 3u)); /* 1 ch */
+    hdr[4] = (uint8_t)((frame_len >> 3) & 0xffu);
+    hdr[5] = (uint8_t)(((frame_len & 7u) << 5) | 0x1fu);
+    hdr[6] = 0xfcu;
+}
+
+static void push_bits(uint8_t *buf, uint32_t *bitpos, uint32_t val, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0u; i < n; i++)
+    {
+        uint32_t shift = n - 1u - i;
+        uint32_t bit = (val >> shift) & 1u;
+        uint32_t pos = (*bitpos)++;
+
+        if (bit != 0u)
+        {
+            buf[pos >> 3] |= (uint8_t)(1u << (7u - (pos & 7u)));
+        }
+    }
+}
+
+static int test_malformed_bitstream_bounds(void)
+{
+    uint8_t pkt[320];
+    uint32_t bitpos;
+    uint32_t frame_len;
+    uint32_t consumed = 0u;
+    uint32_t i;
+
+    /* 1. P0: >200B EXT_DYNAMIC_RANGE excluded_channels must not write OOB. */
+    memset(pkt, 0, sizeof(pkt));
+    bitpos = 7u * 8u;
+    push_bits(pkt, &bitpos, 6u, 3u);   /* ID_FIL */
+    push_bits(pkt, &bitpos, 15u, 4u);  /* count == 15 -> 8-bit esc_count */
+    push_bits(pkt, &bitpos, 220u, 8u); /* count = 234 */
+    push_bits(pkt, &bitpos, 11u, 4u);  /* EXT_DYNAMIC_RANGE */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* pce_tag_present = 0 */
+    push_bits(pkt, &bitpos, 1u, 1u);   /* excluded_chns_present = 1 */
+    for (i = 0u; i < 250u * 8u; i++)
+    {
+        push_bits(pkt, &bitpos, 1u, 1u);
+    }
+    frame_len = 7u + 240u;
+    write_adts_header(pkt, frame_len);
+    den_aac_init(&s_decoder);
+    CHECK(den_aac_feed(&s_decoder, pkt, frame_len, &consumed) >= 0);
+
+    /* 2. P1: section_data with >120 zero-length sections is refused cleanly. */
+    memset(pkt, 0, sizeof(pkt));
+    bitpos = 7u * 8u;
+    push_bits(pkt, &bitpos, 0u, 3u);   /* ID_SCE */
+    push_bits(pkt, &bitpos, 0u, 4u);   /* element_instance_tag */
+    push_bits(pkt, &bitpos, 100u, 8u); /* global_gain */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* ics_reserved_bit */
+    push_bits(pkt, &bitpos, 0u, 2u);   /* ONLY_LONG */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* window_shape */
+    push_bits(pkt, &bitpos, 1u, 6u);   /* max_sfb = 1 */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* predictor_data_present = 0 */
+    for (i = 0u; i < 130u; i++)
+    {
+        push_bits(pkt, &bitpos, 0u, 9u); /* sect_cb=0, sect_len_incr=0 */
+    }
+    frame_len = (bitpos + 7u) >> 3;
+    write_adts_header(pkt, frame_len);
+    den_aac_init(&s_decoder);
+    CHECK_EQ(den_aac_feed(&s_decoder, pkt, frame_len, &consumed),
+             (int32_t)DEN_AAC_OK);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+
+    /* 3. P1: huffman_getescape run of >=16 1-bits does not shift UB / read OOB. */
+    memset(pkt, 0, sizeof(pkt));
+    bitpos = 7u * 8u;
+    push_bits(pkt, &bitpos, 0u, 3u);   /* ID_SCE */
+    push_bits(pkt, &bitpos, 0u, 4u);   /* tag */
+    push_bits(pkt, &bitpos, 100u, 8u); /* global_gain */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* ics_reserved_bit */
+    push_bits(pkt, &bitpos, 0u, 2u);   /* ONLY_LONG */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* window_shape */
+    push_bits(pkt, &bitpos, 1u, 6u);   /* max_sfb = 1 */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* predictor_data_present */
+    push_bits(pkt, &bitpos, 11u, 4u);  /* sect_cb = 11 (ESC) */
+    push_bits(pkt, &bitpos, 1u, 5u);   /* sect_len = 1 */
+    push_bits(pkt, &bitpos, 0u, 1u);   /* sf differential hcb_sf = 0 */
+    push_bits(pkt, &bitpos, 0u, 3u);   /* pulse/tns/gain = 0 */
+    for (i = 0u; i < 128u * 8u; i++)
+    {
+        push_bits(pkt, &bitpos, 1u, 1u);
+    }
+    frame_len = 7u + 140u;
+    write_adts_header(pkt, frame_len);
+    den_aac_init(&s_decoder);
+    CHECK_EQ(den_aac_feed(&s_decoder, pkt, frame_len, &consumed),
+             (int32_t)DEN_AAC_OK);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -778,6 +881,8 @@ int main(int argc, char **argv)
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },
         { "adts clean EOF returns DONE after finish", test_adts_clean_eof },
+        { "malformed DRC/section/escape stays bounded",
+          test_malformed_bitstream_bounds },
     };
 
     if (argc > 1)

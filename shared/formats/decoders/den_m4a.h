@@ -128,7 +128,6 @@ typedef struct
     uint32_t packet_index;   /* the next packet to hand out */
     uint32_t packet_bytes;   /* size of the packet in packet[] */
     uint32_t fixed_size;     /* stsz's constant packet size, or 0 */
-    uint32_t cookie_len;     /* 28 for ALAC, else 0 */
     uint32_t config_len;     /* AudioSpecificConfig length, else 0 */
 
     /* --- feed state; read for diagnostics, never written by a caller --- */
@@ -141,7 +140,6 @@ typedef struct
     uint32_t table_index;    /* entries already parsed */
     uint64_t table_sum;      /* stts's running sample total */
     uint64_t atom_end[DEN_M4A_MAX_DEPTH]; /* absolute end of each container */
-    uint32_t atom_type;      /* the atom whose body is being dispatched */
     uint32_t chunk_index;    /* current chunk in stco */
     uint32_t chunk_count;
     uint32_t samples_in_chunk;

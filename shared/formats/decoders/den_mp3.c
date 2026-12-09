@@ -15397,32 +15397,12 @@ int den_mad_layer_III(struct den_mad_stream *stream, struct den_mad_frame *frame
   den_mad_error error;
   int result = 0;
 
-#if 0 /* rockbox: do not allocate */
-  /* allocate Layer III dynamic structures */
-  /* rockbox: not used. Both pointers are linked to an array in
-   * ../mpa.c before calling this. */
-  if (stream->main_data == 0) {
-    stream->main_data = malloc(DENMAD_BUFFER_MDLEN);
-    if (stream->main_data == 0) {
-      stream->error = DENMAD_ERROR_NOMEM;
-      return -1;
-    }
-  }
-
-  if (frame->overlap == 0) {
-    frame->overlap = calloc(2 * 32 * 18, sizeof(den_mad_fixed_t));
-    if (frame->overlap == 0) {
-      stream->error = DENMAD_ERROR_NOMEM;
-      return -1;
-    }
-  }
-#else
-  /* rockbox: This should not happen. Return with error. */
+  /* rockbox: do not allocate. Both pointers are linked to an array before
+   * calling this. */
   if ((stream->main_data == 0) || (frame->overlap == 0)) {
       stream->error = DENMAD_ERROR_NOMEM;
       return -1;
   }
-#endif /* rockbox */
 
   nch = DENMAD_NCHANNELS(header);
   si_len = (header->flags & DENMAD_FLAG_LSF_EXT) ?
@@ -16858,146 +16838,6 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
   }
 }
 
-#if 0 /* rockbox: unused */
-/*
- * NAME:        synth->half()
- * DESCRIPTION: perform half frequency PCM synthesis
- */
-static
-void synth_half(struct den_mad_synth *synth, struct den_mad_frame const *frame,
-                unsigned int nch, unsigned int ns)
-{
-  unsigned int phase, ch, s, sb, pe, po;
-  den_mad_fixed_t *pcm1, *pcm2, (*filter)[2][2][16][8];
-  den_mad_fixed_t  (*sbsample)[36][32];
-  register den_mad_fixed_t (*fe)[8], (*fx)[8], (*fo)[8];
-  register den_mad_fixed_t const (*Dptr)[32], *ptr;
-  register den_mad_fixed64hi_t hi;
-  register den_mad_fixed64lo_t lo;
-
-  for (ch = 0; ch < nch; ++ch) {
-    sbsample = &(*frame->sbsample_prev)[ch];
-    filter   = &synth->filter[ch];
-    phase    = synth->phase;
-    pcm1     = synth->pcm.samples[ch];
-
-    for (s = 0; s < ns; ++s) {
-      dct32((*sbsample)[s], phase >> 1,
-            (*filter)[0][phase & 1], (*filter)[1][phase & 1]);
-
-      pe = phase & ~1;
-      po = ((phase - 1) & 0xf) | 1;
-
-      /* calculate 16 samples */
-
-      fe = &(*filter)[0][ phase & 1][0];
-      fx = &(*filter)[0][~phase & 1][0];
-      fo = &(*filter)[1][~phase & 1][0];
-
-      Dptr = &D[0];
-
-      ptr = *Dptr + po;
-      ML0(hi, lo, (*fx)[0], ptr[ 0]);
-      MLA(hi, lo, (*fx)[1], ptr[14]);
-      MLA(hi, lo, (*fx)[2], ptr[12]);
-      MLA(hi, lo, (*fx)[3], ptr[10]);
-      MLA(hi, lo, (*fx)[4], ptr[ 8]);
-      MLA(hi, lo, (*fx)[5], ptr[ 6]);
-      MLA(hi, lo, (*fx)[6], ptr[ 4]);
-      MLA(hi, lo, (*fx)[7], ptr[ 2]);
-      MLN(hi, lo);
-
-      ptr = *Dptr + pe;
-      MLA(hi, lo, (*fe)[0], ptr[ 0]);
-      MLA(hi, lo, (*fe)[1], ptr[14]);
-      MLA(hi, lo, (*fe)[2], ptr[12]);
-      MLA(hi, lo, (*fe)[3], ptr[10]);
-      MLA(hi, lo, (*fe)[4], ptr[ 8]);
-      MLA(hi, lo, (*fe)[5], ptr[ 6]);
-      MLA(hi, lo, (*fe)[6], ptr[ 4]);
-      MLA(hi, lo, (*fe)[7], ptr[ 2]);
-
-      *pcm1++ = SHIFT(MLZ(hi, lo));
-
-      pcm2 = pcm1 + 14;
-
-      for (sb = 1; sb < 16; ++sb) {
-        ++fe;
-        ++Dptr;
-
-        /* D[32 - sb][i] == -D[sb][31 - i] */
-
-        if (!(sb & 1)) {
-          ptr = *Dptr + po;
-          ML0(hi, lo, (*fo)[0], ptr[ 0]);
-          MLA(hi, lo, (*fo)[1], ptr[14]);
-          MLA(hi, lo, (*fo)[2], ptr[12]);
-          MLA(hi, lo, (*fo)[3], ptr[10]);
-          MLA(hi, lo, (*fo)[4], ptr[ 8]);
-          MLA(hi, lo, (*fo)[5], ptr[ 6]);
-          MLA(hi, lo, (*fo)[6], ptr[ 4]);
-          MLA(hi, lo, (*fo)[7], ptr[ 2]);
-          MLN(hi, lo);
-
-          ptr = *Dptr + pe;
-          MLA(hi, lo, (*fe)[7], ptr[ 2]);
-          MLA(hi, lo, (*fe)[6], ptr[ 4]);
-          MLA(hi, lo, (*fe)[5], ptr[ 6]);
-          MLA(hi, lo, (*fe)[4], ptr[ 8]);
-          MLA(hi, lo, (*fe)[3], ptr[10]);
-          MLA(hi, lo, (*fe)[2], ptr[12]);
-          MLA(hi, lo, (*fe)[1], ptr[14]);
-          MLA(hi, lo, (*fe)[0], ptr[ 0]);
-
-          *pcm1++ = SHIFT(MLZ(hi, lo));
-
-          ptr = *Dptr - po;
-          ML0(hi, lo, (*fo)[7], ptr[31 -  2]);
-          MLA(hi, lo, (*fo)[6], ptr[31 -  4]);
-          MLA(hi, lo, (*fo)[5], ptr[31 -  6]);
-          MLA(hi, lo, (*fo)[4], ptr[31 -  8]);
-          MLA(hi, lo, (*fo)[3], ptr[31 - 10]);
-          MLA(hi, lo, (*fo)[2], ptr[31 - 12]);
-          MLA(hi, lo, (*fo)[1], ptr[31 - 14]);
-          MLA(hi, lo, (*fo)[0], ptr[31 - 16]);
-
-          ptr = *Dptr - pe;
-          MLA(hi, lo, (*fe)[0], ptr[31 - 16]);
-          MLA(hi, lo, (*fe)[1], ptr[31 - 14]);
-          MLA(hi, lo, (*fe)[2], ptr[31 - 12]);
-          MLA(hi, lo, (*fe)[3], ptr[31 - 10]);
-          MLA(hi, lo, (*fe)[4], ptr[31 -  8]);
-          MLA(hi, lo, (*fe)[5], ptr[31 -  6]);
-          MLA(hi, lo, (*fe)[6], ptr[31 -  4]);
-          MLA(hi, lo, (*fe)[7], ptr[31 -  2]);
-
-          *pcm2-- = SHIFT(MLZ(hi, lo));
-        }
-
-        ++fo;
-      }
-
-      ++Dptr;
-
-      ptr = *Dptr + po;
-      ML0(hi, lo, (*fo)[0], ptr[ 0]);
-      MLA(hi, lo, (*fo)[1], ptr[14]);
-      MLA(hi, lo, (*fo)[2], ptr[12]);
-      MLA(hi, lo, (*fo)[3], ptr[10]);
-      MLA(hi, lo, (*fo)[4], ptr[ 8]);
-      MLA(hi, lo, (*fo)[5], ptr[ 6]);
-      MLA(hi, lo, (*fo)[6], ptr[ 4]);
-      MLA(hi, lo, (*fo)[7], ptr[ 2]);
-
-      *pcm1 = SHIFT(-MLZ(hi, lo));
-      pcm1 += 8;
-
-      phase = (phase + 1) % 16;
-    }
-  }
-}
-#endif /* unused */
-
 /*
  * NAME:        synth->frame()
  * DESCRIPTION: perform PCM synthesis of frame subband samples
@@ -17005,10 +16845,6 @@ void synth_half(struct den_mad_synth *synth, struct den_mad_frame const *frame,
 void den_mad_synth_frame(struct den_mad_synth *synth, struct den_mad_frame const *frame)
 {
   unsigned int nch, ns;
-#if 0 /* rockbox: unused */
-  void (*synth_frame)(struct den_mad_synth *, struct den_mad_frame const *,
-                      unsigned int, unsigned int);
-#endif
 
   nch = DENMAD_NCHANNELS(&frame->header);
   ns  = DENMAD_NSBSAMPLES(&frame->header);
@@ -17017,20 +16853,7 @@ void den_mad_synth_frame(struct den_mad_synth *synth, struct den_mad_frame const
   synth->pcm.channels   = (unsigned short)nch;
   synth->pcm.length     = (unsigned short)(32u * ns);
 
-#if 0 /* rockbox: unused */
-  synth_frame = synth_full;
-
-  if (frame->options & DENMAD_OPTION_HALFSAMPLERATE) {
-    synth->pcm.samplerate /= 2;
-    synth->pcm.length     /= 2;
-
-    synth_frame = synth_half;
-  }
-  
-  synth_frame(synth, frame, nch, ns);
-#else
   synth_full(synth, frame, nch, ns);
-#endif
 
   synth->phase = (synth->phase + ns) % 16;
 }
@@ -17247,8 +17070,12 @@ static void den_mp3_parse_xing(den_mp3 *m, const uint8_t *p,
 
         if (total > skip)
         {
+            uint64_t valid = total - skip;
+
             m->total_declared = 1u;
-            m->total_samples = (uint32_t)(total - skip);
+            m->total_samples = (valid > 0xFFFFFFFFull)
+                                   ? 0xFFFFFFFFu
+                                   : (uint32_t)valid;
         }
         else
         {
@@ -17267,7 +17094,7 @@ static void den_mp3_parse_xing(den_mp3 *m, const uint8_t *p,
  * decoder produces). */
 static int16_t den_mp3_round_sample(den_mad_fixed_t sample)
 {
-    int32_t value = (int32_t)((sample + 4096) >> 13);
+    int32_t value = (int32_t)(((int64_t)sample + 4096) >> 13);
 
     if (value > 32767)
     {
@@ -17614,7 +17441,17 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
 
     if (h.sample_rate != m->sample_rate || h.channels != m->channels)
     {
-        return DEN_MP3_BAD_HEADER; /* a stream cannot change mid-track */
+        if (m->resyncing == 0u)
+        {
+            return DEN_MP3_BAD_HEADER; /* a stream cannot change mid-track */
+        }
+        *consumed = 1u;
+        if (m->finished != 0u && len == 1u)
+        {
+            den_mp3_eof(m);
+            return DEN_MP3_DONE;
+        }
+        return DEN_MP3_OK;
     }
 
     if (h.frame_bytes > len)
