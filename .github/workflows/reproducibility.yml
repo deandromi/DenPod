@@ -36,14 +36,14 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Same key, same path and same arch guard as ci.yml: one toolchain install
       # serves both workflows, and an arm64 install is never restored onto an
       # Intel runner.
       - name: Cache the pinned toolchain
         id: toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.rockbox-toolchain
           key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1

@@ -59,7 +59,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # The cache is the whole reason building a compiler here is affordable:
       # the arm-elf-eabi 9.5.0 install is produced once per runner image and
@@ -68,7 +68,7 @@ jobs:
       # Intel runner.
       - name: Cache the pinned toolchain
         id: toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.rockbox-toolchain
           key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
@@ -249,7 +249,7 @@ jobs:
       # debugged from; a green run has nothing worth keeping.
       - name: Upload fuzz artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: |
@@ -266,12 +266,12 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Keyed on the resolved graph and the manifest, so a changed dependency
       # or target is a miss and an unchanged one is a hit.
       - name: Cache the SwiftPM build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: companion/.build
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}

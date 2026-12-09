@@ -86,10 +86,10 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache SwiftPM build products
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: companion/.build
           key: "swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}"
@@ -116,7 +116,7 @@ jobs:
           cp build/companion/DenPod.dmg "$RUNNER_TEMP/release-companion/ShedPod-macOS.dmg"
 
       - name: Upload companion assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: companion-assets
           path: ${{ runner.temp }}/release-companion
@@ -132,11 +132,11 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache the pinned toolchain
         id: toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.rockbox-toolchain
           key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
@@ -322,7 +322,7 @@ jobs:
             --out "$RUNNER_TEMP/release-device/denpod-update-manifest"
 
       - name: Upload device assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: device-assets
           path: ${{ runner.temp }}/release-device
@@ -342,7 +342,7 @@ jobs:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -437,7 +437,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
