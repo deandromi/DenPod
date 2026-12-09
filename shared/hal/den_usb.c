@@ -285,14 +285,13 @@ static void usb_arm_ep0_setup(den_usb *usb)
               | USB_EPCTL_EPTYP(USB_EPTYP_CONTROL)
               | DEN_USB_EP0_MAX_PACKET);
     usb->ep0_state = DEN_USB_EP0_SETUP;
-    usb->ep0_stalled = 0u;
 }
 
 /* The status stage direction is the data stage's opposite, and a request with
- * no data stage is an OUT request, so its status is IN. */
+ * no data stage (including IN with wLength == 0) has an IN status stage. */
 static void usb_ep0_status(den_usb *usb)
 {
-    if ((usb->setup.bmRequestType & 0x80u) != 0u)
+    if ((usb->setup.wLength != 0u) && ((usb->setup.bmRequestType & 0x80u) != 0u))
     {
         den_hw_clean_dcache(&usb->ep0_data[0], (uint32_t)sizeof usb->ep0_data);
         usb_write(DEN_OTG_DOEPDMA(0u),
@@ -365,7 +364,6 @@ static void usb_reset_endpoints(den_usb *usb)
               USB_EPCTL_USBAEP | USB_EPCTL_EPTYP(USB_EPTYP_CONTROL)
               | DEN_USB_EP0_MAX_PACKET);
     usb->ep0_state = DEN_USB_EP0_IDLE;
-    usb->ep0_stalled = 0u;
     usb->ep0_length = 0u;
 }
 
@@ -420,7 +418,6 @@ static void usb_handle_setup(den_usb *usb)
     usb_write(DEN_OTG_DIEPCTL(0u), ctl & ~USB_EPCTL_STALL);
     ctl = usb_read(DEN_OTG_DOEPCTL(0u));
     usb_write(DEN_OTG_DOEPCTL(0u), ctl & ~USB_EPCTL_STALL);
-    usb->ep0_stalled = 0u;
 
     if ((usb->setup.bmRequestType & 0x7Fu) == 0u)
     {
@@ -465,8 +462,12 @@ static void usb_handle_setup(den_usb *usb)
 
         if (length > DEN_USB_EP0_MAX_PACKET)
         {
-            length = DEN_USB_EP0_MAX_PACKET;
+            (void)den_usb_ep0_stall(usb);
+            return;
         }
+        /* Clean the buffer before DMA fills it so dirty cache lines cannot
+         * overwrite the host's data stage. */
+        usb_clean(usb, &usb->ep0_data[0], (uint32_t)sizeof usb->ep0_data);
         usb->ep0_length = length;
         usb_write(DEN_OTG_DOEPDMA(0u),
                   (uint32_t)(uintptr_t)&usb->ep0_data[0]);
@@ -491,11 +492,6 @@ static void usb_handle_ep0_in_complete(den_usb *usb)
     if (usb->ep0_state == DEN_USB_EP0_DATA_IN)
     {
         usb_ep0_status(usb);
-        return;
-    }
-    if (usb->ep0_state == DEN_USB_EP0_STATUS_IN)
-    {
-        usb_arm_ep0_setup(usb);
         return;
     }
     usb_arm_ep0_setup(usb);
@@ -792,7 +788,6 @@ den_err den_usb_stop(den_usb *usb)
     usb->configured = 0u;
     usb->configuration = 0u;
     usb->ep0_state = DEN_USB_EP0_IDLE;
-    usb->ep0_stalled = 0u;
     return DEN_OK;
 }
 
@@ -837,6 +832,7 @@ den_err den_usb_ep0_send(den_usb *usb, const void *data, uint32_t len)
         return DEN_ERR_STATE;
     }
     if ((len > DEN_USB_EP0_MAX_PACKET)
+        || (len > (uint32_t)usb->setup.wLength)
         || ((len != 0u) && (data == NULL))
         || ((data != NULL) && (((uintptr_t)data & 3u) != 0u)))
     {
@@ -875,7 +871,6 @@ den_err den_usb_ep0_stall(den_usb *usb)
     usb_write(DEN_OTG_DOEPCTL(0u),
               usb_read(DEN_OTG_DOEPCTL(0u)) | USB_EPCTL_STALL);
     usb->ep0_state = DEN_USB_EP0_STALLED;
-    usb->ep0_stalled = 1u;
     return DEN_OK;
 }
 
@@ -969,13 +964,16 @@ den_err den_usb_ep_enable_bulk(den_usb *usb, uint8_t ep, uint8_t dir)
     return DEN_OK;
 }
 
-den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
-                        uint32_t len)
+static den_err usb_bulk_arm(den_usb *usb, uint8_t ep, uint8_t dir,
+                            const void *data, uint32_t len)
 {
     den_usb_ep *state;
     uint32_t packets;
     uint32_t mps;
     uint32_t shift;
+    uint32_t reg_dma;
+    uint32_t reg_tsiz;
+    uint32_t reg_ctl;
 
     if (usb == NULL)
     {
@@ -992,7 +990,7 @@ den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
         return DEN_ERR_ARGUMENT;
     }
 
-    state = &usb->bulk[ep][DEN_USB_DIR_IN];
+    state = &usb->bulk[ep][dir];
     if (state->enabled == 0u)
     {
         return DEN_ERR_STATE;
@@ -1009,70 +1007,41 @@ den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
     shift = (mps == DEN_USB_BULK_MAX_PACKET_HS) ? 9u : 6u;
     packets = (len + (mps - 1u)) >> shift;
 
+    /* Clean lines for both TX (host reads RAM) and RX (dirty lines evicted
+     * after DMA would overwrite what the host sent). */
     usb_clean(usb, data, len);
     state->length = len;
     state->address = (uintptr_t)data;
     state->busy = 1u;
 
-    usb_write(DEN_OTG_DIEPDMA(ep), (uint32_t)state->address);
-    usb_write(DEN_OTG_DIEPTSIZ(ep),
-              USB_TSIZ_PKTCNT(packets) | len);
-    usb_write(DEN_OTG_DIEPCTL(ep),
-              usb_read(DEN_OTG_DIEPCTL(ep)) | USB_EPCTL_EPENA
-              | USB_EPCTL_CNAK);
+    if (dir == DEN_USB_DIR_IN)
+    {
+        reg_dma = DEN_OTG_DIEPDMA(ep);
+        reg_tsiz = DEN_OTG_DIEPTSIZ(ep);
+        reg_ctl = DEN_OTG_DIEPCTL(ep);
+    }
+    else
+    {
+        reg_dma = DEN_OTG_DOEPDMA(ep);
+        reg_tsiz = DEN_OTG_DOEPTSIZ(ep);
+        reg_ctl = DEN_OTG_DOEPCTL(ep);
+    }
+
+    usb_write(reg_dma, (uint32_t)state->address);
+    usb_write(reg_tsiz, USB_TSIZ_PKTCNT(packets) | len);
+    usb_write(reg_ctl, usb_read(reg_ctl) | USB_EPCTL_EPENA | USB_EPCTL_CNAK);
     return DEN_OK;
+}
+
+den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
+                        uint32_t len)
+{
+    return usb_bulk_arm(usb, ep, DEN_USB_DIR_IN, data, len);
 }
 
 den_err den_usb_bulk_rx(den_usb *usb, uint8_t ep, void *data, uint32_t len)
 {
-    den_usb_ep *state;
-    uint32_t packets;
-    uint32_t mps;
-    uint32_t shift;
-
-    if (usb == NULL)
-    {
-        return DEN_ERR_ARGUMENT;
-    }
-    if (usb->initialised == 0u)
-    {
-        return DEN_ERR_STATE;
-    }
-    if ((ep == 0u) || (ep > DEN_USB_BULK_EPS) || (data == NULL)
-        || (len == 0u) || (len > DEN_USB_BULK_MAX_XFER)
-        || (((uintptr_t)data & 3u) != 0u))
-    {
-        return DEN_ERR_ARGUMENT;
-    }
-
-    state = &usb->bulk[ep][DEN_USB_DIR_OUT];
-    if (state->enabled == 0u)
-    {
-        return DEN_ERR_STATE;
-    }
-    if (state->busy != 0u)
-    {
-        return DEN_ERR_BUSY;
-    }
-
-    mps = den_usb_bulk_max_packet(usb);
-    shift = (mps == DEN_USB_BULK_MAX_PACKET_HS) ? 9u : 6u;
-    packets = (len + (mps - 1u)) >> shift;
-
-    /* Clean the lines before the core writes them: a dirty line evicted after
-     * the DMA would overwrite what the host sent. */
-    usb_clean(usb, data, len);
-    state->length = len;
-    state->address = (uintptr_t)data;
-    state->busy = 1u;
-
-    usb_write(DEN_OTG_DOEPDMA(ep), (uint32_t)state->address);
-    usb_write(DEN_OTG_DOEPTSIZ(ep),
-              USB_TSIZ_PKTCNT(packets) | len);
-    usb_write(DEN_OTG_DOEPCTL(ep),
-              usb_read(DEN_OTG_DOEPCTL(ep)) | USB_EPCTL_EPENA
-              | USB_EPCTL_CNAK);
-    return DEN_OK;
+    return usb_bulk_arm(usb, ep, DEN_USB_DIR_OUT, data, len);
 }
 
 den_err den_usb_bulk_stall(den_usb *usb, uint8_t ep, uint8_t dir,

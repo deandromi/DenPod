@@ -34,7 +34,6 @@ typedef struct
     uint16_t  rows;   /* how many rows the band has */
     uint16_t  ink;
     uint16_t  paper;
-    int32_t   delta;  /* the delta drawn last */
     uint16_t  extent; /* the bar's length in pixels, always >= 0 */
     uint32_t  columns; /* columns painted since init: the counter of §14.10 */
     uint32_t  updates;

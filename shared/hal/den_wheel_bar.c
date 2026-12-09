@@ -66,7 +66,6 @@ den_err den_wheel_bar_init(den_wheel_bar *bar, uint16_t *canvas,
     bar->stride = stride;
     bar->ink = ink;
     bar->paper = paper;
-    bar->delta = 0;
     bar->extent = 0u;
     bar->columns = 0u;
     bar->updates = 0u;
@@ -142,7 +141,6 @@ den_err den_wheel_bar_update(den_wheel_bar *bar, int32_t delta)
     {
         bar->side = 0;
         bar->extent = 0u;
-        bar->delta = delta;
         return DEN_OK;
     }
 
@@ -178,7 +176,6 @@ den_err den_wheel_bar_update(den_wheel_bar *bar, int32_t delta)
 
     bar->extent = extent;
     bar->side = side;
-    bar->delta = delta;
     return DEN_OK;
 }
 

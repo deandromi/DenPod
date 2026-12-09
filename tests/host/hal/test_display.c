@@ -729,7 +729,7 @@ static int case_board_power_off(void)
      * rail off, EXTON1|EXTON2 armed as the wake source, then GOSTDBY. */
     CHECK_EQ(fp_i2c_get()->register_writes - writes_before, 3u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0x00u);
-    CHECK_EQ(fp_i2c_register(0x0Du), 0x03u);
+    CHECK_EQ(fp_i2c_register(0x0Du), 0x06u);
     CHECK_EQ(fp_i2c_register(0x0Cu), 0x01u);
     return 0;
 }

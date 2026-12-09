@@ -289,7 +289,7 @@ static void case_guards_and_bus_errors(void)
     DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, NULL), DEN_ERR_ARGUMENT);
 
     memset(&cold, 0, sizeof cold);
-    DEN_CHECK_EQ(den_board_6g_battery(&cold, &status), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_board_6g_battery(&cold, &status), DEN_ERR_STATE);
 
     /* And a NAK is the bus's refusal, not a zero measurement. */
     fp_i2c_set_nack(1u);

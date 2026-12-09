@@ -42,7 +42,8 @@ void den_selftest_set(den_selftest_report *report, den_selftest_step step,
     report->step[(uint32_t)step] = result;
 }
 
-uint32_t den_selftest_failed(const den_selftest_report *report)
+static uint32_t selftest_count(const den_selftest_report *report,
+                               uint8_t wanted)
 {
     uint32_t i;
     uint32_t count = 0u;
@@ -53,7 +54,7 @@ uint32_t den_selftest_failed(const den_selftest_report *report)
     }
     for (i = 0u; i < DEN_SELFTEST_STEPS; i++)
     {
-        if (report->step[i] == DEN_STEP_FAIL)
+        if (report->step[i] == wanted)
         {
             count++;
         }
@@ -61,23 +62,14 @@ uint32_t den_selftest_failed(const den_selftest_report *report)
     return count;
 }
 
+uint32_t den_selftest_failed(const den_selftest_report *report)
+{
+    return selftest_count(report, DEN_STEP_FAIL);
+}
+
 uint32_t den_selftest_passed(const den_selftest_report *report)
 {
-    uint32_t i;
-    uint32_t count = 0u;
-
-    if (report == NULL)
-    {
-        return 0u;
-    }
-    for (i = 0u; i < DEN_SELFTEST_STEPS; i++)
-    {
-        if (report->step[i] == DEN_STEP_PASS)
-        {
-            count++;
-        }
-    }
-    return count;
+    return selftest_count(report, DEN_STEP_PASS);
 }
 
 void den_pattern_checker(den_fb *fb, den_rgb565 a, den_rgb565 b, uint16_t cell)

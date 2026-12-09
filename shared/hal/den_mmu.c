@@ -20,7 +20,6 @@
 #define DEN_SECTION_BUFFERED_BIT 0x00000008u
 
 #define DEN_MIB_SHIFT 20u
-#define DEN_SECTION_BYTES 0x00100000u
 
 /* The three boundaries of §12.4's map, as section numbers. */
 #define DEN_SECTIONS_CACHED (DEN_BOARD_IO_BASE >> DEN_MIB_SHIFT) /* 0x380 */

@@ -27,7 +27,6 @@
  *   output = !DISABLE * SEL frequency / (DIV1 + 1) / (DIV2 + 1)
  * Source: `s5l87xx.h` CG16_x definitions and the comment above them. */
 #define DEN_CG16_RTIME (DEN_REG16(0x3c500012u))
-#define DEN_CG16_DISABLE_BIT 0x8000u
 #define DEN_CG16_SEL_OSC 0x0u
 #define DEN_CG16_DIV_ONE 0x0u
 

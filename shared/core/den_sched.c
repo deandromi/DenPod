@@ -37,7 +37,8 @@ den_err den_sched_init(den_sched *sched, den_watchdog *watchdog,
 
 den_err den_sched_add(den_sched *sched, den_sched_participant *part)
 {
-    if ((sched == 0) || (part == 0) || (part->step == 0) || (part->name == 0))
+    if ((sched == 0) || (part == 0) || (part->step == 0) || (part->name == 0)
+        || (part->slice_us > 0x7FFFFFFFu))
     {
         return DEN_ERR_ARGUMENT;
     }

@@ -40,10 +40,17 @@ void den_hw_wait_us(uint32_t us)
 {
     /* The S5L8702 runs at 108 MHz after ROM boot and 216 MHz under PLL2.
      * At 216 MHz a three-cycle busy loop takes ~72 iterations per microsecond,
-     * ensuring every delay is at least `us` microseconds. */
-    volatile uint32_t n = us * 72u;
-    while (n != 0u)
+     * ensuring every delay is at least `us` microseconds. Chunk at 59,000,000 us
+     * so `chunk * 72u` stays below UINT32_MAX. */
+    while (us != 0u)
     {
-        n--;
+        uint32_t chunk = (us > 59000000u) ? 59000000u : us;
+        volatile uint32_t n = chunk * 72u;
+
+        while (n != 0u)
+        {
+            n--;
+        }
+        us -= chunk;
     }
 }

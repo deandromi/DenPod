@@ -41,12 +41,14 @@
 #define DEN_CLOCK_GATE_USBOTG 2u
 #define DEN_CLOCK_GATE_SMX    3u
 #define DEN_CLOCK_GATE_SM1    4u
+#define DEN_CLOCK_GATE_ATA    5u
 #define DEN_CLOCK_GATE_DMAC0  25u
 #define DEN_CLOCK_GATE_CWHEEL 33u
 #define DEN_CLOCK_GATE_USBPHY 35u
 #define DEN_CLOCK_GATE_I2C0   36u
 #define DEN_CLOCK_GATE_TIMER  37u
 #define DEN_CLOCK_GATE_I2C1   38u
+#define DEN_CLOCK_GATE_I2S0   39u
 #define DEN_CLOCK_GATE_GPIO   44u
 
 /* Clear (enable) or set (disable) one gate. DEN_ERR_ARGUMENT for a gate number

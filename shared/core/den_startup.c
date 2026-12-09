@@ -52,12 +52,15 @@ den_err den_startup_add(den_startup *startup, den_startup_step *step)
     {
         return DEN_ERR_ARGUMENT;
     }
-    if (step->timeout_us == 0u)
+    if ((step->timeout_us == 0u) || (step->timeout_us > 0x7FFFFFFFu))
     {
         /* §10.9 gives every step that waits on hardware a limit. A zero limit
-         * is a step that declares no bound, which the engine cannot tell from
-         * "finished"; den_sched refuses the same silence in a slice. */
+         * states no bound, and >= 2^31 us breaks wrap-around comparison. */
         return DEN_ERR_ARGUMENT;
+    }
+    if (startup->polls != 0u)
+    {
+        return DEN_ERR_STATE;
     }
     if (step->group >= DEN_STARTUP_MAX_GROUPS)
     {
@@ -132,6 +135,7 @@ den_err den_startup_poll(den_startup *startup, den_time_t now)
     {
         den_startup_step *step = startup->steps[i];
         den_time_t deadline;
+        den_time_t clock_before;
         den_err status;
 
         if (step->group != startup->group)
@@ -160,7 +164,9 @@ den_err den_startup_poll(den_startup *startup, den_time_t now)
             continue;
         }
 
+        clock_before = den_time_now();
         status = step->step(step, deadline);
+        now = den_time_add_us(now, den_time_now() - clock_before);
         if (status == DEN_OK)
         {
             /* The header promises the limit is checked on the way out as well
@@ -168,7 +174,7 @@ den_err den_startup_poll(den_startup *startup, den_time_t now)
              * success has still overrun, and recording it done would turn the
              * limit into a suggestion. */
             if ((step->timeout_us != 0u)
-                && (den_time_reached(den_time_now(), deadline) != 0))
+                && (den_time_reached(now, deadline) != 0))
             {
                 fail(startup, i);
             }

@@ -947,6 +947,50 @@ static int case_board_reports_vbus(void)
     return 0;
 }
 
+static int case_ep0_out_cleans_cache_and_in_zlp_status(void)
+{
+    static const uint8_t ep0_out_8[8] =
+    {
+        0x21u, 0x09u, 0x00u, 0x02u, 0x00u, 0x00u, 0x08u, 0x00u
+    };
+    static const uint8_t ep0_out_too_long[8] =
+    {
+        0x21u, 0x09u, 0x00u, 0x02u, 0x00u, 0x00u, 0x41u, 0x00u
+    };
+    static const uint8_t ep0_in_zlp[8] =
+    {
+        0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+
+    fresh();
+    CHECK_EQ(init_ok(), 0);
+
+    /* EP0 OUT data stage MUST clean ep0_data before arming DOEPDMA even if no
+     * status stage has run yet. */
+    s_cache_cleans = 0u;
+    s_cache_bytes = 0u;
+    model_setup(ep0_out_8);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_DATA_OUT);
+    CHECK_EQ(s_cache_cleans, 1u);
+    CHECK_EQ(s_cache_bytes, (uint32_t)sizeof g_usb.ep0_data);
+
+    /* IN with wLength == 0 has NO data stage, so ack must arm STATUS_IN. */
+    g_cap.reply_mode = REPLY_ACK;
+    model_setup(ep0_in_zlp);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_STATUS_IN);
+
+    /* EP0 OUT with wLength > 64 must stall instead of silently truncating. */
+    g_cap.reply_mode = REPLY_NONE;
+    model_setup(ep0_out_too_long);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_STALLED);
+    CHECK_EQ(reg(R_DIEPCTL(0)) & B_EPCTL_STALL, B_EPCTL_STALL);
+    CHECK_EQ(reg(R_DOEPCTL(0)) & B_EPCTL_STALL, B_EPCTL_STALL);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] =
@@ -964,7 +1008,9 @@ int main(void)
         { "stop powers down", case_stop_powers_down },
         { "re-init after stop attaches", case_reinit_after_stop_attaches },
         { "guards", case_guards },
-        { "board reports vbus", case_board_reports_vbus }
+        { "board reports vbus", case_board_reports_vbus },
+        { "ep0 out cleans cache and in zlp status",
+          case_ep0_out_cleans_cache_and_in_zlp_status }
     };
 
     return den_test_run("usb", cases,

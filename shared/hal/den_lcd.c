@@ -107,29 +107,16 @@ static uint32_t bus_address(const void *p)
 
 /* --- register-level helpers ------------------------------------------------ */
 
-static den_err lcd_wait_ready(den_lcd *lcd)
+static den_err lcd_wait(den_lcd *lcd, uint32_t mask, uint32_t want_set)
 {
     uint32_t i;
 
     for (i = 0u; i < DEN_LCD_POLL_LIMIT; i++)
     {
-        lcd->stat.busy_polls++;
-        if ((den_hw_read32(DEN_LCD_STATUS) & DEN_LCD_STATUS_CONFIG_READY) != 0u)
-        {
-            return DEN_OK;
-        }
-    }
-    return DEN_ERR_TIMEOUT;
-}
+        uint32_t hit = den_hw_read32(DEN_LCD_STATUS) & mask;
 
-static den_err lcd_wait_idle(den_lcd *lcd)
-{
-    uint32_t i;
-
-    for (i = 0u; i < DEN_LCD_POLL_LIMIT; i++)
-    {
         lcd->stat.busy_polls++;
-        if ((den_hw_read32(DEN_LCD_STATUS) & DEN_LCD_STATUS_BUSY) == 0u)
+        if ((want_set != 0u) ? (hit != 0u) : (hit == 0u))
         {
             return DEN_OK;
         }
@@ -139,7 +126,7 @@ static den_err lcd_wait_idle(den_lcd *lcd)
 
 static den_err lcd_set_mode(den_lcd *lcd, uint32_t mode)
 {
-    den_err err = lcd_wait_ready(lcd);
+    den_err err = lcd_wait(lcd, DEN_LCD_STATUS_CONFIG_READY, 1u);
 
     if (err != DEN_OK)
     {
@@ -153,30 +140,27 @@ static den_err lcd_set_mode(den_lcd *lcd, uint32_t mode)
     return DEN_OK;
 }
 
-static den_err lcd_write_command(den_lcd *lcd, uint16_t value)
+static den_err lcd_write_reg(den_lcd *lcd, uint32_t reg_addr, uint16_t value)
 {
-    den_err err = lcd_wait_idle(lcd);
+    den_err err = lcd_wait(lcd, DEN_LCD_STATUS_BUSY, 0u);
 
     if (err != DEN_OK)
     {
         return err;
     }
-    den_hw_write32(DEN_LCD_WCMD, (uint32_t)value);
+    den_hw_write32(reg_addr, (uint32_t)value);
     lcd->stat.cmd_writes++;
     return DEN_OK;
 }
 
+static den_err lcd_write_command(den_lcd *lcd, uint16_t value)
+{
+    return lcd_write_reg(lcd, DEN_LCD_WCMD, value);
+}
+
 static den_err lcd_write_data(den_lcd *lcd, uint16_t value)
 {
-    den_err err = lcd_wait_idle(lcd);
-
-    if (err != DEN_OK)
-    {
-        return err;
-    }
-    den_hw_write32(DEN_LCD_WDATA, (uint32_t)value);
-    lcd->stat.cmd_writes++;
-    return DEN_OK;
+    return lcd_write_reg(lcd, DEN_LCD_WDATA, value);
 }
 
 static uint32_t lcd_command_mode(const den_lcd *lcd)
@@ -441,9 +425,13 @@ den_err den_lcd_display_off(den_lcd *lcd)
 {
     den_err err;
 
-    if ((lcd->panel == NULL) || (lcd->display_on == 0u))
+    if ((lcd->panel == NULL) || (lcd->powered == 0u) || (lcd->display_on == 0u))
     {
         return DEN_ERR_STATE;
+    }
+    if (lcd->push_pending != 0u)
+    {
+        return DEN_ERR_BUSY;
     }
 
     err = lcd_set_mode(lcd, lcd_command_mode(lcd));
@@ -468,7 +456,7 @@ den_err den_lcd_window(den_lcd *lcd, uint16_t x, uint16_t y,
     uint16_t ye;
     uint32_t i;
 
-    if (lcd->panel == NULL)
+    if ((lcd->panel == NULL) || (lcd->powered == 0u))
     {
         return DEN_ERR_STATE;
     }
@@ -562,17 +550,13 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
     uint32_t used;
     den_err err;
 
-    if (lcd->panel == NULL)
+    if ((lcd->panel == NULL) || (lcd->powered == 0u) || (lcd->initialised == 0u))
     {
         return DEN_ERR_STATE;
     }
     if ((pixels == NULL) || (n_pixels == 0u))
     {
         return DEN_ERR_ARGUMENT;
-    }
-    if (lcd->initialised == 0u)
-    {
-        return DEN_ERR_STATE;
     }
     if (lcd->push_pending != 0u)
     {

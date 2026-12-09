@@ -39,10 +39,11 @@
 #define CODEC_CLKCTL2_44100HZ 0x0Bu
 #define CODEC_CLKCTL2_48000HZ 0x09u
 
-/* The PMU's LDO3 register: 0x2E is LDO1's control and each LDO is two bytes
- * apart, so LDO3 is 0x2E + (3 << 1). Source: donor `pmu-6g.c`
- * `pmu_ldo_power_on()`, and `cscodec_power()` calls it with ldo 3. */
-#define CODEC_PMU_REG_LDO3 (0x2Eu + (3u << 1))
+/* The PMU's LDO4 register: 0x2E is LDO1's enable byte and each LDO is two
+ * bytes apart (LDO3 is 0x32 for the LCD), so LDO4 is 0x2E + (3 << 1) = 0x34.
+ * Source: donor `pmu-6g.c` `pmu_ldo_power_on()`, and `cscodec_power()` passes
+ * LDO index 3 (0-based -> LDO4). */
+#define CODEC_PMU_REG_LDO4 (0x2Eu + (3u << 1))
 
 /* Ten milliseconds: the donor sleeps HZ/100 between asserting and releasing
  * reset. */
@@ -172,6 +173,13 @@ uint8_t den_codec_volume_register(uint8_t vol_255, uint8_t limit_enabled)
     return (uint8_t)((256u - att) & 0x7Fu);
 }
 
+static den_err codec_rail_and_clock_off(den_codec *codec)
+{
+    codec_reset(1u);
+    codec_clock(0u);
+    return den_pmu_write(codec->pmu, (uint8_t)CODEC_PMU_REG_LDO4, 0u);
+}
+
 /* --- the API -------------------------------------------------------------- */
 
 den_err den_codec_init(den_codec *codec, den_pmu *pmu)
@@ -192,7 +200,7 @@ den_err den_codec_init(den_codec *codec, den_pmu *pmu)
 
     /* Supply first, then MCLK, then reset — the donor's order, and the only
      * order in which the chip is not clocked before it is powered. */
-    err = den_pmu_write(pmu, (uint8_t)CODEC_PMU_REG_LDO3, 1u);
+    err = den_pmu_write(pmu, (uint8_t)CODEC_PMU_REG_LDO4, 1u);
     if (err != DEN_OK) {
         return err;
     }
@@ -210,6 +218,7 @@ den_err den_codec_init(den_codec *codec, den_pmu *pmu)
                                            / sizeof codec_output_sequence[0]));
     }
     if (err != DEN_OK) {
+        (void)codec_rail_and_clock_off(codec);
         return err;
     }
 
@@ -223,7 +232,9 @@ den_err den_codec_init(den_codec *codec, den_pmu *pmu)
         err = den_codec_set_mute(codec, 1u);
     }
     if (err != DEN_OK) {
+        (void)codec_rail_and_clock_off(codec);
         codec->initialised = 0u;
+        codec->sample_rate_hz = 0u;
     }
     return err;
 }
@@ -329,13 +340,8 @@ den_err den_codec_power_off(den_codec *codec)
         err = codec_write(codec, DEN_CODEC_REG_PWRCTL1, CODEC_PWRCTL1_ALL_DOWN);
     }
 
-    /* The rest happens whatever the bus did: a chip that will not answer must
-     * still lose its clock and its rail, or it is a chip that stays warm. */
-    codec_reset(1u);
-    codec_clock(0u);
     {
-        den_err rail = den_pmu_write(codec->pmu, (uint8_t)CODEC_PMU_REG_LDO3,
-                                     0u);
+        den_err rail = codec_rail_and_clock_off(codec);
 
         if (err == DEN_OK) {
             err = rail;

@@ -143,13 +143,14 @@
 #define DEN_PMU_GPIO3CFG_MASK 0x07u
 
 /* Standby entry. OOCWAKE (0x0D) selects which external supplies can wake the
- * PMU: EXTON1 is bit 0 and EXTON2 bit 1 (donor power-6g.c power_off() passes
- * PCF5063X_OOCWAKE_EXTON2 | PCF5063X_OOCWAKE_EXTON1). OOCSHDWN (0x0C) bit 0 is
- * GOSTDBY: writing it puts the chip into standby, which on this board is the
- * power-off state (donor pmu-6g.c pmu_enter_standby() writes 1 there). */
+ * PMU: EXTON1 is bit 1 (0x02) and EXTON2 bit 2 (0x04) (donor power-6g.c
+ * power_off() passes PCF5063X_OOCWAKE_EXTON2 | PCF5063X_OOCWAKE_EXTON1).
+ * OOCSHDWN (0x0C) bit 0 is GOSTDBY: writing it puts the chip into standby,
+ * which on this board is the power-off state (donor pmu-6g.c
+ * pmu_enter_standby() writes 1 there). */
 #define DEN_PMU_REG_OOCWAKE 0x0Du
-#define DEN_PMU_OOCWAKE_EXTON1 0x01u
-#define DEN_PMU_OOCWAKE_EXTON2 0x02u
+#define DEN_PMU_OOCWAKE_EXTON1 0x02u
+#define DEN_PMU_OOCWAKE_EXTON2 0x04u
 #define DEN_PMU_OOCSHDWN_GOSTDBY 0x01u
 
 /* --- panel 0: 8-bit command set ------------------------------------------- */
@@ -781,9 +782,13 @@ den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out)
     uint8_t adapter_present;
     uint8_t mbc;
 
-    if ((pmu == NULL) || (out == NULL) || (pmu->initialised == 0u))
+    if ((pmu == NULL) || (out == NULL))
     {
         return DEN_ERR_ARGUMENT;
+    }
+    if (pmu->initialised == 0u)
+    {
+        return DEN_ERR_STATE;
     }
 
     /* Arm the channel: divider off, ratio off, BATSNS subtractive, four-sample

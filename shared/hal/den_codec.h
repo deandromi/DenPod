@@ -10,8 +10,8 @@
  * the 8-bit form the S5L8702 controller puts on the wire; `den_i2c_write` and
  * `den_i2c_read` take exactly that form (the PMU's own constant, 0xE6, is the
  * same 8-bit shape). The supply and the master clock are not on the bus at all:
- * LDO3 is a PMU register and the codec's MCLK is CLKCON3, and both are reached
- * here through the modules that own them.
+ * LDO4 is a PMU register (0x34, 0x2E + (3 << 1)) and the codec's MCLK is CLKCON3,
+ * and both are reached here through the modules that own them.
  *
  * Everything written below is the donor's (`ipod6g/cscodec-6g.c`,
  * `drivers/audio/cs42l55.c`, `export/cs42l55.h`), including the thirteen
@@ -73,7 +73,7 @@ typedef struct den_codec
  * the driver writes — one implementation of one ladder (§3.1.2). */
 uint8_t den_codec_volume_register(uint8_t vol_255, uint8_t limit_enabled);
 
-/* Bring the codec up from cold: LDO3 on, MCLK on, reset pulsed, the hidden
+/* Bring the codec up from cold: LDO4 on, MCLK on, reset pulsed, the hidden
  * registers unlocked and loaded, the output stage configured, and the master
  * mute left **engaged**.
  *
@@ -107,7 +107,7 @@ den_err den_codec_set_volume(den_codec *codec, uint8_t vol_255,
 den_err den_codec_set_mute(den_codec *codec, uint8_t muted);
 
 /* Shut the codec down in the donor's order: mute, mute both outputs, power the
- * codec block down, hold reset, stop MCLK, drop LDO3. Idempotent — a second
+ * codec block down, hold reset, stop MCLK, drop LDO4. Idempotent — a second
  * call is DEN_OK, because a shutdown path that reports a hardware fault on the
  * second pass is a shutdown path nobody can use. */
 den_err den_codec_power_off(den_codec *codec);

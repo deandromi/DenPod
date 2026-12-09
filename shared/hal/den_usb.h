@@ -156,8 +156,7 @@ typedef struct den_usb
     uint8_t high_speed;      /* the last ENUMDNE said high speed */
     uint8_t configured;
     uint8_t ep0_state;
-    uint8_t ep0_stalled;
-    uint8_t _reserved[2];
+    uint8_t _reserved[3];
 } den_usb;
 
 /* Power the PHY and the core, reset the core, split the FIFOs and soft-connect.
