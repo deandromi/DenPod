@@ -68,7 +68,7 @@ jobs:
       # Intel runner.
       - name: Cache the pinned toolchain
         id: toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.rockbox-toolchain
           key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
@@ -271,7 +271,7 @@ jobs:
       # Keyed on the resolved graph and the manifest, so a changed dependency
       # or target is a miss and an unchanged one is a hit.
       - name: Cache the SwiftPM build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: companion/.build
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}

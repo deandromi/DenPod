@@ -89,7 +89,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Cache SwiftPM build products
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: companion/.build
           key: "swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}"
@@ -136,7 +136,7 @@ jobs:
 
       - name: Cache the pinned toolchain
         id: toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.rockbox-toolchain
           key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
