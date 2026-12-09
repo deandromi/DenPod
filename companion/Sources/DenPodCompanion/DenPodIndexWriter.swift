@@ -165,11 +165,6 @@ public enum DenPodIndexWriter {
     public static let seekAnchorCount = 12
     public static let seekTableBytes = seekAnchorCount * 8
 
-    public static let orderArtist: UInt32 = 0
-    public static let orderAlbum: UInt32 = 1
-    public static let orderTitle: UInt32 = 2
-    public static let orderPath: UInt32 = 3
-
     public static let flagUnplayable: UInt8 = 0x01
     public static let flagUnsorted: UInt8 = 0x02
     public static let flagSeekTable: UInt8 = 0x04
@@ -239,18 +234,20 @@ public enum DenPodIndexWriter {
 
         for track in tracks {
             let artistSort = artistSortKey(track.artist)
+            let artistGroupKey = track.isUnsorted ? "\u{0}unsorted:\(artistSort)" : artistSort
             let artistID: UInt32
-            if let found = artistIDs[artistSort] {
+            if let found = artistIDs[artistGroupKey] {
                 artistID = found
             } else {
                 guard nextArtistID != UInt32.max else { throw IndexError.tooManyRecords }
                 artistID = nextArtistID
                 nextArtistID += 1
-                artistIDs[artistSort] = artistID
+                artistIDs[artistGroupKey] = artistID
             }
 
+            let albumKey = asciiLowercased(track.album)
             let identity = AlbumIdentity(artistID: artistID,
-                                         album: track.album.lowercased(),
+                                         album: albumKey,
                                          year: track.year)
             let albumID: UInt32
             if let found = albumIDs[identity] {
@@ -268,11 +265,11 @@ public enum DenPodIndexWriter {
                 albumID: albumID,
                 artistSort: Array(artistSort.utf8),
                 artistText: Array(track.artist.utf8),
-                albumSort: Array(track.album.lowercased().utf8),
+                albumSort: Array(albumKey.utf8),
                 albumText: Array(track.album.utf8),
-                titleSort: Array(track.title.lowercased().utf8),
+                titleSort: Array(asciiLowercased(track.title).utf8),
                 titleText: Array(track.title.utf8),
-                pathSort: Array(track.path.lowercased().utf8),
+                pathSort: Array(asciiLowercased(track.path).utf8),
                 pathText: Array(track.path.utf8),
                 bucket: bucket(for: track, artistSort: artistSort)))
         }
@@ -524,7 +521,8 @@ public enum DenPodIndexWriter {
         return try readTracks(from: data)
     }
 
-    public static func readTracks(from data: Data) throws -> [DenPodIndexTrack] {
+    public static func readTracks(from rawData: Data) throws -> [DenPodIndexTrack] {
+        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
         guard data.count >= headerBytes else {
             throw IndexError.notAnIndex("shorter than the 512-byte header")
         }
@@ -671,12 +669,19 @@ public enum DenPodIndexWriter {
         let year: UInt16
     }
 
-    /// §4.9: the display name, case folded, with one leading *The*, *A* or *An*
+    private static func asciiLowercased(_ s: String) -> String {
+        var bytes = Array(s.utf8)
+        for i in bytes.indices where bytes[i] >= UInt8(ascii: "A") && bytes[i] <= UInt8(ascii: "Z") {
+            bytes[i] &+= 32
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// §4.9: the display name, ASCII case folded, with one leading *The*, *A* or *An*
     /// ignored. The articles are tried longest first so "An Apple" loses "An "
     /// and not "A".
     static func artistSortKey(_ artist: String) -> String {
-        var key = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+        var key = asciiLowercased(artist.trimmingCharacters(in: .whitespacesAndNewlines))
         for article in ["the ", "an ", "a "] where key.hasPrefix(article) {
             key.removeFirst(article.count)
             break
@@ -1107,9 +1112,11 @@ public enum DenPodIndexWriter {
     /// two reserved bytes, the number, the total, two more — and a tagger that
     /// wrote the pair as text is decoded as text. `meta` is a full box, so its
     /// four version/flag bytes are skipped before its children.
-    private static func mp4Numbers(in data: Data, in range: Range<Int>) -> DenPodTagNumbers {
+    private static func mp4Numbers(in data: Data, in range: Range<Int>,
+                                   depth: Int = 0) -> DenPodTagNumbers {
         var result = DenPodTagNumbers()
-        guard range.lowerBound >= data.startIndex,
+        guard depth < 16,
+              range.lowerBound >= data.startIndex,
               range.upperBound <= data.endIndex else { return result }
         var cursor = range.lowerBound
 
@@ -1127,16 +1134,16 @@ public enum DenPodIndexWriter {
             } else if size32 == 0 {
                 size = range.upperBound - cursor   // "to the end of the file"
             }
-            guard size >= header, cursor + size <= range.upperBound else { break }
+            guard size >= header, size <= range.upperBound - cursor else { break }
             let payload = (cursor + header)..<(cursor + size)
 
             switch type {
             case "moov", "udta", "ilst":
-                result = result.merging(mp4Numbers(in: data, in: payload))
+                result = result.merging(mp4Numbers(in: data, in: payload, depth: depth + 1))
             case "meta":
                 let children = payload.count > 4
                     ? (payload.lowerBound + 4)..<payload.upperBound : payload
-                result = result.merging(mp4Numbers(in: data, in: children))
+                result = result.merging(mp4Numbers(in: data, in: children, depth: depth + 1))
             case "trkn":
                 if result.track == 0,
                    let value = mp4ItemValue(data, in: payload) {
@@ -1193,7 +1200,7 @@ public enum DenPodIndexWriter {
         // more: the number is at +2 however many of the pair were written, and a
         // body with no reserved bytes starts with it.
         let base = range.lowerBound
-        if range.count >= 8 {
+        if range.count >= 4 {
             return UInt16(be16(data, at: base + 2))
         }
         if range.count >= 2 {

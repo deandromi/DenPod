@@ -253,21 +253,22 @@ public struct SyncPlan: Sendable {
     /// removal is therefore a plan that fits, not one that discovers the shortage
     /// at the halfway point §7.7 forbids.
     public var fit: Fit {
-        let net = Int64(requiredBytes) - Int64(freedBytes)
-        let spare = Int64(freeBytes) - net
-
-        // The known bytes are already over the volume. That is a fact even when
-        // other lines' sizes are unknown, and it is the labelled lower bound of the
-        // excess — so it is answered first. The executor refuses only `.exceeds`,
-        // and an `.unknown` here would let it start a plan whose known part does
-        // not fit and discover the shortfall halfway through, which is the one
-        // thing §7.7 says a sync never does.
-        if spare < 0 { return .exceeds(bytes: UInt64(-spare)) }
+        let spare: UInt64
+        if requiredBytes > freedBytes {
+            let net = requiredBytes - freedBytes
+            if net > freeBytes {
+                return .exceeds(bytes: net - freeBytes)
+            }
+            spare = freeBytes - net
+        } else {
+            let added = freeBytes.addingReportingOverflow(freedBytes - requiredBytes)
+            spare = added.overflow ? UInt64.max : added.partialValue
+        }
 
         if unknownSizes > 0 {
-            return .unknown(spareBytes: UInt64(spare), unknownSizes: unknownSizes)
+            return .unknown(spareBytes: spare, unknownSizes: unknownSizes)
         }
-        return .fits(spareBytes: UInt64(spare))
+        return .fits(spareBytes: spare)
     }
 
     /// Is there nothing to do? A plan that is empty is what a second sync in a

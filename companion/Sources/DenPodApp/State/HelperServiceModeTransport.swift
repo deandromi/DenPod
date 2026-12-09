@@ -64,24 +64,20 @@ public struct HelperServiceModeTransport: ServiceModeTransport {
                           userInfo: [NSLocalizedDescriptionKey: message])
         }
 
-        if let decoded = Self.decodeHelperJSON(outcome.stdout) {
-            if subcommand == "service-unlock" && decoded.awaitingHardwareConfirm {
-                throw ServiceModeError.hardwareConfirmationPending
-            }
-            return ServiceModeStatus(
-                version: decoded.version,
-                isReadOnly: decoded.isReadOnly,
-                canUnlock: decoded.canUnlock,
-                unlockedOnce: decoded.unlockedOnce,
-                refusalCode: decoded.refusalCode
-            )
+        guard let decoded = Self.decodeHelperJSON(outcome.stdout) else {
+            throw NSError(domain: "DenPodServiceMode", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not decode Service Mode helper response."])
         }
-
-        return ServiceModeStatus(version: 1,
-                                 isReadOnly: subcommand != "service-unlock",
-                                 canUnlock: true,
-                                 unlockedOnce: subcommand == "service-unlock",
-                                 refusalCode: 0)
+        if subcommand == "service-unlock" && decoded.awaitingHardwareConfirm {
+            throw ServiceModeError.hardwareConfirmationPending
+        }
+        return ServiceModeStatus(
+            version: decoded.version,
+            isReadOnly: decoded.isReadOnly,
+            canUnlock: decoded.canUnlock,
+            unlockedOnce: decoded.unlockedOnce,
+            refusalCode: decoded.refusalCode
+        )
     }
 
     struct HelperStatusJSON: Decodable {
@@ -94,9 +90,7 @@ public struct HelperServiceModeTransport: ServiceModeTransport {
     }
 
     private struct HelperEnvelope: Decodable {
-        let ok: Bool
         let stdout: String?
-        let error: String?
     }
 
     static func decodeHelperJSON(_ text: String) -> HelperStatusJSON? {

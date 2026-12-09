@@ -237,13 +237,26 @@ do {
     fail("could not start \(executable): \(error)", subcommand: subcommand, code: 70)
 }
 
-// The helper's tools are quiet enough for two pipes: `dd` prints nothing on
-// success and `diskutil` prints a report, both far below a pipe buffer.
-let stdoutText = String(decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-let stderrText = String(decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+final class HelperPipeBox: @unchecked Sendable { var data = Data() }
+let outBox = HelperPipeBox()
+let errBox = HelperPipeBox()
+let pipeGroup = DispatchGroup()
+pipeGroup.enter()
+DispatchQueue.global(qos: .utility).async {
+    outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+    pipeGroup.leave()
+}
+pipeGroup.enter()
+DispatchQueue.global(qos: .utility).async {
+    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+    pipeGroup.leave()
+}
+pipeGroup.wait()
 
 process.waitUntilExit()
 let status = process.terminationStatus
+let stdoutText = String(decoding: outBox.data, as: UTF8.self)
+let stderrText = String(decoding: errBox.data, as: UTF8.self)
 
 emit(HelperResponse(ok: status == 0,
                     subcommand: subcommand,

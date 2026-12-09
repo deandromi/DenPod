@@ -31,7 +31,13 @@ public enum MP3SeekTableBuilder {
     }
 
     public static func anchors(from data: Data) -> [UInt64]? {
-        let bytes = [UInt8](data)
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return anchors(in: bytes)
+        }
+    }
+
+    private static func anchors(in bytes: UnsafeBufferPointer<UInt8>) -> [UInt64]? {
         let count = bytes.count
         guard count >= 4 else { return nil }
 
@@ -77,7 +83,7 @@ public enum MP3SeekTableBuilder {
         return selected
     }
 
-    private static func skipLeadingID3v2(_ bytes: [UInt8]) -> Int {
+    private static func skipLeadingID3v2(_ bytes: UnsafeBufferPointer<UInt8>) -> Int {
         var pos = 0
         while pos + 10 <= bytes.count {
             let size = id3v2TagTotalSize(bytes, at: pos)
@@ -87,7 +93,7 @@ public enum MP3SeekTableBuilder {
         return pos
     }
 
-    private static func id3v2TagTotalSize(_ bytes: [UInt8], at offset: Int) -> Int {
+    private static func id3v2TagTotalSize(_ bytes: UnsafeBufferPointer<UInt8>, at offset: Int) -> Int {
         guard offset + 10 <= bytes.count,
               bytes[offset] == 0x49,     // 'I'
               bytes[offset + 1] == 0x44, // 'D'
@@ -109,7 +115,7 @@ public enum MP3SeekTableBuilder {
         return 10 + payloadSize + footer
     }
 
-    private static func parseLayer3FrameLength(_ bytes: [UInt8], at offset: Int) -> Int? {
+    private static func parseLayer3FrameLength(_ bytes: UnsafeBufferPointer<UInt8>, at offset: Int) -> Int? {
         guard offset + 4 <= bytes.count else { return nil }
         let b0 = bytes[offset]
         let b1 = bytes[offset + 1]

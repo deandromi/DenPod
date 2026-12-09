@@ -262,21 +262,23 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     /// writes the key.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        accentIndex = try container.decode(UInt8.self, forKey: .accentIndex)
-        backlight = try container.decode(BacklightTimeout.self, forKey: .backlight)
-        brightness = try container.decodeIfPresent(BacklightBrightness.self,
-                                                   forKey: .brightness) ?? .medium
-        shuffle = try container.decode(Bool.self, forKey: .shuffle)
-        repeatMode = try container.decode(RepeatMode.self, forKey: .repeatMode)
-        volumeLimit = try container.decode(Bool.self, forKey: .volumeLimit)
-        eqPreset = try container.decode(EQPreset.self, forKey: .eqPreset)
-        volume255 = try container.decode(UInt8.self, forKey: .volume255)
-        albumViewList = try container.decode(Bool.self, forKey: .albumViewList)
-        showFormat = try container.decode(Bool.self, forKey: .showFormat)
-        replayGain = try container.decode(ReplayGainMode.self, forKey: .replayGain)
-        eqCustomActive = try container.decode(Bool.self, forKey: .eqCustomActive)
-        eqCustomDB = try container.decode([Int8].self, forKey: .eqCustomDB)
-        updatedUnixSeconds = try container.decode(UInt64.self, forKey: .updatedUnixSeconds)
+        self.init(
+            accentIndex: try container.decode(UInt8.self, forKey: .accentIndex),
+            backlight: try container.decode(BacklightTimeout.self, forKey: .backlight),
+            brightness: try container.decodeIfPresent(BacklightBrightness.self,
+                                                      forKey: .brightness) ?? .medium,
+            shuffle: try container.decode(Bool.self, forKey: .shuffle),
+            repeatMode: try container.decode(RepeatMode.self, forKey: .repeatMode),
+            volumeLimit: try container.decode(Bool.self, forKey: .volumeLimit),
+            eqPreset: try container.decode(EQPreset.self, forKey: .eqPreset),
+            volume255: try container.decode(UInt8.self, forKey: .volume255),
+            albumViewList: try container.decode(Bool.self, forKey: .albumViewList),
+            showFormat: try container.decode(Bool.self, forKey: .showFormat),
+            replayGain: try container.decode(ReplayGainMode.self, forKey: .replayGain),
+            eqCustomActive: try container.decode(Bool.self, forKey: .eqCustomActive),
+            eqCustomDB: try container.decode([Int8].self, forKey: .eqCustomDB),
+            updatedUnixSeconds: try container.decode(UInt64.self, forKey: .updatedUnixSeconds)
+        )
     }
 
     public static func clampedEQBands(_ bands: [Int8]) -> [Int8] {

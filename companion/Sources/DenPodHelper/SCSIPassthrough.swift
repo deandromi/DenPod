@@ -323,22 +323,27 @@ public enum SCSIPassthrough {
         _ = taskVtbl.pointee.SetTimeoutDuration(task, 5000)
 
         var inBuffer = [UInt8](repeating: 0, count: readBytes)
+        var sense = SCSI_Sense_Data()
+        var status = kSCSITaskStatus_No_Status
+        var transferred: UInt64 = 0
+        let execKR: IOReturn
         if readBytes > 0 {
-            let sgSet = inBuffer.withUnsafeMutableBytes { rawBuf -> IOReturn in
+            execKR = try inBuffer.withUnsafeMutableBytes { rawBuf in
                 var sg = SCSITaskSGElement(
                     address: IOVirtualAddress(UInt(bitPattern: rawBuf.baseAddress)),
                     length: IOByteCount(readBytes)
                 )
-                return taskVtbl.pointee.SetScatterGatherEntries(
+                let sgSet = taskVtbl.pointee.SetScatterGatherEntries(
                     task,
                     &sg,
                     1,
                     UInt64(readBytes),
                     UInt8(kSCSIDataTransfer_FromTargetToInitiator)
                 )
-            }
-            guard sgSet == kIOReturnSuccess else {
-                throw SCSIPassthroughError.taskFailed("SetScatterGatherEntries returned \(sgSet)")
+                guard sgSet == kIOReturnSuccess else {
+                    throw SCSIPassthroughError.taskFailed("SetScatterGatherEntries returned \(sgSet)")
+                }
+                return taskVtbl.pointee.ExecuteTaskSync(task, &sense, &status, &transferred)
             }
         } else {
             let sgSet = taskVtbl.pointee.SetScatterGatherEntries(
@@ -351,12 +356,8 @@ public enum SCSIPassthrough {
             guard sgSet == kIOReturnSuccess else {
                 throw SCSIPassthroughError.taskFailed("SetScatterGatherEntries(no-data) returned \(sgSet)")
             }
+            execKR = taskVtbl.pointee.ExecuteTaskSync(task, &sense, &status, &transferred)
         }
-
-        var sense = SCSI_Sense_Data()
-        var status = kSCSITaskStatus_No_Status
-        var transferred: UInt64 = 0
-        let execKR = taskVtbl.pointee.ExecuteTaskSync(task, &sense, &status, &transferred)
         guard execKR == kIOReturnSuccess else {
             throw SCSIPassthroughError.taskFailed("ExecuteTaskSync returned \(execKR)")
         }

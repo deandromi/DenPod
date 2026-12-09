@@ -77,6 +77,7 @@ extension Array where Element == UInt8 {
     /// non-hex array here.
     init(hex: String) {
         self.init()
+        guard hex.count.isMultiple(of: 2) else { return }
         reserveCapacity(hex.count / 2)
         var index = hex.startIndex
         while index < hex.endIndex {

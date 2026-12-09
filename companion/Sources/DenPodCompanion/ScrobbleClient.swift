@@ -33,6 +33,7 @@ public struct ScrobbleEntry: Codable, Equatable, Hashable, Sendable {
 public enum ScrobbleError: Error, Equatable, LocalizedError {
     case disabled
     case httpStatus(Int)
+    case apiError(String)
 
     public var errorDescription: String? {
         switch self {
@@ -40,16 +41,30 @@ public enum ScrobbleError: Error, Equatable, LocalizedError {
             return "Scrobbling is disabled."
         case .httpStatus(let code):
             return "Scrobble server returned HTTP \(code)."
+        case .apiError(let message):
+            return "Scrobble server refused the batch: \(message)"
         }
     }
 }
 
 public final class ScrobbleClient: @unchecked Sendable {
-    public var isEnabled: Bool
-    public var service: ScrobbleService
+    private var _isEnabled: Bool
+    private var _service: ScrobbleService
     private let transport: any HTTPTransport
     private let lock = NSLock()
-    private var pendingStorage: [ScrobbleEntry] = []
+    private var nextEntryID: UInt64 = 1
+    private var pendingStorage: [(id: UInt64, entry: ScrobbleEntry)] = []
+    private var inFlightIDs: Set<UInt64> = []
+
+    public var isEnabled: Bool {
+        get { lock.withLock { _isEnabled } }
+        set { lock.withLock { _isEnabled = newValue } }
+    }
+
+    public var service: ScrobbleService {
+        get { lock.withLock { _service } }
+        set { lock.withLock { _service = newValue } }
+    }
 
     public var pendingCount: Int {
         lock.withLock { pendingStorage.count }
@@ -60,39 +75,68 @@ public final class ScrobbleClient: @unchecked Sendable {
         service: ScrobbleService = .listenBrainz(token: ""),
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) {
-        self.isEnabled = isEnabled
-        self.service = service
+        self._isEnabled = isEnabled
+        self._service = service
         self.transport = transport
     }
 
     public func enqueue(_ entry: ScrobbleEntry) {
-        guard isEnabled else { return }
         lock.withLock {
-            pendingStorage.append(entry)
+            guard _isEnabled else { return }
+            let id = nextEntryID
+            nextEntryID += 1
+            pendingStorage.append((id: id, entry: entry))
         }
     }
 
     @discardableResult
     public func flushPending() async throws -> Int {
-        guard isEnabled else { throw ScrobbleError.disabled }
-        let batch = lock.withLock { pendingStorage }
-        guard !batch.isEmpty else { return 0 }
+        let snapshot: (service: ScrobbleService, items: [(id: UInt64, entry: ScrobbleEntry)]) = try lock.withLock {
+            guard _isEnabled else { throw ScrobbleError.disabled }
+            let available = pendingStorage.filter { !inFlightIDs.contains($0.id) }
+            for item in available {
+                inFlightIDs.insert(item.id)
+            }
+            return (_service, available)
+        }
+        let batchIDs = snapshot.items.map(\.id)
+        defer {
+            if !batchIDs.isEmpty {
+                lock.withLock {
+                    inFlightIDs.subtract(batchIDs)
+                }
+            }
+        }
+        let entries = snapshot.items.map(\.entry)
+        guard !entries.isEmpty else { return 0 }
 
-        let request = try buildRequest(for: batch)
-        let (_, response) = try await transport.data(for: request)
+        let request = try buildRequest(for: entries, using: snapshot.service)
+        let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
             throw ScrobbleError.httpStatus(response.statusCode)
         }
+        if case .lastFM = snapshot.service, !data.isEmpty,
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errorCode = json["error"] {
+            let message = (json["message"] as? String) ?? "error \(errorCode)"
+            throw ScrobbleError.apiError(message)
+        }
 
         lock.withLock {
-            let removeCount = min(batch.count, pendingStorage.count)
-            pendingStorage.removeFirst(removeCount)
+            let sent = Set(batchIDs)
+            pendingStorage.removeAll { sent.contains($0.id) }
+            inFlightIDs.subtract(sent)
         }
-        return batch.count
+        return entries.count
     }
 
     func buildRequest(for entries: [ScrobbleEntry]) throws -> URLRequest {
-        switch service {
+        try buildRequest(for: entries, using: service)
+    }
+
+    private func buildRequest(for entries: [ScrobbleEntry],
+                              using activeService: ScrobbleService) throws -> URLRequest {
+        switch activeService {
         case let .listenBrainz(token):
             let url = URL(string: "https://api.listenbrainz.org/1/submit-listens")!
             var request = URLRequest(url: url)

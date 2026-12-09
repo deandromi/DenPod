@@ -29,7 +29,6 @@ COMPANION_PLIST     = $(COMPANION_DIR)/Packaging/Info.plist
 COMPANION_DMG_SH    = $(COMPANION_DIR)/Packaging/make_dmg.sh
 COMPANION_SIM_DYLIB = build/firmware/libdenpod_sim.dylib
 
-ALL_TARGETS   += companion-build
 TEST_TARGETS  += companion-test
 ALL_TARGETS   += companion-app
 

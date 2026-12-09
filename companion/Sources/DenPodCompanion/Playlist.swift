@@ -72,7 +72,8 @@ public enum PlaylistCodec {
         return parts.map(String.init).joined(separator: "/")
     }
 
-    public static func parseM3U(_ text: String, name: String) throws -> DenPodPlaylist {
+    public static func parseM3U(_ text: String, name: String,
+                                skipInvalidLines: Bool = false) throws -> DenPodPlaylist {
         let safeName = try sanitizeName(name)
         var paths: [String] = []
         let lines = text
@@ -85,7 +86,13 @@ public enum PlaylistCodec {
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
                 continue
             }
-            paths.append(try normalizeTrackPath(trimmed))
+            if skipInvalidLines {
+                if let normalized = try? normalizeTrackPath(trimmed) {
+                    paths.append(normalized)
+                }
+            } else {
+                paths.append(try normalizeTrackPath(trimmed))
+            }
         }
         return DenPodPlaylist(name: safeName, trackPaths: paths)
     }
@@ -127,13 +134,20 @@ public enum PlaylistDirectory {
         for url in items {
             let ext = url.pathExtension.lowercased()
             guard ext == "m3u" || ext == "m3u8" else { continue }
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true,
+                  let data = try? Data(contentsOf: url) else {
                 continue
             }
-            let content = try String(contentsOf: url, encoding: .utf8)
+            let content = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+            guard let content else { continue }
             let name = url.deletingPathExtension().lastPathComponent
-            playlists.append(try PlaylistCodec.parseM3U(content, name: name))
+            guard let parsed = try? PlaylistCodec.parseM3U(content, name: name,
+                                                           skipInvalidLines: true) else {
+                continue
+            }
+            playlists.append(parsed)
         }
 
         playlists.sort {
