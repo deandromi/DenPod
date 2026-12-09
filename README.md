@@ -11,21 +11,8 @@ A bootloader, firmware, and macOS companion app for the iPod Classic (6th genera
 
 ## Status
 
-**Built and tested, not yet run.** Everything compiles under the pinned `arm-elf-eabi-gcc 9.5.0` and passes host and QEMU checks, which means it works great on a Mac and in an emulator. It has not touched physical hardware yet; [`DenPod.md`](DenPod.md) (§14.5 & §14.7) keeps those two facts apart.
+DenPod is currently very much in development and I expect to be able to release a V1 for it within a week or 2. It has been tested on multiple iPods as of yet, none of which needed reformatting to an unstable disk format (fat32) and instead kept the safety of the journaling HFS+. The companion app isn't close to finished yet and still lacks most of its practical functionality and use combined with DenPod configured iPods. 
 
-## Where everything is
+## Another firmware/bootloader, why should I choose this one over the one I saw yesterday and the day before that on reddit?
 
-| | |
-|---|---|
-| **The design** | [`DenPod.md`](DenPod.md) — every decision, measurement, and refusal in one file |
-| **For agents** | [`AGENTS.md`](AGENTS.md) — read before touching anything |
-| **Attribution** | [`NOTICE`](NOTICE) — vendored decoders, hardware references, and typefaces |
-
-No `docs/` tree, no roadmap, no issue tracker. If a decision exists, it is in [`DenPod.md`](DenPod.md).
-
-## Build and test
-
-```sh
-make test        # every lane's host suites
-make checks      # gates, stack depth, gallery, QEMU, and the reproducible image
-make -f mk/companion.mk companion-app COMPANION_CONFIG=release   # DenPod.app
+DenPod is (so far) a very stable and lightweight operating system with a new fresh look compared to refurbished stock os alternatives or radically different firmwares that require more from the user than necessary, who just wants to listen to some music!
