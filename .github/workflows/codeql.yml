@@ -67,8 +67,8 @@ jobs:
         run: |
           set -euo pipefail
           make -f mk/ui.mk atlas
-          make -f mk/firmware.mk build/firmware/test_host_sim build/firmware/test_clock CC=clang
-          make -C bootloader host test BOOT_HOST_CC=clang
+          make -f mk/firmware.mk build/firmware/test_host_sim build/firmware/test_clock CC="clang -D_POSIX_C_SOURCE=200809L"
+          make -C bootloader host test BOOT_HOST_CC="clang -D_POSIX_C_SOURCE=200809L"
 
       - name: Analyse
         uses: github/codeql-action/analyze@v3
