@@ -7,8 +7,9 @@
 name: ShedPod Daily Preview Release
 
 on:
-  schedule:
-    - cron: "0 3 * * *"
+  # The daily schedule is paused: GitHub-hosted minutes are exhausted until
+  # mid-January 2027, and the publish job still needs one hosted ubuntu minute.
+  # Restore it with `schedule: - cron: "0 3 * * *"` once the allowance resets.
   workflow_dispatch:
 
 concurrency:
@@ -20,8 +21,9 @@ permissions:
 
 jobs:
   build-companion:
-    name: companion package (macos-26)
-    runs-on: macos-26
+    name: companion package (self-hosted macOS)
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
@@ -53,8 +55,9 @@ jobs:
           if-no-files-found: error
 
   build-device:
-    name: bootloader and firmware images (macos-15)
-    runs-on: macos-15
+    name: bootloader and firmware images (self-hosted macOS)
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:

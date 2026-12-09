@@ -15,14 +15,42 @@
 # and not a second opinion. The toolchain is the one exception in form only — CI
 # has to build it, because no prebuilt arm-elf-eabi 9.5.0 tarball is published —
 # and the cache makes that happen once, not per run.
+#
+# Both jobs run on the owner's self-hosted Mac runner, not on GitHub-hosted
+# macOS runners: hosted macOS minutes are billed at 10x, and on 2026-12-05 alone
+# 28 push-triggered runs consumed the whole monthly allowance. A self-hosted
+# runner is not billed. The path filters below keep a documentation-only push
+# from starting anything at all, and `timeout-minutes` keeps a hung job from
+# occupying the runner (or a hosted bill) for the 6-hour default.
 
 name: ci
 
 on:
   push:
     branches: [main]
+    paths:
+      - "bootloader/**"
+      - "companion/**"
+      - "firmware/**"
+      - "shared/**"
+      - "tests/**"
+      - "tools/**"
+      - "mk/**"
+      - "Makefile"
+      - ".github/workflows/ci.yml"
   pull_request:
     branches: [main]
+    paths:
+      - "bootloader/**"
+      - "companion/**"
+      - "firmware/**"
+      - "shared/**"
+      - "tests/**"
+      - "tools/**"
+      - "mk/**"
+      - "Makefile"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
 
 # One run per ref: a second push to the same branch cancels the first, because the
 # older run's answer is about a commit nobody is looking at any more.
@@ -35,10 +63,11 @@ permissions:
 
 jobs:
   companion:
-    name: companion (macos-26)
-    # macOS 26 is needed for Liquid Glass: Package.swift pins .macOS(.v26) (§5, §7.2)
-    # and SwiftPM will not even build the manifest below it.
-    runs-on: macos-26
+    name: companion (self-hosted macOS)
+    # §7.2's window is Liquid Glass and Package.swift pins .macOS(.v26); the
+    # owner's Mac runs macOS 27, so the self-hosted runner satisfies it.
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
@@ -47,6 +76,16 @@ jobs:
 
       - name: The Homebrew cask is valid Ruby
         run: ruby -c companion/Packaging/denpod.rb
+
+      # The SwiftPM build is the expensive part of this job; the cache keeps a
+      # push from paying for it again. Keyed on the resolved graph, so a changed
+      # dependency is a miss and an unchanged one is a hit.
+      - name: Cache the SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: companion/.build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved') }}
+          restore-keys: swiftpm-${{ runner.os }}-${{ runner.arch }}-
 
       # TranscoderTests needs ffmpeg on PATH; companion-app and the atlas need
       # Pillow and fonttools. The venv is put on GITHUB_PATH for the steps below.
@@ -65,8 +104,9 @@ jobs:
         run: make -f mk/companion.mk companion-test companion-app companion-dmg
 
   firmware-and-gates:
-    name: firmware and gates (macos-15)
-    runs-on: macos-15
+    name: firmware and gates (self-hosted macOS)
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 120
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
