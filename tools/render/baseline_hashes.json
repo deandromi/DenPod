@@ -110,8 +110,8 @@
     },
     "14_now_playing": {
       "label": "Now Playing",
-      "sha256": "953f245f7eeee9c8c1cdbbeb58c5e53b6f52f372de6a02da531b9dd5ad24c4a3",
-      "sim_hash": 1008977433,
+      "sha256": "fb689ac7b02705daaf9dfb39cf891da9bd192be3eb2b07ef4f57acb0264d9673",
+      "sim_hash": 249169508,
       "unique_colors": 50
     },
     "14b_np_minimal": {
@@ -134,8 +134,8 @@
     },
     "14e_np_volume": {
       "label": "Now Playing: Volume",
-      "sha256": "44e24ed829de9d477fc15839f03b2655fe65a0b2fe654db57c48f0bd5251a61c",
-      "sim_hash": 1979681836,
+      "sha256": "b79e3e16bbce9b516aa27915cd384823b6d6b99fbec00f3e3caaf9e3ebac8585",
+      "sim_hash": 1841359861,
       "unique_colors": 56
     },
     "15_charging": {
