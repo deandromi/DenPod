@@ -201,6 +201,9 @@ class Export(unittest.TestCase):
         _git(self.repo, "init", "-q")
         _git(self.repo, "config", "user.email", "probe@example.invalid")
         _git(self.repo, "config", "user.name", "probe")
+        # A global commit.gpgsign=true would make the probe commit ask for a
+        # signature this fixture has no key for, so the repo says no itself.
+        _git(self.repo, "config", "commit.gpgsign", "false")
         self.write("a.c", "committed\n")
         _git(self.repo, "add", "a.c")
         _git(self.repo, "commit", "-q", "-m", "one")

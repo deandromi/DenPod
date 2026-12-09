@@ -1,0 +1,343 @@
+# safety.yml -- the daily brick-risk check.
+#
+# This is the slow, scheduled counterpart of ci.yml, run once a day and on
+# demand. It asks the question a green push does not: can anything here brick a
+# device, and is every refusal still refusing? Three things need three machines:
+#
+#   device-brick-risk     macOS 15, the device side: the pinned compiler, the
+#                         boot chain's safety checks, every lane's host suite,
+#                         the repo gates, QEMU, stack depth, the reproducible
+#                         image and a multi-seed ASan+UBSan fuzz campaign.
+#   companion-disk-safety macOS 26, because Package.swift pins .macOS(.v26) and
+#                         SwiftPM refuses the manifest on anything older.
+#   report-failure        ubuntu-latest, which only needs gh: when either job
+#                         fails it opens one issue, or comments on the open one,
+#                         so a nightly failure is never silent.
+#
+# Nothing here decides anything the build does not already decide: every step
+# is a target that also runs on a developer's machine (§13.12). The toolchain is
+# the one exception in form only -- no prebuilt arm-elf-eabi 9.5.0 tarball is
+# published -- and the cache makes that happen once, not per run.
+#
+# The fuzz budget is an input because a nightly run and a hand-run have
+# different budgets; both default to the campaign AGENTS.md §8 records.
+
+name: Daily Brick-Risk Safety Check
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_iters:
+        description: "Fuzz iterations per target and seed"
+        required: false
+        type: string
+        default: "2000"
+      fuzz_seeds:
+        description: "Comma-separated fuzz seeds"
+        required: false
+        type: string
+        default: "42,1337,9001"
+
+permissions:
+  contents: read
+
+# One safety run at a time, and a new one does not cancel the old one: a
+# cancelled nightly campaign is a night with no answer, and the next run starts
+# in an hour anyway.
+concurrency:
+  group: safety-daily
+  cancel-in-progress: false
+
+jobs:
+  device-brick-risk:
+    name: device brick-risk suite (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The cache is the whole reason building a compiler here is affordable:
+      # the arm-elf-eabi 9.5.0 install is produced once per runner image and
+      # restored by key afterwards. `runner.arch` is in the key because the
+      # toolchain is native and an arm64 install must never be restored onto an
+      # Intel runner.
+      - name: Cache the pinned toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.rockbox-toolchain
+          key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
+
+      # §13.11's compiler, built the way the Rockbox project documents it: its
+      # own rockboxdev.sh, at the prefix the root Makefile already expects
+      # (DEN_TOOLCHAIN defaults to $(HOME)/.rockbox-toolchain/bin). No prebuilt
+      # arm-elf-eabi 9.5.0 tarball is published, so the source build is the
+      # honest install; the cache above is what keeps it to one run.
+      - name: Build the pinned toolchain (cache miss only)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+
+          # rockboxdev.sh's macOS dependencies: greadlink (coreutils), gsed
+          # (gnu-sed) and makeinfo (texinfo). The script's own configure step
+          # also needs the autotools, and gcc's configure needs gmp, mpfr and
+          # libmpc; without them it aborts before it builds anything.
+          brew install automake autoconf libtool coreutils gnu-sed texinfo gmp mpfr libmpc
+          HOMEBREW_PREFIX="$(brew --prefix)"
+          export HOMEBREW_PREFIX
+
+          # Only tools/ is needed -- rockboxdev.sh and toolchain-patches/ -- so
+          # the clone is sparse rather than a full Rockbox checkout.
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/Rockbox/rockbox.git "$RUNNER_TEMP/rockbox"
+          git -C "$RUNNER_TEMP/rockbox" sparse-checkout set tools
+
+          # --target=a is arm-elf-eabi; the script's own arm row is binutils
+          # 2.38 plus gcc 9.5.0 with the Rockbox multilib patch, which is the
+          # build §13.11 pins. The build and download directories must not
+          # exist yet.
+          bash "$RUNNER_TEMP/rockbox/tools/rockboxdev.sh" \
+            --target=a \
+            --prefix="$HOME/.rockbox-toolchain" \
+            --dlwhere="$RUNNER_TEMP/rbdev-dl" \
+            --builddir="$RUNNER_TEMP/rbdev-build" \
+            --makeflags="-j$(sysctl -n hw.physicalcpu)"
+
+      # These are the host suites' tools, not the toolchain's, so this step is
+      # unconditional: a cached toolchain still needs them. tests/host/audio
+      # shells out to ffmpeg, flac and lame; tools/qemu runs qemu-system-arm;
+      # the UI atlas generator needs Pillow and fonttools, and the venv is put
+      # on GITHUB_PATH below.
+      - name: Install host dependencies
+        run: |
+          set -euo pipefail
+          brew install ffmpeg flac lame qemu
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
+
+      # The pin is checked here, once, before any lane is asked to build. A
+      # compiler that is not 9.5.0 makes every size in DenPod.md a comparison
+      # with nothing, so the job stops rather than reporting about a different
+      # one (§13.11).
+      - name: Verify the pin
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          echo "$HOME/.rockbox-toolchain/bin" >> "$GITHUB_PATH"
+
+          version="$(arm-elf-eabi-gcc -dumpversion)"
+          identity="$(arm-elf-eabi-gcc --version | head -1)"
+          echo "toolchain: $identity"
+          if [ "$version" != "9.5.0" ]; then
+            echo "REFUSED: arm-elf-eabi-gcc is $version, the pin is 9.5.0 (§13.11)"
+            exit 1
+          fi
+
+      # The boot chain's safety promises, each as the check that refuses its
+      # violation: verification refusals, the power-cut matrix, state-log
+      # append/compaction, GOOD-slot fallback, and the link ceiling.
+      - name: Bootloader safety & link-ceiling checks
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          make -f mk/boot.mk boot-test boot-modules-host boot-checks boot-modules-check boot-selftest
+
+      # Every lane's host suite through the root aggregate. The aggregate also
+      # carries companion-test, and the companion needs the macOS 26 SDK
+      # (§7.2); that suite is the companion-disk-safety job's, on macos-26.
+      # The list is read from the makefile itself rather than restated here, so
+      # a lane that adds a suite is run without editing this file, and the
+      # subtraction is the only name this job knows.
+      - name: Full host suites & repo checks
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+
+          targets="$( { make -n -p -f Makefile 2>/dev/null || true; } \
+            | awk -F' := ' '/^TEST_TARGETS := /{ value = $2 } END { print value }')"
+          if [ -z "$targets" ]; then
+            echo "TEST_TARGETS did not parse out of the Makefile; refusing to run nothing"
+            exit 1
+          fi
+          filtered="$(printf '%s\n' "$targets" | tr -s '[:space:]' '\n' \
+            | grep -vx 'companion-test' | tr '\n' ' ')"
+          echo "make test TEST_TARGETS=\"$filtered\""
+          make test TEST_TARGETS="$filtered"
+
+          make checks
+
+          # The verdict, judged at the commit rather than at the working
+          # directory (§3.1.4 step 4): 0 new means the tree is the tree
+          # everyone agreed it was.
+          python3 tools/checks/den_gates.py --at HEAD
+
+      - name: ARM926EJ-S QEMU & static stack depth
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          make -f mk/tools.mk tools-qemu
+          make -f mk/tools.mk tools-stack
+
+      # §14.11: the pinned compiler produces a byte-identical image. Two
+      # builds that share no object, compared byte for byte.
+      - name: Reproducible image check (§14.11)
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          make -f mk/tools.mk tools-repro
+
+      # Twelve parsers, three seeds by default, under ASan+UBSan with
+      # -fno-sanitize-recover=all: a crash, a leak-shaped timeout or an
+      # undefined behaviour report fails the job. The budget is an input so a
+      # hand-run can be longer than the nightly one.
+      - name: Multi-seed ASan+UBSan 12-parser fuzz campaign
+        id: fuzz
+        run: |
+          set -euo pipefail
+          python3 tools/fuzz/run_fuzz.py \
+            --iters "${{ inputs.fuzz_iters || '2000' }}" \
+            --seeds "${{ inputs.fuzz_seeds || '42,1337,9001' }}" \
+            --jobs 4 \
+            --json build/tools/fuzz-summary.json
+
+      # Always, so a failed campaign still leaves its numbers on the run page --
+      # and a missing summary is said out loud rather than passed over.
+      - name: Fuzz campaign summary
+        if: always()
+        run: |
+          summary="build/tools/fuzz-summary.json"
+          if [ ! -f "$summary" ]; then
+            echo "fuzz: no summary at $summary" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "## 12-parser ASan+UBSan fuzz campaign"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            python3 - "$summary" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1]) as handle:
+              document = json.load(handle)
+
+          runs = document.get("runs", [])
+          passed = sum(1 for run in runs if run.get("ok"))
+          seconds = sum(float(run.get("seconds", 0)) for run in runs)
+          failed = sorted({str(run.get("target")) for run in runs
+                           if not run.get("ok")})
+
+          print("| targets | %s |" % len(document.get("targets", [])))
+          print("| seeds | %s |" % ", ".join(
+              str(seed) for seed in document.get("seeds", [])))
+          print("| iterations per target and seed | %s |" % document.get("iters"))
+          print("| total iterations | %s |" % document.get("total_iterations"))
+          print("| runs passed | %d/%d |" % (passed, len(runs)))
+          print("| failing targets | %s |" % (", ".join(failed) if failed else "none"))
+          print("| seconds | %.1f |" % seconds)
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The corpus, the binaries and the crash inputs are what a failure is
+      # debugged from; a green run has nothing worth keeping.
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: |
+            build/tools/fuzz
+            build/tools/fuzz-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  companion-disk-safety:
+    name: companion disk & update safety (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Keyed on the resolved graph and the manifest, so a changed dependency
+      # or target is a miss and an unchanged one is a hit.
+      - name: Cache the SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: companion/.build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}
+          restore-keys: swiftpm-${{ runner.os }}-${{ runner.arch }}-
+
+      # firmware-sim links the UI atlas, and its generator needs Pillow and
+      # fonttools. Installing them into a venv on PATH keeps the runner's
+      # system Python untouched.
+      - name: Set up Python for the UI atlas
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --disable-pip-version-check pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
+
+      # The host simulator library the update tests dlopen: the real firmware
+      # over the fake HAL, built with the runner's clang and no ARM compiler.
+      - name: Build the firmware simulator
+        run: make -f mk/firmware.mk firmware-sim
+
+      # The disk and update half of the companion: privileged command dispatch
+      # in the firmware, update decisions, downloads and manifests, boot
+      # manifest records, and one end-to-end sync-and-update. The dylib is
+      # handed over by absolute path, as mk/companion.mk does.
+      - name: Companion disk & update safety tests
+        run: |
+          DENPOD_SIM_DYLIB="$PWD/build/firmware/libdenpod_sim.dylib" \
+            swift test --package-path companion \
+            --filter "PrivilegedCommandFirmwareTests|UpdateDecisionTests|UpdateDownloadTests|UpdateManifestTests|BootManifestRecordTests|EndToEndSyncAndUpdateTests"
+
+  # One issue, not one per night: an open issue with the exact title is
+  # commented on, and only its absence creates a new one. The body is the four
+  # facts a reader needs -- when, which commit, which job, and the run.
+  report-failure:
+    name: open or update safety issue
+    needs: [device-brick-risk, companion-disk-safety]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the safety issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          title="[Safety] Daily brick-risk check failed"
+          timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          issues="$(gh issue list --state open \
+            --search "in:title \"$title\"" --json number,title)"
+          number="$(printf '%s' "$issues" \
+            | jq -r --arg title "$title" '.[] | select(.title == $title) | .number' \
+            | head -n 1)"
+
+          body="$(printf '%s\n' \
+            "The daily brick-risk check failed at \`${timestamp}\`." \
+            "" \
+            "- Commit: \`${{ github.sha }}\`" \
+            "- \`device-brick-risk\`: ${{ needs.device-brick-risk.result }}" \
+            "- \`companion-disk-safety\`: ${{ needs.companion-disk-safety.result }}" \
+            "- Run: ${run_url}")"
+
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

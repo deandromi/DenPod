@@ -1,0 +1,75 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            runner: ubuntu-latest
+            build_mode: none
+          - language: python
+            runner: ubuntu-latest
+            build_mode: none
+          - language: c-cpp
+            runner: macos-15
+            build_mode: manual
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Initialise CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build_mode }}
+
+      - name: Set up the host build dependencies
+        if: matrix.language == 'c-cpp'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --upgrade pip
+          "$RUNNER_TEMP/venv/bin/pip" install pillow fonttools
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          rm -rf build
+
+      - name: Build the portable C99 host suites
+        if: matrix.language == 'c-cpp'
+        run: |
+          set -euo pipefail
+          make -f mk/hal.mk hal-test
+          make -f mk/storage.mk storage-test
+          make -f mk/model.mk model-test
+          make -f mk/boot.mk boot-test
+          make -f mk/ui.mk ui-test
+          make -f mk/firmware.mk firmware-test
+
+      - name: Analyse
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

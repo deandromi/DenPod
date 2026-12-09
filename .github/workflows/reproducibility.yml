@@ -1,0 +1,154 @@
+# reproducibility.yml — §14.11's promise, checked on a clock.
+#
+# The pinned compiler produces a byte-identical image, and the two-build
+# comparison that proves it (`make -f mk/tools.mk tools-repro`) already runs in
+# ci.yml on every push. This workflow is the slower answer to a different
+# question: does the same commit still reproduce a week later, on a runner image
+# that may have moved under it? A drift here is not a red tree; it is a change in
+# the environment the tree is built in, and it is worth an issue rather than a
+# blocked push.
+#
+# The toolchain cache is the same one ci.yml uses, so the weekly run pays for the
+# compiler only if no push has warmed it.
+
+name: Weekly Reproducibility Check
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+# A weekly run and a manual one may overlap; neither cancels the other, because
+# the manual run is usually someone investigating the weekly one.
+concurrency:
+  group: reproducibility-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    name: byte-identical repro (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Same key, same path and same arch guard as ci.yml: one toolchain install
+      # serves both workflows, and an arm64 install is never restored onto an
+      # Intel runner.
+      - name: Cache the pinned toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.rockbox-toolchain
+          key: arm-elf-eabi-gcc-9.5.0-${{ runner.os }}-${{ runner.arch }}-v1
+
+      # §13.11's compiler from the Rockbox project's own script, at the prefix
+      # the root Makefile expects (DEN_TOOLCHAIN). Identical to ci.yml's build so
+      # the two workflows share one cache entry.
+      - name: Build the pinned toolchain (cache miss only)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          brew install automake autoconf libtool coreutils gnu-sed texinfo gmp mpfr libmpc
+          HOMEBREW_PREFIX="$(brew --prefix)"
+          export HOMEBREW_PREFIX
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/Rockbox/rockbox.git "$RUNNER_TEMP/rockbox"
+          git -C "$RUNNER_TEMP/rockbox" sparse-checkout set tools
+          bash "$RUNNER_TEMP/rockbox/tools/rockboxdev.sh" \
+            --target=a \
+            --prefix="$HOME/.rockbox-toolchain" \
+            --dlwhere="$RUNNER_TEMP/rbdev-dl" \
+            --builddir="$RUNNER_TEMP/rbdev-build" \
+            --makeflags="-j$(sysctl -n hw.physicalcpu)"
+
+      # The UI atlas is generated before either firmware build (§5.8), and its
+      # generator needs Pillow and fonttools; the venv is put on GITHUB_PATH.
+      - name: Install the Python dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
+
+      # Same refusal as ci.yml and Makefile's den-require-pinned macro (§13.11):
+      # a compiler that is not 9.5.0 makes every size in DenPod.md a comparison
+      # with nothing.
+      - name: Verify the pin
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          echo "$HOME/.rockbox-toolchain/bin" >> "$GITHUB_PATH"
+
+          version="$(arm-elf-eabi-gcc -dumpversion)"
+          identity="$(arm-elf-eabi-gcc --version | head -1)"
+          echo "toolchain: $identity"
+          if [ "$version" != "9.5.0" ]; then
+            echo "REFUSED: arm-elf-eabi-gcc is $version, the pin is 9.5.0 (§13.11)"
+            exit 1
+          fi
+
+      # A clean build directory, so a cached object from an earlier run can
+      # never make the second build look like the first.
+      - name: Two builds, byte for byte
+        run: |
+          set -eu
+          rm -rf build
+          PATH="$HOME/.rockbox-toolchain/bin:$PATH" make -f mk/tools.mk tools-repro
+
+      - name: Record the hashes
+        run: |
+          set -eu
+          boot="build/tools/repro/boot-a/bootloader-ipod6g.ipod"
+          firmware="build/tools/repro/fw-a/firmware.bin"
+          for image in "$boot" "$firmware"; do
+            if [ ! -f "$image" ]; then
+              echo "REFUSED: $image does not exist, so there is no hash to record"
+              exit 1
+            fi
+          done
+          {
+            echo "## Reproducible build hashes"
+            echo
+            echo "| Image | SHA-256 |"
+            echo "| --- | --- |"
+            for image in "$boot" "$firmware"; do
+              hash="$(shasum -a 256 "$image" | cut -d' ' -f1)"
+              echo "| \`$image\` | \`$hash\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The repro job is the only evidence; when it fails, the failure is recorded
+  # where a person will see it. One issue, updated rather than reopened weekly.
+  report-drift:
+    needs: repro
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open or update the drift issue
+        run: |
+          set -eu
+          title='[Reproducibility] Weekly byte-identical build check failed'
+          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          existing="$(gh issue list --state open --search "in:title \"$title\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -1)"
+          body="$(printf 'The weekly byte-identical build check failed.\n\n- Commit: %s\n- Run: %s\n' \
+            "$GITHUB_SHA" "$run_url")"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

@@ -1,0 +1,119 @@
+# Proposal #4: Swift <-> C <-> Python wire-format contract verification.
+#
+# The wire formats cross three languages, so a change in one of them is only
+# safe if the other two still read it. This workflow runs the three halves
+# against each other whenever a file that defines or consumes a wire format
+# moves: the Swift suites decode what the C and Python writers produce, the C
+# suites cover the storage/boot/prefs records, and the Python image tools pack
+# and parse the manifests.
+name: Wire-Format Contracts
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "shared/formats/index/**"
+      - "shared/services/state/**"
+      - "shared/services/storage/**"
+      - "shared/model/**"
+      - "bootloader/den_records*"
+      - "firmware/den_prefs*"
+      - "firmware/den_library_bridge*"
+      - "tools/image/den_update_manifest.py"
+      - "tools/image/den_fw_pack.py"
+      - "companion/Sources/DenPodCompanion/**"
+      - "companion/Tests/DenPodCompanionTests/**"
+      - "tests/host/storage/**"
+      - "tests/host/boot/**"
+      - "tests/host/firmware/**"
+      - ".github/workflows/wire-contracts.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "shared/formats/index/**"
+      - "shared/services/state/**"
+      - "shared/services/storage/**"
+      - "shared/model/**"
+      - "bootloader/den_records*"
+      - "firmware/den_prefs*"
+      - "firmware/den_library_bridge*"
+      - "tools/image/den_update_manifest.py"
+      - "tools/image/den_fw_pack.py"
+      - "companion/Sources/DenPodCompanion/**"
+      - "companion/Tests/DenPodCompanionTests/**"
+      - "tests/host/storage/**"
+      - "tests/host/boot/**"
+      - "tests/host/firmware/**"
+      - ".github/workflows/wire-contracts.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wire-contracts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Swift <-> C <-> Python contracts (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: companion/.build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ runner.arch }}-
+
+      # The firmware suite generates the UI atlas through mk/ui.mk when it is
+      # missing, and that generator needs Pillow and fonttools. Installing them
+      # into a venv on PATH keeps the runner's system Python untouched.
+      - name: Set up Python for the UI atlas
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --disable-pip-version-check pillow fonttools
+          echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
+
+      - name: Swift <-> C wire contract tests
+        run: |
+          swift test --package-path companion --filter "DenPodIndexInteropTests|DenPodIndexWriterTests|DeviceSettingsTests|StateLogReaderTests|BootManifestRecordTests|UpdateManifestTests|UpdateDecisionTests|UpdateDownloadTests"
+
+      # The C half. These are host suites: they compile with the runner's own
+      # cc and never need the pinned arm-elf-eabi cross compiler, which is why
+      # they can run on a stock macOS image. storage-test also runs the HFS+
+      # and fsck crash arcs, so the job is sized for it.
+      - name: C wire & storage/boot/prefs suites
+        run: |
+          make -f mk/storage.mk storage-test
+          make -f mk/boot.mk boot-test
+          make -f mk/firmware.mk firmware-test
+
+      - name: Python image & manifest packing contracts
+        run: |
+          python3 tools/image/den_fw_pack.py --help >/dev/null
+          python3 tools/image/den_update_manifest.py --selftest
+          python3 -m unittest tests/host/tools/test_image_tools.py -v
+
+      - name: Write contract summary
+        run: |
+          {
+            echo "## Wire-format contracts verified"
+            echo ""
+            echo "All three writers and readers agreed at \`${{ github.sha }}\`:"
+            echo ""
+            echo "| Wire format | Where it lives |"
+            echo "|---|---|"
+            echo "| \`DNIX\` index + model library | C \`shared/formats/index\`, \`shared/model\` <-> Swift \`DenPodIndexInteropTests\`, \`DenPodIndexWriterTests\` |"
+            echo "| \`DNST\` settings.bin | C \`shared/services/state\` <-> Swift \`DeviceSettingsTests\` |"
+            echo "| \`0xDF\` state log | C \`shared/services/state\` <-> Swift \`StateLogReaderTests\` |"
+            echo "| \`DENPMANI\` boot manifest | C \`bootloader/den_records\` <-> Swift \`BootManifestRecordTests\` |"
+            echo "| \`DENPUPDT\` update manifest | Python \`tools/image/den_update_manifest.py\` <-> Swift \`UpdateManifestTests\`, \`UpdateDecisionTests\`, \`UpdateDownloadTests\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

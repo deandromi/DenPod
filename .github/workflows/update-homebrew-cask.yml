@@ -1,0 +1,147 @@
+# Proposal #5: automated Homebrew cask updater.
+#
+# A release is only installable through Homebrew once denpod.rb points at it
+# with its real SHA-256. This workflow downloads the released DMG, verifies it
+# against the release's SHA256SUMS.txt when that file is attached, and commits
+# the new url/sha256/version straight to main. It is called by the release
+# workflow (workflow_call) and can also be run by hand (workflow_dispatch).
+name: Update Homebrew Cask
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      asset_name:
+        required: false
+        type: string
+        default: "ShedPod-macOS.dmg"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+        default: "preview"
+      asset_name:
+        required: false
+        type: string
+        default: "ShedPod-macOS.dmg"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-homebrew-cask
+  cancel-in-progress: false
+
+jobs:
+  update-cask:
+    name: update denpod.rb sha256
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download release asset and verify SHA256SUMS
+        id: asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          ASSET: ${{ inputs.asset_name || 'ShedPod-macOS.dmg' }}
+        run: |
+          set -euo pipefail
+
+          # Only a real release tag or the rolling preview may be published.
+          if ! printf '%s\n' "$TAG" | grep -Eq '^(preview|v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'; then
+            echo "::error::release_tag '$TAG' is not 'preview' or 'vX.Y.Z[-suffix]'"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/cask-dl"
+          gh release download "$TAG" --pattern "$ASSET" --dir "$RUNNER_TEMP/cask-dl"
+
+          # SHA256SUMS.txt is optional: older releases do not carry it. When it
+          # is there, the downloaded asset must match its line before the cask
+          # is allowed to point at it.
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qxF 'SHA256SUMS.txt'; then
+            gh release download "$TAG" --pattern 'SHA256SUMS.txt' --dir "$RUNNER_TEMP/cask-dl"
+            ( cd "$RUNNER_TEMP/cask-dl" \
+              && grep -E " [ *]${ASSET}\$" SHA256SUMS.txt | sha256sum -c - )
+          else
+            echo "SHA256SUMS.txt is not attached to $TAG; using the downloaded file as-is"
+          fi
+
+          DMG_SHA256="$(sha256sum "$RUNNER_TEMP/cask-dl/$ASSET" | awk '{print $1}')"
+          {
+            echo "sha256=$DMG_SHA256"
+            echo "tag=$TAG"
+            echo "asset=$ASSET"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update companion/Packaging/denpod.rb
+        env:
+          DMG_SHA256: ${{ steps.asset.outputs.sha256 }}
+          TAG: ${{ steps.asset.outputs.tag }}
+          ASSET: ${{ steps.asset.outputs.asset }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          path = pathlib.Path("companion/Packaging/denpod.rb")
+          text = path.read_text()
+
+          sha256 = os.environ["DMG_SHA256"]
+          tag = os.environ["TAG"]
+          asset = os.environ["ASSET"]
+          repo = os.environ["REPO"]
+
+          text, count = re.subn(
+              r"^  sha256 .*$", lambda _: f'  sha256 "{sha256}"', text, count=1, flags=re.M
+          )
+          assert count == 1, "denpod.rb has no sha256 line"
+
+          url = f'  url "https://github.com/{repo}/releases/download/{tag}/{asset}"'
+          text, count = re.subn(r"^  url .*$", lambda _: url, text, count=1, flags=re.M)
+          assert count == 1, "denpod.rb has no url line"
+
+          # The preview channel keeps its existing version; a real tag defines it.
+          if tag.startswith("v"):
+              version = tag[1:]
+              text, count = re.subn(
+                  r"^  version .*$", lambda _: f'  version "{version}"', text, count=1, flags=re.M
+              )
+              assert count == 1, "denpod.rb has no version line"
+
+          path.write_text(text)
+          PY
+
+      - name: Validate Ruby syntax
+        run: ruby -c companion/Packaging/denpod.rb
+
+      - name: Commit and push if changed
+        env:
+          TAG: ${{ steps.asset.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if git diff --quiet -- companion/Packaging/denpod.rb; then
+            echo "denpod.rb is already up to date" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add companion/Packaging/denpod.rb
+          git commit -m "companion: update Homebrew cask sha256 for ${TAG}"
+          git pull --rebase origin main
+          git push origin HEAD:main
