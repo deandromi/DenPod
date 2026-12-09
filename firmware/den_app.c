@@ -48,6 +48,10 @@
  * deadline is a plain den_time_t and no 64-bit arithmetic is involved. */
 #define APP_US_PER_MINUTE 60000000u
 
+/* §3.6 / §6.6: Charging is dismissed by any press and returns after 30 s of
+ * no interaction. */
+#define APP_CHARGING_IDLE_US 30000000u
+
 /* The wheel a build with no board reader gets. §12.3 forbids an address in this
  * file, so the raw word arrives through den_wheel_read_fn; a build whose board
  * has no wheel reader yet answers "nothing closed, nothing turning" rather than
@@ -471,7 +475,6 @@ static void app_load_settings(den_app *app)
             (void)den_ui_router_set_eq_custom(&app->ui_router, eqc.bands);
         }
         app->eq_custom_active_saved = den_ui_router_is_eq_custom(&app->ui_router);
-        (void)den_ui_router_eq_bands(&app->ui_router, app->eq_custom_saved);
         for (i = 0u; i < 5u; ++i)
         {
             app->eq_custom_saved[i] = app->ui_router.equalizer.levels_db[i];
@@ -825,6 +828,23 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         return;
     }
 
+    /* §6.6: flipping hold ON cancels any held buttons without fabricating a
+     * release edge, and keeps a dark screen asleep. */
+    if ((ev.hold_changed != 0u) && (ev.hold != 0u))
+    {
+        app->play_down = 0u;
+        app->play_hold_fired = 0u;
+        app->centre_down = 0u;
+        app->centre_hold_fired = 0u;
+        app->prev_down = 0u;
+        app->prev_scrub_active = 0u;
+        app->next_down = 0u;
+        app->next_scrub_active = 0u;
+        app->menu_down = 0u;
+        app->menu_hold_fired = 0u;
+        return;
+    }
+
     /* Any contact or turn is activity, including the hold switch's flip. A
      * dark screen wakes without moving (§3.6), so the pass that brings the
      * light back consumes the event and the next pass moves the selection. */
@@ -837,6 +857,28 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             return;
         }
         app->last_activity_us = den_time_now();
+    }
+
+    /* §3.6 / §6.6: any button edge dismisses the Charging screen back to Root
+     * until 30 s pass with no interaction or the cable is replugged. */
+    if ((app->ui_router.active == DEN_UI_SCREEN_CHARGING) && (ev.pressed != 0u))
+    {
+        if (den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ROOT) == DEN_OK)
+        {
+            app->charging_dismissed = 1u;
+            app->centre_down = 0u;
+            app->play_down = 0u;
+            app->prev_down = 0u;
+            app->next_down = 0u;
+            app->menu_down = 0u;
+            if (app->library != NULL)
+            {
+                (void)den_library_bridge_service(app->library);
+            }
+            (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+            app->ui_dirty = 1u;
+        }
+        return;
     }
 
     if (ev.rows != 0)
@@ -1348,50 +1390,30 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
                      den_backlight *light, den_wheel_read_fn wheel_read)
 {
     den_err status;
+    uint8_t *bytes;
+    uint32_t i;
 
     if (app == NULL)
     {
         return DEN_ERR_ARGUMENT;
     }
 
+    bytes = (uint8_t *)app;
+    for (i = 0u; i < (uint32_t)sizeof *app; ++i)
+    {
+        bytes[i] = 0u;
+    }
+
     app->panel_table = panel;
     app->light = light;
-    app->prefs = NULL;
-    app->library = NULL;
-    app->playback = NULL;
-    app->display_faults = 0u;
-    app->prefs_faults = 0u;
-    app->booted = 0u;
-    app->warm_boot = 0u;
-    app->ui_dirty = 0u;
-    app->menu_down_at = 0u;
-    app->last_activity_us = 0u;
-    app->sleep_deadline_us = 0u;
-    app->menu_down = 0u;
-    app->menu_hold_fired = 0u;
-    app->light_off = 0u;
-    app->sleep_expired = 0u;
     app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
     app->accent_saved = (uint8_t)DEN_UI_ACCENT_TERRACOTTA;
     /* §4.7 row 5's default is 15 s, option index DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX. */
     app->backlight_saved = (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
     app->brightness_saved = 1u;
-    app->shuffle_saved = 0u;
     app->repeat_saved = (uint8_t)DEN_UI_NP_REPEAT_OFF;
-    app->volume_limit_saved = 0u;
-    app->eq_preset_saved = 0u;
     app->volume_saved = APP_VOLUME_DEFAULT;
-    app->battery_charging_auto = 0u;
-    app->battery_seen = 0u;
-    app->battery_percent_255 = 0u;
-    app->battery_charging = 0u;
-    app->battery_full = 0u;
-    app->battery_percent_text[0] = '\0';
     app->panel_error = DEN_OK;
-
-    /* §15.7 About row: name, version, build hash and licence. Also rewritten
-     * in app_enter_loop after den_ui_router_init(). */
-    (void)den_app_update_about(app);
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
      * the expiry is a refusal: a panel that will not come up is the one thing
@@ -1660,21 +1682,23 @@ static void app_battery_percent_text(char *out, uint32_t capacity,
     }
 }
 
-/* Append `text`, never past the terminator's byte. Returns the new length. A
- * string that does not fit is cut, and den_ui_router_set_about_value refuses
- * the whole row afterwards rather than showing a version with its last
- * character missing — the cut is only here so no stack buffer is overrun. */
-static uint32_t app_append(char *out, uint32_t capacity, uint32_t at,
-                           const char *text)
+/* Append `text`, reporting 0 on success or -1 when `text` would truncate
+ * before its NUL byte so den_app_update_about refuses partial strings. */
+static int app_append(char *out, uint32_t capacity, uint32_t *at,
+                      const char *text)
 {
     uint32_t i;
 
-    for (i = 0u; (text[i] != '\0') && (at + 1u < capacity); ++i)
+    for (i = 0u; text[i] != '\0'; ++i)
     {
-        out[at] = text[i];
-        ++at;
+        if ((*at + 1u) >= capacity)
+        {
+            return -1;
+        }
+        out[*at] = text[i];
+        (*at)++;
     }
-    return at;
+    return 0;
 }
 
 den_err den_app_update_about(den_app *app)
@@ -1687,11 +1711,16 @@ den_err den_app_update_about(den_app *app)
         return DEN_ERR_ARGUMENT;
     }
 
-    at = app_append(text, (uint32_t)sizeof text, at, "DenPod ");
-    at = app_append(text, (uint32_t)sizeof text, at, APP_VERSION_TEXT);
-    at = app_append(text, (uint32_t)sizeof text, at, " ");
-    at = app_append(text, (uint32_t)sizeof text, at, DEN_BUILD_HASH);
-    at = app_append(text, (uint32_t)sizeof text, at, " GPL-2.0-or-later");
+    if ((app_append(text, (uint32_t)sizeof text, &at, "DenPod ") != 0)
+        || (app_append(text, (uint32_t)sizeof text, &at, APP_VERSION_TEXT)
+            != 0)
+        || (app_append(text, (uint32_t)sizeof text, &at, " ") != 0)
+        || (app_append(text, (uint32_t)sizeof text, &at, DEN_BUILD_HASH) != 0)
+        || (app_append(text, (uint32_t)sizeof text, &at, " GPL-2.0-or-later")
+            != 0))
+    {
+        return DEN_ERR_STATE;
+    }
     text[at] = '\0';
     return den_ui_router_set_about_value(&app->ui_router, text);
 }
@@ -1713,8 +1742,8 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
         return err;
     }
 
-    if ((bin.updated_unix_s != 0u)
-        && (bin.updated_unix_s == app->settings_ts_saved))
+    if ((bin.updated_unix_s == 0u)
+        || (bin.updated_unix_s <= app->settings_ts_saved))
     {
         return DEN_OK;
     }
@@ -1766,6 +1795,40 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     return DEN_OK;
 }
 
+static uint8_t app_str_eq(const char *a, const char *b)
+{
+    uint32_t i = 0u;
+
+    if (a == NULL)
+        a = "";
+    if (b == NULL)
+        b = "";
+    while ((a[i] != '\0') && (b[i] != '\0'))
+    {
+        if (a[i] != b[i])
+            return 0u;
+        ++i;
+    }
+    return (a[i] == b[i]) ? 1u : 0u;
+}
+
+static void app_copy_str(char *dst, uint32_t cap, const char *src)
+{
+    uint32_t i = 0u;
+
+    if ((dst == NULL) || (cap == 0u))
+        return;
+    if (src != NULL)
+    {
+        while ((src[i] != '\0') && (i + 1u < cap))
+        {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
 den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
                                uint8_t usb_data_active)
 {
@@ -1804,13 +1867,17 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         if ((app->battery_seen == 0u) || (level != app->battery_percent_255)
             || (batt->charging != app->battery_charging)
             || (batt->full != app->battery_full)
-            || (charging->track_title != title)
-            || (charging->track_artist != artist)
+            || (app_str_eq(app->battery_track_title, title) == 0u)
+            || (app_str_eq(app->battery_track_artist, artist) == 0u)
             || (charging->playback_state != pb_state))
         {
             changed = 1u;
         }
 
+        app_copy_str(app->battery_track_title,
+                     (uint32_t)sizeof app->battery_track_title, title);
+        app_copy_str(app->battery_track_artist,
+                     (uint32_t)sizeof app->battery_track_artist, artist);
         charging->percent_255 = level;
         charging->percent_text = app->battery_percent_text;
         charging->status_text = status;
@@ -1823,12 +1890,16 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         && ((batt->charging != 0u)
             || ((batt->usb_present != 0u) && (batt->full != 0u))))
     {
-        if (app->ui_router.active == DEN_UI_SCREEN_ROOT)
+        if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
+            && ((app->charging_dismissed == 0u)
+                || (den_time_since(app->last_activity_us)
+                    >= APP_CHARGING_IDLE_US)))
         {
             if (den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_CHARGING)
                 == DEN_OK)
             {
                 app->battery_charging_auto = 1u;
+                app->charging_dismissed = 0u;
                 changed = 1u;
             }
         }
@@ -1841,6 +1912,7 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
     }
     else if ((batt->usb_present == 0u) && (batt->charging == 0u))
     {
+        app->charging_dismissed = 0u;
         if (app->battery_charging_auto != 0u)
         {
             /* The cable that put the screen there has gone. If the screen is

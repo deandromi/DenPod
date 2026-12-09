@@ -386,84 +386,36 @@ den_err den_prefs_open(den_prefs *prefs, struct den_ata *ata,
 
 den_err den_prefs_load_accent(den_prefs *prefs, uint8_t *accent)
 {
-    den_err err;
-
-    err = prefs_load_byte(prefs, DEN_PREFS_KEY_ACCENT, accent);
-    if (err == DEN_OK)
-    {
-        prefs->have_accent = 1u;
-        prefs->accent = *accent;
-    }
-    return err;
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_ACCENT, accent);
 }
 
 den_err den_prefs_save_accent(den_prefs *prefs, uint8_t accent)
 {
-    den_err err;
-
-    err = prefs_save_byte(prefs, DEN_PREFS_KEY_ACCENT, accent);
-    if (err == DEN_OK)
-    {
-        prefs->have_accent = 1u;
-        prefs->accent = accent;
-    }
-    return err;
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_ACCENT, accent);
 }
 
 den_err den_prefs_load_backlight(den_prefs *prefs, uint8_t *index)
 {
-    den_err err;
-
-    err = prefs_load_byte(prefs, DEN_PREFS_KEY_BACKLIGHT, index);
-    if (err == DEN_OK)
-    {
-        prefs->have_backlight = 1u;
-        prefs->backlight = *index;
-    }
-    return err;
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_BACKLIGHT, index);
 }
 
 den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index)
 {
-    den_err err;
-
-    err = prefs_save_byte(prefs, DEN_PREFS_KEY_BACKLIGHT, index);
-    if (err == DEN_OK)
-    {
-        prefs->have_backlight = 1u;
-        prefs->backlight = index;
-    }
-    return err;
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_BACKLIGHT, index);
 }
 
 den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index)
 {
-    den_err err;
-
-    err = prefs_load_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
-    if (err == DEN_OK)
-    {
-        prefs->have_brightness = 1u;
-        prefs->brightness = *index;
-    }
-    return err;
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
 }
 
 den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index)
 {
-    den_err err;
-
     if (index >= 4u)
     {
         return DEN_ERR_ARGUMENT;
     }
-    err = prefs_save_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
-    if (err == DEN_OK)
-    {
-        prefs->have_brightness = 1u;
-        prefs->brightness = index;
-    }
-    return err;
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
 }
 
 den_err den_prefs_load_shuffle(den_prefs *prefs, uint8_t *enabled)
@@ -538,6 +490,70 @@ den_err den_prefs_load_resume(den_prefs *prefs, uint64_t content_hash,
     }
     *elapsed_ms = scan.elapsed_ms;
     return DEN_OK;
+}
+
+struct prefs_resumes_scan
+{
+    const uint64_t *hashes;
+    uint32_t count;
+    uint32_t *elapsed_ms;
+    uint8_t *found;
+};
+
+static den_state_status prefs_visit_resumes(void *context, uint16_t type,
+                                            uint32_t key, const void *payload,
+                                            uint32_t length)
+{
+    struct prefs_resumes_scan *scan = (struct prefs_resumes_scan *)context;
+    const uint8_t *bytes = (const uint8_t *)payload;
+    uint64_t hash;
+    uint32_t elapsed;
+    uint32_t i;
+
+    if ((scan == NULL) || (payload == NULL))
+        return DEN_STATE_OK;
+    if ((type != DEN_PREFS_TYPE_RESUME) || (length != DEN_PREFS_RESUME_BYTES))
+        return DEN_STATE_OK;
+    hash = ((uint64_t)prefs_le32(&bytes[0]) << 32) | (uint64_t)key;
+    elapsed = prefs_le32(&bytes[4]);
+    for (i = 0u; i < scan->count; ++i)
+    {
+        if (scan->hashes[i] == hash)
+        {
+            scan->elapsed_ms[i] = elapsed;
+            scan->found[i] = 1u;
+        }
+    }
+    return DEN_STATE_OK;
+}
+
+den_err den_prefs_load_resumes(den_prefs *prefs, const uint64_t *hashes,
+                               uint32_t count, uint32_t *elapsed_ms,
+                               uint8_t *found)
+{
+    struct prefs_resumes_scan scan;
+    uint32_t i;
+
+    if ((prefs == NULL) || ((count > 0u) && ((hashes == NULL)
+                                             || (elapsed_ms == NULL)
+                                             || (found == NULL))))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    for (i = 0u; i < count; ++i)
+    {
+        elapsed_ms[i] = 0u;
+        found[i] = 0u;
+    }
+    if (count == 0u)
+    {
+        return (prefs->open != 0u) ? DEN_OK : DEN_ERR_STATE;
+    }
+    scan.hashes = hashes;
+    scan.count = count;
+    scan.elapsed_ms = elapsed_ms;
+    scan.found = found;
+    return prefs_read_log(prefs, prefs_visit_resumes, &scan);
 }
 
 den_err den_prefs_save_resume(den_prefs *prefs, uint64_t content_hash,

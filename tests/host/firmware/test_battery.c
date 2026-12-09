@@ -14,6 +14,9 @@
 #include <string.h>
 
 #include "den_app.h"
+#include "den_fake_panel.h"
+#include "den_fake_time.h"
+#include "den_fake_wheel.h"
 #include "den_ui_router.h"
 #include "den_test.h"
 
@@ -198,6 +201,97 @@ static int case_refusals(void)
     return 0;
 }
 
+static int case_dismiss_and_return_after_30s(void)
+{
+    den_battery_status batt;
+    uint32_t i;
+
+    fp_configure(0u, (uint16_t)DEN_LCD_CMD_8, (uint16_t)FP_W, (uint16_t)FP_H,
+                 0u);
+    fp_set_dma_polls(1u);
+    den_fake_time_reset();
+    den_fake_wheel_reset();
+    (void)den_time_init(den_fake_time_read);
+    memset(&app, 0, sizeof app);
+    fp_register_region(app.bringup.pixels,
+                       (uint32_t)sizeof app.bringup.pixels);
+    fp_register_region(app.bringup.lli, (uint32_t)sizeof app.bringup.lli);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), NULL, den_fake_wheel_read),
+             DEN_OK);
+    for (i = 0u; i < 16u; ++i)
+    {
+        den_err st = den_app_poll(&app);
+        if (st == DEN_OK)
+            break;
+        CHECK_EQ(st, DEN_ERR_BUSY);
+    }
+    CHECK_EQ(app.booted, 1u);
+
+    /* Plugged in: enters Charging. */
+    batt = reading(70u, 1u, 0u, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    CHECK_EQ(app.charging_dismissed, 0u);
+
+    /* Any button press (here Centre) dismisses Charging back to Root. */
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 1);
+    den_fake_time_advance(1000u);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.charging_dismissed, 1u);
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 0);
+    den_fake_time_advance(1000u);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+
+    /* Within 30 s of interaction, battery polls stay on Root. */
+    den_fake_time_advance(15000000u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+
+    /* After 30 s idle, battery poll re-enters Charging. */
+    den_fake_time_advance(16000000u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    CHECK_EQ(app.charging_dismissed, 0u);
+
+    /* Unplugging clears auto-charging back to Root. */
+    batt = reading(70u, 0u, 0u, 0u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    return 0;
+}
+
+static int case_in_place_track_text_change_repaints(void)
+{
+    den_battery_status batt = reading(55u, 1u, 0u, 1u);
+    char title_buf[32];
+    char artist_buf[32];
+    uint32_t marks;
+
+    fresh();
+    memcpy(title_buf, "Track One", 10u);
+    memcpy(artist_buf, "Artist A", 9u);
+    app.ui_router.now_playing.title = title_buf;
+    app.ui_router.now_playing.artist = artist_buf;
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+
+    /* Mutate strings in place (same pointers) — must still mark dirty. */
+    marks = fb.stat.dirty_marks;
+    memcpy(title_buf, "Track Two", 10u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK(fb.stat.dirty_marks > marks);
+
+    marks = fb.stat.dirty_marks;
+    memcpy(artist_buf, "Artist B", 9u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK(fb.stat.dirty_marks > marks);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -208,7 +302,11 @@ int main(void)
         { "a screen the person opened is not taken",
           case_a_person_s_screen_is_not_taken },
         { "Now Playing is mirrored into the bar", case_now_playing_is_mirrored },
-        { "null and pre-boot are refused", case_refusals }
+        { "null and pre-boot are refused", case_refusals },
+        { "Charging dismisses on button press and returns after 30 s idle",
+          case_dismiss_and_return_after_30s },
+        { "in-place track metadata changes trigger Charging repaint",
+          case_in_place_track_text_change_repaints }
     };
 
     return den_test_run("battery", cases,

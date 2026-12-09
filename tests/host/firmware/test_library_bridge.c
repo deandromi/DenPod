@@ -713,6 +713,55 @@ static int case_large_library_spoken_and_bounded_reads(void)
     return 0;
 }
 
+/* Two-segment ORDER_PATH search finds a sorted track even when the unsorted
+ * tail starts with a lexicographically earlier path, and resolve_hashes works
+ * in one sequential scan with duplicates and misses. */
+static int case_two_segment_m3u_and_resolve_hashes(void)
+{
+    struct index_fixture fixture;
+    uint64_t hashes[5];
+    den_model_track resolved[5];
+    const char *m3u = "Music/c.flac\nMusic/b.flac\n";
+
+    fresh();
+    /* Records 0..9 sorted ("Music/c.flac" last in sorted half), records
+     * 10..11 unsorted ("Music/b.flac" < "Music/z.flac"). */
+    if (index_fixture_build(&fixture, 12u, 2u, 0u) != 0)
+        return 1;
+    patch_fixture_path(fixture.bytes, 9u, "Music/c.flac");
+    patch_fixture_path(fixture.bytes, 10u, "Music/b.flac");
+    patch_fixture_path(fixture.bytes, 11u, "Music/z.flac");
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    source.reads = 0u;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "TwoSeg", m3u,
+                                                 strlen(m3u)),
+             DEN_OK);
+    CHECK_EQ(bridge.playlist_count, 1u);
+    CHECK_EQ(bridge.playlist_data[0].count, 2u);
+
+    /* Single-pass multi-hash resolution (with duplicate & missing). */
+    hashes[0] = 0x100001000ULL + 11u;
+    hashes[1] = 0x999999999ULL; /* missing */
+    hashes[2] = 0x100001000ULL + 1u;
+    hashes[3] = 0x100001000ULL + 11u; /* duplicate */
+    hashes[4] = 0x100001000ULL + 7u;
+    den_library_bridge_resolve_hashes(&bridge, hashes, 5u, resolved);
+    CHECK(resolved[0] != DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(resolved[1], DEN_MODEL_TRACK_NONE);
+    CHECK(resolved[2] != DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(resolved[3], resolved[0]);
+    CHECK(resolved[4] != DEN_MODEL_TRACK_NONE);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -736,7 +785,9 @@ int main(void)
         { "5,000 tracks stay whole past a 16-bit count",
           case_five_thousand_tracks_stay_whole },
         { "large library discovers spoken prefixes with bounded reads",
-          case_large_library_spoken_and_bounded_reads }
+          case_large_library_spoken_and_bounded_reads },
+        { "two-segment ORDER_PATH M3U lookup and batch hash resolution",
+          case_two_segment_m3u_and_resolve_hashes }
     };
 
     return den_test_run("library_bridge", cases,

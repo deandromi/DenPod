@@ -155,11 +155,8 @@ FW_ATLAS_GUARD := $(FW_BUILD)/atlas.guard
 FW_ATLAS_OBJ := $(FW_BUILD)/atlas/den_ui_atlas.o
 
 $(FW_ATLAS_GUARD):
-	@if test ! -f $(FW_ATLAS); then \
-	  echo "firmware: the atlas is missing; asking the ui lane for it"; \
-	  mkdir -p $(dir $(FW_ATLAS)); \
-	  $(MAKE) --no-print-directory -f mk/ui.mk atlas; \
-	fi
+	@mkdir -p $(dir $(FW_ATLAS))
+	@$(MAKE) --no-print-directory -f mk/ui.mk atlas
 
 
 
@@ -288,7 +285,7 @@ firmware-measure: $(FW_MEASURE_BIN)
 	./$(FW_MEASURE_BIN)
 
 $(FW_SIM_DYLIB): $(FW_SIM_SRC) $(FW_SIM_HEAD) $(FW_SUITE_SRC) $(FW_HEADS) \
-                 $(FW_SUITE_HEADS) | $(FW_ATLAS_GUARD)
+                 $(FW_SUITE_HEADS) $(wildcard $(FW_ATLAS)) | $(FW_ATLAS_GUARD)
 	@mkdir -p $(FW_BUILD)
 	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) -I$(FW_TESTS) -fPIC \
 	  -dynamiclib -install_name @rpath/libdenpod_sim.dylib \
@@ -296,14 +293,14 @@ $(FW_SIM_DYLIB): $(FW_SIM_SRC) $(FW_SIM_HEAD) $(FW_SUITE_SRC) $(FW_HEADS) \
 
 $(FW_SIM_TEST_BIN): $(FW_SIM_TEST_C) $(FW_SIM_SRC) $(FW_SIM_HEAD) \
                     $(FW_SUITE_SRC) $(FW_HEADS) $(FW_SUITE_HEADS) \
-                    tests/host/den_test.h | $(FW_ATLAS_GUARD)
+                    tests/host/den_test.h $(wildcard $(FW_ATLAS)) | $(FW_ATLAS_GUARD)
 	@mkdir -p $(FW_BUILD)
 	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) -I$(FW_TESTS) \
 	  $(FW_SIM_TEST_C) $(FW_SIM_SRC) $(FW_SUITE_SRC) $(FW_ATLAS) \
 	  -lpthread -o $@
 
 $(FW_BUILD)/%: $(FW_TESTS)/%.c $(FW_SUITE_SRC) $(FW_HEADS) $(FW_SUITE_HEADS) \
-               tests/host/den_test.h | $(FW_ATLAS_GUARD)
+               tests/host/den_test.h $(wildcard $(FW_ATLAS)) | $(FW_ATLAS_GUARD)
 	@mkdir -p $(FW_BUILD)
 	$(CC) $(FW_HOST_CFLAGS) $(FW_HOST_INCLUDES) $< $(FW_SUITE_SRC) \
 	  $(FW_ATLAS) -o $@
@@ -414,7 +411,7 @@ $(FW_BUILD)/device/%.o: %.c $(DEN_PIN_STAMP)
 # The atlas has no source path of its own to be matched by the pattern above, and
 # it is generated, so it gets its rule: one object, compiled from the artifact the
 # guard has just ensured, with the same flags as every other device object.
-$(FW_ATLAS_OBJ): $(DEN_PIN_STAMP) | $(FW_ATLAS_GUARD)
+$(FW_ATLAS_OBJ): $(wildcard $(FW_ATLAS)) $(DEN_PIN_STAMP) | $(FW_ATLAS_GUARD)
 	@mkdir -p $(dir $@)
 	$(FW_CC) $(FW_DEVICE_CFLAGS) -MMD -MP -c $(FW_ATLAS) -o $@
 
@@ -535,4 +532,4 @@ firmware-size: $(FW_OBJS)
 firmware-clean:
 	rm -rf $(FW_BUILD)
 
--include $(shell find $(FW_BUILD)/obj $(FW_BUILD)/device -name '*.d' 2>/dev/null)
+-include $(shell find $(FW_BUILD)/obj $(FW_BUILD)/device -name '*.d' 2>/dev/null) $(wildcard $(FW_BUILD)/atlas/*.d)

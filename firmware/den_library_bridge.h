@@ -180,11 +180,6 @@ typedef struct den_library_bridge
     /* The program whose screens are bound, borrowed. */
     den_app *app;
 
-    /* The caller's reader, kept because a reopen rebuilds the index with it. */
-    den_index_read_fn read;
-    void *read_context;
-    uint64_t read_length;
-
     /* The index's own order, kept so a drill-down is a scan of this table and
      * not a second walk of the index. */
     struct den_model_library_entry album_entries[DEN_LIBRARY_ALBUMS_MAX];
@@ -465,6 +460,13 @@ den_err den_library_bridge_add_spoken(den_library_bridge *bridge,
 /* Lookup track reference by 64-bit content hash, or DEN_MODEL_TRACK_NONE. */
 den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
                                                 uint64_t content_hash);
+
+/* Resolve up to `count` 64-bit content hashes to track references in a single
+ * sequential walk of the index; unresolved slots receive DEN_MODEL_TRACK_NONE. */
+void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
+                                       const uint64_t *hashes,
+                                       uint16_t count,
+                                       den_model_track *out_tracks);
 
 /* Look up sparse seek anchor 0..11 via den_index_seek_anchor. */
 int den_library_bridge_seek_anchor(den_library_bridge *bridge,

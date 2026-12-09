@@ -328,6 +328,25 @@ static uint32_t pb_rand_u32(den_playback_bridge *b, uint32_t limit)
     return (uint32_t)(((uint64_t)(x & 0xFFFFu) * (uint64_t)limit) >> 16);
 }
 
+static den_model_track s_pb_shuffle_snap[DEN_PLAYBACK_QUEUE_ROWS];
+
+static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
+                             uint32_t count)
+{
+    uint32_t i;
+
+    if (count <= (first + 1u))
+        return;
+    for (i = count - 1u; i > first; --i)
+    {
+        uint32_t j = first + pb_rand_u32(b, (i - first) + 1u);
+        den_model_track tmp = b->slots[i];
+
+        b->slots[i] = b->slots[j];
+        b->slots[j] = tmp;
+    }
+}
+
 static void pb_queue_two_digits(char *out, uint32_t capacity, uint32_t val)
 {
     uint32_t q = val / 10u;
@@ -343,7 +362,19 @@ static void pb_queue_two_digits(char *out, uint32_t capacity, uint32_t val)
     }
     else
     {
-        pb_track_of(out, capacity, val, val);
+        char digits[12];
+        uint32_t n = 0u;
+        uint32_t i;
+
+        do
+        {
+            digits[n++] = (char)('0' + (char)(val % 10u));
+            val /= 10u;
+        } while ((val > 0u) && (n < (uint32_t)sizeof digits));
+
+        for (i = 0u; (i < n) && ((i + 1u) < capacity); ++i)
+            out[i] = digits[n - 1u - i];
+        out[i] = '\0';
     }
 }
 
@@ -596,9 +627,9 @@ static void pb_sync_shuffle(den_playback_bridge *b)
     if (b->app == NULL)
         return;
     shuf = den_ui_router_shuffle(&b->app->ui_router);
-    (void)den_model_playback_set_shuffle(&b->playback, shuf);
     if (shuf == b->shuffle_seen)
         return;
+    (void)den_model_playback_set_shuffle(&b->playback, shuf);
     b->shuffle_seen = shuf;
 
     count = den_model_queue_count(&b->queue);
@@ -607,27 +638,18 @@ static void pb_sync_shuffle(den_playback_bridge *b)
 
     if (shuf != 0u)
     {
-        uint32_t i;
         if (b->rng_state == 0u)
             b->rng_state = (uint32_t)den_time_now() ^ (uint32_t)b->current_hash;
-        for (i = (uint32_t)(count - 1u); i > 1u; --i)
-        {
-            uint32_t j = 1u + pb_rand_u32(b, i);
-            den_model_track tmp = b->slots[i];
-
-            b->slots[i] = b->slots[j];
-            b->slots[j] = tmp;
-        }
+        pb_shuffle_slots(b, 1u, (uint32_t)count);
     }
     else if (b->orig_count > 0u)
     {
-        den_model_track snap[DEN_PLAYBACK_QUEUE_ROWS];
         uint32_t write_pos = 1u;
         uint32_t start = 0u;
         uint32_t i;
 
         for (i = 1u; i < (uint32_t)count; ++i)
-            snap[i] = b->slots[i];
+            s_pb_shuffle_snap[i] = b->slots[i];
 
         for (i = 0u; i < b->orig_count; ++i)
         {
@@ -644,10 +666,10 @@ static void pb_sync_shuffle(den_playback_bridge *b)
 
             for (k = 1u; k < (uint32_t)count; ++k)
             {
-                if (snap[k] == b->orig_slots[i])
+                if (s_pb_shuffle_snap[k] == b->orig_slots[i])
                 {
                     b->slots[write_pos] = b->orig_slots[i];
-                    snap[k] = DEN_MODEL_TRACK_NONE;
+                    s_pb_shuffle_snap[k] = DEN_MODEL_TRACK_NONE;
                     ++write_pos;
                     break;
                 }
@@ -656,9 +678,9 @@ static void pb_sync_shuffle(den_playback_bridge *b)
         for (i = 1u; (i < (uint32_t)count) && (write_pos < (uint32_t)count);
              ++i)
         {
-            if (snap[i] != DEN_MODEL_TRACK_NONE)
+            if (s_pb_shuffle_snap[i] != DEN_MODEL_TRACK_NONE)
             {
-                b->slots[write_pos] = snap[i];
+                b->slots[write_pos] = s_pb_shuffle_snap[i];
                 ++write_pos;
             }
         }
@@ -698,7 +720,7 @@ static void pb_set_metadata(den_playback_bridge *b)
     if (b->playing_number == 0u)
         b->playing_number = 1u;
     pb_track_of(b->now_track_of, sizeof b->now_track_of, b->playing_number,
-                count);
+                (count > 0u) ? (b->playing_number + count - 1u) : count);
 
     b->app->ui_router.now_playing.title = b->now_title;
     b->app->ui_router.now_playing.artist = b->now_artist;
@@ -954,14 +976,33 @@ static void pb_service_volume(den_playback_bridge *b)
 
 /* --- starting and stopping a stream -------------------------------------- */
 
+/* Compact unread tail bytes to the start of `window` and fill the remaining
+ * room from the reader. Called both when `window_pos >= window_len` and when
+ * a decoder asks for `DEN_DEC_MORE` with 0 consumed on a straddling unit. */
 static int pb_refill(den_playback_bridge *b)
 {
+    size_t keep = 0u;
+    size_t space;
     size_t room;
     size_t want;
+    uint32_t i;
+    uint64_t read_at;
     int got;
 
     if (b->read == NULL)
         return 0;
+    if (b->window_pos < b->window_len)
+    {
+        keep = (size_t)(b->window_len - b->window_pos);
+        if ((keep > 0u) && (b->window_pos > 0u))
+        {
+            for (i = 0u; i < (uint32_t)keep; ++i)
+                b->window[i] = b->window[b->window_pos + i];
+        }
+    }
+    b->window_len = (uint32_t)keep;
+    b->window_pos = 0u;
+
     if (b->file_offset >= b->file_length)
     {
         if (b->finished == 0u)
@@ -971,10 +1012,13 @@ static int pb_refill(den_playback_bridge *b)
         }
         return 0;
     }
+    space = (size_t)DEN_PLAYBACK_WINDOW_BYTES - keep;
+    if (space == 0u)
+        return 0;
     room = (size_t)(b->file_length - b->file_offset);
-    want = (room < (size_t)DEN_PLAYBACK_WINDOW_BYTES) ? room
-                                                      : (size_t)DEN_PLAYBACK_WINDOW_BYTES;
-    got = b->read(b->read_context, b->file_offset, b->window, want);
+    want = (room < space) ? room : space;
+    read_at = b->file_offset;
+    got = b->read(b->read_context, read_at, b->window + keep, want);
     if (got != 0)
     {
         if (b->finished == 0u)
@@ -984,14 +1028,15 @@ static int pb_refill(den_playback_bridge *b)
         }
         return 0;
     }
-    if (b->file_offset == 0u)
+    if (read_at == 0u)
     {
-        den_audio_rg_scan_header(b->window, (uint32_t)want, &b->track_rg);
+        den_audio_rg_scan_header(b->window, (uint32_t)(keep + want),
+                                 &b->track_rg);
         b->rg_scanned = 1u;
         pb_sync_replaygain(b, 1u);
     }
     b->file_offset += (uint64_t)want;
-    b->window_len = (uint32_t)want;
+    b->window_len = (uint32_t)(keep + want);
     b->window_pos = 0u;
     return 1;
 }
@@ -1100,16 +1145,7 @@ static int pb_advance_queue_step(den_playback_bridge *b)
         }
         if (b->shuffle_seen != 0u)
         {
-            uint16_t c = den_model_queue_count(&b->queue);
-            uint32_t i;
-            for (i = (uint32_t)(c - 1u); i > 0u; --i)
-            {
-                uint32_t j = pb_rand_u32(b, i + 1u);
-                den_model_track tmp = b->slots[i];
-
-                b->slots[i] = b->slots[j];
-                b->slots[j] = tmp;
-            }
+            pb_shuffle_slots(b, 0u, (uint32_t)den_model_queue_count(&b->queue));
         }
         b->playing_number = 1u;
         den_model_playback_start(&b->playback);
@@ -1120,6 +1156,43 @@ static int pb_advance_queue_step(den_playback_bridge *b)
     if (b->app != NULL)
         b->app->ui_router.now_playing.playing = 0u;
     return 0;
+}
+
+static uint8_t pb_lower_ascii(char c)
+{
+    return (uint8_t)(((c >= 'A') && (c <= 'Z')) ? (c + ('a' - 'A')) : c);
+}
+
+static uint8_t pb_prefix_ci(const char *s, const char *prefix)
+{
+    uint32_t i = 0u;
+
+    while (prefix[i] != '\0')
+    {
+        if (pb_lower_ascii(s[i]) != (uint8_t)prefix[i])
+            return 0u;
+        ++i;
+    }
+    return 1u;
+}
+
+static uint8_t pb_is_spoken_track(den_playback_bridge *b, den_model_track track,
+                                  uint8_t fallback)
+{
+    char path[512];
+    const char *p;
+
+    if ((b->library == NULL)
+        || (den_model_library_path(&b->library->library, track, path,
+                                   sizeof path)
+            != DEN_MODEL_LIBRARY_OK))
+    {
+        return fallback;
+    }
+    p = (path[0] == '/') ? &path[1] : path;
+    return (pb_prefix_ci(p, "podcasts/") || pb_prefix_ci(p, "audiobooks/"))
+               ? 1u
+               : 0u;
 }
 
 static void pb_play_current(den_playback_bridge *b)
@@ -1157,6 +1230,17 @@ static void pb_play_current(den_playback_bridge *b)
             pb_stop_stream(b, 1u);
             return;
         }
+        if ((info.flags & DEN_INDEX_FLAG_UNPLAYABLE) != 0u)
+        {
+            if ((pb_record_track_failure(b, (uint16_t)info.format, 5u,
+                                         info.content_hash)
+                 != 0)
+                && (pb_advance_queue_step(b) != 0))
+            {
+                continue;
+            }
+            return;
+        }
         if (pb_resolve_track_source(b, track, &read, &context, &length) != 0)
         {
             /* A host suite without an audio source keeps queue & screen intact. */
@@ -1181,6 +1265,8 @@ static void pb_play_current(den_playback_bridge *b)
             pb_resume_save(b);
 
         b->current = track;
+        if (b->queue_mixed_spoken != 0u)
+            b->current_spoken = pb_is_spoken_track(b, track, b->current_spoken);
         b->scrobble_played_ms = 0u;
         b->scrobble_logged = 0u;
         if (den_playback_bridge_play(b, info.format, read, context, length)
@@ -1232,6 +1318,7 @@ static void pb_on_ring_pop(den_playback_bridge *b)
             pb_set_metadata(b);
             pb_load_track_lrc(b);
             pb_sync_queue_ui(b);
+            pb_resume_restore(b);
             new_rate = pb_decoder_rate(b);
             if ((new_rate != 0u) && (new_rate != b->sample_rate)
                 && ((new_rate == DEN_AUDIO_EQ_RATE_44100)
@@ -1310,7 +1397,8 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     if (den_library_bridge_track_info(b->library, next_track, &info) != 0)
         return 0;
     if ((info.format == DEN_INDEX_FORMAT_UNKNOWN)
-        || (info.format > DEN_INDEX_FORMAT_AAC))
+        || (info.format > DEN_INDEX_FORMAT_AAC)
+        || ((info.flags & DEN_INDEX_FLAG_UNPLAYABLE) != 0u))
         return 0;
     if (pb_resolve_track_source(b, next_track, &read, &context, &length) != 0)
         return 0;
@@ -1339,6 +1427,11 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
 
     tail = den_audio_ring_filled(&b->ring);
     b->current = next_track;
+    if (b->queue_mixed_spoken != 0u)
+    {
+        b->current_spoken = pb_is_spoken_track(b, next_track,
+                                               b->current_spoken);
+    }
     b->format = info.format;
     b->read = read;
     b->read_context = context;
@@ -1362,6 +1455,7 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
         pb_set_metadata(b);
         pb_load_track_lrc(b);
         pb_sync_queue_ui(b);
+        pb_resume_restore(b);
     }
     else
     {
@@ -1561,7 +1655,6 @@ static void pb_step(den_playback_bridge *b)
         applied = den_audio_eq_apply(&b->eq, b->chunks[index], pairs * 2u);
         (void)applied;
         b->chunk_pairs[index] = pairs;
-        b->chunk_done[index] = 1u;
         (void)den_audio_ring_publish(&b->ring);
         return;
     }
@@ -1622,11 +1715,18 @@ static void pb_step(den_playback_bridge *b)
         }
         return;
     }
-    if ((status == DEN_DEC_MORE)
-        && ((b->window_len - b->window_pos) == DEN_PLAYBACK_WINDOW_BYTES))
+    if ((status == DEN_DEC_MORE) && (consumed == 0u))
     {
-        /* One unit larger than the whole window: refuse rather than spin. */
-        pb_on_track_failure(b, (uint16_t)b->format, 3u, b->current_hash);
+        if ((b->window_len - b->window_pos) == DEN_PLAYBACK_WINDOW_BYTES)
+        {
+            /* One unit larger than the whole window: refuse rather than spin. */
+            pb_on_track_failure(b, (uint16_t)b->format, 3u, b->current_hash);
+        }
+        else
+        {
+            /* Compact remaining tail and fetch more bytes, or finish at EOF. */
+            (void)pb_refill(b);
+        }
     }
 }
 
@@ -1833,6 +1933,7 @@ static void pb_select_run(den_playback_bridge *bridge,
         return;
     bridge->playing_number = track_index + 1u;
     bridge->current_spoken = (spoken != 0u) ? 1u : 0u;
+    bridge->queue_mixed_spoken = 0u;
 
     if ((bridge->app != NULL)
         && (den_ui_router_shuffle(&bridge->app->ui_router) != 0u))
@@ -1842,17 +1943,7 @@ static void pb_select_run(den_playback_bridge *bridge,
         bridge->shuffle_seen = 1u;
         if (bridge->rng_state == 0u)
             bridge->rng_state = (uint32_t)den_time_now() ^ track_index;
-        if (c > 2u)
-        {
-            for (i = (uint32_t)(c - 1u); i > 1u; --i)
-            {
-                uint32_t j = 1u + pb_rand_u32(bridge, i);
-                den_model_track tmp = bridge->slots[i];
-
-                bridge->slots[i] = bridge->slots[j];
-                bridge->slots[j] = tmp;
-            }
-        }
+        pb_shuffle_slots(bridge, 1u, (uint32_t)c);
     }
     else
     {
@@ -2017,6 +2108,8 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
         return;
     if (bridge->current == DEN_MODEL_TRACK_NONE)
         return;
+    if (den_model_queue_carrying(&bridge->queue) != 0)
+        return;
     bridge->consecutive_bad_tracks = 0u;
     if (den_model_playback_elapsed(&bridge->playback) >= 3000u)
     {
@@ -2052,6 +2145,8 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
 
 uint32_t den_playback_bridge_elapsed(const den_playback_bridge *bridge)
 {
+    if (bridge == NULL)
+        return 0u;
     return den_model_playback_elapsed(&bridge->playback);
 }
 
@@ -2075,6 +2170,7 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
 
     if ((bridge == NULL) || (bridge->started == 0u))
         return DEN_ERR_STATE;
+    bridge->pending_seek_ms = 0u;
     if ((bridge->duration_ms != 0u) && (target_ms > bridge->duration_ms))
         target_ms = bridge->duration_ms;
     rate = (bridge->sample_rate != 0u) ? bridge->sample_rate : 44100u;
@@ -2379,6 +2475,8 @@ int den_playback_bridge_queue_play_or_append_track(den_playback_bridge *bridge,
     }
     if (den_model_queue_append(&bridge->queue, track) != 1)
         return 0;
+    if ((spoken != 0u) != (bridge->current_spoken != 0u))
+        bridge->queue_mixed_spoken = 1u;
     if (bridge->orig_count < DEN_PLAYBACK_QUEUE_ROWS)
     {
         bridge->orig_slots[bridge->orig_count] = track;
@@ -2418,6 +2516,9 @@ void den_playback_bridge_save_queue(den_playback_bridge *bridge)
     (void)den_prefs_save_queue(bridge->app->prefs, &rec);
 }
 
+typedef char den_pb_restore_cap_ok[
+    (DEN_PREFS_QUEUE_MAX_TRACKS <= DEN_PLAYBACK_QUEUE_ROWS) ? 1 : -1];
+
 void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
 {
     den_prefs_queue_record rec;
@@ -2432,14 +2533,16 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
         return;
     if (rec.count == 0u)
         return;
+    if (rec.count > DEN_PLAYBACK_QUEUE_ROWS)
+        rec.count = DEN_PLAYBACK_QUEUE_ROWS;
 
+    den_library_bridge_resolve_hashes(bridge->library, rec.hashes, rec.count,
+                                      resolved);
     for (i = 0u; i < rec.count; ++i)
     {
-        den_model_track trk =
-            den_library_bridge_find_by_hash(bridge->library, rec.hashes[i]);
-        if (trk != DEN_MODEL_TRACK_NONE)
+        if (resolved[i] != DEN_MODEL_TRACK_NONE)
         {
-            resolved[rcount] = trk;
+            resolved[rcount] = resolved[i];
             rcount++;
         }
     }
@@ -2452,6 +2555,8 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     bridge->orig_count = rcount;
     bridge->playing_number = 1u;
     bridge->current = resolved[0];
+    bridge->current_spoken = pb_is_spoken_track(bridge, resolved[0], 0u);
+    bridge->queue_mixed_spoken = 1u;
     pb_sync_queue_ui(bridge);
     pb_play_current(bridge);
     if (rec.elapsed_ms > 0u)

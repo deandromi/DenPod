@@ -696,8 +696,10 @@ static den_err lb_add_spoken_group(den_library_bridge *b, uint8_t kind,
             b->audiobooks[*count].cover_68 = NULL;
             b->audiobooks[*count].cover_kind = (uint8_t)(*count % 6u);
             b->audiobooks[*count].progress_255 = 0u;
-            lb_copy(b->audiobook_authors[*count], DEN_LIBRARY_ARTIST_META_BYTES,
-                    "");
+            b->audiobook_authors[*count][0] = '\0';
+            (void)den_model_library_artist_name(&b->library, source->track,
+                                                b->audiobook_authors[*count],
+                                                DEN_LIBRARY_ARTIST_META_BYTES);
         }
         (*count)++;
     }
@@ -831,7 +833,12 @@ static int lb_path_cmp_prefix_at(den_library_bridge *b, uint32_t position,
         return -1;
     if (den_model_library_path(&b->library, track, path, sizeof path)
         != DEN_MODEL_LIBRARY_OK)
-        return -1;
+    {
+        /* A track whose path exceeds 512 bytes is skipped rather than
+         * aborting the spoken prefix discovery walk. */
+        *out_cmp = -1;
+        return 0;
+    }
     *out_cmp = lb_raw_lower_cmp_prefix(path, prefix);
     return 0;
 }
@@ -977,26 +984,36 @@ static void lb_spoken_progress(den_library_bridge *b, uint8_t kind,
                                uint32_t index)
 {
     den_library_spoken_group *group = lb_group_at(b, kind, index);
+    uint64_t hashes[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+    uint32_t resumed[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+    uint8_t found[DEN_LIBRARY_PODCAST_EPISODES_MAX];
     uint32_t duration_total = 0u;
     uint32_t elapsed_total = 0u;
     uint32_t i;
 
-    group->unplayed = 0u;
     for (i = 0u; i < group->count; ++i)
     {
         struct den_model_library_track_info info;
-        uint32_t elapsed = 0u;
 
+        hashes[i] = 0u;
+        resumed[i] = 0u;
+        found[i] = 0u;
         if (den_library_bridge_track_info(b, group->refs[i], &info) != 0)
             continue;
         duration_total += info.duration_ms;
-        if ((b->app != NULL) && (b->app->prefs != NULL)
-            && (den_prefs_load_resume(b->app->prefs, info.content_hash,
-                                      &elapsed)
-                == DEN_OK))
-        {
-            elapsed_total += elapsed;
-        }
+        hashes[i] = info.content_hash;
+    }
+    if ((b->app != NULL) && (b->app->prefs != NULL) && (group->count > 0u))
+    {
+        (void)den_prefs_load_resumes(b->app->prefs, hashes, group->count,
+                                     resumed, found);
+    }
+    group->unplayed = 0u;
+    for (i = 0u; i < group->count; ++i)
+    {
+        uint32_t elapsed = (found[i] != 0u) ? resumed[i] : 0u;
+
+        elapsed_total += elapsed;
         if (elapsed == 0u)
             ++group->unplayed;
     }
@@ -1118,14 +1135,11 @@ static int lb_path_compare(const char *left, const char *right)
     }
 }
 
-/* The index's path order is sorted, so a playlist line is a binary search and
- * not a walk. Returns 1 with the track, 0 when no record has that path, and -1
- * when the index refused a read. */
-static int lb_find_track(den_library_bridge *b, const char *wanted,
-                         den_model_track *out)
+/* Binary-search `[low, high)` in ORDER_PATH for `wanted`. */
+static int lb_find_track_range(den_library_bridge *b, uint32_t low,
+                               uint32_t high, const char *wanted,
+                               den_model_track *out)
 {
-    uint32_t low = 0u;
-    uint32_t high = b->library.counts.tracks;
     char path[512];
 
     while (low < high)
@@ -1154,6 +1168,26 @@ static int lb_find_track(den_library_bridge *b, const char *wanted,
             high = mid;
     }
     return 0;
+}
+
+/* The index's path order stores tagged tracks sorted before the
+ * DEN_INDEX_FLAG_UNSORTED tail (each segment sorted by pathSort). Search both
+ * segments so an unsorted track sorting earlier cannot hide a tagged one. */
+static int lb_find_track(den_library_bridge *b, const char *wanted,
+                         den_model_track *out)
+{
+    uint32_t total = b->library.counts.tracks;
+    uint32_t sorted_end = 0u;
+    int found;
+
+    if (total == 0u)
+        return 0;
+    if (lb_find_unsorted_start(b, total, &sorted_end) != 0)
+        return -1;
+    found = lb_find_track_range(b, 0u, sorted_end, wanted, out);
+    if (found != 0)
+        return found;
+    return lb_find_track_range(b, sorted_end, total, wanted, out);
 }
 
 static void lb_playlist_rebind(den_library_bridge *b)
@@ -1478,7 +1512,7 @@ static uint32_t lb_global_album_of(const den_library_bridge *b,
             && (b->album_entries[i].id == entry->id))
             return i;
     }
-    return 0u;
+    return 0xFFFFFFFFu;
 }
 
 static void lb_load_artist(den_library_bridge *b, uint32_t index)
@@ -1677,16 +1711,12 @@ static void lb_load_podcast(den_library_bridge *b, uint32_t index)
 
     lb_copy(b->podcast_meta_title, DEN_LIBRARY_META_BYTES,
             b->podcast_titles[index]);
+    b->podcast_meta_line1[0] = '\0';
+    if (group->count > 0u)
     {
-        char host[DEN_LIBRARY_ARTIST_META_BYTES];
-
-        host[0] = '\0';
-        if (group->count > 0u)
-        {
-            (void)den_model_library_artist_name(&b->library, group->refs[0],
-                                                host, sizeof host);
-        }
-        lb_copy(b->podcast_meta_line1, DEN_LIBRARY_META_BYTES, host);
+        (void)den_model_library_artist_name(&b->library, group->refs[0],
+                                            b->podcast_meta_line1,
+                                            DEN_LIBRARY_META_BYTES);
     }
     lb_count_text(b->podcast_meta_line2, DEN_LIBRARY_META_BYTES,
                   group->unplayed, " unplayed");
@@ -1905,9 +1935,6 @@ den_err den_library_bridge_open_index(den_library_bridge *bridge,
         != DEN_MODEL_LIBRARY_OK)
         return DEN_ERR_STATE;
 
-    bridge->read = read;
-    bridge->read_context = context;
-    bridge->read_length = length;
     bridge->open = 1u;
     bridge->album_loaded = 0u;
     bridge->artist_loaded = 0u;
@@ -2010,6 +2037,19 @@ den_err den_library_bridge_open_hfs(den_library_bridge *bridge,
     return DEN_OK;
 }
 
+static int lb_fill_one_cover(den_library_bridge *b, const den_rgb565 **slot,
+                             uint64_t content_hash)
+{
+    const den_rgb565 *cover = lb_cover68(b, content_hash);
+
+    if (*slot != cover)
+    {
+        *slot = cover;
+        return 1;
+    }
+    return 0;
+}
+
 int den_library_bridge_service(den_library_bridge *bridge)
 {
     den_ui_screen active;
@@ -2030,16 +2070,11 @@ int den_library_bridge_service(den_library_bridge *bridge)
         for (i = 0u; i < DEN_UI_ALBUMS_PAGE; ++i)
         {
             uint32_t row = first + i;
-            const den_rgb565 *cover;
 
             if (row >= bridge->album_count)
                 break;
-            cover = lb_cover68(bridge, bridge->album_cover_hash[row]);
-            if (bridge->albums[row].cover_68 != cover)
-            {
-                bridge->albums[row].cover_68 = cover;
-                changed = 1;
-            }
+            changed |= lb_fill_one_cover(bridge, &bridge->albums[row].cover_68,
+                                         bridge->album_cover_hash[row]);
         }
     }
     else if (active == DEN_UI_SCREEN_PLAYLISTS)
@@ -2051,16 +2086,12 @@ int den_library_bridge_service(den_library_bridge *bridge)
         for (i = 0u; i < (DEN_UI_PLAYLISTS_COLS * DEN_UI_PLAYLISTS_ROWS); ++i)
         {
             uint32_t row = first + i;
-            const den_rgb565 *cover;
 
             if (row >= bridge->playlist_count)
                 break;
-            cover = lb_cover68(bridge, bridge->playlist_data[row].cover_hash);
-            if (bridge->playlist_items[row].cover_68 != cover)
-            {
-                bridge->playlist_items[row].cover_68 = cover;
-                changed = 1;
-            }
+            changed |= lb_fill_one_cover(
+                bridge, &bridge->playlist_items[row].cover_68,
+                bridge->playlist_data[row].cover_hash);
         }
     }
     else if (active == DEN_UI_SCREEN_PODCASTS)
@@ -2071,16 +2102,11 @@ int den_library_bridge_service(den_library_bridge *bridge)
         for (i = 0u; i < (DEN_UI_PODCASTS_COLS * DEN_UI_PODCASTS_ROWS); ++i)
         {
             uint32_t row = first + i;
-            const den_rgb565 *cover;
 
             if (row >= bridge->podcast_count)
                 break;
-            cover = lb_cover68(bridge, bridge->podcast_groups[row].cover_hash);
-            if (bridge->podcasts[row].cover_68 != cover)
-            {
-                bridge->podcasts[row].cover_68 = cover;
-                changed = 1;
-            }
+            changed |= lb_fill_one_cover(bridge, &bridge->podcasts[row].cover_68,
+                                         bridge->podcast_groups[row].cover_hash);
             if (screen_changed != 0u)
             {
                 /* A resume position is a log scan, so the list's "unplayed"
@@ -2101,16 +2127,12 @@ int den_library_bridge_service(den_library_bridge *bridge)
              ++i)
         {
             uint32_t row = first + i;
-            const den_rgb565 *cover;
 
             if (row >= bridge->audiobook_count)
                 break;
-            cover = lb_cover68(bridge, bridge->audiobook_groups[row].cover_hash);
-            if (bridge->audiobooks[row].cover_68 != cover)
-            {
-                bridge->audiobooks[row].cover_68 = cover;
-                changed = 1;
-            }
+            changed |= lb_fill_one_cover(
+                bridge, &bridge->audiobooks[row].cover_68,
+                bridge->audiobook_groups[row].cover_hash);
             if (screen_changed != 0u)
             {
                 lb_spoken_progress(bridge, 2u, row);
@@ -2126,8 +2148,17 @@ int den_library_bridge_service(den_library_bridge *bridge)
         {
             uint32_t row = bridge->app->artist_detail.selected;
 
-            if (row < DEN_LIBRARY_TRACKS_MAX)
+            if ((row < DEN_LIBRARY_TRACKS_MAX)
+                && (bridge->artist_album_global[row] < bridge->album_count))
+            {
                 want = bridge->artist_album_global[row];
+            }
+            else if ((row < DEN_LIBRARY_TRACKS_MAX)
+                     && (bridge->artist_album_global[row] == 0xFFFFFFFFu))
+            {
+                bridge->last_screen = (uint8_t)active;
+                return changed;
+            }
         }
         else if ((den_ui_screen)bridge->last_screen == DEN_UI_SCREEN_RECENT)
         {
@@ -2199,60 +2230,66 @@ int den_library_bridge_service(den_library_bridge *bridge)
     return changed;
 }
 
-const den_model_track *den_library_bridge_album_tracks(
-    const den_library_bridge *bridge, uint32_t *count)
+static const den_model_track *lb_loaded_tracks(const den_library_bridge *b,
+                                               uint8_t loaded, uint32_t n,
+                                               const den_model_track *refs,
+                                               uint32_t *count)
 {
-    if ((bridge == NULL) || (bridge->album_loaded == 0u))
+    if ((b == NULL) || (loaded == 0u))
     {
         if (count != NULL)
             *count = 0u;
         return NULL;
     }
     if (count != NULL)
-        *count = bridge->album_track_count;
-    return bridge->album_refs;
+        *count = n;
+    return refs;
+}
+
+const den_model_track *den_library_bridge_album_tracks(
+    const den_library_bridge *bridge, uint32_t *count)
+{
+    return (bridge == NULL)
+               ? lb_loaded_tracks(NULL, 0u, 0u, NULL, count)
+               : lb_loaded_tracks(bridge, bridge->album_loaded,
+                                  bridge->album_track_count,
+                                  bridge->album_refs, count);
 }
 
 const den_model_track *den_library_bridge_playlist_tracks(
     const den_library_bridge *bridge, uint32_t *count)
 {
-    if ((bridge == NULL) || (bridge->playlist_loaded == 0u))
-    {
-        if (count != NULL)
-            *count = 0u;
-        return NULL;
-    }
-    if (count != NULL)
-        *count = bridge->playlist_track_count;
-    return bridge->playlist_data[bridge->playlist_loaded_index].refs;
+    return (bridge == NULL)
+               ? lb_loaded_tracks(NULL, 0u, 0u, NULL, count)
+               : lb_loaded_tracks(
+                   bridge, bridge->playlist_loaded,
+                   bridge->playlist_track_count,
+                   bridge->playlist_data[bridge->playlist_loaded_index].refs,
+                   count);
 }
 
 const den_model_track *den_library_bridge_podcast_tracks(
     const den_library_bridge *bridge, uint32_t *count)
 {
-    if ((bridge == NULL) || (bridge->podcast_loaded == 0u))
-    {
-        if (count != NULL)
-            *count = 0u;
-        return NULL;
-    }
-    if (count != NULL)
-        *count = bridge->podcast_episode_count;
-    return bridge->podcast_groups[bridge->podcast_loaded_index].refs;
+    return (bridge == NULL)
+               ? lb_loaded_tracks(NULL, 0u, 0u, NULL, count)
+               : lb_loaded_tracks(
+                   bridge, bridge->podcast_loaded,
+                   bridge->podcast_episode_count,
+                   bridge->podcast_groups[bridge->podcast_loaded_index].refs,
+                   count);
 }
 
 const den_model_track *den_library_bridge_audiobook_tracks(
     const den_library_bridge *bridge, uint32_t *count)
 {
-    if ((bridge == NULL) || (bridge->audiobook_loaded == 0u))
-    {
-        if (count != NULL)
-            *count = 0u;
-        return NULL;
-    }
-    if (count != NULL)
-        *count = bridge->audiobook_chapter_count;
-    return bridge->audiobook_groups[bridge->audiobook_loaded_index].refs;
+    return (bridge == NULL)
+               ? lb_loaded_tracks(NULL, 0u, 0u, NULL, count)
+               : lb_loaded_tracks(
+                   bridge, bridge->audiobook_loaded,
+                   bridge->audiobook_chapter_count,
+                   bridge->audiobook_groups[bridge->audiobook_loaded_index].refs,
+                   count);
 }
 
 uint32_t den_library_bridge_track_count(const den_library_bridge *bridge)
@@ -2271,6 +2308,29 @@ int den_library_bridge_track_info(den_library_bridge *bridge,
     return den_model_library_track(&bridge->library, track, info);
 }
 
+/* Normalize index-relative paths ("Music/a.flac") to a rooted HFS+ path
+ * ("/Music/a.flac") because den_hfs_filesystem_open_file requires a leading '/'. */
+static int lb_open_hfs_path(den_library_bridge *bridge, const char *path,
+                            struct den_hfs_file *out)
+{
+    char rooted[513];
+    uint32_t i;
+
+    if (path[0] == '/')
+    {
+        return den_hfs_filesystem_open_file(&bridge->filesystem, path, out);
+    }
+    rooted[0] = '/';
+    for (i = 0u; path[i] != '\0'; ++i)
+    {
+        if ((i + 2u) > (uint32_t)sizeof rooted)
+            return DEN_HFS_ERR_ARGUMENT;
+        rooted[i + 1u] = path[i];
+    }
+    rooted[i + 1u] = '\0';
+    return den_hfs_filesystem_open_file(&bridge->filesystem, rooted, out);
+}
+
 int den_library_bridge_track_source(den_library_bridge *bridge,
                                     den_model_track track,
                                     den_library_read_fn *read, void **context,
@@ -2284,9 +2344,7 @@ int den_library_bridge_track_source(den_library_bridge *bridge,
     if (den_model_library_path(&bridge->library, track, path, sizeof path)
         != DEN_MODEL_LIBRARY_OK)
         return -1;
-    if (den_hfs_filesystem_open_file(&bridge->filesystem, path,
-                                     &bridge->track_file)
-        != DEN_HFS_OK)
+    if (lb_open_hfs_path(bridge, path, &bridge->track_file) != DEN_HFS_OK)
         return -1;
     *read = den_hfs_index_read;
     *context = &bridge->track_file;
@@ -2296,65 +2354,34 @@ int den_library_bridge_track_source(den_library_bridge *bridge,
 
 void den_library_bridge_close(den_library_bridge *bridge)
 {
-    uint32_t i;
-
     if (bridge == NULL)
         return;
-    bridge->open = 0u;
-    bridge->has_filesystem = 0u;
-    bridge->album_loaded = 0u;
-    bridge->artist_loaded = 0u;
-    bridge->playlist_loaded = 0u;
-    bridge->podcast_loaded = 0u;
-    bridge->audiobook_loaded = 0u;
-    bridge->album_count = 0u;
-    bridge->artist_count = 0u;
-    bridge->recent_count = 0u;
-    bridge->album_track_count = 0u;
-    bridge->playlist_count = 0u;
-    bridge->podcast_count = 0u;
-    bridge->audiobook_count = 0u;
-    bridge->playlist_track_count = 0u;
-    bridge->podcast_episode_count = 0u;
-    bridge->audiobook_chapter_count = 0u;
-
-    /* The covers were the old volume's. A hash kept across a close would let a
-     * reopened volume show the previous one's art for the same record. */
-    bridge->cover_age_counter = 0u;
-    bridge->cover_read = NULL;
-    bridge->cover_context = NULL;
-    bridge->cover112_hash = 0u;
-    bridge->cover112_valid = 0u;
-    bridge->cover112_used = 0u;
-    bridge->lyric_count = 0u;
-    bridge->lrc_read = NULL;
-    bridge->lrc_context = NULL;
-    bridge->settings_read = NULL;
-    bridge->settings_context = NULL;
-    bridge->error_code[0] = '\0';
-    bridge->error_title[0] = '\0';
-    bridge->error_detail[0] = '\0';
-    bridge->degraded = 0u;
-    for (i = 0u; i < DEN_LIBRARY_COVERS_MAX; ++i)
-    {
-        bridge->cover68_hash[i] = 0u;
-        bridge->cover68_valid[i] = 0u;
-        bridge->cover68_age[i] = 0u;
-    }
-    if (bridge->app != NULL)
-    {
-        den_library_bridge_init(bridge, bridge->app);
-    }
+    den_library_bridge_init(bridge, bridge->app);
 }
 
-den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
-                                                uint64_t content_hash)
+void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
+                                       const uint64_t *hashes,
+                                       uint16_t count,
+                                       den_model_track *out_tracks)
 {
     uint32_t i;
+    uint16_t j;
+    uint16_t remaining = 0u;
 
-    if ((bridge == NULL) || (bridge->open == 0u) || (content_hash == 0u))
-        return DEN_MODEL_TRACK_NONE;
-    for (i = 0u; i < bridge->index.header.records; ++i)
+    if ((out_tracks == NULL) || (count == 0u))
+        return;
+    for (j = 0u; j < count; ++j)
+    {
+        out_tracks[j] = DEN_MODEL_TRACK_NONE;
+        if ((hashes != NULL) && (hashes[j] != 0u))
+            ++remaining;
+    }
+    if ((bridge == NULL) || (bridge->open == 0u) || (hashes == NULL)
+        || (remaining == 0u))
+    {
+        return;
+    }
+    for (i = 0u; (i < bridge->index.header.records) && (remaining > 0u); ++i)
     {
         struct den_index_record rec;
         den_model_track trk = DEN_MODEL_TRACK_NONE;
@@ -2364,16 +2391,35 @@ den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
         {
             break;
         }
-        if (rec.content_hash == content_hash)
+        if (rec.content_hash == 0u)
+            continue;
+        for (j = 0u; j < count; ++j)
         {
-            if (den_model_library_reference(&bridge->library, i, &trk)
-                == DEN_MODEL_LIBRARY_OK)
+            if ((out_tracks[j] == DEN_MODEL_TRACK_NONE)
+                && (hashes[j] == rec.content_hash))
             {
-                return trk;
+                if (trk == DEN_MODEL_TRACK_NONE)
+                {
+                    if (den_model_library_reference(&bridge->library, i, &trk)
+                        != DEN_MODEL_LIBRARY_OK)
+                    {
+                        break;
+                    }
+                }
+                out_tracks[j] = trk;
+                --remaining;
             }
         }
     }
-    return DEN_MODEL_TRACK_NONE;
+}
+
+den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
+                                                uint64_t content_hash)
+{
+    den_model_track trk = DEN_MODEL_TRACK_NONE;
+
+    den_library_bridge_resolve_hashes(bridge, &content_hash, 1u, &trk);
+    return trk;
 }
 
 int den_library_bridge_seek_anchor(den_library_bridge *bridge,
@@ -2685,8 +2731,7 @@ int den_library_bridge_load_lrc(den_library_bridge *bridge,
     }
     else if (bridge->has_filesystem != 0u)
     {
-        if (den_hfs_filesystem_open_file(&bridge->filesystem, lrc_path,
-                                         &bridge->aux_file)
+        if (lb_open_hfs_path(bridge, lrc_path, &bridge->aux_file)
             != DEN_HFS_OK)
         {
             return -1;

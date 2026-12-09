@@ -813,6 +813,94 @@ static int case_mid_decode_refusals_skip_the_queue(void)
     return 0;
 }
 
+struct mp3_large_source
+{
+    uint8_t bytes[77u * 1044u + 5u]; /* >64 KiB straddle + 5B EOF tail */
+    uint32_t size;
+    uint32_t reads;
+};
+
+static struct mp3_large_source s_mp3_large;
+
+static int mp3_large_read(void *context, uint64_t offset, void *buffer,
+                          size_t length)
+{
+    struct mp3_large_source *s = (struct mp3_large_source *)context;
+
+    if ((offset > (uint64_t)s->size)
+        || ((uint64_t)length > (uint64_t)s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    s->reads++;
+    return 0;
+}
+
+/* A >64 KiB MP3 whose frames straddle DEN_PLAYBACK_WINDOW_BYTES must compact
+ * and refill rather than spin forever, and a truncated final unit at EOF must
+ * still complete cleanly. */
+static int case_window_straddle_and_unplayable_flag(void)
+{
+    uint32_t i;
+    struct index_fixture fx;
+    den_model_track run[2];
+
+    fresh();
+    memset(&s_mp3_large, 0, sizeof s_mp3_large);
+    for (i = 0u; i < 77u; ++i)
+    {
+        uint32_t off = i * 1044u;
+        s_mp3_large.bytes[off] = 0xFFu;
+        s_mp3_large.bytes[off + 1u] = 0xFBu;
+        s_mp3_large.bytes[off + 2u] = 0xE0u;
+        s_mp3_large.bytes[off + 3u] = 0x00u;
+    }
+    /* Truncated 5-byte frame header at EOF to exercise the EOF tail finish. */
+    s_mp3_large.bytes[77u * 1044u] = 0xFFu;
+    s_mp3_large.bytes[77u * 1044u + 1u] = 0xFBu;
+    s_mp3_large.bytes[77u * 1044u + 2u] = 0xE0u;
+    s_mp3_large.bytes[77u * 1044u + 3u] = 0x00u;
+    s_mp3_large.size = (uint32_t)sizeof s_mp3_large.bytes;
+
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_MP3,
+                                      mp3_large_read, &s_mp3_large,
+                                      s_mp3_large.size),
+             DEN_OK);
+    for (i = 0u; (i < 20000u) && (bridge.finished == 0u)
+                  && (bridge.refused == 0u);
+         ++i)
+    {
+        den_playback_bridge_service(&bridge);
+    }
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.finished, 1u);
+    CHECK(s_mp3_large.reads >= 2u);
+    CHECK_EQ(bridge.file_offset, (uint64_t)s_mp3_large.size);
+
+    /* DEN_INDEX_FLAG_UNPLAYABLE is skipped before calling track_source. */
+    if (open_run_index(&fx, 4u) != 0)
+        return 1;
+    /* Patch record 0 flags byte at header(4096) + 40 with UNPLAYABLE. */
+    fx.bytes[4096u + 40u] |= (uint8_t)DEN_INDEX_FLAG_UNPLAYABLE;
+    idx_source.bytes = fx.bytes;
+    idx_source.size = fx.size;
+    den_library_bridge_close(&lib);
+    CHECK_EQ(den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
+                                           idx_source.size),
+             DEN_OK);
+    run[0] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 0u);
+    run[1] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 3u);
+    CHECK(run[0] != DEN_MODEL_TRACK_NONE);
+    CHECK(run[1] != DEN_MODEL_TRACK_NONE);
+    map_source(run[0], &source);
+    map_source(run[1], &source);
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    CHECK_EQ(s_attempts, 1u); /* track 0 never resolved its source */
+    CHECK_EQ(bridge.current, run[1]);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -842,7 +930,9 @@ int main(void)
         { "Repeat All wraps past bad tracks to the first good one",
           case_repeat_all_wraps_to_a_good_track },
         { "a mid-decode refusal skips the stream, not the queue",
-          case_mid_decode_refusals_skip_the_queue }
+          case_mid_decode_refusals_skip_the_queue },
+        { "straddling feed window refills cleanly and unplayable tracks skip",
+          case_window_straddle_and_unplayable_flag }
     };
 
     if (tsm_init() != 0)

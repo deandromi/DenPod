@@ -153,7 +153,7 @@ typedef struct den_prefs_settings_bin
  * of them and a compaction with slack; a log whose live set is larger is refused
  * by compaction rather than silently truncated. The count is a power of two
  * because den_state_log_compact indexes with a mask. */
-#define DEN_PREFS_INDEX_SLOTS 128u
+#define DEN_PREFS_INDEX_SLOTS 1024u
 
 typedef struct den_prefs
 {
@@ -165,12 +165,6 @@ typedef struct den_prefs
     union den_state_index_slot index[DEN_PREFS_INDEX_SLOTS];
     uint8_t scratch[DEN_STATE_MAX_PAYLOAD];
     uint8_t open;        /* the log opened on the medium */
-    uint8_t have_accent; /* load_accent has answered at least once */
-    uint8_t accent;      /* the last accent read or written */
-    uint8_t have_backlight; /* load_backlight has answered at least once */
-    uint8_t backlight;   /* §4.7 row 5's option index, 0..4 */
-    uint8_t have_brightness; /* load_brightness has answered at least once */
-    uint8_t brightness;  /* Brightness option index, 0..3 (default 1 = 50%) */
     uint32_t writes;     /* appends that reached the log */
     uint32_t faults;     /* appends the medium refused */
     uint32_t scrobble_next_seq; /* the next 1-based scrobble sequence */
@@ -254,6 +248,12 @@ den_err den_prefs_load_resume(den_prefs *prefs, uint64_t content_hash,
  * settings. */
 den_err den_prefs_save_resume(den_prefs *prefs, uint64_t content_hash,
                               uint32_t elapsed_ms);
+
+/* Resolve up to `count` spoken resume hashes in one sequential walk of the
+ * state log, writing elapsed_ms and out_found (0 or 1) per slot. */
+den_err den_prefs_load_resumes(den_prefs *prefs, const uint64_t *hashes,
+                               uint32_t count, uint32_t *elapsed_ms,
+                               uint8_t *found);
 
 den_err den_prefs_load_album_view(den_prefs *prefs, uint8_t *is_list);
 den_err den_prefs_save_album_view(den_prefs *prefs, uint8_t is_list);

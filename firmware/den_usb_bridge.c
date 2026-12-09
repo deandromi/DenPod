@@ -227,7 +227,6 @@ static bool bridge_bulk_tx(void *context, const uint8_t *data, uint32_t length)
      * block. */
     for (i = 0u; i < length; ++i)
         b->bulk_tx_buf[i] = data[i];
-    b->tx_src = b->bulk_tx_buf;
     return b->ops.bulk_tx(&b->usb, 1u, b->bulk_tx_buf, length) == DEN_OK;
 }
 
@@ -336,7 +335,6 @@ static void bridge_usb_bulk_in(void *context, uint8_t ep, uint32_t length)
     (void)ep;
     if (b == NULL)
         return;
-    b->tx_src = NULL;
     den_msc_tx_done(&b->msc, length);
 }
 
@@ -548,7 +546,6 @@ static den_err bridge_start(den_usb_bridge *b)
     b->wrote = 0u;
     b->rx_dst = NULL;
     b->rx_len = 0u;
-    b->tx_src = NULL;
     return DEN_OK;
 }
 
@@ -570,7 +567,6 @@ static void bridge_stop(den_usb_bridge *b, uint8_t restart)
     b->wrote = 0u;
     b->rx_dst = NULL;
     b->rx_len = 0u;
-    b->tx_src = NULL;
     if (restart != 0u)
         b->should_reset = 1u;
     b->next_try_ms = b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;

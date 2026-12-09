@@ -240,7 +240,10 @@ struct den_app
      * borrows it, and the cached level is what tells "changed" from "same
      * reading" without a second copy of the PMU's answer. */
     char                 battery_percent_text[8];
+    char                 battery_track_title[64];
+    char                 battery_track_artist[64];
     uint8_t              battery_charging_auto; /* the screen was entered by the cable */
+    uint8_t              charging_dismissed;    /* dismissed by press; re-shows after 30 s idle */
     uint8_t              battery_seen;          /* a reading has been displayed */
     uint8_t              battery_percent_255;   /* the bar, 0..255 */
     uint8_t              battery_charging;      /* the state machine's word */

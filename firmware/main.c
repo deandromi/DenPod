@@ -76,16 +76,25 @@ static uint8_t s_warm_boot;
 static uint32_t s_battery_ms;
 static uint8_t s_battery_seen;
 
-/* The bridge's clock, in milliseconds, from the counter the bootloader started.
- * `den_timer_now_us()` is a register read (den_timer.h) and DEN_US_PER_MS is a
- * constant, so the division is a multiply by a reciprocal rather than a call
- * into a divide helper; firmware-checks refuses the object if it ever becomes
- * one (§1.2, §13.9). The context is unused: the counter has no per-image
- * state. */
+static uint32_t s_clock_last_us;
+static uint32_t s_clock_ms_acc;
+static uint32_t s_clock_rem_us;
+
+/* The bridge's monotonic millisecond clock, accumulated from deltas on the
+ * wrapping 32-bit microsecond timer so dividing by DEN_US_PER_MS never jumps
+ * backwards every 71.6 minutes. DEN_US_PER_MS is a constant, so division and
+ * modulo compile without helper calls (§1.2, §13.9). */
 static uint32_t fw_clock_ms(void *context)
 {
+    uint32_t now = den_timer_now_us();
+    uint32_t delta = now - s_clock_last_us;
+
     (void)context;
-    return (uint32_t)(den_timer_now_us() / DEN_US_PER_MS);
+    s_clock_last_us = now;
+    s_clock_rem_us += delta;
+    s_clock_ms_acc += s_clock_rem_us / DEN_US_PER_MS;
+    s_clock_rem_us %= DEN_US_PER_MS;
+    return s_clock_ms_acc;
 }
 
 /* §3.6's charging screen, on the PMU's own cadence: one ADC conversion every
@@ -190,15 +199,20 @@ static void fw_import_companion_settings(void)
     }
 }
 
+static uint8_t s_reclaim_pending;
+static uint32_t s_reclaim_ms;
+
 /* The cable has left and the bridge has stopped: take the drive back, re-read
- * its partitions (the companion may have changed them) and rebuild the index. */
+ * its partitions (the companion may have changed them) and rebuild the index.
+ * Leaves s_storage_released set if reopen refuses so the main loop can retry. */
 static void fw_reclaim_after_usb(void)
 {
     if ((s_storage_released == 0u) || (s_storage.open != 0u))
         return;
-    s_storage_released = 0u;
     if (den_storage_reopen(&s_storage) != DEN_OK)
         return;
+    s_storage_released = 0u;
+    s_reclaim_pending = 0u;
     fw_bind_prefs();
     den_library_bridge_init(&s_library, &s_app);
     if (den_library_bridge_open_hfs(&s_library, &s_storage) == DEN_OK)
@@ -228,7 +242,6 @@ static void fw_open_library(void)
         && (den_library_bridge_open_hfs(&s_library, &s_storage) == DEN_OK))
     {
         (void)den_app_set_library(&s_app, &s_library);
-        den_playback_bridge_bind_library(&s_playback, &s_library);
     }
 }
 
@@ -407,22 +420,39 @@ void den_main(void)
                 (void)den_i2s_stop(&s_i2s);
                 den_usb_bridge_shutdown(&s_usb);
                 den_storage_release(&s_storage);
-                (void)den_board_6g_power_off(&s_pmu);
+                if (den_board_6g_power_off(&s_pmu) != DEN_OK) {
+                    den_power_reset();
+                }
                 for (;;) {
                 }
             }
 
             den_usb_bridge_poll(&s_usb);
-            if ((s_usb.active != 0u) && (was_usb_active == 0u)) {
-                was_usb_active = 1u;
-                (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_SYNC);
-            } else if ((s_usb.active == 0u) && (was_usb_active != 0u)) {
-                was_usb_active = 0u;
-                fw_reclaim_after_usb();
-                (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
-            }
             if (s_usb.should_reset != 0u) {
                 den_power_reset();
+            }
+            if ((s_usb.active != 0u) && (was_usb_active == 0u)) {
+                was_usb_active = 1u;
+                s_reclaim_pending = 0u;
+                (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_SYNC);
+            } else if (s_usb.active == 0u) {
+                if (was_usb_active != 0u) {
+                    was_usb_active = 0u;
+                    s_reclaim_pending = 1u;
+                    s_reclaim_ms = now - DEN_MAIN_VBUS_MS;
+                    (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
+                } else if ((s_storage_released != 0u) && (s_usb.vbus == 0u)
+                           && (s_reclaim_pending == 0u)) {
+                    /* Storage was released for VBUS before a failed connect:
+                     * reclaim once VBUS leaves even though active stayed 0. */
+                    s_reclaim_pending = 1u;
+                    s_reclaim_ms = now - DEN_MAIN_VBUS_MS;
+                }
+                if ((s_reclaim_pending != 0u)
+                    && ((uint32_t)(now - s_reclaim_ms) >= DEN_MAIN_VBUS_MS)) {
+                    s_reclaim_ms = now;
+                    fw_reclaim_after_usb();
+                }
             }
 
             /* §3.6's cable, after USB data state settles so a host connection

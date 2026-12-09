@@ -57,11 +57,12 @@ SECTIONS
         _bss_end = .;
     } > SDRAM
 
-    /* 64 KiB of supervisor stack, at the top of what the image uses (§12.8).
-     * The bootloader sets sp before branching here, so den_start does not and
-     * the stack only has to be where that register says. Growing down from
-     * _stack_end, it must not run into .bss. */
-    .stack (NOLOAD) : {
+    /* 64 KiB of supervisor stack at the top of DRAM (§12.8).
+     * bootloader/entry.S loads sp = 0x0c000000 before branching here, so
+     * pinning .stack at 0x0BFF0000 makes den_start keep _stack_end at the
+     * exact address the core already holds, while letting the linker assert
+     * that .bss never grows into the stack. */
+    .stack 0x0BFF0000 (NOLOAD) : {
         _stack_start = .;
         . += 0x00010000;
         _stack_end = .;
@@ -76,7 +77,7 @@ SECTIONS
 
 ASSERT(ADDR(.text) == 0x08000000, "the image must start at the bottom of DRAM")
 ASSERT(_bss_end <= _stack_start, "code and .bss overran the stack")
-ASSERT(_stack_end <= ORIGIN(SDRAM) + LENGTH(SDRAM),
-       "the image and its stack outgrew DRAM")
+ASSERT(_stack_end == ORIGIN(SDRAM) + LENGTH(SDRAM),
+       "the firmware stack must end at the top of DRAM")
 ASSERT(SIZEOF(.text) + SIZEOF(.rodata) + SIZEOF(.data) <= 0x00800000,
        "the loaded image outgrew the 8 MiB slot (DEN_IMAGE_MAX_BYTES)")

@@ -123,12 +123,11 @@ typedef struct den_usb_bridge
     den_ata_6g ata_dev;
     struct den_ata_ident ident;
 
-    /* The buffer the armed bulk OUT was given and the source the last bulk IN
-     * was handed. `rx_dst` is what the uncached-alias completion is copied
-     * into; both are NULL when no transfer is in flight. */
+    /* The buffer the armed bulk OUT was given: `rx_dst` is what the
+     * uncached-alias completion is copied into; NULL when no transfer is in
+     * flight. */
     uint8_t *rx_dst;
     uint32_t rx_len;
-    const uint8_t *tx_src;
 
     /* The DMA's bounce buffers. The core wants 32-byte-aligned memory, and the
      * storage service's staging buffers are only word-aligned, so every bulk

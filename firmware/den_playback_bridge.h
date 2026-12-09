@@ -100,7 +100,6 @@ typedef struct den_playback_bridge
     den_model_track slots[DEN_PLAYBACK_QUEUE_ROWS];
     int16_t chunks[DEN_PLAYBACK_RING_CHUNKS][DEN_PLAYBACK_CHUNK_PAIRS * 2u];
     uint32_t chunk_pairs[DEN_PLAYBACK_RING_CHUNKS];
-    uint8_t chunk_done[DEN_PLAYBACK_RING_CHUNKS];
 
     /* One union because only one decoder is active at a time, and each of the
      * six owns its whole arena (den_flac.h, den_alac.h, ...). */
@@ -192,6 +191,7 @@ typedef struct den_playback_bridge
     uint8_t lyric_user_scrolled;
     uint8_t eq_custom_seen;
     uint8_t album_sleep_expired;
+    uint8_t queue_mixed_spoken;
     uint32_t lyric_last_active;
 
     den_ui_np_queue_item ui_queue_items[DEN_PLAYBACK_QUEUE_ROWS];
