@@ -95,6 +95,9 @@ SECTIONS
 }
 
 ASSERT(ADDR(.text) == 0x22020800, "the image must start where the first stage jumps")
+ASSERT(den_vectors == _move_start, "vectors must sit at the start of MOVE")
+ASSERT((den_entry - den_vectors) == 64, "vector block must remain 64 bytes")
+ASSERT(((_move_end - _move_start) & 31) == 0, "MOVE copy range must remain 32-byte aligned")
 ASSERT(_bss_end <= 0x22038000, "code outgrew the space below the section table")
 ASSERT(_stack_end == 0x22040000, "the stack must end at the top of IRAM1")
 ASSERT((_ttb_start & 0x3FFF) == 0, "TTB must be 16 KiB aligned")

@@ -605,6 +605,44 @@ def handoff_page(suite):
     engine.close()
 
 
+def refusal_unaligned_load_address(suite):
+    suite.scenario("refusal: unaligned load address -> range")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0, manifest_kwargs={"load_address": 0x08000001})
+    disk.state(0, 1, 0, [bi.GOOD, bi.EMPTY], [0, 0])
+    engine = new_engine(suite, disk)
+    suite.equal(engine.number("decide"), RANGE, "unaligned entry point is refused")
+    engine.close()
+
+
+def good_corrupt_slot_falls_back(suite):
+    suite.scenario("§10.5: a GOOD slot failing verify is demoted and falls back after three boots")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0)
+    payload = bytearray(bi.firmware_image(4096))
+    payload[17] ^= 0xFF
+    disk.put_image(0, bytes(payload))
+    disk.install(1)
+    disk.state(0, 10, 0, [bi.GOOD, bi.GOOD], [0, 0])
+
+    engine = new_engine(suite, disk)
+    for attempt in range(1, 4):
+        suite.equal(engine.number("decide"), DIGEST,
+                    "attempt %d fails digest and demotes GOOD slot" % attempt)
+        fields = state_of(engine)
+        suite.equal(fields["s0"], bi.TRYING, "demoted to trying on attempt %d" % attempt)
+        suite.equal(fields["a0"], attempt, "attempts == %d" % attempt)
+        engine.send("reload")
+
+    suite.equal(engine.number("decide"), OK, "fourth boot falls back to spare slot")
+    fields = state_of(engine)
+    suite.equal(fields["active"], 1, "active switched to slot 1")
+    suite.equal(fields["s0"], bi.FAILED, "broken slot marked failed")
+    engine.close()
+
+
 def empty_device(suite):
     suite.scenario("§10.10: an empty device has no image, and that is not a guess")
     disk = bi.Disk()
@@ -635,8 +673,10 @@ def main():
         refusal_zero_length_image,
         refusal_truncated_on_the_medium,
         refusal_both_slots_failed,
+        refusal_unaligned_load_address,
         three_starts_then_fallback,
         fallback_survives_a_cut_during_the_count,
+        good_corrupt_slot_falls_back,
         promotion_by_the_thing_being_tested,
         promotion_from_the_wrong_slot_is_refused,
         promotion_survives_a_failed_write,

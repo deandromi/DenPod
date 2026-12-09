@@ -129,10 +129,11 @@ den_halt:
  * §10.3's last step: the verified image is entered as C is, with one argument
  * in r0 — the 128-byte boot-info page of den_boot_info.h. The entire D-cache
  * is cleaned and invalidated (so both `boot_info` in MOVE and the loaded
- * firmware image in SDRAM are coherent), the write buffer is drained, and the
- * I-cache is invalidated before branching to `entry`. The MMU and its table
- * stay on (both programs share the map of §12.4) and supervisor mode with IRQ
- * and FIQ masked is inherited.
+ * firmware image in SDRAM are coherent), the write buffer is drained, the
+ * I-cache is invalidated, and sp is set to 0x0c000000 (the top of 64 MiB DRAM
+ * where firmware.ld pins its 64 KiB .stack) before branching to `entry`. The MMU
+ * and its table stay on (both programs share the map of §12.4) and supervisor
+ * mode with IRQ and FIQ masked is inherited.
  */
     .global den_boot_jump
     .type den_boot_jump, %function
@@ -145,6 +146,7 @@ den_boot_jump:
     mcr     p15, 0, r1, c7, c10, 4  /* drain the write buffer */
     mcr     p15, 0, r1, c7, c5, 0   /* invalidate I-cache */
     mcr     p15, 0, r1, c7, c10, 4  /* drain again, so the branch fetches */
+    mov     sp, #0x0c000000         /* firmware's 64 KiB SDRAM stack top */
     bx      r2
     .size den_boot_jump, . - den_boot_jump
 

@@ -319,14 +319,15 @@ static den_refusal fe_frombytes(den_fe *r, const uint8_t in[32])
 
 static int fe_is_zero(const den_fe *a)
 {
+    uint8_t bytes[32];
+    uint8_t any = 0u;
     unsigned i;
 
-    for (i = 0u; i < FE_LIMBS; i++) {
-        if (a->v[i] != 0u) {
-            return 0;
-        }
+    fe_tobytes(bytes, a);
+    for (i = 0u; i < 32u; i++) {
+        any |= bytes[i];
     }
-    return 1;
+    return (any == 0u) ? 1 : 0;
 }
 
 /* r = a^exponent, big-endian walk from the top bit. */
@@ -809,6 +810,18 @@ static int bytes_are_at_least_order(const uint8_t value[32])
     return 1;
 }
 
+static int ge_is_small_order(const den_ge *p)
+{
+    den_ge t = *p;
+
+    ge_double(&t, &t);
+    ge_double(&t, &t);
+    ge_double(&t, &t);
+    /* A point of order dividing the cofactor 8 maps to identity (X=0, Y=Z)
+     * after three doublings. */
+    return (fe_is_zero(&t.x) != 0) && (fe_equal(&t.y, &t.z) != 0);
+}
+
 den_refusal den_ed25519_verify(const uint8_t public_key[DEN_ED25519_PUBLIC_BYTES],
                            const uint8_t signature[DEN_ED25519_SIGNATURE_BYTES],
                            const uint8_t *message,
@@ -836,7 +849,8 @@ den_refusal den_ed25519_verify(const uint8_t public_key[DEN_ED25519_PUBLIC_BYTES
         return DEN_REFUSE_SIGNATURE;
     }
 
-    if (ge_frombytes(&a, public_key) != DEN_REFUSE_NONE) {
+    if ((ge_frombytes(&a, public_key) != DEN_REFUSE_NONE)
+        || (ge_is_small_order(&a) != 0)) {
         return DEN_REFUSE_SIGNATURE;
     }
     if (ge_frombytes(&r, &signature[0]) != DEN_REFUSE_NONE) {

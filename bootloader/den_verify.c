@@ -102,6 +102,10 @@ den_refusal den_verify_slot(const den_sector_io *io,
          * correctly signed manifest for slot 0 vouch for bytes in slot 1. */
         return DEN_REFUSE_RANGE;
     }
+    if ((manifest.load_address & 3u) != 0u) {
+        /* ARM entry point and word-aligned SDRAM load require 4-byte alignment. */
+        return DEN_REFUSE_RANGE;
+    }
     if ((manifest.load_address < context->window.load_min)
         || (manifest.load_address > context->window.load_max)) {
         return DEN_REFUSE_RANGE;

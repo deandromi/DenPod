@@ -193,7 +193,8 @@ static uint8_t svc_try_log_at(const den_boot_service_media *media,
     uint64_t state_lbas =
         (uint64_t)DEN_STATE_PARTITION_BYTES >> DEN_BLOCK_SECTOR_LOG2;
 
-    if ((base_lba >= media->total_sectors_512)
+    if ((media->total_sectors_512 < state_lbas)
+        || (base_lba >= media->total_sectors_512)
         || (lba_count < state_lbas)
         || (base_lba > (media->total_sectors_512 - state_lbas)))
         return 0u;

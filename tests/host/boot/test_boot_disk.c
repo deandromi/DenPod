@@ -17,6 +17,7 @@
 
 #include "den_boot_disk.h"
 #include "den_boot_key.h"
+#include "den_ed25519.h"
 #include "den_records.h"
 #include "den_sha256.h"
 #include "den_test.h"
@@ -206,7 +207,7 @@ static void fake_command(fake_ata *fake, uint8_t command)
     if ((command == 0x20u) || (command == 0x24u) || (command == 0x30u)
         || (command == 0x34u))
     {
-        if (fake->latches >= 10u)           /* LBA48: high halves, then low */
+        if (fake->latches >= 9u)            /* LBA48: high halves, then low */
         {
             uint32_t base = fake->latches - 9u;
 
@@ -219,7 +220,7 @@ static void fake_command(fake_ata *fake, uint8_t command)
                   | ((uint64_t)fake->latch[base + 2u] << 32)
                   | ((uint64_t)fake->latch[base + 3u] << 40);
         }
-        else if (fake->latches >= 6u)       /* LBA28: one task-file write */
+        else if (fake->latches >= 5u)       /* LBA28: one task-file write */
         {
             uint32_t base = fake->latches - 5u;
 
@@ -1239,6 +1240,29 @@ static int case_loader_path(void)
     return 0;
 }
 
+static int case_small_order_ed25519_key(void)
+{
+    static const uint8_t identity_pt[32] = { 1u };
+    static const uint8_t order8_pt[32] = {
+        0xc7u, 0x17u, 0x6au, 0x70u, 0x3du, 0x4du, 0xd8u, 0x4fu,
+        0xbau, 0x3cu, 0x0bu, 0x76u, 0x0du, 0x10u, 0x67u, 0x0fu,
+        0x2au, 0x20u, 0x53u, 0xfau, 0x2cu, 0x39u, 0xccu, 0xc6u,
+        0x4eu, 0xc7u, 0xfdu, 0x77u, 0x92u, 0xacu, 0x03u, 0x7au
+    };
+    uint8_t sig[64];
+    static const uint8_t msg[3] = { 'a', 'b', 'c' };
+
+    /* R = identity (0, 1), S = 0 trivially satisfies [0]B == O + [k]O when
+     * small-order A is accepted. Both identity and order-8 A must fail. */
+    memset(sig, 0, sizeof sig);
+    sig[0] = 1u;
+    CHECK_EQ(den_ed25519_verify(identity_pt, sig, msg, sizeof msg),
+             DEN_REFUSE_SIGNATURE);
+    CHECK_EQ(den_ed25519_verify(order8_pt, sig, msg, sizeof msg),
+             DEN_REFUSE_SIGNATURE);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "bind and identify", case_bind },
@@ -1249,7 +1273,8 @@ static const struct den_test_case cases[] =
     { "PIO port handshake, latch and timeouts", case_port_bridge },
     { "refusals", case_refusals },
     { "locate records across shrouded offsets", case_locate_records },
-    { "verification through the loader path", case_loader_path }
+    { "verification through the loader path", case_loader_path },
+    { "small-order public key is refused", case_small_order_ed25519_key }
 };
 
 int main(void)

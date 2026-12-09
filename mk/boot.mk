@@ -43,7 +43,7 @@ endif
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += boot-all
-CHECK_TARGETS += boot-checks boot-modules-check
+CHECK_TARGETS += boot-checks boot-modules-check boot-selftest
 TEST_TARGETS  += boot-test boot-modules-host
 
 BOOT_DIR  := bootloader

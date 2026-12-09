@@ -47,9 +47,10 @@ void den_halt(void) __attribute__((noreturn));
  *
  * `entry` is the manifest's load address and `boot_info` is the page built by
  * den_boot_flow.c; it is passed in r0, the one argument the firmware's entry
- * takes (§12.15). Implemented in bootloader/entry.S with the rest of §13.4's
- * closed list, because the cache clean and the branch are instructions C cannot
- * express. Never returns. */
+ * takes (§12.15), with sp set to the 64 KiB firmware stack top (0x0c000000).
+ * Implemented in bootloader/entry.S with the rest of §13.4's closed list,
+ * because the cache clean and the branch are instructions C cannot express.
+ * Never returns. */
 void den_boot_jump(uint32_t entry, const void *boot_info)
     __attribute__((noreturn));
 

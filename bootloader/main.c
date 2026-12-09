@@ -37,6 +37,7 @@
 #include "den_pmu.h"
 #include "den_power.h"
 #include "den_records.h"
+#include "den_sha256.h"
 #include "den_time.h"
 #include "den_timer.h"
 #include "main.h"
@@ -47,11 +48,11 @@
  * experiment that settles the board's identity replaces it in both places. */
 #define DEN_BOOT_BOARD_ID 1u
 
-/* §1.2's DRAM, as the board file records it: 0x08000000..0x0c000000, exclusive
- * of the end. A manifest whose image would land outside it is refused by
- * den_verify_slot (§10.3). */
+/* The 8 MiB firmware slot at the bottom of DRAM: 0x08000000..0x087FFFFF.
+ * Capping at the slot ceiling protects `.dram_bss` (`0x08800000+`) from being
+ * overwritten before an ATA load failure jumps to boot_refuse(). */
 #define DEN_BOOT_LOAD_MIN DEN_BOARD_DRAM_BASE
-#define DEN_BOOT_LOAD_MAX (DEN_BOARD_DRAM_BASE + DEN_BOARD_DRAM_SIZE - 1u)
+#define DEN_BOOT_LOAD_MAX (DEN_BOARD_DRAM_BASE + DEN_IMAGE_MAX_BYTES - 1u)
 
 /* A chosen number (§14.2): long enough to photograph the refusal code drawn
  * under the mark — three bands of pips to read and focus — short enough that
@@ -100,14 +101,26 @@ extern uint32_t _ttb_start[];
 extern uint32_t _dram_bss_start[];
 extern uint32_t _dram_bss_end[];
 
+static uint32_t boot_clock_last_us;
+static uint32_t boot_clock_ms_acc;
+static uint32_t boot_clock_rem_us;
+
 static uint32_t boot_clock_ms(void *context)
 {
-    /* den_ata's limits are milliseconds (§10.9). The timer's count is
-     * microseconds and the divisor is a constant, so this is a multiply and a
-     * shift, not a divide helper (§13.9). Unsigned wrap at 71 minutes keeps
-     * working: every difference in den_ata is unsigned. */
+    /* Extend 32-bit microsecond deltas across wraps instead of dividing `now`
+     * directly (which would jump backwards at 71.6 minutes). Constant divisor
+     * compiles to a multiply-and-shift with no divide helper (§13.9). */
+    uint32_t now = den_timer_now_us();
+    uint32_t delta = now - boot_clock_last_us;
+    uint32_t ms;
+
     (void)context;
-    return den_timer_now_us() / DEN_US_PER_MS;
+    boot_clock_last_us = now;
+    boot_clock_rem_us += delta;
+    ms = boot_clock_rem_us / DEN_US_PER_MS;
+    boot_clock_ms_acc += ms;
+    boot_clock_rem_us -= ms * DEN_US_PER_MS;
+    return boot_clock_ms_acc;
 }
 
 static void boot_dwell(uint32_t us)
@@ -511,6 +524,24 @@ void den_main(void)
     if (refusal != DEN_REFUSE_NONE)
     {
         boot_refuse(5u, refusal, 0x01u, NULL);
+    }
+
+    {
+        /* Re-hash the loaded DRAM bytes before branching so a second-pass read
+         * glitch or swapped sector cannot execute unverified code (TOCTOU). */
+        uint8_t dram_digest[DEN_SHA256_BYTES];
+        uint32_t i;
+
+        den_sha256_hash(
+            (const uint8_t *)(uintptr_t)s_decision.verified.load_address,
+            (size_t)s_decision.verified.image_length, dram_digest);
+        for (i = 0u; i < DEN_SHA256_BYTES; i++)
+        {
+            if (dram_digest[i] != s_decision.verified.image_sha256[i])
+            {
+                boot_refuse(5u, (uint32_t)DEN_REFUSE_DIGEST, 0x03u, NULL);
+            }
+        }
     }
 
     /* §10.3's last step. The decision is encoded into §12.15's wire page —

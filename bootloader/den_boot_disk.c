@@ -576,37 +576,38 @@ static uint32_t port_ready(den_boot_disk *disk)
     return disk->mmio.read32(disk->mmio.context, DEN_ATA_PIO_READY);
 }
 
-static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
+static int port_wait_ready(den_boot_disk *disk, uint32_t mask)
 {
     uint32_t spin;
 
+    if (disk->port_timeout != 0u)
+    {
+        return 0;
+    }
     for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
     {
-        if ((port_ready(disk) & DEN_ATA_READY_ARM) != 0u)
+        if ((port_ready(disk) & mask) != 0u)
         {
-            break;
+            return 1;
         }
     }
-    if (spin == DEN_ATA_PORT_SPIN_LIMIT)
+    disk->port_timeout = 1u;
+    return 0;
+}
+
+static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
+{
+    /* No arm means no access: reading the register anyway would latch
+     * whatever the controller last held. Record it and read nothing. */
+    if (port_wait_ready(disk, DEN_ATA_READY_ARM) == 0)
     {
-        /* No arm means no access: reading the register anyway would latch
-         * whatever the controller last held. Record it and read nothing. */
-        disk->port_timeout = 1u;
         return 0xffffu;
     }
     /* The arm read is the donor's: reading the register latches the word. */
     (void)disk->mmio.read32(disk->mmio.context, address);
-    for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
+    /* If DATA never asserts, RDATA still holds the previous transfer's word. */
+    if (port_wait_ready(disk, DEN_ATA_READY_DATA) == 0)
     {
-        if ((port_ready(disk) & DEN_ATA_READY_DATA) != 0u)
-        {
-            break;
-        }
-    }
-    if (spin == DEN_ATA_PORT_SPIN_LIMIT)
-    {
-        /* The word was never asserted; RDATA is the previous transfer's. */
-        disk->port_timeout = 1u;
         return 0xffffu;
     }
     return (uint16_t)disk->mmio.read32(disk->mmio.context, DEN_ATA_PIO_RDATA);
@@ -615,20 +616,10 @@ static uint16_t port_read_word(den_boot_disk *disk, uint32_t address)
 static void port_write_word(den_boot_disk *disk, uint32_t address,
                             uint16_t value)
 {
-    uint32_t spin;
-
-    for (spin = 0u; spin < DEN_ATA_PORT_SPIN_LIMIT; spin++)
+    /* An un-armed write is dropped by the controller, so the protocol would
+     * otherwise believe a task-file byte had landed. */
+    if (port_wait_ready(disk, DEN_ATA_READY_ARM) == 0)
     {
-        if ((port_ready(disk) & DEN_ATA_READY_ARM) != 0u)
-        {
-            break;
-        }
-    }
-    if (spin == DEN_ATA_PORT_SPIN_LIMIT)
-    {
-        /* An un-armed write is dropped by the controller, so the protocol
-         * would otherwise believe a task-file byte had landed. */
-        disk->port_timeout = 1u;
         return;
     }
     disk->mmio.write32(disk->mmio.context, address, (uint32_t)value);
