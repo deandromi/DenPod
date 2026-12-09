@@ -341,16 +341,15 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
                        uint8_t tracking, uint32_t limit)
 {
     const den_ui_font *font = den_ui_type_font(style);
-    const den_rgb565 fg = (frame != NULL && frame->palette != NULL)
-                              ? frame->palette->rgb[role]
-                              : 0u;
+    den_rgb565 fg;
     int32_t pen;
     int32_t bx0 = 0;
     int32_t by0 = 0;
     int32_t bx1 = -1;
     int32_t by1 = -1;
 
-    if ((frame == NULL) || (frame->fb == NULL) || (frame->palette == NULL))
+    if ((frame == NULL) || (frame->fb == NULL) || (frame->fb->pixels == NULL)
+        || (frame->palette == NULL))
     {
         return DEN_ERR_STATE;
     }
@@ -367,6 +366,7 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
     {
         return DEN_ERR_ARGUMENT;
     }
+    fg = frame->palette->rgb[role];
 
     pen = (int32_t)x;
     while ((text[0] != '\0') && (limit != 0u))
@@ -444,4 +444,45 @@ den_err den_ui_type_draw_width(den_ui_frame *frame, den_ui_style style,
                                den_ui_role role, uint32_t width)
 {
     return ui_draw(frame, style, x, baseline, text, role, 0u, width);
+}
+
+void den_ui_type_draw_clipped(den_ui_frame *frame, den_ui_style style,
+                              uint16_t x, int16_t baseline, uint16_t max_w,
+                              const char *text, den_ui_role role)
+{
+    den_ui_rect saved;
+    uint32_t right;
+    uint32_t s_right;
+    uint32_t nx;
+    uint32_t nr;
+    uint16_t nw;
+
+    if ((frame == NULL) || (text == NULL) || (max_w == 0u))
+    {
+        return;
+    }
+    saved = frame->clip;
+    right = (uint32_t)x + (uint32_t)max_w;
+    s_right = (uint32_t)saved.x + (uint32_t)saved.w;
+    nx = (x > saved.x) ? (uint32_t)x : (uint32_t)saved.x;
+    nr = (right < s_right) ? right : s_right;
+    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
+    den_ui_frame_set_clip(frame, (uint16_t)nx, saved.y, nw, saved.h);
+    (void)den_ui_type_draw(frame, style, x, baseline, text, role);
+    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
+}
+
+void den_ui_type_draw_centered(den_ui_frame *frame, den_ui_style style,
+                               int16_t y, const char *text, den_ui_role role)
+{
+    uint32_t w;
+    uint16_t x;
+
+    if ((frame == NULL) || (text == NULL))
+    {
+        return;
+    }
+    w = den_ui_type_width(style, text);
+    x = (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : 12u;
+    (void)den_ui_type_draw(frame, style, x, y, text, role);
 }

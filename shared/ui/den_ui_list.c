@@ -74,6 +74,36 @@ void den_ui_list_ensure(den_ui_list *list, uint32_t rows)
     }
 }
 
+void den_ui_list_sync_first_row(uint32_t count, uint32_t selected,
+                                uint32_t *first_row, uint32_t cols,
+                                uint32_t rows)
+{
+    uint32_t first_idx;
+    uint32_t page;
+
+    if ((first_row == NULL) || (cols == 0u) || (rows == 0u))
+    {
+        return;
+    }
+    if (count == 0u)
+    {
+        *first_row = 0u;
+        return;
+    }
+    first_idx = (*first_row) * cols;
+    while (selected < first_idx)
+    {
+        (*first_row)--;
+        first_idx -= cols;
+    }
+    page = cols * rows;
+    while ((selected - first_idx) >= page)
+    {
+        (*first_row)++;
+        first_idx += cols;
+    }
+}
+
 uint32_t den_ui_list_rows(const den_ui_frame *frame, uint16_t top)
 {
     uint32_t bottom;

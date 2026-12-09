@@ -18,65 +18,6 @@ static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
                         ((uint16_t)(b >> 3)));
 }
 
-static void fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
-                             uint16_t w, uint16_t h, den_rgb565 color)
-{
-    uint16_t x0 = x;
-    uint16_t y0 = y;
-    uint16_t x1 = (uint16_t)(x + w);
-    uint16_t y1 = (uint16_t)(y + h);
-    uint16_t cx1 = (uint16_t)(frame->clip.x + frame->clip.w);
-    uint16_t cy1 = (uint16_t)(frame->clip.y + frame->clip.h);
-
-    if (x0 < frame->clip.x)
-    {
-        x0 = frame->clip.x;
-    }
-    if (y0 < frame->clip.y)
-    {
-        y0 = frame->clip.y;
-    }
-    if (x1 > cx1)
-    {
-        x1 = cx1;
-    }
-    if (y1 > cy1)
-    {
-        y1 = cy1;
-    }
-    if ((x1 > x0) && (y1 > y0))
-    {
-        den_fb_fill_rect(frame->fb, x0, y0, (uint16_t)(x1 - x0),
-                         (uint16_t)(y1 - y0), color);
-    }
-}
-
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void draw_mini_quad_33(den_ui_frame *frame, uint16_t x, uint16_t y,
                               uint8_t kind)
 {
@@ -94,15 +35,16 @@ static void draw_mini_quad_33(den_ui_frame *frame, uint16_t x, uint16_t y,
     den_rgb565 fg = rgb888_to_565(p[6], p[7], p[8]);
     den_ui_rect r;
 
-    fill_clipped_rgb(frame, x, y, PLAYLISTS_QUAD_SIZE, PLAYLISTS_QUAD_SIZE, bg);
-    fill_clipped_rgb(frame, (uint16_t)(x + 4u), (uint16_t)(y + 4u), 25u, 17u,
-                     mid);
-    fill_clipped_rgb(frame, (uint16_t)(x + 11u), (uint16_t)(y + 8u), 10u, 10u,
-                     fg);
-    fill_clipped_rgb(frame, (uint16_t)(x + 15u), (uint16_t)(y + 12u), 2u, 2u,
-                     bg);
-    fill_clipped_rgb(frame, (uint16_t)(x + 4u), (uint16_t)(y + 25u), 16u, 2u,
-                     fg);
+    den_ui_frame_fill_clipped_rgb(frame, x, y, PLAYLISTS_QUAD_SIZE,
+                                  PLAYLISTS_QUAD_SIZE, bg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 4u),
+                                  (uint16_t)(y + 4u), 25u, 17u, mid);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 11u),
+                                  (uint16_t)(y + 8u), 10u, 10u, fg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 15u),
+                                  (uint16_t)(y + 12u), 2u, 2u, bg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 4u),
+                                  (uint16_t)(y + 25u), 16u, 2u, fg);
 
     r.x = (uint16_t)(x + 4u);
     r.y = (uint16_t)(y + 28u);
@@ -171,27 +113,9 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 
 static void sync_first_row(den_ui_playlists *playlists)
 {
-    uint32_t first_idx;
-
-    if (playlists->count == 0u)
-    {
-        playlists->first_row = 0u;
-        return;
-    }
-    first_idx = playlists->first_row * DEN_UI_PLAYLISTS_COLS;
-    while (playlists->selected < first_idx)
-    {
-        playlists->first_row--;
-        first_idx -= DEN_UI_PLAYLISTS_COLS;
-    }
-    /* Distance, not first_idx + a page: the sum wraps in the last page of the
-     * index space. See den_ui_albums.c's copy of this arithmetic. */
-    while ((playlists->selected - first_idx) >=
-           (DEN_UI_PLAYLISTS_COLS * DEN_UI_PLAYLISTS_ROWS))
-    {
-        playlists->first_row++;
-        first_idx += DEN_UI_PLAYLISTS_COLS;
-    }
+    den_ui_list_sync_first_row(playlists->count, playlists->selected,
+                               &playlists->first_row, DEN_UI_PLAYLISTS_COLS,
+                               DEN_UI_PLAYLISTS_ROWS);
 }
 
 void den_ui_playlists_init(den_ui_playlists *playlists,
@@ -329,12 +253,14 @@ den_err den_ui_playlists_draw(den_ui_frame *frame,
             {
                 title_role = DEN_UI_INK;
             }
-            draw_clipped_text(frame, DEN_UI_BODY, x,
-                              (uint16_t)(y + DEN_UI_PLAYLISTS_TILE_SIZE + 13u),
-                              PLAYLISTS_TEXT_MAX_W, item->title, title_role);
-            draw_clipped_text(frame, DEN_UI_META, x,
-                              (uint16_t)(y + DEN_UI_PLAYLISTS_TILE_SIZE + 25u),
-                              PLAYLISTS_TEXT_MAX_W, item->meta, DEN_UI_MUTED);
+            den_ui_type_draw_clipped(
+                frame, DEN_UI_BODY, x,
+                (int16_t)(y + DEN_UI_PLAYLISTS_TILE_SIZE + 13u),
+                PLAYLISTS_TEXT_MAX_W, item->title, title_role);
+            den_ui_type_draw_clipped(
+                frame, DEN_UI_META, x,
+                (int16_t)(y + DEN_UI_PLAYLISTS_TILE_SIZE + 25u),
+                PLAYLISTS_TEXT_MAX_W, item->meta, DEN_UI_MUTED);
             idx++;
         }
     }

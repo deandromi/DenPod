@@ -314,7 +314,7 @@ UI_CC   := $(DEN_CC)
 UI_NM   := $(DEN_TOOLCHAIN)/arm-elf-eabi-nm
 UI_SIZE := $(DEN_TOOLCHAIN)/arm-elf-eabi-size
 
-UI_GCC_INCLUDE := $(shell $(UI_CC) -print-file-name=include)
+UI_GCC_INCLUDE := $(shell $(UI_CC) -print-file-name=include 2>/dev/null)
 
 UI_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     -isystem $(UI_GCC_INCLUDE) \

@@ -233,12 +233,41 @@ den_err den_ui_frame_clear(den_ui_frame *frame, den_ui_role role)
 {
     den_ui_rect whole;
 
-    if (frame == NULL)
+    if ((frame == NULL) || (frame->fb == NULL) || (frame->palette == NULL))
     {
         return DEN_ERR_STATE;
     }
+    if ((uint32_t)role >= (uint32_t)DEN_UI_ROLE_COUNT)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     whole = frame->clip;
+    if ((whole.w == 0u) || (whole.h == 0u))
+    {
+        frame->refused++;
+        return DEN_OK;
+    }
     return den_ui_fill(frame, whole, role);
+}
+
+void den_ui_frame_fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
+                                   uint16_t w, uint16_t h, den_rgb565 color)
+{
+    den_ui_rect rect;
+
+    if ((frame == NULL) || (frame->fb == NULL) || (w == 0u) || (h == 0u))
+    {
+        return;
+    }
+    rect.x = x;
+    rect.y = y;
+    rect.w = w;
+    rect.h = h;
+    if (ui_clip_rect(frame, &rect) == 0u)
+    {
+        return;
+    }
+    den_fb_fill_rect(frame->fb, rect.x, rect.y, rect.w, rect.h, color);
 }
 
 den_err den_ui_hairline(den_ui_frame *frame, uint16_t x, uint16_t y,

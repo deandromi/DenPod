@@ -125,8 +125,13 @@ void den_ui_frame_set_palette(den_ui_frame *frame,
 void den_ui_frame_set_clip(den_ui_frame *frame, uint16_t x, uint16_t y,
                            uint16_t w, uint16_t h);
 
-/* Fill the whole viewport with one role. */
+/* Fill the whole viewport with one role. A zero-sized viewport succeeds with
+ * no fill written. */
 den_err den_ui_frame_clear(den_ui_frame *frame, den_ui_role role);
+
+/* Fill a raw RGB565 rectangle, clipped cleanly to the frame's viewport. */
+void den_ui_frame_fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
+                                   uint16_t w, uint16_t h, den_rgb565 color);
 
 /* Fill a rectangle, clipped to the viewport. DEN_OK is returned when the
  * rectangle was drawn and also when the clip removed it entirely — nothing to

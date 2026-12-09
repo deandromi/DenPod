@@ -11,32 +11,6 @@
 #define BD_ROW_STEP 37u
 #define BD_RIGHT_MAX_W 154u
 
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void sync_first(den_ui_audiobook_detail *detail)
 {
     if (detail->chapter_count == 0u)
@@ -174,12 +148,12 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
     den_ui_podcast_detail_draw_cover_96(frame, BD_MARGIN, BD_COVER_Y,
                                         detail->meta.cover_96,
                                         detail->meta.cover_kind);
-    draw_clipped_text(frame, DEN_UI_BODY, BD_MARGIN, 158u, BD_LEFT_MAX_W,
-                      detail->meta.title, DEN_UI_INK);
-    draw_clipped_text(frame, DEN_UI_META, BD_MARGIN, 174u, BD_LEFT_MAX_W,
-                      detail->meta.author, DEN_UI_MUTED);
-    draw_clipped_text(frame, DEN_UI_META, BD_MARGIN, 189u, BD_LEFT_MAX_W,
-                      detail->meta.remaining, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_BODY, BD_MARGIN, 158, BD_LEFT_MAX_W,
+                             detail->meta.title, DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, BD_MARGIN, 174, BD_LEFT_MAX_W,
+                             detail->meta.author, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, BD_MARGIN, 189, BD_LEFT_MAX_W,
+                             detail->meta.remaining, DEN_UI_MUTED);
 
     bar.x = BD_MARGIN;
     bar.y = 200u;
@@ -241,10 +215,12 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
                                    (int16_t)(y + 15u), ch->number,
                                    DEN_UI_MUTED);
         }
-        draw_clipped_text(frame, DEN_UI_BODY, BD_TITLE_X, (uint16_t)(y + 15u),
-                          BD_RIGHT_MAX_W, ch->title, title_role);
-        draw_clipped_text(frame, DEN_UI_META, BD_TITLE_X, (uint16_t)(y + 28u),
-                          BD_RIGHT_MAX_W, ch->meta, DEN_UI_MUTED);
+        den_ui_type_draw_clipped(frame, DEN_UI_BODY, BD_TITLE_X,
+                                 (int16_t)(y + 15u), BD_RIGHT_MAX_W, ch->title,
+                                 title_role);
+        den_ui_type_draw_clipped(frame, DEN_UI_META, BD_TITLE_X,
+                                 (int16_t)(y + 28u), BD_RIGHT_MAX_W, ch->meta,
+                                 DEN_UI_MUTED);
     }
 
     return DEN_OK;

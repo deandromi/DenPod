@@ -121,6 +121,16 @@ den_err den_ui_type_draw_width(den_ui_frame *frame, den_ui_style style,
                                uint16_t x, int16_t baseline, const char *text,
                                den_ui_role role, uint32_t width);
 
+/* Temporarily narrow the frame's clip horizontally to [x, x + max_w) while
+ * drawing `text`, then restore the prior clip. */
+void den_ui_type_draw_clipped(den_ui_frame *frame, den_ui_style style,
+                              uint16_t x, int16_t baseline, uint16_t max_w,
+                              const char *text, den_ui_role role);
+
+/* Center `text` across the full panel width on baseline `y`. */
+void den_ui_type_draw_centered(den_ui_frame *frame, den_ui_style style,
+                               int16_t y, const char *text, den_ui_role role);
+
 /* The widest prefix of `text` that fits in `width` pixels, as a byte count,
  * never splitting a code point. This is how a list row truncates a long album
  * name without an ellipsis character the atlas may not carry. */

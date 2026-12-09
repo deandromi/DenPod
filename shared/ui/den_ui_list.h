@@ -68,6 +68,12 @@ void den_ui_list_select(den_ui_list *list, uint32_t index);
  * because it is geometry. */
 void den_ui_list_ensure(den_ui_list *list, uint32_t rows);
 
+/* Slide `first_row` by whole rows of `cols` columns so `selected` falls inside
+ * the `cols * rows` window (or resets `first_row` to 0 when `count == 0`). */
+void den_ui_list_sync_first_row(uint32_t count, uint32_t selected,
+                                uint32_t *first_row, uint32_t cols,
+                                uint32_t rows);
+
 /* How many whole rows fit between `top` and the bottom of the frame's viewport. */
 uint32_t den_ui_list_rows(const den_ui_frame *frame, uint16_t top);
 

@@ -9,32 +9,6 @@
 #define PC_TEXT_MAX_W 92u
 #define PC_RING_PAD 2u
 
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
     den_ui_rect r;
@@ -62,27 +36,9 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 
 static void sync_first_row(den_ui_podcasts *podcasts)
 {
-    uint32_t first_idx;
-
-    if (podcasts->count == 0u)
-    {
-        podcasts->first_row = 0u;
-        return;
-    }
-    first_idx = podcasts->first_row * DEN_UI_PODCASTS_COLS;
-    while (podcasts->selected < first_idx)
-    {
-        podcasts->first_row--;
-        first_idx -= DEN_UI_PODCASTS_COLS;
-    }
-    /* Distance, not first_idx + a page: the sum wraps in the last page of the
-     * index space. See den_ui_albums.c's copy of this arithmetic. */
-    while ((podcasts->selected - first_idx) >=
-           (DEN_UI_PODCASTS_COLS * DEN_UI_PODCASTS_ROWS))
-    {
-        podcasts->first_row++;
-        first_idx += DEN_UI_PODCASTS_COLS;
-    }
+    den_ui_list_sync_first_row(podcasts->count, podcasts->selected,
+                               &podcasts->first_row, DEN_UI_PODCASTS_COLS,
+                               DEN_UI_PODCASTS_ROWS);
 }
 
 void den_ui_podcasts_init(den_ui_podcasts *podcasts,
@@ -230,12 +186,14 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
             {
                 title_role = DEN_UI_INK;
             }
-            draw_clipped_text(frame, DEN_UI_BODY, x,
-                              (uint16_t)(y + DEN_UI_PODCASTS_TILE_SIZE + 13u),
-                              PC_TEXT_MAX_W, item->title, title_role);
-            draw_clipped_text(frame, DEN_UI_META, x,
-                              (uint16_t)(y + DEN_UI_PODCASTS_TILE_SIZE + 25u),
-                              PC_TEXT_MAX_W, item->meta, DEN_UI_MUTED);
+            den_ui_type_draw_clipped(
+                frame, DEN_UI_BODY, x,
+                (int16_t)(y + DEN_UI_PODCASTS_TILE_SIZE + 13u), PC_TEXT_MAX_W,
+                item->title, title_role);
+            den_ui_type_draw_clipped(
+                frame, DEN_UI_META, x,
+                (int16_t)(y + DEN_UI_PODCASTS_TILE_SIZE + 25u), PC_TEXT_MAX_W,
+                item->meta, DEN_UI_MUTED);
             idx++;
         }
     }

@@ -176,7 +176,6 @@ typedef struct den_ui_router
     den_ui_sync sync;
     den_ui_error error;
 
-    int8_t eq_custom_db[DEN_UI_EQ_BANDS];
     uint8_t eq_custom_active;
     uint8_t safe_mode;
 

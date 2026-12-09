@@ -306,6 +306,22 @@ static int test_draw_marks_only_the_rows_it_wrote(void)
     return 0;
 }
 
+static int test_draw_refuses_bad_role_and_unbound_pixels(void)
+{
+    den_ui_frame unbound;
+    den_fb empty_fb = {0};
+
+    reset();
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 12, 40, "X",
+                              DEN_UI_ROLE_COUNT),
+             DEN_ERR_ARGUMENT);
+
+    den_ui_frame_bind(&unbound, &empty_fb);
+    CHECK_EQ(den_ui_type_draw(&unbound, DEN_UI_NAME, 12, 40, "X", DEN_UI_INK),
+             DEN_ERR_STATE);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"five fonts", test_five_fonts},
     {"glyphs are sorted and fit", test_glyphs_are_sorted_and_fit},
@@ -317,7 +333,9 @@ static const struct den_test_case cases[] = {
     {"a missing code point is skipped", test_a_missing_code_point_is_skipped},
     {"blend stays between the two roles", test_blend_stays_between_the_two_roles},
     {"draw marks only the rows it wrote",
-     test_draw_marks_only_the_rows_it_wrote}
+     test_draw_marks_only_the_rows_it_wrote},
+    {"draw refuses bad role and unbound pixels",
+     test_draw_refuses_bad_role_and_unbound_pixels}
 };
 
 int main(void)

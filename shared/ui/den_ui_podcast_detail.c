@@ -17,65 +17,6 @@ static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
                         ((uint16_t)(b >> 3)));
 }
 
-static void fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
-                             uint16_t w, uint16_t h, den_rgb565 color)
-{
-    uint16_t x0 = x;
-    uint16_t y0 = y;
-    uint16_t x1 = (uint16_t)(x + w);
-    uint16_t y1 = (uint16_t)(y + h);
-    uint16_t cx1 = (uint16_t)(frame->clip.x + frame->clip.w);
-    uint16_t cy1 = (uint16_t)(frame->clip.y + frame->clip.h);
-
-    if (x0 < frame->clip.x)
-    {
-        x0 = frame->clip.x;
-    }
-    if (y0 < frame->clip.y)
-    {
-        y0 = frame->clip.y;
-    }
-    if (x1 > cx1)
-    {
-        x1 = cx1;
-    }
-    if (y1 > cy1)
-    {
-        y1 = cy1;
-    }
-    if ((x1 > x0) && (y1 > y0))
-    {
-        den_fb_fill_rect(frame->fb, x0, y0, (uint16_t)(x1 - x0),
-                         (uint16_t)(y1 - y0), color);
-    }
-}
-
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 void den_ui_podcast_detail_draw_cover_96(den_ui_frame *frame, uint16_t x,
                                          uint16_t y,
                                          const den_rgb565 *cover_96,
@@ -133,16 +74,16 @@ void den_ui_podcast_detail_draw_cover_96(den_ui_frame *frame, uint16_t x,
     mid = rgb888_to_565(p[3], p[4], p[5]);
     fg = rgb888_to_565(p[6], p[7], p[8]);
 
-    fill_clipped_rgb(frame, x, y, DEN_UI_PODCAST_COVER_96,
-                     DEN_UI_PODCAST_COVER_96, bg);
-    fill_clipped_rgb(frame, (uint16_t)(x + 12u), (uint16_t)(y + 13u), 72u,
-                     50u, mid);
-    fill_clipped_rgb(frame, (uint16_t)(x + 32u), (uint16_t)(y + 22u), 32u,
-                     32u, fg);
-    fill_clipped_rgb(frame, (uint16_t)(x + 44u), (uint16_t)(y + 34u), 8u, 8u,
-                     bg);
-    fill_clipped_rgb(frame, (uint16_t)(x + 12u), (uint16_t)(y + 71u), 44u,
-                     3u, fg);
+    den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_PODCAST_COVER_96,
+                                  DEN_UI_PODCAST_COVER_96, bg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 12u),
+                                  (uint16_t)(y + 13u), 72u, 50u, mid);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 32u),
+                                  (uint16_t)(y + 22u), 32u, 32u, fg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 44u),
+                                  (uint16_t)(y + 34u), 8u, 8u, bg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 12u),
+                                  (uint16_t)(y + 71u), 44u, 3u, fg);
 
     r.x = (uint16_t)(x + 12u);
     r.y = (uint16_t)(y + 78u);
@@ -285,12 +226,12 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
     den_ui_podcast_detail_draw_cover_96(frame, PE_MARGIN, PE_COVER_Y,
                                         detail->meta.cover_96,
                                         detail->meta.cover_kind);
-    draw_clipped_text(frame, DEN_UI_BODY, PE_MARGIN, 158u, PE_LEFT_MAX_W,
-                      detail->meta.title, DEN_UI_INK);
-    draw_clipped_text(frame, DEN_UI_META, PE_MARGIN, 174u, PE_LEFT_MAX_W,
-                      detail->meta.line1, DEN_UI_MUTED);
-    draw_clipped_text(frame, DEN_UI_META, PE_MARGIN, 189u, PE_LEFT_MAX_W,
-                      detail->meta.line2, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_BODY, PE_MARGIN, 158, PE_LEFT_MAX_W,
+                             detail->meta.title, DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, PE_MARGIN, 174, PE_LEFT_MAX_W,
+                             detail->meta.line1, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, PE_MARGIN, 189, PE_LEFT_MAX_W,
+                             detail->meta.line2, DEN_UI_MUTED);
 
     split.x = PE_SPLIT_X;
     split.y = 40u;
@@ -343,11 +284,12 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
             tx = (uint16_t)(PE_LIST_X + 8u);
         }
 
-        draw_clipped_text(frame, DEN_UI_BODY, tx, (uint16_t)(y + 15u),
-                          (uint16_t)(DEN_FB_W - PE_MARGIN - tx), ep->title,
-                          title_role);
-        draw_clipped_text(frame, DEN_UI_META, PE_LIST_X, (uint16_t)(y + 28u),
-                          PE_RIGHT_MAX_W, ep->meta, DEN_UI_MUTED);
+        den_ui_type_draw_clipped(frame, DEN_UI_BODY, tx, (int16_t)(y + 15u),
+                                 (uint16_t)(DEN_FB_W - PE_MARGIN - tx),
+                                 ep->title, title_role);
+        den_ui_type_draw_clipped(frame, DEN_UI_META, PE_LIST_X,
+                                 (int16_t)(y + 28u), PE_RIGHT_MAX_W, ep->meta,
+                                 DEN_UI_MUTED);
     }
 
     return DEN_OK;

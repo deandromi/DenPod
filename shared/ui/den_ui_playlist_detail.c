@@ -11,32 +11,6 @@
 #define PD_NUM_X 12u
 #define PD_TITLE_X 34u
 
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void sync_first(den_ui_playlist_detail *detail)
 {
     if (detail->track_count == 0u)
@@ -176,12 +150,12 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
     den_ui_playlists_draw_mosaic_68(frame, PD_MARGIN, PD_TILE_Y,
                                     detail->meta.cover_68,
                                     detail->meta.mosaic_kinds);
-    draw_clipped_text(frame, DEN_UI_NAME, PD_INFO_X, 62u, PD_INFO_MAX_W,
-                      detail->meta.title, DEN_UI_INK);
-    draw_clipped_text(frame, DEN_UI_META, PD_INFO_X, 82u, PD_INFO_MAX_W,
-                      detail->meta.line1, DEN_UI_MUTED);
-    draw_clipped_text(frame, DEN_UI_META, PD_INFO_X, 98u, PD_INFO_MAX_W,
-                      detail->meta.line2, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_NAME, PD_INFO_X, 62, PD_INFO_MAX_W,
+                             detail->meta.title, DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, PD_INFO_X, 82, PD_INFO_MAX_W,
+                             detail->meta.line1, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, PD_INFO_X, 98, PD_INFO_MAX_W,
+                             detail->meta.line2, DEN_UI_MUTED);
 
     rule.x = PD_MARGIN;
     rule.y = PD_DIVIDER_Y;
@@ -248,8 +222,9 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
                           ? (uint16_t)(DEN_FB_W - PD_MARGIN - meta_w -
                                        PD_TITLE_X - 8u)
                           : (uint16_t)(DEN_FB_W - PD_MARGIN - PD_TITLE_X);
-        draw_clipped_text(frame, DEN_UI_NAME, PD_TITLE_X, (uint16_t)(y + 16u),
-                          title_max_w, tr->title, title_role);
+        den_ui_type_draw_clipped(frame, DEN_UI_NAME, PD_TITLE_X,
+                                 (int16_t)(y + 16u), title_max_w, tr->title,
+                                 title_role);
     }
 
     return DEN_OK;

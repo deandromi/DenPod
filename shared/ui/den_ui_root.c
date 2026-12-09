@@ -40,29 +40,6 @@ static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
                         ((uint16_t)(b >> 3)));
 }
 
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    {
-        uint16_t right = (uint16_t)(x + max_w);
-        uint16_t s_right = (uint16_t)(saved.x + saved.w);
-        uint16_t nx = (x > saved.x) ? x : saved.x;
-        uint16_t nr = (right < s_right) ? right : s_right;
-        uint16_t nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-        den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-        (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    }
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void draw_default_cover(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
     /* Minimalist slate-blue & ivory vinyl sleeve (56x56) when no art is loaded. */
@@ -77,10 +54,10 @@ static void draw_default_cover(den_ui_frame *frame, uint16_t x, uint16_t y)
     {
         return;
     }
-    den_fb_fill_rect(frame->fb, x, y, DEN_UI_ROOT_COVER_SIZE,
-                     DEN_UI_ROOT_COVER_SIZE, slate_bg);
-    den_fb_fill_rect(frame->fb, (uint16_t)(x + 7u), (uint16_t)(y + 8u), 42u,
-                     29u, slate_in);
+    den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_ROOT_COVER_SIZE,
+                                  DEN_UI_ROOT_COVER_SIZE, slate_bg);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 7u),
+                                  (uint16_t)(y + 8u), 42u, 29u, slate_in);
 
     /* Crisp 18px circle approximation at centre (28, 22) */
     for (dy = 0u; dy < 18u; dy++)
@@ -92,14 +69,15 @@ static void draw_default_cover(den_ui_frame *frame, uint16_t x, uint16_t y)
             int32_t d2 = (cx * cx) + (cy * cy);
             if ((d2 <= 81) && (d2 > 6))
             {
-                den_fb_fill_rect(frame->fb, (uint16_t)(x + 19u + dx),
-                                 (uint16_t)(y + 13u + dy), 1u, 1u, ivory);
+                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 19u + dx),
+                                              (uint16_t)(y + 13u + dy), 1u,
+                                              1u, ivory);
             }
         }
     }
 
-    den_fb_fill_rect(frame->fb, (uint16_t)(x + 7u), (uint16_t)(y + 42u), 26u,
-                     2u, ivory);
+    den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 7u),
+                                  (uint16_t)(y + 42u), 26u, 2u, ivory);
     r.x = (uint16_t)(x + 7u);
     r.y = (uint16_t)(y + 46u);
     r.w = 17u;
@@ -122,9 +100,9 @@ static void draw_cover_56(den_ui_frame *frame, uint16_t x, uint16_t y,
     {
         for (col = 0u; col < DEN_UI_ROOT_COVER_SIZE; col++)
         {
-            den_fb_fill_rect(frame->fb, (uint16_t)(x + col), (uint16_t)(y + row),
-                             1u, 1u,
-                             cover[(uint32_t)row * DEN_UI_ROOT_COVER_SIZE + col]);
+            den_ui_frame_fill_clipped_rgb(
+                frame, (uint16_t)(x + col), (uint16_t)(y + row), 1u, 1u,
+                cover[(uint32_t)row * DEN_UI_ROOT_COVER_SIZE + col]);
         }
     }
 }
@@ -270,9 +248,11 @@ static void draw_sleep_preview(den_ui_frame *frame, const den_ui_root *root)
     sub = root->previews[DEN_UI_ROOT_SLEEP].subtitle;
     if (sub == NULL)
     {
-        sub = (root->sleep_active == (uint8_t)DEN_UI_SLEEP_OFF)
-                  ? "Off"
-                  : sleep_labels[root->sleep_active];
+        uint8_t active = (root->sleep_active < (uint8_t)DEN_UI_ROOT_SLEEP_COUNT)
+                             ? root->sleep_active
+                             : (uint8_t)DEN_UI_SLEEP_OFF;
+        sub = (active == (uint8_t)DEN_UI_SLEEP_OFF) ? "Off"
+                                                    : sleep_labels[active];
     }
     (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_RIGHT_X, 71u, sub,
                            DEN_UI_MUTED);
@@ -322,14 +302,15 @@ static void draw_context_preview(den_ui_frame *frame, const den_ui_root *root)
                            DEN_UI_INK);
     if (pv->subtitle != NULL)
     {
-        draw_clipped_text(frame, DEN_UI_META, ROOT_RIGHT_X, 71u,
-                          (uint16_t)(ROOT_RIGHT_END - ROOT_RIGHT_X),
-                          pv->subtitle, DEN_UI_MUTED);
+        den_ui_type_draw_clipped(frame, DEN_UI_META, ROOT_RIGHT_X, 71,
+                                 (uint16_t)(ROOT_RIGHT_END - ROOT_RIGHT_X),
+                                 pv->subtitle, DEN_UI_MUTED);
     }
 
     for (i = 0u; i < DEN_UI_ROOT_PREVIEW_ROWS; i++)
     {
         uint16_t y = (uint16_t)(95u + (i * 19u));
+        uint16_t avail = (uint16_t)(ROOT_RIGHT_END - ROOT_RIGHT_X);
         uint16_t count_w = 0u;
         uint16_t title_max;
 
@@ -339,15 +320,19 @@ static void draw_context_preview(den_ui_frame *frame, const den_ui_root *root)
         }
         if (pv->counts[i] != NULL)
         {
-            count_w = (uint16_t)den_ui_type_width(DEN_UI_META, pv->counts[i]);
-            (void)den_ui_type_draw(frame, DEN_UI_META,
-                                   (uint16_t)(ROOT_RIGHT_END - count_w),
-                                   (int16_t)y, pv->counts[i], DEN_UI_MUTED);
-            count_w = (uint16_t)(count_w + 6u);
+            uint32_t cw = den_ui_type_width(DEN_UI_META, pv->counts[i]);
+            if (cw < avail)
+            {
+                count_w = (uint16_t)cw;
+                (void)den_ui_type_draw(frame, DEN_UI_META,
+                                       (uint16_t)(ROOT_RIGHT_END - count_w),
+                                       (int16_t)y, pv->counts[i], DEN_UI_MUTED);
+                count_w = (uint16_t)(count_w + 6u);
+            }
         }
-        title_max = (uint16_t)((ROOT_RIGHT_END - ROOT_RIGHT_X) - count_w);
-        draw_clipped_text(frame, DEN_UI_BODY, ROOT_RIGHT_X, y, title_max,
-                          pv->rows[i], DEN_UI_INK);
+        title_max = (avail > count_w) ? (uint16_t)(avail - count_w) : 0u;
+        den_ui_type_draw_clipped(frame, DEN_UI_BODY, ROOT_RIGHT_X, (int16_t)y,
+                                 title_max, pv->rows[i], DEN_UI_INK);
     }
 }
 
@@ -371,10 +356,11 @@ static void draw_now_playing(den_ui_frame *frame,
         return;
     }
 
-    draw_clipped_text(frame, DEN_UI_BODY, ROOT_NP_TEXT_X, 182u, text_w,
-                      (np->title != NULL) ? np->title : "", DEN_UI_INK);
-    draw_clipped_text(frame, DEN_UI_META, ROOT_NP_TEXT_X, 196u, text_w,
-                      (np->artist != NULL) ? np->artist : "", DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_BODY, ROOT_NP_TEXT_X, 182, text_w,
+                             (np->title != NULL) ? np->title : "", DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, ROOT_NP_TEXT_X, 196, text_w,
+                             (np->artist != NULL) ? np->artist : "",
+                             DEN_UI_MUTED);
 
     bar.x = ROOT_NP_TEXT_X;
     bar.y = 210u;

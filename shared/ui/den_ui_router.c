@@ -362,13 +362,6 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
         den_ui_equalizer_adjust(&router->equalizer, (int8_t)delta);
         router->equalizer.preset_name = "Custom";
         router->eq_custom_active = 1u;
-        {
-            uint32_t band;
-            for (band = 0u; band < DEN_UI_EQ_BANDS; band++)
-            {
-                router->eq_custom_db[band] = router->equalizer.levels_db[band];
-            }
-        }
         break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         den_ui_now_playing_wheel(&router->now_playing, delta);
@@ -582,76 +575,81 @@ static void den_ui_router_center(den_ui_router *router)
         break;
     }
     case DEN_UI_SCREEN_ALBUM_INFO:
-    {
-        uint32_t idx = 0u;
-        const den_ui_album_info *info = router->library.album_info;
-
-        if ((info != NULL) && (den_ui_album_info_press_center(info, &idx) != 0u)
-            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
-                != 0u))
-        {
-            router->now_playing.title = info->tracks[idx].title;
-            router->now_playing.artist = info->meta.artist;
-            router->now_playing.album = info->meta.title;
-            router->now_playing.duration = info->tracks[idx].duration;
-            router->now_playing.cover_kind = info->meta.cover_kind;
-            router->now_playing.cover_112 = NULL;
-            router->now_playing.playing = 1u;
-        }
-        break;
-    }
     case DEN_UI_SCREEN_PLAYLIST_DETAIL:
-    {
-        uint32_t idx = 0u;
-        const den_ui_playlist_detail *pl = router->library.playlist_detail;
-
-        if ((pl != NULL)
-            && (den_ui_playlist_detail_press_center(pl, &idx) != 0u)
-            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
-                != 0u))
-        {
-            router->now_playing.title = pl->tracks[idx].title;
-            router->now_playing.artist = pl->meta.title;
-            router->now_playing.album = pl->tracks[idx].meta;
-            router->now_playing.cover_kind = pl->meta.mosaic_kinds[0];
-            router->now_playing.cover_112 = NULL;
-            router->now_playing.playing = 1u;
-        }
-        break;
-    }
     case DEN_UI_SCREEN_PODCAST_DETAIL:
-    {
-        uint32_t idx = 0u;
-        const den_ui_podcast_detail *pod = router->library.podcast_detail;
-
-        if ((pod != NULL)
-            && (den_ui_podcast_detail_press_center(pod, &idx) != 0u)
-            && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
-                != 0u))
-        {
-            router->now_playing.title = pod->episodes[idx].title;
-            router->now_playing.artist = pod->meta.title;
-            router->now_playing.album = pod->episodes[idx].meta;
-            router->now_playing.cover_kind = pod->meta.cover_kind;
-            router->now_playing.cover_112 = NULL;
-            router->now_playing.playing = 1u;
-        }
-        break;
-    }
     case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
     {
         uint32_t idx = 0u;
-        const den_ui_audiobook_detail *ab = router->library.audiobook_detail;
+        const char *title = NULL;
+        const char *artist = NULL;
+        const char *album = NULL;
+        const char *duration = NULL;
+        uint8_t cover_kind = 0u;
+        uint8_t has_item = 0u;
+        uint8_t set_duration = 0u;
 
-        if ((ab != NULL)
-            && (den_ui_audiobook_detail_press_center(ab, &idx) != 0u)
+        if ((router->active == DEN_UI_SCREEN_ALBUM_INFO)
+            && (router->library.album_info != NULL)
+            && (den_ui_album_info_press_center(router->library.album_info, &idx)
+                != 0u))
+        {
+            const den_ui_album_info *info = router->library.album_info;
+            title = info->tracks[idx].title;
+            artist = info->meta.artist;
+            album = info->meta.title;
+            duration = info->tracks[idx].duration;
+            cover_kind = info->meta.cover_kind;
+            has_item = 1u;
+            set_duration = 1u;
+        }
+        else if ((router->active == DEN_UI_SCREEN_PLAYLIST_DETAIL)
+                 && (router->library.playlist_detail != NULL)
+                 && (den_ui_playlist_detail_press_center(
+                         router->library.playlist_detail, &idx) != 0u))
+        {
+            const den_ui_playlist_detail *pl = router->library.playlist_detail;
+            title = pl->tracks[idx].title;
+            artist = pl->meta.title;
+            album = pl->tracks[idx].meta;
+            cover_kind = pl->meta.mosaic_kinds[0];
+            has_item = 1u;
+        }
+        else if ((router->active == DEN_UI_SCREEN_PODCAST_DETAIL)
+                 && (router->library.podcast_detail != NULL)
+                 && (den_ui_podcast_detail_press_center(
+                         router->library.podcast_detail, &idx) != 0u))
+        {
+            const den_ui_podcast_detail *pod = router->library.podcast_detail;
+            title = pod->episodes[idx].title;
+            artist = pod->meta.title;
+            album = pod->episodes[idx].meta;
+            cover_kind = pod->meta.cover_kind;
+            has_item = 1u;
+        }
+        else if ((router->active == DEN_UI_SCREEN_AUDIOBOOK_DETAIL)
+                 && (router->library.audiobook_detail != NULL)
+                 && (den_ui_audiobook_detail_press_center(
+                         router->library.audiobook_detail, &idx) != 0u))
+        {
+            const den_ui_audiobook_detail *ab = router->library.audiobook_detail;
+            title = ab->chapters[idx].title;
+            artist = ab->meta.author;
+            album = ab->meta.title;
+            cover_kind = ab->meta.cover_kind;
+            has_item = 1u;
+        }
+        if ((has_item != 0u)
             && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)
                 != 0u))
         {
-            router->now_playing.title = ab->chapters[idx].title;
-            router->now_playing.artist = ab->meta.author;
-            router->now_playing.album = ab->meta.title;
-            router->now_playing.cover_kind = ab->meta.cover_kind;
+            router->now_playing.title = title;
+            router->now_playing.artist = artist;
+            router->now_playing.album = album;
+            if (set_duration != 0u)
+            {
+                router->now_playing.duration = duration;
+            }
+            router->now_playing.cover_kind = cover_kind;
             router->now_playing.cover_112 = NULL;
             router->now_playing.playing = 1u;
         }
@@ -734,10 +732,6 @@ void den_ui_router_init(den_ui_router *router)
     den_ui_sync_init(&router->sync);
     den_ui_error_init(&router->error);
 
-    for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
-    {
-        router->eq_custom_db[i] = 0;
-    }
     router->eq_custom_active = 0u;
     router->safe_mode = 0u;
 
@@ -902,7 +896,6 @@ den_err den_ui_router_set_eq_preset(den_ui_router *router, uint8_t preset)
         for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
         {
             router->equalizer.levels_db[i] = 0;
-            router->eq_custom_db[i] = 0;
         }
     }
     return DEN_OK;
@@ -1007,7 +1000,6 @@ den_err den_ui_router_set_eq_custom(den_ui_router *router,
         {
             v = DEN_UI_EQ_MAX_DB;
         }
-        router->eq_custom_db[i] = v;
         router->equalizer.levels_db[i] = v;
     }
     router->eq_custom_active = 1u;
@@ -1140,28 +1132,6 @@ void den_ui_router_set_volume(den_ui_router *router, uint8_t vol_255,
     router->now_playing.volume_visible = (visible != 0u) ? 1u : 0u;
 }
 
-uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router)
-{
-    uint32_t i;
-
-    if (router == NULL)
-    {
-        return DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS;
-    }
-    for (i = 0u; i < DEN_UI_ROUTER_BACKLIGHT_OPTIONS; i++)
-    {
-        if (den_ui_router_str_eq(
-                router->setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value,
-                den_ui_router_backlight_options[i].label) != 0u)
-        {
-            return den_ui_router_backlight_options[i].ms;
-        }
-    }
-    /* A value the table does not know is not a timeout the firmware should
-     * invent; the row's initial 15 s is the safe answer. */
-    return DEN_UI_ROUTER_BACKLIGHT_DEFAULT_MS;
-}
-
 uint8_t den_ui_router_backlight_index(const den_ui_router *router)
 {
     uint32_t i;
@@ -1180,6 +1150,14 @@ uint8_t den_ui_router_backlight_index(const den_ui_router *router)
         }
     }
     return (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
+}
+
+uint32_t den_ui_router_backlight_timeout_ms(const den_ui_router *router)
+{
+    /* A value the table does not know falls back to index DEFAULT (15 s). */
+    return den_ui_router_backlight_options[den_ui_router_backlight_index(
+                                               router)]
+        .ms;
 }
 
 den_err den_ui_router_set_backlight_index(den_ui_router *router, uint8_t index)
@@ -1261,7 +1239,8 @@ uint32_t den_ui_router_sleep_minutes(const den_ui_router *router)
 
 den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router)
 {
-    if (router == NULL)
+    if ((router == NULL)
+        || (router->root.sleep_active >= (uint8_t)DEN_UI_ROOT_SLEEP_COUNT))
     {
         return DEN_UI_SLEEP_OFF;
     }

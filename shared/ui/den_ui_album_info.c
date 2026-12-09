@@ -13,32 +13,6 @@
 #define INFO_TRACK_NUM_X 12u
 #define INFO_TRACK_TITLE_X 28u
 
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void sync_first(den_ui_album_info *info)
 {
     if (info->track_count == 0u)
@@ -123,7 +97,8 @@ void den_ui_album_info_move(den_ui_album_info *info, int32_t delta)
 uint8_t den_ui_album_info_press_center(const den_ui_album_info *info,
                                        uint32_t *out_track)
 {
-    if ((info == NULL) || (info->track_count == 0u))
+    if ((info == NULL) || (info->track_count == 0u)
+        || (info->selected >= info->track_count))
     {
         return 0u;
     }
@@ -159,14 +134,14 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
     den_ui_albums_draw_cover_68(frame, INFO_COVER_X, INFO_COVER_Y,
                                 info->meta.cover_68, info->meta.cover_kind);
 
-    draw_clipped_text(frame, DEN_UI_NAME, INFO_TEXT_X, 62u, INFO_TEXT_MAX_W,
-                      info->meta.title, DEN_UI_INK);
-    draw_clipped_text(frame, DEN_UI_META, INFO_TEXT_X, 80u, INFO_TEXT_MAX_W,
-                      info->meta.artist, DEN_UI_INK);
-    draw_clipped_text(frame, DEN_UI_META, INFO_TEXT_X, 96u, INFO_TEXT_MAX_W,
-                      info->meta.line1, DEN_UI_MUTED);
-    draw_clipped_text(frame, DEN_UI_META, INFO_TEXT_X, 109u, INFO_TEXT_MAX_W,
-                      info->meta.line2, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_NAME, INFO_TEXT_X, 62,
+                             INFO_TEXT_MAX_W, info->meta.title, DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 80,
+                             INFO_TEXT_MAX_W, info->meta.artist, DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 96,
+                             INFO_TEXT_MAX_W, info->meta.line1, DEN_UI_MUTED);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 109,
+                             INFO_TEXT_MAX_W, info->meta.line2, DEN_UI_MUTED);
 
     (void)den_ui_hairline(frame, INFO_MARGIN, INFO_RULE_Y, DEN_UI_COLUMN);
 
@@ -178,6 +153,7 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
         uint16_t baseline;
         const den_ui_album_track *tr;
         uint8_t is_sel;
+        const uint16_t avail = (uint16_t)(INFO_RIGHT_END - INFO_TRACK_TITLE_X);
         uint16_t dur_w = 0u;
         uint16_t title_max;
 
@@ -208,7 +184,7 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
         if (tr->duration != NULL)
         {
             uint32_t dw = den_ui_type_width(DEN_UI_META, tr->duration);
-            if (dw < (INFO_RIGHT_END - INFO_TRACK_TITLE_X))
+            if (dw < avail)
             {
                 dur_w = (uint16_t)dw;
                 (void)den_ui_type_draw(frame, DEN_UI_META,
@@ -218,10 +194,10 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
                 dur_w = (uint16_t)(dur_w + 8u);
             }
         }
-        title_max = (uint16_t)((INFO_RIGHT_END - INFO_TRACK_TITLE_X) - dur_w);
-        draw_clipped_text(frame, DEN_UI_NAME, INFO_TRACK_TITLE_X, baseline,
-                          title_max, tr->title,
-                          is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
+        title_max = (avail > dur_w) ? (uint16_t)(avail - dur_w) : 0u;
+        den_ui_type_draw_clipped(frame, DEN_UI_NAME, INFO_TRACK_TITLE_X,
+                                 (int16_t)baseline, title_max, tr->title,
+                                 is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
     }
 
     return DEN_OK;

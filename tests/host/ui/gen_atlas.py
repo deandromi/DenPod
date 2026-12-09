@@ -1031,7 +1031,9 @@ def main(argv=None):
     atlas_list = [build_style(style) for style in STYLES]
 
     text = emit(atlas_list, records)
-    ATLAS.write_text(text, encoding="utf-8", newline="\n")
+    tmp = ATLAS.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    tmp.replace(ATLAS)
     print(report(atlas_list, records))
     return 0
 

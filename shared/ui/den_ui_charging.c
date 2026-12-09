@@ -7,21 +7,6 @@
 #define CH_BAR_Y 154u
 #define CH_DIVIDER_Y 188u
 
-static void draw_centered(den_ui_frame *frame, den_ui_style style, int16_t y,
-                          const char *text, den_ui_role role)
-{
-    uint32_t w;
-    uint16_t x;
-
-    if (text == NULL)
-    {
-        return;
-    }
-    w = den_ui_type_width(style, text);
-    x = (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : CH_MARGIN;
-    (void)den_ui_type_draw(frame, style, x, y, text, role);
-}
-
 void den_ui_charging_init(den_ui_charging *charging)
 {
     if (charging == NULL)
@@ -68,8 +53,8 @@ den_err den_ui_charging_draw(den_ui_frame *frame,
                               charging->room_state);
 
     (void)den_ui_room_draw_scaled(frame, 136u, 52u, 2u, charging->room_state);
-    draw_centered(frame, DEN_UI_DISPLAY, 134, charging->percent_text,
-                  DEN_UI_INK);
+    den_ui_type_draw_centered(frame, DEN_UI_DISPLAY, 134, charging->percent_text,
+                              DEN_UI_INK);
 
     bar.x = CH_BAR_X;
     bar.y = CH_BAR_Y;
@@ -87,7 +72,8 @@ den_err den_ui_charging_draw(den_ui_frame *frame,
         (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
     }
 
-    draw_centered(frame, DEN_UI_META, 172, charging->status_text, DEN_UI_MUTED);
+    den_ui_type_draw_centered(frame, DEN_UI_META, 172, charging->status_text,
+                              DEN_UI_MUTED);
 
     if (charging->track_title != NULL)
     {

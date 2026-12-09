@@ -5,21 +5,6 @@
 #define SY_BAR_Y 166u
 #define SY_BAR_W 208u
 
-static void draw_centered(den_ui_frame *frame, den_ui_style style, int16_t y,
-                          const char *text, den_ui_role role)
-{
-    uint32_t w;
-    uint16_t x;
-
-    if (text == NULL)
-    {
-        return;
-    }
-    w = den_ui_type_width(style, text);
-    x = (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : 12u;
-    (void)den_ui_type_draw(frame, style, x, y, text, role);
-}
-
 void den_ui_sync_init(den_ui_sync *sync)
 {
     if (sync == NULL)
@@ -62,7 +47,7 @@ den_err den_ui_sync_draw(den_ui_frame *frame, const den_ui_sync *sync)
                               DEN_UI_ROOM_SYNCING);
 
     (void)den_ui_room_draw_scaled(frame, 136u, 56u, 2u, DEN_UI_ROOM_SYNCING);
-    draw_centered(frame, DEN_UI_NAME, 146, sync->title, DEN_UI_INK);
+    den_ui_type_draw_centered(frame, DEN_UI_NAME, 146, sync->title, DEN_UI_INK);
 
     bar.x = SY_BAR_X;
     bar.y = SY_BAR_Y;
@@ -80,8 +65,10 @@ den_err den_ui_sync_draw(den_ui_frame *frame, const den_ui_sync *sync)
         (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
     }
 
-    draw_centered(frame, DEN_UI_META, 186, sync->meta_text, DEN_UI_MUTED);
-    draw_centered(frame, DEN_UI_META, 204, sync->warning_text, DEN_UI_MUTED);
+    den_ui_type_draw_centered(frame, DEN_UI_META, 186, sync->meta_text,
+                              DEN_UI_MUTED);
+    den_ui_type_draw_centered(frame, DEN_UI_META, 204, sync->warning_text,
+                              DEN_UI_MUTED);
 
     return DEN_OK;
 }

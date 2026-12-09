@@ -7,32 +7,6 @@
 #define ST_STEP 28u
 #define ST_SWATCH_SIZE 10u
 
-static void draw_clipped_text(den_ui_frame *frame, den_ui_style style,
-                              uint16_t x, uint16_t y, uint16_t max_w,
-                              const char *text, den_ui_role role)
-{
-    den_ui_rect saved;
-    uint16_t right;
-    uint16_t s_right;
-    uint16_t nx;
-    uint16_t nr;
-    uint16_t nw;
-
-    if ((text == NULL) || (max_w == 0u))
-    {
-        return;
-    }
-    saved = frame->clip;
-    right = (uint16_t)(x + max_w);
-    s_right = (uint16_t)(saved.x + saved.w);
-    nx = (x > saved.x) ? x : saved.x;
-    nr = (right < s_right) ? right : s_right;
-    nw = (nr > nx) ? (uint16_t)(nr - nx) : 0u;
-    den_ui_frame_set_clip(frame, nx, saved.y, nw, saved.h);
-    (void)den_ui_type_draw(frame, style, x, (int16_t)y, text, role);
-    den_ui_frame_set_clip(frame, saved.x, saved.y, saved.w, saved.h);
-}
-
 static void sync_first(den_ui_settings *settings)
 {
     if (settings->count == 0u)
@@ -245,8 +219,9 @@ den_err den_ui_settings_draw(den_ui_frame *frame,
         label_max_w = (right_edge > ST_LABEL_X)
                           ? (uint16_t)(right_edge - ST_LABEL_X)
                           : 0u;
-        draw_clipped_text(frame, DEN_UI_NAME, ST_LABEL_X, (uint16_t)(y + 17u),
-                          label_max_w, r->label, label_role);
+        den_ui_type_draw_clipped(frame, DEN_UI_NAME, ST_LABEL_X,
+                                 (int16_t)(y + 17u), label_max_w, r->label,
+                                 label_role);
     }
 
     return DEN_OK;
