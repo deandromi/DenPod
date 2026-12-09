@@ -68,7 +68,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: The Homebrew cask is valid Ruby
         run: ruby -c companion/Packaging/denpod.rb
@@ -108,7 +108,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # The cache is the whole reason building a compiler here is affordable: the
       # arm-elf-eabi 9.5.0 install is produced once per runner image and restored
