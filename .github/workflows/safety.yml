@@ -249,7 +249,7 @@ jobs:
       # debugged from; a green run has nothing worth keeping.
       - name: Upload fuzz artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: |

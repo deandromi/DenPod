@@ -62,7 +62,7 @@ jobs:
           cp build/companion/DenPod.dmg "$RUNNER_TEMP/release-companion/ShedPod-macOS.dmg"
 
       - name: Upload companion assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: companion-assets
           path: ${{ runner.temp }}/release-companion
@@ -230,7 +230,7 @@ jobs:
             --out "$RUNNER_TEMP/release-device/denpod-update-manifest"
 
       - name: Upload device assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: device-assets
           path: ${{ runner.temp }}/release-device
