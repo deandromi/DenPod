@@ -36,7 +36,7 @@ jobs:
             runner: ubuntu-latest
             build_mode: none
           - language: c-cpp
-            runner: macos-15
+            runner: ubuntu-latest
             build_mode: manual
     steps:
       - name: Check out the repository
@@ -52,6 +52,10 @@ jobs:
         if: matrix.language == 'c-cpp'
         run: |
           set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --upgrade pip
           "$RUNNER_TEMP/venv/bin/pip" install pillow fonttools
@@ -62,8 +66,9 @@ jobs:
         if: matrix.language == 'c-cpp'
         run: |
           set -euo pipefail
-          make -f mk/firmware.mk firmware-sim
-          make -f mk/boot.mk boot-test boot-modules-host
+          make -f mk/ui.mk atlas
+          make -f mk/firmware.mk build/firmware/test_firmware CC=clang
+          make -C bootloader host test BOOT_HOST_CC=clang
 
       - name: Analyse
         uses: github/codeql-action/analyze@v3
