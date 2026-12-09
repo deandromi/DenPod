@@ -1,0 +1,3 @@
+# SHA-256 of the public 32-byte development verification key in bootloader/den_boot_key.c
+# (not a private key or credential; compared by bootloader/check_key.py).
+ef9c687ee8b4c88c379837f9938029e8e99d1c49:bootloader/check_key.py:generic-api-key:29

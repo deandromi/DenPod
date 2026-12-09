@@ -58,16 +58,12 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           rm -rf build
 
-      - name: Build the portable C99 host suites
+      - name: Build the portable C99 host codebase
         if: matrix.language == 'c-cpp'
         run: |
           set -euo pipefail
-          make -f mk/hal.mk hal-test
-          make -f mk/storage.mk storage-test
-          make -f mk/model.mk model-test
-          make -f mk/boot.mk boot-test
-          make -f mk/ui.mk ui-test
-          make -f mk/firmware.mk firmware-test
+          make -f mk/firmware.mk firmware-sim
+          make -f mk/boot.mk boot-test boot-modules-host
 
       - name: Analyse
         uses: github/codeql-action/analyze@v3
