@@ -381,6 +381,7 @@ int den_hfs_btree_first(struct den_hfs_btree *tree,
                 return DEN_HFS_ERR_NOT_FOUND;
             iter->node = node;
             iter->index = 0;
+            iter->hops = 0;
             return record_at(tree, 0, record);
         }
         if (kind != DEN_HFS_NODE_INDEX || node_records(tree->node) == 0)
@@ -421,6 +422,9 @@ int den_hfs_btree_next(struct den_hfs_btree *tree,
             return DEN_HFS_ERR_NOT_FOUND;
         if (next >= tree->header.total_nodes)
             return DEN_HFS_ERR_FORMAT;
+        if (iter->hops >= tree->header.total_nodes)
+            return DEN_HFS_ERR_FORMAT;
+        iter->hops++;
         iter->node = next;
         iter->index = 0;
         /* The first record of the next leaf is the answer; the loop would
@@ -428,7 +432,8 @@ int den_hfs_btree_next(struct den_hfs_btree *tree,
         rc = den_hfs_btree_node_read(tree, next);
         if (rc != DEN_HFS_OK)
             return rc;
-        if (node_records(tree->node) == 0)
+        if (node_kind(tree->node) != DEN_HFS_NODE_LEAF ||
+            node_records(tree->node) == 0)
             return DEN_HFS_ERR_FORMAT;
         return record_at(tree, 0, record);
     }

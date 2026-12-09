@@ -942,6 +942,28 @@ static int case_bootstate_cuts(void)
     return 0;
 }
 
+static int case_bootstate_second_slot_error(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_boot_choice choice;
+
+    /* Empty partition: active_slot 0 is EMPTY, slot 1 is TRYING with 0
+     * attempts and io == NULL so recording the attempt fails with
+     * DEN_REFUSE_STATE. That specific error from slot 1 must not be masked by
+     * NO_IMAGE. */
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    state.active_slot = 0u;
+    state.slot_state[0] = (uint16_t)DEN_SLOT_EMPTY;
+    state.slot_state[1] = (uint16_t)DEN_SLOT_TRYING;
+    state.attempts[1] = 0u;
+    cache.loaded = 1u;
+    CHECK(den_bootstate_choose(NULL, &state, &cache, &choice) ==
+          DEN_REFUSE_STATE);
+    return 0;
+}
+
 int main(void)
 {
     static const struct storage_case cases[] = {
@@ -949,6 +971,8 @@ int main(void)
         { "reused bank compaction cut sweep", case_reused_bank },
         { "flush failure cut sweep", case_flush_failure },
         { "boot state sector-offset cut sweep", case_bootstate_cuts },
+        { "boot state preserves second slot error",
+          case_bootstate_second_slot_error },
     };
     int result;
 

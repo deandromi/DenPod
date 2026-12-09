@@ -106,5 +106,33 @@ int main(void)
         CHECK_EQ(den_hfs_unicode_fold_table[offset + ('A' & 0xff)], 'a');
     }
 
+    /* Unicode 3.2 decompositions, TN1150 composed exclusions and CCC=220. */
+    CHECK_EQ(compare_text("\xc7\xb8", "N\xcc\x80"), 0);       /* U+01F8 */
+    CHECK_EQ(compare_text("\xc8\x98", "S\xcc\xa6"), 0);       /* U+0218 */
+    CHECK_EQ(compare_text("\xd0\x80", "\xd0\x95\xcc\x80"), 0); /* U+0400 */
+    CHECK_EQ(compare_text("\xcc\x81\xcd\x87", "\xcd\x87\xcc\x81"), 0); /* U+0347 CCC 220 */
+    {
+        uint8_t units[16], norm[16];
+        size_t u = 0, n = 0;
+        units_of("\xe0\xa6\xb0", units, &u); /* U+09B0 stays composed */
+        CHECK_EQ(den_hfs_unicode_normalize_name(units, u, norm, sizeof(norm), &n), DEN_HFS_OK);
+        CHECK_EQ(n, 1u);
+        units_of("\xe0\xb8\xb3", units, &u); /* U+0E33 stays composed */
+        CHECK_EQ(den_hfs_unicode_normalize_name(units, u, norm, sizeof(norm), &n), DEN_HFS_OK);
+        CHECK_EQ(n, 1u);
+
+        /* Single-pass escaped decode & clean/escaped flag. */
+        const uint8_t clean_be[] = { 0x00, 'o', 0x00, 'k' };
+        const uint8_t nul_be[] = { 0x00, 'a', 0x00, 0x00, 0x00, 'b' };
+        char utf8[32];
+        uint8_t escaped = 1;
+        CHECK_EQ(den_hfs_utf16be_to_utf8_check(clean_be, 2, utf8, sizeof(utf8), &escaped), DEN_HFS_OK);
+        CHECK_EQ(escaped, 0);
+        CHECK(strcmp(utf8, "ok") == 0);
+        CHECK_EQ(den_hfs_utf16be_to_utf8_check(nul_be, 3, utf8, sizeof(utf8), &escaped), DEN_HFS_OK);
+        CHECK_EQ(escaped, 1);
+        CHECK(strcmp(utf8, "a\xe2\x90\x80" "b") == 0);
+    }
+
     return test_finish("hfsplus/unicode");
 }

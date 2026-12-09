@@ -24,9 +24,6 @@
 #define DEN_HFS_NODE_LEAF ((int8_t)-1)
 #define DEN_HFS_NODE_INDEX ((int8_t)0)
 #define DEN_HFS_NODE_HEADER ((int8_t)1)
-#define DEN_HFS_NODE_MAP ((int8_t)2)
-
-#define DEN_HFS_BTREE_HEADER_MAX 106u
 
 struct den_hfs_btree_header {
     uint16_t depth;
@@ -87,6 +84,7 @@ struct den_hfs_btree {
 struct den_hfs_btree_iter {
     uint32_t node;
     uint16_t index;
+    uint32_t hops;
 };
 
 /*

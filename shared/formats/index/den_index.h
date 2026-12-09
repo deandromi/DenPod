@@ -152,8 +152,6 @@ struct den_index {
     struct den_index_header header;
     struct den_index_anchor anchors[DEN_INDEX_ANCHOR_COUNT];
     struct den_index_counters counters;
-    /* Opened on the first seek and not before (§11.9). */
-    uint8_t seek_open;
 };
 
 /* The page cache of §12.13, in den_index_cache.h; forward-declared here so the

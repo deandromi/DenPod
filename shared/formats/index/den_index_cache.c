@@ -35,9 +35,14 @@ static unsigned int cache_slot(uint32_t page, unsigned int slots)
         return (unsigned int)(page & (uint32_t)(slots - 1u));
 
     {
-        uint32_t remainder = page;
-        while (remainder >= (uint32_t)slots)
-            remainder -= (uint32_t)slots;
+        uint32_t remainder = 0u;
+        for (unsigned int bit = 32u; bit-- > 0u; ) {
+            uint64_t shifted = ((uint64_t)remainder << 1) |
+                               ((uint64_t)(page >> bit) & 1ull);
+            if (shifted >= (uint64_t)slots)
+                shifted -= (uint64_t)slots;
+            remainder = (uint32_t)shifted;
+        }
         return (unsigned int)remainder;
     }
 }
@@ -72,7 +77,8 @@ static uint64_t u64_divide(uint64_t numerator, uint64_t denominator)
 int den_index_cache_init(struct den_index_cache *cache, uint8_t *pages,
                          uint32_t *tags, unsigned int slots)
 {
-    if (cache == NULL || pages == NULL || tags == NULL || slots == 0)
+    if (cache == NULL || pages == NULL || tags == NULL || slots == 0 ||
+        (((uintptr_t)tags & (sizeof(uint32_t) - 1u)) != 0u))
         return DEN_INDEX_ERR_ARGUMENT;
 
     cache->pages = pages;
@@ -129,7 +135,8 @@ int den_index_cache_read(struct den_index_cache *cache,
                          struct den_index *index, uint64_t offset,
                          void *buffer, size_t length)
 {
-    if (cache == NULL || index == NULL || (buffer == NULL && length != 0))
+    if (cache == NULL || index == NULL || (buffer == NULL && length != 0) ||
+        cache->slots == 0u || cache->tags == NULL || cache->pages == NULL)
         return DEN_INDEX_ERR_ARGUMENT;
     if (offset > index->length || (uint64_t)length > index->length - offset)
         return DEN_INDEX_ERR_RANGE;

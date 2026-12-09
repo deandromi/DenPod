@@ -19,7 +19,6 @@
 #include "den_hfs_catalog.h"
 #include "den_hfs_extents.h"
 #include "den_hfs_volume.h"
-#include "den_index.h" /* den_index_read_fn: the adapter below is one */
 
 #include <stddef.h>
 #include <stdint.h>

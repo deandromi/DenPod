@@ -178,7 +178,8 @@ int den_index_open(struct den_index *index, den_index_read_fn read,
 {
     if (index == NULL || read == NULL)
         return DEN_INDEX_ERR_ARGUMENT;
-    if (length < DEN_INDEX_HEADER_BYTES)
+    if (length < DEN_INDEX_HEADER_BYTES ||
+        length > ((uint64_t)DEN_INDEX_TAG_EMPTY << DEN_INDEX_PAGE_SHIFT))
         return DEN_INDEX_ERR_HEADER;
 
     index->read = read;
@@ -187,7 +188,6 @@ int den_index_open(struct den_index *index, den_index_read_fn read,
     clear_bytes(&index->header, sizeof(index->header));
     clear_bytes(index->anchors, sizeof(index->anchors));
     clear_bytes(&index->counters, sizeof(index->counters));
-    index->seek_open = 0;
 
     uint8_t header[DEN_INDEX_HEADER_BYTES];
     int rc = den_index_read_direct(index, 0, header, sizeof(header));
@@ -396,21 +396,6 @@ int den_index_seek_anchor(struct den_index *index,
         return DEN_INDEX_ERR_NO_RECORD;
     if (index->header.seek_entries == 0)
         return DEN_INDEX_ERR_NO_SEEK_TABLE;
-
-    /*
-     * §11.9: "opened on the first seek rather than on the first frame". Opening
-     * is this flag and one read of the region's first entry — until it is set,
-     * den_index_open has not touched the region at all.
-     */
-    if (index->seek_open == 0) {
-        uint8_t first[SEEK_ENTRY_BYTES];
-        int rc = den_index_cache_read(cache, index,
-                                      index->header.seek_index_offset, first,
-                                      sizeof(first));
-        if (rc != DEN_INDEX_OK)
-            return rc;
-        index->seek_open = 1;
-    }
 
     uint32_t offset = 0;
     uint16_t anchors = 0;

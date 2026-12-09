@@ -213,6 +213,13 @@ static int test_identify_refuses_a_declared_zero_sector(void)
     CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
     CHECK_U64(ident.sector_bytes, 0);
     CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
+
+    /* Words 117/118 = 0x80000100: would wrap to 512 in 32 bits, must refuse. */
+    den_fake_ata_set_word(&fake, 117u, 0x0100u);
+    den_fake_ata_set_word(&fake, 118u, 0x8000u);
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ident.sector_bytes, 0);
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_UNSUPPORTED);
     return 0;
 }
 

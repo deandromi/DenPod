@@ -74,9 +74,6 @@ int den_hfs_volume_read(const struct den_hfs_volume *volume, uint64_t offset,
     if (volume->length == 0 || offset > volume->length ||
         (uint64_t)length > volume->length - offset)
         return DEN_HFS_ERR_FORMAT;
-    if ((offset >> volume->log2_block_size) >
-        (UINT64_MAX >> volume->log2_block_size))
-        return DEN_HFS_ERR_FORMAT;
     return volume->read(volume->context, volume->base + offset, buffer, length)
                ? DEN_HFS_ERR_IO
                : DEN_HFS_OK;
@@ -268,8 +265,10 @@ static int probe_journal(struct den_hfs_volume *volume, uint32_t info_block)
     if (~sum != expected)
         return DEN_HFS_ERR_FORMAT;
 
-    /* Transactions present means the journal has not been replayed. */
-    volume->journal_dirty = start == end ? 0 : 1;
+    /* Transactions present means the journal has not been replayed, while
+     * preserving an already-set dirty decision (e.g. INCONSISTENT/UNMOUNTED). */
+    if (start != end)
+        volume->journal_dirty = 1;
     return DEN_HFS_OK;
 }
 
@@ -367,7 +366,7 @@ int den_hfs_volume_probe(struct den_hfs_volume *volume, den_hfs_read_fn read,
     /* The alternate header lives 1024 bytes from the end of the partition and
      * is what survives a scribbled first block. */
     volume_reset(volume, read, context, base, length);
-    if (length >= 2048) {
+    {
         uint8_t alternate[DEN_HFS_VOLUME_HEADER_SIZE];
         int alt_rc = den_hfs_volume_read(volume, length - 1024, alternate,
                                          sizeof(alternate));

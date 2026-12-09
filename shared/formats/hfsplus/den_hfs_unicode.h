@@ -21,7 +21,15 @@ int den_hfs_utf16be_to_utf8(const uint8_t *source, size_t units, char *dest,
  * content; only buffer/argument errors.
  */
 int den_hfs_utf16be_to_utf8_escaped(const uint8_t *source, size_t units,
-                                char *dest, size_t dest_size);
+                                    char *dest, size_t dest_size);
+
+/*
+ * Decode and escape in one pass, setting *escaped_out to 1 when NUL or an
+ * unpaired surrogate had to be rewritten and 0 otherwise.
+ */
+int den_hfs_utf16be_to_utf8_check(const uint8_t *source, size_t units,
+                                  char *dest, size_t dest_size,
+                                  uint8_t *escaped_out);
 
 /*
  * Apple's HFS+ FastUnicodeCompare over UTF-16BE code units. It is
@@ -66,7 +74,7 @@ extern const size_t den_hfs_unicode_ccc_range_count;
 
 /*
  * Convert a UTF-16BE name to the HFS+ canonical form: fully decomposed
- * (Unicode 2.1.9 canonical decompositions, HFS+ exception ranges left
+ * (Unicode 3.2 canonical decompositions, HFS+ exception ranges left
  * composed, Hangul decomposed algorithmically) and canonically ordered.
  * Rejects NUL, unpaired surrogates, names with no non-ignorable unit, and
  * results over 255 units. `dest_capacity` is in bytes.

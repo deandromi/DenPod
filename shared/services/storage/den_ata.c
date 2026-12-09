@@ -315,12 +315,12 @@ static void den_ata_parse_identify(const uint8_t *data,
     if ((logical & 0xD000u) == 0x5000u) {
         uint32_t words = (uint32_t)den_ata_word(data, 117u) |
                          ((uint32_t)den_ata_word(data, 118u) << 16);
-        uint32_t bytes = words * 2u;
+        uint64_t bytes = (uint64_t)words * 2ull;
 
-        if (bytes == 0u)
+        if (bytes == 0ull || bytes > 0xffffull)
             out->sector_bytes = 0u;
-        else if (bytes != 512u)
-            out->sector_bytes = (uint16_t)(bytes > 0xffffu ? 0xffffu : bytes);
+        else if (bytes != 512ull)
+            out->sector_bytes = (uint16_t)bytes;
     }
 
     lba48_sectors = (den_lba_t)((uint32_t)den_ata_word(data, 100u) |
@@ -520,9 +520,6 @@ static den_ata_status den_ata_begin_transfer(
         request->phase = DEN_ATA_PHASE_IDLE;
         return status;
     }
-
-    den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
-    den_ata_settle(ata);
 
     /*
      * The 48-bit commands are for what only they can name: a range whose end

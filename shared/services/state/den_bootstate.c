@@ -112,6 +112,9 @@ den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
         out->avoided = (avoided != DEN_REFUSE_NONE) ? avoided : DEN_REFUSE_NO_IMAGE;
         return DEN_REFUSE_NONE;
     }
+    if ((err != DEN_REFUSE_NONE) && (avoided == DEN_REFUSE_NONE)) {
+        avoided = err;
+    }
 
     /* Neither slot may be tried. If one of them failed for a reason more specific
      * than "there is nothing there", that reason is the answer: "the attempt could

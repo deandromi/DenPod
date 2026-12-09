@@ -168,15 +168,13 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
 
     if (entry->kind == DEN_HFS_RECORD_FOLDER ||
         entry->kind == DEN_HFS_RECORD_FILE) {
-        rc = den_hfs_utf16be_to_utf8_escaped(parsed.name, parsed.units,
-                                             entry->name, sizeof(entry->name));
+        /* A name the escaping path had to rewrite is marked in one pass, so
+         * a caller can say so without decoding the full buffer twice. */
+        rc = den_hfs_utf16be_to_utf8_check(parsed.name, parsed.units,
+                                           entry->name, sizeof(entry->name),
+                                           &entry->name_escaped);
         if (rc != DEN_HFS_OK)
             return rc;
-        /* A name the escaping path had to rewrite is marked, so a caller can
-         * say so instead of pretending it read the on-disk name. */
-        entry->name_escaped = (uint8_t)(
-            den_hfs_utf16be_to_utf8(parsed.name, parsed.units, entry->name,
-                                    sizeof(entry->name)) != DEN_HFS_OK);
     }
 
     if (entry->kind == DEN_HFS_RECORD_FOLDER) {
@@ -346,6 +344,34 @@ int den_hfs_catalog_lookup_path(struct den_hfs_catalog *catalog,
     return DEN_HFS_OK;
 }
 
+static int catalog_advance(struct den_hfs_catalog *catalog,
+                           struct den_hfs_catalog_iter *iter,
+                           struct den_hfs_btree_record *record,
+                           struct den_hfs_entry *entry)
+{
+    uint32_t seen = 0;
+    uint32_t limit = catalog->tree.header.leaf_records;
+
+    for (;;) {
+        int rc = den_hfs_catalog_entry(catalog->tree.volume, record->key,
+                                       record->key_length, record->data,
+                                       record->data_length, entry);
+        if (rc != DEN_HFS_OK)
+            return rc;
+        if (entry->parent != iter->parent)
+            return 0;
+        if (entry->kind == DEN_HFS_RECORD_FOLDER ||
+            entry->kind == DEN_HFS_RECORD_FILE)
+            return 1;
+        if (limit != 0u && seen >= limit)
+            return DEN_HFS_ERR_FORMAT;
+        ++seen;
+        rc = den_hfs_btree_next(&catalog->tree, &iter->leaf, record);
+        if (rc != DEN_HFS_OK)
+            return rc == DEN_HFS_ERR_NOT_FOUND ? 0 : rc;
+    }
+}
+
 /*
  * Position at the first record of a directory. The empty name sorts before
  * every real name under the same parent, so it is the lower bound of the
@@ -374,6 +400,7 @@ int den_hfs_catalog_iterate(struct den_hfs_catalog *catalog, uint32_t parent,
     iter->parent = parent;
     iter->leaf.node = record.node;
     iter->leaf.index = record.index;
+    iter->leaf.hops = 0;
 
     /*
      * The lowest key in a directory's range is the directory's own thread
@@ -381,21 +408,7 @@ int den_hfs_catalog_iterate(struct den_hfs_catalog *catalog, uint32_t parent,
      * entry in it. It sorts first because HFS+ forbids a child named "".
      * den_hfs_catalog_next() skips the same record type for the same reason.
      */
-    for (;;) {
-        rc = den_hfs_catalog_entry(catalog->tree.volume, record.key,
-                                   record.key_length, record.data,
-                                   record.data_length, entry);
-        if (rc != DEN_HFS_OK)
-            return rc;
-        if (entry->parent != parent)
-            return 0;
-        if (entry->kind == DEN_HFS_RECORD_FOLDER ||
-            entry->kind == DEN_HFS_RECORD_FILE)
-            return 1;
-        rc = den_hfs_btree_next(&catalog->tree, &iter->leaf, &record);
-        if (rc != DEN_HFS_OK)
-            return rc == DEN_HFS_ERR_NOT_FOUND ? 0 : rc;
-    }
+    return catalog_advance(catalog, iter, &record, entry);
 }
 
 int den_hfs_catalog_next(struct den_hfs_catalog *catalog,
@@ -410,19 +423,5 @@ int den_hfs_catalog_next(struct den_hfs_catalog *catalog,
     if (rc != DEN_HFS_OK)
         return rc == DEN_HFS_ERR_NOT_FOUND ? 0 : rc;
 
-    for (;;) {
-        rc = den_hfs_catalog_entry(catalog->tree.volume, record.key,
-                                   record.key_length, record.data,
-                                   record.data_length, entry);
-        if (rc != DEN_HFS_OK)
-            return rc;
-        if (entry->parent != iter->parent)
-            return 0;
-        if (entry->kind == DEN_HFS_RECORD_FOLDER ||
-            entry->kind == DEN_HFS_RECORD_FILE)
-            return 1;
-        rc = den_hfs_btree_next(&catalog->tree, &iter->leaf, &record);
-        if (rc != DEN_HFS_OK)
-            return rc == DEN_HFS_ERR_NOT_FOUND ? 0 : rc;
-    }
+    return catalog_advance(catalog, iter, &record, entry);
 }

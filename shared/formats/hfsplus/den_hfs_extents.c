@@ -125,8 +125,14 @@ static int cursor_fetch_overflow(struct den_hfs_extents *extents,
     if (cursor->overflow_count == 0)
         return DEN_HFS_ERR_FORMAT;
 
-    for (unsigned int i = 0; i < cursor->overflow_count; ++i)
-        cursor->overflow_start += cursor->overflow[i].count;
+    {
+        uint64_t next_start = cursor->overflow_start;
+        for (unsigned int i = 0; i < cursor->overflow_count; ++i)
+            next_start += cursor->overflow[i].count;
+        if (next_start > cursor->fork->blocks)
+            return DEN_HFS_ERR_FORMAT;
+        cursor->overflow_start = (uint32_t)next_start;
+    }
     cursor->overflow_index = 0;
     cursor->overflow_loaded = 1;
     return DEN_HFS_OK;

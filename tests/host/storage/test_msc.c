@@ -1202,6 +1202,9 @@ static int case_eject(void)
 static int case_prevent_allow(void)
 {
     uint8_t cdb[6] = {0x1Eu, 0u, 0u, 0u, 1u, 0u};
+    uint8_t start_stop[6] = {0x1Bu, 0x00u, 0x00u, 0x00u, 0x02u, 0x00u};
+    uint8_t sense[18];
+    uint32_t ejects;
 
     if (msc_setup(false, 512u, 0u) != 0)
         return 1;
@@ -1211,10 +1214,25 @@ static int case_prevent_allow(void)
     CHECK(run_bot(cdb, 6u, 0u, false, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(msc.prevent == 1u);
+
+    /* PREVENT active: START STOP eject is refused with MEDIUM REMOVAL PREVENTED. */
+    ejects = fake_disk.eject_requests;
+    CHECK(run_bot(start_stop, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_disk.eject_requests == ejects);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x05u);
+    CHECK(sense[12] == 0x53u);
+    CHECK(sense[13] == 0x02u);
+
     cdb[4] = 0u;
     CHECK(run_bot(cdb, 6u, 0u, false, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(msc.prevent == 0u);
+
+    CHECK(run_bot(start_stop, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.eject_requests == (ejects + 1u));
     return 0;
 }
 
@@ -1707,9 +1725,17 @@ static int case_large_lun_block_count_saturates(void)
     CHECK(run_bot(cdb6, 6u, 12u, true, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(fake_usb.last_data_length == 12u);
-    CHECK(get_be32(&fake_usb.device[4]) == 0xFFFFFFFFu);
+    CHECK(get_be32(&fake_usb.device[4]) == 0x00FFFFFFu);
     CHECK(fake_usb.device[8] == 0u);
     CHECK(get_be24(&fake_usb.device[9]) == 4096u);
+
+    /* 4 TB LUN (0x3B9ACA00 blocks): density stays 0, 24-bit count clamps. */
+    msc.disk.sector_count_512 = 0x3B9ACA00ull * 8ull;
+    CHECK(run_bot(cdb6, 6u, 12u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 12u);
+    CHECK(get_be32(&fake_usb.device[4]) == 0x00FFFFFFu);
+    msc.disk.sector_count_512 = 0x100000005ull * 8ull;
 
     CHECK(run_bot(cdb10, 10u, 16u, true, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
@@ -1727,6 +1753,128 @@ static int case_large_lun_block_count_saturates(void)
     CHECK(get_be32(&fake_usb.device[4]) == 0xFFFFFFFFu);
     CHECK(fake_usb.device[8] == 0x02u);
     CHECK(get_be24(&fake_usb.device[9]) == 4096u);
+    return 0;
+}
+
+static int case_mid_transfer_failures(void)
+{
+    uint8_t cdb[10];
+    uint8_t tur[6] = {0x00u, 0u, 0u, 0u, 0u, 0u};
+    uint8_t cbw[31];
+    uint8_t sense[18];
+    uint32_t tag;
+    uint32_t guard;
+    int stalled;
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    fake_disk.patterned = 1u;
+
+    /* 1. Mid-READ failure on block 1 of 2 stalls EP_IN (BOT Case 5). */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x28u;
+    cdb[8] = 2u;
+    host_reset();
+    fake_usb.device_length = 0u;
+    fake_usb.got_csw = 0u;
+    fake_usb.last_data_length = 0u;
+    tag = next_tag++;
+    fake_usb.current_tag = tag;
+    build_cbw(cbw, tag, 8192u, true, 0u, cdb, 10u);
+    host_append(cbw, 31u);
+    stalled = 0;
+    for (guard = 0u; guard < 128u; ++guard) {
+        den_err error = den_msc_poll(&msc);
+        if (fake_disk.read_requests == 1u)
+            fake_disk.fail_read = 1u;
+        if (fake_usb.tx_pending != 0u) {
+            fake_tx_complete();
+            continue;
+        }
+        if (fake_usb.rx_pending != 0u) {
+            fake_rx_complete();
+            continue;
+        }
+        if (fake_usb.halted_in != 0u) {
+            stalled = 1;
+            break;
+        }
+        if ((error == DEN_ERR_STATE) || (error == DEN_ERR_ARGUMENT))
+            return -1;
+        if ((error == DEN_ERR_BUSY) || ((error == DEN_OK) && den_msc_idle(&msc)))
+            break;
+    }
+    CHECK(stalled == 1);
+    CHECK(fake_usb.got_csw == 0u);
+    CHECK(fake_usb.device_length == 4096u);
+    fake_disk.fail_read = 0u;
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    for (guard = 0u; (guard < 64u) && (fake_usb.got_csw == 0u); ++guard) {
+        (void)den_msc_poll(&msc);
+        if (fake_usb.tx_pending != 0u)
+            fake_tx_complete();
+    }
+    CHECK(fake_usb.got_csw == 1u);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(csw_residue() == 4096u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x03u);
+    CHECK(sense[12] == 0x11u);
+
+    /* 2. Zero-block READ with non-zero CBW length stalls EP_IN cleanly. */
+    cdb[8] = 0u;
+    host_reset();
+    fake_usb.device_length = 0u;
+    fake_usb.got_csw = 0u;
+    tag = next_tag++;
+    fake_usb.current_tag = tag;
+    build_cbw(cbw, tag, 4096u, true, 0u, cdb, 10u);
+    host_append(cbw, 31u);
+    stalled = 0;
+    for (guard = 0u; guard < 64u; ++guard) {
+        den_err error = den_msc_poll(&msc);
+        if (fake_usb.tx_pending != 0u) {
+            fake_tx_complete();
+            continue;
+        }
+        if (fake_usb.rx_pending != 0u) {
+            fake_rx_complete();
+            continue;
+        }
+        if (fake_usb.halted_in != 0u) {
+            stalled = 1;
+            break;
+        }
+        if ((error == DEN_ERR_STATE) || (error == DEN_ERR_ARGUMENT))
+            return -1;
+        if ((error == DEN_ERR_BUSY) || ((error == DEN_OK) && den_msc_idle(&msc)))
+            break;
+    }
+    CHECK(stalled == 1);
+    CHECK(fake_usb.got_csw == 0u);
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    for (guard = 0u; (guard < 64u) && (fake_usb.got_csw == 0u); ++guard) {
+        (void)den_msc_poll(&msc);
+        if (fake_usb.tx_pending != 0u)
+            fake_tx_complete();
+    }
+    CHECK(expect_csw(0u) == 0);
+    CHECK(csw_residue() == 4096u);
+
+    /* 3. Mid-WRITE failure drains remaining OUT bytes before CSW so next CBW works. */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x2Au;
+    cdb[8] = 2u;
+    memset(transfer, 0x5Au, 8192u);
+    fake_disk.fail_write = 1u;
+    CHECK(run_bot(cdb, 10u, 8192u, false, transfer, 8192u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.host_pos == fake_usb.host_length);
+    fake_disk.fail_write = 0u;
+    CHECK(run_bot(tur, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
     return 0;
 }
 
@@ -1756,7 +1904,9 @@ static const struct storage_case cases[] = {
     {"CBW direction mismatch stalls both bulk pipes",
      case_cbw_direction_mismatch_stalls},
     {"large LUN block counts saturate 32-bit MSC descriptors",
-     case_large_lun_block_count_saturates}
+     case_large_lun_block_count_saturates},
+    {"mid-transfer READ/WRITE failures and zero-block READ",
+     case_mid_transfer_failures}
 };
 
 int main(void)

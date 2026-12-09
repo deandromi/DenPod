@@ -11,6 +11,7 @@
 #include "test_support.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint8_t scratch[DEN_HFS_SCRATCH_SIZE];
@@ -190,6 +191,76 @@ int main(int argc, char **argv)
     test_note("catalog: %llu reads, %llu bytes for six lookups and one listing",
               (unsigned long long)image.reads,
               (unsigned long long)image.bytes);
+
+    /* A self-linking leaf carrying only thread records must return FORMAT
+     * rather than spinning indefinitely. */
+    {
+        struct test_memory_image mem = {0};
+        mem.size = (size_t)image.size;
+        mem.bytes = malloc(mem.size);
+        CHECK(mem.bytes != NULL);
+        if (mem.bytes != NULL) {
+            CHECK_EQ(test_image_read(&image, 0, mem.bytes, mem.size), 0);
+            struct den_hfs_filesystem mfs;
+            CHECK_EQ(den_hfs_filesystem_mount(&mfs, test_memory_read, &mem, 0,
+                                              mem.size, scratch,
+                                              sizeof(scratch)),
+                     DEN_HFS_OK);
+            struct den_hfs_catalog_iter iter;
+            rc = den_hfs_catalog_iterate(&mfs.catalog, DEN_HFS_ROOT_CNID,
+                                         &iter, &entry);
+            CHECK_EQ(rc, 1);
+            uint32_t loop_node = iter.leaf.node;
+            uint32_t block_bytes = 1u << mfs.volume.log2_block_size;
+            uint64_t node_off =
+                (uint64_t)mfs.volume.catalog.extents[0].start * block_bytes +
+                (uint64_t)loop_node * mfs.catalog.tree.header.node_size;
+            /* Point the leaf's fLink to itself. */
+            mem.bytes[node_off + 0] = (uint8_t)(loop_node >> 24);
+            mem.bytes[node_off + 1] = (uint8_t)(loop_node >> 16);
+            mem.bytes[node_off + 2] = (uint8_t)(loop_node >> 8);
+            mem.bytes[node_off + 3] = (uint8_t)loop_node;
+            /* Rewrite records [iter.leaf.index .. recs - 1] under ROOT_CNID as
+             * thread records and also mark records [0 .. recs - 1] as parent 2
+             * thread records starting with empty name on record 0 so wrapping
+             * back to index 0 stays in ROOT_CNID and keeps crossing fLink. */
+            uint16_t recs = (uint16_t)(((uint16_t)mem.bytes[node_off + 10] << 8) |
+                                       mem.bytes[node_off + 11]);
+            for (uint16_t r = 0; r < recs; ++r) {
+                uint64_t pt = node_off + mfs.catalog.tree.header.node_size -
+                              2u * (uint64_t)(r + 1u);
+                uint16_t roff = (uint16_t)(((uint16_t)mem.bytes[pt] << 8) |
+                                           mem.bytes[pt + 1]);
+                uint64_t rabs = node_off + roff;
+                uint16_t klen = (uint16_t)(((uint16_t)mem.bytes[rabs] << 8) |
+                                           mem.bytes[rabs + 1]);
+                uint64_t dabs = rabs + 2u + klen;
+                if ((klen & 1u) != 0u)
+                    ++dabs;
+                mem.bytes[rabs + 2] = 0u;
+                mem.bytes[rabs + 3] = 0u;
+                mem.bytes[rabs + 4] = 0u;
+                mem.bytes[rabs + 5] = (uint8_t)DEN_HFS_ROOT_CNID;
+                if (r == 0u) {
+                    /* Make record 0 the thread key (2, "") with a 12-byte
+                     * folder thread record right after the 6-byte key. */
+                    mem.bytes[rabs + 0] = 0u;
+                    mem.bytes[rabs + 1] = 6u;
+                    mem.bytes[rabs + 6] = 0u;
+                    mem.bytes[rabs + 7] = 0u;
+                    memset(&mem.bytes[rabs + 8], 0, 12u);
+                    mem.bytes[rabs + 9] = (uint8_t)DEN_HFS_RECORD_FOLDER_THREAD;
+                } else {
+                    mem.bytes[dabs + 0] = 0u;
+                    mem.bytes[dabs + 1] = (uint8_t)DEN_HFS_RECORD_FOLDER_THREAD;
+                }
+            }
+            CHECK_EQ(den_hfs_catalog_iterate(&mfs.catalog, DEN_HFS_ROOT_CNID,
+                                             &iter, &entry),
+                     DEN_HFS_ERR_FORMAT);
+            free(mem.bytes);
+        }
+    }
 
     test_image_close(&image);
     return test_finish("hfsplus/catalog");

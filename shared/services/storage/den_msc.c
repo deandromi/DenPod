@@ -125,6 +125,7 @@
 #define DEN_MSC_ASC_READ_ERROR 0x11u
 #define DEN_MSC_ASC_MEDIUM_NOT_PRESENT 0x3Au
 #define DEN_MSC_ASC_WRITE_PROTECTED 0x27u
+#define DEN_MSC_ASC_MEDIUM_REMOVAL_PREVENTED 0x53u
 
 /* --- byte order ----------------------------------------------------------- */
 
@@ -390,14 +391,21 @@ static void msc_fail_drain(struct den_msc *msc, uint8_t key, uint8_t asc,
 {
     msc_sense_set(msc, key, asc, ascq);
     msc->status = DEN_MSC_CSW_FAILED;
-    msc->streaming = 1u;
-    msc->block_ready = 0u;
     msc->data_remaining = msc->data_expected;
     msc->data_residue = msc->data_expected;
     if (msc->data_remaining == 0u)
         msc_status_begin(msc);
     else
         msc->phase = DEN_MSC_PHASE_DRAIN;
+}
+
+static void msc_fail_cdb(struct den_msc *msc, bool host_out, uint8_t key,
+                         uint8_t asc, uint8_t ascq)
+{
+    if (host_out)
+        msc_fail_drain(msc, key, asc, ascq);
+    else
+        msc_fail(msc, key, asc, ascq);
 }
 
 /* A command with no data stage. Any bytes the CBW promised stay as residue. */
@@ -455,10 +463,15 @@ static void msc_read_start(struct den_msc *msc, uint64_t lba, uint64_t blocks)
     msc->streaming = 1u;
     msc->block_ready = 0u;
     msc->data_remaining = (uint32_t)bytes;
-    if (bytes == 0u)
+    if (bytes == 0u) {
+        if ((msc->direction_in != 0u) && (msc->data_expected != 0u)) {
+            msc->halted_in = 1u;
+            msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_IN, true);
+        }
         msc_status_begin(msc);
-    else
+    } else {
         msc->phase = DEN_MSC_PHASE_DATA_IN;
+    }
 }
 
 /* Start a WRITE. The CBW's byte count must agree with the CDB's blocks. */
@@ -472,8 +485,6 @@ static void msc_write_start(struct den_msc *msc, uint64_t lba, uint64_t blocks)
         return;
     }
     msc->lba = lba;
-    msc->streaming = 1u;
-    msc->block_ready = 0u;
     msc->data_remaining = msc->data_expected;
     msc->data_residue = msc->data_expected;
     if (msc->data_remaining == 0u)
@@ -551,6 +562,8 @@ static void msc_mode_sense_6(struct den_msc *msc, const uint8_t *cdb)
     msc->block[2] = msc->disk.read_only ? 0x80u : 0x00u; /* write protect */
     msc->block[3] = (uint8_t)(dbd ? 0u : 8u); /* block descriptor length */
     if (!dbd) {
+        if (blocks > 0xFFFFFFu)
+            blocks = 0xFFFFFFu;
         msc_put_be32(&msc->block[4], blocks);
         msc->block[8] = 0u; /* reserved */
         msc_put_be24(&msc->block[9], DEN_MSC_BLOCK_BYTES);
@@ -734,6 +747,11 @@ static void msc_start_stop(struct den_msc *msc, const uint8_t *cdb)
     bool start = (flags & 0x01u) != 0u;
 
     if (load_eject && !start) {
+        if (msc->prevent != 0u) {
+            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+                     DEN_MSC_ASC_MEDIUM_REMOVAL_PREVENTED, 0x02u);
+            return;
+        }
         if ((msc->disk.flush != NULL)
             && !msc->disk.flush(msc->disk.context)) {
             msc_fail(msc, DEN_MSC_SENSE_MEDIUM_ERROR,
@@ -765,11 +783,7 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
 
     if ((cdb[1] != (uint8_t)'D') || (cdb[2] != (uint8_t)'E')
         || (cdb[3] != (uint8_t)'N') || (cdb[4] != (uint8_t)'P')) {
-        if (host_out)
-            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                           DEN_MSC_ASC_INVALID_FIELD, 0u);
-        else
-            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+        msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                      DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
     }
@@ -777,11 +791,7 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
     switch (subcommand) {
     case DEN_MSC_VENDOR_UNLOCK:
         if (host_out || (msc->data_expected != 0u)) {
-            if (host_out)
-                msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                               DEN_MSC_ASC_INVALID_FIELD, 0u);
-            else
-                msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+            msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                          DEN_MSC_ASC_INVALID_FIELD, 0u);
             return;
         }
@@ -809,11 +819,7 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
 
     case DEN_MSC_VENDOR_RELOCK:
         if (host_out || (msc->data_expected != 0u)) {
-            if (host_out)
-                msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                               DEN_MSC_ASC_INVALID_FIELD, 0u);
-            else
-                msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+            msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                          DEN_MSC_ASC_INVALID_FIELD, 0u);
             return;
         }
@@ -833,11 +839,7 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
         uint8_t flags = 0u;
         if ((msc->direction_in == 0u)
             || (msc->data_expected < DEN_MSC_VENDOR_STATUS_BYTES)) {
-            if (host_out)
-                msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                               DEN_MSC_ASC_INVALID_FIELD, 0u);
-            else
-                msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+            msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                          DEN_MSC_ASC_INVALID_FIELD, 0u);
             return;
         }
@@ -864,11 +866,7 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
     }
 
     default:
-        if (host_out)
-            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                           DEN_MSC_ASC_INVALID_FIELD, 0u);
-        else
-            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+        msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                      DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
     }
@@ -913,20 +911,12 @@ static void msc_command(struct den_msc *msc)
     msc->block_ready = 0u;
 
     if (lun != 0u) {
-        if (host_out)
-            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                           DEN_MSC_ASC_LUN_NOT_SUPPORTED, 0u);
-        else
-            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+        msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                      DEN_MSC_ASC_LUN_NOT_SUPPORTED, 0u);
         return;
     }
     if (msc->cdb_length < msc_cdb_required(opcode)) {
-        if (host_out)
-            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                           DEN_MSC_ASC_INVALID_FIELD, 0u);
-        else
-            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+        msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                      DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
     }
@@ -1057,11 +1047,7 @@ static void msc_command(struct den_msc *msc)
         break;
 
     default:
-        if (host_out)
-            msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
-                           DEN_MSC_ASC_INVALID_OPCODE, 0u);
-        else
-            msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
+        msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                      DEN_MSC_ASC_INVALID_OPCODE, 0u);
         break;
     }
@@ -1197,8 +1183,10 @@ static void msc_data_out_done(struct den_msc *msc, uint32_t length)
             msc_sense_set(msc, DEN_MSC_SENSE_MEDIUM_ERROR,
                           DEN_MSC_ASC_WRITE_ERROR, 0u);
             msc->status = DEN_MSC_CSW_FAILED;
-            msc->data_remaining = 0u;
-            msc_status_begin(msc);
+            if (msc->data_remaining == 0u)
+                msc_status_begin(msc);
+            else
+                msc->phase = DEN_MSC_PHASE_DRAIN;
             return;
         }
         if ((length & (DEN_MSC_SECTOR_BYTES - 1u)) != 0u) {
@@ -1217,7 +1205,6 @@ static void msc_data_out_done(struct den_msc *msc, uint32_t length)
         return;
     }
     msc->lba += 1u; /* the next 4096-byte block */
-    msc->block_ready = 0u;
 }
 
 static void msc_drain_done(struct den_msc *msc, uint32_t length)
@@ -1646,11 +1633,8 @@ den_err den_msc_poll(struct den_msc *msc)
             }
             if ((msc->streaming != 0u) && (msc->block_ready == 0u)) {
                 if (!msc_load_block(msc)) {
-                    msc_sense_set(msc, DEN_MSC_SENSE_MEDIUM_ERROR,
-                                  DEN_MSC_ASC_READ_ERROR, 0u);
-                    msc->status = DEN_MSC_CSW_FAILED;
-                    msc->data_remaining = 0u;
-                    msc_status_begin(msc);
+                    msc_fail(msc, DEN_MSC_SENSE_MEDIUM_ERROR,
+                             DEN_MSC_ASC_READ_ERROR, 0u);
                     return DEN_OK;
                 }
                 msc->block_ready = 1u;

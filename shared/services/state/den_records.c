@@ -452,7 +452,6 @@ den_refusal den_state_read(const den_sector_io *io, den_boot_state *out,
         out->attempts[0] = 0u;
         out->attempts[1] = 0u;
         out->last_reason = 0u;
-        cache->copy = 1u;           /* the first write goes to copy 0 */
         cache->loaded = 0u;
         return DEN_REFUSE_NONE;
     }

@@ -29,38 +29,70 @@ static int put_utf8(char *dest, size_t dest_size, size_t *used, uint32_t cp)
     return DEN_HFS_OK;
 }
 
-int den_hfs_utf16be_to_utf8(const uint8_t *source, size_t units, char *dest,
-                        size_t dest_size)
+static uint16_t read_unit(const uint8_t *source, size_t index)
+{
+    return (uint16_t)(((uint16_t)source[index * 2] << 8) |
+                      source[index * 2 + 1]);
+}
+
+static int utf16be_to_utf8_impl(const uint8_t *source, size_t units, char *dest,
+                                size_t dest_size, int allow_escape,
+                                uint8_t *escaped_out)
 {
     if ((source == NULL && units != 0) || dest == NULL || dest_size == 0)
         return DEN_HFS_ERR_ARGUMENT;
 
     size_t used = 0;
+    uint8_t escaped = 0;
     for (size_t i = 0; i < units; ++i) {
-        uint32_t cp = ((uint32_t)source[i * 2] << 8) | source[i * 2 + 1];
+        uint32_t cp = read_unit(source, i);
 
-        if (cp >= 0xd800u && cp <= 0xdbffu) {
-            if (i + 1 >= units)
+        if (cp == 0) {
+            if (!allow_escape)
                 return DEN_HFS_ERR_NAME_INVALID;
-            uint32_t low = ((uint32_t)source[(i + 1) * 2] << 8) |
-                           source[(i + 1) * 2 + 1];
-            if (low < 0xdc00u || low > 0xdfffu)
-                return DEN_HFS_ERR_NAME_INVALID;
-            cp = 0x10000u + ((cp - 0xd800u) << 10) + (low - 0xdc00u);
-            ++i;
+            cp = 0x2400u;
+            escaped = 1;
+        } else if (cp >= 0xd800u && cp <= 0xdbffu) {
+            if (i + 1u < units) {
+                uint32_t low = read_unit(source, i + 1u);
+                if (low >= 0xdc00u && low <= 0xdfffu) {
+                    cp = 0x10000u + ((cp - 0xd800u) << 10) +
+                         (low - 0xdc00u);
+                    ++i;
+                } else {
+                    if (!allow_escape)
+                        return DEN_HFS_ERR_NAME_INVALID;
+                    cp = 0xfffdu;
+                    escaped = 1;
+                }
+            } else {
+                if (!allow_escape)
+                    return DEN_HFS_ERR_NAME_INVALID;
+                cp = 0xfffdu;
+                escaped = 1;
+            }
         } else if (cp >= 0xdc00u && cp <= 0xdfffu) {
-            return DEN_HFS_ERR_NAME_INVALID;
+            if (!allow_escape)
+                return DEN_HFS_ERR_NAME_INVALID;
+            cp = 0xfffdu;
+            escaped = 1;
         }
 
-        if (cp == 0)
-            return DEN_HFS_ERR_NAME_INVALID;
         int rc = put_utf8(dest, dest_size, &used, cp);
         if (rc != DEN_HFS_OK)
             return rc;
     }
 
     dest[used] = '\0';
+    if (escaped_out != NULL)
+        *escaped_out = escaped;
     return DEN_HFS_OK;
+}
+
+int den_hfs_utf16be_to_utf8(const uint8_t *source, size_t units, char *dest,
+                        size_t dest_size)
+{
+    return utf16be_to_utf8_impl(source, units, dest, dest_size, 0, NULL);
 }
 
 /*
@@ -154,48 +186,17 @@ static uint16_t fold_unicode(uint16_t value)
     return den_hfs_unicode_fold_table[offset + (value & 0xffu)];
 }
 
-static uint16_t read_unit(const uint8_t *source, size_t index)
+int den_hfs_utf16be_to_utf8_escaped(const uint8_t *source, size_t units,
+                                    char *dest, size_t dest_size)
 {
-    return (uint16_t)(((uint16_t)source[index * 2] << 8) |
-                      source[index * 2 + 1]);
+    return utf16be_to_utf8_impl(source, units, dest, dest_size, 1, NULL);
 }
 
-int den_hfs_utf16be_to_utf8_escaped(const uint8_t *source, size_t units,
-                                char *dest, size_t dest_size)
+int den_hfs_utf16be_to_utf8_check(const uint8_t *source, size_t units,
+                                  char *dest, size_t dest_size,
+                                  uint8_t *escaped_out)
 {
-    if ((source == NULL && units != 0) || dest == NULL || dest_size == 0)
-        return DEN_HFS_ERR_ARGUMENT;
-
-    size_t used = 0;
-    for (size_t i = 0; i < units; ++i) {
-        uint32_t cp = read_unit(source, i);
-
-        if (cp == 0) {
-            cp = 0x2400u;
-        } else if (cp >= 0xd800u && cp <= 0xdbffu) {
-            if (i + 1u < units) {
-                uint32_t low = read_unit(source, i + 1u);
-                if (low >= 0xdc00u && low <= 0xdfffu) {
-                    cp = 0x10000u + ((cp - 0xd800u) << 10) +
-                         (low - 0xdc00u);
-                    ++i;
-                } else {
-                    cp = 0xfffdu;
-                }
-            } else {
-                cp = 0xfffdu;
-            }
-        } else if (cp >= 0xdc00u && cp <= 0xdfffu) {
-            cp = 0xfffdu;
-        }
-
-        int rc = put_utf8(dest, dest_size, &used, cp);
-        if (rc != DEN_HFS_OK)
-            return rc;
-    }
-
-    dest[used] = '\0';
-    return DEN_HFS_OK;
+    return utf16be_to_utf8_impl(source, units, dest, dest_size, 1, escaped_out);
 }
 
 int den_hfs_fast_unicode_compare(const uint8_t *a, size_t a_units,

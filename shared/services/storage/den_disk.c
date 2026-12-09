@@ -37,19 +37,11 @@ static int den_disk_in_window(const struct den_disk *disk, uint64_t offset,
  * and the state log's writes — gives the loop a turn with the same
  * granularity.
  */
-static int den_disk_read_sectors(const struct den_disk *disk, den_lba_t sector,
-                                 uint32_t count, void *buffer)
+static int den_disk_wait(const struct den_disk *disk,
+                         struct den_ata_request *request)
 {
-    struct den_ata_request request;
-    den_ata_status status;
-
-    status = den_ata_begin(&request, disk->ata, disk->ident, sector, count,
-                           buffer);
-    if (status != DEN_ATA_OK)
-        return -1;
-
     for (;;) {
-        status = den_ata_poll(&request, disk->ata);
+        den_ata_status status = den_ata_poll(request, disk->ata);
         if (status == DEN_ATA_OK)
             return 0;
         if (status != DEN_ATA_BUSY)
@@ -57,48 +49,37 @@ static int den_disk_read_sectors(const struct den_disk *disk, den_lba_t sector,
         if (disk->yield != NULL)
             disk->yield(disk->yield_context);
     }
+}
+
+static int den_disk_read_sectors(const struct den_disk *disk, den_lba_t sector,
+                                 uint32_t count, void *buffer)
+{
+    struct den_ata_request request;
+
+    if (den_ata_begin(&request, disk->ata, disk->ident, sector, count, buffer)
+        != DEN_ATA_OK)
+        return -1;
+    return den_disk_wait(disk, &request);
 }
 
 static int den_disk_write_sectors(const struct den_disk *disk, den_lba_t sector,
                                   uint32_t count, const void *buffer)
 {
     struct den_ata_request request;
-    den_ata_status status;
 
-    status = den_ata_begin_write(&request, disk->ata, disk->ident, sector,
-                                 count, buffer);
-    if (status != DEN_ATA_OK)
+    if (den_ata_begin_write(&request, disk->ata, disk->ident, sector, count,
+                            buffer) != DEN_ATA_OK)
         return -1;
-
-    for (;;) {
-        status = den_ata_poll(&request, disk->ata);
-        if (status == DEN_ATA_OK)
-            return 0;
-        if (status != DEN_ATA_BUSY)
-            return -1;
-        if (disk->yield != NULL)
-            disk->yield(disk->yield_context);
-    }
+    return den_disk_wait(disk, &request);
 }
 
 static int den_disk_flush_sectors(const struct den_disk *disk)
 {
     struct den_ata_request request;
-    den_ata_status status;
 
-    status = den_ata_begin_flush(&request, disk->ata, disk->ident);
-    if (status != DEN_ATA_OK)
+    if (den_ata_begin_flush(&request, disk->ata, disk->ident) != DEN_ATA_OK)
         return -1;
-
-    for (;;) {
-        status = den_ata_poll(&request, disk->ata);
-        if (status == DEN_ATA_OK)
-            return 0;
-        if (status != DEN_ATA_BUSY)
-            return -1;
-        if (disk->yield != NULL)
-            disk->yield(disk->yield_context);
-    }
+    return den_disk_wait(disk, &request);
 }
 
 int den_disk_init(struct den_disk *disk, const struct den_ata *ata,
