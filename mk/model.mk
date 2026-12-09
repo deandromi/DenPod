@@ -163,7 +163,7 @@ MODEL_CC   := $(DEN_CC)
 MODEL_NM   := $(DEN_TOOLCHAIN)/arm-elf-eabi-nm
 MODEL_SIZE := $(DEN_TOOLCHAIN)/arm-elf-eabi-size
 
-MODEL_GCC_INCLUDE := $(shell $(MODEL_CC) -print-file-name=include)
+MODEL_GCC_INCLUDE := $(shell $(MODEL_CC) -print-file-name=include 2>/dev/null)
 
 MODEL_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                        -isystem $(MODEL_GCC_INCLUDE) \

@@ -37,13 +37,9 @@ int den_model_playback_start(den_model_playback *playback)
 
 int den_model_playback_stop(den_model_playback *playback)
 {
-    if (playback == 0)
-    {
-        return 0;
-    }
-    playback->elapsed_ms = 0u;
-    /* shuffle and repeat survive the stop (§3.6). */
-    return 1;
+    /* Stop and start share the same clock reset; shuffle and repeat survive
+     * both (§3.6). */
+    return den_model_playback_start(playback);
 }
 
 int den_model_playback_advance(den_model_playback *playback, uint32_t ms)
