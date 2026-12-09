@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           make -f mk/ui.mk atlas
-          make -f mk/firmware.mk build/firmware/test_firmware CC=clang
+          make -f mk/firmware.mk build/firmware/test_host_sim build/firmware/test_clock CC=clang
           make -C bootloader host test BOOT_HOST_CC=clang
 
       - name: Analyse
