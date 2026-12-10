@@ -1,6 +1,6 @@
 cask "denpod" do
   version "0.1.0"
-  sha256 "811d02ee5bb82d3e87f82b192e4a807a5892a180a8a39f191162accfde06d6cc"
+  sha256 "e74fd58cc970d28cd5878b4acd04484fa3ce18f67cf4c484bd1909c2072cba84"
 
   url "https://github.com/deandromi/DenPod/releases/download/preview/ShedPod-macOS.dmg"
   name "DenPod"
