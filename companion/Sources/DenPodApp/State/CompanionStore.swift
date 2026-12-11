@@ -33,6 +33,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case artists
     case tracks
     case playlists
+    case history
     case podcasts
     case audiobooks
     case games
@@ -47,6 +48,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .artists: return "Artists"
         case .tracks: return "Tracks"
         case .playlists: return "Playlists"
+        case .history: return "History"
         case .podcasts: return "Podcasts"
         case .audiobooks: return "Audiobooks"
         case .games: return "Games"
@@ -61,6 +63,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .artists: return "music.mic"
         case .tracks: return "music.note.list"
         case .playlists: return "list.bullet.rectangle"
+        case .history: return "clock.arrow.circlepath"
         case .podcasts: return "mic"
         case .audiobooks: return "book"
         case .games: return "gamecontroller"
@@ -144,6 +147,12 @@ public final class CompanionStore {
     public private(set) var pendingScrobbleCount: Int = 0
     public private(set) var lastScrobbledSequence: UInt32 = 0
     public private(set) var importedScrobbles: [ScrobbleEntry] = []
+    /// The aggregated listening history the History section shows (§2.7):
+    /// ring plays, imported plays and last positions, merged without
+    /// double-counting by `ListeningHistory.build`. Rebuilt whenever the
+    /// sources change (state-log import, device refresh, scrobble flush);
+    /// it is a view of imported data, never a second library (§7.3).
+    public private(set) var listeningHistory: ListeningHistorySummary = .empty
     public private(set) var lastStateLogFailure: StateLogFailure?
     public var fetchedCovers: [ContentHash: Data] = [:]
     public private(set) var downloadingEpisodeIDs: Set<String> = []
@@ -184,6 +193,14 @@ public final class CompanionStore {
     /// The files whose two attempts both failed, in the order the queue gave up.
     public private(set) var lastFailures: [SyncQueue.Failure] = []
 
+    /// What normalising the staged tracks' lyrics had to give up — lines
+    /// dropped past the device's caps, long lines shortened, a source with
+    /// no timed line to show — each tied to its track and `.lrc` path. The
+    /// lyrics that reach the device are already inside its caps; this list
+    /// is how the person is told what changed on the way, so a missing verse
+    /// is never a silent truncation (§7.7).
+    public private(set) var lyricsWarnings: [LyricsWarningRecord] = []
+
     /// True after a cable was pulled (or a sync stopped) while work was pending.
     public private(set) var interruptedResumeAvailable: Bool = false
 
@@ -205,6 +222,13 @@ public final class CompanionStore {
     /// track's bytes can be found; the device path is placed, not a Mac path.
     @ObservationIgnored private var stagedFiles: [ContentHash: URL] = [:]
 
+    /// Each staged track's normalised lyrics, prepared when the file was
+    /// added (sidecar first, then its embedded tag). The planner turns an
+    /// entry with a supply into a `.lrc` line beside the track's audio line;
+    /// an entry without one is a warning in `lyricsWarnings`, kept so the
+    /// reason travels with the track.
+    @ObservationIgnored private var stagedLyrics: [ContentHash: LyricsPreparation] = [:]
+
     @ObservationIgnored private var interruptedWhileSyncing = false
 
     /// The identity a device file came from, for files this session wrote.
@@ -225,6 +249,14 @@ public final class CompanionStore {
     @ObservationIgnored private let serviceModeTransport: any ServiceModeTransport
     @ObservationIgnored private let secretStore: any SecretStore
     @ObservationIgnored private var settingsUpdatedUnixSeconds: UInt64 = 0
+
+    /// The last state-log snapshot imported this session, and the index
+    /// records its hashes were joined against. Retained so the history
+    /// summary can be rebuilt after a flush or a device refresh without
+    /// re-reading the state image; session memory only, like the staged
+    /// library (§7.3).
+    @ObservationIgnored private var lastStateLogSnapshot: StateLogSnapshot?
+    @ObservationIgnored private var lastHistoryIndexTracks: [DenPodIndexTrack] = []
 
     public init(monitor: DeviceMonitor = DeviceMonitor(),
                 serviceModeTransport: (any ServiceModeTransport)? = nil,
@@ -546,6 +578,9 @@ public final class CompanionStore {
             }
             importedScrobbles.removeAll()
             pendingScrobbleCount = 0
+            // The stored plays are gone (sent, by the person's own opt-in);
+            // the ring plays this session imported remain the record.
+            rebuildListeningHistory(storedEntries: [])
             statusMessage = "Scrobbled \(sent) play" + (sent == 1 ? "." : "s.")
             return sent
         } catch {
@@ -567,6 +602,7 @@ public final class CompanionStore {
         }
 
         lastStateLogFailure = snapshot.lastFailure
+        lastStateLogSnapshot = snapshot
 
         var tracks: [DenPodIndexTrack] = []
         if let mountURL = monitor.connectedDevice?.mountURL {
@@ -601,6 +637,8 @@ public final class CompanionStore {
             }
         }
 
+        lastHistoryIndexTracks = tracks
+
         let imported = StateLogReader.scrobbleEntries(
             from: snapshot,
             indexTracks: tracks,
@@ -629,12 +667,21 @@ public final class CompanionStore {
                 pendingScrobbleCount = importedScrobbles.count
             }
 
+            rebuildListeningHistory(
+                storedEntries: await storedScrobbleEntriesForHistory())
+
             let count = imported.entries.count
             let message = "Imported \(count) scrobble" + (count == 1 ? "" : "s")
                 + " from 0xDF bank \(snapshot.activeBank) (seq \(imported.maxSequence))."
             statusMessage = message
             return message
         }
+
+        // Nothing new to import, but the snapshot's ring and resumes are
+        // still history worth showing (e.g. after a flush cleared the
+        // stored entries, or a state image is re-imported).
+        rebuildListeningHistory(
+            storedEntries: await storedScrobbleEntriesForHistory())
 
         let message: String
         if snapshot.scrobbles.isEmpty {
@@ -646,6 +693,31 @@ public final class CompanionStore {
         }
         statusMessage = message
         return message
+    }
+
+    /// Stored plays as the history merge sees them: the mounted
+    /// `.denpod/scrobbles.json` entries plus any session imports that never
+    /// reached the volume — the same sum `pendingScrobbleCount` reports.
+    private func storedScrobbleEntriesForHistory() async -> [ScrobbleEntry] {
+        guard let mountURL = monitor.connectedDevice?.mountURL else {
+            return importedScrobbles
+        }
+        let mounted = await Task.detached(priority: .utility) {
+            (try? ScrobbleHistoryStore.read(from: mountURL)) ?? []
+        }.value
+        return mounted + importedScrobbles
+    }
+
+    /// Rebuild `listeningHistory` from the retained snapshot (if any), the
+    /// index records it was joined against, and the stored plays. The merge
+    /// rule itself — no play counted twice — lives in
+    /// `ListeningHistory.build`; this only gathers its inputs.
+    private func rebuildListeningHistory(storedEntries: [ScrobbleEntry]) {
+        listeningHistory = ListeningHistory.build(
+            snapshot: lastStateLogSnapshot,
+            indexTracks: lastHistoryIndexTracks,
+            storedEntries: storedEntries,
+            importedThroughSequence: lastScrobbledSequence)
     }
 
     public func downloadAndStagePodcastEpisode(
@@ -724,6 +796,7 @@ public final class CompanionStore {
             serviceModeStatus = nil
             serviceModeAwaitingConfirm = false
             pendingScrobbleCount = importedScrobbles.count
+            rebuildListeningHistory(storedEntries: importedScrobbles)
             return false
         }
 
@@ -733,7 +806,8 @@ public final class CompanionStore {
         // The raw bytes at each path, kept before the identity correction: the
         // executor verifies a move or a removal against what is on the disk.
         deviceFileHashByPath = Dictionary(
-            snapshot.entries.map { ($0.path, $0.sourceHash) },
+            snapshot.entries.map { ($0.path, $0.sourceHash) }
+                + snapshot.lyricsEntries.map { ($0.path, $0.sourceHash) },
             uniquingKeysWith: { first, _ in first })
 
         // §9.9's index will make this permanent. Until then, a file this session
@@ -749,24 +823,29 @@ public final class CompanionStore {
         }
 
         deviceSnapshot = DeviceSnapshot(entries: entries,
-                                        freeBytes: snapshot.freeBytes)
+                                        freeBytes: snapshot.freeBytes,
+                                        lyricsEntries: snapshot.lyricsEntries)
         if !settingsAndPlaylistsDirty {
             let loadedState = await Task.detached(priority: .utility) {
                 let settings = try? DeviceSettingsStore.read(from: device.mountURL)
                 let lists = (try? PlaylistDirectory.readAll(from: device.mountURL)) ?? []
-                let scrobbleCount = (try? ScrobbleHistoryStore.read(from: device.mountURL).count) ?? 0
-                return (settings, lists, scrobbleCount)
+                let scrobbleEntries = (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
+                return (settings, lists, scrobbleEntries)
             }.value
             if let settings = loadedState.0 {
                 applyDeviceSettings(settings)
             }
             playlists = loadedState.1
-            pendingScrobbleCount = loadedState.2 + importedScrobbles.count
+            pendingScrobbleCount = loadedState.2.count + importedScrobbles.count
+            rebuildListeningHistory(
+                storedEntries: loadedState.2 + importedScrobbles)
         } else {
-            let mountedCount = await Task.detached(priority: .utility) {
-                (try? ScrobbleHistoryStore.read(from: device.mountURL).count) ?? 0
+            let mountedEntries = await Task.detached(priority: .utility) {
+                (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
             }.value
-            pendingScrobbleCount = mountedCount + importedScrobbles.count
+            pendingScrobbleCount = mountedEntries.count + importedScrobbles.count
+            rebuildListeningHistory(
+                storedEntries: mountedEntries + importedScrobbles)
         }
         recomputePlan()
         await refreshServiceModeStatus()
@@ -820,6 +899,9 @@ public final class CompanionStore {
                               kind: kind)
             stagedTracks.append(track)
             stagedFiles[facts.hash] = url
+            if let preparation = prepareLyrics(for: url) {
+                stagedLyrics[facts.hash] = preparation
+            }
             added += 1
         }
 
@@ -834,6 +916,27 @@ public final class CompanionStore {
         }
     }
 
+    /// A track's lyrics, prepared for the plan: the person's sidecar beside
+    /// the file first, then the file's own embedded tag — the same order
+    /// §7.5 gives a person's cover over a file's. A sidecar that holds
+    /// nothing timed is the authority even so: its warning says why nothing
+    /// was sent, which falling back to the tag would hide. Both sources are
+    /// local files the person already owns; nothing is fetched (§3.10).
+    ///
+    /// The normalisation itself is `DenPodLyrics`' — this is only the
+    /// finding. It runs here, when the file is added, so the warnings are
+    /// the store's from the first plan on.
+    private func prepareLyrics(for url: URL) -> LyricsPreparation? {
+        if let sidecar = DenPodLyrics.sidecarURL(forAudioURL: url),
+           let data = try? Data(contentsOf: sidecar) {
+            return DenPodLyrics.prepare(data: data)
+        }
+        if let embedded = DenPodLyrics.embeddedLyrics(at: url) {
+            return DenPodLyrics.prepare(text: embedded)
+        }
+        return nil
+    }
+
     /// Remove one staged track by the only identity it has (§7.7).
     public func removeStagedTrack(id: ContentHash) {
         guard !isSyncing else {
@@ -843,6 +946,7 @@ public final class CompanionStore {
 
         stagedTracks.removeAll { $0.contentHash == id }
         stagedFiles.removeValue(forKey: id)
+        stagedLyrics.removeValue(forKey: id)
         if selectedTrackID == id.hex {
             selectedTrackID = nil
         }
@@ -853,13 +957,42 @@ public final class CompanionStore {
     public func recomputePlan() {
         guard monitor.connectedDevice != nil else {
             currentPlan = nil
+            refreshLyricsWarnings(plan: nil)
             return
         }
-        let planned = SyncPlanner.plan(library: stagedTracks,
-                                       device: deviceSnapshot,
-                                       removeUnlistedDeviceEntries: false,
-                                       convertAllToAAC320: convertAllToAAC320)
+        let planned = SyncPlanner.plan(
+            library: stagedTracks,
+            device: deviceSnapshot,
+            removeUnlistedDeviceEntries: false,
+            convertAllToAAC320: convertAllToAAC320,
+            lyricsByTrack: stagedLyrics.compactMapValues(\.supply))
         currentPlan = verified(planned)
+        refreshLyricsWarnings(plan: planned)
+    }
+
+    /// The warnings a person can read, from the plan when there is one (it
+    /// carries every supplied track's) and from the staged preparations when
+    /// there is not — no device connected yet is no reason to hide that a
+    /// sidecar was over the device's caps.
+    private func refreshLyricsWarnings(plan: SyncPlan?) {
+        // The plan carries every supplied track's warnings. A track whose
+        // lyrics prepared to nothing — no timed line to show — has no supply
+        // for the planner to see, so its warning is added from the staged
+        // preparation here: "nothing was sent" must be said by someone.
+        var records = plan?.lyricsWarnings ?? []
+        for track in stagedTracks {
+            guard let preparation = stagedLyrics[track.contentHash] else { continue }
+            let path = DenPodLyrics.devicePath(forTrackPath: track.path)
+            for warning in preparation.warnings
+            where !records.contains(where: {
+                $0.trackHash == track.contentHash && $0.warning == warning
+            }) {
+                records.append(LyricsWarningRecord(trackHash: track.contentHash,
+                                                    lyricsPath: path,
+                                                    warning: warning))
+            }
+        }
+        lyricsWarnings = records
     }
 
     /// Give a removal or a rename the hash of the bytes it will actually touch.
@@ -887,7 +1020,8 @@ public final class CompanionStore {
                         freedBytes: plan.freedBytes,
                         unknownSizes: plan.unknownSizes,
                         freeBytes: plan.freeBytes,
-                        refusals: plan.refusals)
+                        refusals: plan.refusals,
+                        lyricsWarnings: plan.lyricsWarnings)
     }
 
     private func verified(_ item: PlanItem, path: String) -> PlanItem {
@@ -938,9 +1072,19 @@ public final class CompanionStore {
             return
         }
 
+        let workspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPod-Sync-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try? FileManager.default.createDirectory(at: workspace,
+                                                 withIntermediateDirectories: true)
+
         // The two sources the executor asks by line: copies come from the Mac
         // file the scan already staged, rewrites from the producer in the
-        // companion. Neither answers for the other's line (§7.7).
+        // companion. Neither answers for the other's line (§7.7). A `.lrc`
+        // line is a copy too — of the normalised bytes `DenPodLyrics`
+        // prepared, written into the workspace under the supply's own hash
+        // so the executor verifies the file it writes against the identity
+        // the plan named, exactly as it does for audio.
         var copies: [ContentHash: SyncUpload] = [:]
         var sources: [ContentHash: TranscodeSource] = [:]
         for track in stagedTracks {
@@ -949,13 +1093,15 @@ public final class CompanionStore {
                                                    hash: track.contentHash)
             sources[track.contentHash] = TranscodeSource(file: file,
                                                          track: track)
+            if let supply = stagedLyrics[track.contentHash]?.supply,
+               copies[supply.contentHash] == nil {
+                let lyricsFile = workspace.appendingPathComponent(
+                    "lyrics-\(supply.contentHash.hex).lrc")
+                try? supply.normalizedData.write(to: lyricsFile)
+                copies[supply.contentHash] = SyncUpload(
+                    file: lyricsFile, hash: supply.contentHash)
+            }
         }
-
-        let workspace = FileManager.default.temporaryDirectory
-            .appendingPathComponent("DenPod-Sync-\(UUID().uuidString)",
-                                    isDirectory: true)
-        try? FileManager.default.createDirectory(at: workspace,
-                                                 withIntermediateDirectories: true)
         let transcoder = SyncTranscoder(workspace: workspace,
                                         library: sources)
         defer {
