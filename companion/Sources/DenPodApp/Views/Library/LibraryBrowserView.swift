@@ -546,6 +546,15 @@ public struct LibraryBrowserView: View {
     @State private var newPlaylistName = ""
     @State private var feedURLInput = ""
     @State private var isFetchingFeed = false
+    // §7.1: search is a Mac decision tool (§4.6/§4.11 keep it off the device).
+    // `searchText` is what is typed; `debouncedSearchText` is what rows are
+    // filtered by, 200 ms behind it, so a 200k-track library (§3.9) is not
+    // re-filtered per keystroke. `searchHaystacks` holds each track's folded
+    // title/artist/album/filename, rebuilt when facts (re)load — filtering
+    // itself never auto-syncs anything (§7.4); it only narrows the wall.
+    @State private var searchText = ""
+    @State private var debouncedSearchText = ""
+    @State private var searchHaystacks: [ContentHash: String] = [:]
 
     public init(section: SidebarSection) {
         self.section = section
@@ -574,6 +583,8 @@ public struct LibraryBrowserView: View {
                     emptyState
                 } else if isLoadingFacts {
                     loadingState
+                } else if isSearching && displayedRows.isEmpty {
+                    noResultsState
                 } else if !sectionTracks.isEmpty {
                     list
                 }
@@ -583,6 +594,13 @@ public struct LibraryBrowserView: View {
         .background(DenPodTheme.canvas)
         .task(id: sectionTracks) {
             await loadFacts()
+        }
+        .task(id: searchText) {
+            // Debounce: only the settled text reaches `displayedRows`.
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            debouncedSearchText = searchText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         .fileImporter(
             isPresented: $isImporterPresented,
@@ -607,6 +625,8 @@ public struct LibraryBrowserView: View {
             selection = nil
             isInspectorPresented = false
             importError = nil
+            searchText = ""
+            debouncedSearchText = ""
         }
     }
 
@@ -634,6 +654,10 @@ public struct LibraryBrowserView: View {
             .padding(.horizontal, 28)
             .padding(.top, 28)
             .padding(.bottom, 14)
+
+            if supportsSearch && !sectionTracks.isEmpty {
+                searchField
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .denPodBlockHairline()
@@ -650,23 +674,75 @@ public struct LibraryBrowserView: View {
         .help("Add audio files to the library")
     }
 
+    /// Search is offered in every section whose rows come from tracks.
+    /// Playlists have their own workspace (and no rows to filter here);
+    /// Settings and Updates never reach this view.
+    private var supportsSearch: Bool {
+        switch section {
+        case .albums, .artists, .tracks, .podcasts, .audiobooks, .games:
+            return true
+        case .playlists, .history, .settings, .updatesAndRepair:
+            return false
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .accessibilityHidden(true)
+
+            TextField("Search \(section.title.lowercased())", text: $searchText)
+                .textFieldStyle(.plain)
+                .font(DenPodTheme.infoFont)
+                .accessibilityLabel("Search \(section.title)")
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 420, alignment: .leading)
+        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+        }
+        .padding(.horizontal, 28)
+        .padding(.bottom, 12)
+    }
+
+    private var isSearching: Bool {
+        !LibrarySearch.tokens(debouncedSearchText).isEmpty
+    }
+
     private var headerSubtitle: String {
         if isLoadingFacts { return "Reading library…" }
 
         switch section {
-        case .albums: return denPodCountText(rows.count, singular: "album")
-        case .artists: return denPodCountText(rows.count, singular: "artist")
-        case .tracks: return denPodCountText(sectionTracks.count, singular: "track")
+        case .albums: return denPodCountText(displayedRows.count, singular: "album")
+        case .artists: return denPodCountText(displayedRows.count, singular: "artist")
+        case .tracks: return denPodCountText(displayedRows.count, singular: "track")
         case .podcasts:
             let feedCount = store.podcastFeeds.count
             if feedCount > 0 {
-                return "\(denPodCountText(feedCount, singular: "feed")) · \(denPodCountText(rows.count, singular: "episode"))"
+                return "\(denPodCountText(feedCount, singular: "feed")) · \(denPodCountText(displayedRows.count, singular: "episode"))"
             }
-            return denPodCountText(rows.count, singular: "podcast")
-        case .audiobooks: return denPodCountText(rows.count, singular: "audiobook")
+            return denPodCountText(displayedRows.count, singular: "podcast")
+        case .audiobooks: return denPodCountText(displayedRows.count, singular: "audiobook")
         case .playlists: return denPodCountText(store.playlists.count, singular: "playlist")
-        case .games: return denPodCountText(sectionTracks.count, singular: "game")
-        case .settings, .updatesAndRepair: return ""
+        case .games: return denPodCountText(displayedRows.count, singular: "game")
+        case .settings, .updatesAndRepair, .history: return ""
         }
     }
 
@@ -887,6 +963,25 @@ public struct LibraryBrowserView: View {
         .padding(.top, 14)
     }
 
+    /// The library has tracks but the settled query matches none of them.
+    /// Distinct from `emptyState`: nothing is wrong with the library, and
+    /// clearing the search brings every row back.
+    private var noResultsState: some View {
+        VStack(spacing: 6) {
+            Text("No matches for \u{201C}\(debouncedSearchText)\u{201D}")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            Text("No track, artist or album in \(section.title.lowercased()) matches. Search covers titles, artists, albums and file names in the staged library.")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
+    }
+
     private var loadingState: some View {
         VStack(spacing: 8) {
             Text("Reading library…")
@@ -905,7 +1000,7 @@ public struct LibraryBrowserView: View {
         case .audiobooks: return "No audiobooks yet"
         case .playlists: return "No playlists yet"
         case .games: return "No games yet"
-        case .settings, .updatesAndRepair: return "Nothing here"
+        case .settings, .updatesAndRepair, .history: return "Nothing here"
         }
     }
 
@@ -925,7 +1020,7 @@ public struct LibraryBrowserView: View {
             return "Playlists are kept on the device. The companion does not make a second library."
         case .games:
             return "Games arrive with a device sync."
-        case .settings, .updatesAndRepair:
+        case .settings, .updatesAndRepair, .history:
             return ""
         }
     }
@@ -938,7 +1033,7 @@ public struct LibraryBrowserView: View {
         case .compact, .standard:
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(rows) { row in
+                    ForEach(displayedRows) { row in
                         LibraryRowView(
                             row: row,
                             density: store.density,
@@ -961,7 +1056,7 @@ public struct LibraryBrowserView: View {
                     alignment: .leading,
                     spacing: 28
                 ) {
-                    ForEach(rows) { row in
+                    ForEach(displayedRows) { row in
                         LibraryRowView(
                             row: row,
                             density: store.density,
@@ -996,7 +1091,7 @@ public struct LibraryBrowserView: View {
             // There is no playlist model in this build. The section is honest
             // about it rather than drawing an album list under a false name.
             return []
-        case .settings, .updatesAndRepair:
+        case .settings, .updatesAndRepair, .history:
             return []
         default:
             return staged.filter { $0.kind == .music }
@@ -1011,8 +1106,36 @@ public struct LibraryBrowserView: View {
             return groupedRows(by: .artist)
         case .tracks, .games:
             return trackRows
-        case .playlists, .settings, .updatesAndRepair:
+        case .playlists, .settings, .updatesAndRepair, .history:
             return []
+        }
+    }
+
+    /// The rows the wall shows: `rows` narrowed by the settled search, or
+    /// `rows` themselves when no search is active. A group row (album,
+    /// artist) survives whole when any member track matches, and the row's
+    /// own title/subtitle count too — so "unknown" still finds the
+    /// `Unknown//Unsorted` tail, whose member files carry only filenames.
+    /// Filtering only: selection, removal and staging below operate on the
+    /// same `LibrarySelection` values as the unfiltered wall (§7.4).
+    private var displayedRows: [LibraryRow] {
+        guard isSearching else { return rows }
+
+        let query = debouncedSearchText
+        return rows.filter { row in
+            let rowText = LibrarySearch.haystack(
+                title: row.title,
+                artist: row.subtitle,
+                album: nil,
+                filename: nil)
+            if LibrarySearch.matches(query: query, haystack: rowText) {
+                return true
+            }
+            return row.selection.tracks.contains { track in
+                LibrarySearch.matches(
+                    query: query,
+                    haystack: searchHaystacks[track.contentHash] ?? "")
+            }
         }
     }
 
@@ -1253,6 +1376,7 @@ public struct LibraryBrowserView: View {
 
         guard !missing.isEmpty else {
             isLoadingFacts = false
+            rebuildSearchHaystacks()
             return
         }
 
@@ -1266,6 +1390,25 @@ public struct LibraryBrowserView: View {
 
         if Task.isCancelled { return }
         loadedFacts.merge(loaded) { _, new in new }
+        rebuildSearchHaystacks()
+    }
+
+    /// Fold each section track's searchable fields once (§3.9's scale: the
+    /// fold is paid when facts arrive, not per keystroke). A track whose
+    /// facts have not loaded yet contributes its display filename — the
+    /// same fallback its row title uses — so it stays findable meanwhile.
+    private func rebuildSearchHaystacks() {
+        var rebuilt: [ContentHash: String] = [:]
+        rebuilt.reserveCapacity(sectionTracks.count)
+        for track in sectionTracks {
+            let metadata = facts(for: track).metadata
+            rebuilt[track.contentHash] = LibrarySearch.haystack(
+                title: metadata.title ?? denPodDisplayFilename(track),
+                artist: metadata.artist,
+                album: metadata.album,
+                filename: denPodDisplayFilename(track))
+        }
+        searchHaystacks = rebuilt
     }
 
     // MARK: Importing
@@ -1274,7 +1417,7 @@ public struct LibraryBrowserView: View {
         switch section {
         case .albums, .artists, .tracks, .podcasts, .audiobooks:
             return true
-        case .playlists, .games, .settings, .updatesAndRepair:
+        case .playlists, .games, .settings, .updatesAndRepair, .history:
             return false
         }
     }

@@ -56,7 +56,7 @@ public struct ContentView: View {
 
     // MARK: - Sidebar
 
-    /// The nine sections in four bands, in the order §4.1 and §7.6 read them:
+    /// The ten sections in four bands, in the order §4.1 and §7.6 read them:
     /// the library, the spoken word, games, and the device itself.
     ///
     /// The banding is a property of this view, not of `SidebarSection`: the enum
@@ -95,7 +95,7 @@ public struct ContentView: View {
     }
 
     private static let librarySections: [SidebarSection] = [
-        .albums, .artists, .tracks, .playlists
+        .albums, .artists, .tracks, .playlists, .history
     ]
 
     private static let spokenSections: [SidebarSection] = [
@@ -113,6 +113,8 @@ public struct ContentView: View {
         switch store.selectedSection {
         case .albums, .artists, .tracks, .playlists, .podcasts, .audiobooks, .games:
             LibraryBrowserView(section: store.selectedSection)
+        case .history:
+            ListeningHistoryView()
         case .settings:
             DeviceSettingsView()
         case .updatesAndRepair:
