@@ -21,7 +21,6 @@ static const char *const root_labels[DEN_UI_ROOT_COUNT] = {
     "Playlists",
     "Podcasts",
     "Audiobooks",
-    "Recently added",
     "Sleep timer",
     "Games",
     "Settings"
@@ -424,22 +423,15 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
     (void)den_ui_hairline(frame, ROOT_MARGIN, ROOT_HEADER_RULE_Y,
                           DEN_UI_COLUMN);
 
-    /* Left navigation. Eight rows fit whole between the list top and the
-     * panel edge (36 + 8*24 = 228 of 240); the ninth row is cut by the edge,
-     * which is §5.4's scroll cue, and when the selection moves onto that
-     * last row the window follows it by one row so the selected row is
-     * whole. Nothing is resized and no row is skipped: the same settled
-     * 24 px rows, seen eight at a time. */
+    /* Left navigation: §4.1's eight rows draw whole at the settled 24 px
+     * height (36 + 8*24 = 228 of 240). Games holds the row Recently added
+     * held (§4.1, as amended 2026-12-11), so no windowing is needed. */
     in_nav = (root->focus == (uint8_t)DEN_UI_ROOT_FOCUS_NAV);
     {
-        uint32_t first = ((uint32_t)root->selected > 7u)
-                             ? ((uint32_t)root->selected - 7u)
-                             : 0u;
-
-        for (i = first; i < DEN_UI_ROOT_COUNT; i++)
+        for (i = 0u; i < DEN_UI_ROOT_COUNT; i++)
         {
             uint16_t row_y =
-                (uint16_t)(ROOT_LIST_Y0 + ((i - first) * ROOT_ROW_H));
+                (uint16_t)(ROOT_LIST_Y0 + (i * ROOT_ROW_H));
             uint16_t baseline = (uint16_t)(row_y + 17u);
             uint8_t is_sel = (root->selected == (uint8_t)i);
             den_ui_role title_role = DEN_UI_INK;

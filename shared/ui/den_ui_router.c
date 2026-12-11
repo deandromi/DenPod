@@ -216,9 +216,10 @@ static void den_ui_router_hold(den_ui_router *router)
     den_ui_root_press_menu(&router->root);
 }
 
-/* §4.1's rows, as §4.3 gives their screens (Games is §4.1's own join).
- * Sleep timer does not appear: the root handles it inline and never opens a
- * screen for it. */
+/* §4.1's rows, as §4.3 gives their screens (Games holds Recently added's
+ * former row, §4.1 as amended 2026-12-11). Sleep timer does not appear: the
+ * root handles it inline and never opens a screen for it. DEN_UI_SCREEN_RECENT
+ * stays routable and drawn, but no root row reaches it now. */
 static den_ui_screen den_ui_router_root_target(uint8_t selected)
 {
     switch ((den_ui_root_item)selected)
@@ -233,8 +234,6 @@ static den_ui_screen den_ui_router_root_target(uint8_t selected)
         return DEN_UI_SCREEN_PODCASTS;
     case DEN_UI_ROOT_AUDIOBOOKS:
         return DEN_UI_SCREEN_AUDIOBOOKS;
-    case DEN_UI_ROOT_RECENT:
-        return DEN_UI_SCREEN_RECENT;
     case DEN_UI_ROOT_GAMES:
         return DEN_UI_SCREEN_GAMES;
     case DEN_UI_ROOT_SETTINGS:
@@ -275,9 +274,6 @@ static den_ui_screen den_ui_router_open_target(const den_ui_router *router,
         return (router->library.audiobook_detail != NULL)
                    ? DEN_UI_SCREEN_AUDIOBOOK_DETAIL
                    : screen;
-    case DEN_UI_SCREEN_RECENT:
-        return (router->library.album_info != NULL) ? DEN_UI_SCREEN_ALBUM_INFO
-                                                    : screen;
     default:
         return screen;
     }
@@ -594,7 +590,6 @@ static void den_ui_router_center(den_ui_router *router)
     case DEN_UI_SCREEN_PLAYLISTS:
     case DEN_UI_SCREEN_PODCASTS:
     case DEN_UI_SCREEN_AUDIOBOOKS:
-    case DEN_UI_SCREEN_RECENT:
     case DEN_UI_SCREEN_ARTIST_DETAIL:
     {
         den_ui_screen target =

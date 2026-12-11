@@ -97,7 +97,7 @@ static int test_root_open_and_menu(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_WHEEL_CW),
              DEN_OK);
     CHECK_EQ(router.root.selected, DEN_UI_ROOT_ARTISTS);
-    for (i = 0u; i < 5u; i++)
+    for (i = 0u; i < 4u; i++)
     {
         (void)den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN);
     }
@@ -124,8 +124,8 @@ static int test_settings_accent_cycle_is_live(void)
     setup_frame();
     den_ui_router_init(&router);
 
-    /* Settings is §4.1's eighth row. */
-    den_ui_root_move(&router.root, 8);
+    /* Settings is §4.1's eighth row (Games holds the seventh). */
+    den_ui_root_move(&router.root, 7);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     CHECK_EQ(router.depth, 2u);
@@ -519,7 +519,7 @@ static int test_sleep_timer_reads_and_clears(void)
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 0u);
 
     /* Root → Sleep timer → inline preview → 15 minutes, per §4.1. */
-    den_ui_root_move(&router.root, 6);
+    den_ui_root_move(&router.root, 5);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.root.focus, (uint8_t)DEN_UI_ROOT_FOCUS_PREVIEW);
     den_ui_root_move(&router.root, 1);

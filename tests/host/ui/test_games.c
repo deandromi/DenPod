@@ -471,7 +471,10 @@ static int test_root_gained_games_row(void)
     den_ui_root root;
 
     den_ui_root_init(&root);
-    CHECK_EQ(DEN_UI_ROOT_COUNT, 9u);
+    /* §4.1 as amended 2026-12-11: Games displaces Recently added, so the
+     * root is back to eight rows with Settings last. */
+    CHECK_EQ(DEN_UI_ROOT_COUNT, 8u);
+    CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_SLEEP), "Sleep timer");
     CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_GAMES), "Games");
     CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_SETTINGS), "Settings");
     CHECK(den_ui_root_item_label((den_ui_root_item)DEN_UI_ROOT_COUNT) == NULL);

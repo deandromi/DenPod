@@ -528,13 +528,13 @@ static int hold_menu(void)
 }
 
 /* Seven detents down §4.1's eight rows: Albums, Artists, Playlists, Podcasts,
- * Audiobooks, Recent, Sleep, Settings — Settings last, as §4.1 puts it. */
+ * Audiobooks, Sleep timer, Games, Settings — Settings last, as §4.1 puts it
+ * (Games holds the row Recently added held, §4.1 as amended 2026-12-11). */
 static int to_root_settings_row(void)
 {
     uint32_t i;
 
-    /* Eight rows down: §4.1's list grew the Games row above Settings. */
-    for (i = 0u; i < 8u; i++) {
+    for (i = 0u; i < 7u; i++) {
         if (!detent(1)) {
             return 0;
         }
@@ -941,13 +941,15 @@ static int case_display_flushes_the_updated_pixels(void)
 
 static int case_all_root_screens_open_and_draw(void)
 {
-    static const den_ui_screen screens[6] = {
+    /* Rows 0..4. Row 5 is Sleep timer (inline, §4.1, covered by the sleep
+     * cases); Recently added no longer has a root row (§4.1, amended
+     * 2026-12-11) and Games is walked in the full-screen pass. */
+    static const den_ui_screen screens[5] = {
         DEN_UI_SCREEN_ALBUMS,
         DEN_UI_SCREEN_ARTISTS,
         DEN_UI_SCREEN_PLAYLISTS,
         DEN_UI_SCREEN_PODCASTS,
-        DEN_UI_SCREEN_AUDIOBOOKS,
-        DEN_UI_SCREEN_RECENT
+        DEN_UI_SCREEN_AUDIOBOOKS
     };
     uint32_t i;
 
@@ -962,14 +964,14 @@ static int case_all_root_screens_open_and_draw(void)
 
     /* Every library screen pointer is bound at boot, so opening any of them
      * from Root draws cleanly instead of returning DEN_ERR_STATE. */
-    for (i = 0u; i < 6u; i++) {
+    for (i = 0u; i < 5u; i++) {
         CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
         CHECK(press(DEN_WHEEL_RAW_CENTRE));
         CHECK_EQ(app.ui_router.active, screens[i]);
         CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
         CHECK(press(DEN_WHEEL_RAW_MENU));
         CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
-        if (i + 1u < 6u) {
+        if (i + 1u < 5u) {
             CHECK(detent(1));
         }
     }

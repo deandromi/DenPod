@@ -2,8 +2,8 @@
   "frames": {
     "00_root": {
       "label": "Root",
-      "sha256": "5a674e6ee0b1228ad7ee0b283510fb343fdfd02e4c072e72fd1488e929449ad1",
-      "sim_hash": 2684675522,
+      "sha256": "c5f01827073cb11a068fd7b61df4c58872af1a0fd6209f000fd7fa33809b14fe",
+      "sim_hash": 2036068092,
       "unique_colors": 55
     },
     "01_albums": {
@@ -189,19 +189,19 @@
     "state_backlight_off": {
       "label": "Backlight off",
       "sha256": "adf61e4172326e4ad5764e8797a5fc1b015eba19730e0d404a6c8391fc931827",
-      "sim_hash": 537191874,
+      "sim_hash": 4183551740,
       "unique_colors": 1
     },
     "state_hold": {
       "label": "Hold switch engaged",
-      "sha256": "5a674e6ee0b1228ad7ee0b283510fb343fdfd02e4c072e72fd1488e929449ad1",
-      "sim_hash": 2684675522,
+      "sha256": "c5f01827073cb11a068fd7b61df4c58872af1a0fd6209f000fd7fa33809b14fe",
+      "sim_hash": 2036068092,
       "unique_colors": 55
     },
     "state_low_battery": {
       "label": "Low battery",
-      "sha256": "5a674e6ee0b1228ad7ee0b283510fb343fdfd02e4c072e72fd1488e929449ad1",
-      "sim_hash": 2684675522,
+      "sha256": "c5f01827073cb11a068fd7b61df4c58872af1a0fd6209f000fd7fa33809b14fe",
+      "sim_hash": 2036068092,
       "unique_colors": 55
     }
   },

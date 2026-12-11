@@ -1,5 +1,9 @@
 /* den_ui_recent.h — DenPod Recently added editorial list screen (RA2).
  *
+ * Status: implemented and routable, but no longer reached from the root —
+ * Games holds its former root row (§4.1, as amended 2026-12-11), and the
+ * albums it listed remain reachable via Albums and Artists.
+ *
  * Header: "Recently added" eyebrow, optional right-aligned count, isometric
  *         room, and 1 px hairline at y = 32.
  * List:   6 visible rows from y = 42 (33 px step), 20x20 mini cover on the
