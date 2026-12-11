@@ -216,8 +216,9 @@ static void den_ui_router_hold(den_ui_router *router)
     den_ui_root_press_menu(&router->root);
 }
 
-/* §4.1's eight rows, as §4.3 gives their screens. Sleep timer does not appear:
- * the root handles it inline and never opens a screen for it. */
+/* §4.1's rows, as §4.3 gives their screens (Games is §4.1's own join).
+ * Sleep timer does not appear: the root handles it inline and never opens a
+ * screen for it. */
 static den_ui_screen den_ui_router_root_target(uint8_t selected)
 {
     switch ((den_ui_root_item)selected)
@@ -234,6 +235,8 @@ static den_ui_screen den_ui_router_root_target(uint8_t selected)
         return DEN_UI_SCREEN_AUDIOBOOKS;
     case DEN_UI_ROOT_RECENT:
         return DEN_UI_SCREEN_RECENT;
+    case DEN_UI_ROOT_GAMES:
+        return DEN_UI_SCREEN_GAMES;
     case DEN_UI_ROOT_SETTINGS:
         return DEN_UI_SCREEN_SETTINGS;
     case DEN_UI_ROOT_SLEEP:
@@ -365,6 +368,16 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
         break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         den_ui_now_playing_wheel(&router->now_playing, delta);
+        break;
+    case DEN_UI_SCREEN_GAMES:
+        den_ui_games_move(&router->games, delta);
+        break;
+    case DEN_UI_SCREEN_GAME2048:
+        /* The wheel aims; Centre slides. See den_ui_game2048.h. */
+        den_ui_game2048_rotate(&router->game2048, delta);
+        break;
+    case DEN_UI_SCREEN_SUDOKU:
+        den_ui_sudoku_wheel(&router->sudoku, delta);
         break;
     case DEN_UI_SCREEN_CHARGING:
     case DEN_UI_SCREEN_SYNC:
@@ -554,6 +567,25 @@ static void den_ui_router_center(den_ui_router *router)
     case DEN_UI_SCREEN_EQUALIZER:
         den_ui_equalizer_next_band(&router->equalizer);
         break;
+    case DEN_UI_SCREEN_GAMES:
+    {
+        den_ui_screen target =
+            (den_ui_games_selected(&router->games) == DEN_UI_GAME_SUDOKU)
+                ? DEN_UI_SCREEN_SUDOKU
+                : DEN_UI_SCREEN_GAME2048;
+
+        if (den_ui_router_screen_allowed(router, target) != 0u)
+        {
+            (void)den_ui_router_push(router, target);
+        }
+        break;
+    }
+    case DEN_UI_SCREEN_GAME2048:
+        den_ui_game2048_press_center(&router->game2048);
+        break;
+    case DEN_UI_SCREEN_SUDOKU:
+        den_ui_sudoku_press_center(&router->sudoku);
+        break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         den_ui_now_playing_press_center(&router->now_playing);
         break;
@@ -665,6 +697,16 @@ static void den_ui_router_center(den_ui_router *router)
 
 static void den_ui_router_menu(den_ui_router *router)
 {
+    if (router->active == DEN_UI_SCREEN_SUDOKU)
+    {
+        /* An open entry is cancelled, not written, and Menu does not also
+         * leave the game: one press, one meaning. A second press, with
+         * nothing open, pops as usual below. */
+        if (den_ui_sudoku_cancel_edit(&router->sudoku) != 0u)
+        {
+            return;
+        }
+    }
     if (router->active == DEN_UI_SCREEN_NOW_PLAYING)
     {
         /* §4.6: Menu leaves now playing, but first steps back through §4.4's
@@ -726,6 +768,13 @@ void den_ui_router_init(den_ui_router *router)
     (void)den_ui_frame_palette_accent(&router->palette, router->accent);
 
     den_ui_root_init(&router->root);
+    den_ui_game2048_init(&router->game2048, 0x9E3779B9u);
+    den_ui_sudoku_init(&router->sudoku, 0u);
+    den_ui_games_init(&router->games);
+    /* The Games rows show each game's own text; the buffers live in the
+     * game states and are rewritten whenever the numbers change. */
+    router->games.values[DEN_UI_GAME_2048] = router->game2048.best_text;
+    router->games.values[DEN_UI_GAME_SUDOKU] = router->sudoku.value_text;
     den_ui_equalizer_init(&router->equalizer);
     den_ui_now_playing_init(&router->now_playing);
     den_ui_charging_init(&router->charging);
@@ -1029,6 +1078,17 @@ den_err den_ui_router_eq_bands(const den_ui_router *router,
     {
         out_db[i] = router->equalizer.levels_db[i];
     }
+    return DEN_OK;
+}
+
+den_err den_ui_router_seed_games(den_ui_router *router, uint32_t seed)
+{
+    if (router == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    den_ui_game2048_new_game(&router->game2048, seed);
+    den_ui_sudoku_new_game(&router->sudoku, seed);
     return DEN_OK;
 }
 
@@ -1462,6 +1522,15 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
 
     case DEN_UI_SCREEN_ERROR:
         return den_ui_error_draw(frame, &router->error);
+
+    case DEN_UI_SCREEN_GAMES:
+        return den_ui_games_draw(frame, &router->games);
+
+    case DEN_UI_SCREEN_GAME2048:
+        return den_ui_game2048_draw(frame, &router->game2048);
+
+    case DEN_UI_SCREEN_SUDOKU:
+        return den_ui_sudoku_draw(frame, &router->sudoku);
 
     case DEN_UI_SCREEN_COUNT:
     default:

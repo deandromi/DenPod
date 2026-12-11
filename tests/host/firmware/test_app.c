@@ -533,7 +533,8 @@ static int to_root_settings_row(void)
 {
     uint32_t i;
 
-    for (i = 0u; i < 7u; i++) {
+    /* Eight rows down: §4.1's list grew the Games row above Settings. */
+    for (i = 0u; i < 8u; i++) {
         if (!detent(1)) {
             return 0;
         }

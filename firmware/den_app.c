@@ -700,6 +700,9 @@ static void app_enter_loop(den_app *app)
 {
     den_ui_frame_bind(&app->ui_frame, &app->bringup.fb);
     den_ui_router_init(&app->ui_router);
+    /* Deal the §4.1 games from the clock: init's fixed seed only keeps the
+     * screens non-empty until the firmware has a clock worth seeding from. */
+    (void)den_ui_router_seed_games(&app->ui_router, den_time_now());
 
     den_ui_albums_init(&app->albums, NULL, 0u);
     den_ui_artists_init(&app->artists, NULL, 0u);

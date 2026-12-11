@@ -95,6 +95,8 @@ FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_type.c \
              shared/ui/den_ui_recent.c shared/ui/den_ui_settings.c \
              shared/ui/den_ui_equalizer.c shared/ui/den_ui_charging.c \
              shared/ui/den_ui_sync.c shared/ui/den_ui_error.c \
+             shared/ui/den_ui_games.c shared/ui/den_ui_game2048.c \
+             shared/ui/den_ui_sudoku.c \
              shared/ui/den_ui_router.c
 
 # The input service and the wheel it owns. den_wheel.c is the HAL under it;

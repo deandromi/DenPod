@@ -52,6 +52,8 @@
 #include "den_ui_equalizer.h"
 #include "den_ui_error.h"
 #include "den_ui_frame.h"
+#include "den_ui_game2048.h"
+#include "den_ui_games.h"
 #include "den_ui_now_playing.h"
 #include "den_ui_playlist_detail.h"
 #include "den_ui_playlists.h"
@@ -60,6 +62,7 @@
 #include "den_ui_recent.h"
 #include "den_ui_root.h"
 #include "den_ui_settings.h"
+#include "den_ui_sudoku.h"
 #include "den_ui_sync.h"
 
 /* §4.2: root plus three levels, and never a fifth. */
@@ -116,6 +119,9 @@ typedef enum den_ui_screen
     DEN_UI_SCREEN_CHARGING,
     DEN_UI_SCREEN_SYNC,
     DEN_UI_SCREEN_ERROR,
+    DEN_UI_SCREEN_GAMES,
+    DEN_UI_SCREEN_GAME2048,
+    DEN_UI_SCREEN_SUDOKU,
     DEN_UI_SCREEN_COUNT
 } den_ui_screen;
 
@@ -175,6 +181,9 @@ typedef struct den_ui_router
     den_ui_charging charging;
     den_ui_sync sync;
     den_ui_error error;
+    den_ui_games games;          /* §4.1's pair, owned like settings */
+    den_ui_game2048 game2048;
+    den_ui_sudoku sudoku;
 
     uint8_t eq_custom_active;
     uint8_t safe_mode;
@@ -258,6 +267,14 @@ den_err den_ui_router_eq_bands(const den_ui_router *router,
 
 void den_ui_router_set_safe_mode(den_ui_router *router, uint8_t enabled);
 uint8_t den_ui_router_safe_mode(const den_ui_router *router);
+
+/* Seed both games and deal them (§4.1): 2048 from the seed itself, Sudoku
+ * chooses its puzzle from the seed's low bits. Init deals a fixed-seed pair
+ * so the screens are never empty; the firmware reseeds from its clock at
+ * boot, and a host caller seeds to make a game reproducible. The Games
+ * list's row values point into the game states, so they follow with no
+ * further wiring. DEN_ERR_ARGUMENT for a NULL router. */
+den_err den_ui_router_seed_games(den_ui_router *router, uint32_t seed);
 
 /* Forward §6.5's dynamic letter ladder glyph (0 hides) to bound browse lists. */
 void den_ui_router_set_ladder(den_ui_router *router, uint8_t letter);

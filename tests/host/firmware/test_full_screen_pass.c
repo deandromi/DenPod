@@ -2,8 +2,9 @@
 /* test_full_screen_pass.c — §14.9's "Screens: a full pass + The watchdog".
  *
  * One program, every screen §4.3 names, one panel model underneath it. The
- * cases walk all eighteen `den_ui_screen` values (the Root through the Error
- * screen) through the firmware's own `den_app_poll`, so what is proved is the
+ * cases walk all twenty-one `den_ui_screen` values (the Root through the
+ * Error screen, and the §4.1 Games pair) through the firmware's own
+ * `den_app_poll`, so what is proved is the
  * composition and not a copy of it: the router pushes, the screen draws into
  * den_fb, and the display participant pushes the dirty bands onto the fake
  * panel's GRAM. Now Playing's four sub-views (§4.4) are walked the same way,
@@ -375,7 +376,7 @@ static int detent(int direction)
     return 1;
 }
 
-/* --- the eighteen screens ------------------------------------------------- */
+/* --- the twenty-one screens ------------------------------------------------ */
 
 /* Push one screen over the Root, let the loop push its pixels, then take it
  * back with Menu and push it once more. The router's own stack is the
@@ -423,9 +424,9 @@ static int visit_screen(den_ui_screen screen)
     return 0;
 }
 
-static int case_all_eighteen_screens(void)
+static int case_all_twenty_one_screens(void)
 {
-    static const den_ui_screen screens[18] = {
+    static const den_ui_screen screens[21] = {
         DEN_UI_SCREEN_ROOT,
         DEN_UI_SCREEN_ALBUMS,
         DEN_UI_SCREEN_ALBUM_INFO,
@@ -443,7 +444,10 @@ static int case_all_eighteen_screens(void)
         DEN_UI_SCREEN_NOW_PLAYING,
         DEN_UI_SCREEN_CHARGING,
         DEN_UI_SCREEN_SYNC,
-        DEN_UI_SCREEN_ERROR
+        DEN_UI_SCREEN_ERROR,
+        DEN_UI_SCREEN_GAMES,
+        DEN_UI_SCREEN_GAME2048,
+        DEN_UI_SCREEN_SUDOKU
     };
     uint32_t i;
     uint32_t mismatches = 0u;
@@ -455,8 +459,8 @@ static int case_all_eighteen_screens(void)
 
     /* The count is the table's: a new screen added to den_ui_screen is a case
      * that has not drawn it yet, and this is where that shows up. */
-    CHECK_EQ((uint32_t)DEN_UI_SCREEN_COUNT, 18u);
-    for (i = 0u; i < 18u; i++) {
+    CHECK_EQ((uint32_t)DEN_UI_SCREEN_COUNT, 21u);
+    for (i = 0u; i < 21u; i++) {
         CHECK_EQ(visit_screen(screens[i]), 0);
     }
 
@@ -1005,8 +1009,8 @@ static int case_pass_overrun_past_33ms_is_reported(void)
 }
 
 static const struct den_test_case cases[] = {
-    { "all eighteen screens draw and come back",
-      case_all_eighteen_screens },
+    { "all twenty-one screens draw and come back",
+      case_all_twenty_one_screens },
     { "Now Playing's four views each draw",
       case_now_playing_four_views },
     { "the audio path runs under the screens",

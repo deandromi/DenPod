@@ -1,7 +1,12 @@
 /* den_ui_root.h — the DenPod root screen (4px-grid editorial layout).
  *
- * Left:  eight-row library and system navigation (§4.1), 12 px margin, 3 px
- *        edge mark on the active row (§5.4).
+ * Left:  the §4.1 navigation list — the eight rows of the first version plus
+ *        Games (§4.1: "Games join this list when they exist"), 12 px margin,
+ *        3 px edge mark on the active row (§5.4). Nine rows at the settled
+ *        row height do not fit 240 px, so the list is windowed: eight rows
+ *        show whole and the ninth is cut by the panel edge, which is §5.4's
+ *        own scroll cue ("a row cut in half means there is more"), and the
+ *        window follows the selection so the selected row is always whole.
  * Top:   DenPod wordmark and §5.3's isometric room in the corner (§15.2).
  * Right: top half mirrors the selected row's context; bottom half anchors
  *        Now Playing (56x56 art, title, artist, progress hairline).
@@ -20,7 +25,7 @@
 #include "den_ui_room.h"
 #include "den_ui_type.h"
 
-#define DEN_UI_ROOT_COUNT 8u
+#define DEN_UI_ROOT_COUNT 9u
 #define DEN_UI_ROOT_PREVIEW_ROWS 3u
 #define DEN_UI_ROOT_SLEEP_COUNT 4u
 #define DEN_UI_ROOT_COVER_SIZE 56u
@@ -34,6 +39,7 @@ typedef enum den_ui_root_item
     DEN_UI_ROOT_AUDIOBOOKS,
     DEN_UI_ROOT_RECENT,
     DEN_UI_ROOT_SLEEP,
+    DEN_UI_ROOT_GAMES,
     DEN_UI_ROOT_SETTINGS
 } den_ui_root_item;
 
@@ -79,7 +85,7 @@ typedef struct den_ui_root_now_playing
 
 typedef struct den_ui_root
 {
-    uint8_t selected;       /* den_ui_root_item (0..7) */
+    uint8_t selected;       /* den_ui_root_item (0..COUNT-1) */
     uint8_t focus;          /* den_ui_root_focus */
     uint8_t sleep_active;   /* den_ui_root_sleep (0..3) */
     uint8_t sleep_cursor;   /* den_ui_root_sleep (0..3) while in preview */

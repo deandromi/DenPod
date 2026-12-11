@@ -125,7 +125,7 @@ static int test_settings_accent_cycle_is_live(void)
     den_ui_router_init(&router);
 
     /* Settings is §4.1's eighth row. */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     CHECK_EQ(router.depth, 2u);
@@ -165,7 +165,7 @@ static int test_settings_equalizer_and_hold(void)
 
     setup_frame();
     den_ui_router_init(&router);
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     (void)den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
 
@@ -385,7 +385,7 @@ static int test_settings_rows_and_track_to_now_playing(void)
     den_ui_router_init(&router);
 
     /* Open Settings (row 7 on Root). */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
 
@@ -452,7 +452,7 @@ static int test_backlight_timeout_ms(void)
 
     /* Drive the row through its whole cycle from Settings and read the timer
      * after each press: the getter follows the row, not a second copy. */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BACKLIGHT);
@@ -598,7 +598,7 @@ static int test_shuffle_get_set(void)
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
 
     /* Pressing Centre from fresh init toggles Off -> On -> Off consistently. */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_SHUFFLE);
@@ -688,7 +688,7 @@ static int test_volume_limit_get_set(void)
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "Off");
 
     /* The Settings Centre press toggles the same row the setter writes. */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
@@ -867,7 +867,7 @@ static int test_brightness_cycle_and_level(void)
     CHECK_EQ(den_ui_router_brightness_level(&router), 0x3Fu);
 
     /* Centre on the row cycles one option per press and wraps after 100%. */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BRIGHTNESS);
@@ -1020,11 +1020,11 @@ static int test_play_hold_and_safe_mode_and_ladder(void)
     CHECK_EQ(den_ui_router_safe_mode(&router), 1u);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS),
              DEN_ERR_STATE);
-    den_ui_root_move(&router.root, 7); /* Settings on Root */
+    den_ui_root_move(&router.root, 8); /* Settings on Root */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
 
-    den_ui_root_move(&router.root, -7);
+    den_ui_root_move(&router.root, -8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUMS);
 

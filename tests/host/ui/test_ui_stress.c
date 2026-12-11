@@ -377,7 +377,7 @@ static int test_wheel_bursts(void)
     /* Settings: ten rows, seven on screen, hundreds of detents each way. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     CHECK_EQ(fire(&router, DEN_UI_INPUT_WHEEL_CW, 500u), DEN_OK);
@@ -624,7 +624,7 @@ static int test_accent_and_equalizer_bursts(void)
     }
 
     /* Centre on "Accent colour" cycles the same five, live. */
-    den_ui_root_move(&router.root, 7);
+    den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_ACCENT);
