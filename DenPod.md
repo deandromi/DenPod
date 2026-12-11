@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 54 · 7b52a5d · 2026-12-08
+> Revision: 55 · ba5d3a2 · 2026-12-12
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -728,8 +728,8 @@ Artists
 Playlists
 Podcasts
 Audiobooks
-Recently added
 Sleep timer
+Games
 Settings
 ```
 
@@ -737,14 +737,21 @@ This is a first version, not a doctrine. Richer roots — a wall of tiles, a
 shelf of covers — will be designed later, and adding one must not disturb the
 journeys in §3.
 
-Two rows deserve their reason in writing. **Recently added** is one row that
-opens a list, not the newest items inline, so the root does not grow as the
-library grows. **Sleep timer** lives here and not on the playing screen, because
-it is a decision about time rather than about sound — and while it runs, the row
-itself shows the time remaining, so an active timer is never invisible.
+Two rows' placement deserves its reason in writing. **Sleep timer** lives here
+and not on the playing screen, because it is a decision about time rather than
+about sound — and while it runs, the row itself shows the time remaining, so an
+active timer is never invisible. It keeps its row for that reason: the function
+exists nowhere else, and an active timer must never become invisible.
 
-**Games** join this list when they exist; the first two will be 2048 and sudoku.
-They are not part of the first version.
+**Games** are in the list (§4.3): 2048 and sudoku, played with the wheel and
+Centre alone. They took the row **Recently added** held (2026-12-11), rather
+than growing the root past eight rows (§5.4). Recently added yielded because it
+was the one row that was a shortcut: one row opening a list — itself a sound
+shape, since the root does not grow as the library grows — and everything it
+listed is still reached through Albums and Artists. Sleep timer could not yield
+(the paragraph above), and neither could Podcasts, Audiobooks or Playlists,
+whose content exists nowhere else. The Recently added screen remains
+implemented; it simply has no row to be reached from.
 
 ### 4.2 The depth rule
 
@@ -764,7 +771,7 @@ what pays for the artist level. Nothing may add a fifth.
 |---|---|---|
 | Root | hold Menu | the eight rows above |
 | Albums | root | every album, sorted by artist and release year |
-| Album | Albums, Artist, Recently added | its tracks |
+| Album | Albums, Artist | its tracks |
 | Artists | root | every artist, by display name |
 | Artist | Artists | that artist's albums, and "more of this artist" |
 | Playlists | root | the playlists |
@@ -772,7 +779,10 @@ what pays for the artist level. Nothing may add a fifth.
 | Podcast | Podcasts | its episodes, newest first |
 | Audiobooks | root | the books |
 | Audiobook | Audiobooks | its chapters |
-| Recently added | root | the most recent additions |
+| Recently added | — | the most recent additions; implemented, but no root row reaches it since Games took its row (§4.1) |
+| Games | root | 2048 and sudoku, the pair §2.6 named |
+| 2048 | Games | sliding tiles: the wheel turns the aim, Centre moves |
+| Sudoku | Games | the number grid: givens fixed, the rest is the person's |
 | Settings | root | §4.7 |
 | Equalizer | Settings | the bands |
 | Now playing | anywhere | §4.4 |
@@ -848,6 +858,20 @@ Seven rows, and no more in the first version:
 5. Backlight timeout.
 6. Volume limit.
 7. About and version.
+
+**Smart shuffling** (row 4) is an ordering, not a mood. At each position of
+the run, in this order: first, de-clumping — an entry sharing its predecessor's
+album or artist is placed only when every entry still remaining shares one of
+those with the predecessor; second, among entries equal on that, one just heard
+(§2.7's history) is placed only when every remaining entry was just heard;
+third, among entries equal on both, the largest still-remaining album group
+comes first, then the largest artist group; last, random chooses among equals.
+The first rule is a per-position promise, stated exactly: a same-album or
+same-artist adjacency appears only when, at that position, no remaining entry
+avoided it. It is not a promise that a cleverer whole-run order could never do
+better across both attributes at once. The evidence so far is host and sim
+only; what the ordering costs on a device, against §11.13's 33 ms rule, is
+still owed (§14.7).
 
 Scrobbling is **not** here: that switch belongs in the companion (§7).
 
@@ -3188,6 +3212,7 @@ which items those are.** At this moment:
 | The PWRCON base and gate polarity (0x3C500048, set-bit masks off) | §12.3, the clock module |
 | 750 ms Menu hold, 4 ms input slice, and the `board/6g` hardware wheel reader | §6.6, §12.3, `firmware/den_app.c` |
 | Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
+| Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
