@@ -71,12 +71,15 @@ public struct UpdatesAndRepairView: View {
     @State private var showingPrepareSheet = false
     @State private var formatTarget: ConnectedDevice?
 
+    @State private var showingInstallWizard = false
+
     public init() {}
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header
+                installWizardEntry
                 updatesSection
                 repairSection
                 firstInstallSection
@@ -105,6 +108,9 @@ public struct UpdatesAndRepairView: View {
             if let target = formatTarget {
                 PrepareNewDeviceSheet(device: target)
             }
+        }
+        .sheet(isPresented: $showingInstallWizard) {
+            InstallWizardView()
         }
         .sheet(isPresented: $showingFirmwareDiskSheet) {
             FirmwareDiskPickerSheet { disk in
@@ -158,6 +164,26 @@ public struct UpdatesAndRepairView: View {
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .padding(.bottom, 20)
+        .denPodBlockHairline()
+    }
+
+    /// The one guided path: detect → journal check → format → DFU → flash →
+    /// verify → eject, over the same gates and helper commands as the sections
+    /// below. The step order and gates live in `InstallWizardModel`
+    /// (State/InstallWizard.swift); this button only presents it.
+    private var installWizardEntry: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button("Install DenPod on a device…") {
+                showingInstallWizard = true
+            }
+            .disabled(isWorking || isReadingDevice)
+
+            Text("One guided pass: detect the device, check its journal read-only, prepare it, confirm DFU, flash the verified firmware part, verify, and eject. A dirty journal stops the wizard; it never repairs or formats past a failed check.")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, 20)
         .denPodBlockHairline()
@@ -1200,7 +1226,9 @@ public struct UpdatesAndRepairView: View {
                         steps: [.dfuBootloader, .installFirmware, .restart]),
     ]
 
-    private static let dfuSteps: [String] = [
+    // Internal, not private: InstallWizardView shows this same guide at its
+    // DFU step rather than carrying a second copy of the instructions.
+    static let dfuSteps: [String] = [
         "Connect the device with the cable.",
         "Quit anything that might claim it: Finder, Music, Apple Configurator.",
         "Put the device into DFU. Its screen stays dark; that is correct.",
@@ -1512,8 +1540,15 @@ private struct RawImageCaptureControl: View {
 
 // MARK: - the first-install sheet
 
-private struct PrepareNewDeviceSheet: View {
+// Internal, not private: InstallWizardView embeds this sheet at its prepare
+// step, reusing its claim/image/loss/name gates instead of restating them.
+struct PrepareNewDeviceSheet: View {
     let device: ConnectedDevice
+
+    /// Called once, with the verified raw image, when the format above has
+    /// run. Nil on the Updates page's own presentation; the wizard uses it to
+    /// record the prepare facts its model gates on.
+    var onPrepared: ((VerifiedRawImage) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1711,6 +1746,7 @@ private struct PrepareNewDeviceSheet: View {
         ])
         if outcome.ok {
             formatResult = "Device formatted and partitioned for DenPod (\(outcome.displayText)). Verified raw image SHA-256: \(verified.hash)."
+            onPrepared?(verified)
         } else {
             error = outcome.displayText
         }
@@ -1727,7 +1763,8 @@ private struct FlowDescription: Identifiable, Sendable {
     var id: UpdateFlow { flow }
 }
 
-private struct VerifiedRawImage: Equatable {
+// Internal so the prepare callback above can name this type across files.
+struct VerifiedRawImage: Equatable {
     let path: String
     let hash: String
     let bytes: UInt64
@@ -1756,7 +1793,8 @@ private struct RepairOutcome: Equatable {
 /// `ConnectedDevice.bsdDisk` is the whole disk (`disk7`), deliberately, because
 /// the update and raw-image paths work on the whole device. The repair needs the
 /// volume, so it asks `statfs` for the device path behind the mount.
-private func mountedSlice(for volume: URL) -> String? {
+// Internal: the install wizard's journal check needs the same mounted slice.
+func mountedSlice(for volume: URL) -> String? {
     var info = statfs()
     guard statfs(volume.path, &info) == 0 else { return nil }
 
@@ -1772,11 +1810,12 @@ private func mountedSlice(for volume: URL) -> String? {
     return slice.hasPrefix("disk") ? slice : nil
 }
 
-private func boardText(_ board: UInt32) -> String {
+// Internal: shared spellings for the install wizard, not re-derived there.
+func boardText(_ board: UInt32) -> String {
     String(format: "0x%08X", board)
 }
 
-private func bytesText(_ bytes: UInt64) -> String {
+func bytesText(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes),
                               countStyle: .file)
 }
@@ -1789,7 +1828,9 @@ private func bytesText(_ bytes: UInt64) -> String {
 /// temporary the companion packed; for a `.part`/`.img` the person chose it is
 /// that file. `source` names what the person actually picked, so the sentence
 /// after the write is about their file and not a random temporary.
-private struct FirmwarePackage: Sendable {
+// Internal: the install wizard's flash step packs and writes through the same
+// FirmwarePacker below, so there is one packing implementation (§3.1.2).
+struct FirmwarePackage: Sendable {
     let url: URL
     let source: URL
     let bytes: UInt64
@@ -1833,7 +1874,7 @@ private enum FirmwarePackerError: Error, LocalizedError, Sendable {
 /// the writer seeks to `0x4000` itself, and `--dev` is the development signing
 /// key §10.4 documents as public on purpose. A release flow differs only in the
 /// key, which is the owner's decision and not this window's.
-private enum FirmwarePacker {
+enum FirmwarePacker {
 
     /// §9.6's `DEN_RECORDS_SECTOR`, and the seek the helper writes at.
     static let seekSectors: UInt64 = 0x4000
@@ -1998,7 +2039,7 @@ private enum FirmwarePacker {
 /// list, and `diskutil info -plist` must answer that the disk is not internal
 /// (or is removable/ejectable). A disk whose facts cannot be read is left out:
 /// the safe answer to "may I write this?" when nothing is known is no.
-private enum FirmwareDisks {
+enum FirmwareDisks {
 
     struct Candidate: Identifiable, Equatable, Sendable {
         let bsdDisk: String
