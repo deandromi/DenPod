@@ -1774,6 +1774,15 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     }
 
     app_persist_settings(app);
+    /* The companion sleep timer has no router row (the router's §4.1 sleep
+     * choice is Off/15/30/End of album), so it is kept only as this prefs
+     * record, which the playback bridge reads when a playback starts. */
+    if ((app->prefs != NULL)
+        && (den_prefs_save_sleep_timer(app->prefs, bin.sleep_timer_minutes)
+            != DEN_OK))
+    {
+        app->prefs_faults++;
+    }
     if (bin.updated_unix_s != 0u)
     {
         app->settings_ts_saved = bin.updated_unix_s;

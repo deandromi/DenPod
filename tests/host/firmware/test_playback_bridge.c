@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "den_fake_time.h"
 #include "den_library_bridge.h"
 #include "den_playback_bridge.h"
 #include "den_prefs.h"
@@ -901,6 +902,156 @@ static int case_window_straddle_and_unplayable_flag(void)
     return 0;
 }
 
+/* The companion sleep timer: a 15-minute setting arms on the fresh start,
+ * survives a manual track change without restarting, fades the effective
+ * volume through the last 30 seconds, and stops the stream (resume saved)
+ * at the deadline. The fake clock starts 295 s before a den_time_t wrap, so
+ * the deadline itself wraps and only the unsigned-subtraction countdown
+ * can be right. Repeat All keeps the 0.07 s WAV looping under the timer. */
+static int case_sleep_timer_fades_expires_and_does_not_restart(void)
+{
+    struct index_fixture fx;
+    den_model_track run[2];
+    const den_time_t start_us = 4000000000u;
+    den_time_t deadline;
+    uint32_t remaining;
+    uint8_t previous_effective;
+    uint64_t expiry_hash;
+    uint32_t saved_elapsed = 0xFFFFFFFFu;
+    uint32_t writes_before;
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    /* Records 3 and 10 both carry the WAV format byte (i % 7 == 3). */
+    run[0] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 3u);
+    run[1] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 10u);
+    CHECK(run[0] != DEN_MODEL_TRACK_NONE);
+    CHECK(run[1] != DEN_MODEL_TRACK_NONE);
+    map_source(run[0], &source);
+    map_source(run[1], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    if (open_store() != 0)
+    {
+        index_fixture_free(&fx);
+        return 1;
+    }
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 15u), DEN_OK);
+
+    den_fake_time_reset();
+    den_fake_time_set(start_us);
+    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
+    app.ui_router.now_playing.volume_255 = 255u;
+
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    CHECK_EQ(bridge.sleep_timer_armed, 1u);
+    CHECK_EQ(bridge.sleep_timer_minutes, 15u);
+    CHECK_EQ(bridge.sleep_deadline_us,
+             (den_time_t)(start_us + 900000000u));
+    CHECK_EQ(bridge.sleep_remaining_us, 900000000u);
+
+    /* Five minutes pass, then a manual track change: classic sleep-timer
+     * semantics are that the countdown belongs to the session, not to the
+     * track, so neither the deadline nor the remainder moves. */
+    den_fake_time_advance(300000000u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_remaining_us, 600000000u);
+    deadline = bridge.sleep_deadline_us;
+    remaining = bridge.sleep_remaining_us;
+    den_playback_bridge_next(&bridge);
+    CHECK_EQ(bridge.current, run[1]);
+    CHECK_EQ(bridge.sleep_timer_armed, 1u);
+    CHECK_EQ(bridge.sleep_deadline_us, deadline);
+    CHECK_EQ(bridge.sleep_remaining_us, remaining);
+
+    /* A spoken track, so the expiry stop must save its resume (§6.8). */
+    bridge.current_spoken = 1u;
+    CHECK(bridge.current_hash != 0u);
+
+    /* Into the fade window: exactly 30 s left is still full volume. */
+    den_fake_time_advance(570000000u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_remaining_us, DEN_PLAYBACK_SLEEP_FADE_US);
+    CHECK_EQ(bridge.sleep_effective_vol_255, 255u);
+
+    /* Each further second lowers the effective volume, never raises it,
+     * and the person's own knob does not move. */
+    previous_effective = bridge.sleep_effective_vol_255;
+    for (i = 0u; i < 5u; ++i)
+    {
+        den_fake_time_advance(1000000u);
+        den_playback_bridge_service(&bridge);
+        CHECK(bridge.sleep_effective_vol_255 < previous_effective);
+        previous_effective = bridge.sleep_effective_vol_255;
+        CHECK_EQ(bridge.sleep_timer_armed, 1u);
+    }
+    CHECK_EQ(bridge.sleep_remaining_us, 25000000u);
+    CHECK_EQ(app.ui_router.now_playing.volume_255, 255u);
+
+    /* Expiry: the stream stops with its resume saved, the UI play bit is
+     * cleared, and the store gained exactly the resume record. */
+    expiry_hash = bridge.current_hash;
+    CHECK(expiry_hash != 0u);
+    writes_before = prefs.writes;
+    den_fake_time_advance(25000000u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_timer_armed, 0u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+    CHECK_EQ(prefs.writes, writes_before + 1u);
+    CHECK_EQ(den_prefs_load_resume(&prefs, expiry_hash, &saved_elapsed),
+             DEN_OK);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Timer off is no behaviour at all: nothing arms, the effective volume is
+ * the person's volume an hour later, and playback is still running. */
+static int case_sleep_timer_off_never_fades_or_stops(void)
+{
+    struct index_fixture fx;
+    den_model_track run[1];
+
+    if (open_run_index(&fx, 10u) != 0)
+        return 1;
+    run[0] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 3u);
+    CHECK(run[0] != DEN_MODEL_TRACK_NONE);
+    map_source(run[0], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    if (open_store() != 0)
+    {
+        index_fixture_free(&fx);
+        return 1;
+    }
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 0u), DEN_OK);
+
+    den_fake_time_reset();
+    den_fake_time_set(0u);
+    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
+    app.ui_router.now_playing.volume_255 = 200u;
+
+    CHECK_EQ(start_run(run, 1u, 0u), 0);
+    CHECK_EQ(bridge.sleep_timer_armed, 0u);
+    CHECK_EQ(bridge.sleep_effective_vol_255, 200u);
+
+    den_fake_time_advance(3600000000u); /* sixty minutes, in one jump */
+    den_playback_bridge_service(&bridge);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_timer_armed, 0u);
+    CHECK_EQ(bridge.sleep_effective_vol_255, 200u);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -932,7 +1083,11 @@ int main(void)
         { "a mid-decode refusal skips the stream, not the queue",
           case_mid_decode_refusals_skip_the_queue },
         { "straddling feed window refills cleanly and unplayable tracks skip",
-          case_window_straddle_and_unplayable_flag }
+          case_window_straddle_and_unplayable_flag },
+        { "sleep timer fades, expires and survives a track change",
+          case_sleep_timer_fades_expires_and_does_not_restart },
+        { "sleep timer off never fades or stops",
+          case_sleep_timer_off_never_fades_or_stops }
     };
 
     if (tsm_init() != 0)

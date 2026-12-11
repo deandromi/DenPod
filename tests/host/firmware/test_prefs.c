@@ -589,6 +589,96 @@ static int case_brightness_and_settings_bin_byte23(void)
     return 0;
 }
 
+/* The companion sleep timer: minutes under key 14 in the log, and byte 32
+ * of settings.bin. Byte 32 was reserved zero before the setting existed,
+ * so 0 is both the legacy value and Off; any byte outside the offered set
+ * is refused, mirroring brightness byte 23. */
+static int case_sleep_timer_round_trips_and_settings_bin_byte32(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t minutes = 0xFFu;
+    uint8_t bin[DEN_PREFS_SETTINGS_BIN_BYTES];
+    den_prefs_settings_bin out;
+    uint32_t crc;
+    uint32_t i;
+    static const struct
+    {
+        uint8_t byte;
+        uint8_t accepted;
+    } table[] = {
+        { 0u, 1u }, { 15u, 1u }, { 30u, 1u }, { 45u, 1u }, { 60u, 1u },
+        { 1u, 0u }, { 14u, 0u }, { 16u, 0u }, { 44u, 0u }, { 61u, 0u },
+        { 255u, 0u }
+    };
+
+    if (formatted_store() != 0)
+        return 1;
+
+    /* Nothing stored yet: the caller keeps the timer off. */
+    CHECK_EQ(den_prefs_load_sleep_timer(&prefs, &minutes), DEN_ERR_STATE);
+    CHECK_EQ(minutes, 0xFFu);
+
+    /* A value outside the offered set is refused and writes nothing. */
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 20u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(prefs.writes, 0u);
+
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 45u), DEN_OK);
+    CHECK_EQ(prefs.writes, 1u);
+    CHECK_EQ(den_prefs_load_sleep_timer(&prefs, &minutes), DEN_OK);
+    CHECK_EQ(minutes, 45u);
+
+    /* A reboot keeps it, and off is a value like any other. */
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_timer(&prefs_again, &minutes), DEN_OK);
+    CHECK_EQ(minutes, 45u);
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs_again, 0u), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_timer(&prefs_again, &minutes), DEN_OK);
+    CHECK_EQ(minutes, 0u);
+
+    CHECK_EQ(den_prefs_load_sleep_timer(NULL, &minutes), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_sleep_timer(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_sleep_timer(NULL, 15u), DEN_ERR_ARGUMENT);
+
+    for (i = 0u; i < (uint32_t)(sizeof table / sizeof table[0]); ++i)
+    {
+        uint32_t bit;
+        size_t b;
+
+        memset(bin, 0, sizeof bin);
+        bin[0] = (uint8_t)(DEN_PREFS_SETTINGS_BIN_MAGIC & 0xFFu);
+        bin[1] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 8) & 0xFFu);
+        bin[2] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 16) & 0xFFu);
+        bin[3] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 24) & 0xFFu);
+        bin[4] = (uint8_t)DEN_PREFS_SETTINGS_BIN_VERSION;
+        bin[32] = table[i].byte;
+        crc = 0xFFFFFFFFu;
+        for (b = 0u; b < 60u; ++b)
+        {
+            crc ^= (uint32_t)bin[b];
+            for (bit = 0u; bit < 8u; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1u) ? 0x82F63B78u : 0u);
+        }
+        crc = ~crc;
+        bin[60] = (uint8_t)(crc & 0xFFu);
+        bin[61] = (uint8_t)((crc >> 8) & 0xFFu);
+        bin[62] = (uint8_t)((crc >> 16) & 0xFFu);
+        bin[63] = (uint8_t)((crc >> 24) & 0xFFu);
+
+        if (table[i].accepted != 0u)
+        {
+            CHECK_EQ(den_prefs_decode_settings_bin(bin, sizeof bin, &out),
+                     DEN_OK);
+            CHECK_EQ(out.sleep_timer_minutes, table[i].byte);
+        }
+        else
+        {
+            CHECK_EQ(den_prefs_decode_settings_bin(bin, sizeof bin, &out),
+                     DEN_ERR_ARGUMENT);
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -600,6 +690,8 @@ int main(void)
         { "the five new settings round-trip", case_settings_round_trip },
         { "brightness and settings.bin byte 23 round-trip and refuse >4",
           case_brightness_and_settings_bin_byte23 },
+        { "sleep timer round-trips and settings.bin byte 32 refuses the rest",
+          case_sleep_timer_round_trips_and_settings_bin_byte32 },
         { "a resume position is per track, not per key word",
           case_resume_round_trips_and_does_not_collide },
         { "a scrobble round-trips", case_scrobble_round_trips },

@@ -252,6 +252,7 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertFalse(store.scrobblingEnabled)
         XCTAssertEqual(store.backlightTimeoutSeconds, 15)
         XCTAssertEqual(store.backlightBrightness, .medium)
+        XCTAssertEqual(store.sleepTimerMinutes, 0)
         XCTAssertFalse(store.volumeLimitEnabled)
         XCTAssertEqual(store.equalizerPreset, "Off")
         XCTAssertFalse(store.convertAllToAAC320)
@@ -328,6 +329,7 @@ final class CompanionAppTests: XCTestCase {
 
         store.accent = .blue
         store.backlightBrightness = .high
+        store.sleepTimerMinutes = 45
         store.setEQBand(2, decibels: 6)
         store.addPlaylist(name: "Favorites", trackPaths: ["Music/Track.flac"])
         await store.startSync()
@@ -341,6 +343,7 @@ final class CompanionAppTests: XCTestCase {
         let readBack = try DeviceSettingsStore.read(from: dir)
         XCTAssertEqual(readBack?.accentIndex, 1) // blue
         XCTAssertEqual(readBack?.brightness, .high)
+        XCTAssertEqual(readBack?.sleepTimerMinutes, 45)
         XCTAssertEqual(readBack?.eqCustomActive, true)
         XCTAssertEqual(readBack?.eqCustomDB, [0, 0, 6, 0, 0])
         let lists = try PlaylistDirectory.readAll(from: dir)

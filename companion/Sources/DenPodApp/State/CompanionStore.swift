@@ -122,6 +122,7 @@ public final class CompanionStore {
     public var scrobblingEnabled: Bool = false
     public var backlightTimeoutSeconds: Int = 15
     public var backlightBrightness: DeviceSettings.BacklightBrightness = .medium
+    public var sleepTimerMinutes: Int = 0
     public var volumeLimitEnabled: Bool = false
     public var equalizerPreset: String = "Off"
     public var repeatMode: DeviceSettings.RepeatMode = .off
@@ -332,7 +333,8 @@ public final class CompanionStore {
             replayGain: replayGainMode,
             eqCustomActive: eqCustomActive,
             eqCustomDB: eqCustomBands,
-            updatedUnixSeconds: settingsUpdatedUnixSeconds
+            updatedUnixSeconds: settingsUpdatedUnixSeconds,
+            sleepTimerMinutes: sleepTimerMinutes
         )
     }
 
@@ -357,6 +359,7 @@ public final class CompanionStore {
         replayGainMode = settings.replayGain
         eqCustomActive = settings.eqCustomActive
         eqCustomBands = DeviceSettings.clampedEQBands(settings.eqCustomDB)
+        sleepTimerMinutes = settings.sleepTimerMinutes
         settingsUpdatedUnixSeconds = settings.updatedUnixSeconds
         settingsAndPlaylistsDirty = false
     }

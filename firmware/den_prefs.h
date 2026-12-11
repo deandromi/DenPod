@@ -70,6 +70,7 @@
 #define DEN_PREFS_KEY_EQ_CUSTOM 11u
 #define DEN_PREFS_KEY_SETTINGS_TS 12u
 #define DEN_PREFS_KEY_BRIGHTNESS 13u
+#define DEN_PREFS_KEY_SLEEP_TIMER 14u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
@@ -146,6 +147,11 @@ typedef struct den_prefs_settings_bin
     int8_t eq_custom_db[5];
     uint8_t brightness_index;
     uint64_t updated_unix_s;
+    /* settings.bin byte 32: the companion sleep timer in minutes, one of
+     * 0 (off), 15, 30, 45 or 60. Byte 32 was reserved zero before the
+     * setting existed, so an old binary decodes to off and the binary
+     * version stays 1. */
+    uint8_t sleep_timer_minutes;
 } den_prefs_settings_bin;
 
 /* One live record per slot: a setting, a resume record per spoken track, and
@@ -214,6 +220,14 @@ den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index);
 /* Settings row 10 "Brightness", as option index 0..3 (25%, 50%, 75%, 100%). */
 den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index);
 den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index);
+
+/* The companion sleep timer, in minutes: 0 (off), 15, 30, 45 or 60 — the
+ * settings.bin byte-32 set. Loading a stored byte outside the set answers
+ * DEN_ERR_ARGUMENT and leaves `*minutes` alone, and saving one is refused
+ * the same way, mirroring the brightness byte's rule in
+ * den_prefs_decode_settings_bin. */
+den_err den_prefs_load_sleep_timer(den_prefs *prefs, uint8_t *minutes);
+den_err den_prefs_save_sleep_timer(den_prefs *prefs, uint8_t minutes);
 
 /* §4.7 row 4's "Smart shuffling", one byte: 1 is on. DEN_ERR_STATE when nothing
  * has been stored or the store is not open. */

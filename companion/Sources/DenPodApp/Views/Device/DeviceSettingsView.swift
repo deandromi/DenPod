@@ -101,6 +101,20 @@ public struct DeviceSettingsView: View {
 
                     Divider().background(DenPodTheme.hairline)
 
+                    settingRow("Sleep timer",
+                               detail: "Fades out and stops playback when the timer runs out.") {
+                        Picker("Sleep timer", selection: sleepTimerBinding(for: store)) {
+                            ForEach(Self.sleepTimerOptions, id: \.self) { minutes in
+                                Text(minutes == 0 ? "Off" : "\(minutes) min").tag(minutes)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 150)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
                     settingRow("Equalizer preset",
                                detail: "Select a built-in tone curve or enable Custom 5-band tuning below.") {
                         Picker("Equalizer preset", selection: eqPresetBinding(for: store)) {
@@ -536,6 +550,16 @@ public struct DeviceSettingsView: View {
         )
     }
 
+    private func sleepTimerBinding(for store: CompanionStore) -> Binding<Int> {
+        Binding(
+            get: { store.sleepTimerMinutes },
+            set: {
+                store.sleepTimerMinutes = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
     private func brightnessBinding(for store: CompanionStore)
         -> Binding<DeviceSettings.BacklightBrightness> {
         Binding(
@@ -603,6 +627,8 @@ public struct DeviceSettingsView: View {
     ]
 
     private static let backlightOptions: [Int] = [5, 15, 30, 60, 0]
+
+    private static let sleepTimerOptions: [Int] = [0, 15, 30, 45, 60]
 
     private static let eqBandLabels: [String] = [
         "60 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz"

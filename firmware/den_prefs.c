@@ -404,6 +404,55 @@ den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index)
     return prefs_save_byte(prefs, DEN_PREFS_KEY_BACKLIGHT, index);
 }
 
+/* The one place the sleep timer's offered set lives. Both the log record
+ * and settings.bin byte 32 are judged against it, so the two spellings of
+ * the setting cannot drift into two sets (§3.1.2). */
+static uint8_t prefs_sleep_timer_valid(uint8_t minutes)
+{
+    switch (minutes)
+    {
+    case 0u:
+    case 15u:
+    case 30u:
+    case 45u:
+    case 60u:
+        return 1u;
+    default:
+        return 0u;
+    }
+}
+
+den_err den_prefs_load_sleep_timer(den_prefs *prefs, uint8_t *minutes)
+{
+    uint8_t value = 0u;
+    den_err err;
+
+    if (minutes == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    err = prefs_load_byte(prefs, DEN_PREFS_KEY_SLEEP_TIMER, &value);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    if (prefs_sleep_timer_valid(value) == 0u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    *minutes = value;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_sleep_timer(den_prefs *prefs, uint8_t minutes)
+{
+    if (prefs_sleep_timer_valid(minutes) == 0u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_SLEEP_TIMER, minutes);
+}
+
 den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index)
 {
     return prefs_load_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
@@ -973,5 +1022,14 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
         return DEN_ERR_ARGUMENT;
     }
     out->updated_unix_s = prefs_le64(&bytes[24]);
+    /* Byte 32 is the companion sleep timer in minutes. It was reserved zero
+     * before the setting existed, so 0 (off) is the legacy value as well as
+     * a choice, and the version stays 1. Any other byte outside the offered
+     * set is refused, exactly as an unknown brightness byte above. */
+    if (prefs_sleep_timer_valid(bytes[32]) == 0u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    out->sleep_timer_minutes = bytes[32];
     return DEN_OK;
 }

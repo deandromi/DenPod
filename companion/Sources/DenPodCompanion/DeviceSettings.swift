@@ -206,6 +206,14 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public var eqCustomActive: Bool
     public var eqCustomDB: [Int8]
     public var updatedUnixSeconds: UInt64
+    /// Companion sleep timer in minutes: one of 0 (off), 15, 30, 45 or 60.
+    /// Stored in `settings.bin` byte 32, which was reserved zero before the
+    /// setting existed, so byte 0 in an old binary decodes to off here and
+    /// the firmware's version stays 1. Assignment through the memberwise
+    /// init is clamped/snapped to the allowed set (see
+    /// `clampedSleepTimerMinutes`); the binary decoder instead refuses a
+    /// byte outside the set, mirroring the brightness byte at offset 23.
+    public var sleepTimerMinutes: Int
 
     public init(
         accentIndex: UInt8 = 0,
@@ -221,7 +229,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         replayGain: ReplayGainMode = .off,
         eqCustomActive: Bool = false,
         eqCustomDB: [Int8] = [0, 0, 0, 0, 0],
-        updatedUnixSeconds: UInt64 = 0
+        updatedUnixSeconds: UInt64 = 0,
+        sleepTimerMinutes: Int = 0
     ) {
         self.accentIndex = min(accentIndex, 4)
         self.backlight = backlight
@@ -237,6 +246,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         self.eqCustomActive = eqCustomActive
         self.eqCustomDB = Self.clampedEQBands(eqCustomDB)
         self.updatedUnixSeconds = updatedUnixSeconds
+        self.sleepTimerMinutes = Self.clampedSleepTimerMinutes(sleepTimerMinutes)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -254,12 +264,15 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         case eqCustomActive
         case eqCustomDB
         case updatedUnixSeconds
+        case sleepTimerMinutes
     }
 
     /// `settings.json` is read from volumes written by older companions, so a
     /// missing `brightness` key keeps the firmware's middle step instead of
-    /// failing the whole decode. `encode(to:)` stays synthesised and always
-    /// writes the key.
+    /// failing the whole decode, and a missing `sleepTimerMinutes` key keeps
+    /// the timer off. `encode(to:)` stays synthesised and always writes both
+    /// keys. Decoding goes through the memberwise init, so clamping and
+    /// snapping apply on this path too.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -277,8 +290,30 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             replayGain: try container.decode(ReplayGainMode.self, forKey: .replayGain),
             eqCustomActive: try container.decode(Bool.self, forKey: .eqCustomActive),
             eqCustomDB: try container.decode([Int8].self, forKey: .eqCustomDB),
-            updatedUnixSeconds: try container.decode(UInt64.self, forKey: .updatedUnixSeconds)
+            updatedUnixSeconds: try container.decode(UInt64.self, forKey: .updatedUnixSeconds),
+            sleepTimerMinutes: try container.decodeIfPresent(Int.self,
+                                                             forKey: .sleepTimerMinutes) ?? 0
         )
+    }
+
+    /// The sleep-timer values the picker offers, in minutes: 0 is off.
+    public static let sleepTimerMinutesOptions = [0, 15, 30, 45, 60]
+
+    /// Clamp to 0…60 and snap to the nearest offered value (a tie goes to
+    /// the smaller one). This is the programmatic and JSON path; the binary
+    /// path refuses a byte outside the set instead of snapping it.
+    public static func clampedSleepTimerMinutes(_ minutes: Int) -> Int {
+        let clamped = min(max(minutes, 0), 60)
+        var best = 0
+        var bestDistance = Int.max
+        for option in sleepTimerMinutesOptions {
+            let distance = abs(option - clamped)
+            if distance < bestDistance {
+                best = option
+                bestDistance = distance
+            }
+        }
+        return best
     }
 
     public static func clampedEQBands(_ bands: [Int8]) -> [Int8] {
@@ -313,6 +348,10 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         }
         block[23] = brightness.rawValue
         RecordBytes.put(updatedUnixSeconds, into: &block, at: 24)
+        // Byte 32 was reserved zero before the sleep timer existed; writing
+        // the clamped minutes there keeps version 1 readable by old firmware,
+        // which simply never reads it.
+        block[32] = UInt8(Self.clampedSleepTimerMinutes(sleepTimerMinutes))
 
         let crc = RecordCRC32C.checksum(block[0..<60], seed: 0)
         RecordBytes.put(crc, into: &block, at: 60)
@@ -364,6 +403,12 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         } else {
             throw CodecError.invalidField("brightness")
         }
+        // Byte 32 was reserved zero before the sleep timer existed, so 0 is
+        // both the legacy value and Off; any byte outside the offered set is
+        // refused, exactly as an unknown brightness byte is.
+        guard Self.sleepTimerMinutesOptions.contains(Int(block[32])) else {
+            throw CodecError.invalidField("sleepTimer")
+        }
 
         let flags = RecordBytes.u16(block, at: 6)
         var bands = [Int8](repeating: 0, count: eqBandCount)
@@ -386,7 +431,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             replayGain: replayGain,
             eqCustomActive: (flags & flagEQCustomActive) != 0,
             eqCustomDB: bands,
-            updatedUnixSeconds: RecordBytes.u64(block, at: 24)
+            updatedUnixSeconds: RecordBytes.u64(block, at: 24),
+            sleepTimerMinutes: Int(block[32])
         )
     }
 }

@@ -76,6 +76,10 @@
 #define DEN_PLAYBACK_TIME_BYTES 12u
 #define DEN_PLAYBACK_HISTORY_MAX 32u
 
+/* The companion sleep timer's fade window: the effective codec volume
+ * ramps linearly to zero over the last 30 seconds before the deadline. */
+#define DEN_PLAYBACK_SLEEP_FADE_US 30000000u
+
 typedef int (*den_playback_read_fn)(void *context, uint64_t offset,
                                     void *buffer, size_t length);
 
@@ -148,6 +152,22 @@ typedef struct den_playback_bridge
     uint8_t audio_unmuted;   /* the codec's mute is released and I2S is running */
     uint8_t last_vol_255;    /* the knob last written to the codec */
     uint8_t last_vol_limit;  /* the ceiling last written */
+    uint8_t last_effective_vol_255; /* the faded knob last written */
+
+    /* The companion sleep timer (settings.bin byte 32, kept as a prefs
+     * record): armed when a fresh playback starts with a non-zero setting,
+     * counting down in `sleep_remaining_us`. The remaining count, not the
+     * absolute deadline, is authoritative, because a 45- or 60-minute
+     * deadline is past den_time_t's 2^31 µs unambiguous range (about
+     * 35 minutes); the deadline is kept as the recorded wake time. The
+     * wrap-safe delta between service passes decrements the remainder, so a
+     * pass that arrives late still lands on the deadline. */
+    den_time_t sleep_deadline_us;
+    uint32_t sleep_remaining_us;
+    den_time_t sleep_last_us;
+    uint8_t sleep_timer_armed;
+    uint8_t sleep_timer_minutes;
+    uint8_t sleep_effective_vol_255; /* the faded knob now in force */
     uint8_t eq_preset_seen;  /* §4.4's preset last applied to the curve */
     uint8_t current_spoken;  /* the track is a podcast or an audiobook */
 
