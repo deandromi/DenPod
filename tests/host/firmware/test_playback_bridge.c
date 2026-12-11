@@ -1052,6 +1052,99 @@ static int case_sleep_timer_off_never_fades_or_stops(void)
     return 0;
 }
 
+/* §4.7 smart shuffling through the bridge: turning the toggle on mid-run
+ * orders the tail de-clumped against the playing track, the just-played
+ * history track is not placed next, and turning it off again restores the
+ * run's own order. The fixture's albums are record/10 and its artists
+ * record%26, so records {0,1,10,11,20,21} are albums {0,0,1,1,2,2} under
+ * six distinct artists: a spread exists, and the policy must find one
+ * whatever the bridge's rng draws. */
+static int case_smart_shuffle_de_clumps_the_tail(void)
+{
+    static const uint32_t wanted[6] = { 0u, 1u, 10u, 11u, 20u, 21u };
+    struct index_fixture fx;
+    den_model_track run[6];
+    uint32_t i;
+    uint32_t j;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    for (i = 0u; i < 6u; ++i)
+    {
+        run[i] = den_library_bridge_find_by_hash(
+            &lib, 0x100001000ULL + (uint64_t)wanted[i]);
+        CHECK(run[i] != DEN_MODEL_TRACK_NONE);
+    }
+    map_source(run[0], &source);
+
+    /* The queue is set with run[0] at row 0 but deliberately not started
+     * through start_run: its service call plays the whole 12 KiB WAV into
+     * the ring and advances past it (then past every unmapped refusal),
+     * which would move row 0 before the toggle is read. Paused is the
+     * state the toggle sync actually sees — it runs at the head of
+     * service, before the play edge — so the order over it is exact. */
+    bridge.orig_count = 6u;
+    for (i = 0u; i < 6u; ++i)
+        bridge.orig_slots[i] = run[i];
+    bridge.history_count = 0u;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, run, 6u), 1);
+    CHECK_EQ(den_model_queue_play_from(&bridge.queue, 0u), 1);
+    bridge.current = run[0];
+    bridge.playing_number = 1u;
+    CHECK_EQ(bridge.slots[0], run[0]);
+
+    /* Record 10 (run[2], album 1) is the just-played track. */
+    bridge.history[0] = run[2];
+    bridge.history_count = 1u;
+
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.shuffle_seen, 1u);
+    CHECK_EQ(bridge.slots[0], run[0]);
+
+    /* The same six tracks, permuted. */
+    for (i = 0u; i < 6u; ++i)
+    {
+        int found = 0;
+
+        for (j = 0u; j < 6u; ++j)
+        {
+            if (bridge.slots[j] == run[i])
+                found = 1;
+        }
+        CHECK(found);
+    }
+
+    /* No two neighbours share an album, and the just-played track is not
+     * the one placed behind the playing track. */
+    {
+        uint32_t albums[6];
+
+        for (i = 0u; i < 6u; ++i)
+        {
+            struct den_model_library_track_info info;
+
+            CHECK_EQ(den_library_bridge_track_info(&lib, bridge.slots[i],
+                                                   &info),
+                     0);
+            albums[i] = info.album_id;
+        }
+        for (i = 1u; i < 6u; ++i)
+            CHECK(albums[i] != albums[i - 1u]);
+    }
+    CHECK(bridge.slots[1] != run[2]);
+
+    /* Off again: the tail returns to the run's own order. */
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 0u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.shuffle_seen, 0u);
+    for (i = 0u; i < 6u; ++i)
+        CHECK_EQ(bridge.slots[i], run[i]);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1087,7 +1180,9 @@ int main(void)
         { "sleep timer fades, expires and survives a track change",
           case_sleep_timer_fades_expires_and_does_not_restart },
         { "sleep timer off never fades or stops",
-          case_sleep_timer_off_never_fades_or_stops }
+          case_sleep_timer_off_never_fades_or_stops },
+        { "smart shuffle de-clumps the tail",
+          case_smart_shuffle_de_clumps_the_tail }
     };
 
     if (tsm_init() != 0)

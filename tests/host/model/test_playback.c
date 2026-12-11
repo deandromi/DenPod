@@ -279,6 +279,389 @@ static int test_null_is_survivable(void)
     return 0;
 }
 
+/* --- §4.7 smart shuffling: the ordering policy ---------------------------
+ * The random source is a stub the test steers: first-eligible, last-
+ * eligible, an out-of-contract return, and a small LCG for seed sweeps.
+ * The claims are the policy's own: a permutation out, de-clumping where
+ * the remaining entries allow it, just-played behind fresh, and the
+ * predecessor respected. */
+
+struct shuffle_rng
+{
+    uint32_t state;
+    uint32_t calls;
+};
+
+static uint32_t shuffle_rng_first(void *context, uint32_t limit)
+{
+    struct shuffle_rng *rng = (struct shuffle_rng *)context;
+
+    (void)limit;
+    rng->calls += 1u;
+    return 0u;
+}
+
+static uint32_t shuffle_rng_last(void *context, uint32_t limit)
+{
+    struct shuffle_rng *rng = (struct shuffle_rng *)context;
+
+    rng->calls += 1u;
+    return (limit > 0u) ? (limit - 1u) : 0u;
+}
+
+static uint32_t shuffle_rng_over(void *context, uint32_t limit)
+{
+    struct shuffle_rng *rng = (struct shuffle_rng *)context;
+
+    rng->calls += 1u;
+    return limit + 100u; /* out of contract: the policy must clamp, not obey */
+}
+
+static uint32_t shuffle_rng_lcg(void *context, uint32_t limit)
+{
+    struct shuffle_rng *rng = (struct shuffle_rng *)context;
+    uint32_t x = rng->state;
+
+    if (x == 0u)
+        x = 0x13579BDFu;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng->state = x;
+    rng->calls += 1u;
+    if (limit <= 1u)
+        return 0u;
+    return (uint32_t)(((uint64_t)(x & 0xFFFFu) * (uint64_t)limit) >> 16);
+}
+
+#define SHUFFLE_TRACK(i) ((den_model_track)(100u + (i)))
+
+static void shuffle_fill(den_model_playback_shuffle_entry *entries,
+                         const uint32_t *albums, const uint32_t *artists,
+                         const uint8_t *just_played, uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0u; i < count; ++i)
+    {
+        entries[i].track = SHUFFLE_TRACK(i);
+        entries[i].album_id = (albums != NULL) ? albums[i] : 0u;
+        entries[i].artist_id = (artists != NULL) ? artists[i] : 0u;
+        entries[i].just_played = (just_played != NULL) ? just_played[i] : 0u;
+    }
+}
+
+static int shuffle_is_permutation(
+    const den_model_playback_shuffle_entry *before,
+    const den_model_playback_shuffle_entry *after, uint32_t count)
+{
+    uint32_t used[32];
+    uint32_t i;
+    uint32_t j;
+
+    if (count > (uint32_t)(sizeof(used) / sizeof(used[0])))
+        return 0;
+    for (i = 0u; i < count; ++i)
+        used[i] = 0u;
+    for (i = 0u; i < count; ++i)
+    {
+        int found = 0;
+
+        for (j = 0u; j < count; ++j)
+        {
+            if ((used[j] == 0u) && (after[j].track == before[i].track))
+            {
+                used[j] = 1u;
+                found = 1;
+                break;
+            }
+        }
+        if (found == 0)
+            return 0;
+    }
+    return 1;
+}
+
+static uint32_t shuffle_clumps(const den_model_playback_shuffle_entry *entries,
+                               uint32_t count)
+{
+    uint32_t n = 0u;
+    uint32_t i;
+
+    for (i = 1u; i < count; ++i)
+    {
+        const den_model_playback_shuffle_entry *prev = &entries[i - 1u];
+        const den_model_playback_shuffle_entry *cur = &entries[i];
+
+        if (((prev->album_id != 0u) && (prev->album_id == cur->album_id))
+            || ((prev->artist_id != 0u)
+                && (prev->artist_id == cur->artist_id)))
+        {
+            ++n;
+        }
+    }
+    return n;
+}
+
+static int shuffle_same_order(const den_model_playback_shuffle_entry *a,
+                              const den_model_playback_shuffle_entry *b,
+                              uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0u; i < count; ++i)
+    {
+        if (a[i].track != b[i].track)
+            return 0;
+    }
+    return 1;
+}
+
+static int test_smart_shuffle_permutates_and_moves(void)
+{
+    static const uint32_t albums[6] = { 1u, 2u, 3u, 4u, 5u, 6u };
+    static const uint32_t artists[6] = { 11u, 12u, 13u, 14u, 15u, 16u };
+    den_model_playback_shuffle_entry entries[6];
+    den_model_playback_shuffle_entry before[6];
+    den_model_playback_shuffle_entry alt[6];
+    struct shuffle_rng rng = { 1u, 0u };
+
+    shuffle_fill(before, albums, artists, NULL, 6u);
+
+    shuffle_fill(entries, albums, artists, NULL, 6u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 6u, 0u, 0u, 0,
+                                              shuffle_rng_last, &rng),
+             1);
+    CHECK(shuffle_is_permutation(before, entries, 6u));
+    CHECK(!shuffle_same_order(before, entries, 6u));
+
+    shuffle_fill(alt, albums, artists, NULL, 6u);
+    rng.state = 1u;
+    CHECK_EQ(den_model_playback_smart_shuffle(alt, 6u, 0u, 0u, 0,
+                                              shuffle_rng_first, &rng),
+             1);
+    CHECK(shuffle_is_permutation(before, alt, 6u));
+    CHECK(!shuffle_same_order(entries, alt, 6u));
+    return 0;
+}
+
+static int test_smart_shuffle_spreads_albums_for_every_seed(void)
+{
+    static const uint32_t albums[6] = { 1u, 1u, 2u, 2u, 3u, 3u };
+    static const uint32_t artists[6] = { 11u, 12u, 13u, 14u, 15u, 16u };
+    den_model_playback_shuffle_entry before[6];
+    uint32_t seed;
+
+    shuffle_fill(before, albums, artists, NULL, 6u);
+    for (seed = 1u; seed <= 40u; ++seed)
+    {
+        den_model_playback_shuffle_entry entries[6];
+        struct shuffle_rng rng = { seed * 2654435761u + 1u, 0u };
+
+        shuffle_fill(entries, albums, artists, NULL, 6u);
+        CHECK_EQ(den_model_playback_smart_shuffle(entries, 6u, 0u, 0u, 0,
+                                                  shuffle_rng_lcg, &rng),
+                 1);
+        CHECK(shuffle_is_permutation(before, entries, 6u));
+        CHECK_EQ(shuffle_clumps(entries, 6u), 0u);
+    }
+    return 0;
+}
+
+static int test_smart_shuffle_spreads_artists(void)
+{
+    static const uint32_t albums[6] = { 1u, 2u, 3u, 4u, 5u, 6u };
+    static const uint32_t artists[6] = { 7u, 7u, 8u, 8u, 9u, 9u };
+    den_model_playback_shuffle_entry before[6];
+    uint32_t seed;
+
+    shuffle_fill(before, albums, artists, NULL, 6u);
+    for (seed = 1u; seed <= 40u; ++seed)
+    {
+        den_model_playback_shuffle_entry entries[6];
+        struct shuffle_rng rng = { seed * 40503u + 7u, 0u };
+
+        shuffle_fill(entries, albums, artists, NULL, 6u);
+        CHECK_EQ(den_model_playback_smart_shuffle(entries, 6u, 0u, 0u, 0,
+                                                  shuffle_rng_lcg, &rng),
+                 1);
+        CHECK(shuffle_is_permutation(before, entries, 6u));
+        CHECK_EQ(shuffle_clumps(entries, 6u), 0u);
+    }
+    return 0;
+}
+
+static int test_smart_shuffle_puts_just_played_last(void)
+{
+    static const uint32_t albums[3] = { 1u, 2u, 3u };
+    static const uint32_t artists[3] = { 11u, 12u, 13u };
+    static const uint8_t played[3] = { 1u, 0u, 0u };
+    den_model_playback_shuffle_entry entries[3];
+    struct shuffle_rng rng = { 1u, 0u };
+
+    shuffle_fill(entries, albums, artists, played, 3u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 3u, 0u, 0u, 0,
+                                              shuffle_rng_first, &rng),
+             1);
+    CHECK_EQ(entries[2].track, SHUFFLE_TRACK(0));
+
+    shuffle_fill(entries, albums, artists, played, 3u);
+    rng.calls = 0u;
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 3u, 0u, 0u, 0,
+                                              shuffle_rng_last, &rng),
+             1);
+    CHECK_EQ(entries[2].track, SHUFFLE_TRACK(0));
+    return 0;
+}
+
+static int test_smart_shuffle_respects_the_predecessor(void)
+{
+    /* Predecessor: album 1, artist 9. Track 0 shares the album, track 1
+     * shares the artist; tracks 2 and 3 share neither, so the first placed
+     * entry is one of theirs, whichever stub picks. */
+    static const uint32_t albums[4] = { 1u, 5u, 2u, 3u };
+    static const uint32_t artists[4] = { 11u, 9u, 12u, 13u };
+    den_model_playback_shuffle_entry entries[4];
+    struct shuffle_rng rng = { 1u, 0u };
+
+    shuffle_fill(entries, albums, artists, NULL, 4u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 4u, 1u, 9u, 1,
+                                              shuffle_rng_first, &rng),
+             1);
+    CHECK((entries[0].track == SHUFFLE_TRACK(2))
+          || (entries[0].track == SHUFFLE_TRACK(3)));
+
+    shuffle_fill(entries, albums, artists, NULL, 4u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 4u, 1u, 9u, 1,
+                                              shuffle_rng_last, &rng),
+             1);
+    CHECK((entries[0].track == SHUFFLE_TRACK(2))
+          || (entries[0].track == SHUFFLE_TRACK(3)));
+    return 0;
+}
+
+static int test_smart_shuffle_unknown_ids_match_nothing(void)
+{
+    /* An entry whose album is unknown does not clump with a predecessor
+     * whose album is known, and unknown entries clump with nothing: the
+     * unknown entry is the only non-clumping first pick here. */
+    static const uint32_t albums[3] = { 0u, 1u, 1u };
+    static const uint32_t artists[3] = { 0u, 11u, 12u };
+    den_model_playback_shuffle_entry entries[3];
+    den_model_playback_shuffle_entry before[3];
+    struct shuffle_rng rng = { 1u, 0u };
+
+    shuffle_fill(before, albums, artists, NULL, 3u);
+
+    shuffle_fill(entries, albums, artists, NULL, 3u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 3u, 1u, 0u, 1,
+                                              shuffle_rng_last, &rng),
+             1);
+    CHECK_EQ(entries[0].track, SHUFFLE_TRACK(0));
+    CHECK(shuffle_is_permutation(before, entries, 3u));
+
+    shuffle_fill(entries, NULL, NULL, NULL, 3u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 3u, 0u, 0u, 0,
+                                              shuffle_rng_last, &rng),
+             1);
+    CHECK(shuffle_is_permutation(before, entries, 3u));
+    CHECK_EQ(shuffle_clumps(entries, 3u), 0u);
+    return 0;
+}
+
+static int test_smart_shuffle_when_everything_clumps_still_permutates(void)
+{
+    static const uint32_t albums[5] = { 1u, 1u, 1u, 1u, 1u };
+    static const uint32_t artists[5] = { 7u, 7u, 7u, 7u, 7u };
+    den_model_playback_shuffle_entry entries[5];
+    den_model_playback_shuffle_entry before[5];
+    struct shuffle_rng rng = { 99u, 0u };
+
+    shuffle_fill(before, albums, artists, NULL, 5u);
+    shuffle_fill(entries, albums, artists, NULL, 5u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 5u, 0u, 0u, 0,
+                                              shuffle_rng_lcg, &rng),
+             1);
+    CHECK(shuffle_is_permutation(before, entries, 5u));
+    /* Four adjacencies, all of them unavoidable: one album, one artist. */
+    CHECK_EQ(shuffle_clumps(entries, 5u), 4u);
+    return 0;
+}
+
+static int test_smart_shuffle_refusals_and_trivial_counts(void)
+{
+    static const uint32_t albums[3] = { 1u, 2u, 3u };
+    static const uint32_t artists[3] = { 11u, 12u, 13u };
+    den_model_playback_shuffle_entry entries[3];
+    den_model_playback_shuffle_entry before[3];
+    struct shuffle_rng rng = { 1u, 0u };
+
+    shuffle_fill(before, albums, artists, NULL, 3u);
+
+    CHECK_EQ(den_model_playback_smart_shuffle(NULL, 3u, 0u, 0u, 0,
+                                              shuffle_rng_first, &rng),
+             0);
+
+    shuffle_fill(entries, albums, artists, NULL, 3u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 3u, 0u, 0u, 0, NULL,
+                                              NULL),
+             0);
+    CHECK(shuffle_same_order(before, entries, 3u)); /* untouched */
+
+    /* A run of one needs no randomness and asks for none. */
+    rng.calls = 0u;
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 1u, 0u, 0u, 0, NULL,
+                                              NULL),
+             1);
+    CHECK_EQ(rng.calls, 0u);
+    CHECK_EQ(entries[0].track, SHUFFLE_TRACK(0));
+
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 0u, 0u, 0u, 0, NULL,
+                                              NULL),
+             1);
+
+    /* An out-of-contract random return is clamped, not believed: still a
+     * permutation, still placed. */
+    shuffle_fill(entries, albums, artists, NULL, 3u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 3u, 0u, 0u, 0,
+                                              shuffle_rng_over, &rng),
+             1);
+    CHECK(shuffle_is_permutation(before, entries, 3u));
+    return 0;
+}
+
+static int test_smart_shuffle_varies_with_the_seed(void)
+{
+    static const uint32_t albums[6] = { 1u, 2u, 3u, 4u, 5u, 6u };
+    static const uint32_t artists[6] = { 11u, 12u, 13u, 14u, 15u, 16u };
+    den_model_playback_shuffle_entry first[6];
+    den_model_playback_shuffle_entry entries[6];
+    int varied = 0;
+    uint32_t seed;
+
+    shuffle_fill(first, albums, artists, NULL, 6u);
+    {
+        struct shuffle_rng rng = { 1u, 0u };
+
+        CHECK_EQ(den_model_playback_smart_shuffle(first, 6u, 0u, 0u, 0,
+                                                  shuffle_rng_lcg, &rng),
+                 1);
+    }
+    for (seed = 2u; seed <= 20u; ++seed)
+    {
+        struct shuffle_rng rng = { seed * 2654435761u + 1u, 0u };
+
+        shuffle_fill(entries, albums, artists, NULL, 6u);
+        CHECK_EQ(den_model_playback_smart_shuffle(entries, 6u, 0u, 0u, 0,
+                                                  shuffle_rng_lcg, &rng),
+                 1);
+        if (!shuffle_same_order(first, entries, 6u))
+            varied = 1;
+    }
+    CHECK(varied);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -301,6 +684,24 @@ int main(void)
         { "shuffle round trips and normalises",
           test_shuffle_round_trips_and_normalises },
         { "null is survivable", test_null_is_survivable },
+        { "smart shuffle permutates and moves",
+          test_smart_shuffle_permutates_and_moves },
+        { "smart shuffle spreads albums for every seed",
+          test_smart_shuffle_spreads_albums_for_every_seed },
+        { "smart shuffle spreads artists",
+          test_smart_shuffle_spreads_artists },
+        { "smart shuffle puts just-played last",
+          test_smart_shuffle_puts_just_played_last },
+        { "smart shuffle respects the predecessor",
+          test_smart_shuffle_respects_the_predecessor },
+        { "smart shuffle unknown ids match nothing",
+          test_smart_shuffle_unknown_ids_match_nothing },
+        { "smart shuffle permutates when everything clumps",
+          test_smart_shuffle_when_everything_clumps_still_permutates },
+        { "smart shuffle refusals and trivial counts",
+          test_smart_shuffle_refusals_and_trivial_counts },
+        { "smart shuffle varies with the seed",
+          test_smart_shuffle_varies_with_the_seed },
     };
 
     return den_test_run("model playback", cases,

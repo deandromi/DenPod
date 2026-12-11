@@ -36,9 +36,13 @@
  *
  * Shuffle and repeat are the person's, not the track's: starting or stopping
  * playback never touches them (§3.6: "No shuffle turning itself on"). The bit
- * is the whole of §4.4's shuffle state here; what "smart shuffling" (§4.7)
- * does with it is a policy nobody has wired yet, and it will live wherever the
- * run is chosen, not in this struct. The repeat value is a three-word
+ * is the whole of §4.4's shuffle state here. What §4.7's "smart shuffling"
+ * does with it is the ordering policy below
+ * (den_model_playback_smart_shuffle): this module owns the order, and the
+ * caller that chooses the run supplies the facts (each entry's album and
+ * artist ids and whether it was just played, §2.7's history) and the
+ * randomness. It is not stored in this struct, because an order is the
+ * queue's to hold once chosen. The repeat value is a three-word
  * vocabulary — off, one, all — proposed here because §4.4 says "repeat state"
  * and settles no words of its own; refusing every fourth value is what keeps
  * the proposal checkable.
@@ -55,6 +59,8 @@
  */
 
 #include <stdint.h>
+
+#include "den_model_track.h"
 
 /* The width is stated because this crosses an interface (§13.7). */
 typedef uint8_t den_model_repeat;
@@ -134,5 +140,69 @@ int den_model_playback_set_repeat(den_model_playback *playback,
 
 /* The repeat word; DEN_MODEL_REPEAT_OFF when the pointer is null. */
 den_model_repeat den_model_playback_repeat(const den_model_playback *playback);
+
+/*
+ * §4.7's smart shuffling, as an ordering policy over plain facts.
+ *
+ * The definition, in the order it is applied at each position of the run:
+ *
+ *   1. De-clumping first: an entry that shares its predecessor's album or
+ *      artist is placed only when every entry still remaining shares one
+ *      of those with the predecessor.
+ *   2. Just-played second: among entries equal on (1), one the person has
+ *      just heard (§2.7's history, marked by the caller) is placed only
+ *      when every remaining entry was just heard.
+ *   3. Spreading third: among entries equal on (1) and (2), the ones from
+ *      the largest still-remaining album group come first, then the
+ *      largest still-remaining artist group — the biggest clump is spent
+ *      while there is still something to alternate it with.
+ *   4. Random last: among entries equal on all of the above, the caller's
+ *      random_fn chooses.
+ *
+ * (1) is a per-position promise, stated exactly: a same-album or
+ * same-artist adjacency appears only when, at that position, no remaining
+ * entry avoided it. It is not a promise that a cleverer whole-run order
+ * could never do better across both attributes at once.
+ *
+ * The facts are the caller's, because they are other modules' answers:
+ * album_id and artist_id are the library's grouping keys
+ * (den_model_library_track_info), zero when the caller does not know —
+ * zero matches nothing, so an unknown entry never clumps and never counts
+ * as another entry's group. just_played is the caller's history ring
+ * speaking, any nonzero value counting as just played. The predecessor
+ * for position 0 is the caller's has_prev/prev_album_id/prev_artist_id —
+ * the track playing now when a tail is shuffled, the track just finished
+ * when a whole run is reshuffled; from position 1 on, the predecessor is
+ * the entry already placed.
+ *
+ * random_fn returns a value below limit (limit is the number of entries
+ * equal-best at this position, and is never called with limit below 2);
+ * a return at or above limit is clamped to the last of them rather than
+ * believed. The entries are reordered in place; the same entries come
+ * out, permuted. Nothing is allocated: the group counts of (3) are
+ * computed once into the entries' own album_group/artist_group fields
+ * and decremented as entries are placed, so the whole order is quadratic
+ * in count — at the firmware's 128-row queue cap, tens of thousands of
+ * comparisons, not millions. Refused, touching nothing, when entries is
+ * null or when count exceeds one and random_fn is null. A count of zero
+ * or one is a success that changes nothing and never calls random_fn.
+ */
+typedef uint32_t (*den_model_playback_random_fn)(void *context,
+                                                 uint32_t limit);
+
+typedef struct den_model_playback_shuffle_entry
+{
+    den_model_track track;
+    uint32_t album_id;      /* the library's album grouping key, or 0 unknown */
+    uint32_t artist_id;     /* the library's artist grouping key, or 0 unknown */
+    uint8_t just_played;    /* nonzero when §2.7's history holds this track */
+    uint32_t album_group;   /* working fields: still-remaining group sizes, */
+    uint32_t artist_group;  /* written by the shuffle, not by the caller */
+} den_model_playback_shuffle_entry;
+
+int den_model_playback_smart_shuffle(
+    den_model_playback_shuffle_entry *entries, uint32_t count,
+    uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    den_model_playback_random_fn random_fn, void *random_context);
 
 #endif /* DEN_MODEL_PLAYBACK_H */

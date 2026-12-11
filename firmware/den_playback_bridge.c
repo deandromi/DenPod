@@ -330,13 +330,105 @@ static uint32_t pb_rand_u32(den_playback_bridge *b, uint32_t limit)
 
 static den_model_track s_pb_shuffle_snap[DEN_PLAYBACK_QUEUE_ROWS];
 
-static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
-                             uint32_t count)
+/* --- §4.7 smart shuffling ---------------------------------------------------
+ * The toggle's order is no longer a plain Fisher-Yates permutation. The
+ * policy lives in the model (den_model_playback_smart_shuffle); this bridge
+ * only supplies its facts: each queued track's album and artist ids from
+ * the library, whether the track is in the just-played history ring
+ * (§2.7), and a random draw. A track the library cannot describe carries
+ * id zero, which the policy treats as unknown: it clumps with nothing. */
+
+static uint32_t pb_random_for_smart_shuffle(void *context, uint32_t limit)
+{
+    return pb_rand_u32((den_playback_bridge *)context, limit);
+}
+
+static void pb_track_group_ids(den_playback_bridge *b, den_model_track track,
+                               uint32_t *album_id, uint32_t *artist_id)
+{
+    struct den_model_library_track_info info;
+
+    *album_id = 0u;
+    *artist_id = 0u;
+    if ((b->library == NULL) || (track == DEN_MODEL_TRACK_NONE))
+        return;
+    if (den_library_bridge_track_info(b->library, track, &info) != 0)
+        return;
+    *album_id = info.album_id;
+    *artist_id = info.artist_id;
+}
+
+static uint8_t pb_track_just_played(den_playback_bridge *b,
+                                    den_model_track track)
 {
     uint32_t i;
 
-    if (count <= (first + 1u))
+    for (i = 0u; i < b->history_count; ++i)
+    {
+        if (b->history[i] == track)
+            return 1u;
+    }
+    return 0u;
+}
+
+static den_model_playback_shuffle_entry
+    s_pb_smart_entries[DEN_PLAYBACK_QUEUE_ROWS];
+
+static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
+                             uint32_t count)
+{
+    uint32_t n;
+    uint32_t i;
+    uint32_t prev_album_id = 0u;
+    uint32_t prev_artist_id = 0u;
+    int has_prev = 0;
+
+    if ((b == NULL) || (count <= (first + 1u)))
         return;
+    n = count - first;
+    if (n > DEN_PLAYBACK_QUEUE_ROWS)
+        n = DEN_PLAYBACK_QUEUE_ROWS;
+
+    for (i = 0u; i < n; ++i)
+    {
+        den_model_track track = b->slots[first + i];
+
+        s_pb_smart_entries[i].track = track;
+        pb_track_group_ids(b, track, &s_pb_smart_entries[i].album_id,
+                           &s_pb_smart_entries[i].artist_id);
+        s_pb_smart_entries[i].just_played = pb_track_just_played(b, track);
+    }
+
+    /* The predecessor the first placed track must not clump with: the
+     * track in the row before the shuffled range (the one playing now,
+     * when the tail behind it is shuffled), or, when the whole run is
+     * reshuffled, the last track the history ring recorded. */
+    if (first > 0u)
+    {
+        pb_track_group_ids(b, b->slots[first - 1u], &prev_album_id,
+                           &prev_artist_id);
+        has_prev = 1;
+    }
+    else if (b->history_count > 0u)
+    {
+        pb_track_group_ids(b, b->history[b->history_count - 1u],
+                           &prev_album_id, &prev_artist_id);
+        has_prev = 1;
+    }
+
+    if (den_model_playback_smart_shuffle(s_pb_smart_entries, n, prev_album_id,
+                                         prev_artist_id, has_prev,
+                                         pb_random_for_smart_shuffle, b)
+        == 1)
+    {
+        for (i = 0u; i < n; ++i)
+            b->slots[first + i] = s_pb_smart_entries[i].track;
+        return;
+    }
+
+    /* The policy refused (it refuses only a bad call, which this is not):
+     * fall back to the plain permutation rather than leave the run
+     * unshuffled behind a toggle that says it shuffled. */
     for (i = count - 1u; i > first; --i)
     {
         uint32_t j = first + pb_rand_u32(b, (i - first) + 1u);

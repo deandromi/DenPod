@@ -112,3 +112,221 @@ den_model_repeat den_model_playback_repeat(const den_model_playback *playback)
 {
     return (playback == 0) ? DEN_MODEL_REPEAT_OFF : playback->repeat;
 }
+
+/* Zero is "unknown" and matches nothing, including another zero: two
+ * entries whose album the caller could not read are not thereby the same
+ * album, and treating them as one would clump everything it failed to
+ * read. */
+static int shuffle_same_id(uint32_t a, uint32_t b)
+{
+    return (a != 0u) && (a == b);
+}
+
+static int shuffle_clumps(const den_model_playback_shuffle_entry *entry,
+                          uint32_t prev_album_id, uint32_t prev_artist_id)
+{
+    return shuffle_same_id(entry->album_id, prev_album_id)
+        || shuffle_same_id(entry->artist_id, prev_artist_id);
+}
+
+/* The still-remaining group sizes, counted once into the entries' own
+ * working fields and decremented as entries are placed, so the order is
+ * quadratic in count rather than cubic: recounting per candidate per
+ * position would be millions of comparisons at the queue cap. An unknown
+ * id is a group of one — the entry itself, which a singleton counts too. */
+static void shuffle_count_groups(den_model_playback_shuffle_entry *entries,
+                                 uint32_t count)
+{
+    uint32_t i;
+    uint32_t j;
+
+    for (i = 0u; i < count; ++i)
+    {
+        uint32_t album_group = 0u;
+        uint32_t artist_group = 0u;
+
+        for (j = 0u; j < count; ++j)
+        {
+            if ((entries[i].album_id != 0u)
+                && (entries[j].album_id == entries[i].album_id))
+            {
+                ++album_group;
+            }
+            if ((entries[i].artist_id != 0u)
+                && (entries[j].artist_id == entries[i].artist_id))
+            {
+                ++artist_group;
+            }
+        }
+        entries[i].album_group = (album_group > 0u) ? album_group : 1u;
+        entries[i].artist_group = (artist_group > 0u) ? artist_group : 1u;
+    }
+}
+
+/* One entry placed: every entry still remaining that shared its album or
+ * artist has one fewer of that group left to spread. */
+static void shuffle_spend_group(den_model_playback_shuffle_entry *entries,
+                                uint32_t from, uint32_t count,
+                                const den_model_playback_shuffle_entry *placed)
+{
+    uint32_t i;
+
+    for (i = from; i < count; ++i)
+    {
+        if ((placed->album_id != 0u)
+            && (entries[i].album_id == placed->album_id)
+            && (entries[i].album_group > 0u))
+        {
+            entries[i].album_group -= 1u;
+        }
+        if ((placed->artist_id != 0u)
+            && (entries[i].artist_id == placed->artist_id)
+            && (entries[i].artist_group > 0u))
+        {
+            entries[i].artist_group -= 1u;
+        }
+    }
+}
+
+int den_model_playback_smart_shuffle(
+    den_model_playback_shuffle_entry *entries, uint32_t count,
+    uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    den_model_playback_random_fn random_fn, void *random_context)
+{
+    uint32_t out;
+
+    if (entries == 0)
+    {
+        return 0;
+    }
+    if ((count > 1u) && (random_fn == 0))
+    {
+        return 0;
+    }
+    if (count <= 1u)
+    {
+        return 1;
+    }
+
+    shuffle_count_groups(entries, count);
+
+    for (out = 0u; out + 1u < count; ++out)
+    {
+        /* The predecessor: the caller's track for position 0, the entry
+         * already placed from position 1 on. */
+        int have_prev = (out > 0u) || (has_prev != 0);
+        uint32_t pred_album = (out > 0u) ? entries[out - 1u].album_id
+                                         : prev_album_id;
+        uint32_t pred_artist = (out > 0u) ? entries[out - 1u].artist_id
+                                          : prev_artist_id;
+        uint32_t best_tier = 4u;
+        uint32_t best_album_group = 0u;
+        uint32_t best_artist_group = 0u;
+        uint32_t eligible = 0u;
+        uint32_t pick;
+        uint32_t seen = 0u;
+        uint32_t chosen = out;
+        uint32_t i;
+
+        for (i = out; i < count; ++i)
+        {
+            uint32_t tier;
+            uint32_t album_group;
+            uint32_t artist_group;
+
+            if (have_prev && shuffle_clumps(&entries[i], pred_album,
+                                            pred_artist))
+            {
+                tier = 2u;
+            }
+            else
+            {
+                tier = 0u;
+            }
+            if (entries[i].just_played != 0u)
+            {
+                tier += 1u;
+            }
+            album_group = entries[i].album_group;
+            artist_group = entries[i].artist_group;
+
+            if ((tier < best_tier)
+                || ((tier == best_tier) && (album_group > best_album_group))
+                || ((tier == best_tier) && (album_group == best_album_group)
+                    && (artist_group > best_artist_group)))
+            {
+                best_tier = tier;
+                best_album_group = album_group;
+                best_artist_group = artist_group;
+                eligible = 1u;
+            }
+            else if ((tier == best_tier)
+                     && (album_group == best_album_group)
+                     && (artist_group == best_artist_group))
+            {
+                ++eligible;
+            }
+        }
+
+        /* Random among the equal-best, last. random_fn is only called
+         * with a limit it can lose fairly, and an out-of-contract return
+         * is clamped to the last equal-best entry, never believed. */
+        if (eligible > 1u)
+        {
+            pick = random_fn(random_context, eligible);
+            if (pick >= eligible)
+            {
+                pick = eligible - 1u;
+            }
+        }
+        else
+        {
+            pick = 0u;
+        }
+
+        for (i = out; i < count; ++i)
+        {
+            uint32_t tier;
+
+            if (have_prev && shuffle_clumps(&entries[i], pred_album,
+                                            pred_artist))
+            {
+                tier = 2u;
+            }
+            else
+            {
+                tier = 0u;
+            }
+            if (entries[i].just_played != 0u)
+            {
+                tier += 1u;
+            }
+            if ((tier != best_tier)
+                || (entries[i].album_group != best_album_group)
+                || (entries[i].artist_group != best_artist_group))
+            {
+                continue;
+            }
+            if (seen == pick)
+            {
+                chosen = i;
+                break;
+            }
+            ++seen;
+        }
+
+        if (chosen != out)
+        {
+            den_model_playback_shuffle_entry tmp = entries[out];
+
+            entries[out] = entries[chosen];
+            entries[chosen] = tmp;
+        }
+
+        /* The placed entry leaves the remaining pool: spend one from each
+         * remaining entry that shared its album or artist. The counts
+         * travelled with the entries through the swap above. */
+        shuffle_spend_group(entries, out + 1u, count, &entries[out]);
+    }
+    return 1;
+}
