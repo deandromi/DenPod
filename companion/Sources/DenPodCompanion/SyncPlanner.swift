@@ -33,11 +33,20 @@ public enum SyncPlanner {
     ///     It is a planner input and not a field on a line: the plan still says
     ///     only "a different container", and `TranscodePolicy` decides the
     ///     target from the source as it does for every conversion.
+    ///   - lyricsByTrack: each track's already-normalised lyrics, keyed by
+    ///     the track's content hash. A track with an entry gains a `.lrc`
+    ///     line beside its audio line — a copy when the device does not hold
+    ///     those bytes at that path, a rename when the audio itself renames
+    ///     and the sidecar can move with it, nothing when the device already
+    ///     holds exactly those bytes there. Keyed apart from `Track` because
+    ///     the lyrics are different bytes with their own identity, written
+    ///     beside the track rather than inside it.
     public static func plan(library: [Track],
                             device: DeviceSnapshot,
                             transformedBytes: [ContentHash: UInt64] = [:],
                             removeUnlistedDeviceEntries: Bool = true,
-                            convertAllToAAC320: Bool = false)
+                            convertAllToAAC320: Bool = false,
+                            lyricsByTrack: [ContentHash: LyricsSupply] = [:])
         -> SyncPlan
     {
         // One entry per source hash. A second device file claiming the same
@@ -60,6 +69,70 @@ public enum SyncPlanner {
         var renames: [PlanItem] = []
         var refusals: [PlanRefusal] = []
 
+        // The device's lyric sidecars by the path the volume resolves them to
+        // (§9.4 folds case, as `volumeTreatsAsOnePath` below). The first
+        // entry for a folded path is the one the volume holds; a second is a
+        // leftover of an interrupted sync, removed below rather than
+        // preferred — the same rule the audio duplicates above follow.
+        var deviceLyricsByFoldedPath: [String: LyricsDeviceEntry] = [:]
+        for entry in device.lyricsEntries.sorted(by: { $0.path < $1.path }) {
+            let folded = entry.path.lowercased()
+            if deviceLyricsByFoldedPath[folded] == nil {
+                deviceLyricsByFoldedPath[folded] = entry
+            }
+        }
+
+        var lyricsCopies: [PlanItem] = []
+        var lyricsRenames: [PlanItem] = []
+        var desiredLyricsFolds: Set<String> = []
+        // Folds a lyrics rename moves away from: still on the device when the
+        // removals run, and the rename needs the file, so the stale-removal
+        // pass below must leave them — as a track's own rename is consumed
+        // from `bySource` rather than removed.
+        var renamedAwayLyricsFolds: Set<String> = []
+        var lyricsWarnings: [LyricsWarningRecord] = []
+
+        // Decide one track's `.lrc` line. `held` and `audioWillRename` are
+        // what the audio decision above settled: a sidecar already at the
+        // desired path with the supply's bytes needs nothing however the
+        // audio moved; a sidecar at the old stem of a renaming track moves
+        // with it (a rename is not a transfer, §7.7, for the words either);
+        // anything else is a copy, sized and fitted like any transfer.
+        func decideLyrics(track: Track, held: DeviceEntry?,
+                          audioWillRename: Bool) {
+            guard let supply = lyricsByTrack[track.contentHash] else { return }
+            let desiredPath = DenPodLyrics.devicePath(forTrackPath: track.path)
+            let desiredFolded = desiredPath.lowercased()
+            desiredLyricsFolds.insert(desiredFolded)
+            for warning in supply.warnings {
+                lyricsWarnings.append(LyricsWarningRecord(
+                    trackHash: track.contentHash, lyricsPath: desiredPath,
+                    warning: warning))
+            }
+
+            if let existing = deviceLyricsByFoldedPath[desiredFolded],
+               existing.sourceHash == supply.contentHash {
+                return
+            }
+            if audioWillRename, let held {
+                let oldPath = DenPodLyrics.devicePath(forTrackPath: held.path)
+                if oldPath.lowercased() != desiredFolded,
+                   let stale = deviceLyricsByFoldedPath[oldPath.lowercased()],
+                   stale.sourceHash == supply.contentHash {
+                    lyricsRenames.append(PlanItem(
+                        action: .rename(from: stale.path),
+                        sourceHash: supply.contentHash, path: desiredPath,
+                        bytes: nil, kind: track.kind))
+                    renamedAwayLyricsFolds.insert(stale.path.lowercased())
+                    return
+                }
+            }
+            lyricsCopies.append(PlanItem(action: .copy,
+                                         sourceHash: supply.contentHash,
+                                         path: desiredPath,
+                                         bytes: supply.bytes, kind: track.kind))
+        }
+
         // The paths this plan keeps at the spelling the device has. A matched
         // entry stays there until the renames run, and every transfer runs before
         // them, so a write that the volume resolves onto one of these would
@@ -73,6 +146,7 @@ public enum SyncPlanner {
 
                 // §7.7: the content is what identifies a track, so a different
                 // path is a move and not a transfer.
+                var audioWillRename = false
                 if held.path != track.path {
                     // …unless the volume cannot tell the two paths apart. §9.4's
                     // music volume is HFS+, which resolves case-insensitively, so
@@ -88,8 +162,11 @@ public enum SyncPlanner {
                                                 sourceHash: track.contentHash,
                                                 path: track.path, bytes: nil,
                                                 kind: track.kind))
+                        audioWillRename = true
                     }
                 }
+                decideLyrics(track: track, held: held,
+                             audioWillRename: audioWillRename)
                 continue
             }
 
@@ -105,6 +182,7 @@ public enum SyncPlanner {
                                              path: track.path,
                                              bytes: transformedBytes[track.contentHash],
                                              kind: track.kind))
+                decideLyrics(track: track, held: nil, audioWillRename: false)
                 continue
             }
 
@@ -128,6 +206,7 @@ public enum SyncPlanner {
                                              bytes: transformedBytes[track.contentHash],
                                              kind: track.kind))
             }
+            decideLyrics(track: track, held: nil, audioWillRename: false)
         }
 
         // Every transfer runs before every rename, so the paths above are still
@@ -153,6 +232,14 @@ public enum SyncPlanner {
         conversions = admitted(conversions, occupied: &occupied,
                                refusing: PlanRefusal.transferOntoHeldPath,
                                refusals: &refusals)
+        // A `.lrc` copy is a transfer like the audio it sits beside, and the
+        // stems can collide: `song.flac` and `song.mp3` in one folder both
+        // derive `song.lrc`, which on this volume is one file. The earlier
+        // line keeps it and the later is refused by name, never truncated
+        // over silently — the same rule two audio transfers follow above.
+        lyricsCopies = admitted(lyricsCopies, occupied: &occupied,
+                                refusing: PlanRefusal.transferOntoHeldPath,
+                                refusals: &refusals)
 
         // A rename runs after every transfer, so a transfer's destination is
         // occupied when it moves — and the device's paths are too until the renames
@@ -163,6 +250,9 @@ public enum SyncPlanner {
         renames = admitted(renames, occupied: &occupied,
                            refusing: PlanRefusal.renameOntoHeldPath,
                            refusals: &refusals)
+        lyricsRenames = admitted(lyricsRenames, occupied: &occupied,
+                                 refusing: PlanRefusal.renameOntoHeldPath,
+                                 refusals: &refusals)
 
         // Whatever the device still holds was not consumed by a library track:
         // remove unlisted entries only when `removeUnlistedDeviceEntries` is
@@ -179,6 +269,28 @@ public enum SyncPlanner {
             freed += entry.bytes
         }
 
+        // Sidecars follow the same mirror rule as their tracks: in mirror
+        // mode a `.lrc` no supplied track wants — its track left the library,
+        // or its lyrics were taken away — is removed with it, before the
+        // transfers that spend the room. Additive staging leaves them, as it
+        // leaves unlisted audio. A folded duplicate the dictionary above did
+        // not keep is removed either way it was found: the volume holds one
+        // file at that path, and a second record of it is not a second file
+        // to keep.
+        var lyricsRemovals: [PlanItem] = []
+        if removeUnlistedDeviceEntries {
+            let keptPaths = Set(deviceLyricsByFoldedPath.values.map(\.path))
+            for entry in device.lyricsEntries.sorted(by: { $0.path < $1.path })
+            where !renamedAwayLyricsFolds.contains(entry.path.lowercased())
+                && (!desiredLyricsFolds.contains(entry.path.lowercased())
+                    || !keptPaths.contains(entry.path)) {
+                lyricsRemovals.append(PlanItem(
+                    action: .remove, sourceHash: entry.sourceHash,
+                    path: entry.path, bytes: 0, kind: entry.kind))
+                freed += entry.bytes
+            }
+        }
+
         // §7.7: "Playable files go first; the queue is then topped up as
         // conversions finish." The order here is that sentence, with one thing in
         // front of it that the sentence does not mention and the arithmetic
@@ -189,7 +301,8 @@ public enum SyncPlanner {
         // library no longer has (§7.3's one library), so moving them earlier never
         // deletes something the sync is about to write. Renames move no data and
         // stay at the end with the other action that does not transfer.
-        let items = removals + copies + reductions + conversions + renames
+        let items = removals + lyricsRemovals + copies + reductions
+            + conversions + lyricsCopies + renames + lyricsRenames
 
         var required: UInt64 = 0
         var unknown = 0
@@ -203,7 +316,7 @@ public enum SyncPlanner {
 
         return SyncPlan(items: items, requiredBytes: required, freedBytes: freed,
                         unknownSizes: unknown, freeBytes: device.freeBytes,
-                        refusals: refusals)
+                        refusals: refusals, lyricsWarnings: lyricsWarnings)
     }
 
     /// Keep the lines whose destination the volume does not resolve onto a path the

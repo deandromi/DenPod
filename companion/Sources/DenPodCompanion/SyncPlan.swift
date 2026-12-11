@@ -196,6 +196,13 @@ public struct SyncPlan: Sendable {
     /// nothing. They are also not silent.
     public let refusals: [PlanRefusal]
 
+    /// What normalising each supplied track's lyrics had to give up, tied to
+    /// the track and the `.lrc` path it concerns. The bytes are already inside
+    /// the device's caps when this plan runs; this list is how the person is
+    /// told that a verse was shortened or dropped on the way (§7.7: a silent
+    /// truncation would be a lie the sync carried out successfully).
+    public let lyricsWarnings: [LyricsWarningRecord]
+
     /// Bytes the transfers will occupy, over the lines whose size is known.
     public let requiredBytes: UInt64
 
@@ -211,9 +218,11 @@ public struct SyncPlan: Sendable {
 
     public init(items: [PlanItem], requiredBytes: UInt64, freedBytes: UInt64,
                 unknownSizes: Int, freeBytes: UInt64,
-                refusals: [PlanRefusal] = []) {
+                refusals: [PlanRefusal] = [],
+                lyricsWarnings: [LyricsWarningRecord] = []) {
         self.items = items
         self.refusals = refusals
+        self.lyricsWarnings = lyricsWarnings
         self.requiredBytes = requiredBytes
         self.freedBytes = freedBytes
         self.unknownSizes = unknownSizes

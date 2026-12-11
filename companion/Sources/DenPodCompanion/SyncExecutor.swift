@@ -352,26 +352,53 @@ public struct SyncReport: Equatable, Sendable {
     /// The result is sorted by path so two readers of the same state hold the same
     /// list, whatever order the plan or the volume produced.
     public func deviceSnapshot(keeping kept: [DeviceEntry],
-                               freeBytes: UInt64) -> DeviceSnapshot {
+                               freeBytes: UInt64,
+                               keepingLyrics keptLyrics: [LyricsDeviceEntry] = [])
+        -> DeviceSnapshot
+    {
         var byPath: [String: DeviceEntry] = [:]
         for entry in kept { byPath[entry.path] = entry }
 
+        // Sidecars merge in their own list, for the reason `LyricsDeviceEntry`
+        // states: a `.lrc` in the audio list would be planned as a track on
+        // the next sync. The split is by the path's extension — the same
+        // `.lrc` the firmware derives — and a placed sidecar lands here,
+        // never in `byPath`.
+        var lyricsByPath: [String: LyricsDeviceEntry] = [:]
+        for entry in keptLyrics { lyricsByPath[entry.path] = entry }
+
         for entry in entries {
+            let isLyrics = entry.item.path.lowercased().hasSuffix(".lrc")
             switch entry.result {
             case .copied, .removed:
                 byPath.removeValue(forKey: entry.item.path)
+                if isLyrics { lyricsByPath.removeValue(forKey: entry.item.path) }
             case let .renamed(from, _):
                 byPath.removeValue(forKey: from)
                 byPath.removeValue(forKey: entry.item.path)
+                if isLyrics {
+                    lyricsByPath.removeValue(forKey: from)
+                    lyricsByPath.removeValue(forKey: entry.item.path)
+                }
             case .failed:
                 break
             }
         }
 
-        for entry in placed { byPath[entry.path] = entry }
+        for entry in placed {
+            if entry.path.lowercased().hasSuffix(".lrc") {
+                lyricsByPath[entry.path] = LyricsDeviceEntry(
+                    sourceHash: entry.sourceHash, path: entry.path,
+                    bytes: entry.bytes, kind: entry.kind)
+            } else {
+                byPath[entry.path] = entry
+            }
+        }
 
-        return DeviceSnapshot(entries: byPath.values.sorted { $0.path < $1.path },
-                              freeBytes: freeBytes)
+        return DeviceSnapshot(
+            entries: byPath.values.sorted { $0.path < $1.path },
+            freeBytes: freeBytes,
+            lyricsEntries: lyricsByPath.values.sorted { $0.path < $1.path })
     }
 }
 

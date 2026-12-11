@@ -613,6 +613,7 @@ private enum DeviceScan {
         }
 
         var entries: [DeviceEntry] = []
+        var lyricsEntries: [LyricsDeviceEntry] = []
         while let url = enumerator.nextObject() as? URL {
             let path = relativePath(of: url, under: root)
             guard !path.isEmpty else { continue }
@@ -625,7 +626,12 @@ private enum DeviceScan {
                 continue
             }
 
-            guard audioExtensions.contains(url.pathExtension.lowercased()) else {
+            // A `.lrc` beside a track is the device's lyrics sidecar (§4.4):
+            // read it into the snapshot's own list, so the next plan can
+            // recognise the copy it wrote instead of sending it again. It is
+            // not an audio entry and never becomes one.
+            let isLyrics = url.pathExtension.lowercased() == "lrc"
+            guard isLyrics || audioExtensions.contains(url.pathExtension.lowercased()) else {
                 continue
             }
             guard let values = try? url.resourceValues(forKeys: keySet),
@@ -636,16 +642,24 @@ private enum DeviceScan {
             }
             guard let hash = try? ContentHash.of(fileAt: url) else { continue }
 
-            entries.append(DeviceEntry(sourceHash: hash,
-                                       path: path,
-                                       bytes: UInt64(size),
-                                       kind: kind(of: path)))
+            if isLyrics {
+                lyricsEntries.append(LyricsDeviceEntry(
+                    sourceHash: hash, path: path, bytes: UInt64(size),
+                    kind: kind(of: path)))
+            } else {
+                entries.append(DeviceEntry(sourceHash: hash,
+                                           path: path,
+                                           bytes: UInt64(size),
+                                           kind: kind(of: path)))
+            }
         }
 
         entries.sort { $0.path < $1.path }
+        lyricsEntries.sort { $0.path < $1.path }
         return DeviceSnapshot(entries: entries,
                               freeBytes: liveFreeBytes(of: root,
-                                                       fallback: device.freeBytes))
+                                                        fallback: device.freeBytes),
+                              lyricsEntries: lyricsEntries)
     }
 
     static func canonicalPath(_ path: String) -> String {

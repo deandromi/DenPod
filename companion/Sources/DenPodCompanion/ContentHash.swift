@@ -70,6 +70,16 @@ public struct ContentHash: Hashable, Sendable, CustomStringConvertible {
         return ContentHash(unchecked: hex)
     }
 
+    /// The hash of bytes already in memory. The one definition above reads a
+    /// file; a normaliser that has already built the bytes it will write (the
+    /// lyrics of `Lyrics.swift`) must be able to name them the same way, or
+    /// the planner would have no identity to compare the device's copy by.
+    public static func of(data: Data) -> ContentHash {
+        let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }
+            .joined()
+        return ContentHash(unchecked: hex)
+    }
+
     public var description: String { hex }
 }
 

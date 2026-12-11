@@ -101,18 +101,57 @@ public struct DeviceEntry: Hashable, Sendable {
     }
 }
 
+/// One `.lrc` the device already holds.
+///
+/// A lyric sidecar is not a track and must never be planned as one: the
+/// planner's duplicate and removal arithmetic is over audio content, and a
+/// `.lrc` in that list would be removed as an unlisted track or counted as a
+/// song. So the snapshot carries them separately, with the same three facts a
+/// removal needs — its path, the hash of its bytes (which is the supply's
+/// identity when the normalised bytes match), and its kind for §7.6's count.
+public struct LyricsDeviceEntry: Hashable, Sendable {
+    /// SHA-256 of the `.lrc` bytes as they sit on the device.
+    public let sourceHash: ContentHash
+
+    /// Path inside the music volume, `/`-separated, no leading slash.
+    public let path: String
+
+    /// The size it occupies on the device.
+    public let bytes: UInt64
+
+    /// Which of §7.6's kinds its track belongs to, so a removal is counted
+    /// under the right heading.
+    public let kind: LibraryKind
+
+    public init(sourceHash: ContentHash, path: String, bytes: UInt64,
+                kind: LibraryKind = .music) {
+        self.sourceHash = sourceHash
+        self.path = path
+        self.bytes = bytes
+        self.kind = kind
+    }
+}
+
 /// What the device holds right now, and how much room is left on its music
 /// volume. §7.6's count and §7.7's "this is 14 GB too much" both come from here
 /// plus the library.
 public struct DeviceSnapshot: Sendable {
     public let entries: [DeviceEntry]
 
+    /// The lyric sidecars on the device, kept apart from `entries` for the
+    /// reason `LyricsDeviceEntry` states. Empty for a snapshot built before
+    /// lyrics were read, which the planner reads as "none there" — the same
+    /// answer a volume with no `.lrc` gives.
+    public let lyricsEntries: [LyricsDeviceEntry]
+
     /// Free bytes on the music volume. The caller reads this from the mounted
     /// volume; this module never asks the disk anything.
     public let freeBytes: UInt64
 
-    public init(entries: [DeviceEntry], freeBytes: UInt64) {
+    public init(entries: [DeviceEntry], freeBytes: UInt64,
+                lyricsEntries: [LyricsDeviceEntry] = []) {
         self.entries = entries
+        self.lyricsEntries = lyricsEntries
         self.freeBytes = freeBytes
     }
 }
