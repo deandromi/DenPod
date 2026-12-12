@@ -27,11 +27,14 @@ The disk image is §9's layout, built here rather than by a device:
          entry 1  DENSTATE   64 MiB   the append-only state log, bank 0 only
          entry 2  music      HFS+     a volume holding an empty /denpod-index
 
-Every MBR start and length is written in 4 KiB blocks, which is the unit the
-firmware's MBR parser assumes (firmware/den_storage.c: storage_partition_start
-shifts by DEN_MSC_BLOCK_SHIFT). The bootloader accepts either unit; a disk
-written in 512-byte sectors is silently unusable to the firmware, so this is a
-contract worth stating. The boot records come from tools/image/den_fw_pack.py
+Every MBR start and length is written in one unit, chosen by --mbr-units:
+4 KiB blocks (the unit Apple's own tables use, and this runner's original
+fixture) or 512-byte sectors (the unit diskutil writes, README Step 2). The
+firmware's MBR parser accepts both and chooses by validation
+(firmware/den_storage.c: den_storage_probe_mbr — the state log must open, or
+an HFS+ header must answer, under exactly one reading), and the bootloader
+accepts either unit the same way, by trying each candidate base. The boot
+records come from tools/image/den_fw_pack.py
 (--dev: the development key, public on purpose), the state bank header is
 den_state_log.h's 20-byte DNB1 header, and the index is den_index.h's header
 with zero records -- the empty library, so the Root screen draws and every
@@ -201,27 +204,33 @@ def index_bytes():
     return bytes(header) + bytes(anchors_bytes)
 
 
-def mbr_bytes(entries):
+def mbr_bytes(entries, units="block"):
     """A 512-byte MBR from (type, start sector, count sector) triples.
 
-    Start and count are written as 4 KiB blocks (>> 3), the unit the
-    firmware's parser assumes. The CHS fields are the conventional maximum:
-    nothing in DenPod reads them.
+    Start and count are written in `units`: "block" is 4 KiB blocks (>> 3,
+    Apple's convention, and the alignment the block unit requires);
+    "sector" is 512-byte sectors verbatim (diskutil's convention). The disk
+    layout underneath is the same either way — only the encoding changes —
+    which is what makes the two fixtures comparable. The CHS fields are the
+    conventional maximum: nothing in DenPod reads them.
     """
+    if units not in ("block", "sector"):
+        raise IpodQemuError("unknown MBR units %r" % units)
+    divisor = 8 if units == "block" else 1
     mbr = bytearray(SECTOR)
     for index, (kind, start, count) in enumerate(entries):
         if index >= MBR_ENTRIES:
             raise IpodQemuError("an MBR has %d entries" % MBR_ENTRIES)
-        if start % 8 or count % 8:
+        if start % divisor or count % divisor:
             raise IpodQemuError(
-                "partition %d is not 4 KiB aligned (%d, %d)"
-                % (index, start, count))
+                "partition %d is not %s aligned (%d, %d)"
+                % (index, units, start, count))
         entry = bytearray(MBR_PART_BYTES)
         entry[1:4] = b"\xfe\xff\xff"
         entry[4] = kind
         entry[5:8] = b"\xfe\xff\xff"
-        struct.pack_into("<I", entry, 8, start // 8)
-        struct.pack_into("<I", entry, 12, count // 8)
+        struct.pack_into("<I", entry, 8, start // divisor)
+        struct.pack_into("<I", entry, 12, count // divisor)
         offset = MBR_PART_OFF + index * MBR_PART_BYTES
         mbr[offset:offset + MBR_PART_BYTES] = entry
     mbr[MBR_SIG_OFF:MBR_SIG_OFF + 2] = MBR_SIGNATURE
@@ -245,8 +254,12 @@ def disk_layout(music_sectors):
     }
 
 
-def build_disk(path, boot_part, music, with_state=True):
-    """Write the sparse disk image: MBR, boot records, state bank, music."""
+def build_disk(path, boot_part, music, with_state=True, mbr_units="block"):
+    """Write the sparse disk image: MBR, boot records, state bank, music.
+
+    `mbr_units` is the encoding of the MBR's words only ("block" or
+    "sector"); where everything sits on the disk does not change.
+    """
     music_sectors = 0
     if music:
         music_sectors = (len(music) + SECTOR - 1) // SECTOR
@@ -262,7 +275,7 @@ def build_disk(path, boot_part, music, with_state=True):
     with open(path, "wb") as disk:
         disk.truncate(layout["total"] * SECTOR)
         disk.seek(0)
-        disk.write(mbr_bytes(entries))
+        disk.write(mbr_bytes(entries, units=mbr_units))
         disk.seek(layout["boot_start"] * SECTOR)
         disk.write(boot_part)
         if with_state:
@@ -538,6 +551,15 @@ def selftest():
         assert mbr[offset + 4] == kind
         assert struct.unpack_from("<I", mbr, offset + 8)[0] == start // 8
         assert struct.unpack_from("<I", mbr, offset + 12)[0] == count // 8
+    # The same layout in 512-byte-sector units (diskutil's encoding): the
+    # words are the sector numbers verbatim, everything else identical.
+    mbr_sector = mbr_bytes(entries, units="sector")
+    assert mbr_sector[MBR_SIG_OFF:MBR_SIG_OFF + 2] == MBR_SIGNATURE
+    for index_number, (kind, start, count) in enumerate(entries):
+        offset = MBR_PART_OFF + index_number * MBR_PART_BYTES
+        assert mbr_sector[offset + 4] == kind
+        assert struct.unpack_from("<I", mbr_sector, offset + 8)[0] == start
+        assert struct.unpack_from("<I", mbr_sector, offset + 12)[0] == count
     assert (layout["boot_start"] + layout["boot_count"]
             == layout["state_start"])
     assert (layout["state_start"] + layout["state_count"]
@@ -621,9 +643,12 @@ def run(args):
                         create_music_image(music_path)
                     music = music_path.read_bytes()
                 layout = build_disk(disk, part.read_bytes(), music,
-                                    with_state=not args.no_state)
-                print("disk: %s (%d MiB, boot at %d, state at %d, music at %s)"
+                                    with_state=not args.no_state,
+                                    mbr_units=args.mbr_units)
+                print("disk: %s (%d MiB, MBR units %s, boot at %d, "
+                      "state at %d, music at %s)"
                       % (disk, layout["total"] * SECTOR // (1024 * 1024),
+                         args.mbr_units,
                          layout["boot_start"], layout["state_start"],
                          layout["music_start"] if music else "-"))
             else:
@@ -687,6 +712,15 @@ def main(argv=None):
                              "then shows its E-07 error room")
     parser.add_argument("--no-state", action="store_true",
                         help="leave the state partition out")
+    parser.add_argument("--mbr-units", choices=("block", "sector"),
+                        default="block",
+                        help="unit of the MBR start/count words: 'block' is "
+                             "4 KiB blocks (default, Apple's convention), "
+                             "'sector' is 512-byte sectors (diskutil's). "
+                             "The layout is identical; only the encoding "
+                             "changes. Note a cached disk in --build-dir is "
+                             "reused as-is: pass --rebuild-disk (or a fresh "
+                             "--build-dir) when switching units")
     parser.add_argument("--direct-firmware", action="store_true",
                         help="load firmware.elf directly instead of the "
                              "bootloader chain (diagnostic only)")

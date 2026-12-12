@@ -64,10 +64,16 @@ MBR  entry 0  DENBOOT   128 MiB  records + firmware slot (tools/image/den_fw_pac
      entry 2  music      HFS+     a volume holding an empty /denpod-index
 ```
 
-- **MBR start and length are written in 4 KiB blocks**, because that is the
-  unit `firmware/den_storage.c` assumes (`DEN_MSC_BLOCK_SHIFT`). The bootloader
-  accepts either unit, so a disk written in 512-byte sectors boots the
-  bootloader and then gives the firmware no music partition (its E-07 room).
+- **MBR start and length are written in the unit `--mbr-units` names**:
+  `block` (the default) is 4 KiB blocks, Apple's convention; `sector` is
+  512-byte sectors, diskutil's convention (README Step 2). The layout is
+  identical either way — only the encoding of the MBR words changes. Both
+  the bootloader and the firmware accept either unit and choose by
+  validation: the firmware (`den_storage_probe_mbr`) exposes windows only
+  from the reading under which the state log opens or an HFS+ header
+  answers, and from neither when both readings validate differently. A
+  cached disk is reused as-is, so switching units wants `--rebuild-disk`
+  or a fresh `--build-dir`.
 - **Keys:** the boot records are signed with the development seed (`--dev`),
   which is public on purpose and never ships. No release key is read or needed;
   the bootloader in this tree carries the matching public half.
@@ -128,6 +134,10 @@ Script commands: `wait <seconds>`, `dump <path>`, `key <name> [hold-ms]`,
 
 - Root frame: `320×240`, 5 703 dark pixels, 55 colours,
   sha256 `179198203b906bf87992d0b88162f7ae31ec5e5929057dd1846e44db3cd86c2a`.
+  The same frame, byte for byte, from the identical layout encoded in
+  512-byte-sector MBR units (`--mbr-units sector`): before the firmware
+  learned to choose by validation, that disk booted the bootloader and
+  then gave the firmware no music partition (its E-07 room).
 - Wheel: two clockwise steps change the selection frame
   (`18674e2887424bcd…`), SELECT opens a screen (`a752109673e7e0db…`) and MENU
   returns to the same frame. Frame hashes move with the UI, so they identify a

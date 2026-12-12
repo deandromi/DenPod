@@ -6,14 +6,23 @@
  * LBA 0 is read once, and the two windows this program needs are taken from the
  * partition table it finds:
  *
- *   music   the HFS+ partition (type 0xAF), start and count in the MBR's
- *           4 KiB units shifted to 512-byte sectors. When the table carries no
- *           HFS+ entry the shroud boundary den_msc recognises is the fallback.
+ *   music   the HFS+ partition (type 0xAF) whose volume header (primary at
+ *           +1024, or the alternate den_hfs_volume accepts) carries the HFS+
+ *           signature. When the table carries no validating HFS+ entry the
+ *           shroud boundary den_msc recognises is the fallback.
  *   state   an explicit non-music partition (type 0xDF) whose two bank headers
  *           §9.5's log accepts. A 0xDF entry that does not validate is not a
  *           state partition, and an absent entry is not a partition at all —
  *           this module never formats and never opens a window inside the music
  *           volume (§9.4).
+ *
+ * The MBR's start/count words are written in one unit per table, and two units
+ * exist in the field: 512-byte sectors (what diskutil writes, README Step 2)
+ * and 4 KiB blocks (what Apple's own 6G/7G tables and the QEMU runner's
+ * fixture use). Neither is trusted on its face: den_storage_probe_mbr reads
+ * the table both ways and exposes windows only from the reading that
+ * validates — the state log opens, or the HFS+ signature answers — and from
+ * neither when both readings validate differently, or neither validates.
  *
  * The ATA rail has one owner at a time. The USB bridge powers the same drive
  * when a cable appears, so the program releases this window before it lets the
@@ -43,8 +52,9 @@
 
 /* The MBR's partition entries: four, sixteen bytes each, at offset 446. The
  * fields this module reads are the type byte (+4) and the start (+8) and count
- * (+12) LBA words. On these devices the words are in 4 KiB units, which is why
- * every sector number here is shifted by three. */
+ * (+12) LBA words. The unit of those words is not assumed: a table may be in
+ * 512-byte sectors or in 4 KiB blocks, and den_storage_probe_mbr chooses by
+ * validation (see its contract below). */
 #define DEN_STORAGE_MBR_SECTOR 0u
 #define DEN_STORAGE_MBR_ENTRIES 4u
 #define DEN_STORAGE_MBR_BASE 446u
@@ -97,6 +107,45 @@ void den_storage_release(den_storage *storage);
  * have changed the table while the cable was attached. An already-open storage
  * is left alone. */
 den_err den_storage_reopen(den_storage *storage);
+
+/* The validators den_storage_probe_mbr decides with. Each answers 1 when the
+ * candidate window, in bytes, is what it claims to be: the state validator
+ * when §9.5's log opens there, the music validator when an HFS+ volume header
+ * (signature and version, primary or alternate) answers there. A NULL
+ * validator never validates — fail-closed for that kind, never blind trust. */
+typedef struct den_storage_probe_io
+{
+    void *context;
+    int (*state_valid)(void *context, uint64_t base_bytes,
+                       uint64_t length_bytes);
+    int (*music_valid)(void *context, uint64_t base_bytes,
+                       uint64_t length_bytes);
+} den_storage_probe_io;
+
+/* Read the music and state windows out of an MBR sector, choosing the unit by
+ * validation. The rule, stated once so a reader need not re-derive it:
+ *
+ *   - Two readings are tried: the words as 512-byte sectors, and the words as
+ *     4 KiB blocks (<< DEN_MSC_BLOCK_SHIFT sectors).
+ *   - A reading is admissible only when every non-empty HFS+ (0xAF) or state
+ *     (0xDF) entry fits inside the identified drive; a recognised entry past
+ *     the drive disqualifies the whole reading, not just that entry.
+ *   - A reading validates when at least one of its windows passes its
+ *     validator: the first 0xAF entry whose HFS+ header answers, or the first
+ *     0xDF entry whose state log opens. Unvalidated kinds are not exposed.
+ *   - Exactly one reading validates: its windows are exposed. Both validate
+ *     with identical windows (the readings coincide): they are exposed. Both
+ *     validate differently, or neither validates: nothing is exposed — an
+ *     ambiguous or unrecognised table stays fail-closed, as an absent one is.
+ *
+ * The drive's sector count is the caller's ident.sectors, already set. Any
+ * windows recorded by a previous probe are cleared first, so the result is a
+ * function of this table alone. Returns 1 when at least one validated window
+ * was exposed, 0 otherwise. The validators are the seam that makes this host
+ * testable: production passes the ATA-backed checks, a suite passes fakes
+ * over a sparse disk image. */
+int den_storage_probe_mbr(den_storage *storage, const uint8_t *mbr,
+                          const den_storage_probe_io *probe);
 
 /* The two windows, in bytes, for a caller that wants one. False when the MBR
  * carried no partition of that kind. */

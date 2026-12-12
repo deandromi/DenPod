@@ -6,9 +6,12 @@
  *
  * The MBR parser is deliberately the smallest thing that can be right: type,
  * start, count, and a check that the span fits the drive. It never invents a
- * window that the table does not contain, and a state partition is believed
- * only after §9.5's own log accepts its headers — the type byte alone is a
- * claim, not proof.
+ * window that the table does not contain, and no partition is believed on its
+ * type byte alone — the state partition only after §9.5's own log accepts its
+ * headers, the music partition only after an HFS+ volume header answers at
+ * its base. That validation is also what settles the unit of the table's
+ * words (512-byte sectors on a diskutil-made disk, 4 KiB blocks on Apple's):
+ * den_storage_probe_mbr's contract in the header states the rule.
  */
 #include "den_storage.h"
 
@@ -18,6 +21,7 @@
 #include "den_board_6g.h"
 #include "den_bootstate.h"
 #include "den_disk.h"
+#include "den_hfs_volume.h"
 #include "den_msc.h"
 #include "den_records.h"
 #include "den_sector_io.h"
@@ -60,14 +64,17 @@ static bool storage_read_512(void *context, uint64_t sector, uint32_t count,
     return (s->ata_dev.port_timeout == 0u) ? true : false;
 }
 
-static uint64_t storage_partition_start(const uint8_t *entry)
+/* One reading of an entry's words: `shift` is DEN_MSC_BLOCK_SHIFT for the
+ * 4 KiB-block reading and 0 for the 512-byte-sector reading. The shift is the
+ * caller's choice to test, never this reader's assumption. */
+static uint64_t storage_partition_start(const uint8_t *entry, uint32_t shift)
 {
-    return ((uint64_t)get_le32(&entry[8]) << DEN_MSC_BLOCK_SHIFT);
+    return ((uint64_t)get_le32(&entry[8]) << shift);
 }
 
-static uint64_t storage_partition_count(const uint8_t *entry)
+static uint64_t storage_partition_count(const uint8_t *entry, uint32_t shift)
 {
-    return ((uint64_t)get_le32(&entry[12]) << DEN_MSC_BLOCK_SHIFT);
+    return ((uint64_t)get_le32(&entry[12]) << shift);
 }
 
 /* §9.5's partition is the 64 MB window the log promises, not whatever the
@@ -90,43 +97,224 @@ static int storage_state_valid(den_storage *s, uint64_t base, uint64_t length)
     return den_state_log_open(&log, &window.media, slots, 16u) == DEN_STATE_OK;
 }
 
-static void storage_probe_table(den_storage *s, const uint8_t *mbr)
+/* The HFS+ volume header's signature and version, big-endian at the header's
+ * first four bytes: 'H+' (0x482B) and version 4, the pair den_hfs_volume's
+ * parse_header requires of the primary and of the alternate. The constants
+ * live in that module's .c; these are the format's bytes, written as the
+ * reader writes them. */
+#define DEN_STORAGE_HFS_SIG_0 0x48u /* 'H' */
+#define DEN_STORAGE_HFS_SIG_1 0x2Bu /* '+' */
+#define DEN_STORAGE_HFS_VERSION 4u
+
+static int storage_hfs_header_answers(den_storage *s, uint64_t sector)
+{
+    uint8_t header[DEN_BLOCK_SECTOR_BYTES];
+
+    if (storage_read_512(s, sector, 1u, header) == 0)
+        return 0;
+    return (header[0] == DEN_STORAGE_HFS_SIG_0)
+        && (header[1] == DEN_STORAGE_HFS_SIG_1) && (header[2] == 0u)
+        && (header[3] == DEN_STORAGE_HFS_VERSION);
+}
+
+/* A music candidate validates when an HFS+ header answers where
+ * den_hfs_volume would look for one: the primary at +1024
+ * (DEN_HFS_VOLUME_HEADER_OFFSET), or the alternate 1024 bytes from the
+ * candidate's end. A sector that does not answer is a refusal, not a guess:
+ * the wrong reading of a table lands on plain file data or on zeros, and
+ * neither carries the signature. */
+static int storage_music_valid(den_storage *s, uint64_t base_bytes,
+                               uint64_t length_bytes)
+{
+    uint64_t base_sector;
+
+    if (length_bytes
+        < (uint64_t)DEN_HFS_VOLUME_HEADER_OFFSET + DEN_BLOCK_SECTOR_BYTES)
+        return 0;
+    base_sector = base_bytes >> DEN_BLOCK_SECTOR_LOG2;
+    if (storage_hfs_header_answers(
+            s, base_sector
+                    + (DEN_HFS_VOLUME_HEADER_OFFSET
+                       >> DEN_BLOCK_SECTOR_LOG2))
+        != 0)
+        return 1;
+    return storage_hfs_header_answers(
+        s, base_sector
+               + ((length_bytes - DEN_HFS_VOLUME_HEADER_OFFSET)
+                  >> DEN_BLOCK_SECTOR_LOG2));
+}
+
+static int storage_state_valid_ctx(void *context, uint64_t base_bytes,
+                                   uint64_t length_bytes)
+{
+    return storage_state_valid((den_storage *)context, base_bytes,
+                               length_bytes);
+}
+
+static int storage_music_valid_ctx(void *context, uint64_t base_bytes,
+                                   uint64_t length_bytes)
+{
+    return storage_music_valid((den_storage *)context, base_bytes,
+                               length_bytes);
+}
+
+/* One reading of the table, evaluated without touching the storage struct:
+ * the windows it would expose, and whether it validates at all. */
+typedef struct storage_mbr_candidate
+{
+    uint64_t music_base;   /* bytes */
+    uint64_t music_length; /* bytes */
+    uint64_t state_base;   /* bytes */
+    uint64_t state_length; /* bytes */
+    uint8_t have_music;
+    uint8_t have_state;
+} storage_mbr_candidate;
+
+static int storage_candidate_windows_equal(
+    const storage_mbr_candidate *a, const storage_mbr_candidate *b)
+{
+    if (a->have_music != b->have_music)
+        return 0;
+    if ((a->have_music != 0u)
+        && ((a->music_base != b->music_base)
+            || (a->music_length != b->music_length)))
+        return 0;
+    if (a->have_state != b->have_state)
+        return 0;
+    if ((a->have_state != 0u)
+        && ((a->state_base != b->state_base)
+            || (a->state_length != b->state_length)))
+        return 0;
+    return 1;
+}
+
+/* Evaluate one reading (`shift` sectors per word) of the table. Returns 1
+ * when the reading is admissible and validates — the contract in
+ * den_storage.h states both halves. The first entry of each kind that fits
+ * and validates wins its window, in table order, as the blind parser's first
+ * fitting entry did; a kind whose entries all fail validation exposes
+ * nothing. */
+static int storage_evaluate_candidate(den_storage *s, const uint8_t *mbr,
+                                      uint32_t shift,
+                                      const den_storage_probe_io *probe,
+                                      storage_mbr_candidate *out)
 {
     uint32_t i;
+    int admissible = 1;
+
+    out->music_base = 0u;
+    out->music_length = 0u;
+    out->state_base = 0u;
+    out->state_length = 0u;
+    out->have_music = 0u;
+    out->have_state = 0u;
 
     for (i = 0u; i < DEN_STORAGE_MBR_ENTRIES; ++i)
     {
         const uint8_t *entry = &mbr[DEN_STORAGE_MBR_BASE
                                     + (i * DEN_STORAGE_MBR_STRIDE)];
         uint8_t type = entry[4];
-        uint64_t start = storage_partition_start(entry);
-        uint64_t count = storage_partition_count(entry);
+        uint64_t start = storage_partition_start(entry, shift);
+        uint64_t count = storage_partition_count(entry, shift);
         uint64_t end = start + count;
+        int recognised;
 
         if ((type == 0x00u) || (count == 0u))
             continue;
-        /* A table that names a span past the drive is not a table this image
-         * can use; skip the entry rather than expose a negative window. */
+        recognised = (type == DEN_STORAGE_TYPE_HFS)
+                     || (type == DEN_STORAGE_TYPE_STATE);
+        /* A recognised entry whose span passes the drive disqualifies this
+         * reading of the whole table: the unit is a property of the table,
+         * and a reading that places its partitions off the drive is not a
+         * reading of this table on this drive. Entries of kinds this image
+         * does not use are not judged — they were never windows. */
         if ((end < start) || (end > s->ident.sectors))
+        {
+            if (recognised != 0)
+                admissible = 0;
             continue;
-
-        if ((type == DEN_STORAGE_TYPE_HFS) && (s->have_music == 0u))
-        {
-            s->music_base = start << DEN_BLOCK_SECTOR_LOG2;
-            s->music_length = count << DEN_BLOCK_SECTOR_LOG2;
-            s->have_music = 1u;
         }
-        else if ((type == DEN_STORAGE_TYPE_STATE) && (s->have_state == 0u))
+
+        if ((type == DEN_STORAGE_TYPE_HFS) && (out->have_music == 0u)
+            && (probe->music_valid != NULL))
         {
-            if (storage_state_valid(s, start << DEN_BLOCK_SECTOR_LOG2,
-                                    count << DEN_BLOCK_SECTOR_LOG2))
+            uint64_t base = start << DEN_BLOCK_SECTOR_LOG2;
+            uint64_t length = count << DEN_BLOCK_SECTOR_LOG2;
+
+            if (probe->music_valid(probe->context, base, length) != 0)
             {
-                s->state_base = start << DEN_BLOCK_SECTOR_LOG2;
-                s->state_length = (uint64_t)DEN_STATE_PARTITION_BYTES;
-                s->have_state = 1u;
+                out->music_base = base;
+                out->music_length = length;
+                out->have_music = 1u;
+            }
+        }
+        else if ((type == DEN_STORAGE_TYPE_STATE) && (out->have_state == 0u)
+                 && (probe->state_valid != NULL))
+        {
+            uint64_t base = start << DEN_BLOCK_SECTOR_LOG2;
+            uint64_t length = count << DEN_BLOCK_SECTOR_LOG2;
+
+            if (probe->state_valid(probe->context, base, length) != 0)
+            {
+                out->state_base = base;
+                out->state_length = (uint64_t)DEN_STATE_PARTITION_BYTES;
+                out->have_state = 1u;
             }
         }
     }
+
+    return (admissible != 0)
+        && ((out->have_music != 0u) || (out->have_state != 0u));
+}
+
+int den_storage_probe_mbr(den_storage *storage, const uint8_t *mbr,
+                          const den_storage_probe_io *probe)
+{
+    storage_mbr_candidate block_reading;
+    storage_mbr_candidate sector_reading;
+    const storage_mbr_candidate *chosen;
+    int block_valid;
+    int sector_valid;
+
+    if ((storage == NULL) || (mbr == NULL) || (probe == NULL))
+        return 0;
+
+    storage->music_base = 0u;
+    storage->music_length = 0u;
+    storage->state_base = 0u;
+    storage->state_length = 0u;
+    storage->have_music = 0u;
+    storage->have_state = 0u;
+
+    /* Both readings are always evaluated: choosing the legacy one first
+     * without asking the other would silently accept a table that validates
+     * under both, which is the ambiguous case the contract refuses. The
+     * validators only read, so asking both costs seeks, never writes. */
+    block_valid = storage_evaluate_candidate(storage, mbr,
+                                             DEN_MSC_BLOCK_SHIFT, probe,
+                                             &block_reading);
+    sector_valid = storage_evaluate_candidate(storage, mbr, 0u, probe,
+                                              &sector_reading);
+
+    if ((block_valid != 0) && (sector_valid == 0))
+        chosen = &block_reading;
+    else if ((sector_valid != 0) && (block_valid == 0))
+        chosen = &sector_reading;
+    else if ((block_valid != 0) && (sector_valid != 0)
+             && (storage_candidate_windows_equal(&block_reading,
+                                                 &sector_reading)
+                 != 0))
+        chosen = &block_reading;
+    else
+        return 0; /* neither validates, or both validate differently */
+
+    storage->music_base = chosen->music_base;
+    storage->music_length = chosen->music_length;
+    storage->have_music = chosen->have_music;
+    storage->state_base = chosen->state_base;
+    storage->state_length = chosen->state_length;
+    storage->have_state = chosen->have_state;
+    return 1;
 }
 
 den_err den_storage_open(den_storage *storage, den_pmu *pmu,
@@ -201,7 +389,15 @@ den_err den_storage_open(den_storage *storage, den_pmu *pmu,
     if ((status == DEN_ATA_OK) && (storage->ata_dev.port_timeout == 0u)
         && (mbr[510] == 0x55u) && (mbr[511] == 0xAAu))
     {
-        storage_probe_table(storage, mbr);
+        /* The probe reads both unit conventions and lets the validators
+         * choose, so a diskutil-made (512-byte) table and an Apple (4 KiB)
+         * table both reach their windows; see den_storage_probe_mbr. */
+        den_storage_probe_io probe;
+
+        probe.context = storage;
+        probe.state_valid = storage_state_valid_ctx;
+        probe.music_valid = storage_music_valid_ctx;
+        (void)den_storage_probe_mbr(storage, mbr, &probe);
     }
 
     /* No HFS+ entry: the shroud boundary den_msc recognises is the best the
