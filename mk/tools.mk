@@ -60,7 +60,7 @@ ALL_TARGETS   += tools-gates
 CHECK_TARGETS += tools-gates tools-repro tools-stack tools-gallery tools-qemu
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-fuzz tools-release-local
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-qemu-ipod tools-fuzz tools-release-local
 
 tools: tools-gates
 
@@ -92,6 +92,20 @@ tools-qemu: $(DEN_PIN_STAMP)
 	@[ -f build/bootloader/bootloader.elf ] || $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image >/dev/null
 	@[ -f build/firmware/firmware.elf ] || ( $(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null && $(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image >/dev/null )
 	@$(TOOLS_PYTHON) $(TOOLS_QEMU)/den_qemu_run.py
+
+# --- the S5L8702 iPod-Classic machine ---------------------------------------
+#   make -f mk/tools.mk tools-qemu-ipod
+#   QEMU_IPOD_CLASSIC=/path/to/qemu-system-arm make -f mk/tools.mk tools-qemu-ipod
+#
+# Boots the real bootloader -> firmware chain on the qemu-ipod-classic fork's
+# iPod-Classic machine. Deliberately absent from CHECK_TARGETS: that emulator
+# is a separate checkout this repository does not build, so, like
+# tools-release-local, this must never run as a side effect of `make checks`.
+# QEMU_IPOD_CLASSIC (or --qemu through TOOLS_QEMU_IPOD_ARGS) names the binary;
+# tools/qemu/QEMU-IPOD.md has the build and the disk layout.
+TOOLS_QEMU_IPOD_ARGS ?=
+tools-qemu-ipod:
+	@$(TOOLS_PYTHON) $(TOOLS_QEMU)/den_ipod_qemu.py $(TOOLS_QEMU_IPOD_ARGS)
 
 tools-fuzz:
 	@$(TOOLS_PYTHON) $(TOOLS_FUZZ)/run_fuzz.py --iters $(TOOLS_FUZZ_ITERS) --seed 42
