@@ -152,11 +152,84 @@ final class LyricsTests: XCTestCase {
             """)
 
         // 250ms − 500ms clamps at zero rather than wrapping into a negative
-        // stamp the formatter would print as a huge minute count.
+        // stamp the formatter would print as a huge minute count, and the
+        // clamp is named: the line did not keep the second it was written at.
         XCTAssertEqual(lines(of: preparation),
                        ["[00:00.000]b", "[00:00.500]a"])
         XCTAssertEqual(preparation.warnings,
-                       [.offsetApplied(milliseconds: -500)])
+                       [.offsetApplied(milliseconds: -500),
+                        .timestampsClamped(count: 1)])
+    }
+
+    // MARK: - timestamps the device's 32-bit range cannot hold
+
+    func testATimestampAtTheUInt32BoundaryIsKeptExactly() {
+        // 71582:47.295 is exactly UInt32.max milliseconds: the largest stamp
+        // the device can hold, and it must survive without a clamp.
+        let preparation = DenPodLyrics.prepare(text: "[71582:47.295]edge")
+
+        XCTAssertEqual(lines(of: preparation), ["[71582:47.295]edge"])
+        XCTAssertEqual(preparation.warnings, [])
+    }
+
+    func testATimestampPastTheBoundaryClampsInsteadOfTrapping() {
+        // The firmware computes `((mins * 60u) + secs) * 1000u` in wrapping
+        // uint32_t, so the device would show `[71583:00]` at the start of the
+        // song. The normaliser clamps to the largest stamp instead and says
+        // so: a line never moves before the second it was written at.
+        for (text, expected) in [
+            ("[71582:47.296]over", "[71582:47.295]over"),
+            ("[71583:00]past", "[71582:47.295]past"),
+            ("[999999:59.999]far", "[71582:47.295]far"),
+        ] {
+            let preparation = DenPodLyrics.prepare(text: text)
+
+            XCTAssertEqual(lines(of: preparation), [expected])
+            XCTAssertEqual(preparation.warnings,
+                           [.timestampsClamped(count: 1)])
+        }
+    }
+
+    func testAHugeOffsetSaturatesInsteadOfTrapping() {
+        // `[offset:9223372036854775807]` + a timed line used to trap in the
+        // Int64 sum. It saturates now, clamps into the device's range, and
+        // both the offset and the clamp are named.
+        let positive = DenPodLyrics.prepare(text: """
+            [offset:9223372036854775807]
+            [00:01.00]a
+            """)
+
+        XCTAssertEqual(lines(of: positive), ["[71582:47.295]a"])
+        XCTAssertEqual(positive.warnings, [
+            .offsetApplied(milliseconds: Int.max),
+            .timestampsClamped(count: 1),
+        ])
+
+        let negative = DenPodLyrics.prepare(text: """
+            [offset:-9223372036854775807]
+            [00:01.00]a
+            """)
+
+        XCTAssertEqual(lines(of: negative), ["[00:00.000]a"])
+        XCTAssertEqual(negative.warnings, [
+            .offsetApplied(milliseconds: -Int.max),
+            .timestampsClamped(count: 1),
+        ])
+    }
+
+    func testAnOffsetPastTheBoundaryClamps() {
+        // A huge but Int64-representable offset: the sum does not overflow,
+        // the device's range does, and the clamp is still named.
+        let preparation = DenPodLyrics.prepare(text: """
+            [offset:5000000000]
+            [00:01.00]a
+            """)
+
+        XCTAssertEqual(lines(of: preparation), ["[71582:47.295]a"])
+        XCTAssertEqual(preparation.warnings, [
+            .offsetApplied(milliseconds: 5_000_000_000),
+            .timestampsClamped(count: 1),
+        ])
     }
 
     // MARK: - the caps, each named when it bites
@@ -235,6 +308,12 @@ final class LyricsTests: XCTestCase {
         XCTAssertTrue(record.message.contains("Music/a.lrc"))
         XCTAssertTrue(record.message.contains("8"))
         XCTAssertTrue(record.message.contains("32"))
+
+        let clamped = LyricsWarningRecord(
+            trackHash: hash(1), lyricsPath: "Music/b.lrc",
+            warning: .timestampsClamped(count: 2))
+        XCTAssertTrue(clamped.message.contains("Music/b.lrc"))
+        XCTAssertTrue(clamped.message.contains("2"))
     }
 
     // MARK: - finding the sidecar
@@ -285,18 +364,51 @@ final class LyricsTests: XCTestCase {
         // ID3v2.3: UTF-8 text encoding (3), language "eng", empty descriptor.
         var body: [UInt8] = [3] + Array("eng".utf8) + [0]
         body += Array("[00:01.00]embedded".utf8)
-        var frame: [UInt8] = Array("USLT".utf8) + be32(UInt32(body.count))
+        let frame: [UInt8] = Array("USLT".utf8) + be32(UInt32(body.count))
             + [0, 0] + body
-        let tagEnd = syncsafe(frame.count)
-        var data: [UInt8] = Array("ID3".utf8) + [3, 0, 0] + tagEnd
-        data += frame
-        frame = []
+        // v2.3 stores the tag size as a plain 32-bit integer.
+        let data: [UInt8] = Array("ID3".utf8) + [3, 0, 0]
+            + be32(UInt32(frame.count)) + frame
 
         let text = DenPodLyrics.embeddedLyrics(in: Data(data))
 
         XCTAssertEqual(text, "[00:01.00]embedded")
         let preparation = DenPodLyrics.prepare(text: text!)
         XCTAssertEqual(lines(of: preparation), ["[00:01.000]embedded"])
+    }
+
+    func testEmbeddedID3v24TagSizeIsSyncsafe() {
+        // v2.4 keeps the syncsafe tag size (and frame size) the v2.3 fix
+        // must not have changed.
+        var body: [UInt8] = [3] + Array("eng".utf8) + [0]
+        body += Array("[00:01.00]v24".utf8)
+        let frame: [UInt8] = Array("USLT".utf8) + syncsafe(body.count)
+            + [0, 0] + body
+        let data: [UInt8] = Array("ID3".utf8) + [4, 0, 0]
+            + syncsafe(frame.count) + frame
+
+        XCTAssertEqual(DenPodLyrics.embeddedLyrics(in: Data(data)),
+                       "[00:01.00]v24")
+    }
+
+    func testID3v23FramesPast128BytesAreFound() {
+        // A v2.3 tag is a plain 32-bit size, not syncsafe. Read as syncsafe,
+        // the 150-byte TIT2 before the USLT makes `end` fall short of the
+        // lyrics frame, and they are silently missed. This is the common real
+        // tag: any v2.3 tag over 127 bytes, which is nearly every tag with art.
+        let title = Array(repeating: UInt8(0x54), count: 150)
+        let tit2: [UInt8] = Array("TIT2".utf8) + be32(UInt32(title.count))
+            + [0, 0] + title
+        var body: [UInt8] = [3] + Array("eng".utf8) + [0]
+        body += Array("[00:01.00]embedded".utf8)
+        let uslt: [UInt8] = Array("USLT".utf8) + be32(UInt32(body.count))
+            + [0, 0] + body
+        let frames = tit2 + uslt
+        let data: [UInt8] = Array("ID3".utf8) + [3, 0, 0]
+            + be32(UInt32(frames.count)) + frames
+
+        XCTAssertEqual(DenPodLyrics.embeddedLyrics(in: Data(data)),
+                       "[00:01.00]embedded")
     }
 
     func testEmbeddedFLACVorbisLyricsAreRead() {

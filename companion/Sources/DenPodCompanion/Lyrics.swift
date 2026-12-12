@@ -76,6 +76,14 @@ public enum LyricsWarning: Hashable, Sendable {
     /// the wrong second. The value is the offset that was applied.
     case offsetApplied(milliseconds: Int)
 
+    /// Timestamps the device's 32-bit millisecond range could not hold were
+    /// clamped into it. The firmware parser wraps such a value in `uint32_t`,
+    /// which would move the line to the start of the song; the normaliser
+    /// clamps instead, so a line never plays before the second it was written
+    /// at, and says so here rather than showing the move as a surprise.
+    /// `count` is how many timestamps were clamped.
+    case timestampsClamped(count: Int)
+
     /// The source's bytes were not UTF-8 and were read as ISO Latin-1, the
     /// superset that keeps every byte value. The device will show the
     /// re-encoded UTF-8; if that is not what the person wrote, the sidecar on
@@ -165,6 +173,10 @@ public struct LyricsWarningRecord: Hashable, Sendable {
         case let .offsetApplied(milliseconds):
             return "\(subject): its [offset:\(milliseconds)] was applied to"
                 + " every timestamp, because the device ignores the tag."
+        case let .timestampsClamped(count):
+            return "\(subject): \(count) timestamp"
+                + (count == 1 ? "" : "s") + " clamped to the range the device"
+                + " can show."
         case .nonUTF8DecodedAsLatin1:
             return "\(subject): the source was not UTF-8 and was read as"
                 + " Latin-1."
@@ -286,6 +298,7 @@ public enum DenPodLyrics {
         var offsetMilliseconds = 0
         var sawOffset = false
         var entries: [LyricsLine] = []
+        var clampedTimestamps = 0
 
         for rawLine in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
             if rawLine.isEmpty { continue }
@@ -301,9 +314,11 @@ public enum DenPodLyrics {
             }
 
             var rest = rawLine[...]
-            var times: [UInt32] = []
-            while times.count < 4, let (milliseconds, after) = lrcTag(at: rest) {
-                times.append(milliseconds)
+            var times: [(milliseconds: UInt32, clamped: Bool)] = []
+            while times.count < 4,
+                  let (milliseconds, clamped, after) = lrcTag(at: rest)
+            {
+                times.append((milliseconds, clamped))
                 rest = after
             }
             guard !times.isEmpty else { continue }
@@ -311,8 +326,9 @@ public enum DenPodLyrics {
             let trimmed = rest.trimmingCharacters(
                 in: CharacterSet(charactersIn: " \t"))
             guard !trimmed.isEmpty else { continue }
-            for milliseconds in times {
-                entries.append(LyricsLine(timeMilliseconds: milliseconds,
+            for time in times {
+                if time.clamped { clampedTimestamps += 1 }
+                entries.append(LyricsLine(timeMilliseconds: time.milliseconds,
                                           text: trimmed))
             }
         }
@@ -328,14 +344,25 @@ public enum DenPodLyrics {
         // Earliest first, stable for equal stamps — the device keeps the
         // file's order among equals, and repeating a line at one stamp is a
         // chorus written twice, not a mistake to deduplicate.
+        //
+        // The offset sum is computed with overflow reported, never trapping:
+        // a huge `[offset:…]` saturates instead of crashing, and the result is
+        // clamped into the device's range (the same clamp at zero the offset
+        // has always had, now counted when it bites).
         let shifted = entries.map { line -> LyricsLine in
-            let adjusted = Int64(line.timeMilliseconds)
-                + Int64(offsetMilliseconds)
-            return LyricsLine(
-                timeMilliseconds: UInt32(clamping: max(adjusted, 0)),
-                text: line.text)
+            let (sum, overflowed) = Int64(line.timeMilliseconds)
+                .addingReportingOverflow(Int64(offsetMilliseconds))
+            let saturated = overflowed
+                ? (offsetMilliseconds > 0 ? Int64.max : Int64.min)
+                : sum
+            let clamped = UInt32(clamping: max(saturated, 0))
+            if Int64(clamped) != saturated { clampedTimestamps += 1 }
+            return LyricsLine(timeMilliseconds: clamped, text: line.text)
         }
         let sorted = shifted.sorted { $0.timeMilliseconds < $1.timeMilliseconds }
+        if clampedTimestamps > 0 {
+            warnings.append(.timestampsClamped(count: clampedTimestamps))
+        }
 
         var kept = sorted
         if kept.count > maxLines {
@@ -418,7 +445,7 @@ public enum DenPodLyrics {
     /// head is not a time tag — metadata like `[ti:…]` lands here, as it
     /// does on the device.
     private static func lrcTag(at line: Substring)
-        -> (milliseconds: UInt32, after: Substring)?
+        -> (milliseconds: UInt32, clamped: Bool, after: Substring)?
     {
         var index = line.startIndex
         guard index < line.endIndex, line[index] == "[" else { return nil }
@@ -450,9 +477,16 @@ public enum DenPodLyrics {
 
         guard index < line.endIndex, line[index] == "]" else { return nil }
         index = line.index(after: index)
-        let milliseconds = (minutes * 60 + seconds) * 1_000
-            + fractionMilliseconds
-        return (milliseconds, line[index...])
+        // The firmware computes this in wrapping `uint32_t`
+        // (`((mins * 60u) + secs) * 1000u + frac_ms`), so the device would
+        // silently wrap a huge stamp to the start of the song. The normaliser
+        // computes the exact value in UInt64 and clamps to the device's range
+        // instead: a line never moves before the second it was written at.
+        // The clamp is reported, never silent.
+        let exact = (UInt64(minutes) * 60 + UInt64(seconds)) * 1_000
+            + UInt64(fractionMilliseconds)
+        let clamped = exact > UInt64(UInt32.max)
+        return (clamped ? UInt32.max : UInt32(exact), clamped, line[index...])
     }
 
     /// A run of ASCII digits the way `lb_parse_u32_digits` counts it: every
@@ -559,8 +593,12 @@ public enum DenPodLyrics {
         let base = data.startIndex
         let major = Int(data[base + 3])
         let flags = data[base + 5]
-        let declared = major == 2 ? Int(be32(data, at: base + 6))
-                                  : syncsafe(data, at: base + 6)
+        // Syncsafe sizes arrived with ID3v2.4. v2.2 and v2.3 store the tag
+        // size as a plain 32-bit integer; reading a v2.3 tag as syncsafe
+        // drops the high bit of every byte, cutting `end` short and hiding
+        // every frame past it (most real v2.3 tags, which carry cover art).
+        let declared = major == 4 ? syncsafe(data, at: base + 6)
+                                  : Int(be32(data, at: base + 6))
         let end = min(data.endIndex, base + 10 + declared)
         var cursor = base + 10
 
