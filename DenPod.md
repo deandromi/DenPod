@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 55 · ba5d3a2 · 2026-12-12
+> Revision: 56 · 19b582e · 2026-12-12
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1768,6 +1768,29 @@ The boot partition is where the first stage's expectations have to be met, so it
 comes early and its shape is not negotiable (§1.5). The order of the other two
 follows from it.
 
+The map the firmware reads is the MBR's, and the MBR's start and count words
+carry no unit of their own: a table `diskutil` made (README Step 2) numbers in
+512-byte sectors, and Apple's own tables number in 4 KiB blocks. The firmware
+assumes neither. It reads the table both ways and exposes the state and music
+windows only from the reading that validates — the state partition when §9.5's
+log opens at its base, the music partition when an HFS+ volume header answers
+there (the signature and version the HFS+ reader requires, primary at +1024 or
+the alternate 1024 bytes from the volume's end). One entry of either kind
+naming a span past the drive disqualifies that reading of the whole table, and
+a table that validates under both readings differently — or under neither —
+exposes no windows at all. **Measured 2026-12-12 at `19b582e`:** the firmware
+host suite's `storage_mbr` cases (8, in `make -f mk/firmware.mk
+firmware-test`) prove both encodings of one layout reaching the same two
+windows over a drive large enough that the wrong reading also fits, with the
+invalid, ambiguous and split tables refused; and in QEMU both encodings boot
+bootloader → firmware → Root to the byte-identical frame, sha256
+`179198203b906bf87992d0b88162f7ae31ec5e5929057dd1846e44db3cd86c2a`
+(`tools/qemu/den_ipod_qemu.py`, `--mbr-units sector` for the diskutil
+encoding). That is `tested` (§14.5) — QEMU is a model, and no device has run
+it. At the same commit `firmware.bin` is 488,900 bytes (7,899,708 spare under
+`DEN_IMAGE_MAX_BYTES`); the two dated sizes in §14.11 remain the record of
+their own commits.
+
 ### 9.3 Why HFS+ stays
 
 Not because it is good. Because §8's repair path is `diskutil` → `fsck_hfs` →
@@ -3213,6 +3236,8 @@ which items those are.** At this moment:
 | 750 ms Menu hold, 4 ms input slice, and the `board/6g` hardware wheel reader | §6.6, §12.3, `firmware/den_app.c` |
 | Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
+| The cost of probing both MBR readings on a real 6G — the state log and the HFS+ headers are read at both candidate bases before either is believed | §9.2 |
+| The state window on a 512-byte-unit (diskutil-made) disk, seen on a device: the host suite proves the selection and QEMU's screen proves the music window, but the state partition's absence is silent on screen | §9.2 |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
