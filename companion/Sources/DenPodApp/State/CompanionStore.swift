@@ -639,6 +639,14 @@ public final class CompanionStore {
 
         lastHistoryIndexTracks = tracks
 
+        // A relaunch starts with the watermark at 0; continue from what the
+        // volume already records, or the same ring is imported all over
+        // again (Oscar bug 3).
+        if let mountURL = monitor.connectedDevice?.mountURL {
+            let stored = (try? ScrobbleHistoryStore.read(from: mountURL)) ?? []
+            loadScrobbleWatermark(from: mountURL, storedEntries: stored)
+        }
+
         let imported = StateLogReader.scrobbleEntries(
             from: snapshot,
             indexTracks: tracks,
@@ -649,6 +657,7 @@ public final class CompanionStore {
         }
 
         if !imported.entries.isEmpty {
+            var storedEverywhere = true
             if let mountURL = monitor.connectedDevice?.mountURL {
                 do {
                     try await Task.detached(priority: .utility) {
@@ -659,12 +668,21 @@ public final class CompanionStore {
                     let mountedCount = (try? ScrobbleHistoryStore.read(from: mountURL).count) ?? 0
                     pendingScrobbleCount = mountedCount + importedScrobbles.count
                 } catch {
+                    storedEverywhere = false
                     importedScrobbles.append(contentsOf: imported.entries)
                     pendingScrobbleCount += imported.entries.count
                 }
             } else {
+                storedEverywhere = false
                 importedScrobbles.append(contentsOf: imported.entries)
                 pendingScrobbleCount = importedScrobbles.count
+            }
+
+            // Only persist once every new play is stored: a failed append
+            // must be retried next launch, and the sequence each stored
+            // entry carries keeps the retry from appending what did land.
+            if storedEverywhere {
+                persistScrobbleWatermarkIfMounted()
             }
 
             rebuildListeningHistory(
@@ -679,7 +697,10 @@ public final class CompanionStore {
 
         // Nothing new to import, but the snapshot's ring and resumes are
         // still history worth showing (e.g. after a flush cleared the
-        // stored entries, or a state image is re-imported).
+        // stored entries, or a state image is re-imported). The watermark
+        // may still have advanced past records that were skipped (spoken,
+        // or no index match); persisting it stops them being replayed.
+        persistScrobbleWatermarkIfMounted()
         rebuildListeningHistory(
             storedEntries: await storedScrobbleEntriesForHistory())
 
@@ -706,6 +727,28 @@ public final class CompanionStore {
             (try? ScrobbleHistoryStore.read(from: mountURL)) ?? []
         }.value
         return mounted + importedScrobbles
+    }
+
+    /// Continue the import watermark from what the volume records: the
+    /// persisted watermark and the sequences of the plays stored beside it.
+    /// The session value only ever rises, so an import this session that
+    /// already advanced does not go backwards.
+    private func loadScrobbleWatermark(from mountURL: URL,
+                                       storedEntries: [ScrobbleEntry]) {
+        let recorded = ScrobbleHistoryStore.readWatermark(
+            from: mountURL, storedEntries: storedEntries)
+        if recorded > lastScrobbledSequence {
+            lastScrobbledSequence = recorded
+        }
+    }
+
+    /// Save the watermark next to `scrobbles.json`, when a volume is mounted
+    /// to save it on. A failed write is not fatal: the stored entries carry
+    /// their sequences, so the next import still recognises them.
+    private func persistScrobbleWatermarkIfMounted() {
+        guard lastScrobbledSequence > 0,
+              let mountURL = monitor.connectedDevice?.mountURL else { return }
+        try? ScrobbleHistoryStore.writeWatermark(lastScrobbledSequence, to: mountURL)
     }
 
     /// Rebuild `listeningHistory` from the retained snapshot (if any), the
@@ -836,6 +879,8 @@ public final class CompanionStore {
                 applyDeviceSettings(settings)
             }
             playlists = loadedState.1
+            loadScrobbleWatermark(from: device.mountURL,
+                                  storedEntries: loadedState.2)
             pendingScrobbleCount = loadedState.2.count + importedScrobbles.count
             rebuildListeningHistory(
                 storedEntries: loadedState.2 + importedScrobbles)
@@ -843,6 +888,8 @@ public final class CompanionStore {
             let mountedEntries = await Task.detached(priority: .utility) {
                 (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
             }.value
+            loadScrobbleWatermark(from: device.mountURL,
+                                  storedEntries: mountedEntries)
             pendingScrobbleCount = mountedEntries.count + importedScrobbles.count
             rebuildListeningHistory(
                 storedEntries: mountedEntries + importedScrobbles)

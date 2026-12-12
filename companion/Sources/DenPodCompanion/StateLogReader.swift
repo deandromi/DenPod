@@ -424,7 +424,8 @@ public enum StateLogReader {
                 artist: track.artist,
                 track: track.title,
                 album: track.album.isEmpty ? nil : track.album,
-                playedAtUnixSeconds: baseTimestamp + timestampOffset))
+                playedAtUnixSeconds: baseTimestamp + timestampOffset,
+                sequence: scrobble.sequence))
             timestampOffset += 1
         }
 

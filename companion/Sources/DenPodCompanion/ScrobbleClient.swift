@@ -16,17 +16,24 @@ public struct ScrobbleEntry: Codable, Equatable, Hashable, Sendable {
     public var track: String
     public var album: String?
     public var playedAtUnixSeconds: UInt64
+    /// The device ring sequence this play was imported from, when it came
+    /// from the state log. It is the play's identity on the device, so a
+    /// re-import of the same ring record can be recognised instead of
+    /// appended twice; nil for a caller with no device record behind it.
+    public var sequence: UInt32?
 
     public init(
         artist: String,
         track: String,
         album: String? = nil,
-        playedAtUnixSeconds: UInt64
+        playedAtUnixSeconds: UInt64,
+        sequence: UInt32? = nil
     ) {
         self.artist = artist
         self.track = track
         self.album = album
         self.playedAtUnixSeconds = playedAtUnixSeconds
+        self.sequence = sequence
     }
 }
 

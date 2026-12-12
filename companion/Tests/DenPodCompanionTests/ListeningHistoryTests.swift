@@ -114,6 +114,36 @@ final class ListeningHistoryTests: XCTestCase {
         XCTAssertEqual(summary.playCounts.first { $0.title == "Dawn Chorus" }?.count, 2)
     }
 
+    func testDuplicateStoredSequencesCountOnce() {
+        // A re-import before the watermark was persisted stored the same ring
+        // play twice. Both entries carry sequence 1, so the merge treats them
+        // as the one play they are instead of inflating the counts.
+        let tracks = [
+            indexTrack(hashLow: dawnHash, artist: "Boards of Canada",
+                       title: "Dawn Chorus"),
+        ]
+        let snap = snapshot(scrobbles: [
+            ringPlay(hash: dawnHash, sequence: 1),
+            ringPlay(hash: dawnHash, sequence: 2),
+        ])
+        let stored = [
+            ScrobbleEntry(artist: "Boards of Canada", track: "Dawn Chorus",
+                          playedAtUnixSeconds: 100, sequence: 1),
+            ScrobbleEntry(artist: "Boards of Canada", track: "Dawn Chorus",
+                          playedAtUnixSeconds: 200, sequence: 1),
+            ScrobbleEntry(artist: "Boards of Canada", track: "Dawn Chorus",
+                          playedAtUnixSeconds: 300, sequence: 2),
+        ]
+
+        let summary = ListeningHistory.build(
+            snapshot: snap, indexTracks: tracks, storedEntries: stored,
+            importedThroughSequence: 2)
+
+        XCTAssertEqual(summary.totalPlayCount, 2)
+        XCTAssertEqual(summary.plays.map(\.sequence), [2, 1])
+        XCTAssertEqual(summary.playCounts.first?.count, 2)
+    }
+
     func testFlushRestoresRingPlaysWithoutStoredEntries() {
         // After an opt-in flush the stored file is cleared; the ring plays
         // remain the record and must not vanish or double.

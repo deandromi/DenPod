@@ -364,6 +364,9 @@ final class StateLogReaderTests: XCTestCase {
                        [1_000_000, 1_000_001])
         XCTAssertEqual(all.entries.first?.artist, "Talk Talk")
         XCTAssertEqual(all.entries.first?.album, "Spirit of Eden")
+        // Each entry carries the ring sequence it came from, so a re-import
+        // can recognise the play instead of appending it twice.
+        XCTAssertEqual(all.entries.map(\.sequence), [1, 3])
         XCTAssertEqual(all.maxSequence, 5)
 
         // The watermark skips sequence 1; spoken, unknown and silent records

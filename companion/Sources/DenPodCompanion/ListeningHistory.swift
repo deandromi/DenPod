@@ -185,7 +185,17 @@ public enum ListeningHistory {
         var plays: [ListeningHistoryPlay] = []
         plays.reserveCapacity(ringPlays.count + storedEntries.count)
 
+        // A stored entry that carries a device sequence is one play; the same
+        // sequence stored twice is the same play imported twice (the bug a
+        // lost import watermark used to cause), so it is counted once. Old
+        // entries without a sequence cannot be told apart and are kept.
+        var storedSequences = Set<UInt32>()
+
         for entry in storedEntries {
+            if let sequence = entry.sequence,
+               !storedSequences.insert(sequence).inserted {
+                continue
+            }
             let match = ringPlays.indices.first { index in
                 guard !consumed[index],
                       let sequence = ringPlays[index].sequence,
