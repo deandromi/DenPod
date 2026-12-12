@@ -165,6 +165,20 @@ int den_storage_state_window(const den_storage *storage, uint64_t *base,
  * DEN_ERR_STATE. Errors: DEN_ERR_ARGUMENT, DEN_ERR_TIMEOUT, DEN_ERR_STATE. */
 den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot);
 
+/* §10.5's promotion for a boot whose handoff page names no slot: the state
+ * itself says which slot is running, so read it and promote `active_slot`.
+ *
+ * The state's own guards stay the authority (den_bootstate_promote: a state
+ * that never loaded is refused, and the slot must be the active one). The one
+ * rule added here is what a promotion may move: TRYING becomes GOOD, GOOD is a
+ * no-op, and FAILED or EMPTY is refused. The bootloader never launches either
+ * of those, so a firmware that claims to be running from one is not describing
+ * reality, and a failed image is not resurrected by the program it failed.
+ *
+ * Errors are the ones above; a state that did not load and a slot that may not
+ * be promoted are both DEN_ERR_STATE. */
+den_err den_storage_promote_active_io(const den_sector_io *io);
+
 /* The same on an open drive: locate §9.6's boot records the way the bootloader
  * does (base 0, the MBR's partition starts and ends, the known Apple 6G/7G
  * shrouded boundaries, each with its ±8-sector 4 KiB neighbours), promote the
@@ -175,5 +189,9 @@ den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot);
  * when the drive is not open or the records are not found, and the mapping
  * above for the promotion itself. */
 den_err den_storage_promote_slot(den_storage *storage, uint32_t slot);
+
+/* The fallback above, on an open drive: locate the records, promote the active
+ * slot, and flush on success. The same errors as den_storage_promote_slot. */
+den_err den_storage_promote_active(den_storage *storage);
 
 #endif /* DEN_STORAGE_H_INCLUDED */

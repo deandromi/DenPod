@@ -55,11 +55,11 @@ FW_BUILD := build/firmware
 FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c \
                  $(FW_DIR)/den_prefs.c $(FW_DIR)/den_usb_bridge.c \
                  $(FW_DIR)/den_storage.c $(FW_DIR)/den_library_bridge.c \
-                 $(FW_DIR)/den_playback_bridge.c
+                 $(FW_DIR)/den_playback_bridge.c $(FW_DIR)/den_promote.c
 FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_DIR)/den_runtime.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
 FW_UNITS      := main den_runtime den_app den_gaps den_prefs den_usb_bridge \
-                 den_storage den_library_bridge den_playback_bridge
+                 den_storage den_library_bridge den_playback_bridge den_promote
 
 # The USB mass-storage bridge's dependencies, named as this lane's dependency
 # list and readable as one (§3.1): the OTG controller and the 6G ATA block are

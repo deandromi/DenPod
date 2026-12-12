@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* test_promote.c — §10.5's promotion through the firmware's sector seam.
  *
- * The record layer is the boot chain's own (shared/services/state), and this
- * case drives it through den_storage_promote_io with an in-memory sector map:
- * write a state with slot 0 trying, promote it, read it back good. The drive's
- * record lookup (base 0, the MBR entries, the shrouded boundaries) is the
- * bootloader's own list and the boot lane's suite covers that list; what this
- * case adds is that the firmware reaches the same seam and that a closed drive
- * is a refusal rather than a guess.
+ * The record layer is the boot chain's own (shared/services/state), and these
+ * cases drive it through den_storage_promote_io and den_storage_promote_active_io
+ * with an in-memory sector map: write a state, promote, read it back. The
+ * drive's record lookup (base 0, the MBR entries, the shrouded boundaries) is
+ * the bootloader's own list and the boot lane's suite covers that list; what
+ * these cases add is that the firmware reaches the same seam, that a closed
+ * drive is a refusal rather than a guess, and that the fallback for a boot
+ * whose handoff page names no slot promotes the active TRYING slot only.
+ *
+ * The policy cases at the end are den_promote's: which promotion the page
+ * facts choose, and that a promotion which does not land leaves §8.5's failure
+ * record (read back through the real den_prefs over the suite's state media).
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -15,10 +20,12 @@
 
 #include "den_block.h"
 #include "den_bootstate.h"
+#include "den_promote.h"
 #include "den_records.h"
 #include "den_sector_io.h"
 #include "den_storage.h"
 #include "den_test.h"
+#include "state_media.h"
 
 #define TEST_SECTORS 16u
 #define TEST_FIRST_SECTOR ((uint32_t)(DEN_RECORDS_SECTOR + DEN_SEC_STATE0))
@@ -103,7 +110,8 @@ static void fresh(void)
 
 /* A state with one slot trying, as the bootloader's choose leaves it before a
  * jump. */
-static den_refusal write_trying(uint32_t slot)
+static den_refusal write_state(uint32_t active, uint16_t s0, uint16_t s1,
+                               uint16_t a0, uint16_t a1)
 {
     den_boot_state state;
     den_boot_state next;
@@ -114,10 +122,22 @@ static den_refusal write_trying(uint32_t slot)
     if (den_state_read(&media.io, &state, &cache) != DEN_REFUSE_NONE)
         return DEN_REFUSE_IO;
     next = state;
-    next.active_slot = slot;
-    next.slot_state[slot] = (uint16_t)DEN_SLOT_TRYING;
-    next.attempts[slot] = 1u;
+    next.active_slot = active;
+    next.slot_state[0] = s0;
+    next.slot_state[1] = s1;
+    next.attempts[0] = a0;
+    next.attempts[1] = a1;
     return den_state_write(&media.io, &next, &state, &cache);
+}
+
+static den_refusal write_trying(uint32_t slot)
+{
+    uint16_t states[2] = { (uint16_t)DEN_SLOT_EMPTY, (uint16_t)DEN_SLOT_EMPTY };
+    uint16_t attempts[2] = { 0u, 0u };
+
+    states[slot] = (uint16_t)DEN_SLOT_TRYING;
+    attempts[slot] = 1u;
+    return write_state(slot, states[0], states[1], attempts[0], attempts[1]);
 }
 
 static int case_promote_marks_the_slot_good(void)
@@ -215,6 +235,264 @@ static int case_a_closed_drive_is_not_promoted(void)
     storage.ready = 1u;
     storage.ident.sectors = 0u; /* nowhere for a record to live */
     CHECK_EQ(den_storage_promote_slot(&storage, 0u), DEN_ERR_STATE);
+
+    CHECK_EQ(den_storage_promote_active(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_promote_active(&storage), DEN_ERR_STATE);
+    return 0;
+}
+
+/* --- the fallback: the state names the slot the page could not ------------ */
+
+static int case_active_promotion_marks_the_trying_slot_good(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+
+    fresh();
+    CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_OK);
+
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_GOOD);
+    CHECK_EQ(state.attempts[0], 0u);
+
+    /* The active slot is the one promoted, not slot 0 by habit: here slot 1
+     * runs and slot 0 is the failed one it took over from. */
+    fresh();
+    CHECK_EQ(write_state(1u, (uint16_t)DEN_SLOT_FAILED,
+                         (uint16_t)DEN_SLOT_TRYING, 3u, 1u), DEN_REFUSE_NONE);
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_OK);
+    CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.slot_state[1], (uint16_t)DEN_SLOT_GOOD);
+    CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_FAILED);
+    CHECK_EQ(state.attempts[1], 0u);
+    return 0;
+}
+
+static int case_active_promotion_of_good_is_a_no_op(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    uint32_t writes;
+
+    fresh();
+    CHECK_EQ(write_state(0u, (uint16_t)DEN_SLOT_GOOD, (uint16_t)DEN_SLOT_EMPTY,
+                         0u, 0u), DEN_REFUSE_NONE);
+    writes = media.writes;
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_OK);
+    CHECK_EQ(media.writes, writes);
+
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_GOOD);
+    return 0;
+}
+
+static int case_failed_and_empty_are_not_resurrected(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    uint32_t writes;
+
+    /* The bootloop's own state: slot 0 FAILED after three unrecorded promotions.
+     * The fallback must not turn it GOOD wholesale. */
+    fresh();
+    CHECK_EQ(write_state(0u, (uint16_t)DEN_SLOT_FAILED, (uint16_t)DEN_SLOT_EMPTY,
+                         3u, 0u), DEN_REFUSE_NONE);
+    writes = media.writes;
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_ERR_STATE);
+    CHECK_EQ(media.writes, writes);
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_FAILED);
+    CHECK_EQ(state.attempts[0], 3u);
+
+    /* An empty active slot is not filled either: there is no image to mark. */
+    fresh();
+    CHECK_EQ(write_state(0u, (uint16_t)DEN_SLOT_EMPTY, (uint16_t)DEN_SLOT_EMPTY,
+                         0u, 0u), DEN_REFUSE_NONE);
+    writes = media.writes;
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_ERR_STATE);
+    CHECK_EQ(media.writes, writes);
+    return 0;
+}
+
+static int case_active_promotion_refusals(void)
+{
+    den_sector_io bad;
+
+    fresh();
+    memset(&bad, 0, sizeof bad);
+    CHECK_EQ(den_storage_promote_active_io(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_promote_active_io(&bad), DEN_ERR_ARGUMENT);
+    bad = media.io;
+    bad.sector_bytes = DEN_BLOCK_SECTOR_BYTES * 8u;
+    CHECK_EQ(den_storage_promote_active_io(&bad), DEN_ERR_ARGUMENT);
+
+    /* Neither copy validates: there is no state to promote from. */
+    fresh();
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_ERR_STATE);
+
+    fresh();
+    CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
+    media.timeout = 1u;
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_ERR_TIMEOUT);
+
+    fresh();
+    CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
+    media.garbage = 1u;
+    CHECK_EQ(den_storage_promote_active_io(&media.io), DEN_ERR_STATE);
+    return 0;
+}
+
+/* --- the decision: page facts in, one promotion out ----------------------- */
+
+struct promote_calls
+{
+    int slot_calls;
+    uint32_t slot_arg;
+    int active_calls;
+    den_err slot_result;
+    den_err active_result;
+    int log_calls;
+    uint16_t log_code;
+    uint32_t log_detail;
+    uint64_t log_context;
+};
+
+static struct promote_calls calls;
+
+static den_err fake_promote_slot(void *context, uint32_t slot)
+{
+    struct promote_calls *c = (struct promote_calls *)context;
+
+    ++c->slot_calls;
+    c->slot_arg = slot;
+    return c->slot_result;
+}
+
+static den_err fake_promote_active(void *context)
+{
+    struct promote_calls *c = (struct promote_calls *)context;
+
+    ++c->active_calls;
+    return c->active_result;
+}
+
+static void fake_log(void *context, uint16_t code, uint32_t detail,
+                     uint64_t log_context)
+{
+    struct promote_calls *c = (struct promote_calls *)context;
+
+    ++c->log_calls;
+    c->log_code = code;
+    c->log_detail = detail;
+    c->log_context = log_context;
+}
+
+static void reset_calls(void)
+{
+    memset(&calls, 0, sizeof calls);
+}
+
+static den_promote_io fake_io(void)
+{
+    den_promote_io io;
+
+    io.promote_context = &calls;
+    io.log_context = &calls;
+    io.promote_slot = fake_promote_slot;
+    io.promote_active = fake_promote_active;
+    io.log_failure = fake_log;
+    return io;
+}
+
+static int case_the_page_chooses_the_promotion(void)
+{
+    den_promote_io io = fake_io();
+
+    /* A page this build wrote: its slot, and nothing asked of the state. */
+    reset_calls();
+    den_promote_after_self_test(&io, 1u, 1u, 1u);
+    CHECK_EQ(calls.slot_calls, 1);
+    CHECK_EQ(calls.slot_arg, 1u);
+    CHECK_EQ(calls.active_calls, 0);
+    CHECK_EQ(calls.log_calls, 0);
+
+    /* A page that decoded but denies verification: no promotion at all. */
+    reset_calls();
+    den_promote_after_self_test(&io, 1u, 0u, 0u);
+    CHECK_EQ(calls.slot_calls, 0);
+    CHECK_EQ(calls.active_calls, 0);
+    CHECK_EQ(calls.log_calls, 0);
+
+    /* No usable page (invalid or absent are the same fact here): the state. */
+    reset_calls();
+    den_promote_after_self_test(&io, 0u, 0u, 0u);
+    CHECK_EQ(calls.slot_calls, 0);
+    CHECK_EQ(calls.active_calls, 1);
+    CHECK_EQ(calls.log_calls, 0);
+    return 0;
+}
+
+static int case_a_failed_promotion_is_logged(void)
+{
+    den_promote_io io = fake_io();
+
+    /* Page path: the error and the page facts are the record. */
+    reset_calls();
+    calls.slot_result = DEN_ERR_STATE;
+    den_promote_after_self_test(&io, 1u, 1u, 1u);
+    CHECK_EQ(calls.log_calls, 1);
+    CHECK_EQ(calls.log_code, DEN_PROMOTE_FAILURE_CODE);
+    CHECK_EQ(calls.log_detail, (uint32_t)DEN_ERR_STATE);
+    CHECK_EQ(calls.log_context, (uint64_t)1u | ((uint64_t)1u << 8)
+                                    | ((uint64_t)1u << 16));
+
+    /* Fallback path: valid is 0, which is exactly the old bootloader fact. */
+    reset_calls();
+    calls.active_result = DEN_ERR_TIMEOUT;
+    den_promote_after_self_test(&io, 0u, 0u, 0u);
+    CHECK_EQ(calls.log_calls, 1);
+    CHECK_EQ(calls.log_code, DEN_PROMOTE_FAILURE_CODE);
+    CHECK_EQ(calls.log_detail, (uint32_t)DEN_ERR_TIMEOUT);
+    CHECK_EQ(calls.log_context, 0u);
+
+    /* A promotion that landed is not a failure. */
+    reset_calls();
+    den_promote_after_self_test(&io, 1u, 1u, 0u);
+    CHECK_EQ(calls.log_calls, 0);
+    return 0;
+}
+
+static int case_the_failure_record_is_readable(void)
+{
+    den_promote_io io = fake_io();
+    den_prefs prefs;
+    den_prefs_failure_record record;
+    struct den_state_media handle = tsm_handle();
+
+    if ((tsm_init() != 0) || (tsm_format() != 0))
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&prefs, &handle), DEN_OK);
+
+    /* The production logger, and the record read back through the real store:
+     * the device's next diagnosis is this record, not a discarded return. */
+    reset_calls();
+    calls.active_result = DEN_ERR_STATE;
+    io.log_context = &prefs;
+    io.log_failure = den_promote_log_to_prefs;
+    den_promote_after_self_test(&io, 0u, 0u, 0u);
+
+    CHECK_EQ(den_prefs_load_last_failure(&prefs, &record), DEN_OK);
+    CHECK_EQ(record.source, DEN_PREFS_FAIL_SRC_FIRMWARE);
+    CHECK_EQ(record.code, DEN_PROMOTE_FAILURE_CODE);
+    CHECK_EQ(record.detail, (uint32_t)DEN_ERR_STATE);
+    CHECK_EQ(record.context, 0u);
     return 0;
 }
 
@@ -227,7 +505,21 @@ int main(void)
         { "the record layer's refusals are mapped",
           case_promote_maps_refusals },
         { "a closed drive is not promoted",
-          case_a_closed_drive_is_not_promoted }
+          case_a_closed_drive_is_not_promoted },
+        { "the fallback promotes the active trying slot",
+          case_active_promotion_marks_the_trying_slot_good },
+        { "an already-good active slot is a no-op",
+          case_active_promotion_of_good_is_a_no_op },
+        { "a failed or empty slot is not resurrected",
+          case_failed_and_empty_are_not_resurrected },
+        { "the fallback's refusals are mapped",
+          case_active_promotion_refusals },
+        { "the page facts choose the promotion",
+          case_the_page_chooses_the_promotion },
+        { "a failed promotion is logged",
+          case_a_failed_promotion_is_logged },
+        { "the logged failure is readable from the store",
+          case_the_failure_record_is_readable }
     };
 
     return den_test_run("promote", cases,

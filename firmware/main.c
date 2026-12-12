@@ -32,6 +32,7 @@
 #include "den_pmu.h"
 #include "den_power.h"
 #include "den_prefs.h"
+#include "den_promote.h"
 #include "den_storage.h"
 #include "den_usb_bridge.h"
 #include "main.h"
@@ -245,6 +246,18 @@ static void fw_open_library(void)
     }
 }
 
+/* §10.5's promotion as den_promote asks for it: the drive for the write, the
+ * settings store for the record when it does not land. */
+static den_err fw_promote_slot(void *context, uint32_t slot)
+{
+    return den_storage_promote_slot((den_storage *)context, slot);
+}
+
+static den_err fw_promote_active(void *context)
+{
+    return den_storage_promote_active((den_storage *)context);
+}
+
 void den_main(void)
 {
     /* §10.8's first item is the clock, and it is already running: the
@@ -339,11 +352,25 @@ void den_main(void)
     /* §10.5's promotion, and only after the program's own self-test: the panel
      * came up, the wheel polls, the clock and the PMU answered — the image has
      * proven itself, so the slot the bootloader started it from is marked good.
-     * A page that was not verified, or a drive that did not open, is no
-     * promotion; a refusal is counted by den_storage and the device boots on. */
-    if ((s_boot_info_valid != 0u) && (s_boot_info.verified != 0u)
-        && (s_storage.open != 0u)) {
-        (void)den_storage_promote_slot(&s_storage, s_boot_info.slot);
+     * A drive that did not open is no promotion; a refusal is counted by
+     * den_storage and the device boots on.
+     *
+     * The handoff page names the slot only when it is one this build wrote. An
+     * older bootloader's page (or none) cannot, so the fallback asks the state
+     * which slot is active; a page that says the image was not verified is not
+     * a promotion either. A promotion that fails is recorded, not discarded:
+     * with the result void-cast, a device that never promoted looked exactly
+     * like a device that had nothing to promote (den_promote.h). */
+    if (s_storage.open != 0u) {
+        den_promote_io promote;
+
+        promote.promote_context = &s_storage;
+        promote.log_context = &s_prefs;
+        promote.promote_slot = fw_promote_slot;
+        promote.promote_active = fw_promote_active;
+        promote.log_failure = den_promote_log_to_prefs;
+        den_promote_after_self_test(&promote, s_boot_info_valid,
+                                    s_boot_info.verified, s_boot_info.slot);
     }
 
     /* §10.8 group 1 and the audio path: the panel has a picture, so the index

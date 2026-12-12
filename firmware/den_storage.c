@@ -580,20 +580,10 @@ static den_refusal storage_record_write(den_sector_io *self, uint64_t sector,
     return DEN_REFUSE_NONE;
 }
 
-den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot)
+/* The state record's refusals in §12.15's vocabulary: one table, used by every
+ * promotion entry point so the mapping cannot drift between them. */
+static den_err storage_promote_error(den_refusal refusal)
 {
-    den_boot_state state;
-    den_boot_state_cache cache;
-    den_refusal refusal;
-
-    if ((io == NULL) || (io->read == NULL) || (io->write == NULL)
-        || (io->sector_bytes != DEN_BLOCK_SECTOR_BYTES) || (slot > 1u))
-        return DEN_ERR_ARGUMENT;
-
-    refusal = den_state_read(io, &state, &cache);
-    if (refusal == DEN_REFUSE_NONE)
-        refusal = den_bootstate_promote(io, &state, &cache, slot);
-
     switch (refusal)
     {
     case DEN_REFUSE_NONE:
@@ -608,6 +598,56 @@ den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot)
          * bus answer. */
         return DEN_ERR_STATE;
     }
+}
+
+den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_refusal refusal;
+
+    if ((io == NULL) || (io->read == NULL) || (io->write == NULL)
+        || (io->sector_bytes != DEN_BLOCK_SECTOR_BYTES) || (slot > 1u))
+        return DEN_ERR_ARGUMENT;
+
+    refusal = den_state_read(io, &state, &cache);
+    if (refusal == DEN_REFUSE_NONE)
+        refusal = den_bootstate_promote(io, &state, &cache, slot);
+    return storage_promote_error(refusal);
+}
+
+den_err den_storage_promote_active_io(const den_sector_io *io)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_refusal refusal;
+
+    if ((io == NULL) || (io->read == NULL) || (io->write == NULL)
+        || (io->sector_bytes != DEN_BLOCK_SECTOR_BYTES))
+        return DEN_ERR_ARGUMENT;
+
+    refusal = den_state_read(io, &state, &cache);
+    if (refusal != DEN_REFUSE_NONE)
+        return storage_promote_error(refusal);
+    if (cache.loaded == 0u)
+        return DEN_ERR_STATE;   /* nothing was ever written: nothing to promote */
+
+    switch ((den_slot_state)state.slot_state[state.active_slot])
+    {
+    case DEN_SLOT_TRYING:
+        /* den_bootstate_promote re-checks the loaded state and that the slot
+         * is the active one; this call is the same seam as any promotion. */
+        return den_storage_promote_io(io, state.active_slot);
+    case DEN_SLOT_GOOD:
+        return DEN_OK;          /* already proven: no write */
+    case DEN_SLOT_FAILED:
+    case DEN_SLOT_EMPTY:
+        /* The bootloader launches neither, so a firmware running from one is
+         * not describing reality. A promotion marks a tried image good; it
+         * never resurrects a failed one or fills an empty slot. */
+        return DEN_ERR_STATE;
+    }
+    return DEN_ERR_STATE;
 }
 
 /* One candidate base, accepted when its header validates. The bound is the
@@ -740,6 +780,31 @@ den_err den_storage_promote_slot(den_storage *storage, uint32_t slot)
         return DEN_ERR_STATE;
 
     err = den_storage_promote_io(&records.io, slot);
+    if (err == DEN_OK)
+        storage_flush(storage);
+    return err;
+}
+
+den_err den_storage_promote_active(den_storage *storage)
+{
+    storage_record_io records;
+    den_err err;
+
+    if (storage == NULL)
+        return DEN_ERR_ARGUMENT;
+    if ((storage->open == 0u) || (storage->ready == 0u))
+        return DEN_ERR_STATE;
+
+    records.io.read = storage_record_read;
+    records.io.write = storage_record_write;
+    records.io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
+    records.storage = storage;
+    records.base_sector = 0u;
+
+    if (storage_locate_records(&records) == 0u)
+        return DEN_ERR_STATE;
+
+    err = den_storage_promote_active_io(&records.io);
     if (err == DEN_OK)
         storage_flush(storage);
     return err;
