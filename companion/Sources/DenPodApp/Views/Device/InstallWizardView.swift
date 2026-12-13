@@ -426,15 +426,36 @@ struct InstallWizardView: View {
         process.arguments = ["list", "-plist", "/dev/\(wholeDisk)"]
         let stdout = Pipe()
         process.standardOutput = stdout
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
             return Data()
         }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let box = DataBox()
+        let group = DispatchGroup()
+        let semaphore = DispatchSemaphore(value: 0)
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.data = stdout.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+            semaphore.signal()
+        }
+
+        if semaphore.wait(timeout: .now() + 15) == .timedOut {
+            if process.isRunning { process.terminate() }
+            _ = group.wait(timeout: .now() + 1)
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
+            return Data()
+        }
+
         process.waitUntilExit()
-        return process.terminationStatus == 0 ? data : Data()
+        return process.terminationStatus == 0 ? box.data : Data()
     }
 
     /// Pre-select the bundled images for this device's mode, never

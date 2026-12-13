@@ -20,6 +20,7 @@
 //   DenPodHelper unmount   <disk>
 //   DenPodHelper verify    <slice>
 //   DenPodHelper repair    <slice>
+//   DenPodHelper journal-check <slice>
 //   DenPodHelper raw-image <disk> <destination.img>
 //   DenPodHelper dfu-flash <bootloader.dfu|.bin|.img>
 //   DenPodHelper install-firmware <disk> <part.img|part.part> <seekSectors>
@@ -43,11 +44,157 @@ struct HelperResponse: Codable {
     let error: String?
 }
 
+/// The child currently running under a captured run, so a SIGTERM meant
+/// for the helper reaches it too. The app cancels by terminating the
+/// helper; without this, the helper dies instantly and leaves its
+/// `diskutil`/`fsck_hfs` grandchild running against the disk, orphaned.
+/// One child runs at a time (every run here is synchronous), so one PID
+/// in an `NSLock`-guarded box is the whole registry.
+final class ActiveChildBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pid: pid_t = 0
+
+    func set(_ newPid: pid_t) {
+        lock.lock()
+        pid = newPid
+        lock.unlock()
+    }
+
+    func clear(_ finishedPid: pid_t) {
+        lock.lock()
+        if pid == finishedPid { pid = 0 }
+        lock.unlock()
+    }
+
+    var currentPid: pid_t {
+        lock.lock()
+        defer { lock.unlock() }
+        return pid
+    }
+}
+
+let activeChildBox = ActiveChildBox()
+
+final class SIGTERMForwarderBox: @unchecked Sendable {
+    let lock = NSLock()
+    var installed = false
+    var source: DispatchSourceSignal?
+}
+
+let sigtermForwarderBox = SIGTERMForwarderBox()
+
+/// Install the SIGTERM forwarder once: a cancelled helper kills its
+/// running child (SIGTERM, then SIGKILL after a brief grace) and exits
+/// 143, instead of orphaning it. `SIG_IGN` first, so the dispatch source
+/// — not the default disposition — owns the signal.
+func installSIGTERMForwarder() {
+    sigtermForwarderBox.lock.lock()
+    defer { sigtermForwarderBox.lock.unlock() }
+    guard !sigtermForwarderBox.installed else { return }
+    sigtermForwarderBox.installed = true
+    signal(SIGTERM, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: SIGTERM,
+                                                 queue: .global(qos: .utility))
+    source.setEventHandler {
+        let pid = activeChildBox.currentPid
+        if pid > 0 {
+            _ = kill(pid, SIGTERM)
+            _ = usleep(500_000)
+            _ = kill(pid, SIGKILL)
+        }
+        exit(143)
+    }
+    source.resume()
+    sigtermForwarderBox.source = source
+}
+
+/// Run one fixed executable with one fixed argv, capturing both streams
+/// through bounded drainers, under a wall-clock timeout.
+///
+/// The child is registered as the active child (for the SIGTERM
+/// forwarder), its exit is awaited on a semaphore for at most
+/// `timeoutSeconds` (180 s by default); on overrun it is sent SIGTERM,
+/// given 2 s, then SIGKILLed, and the run reports status 124 with the
+/// timeout appended to stderr — a hung `diskutil` is a reported failure,
+/// never a helper that waits forever. A process that cannot start is
+/// status 70 with the refusal in stderr, as the generic path always had.
+///
+/// Declared here, above the top-level command flow: below the flow's
+/// unconditional `exit(...)` the compiler rightly calls a declaration
+/// unreachable, and this helper is deliberately warning-free.
+func runProcessCaptured(executable: String, arguments: [String],
+                        timeoutSeconds: TimeInterval = 180) -> CapturedRun {
+    installSIGTERMForwarder()
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    process.standardOutput = stdoutPipe
+    process.standardError = stderrPipe
+
+    let exited = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in exited.signal() }
+
+    do {
+        try process.run()
+    } catch {
+        return CapturedRun(status: 70, stdout: "",
+                           stderr: "could not start \(executable): \(error)")
+    }
+
+    let pid = process.processIdentifier
+    activeChildBox.set(pid)
+    defer { activeChildBox.clear(pid) }
+
+    let outBox = CapturedPipeBox()
+    let errBox = CapturedPipeBox()
+    let pipeGroup = DispatchGroup()
+    pipeGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        outBox.data = BoundedPipeCapture(
+            handle: stdoutPipe.fileHandleForReading).drain()
+        pipeGroup.leave()
+    }
+    pipeGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errBox.data = BoundedPipeCapture(
+            handle: stderrPipe.fileHandleForReading).drain()
+        pipeGroup.leave()
+    }
+
+    var timedOut = false
+    if exited.wait(timeout: .now() + timeoutSeconds) != .success {
+        timedOut = true
+        _ = kill(pid, SIGTERM)
+        if exited.wait(timeout: .now() + 2) != .success {
+            _ = kill(pid, SIGKILL)
+            _ = exited.wait(timeout: .now() + 2)
+        }
+    }
+    pipeGroup.wait()
+
+    var stderrText = String(decoding: errBox.data, as: UTF8.self)
+    if timedOut {
+        if !stderrText.isEmpty, !stderrText.hasSuffix("\n") {
+            stderrText += "\n"
+        }
+        stderrText += "Timed out after \(Int(timeoutSeconds))s.\n"
+    }
+    return CapturedRun(
+        status: timedOut ? 124 : process.terminationStatus,
+        stdout: String(decoding: outBox.data, as: UTF8.self),
+        stderr: stderrText)
+}
+
 let usage = """
 usage: DenPodHelper <command> [arguments]
   unmount   <disk>                     diskutil unmountDisk /dev/<disk>
   verify    <slice|disk>               diskutil verifyVolume /dev/<slice|disk>
   repair    <slice|disk>               diskutil repairVolume /dev/<slice|disk>
+  journal-check <slice|disk>           /sbin/fsck_hfs -q /dev/r<slice|disk>
   raw-image <disk> <destination.img>   dd if=/dev/r<disk> of=<destination.img>
   eject     <disk>                     diskutil eject /dev/<disk>
   dfu-flash <image>                    mks5lboot --bl-inst <image.ipod>, or
@@ -121,6 +268,12 @@ case "repair":
         fail("usage: DenPodHelper repair <slice>", subcommand: subcommand, code: 64)
     }
     command = .repairVolume(bsdSlice: operands[0])
+
+case "journal-check":
+    guard operands.count == 1 else {
+        fail("usage: DenPodHelper journal-check <slice>", subcommand: subcommand, code: 64)
+    }
+    command = .journalCheck(bsdSlice: operands[0])
 
 case "raw-image":
     guard operands.count == 2 else {
@@ -293,6 +446,41 @@ case .installFirmwarePartition(let disk, let partPath, let seek):
         fail(unmountWarning + error.localizedDescription, subcommand: subcommand, code: 1)
     }
 
+case .rawImageDisk(let disk, let destinationPath):
+    // `arguments()` above has already vetted the disk and the `.img`
+    // destination (the `dd` vector it documents is the allowlist spelling
+    // tests and callers rely on); the run streams the raw device
+    // in-process instead — free-space-checked, hashed while writing and
+    // read back before success is reported. No shrouded-LUN guard here:
+    // a raw read cannot corrupt an offset, and the Sync/Service split is
+    // the UI's and the card's to decide.
+    let unmount = runDiskutil(["unmountDisk", "force", "/dev/\(disk)"],
+                              timeoutSeconds: 30)
+    var unmountWarning = ""
+    if unmount.exitCode != 0 {
+        unmountWarning = "warning: diskutil unmountDisk force /dev/\(disk) "
+            + "exited \(unmount.exitCode): "
+            + unmount.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            + "\n"
+    }
+    do {
+        let result = try RawImageCapturer.capture(
+            sourcePath: "/dev/r\(disk)",
+            destinationPath: destinationPath)
+        emit(HelperResponse(ok: true,
+                            subcommand: subcommand,
+                            executable: "DenPodHelper.rawImage",
+                            arguments: arguments,
+                            exitCode: 0,
+                            stdout: "bytes=\(result.bytes)\n"
+                                + "sha256=\(result.sha256)\nverified=true\n",
+                            stderr: unmountWarning,
+                            error: nil))
+        exit(0)
+    } catch {
+        fail(unmountWarning + error.localizedDescription, subcommand: subcommand, code: 1)
+    }
+
 case .repairVolume(let slice):
     let result = runRepairFlow(slice: slice)
     emit(HelperResponse(ok: result.exitCode == 0,
@@ -308,16 +496,19 @@ case .repairVolume(let slice):
     exit(result.exitCode)
 
 case .ejectDisk(let disk):
-    var result = runProcessCaptured(executable: executable, arguments: arguments)
+    var result = runProcessCaptured(executable: executable, arguments: arguments,
+                                    timeoutSeconds: 30)
     if result.status != 0 {
         // A busy volume refuses a plain eject; force-unmount it and retry
         // the eject once in the same run, rather than reporting failure.
-        let force = runDiskutil(["unmountDisk", "force", "/dev/\(disk)"])
+        let force = runDiskutil(["unmountDisk", "force", "/dev/\(disk)"],
+                                timeoutSeconds: 30)
         result.stdout += force.stdout
         result.stderr += force.stderr
         let retry = runProcessCaptured(
             executable: PrivilegedCommand.diskutilPath,
-            arguments: ["eject", "/dev/\(disk)"])
+            arguments: ["eject", "/dev/\(disk)"],
+            timeoutSeconds: 30)
         result.stdout += retry.stdout
         result.stderr += retry.stderr
         result.status = retry.status
@@ -337,13 +528,15 @@ case .ejectDisk(let disk):
 case .unmountDisk(let disk):
     // Claim the disk; a busy volume that refuses a plain unmount is retried
     // forced, in the same run, rather than reported as a failure.
-    var result = runProcessCaptured(executable: executable, arguments: arguments)
+    var result = runProcessCaptured(executable: executable, arguments: arguments,
+                                    timeoutSeconds: 30)
     var responseArguments = arguments
     if result.status != 0 {
         let forceArguments = ["unmountDisk", "force", "/dev/\(disk)"]
         let retry = runProcessCaptured(
             executable: PrivilegedCommand.diskutilPath,
-            arguments: forceArguments)
+            arguments: forceArguments,
+            timeoutSeconds: 30)
         result.stdout += retry.stdout
         result.stderr += retry.stderr
         result.status = retry.status
@@ -379,7 +572,19 @@ default:
     break
 }
 
-let genericRun = runProcessCaptured(executable: executable, arguments: arguments)
+let genericTimeout: TimeInterval
+switch command {
+case .journalCheck:
+    genericTimeout = 45
+case .verifyVolume:
+    genericTimeout = 90
+case .prepareNewDevice:
+    genericTimeout = 180
+default:
+    genericTimeout = 180
+}
+let genericRun = runProcessCaptured(executable: executable, arguments: arguments,
+                                    timeoutSeconds: genericTimeout)
 let status = genericRun.status
 var stdoutText = genericRun.stdout
 let stderrText = genericRun.stderr
@@ -453,49 +658,21 @@ func initializeStatePartition(bsdDisk: String) -> String? {
     return nil
 }
 
-/// Run one fixed `diskutil` invocation, draining both pipes on background
-/// queues so output larger than a pipe buffer (64 KB) cannot deadlock the
-/// child against `waitUntilExit`. Returns the exit code and both streams;
-/// a process that cannot start is status 70 with the refusal in stderr.
-/// Callers that must not ignore a failure check `exitCode` explicitly.
+/// Run one fixed `diskutil` invocation through the bounded, timed
+/// captured runner (30 s by default): both pipes are drained to EOF on
+/// background queues so output larger than a pipe buffer (64 KB) cannot
+/// deadlock the child, stored output is capped, and a child that overruns
+/// its timeout is terminated instead of hanging the helper. Returns the
+/// exit code and both streams; a process that cannot start is status 70
+/// with the refusal in stderr. Callers that must not ignore a failure
+/// check `exitCode` explicitly.
 @discardableResult
-func runDiskutil(_ diskutilArguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: PrivilegedCommand.diskutilPath)
-    process.arguments = diskutilArguments
-
-    let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
-    process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
-
-    do {
-        try process.run()
-    } catch {
-        return (exitCode: 70, stdout: "",
-                stderr: "could not start \(PrivilegedCommand.diskutilPath): \(error)")
-    }
-
-    final class HelperDiskutilPipeBox: @unchecked Sendable { var data = Data() }
-    let outBox = HelperDiskutilPipeBox()
-    let errBox = HelperDiskutilPipeBox()
-    let pipeGroup = DispatchGroup()
-    pipeGroup.enter()
-    DispatchQueue.global(qos: .utility).async {
-        outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        pipeGroup.leave()
-    }
-    pipeGroup.enter()
-    DispatchQueue.global(qos: .utility).async {
-        errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        pipeGroup.leave()
-    }
-    pipeGroup.wait()
-
-    process.waitUntilExit()
-    return (exitCode: process.terminationStatus,
-            stdout: String(decoding: outBox.data, as: UTF8.self),
-            stderr: String(decoding: errBox.data, as: UTF8.self))
+func runDiskutil(_ diskutilArguments: [String],
+                 timeoutSeconds: TimeInterval = 30) -> (exitCode: Int32, stdout: String, stderr: String) {
+    let result = runProcessCaptured(executable: PrivilegedCommand.diskutilPath,
+                                    arguments: diskutilArguments,
+                                    timeoutSeconds: timeoutSeconds)
+    return (exitCode: result.status, stdout: result.stdout, stderr: result.stderr)
 }
 
 // MARK: - captured process runs
@@ -506,47 +683,73 @@ struct CapturedRun {
     var stderr: String
 }
 
-/// Run one fixed executable with one fixed argv, capturing both streams.
-/// A process that cannot start is status 70 with the refusal in stderr —
-/// the caller's envelope says so, as the generic path always has.
-func runProcessCaptured(executable: String, arguments: [String]) -> CapturedRun {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = arguments
+/// Where one drained pipe's bytes land: written by its drain queue,
+/// read after the drain group joins — the join is the synchronisation.
+final class CapturedPipeBox: @unchecked Sendable { var data = Data() }
 
-    let stdoutPipe = Pipe()
-    let stderrPipe = Pipe()
-    process.standardOutput = stdoutPipe
-    process.standardError = stderrPipe
+/// A pipe drainer that never stalls its child and never grows without
+/// bound. It loops on 16 KiB reads to EOF — a child whose pipe fills
+/// blocks in `write` (or dies of `SIGPIPE`) unless somebody keeps
+/// reading, however much of the output is being kept — and retains at
+/// most 256 KiB: the first 128 KiB, a truncation note, and the most
+/// recent 128 KiB, which is where a failing tool's last word lives.
+final class BoundedPipeCapture: @unchecked Sendable {
+    static let readChunkBytes = 16_384
+    static let storedCapBytes = 256 * 1024
+    static let headBytes = 128 * 1024
+    static let tailBytes = 128 * 1024
 
-    do {
-        try process.run()
-    } catch {
-        return CapturedRun(status: 70, stdout: "",
-                           stderr: "could not start \(executable): \(error)")
+    private let handle: FileHandle
+
+    init(handle: FileHandle) {
+        self.handle = handle
     }
 
-    final class HelperPipeBox: @unchecked Sendable { var data = Data() }
-    let outBox = HelperPipeBox()
-    let errBox = HelperPipeBox()
-    let pipeGroup = DispatchGroup()
-    pipeGroup.enter()
-    DispatchQueue.global(qos: .utility).async {
-        outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        pipeGroup.leave()
+    func drain() -> Data {
+        var head = Data()
+        var tail = Data()
+        var totalBytes: UInt64 = 0
+        var truncated = false
+        while true {
+            let chunk: Data
+            do {
+                guard let read = try handle.read(upToCount: Self.readChunkBytes),
+                      !read.isEmpty else { break }
+                chunk = read
+            } catch {
+                break
+            }
+            totalBytes += UInt64(chunk.count)
+            if !truncated {
+                let room = Self.headBytes - head.count
+                if chunk.count <= room {
+                    head.append(chunk)
+                } else {
+                    head.append(Data(chunk.prefix(room)))
+                    truncated = true
+                    tail.append(Data(chunk.suffix(from: room)))
+                }
+            } else {
+                tail.append(chunk)
+            }
+            if tail.count > Self.tailBytes {
+                tail = Data(tail.suffix(Self.tailBytes))
+            }
+        }
+        guard truncated else { return head }
+        let note = "\n... [output truncated: only the first 128 KiB and "
+            + "the last 128 KiB of \(totalBytes) bytes were retained] ...\n"
+        let noteData = Data(note.utf8)
+        let tailRoom = max(0, Self.storedCapBytes - head.count - noteData.count)
+        var retainedTail = tail
+        if retainedTail.count > tailRoom {
+            retainedTail = Data(retainedTail.suffix(tailRoom))
+        }
+        var result = head
+        result.append(noteData)
+        result.append(retainedTail)
+        return result
     }
-    pipeGroup.enter()
-    DispatchQueue.global(qos: .utility).async {
-        errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        pipeGroup.leave()
-    }
-    pipeGroup.wait()
-
-    process.waitUntilExit()
-    return CapturedRun(
-        status: process.terminationStatus,
-        stdout: String(decoding: outBox.data, as: UTF8.self),
-        stderr: String(decoding: errBox.data, as: UTF8.self))
 }
 
 /// `disk7s2` → `disk7`; a whole disk names itself.
@@ -562,57 +765,63 @@ func rootDiskName(_ sliceOrDisk: String) -> String {
 /// superfloppy needs. Stdout labels every step so a transcript says which
 /// tool actually repaired, unmounted and verified the volume:
 ///
-///   * preamble: force-unmount the whole disk, so nothing remounts
+///   * preamble: force-unmount the whole disk (30 s), so nothing remounts
 ///     mid-repair (its exit code is reported, not fatal — the disk may
 ///     legitimately already be unmounted);
-///   * Step A: `diskutil repairVolume` (which reaches `fsck_hfs`); on
-///     failure — the common case for an unmounted superfloppy — fall back
-///     to `/sbin/fsck_hfs -fy` on the raw device, a genuine HFS+ journal
-///     replay (never `-d`, never an erase);
-///   * Step B: on success, force-unmount again at once, so macOS cannot
-///     leave the volume auto-remounted with `kHFSVolumeUnmountedBit`
-///     clear. A non-zero Step B is an explicit failure: verification is
-///     not run against a volume that may have remounted;
-///   * Step C: read-only verification with `/sbin/fsck_hfs -n -f`, failing
-///     the whole run if it fails.
+///   * Step A: `/sbin/fsck_hfs -fy` on the raw device FIRST (300 s) — a
+///     genuine HFS+ journal replay (never `-d`, never an erase) that
+///     needs no mounted volume, where StorageKit's mount/verify path can
+///     hang on an unmounted or dirty superfloppy; on failure, fall back
+///     to `diskutil repairVolume` (180 s);
+///   * Step B: on success, force-unmount again at once (30 s), so macOS
+///     cannot leave the volume auto-remounted with
+///     `kHFSVolumeUnmountedBit` clear. A non-zero Step B is an explicit
+///     failure: verification is not run against a volume that may have
+///     remounted;
+///   * Step C: fast read-only journal check with `/sbin/fsck_hfs -q`
+///     (45 s) — deterministic on large disks without re-walking 160 GB of
+///     B-trees — failing the whole run if it fails.
 ///
 /// The returned `executable`/`arguments` name the tool whose result
-/// decided the run: `diskutil` for a plain Step A success or a Step B
-/// failure, `/sbin/fsck_hfs -fy` when the fallback replay ran, and
-/// `/sbin/fsck_hfs -n -f` when verification failed.
+/// decided the run: `/sbin/fsck_hfs -fy` for a plain Step A success,
+/// `diskutil repairVolume` when the fallback ran, and
+/// `/sbin/fsck_hfs -q` when verification failed.
 func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: String,
                                       executable: String, arguments: [String]) {
     let rootDisk = rootDiskName(slice)
     var stdoutText = ""
     var stderrText = ""
 
-    let initialUnmount = runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+    let initialUnmount = runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"],
+                                     timeoutSeconds: 30)
     stdoutText += "Pre-repair unmount: diskutil unmountDisk force "
         + "/dev/\(rootDisk) exited \(initialUnmount.exitCode).\n"
     stdoutText += initialUnmount.stdout
     stderrText += initialUnmount.stderr
 
-    stdoutText += "Step A: diskutil repairVolume /dev/\(slice)\n"
+    stdoutText += "Step A: /sbin/fsck_hfs -fy /dev/r\(slice)\n"
     let stepA = runProcessCaptured(
-        executable: PrivilegedCommand.diskutilPath,
-        arguments: ["repairVolume", "/dev/\(slice)"])
+        executable: "/sbin/fsck_hfs",
+        arguments: ["-fy", "/dev/r\(slice)"],
+        timeoutSeconds: 300)
     stdoutText += stepA.stdout
     stderrText += stepA.stderr
 
     var status = stepA.status
-    var executable = PrivilegedCommand.diskutilPath
-    var responseArguments = ["repairVolume", "/dev/\(slice)"]
+    var executable = "/sbin/fsck_hfs"
+    var responseArguments = ["-fy", "/dev/r\(slice)"]
 
     if status != 0 {
-        stdoutText += "Step A fallback: /sbin/fsck_hfs -fy /dev/r\(slice)\n"
+        stdoutText += "Step A fallback: diskutil repairVolume /dev/\(slice)\n"
         let fallback = runProcessCaptured(
-            executable: "/sbin/fsck_hfs",
-            arguments: ["-fy", "/dev/r\(slice)"])
+            executable: PrivilegedCommand.diskutilPath,
+            arguments: ["repairVolume", "/dev/\(slice)"],
+            timeoutSeconds: 180)
         stdoutText += fallback.stdout
         stderrText += fallback.stderr
         status = fallback.status
-        executable = "/sbin/fsck_hfs"
-        responseArguments = ["-fy", "/dev/r\(slice)"]
+        executable = PrivilegedCommand.diskutilPath
+        responseArguments = ["repairVolume", "/dev/\(slice)"]
     }
 
     guard status == 0 else {
@@ -621,7 +830,8 @@ func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: S
     }
 
     stdoutText += "Step B: diskutil unmountDisk force /dev/\(rootDisk)\n"
-    let stepB = runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+    let stepB = runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"],
+                            timeoutSeconds: 30)
     stdoutText += stepB.stdout
     stderrText += stepB.stderr
     guard stepB.exitCode == 0 else {
@@ -633,17 +843,18 @@ func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: S
                 arguments: ["unmountDisk", "force", "/dev/\(rootDisk)"])
     }
 
-    stdoutText += "Step C: /sbin/fsck_hfs -n -f /dev/r\(slice) "
-        + "(read-only verification)\n"
+    stdoutText += "Step C: /sbin/fsck_hfs -q /dev/r\(slice) "
+        + "(read-only journal check)\n"
     let verification = runProcessCaptured(
         executable: "/sbin/fsck_hfs",
-        arguments: ["-n", "-f", "/dev/r\(slice)"])
+        arguments: ["-q", "/dev/r\(slice)"],
+        timeoutSeconds: 45)
     stdoutText += verification.stdout
     stderrText += verification.stderr
     guard verification.status == 0 else {
         return (exitCode: verification.status, stdout: stdoutText,
                 stderr: stderrText, executable: "/sbin/fsck_hfs",
-                arguments: ["-n", "-f", "/dev/r\(slice)"])
+                arguments: ["-q", "/dev/r\(slice)"])
     }
 
     return (exitCode: status, stdout: stdoutText, stderr: stderrText,
@@ -657,7 +868,8 @@ func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: S
 func runDFUFlash(executable: String, arguments: [String]) -> CapturedRun {
     let stopped = stopAppleDeviceHelpers()
     defer { resumeAppleDeviceHelpers(stopped) }
-    return runProcessCaptured(executable: executable, arguments: arguments)
+    return runProcessCaptured(executable: executable, arguments: arguments,
+                              timeoutSeconds: 120)
 }
 
 func isProcessAlreadyStopped(_ pid: pid_t) -> Bool {

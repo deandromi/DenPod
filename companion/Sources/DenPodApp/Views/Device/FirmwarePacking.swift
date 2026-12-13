@@ -3,6 +3,7 @@
 // Internal (not private) because InstallWizardView flashes through the same
 // packer: there is one packing implementation, never a second one (§3.1.2).
 
+import Darwin
 import Foundation
 import DenPodCompanion
 
@@ -162,13 +163,55 @@ enum FirmwarePacker {
         } catch {
             throw FirmwarePackerError.packFailed(error.localizedDescription)
         }
-        let stdout = String(
-            decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
-            as: UTF8.self)
-        let stderr = String(
-            decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
-            as: UTF8.self)
-        process.waitUntilExit()
+
+        // Drain both pipes concurrently: reading stdout to EOF before
+        // stderr deadlocks once the child fills the stderr pipe buffer.
+        final class StringBox: @unchecked Sendable { var value = "" }
+        let stdoutBox = StringBox()
+        let stderrBox = StringBox()
+        let group = DispatchGroup()
+        let semaphore = DispatchSemaphore(value: 0)
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutBox.value = String(
+                decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
+                as: UTF8.self)
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBox.value = String(
+                decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+                as: UTF8.self)
+            group.leave()
+        }
+        group.notify(queue: .global(qos: .utility)) {
+            semaphore.signal()
+        }
+
+        var timedOut = false
+        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+            timedOut = true
+            if process.isRunning { process.terminate() }
+            _ = group.wait(timeout: .now() + 1)
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+                _ = group.wait(timeout: .now() + 1)
+            }
+        } else {
+            process.waitUntilExit()
+        }
+        let stdout = stdoutBox.value
+        let stderr = stderrBox.value
+
+        if timedOut {
+            let detail = [stderr, stdout]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+                ?? "packing timed out after 60 seconds"
+            throw FirmwarePackerError.packFailed(detail)
+        }
 
         guard process.terminationStatus == 0 else {
             let detail = [stderr, stdout]

@@ -6,6 +6,7 @@
 // is left out: the safe answer to "may I write this?" when nothing is
 // known is no.
 
+import Darwin
 import Foundation
 
 enum FirmwareDisks {
@@ -71,18 +72,41 @@ enum FirmwareDisks {
         process.arguments = ["info", "-plist", disk]
         let stdout = Pipe()
         process.standardOutput = stdout
-        process.standardError = Pipe()
+        // stderr goes to the null device: an undrained Pipe() here filled
+        // its kernel buffer and deadlocked `diskutil` (and this reader).
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
         } catch {
             return nil
         }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let box = DataBox()
+        let group = DispatchGroup()
+        let semaphore = DispatchSemaphore(value: 0)
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.data = stdout.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+            semaphore.signal()
+        }
+
+        if semaphore.wait(timeout: .now() + 15) == .timedOut {
+            if process.isRunning { process.terminate() }
+            _ = group.wait(timeout: .now() + 1)
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
+            return nil
+        }
+
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
 
         return (try? PropertyListSerialization.propertyList(
-            from: data, options: [], format: nil)) as? [String: Any]
+            from: box.data, options: [], format: nil)) as? [String: Any]
     }
 }

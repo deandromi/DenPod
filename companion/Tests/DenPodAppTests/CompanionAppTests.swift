@@ -1586,4 +1586,32 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertEqual(Set(phases.map { $0.1 }), Set(DFUMorphVisualState.allCases),
                        "all five phases map 1-to-1 onto the morph states")
     }
+
+    func testRepairWizardMorphVisualStateMapsEveryPhase() {
+        let success = RepairWizardSuccess(
+            targetName: "DenPod", bsdDisk: "disk7", bsdSlice: "disk7s2",
+            journalWasClean: true, ranRepair: false, backup: nil,
+            lostAndFound: [], relockedServiceMode: false, ejected: true,
+            transcript: "clean", finishedAt: Date(timeIntervalSince1970: 0))
+        let failure = RepairWizardFailure(
+            stage: "Journal Repair", message: "repair failed",
+            detail: "repair failed", backup: nil)
+        let phases: [(RepairWizardPhase, RepairMorphVisualState)] = [
+            (.preStart, .ready),
+            (.claiming, .scanning),
+            (.probing, .scanning),
+            (.backingUp(fraction: 0.5, bytesWritten: 50, totalBytes: 100), .backingUp),
+            (.awaitingUnlock(attempt: 2), .awaitingUnlock),
+            (.repairing, .repairing),
+            (.ejecting, .repairing),
+            (.succeeded(success), .succeeded),
+            (.failed(failure), .failed),
+        ]
+        for (phase, expected) in phases {
+            XCTAssertEqual(RepairWizardView.morphVisualState(for: phase), expected,
+                           "\(phase) must morph to \(expected)")
+        }
+        XCTAssertEqual(Set(phases.map { $0.1 }), Set(RepairMorphVisualState.allCases),
+                       "every repair phase maps onto a morph state and all seven are covered")
+    }
 }

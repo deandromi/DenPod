@@ -114,6 +114,7 @@ public enum DenPodHelperRunner {
         "service-status",
         "service-unlock",
         "service-relock",
+        "journal-check",
     ]
 
     // MARK: - locating the helper
@@ -146,7 +147,7 @@ public enum DenPodHelperRunner {
 
     /// Whether a subcommand needs administrator rights.
     ///
-    /// Only the eight subcommands that write a disk or talk SCSI to it are
+    /// Only the nine subcommands that write a disk or talk SCSI to it are
     /// elevated. `unmount`, `verify` and `eject` change nothing on disk and
     /// run directly, and a subcommand the helper does not document is not
     /// elevated either: the helper refuses it before choosing an executable,
@@ -279,7 +280,9 @@ public enum DenPodHelperRunner {
     /// reading the disk after the person (or the task) has walked away. An
     /// elevated run goes through `osascript`, whose child this app cannot
     /// signal, so cancellation there is not forced into that process.
-    public static func run(_ arguments: [String], elevateIfNeeded: Bool = true) async -> Outcome {
+    public static func run(_ arguments: [String],
+                           elevateIfNeeded: Bool = true,
+                           timeoutSeconds: TimeInterval? = nil) async -> Outcome {
         guard let helper = locateHelper() else {
             return Outcome(ok: false,
                            stdout: "",
@@ -294,6 +297,13 @@ public enum DenPodHelperRunner {
 
         let helperPath = helper.path
         let processBox = ActiveProcessBox()
+
+        if needsAdministrator, let timeoutSeconds {
+            return await elevatedRunWithTimeout(timeoutSeconds: timeoutSeconds,
+                                                helperPath: helperPath,
+                                                arguments: arguments)
+        }
+
         return await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) {
                 if needsAdministrator {
@@ -303,7 +313,8 @@ public enum DenPodHelperRunner {
                                                                   arguments: arguments)])
                 }
                 return execute(executablePath: helperPath, arguments: arguments,
-                               processBox: processBox)
+                               processBox: processBox,
+                               timeoutSeconds: timeoutSeconds)
             }.value
         } onCancel: {
             guard !needsAdministrator else { return }
@@ -311,11 +322,117 @@ public enum DenPodHelperRunner {
         }
     }
 
+    /// An elevated run with a hard deadline.
+    ///
+    /// `osascript`'s privileged child cannot be signalled reliably from the
+    /// app, so there is nothing to terminate at the deadline — and a plain
+    /// `withTaskGroup` would still wait for the group to drain at scope
+    /// exit. Instead the detached work and a sleeping timer race through a
+    /// lock-guarded continuation resumed exactly once by whichever finishes
+    /// first, so this returns at the deadline itself. The abandoned work
+    /// keeps running detached until `osascript` answers; its late resume
+    /// is a no-op.
+    private static func elevatedRunWithTimeout(timeoutSeconds: TimeInterval,
+                                               helperPath: String,
+                                               arguments: [String]) async -> Outcome {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Outcome, Never>) in
+            final class ContinuationBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var continuation: CheckedContinuation<Outcome, Never>?
+
+                init(_ continuation: CheckedContinuation<Outcome, Never>) {
+                    self.continuation = continuation
+                }
+
+                func resumeOnce(_ outcome: Outcome) {
+                    lock.lock()
+                    let continuation = self.continuation
+                    self.continuation = nil
+                    lock.unlock()
+                    continuation?.resume(returning: outcome)
+                }
+            }
+
+            let box = ContinuationBox(continuation)
+            _ = Task.detached(priority: .userInitiated) {
+                let outcome = execute(executablePath: osascriptPath,
+                                      arguments: ["-e",
+                                                  appleScriptCommand(
+                                                    helperPath: helperPath,
+                                                    arguments: arguments)])
+                box.resumeOnce(outcome)
+            }
+            _ = Task.detached(priority: .userInitiated) {
+                let nanoseconds = UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                box.resumeOnce(Outcome(
+                    ok: false,
+                    stdout: "",
+                    stderr: "",
+                    error: "The elevated command did not respond within \(Int(timeoutSeconds))s.",
+                    exitCode: 124))
+            }
+        }
+    }
+
+    /// Reads a pipe to EOF keeping at most 256 KiB of it: the first 128 KiB,
+    /// a truncation marker, and the last 128 KiB.
+    ///
+    /// The rest is still drained, so the child never hangs on a full pipe
+    /// buffer, but RAM cannot grow unbounded when a helper (or `osascript`)
+    /// talks forever. A stream at or under the cap is returned byte-exact.
+    private static func readBoundedData(from handle: FileHandle) -> Data {
+        let cap = 256 * 1024
+        let headLimit = 128 * 1024
+        let tailLimit = 128 * 1024
+        var head = Data()
+        head.reserveCapacity(headLimit)
+        var tail = Data()
+        tail.reserveCapacity(tailLimit)
+        var total = 0
+
+        do {
+            while let chunk = try handle.read(upToCount: 16_384), !chunk.isEmpty {
+                total += chunk.count
+                if head.count < headLimit {
+                    head.append(contentsOf: chunk.prefix(headLimit - head.count))
+                }
+                if chunk.count >= tailLimit {
+                    tail = Data(chunk.suffix(tailLimit))
+                } else {
+                    tail.append(chunk)
+                    if tail.count > tailLimit {
+                        tail.removeFirst(tail.count - tailLimit)
+                    }
+                }
+            }
+        } catch {
+            // A read error ends the stream like EOF: keep what was drained.
+        }
+
+        if total <= cap {
+            let overlap = max(0, head.count + tail.count - total)
+            var result = head
+            result.append(contentsOf: tail.dropFirst(overlap))
+            return result
+        }
+
+        var result = head
+        result.append(contentsOf: Data("\n… [truncated] …\n".utf8))
+        result.append(contentsOf: tail)
+        return result
+    }
+
     /// Starts one process, reads both pipes, and decodes the result.
     ///
     /// Never called on the main actor: a `Pipe` read to EOF blocks the thread.
+    ///
+    /// When `timeoutSeconds` is set and the pipes do not reach EOF in time,
+    /// the process is terminated (SIGTERM), given two seconds, then killed
+    /// (SIGKILL), and the run reports the timeout with exit code 124.
     private static func execute(executablePath: String, arguments: [String],
-                                processBox: ActiveProcessBox? = nil) -> Outcome {
+                                processBox: ActiveProcessBox? = nil,
+                                timeoutSeconds: TimeInterval? = nil) -> Outcome {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -347,15 +464,34 @@ public enum DenPodHelperRunner {
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.data = readBoundedData(from: outPipe.fileHandleForReading)
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errBox.data = readBoundedData(from: errPipe.fileHandleForReading)
             group.leave()
         }
-        group.wait()
+
+        if let timeoutSeconds {
+            if group.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+                if process.isRunning { process.terminate() }
+                if group.wait(timeout: .now() + 2) == .timedOut,
+                   process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    process.waitUntilExit()
+                    _ = group.wait(timeout: .now() + 2)
+                }
+                return Outcome(
+                    ok: false,
+                    stdout: String(decoding: outBox.data, as: UTF8.self),
+                    stderr: String(decoding: errBox.data, as: UTF8.self),
+                    error: "The command timed out after \(Int(timeoutSeconds))s.",
+                    exitCode: 124)
+            }
+        } else {
+            group.wait()
+        }
         process.waitUntilExit()
 
         return decodeOutcome(outData: outBox.data,

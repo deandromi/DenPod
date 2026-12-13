@@ -1,0 +1,276 @@
+// DenPod helper — capture a whole-disk raw image in-process, without `dd`
+// (§8.7 step 2).
+//
+// The `rawImageDisk` command's allowlist vector still names `/bin/dd` —
+// that vector is what the guardrails, the tests and the spelling of the
+// refusal share — but the run itself streams the raw device here instead:
+// read the exact device byte count (`FirmwareImageWriter.targetByteCount`,
+// the ioctl-backed size a block/character device never reports through
+// `st_size`), refuse before creating anything when the destination volume
+// cannot hold it, stream in 256 KiB chunks hashing as it writes, flush,
+// then read the finished file back and prove its SHA-256 matches what was
+// written. A failed capture removes its partial file: no corrupt image is
+// ever left looking like a backup.
+
+import CryptoKit
+import Darwin
+import Foundation
+
+/// In-process whole-disk capture: source device → image file, verified.
+public enum RawImageCapturer {
+
+    /// A capture that landed and read back clean: how many bytes, their
+    /// SHA-256 (lowercase hex), and where the image lives.
+    public struct Result: Equatable, Sendable {
+        public let bytes: UInt64
+        public let sha256: String
+        public let destinationPath: String
+
+        public init(bytes: UInt64, sha256: String, destinationPath: String) {
+            self.bytes = bytes
+            self.sha256 = sha256
+            self.destinationPath = destinationPath
+        }
+    }
+
+    /// Why a capture was refused. Every case is raised before a partial
+    /// image can survive: the destination is removed unless the read-back
+    /// proved it.
+    public enum CaptureError: Error, Equatable, LocalizedError, Sendable {
+        case insufficientFreeSpace(requiredBytes: UInt64, availableBytes: UInt64)
+        case cannotOpenSource(String)
+        case cannotOpenDestination(String)
+        case ioError(String)
+        case readBackMismatch(expected: String, actual: String)
+        case emptyDevice
+
+        public var errorDescription: String? {
+            switch self {
+            case .insufficientFreeSpace(let requiredBytes, let availableBytes):
+                let requiredMB = (requiredBytes + 1024 * 1024 - 1) / (1024 * 1024)
+                let availableMB = availableBytes / (1024 * 1024)
+                return "not enough free space for the raw image: the capture needs "
+                    + "\(requiredBytes) bytes (\(requiredMB) MB) but only "
+                    + "\(availableBytes) bytes (\(availableMB) MB) are free "
+                    + "at the destination — free space on the destination "
+                    + "volume and try again"
+            case .cannotOpenSource(let path):
+                return "the source device could not be opened for reading: \(path)"
+            case .cannotOpenDestination(let path):
+                return "the destination image could not be opened for writing: \(path)"
+            case .ioError(let detail):
+                return detail
+            case .readBackMismatch(let expected, let actual):
+                return "raw image read-back SHA-256 \(actual) does not match "
+                    + "the bytes written (\(expected)); the image was discarded"
+            case .emptyDevice:
+                return "the source device is empty (0 bytes); refusing to "
+                    + "capture an image of nothing"
+            }
+        }
+    }
+
+    /// Free bytes on the volume that would hold `path`, from `statfs` on
+    /// its parent directory, or nil when the volume cannot be asked.
+    public static func volumeFreeBytes(forDestination path: String) -> UInt64? {
+        var parent = (path as NSString).deletingLastPathComponent
+        if parent.isEmpty { parent = "." }
+        var volume = statfs()
+        guard statfs(parent, &volume) == 0 else { return nil }
+        return UInt64(volume.f_bavail) * UInt64(volume.f_bsize)
+    }
+
+    /// Stream `sourcePath` (a raw device `/dev/r<disk>`, or a regular file
+    /// in tests) to `destinationPath`, byte-exact, then prove the file by
+    /// reading it back.
+    ///
+    /// `expectedBytes` sizes a bounded stream without asking the source;
+    /// without it the source is sized by
+    /// `FirmwareImageWriter.targetByteCount(forPath:atFileDescriptor:)`.
+    /// `availableSpaceBytes` overrides the `statfs` free-space check (the
+    /// seam the tests use). The check runs before the destination is
+    /// created, and any failure after it removes the partial file.
+    public static func capture(sourcePath: String,
+                               destinationPath: String,
+                               expectedBytes: UInt64? = nil,
+                               availableSpaceBytes: UInt64? = nil,
+                               chunkBytes: Int = 256 * 1024) throws -> Result {
+        guard chunkBytes > 0 else {
+            throw CaptureError.ioError("chunk size must be positive, got \(chunkBytes)")
+        }
+
+        let srcFD = Darwin.open(sourcePath, O_RDONLY)
+        guard srcFD >= 0 else {
+            let openedErrno = errno
+            throw CaptureError.cannotOpenSource(
+                "could not open \(sourcePath) for reading (errno \(openedErrno)): "
+                + String(cString: strerror(openedErrno)))
+        }
+        defer { Darwin.close(srcFD) }
+
+        let totalBytes: UInt64
+        if let expectedBytes {
+            totalBytes = expectedBytes
+        } else {
+            // An empty regular file is an empty device, not an I/O
+            // failure: `targetByteCount` refuses zero sizes by design, so
+            // name that case here where the refusal belongs.
+            var sourceStat = stat()
+            if fstat(srcFD, &sourceStat) == 0,
+               (sourceStat.st_mode & S_IFMT) == S_IFREG,
+               sourceStat.st_size == 0 {
+                throw CaptureError.emptyDevice
+            }
+            do {
+                totalBytes = try FirmwareImageWriter.targetByteCount(
+                    forPath: sourcePath, atFileDescriptor: srcFD)
+            } catch {
+                throw CaptureError.ioError(error.localizedDescription)
+            }
+        }
+        guard totalBytes > 0 else { throw CaptureError.emptyDevice }
+
+        // Free space first, before the destination exists: a 160 GB
+        // capture that runs out midway leaves nothing behind to mistake
+        // for a backup.
+        let available = availableSpaceBytes
+            ?? volumeFreeBytes(forDestination: destinationPath)
+        if let available, available < totalBytes {
+            throw CaptureError.insufficientFreeSpace(requiredBytes: totalBytes,
+                                                     availableBytes: available)
+        }
+
+        var dstFD = Darwin.open(destinationPath, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard dstFD >= 0 else {
+            let openedErrno = errno
+            throw CaptureError.cannotOpenDestination(
+                "could not open \(destinationPath) for writing (errno \(openedErrno)): "
+                + String(cString: strerror(openedErrno)))
+        }
+        var keepFile = false
+        defer {
+            if dstFD >= 0 { Darwin.close(dstFD) }
+            if !keepFile {
+                try? FileManager.default.removeItem(atPath: destinationPath)
+            }
+        }
+
+        var writeHasher = SHA256()
+        var bytesWritten: UInt64 = 0
+        var remaining = totalBytes
+        while remaining > 0 {
+            let want = Int(min(UInt64(chunkBytes), remaining))
+            var chunk = Data(count: want)
+            var readCount = 0
+            while readCount < want {
+                let read = chunk.withUnsafeMutableBytes { pointer -> Int in
+                    Darwin.read(srcFD,
+                                pointer.baseAddress!.advanced(by: readCount),
+                                want - readCount)
+                }
+                if read < 0 {
+                    let readErrno = errno
+                    if readErrno == EINTR { continue }
+                    throw CaptureError.ioError(
+                        "read from \(sourcePath) failed after \(bytesWritten) of "
+                        + "\(totalBytes) bytes (errno \(readErrno)): "
+                        + String(cString: strerror(readErrno)))
+                }
+                if read == 0 { break }
+                readCount += read
+            }
+            guard readCount > 0 else { break }
+
+            let slice = chunk.prefix(readCount)
+            var written = 0
+            while written < readCount {
+                let wrote = slice.withUnsafeBytes { pointer -> Int in
+                    Darwin.write(dstFD,
+                                 pointer.baseAddress!.advanced(by: written),
+                                 readCount - written)
+                }
+                if wrote < 0 {
+                    let writeErrno = errno
+                    if writeErrno == EINTR { continue }
+                    throw CaptureError.ioError(
+                        "write to \(destinationPath) failed after \(bytesWritten) of "
+                        + "\(totalBytes) bytes (errno \(writeErrno)): "
+                        + String(cString: strerror(writeErrno)))
+                }
+                written += wrote
+            }
+            writeHasher.update(data: slice)
+            bytesWritten += UInt64(readCount)
+            remaining -= UInt64(readCount)
+        }
+        guard bytesWritten == totalBytes else {
+            throw CaptureError.ioError(
+                "short read from \(sourcePath): read \(bytesWritten) of \(totalBytes) bytes")
+        }
+
+        // Flush to the platter, then close: the file that is hashed below
+        // is the file on disk, not a page-cache promise.
+        _ = fcntl(dstFD, F_FULLFSYNC)
+        if fsync(dstFD) != 0 {
+            let syncErrno = errno
+            throw CaptureError.ioError(
+                "fsync of \(destinationPath) failed (errno \(syncErrno)): "
+                + String(cString: strerror(syncErrno)))
+        }
+        Darwin.close(dstFD)
+        dstFD = -1
+
+        // The helper runs as root; the backup must belong to the person
+        // whose disk it is. Permissions are the image's own, ownership is
+        // the destination directory's — best effort, never fatal.
+        _ = Darwin.chmod(destinationPath, 0o644)
+        var parent = (destinationPath as NSString).deletingLastPathComponent
+        if parent.isEmpty { parent = "." }
+        var parentStat = stat()
+        if stat(parent, &parentStat) == 0 {
+            _ = chown(destinationPath, parentStat.st_uid, parentStat.st_gid)
+        }
+
+        let writeHex = writeHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let readBackHex = try readBackSHA256(path: destinationPath)
+        guard readBackHex == writeHex else {
+            throw CaptureError.readBackMismatch(expected: writeHex, actual: readBackHex)
+        }
+
+        keepFile = true
+        return Result(bytes: bytesWritten,
+                      sha256: writeHex,
+                      destinationPath: destinationPath)
+    }
+
+    /// One local read-back pass over a finished image, in 256 KiB chunks.
+    private static func readBackSHA256(path: String) throws -> String {
+        let fd = Darwin.open(path, O_RDONLY)
+        guard fd >= 0 else {
+            let openedErrno = errno
+            throw CaptureError.ioError(
+                "could not re-open \(path) for the read-back check "
+                + "(errno \(openedErrno)): " + String(cString: strerror(openedErrno)))
+        }
+        defer { Darwin.close(fd) }
+
+        var hasher = SHA256()
+        var buffer = Data(count: 256 * 1024)
+        let bufferCount = buffer.count
+        while true {
+            let read = buffer.withUnsafeMutableBytes { pointer in
+                Darwin.read(fd, pointer.baseAddress!, bufferCount)
+            }
+            if read < 0 {
+                let readErrno = errno
+                if readErrno == EINTR { continue }
+                throw CaptureError.ioError(
+                    "read-back from \(path) failed (errno \(readErrno)): "
+                    + String(cString: strerror(readErrno)))
+            }
+            if read == 0 { break }
+            hasher.update(data: buffer.prefix(read))
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}

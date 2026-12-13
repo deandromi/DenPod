@@ -12,6 +12,7 @@
 // shrouded evidence refuses here: a card reader with no USB identity above
 // it proceeds.
 
+import Darwin
 import Foundation
 import IOKit
 
@@ -131,14 +132,36 @@ public enum ShroudedLUNGuard {
         process.arguments = ["info", "-plist", "/dev/\(bsdDisk)"]
         let stdout = Pipe()
         process.standardOutput = stdout
-        process.standardError = Pipe()
+        // stderr goes to the null device, never an undrained pipe: a
+        // chatty `diskutil` writing more than a pipe buffer (64 KB) would
+        // otherwise block on a full pipe while we block reading stdout —
+        // the classic undrained-stderr deadlock.
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
             return false
         }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        // Drain stdout on a background queue and bound the whole probe at
+        // 15 s: a wedged `diskutil` is terminated (then SIGKILLed) rather
+        // than holding the guard — and every command behind it — forever.
+        final class HelperDiskutilInfoBox: @unchecked Sendable { var data = Data() }
+        let box = HelperDiskutilInfoBox()
+        let drained = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            box.data = stdout.fileHandleForReading.readDataToEndOfFile()
+            drained.signal()
+        }
+        if drained.wait(timeout: .now() + 15) == .timedOut {
+            process.terminate()
+            if drained.wait(timeout: .now() + 1) == .timedOut {
+                _ = kill(process.processIdentifier, SIGKILL)
+                _ = drained.wait(timeout: .now() + 2)
+            }
+            return false
+        }
         process.waitUntilExit()
+        let data = box.data
         guard process.terminationStatus == 0,
               let plist = try? PropertyListSerialization.propertyList(
                 from: data, options: [], format: nil) as? [String: Any] else {

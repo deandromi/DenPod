@@ -538,9 +538,12 @@ private struct RoomStateLayer: View {
     let state: VinylRoomState
     let accent: DenPodAccent
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: !state.hasContinuousAnimation)) { timeline in
+        TimelineView(.animation(
+            minimumInterval: state.isSyncing ? (1.0 / 30.0) : (1.0 / 15.0),
+            paused: !state.hasContinuousAnimation || reduceMotion)) { timeline in
             Canvas { context, size in
                 let geometry = RoomGeometry(rect: CGRect(origin: .zero, size: size))
                 let time = timeline.date.timeIntervalSinceReferenceDate

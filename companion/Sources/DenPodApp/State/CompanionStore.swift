@@ -248,7 +248,41 @@ public final class CompanionStore {
     /// it is a view of imported data, never a second library (§7.3).
     public private(set) var listeningHistory: ListeningHistorySummary = .empty
     public private(set) var lastStateLogFailure: StateLogFailure?
-    public var fetchedCovers: [ContentHash: Data] = [:]
+    /// Fetched cover art by content hash, bounded to the 64 most recent
+    /// entries: `didSet` tracks insertion order in `fetchedCoverOrder` and
+    /// evicts the oldest past the cap, so a long session cannot grow this
+    /// cache without limit. Writers elsewhere are untouched — any write to
+    /// the dictionary goes through the same accounting.
+    public var fetchedCovers: [ContentHash: Data] = [:] {
+        didSet {
+            guard !isEvictingCovers else { return }
+            fetchedCoverOrder = fetchedCoverOrder.filter {
+                fetchedCovers[$0] != nil
+            }
+            let known = Set(fetchedCoverOrder)
+            for key in fetchedCovers.keys where !known.contains(key) {
+                fetchedCoverOrder.append(key)
+            }
+            evictFetchedCoversIfNeeded()
+        }
+    }
+
+    @ObservationIgnored private var fetchedCoverOrder: [ContentHash] = []
+    @ObservationIgnored private var isEvictingCovers = false
+
+    private func evictFetchedCoversIfNeeded() {
+        guard !isEvictingCovers, fetchedCovers.count > 64 else { return }
+        isEvictingCovers = true
+        defer { isEvictingCovers = false }
+        while fetchedCovers.count > 64, let oldest = fetchedCoverOrder.first {
+            fetchedCoverOrder.removeFirst()
+            fetchedCovers.removeValue(forKey: oldest)
+        }
+        while fetchedCovers.count > 64, let anyKey = fetchedCovers.keys.first {
+            fetchedCovers.removeValue(forKey: anyKey)
+            fetchedCoverOrder.removeAll { $0 == anyKey }
+        }
+    }
     public private(set) var downloadingEpisodeIDs: Set<String> = []
     public private(set) var serviceModeStatus: ServiceModeStatus?
     /// Why the last explicit Service Mode query failed, when it did. The
@@ -310,7 +344,14 @@ public final class CompanionStore {
 
     /// True while a `reloadDevice()` read is in flight, so a sync asked to
     /// wait for the snapshot joins that read instead of starting a second.
-    @ObservationIgnored private var snapshotLoadInProgress = false
+    public private(set) var isReloading = false
+
+    /// The in-flight reload (see `reloadDevice()`), and whether another
+    /// caller arrived while it ran — so it runs once more after this one
+    /// instead of the caller spin-waiting for the flag above.
+    @ObservationIgnored private var reloadInFlightTask: Task<Void, Never>?
+    @ObservationIgnored private var reloadPendingAfterCurrent = false
+    @ObservationIgnored private var lastReloadResult = false
 
     /// The whole sync as computed before anything is written (§7.7).
     public private(set) var currentPlan: SyncPlan?
@@ -1175,21 +1216,42 @@ public final class CompanionStore {
 
     /// Read the device and place the result in the store. The caller decides
     /// whether that was a reconnect, a sync finishing or just a refresh.
+    ///
+    /// Concurrent callers coalesce onto one task instead of spin-waiting:
+    /// a caller that arrives while a read is in flight marks
+    /// `reloadPendingAfterCurrent` and awaits that task, and the owner runs
+    /// the read once more after it if the mark was set (the joined read may
+    /// predate whatever the late caller just saw).
     @discardableResult
     private func reloadDevice() async -> Bool {
-        // Join a read already in flight (the monitor's connect read racing a
-        // sync's own gate) rather than starting a second one over the same
-        // volume: the waiter answers from the finished read's state.
-        if snapshotLoadInProgress {
-            while snapshotLoadInProgress {
-                try? await Task.sleep(nanoseconds: 10_000_000)
-                if Task.isCancelled { return isSnapshotLoaded }
-            }
-            return isSnapshotLoaded
+        if isReloading, let inFlight = reloadInFlightTask {
+            reloadPendingAfterCurrent = true
+            await inFlight.value
+            if Task.isCancelled { return isSnapshotLoaded }
+            return lastReloadResult
         }
-        snapshotLoadInProgress = true
-        defer { snapshotLoadInProgress = false }
 
+        isReloading = true
+        reloadPendingAfterCurrent = false
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            lastReloadResult = await performReloadDevice()
+        }
+        reloadInFlightTask = task
+        await task.value
+        reloadInFlightTask = nil
+
+        if reloadPendingAfterCurrent {
+            reloadPendingAfterCurrent = false
+            return await reloadDevice()
+        }
+
+        isReloading = false
+        return lastReloadResult
+    }
+
+    /// One actual read of the device, driven by `reloadDevice()`'s task.
+    private func performReloadDevice() async -> Bool {
         guard let device = monitor.connectedDevice else {
             snapshotLoadedDeviceID = nil
             deviceSnapshot = DeviceSnapshot(entries: [], freeBytes: 0)

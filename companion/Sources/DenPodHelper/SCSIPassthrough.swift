@@ -71,9 +71,9 @@ public enum SCSIPassthrough {
 
     /// Per-task SCSI timeout in milliseconds. The write-unlock task waits on
     /// a person holding Centre on the device (a >10 s confirmation window),
-    /// so 5 s timed the unlock out before the confirm could arrive; 15 s
+    /// so 5 s timed the unlock out before the confirm could arrive; 25 s
     /// covers the window with margin.
-    public static let taskTimeoutMilliseconds: UInt32 = 15000
+    public static let taskTimeoutMilliseconds: UInt32 = 25000
 
     private static let denPodVendorID: UInt16 = 0x1209
     private static let denPodProductID: UInt16 = 0x0001

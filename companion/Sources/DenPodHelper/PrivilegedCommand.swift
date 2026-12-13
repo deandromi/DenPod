@@ -217,6 +217,11 @@ public enum PrivilegedCommand: Equatable, Sendable {
     /// Read the volume without changing it.
     case verifyVolume(bsdSlice: String)
 
+    /// Fast read-only HFS+ journal check: `/sbin/fsck_hfs -q` on the raw
+    /// device. Deterministic and quick on large disks because `-q` skips
+    /// the full B-tree scan a complete verification would walk.
+    case journalCheck(bsdSlice: String)
+
     /// §8.7 step 3: `diskutil repairVolume`, which reaches `fsck_hfs`.
     case repairVolume(bsdSlice: String)
 
@@ -482,6 +487,12 @@ public enum PrivilegedCommand: Equatable, Sendable {
                 throw Self.volumeRefusal(for: bsdSlice)
             }
             return [Self.diskutilPath, "repairVolume", "/dev/\(bsdSlice)"]
+
+        case .journalCheck(let bsdSlice):
+            guard Self.validateBSDVolume(bsdSlice) else {
+                throw Self.volumeRefusal(for: bsdSlice)
+            }
+            return ["/sbin/fsck_hfs", "-q", "/dev/r\(bsdSlice)"]
 
         case .rawImageDisk(let bsdDisk, let destinationPath):
             guard Self.validateBSDDisk(bsdDisk) else {

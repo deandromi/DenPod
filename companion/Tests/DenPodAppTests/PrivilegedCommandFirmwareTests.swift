@@ -505,7 +505,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
     func testRequiresElevationClassifiesEverySubcommand() {
         for subcommand in ["raw-image", "install-firmware", "dfu-flash",
                            "prepare-new-device", "repair",
-                           "service-status", "service-unlock", "service-relock"] {
+                           "service-status", "service-unlock", "service-relock",
+                           "journal-check"] {
             XCTAssertTrue(DenPodHelperRunner.requiresElevation(subcommand: subcommand),
                           subcommand)
         }

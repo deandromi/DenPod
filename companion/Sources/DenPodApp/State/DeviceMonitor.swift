@@ -147,6 +147,8 @@ public final class DeviceMonitor {
     @ObservationIgnored private var isMonitoring = false
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var usesMockDevices = false
+    @ObservationIgnored private var backgroundScanInFlight = false
+    @ObservationIgnored private var backgroundScanRescheduled = false
 
     /// A snapshot to answer instead of walking the volume, set only by the suite.
     ///
@@ -180,7 +182,7 @@ public final class DeviceMonitor {
     /// call only refreshes the answer.
     public func startMonitoring() {
         guard !isMonitoring else {
-            scanNow()
+            scanInBackground()
             return
         }
         isMonitoring = true
@@ -195,14 +197,14 @@ public final class DeviceMonitor {
             let token = center.addObserver(forName: name, object: nil,
                                            queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.scanNow()
+                    self?.scanInBackground()
                 }
             }
             notifications.add(token)
         }
 
         startPolling()
-        scanNow()
+        scanInBackground()
     }
 
     /// A USB device that is present but not mounted posts no workspace
@@ -217,7 +219,7 @@ public final class DeviceMonitor {
                 return
             }
             Task { @MainActor in
-                self.scanNow()
+                self.scanInBackground()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -275,6 +277,42 @@ public final class DeviceMonitor {
 
         if previous != presence() {
             onDeviceChange?()
+        }
+    }
+
+    /// The same scan off the main actor, for the poll timer and mount events.
+    ///
+    /// `DeviceScan.discover()` reads the filesystem and the USB registry
+    /// synchronously, so running it on the main actor froze the window on
+    /// every 3-second poll and every mount notification. Here it runs in a
+    /// detached utility task; only publishing the result is back on the main
+    /// actor. A call that arrives while a scan is already in flight does not
+    /// start a second one — it marks the current scan to run once more.
+    public func scanInBackground() {
+        guard !backgroundScanInFlight, !usesMockDevices else {
+            backgroundScanRescheduled = true
+            return
+        }
+        backgroundScanInFlight = true
+        backgroundScanRescheduled = false
+
+        Task.detached(priority: .utility) { [weak self] in
+            let result = DeviceScan.discover()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                let previous = presence()
+                connectedDevice = result.connected
+                attachedDevice = result.attached
+                let changed = previous != presence()
+                if changed {
+                    onDeviceChange?()
+                }
+                backgroundScanInFlight = false
+                if backgroundScanRescheduled {
+                    backgroundScanRescheduled = false
+                    scanInBackground()
+                }
+            }
         }
     }
 
@@ -648,6 +686,7 @@ private enum DeviceScan {
         var lyricsEntries: [LyricsDeviceEntry] = []
 
         func processFile(_ url: URL, path: String) {
+            if Task.isCancelled { return }
             // A `.lrc` beside a track is the device's lyrics sidecar (§4.4):
             // read it into the snapshot's own list, so the next plan can
             // recognise the copy it wrote instead of sending it again. It is
@@ -682,6 +721,7 @@ private enum DeviceScan {
         }
 
         func walk(_ dir: URL, topLevel: Bool) {
+            if Task.isCancelled { return }
             let items: [URL]
             do {
                 items = try fileManager.contentsOfDirectory(
@@ -693,6 +733,7 @@ private enum DeviceScan {
                 return
             }
             for url in items {
+                if Task.isCancelled { return }
                 let path = relativePath(of: url, under: root)
                 guard !path.isEmpty else { continue }
                 if topLevel {
