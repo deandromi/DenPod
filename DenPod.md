@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 57 · f99b2aa · 2026-12-13
+> Revision: 58 · 47c5a24 · 2026-12-13
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3249,6 +3249,7 @@ which items those are.** At this moment:
 | Option A on-device A/B firmware staging from `/.denpod/update.denpod` (Slot 0↔1 switch, promotion, and 3-boot rollback) | §9.1, §10.5, `firmware/den_update.c` |
 | Service Mode `UNIT ATTENTION` (`06/28/00`) unlock/relock re-probe and 4 KiB-aligned `install-firmware` write + read-back on macOS | §7.9, `shared/services/storage/den_msc.c`, `companion/Sources/DenPodHelper/FirmwareImageWriter.swift` |
 | `E-08` dirty HFS+ journal replay (`diskutil repairVolume` / `fsck_hfs -fy` fallback), post-repair clean unmount, and safe eject over Sync Mode USB | §8.7, §9.12, `companion/Sources/DenPodHelper/main.swift` |
+| End-to-end DFU bootloader flash via `DenPod.app` bundled `mks5lboot --bl-inst` on a physical 6G/7G (`0x05AC:0x1223`) | §7.8, §10.2, `tools/mks5lboot/`, `companion/Sources/DenPodHelper/PrivilegedCommand.swift` |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
