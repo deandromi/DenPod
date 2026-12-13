@@ -105,7 +105,10 @@ den_relocated:
 
     bl      den_main
     /* den_main is noreturn; if it ever returns, stopping is the only safe
-     * answer, not a second attempt at boot. */
+     * answer, not a second attempt at boot. Branch explicitly: relying on
+     * fallthrough into den_halt below would break if section reordering
+     * ever placed anything else between the two. */
+    b       den_halt
 
 /* void den_halt(void);
  *

@@ -234,6 +234,18 @@ static uint8_t boot_vbus_read(void *context)
     return connected;
 }
 
+/* After a host eject in Service Mode the cable (and therefore VBUS) is
+ * usually still up. Resetting at once would re-enumerate Service Mode in a
+ * loop, so the reset waits here for VBUS to actually drop — the user
+ * unplugging is what ends a host-ejected Service Mode session. */
+static void boot_wait_vbus_drop(void)
+{
+    while (boot_vbus_read(NULL) != 0u)
+    {
+        boot_dwell(10000u);
+    }
+}
+
 static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
                         const uint8_t (*grid)[2])
 {
@@ -244,12 +256,23 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
     }
     (void)den_boot_splash_code(&s_splash, step, detail,
                                den_boot_disk_ceata_strap(), diag);
-    if (s_disk.ready != 0u)
     {
         den_boot_service_media media = den_boot_service_disk_media(&s_disk);
         uint16_t code = (uint16_t)(((step & 0xFFu) << 8) | (detail & 0xFFu));
 
-        (void)den_boot_service_log_refusal(&media, step, detail, diag);
+        if (s_disk.ready == 0u)
+        {
+            /* No answered IDENTIFY whose sector count can be trusted (a
+             * failed open can leave one behind). Present a 0-sector
+             * medium instead: Service Mode still enumerates over USB
+             * with media_present = false, so a dead drive reaches
+             * diagnostics/recovery rather than being skipped. */
+            media.total_sectors_512 = 0u;
+        }
+        else
+        {
+            (void)den_boot_service_log_refusal(&media, step, detail, diag);
+        }
         boot_dwell(DEN_BOOT_ERROR_DWELL_US);
         if (boot_vbus_read(NULL) != 0u)
         {
@@ -260,6 +283,10 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
                 == DEN_OK)
             {
                 (void)den_boot_service_run(&s_service);
+                if (s_service.ejected != 0u)
+                {
+                    boot_wait_vbus_drop();
+                }
             }
         }
         den_power_reset();
@@ -410,27 +437,10 @@ void den_main(void)
         den_power_reset();
     }
 
-    /* §1.5's one recovery path, before anything this image could break. The
-     * wheel is up and the mark is already lit, so a Menu+Select hold parks the
-     * boot here — no ATA rail, no disk, no DRAM load, no jump — and lets the
-     * S5L8702's PMU run its own DFU countdown. A wheel that did not come up
-     * skips the check rather than refusing the boot: the repair gesture must
-     * not be the reason a boot fails, and a read of an uninitialised
-     * controller must not be mistaken for a held pair. Released contacts fall
-     * through to the normal order below. */
-    err = den_board_6g_wheel_init();
-    if (err == DEN_OK)
-    {
-        den_boot_dfu_wait(den_board_6g_wheel_read, den_timer_now_us);
-        if ((den_board_6g_wheel_read() & DEN_BOOT_SERVICE_HOLD_RAW)
-            == DEN_BOOT_SERVICE_HOLD_RAW)
-        {
-            want_service = 1u;
-        }
-    }
-
-    /* §3.9 battery cutoff BEFORE spinning up ATA: below 10% without USB power
-     * or charging, blink #C63A2E red room for 5 s and power off cleanly. */
+    /* §3.9 battery cutoff BEFORE any hold handling or spinning up ATA:
+     * below 10% without USB power or charging, blink #C63A2E red room for
+     * 5 s and power off cleanly. On USB power the check passes by
+     * construction, so a plugged-in DFU/Service gesture is unaffected. */
     {
         den_battery_status batt;
 
@@ -443,24 +453,65 @@ void den_main(void)
         }
     }
 
+    /* §1.5's one recovery path, before anything this image could break. The
+     * wheel is up and the mark is already lit, so a Menu+Select hold parks the
+     * boot here — no ATA rail, no disk, no DRAM load, no jump — and lets the
+     * S5L8702's PMU run its own DFU countdown. A wheel that did not come up
+     * skips the check rather than refusing the boot: the repair gesture must
+     * not be the reason a boot fails, and a read of an uninitialised
+     * controller must not be mistaken for a held pair. Released contacts fall
+     * through to the normal order below.
+     *
+     * The Play+Select Service Mode hold is sampled here too, BEFORE the ATA
+     * power/open below: a dead or hanging disk must not be able to keep the
+     * device out of Service Mode. den_boot_dfu_wait()'s settle window runs
+     * first (it is the only settle this boot has), then the raw word is
+     * sampled once. */
+    err = den_board_6g_wheel_init();
+    if (err == DEN_OK)
+    {
+        den_boot_dfu_wait(den_board_6g_wheel_read, den_timer_now_us);
+        if ((den_board_6g_wheel_read() & DEN_BOOT_SERVICE_HOLD_RAW)
+            == DEN_BOOT_SERVICE_HOLD_RAW)
+        {
+            want_service = 1u;
+        }
+    }
+
     /* §10.8's "ATA and the panel come up together": the panel has a picture
      * before the disk is powered, so a disk that never answers is not a blank
-     * screen. */
+     * screen. When Service Mode was requested the disk is best-effort: a
+     * failed power/open falls through with s_disk.ready == 0 and the
+     * 0-sector dead-disk media in the Service Mode block below, so USB
+     * still enumerates for diagnostics/recovery over a dead drive. */
     err = den_board_6g_ata_power(&s_splash.pmu, 1u);
     if (err != DEN_OK)
     {
-        boot_refuse(1u, (uint32_t)err, 0x01u, NULL);
+        if (want_service == 0u)
+        {
+            boot_refuse(1u, (uint32_t)err, 0x01u, NULL);
+        }
     }
-    err = den_boot_disk_open(&s_disk, boot_clock_ms, NULL);
-    if (err != DEN_OK)
+    else
     {
-        boot_refuse(2u, (uint32_t)err, 0x01u, NULL);
+        err = den_boot_disk_open(&s_disk, boot_clock_ms, NULL);
+        if ((err != DEN_OK) && (want_service == 0u))
+        {
+            boot_refuse(2u, (uint32_t)err, 0x01u, NULL);
+        }
     }
 
     if (want_service != 0u)
     {
         den_boot_service_media media = den_boot_service_disk_media(&s_disk);
         uint32_t wait_start = den_timer_now_us();
+
+        if (s_disk.ready == 0u)
+        {
+            /* Dead / never-identified disk: 0-sector media, withdrawn
+             * medium — INQUIRY answers, media commands return NOT READY. */
+            media.total_sectors_512 = 0u;
+        }
 
         (void)den_boot_splash_error(&s_splash);
         (void)den_boot_splash_code(&s_splash, 0u, 0u,
@@ -481,6 +532,10 @@ void den_main(void)
                 == DEN_OK))
         {
             (void)den_boot_service_run(&s_service);
+            if (s_service.ejected != 0u)
+            {
+                boot_wait_vbus_drop();
+            }
         }
         den_power_reset();
     }
@@ -499,7 +554,7 @@ void den_main(void)
     }
 
     context.board_id = DEN_BOOT_BOARD_ID;
-    context.window.load_min = DEN_BOOT_LOAD_MIN;
+    context.window.load_min = DEN_BOARD_DRAM_BASE;
     context.window.load_max = DEN_BOOT_LOAD_MAX;
 
     refusal = den_boot_decide(&s_disk.io, &context, &s_state, &s_cache,
@@ -518,6 +573,21 @@ void den_main(void)
         }
         den_boot_diag_probe(&s_disk.io, s_disk.ident.sectors, &report);
         boot_refuse(4u, refusal, report.diag, report.rows);
+    }
+
+    /* The window above bounds the image inside the 8 MiB slot; the exact
+     * load address is pinned to the slot base here, on the verified
+     * decision. Pinning by window alone (load_min == load_max ==
+     * DEN_BOARD_DRAM_BASE) cannot express this: den_verify_slot() also
+     * requires the image to end inside the window
+     * (load_max - load_address >= image_length - 1), so that window would
+     * refuse every image longer than one byte. The exact check below
+     * keeps den_verify.c's reusable window check — and its host suites —
+     * unchanged while the device only ever loads at 0x08000000. */
+    if (s_decision.verified.load_address != DEN_BOARD_DRAM_BASE)
+    {
+        boot_refuse(4u, (uint32_t)DEN_REFUSE_RANGE,
+                    boot_step4_loaded_diag(), NULL);
     }
 
     refusal = boot_load_verified(&s_disk.io, &s_decision.verified);

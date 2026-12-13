@@ -118,7 +118,9 @@ den_boot_service_media den_boot_service_disk_media(den_boot_disk *disk);
 den_boot_service_usb_ops den_boot_service_device_usb_ops(void);
 
 /* Initialise whole-disk read-only USB MSC Service Mode ("DenPod Service") with
- * SCSI 0xE0 write-unlock gated on physical CENTRE confirmation. */
+ * SCSI 0xE0 write-unlock gated on physical CENTRE confirmation. A 0-sector
+ * medium (dead / never-identified disk) still initialises: the medium is
+ * withdrawn, INQUIRY answers and the media commands return NOT READY. */
 den_err den_boot_service_init(den_boot_service *svc,
                               const den_boot_service_media *media,
                               const den_boot_service_usb_ops *ops,

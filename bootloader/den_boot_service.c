@@ -264,12 +264,14 @@ uint8_t den_boot_service_log_refusal(const den_boot_service_media *media,
             || (count == 0u))
             continue;
 
-        /* 6G/7G MBR entries may be in 4 KiB blocks (<< 3) or 512 B sectors. */
-        if (svc_try_log_at(media, (uint64_t)start << 3u,
-                           (uint64_t)count << 3u, payload)
+        /* 6G/7G MBR entries may be in 512 B sectors or in 4 KiB blocks
+         * (<< 3). Plain 512-byte units first, matching
+         * den_boot_disk_locate_records() and firmware/den_storage.c. */
+        if (svc_try_log_at(media, (uint64_t)start, (uint64_t)count, payload)
             != 0u)
             return 1u;
-        if (svc_try_log_at(media, (uint64_t)start, (uint64_t)count, payload)
+        if (svc_try_log_at(media, (uint64_t)start << 3u,
+                           (uint64_t)count << 3u, payload)
             != 0u)
             return 1u;
     }
@@ -605,6 +607,10 @@ static void svc_configure_msc(den_boot_service *svc, uint8_t cfg)
     svc->configuring = 1u;
     (void)den_msc_handle_setup(&svc->msc, setup);
     svc->configuring = 0u;
+    /* SET_CONFIGURATION ran den_msc_reset() inside the MSC, which restored
+     * read-only when write unlock was enabled. Keep the mirror in step on
+     * this path too (the configured callback, not just bus reset). */
+    svc->write_unlocked = 0u;
 }
 
 static void svc_usb_bus_reset(void *ctx)
@@ -614,6 +620,12 @@ static void svc_usb_bus_reset(void *ctx)
     if (svc == NULL)
         return;
     den_msc_set_speed(&svc->msc, false);
+    /* A bus reset / re-enumeration ends any Service Mode unlock, so it can
+     * never leak across the reset. den_msc_reset() (inside the
+     * SET_CONFIGURATION below) restores read-only too; doing it here keeps
+     * this layer's write_unlocked mirror in step either way. */
+    den_msc_set_read_only(&svc->msc, true);
+    svc->write_unlocked = 0u;
     svc_configure_msc(svc, 0u);
 }
 
@@ -645,8 +657,11 @@ den_err den_boot_service_init(den_boot_service *svc,
     struct den_msc_disk disk_if;
     den_err err;
 
-    if ((svc == NULL) || (media == NULL) || (media->read_512 == NULL)
-        || (media->total_sectors_512 == 0u))
+    /* A missing struct or a missing read callback is an argument error,
+     * dead disk or not. A 0-sector medium is not: it is the intentionally
+     * dead-disk shape (see the media_present handling below), and it must
+     * still initialise so USB enumerates for diagnostics/recovery. */
+    if ((svc == NULL) || (media == NULL) || (media->read_512 == NULL))
         return DEN_ERR_ARGUMENT;
 
     svc_zero(svc, sizeof *svc);
@@ -680,11 +695,20 @@ den_err den_boot_service_init(den_boot_service *svc,
     err = den_msc_init(&svc->msc, &usb_if, &disk_if);
     if (err != DEN_OK)
         return err;
+    if (media->total_sectors_512 == 0u)
+    {
+        /* Dead or never-identified disk: withdraw the medium so INQUIRY
+         * still answers as "DenPod Service" while TEST UNIT READY / READ
+         * CAPACITY / READ return NOT READY (02/3A/00). den_msc_init()
+         * accepts the zero sector count and defaults media present. */
+        den_msc_set_media_present(&svc->msc, false);
+    }
     err = den_msc_set_product(&svc->msc, "DenPod Service");
     if (err != DEN_OK)
         return err;
     den_msc_set_service_info(&svc->msc, refusal_code);
-    if (media->write_512 != NULL)
+    /* No medium presented has nothing to write to, so no unlock to grant. */
+    if ((media->write_512 != NULL) && (media->total_sectors_512 != 0u))
     {
         err = den_msc_set_write_unlock(&svc->msc, true,
                                        svc_write_unlock_confirm, svc);

@@ -34,6 +34,7 @@ static den_pmu pmu;
 static den_boot_service svc;
 
 static uint8_t *s_disk_bytes;
+static uint32_t s_disk_reads;
 static uint32_t s_disk_writes;
 static uint32_t s_disk_flushes;
 
@@ -51,6 +52,8 @@ static uint8_t s_ep0_buf[64];
 static uint16_t s_ep0_len;
 static uint32_t s_usb_inits;
 static uint32_t s_usb_stops;
+static const den_usb_callbacks *s_usb_cb;
+static void *s_usb_cb_ctx;
 
 static int alloc_disk(void)
 {
@@ -61,6 +64,7 @@ static int alloc_disk(void)
             return -1;
     }
     memset(s_disk_bytes, 0, (size_t)TEST_DISK_SECTORS * 512u);
+    s_disk_reads = 0u;
     s_disk_writes = 0u;
     s_disk_flushes = 0u;
     return 0;
@@ -72,6 +76,7 @@ static bool fake_read_512(void *ctx, uint64_t lba, uint32_t count, void *buf)
     if ((lba > TEST_DISK_SECTORS)
         || ((uint64_t)count > (TEST_DISK_SECTORS - lba)))
         return false;
+    ++s_disk_reads;
     memcpy(buf, s_disk_bytes + (size_t)(lba * 512u), (size_t)count * 512u);
     return true;
 }
@@ -121,6 +126,12 @@ static void put_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static uint32_t get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
+           | ((uint32_t)p[3] << 24);
+}
+
 static int32_t state_raw_read(void *ctx, uint64_t off, void *buf, uint32_t len)
 {
     uint64_t base = ((uint64_t)STATE_START_4K << 12) + off;
@@ -147,8 +158,10 @@ static int32_t state_raw_flush(void *ctx)
 static den_err usb_stub_init(den_usb *usb, const den_usb_callbacks *cb,
                              void *cb_ctx)
 {
-    (void)cb;
-    (void)cb_ctx;
+    /* Captured so a case can drive the bus_reset/configured notifications
+     * the service layer registered, exactly as den_usb would. */
+    s_usb_cb = cb;
+    s_usb_cb_ctx = cb_ctx;
     usb->high_speed = 1u;
     usb->initialised = 1u;
     ++s_usb_inits;
@@ -233,6 +246,21 @@ static den_err usb_stub_bulk_stall(den_usb *usb, uint8_t ep, uint8_t dir,
     return DEN_OK;
 }
 
+static void fill_fake_usb_ops(den_boot_service_usb_ops *ops)
+{
+    ops->init = usb_stub_init;
+    ops->stop = usb_stub_stop;
+    ops->poll = usb_stub_poll;
+    ops->ep0_send = usb_stub_ep0_send;
+    ops->ep0_ack = usb_stub_ep0_ack;
+    ops->ep0_stall = usb_stub_ep0_stall;
+    ops->set_address = usb_stub_set_address;
+    ops->ep_enable_bulk = usb_stub_ep_enable;
+    ops->bulk_tx = usb_stub_bulk_tx;
+    ops->bulk_rx = usb_stub_bulk_rx;
+    ops->bulk_stall = usb_stub_bulk_stall;
+}
+
 static void send_cbw_vendor(uint32_t tag, uint8_t sub, uint8_t dir_in,
                             uint32_t data_len)
 {
@@ -300,6 +328,80 @@ static void send_cbw_inquiry(uint32_t tag)
     den_msc_tx_done(&svc.msc, s_tx_len);
     (void)den_msc_poll(&svc.msc);
     den_msc_tx_done(&svc.msc, s_tx_len);
+}
+
+/* TEST UNIT READY (no data stage): on a failed, unhalted command the poll
+ * after the CBW sends the CSW, so s_tx_buf holds it (13 bytes) on return. */
+static void send_cbw_tur(uint32_t tag)
+{
+    uint8_t cbw[31];
+
+    memset(cbw, 0, sizeof cbw);
+    put_le32(&cbw[0], 0x43425355u);
+    put_le32(&cbw[4], tag);
+    put_le32(&cbw[8], 0u);
+    cbw[12] = 0x00u;
+    cbw[13] = 0u;
+    cbw[14] = 6u;
+    cbw[15] = 0x00u; /* TEST UNIT READY */
+
+    (void)den_msc_poll(&svc.msc);
+    memcpy(svc.msc.cbw, cbw, sizeof cbw);
+    den_msc_rx_done(&svc.msc, (uint32_t)sizeof cbw);
+    (void)den_msc_poll(&svc.msc);
+    den_msc_tx_done(&svc.msc, s_tx_len);
+}
+
+/* REQUEST SENSE: copies the 18-byte data stage out before the CSW stage
+ * overwrites s_tx_buf, then runs the CSW to completion. */
+static void send_cbw_request_sense(uint8_t sense_out[18])
+{
+    uint8_t cbw[31];
+
+    memset(cbw, 0, sizeof cbw);
+    put_le32(&cbw[0], 0x43425355u);
+    put_le32(&cbw[4], 21u);
+    put_le32(&cbw[8], 18u);
+    cbw[12] = 0x80u;
+    cbw[13] = 0u;
+    cbw[14] = 6u;
+    cbw[15] = 0x03u; /* REQUEST SENSE */
+    cbw[19] = 18u;
+
+    (void)den_msc_poll(&svc.msc);
+    memcpy(svc.msc.cbw, cbw, sizeof cbw);
+    den_msc_rx_done(&svc.msc, (uint32_t)sizeof cbw);
+    (void)den_msc_poll(&svc.msc);
+    memcpy(sense_out, s_tx_buf, 18u);
+    den_msc_tx_done(&svc.msc, s_tx_len);
+    (void)den_msc_poll(&svc.msc);
+    den_msc_tx_done(&svc.msc, s_tx_len);
+}
+
+/* One IN media command that must fail NOT READY with the IN pipe stalled
+ * (BOT Case 4): no CSW is sent while halted, so the sense is asserted from
+ * svc.msc.sense and the caller recovers with den_msc_reset(). opcode is
+ * 0x25 (READ CAPACITY(10), data_len 8) or 0x28 (READ(10), data_len 4096,
+ * one block at LBA 0). */
+static void send_cbw_media_fail_in(uint32_t tag, uint8_t opcode, uint32_t data_len)
+{
+    uint8_t cbw[31];
+
+    memset(cbw, 0, sizeof cbw);
+    put_le32(&cbw[0], 0x43425355u);
+    put_le32(&cbw[4], tag);
+    put_le32(&cbw[8], data_len);
+    cbw[12] = 0x80u;
+    cbw[13] = 0u;
+    cbw[14] = 10u;
+    cbw[15] = opcode;
+    cbw[23] = 1u; /* READ(10) transfer length (BE16 at CDB bytes 7..8);
+                   * unused by READ CAPACITY */
+
+    (void)den_msc_poll(&svc.msc);
+    memcpy(svc.msc.cbw, cbw, sizeof cbw);
+    den_msc_rx_done(&svc.msc, (uint32_t)sizeof cbw);
+    (void)den_msc_poll(&svc.msc);
 }
 
 static int case_low_battery_cutoff_and_blink(void)
@@ -463,6 +565,8 @@ static int case_service_mode_ro_and_unlock_confirm(void)
     s_clock_step_us = 100000u;
     s_usb_inits = 0u;
     s_usb_stops = 0u;
+    s_usb_cb = NULL;
+    s_usb_cb_ctx = NULL;
 
     CHECK_EQ(den_boot_service_init(&svc, &media, &ops, fake_wheel, fake_now_us,
                                    NULL, NULL, 0x0402u),
@@ -502,11 +606,188 @@ static int case_service_mode_ro_and_unlock_confirm(void)
     CHECK_EQ(den_msc_is_read_only(&svc.msc), false);
     CHECK_EQ(svc.write_unlocked, 1u);
 
+    /* A USB bus reset relocks: the unlock must not leak across
+     * re-enumeration. The callback the service registered with den_usb is
+     * driven exactly as the stack would drive it. */
+    CHECK(s_usb_cb != NULL);
+    CHECK(s_usb_cb->bus_reset != NULL);
+    CHECK(s_usb_cb->configured != NULL);
+    s_usb_cb->bus_reset(s_usb_cb_ctx);
+    CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
+    CHECK_EQ(svc.write_unlocked, 0u);
+    CHECK_EQ(svc.msc.configured, 0u);
+
+    /* The host re-configures after the reset; relock state holds. */
+    s_usb_cb->configured(s_usb_cb_ctx, 1u);
+    CHECK_EQ(svc.msc.configured, 1u);
+    CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
+    CHECK_EQ(svc.write_unlocked, 0u);
+
+    /* Unlock again, then a bare den_msc_reset() (the SET_CONFIGURATION
+     * path inside the MSC) restores read-only on its own. */
+    s_wheel_word = DEN_WHEEL_RAW_CENTRE;
+    send_cbw_vendor(6u, DEN_MSC_VENDOR_UNLOCK, 0u, 0u);
+    CHECK_EQ(den_msc_is_read_only(&svc.msc), false);
+    CHECK_EQ(svc.write_unlocked, 1u);
+    den_msc_reset(&svc.msc);
+    CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
+    /* Re-sync the service-layer mirror through the bus-reset callback. */
+    s_usb_cb->bus_reset(s_usb_cb_ctx);
+    CHECK_EQ(svc.write_unlocked, 0u);
+    s_usb_cb->configured(s_usb_cb_ctx, 1u);
+    CHECK_EQ(svc.msc.configured, 1u);
+
     /* Host 0xE0 relock restores read-only immediately. */
     s_wheel_word = 0u;
     send_cbw_vendor(5u, DEN_MSC_VENDOR_RELOCK, 0u, 0u);
     CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
     CHECK_EQ(svc.write_unlocked, 0u);
+
+    CHECK_EQ(den_boot_service_stop(&svc), DEN_OK);
+    CHECK_EQ(svc.active, 0u);
+    CHECK_EQ(s_usb_stops, 1u);
+    return 0;
+}
+
+static int case_refusal_logging_plain_512_units(void)
+{
+    den_boot_service_media media;
+    struct den_state_media log_media;
+    struct den_state_log log;
+    union den_state_index_slot slots[64];
+    uint8_t scratch[DEN_STATE_MAX_PAYLOAD];
+    struct fail_capture cap;
+
+    CHECK_EQ(alloc_disk(), 0);
+    media.context = NULL;
+    media.total_sectors_512 = TEST_DISK_SECTORS;
+    media.read_512 = fake_read_512;
+    media.write_512 = fake_write_512;
+    media.flush = fake_flush;
+
+    /* Pre-format the 0xDF partition at physical sector 1024 (the
+     * state_raw_* window), then describe it in plain 512-byte MBR units:
+     * start 1024, count 131072 sectors (64 MiB). The plain reading is
+     * tried first; the <<3 reading's window would not fit this disk. */
+    log_media.context = NULL;
+    log_media.read = state_raw_read;
+    log_media.write = state_raw_write;
+    log_media.flush = state_raw_flush;
+    CHECK_EQ(den_state_log_format(&log, &log_media), DEN_STATE_OK);
+    s_disk_writes = 0u;
+
+    s_disk_bytes[510] = 0x55u;
+    s_disk_bytes[511] = 0xAAu;
+    s_disk_bytes[446 + 4] = 0xDFu;
+    put_le32(&s_disk_bytes[446 + 8], 1024u);
+    put_le32(&s_disk_bytes[446 + 12], 131072u);
+    CHECK_EQ(den_boot_service_log_refusal(&media, 4u, 2u, 0x81u), 1u);
+    CHECK(s_disk_writes > 0u);
+
+    memset(&cap, 0, sizeof cap);
+    CHECK_EQ(den_state_log_open(&log, &log_media, slots, 64u), DEN_STATE_OK);
+    CHECK_EQ(den_state_log_read(&log, scratch, (uint32_t)sizeof scratch,
+                                visit_fail_record, &cap),
+             DEN_STATE_OK);
+    CHECK_EQ(cap.found, 1u);
+    CHECK_EQ(cap.len, 16u);
+    return 0;
+}
+
+static int case_service_mode_dead_disk_zero_sectors(void)
+{
+    den_boot_service_media media;
+    den_boot_service_usb_ops ops;
+    uint8_t sense[18];
+
+    CHECK_EQ(alloc_disk(), 0);
+    fill_fake_usb_ops(&ops);
+
+    /* Argument validation stays sound: a missing read callback is refused
+     * at any sector count, zero included; only the 0-sector shape with
+     * callbacks present is the intentionally-dead-disk case. */
+    media.context = NULL;
+    media.total_sectors_512 = 0u;
+    media.read_512 = NULL;
+    media.write_512 = fake_write_512;
+    media.flush = fake_flush;
+    CHECK_EQ(den_boot_service_init(NULL, &media, &ops, fake_wheel, fake_now_us,
+                                   NULL, NULL, 0x0202u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_boot_service_init(&svc, NULL, &ops, fake_wheel, fake_now_us,
+                                   NULL, NULL, 0x0202u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_boot_service_init(&svc, &media, &ops, fake_wheel, fake_now_us,
+                                   NULL, NULL, 0x0202u),
+             DEN_ERR_ARGUMENT);
+    media.total_sectors_512 = TEST_DISK_SECTORS;
+    CHECK_EQ(den_boot_service_init(&svc, &media, &ops, fake_wheel, fake_now_us,
+                                   NULL, NULL, 0x0202u),
+             DEN_ERR_ARGUMENT);
+
+    /* The intentionally-dead-disk shape: callbacks present, 0 sectors. */
+    media.total_sectors_512 = 0u;
+    media.read_512 = fake_read_512;
+    s_wheel_word = 0u;
+    s_wheel_polls = 0u;
+    s_clock_us = 0u;
+    s_clock_step_us = 100000u;
+    s_usb_inits = 0u;
+    s_usb_stops = 0u;
+    s_usb_cb = NULL;
+    s_usb_cb_ctx = NULL;
+    s_tx_len = 0u;
+
+    CHECK_EQ(den_boot_service_init(&svc, &media, &ops, fake_wheel, fake_now_us,
+                                   NULL, NULL, 0x0202u),
+             DEN_OK);
+    CHECK_EQ(svc.msc.disk.sector_count_512, 0u);
+    CHECK_EQ(svc.msc.media_present, 0u);
+    CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
+
+    CHECK_EQ(den_boot_service_start(&svc), DEN_OK);
+    CHECK_EQ(svc.active, 1u);
+    CHECK_EQ(s_usb_inits, 1u);
+
+    svc.msc.configured = 1u;
+    svc.msc.config_value = 1u;
+
+    /* INQUIRY still answers, as "DenPod Service". */
+    send_cbw_inquiry(20u);
+    CHECK(svc.msc.has_product_override != 0u);
+    CHECK_STR(svc.msc.product_override, "DenPod Service");
+
+    /* TEST UNIT READY fails CHECK CONDITION with 02/3A/00, read back
+     * through REQUEST SENSE as a host would. */
+    send_cbw_tur(22u);
+    CHECK_EQ((uint32_t)s_tx_len, 13u);
+    CHECK_EQ(get_le32(&s_tx_buf[4]), 22u);
+    CHECK_EQ(s_tx_buf[12], 1u); /* CSW status: CHECK CONDITION */
+    CHECK_EQ(get_le32(&s_tx_buf[8]), 0u); /* no residue on a no-data command */
+    send_cbw_request_sense(sense);
+    CHECK_EQ(sense[2], 0x02u);
+    CHECK_EQ(sense[12], 0x3Au);
+    CHECK_EQ(sense[13], 0x00u);
+
+    /* READ CAPACITY(10) and READ(10) fail the same way with the IN pipe
+     * stalled (BOT Case 4), and never reach the disk callbacks. */
+    send_cbw_media_fail_in(23u, 0x25u, 8u);
+    CHECK_EQ(svc.msc.sense[2], 0x02u);
+    CHECK_EQ(svc.msc.sense[12], 0x3Au);
+    CHECK_EQ(svc.msc.sense[13], 0x00u);
+    CHECK_EQ(svc.msc.halted_in, 1u);
+    den_msc_reset(&svc.msc);
+
+    send_cbw_media_fail_in(24u, 0x28u, 4096u);
+    CHECK_EQ(svc.msc.sense[2], 0x02u);
+    CHECK_EQ(svc.msc.sense[12], 0x3Au);
+    CHECK_EQ(svc.msc.sense[13], 0x00u);
+    CHECK_EQ(svc.msc.halted_in, 1u);
+    den_msc_reset(&svc.msc);
+
+    CHECK_EQ(s_disk_reads, 0u);
+    CHECK_EQ(s_disk_writes, 0u);
+    CHECK_EQ(s_disk_flushes, 0u);
 
     CHECK_EQ(den_boot_service_stop(&svc), DEN_OK);
     CHECK_EQ(svc.active, 0u);
@@ -520,7 +801,11 @@ static const struct den_test_case cases[] = {
     { "0xDF refusal logger never formats",
       case_refusal_logging_never_formats },
     { "service mode read-only, DenPod Service identity and 0xE0 confirm",
-      case_service_mode_ro_and_unlock_confirm }
+      case_service_mode_ro_and_unlock_confirm },
+    { "0xDF refusal logger plain 512-byte MBR units first",
+      case_refusal_logging_plain_512_units },
+    { "service mode dead disk: 0 sectors enumerates NOT READY",
+      case_service_mode_dead_disk_zero_sectors }
 };
 
 int main(void)
