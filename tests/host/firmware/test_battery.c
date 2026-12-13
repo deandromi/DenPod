@@ -93,8 +93,10 @@ static int case_the_cable_owns_the_root(void)
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
     CHECK_EQ(app.battery_charging_auto, 1u);
     CHECK_STR(app.ui_router.charging.status_text, "Charging");
-    /* The router draws through its frame copy: the caller's fills stay
-     * 0, and the draw is proven by the framebuffer's dirty marks. */
+    /* The router draws on the caller's frame directly: its fills and
+     * its installed palette pointer land on app.ui_frame. */
+    CHECK(app.ui_frame.fills != 0u);
+    CHECK(app.ui_frame.palette == &app.ui_router.palette);
     CHECK(fb.stat.dirty_marks != 0u);
     CHECK_EQ(app.ui_dirty, 1u);
 

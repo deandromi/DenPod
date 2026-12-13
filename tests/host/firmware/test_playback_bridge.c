@@ -1289,6 +1289,360 @@ static int case_unsupported_rate_is_refused(void)
     return 0;
 }
 
+/* --- bridge rate gate, exercised where the decoder accepts the rate -------
+ *
+ * WAV accepts 32,000 Hz and FLAC accepts 22,050 Hz, so these two refusals
+ * can only come from the bridge's own rate check (detail 6): the decoder
+ * fmt parse never refuses them. */
+
+struct flac_source
+{
+    uint8_t bytes[128];
+    uint32_t size;
+    uint32_t reads;
+};
+
+static int flac_read(void *context, uint64_t offset, void *buffer,
+                     size_t length)
+{
+    struct flac_source *s = (struct flac_source *)context;
+
+    if ((offset > (uint64_t)s->size)
+        || ((uint64_t)length > (uint64_t)s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    ++s->reads;
+    return 0;
+}
+
+/* A minimal FLAC stream at 22,050 Hz: STREAMINFO (256-sample blocks,
+ * 2 channels, 16 bps) and one frame of two constant subframes. The
+ * CRC-16 footer is unchecked by the decoder; the CRC-8 header byte is
+ * computed over the five header bytes before it (poly 0x07). */
+static void flac_build_22050(struct flac_source *s)
+{
+    uint32_t frame_at;
+    uint32_t i;
+    uint8_t crc = 0u;
+
+    memset(s, 0, sizeof *s);
+    memcpy(s->bytes, "fLaC", 4u);
+    s->bytes[4] = 0x80u; /* last metadata block, STREAMINFO */
+    s->bytes[7] = 0x22u; /* 34 bytes */
+    s->bytes[8] = 0x01u; /* min blocksize 256 */
+    s->bytes[10] = 0x01u; /* max blocksize 256 */
+    /* 22050 Hz, 2 channels, 16 bps, 256 total samples. */
+    s->bytes[8 + 10] = 0x05u;
+    s->bytes[8 + 11] = 0x62u;
+    s->bytes[8 + 12] = 0x22u;
+    s->bytes[8 + 13] = 0xF0u;
+    s->bytes[8 + 16] = 0x01u;
+
+    frame_at = 8u + 34u;
+    s->bytes[frame_at + 0u] = 0xFFu;
+    s->bytes[frame_at + 1u] = 0xF8u; /* sync, fixed blocksize */
+    s->bytes[frame_at + 2u] = 0x80u; /* blocksize 256, STREAMINFO rate */
+    s->bytes[frame_at + 3u] = 0x10u; /* 2 independent channels, STREAMINFO bps */
+    s->bytes[frame_at + 4u] = 0u;    /* frame number 0 */
+    for (i = 0u; i < 5u; ++i)
+    {
+        uint32_t bit;
+        uint32_t shifted;
+
+        crc ^= s->bytes[frame_at + i];
+        for (bit = 0u; bit < 8u; ++bit)
+        {
+            shifted = (uint32_t)crc << 1;
+            if ((crc & 0x80u) != 0u)
+                shifted ^= 0x07u;
+            crc = (uint8_t)(shifted & 0xFFu);
+        }
+    }
+    s->bytes[frame_at + 5u] = crc;
+    /* Constant subframes: header 0x00, then the 16-bit sample 1000. */
+    s->bytes[frame_at + 6u] = 0u;
+    s->bytes[frame_at + 7u] = 0x03u;
+    s->bytes[frame_at + 8u] = 0xE8u;
+    s->bytes[frame_at + 9u] = 0u;
+    s->bytes[frame_at + 10u] = 0x03u;
+    s->bytes[frame_at + 11u] = 0xE8u;
+    s->bytes[frame_at + 12u] = 0u; /* CRC-16 footer (unchecked) */
+    s->bytes[frame_at + 13u] = 0u;
+    s->size = frame_at + 14u;
+}
+
+static uint32_t run_until_stopped(uint32_t limit)
+{
+    uint32_t passes = 0u;
+
+    while ((bridge.started != 0u) && (passes < limit))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    return passes;
+}
+
+/* WAV at 32,000 Hz and FLAC at 22,050 Hz both decode, so both refusals
+ * are the bridge rate gate's (failure detail 6), not a decoder refusal. */
+static int case_bridge_rate_gate_refuses(void)
+{
+    static struct wav_source rate32_source;
+    static struct flac_source flac_source;
+    den_prefs_failure_record failure;
+
+    wav_build_rate(&rate32_source, 32000u);
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &rate32_source, rate32_source.size),
+             DEN_OK);
+    CHECK(run_until_stopped(2000u) < 2000u);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(den_prefs_load_last_failure(&prefs, &failure), DEN_OK);
+    CHECK_EQ(failure.detail, 6u);
+    CHECK_EQ(failure.code, (uint16_t)DEN_INDEX_FORMAT_WAV);
+
+    flac_build_22050(&flac_source);
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_FLAC,
+                                      flac_read, &flac_source,
+                                      flac_source.size),
+             DEN_OK);
+    CHECK(run_until_stopped(2000u) < 2000u);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(den_prefs_load_last_failure(&prefs, &failure), DEN_OK);
+    CHECK_EQ(failure.detail, 6u);
+    CHECK_EQ(failure.code, (uint16_t)DEN_INDEX_FORMAT_FLAC);
+    return 0;
+}
+
+/* --- gapless into a new rate ---------------------------------------------- */
+
+#define GAP_TEST_FRAMES 20000u
+
+struct big_wav_source
+{
+    uint8_t bytes[44u + GAP_TEST_FRAMES * 4u];
+    uint32_t size;
+    uint32_t reads;
+};
+
+static struct big_wav_source s_gap_second;
+static den_model_track s_gap_tracks[2];
+
+static int big_wav_read(void *context, uint64_t offset, void *buffer,
+                        size_t length)
+{
+    struct big_wav_source *s = (struct big_wav_source *)context;
+
+    if ((offset > (uint64_t)s->size)
+        || ((uint64_t)length > (uint64_t)s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    ++s->reads;
+    return 0;
+}
+
+static void big_wav_build_rate(struct big_wav_source *s, uint32_t rate)
+{
+    uint32_t i;
+
+    memset(s, 0, sizeof *s);
+    memcpy(s->bytes, "RIFF", 4u);
+    put32(&s->bytes[4], 36u + GAP_TEST_FRAMES * 4u);
+    memcpy(&s->bytes[8], "WAVE", 4u);
+    memcpy(&s->bytes[12], "fmt ", 4u);
+    put32(&s->bytes[16], 16u);
+    put16(&s->bytes[20], 1u);
+    put16(&s->bytes[22], 2u);
+    put32(&s->bytes[24], rate);
+    put32(&s->bytes[28], rate * 4u);
+    put16(&s->bytes[32], 4u);
+    put16(&s->bytes[34], 16u);
+    memcpy(&s->bytes[36], "data", 4u);
+    put32(&s->bytes[40], GAP_TEST_FRAMES * 4u);
+    for (i = 0u; i < GAP_TEST_FRAMES; ++i)
+    {
+        put16(&s->bytes[44u + i * 4u], (uint16_t)(i & 0x7FFFu));
+        put16(&s->bytes[46u + i * 4u], (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
+    }
+    s->size = (uint32_t)sizeof s->bytes;
+}
+
+static int gap_track_source(void *context, den_model_track track,
+                            den_playback_read_fn *out_read, void **out_ctx,
+                            uint64_t *out_length)
+{
+    (void)context;
+    if (track == s_gap_tracks[0])
+    {
+        *out_read = wav_read;
+        *out_ctx = &source;
+        *out_length = (uint64_t)source.size;
+        return 0;
+    }
+    if (track == s_gap_tracks[1])
+    {
+        *out_read = big_wav_read;
+        *out_ctx = &s_gap_second;
+        *out_length = (uint64_t)s_gap_second.size;
+        return 0;
+    }
+    return -1;
+}
+
+/* Records 3 and 10 carry the WAV format byte (i % 7 == 3): the first at
+ * 44.1 kHz from `source`, the second long enough at `second_rate` that
+ * the chunks discarded while the tail drains cannot exhaust it. */
+static int open_gapless_run(struct index_fixture *fx, den_model_track *run)
+{
+    if (open_run_index(fx, 30u) != 0)
+        return 1;
+    run[0] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 3u);
+    run[1] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 10u);
+    CHECK(run[0] != DEN_MODEL_TRACK_NONE);
+    CHECK(run[1] != DEN_MODEL_TRACK_NONE);
+    s_gap_tracks[0] = run[0];
+    s_gap_tracks[1] = run[1];
+    den_playback_bridge_set_track_source(&bridge, gap_track_source, NULL);
+    return 0;
+}
+
+/* No I2S bound: the gapless tail can only drain through the deferral's
+ * own pop. Into an unsupported rate (WAV 32,000 Hz, which the decoder
+ * accepts) the run must terminate refused (detail 6), never livelock. */
+static int case_gapless_into_unsupported_rate_no_i2s(void)
+{
+    struct index_fixture fx;
+    den_model_track run[2];
+    den_prefs_failure_record failure;
+    uint32_t passes = 0u;
+    uint8_t saw_gapless = 0u;
+
+    if (open_gapless_run(&fx, run) != 0)
+        return 1;
+    big_wav_build_rate(&s_gap_second, 32000u);
+    if (open_store() != 0)
+    {
+        index_fixture_free(&fx);
+        return 1;
+    }
+    CHECK(bridge.i2s == NULL);
+
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    while ((bridge.started != 0u) && (passes < 20000u))
+    {
+        den_playback_bridge_service(&bridge);
+        if ((bridge.current == run[1]) && (bridge.gapless_pending != 0u))
+            saw_gapless = 1u;
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(saw_gapless, 1u);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(den_prefs_load_last_failure(&prefs, &failure), DEN_OK);
+    CHECK_EQ(failure.detail, 6u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Gapless 44.1 kHz into 48 kHz with a non-flat curve: chunks pulled for
+ * the new rate while the tail plays are deferred (and discarded), the
+ * tail pops through pb_consume, and the first chunk published after the
+ * tail is the 48 kHz equaliser's output on its source samples — equal
+ * to a 48 kHz oracle, and different from the raw samples. */
+static int case_gapless_rate_change_uses_new_rate_eq(void)
+{
+    static den_audio_eq oracle;
+    static int16_t expected[DEN_PLAYBACK_CHUNK_PAIRS * 2u];
+    static int16_t raw[DEN_PLAYBACK_CHUNK_PAIRS * 2u];
+    static int16_t captured[DEN_PLAYBACK_CHUNK_PAIRS * 2u];
+    struct index_fixture fx;
+    den_model_track run[2];
+    uint32_t passes = 0u;
+    uint32_t tail_chunks = 0u;
+    uint32_t captured_pairs = 0u;
+    uint32_t mismatches = 0u;
+    uint32_t raw_diffs = 0u;
+    uint32_t i;
+
+    if (open_gapless_run(&fx, run) != 0)
+        return 1;
+    big_wav_build_rate(&s_gap_second, 48000u);
+    app.ui_router.equalizer.levels_db[2] = 6;
+
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    while ((passes < 20000u) && (captured_pairs == 0u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+        if ((bridge.current == run[1]) && (bridge.gapless_pending != 0u)
+            && (tail_chunks == 0u))
+        {
+            tail_chunks = bridge.gapless_tail_chunks;
+        }
+        if ((bridge.current == run[1])
+            && (bridge.sample_rate == DEN_AUDIO_EQ_RATE_48000)
+            && (bridge.gapless_tail_chunks == 0u)
+            && (den_audio_ring_filled(&bridge.ring) > 0u))
+        {
+            uint32_t index = 0u;
+
+            CHECK_EQ(den_audio_ring_next_read(&bridge.ring, &index), 1);
+            captured_pairs = bridge.chunk_pairs[index];
+            CHECK(captured_pairs > 0u);
+            CHECK(captured_pairs <= DEN_PLAYBACK_CHUNK_PAIRS);
+            memcpy(captured, bridge.chunks[index],
+                   (size_t)captured_pairs * 2u * sizeof captured[0]);
+        }
+    }
+    CHECK(passes < 20000u);
+    CHECK(tail_chunks > 0u);
+    CHECK(captured_pairs > 0u);
+    CHECK_EQ(bridge.sample_rate, DEN_AUDIO_EQ_RATE_48000);
+
+    /* One deferred pull per tail chunk, each discarding a full chunk:
+     * the first published chunk starts tail_chunks chunks in. */
+    for (i = 0u; i < captured_pairs; ++i)
+    {
+        uint32_t frame = (tail_chunks * DEN_PLAYBACK_CHUNK_PAIRS) + i;
+
+        raw[i * 2u] = (int16_t)(frame & 0x7FFFu);
+        raw[i * 2u + 1u] = (int16_t)(0x7FFFu - (frame & 0x7FFFu));
+        expected[i * 2u] = raw[i * 2u];
+        expected[i * 2u + 1u] = raw[i * 2u + 1u];
+    }
+    CHECK_EQ(den_audio_eq_init(&oracle, DEN_AUDIO_EQ_RATE_48000), 1);
+    for (i = 0u; i < DEN_AUDIO_EQ_BANDS; ++i)
+    {
+        (void)den_audio_eq_set_band(&oracle, i,
+                                    (int8_t)((i == 2u) ? 6 : 0));
+    }
+    CHECK_EQ(den_audio_eq_set_enabled(&oracle, 1u), 1);
+    (void)den_audio_eq_apply(&oracle, expected, captured_pairs * 2u);
+
+    for (i = 0u; i < captured_pairs * 2u; ++i)
+    {
+        if (captured[i] != expected[i])
+            ++mismatches;
+        if (captured[i] != raw[i])
+            ++raw_diffs;
+    }
+    CHECK_EQ(mismatches, 0u);
+    CHECK(raw_diffs > 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 /* Wheel volume is debounced: the detent marks it dirty with no log
  * write, and the pause flush writes it once. */
 static int case_volume_write_flushes_on_pause(void)
@@ -1567,6 +1921,12 @@ int main(void)
           case_fractional_chunk_clock },
         { "an unsupported sample rate refuses the track",
           case_unsupported_rate_is_refused },
+        { "the bridge rate gate refuses WAV 32k and FLAC 22.05k",
+          case_bridge_rate_gate_refuses },
+        { "gapless into an unsupported rate terminates with no I2S",
+          case_gapless_into_unsupported_rate_no_i2s },
+        { "gapless 44.1k to 48k uses the new rate's equaliser",
+          case_gapless_rate_change_uses_new_rate_eq },
         { "a debounced volume write flushes on pause",
           case_volume_write_flushes_on_pause },
         { "the sleep timer setting is cached, refreshed by setter",

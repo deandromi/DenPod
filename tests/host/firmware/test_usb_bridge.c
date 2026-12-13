@@ -74,6 +74,7 @@ struct fake_drive
 
     uint8_t status;
     uint8_t mbr_present;
+    uint8_t superfloppy_present;
 
     /* A spun-down 6G is BSY until it is ready; the model reports that as a
      * millisecond on the suite's clock, so the connect budget can be shown
@@ -122,6 +123,8 @@ static uint8_t drive_byte(const struct fake_drive *d, uint64_t sector,
     if ((sector == 0u) && (d->mbr_present != 0u))
         return d->mbr[offset];
     if ((sector == (TEST_SHROUD + 2u)) && (offset < 4u))
+        return hfs_header[offset];
+    if ((sector == 2u) && (d->superfloppy_present != 0u) && (offset < 4u))
         return hfs_header[offset];
     return (uint8_t)(((sector * 31u) + (uint64_t)offset) & 0xFFu);
 }
@@ -597,9 +600,11 @@ static int plug_and_connect_phy(void)
 static int host_appears_and_ready(void)
 {
     cable.host_activity = 1u;
-    den_usb_bridge_poll(&bridge);
+    den_usb_bridge_poll(&bridge); /* transition only: no ATA step yet */
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
     CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.rail_on, 0u);
+    den_usb_bridge_poll(&bridge); /* rail on: settle starts */
     now_ms += DEN_USB_BRIDGE_RAIL_SETTLE_MS + 1u;
     den_usb_bridge_poll(&bridge); /* settle done: controller power-up */
     den_usb_bridge_poll(&bridge); /* IDENTIFY + window selection */
@@ -813,15 +818,80 @@ static int case_connect_without_shroud(void)
 
     if (plug_and_connect_phy() != 0)
         return 1;
+
+    /* No MBR, no shroud, no superfloppy header: no validated music
+     * window can be proven, so the medium is refused rather than
+     * presenting sectors 0..sectors writable over USB MSC. IDENTIFY
+     * succeeded, so the refusal retries it throttled. */
+    cable.host_activity = 1u;
+    den_usb_bridge_poll(&bridge); /* transition only */
+    den_usb_bridge_poll(&bridge); /* rail on */
+    now_ms += DEN_USB_BRIDGE_RAIL_SETTLE_MS + 1u;
+    den_usb_bridge_poll(&bridge); /* controller power-up */
+    den_usb_bridge_poll(&bridge); /* IDENTIFY + refused window */
+
+    CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    CHECK_EQ(bridge.msc.media_present, 0u);
+    CHECK_EQ(bridge.msc.disk.sector_count_512, 0u);
+    CHECK_EQ(bridge.last_err, DEN_ERR_STATE);
+    CHECK_EQ(bridge.ata_step, DEN_USB_BRIDGE_ATA_IDENTIFY);
+    return 0;
+}
+
+/* A genuine HFS+ superfloppy (volume header at sector 2, no MBR)
+ * validates the whole disk, so whole-disk writable presentation is
+ * preserved — now at 4096-byte blocks, the aligned validated window. */
+static int case_connect_superfloppy(void)
+{
+    if (fresh() != 0)
+        return 1;
+    drive_build(0u);
+    drive.superfloppy_present = 1u;
+
+    if (plug_and_connect_phy() != 0)
+        return 1;
     if (host_appears_and_ready() != 0)
         return 1;
 
     CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.msc.media_present, 1u);
     CHECK_EQ(bridge.msc.disk.base_sector_512, 0u);
     CHECK_EQ(bridge.msc.disk.sector_count_512, TEST_SECTORS);
-    /* Whole-disk fallback is 512-byte blocks, never 4096 over a 512-unit
-     * table (that would shift every host LBA by 8x). */
-    CHECK_EQ(bridge.msc.block_log2, DEN_MSC_SMALL_BLOCK_LOG2);
+    CHECK_EQ(bridge.msc.disk.read_only, false);
+    CHECK_EQ(bridge.msc.block_log2, DEN_MSC_BLOCK_LOG2);
+    return 0;
+}
+
+/* FW-01: the poll that first sees the host moves to ENUMERATING
+ * without powering the ATA rail — main polls the bridge before
+ * fw_release_for_usb shuts storage's ATA power down. The next poll
+ * (storage released) starts the settle, and the bring-up proceeds
+ * to READY with real rail power. */
+static int case_transition_poll_does_not_power_the_rail(void)
+{
+    if (fresh() != 0)
+        return 1;
+
+    if (plug_and_connect_phy() != 0)
+        return 1;
+
+    cable.host_activity = 1u;
+    den_usb_bridge_poll(&bridge); /* transition pass */
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    CHECK_EQ(bridge.rail_on, 0u);
+    CHECK_EQ(ata_model.powered, 0u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
+
+    /* Storage released between polls (fw_release_for_usb in main). */
+    den_usb_bridge_poll(&bridge); /* rail on: settle starts */
+    CHECK_EQ(bridge.rail_on, 1u);
+    now_ms += DEN_USB_BRIDGE_RAIL_SETTLE_MS + 1u;
+    den_usb_bridge_poll(&bridge); /* controller power-up */
+    CHECK_EQ(ata_model.powered, 1u);
+    den_usb_bridge_poll(&bridge); /* IDENTIFY + window selection */
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_READY);
+    CHECK_EQ(bridge.msc.media_present, 1u);
     return 0;
 }
 
@@ -1087,8 +1157,10 @@ static int case_failed_connect_keeps_the_rail(void)
     if (plug_and_connect_phy() != 0)
         return 1;
     cable.host_activity = 1u;
-    den_usb_bridge_poll(&bridge); /* ENUMERATING: rail settle starts */
+    den_usb_bridge_poll(&bridge); /* ENUMERATING: transition pass only */
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    CHECK_EQ(bridge.rail_on, 0u);
+    den_usb_bridge_poll(&bridge); /* rail on: settle starts */
     now_ms += DEN_USB_BRIDGE_RAIL_SETTLE_MS + 1u;
     den_usb_bridge_poll(&bridge); /* controller power-up */
     den_usb_bridge_poll(&bridge); /* IDENTIFY attempt 1: times out */
@@ -1220,6 +1292,9 @@ int main(void)
     static const struct den_test_case cases[] = {
         { "connect needs vbus", case_connect_needs_vbus },
         { "connect without a shroud", case_connect_without_shroud },
+        { "connect as an HFS+ superfloppy", case_connect_superfloppy },
+        { "the transition poll does not power the rail",
+          case_transition_poll_does_not_power_the_rail },
         { "ep0 and configuration", case_ep0_and_configuration },
         { "bus reset reconfigures", case_bus_reset_reconfigures },
         { "high speed is 512 bytes and 32-byte aligned",

@@ -1102,6 +1102,7 @@ static void lb_spoken_progress(den_library_bridge *b, uint8_t kind,
     uint64_t hashes[DEN_LIBRARY_PODCAST_EPISODES_MAX];
     uint32_t resumed[DEN_LIBRARY_PODCAST_EPISODES_MAX];
     uint8_t found[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+    uint8_t have_info[DEN_LIBRARY_PODCAST_EPISODES_MAX];
     uint32_t duration_total = 0u;
     uint32_t elapsed_total = 0u;
     uint32_t i;
@@ -1113,10 +1114,12 @@ static void lb_spoken_progress(den_library_bridge *b, uint8_t kind,
         hashes[i] = 0u;
         resumed[i] = 0u;
         found[i] = 0u;
+        have_info[i] = 0u;
         if (den_library_bridge_track_info(b, group->refs[i], &info) != 0)
             continue;
         duration_total += info.duration_ms;
         hashes[i] = info.content_hash;
+        have_info[i] = 1u;
     }
     if ((b->app != NULL) && (b->app->prefs != NULL) && (group->count > 0u))
     {
@@ -1126,7 +1129,8 @@ static void lb_spoken_progress(den_library_bridge *b, uint8_t kind,
     group->unplayed = 0u;
     for (i = 0u; i < group->count; ++i)
     {
-        uint32_t elapsed = (found[i] != 0u) ? resumed[i] : 0u;
+        uint32_t elapsed =
+            ((have_info[i] != 0u) && (found[i] != 0u)) ? resumed[i] : 0u;
 
         elapsed_total += elapsed;
         if (elapsed == 0u)
@@ -1893,7 +1897,7 @@ static void lb_load_podcast(den_library_bridge *b, uint32_t index)
                                      b->podcast_episode_metas[i],
                                  durations[i]);
             }
-            if ((found[i] != 0u) && (resumed[i] > 0u))
+            if ((have_info[i] != 0u) && (found[i] != 0u) && (resumed[i] > 0u))
             {
                 b->podcast_episodes[i].unplayed = 0u;
             }

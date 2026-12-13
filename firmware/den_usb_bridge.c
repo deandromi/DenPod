@@ -578,10 +578,13 @@ static uint8_t bridge_probe_window(den_usb_bridge *b, uint64_t *base_out,
 
 /* Choose the LUN window: a pre-captured music window that still fits,
  * else a probed validated one (4096-byte blocks when both edges are
- * 8-sector aligned), else the whole disk at 512-byte blocks — a whole-disk
- * 4096 exposure over a 512-unit table would shift every host LBA by 8x. */
+ * 8-sector aligned). *validated_out says whether any validated music
+ * window was proven at all: with none, the caller must refuse the
+ * medium rather than fall back to the whole disk writable (§9.4,
+ * §16.8 — the boot/state area is never presented over USB MSC). */
 static void bridge_pick_window(den_usb_bridge *b, uint64_t *base_out,
-                               uint64_t *count_out, uint32_t *block_out)
+                               uint64_t *count_out, uint32_t *block_out,
+                               uint8_t *validated_out)
 {
     uint64_t sectors = b->ident.sectors;
     uint8_t have = 0u;
@@ -604,6 +607,8 @@ static void bridge_pick_window(den_usb_bridge *b, uint64_t *base_out,
         *count_out = sectors;
     }
 
+    if (validated_out != NULL)
+        *validated_out = have;
     if (have == 0u)
         *block_out = DEN_MSC_SECTOR_BYTES;
     else
@@ -621,8 +626,20 @@ static void bridge_expose_window(den_usb_bridge *b)
     uint64_t base = 0u;
     uint64_t count = 0u;
     uint32_t block = DEN_MSC_SECTOR_BYTES;
+    uint8_t validated = 0u;
 
-    bridge_pick_window(b, &base, &count, &block);
+    bridge_pick_window(b, &base, &count, &block, &validated);
+    if (validated == 0u)
+    {
+        /* No validated music window could be proven: never fall back
+         * to sectors 0..sectors writable. Refuse the medium exactly
+         * like a setter refusal and retry IDENTIFY throttled. */
+        b->last_err = DEN_ERR_STATE;
+        den_msc_set_media_present(&b->msc, false);
+        b->ata_step = DEN_USB_BRIDGE_ATA_IDENTIFY;
+        b->next_try_ms = b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;
+        return;
+    }
     if (b->ident.serial[0] != '\0')
         (void)den_msc_set_serial(&b->msc, b->ident.serial);
     if ((den_msc_set_disk_window(&b->msc, base, count) != DEN_OK)
@@ -977,6 +994,7 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
     uint8_t prev_vbus;
     uint8_t had_sample;
     uint8_t rising;
+    uint8_t already_enumerating;
 
     if ((b == NULL) || (b->clock_ms == NULL) || (b->pmu == NULL))
         return;
@@ -1040,7 +1058,13 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
 
     /* Host activity — a bus reset, a SETUP, or configuration since the
      * PHY connected — is what powers the ATA rail. In CHARGER_IDLE the
-     * same test wakes enumeration seamlessly on a late host. */
+     * same test wakes enumeration seamlessly on a late host. Captured
+     * before that check: the transition pass must not run an ATA step,
+     * because main polls the bridge before fw_release_for_usb has shut
+     * storage's ATA power down cleanly. The next pass runs RAIL_SETTLE
+     * with the rail really free. */
+    already_enumerating =
+        (uint8_t)((b->state == DEN_USB_BRIDGE_ENUMERATING) ? 1u : 0u);
     if (((b->state == DEN_USB_BRIDGE_PHY_UP_NO_HOST)
          || (b->state == DEN_USB_BRIDGE_CHARGER_IDLE))
         && (b->host_seen == 0u)
@@ -1082,7 +1106,8 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
         {
             if (b->msc_ready != 0u)
                 (void)den_msc_poll(&b->msc);
-            bridge_enum_step(b, now);
+            if (already_enumerating != 0u)
+                bridge_enum_step(b, now);
         }
         break;
     case DEN_USB_BRIDGE_READY:

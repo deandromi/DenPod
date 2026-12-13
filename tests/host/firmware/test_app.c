@@ -225,9 +225,10 @@ static int case_boot(void)
     CHECK_EQ(app.bringup.fb.stat.flushes, 1u);
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
     CHECK_EQ(app.ui_router.depth, 1u);
-    /* The router draws through its own frame copy (the battery seam), so
-     * the caller's fills stay 0; the boot draw is proven by the dirty rows
-     * above and the framebuffer's own dirty-mark count. */
+    /* The router draws on the caller's frame directly: its fills and its
+     * installed palette pointer land on app.ui_frame. */
+    CHECK(app.ui_frame.fills != 0u);
+    CHECK(app.ui_frame.palette == &app.ui_router.palette);
     CHECK(app.bringup.fb.stat.dirty_marks != 0u);
     CHECK(app.ui_dirty != 0u);
 
@@ -611,9 +612,10 @@ static int case_boot_lands_in_root(void)
     CHECK_EQ(app.ui_router.stack[0], DEN_UI_SCREEN_ROOT);
     CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_TERRACOTTA);
     CHECK_EQ(app.ui_router.root.selected, /* Albums */ 0u);
-    /* The router draws through its own frame copy (the battery seam), so
-     * the caller's fills stay 0; the boot draw is proven by the dirty rows
-     * above and the framebuffer's own dirty-mark count. */
+    /* The router draws on the caller's frame directly: its fills and its
+     * installed palette pointer land on app.ui_frame. */
+    CHECK(app.ui_frame.fills != 0u);
+    CHECK(app.ui_frame.palette == &app.ui_router.palette);
     CHECK(app.bringup.fb.stat.dirty_marks != 0u);
     CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), DEN_FB_H);
     return 0;
@@ -683,9 +685,10 @@ static int case_accent_row_cycles_to_blue(void)
         (void)flush_to_idle();
         marks = app.bringup.fb.stat.dirty_marks;
         CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
-        /* The router installs its palette on its draw-frame copy, so the
-         * caller's frame pointer is not rewritten; the palette contents
-         * were compared above and the draw marked rows. */
+        /* The router installs its palette on the caller's frame directly:
+         * the palette pointer and the fill counters are the caller's. */
+        CHECK(app.ui_frame.fills != 0u);
+        CHECK(app.ui_frame.palette == &app.ui_router.palette);
         CHECK(app.bringup.fb.stat.dirty_marks > marks);
     }
 

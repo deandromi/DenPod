@@ -14,8 +14,10 @@
 
 #include "den_library_bridge.h"
 #include "den_model_library.h"
+#include "den_prefs.h"
 #include "den_test.h"
 #include "index_fixture.h"
+#include "state_media.h"
 
 struct fixture_source
 {
@@ -1005,6 +1007,51 @@ static int case_dirty_journal_is_refused_e08(void)
     return 0;
 }
 
+/* FW-03: a stale track ref fails its info lookup, leaving hash 0.
+ * A resume planted under hash 0 must not mark that episode played —
+ * both the bulk-resume loop and lb_spoken_progress require have_info. */
+static den_prefs s_resume_prefs;
+
+static int case_stale_podcast_episode_stays_unplayed(void)
+{
+    struct index_fixture fixture;
+    struct den_state_media handle;
+    den_library_spoken_source row;
+    uint32_t elapsed = 0u;
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+
+    if (tsm_format() != 0)
+        return 1;
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&s_resume_prefs, &handle), DEN_OK);
+    app.prefs = &s_resume_prefs;
+    CHECK_EQ(den_prefs_save_resume(&s_resume_prefs, 0u, 5000u), DEN_OK);
+    CHECK_EQ(den_prefs_load_resume(&s_resume_prefs, 0u, &elapsed), DEN_OK);
+    CHECK_EQ(elapsed, 5000u);
+
+    memset(&row, 0, sizeof row);
+    row.track = (den_model_track)9999u; /* stale: no such record */
+    row.content_hash = 0xAAAAAAAA00000001ull;
+    row.path = "Podcasts/Show A/ep1.mp3";
+    row.album = "Show A";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    CHECK_EQ(bridge.podcast_count, 1u);
+
+    app.ui_router.active = DEN_UI_SCREEN_PODCAST_DETAIL;
+    app.podcasts.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(bridge.podcast_episode_count, 1u);
+    CHECK_EQ(bridge.podcast_episodes[0].unplayed, 1u);
+    CHECK_EQ(bridge.podcast_groups[0].unplayed, 1u);
+    CHECK_EQ(app.podcasts.items[0].has_unplayed, 1u);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1033,9 +1080,13 @@ int main(void)
           case_two_segment_m3u_and_resolve_hashes },
         { "display text truncates where the strict path refuses",
           case_display_text_truncates },
-        { "a dirty journal is refused with E-08", case_dirty_journal_is_refused_e08 }
+        { "a dirty journal is refused with E-08", case_dirty_journal_is_refused_e08 },
+        { "a stale episode stays unplayed despite a hash-0 resume",
+          case_stale_podcast_episode_stays_unplayed }
     };
 
+    if (tsm_init() != 0)
+        return 1;
     return den_test_run("library_bridge", cases,
                         (int)(sizeof cases / sizeof cases[0]));
 }

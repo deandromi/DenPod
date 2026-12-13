@@ -1940,14 +1940,25 @@ static void pb_step(den_playback_bridge *b)
          * playback at the wrong speed: refuse it through the normal
          * failure path (skip, or stop when nothing is left). During a
          * gapless tail the refusal waits for the tail to drain, so the
-         * staged chunk is neither published nor fatal yet. */
-        if ((rate != 0u) && (rate != DEN_AUDIO_EQ_RATE_44100)
-            && (rate != DEN_AUDIO_EQ_RATE_48000))
+         * staged chunk is neither published nor fatal yet. The same
+         * deferral covers a supported rate that differs from the
+         * playing rate: a chunk decoded for the new rate must never
+         * pass through the old rate's equaliser or ReplayGain while
+         * the tail is still playing. With no I2S to drain the tail,
+         * pop it here so the deferral always makes progress. */
+        if (((rate != 0u) && (rate != DEN_AUDIO_EQ_RATE_44100)
+             && (rate != DEN_AUDIO_EQ_RATE_48000))
+            || ((b->gapless_tail_chunks > 0u) && (rate != 0u)
+                && (rate != b->sample_rate)))
         {
             if (b->gapless_tail_chunks == 0u)
             {
                 pb_on_track_failure(b, (uint16_t)b->format, 6u,
                                     b->current_hash);
+            }
+            else if (pb_i2s_ready(b) == 0u)
+            {
+                pb_consume(b);
             }
             return;
         }
