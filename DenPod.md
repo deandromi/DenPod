@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 56 · 19b582e · 2026-12-12
+> Revision: 57 · f99b2aa · 2026-12-13
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1745,15 +1745,23 @@ Mac.
 
 | What | Written by | Read by |
 |---|---|---|
-| **Boot records** — manifest, firmware image, boot state | the companion | the bootloader |
+| **Boot records** — manifest, firmware image, boot state | the companion (first install / Service Mode), or the firmware staging an inactive slot from `/.denpod/update.denpod` (Option A) | the bootloader |
 | **State** — history, positions, queue, failure records | the device | the device, and the companion on sync |
 | **Index** — one immutable file describing the library | the companion | the device |
 | **Files** — audio, cover art | the companion | the device |
 
 Read that table's second column carefully, because it is the whole of this
-section: **the device writes exactly one of the four.** Everything else on the
-disk is written by the companion and read by the device, and nothing is written
-by both.
+section: **for day-to-day music storage, the device writes only the State
+partition.** The HFS+ music volume, index and audio files are still never written
+by the device (§9.4). The one owner-approved exception on the boot partition is
+**Option A self-update (`firmware/den_update.c`)**: over normal Sync Mode USB
+the companion stages a signed dual-slot `DENPUPD1` package at
+`/.denpod/update.denpod` on the HFS+ volume; on reclaim or clean boot the
+firmware verifies the package's `ed25519` signature and SHA-256 on-device,
+checks non-overlap against the music and state windows, writes only the
+**inactive** A/B boot slot + manifest + `DENPSTAT` (`TRYING`), verifies the
+write by read-back, and resets so the unchanged bootloader boots it with
+automatic three-attempt rollback (§10.5).
 
 ### 9.2 The partition map
 
@@ -3238,6 +3246,9 @@ which items those are.** At this moment:
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
 | The cost of probing both MBR readings on a real 6G — the state log and the HFS+ headers are read at both candidate bases before either is believed | §9.2 |
 | The state window on a 512-byte-unit (diskutil-made) disk, seen on a device: the host suite proves the selection and QEMU's screen proves the music window, but the state partition's absence is silent on screen | §9.2 |
+| Option A on-device A/B firmware staging from `/.denpod/update.denpod` (Slot 0↔1 switch, promotion, and 3-boot rollback) | §9.1, §10.5, `firmware/den_update.c` |
+| Service Mode `UNIT ATTENTION` (`06/28/00`) unlock/relock re-probe and 4 KiB-aligned `install-firmware` write + read-back on macOS | §7.9, `shared/services/storage/den_msc.c`, `companion/Sources/DenPodHelper/FirmwareImageWriter.swift` |
+| `E-08` dirty HFS+ journal replay (`diskutil repairVolume` / `fsck_hfs -fy` fallback), post-repair clean unmount, and safe eject over Sync Mode USB | §8.7, §9.12, `companion/Sources/DenPodHelper/main.swift` |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
