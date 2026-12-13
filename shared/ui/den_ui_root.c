@@ -90,23 +90,15 @@ static void draw_default_cover(den_ui_frame *frame, uint16_t x, uint16_t y)
 static void draw_cover_56(den_ui_frame *frame, uint16_t x, uint16_t y,
                           const den_rgb565 *cover)
 {
-    uint16_t row;
-    uint16_t col;
-
     if (cover == NULL)
     {
         draw_default_cover(frame, x, y);
         return;
     }
-    for (row = 0u; row < DEN_UI_ROOT_COVER_SIZE; row++)
-    {
-        for (col = 0u; col < DEN_UI_ROOT_COVER_SIZE; col++)
-        {
-            den_ui_frame_fill_clipped_rgb(
-                frame, (uint16_t)(x + col), (uint16_t)(y + row), 1u, 1u,
-                cover[(uint32_t)row * DEN_UI_ROOT_COVER_SIZE + col]);
-        }
-    }
+    den_ui_frame_blit_clipped_rgb565(
+        frame, (int32_t)x, (int32_t)y, (uint16_t)DEN_UI_ROOT_COVER_SIZE,
+        (uint16_t)DEN_UI_ROOT_COVER_SIZE, cover,
+        (uint16_t)DEN_UI_ROOT_COVER_SIZE);
 }
 
 void den_ui_root_init(den_ui_root *root)

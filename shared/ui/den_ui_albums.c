@@ -27,6 +27,28 @@ static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
                         ((uint16_t)(b >> 3)));
 }
 
+/* Windowed lookup: items[k] holds logical index (items_base + k). A logical
+ * index outside [items_base, items_base + items_window) has no entry here;
+ * items_window == 0 with items_base == 0 is the legacy full array, so
+ * items_at(idx) == &items[idx] in that case. */
+static const den_ui_album_item *albums_item_at(const den_ui_albums *albums,
+                                               uint32_t idx)
+{
+    uint32_t local;
+
+    if ((albums == NULL) || (albums->items == NULL) ||
+        (idx < albums->items_base))
+    {
+        return NULL;
+    }
+    local = idx - albums->items_base;
+    if ((albums->items_window != 0u) && (local >= albums->items_window))
+    {
+        return NULL;
+    }
+    return &albums->items[local];
+}
+
 void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  const den_rgb565 *cover_68, uint8_t kind)
 {
@@ -53,17 +75,10 @@ void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
 
     if (cover_68 != NULL)
     {
-        uint16_t row;
-        uint16_t col;
-        for (row = 0u; row < DEN_UI_ALBUMS_COVER_SIZE; row++)
-        {
-            for (col = 0u; col < DEN_UI_ALBUMS_COVER_SIZE; col++)
-            {
-                den_ui_frame_fill_clipped_rgb(
-                    frame, (uint16_t)(x + col), (uint16_t)(y + row), 1u, 1u,
-                    cover_68[(uint32_t)row * DEN_UI_ALBUMS_COVER_SIZE + col]);
-            }
-        }
+        den_ui_frame_blit_clipped_rgb565(
+            frame, (int32_t)x, (int32_t)y, (uint16_t)DEN_UI_ALBUMS_COVER_SIZE,
+            (uint16_t)DEN_UI_ALBUMS_COVER_SIZE, cover_68,
+            (uint16_t)DEN_UI_ALBUMS_COVER_SIZE);
         return;
     }
 
@@ -253,6 +268,8 @@ void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,
     albums->count_text = NULL;
     albums->room_state = DEN_UI_ROOM_QUIET;
     albums->ladder_letter = 0u;
+    albums->items_base = 0u;
+    albums->items_window = 0u;
 }
 
 void den_ui_albums_select(den_ui_albums *albums, uint32_t index)
@@ -366,7 +383,10 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
     {
         uint32_t sel = (albums->selected < albums->count) ? albums->selected
                                                           : 0u;
-        den_ui_albums_draw_az_rail(frame, albums->items[sel].title);
+        const den_ui_album_item *sel_item = albums_item_at(albums, sel);
+
+        den_ui_albums_draw_az_rail(
+            frame, (sel_item != NULL) ? sel_item->title : NULL);
     }
 
     idx = albums->first_row * DEN_UI_ALBUMS_COLS;
@@ -385,7 +405,12 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
                 break;
             }
             cx = (uint16_t)(ALBUMS_GRID_X0 + (col * ALBUMS_COL_STEP));
-            item = &albums->items[idx];
+            item = albums_item_at(albums, idx);
+            if (item == NULL)
+            {
+                idx++;
+                continue;
+            }
             is_sel = (idx == albums->selected);
 
             if (is_sel)

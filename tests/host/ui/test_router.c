@@ -1224,6 +1224,137 @@ static int test_battery_icon_setting_and_draw(void)
     return 0;
 }
 
+static int test_windowed_detail_to_now_playing(void)
+{
+    static const den_ui_album_meta album_meta = {
+        "Kind of Blue", "Miles Davis", "1959", "FLAC", NULL, 0u
+    };
+    /* Physical windows: entry k holds logical index (base + k). */
+    static const den_ui_album_track window_tracks[2] = {
+        { "11", "Window A", "1:00" }, { "12", "Window B", "2:00" }
+    };
+    static const den_ui_playlist_meta playlist_meta = {
+        "My PL", "line1", "line2", NULL, { 0u, 1u, 2u, 3u }
+    };
+    static const den_ui_playlist_track window_pl_tracks[2] = {
+        { "04", "PL A", "meta a" }, { "05", "PL B", "meta b" }
+    };
+    static const den_ui_podcast_meta podcast_meta = {
+        "My Pod", "line1", "line2", NULL, 2u
+    };
+    static const den_ui_podcast_episode window_episodes[2] = {
+        { "Ep A", "meta a", 1u }, { "Ep B", "meta b", 0u }
+    };
+    static const den_ui_audiobook_meta audiobook_meta = {
+        "My Book", "Author", "left", NULL, 3u, 128u
+    };
+    static const den_ui_audiobook_chapter window_chapters[2] = {
+        { "08", "Ch A", "meta a" }, { "09", "Ch B", "meta b" }
+    };
+    den_ui_router router;
+    den_ui_album_info album_info;
+    den_ui_playlist_detail playlist_detail;
+    den_ui_podcast_detail podcast_detail;
+    den_ui_audiobook_detail audiobook_detail;
+
+    setup_frame();
+    den_ui_router_init(&router);
+
+    /* Album info: logical 10..11 in a 2-entry window, 20 logical tracks. */
+    den_ui_album_info_init(&album_info, &album_meta, window_tracks, 20u);
+    album_info.tracks_base = 10u;
+    album_info.tracks_window = 2u;
+    router.library.album_info = &album_info;
+
+    /* In-window: logical 11 is physical tracks[1]. */
+    den_ui_album_info_select(&album_info, 11u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ALBUM_INFO), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.now_playing.playing, 1u);
+    CHECK_STR(router.now_playing.title, "Window B");
+    CHECK_STR(router.now_playing.duration, "2:00");
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+
+    /* Below the window (logical 5 < base 10): no entry, no navigation. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    den_ui_album_info_select(&album_info, 5u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ALBUM_INFO), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
+
+    /* At the window's end (logical 12 == base + window): still outside. */
+    den_ui_album_info_select(&album_info, 12u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
+
+    /* Legacy full array (base 0, window 0): logical == physical, unchanged. */
+    album_info.tracks_base = 0u;
+    album_info.tracks_window = 0u;
+    den_ui_album_info_select(&album_info, 0u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_STR(router.now_playing.title, "Window A");
+
+    /* Playlist detail: logical 4 is physical tracks[1] (base 3). */
+    den_ui_playlist_detail_init(&playlist_detail, &playlist_meta,
+                                window_pl_tracks, 9u);
+    playlist_detail.tracks_base = 3u;
+    playlist_detail.tracks_window = 2u;
+    router.library.playlist_detail = &playlist_detail;
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    den_ui_playlist_detail_select(&playlist_detail, 4u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_PLAYLIST_DETAIL),
+             DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_STR(router.now_playing.title, "PL B");
+    CHECK_STR(router.now_playing.album, "meta b");
+
+    /* Podcast detail (spoken): logical 21 is physical episodes[1]. */
+    den_ui_podcast_detail_init(&podcast_detail, &podcast_meta,
+                               window_episodes, 30u);
+    podcast_detail.episodes_base = 20u;
+    podcast_detail.episodes_window = 2u;
+    router.library.podcast_detail = &podcast_detail;
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    den_ui_podcast_detail_select(&podcast_detail, 21u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_PODCAST_DETAIL), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_STR(router.now_playing.title, "Ep B");
+
+    /* Below base stays put on the spoken screen too. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    den_ui_podcast_detail_select(&podcast_detail, 19u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_PODCAST_DETAIL), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_PODCAST_DETAIL);
+
+    /* Audiobook detail: logical 8 is physical chapters[1] (base 7). */
+    den_ui_audiobook_detail_init(&audiobook_detail, &audiobook_meta,
+                                 window_chapters, 10u);
+    audiobook_detail.chapters_base = 7u;
+    audiobook_detail.chapters_window = 2u;
+    router.library.audiobook_detail = &audiobook_detail;
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    den_ui_audiobook_detail_select(&audiobook_detail, 8u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_AUDIOBOOK_DETAIL),
+             DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_STR(router.now_playing.title, "Ch B");
+
+    /* Logical 9 == base + window is outside: stays on the detail screen. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    den_ui_audiobook_detail_select(&audiobook_detail, 9u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_AUDIOBOOK_DETAIL),
+             DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_AUDIOBOOK_DETAIL);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -1252,7 +1383,8 @@ static const struct den_test_case cases[] = {
       test_play_hold_and_safe_mode_and_ladder },
     { "sync_menu_cannot_pop", test_sync_menu_cannot_pop },
     { "error_retry_flag", test_error_retry_flag },
-    { "battery_icon_setting_and_draw", test_battery_icon_setting_and_draw }
+    { "battery_icon_setting_and_draw", test_battery_icon_setting_and_draw },
+    { "windowed_detail_to_now_playing", test_windowed_detail_to_now_playing }
 };
 
 int main(void)

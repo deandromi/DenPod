@@ -13,6 +13,28 @@
 #define INFO_TRACK_NUM_X 12u
 #define INFO_TRACK_TITLE_X 28u
 
+/* Windowed lookup: tracks[k] holds logical index (tracks_base + k). A
+ * logical index outside [tracks_base, tracks_base + tracks_window) has no
+ * entry here; tracks_window == 0 with tracks_base == 0 is the legacy full
+ * array, so tracks_at(idx) == &tracks[idx] in that case. */
+static const den_ui_album_track *album_info_track_at(
+    const den_ui_album_info *info, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((info == NULL) || (info->tracks == NULL) ||
+        (idx < info->tracks_base))
+    {
+        return NULL;
+    }
+    local = idx - info->tracks_base;
+    if ((info->tracks_window != 0u) && (local >= info->tracks_window))
+    {
+        return NULL;
+    }
+    return &info->tracks[local];
+}
+
 static void sync_first(den_ui_album_info *info)
 {
     if (info->track_count == 0u)
@@ -57,6 +79,8 @@ void den_ui_album_info_init(den_ui_album_info *info,
     info->selected = 0u;
     info->first = 0u;
     info->room_state = DEN_UI_ROOM_QUIET;
+    info->tracks_base = 0u;
+    info->tracks_window = 0u;
 }
 
 void den_ui_album_info_select(den_ui_album_info *info, uint32_t index)
@@ -163,7 +187,11 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
         }
         row_y = (uint16_t)(INFO_LIST_Y0 + (row * INFO_ROW_H));
         baseline = (uint16_t)(row_y + 17u);
-        tr = &info->tracks[idx];
+        tr = album_info_track_at(info, idx);
+        if (tr == NULL)
+        {
+            continue;
+        }
         is_sel = (idx == info->selected);
 
         if (is_sel)

@@ -176,13 +176,263 @@ static int test_audiobook_detail_split_and_chapters(void)
     return 0;
 }
 
+static den_rgb565 ref_pixels[DEN_FB_PIXELS];
+
+static void save_ref_pixels(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        ref_pixels[i] = pixels[i];
+    }
+}
+
+static uint32_t frame_mismatches(void)
+{
+    uint32_t i;
+    uint32_t mismatches = 0u;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != ref_pixels[i])
+        {
+            mismatches++;
+        }
+    }
+    return mismatches;
+}
+
+static int test_podcasts_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "99% Invisible", "In Our Time", "Desert Island", "Song Exploder"
+    };
+    den_ui_podcast_item window_items[32];
+    den_ui_podcast_item plain_items[6];
+    den_ui_podcasts windowed;
+    den_ui_podcasts plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_items[i].title = titles[i & 3u];
+        window_items[i].meta = "4 new - Nov 28";
+        window_items[i].cover_68 = NULL;
+        window_items[i].cover_kind = (uint8_t)(i & 3u);
+        window_items[i].has_unplayed = (uint8_t)(i & 1u);
+    }
+    for (i = 0u; i < 6u; i++)
+    {
+        plain_items[i] = window_items[3u + i];
+    }
+
+    setup_frame();
+    den_ui_podcasts_init(&windowed, window_items, 1000u);
+    CHECK_EQ(windowed.items_base, 0u);
+    CHECK_EQ(windowed.items_window, 0u);
+    windowed.selected = 605u;
+    windowed.first_row = 201u; /* visible 603..608, local 3..8 */
+    windowed.items_base = 600u;
+    windowed.items_window = 32u;
+    windowed.count_text = "1000 shows";
+    CHECK_EQ(den_ui_podcasts_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_podcasts_init(&plain, plain_items, 6u);
+    plain.selected = 2u;
+    plain.first_row = 0u;
+    plain.count_text = "1000 shows";
+    CHECK_EQ(den_ui_podcasts_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: cells skipped, no read. */
+    setup_frame();
+    windowed.items_base = 0u;
+    windowed.items_window = 32u;
+    CHECK_EQ(den_ui_podcasts_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(12u, 42u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
+static int test_podcast_detail_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "The Lost Subways", "Acoustic Mirrors", "Paper Cities",
+        "Concrete & Rain"
+    };
+    den_ui_podcast_episode window_eps[32];
+    den_ui_podcast_episode plain_eps[5];
+    den_ui_podcast_meta meta = {
+        "99% Invisible", "Roman Mars", "4 unplayed", NULL, 0u
+    };
+    den_ui_podcast_detail windowed;
+    den_ui_podcast_detail plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_eps[i].title = titles[i & 3u];
+        window_eps[i].meta = "Nov 28 - 27m left";
+        window_eps[i].unplayed = (uint8_t)(i & 1u);
+    }
+    for (i = 0u; i < 5u; i++)
+    {
+        plain_eps[i] = window_eps[4u + i];
+    }
+
+    setup_frame();
+    den_ui_podcast_detail_init(&windowed, &meta, window_eps, 512u);
+    CHECK_EQ(windowed.episodes_base, 0u);
+    CHECK_EQ(windowed.episodes_window, 0u);
+    windowed.selected = 506u;
+    windowed.first = 504u;
+    windowed.episodes_base = 500u;
+    windowed.episodes_window = 32u;
+    windowed.count_text = "12 episodes";
+    CHECK_EQ(den_ui_podcast_detail_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_podcast_detail_init(&plain, &meta, plain_eps, 5u);
+    plain.selected = 2u;
+    plain.first = 0u;
+    plain.count_text = "12 episodes";
+    CHECK_EQ(den_ui_podcast_detail_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: rows skipped, no read. */
+    setup_frame();
+    windowed.episodes_base = 0u;
+    windowed.episodes_window = 32u;
+    CHECK_EQ(den_ui_podcast_detail_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(126u, 48u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
+static int test_audiobooks_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "Dune", "Solaris", "Piranesi", "Invisible Cities"
+    };
+    den_ui_audiobook_item window_items[32];
+    den_ui_audiobook_item plain_items[6];
+    den_ui_audiobooks windowed;
+    den_ui_audiobooks plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_items[i].title = titles[i & 3u];
+        window_items[i].author = "Frank Herbert";
+        window_items[i].cover_68 = NULL;
+        window_items[i].cover_kind = (uint8_t)(i & 3u);
+        window_items[i].progress_255 = (uint8_t)(128u + (i & 3u));
+    }
+    for (i = 0u; i < 6u; i++)
+    {
+        plain_items[i] = window_items[3u + i];
+    }
+
+    setup_frame();
+    den_ui_audiobooks_init(&windowed, window_items, 1000u);
+    CHECK_EQ(windowed.items_base, 0u);
+    CHECK_EQ(windowed.items_window, 0u);
+    windowed.selected = 605u;
+    windowed.first_row = 201u; /* visible 603..608, local 3..8 */
+    windowed.items_base = 600u;
+    windowed.items_window = 32u;
+    windowed.count_text = "1000 books";
+    CHECK_EQ(den_ui_audiobooks_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_audiobooks_init(&plain, plain_items, 6u);
+    plain.selected = 2u;
+    plain.first_row = 0u;
+    plain.count_text = "1000 books";
+    CHECK_EQ(den_ui_audiobooks_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: cells skipped, no read. */
+    setup_frame();
+    windowed.items_base = 0u;
+    windowed.items_window = 32u;
+    CHECK_EQ(den_ui_audiobooks_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(12u, 42u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
+static int test_audiobook_detail_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "Arrakis", "The Gom Jabbar", "Caladan", "The Spacing Guild"
+    };
+    den_ui_audiobook_chapter window_chs[32];
+    den_ui_audiobook_chapter plain_chs[5];
+    den_ui_audiobook_meta meta = {
+        "Dune", "Frank Herbert", "11h 18m left", NULL, 4u, 108u
+    };
+    den_ui_audiobook_detail windowed;
+    den_ui_audiobook_detail plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_chs[i].number = "06";
+        window_chs[i].title = titles[i & 3u];
+        window_chs[i].meta = "24:15 left";
+    }
+    for (i = 0u; i < 5u; i++)
+    {
+        plain_chs[i] = window_chs[4u + i];
+    }
+
+    setup_frame();
+    den_ui_audiobook_detail_init(&windowed, &meta, window_chs, 512u);
+    CHECK_EQ(windowed.chapters_base, 0u);
+    CHECK_EQ(windowed.chapters_window, 0u);
+    windowed.selected = 506u;
+    windowed.first = 504u;
+    windowed.chapters_base = 500u;
+    windowed.chapters_window = 32u;
+    windowed.count_text = "Ch. 6 / 14";
+    CHECK_EQ(den_ui_audiobook_detail_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_audiobook_detail_init(&plain, &meta, plain_chs, 5u);
+    plain.selected = 2u;
+    plain.first = 0u;
+    plain.count_text = "Ch. 6 / 14";
+    CHECK_EQ(den_ui_audiobook_detail_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: rows skipped, no read. */
+    setup_frame();
+    windowed.chapters_base = 0u;
+    windowed.chapters_window = 32u;
+    CHECK_EQ(den_ui_audiobook_detail_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(126u, 48u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "podcasts_grid_and_unplayed", test_podcasts_grid_and_unplayed },
     { "podcast_detail_split_and_episodes",
       test_podcast_detail_split_and_episodes },
     { "audiobooks_grid_and_progress", test_audiobooks_grid_and_progress },
     { "audiobook_detail_split_and_chapters",
-      test_audiobook_detail_split_and_chapters }
+      test_audiobook_detail_split_and_chapters },
+    { "podcasts_sliding_window_matches_full",
+      test_podcasts_sliding_window_matches_full },
+    { "podcast_detail_sliding_window_matches_full",
+      test_podcast_detail_sliding_window_matches_full },
+    { "audiobooks_sliding_window_matches_full",
+      test_audiobooks_sliding_window_matches_full },
+    { "audiobook_detail_sliding_window_matches_full",
+      test_audiobook_detail_sliding_window_matches_full }
 };
 
 int main(void)

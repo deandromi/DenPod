@@ -45,6 +45,8 @@ typedef struct den_ui_artist_detail
     uint32_t selected;
     uint32_t first;
     den_ui_room_state room_state;
+    uint32_t albums_base;         /* logical index of albums[0]; 0 = legacy full array */
+    uint32_t albums_window;       /* albums[] length; 0 = unbounded from albums_base */
 } den_ui_artist_detail;
 
 void den_ui_artist_detail_init(den_ui_artist_detail *detail,

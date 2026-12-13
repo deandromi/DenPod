@@ -48,6 +48,8 @@ typedef struct den_ui_playlist_detail
     uint32_t first;
     const char *count_text; /* optional header meta, e.g. "1 / 24" */
     den_ui_room_state room_state;
+    uint32_t tracks_base;         /* logical index of tracks[0]; 0 = legacy full array */
+    uint32_t tracks_window;       /* tracks[] length; 0 = unbounded from tracks_base */
 } den_ui_playlist_detail;
 
 void den_ui_playlist_detail_init(den_ui_playlist_detail *detail,

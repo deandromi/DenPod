@@ -42,30 +42,11 @@ void den_ui_podcast_detail_draw_cover_96(den_ui_frame *frame, uint16_t x,
     }
     if (cover_96 != NULL)
     {
-        uint16_t row;
-        uint16_t col;
-        uint16_t cx1 = (uint16_t)(frame->clip.x + frame->clip.w);
-        uint16_t cy1 = (uint16_t)(frame->clip.y + frame->clip.h);
-
-        for (row = 0u; row < DEN_UI_PODCAST_COVER_96; row++)
-        {
-            uint16_t py = (uint16_t)(y + row);
-            if ((py < frame->clip.y) || (py >= cy1) || (py >= DEN_FB_H))
-            {
-                continue;
-            }
-            for (col = 0u; col < DEN_UI_PODCAST_COVER_96; col++)
-            {
-                uint16_t px = (uint16_t)(x + col);
-                if ((px < frame->clip.x) || (px >= cx1) || (px >= DEN_FB_W))
-                {
-                    continue;
-                }
-                den_fb_fill_rect(
-                    frame->fb, px, py, 1u, 1u,
-                    cover_96[((uint32_t)row * DEN_UI_PODCAST_COVER_96) + col]);
-            }
-        }
+        den_ui_frame_blit_clipped_rgb565(frame, (int32_t)x, (int32_t)y,
+                                         (uint16_t)DEN_UI_PODCAST_COVER_96,
+                                         (uint16_t)DEN_UI_PODCAST_COVER_96,
+                                         cover_96,
+                                         (uint16_t)DEN_UI_PODCAST_COVER_96);
         return;
     }
 
@@ -90,6 +71,29 @@ void den_ui_podcast_detail_draw_cover_96(den_ui_frame *frame, uint16_t x,
     r.w = 28u;
     r.h = 3u;
     (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
+}
+
+/* Windowed lookup: episodes[k] holds logical index (episodes_base + k). A
+ * logical index outside [episodes_base, episodes_base + episodes_window)
+ * has no entry here; episodes_window == 0 with episodes_base == 0 is the
+ * legacy full array, so episodes_at(idx) == &episodes[idx] in that case. */
+static const den_ui_podcast_episode *podcast_detail_episode_at(
+    const den_ui_podcast_detail *detail, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((detail == NULL) || (detail->episodes == NULL) ||
+        (idx < detail->episodes_base))
+    {
+        return NULL;
+    }
+    local = idx - detail->episodes_base;
+    if ((detail->episodes_window != 0u) &&
+        (local >= detail->episodes_window))
+    {
+        return NULL;
+    }
+    return &detail->episodes[local];
 }
 
 static void sync_first(den_ui_podcast_detail *detail)
@@ -136,6 +140,8 @@ void den_ui_podcast_detail_init(den_ui_podcast_detail *detail,
     detail->first = 0u;
     detail->count_text = NULL;
     detail->room_state = DEN_UI_ROOM_QUIET;
+    detail->episodes_base = 0u;
+    detail->episodes_window = 0u;
 }
 
 void den_ui_podcast_detail_move(den_ui_podcast_detail *detail, int32_t delta)
@@ -258,7 +264,11 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
         {
             break;
         }
-        ep = &detail->episodes[idx];
+        ep = podcast_detail_episode_at(detail, idx);
+        if (ep == NULL)
+        {
+            continue;
+        }
         title_role = (idx == detail->selected) ? DEN_UI_ACCENT : DEN_UI_INK;
 
         if (idx == detail->selected)

@@ -45,6 +45,8 @@ typedef struct den_ui_album_info
     uint32_t selected;
     uint32_t first;               /* first visible track index */
     den_ui_room_state room_state;
+    uint32_t tracks_base;         /* logical index of tracks[0]; 0 = legacy full array */
+    uint32_t tracks_window;       /* tracks[] length; 0 = unbounded from tracks_base */
 } den_ui_album_info;
 
 void den_ui_album_info_init(den_ui_album_info *info,

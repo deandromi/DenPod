@@ -558,6 +558,30 @@ static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
     }
 }
 
+/* Windowed detail lookup (Step 3.0): idx is the logical index a detail
+ * screen's press_center returned, and the caller's array holds logical
+ * indices [base, base + window). base == 0 && window == 0 is the legacy
+ * full array, where local == idx, so behaviour there is unchanged. An
+ * idx outside the window has no entry here and is refused. */
+static uint8_t den_ui_router_window_local(uint32_t idx, uint32_t base,
+                                          uint32_t window,
+                                          uint32_t *out_local)
+{
+    uint32_t local;
+
+    if ((out_local == NULL) || (idx < base))
+    {
+        return 0u;
+    }
+    local = idx - base;
+    if ((window != 0u) && (local >= window))
+    {
+        return 0u;
+    }
+    *out_local = local;
+    return 1u;
+}
+
 static void den_ui_router_center(den_ui_router *router)
 {
     switch (router->active)
@@ -652,13 +676,21 @@ static void den_ui_router_center(den_ui_router *router)
                 != 0u))
         {
             const den_ui_album_info *info = router->library.album_info;
-            title = info->tracks[idx].title;
-            artist = info->meta.artist;
-            album = info->meta.title;
-            duration = info->tracks[idx].duration;
-            cover_kind = info->meta.cover_kind;
-            has_item = 1u;
-            set_duration = 1u;
+            uint32_t local = 0u;
+
+            if ((info->tracks != NULL)
+                && (den_ui_router_window_local(idx, info->tracks_base,
+                                               info->tracks_window,
+                                               &local) != 0u))
+            {
+                title = info->tracks[local].title;
+                artist = info->meta.artist;
+                album = info->meta.title;
+                duration = info->tracks[local].duration;
+                cover_kind = info->meta.cover_kind;
+                has_item = 1u;
+                set_duration = 1u;
+            }
         }
         else if ((router->active == DEN_UI_SCREEN_PLAYLIST_DETAIL)
                  && (router->library.playlist_detail != NULL)
@@ -666,11 +698,19 @@ static void den_ui_router_center(den_ui_router *router)
                          router->library.playlist_detail, &idx) != 0u))
         {
             const den_ui_playlist_detail *pl = router->library.playlist_detail;
-            title = pl->tracks[idx].title;
-            artist = pl->meta.title;
-            album = pl->tracks[idx].meta;
-            cover_kind = pl->meta.mosaic_kinds[0];
-            has_item = 1u;
+            uint32_t local = 0u;
+
+            if ((pl->tracks != NULL)
+                && (den_ui_router_window_local(idx, pl->tracks_base,
+                                               pl->tracks_window,
+                                               &local) != 0u))
+            {
+                title = pl->tracks[local].title;
+                artist = pl->meta.title;
+                album = pl->tracks[local].meta;
+                cover_kind = pl->meta.mosaic_kinds[0];
+                has_item = 1u;
+            }
         }
         else if ((router->active == DEN_UI_SCREEN_PODCAST_DETAIL)
                  && (router->library.podcast_detail != NULL)
@@ -678,11 +718,19 @@ static void den_ui_router_center(den_ui_router *router)
                          router->library.podcast_detail, &idx) != 0u))
         {
             const den_ui_podcast_detail *pod = router->library.podcast_detail;
-            title = pod->episodes[idx].title;
-            artist = pod->meta.title;
-            album = pod->episodes[idx].meta;
-            cover_kind = pod->meta.cover_kind;
-            has_item = 1u;
+            uint32_t local = 0u;
+
+            if ((pod->episodes != NULL)
+                && (den_ui_router_window_local(idx, pod->episodes_base,
+                                               pod->episodes_window,
+                                               &local) != 0u))
+            {
+                title = pod->episodes[local].title;
+                artist = pod->meta.title;
+                album = pod->episodes[local].meta;
+                cover_kind = pod->meta.cover_kind;
+                has_item = 1u;
+            }
         }
         else if ((router->active == DEN_UI_SCREEN_AUDIOBOOK_DETAIL)
                  && (router->library.audiobook_detail != NULL)
@@ -690,11 +738,19 @@ static void den_ui_router_center(den_ui_router *router)
                          router->library.audiobook_detail, &idx) != 0u))
         {
             const den_ui_audiobook_detail *ab = router->library.audiobook_detail;
-            title = ab->chapters[idx].title;
-            artist = ab->meta.author;
-            album = ab->meta.title;
-            cover_kind = ab->meta.cover_kind;
-            has_item = 1u;
+            uint32_t local = 0u;
+
+            if ((ab->chapters != NULL)
+                && (den_ui_router_window_local(idx, ab->chapters_base,
+                                               ab->chapters_window,
+                                               &local) != 0u))
+            {
+                title = ab->chapters[local].title;
+                artist = ab->meta.author;
+                album = ab->meta.title;
+                cover_kind = ab->meta.cover_kind;
+                has_item = 1u;
+            }
         }
         if ((has_item != 0u)
             && (den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING)

@@ -48,6 +48,8 @@ typedef struct den_ui_podcast_detail
     uint32_t first;
     const char *count_text;
     den_ui_room_state room_state;
+    uint32_t episodes_base;       /* logical index of episodes[0]; 0 = legacy full array */
+    uint32_t episodes_window;     /* episodes[] length; 0 = unbounded from episodes_base */
 } den_ui_podcast_detail;
 
 void den_ui_podcast_detail_init(den_ui_podcast_detail *detail,

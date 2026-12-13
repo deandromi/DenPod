@@ -220,12 +220,217 @@ static int test_np_lyrics_scroll_and_carry_scrub(void)
     return 0;
 }
 
+/* A one-second tick redraws only the clock band. The proof is the whole
+ * framebuffer: after the tick the clock-only pixels must equal, byte for
+ * byte, what a full draw of the advanced state produces, while the dirty
+ * rows are the deck's alone and not the panel's. */
+static den_rgb565 clock_snapshot[DEN_FB_PIXELS];
+static den_rgb565 cover_pattern[DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE];
+
+static int test_np_draw_clock_matches_full(void)
+{
+    den_ui_frame unbound;
+    den_ui_now_playing np;
+    uint32_t i;
+    uint32_t mismatches = 0u;
+    uint32_t dirty;
+
+    for (i = 0u; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; i++)
+    {
+        cover_pattern[i] = (den_rgb565)(0x2000u + (i & 0x0FFFu));
+    }
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.playing = 1u;
+    np.progress_255 = 100u;
+    np.title = "So What";
+    np.artist = "Miles Davis";
+    np.album = "Kind of Blue - 1959";
+    np.track_of = "1 of 5";
+    np.elapsed = "4:41";
+    np.duration = "09:22";
+    np.remaining = "-4:41";
+    np.format = "FLAC 24/96";
+    np.cover_112 = cover_pattern;
+
+    unbound.fb = NULL;
+    CHECK_EQ(den_ui_now_playing_draw_clock(&unbound, &np), DEN_ERR_STATE);
+    CHECK_EQ(den_ui_now_playing_draw_clock(&frame, NULL), DEN_ERR_ARGUMENT);
+    np.view = (uint8_t)DEN_UI_NP_VIEW_MINIMAL;
+    CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_ERR_ARGUMENT);
+    np.view = (uint8_t)DEN_UI_NP_VIEW_FULL;
+
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+
+    /* Advance one second: timestamps and progress move, nothing else. */
+    np.elapsed = "4:42";
+    np.remaining = "-4:40";
+    np.progress_255 = 200u;
+
+    /* Rebinding clears the dirty rows but not the pixels already drawn. */
+    den_fb_bind(&fb, pixels, NULL);
+    den_ui_frame_bind(&frame, &fb);
+    den_ui_frame_set_palette(&frame, &palette);
+    CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
+    dirty = den_fb_dirty_rows(&fb);
+    CHECK(dirty > 0u);
+    CHECK(dirty < DEN_FB_H);
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        clock_snapshot[i] = pixels[i];
+    }
+
+    den_fb_bind(&fb, pixels, NULL);
+    den_ui_frame_bind(&frame, &fb);
+    den_ui_frame_set_palette(&frame, &palette);
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != clock_snapshot[i])
+        {
+            mismatches++;
+        }
+    }
+    CHECK_EQ(mismatches, 0u);
+    return 0;
+}
+
+static void save_queue_snapshot(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        clock_snapshot[i] = pixels[i];
+    }
+}
+
+static uint32_t queue_frame_mismatches(void)
+{
+    uint32_t i;
+    uint32_t mismatches = 0u;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != clock_snapshot[i])
+        {
+            mismatches++;
+        }
+    }
+    return mismatches;
+}
+
+static int test_np_queue_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "Freddie Freeloader", "Blue in Green", "All Blues",
+        "Flamenco Sketches"
+    };
+    static const char *const numbers[4] = { "02", "03", "04", "05" };
+    den_ui_np_queue_item window_queue[32];
+    den_ui_np_queue_item plain_queue[4];
+    den_ui_now_playing windowed;
+    den_ui_now_playing plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_queue[i].number = numbers[i & 3u];
+        window_queue[i].title = titles[i & 3u];
+        window_queue[i].duration = "9:46";
+    }
+    for (i = 0u; i < 4u; i++)
+    {
+        plain_queue[i] = window_queue[8u + i];
+    }
+
+    setup_frame();
+    den_ui_now_playing_init(&windowed);
+    CHECK_EQ(windowed.queue_base, 0u);
+    CHECK_EQ(windowed.queue_window, 0u);
+    windowed.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
+    windowed.playing = 1u;
+    windowed.title = "So What";
+    windowed.artist = "Miles Davis";
+    windowed.queue = window_queue;
+    windowed.queue_count = 8192u;
+    windowed.queue_selected = 8190u;
+    windowed.queue_first = 8188u;
+    windowed.queue_base = 8180u;
+    windowed.queue_window = 32u;
+    windowed.queue_count_text = "8192 tracks";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &windowed), DEN_OK);
+    save_queue_snapshot();
+
+    setup_frame();
+    den_ui_now_playing_init(&plain);
+    plain.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
+    plain.playing = 1u;
+    plain.title = "So What";
+    plain.artist = "Miles Davis";
+    plain.queue = plain_queue;
+    plain.queue_count = 4u;
+    plain.queue_selected = 2u;
+    plain.queue_first = 0u;
+    plain.queue_count_text = "8192 tracks";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(queue_frame_mismatches(), 0u);
+    return 0;
+}
+
+static int test_np_queue_sliding_window_out_of_window(void)
+{
+    den_ui_np_queue_item window_queue[32];
+    den_ui_now_playing np;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_queue[i].number = "02";
+        window_queue[i].title = "Freddie Freeloader";
+        window_queue[i].duration = "9:46";
+    }
+
+    /* Selected (10) is below queue_base; the visible page is in-window.
+     * No row is selected, no index is read as a logical offset. */
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
+    np.title = "So What";
+    np.artist = "Miles Davis";
+    np.queue = window_queue;
+    np.queue_count = 8192u;
+    np.queue_selected = 10u;
+    np.queue_first = 8188u;
+    np.queue_base = 8180u;
+    np.queue_window = 32u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(1u, 114u), palette.rgb[DEN_UI_GROUND]);
+
+    /* Every visible queue index is past queue_base + queue_window when the
+     * window is anchored at 0: every row is skipped, nothing is read. */
+    setup_frame();
+    np.queue_selected = 8190u;
+    np.queue_base = 0u;
+    np.queue_window = 32u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(1u, 114u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(1u, 144u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "np_guards", test_np_guards },
     { "np_stack_cycle_and_menu", test_np_stack_cycle_and_menu },
     { "np_wheel_volume_and_queue", test_np_wheel_volume_and_queue },
     { "np_draw_all_views", test_np_draw_all_views },
-    { "np_lyrics_scroll_and_carry_scrub", test_np_lyrics_scroll_and_carry_scrub }
+    { "np_lyrics_scroll_and_carry_scrub", test_np_lyrics_scroll_and_carry_scrub },
+    { "np_draw_clock_matches_full", test_np_draw_clock_matches_full },
+    { "np_queue_sliding_window_matches_full",
+      test_np_queue_sliding_window_matches_full },
+    { "np_queue_sliding_window_out_of_window",
+      test_np_queue_sliding_window_out_of_window }
 };
 
 int main(void)

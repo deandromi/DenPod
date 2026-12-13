@@ -166,6 +166,143 @@ static int test_playlist_detail_header_tracks_and_scroll(void)
     return 0;
 }
 
+static den_rgb565 ref_pixels[DEN_FB_PIXELS];
+
+static void save_ref_pixels(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        ref_pixels[i] = pixels[i];
+    }
+}
+
+static uint32_t frame_mismatches(void)
+{
+    uint32_t i;
+    uint32_t mismatches = 0u;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != ref_pixels[i])
+        {
+            mismatches++;
+        }
+    }
+    return mismatches;
+}
+
+static int test_playlists_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "Late Night Jazz", "Sunday Morning", "Tokyo Rain", "Analog Warmth"
+    };
+    den_ui_playlist_item window_items[32];
+    den_ui_playlist_item plain_items[6];
+    den_ui_playlists windowed;
+    den_ui_playlists plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_items[i].title = titles[i & 3u];
+        window_items[i].meta = "24 tracks";
+        window_items[i].cover_68 = NULL;
+        window_items[i].mosaic_kinds[0] = (uint8_t)(i & 3u);
+        window_items[i].mosaic_kinds[1] = (uint8_t)((i + 1u) & 3u);
+        window_items[i].mosaic_kinds[2] = (uint8_t)((i + 2u) & 3u);
+        window_items[i].mosaic_kinds[3] = (uint8_t)((i + 3u) & 3u);
+    }
+    for (i = 0u; i < 6u; i++)
+    {
+        plain_items[i] = window_items[3u + i];
+    }
+
+    setup_frame();
+    den_ui_playlists_init(&windowed, window_items, 1000u);
+    CHECK_EQ(windowed.items_base, 0u);
+    CHECK_EQ(windowed.items_window, 0u);
+    windowed.selected = 605u;
+    windowed.first_row = 201u; /* visible 603..608, local 3..8 */
+    windowed.items_base = 600u;
+    windowed.items_window = 32u;
+    windowed.count_text = "1000 lists";
+    CHECK_EQ(den_ui_playlists_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_playlists_init(&plain, plain_items, 6u);
+    plain.selected = 2u;
+    plain.first_row = 0u;
+    plain.count_text = "1000 lists";
+    CHECK_EQ(den_ui_playlists_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: cells skipped, no read. */
+    setup_frame();
+    windowed.items_base = 0u;
+    windowed.items_window = 32u;
+    CHECK_EQ(den_ui_playlists_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(12u, 42u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
+static int test_playlist_detail_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "So What", "Naima", "Autumn Leaves", "Goodbye Pork Pie Hat"
+    };
+    den_ui_playlist_track window_tracks[32];
+    den_ui_playlist_track plain_tracks[5];
+    den_ui_playlist_meta meta = {
+        "Late Night Jazz", "24 tracks - 1h 42m", "Curated - FLAC 24/96", NULL,
+        { 0u, 1u, 2u, 3u }
+    };
+    den_ui_playlist_detail windowed;
+    den_ui_playlist_detail plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_tracks[i].number = "01";
+        window_tracks[i].title = titles[i & 3u];
+        window_tracks[i].meta = "Miles Davis - 9:22";
+    }
+    for (i = 0u; i < 5u; i++)
+    {
+        plain_tracks[i] = window_tracks[4u + i];
+    }
+
+    setup_frame();
+    den_ui_playlist_detail_init(&windowed, &meta, window_tracks, 512u);
+    CHECK_EQ(windowed.tracks_base, 0u);
+    CHECK_EQ(windowed.tracks_window, 0u);
+    windowed.selected = 506u;
+    windowed.first = 504u;
+    windowed.tracks_base = 500u;
+    windowed.tracks_window = 32u;
+    windowed.count_text = "1 / 24";
+    CHECK_EQ(den_ui_playlist_detail_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_playlist_detail_init(&plain, &meta, plain_tracks, 5u);
+    plain.selected = 2u;
+    plain.first = 0u;
+    plain.count_text = "1 / 24";
+    CHECK_EQ(den_ui_playlist_detail_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: rows skipped, no read. */
+    setup_frame();
+    windowed.tracks_base = 0u;
+    windowed.tracks_window = 32u;
+    CHECK_EQ(den_ui_playlist_detail_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(1u, 130u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "playlists_guards_and_empty", test_playlists_guards_and_empty },
     { "playlists_grid_custom_cover_and_mosaic",
@@ -173,7 +310,11 @@ static const struct den_test_case cases[] = {
     { "playlist_detail_guards_and_empty",
       test_playlist_detail_guards_and_empty },
     { "playlist_detail_header_tracks_and_scroll",
-      test_playlist_detail_header_tracks_and_scroll }
+      test_playlist_detail_header_tracks_and_scroll },
+    { "playlists_sliding_window_matches_full",
+      test_playlists_sliding_window_matches_full },
+    { "playlist_detail_sliding_window_matches_full",
+      test_playlist_detail_sliding_window_matches_full }
 };
 
 int main(void)

@@ -273,6 +273,112 @@ void den_ui_frame_fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
     den_fb_fill_rect(frame->fb, rect.x, rect.y, rect.w, rect.h, color);
 }
 
+void den_ui_frame_blit_rgb565(den_fb *fb, int32_t x, int32_t y,
+                              uint16_t width, uint16_t height,
+                              const den_rgb565 *pixels, uint16_t stride,
+                              int32_t clip_x, int32_t clip_y,
+                              uint16_t clip_w, uint16_t clip_h)
+{
+    int64_t dst_x0;
+    int64_t dst_y0;
+    int64_t dst_x1;
+    int64_t dst_y1;
+    int64_t row;
+    uint32_t copy_w;
+    uint32_t copy_h;
+    uint32_t src_skip_x;
+    uint32_t src_skip_y;
+    uint32_t col;
+
+    if ((fb == NULL) || (fb->pixels == NULL) || (fb->flushing != 0u)
+        || (pixels == NULL) || (width == 0u) || (height == 0u)
+        || (stride == 0u))
+    {
+        return;
+    }
+
+    /* Intersect the source once with the clip and once with the panel, in
+     * 64-bit so x + width cannot wrap for any int32 origin. */
+    dst_x0 = (int64_t)x;
+    dst_y0 = (int64_t)y;
+    dst_x1 = (int64_t)x + (int64_t)width;
+    dst_y1 = (int64_t)y + (int64_t)height;
+    if (dst_x0 < (int64_t)clip_x)
+    {
+        dst_x0 = (int64_t)clip_x;
+    }
+    if (dst_y0 < (int64_t)clip_y)
+    {
+        dst_y0 = (int64_t)clip_y;
+    }
+    if (dst_x1 > (int64_t)clip_x + (int64_t)clip_w)
+    {
+        dst_x1 = (int64_t)clip_x + (int64_t)clip_w;
+    }
+    if (dst_y1 > (int64_t)clip_y + (int64_t)clip_h)
+    {
+        dst_y1 = (int64_t)clip_y + (int64_t)clip_h;
+    }
+    if (dst_x0 < 0)
+    {
+        dst_x0 = 0;
+    }
+    if (dst_y0 < 0)
+    {
+        dst_y0 = 0;
+    }
+    if (dst_x1 > (int64_t)DEN_FB_W)
+    {
+        dst_x1 = (int64_t)DEN_FB_W;
+    }
+    if (dst_y1 > (int64_t)DEN_FB_H)
+    {
+        dst_y1 = (int64_t)DEN_FB_H;
+    }
+    if ((dst_x1 <= dst_x0) || (dst_y1 <= dst_y0))
+    {
+        return;
+    }
+
+    src_skip_x = (uint32_t)(dst_x0 - (int64_t)x);
+    src_skip_y = (uint32_t)(dst_y0 - (int64_t)y);
+    copy_w = (uint32_t)(dst_x1 - dst_x0);
+    copy_h = (uint32_t)(dst_y1 - dst_y0);
+
+    for (row = 0; row < (int64_t)copy_h; row++)
+    {
+        den_rgb565 *dst = fb->pixels
+                          + (uint32_t)(dst_y0 + row) * (uint32_t)DEN_FB_W
+                          + (uint32_t)dst_x0;
+        const den_rgb565 *src = pixels
+                                + (src_skip_y + (uint32_t)row)
+                                      * (uint32_t)stride
+                                + src_skip_x;
+
+        for (col = 0u; col < copy_w; col++)
+        {
+            dst[col] = src[col];
+        }
+    }
+    den_fb_mark_rect(fb, (uint16_t)dst_x0, (uint16_t)dst_y0,
+                     (uint16_t)copy_w, (uint16_t)copy_h);
+}
+
+void den_ui_frame_blit_clipped_rgb565(den_ui_frame *frame, int32_t x,
+                                      int32_t y, uint16_t width,
+                                      uint16_t height,
+                                      const den_rgb565 *pixels,
+                                      uint16_t stride)
+{
+    if ((frame == NULL) || (frame->fb == NULL))
+    {
+        return;
+    }
+    den_ui_frame_blit_rgb565(frame->fb, x, y, width, height, pixels, stride,
+                             (int32_t)frame->clip.x, (int32_t)frame->clip.y,
+                             frame->clip.w, frame->clip.h);
+}
+
 den_err den_ui_hairline(den_ui_frame *frame, uint16_t x, uint16_t y,
                         uint16_t w)
 {

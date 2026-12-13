@@ -9,6 +9,28 @@
 #define AB_TEXT_MAX_W 92u
 #define AB_RING_PAD 2u
 
+/* Windowed lookup: items[k] holds logical index (items_base + k). A logical
+ * index outside [items_base, items_base + items_window) has no entry here;
+ * items_window == 0 with items_base == 0 is the legacy full array, so
+ * items_at(idx) == &items[idx] in that case. */
+static const den_ui_audiobook_item *audiobooks_item_at(
+    const den_ui_audiobooks *books, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((books == NULL) || (books->items == NULL) ||
+        (idx < books->items_base))
+    {
+        return NULL;
+    }
+    local = idx - books->items_base;
+    if ((books->items_window != 0u) && (local >= books->items_window))
+    {
+        return NULL;
+    }
+    return &books->items[local];
+}
+
 static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
     den_ui_rect r;
@@ -81,6 +103,8 @@ void den_ui_audiobooks_init(den_ui_audiobooks *books,
     books->count_text = NULL;
     books->room_state = DEN_UI_ROOM_QUIET;
     books->ladder_letter = 0u;
+    books->items_base = 0u;
+    books->items_window = 0u;
 }
 
 void den_ui_audiobooks_move(den_ui_audiobooks *books, int32_t delta)
@@ -190,7 +214,12 @@ den_err den_ui_audiobooks_draw(den_ui_frame *frame,
                 break;
             }
             x = (uint16_t)(AB_GRID_X0 + col * AB_COL_STEP);
-            item = &books->items[idx];
+            item = audiobooks_item_at(books, idx);
+            if (item == NULL)
+            {
+                idx++;
+                continue;
+            }
             den_ui_albums_draw_cover_68(frame, x, y, item->cover_68,
                                         item->cover_kind);
             draw_progress_bar(frame, x,

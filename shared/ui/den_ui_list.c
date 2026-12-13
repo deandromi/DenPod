@@ -74,6 +74,27 @@ void den_ui_list_ensure(den_ui_list *list, uint32_t rows)
     }
 }
 
+/* Floor of n over d, with no divide instruction (§1.2): the schoolbook
+ * shift-and-subtract over the 32 bits, so the cost is a fixed thirty-two
+ * steps however large n is. `d` must not be zero; the caller checks. */
+static uint32_t ui_floor_div_u32(uint32_t n, uint32_t d)
+{
+    uint32_t quotient = 0u;
+    uint32_t remainder = 0u;
+    int32_t bit;
+
+    for (bit = 31; bit >= 0; bit--)
+    {
+        remainder = (remainder << 1) | ((n >> (uint32_t)bit) & 1u);
+        if (remainder >= d)
+        {
+            remainder -= d;
+            quotient |= (1u << (uint32_t)bit);
+        }
+    }
+    return quotient;
+}
+
 void den_ui_list_sync_first_row(uint32_t count, uint32_t selected,
                                 uint32_t *first_row, uint32_t cols,
                                 uint32_t rows)
@@ -91,16 +112,23 @@ void den_ui_list_sync_first_row(uint32_t count, uint32_t selected,
         return;
     }
     first_idx = (*first_row) * cols;
-    while (selected < first_idx)
+    if (selected < first_idx)
     {
-        (*first_row)--;
-        first_idx -= cols;
+        /* Scrolling up: the old loop stepped down until first_idx reached
+         * the greatest whole row at or above selected, which is exactly
+         * the row holding selected. */
+        *first_row = ui_floor_div_u32(selected, cols);
+        return;
     }
     page = cols * rows;
-    while ((selected - first_idx) >= page)
+    if ((selected - first_idx) >= page)
     {
-        (*first_row)++;
-        first_idx += cols;
+        /* Scrolling down past the window: the old loop stepped up until
+         * selected fell in the last row shown, so first_row is the row
+         * holding selected less the rows above it in the window. The
+         * branch guarantees selected >= page, so the row holding it is
+         * at least `rows` and the subtraction cannot wrap. */
+        *first_row = (ui_floor_div_u32(selected, cols) - rows) + 1u;
     }
 }
 

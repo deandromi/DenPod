@@ -40,6 +40,8 @@ typedef struct den_ui_playlists
     const char *count_text;     /* optional header meta, e.g. "8 lists" */
     den_ui_room_state room_state;
     uint8_t ladder_letter;
+    uint32_t items_base;        /* logical index of items[0]; 0 = legacy full array */
+    uint32_t items_window;      /* items[] length; 0 = unbounded from items_base */
 } den_ui_playlists;
 
 void den_ui_playlists_init(den_ui_playlists *playlists,

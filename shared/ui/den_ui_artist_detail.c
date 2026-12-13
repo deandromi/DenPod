@@ -36,17 +36,8 @@ static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
 
     if (cover_20 != NULL)
     {
-        uint16_t row;
-        uint16_t col;
-        for (row = 0u; row < 20u; row++)
-        {
-            for (col = 0u; col < 20u; col++)
-            {
-                den_ui_frame_fill_clipped_rgb(
-                    frame, (uint16_t)(x + col), (uint16_t)(y + row), 1u, 1u,
-                    cover_20[(uint32_t)row * 20u + col]);
-            }
-        }
+        den_ui_frame_blit_clipped_rgb565(frame, (int32_t)x, (int32_t)y, 20u,
+                                         20u, cover_20, 20u);
         return;
     }
 
@@ -68,6 +59,28 @@ static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
     bar.w = 8u;
     bar.h = 1u;
     (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
+}
+
+/* Windowed lookup: albums[k] holds logical index (albums_base + k). A
+ * logical index outside [albums_base, albums_base + albums_window) has no
+ * entry here; albums_window == 0 with albums_base == 0 is the legacy full
+ * array, so albums_at(idx) == &albums[idx] in that case. */
+static const den_ui_artist_album *artist_detail_album_at(
+    const den_ui_artist_detail *detail, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((detail == NULL) || (detail->albums == NULL) ||
+        (idx < detail->albums_base))
+    {
+        return NULL;
+    }
+    local = idx - detail->albums_base;
+    if ((detail->albums_window != 0u) && (local >= detail->albums_window))
+    {
+        return NULL;
+    }
+    return &detail->albums[local];
 }
 
 static void sync_first(den_ui_artist_detail *detail)
@@ -112,6 +125,8 @@ void den_ui_artist_detail_init(den_ui_artist_detail *detail,
     detail->selected = 0u;
     detail->first = 0u;
     detail->room_state = DEN_UI_ROOM_QUIET;
+    detail->albums_base = 0u;
+    detail->albums_window = 0u;
 }
 
 void den_ui_artist_detail_select(den_ui_artist_detail *detail, uint32_t index)
@@ -222,7 +237,11 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
         }
         row_y = (uint16_t)(DETAIL_LIST_Y0 + (row * DETAIL_ROW_H));
         baseline = (uint16_t)(row_y + 16u);
-        al = &detail->albums[idx];
+        al = artist_detail_album_at(detail, idx);
+        if (al == NULL)
+        {
+            continue;
+        }
         is_sel = (idx == detail->selected);
 
         if (is_sel)

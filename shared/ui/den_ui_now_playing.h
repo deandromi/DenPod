@@ -82,6 +82,8 @@ typedef struct den_ui_now_playing
     const char *queue_count_text;
 
     den_ui_room_state room_override;
+    uint32_t queue_base;          /* logical index of queue[0]; 0 = legacy full array */
+    uint32_t queue_window;        /* queue[] length; 0 = unbounded from queue_base */
 } den_ui_now_playing;
 
 void den_ui_now_playing_init(den_ui_now_playing *np);
@@ -100,5 +102,15 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta);
 /* Draw the active Now Playing view into `frame`. */
 den_err den_ui_now_playing_draw(den_ui_frame *frame,
                                 const den_ui_now_playing *np);
+
+/* Redraw only the FULL view's clock band: the transport deck with its
+ * progress bar, playhead, and elapsed/duration/remaining timestamps. The
+ * cover, metadata, header, and volume bar are left untouched, so a
+ * one-second tick marks only the deck's rows dirty. The band is drawn by
+ * the same code as the full draw, so the pixels are identical to it.
+ * DEN_ERR_ARGUMENT in any view other than FULL, where there is no such
+ * band; the caller full-draws for every other change. */
+den_err den_ui_now_playing_draw_clock(den_ui_frame *frame,
+                                      const den_ui_now_playing *np);
 
 #endif /* DEN_UI_NOW_PLAYING_H_INCLUDED */

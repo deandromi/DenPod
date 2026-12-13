@@ -136,6 +136,27 @@ den_err den_ui_frame_clear(den_ui_frame *frame, den_ui_role role);
 void den_ui_frame_fill_clipped_rgb(den_ui_frame *frame, uint16_t x, uint16_t y,
                                    uint16_t w, uint16_t h, den_rgb565 color);
 
+/* Blit a packed RGB565 image once, instead of one 1x1 fill per pixel. The
+ * source rectangle (x, y, width, height) is intersected once with the clip
+ * rectangle and once with the panel; each surviving row is then written as
+ * one contiguous span and the dirty rows are marked once for the whole
+ * image. `pixels` is `stride` pixels per source row (stride >= width), and
+ * the pixels written are exactly those the per-pixel fills would have
+ * written. A NULL framebuffer, source, or zero dimension draws nothing. */
+void den_ui_frame_blit_rgb565(den_fb *fb, int32_t x, int32_t y,
+                              uint16_t width, uint16_t height,
+                              const den_rgb565 *pixels, uint16_t stride,
+                              int32_t clip_x, int32_t clip_y,
+                              uint16_t clip_w, uint16_t clip_h);
+
+/* The same blit through a frame, taking the clip from its viewport. This is
+ * the form a screen uses, exactly as it uses den_ui_frame_fill_clipped_rgb. */
+void den_ui_frame_blit_clipped_rgb565(den_ui_frame *frame, int32_t x,
+                                      int32_t y, uint16_t width,
+                                      uint16_t height,
+                                      const den_rgb565 *pixels,
+                                      uint16_t stride);
+
 /* Fill a rectangle, clipped to the viewport. DEN_OK is returned when the
  * rectangle was drawn and also when the clip removed it entirely — nothing to
  * draw is the ordinary case at the edge of a scroll, and the counters say which

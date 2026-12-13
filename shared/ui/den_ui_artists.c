@@ -17,6 +17,28 @@ static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
                         ((uint16_t)(b >> 3)));
 }
 
+/* Windowed lookup: items[k] holds logical index (items_base + k). A logical
+ * index outside [items_base, items_base + items_window) has no entry here;
+ * items_window == 0 with items_base == 0 is the legacy full array, so
+ * items_at(idx) == &items[idx] in that case. */
+static const den_ui_artist_item *artists_item_at(const den_ui_artists *artists,
+                                                 uint32_t idx)
+{
+    uint32_t local;
+
+    if ((artists == NULL) || (artists->items == NULL) ||
+        (idx < artists->items_base))
+    {
+        return NULL;
+    }
+    local = idx - artists->items_base;
+    if ((artists->items_window != 0u) && (local >= artists->items_window))
+    {
+        return NULL;
+    }
+    return &artists->items[local];
+}
+
 static char to_upper_ascii(char c)
 {
     if (((uint8_t)c & 0x80u) != 0u)
@@ -177,6 +199,8 @@ void den_ui_artists_init(den_ui_artists *artists,
     artists->count_text = NULL;
     artists->room_state = DEN_UI_ROOM_QUIET;
     artists->ladder_letter = 0u;
+    artists->items_base = 0u;
+    artists->items_window = 0u;
 }
 
 void den_ui_artists_select(den_ui_artists *artists, uint32_t index)
@@ -262,7 +286,10 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
     {
         uint32_t sel = (artists->selected < artists->count) ? artists->selected
                                                             : 0u;
-        den_ui_albums_draw_az_rail(frame, artists->items[sel].name);
+        const den_ui_artist_item *sel_item = artists_item_at(artists, sel);
+
+        den_ui_albums_draw_az_rail(
+            frame, (sel_item != NULL) ? sel_item->name : NULL);
     }
 
     idx = artists->first_row * DEN_UI_ARTISTS_COLS;
@@ -281,7 +308,12 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
                 break;
             }
             cx = (uint16_t)(ARTISTS_GRID_X0 + (col * ARTISTS_COL_STEP));
-            item = &artists->items[idx];
+            item = artists_item_at(artists, idx);
+            if (item == NULL)
+            {
+                idx++;
+                continue;
+            }
             is_sel = (idx == artists->selected);
 
             if (is_sel)

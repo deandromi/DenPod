@@ -33,30 +33,10 @@ static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
 
     if (cover_20 != NULL)
     {
-        uint16_t row;
-        uint16_t col;
-        uint16_t cx1 = (uint16_t)(frame->clip.x + frame->clip.w);
-        uint16_t cy1 = (uint16_t)(frame->clip.y + frame->clip.h);
-
-        for (row = 0u; row < RECENT_COVER_SIZE; row++)
-        {
-            uint16_t py = (uint16_t)(y + row);
-            if ((py < frame->clip.y) || (py >= cy1) || (py >= DEN_FB_H))
-            {
-                continue;
-            }
-            for (col = 0u; col < RECENT_COVER_SIZE; col++)
-            {
-                uint16_t px = (uint16_t)(x + col);
-                if ((px < frame->clip.x) || (px >= cx1) || (px >= DEN_FB_W))
-                {
-                    continue;
-                }
-                den_fb_fill_rect(
-                    frame->fb, px, py, 1u, 1u,
-                    cover_20[((uint32_t)row * RECENT_COVER_SIZE) + col]);
-            }
-        }
+        den_ui_frame_blit_clipped_rgb565(frame, (int32_t)x, (int32_t)y,
+                                         (uint16_t)RECENT_COVER_SIZE,
+                                         (uint16_t)RECENT_COVER_SIZE, cover_20,
+                                         (uint16_t)RECENT_COVER_SIZE);
         return;
     }
 

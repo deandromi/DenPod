@@ -11,6 +11,29 @@
 #define BD_ROW_STEP 37u
 #define BD_RIGHT_MAX_W 154u
 
+/* Windowed lookup: chapters[k] holds logical index (chapters_base + k). A
+ * logical index outside [chapters_base, chapters_base + chapters_window)
+ * has no entry here; chapters_window == 0 with chapters_base == 0 is the
+ * legacy full array, so chapters_at(idx) == &chapters[idx] in that case. */
+static const den_ui_audiobook_chapter *audiobook_detail_chapter_at(
+    const den_ui_audiobook_detail *detail, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((detail == NULL) || (detail->chapters == NULL) ||
+        (idx < detail->chapters_base))
+    {
+        return NULL;
+    }
+    local = idx - detail->chapters_base;
+    if ((detail->chapters_window != 0u) &&
+        (local >= detail->chapters_window))
+    {
+        return NULL;
+    }
+    return &detail->chapters[local];
+}
+
 static void sync_first(den_ui_audiobook_detail *detail)
 {
     if (detail->chapter_count == 0u)
@@ -56,6 +79,8 @@ void den_ui_audiobook_detail_init(den_ui_audiobook_detail *detail,
     detail->first = 0u;
     detail->count_text = NULL;
     detail->room_state = DEN_UI_ROOM_QUIET;
+    detail->chapters_base = 0u;
+    detail->chapters_window = 0u;
 }
 
 void den_ui_audiobook_detail_move(den_ui_audiobook_detail *detail,
@@ -195,7 +220,11 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
         {
             break;
         }
-        ch = &detail->chapters[idx];
+        ch = audiobook_detail_chapter_at(detail, idx);
+        if (ch == NULL)
+        {
+            continue;
+        }
         title_role = (idx == detail->selected) ? DEN_UI_ACCENT : DEN_UI_INK;
 
         if (idx == detail->selected)

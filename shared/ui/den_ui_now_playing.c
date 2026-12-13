@@ -61,17 +61,11 @@ static void draw_cover_112(den_ui_frame *frame, uint16_t x, uint16_t y,
 
     if (cover_112 != NULL)
     {
-        uint16_t row;
-        uint16_t col;
-        for (row = 0u; row < DEN_UI_NP_COVER_SIZE; row++)
-        {
-            for (col = 0u; col < DEN_UI_NP_COVER_SIZE; col++)
-            {
-                den_ui_frame_fill_clipped_rgb(
-                    frame, (uint16_t)(x + col), (uint16_t)(y + row), 1u, 1u,
-                    cover_112[(uint32_t)row * DEN_UI_NP_COVER_SIZE + col]);
-            }
-        }
+        den_ui_frame_blit_clipped_rgb565(frame, (int32_t)x, (int32_t)y,
+                                         (uint16_t)DEN_UI_NP_COVER_SIZE,
+                                         (uint16_t)DEN_UI_NP_COVER_SIZE,
+                                         cover_112,
+                                         (uint16_t)DEN_UI_NP_COVER_SIZE);
         return;
     }
 
@@ -225,67 +219,16 @@ static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255)
     }
 }
 
-static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
+/* The FULL view's clock band: the warm linen transport deck, its progress
+ * track and playhead, and the elapsed/duration/remaining timestamps. Both
+ * the full draw and the clock-only redraw run this one helper, so a tick
+ * writes exactly the pixels a full draw would write in these rows. */
+static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     den_ui_rect bar;
-    uint16_t text_x = 140u;
-    uint16_t text_w = (uint16_t)(NP_RIGHT_END - text_x);
     uint16_t track_x = 24u;
     uint16_t track_w = 272u;
     uint16_t fill_w;
-    const char *mode_tag = NULL;
-
-    den_ui_albums_draw_header(frame, "Now playing", np->track_of,
-                              effective_room(np));
-    draw_cover_112(frame, NP_MARGIN, 44u, np->cover_112, np->cover_kind);
-
-    den_ui_type_draw_clipped(frame, DEN_UI_NAME, text_x, 68, text_w, np->title,
-                             DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 86, text_w, np->artist,
-                             DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 102, text_w, np->album,
-                             DEN_UI_MUTED);
-
-    (void)den_ui_hairline(frame, text_x, 118u, text_w);
-
-    if ((np->show_format != 0u) && (np->format != NULL))
-    {
-        den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 136, text_w,
-                                 np->format, DEN_UI_MUTED);
-    }
-
-    if ((np->shuffle != 0u) && (np->repeat != (uint8_t)DEN_UI_NP_REPEAT_OFF))
-    {
-        mode_tag = (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ONE)
-                       ? "Shuffle - Repeat 1"
-                       : "Shuffle - Repeat";
-    }
-    else if (np->shuffle != 0u)
-    {
-        mode_tag = "Shuffle";
-    }
-    else if (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ALL)
-    {
-        mode_tag = "Repeat";
-    }
-    else if (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ONE)
-    {
-        mode_tag = "Repeat 1";
-    }
-
-    if (mode_tag != NULL)
-    {
-        den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 151, text_w,
-                                 mode_tag, DEN_UI_ACCENT);
-    }
-    if (np->scrub_active != 0u)
-    {
-        const char *scrub_tag = "Scrub";
-        uint32_t sw = den_ui_type_width(DEN_UI_META, scrub_tag);
-        uint16_t sx = (sw < text_w) ? (uint16_t)(NP_RIGHT_END - sw) : text_x;
-        (void)den_ui_type_draw(frame, DEN_UI_META, sx, 151u, scrub_tag,
-                               DEN_UI_ACCENT);
-    }
 
     /* NP-B: Warm linen transport deck (x=12, y=170, w=296, h=54) */
     draw_soft_card(frame, NP_MARGIN, 170u, 296u, 54u);
@@ -343,6 +286,67 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         (void)den_ui_type_draw(frame, DEN_UI_META, rx, 210u, np->remaining,
                                DEN_UI_MUTED);
     }
+}
+
+static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
+{
+    uint16_t text_x = 140u;
+    uint16_t text_w = (uint16_t)(NP_RIGHT_END - text_x);
+    const char *mode_tag = NULL;
+
+    den_ui_albums_draw_header(frame, "Now playing", np->track_of,
+                              effective_room(np));
+    draw_cover_112(frame, NP_MARGIN, 44u, np->cover_112, np->cover_kind);
+
+    den_ui_type_draw_clipped(frame, DEN_UI_NAME, text_x, 68, text_w, np->title,
+                             DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 86, text_w, np->artist,
+                             DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 102, text_w, np->album,
+                             DEN_UI_MUTED);
+
+    (void)den_ui_hairline(frame, text_x, 118u, text_w);
+
+    if ((np->show_format != 0u) && (np->format != NULL))
+    {
+        den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 136, text_w,
+                                 np->format, DEN_UI_MUTED);
+    }
+
+    if ((np->shuffle != 0u) && (np->repeat != (uint8_t)DEN_UI_NP_REPEAT_OFF))
+    {
+        mode_tag = (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ONE)
+                       ? "Shuffle - Repeat 1"
+                       : "Shuffle - Repeat";
+    }
+    else if (np->shuffle != 0u)
+    {
+        mode_tag = "Shuffle";
+    }
+    else if (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ALL)
+    {
+        mode_tag = "Repeat";
+    }
+    else if (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ONE)
+    {
+        mode_tag = "Repeat 1";
+    }
+
+    if (mode_tag != NULL)
+    {
+        den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 151, text_w,
+                                 mode_tag, DEN_UI_ACCENT);
+    }
+    if (np->scrub_active != 0u)
+    {
+        const char *scrub_tag = "Scrub";
+        uint32_t sw = den_ui_type_width(DEN_UI_META, scrub_tag);
+        uint16_t sx = (sw < text_w) ? (uint16_t)(NP_RIGHT_END - sw) : text_x;
+        (void)den_ui_type_draw(frame, DEN_UI_META, sx, 151u, scrub_tag,
+                               DEN_UI_ACCENT);
+    }
+
+    draw_clock_band(frame, np);
 
     if (np->volume_visible != 0u)
     {
@@ -516,6 +520,27 @@ static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
     }
 }
 
+/* Windowed lookup: queue[k] holds logical index (queue_base + k). A logical
+ * index outside [queue_base, queue_base + queue_window) has no entry here;
+ * queue_window == 0 with queue_base == 0 is the legacy full array, so
+ * queue_at(idx) == &queue[idx] in that case. */
+static const den_ui_np_queue_item *now_playing_queue_at(
+    const den_ui_now_playing *np, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((np == NULL) || (np->queue == NULL) || (idx < np->queue_base))
+    {
+        return NULL;
+    }
+    local = idx - np->queue_base;
+    if ((np->queue_window != 0u) && (local >= np->queue_window))
+    {
+        return NULL;
+    }
+    return &np->queue[local];
+}
+
 static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     uint32_t row;
@@ -571,7 +596,11 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         }
         row_y = (uint16_t)(108u + (row * 30u));
         baseline = (uint16_t)(row_y + 16u);
-        item = &np->queue[idx];
+        item = now_playing_queue_at(np, idx);
+        if (item == NULL)
+        {
+            continue;
+        }
         is_sel = (idx == np->queue_selected);
 
         if (is_sel)
@@ -660,6 +689,8 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->queue_selected = 0u;
     np->queue_first = 0u;
     np->queue_count_text = NULL;
+    np->queue_base = 0u;
+    np->queue_window = 0u;
 
     np->room_override = DEN_UI_ROOM_QUIET;
 }
@@ -791,5 +822,25 @@ den_err den_ui_now_playing_draw(den_ui_frame *frame,
             return DEN_ERR_ARGUMENT;
     }
 
+    return DEN_OK;
+}
+
+den_err den_ui_now_playing_draw_clock(den_ui_frame *frame,
+                                      const den_ui_now_playing *np)
+{
+    if ((frame == NULL) || (frame->fb == NULL))
+    {
+        return DEN_ERR_STATE;
+    }
+    if ((np == NULL) || ((uint32_t)np->view >= DEN_UI_NP_VIEW_COUNT))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (np->view != (uint8_t)DEN_UI_NP_VIEW_FULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    draw_clock_band(frame, np);
     return DEN_OK;
 }

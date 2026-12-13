@@ -159,10 +159,144 @@ static int test_artist_detail_scroll_and_draw(void)
     return 0;
 }
 
+static den_rgb565 ref_pixels[DEN_FB_PIXELS];
+
+static void save_ref_pixels(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        ref_pixels[i] = pixels[i];
+    }
+}
+
+static uint32_t frame_mismatches(void)
+{
+    uint32_t i;
+    uint32_t mismatches = 0u;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != ref_pixels[i])
+        {
+            mismatches++;
+        }
+    }
+    return mismatches;
+}
+
+static int test_artists_sliding_window_matches_full(void)
+{
+    static const char *const names[4] = {
+        "Bill Evans", "Bjork", "Chet Baker", "Dave Brubeck"
+    };
+    den_ui_artist_item window_items[32];
+    den_ui_artist_item plain_items[6];
+    den_ui_artists windowed;
+    den_ui_artists plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_items[i].name = names[i & 3u];
+        window_items[i].meta = "4 albums";
+        window_items[i].monogram = NULL;
+    }
+    for (i = 0u; i < 6u; i++)
+    {
+        plain_items[i] = window_items[i];
+    }
+
+    setup_frame();
+    den_ui_artists_init(&windowed, window_items, 20000u);
+    CHECK_EQ(windowed.items_base, 0u);
+    CHECK_EQ(windowed.items_window, 0u);
+    windowed.selected = 16381u;
+    windowed.first_row = 5460u; /* visible 16380..16383, local 0..3 of 6-row page */
+    windowed.items_base = 16380u;
+    windowed.items_window = 32u;
+    windowed.count_text = "16384";
+    CHECK_EQ(den_ui_artists_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_artists_init(&plain, plain_items, 6u);
+    plain.selected = 1u;
+    plain.first_row = 0u;
+    plain.count_text = "16384";
+    CHECK_EQ(den_ui_artists_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Selected below the window: rail lookup is missing, draw stays clean. */
+    setup_frame();
+    windowed.selected = 2u;
+    CHECK_EQ(den_ui_artists_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
+static int test_artist_detail_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "Kind of Blue", "In a Silent Way", "Milestones", "Sketches of Spain"
+    };
+    den_ui_artist_album window_albums[32];
+    den_ui_artist_album plain_albums[5];
+    den_ui_artist_meta meta = {
+        "Miles Davis", NULL, "5 albums - 24 tracks", "1958 - 1970 - FLAC 24/96"
+    };
+    den_ui_artist_detail windowed;
+    den_ui_artist_detail plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_albums[i].title = titles[i & 3u];
+        window_albums[i].meta = "1959 - 5 tracks";
+        window_albums[i].cover_20 = NULL;
+        window_albums[i].cover_kind = (uint8_t)(i & 3u);
+    }
+    for (i = 0u; i < 5u; i++)
+    {
+        plain_albums[i] = window_albums[4u + i];
+    }
+
+    setup_frame();
+    den_ui_artist_detail_init(&windowed, &meta, window_albums, 112u);
+    CHECK_EQ(windowed.albums_base, 0u);
+    CHECK_EQ(windowed.albums_window, 0u);
+    windowed.selected = 106u;
+    windowed.first = 104u;
+    windowed.albums_base = 100u;
+    windowed.albums_window = 32u;
+    CHECK_EQ(den_ui_artist_detail_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_artist_detail_init(&plain, &meta, plain_albums, 5u);
+    plain.selected = 2u;
+    plain.first = 0u;
+    CHECK_EQ(den_ui_artist_detail_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: rows skipped, no read. */
+    setup_frame();
+    windowed.albums_base = 0u;
+    windowed.albums_window = 32u;
+    CHECK_EQ(den_ui_artist_detail_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(1u, 130u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "artists_guards_and_empty", test_artists_guards_and_empty },
     { "artists_grid_scroll_and_rail", test_artists_grid_scroll_and_rail },
-    { "artist_detail_scroll_and_draw", test_artist_detail_scroll_and_draw }
+    { "artist_detail_scroll_and_draw", test_artist_detail_scroll_and_draw },
+    { "artists_sliding_window_matches_full",
+      test_artists_sliding_window_matches_full },
+    { "artist_detail_sliding_window_matches_full",
+      test_artist_detail_sliding_window_matches_full }
 };
 
 int main(void)

@@ -327,6 +327,169 @@ static int test_albums_header_long_meta_clipped(void)
     return 0;
 }
 
+static uint32_t frame_mismatches(void)
+{
+    uint32_t i;
+    uint32_t mismatches = 0u;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != ref_pixels[i])
+        {
+            mismatches++;
+        }
+    }
+    return mismatches;
+}
+
+static int test_albums_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "Kind of Blue", "A Love Supreme", "Blue Train", "Homogenic"
+    };
+    den_ui_album_item window_items[32];
+    den_ui_album_item plain_items[6];
+    den_ui_albums windowed;
+    den_ui_albums plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_items[i].title = titles[i & 3u];
+        window_items[i].artist = "Miles Davis";
+        window_items[i].cover_68 = NULL;
+        window_items[i].cover_kind = (uint8_t)(i & 3u);
+    }
+    for (i = 0u; i < 6u; i++)
+    {
+        plain_items[i] = window_items[i];
+    }
+
+    setup_frame();
+    den_ui_albums_init(&windowed, window_items, 200000u);
+    CHECK_EQ(windowed.items_base, 0u);
+    CHECK_EQ(windowed.items_window, 0u);
+    windowed.selected = 199995u;
+    windowed.first_row = 66664u;
+    windowed.items_base = 199992u;
+    windowed.items_window = 32u;
+    windowed.count_text = "200000";
+    CHECK_EQ(den_ui_albums_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_albums_init(&plain, plain_items, 6u);
+    plain.selected = 3u;
+    plain.first_row = 0u;
+    plain.count_text = "200000";
+    CHECK_EQ(den_ui_albums_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+    return 0;
+}
+
+static int test_albums_sliding_window_out_of_window(void)
+{
+    den_ui_album_item window_items[32];
+    den_ui_albums windowed;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_items[i].title = "Kind of Blue";
+        window_items[i].artist = "Miles Davis";
+        window_items[i].cover_68 = NULL;
+        window_items[i].cover_kind = 0u;
+    }
+
+    /* Selected (5) is below items_base; visible page is inside the window.
+     * The rail lookup must treat the selected item as missing, not read
+     * items[5] as a logical index, and no ring may be drawn. */
+    setup_frame();
+    den_ui_albums_init(&windowed, window_items, 200000u);
+    windowed.selected = 5u;
+    windowed.first_row = 66664u;
+    windowed.items_base = 199992u;
+    windowed.items_window = 32u;
+    CHECK_EQ(den_ui_albums_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_GROUND]);
+
+    /* Every visible index is at or past items_base + items_window (when the
+     * window is anchored at 0): every cell is skipped, nothing is read. */
+    setup_frame();
+    windowed.selected = 199995u;
+    windowed.items_base = 0u;
+    windowed.items_window = 32u;
+    CHECK_EQ(den_ui_albums_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(12u, 42u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(10u, 40u), palette.rgb[DEN_UI_GROUND]);
+
+    /* Every visible index is below items_base: likewise skipped cleanly. */
+    setup_frame();
+    windowed.items_base = 199998u;
+    windowed.items_window = 32u;
+    CHECK_EQ(den_ui_albums_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(12u, 42u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
+static int test_album_info_sliding_window_matches_full(void)
+{
+    static const char *const titles[4] = {
+        "So What", "Freddie Freeloader", "Blue in Green", "All Blues"
+    };
+    static const char *const numbers[4] = { "1", "2", "3", "4" };
+    den_ui_album_track window_tracks[32];
+    den_ui_album_track plain_tracks[4];
+    den_ui_album_meta meta = {
+        "Kind of Blue",
+        "Miles Davis",
+        "1959 - 6 tracks - 55:16",
+        "FLAC 24/96 - Columbia",
+        NULL,
+        0u
+    };
+    den_ui_album_info windowed;
+    den_ui_album_info plain;
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++)
+    {
+        window_tracks[i].number = numbers[i & 3u];
+        window_tracks[i].title = titles[i & 3u];
+        window_tracks[i].duration = "9:22";
+    }
+    for (i = 0u; i < 4u; i++)
+    {
+        plain_tracks[i] = window_tracks[4u + i];
+    }
+
+    setup_frame();
+    den_ui_album_info_init(&windowed, &meta, window_tracks, 512u);
+    CHECK_EQ(windowed.tracks_base, 0u);
+    CHECK_EQ(windowed.tracks_window, 0u);
+    windowed.selected = 506u;
+    windowed.first = 504u;
+    windowed.tracks_base = 500u;
+    windowed.tracks_window = 32u;
+    CHECK_EQ(den_ui_album_info_draw(&frame, &windowed), DEN_OK);
+    save_ref_pixels();
+
+    setup_frame();
+    den_ui_album_info_init(&plain, &meta, plain_tracks, 4u);
+    plain.selected = 2u;
+    plain.first = 0u;
+    CHECK_EQ(den_ui_album_info_draw(&frame, &plain), DEN_OK);
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    /* Visible page entirely past the window: rows skipped, no read. */
+    setup_frame();
+    windowed.tracks_base = 0u;
+    windowed.tracks_window = 32u;
+    CHECK_EQ(den_ui_album_info_draw(&frame, &windowed), DEN_OK);
+    CHECK_EQ(pixel_at(1u, 134u), palette.rgb[DEN_UI_GROUND]);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "albums_guards_and_empty", test_albums_guards_and_empty },
     { "albums_grid_scroll_and_select", test_albums_grid_scroll_and_select },
@@ -335,7 +498,13 @@ static const struct den_test_case cases[] = {
     { "album_info_draw_editorial_and_tracks",
       test_album_info_draw_editorial_and_tracks },
     { "albums_header_long_meta_clipped",
-      test_albums_header_long_meta_clipped }
+      test_albums_header_long_meta_clipped },
+    { "albums_sliding_window_matches_full",
+      test_albums_sliding_window_matches_full },
+    { "albums_sliding_window_out_of_window",
+      test_albums_sliding_window_out_of_window },
+    { "album_info_sliding_window_matches_full",
+      test_album_info_sliding_window_matches_full }
 };
 
 int main(void)

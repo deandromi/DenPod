@@ -292,6 +292,56 @@ static int test_ladder_overlay(void)
     return 0;
 }
 
+/* A jump of 200,000 rows used to step first_row one row at a time. The
+ * clamped answer is the same, reached arithmetically: scrolling down puts
+ * selected in the window's last row, scrolling up in its first. */
+static int test_sync_first_row_large_jumps(void)
+{
+    uint32_t first_row;
+
+    first_row = 0u;
+    den_ui_list_sync_first_row(200000u, 199999u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 66665u);
+
+    first_row = 0u;
+    den_ui_list_sync_first_row(200000u, 100000u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 33332u);
+
+    /* No move when selected is already inside the window. */
+    first_row = 66665u;
+    den_ui_list_sync_first_row(200000u, 199999u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 66665u);
+
+    /* Back to the top in one step. */
+    first_row = 66665u;
+    den_ui_list_sync_first_row(200000u, 0u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 0u);
+
+    /* Up within a row the window does not start on. */
+    first_row = 5u;
+    den_ui_list_sync_first_row(200000u, 10u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 3u);
+    first_row = 5u;
+    den_ui_list_sync_first_row(200000u, 11u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 3u);
+
+    /* Other grids: one and two columns by hand, four by the same rule. */
+    first_row = 0u;
+    den_ui_list_sync_first_row(200000u, 199999u, &first_row, 1u, 8u);
+    CHECK_EQ(first_row, 199992u);
+    first_row = 0u;
+    den_ui_list_sync_first_row(200000u, 199999u, &first_row, 2u, 4u);
+    CHECK_EQ(first_row, 99996u);
+    first_row = 0u;
+    den_ui_list_sync_first_row(200000u, 199999u, &first_row, 4u, 2u);
+    CHECK_EQ(first_row, 49998u);
+
+    first_row = 9u;
+    den_ui_list_sync_first_row(0u, 0u, &first_row, 3u, 2u);
+    CHECK_EQ(first_row, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"init", test_init},
     {"select is clamped", test_select_is_clamped},
@@ -306,7 +356,8 @@ static const struct den_test_case cases[] = {
      test_a_long_title_stops_before_its_time},
     {"an empty list is not an error", test_an_empty_list_is_not_an_error},
     {"the window scrolls", test_the_window_scrolls},
-    {"ladder overlay", test_ladder_overlay}
+    {"ladder overlay", test_ladder_overlay},
+    {"sync first row large jumps", test_sync_first_row_large_jumps}
 };
 
 int main(void)

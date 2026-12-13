@@ -11,6 +11,28 @@
 #define PLAYLISTS_QUAD_SIZE 33u
 #define PLAYLISTS_MOSAIC_GAP 2u
 
+/* Windowed lookup: items[k] holds logical index (items_base + k). A logical
+ * index outside [items_base, items_base + items_window) has no entry here;
+ * items_window == 0 with items_base == 0 is the legacy full array, so
+ * items_at(idx) == &items[idx] in that case. */
+static const den_ui_playlist_item *playlists_item_at(
+    const den_ui_playlists *playlists, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((playlists == NULL) || (playlists->items == NULL) ||
+        (idx < playlists->items_base))
+    {
+        return NULL;
+    }
+    local = idx - playlists->items_base;
+    if ((playlists->items_window != 0u) && (local >= playlists->items_window))
+    {
+        return NULL;
+    }
+    return &playlists->items[local];
+}
+
 static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
 {
     return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
@@ -132,6 +154,8 @@ void den_ui_playlists_init(den_ui_playlists *playlists,
     playlists->count_text = NULL;
     playlists->room_state = DEN_UI_ROOM_QUIET;
     playlists->ladder_letter = 0u;
+    playlists->items_base = 0u;
+    playlists->items_window = 0u;
 }
 
 void den_ui_playlists_move(den_ui_playlists *playlists, int32_t delta)
@@ -241,7 +265,12 @@ den_err den_ui_playlists_draw(den_ui_frame *frame,
                 break;
             }
             x = (uint16_t)(PLAYLISTS_GRID_X0 + col * PLAYLISTS_COL_STEP);
-            item = &playlists->items[idx];
+            item = playlists_item_at(playlists, idx);
+            if (item == NULL)
+            {
+                idx++;
+                continue;
+            }
             den_ui_playlists_draw_mosaic_68(frame, x, y, item->cover_68,
                                             item->mosaic_kinds);
             if (idx == playlists->selected)

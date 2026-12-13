@@ -281,6 +281,82 @@ static int test_fill_marks_only_the_rows_it_wrote(void)
     return 0;
 }
 
+static int test_blit_writes_span_and_marks_once(void)
+{
+    static const den_rgb565 src[12] = { 0x1100u, 0x1101u, 0x1102u, 0x1103u,
+                                        0x1104u, 0x1105u, 0x1106u, 0x1107u,
+                                        0x1108u, 0x1109u, 0x110Au, 0x110Bu };
+
+    reset();
+    den_ui_frame_blit_clipped_rgb565(&frame, 10, 20, 4u, 3u, src, 4u);
+
+    CHECK_EQ(pixel(10, 20), src[0]);
+    CHECK_EQ(pixel(13, 22), src[11]);
+    CHECK_EQ(pixel(9, 20), 0xFFFFu);
+    CHECK_EQ(pixel(10, 23), 0xFFFFu);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 3u);
+    return 0;
+}
+
+static int test_blit_clips_to_viewport_and_panel(void)
+{
+    static const den_rgb565 src[16] = { 0x2000u, 0x2001u, 0x2002u, 0x2003u,
+                                        0x2004u, 0x2005u, 0x2006u, 0x2007u,
+                                        0x2008u, 0x2009u, 0x200Au, 0x200Bu,
+                                        0x200Cu, 0x200Du, 0x200Eu, 0x200Fu };
+
+    /* The frame viewport cuts the left and top of the image. */
+    reset();
+    den_ui_frame_set_clip(&frame, 12, 12, 4, 4);
+    den_ui_frame_blit_clipped_rgb565(&frame, 10, 10, 4u, 4u, src, 4u);
+    CHECK_EQ(pixel(12, 12), src[10]);
+    CHECK_EQ(pixel(13, 13), src[15]);
+    CHECK_EQ(pixel(11, 12), 0xFFFFu);
+    CHECK_EQ(pixel(12, 11), 0xFFFFu);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 2u);
+
+    /* Off the panel's left and bottom edges: rows 0-1, columns 2-3 only. */
+    reset();
+    den_ui_frame_blit_clipped_rgb565(&frame, -2, 238, 4u, 4u, src, 4u);
+    CHECK_EQ(pixel(0, 238), src[2]);
+    CHECK_EQ(pixel(1, 239), src[7]);
+    CHECK_EQ(pixel(2, 238), 0xFFFFu);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 2u);
+
+    /* The explicit-clip form takes its clip from the caller, not a frame. */
+    reset();
+    den_ui_frame_blit_rgb565(&fb, 10, 10, 4u, 4u, src, 4u, 11, 12, 2u, 2u);
+    CHECK_EQ(pixel(11, 12), src[9]);
+    CHECK_EQ(pixel(12, 13), src[14]);
+    CHECK_EQ(pixel(10, 12), 0xFFFFu);
+    CHECK_EQ(pixel(11, 11), 0xFFFFu);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 2u);
+
+    /* Wholly outside the panel draws nothing and marks nothing. */
+    reset();
+    den_ui_frame_blit_clipped_rgb565(&frame, 400, 0, 4u, 4u, src, 4u);
+    CHECK_EQ(pixel(0, 0), 0xFFFFu);
+    CHECK_EQ(den_fb_dirty_rows(&fb), 0u);
+    return 0;
+}
+
+static int test_blit_honours_stride(void)
+{
+    static const den_rgb565 src[12] = { 0x3000u, 0x3001u, 0x3002u, 0x30FFu,
+                                        0x30FFu, 0x30FFu, 0x3010u, 0x3011u,
+                                        0x3012u, 0x30FFu, 0x30FFu, 0x30FFu };
+
+    reset();
+    den_ui_frame_blit_clipped_rgb565(&frame, 20, 30, 3u, 2u, src, 6u);
+
+    CHECK_EQ(pixel(20, 30), src[0]);
+    CHECK_EQ(pixel(22, 30), src[2]);
+    CHECK_EQ(pixel(20, 31), src[6]);
+    CHECK_EQ(pixel(22, 31), src[8]);
+    CHECK_EQ(pixel(23, 30), 0xFFFFu);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"tokens", test_tokens},
     {"palette matches section 5.6", test_palette_matches_section_5_6},
@@ -299,7 +375,10 @@ static const struct den_test_case cases[] = {
     {"rows fit counts without dividing", test_rows_fit_counts_without_dividing},
     {"row visible is the scroll cue", test_row_visible_is_the_scroll_cue},
     {"fill marks only the rows it wrote",
-     test_fill_marks_only_the_rows_it_wrote}
+     test_fill_marks_only_the_rows_it_wrote},
+    {"blit writes span and marks once", test_blit_writes_span_and_marks_once},
+    {"blit clips to viewport and panel", test_blit_clips_to_viewport_and_panel},
+    {"blit honours stride", test_blit_honours_stride}
 };
 
 int main(void)

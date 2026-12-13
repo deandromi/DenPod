@@ -11,6 +11,28 @@
 #define PD_NUM_X 12u
 #define PD_TITLE_X 34u
 
+/* Windowed lookup: tracks[k] holds logical index (tracks_base + k). A
+ * logical index outside [tracks_base, tracks_base + tracks_window) has no
+ * entry here; tracks_window == 0 with tracks_base == 0 is the legacy full
+ * array, so tracks_at(idx) == &tracks[idx] in that case. */
+static const den_ui_playlist_track *playlist_detail_track_at(
+    const den_ui_playlist_detail *detail, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((detail == NULL) || (detail->tracks == NULL) ||
+        (idx < detail->tracks_base))
+    {
+        return NULL;
+    }
+    local = idx - detail->tracks_base;
+    if ((detail->tracks_window != 0u) && (local >= detail->tracks_window))
+    {
+        return NULL;
+    }
+    return &detail->tracks[local];
+}
+
 static void sync_first(den_ui_playlist_detail *detail)
 {
     if (detail->track_count == 0u)
@@ -60,6 +82,8 @@ void den_ui_playlist_detail_init(den_ui_playlist_detail *detail,
     detail->first = 0u;
     detail->count_text = NULL;
     detail->room_state = DEN_UI_ROOM_QUIET;
+    detail->tracks_base = 0u;
+    detail->tracks_window = 0u;
 }
 
 void den_ui_playlist_detail_move(den_ui_playlist_detail *detail, int32_t delta)
@@ -185,7 +209,11 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
         {
             break;
         }
-        tr = &detail->tracks[idx];
+        tr = playlist_detail_track_at(detail, idx);
+        if (tr == NULL)
+        {
+            continue;
+        }
         title_role = (idx == detail->selected) ? DEN_UI_ACCENT : DEN_UI_INK;
 
         if (idx == detail->selected)

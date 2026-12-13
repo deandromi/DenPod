@@ -116,7 +116,8 @@ UI_DISPLAY_FAKES := tests/host/fake/den_fake_panel.c \
                     tests/host/fake/den_fake_i2c.c \
                     tests/host/fake/den_fake_clock.c \
                     tests/host/fake/den_fake_time.c \
-                    tests/host/fake/den_hw_host.c
+                    tests/host/fake/den_hw_host.c \
+                    tests/host/fake/den_fake_hw.c
 
 UI_HOST_SRC := $(UI_DISPLAY_SRC) $(UI_DISPLAY_FAKES)
 

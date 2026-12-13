@@ -9,6 +9,28 @@
 #define PC_TEXT_MAX_W 92u
 #define PC_RING_PAD 2u
 
+/* Windowed lookup: items[k] holds logical index (items_base + k). A logical
+ * index outside [items_base, items_base + items_window) has no entry here;
+ * items_window == 0 with items_base == 0 is the legacy full array, so
+ * items_at(idx) == &items[idx] in that case. */
+static const den_ui_podcast_item *podcasts_item_at(
+    const den_ui_podcasts *podcasts, uint32_t idx)
+{
+    uint32_t local;
+
+    if ((podcasts == NULL) || (podcasts->items == NULL) ||
+        (idx < podcasts->items_base))
+    {
+        return NULL;
+    }
+    local = idx - podcasts->items_base;
+    if ((podcasts->items_window != 0u) && (local >= podcasts->items_window))
+    {
+        return NULL;
+    }
+    return &podcasts->items[local];
+}
+
 static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
     den_ui_rect r;
@@ -55,6 +77,8 @@ void den_ui_podcasts_init(den_ui_podcasts *podcasts,
     podcasts->count_text = NULL;
     podcasts->room_state = DEN_UI_ROOM_QUIET;
     podcasts->ladder_letter = 0u;
+    podcasts->items_base = 0u;
+    podcasts->items_window = 0u;
 }
 
 void den_ui_podcasts_move(den_ui_podcasts *podcasts, int32_t delta)
@@ -164,7 +188,12 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
                 break;
             }
             x = (uint16_t)(PC_GRID_X0 + col * PC_COL_STEP);
-            item = &podcasts->items[idx];
+            item = podcasts_item_at(podcasts, idx);
+            if (item == NULL)
+            {
+                idx++;
+                continue;
+            }
             den_ui_albums_draw_cover_68(frame, x, y, item->cover_68,
                                         item->cover_kind);
             if (item->has_unplayed != 0u)

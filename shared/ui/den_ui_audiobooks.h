@@ -40,6 +40,8 @@ typedef struct den_ui_audiobooks
     const char *count_text;
     den_ui_room_state room_state;
     uint8_t ladder_letter;
+    uint32_t items_base;        /* logical index of items[0]; 0 = legacy full array */
+    uint32_t items_window;      /* items[] length; 0 = unbounded from items_base */
 } den_ui_audiobooks;
 
 void den_ui_audiobooks_init(den_ui_audiobooks *books,

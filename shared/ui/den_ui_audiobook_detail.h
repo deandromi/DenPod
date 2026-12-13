@@ -51,6 +51,8 @@ typedef struct den_ui_audiobook_detail
     uint32_t first;
     const char *count_text;
     den_ui_room_state room_state;
+    uint32_t chapters_base;       /* logical index of chapters[0]; 0 = legacy full array */
+    uint32_t chapters_window;     /* chapters[] length; 0 = unbounded from chapters_base */
 } den_ui_audiobook_detail;
 
 void den_ui_audiobook_detail_init(den_ui_audiobook_detail *detail,
