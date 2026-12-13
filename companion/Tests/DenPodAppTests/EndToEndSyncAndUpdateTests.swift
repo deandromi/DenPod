@@ -286,19 +286,28 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
         let store = makeStore()
         await store.refreshFromDevice()
 
-        let flac = try writeLibraryFile("Song.flac", bytes: Data("flac-bytes".utf8))
-        let mp3 = try writeLibraryFile("Song.mp3", bytes: Data("mp3-bytes".utf8))
-        let wma = try writeLibraryFile("Song.wma", bytes: Data("wma-bytes".utf8))
+        // Distinct stems: under the blanket switch every destination is
+        // `.m4a`, so three files sharing one stem would collide on a
+        // single `.m4a` path and all but the first would be refused by
+        // name (covered in PlannerTests).
+        let flac = try writeLibraryFile("FlacSong.flac", bytes: Data("flac-bytes".utf8))
+        let mp3 = try writeLibraryFile("Mp3Song.mp3", bytes: Data("mp3-bytes".utf8))
+        let wma = try writeLibraryFile("WmaSong.wma", bytes: Data("wma-bytes".utf8))
         await store.addFiles(urls: [flac, mp3, wma], kind: .music)
 
         XCTAssertEqual(store.currentPlan?.items.map(\.action),
                        [.copy, .copy, .convert])
 
         // The switch is a planner input: toggling it recomputes the plan, and
-        // every playable file becomes a conversion.
+        // every playable file becomes a blanket-AAC conversion — named on
+        // the line, so the transcoder's target is AAC-LC 320 whatever the
+        // source was. The WMA, already a plain conversion, stays `.convert`.
         store.convertAllToAAC320 = true
         XCTAssertEqual(store.currentPlan?.items.map(\.action),
-                       [.convert, .convert, .convert])
+                       [.convertToAAC320, .convertToAAC320, .convert])
+        XCTAssertTrue(store.currentPlan?.items.allSatisfy {
+            ($0.path as NSString).pathExtension == "m4a"
+        } ?? false, "every blanket destination is an .m4a")
         XCTAssertEqual(store.pendingCount, 3)
 
         store.convertAllToAAC320 = false

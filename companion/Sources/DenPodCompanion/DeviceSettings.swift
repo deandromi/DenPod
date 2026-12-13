@@ -82,6 +82,24 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// When the battery icon is shown on the DenPod's status bar (byte 33 of
+    /// `settings.bin`, JSON key `batteryIconVisibility`). Byte 0 in an old
+    /// binary is the legacy value and decodes to `.whenCharging`.
+    public enum BatteryIconVisibility: UInt8, CaseIterable, Codable, Hashable,
+                                       Identifiable, Sendable {
+        case whenCharging = 0
+        case always = 1
+
+        public var id: UInt8 { rawValue }
+
+        public var displayName: String {
+            switch self {
+            case .whenCharging: return "When charging"
+            case .always: return "Always"
+            }
+        }
+    }
+
     /// The backlight's four brightness steps.
     ///
     /// The raw value is the byte `settings.bin` stores at offset 23 (`1…4`);
@@ -214,6 +232,10 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     /// `clampedSleepTimerMinutes`); the binary decoder instead refuses a
     /// byte outside the set, mirroring the brightness byte at offset 23.
     public var sleepTimerMinutes: Int
+    /// Battery icon visibility in `settings.bin` byte 33 (after the sleep
+    /// timer at byte 32; bytes 24..31 are `updatedUnixSeconds` and are not
+    /// touched by this setting).
+    public var batteryIconVisibility: BatteryIconVisibility
 
     public init(
         accentIndex: UInt8 = 0,
@@ -230,7 +252,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         eqCustomActive: Bool = false,
         eqCustomDB: [Int8] = [0, 0, 0, 0, 0],
         updatedUnixSeconds: UInt64 = 0,
-        sleepTimerMinutes: Int = 0
+        sleepTimerMinutes: Int = 0,
+        batteryIconVisibility: BatteryIconVisibility = .whenCharging
     ) {
         self.accentIndex = min(accentIndex, 4)
         self.backlight = backlight
@@ -247,6 +270,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         self.eqCustomDB = Self.clampedEQBands(eqCustomDB)
         self.updatedUnixSeconds = updatedUnixSeconds
         self.sleepTimerMinutes = Self.clampedSleepTimerMinutes(sleepTimerMinutes)
+        self.batteryIconVisibility = batteryIconVisibility
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -265,6 +289,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         case eqCustomDB
         case updatedUnixSeconds
         case sleepTimerMinutes
+        case batteryIconVisibility
     }
 
     /// `settings.json` is read from volumes written by older companions, so a
@@ -292,7 +317,10 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             eqCustomDB: try container.decode([Int8].self, forKey: .eqCustomDB),
             updatedUnixSeconds: try container.decode(UInt64.self, forKey: .updatedUnixSeconds),
             sleepTimerMinutes: try container.decodeIfPresent(Int.self,
-                                                             forKey: .sleepTimerMinutes) ?? 0
+                                                             forKey: .sleepTimerMinutes) ?? 0,
+            batteryIconVisibility: try container.decodeIfPresent(
+                BatteryIconVisibility.self, forKey: .batteryIconVisibility)
+                ?? .whenCharging
         )
     }
 
@@ -352,6 +380,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         // the clamped minutes there keeps version 1 readable by old firmware,
         // which simply never reads it.
         block[32] = UInt8(Self.clampedSleepTimerMinutes(sleepTimerMinutes))
+        block[33] = batteryIconVisibility.rawValue
 
         let crc = RecordCRC32C.checksum(block[0..<60], seed: 0)
         RecordBytes.put(crc, into: &block, at: 60)
@@ -409,6 +438,12 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         guard Self.sleepTimerMinutesOptions.contains(Int(block[32])) else {
             throw CodecError.invalidField("sleepTimer")
         }
+        // Byte 33 was reserved zero before this setting existed, so the legacy
+        // 0 naturally decodes to `.whenCharging`; any other unknown byte is
+        // refused rather than guessed at.
+        guard let batteryIconVisibility = BatteryIconVisibility(rawValue: block[33]) else {
+            throw CodecError.invalidField("batteryIconVisibility")
+        }
 
         let flags = RecordBytes.u16(block, at: 6)
         var bands = [Int8](repeating: 0, count: eqBandCount)
@@ -432,10 +467,15 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             eqCustomActive: (flags & flagEQCustomActive) != 0,
             eqCustomDB: bands,
             updatedUnixSeconds: RecordBytes.u64(block, at: 24),
-            sleepTimerMinutes: Int(block[32])
+            sleepTimerMinutes: Int(block[32]),
+            batteryIconVisibility: batteryIconVisibility
         )
     }
 }
+
+/// The battery icon visibility setting, also reachable without the
+/// `DeviceSettings` prefix.
+public typealias BatteryIconVisibility = DeviceSettings.BatteryIconVisibility
 
 /// Reads and writes `.denpod/settings.json` and `.denpod/settings.bin` on a device volume.
 public enum DeviceSettingsStore {
@@ -464,8 +504,38 @@ public enum DeviceSettingsStore {
         let jsonData = try encoder.encode(settings)
         let binData = settings.encodeBinary()
 
-        try jsonData.write(to: jsonURL(for: mountURL), options: .atomic)
-        try binData.write(to: binaryURL(for: mountURL), options: .atomic)
+        try writeAtomically(jsonData, to: jsonURL(for: mountURL))
+        try writeAtomically(binData, to: binaryURL(for: mountURL))
+    }
+
+    /// Write `data` to a hidden temporary sibling, `fsync` it
+    /// (`synchronize()`), then atomically replace the destination. A cable
+    /// pull mid-write leaves either the old file or the new one at the
+    /// destination, never a partial `settings.bin` the firmware would refuse
+    /// or, worse, half-read.
+    private static func writeAtomically(_ data: Data, to url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        let temporary = directory.appendingPathComponent(
+            ".\(url.lastPathComponent)-tmp-\(UUID().uuidString)")
+        var replaced = false
+        defer {
+            if !replaced { try? FileManager.default.removeItem(at: temporary) }
+        }
+        try data.write(to: temporary, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: temporary)
+        do {
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: url)
+        }
+        replaced = true
     }
 
     public static func read(from mountURL: URL) throws -> DeviceSettings? {

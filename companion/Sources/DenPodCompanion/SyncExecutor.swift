@@ -152,7 +152,7 @@ public struct ComposedUploads: SyncUploadSource, Sendable {
         switch item.action {
         case .copy:
             return copies.preparation(for: item)
-        case .reduce, .convert:
+        case .reduce, .convert, .convertToAAC320:
             return rewrites.preparation(for: item)
         case .rename, .remove:
             // Nothing is written for these lines, so no source is asked.
@@ -449,7 +449,7 @@ public struct SyncExecutor: Sendable {
     /// §7.7's one-retry policy stays in the queue and is not re-implemented here.
     public func execute(_ item: PlanItem) -> SyncItemResult {
         switch item.action {
-        case .copy, .reduce, .convert:
+        case .copy, .reduce, .convert, .convertToAAC320:
             return write(item)
         case let .rename(from):
             return move(item, from: from)
@@ -497,26 +497,80 @@ public struct SyncExecutor: Sendable {
             expected = upload.hash
         }
 
-        var started = false
+        // Source and destination are the same file (a staged file that lives
+        // on the volume itself, or a symlink to it): copying it onto itself
+        // would truncate it before the first chunk was read. Verify it
+        // instead and report the no-op copy the plan asked for.
+        if isSameCanonicalFile(upload.file, destination) {
+            do {
+                let actual = try ContentHash.of(fileAt: upload.file)
+                guard actual == expected else {
+                    return .failed(.hashMismatch(expected: expected, actual: actual))
+                }
+                return .copied(bytes: size(of: destination))
+            } catch {
+                return .failed(.io(reason: error.localizedDescription))
+            }
+        }
+
+        // Atomic publish: the bytes land in a hidden temporary sibling in the
+        // destination folder, are `fsync`ed (`synchronize()` inside
+        // `copyBytes`) and hash-verified there, and only then replace the
+        // destination in one rename. A pulled cable mid-copy therefore never
+        // leaves a partial file at `Music/<track>` — the destination keeps
+        // whatever it held (or nothing), and the next plan names the copy
+        // again (§7.7, "interruption resumes").
+        var temporaryURL: URL?
         do {
             try makeParent(of: destination)
-            started = true
-            try copyBytes(from: upload.file, to: destination)
+            let temporary = destination.deletingLastPathComponent()
+                .appendingPathComponent(".denpod-tmp-\(UUID().uuidString)")
+            temporaryURL = temporary
+            try copyBytes(from: upload.file, to: temporary)
 
-            let actual = try ContentHash.of(fileAt: destination)
+            let actual = try ContentHash.of(fileAt: temporary)
             guard actual == expected else {
-                try? FileManager.default.removeItem(at: destination)
+                try? FileManager.default.removeItem(at: temporary)
+                temporaryURL = nil
                 return .failed(.hashMismatch(expected: expected, actual: actual))
             }
+
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination,
+                                                          withItemAt: temporary)
+            } else {
+                try FileManager.default.moveItem(at: temporary, to: destination)
+            }
+            temporaryURL = nil
             return .copied(bytes: size(of: destination))
         } catch {
-            // A copy that did not finish leaves nothing behind. The path was
-            // named for replacement, so absence is the honest end state: the next
-            // plan sees no file and names the copy again (§7.7, "interruption
-            // resumes"), whereas a half file would look like music to the index.
-            if started { try? FileManager.default.removeItem(at: destination) }
+            if let temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
             return .failed(.io(reason: error.localizedDescription))
         }
+    }
+
+    /// Are these two URLs the same file once symlinks are resolved? Path
+    /// equality after `resolvingSymlinksInPath()` covers the direct case; the
+    /// inode check covers a destination reached through a different spelling
+    /// of the same directory.
+    private func isSameCanonicalFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        let lhsCanonical = lhs.standardizedFileURL.resolvingSymlinksInPath()
+        let rhsCanonical = rhs.standardizedFileURL.resolvingSymlinksInPath()
+        if lhsCanonical.path == rhsCanonical.path { return true }
+        let lhsAttributes = try? FileManager.default.attributesOfItem(atPath: lhsCanonical.path)
+        let rhsAttributes = try? FileManager.default.attributesOfItem(atPath: rhsCanonical.path)
+        guard let lhsNumber = lhsAttributes?[.systemFileNumber] as? NSNumber,
+              let rhsNumber = rhsAttributes?[.systemFileNumber] as? NSNumber,
+              let lhsVolume = lhsAttributes?[.systemNumber] as? NSNumber,
+              let rhsVolume = rhsAttributes?[.systemNumber] as? NSNumber else {
+            return false
+        }
+        // An inode number is only unique within its volume, so both halves
+        // of the identity must agree before two files are one file.
+        return lhsVolume.uint64Value == rhsVolume.uint64Value
+            && lhsNumber.uint64Value == rhsNumber.uint64Value
     }
 
     // MARK: - moving
@@ -675,6 +729,10 @@ public struct SyncExecutor: Sendable {
             while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
                 try output.write(contentsOf: chunk)
             }
+            // `fsync` before close: the caller renames this file into place
+            // and holds the destination to its hash, so the bytes must be on
+            // the disk, not only in a buffer, before the rename is allowed.
+            try output.synchronize()
         } catch {
             try? output.close()
             throw error
@@ -685,7 +743,14 @@ public struct SyncExecutor: Sendable {
     }
 
     private func isFile(_ url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+        // Resolved first: an upload may be a symlink to a regular file (a
+        // staged library file commonly is), and the link itself is never a
+        // regular file. A dangling link resolves to nothing and fails here
+        // as it should. Paths on the volume reach this only after
+        // `resolve(_:)` has refused every symlink component, so resolving
+        // changes nothing for them.
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey])
         else { return false }
         return values.isRegularFile == true
     }

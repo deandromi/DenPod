@@ -204,14 +204,23 @@ public enum TranscodePolicy {
                                   to: source.bitDepth),
                 bitrate: format == .aacLC ? aacBitrate : nil)
 
-        case .convert:
+        case .convert, .convertToAAC320:
             // §7.7: lossless stays lossless; §11.16 names 48 kHz and 16-bit as
             // what the device accepts above the native families. A lossy source
             // becomes AAC-LC because re-encoding it losslessly would preserve the
             // artefacts of the first lossy encode and buy nothing. The source's
             // own losslessness is the whole input: the plan says "a different
             // container" and does not name which.
-            let format = conversionContainer(for: source.format)
+            //
+            // The blanket line is the exception, and it is named on the line:
+            // whatever the source (FLAC, WAV, AIFF, MP3, ALAC), the target is
+            // AAC-LC at 320 kbps in `.m4a` — never the lossless ALAC the plain
+            // `.convert` rule above would pick for a lossless source.
+            var isBlanketAAC320 = false
+            if case .convertToAAC320 = item.action { isBlanketAAC320 = true }
+            let format = isBlanketAAC320
+                ? AudioFormat.aacLC
+                : conversionContainer(for: source.format)
             return TranscodeTarget(
                 format: format,
                 sampleRate: clamped(rate: source.sampleRate,
@@ -293,7 +302,7 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
         switch item.action {
         case .copy, .rename, .remove:
             return .absent
-        case .reduce, .convert:
+        case .reduce, .convert, .convertToAAC320:
             guard let source = library[item.sourceHash] else {
                 return .refused("no Mac file was supplied for \(item.path)")
             }

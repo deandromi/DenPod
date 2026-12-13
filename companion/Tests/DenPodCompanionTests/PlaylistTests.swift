@@ -23,6 +23,25 @@ final class PlaylistTests: XCTestCase {
         ])
     }
 
+    /// Playlist track paths are spelled NFD, segment by segment — the
+    /// spelling HFS+ holds on the volume and the index paths are built
+    /// with — so a composed name from a tagger matches its file
+    /// byte-for-byte. Compared as UTF-8 bytes, because Swift's `==`
+    /// treats the two spellings as one string.
+    func testPlaylistTrackPathsAreDecomposedNFD() throws {
+        let composed = "Music/Björk/Homogenic/Jóga.flac"
+        let normalized = try PlaylistCodec.normalizeTrackPath(composed)
+        XCTAssertEqual(
+            Array(normalized.utf8),
+            Array(composed.decomposedStringWithCanonicalMapping.utf8))
+
+        let parsed = try PlaylistCodec.parseM3U(
+            "#EXTM3U\nMusic/Björk/Homogenic/Jóga.flac\n", name: "Mix")
+        XCTAssertEqual(
+            parsed.trackPaths.map { Array($0.utf8) },
+            [Array(composed.decomposedStringWithCanonicalMapping.utf8)])
+    }
+
     func testRejectsPathTraversalAndBadNames() {
         XCTAssertThrowsError(try PlaylistCodec.normalizeTrackPath("../etc/passwd"))
         XCTAssertThrowsError(try PlaylistCodec.normalizeTrackPath("Music/../../secret.flac"))

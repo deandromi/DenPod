@@ -69,7 +69,11 @@ public enum PlaylistCodec {
                 throw PlaylistError.unsafeTrackPath(raw)
             }
         }
-        return parts.map(String.init).joined(separator: "/")
+        // HFS+ stores names decomposed (NFD), and the index paths are built
+        // the same way, so a playlist path only matches the file on the
+        // volume byte-for-byte when each segment is decomposed here too.
+        return parts.map { String($0).decomposedStringWithCanonicalMapping }
+            .joined(separator: "/")
     }
 
     public static func parseM3U(_ text: String, name: String,

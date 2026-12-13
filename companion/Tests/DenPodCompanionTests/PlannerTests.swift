@@ -421,6 +421,67 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(t.transformation, .none)
     }
 
+    // MARK: - the blanket AAC 320 switch
+
+    /// §7.7's blanket switch, named on the line: every playable source —
+    /// FLAC, WAV, AIFF, MP3 and ALAC (and AAC-LC itself) — becomes a
+    /// `.convertToAAC320` item whose destination is the `.m4a` path, never
+    /// a copy, a reduction, or the plain lossless `.convert`.
+    func testBlanketAAC320PlansAAC320ConversionsForPlayableFormats() {
+        let cases: [(format: AudioFormat, ext: String)] = [
+            (.flac, "flac"), (.wav, "wav"), (.aiff, "aiff"),
+            (.mp3, "mp3"), (.alac, "m4a"), (.aacLC, "m4a"),
+        ]
+        for (index, testCase) in cases.enumerated() {
+            let source = track(index + 1, path: "Music/Song.\(testCase.ext)",
+                               format: testCase.format)
+            let plan = SyncPlanner.plan(library: [source],
+                                        device: snapshot([]),
+                                        convertAllToAAC320: true)
+            XCTAssertEqual(plan.items.map(\.action), [.convertToAAC320],
+                           testCase.format.name)
+            XCTAssertEqual(plan.items.first?.path, "Music/Song.m4a",
+                           testCase.format.name)
+            XCTAssertEqual(plan.items.first?.isBlanketAAC320, true,
+                           testCase.format.name)
+            XCTAssertTrue(plan.refusals.isEmpty, testCase.format.name)
+        }
+    }
+
+    /// Without the switch the same files plan exactly as before: a playable
+    /// file is a copy, a 24-bit one a reduction, a refused container a
+    /// plain `.convert` that keeps the plan's path.
+    func testWithoutBlanketAAC320PlayableFilesAreNotRewrittenToM4A() {
+        let playable = track(1, path: "Music/a.flac", format: .flac)
+        let deep = track(2, path: "Music/b.flac", format: .flac, depth: 24)
+        let refused = track(3, path: "Music/c.opus", format: .opus)
+        let plan = SyncPlanner.plan(library: [playable, deep, refused],
+                                    device: snapshot([]))
+        XCTAssertEqual(plan.items.map(\.action),
+                       [.copy, .reduce(rate: nil, depth: 16), .convert])
+        XCTAssertEqual(plan.items.map(\.path),
+                       ["Music/a.flac", "Music/b.flac", "Music/c.opus"])
+    }
+
+    /// Two blanket files sharing one stem rewrite to one `.m4a` destination:
+    /// the first is admitted and the second is refused by name, so the
+    /// collision is a named refusal the footer can show — never a silent
+    /// overwrite of the first file's bytes.
+    func testBlanketAAC320SameStemCollisionIsRefusedByName() {
+        let flac = track(1, path: "Music/Song.flac", format: .flac)
+        let mp3 = track(2, path: "Music/Song.mp3", format: .mp3)
+        let plan = SyncPlanner.plan(library: [flac, mp3],
+                                    device: snapshot([]),
+                                    convertAllToAAC320: true)
+        XCTAssertEqual(plan.items.map(\.action), [.convertToAAC320])
+        XCTAssertEqual(plan.refusals,
+                       [.transferOntoHeldPath(heldPath: "Music/Song.m4a",
+                                              path: "Music/Song.m4a")])
+        XCTAssertEqual(plan.refusals.first?.summary,
+                       "Music/Song.m4a would overwrite Music/Song.m4a")
+        XCTAssertEqual(plan.pendingCount, 1)
+    }
+
     /// §11.3's six formats, and the six it refuses.
     func testFormatDecidesWhetherThereIsADecoder() {
         for format in [AudioFormat.flac, .alac, .wav, .aiff, .mp3, .aacLC] {
@@ -599,7 +660,7 @@ final class PlannerTests: XCTestCase {
                 room += gave
             case .rename:
                 break
-            case .copy, .reduce, .convert:
+            case .copy, .reduce, .convert, .convertToAAC320:
                 guard let bytes = item.bytes else {
                     return XCTFail("\(item.path) has no size in a known-size plan")
                 }

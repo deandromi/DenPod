@@ -81,6 +81,20 @@ public struct ContentHash: Hashable, Sendable, CustomStringConvertible {
     }
 
     public var description: String { hex }
+
+    /// The low eight bytes of the digest, little-endian — the value §9.9's
+    /// index record stores as `content_hash`, and the comparison a hash has
+    /// against a record read back from that index. Digest byte 0 is the
+    /// least significant byte, exactly as `DenPodIndexTrack.contentHashLow`
+    /// computes it from the same digest.
+    public var contentHashLow: UInt64 {
+        let bytes = DenPodIndexWriter.hexBytes(hex)
+        var value: UInt64 = 0
+        for index in 0..<min(8, bytes.count) {
+            value |= UInt64(bytes[index]) << (8 * UInt64(index))
+        }
+        return value
+    }
 }
 
 extension ContentHash: Comparable {

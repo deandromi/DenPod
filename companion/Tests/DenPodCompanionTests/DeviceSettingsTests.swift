@@ -165,6 +165,66 @@ final class DeviceSettingsTests: XCTestCase {
         }
     }
 
+    func testBatteryIconVisibilityRoundTripsByte33AndJSON() throws {
+        XCTAssertEqual(DeviceSettings.BatteryIconVisibility.allCases,
+                       [.whenCharging, .always])
+        XCTAssertEqual(DeviceSettings.BatteryIconVisibility.allCases.map(\.rawValue),
+                       [0, 1])
+        XCTAssertEqual(DeviceSettings.BatteryIconVisibility.always.displayName, "Always")
+        XCTAssertEqual(DeviceSettings.BatteryIconVisibility.whenCharging.displayName,
+                       "When charging")
+        XCTAssertEqual(DeviceSettings().batteryIconVisibility, .whenCharging)
+
+        for visibility in DeviceSettings.BatteryIconVisibility.allCases {
+            let settings = DeviceSettings(batteryIconVisibility: visibility)
+            let bytes = settings.encodeBinary()
+            XCTAssertEqual(bytes.count, 64)
+            XCTAssertEqual(bytes[33], visibility.rawValue)
+            XCTAssertEqual(try DeviceSettings.decodeBinary(bytes), settings)
+
+            let json = try JSONEncoder().encode(settings)
+            XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: json),
+                           settings)
+            XCTAssertTrue(String(decoding: json, as: UTF8.self)
+                .contains("\"batteryIconVisibility\""))
+        }
+    }
+
+    func testLegacyZeroBatteryByteDecodesAsWhenChargingAndUnknownIsRefused() throws {
+        // Byte 33 was reserved zero before the setting existed: a legacy
+        // binary decodes to `.whenCharging`, and any other byte is refused
+        // rather than guessed at.
+        var legacy = [UInt8](DeviceSettings(batteryIconVisibility: .always)
+            .encodeBinary())
+        legacy[33] = 0
+        let crc = RecordCRC32C.checksum(legacy[0..<60], seed: 0)
+        RecordBytes.put(crc, into: &legacy, at: 60)
+        XCTAssertEqual(try DeviceSettings.decodeBinary(Data(legacy))
+            .batteryIconVisibility, .whenCharging)
+
+        for invalid: UInt8 in [2, 255] {
+            var bytes = [UInt8](DeviceSettings().encodeBinary())
+            bytes[33] = invalid
+            let invalidCRC = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
+            RecordBytes.put(invalidCRC, into: &bytes, at: 60)
+            XCTAssertThrowsError(try DeviceSettings.decodeBinary(Data(bytes))) { error in
+                XCTAssertEqual(error as? DeviceSettings.CodecError,
+                               .invalidField("batteryIconVisibility"))
+            }
+        }
+    }
+
+    func testJSONWithoutBatteryIconVisibilityDefaultsToWhenCharging() throws {
+        let encoded = try JSONEncoder().encode(
+            DeviceSettings(batteryIconVisibility: .always))
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "batteryIconVisibility")
+        let data = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: data)
+            .batteryIconVisibility, .whenCharging)
+    }
+
     func testJSONWithoutSleepTimerDefaultsToOff() throws {
         let encoded = try JSONEncoder().encode(DeviceSettings(sleepTimerMinutes: 60))
         var object = try XCTUnwrap(
@@ -259,7 +319,8 @@ final class DeviceSettingsTests: XCTestCase {
             eqCustomActive: true,
             eqCustomDB: [-12, -5, 3, 7, 12],
             updatedUnixSeconds: 1_735_689_600,
-            sleepTimerMinutes: 45
+            sleepTimerMinutes: 45,
+            batteryIconVisibility: .always
         )
 
         let binURL = workDir.appendingPathComponent("settings.bin")
@@ -291,7 +352,7 @@ final class DeviceSettingsTests: XCTestCase {
             if (fread(buf, 1, 64, f) != 64) { fclose(f); return 4; }
             fclose(f);
             if (den_prefs_decode_settings_bin(buf, 64, &out) != DEN_OK) return 5;
-            printf("%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%d,%d,%d,%d,%d|%llu|%u\\n",
+            printf("%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%d,%d,%d,%d,%d|%llu|%u|%u\\n",
                    (unsigned)out.accent,
                    (unsigned)out.backlight_index,
                    (unsigned)out.shuffle,
@@ -309,7 +370,8 @@ final class DeviceSettingsTests: XCTestCase {
                    (int)out.eq_custom_db[3],
                    (int)out.eq_custom_db[4],
                    (unsigned long long)out.updated_unix_s,
-                   (unsigned)out.sleep_timer_minutes);
+                   (unsigned)out.sleep_timer_minutes,
+                   (unsigned)out.battery_always_visible);
             return 0;
         }
         """
@@ -354,6 +416,6 @@ final class DeviceSettingsTests: XCTestCase {
         run.waitUntilExit()
 
         XCTAssertEqual(run.terminationStatus, 0, "driver failed: \(runOut)")
-        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600|45")
+        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600|45|1")
     }
 }

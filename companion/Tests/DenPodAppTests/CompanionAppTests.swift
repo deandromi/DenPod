@@ -260,6 +260,8 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertEqual(store.backlightTimeoutSeconds, 15)
         XCTAssertEqual(store.backlightBrightness, .medium)
         XCTAssertEqual(store.sleepTimerMinutes, 0)
+        XCTAssertEqual(store.batteryIconVisibility, .whenCharging)
+        XCTAssertEqual(store.volume255, 200)
         XCTAssertFalse(store.volumeLimitEnabled)
         XCTAssertEqual(store.equalizerPreset, "Off")
         XCTAssertFalse(store.convertAllToAAC320)
@@ -272,6 +274,379 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertTrue(store.convertAllToAAC320)
         store.convertAllToAAC320 = false
         XCTAssertFalse(store.convertAllToAAC320)
+    }
+
+    // MARK: - battery icon, preserved volume, monotonic timestamp
+
+    func testBatteryIconVisibilityRoundTripsThroughStoreAndMarksDirty() {
+        let store = CompanionStore()
+        XCTAssertEqual(store.batteryIconVisibility, .whenCharging)
+        XCTAssertFalse(store.settingsAndPlaylistsDirty)
+
+        store.batteryIconVisibility = .always
+        store.markSettingsChanged()
+        XCTAssertTrue(store.settingsAndPlaylistsDirty)
+        XCTAssertEqual(store.deviceSettings.batteryIconVisibility, .always)
+        XCTAssertEqual(store.deviceSettings.encodeBinary()[33],
+                       DeviceSettings.BatteryIconVisibility.always.rawValue)
+
+        store.applyDeviceSettings(DeviceSettings(batteryIconVisibility: .whenCharging))
+        XCTAssertEqual(store.batteryIconVisibility, .whenCharging)
+        XCTAssertFalse(store.settingsAndPlaylistsDirty)
+    }
+
+    func testVolume255IsPreservedInsteadOfResetToAConstant() {
+        let store = CompanionStore()
+        store.applyDeviceSettings(DeviceSettings(volume255: 73))
+        XCTAssertEqual(store.volume255, 73)
+        XCTAssertEqual(store.deviceSettings.volume255, 73)
+
+        store.volume255 = 250
+        XCTAssertEqual(store.deviceSettings.volume255, 250)
+        XCTAssertEqual(store.deviceSettings.encodeBinary()[14], 250)
+    }
+
+    func testSettingsTimestampStrictlyIncreasesAndIsNeverZero() {
+        let store = CompanionStore()
+        store.markSettingsChanged()
+        let first = store.deviceSettings.updatedUnixSeconds
+        XCTAssertGreaterThan(first, 0)
+
+        // Two marks inside one second still move strictly forwards.
+        store.markSettingsChanged()
+        let second = store.deviceSettings.updatedUnixSeconds
+        XCTAssertGreaterThan(second, first)
+
+        // A device timestamp in the future is a floor, never a step back.
+        store.applyDeviceSettings(
+            DeviceSettings(updatedUnixSeconds: 4_000_000_000))
+        store.markSettingsChanged()
+        XCTAssertGreaterThan(store.deviceSettings.updatedUnixSeconds, 4_000_000_000)
+    }
+
+    // MARK: - the snapshot gate (P0)
+
+    private func tempDeviceDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPod\(label)-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func connectedStore(to dir: URL, id: String = "mock-gate") -> (CompanionStore, DeviceMonitor) {
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor, secretStore: InMemorySecretStore())
+        store.updateFeedURL = ""
+        let device = ConnectedDevice(
+            id: id, name: "DenPod Classic", mountURL: dir, bsdDisk: "disk99",
+            totalBytes: 100_000_000, freeBytes: 50_000_000,
+            version: DenPodVersion(major: 0, minor: 1, patch: 0),
+            bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+            boardID: 1, failureCode: nil)
+        monitor.setDevicesForTesting(connected: device, attached: nil)
+        return (store, monitor)
+    }
+
+    func testSnapshotIsNotLoadedUntilTheDeviceHasBeenRead() async throws {
+        let dir = try tempDeviceDir("Gate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (store, _) = connectedStore(to: dir)
+
+        XCTAssertNil(store.snapshotLoadedDeviceID)
+        XCTAssertFalse(store.isSnapshotLoaded)
+
+        await store.refreshFromDevice()
+        XCTAssertEqual(store.snapshotLoadedDeviceID, "mock-gate")
+        XCTAssertTrue(store.isSnapshotLoaded)
+    }
+
+    /// A settings-only sync asked before the first read finishes must load
+    /// the snapshot first: the device's index record and playlists survive,
+    /// and the pending settings (battery icon) are written.
+    func testSettingsOnlySyncBeforeFirstReadPreservesIndexAndPlaylists() async throws {
+        let dir = try tempDeviceDir("GateSync")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let music = dir.appendingPathComponent("Music/Existing.flac")
+        try FileManager.default.createDirectory(
+            at: music.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("existing-device-track".utf8).write(to: music)
+        let kept = DenPodIndexTrack(
+            contentHash: try ContentHash.of(fileAt: music),
+            path: "Music/Existing.flac", artist: "Kept Artist",
+            album: "Album", title: "Existing",
+            lengthBytes: 21, durationMilliseconds: 1000,
+            track: 1, disc: 1, year: 2000, format: .flac, bitrateKilobits: 1000)
+        let indexURL = dir.appendingPathComponent(DenPodIndexWriter.fileName)
+        _ = try DenPodIndexWriter.write([kept], to: indexURL)
+        try PlaylistDirectory.sync(
+            [DenPodPlaylist(name: "On Device",
+                            trackPaths: ["Music/Existing.flac"])], to: dir)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-gate-sync")
+        XCTAssertFalse(store.isSnapshotLoaded)
+        store.batteryIconVisibility = .always
+        store.markSettingsChanged()
+
+        await store.startSync()
+
+        XCTAssertTrue(store.isSnapshotLoaded)
+        let records = try DenPodIndexWriter.readTracks(at: indexURL)
+        XCTAssertEqual(records.count, 1, "the index was not emptied")
+        XCTAssertEqual(records.first?.artist, "Kept Artist")
+        XCTAssertEqual(try PlaylistDirectory.readAll(from: dir).map(\.name),
+                       ["On Device"], "the device playlist was not deleted")
+        XCTAssertEqual(try DeviceSettingsStore.read(from: dir)?.batteryIconVisibility,
+                       .always)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: music.path))
+    }
+
+    /// The write-side guard of the same gate: an index behind a snapshot
+    /// that read no entries is never overwritten with zero records.
+    func testIndexGuardRefusesToOverwriteNonEmptyIndexWithZeroRecords() async throws {
+        let dir = try tempDeviceDir("GateZero")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let indexURL = dir.appendingPathComponent(DenPodIndexWriter.fileName)
+        let kept = DenPodIndexTrack(
+            contentHash: ContentHash(String(repeating: "ab", count: 32))!,
+            path: "Music/Gone.flac", artist: "Kept Artist", album: "Album",
+            title: "Gone", lengthBytes: 10, format: .flac)
+        _ = try DenPodIndexWriter.write([kept], to: indexURL)
+        let indexBefore = try Data(contentsOf: indexURL)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-gate-zero")
+        store.markSettingsChanged()
+        await store.startSync()
+
+        XCTAssertEqual(try Data(contentsOf: indexURL), indexBefore,
+                       "the non-empty index is preserved byte for byte")
+        XCTAssertTrue(store.statusMessage?.contains("could not be written") ?? false,
+                      store.statusMessage ?? "nil")
+    }
+
+    // MARK: - cross-session dedup and blanket AAC destinations
+
+    func testDestinationDedupsAgainstDeviceSnapshotAcrossSessions() async throws {
+        let dir = try tempDeviceDir("Dedup")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let deviceFile = dir.appendingPathComponent("Music/Song.flac")
+        try FileManager.default.createDirectory(
+            at: deviceFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let deviceBytes = Data("device bytes one".utf8)
+        try deviceBytes.write(to: deviceFile)
+
+        let libraryDir = dir.appendingPathComponent("library", isDirectory: true)
+        try FileManager.default.createDirectory(at: libraryDir, withIntermediateDirectories: true)
+        let different = libraryDir.appendingPathComponent("Song.flac")
+        try Data("different bytes entirely".utf8).write(to: different)
+        let sameDir = libraryDir.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: sameDir, withIntermediateDirectories: true)
+        let same = sameDir.appendingPathComponent("Song.flac")
+        try deviceBytes.write(to: same)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-dedup")
+        await store.refreshFromDevice()
+        XCTAssertTrue(store.isSnapshotLoaded)
+        XCTAssertEqual(store.deviceSnapshot.entries.map(\.path), ["Music/Song.flac"])
+
+        await store.addFiles(urls: [different], kind: .music)
+        XCTAssertEqual(store.stagedTracks.map(\.path), ["Music/Song 2.flac"],
+                       "a different file takes the next free name, not the device's")
+
+        await store.addFiles(urls: [same], kind: .music)
+        XCTAssertEqual(store.stagedTracks.map(\.path),
+                       ["Music/Song 2.flac", "Music/Song.flac"],
+                       "the device's own content keeps its path")
+    }
+
+    func testBlanketAACDestinationExtensionAndIndexFormat() async throws {
+        let hash = ContentHash(String(repeating: "d", count: 64))!
+        for format in [AudioFormat.flac, .wav, .aiff, .mp3, .alac] {
+            let track = Track(contentHash: hash, path: "Music/Song.bin",
+                              bytes: 1, format: format, sampleRate: 44_100,
+                              bitDepth: 16)
+            XCTAssertEqual(
+                CompanionStore.plannedDestinationExtension(
+                    for: "bin", kind: .music, format: format,
+                    blanketAAC320: true),
+                "m4a", format.name)
+            let resolved = CompanionStore.resolvedIndexFormat(
+                for: track, entryPath: "Music/Song.m4a", blanketAAC320: true)
+            XCTAssertEqual(resolved, .aacLC, format.name)
+            XCTAssertEqual(DenPodIndexWriter.formatByte(resolved), 6, format.name)
+        }
+        // Games are not audio and are never rewritten.
+        XCTAssertEqual(
+            CompanionStore.plannedDestinationExtension(
+                for: "gb", kind: .games, format: .flac, blanketAAC320: true),
+            "gb")
+
+        let dir = try tempDeviceDir("BlanketDest")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let flac = dir.appendingPathComponent("Tone.flac")
+        try Data("flac".utf8).write(to: flac)
+        let mp3 = dir.appendingPathComponent("Tune.mp3")
+        try Data("mp3".utf8).write(to: mp3)
+        let store = CompanionStore(monitor: DeviceMonitor(),
+                                   secretStore: InMemorySecretStore())
+        store.convertAllToAAC320 = true
+        await store.addFiles(urls: [flac, mp3], kind: .music)
+        XCTAssertEqual(store.stagedTracks.map(\.path),
+                       ["Music/Tone.m4a", "Music/Tune.m4a"])
+    }
+
+    // MARK: - refusals surfaced, never a silent "up to date"
+
+    func testRefusalNoteIsEmptyWithoutRefusalsAndNamesThemWith() {
+        XCTAssertEqual(CompanionStore.refusalNote(for: []), "")
+        let note = CompanionStore.refusalNote(for: [
+            .caseOnlyRename(heldPath: "Music/Track.flac", path: "Music/track.flac"),
+        ])
+        XCTAssertTrue(note.contains("1 item was not planned"), note)
+        XCTAssertTrue(note.contains("Music/track.flac"), note)
+        XCTAssertTrue(note.contains("Music/Track.flac"), note)
+    }
+
+    func testCaseOnlyRefusalReachesStatusMessageAfterSync() async throws {
+        let dir = try tempDeviceDir("Refusal")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let held = dir.appendingPathComponent("Music/Track.flac")
+        try FileManager.default.createDirectory(
+            at: held.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let content = Data("held-content".utf8)
+        try content.write(to: held)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-refusal")
+        await store.refreshFromDevice()
+
+        let libraryDir = dir.appendingPathComponent("library", isDirectory: true)
+        try FileManager.default.createDirectory(at: libraryDir, withIntermediateDirectories: true)
+        let staged = libraryDir.appendingPathComponent("track.flac")
+        try content.write(to: staged)
+        await store.addFiles(urls: [staged], kind: .music)
+
+        XCTAssertEqual(store.planRefusals,
+                       [.caseOnlyRename(heldPath: "Music/Track.flac",
+                                        path: "Music/track.flac")])
+
+        await store.startSync()
+        let message = try XCTUnwrap(store.statusMessage)
+        XCTAssertTrue(message.contains("not planned"), message)
+        XCTAssertTrue(message.contains("Music/track.flac"), message)
+        XCTAssertNotEqual(message, "Sync complete.")
+        XCTAssertNotEqual(message, "Up to date")
+    }
+
+    // MARK: - symlinks, NFD destinations, hash-verified reuse, album artist
+
+    func testSymlinkToRegularAudioStagesAndDanglingDoesNot() async throws {
+        let dir = try tempDeviceDir("Symlink")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = dir.appendingPathComponent("real/tone.flac")
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("linked-bytes".utf8).write(to: target)
+        let link = dir.appendingPathComponent("tone-link.flac")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let dangling = dir.appendingPathComponent("gone.flac")
+        try FileManager.default.createSymbolicLink(
+            at: dangling,
+            withDestinationURL: dir.appendingPathComponent("missing.flac"))
+
+        let store = CompanionStore(monitor: DeviceMonitor(),
+                                   secretStore: InMemorySecretStore())
+        await store.addFiles(urls: [link], kind: .music)
+        XCTAssertEqual(store.stagedTracks.map(\.path), ["Music/tone-link.flac"])
+
+        await store.addFiles(urls: [dangling], kind: .music)
+        XCTAssertEqual(store.stagedTracks.count, 1,
+                       "a link resolving to nothing stages nothing")
+    }
+
+    func testStagedDestinationPathIsNFD() async throws {
+        let dir = try tempDeviceDir("NFD")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("Café.flac")
+        try Data("accented".utf8).write(to: file)
+
+        let store = CompanionStore(monitor: DeviceMonitor(),
+                                   secretStore: InMemorySecretStore())
+        await store.addFiles(urls: [file], kind: .music)
+
+        let path = try XCTUnwrap(store.stagedTracks.first?.path)
+        XCTAssertEqual(Array(path.utf8),
+                       Array("Music/Café.flac"
+                           .decomposedStringWithCanonicalMapping.utf8))
+    }
+
+    func testPreviousIndexRecordReusedOnlyWhenHashStillMatches() async throws {
+        let dir = try tempDeviceDir("Reuse")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let deviceFile = dir.appendingPathComponent("Music/Track.flac")
+        try FileManager.default.createDirectory(
+            at: deviceFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("track-bytes-one".utf8).write(to: deviceFile)
+        let indexURL = dir.appendingPathComponent(DenPodIndexWriter.fileName)
+        let kept = DenPodIndexTrack(
+            contentHash: try ContentHash.of(fileAt: deviceFile),
+            path: "Music/Track.flac", artist: "Kept Artist", album: "Album",
+            title: "Kept Title", lengthBytes: 15, durationMilliseconds: 1000,
+            track: 1, disc: 1, year: 2000, format: .flac, bitrateKilobits: 1000)
+        _ = try DenPodIndexWriter.write([kept], to: indexURL)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-reuse")
+        await store.refreshFromDevice()
+        store.markSettingsChanged()
+        await store.startSync()
+        var records = try DenPodIndexWriter.readTracks(at: indexURL)
+        XCTAssertEqual(records.first?.artist, "Kept Artist",
+                       "the same bytes keep their record")
+
+        // The file is replaced behind the companion's back: its hash no
+        // longer matches the kept record, so the old tags are not inherited.
+        try Data("track-bytes-two-changed".utf8).write(to: deviceFile)
+        await store.refreshFromDevice()
+        store.markSettingsChanged()
+        await store.startSync()
+        records = try DenPodIndexWriter.readTracks(at: indexURL)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.artist, "")
+        XCTAssertEqual(records.first?.title, "")
+    }
+
+    func testAlbumArtistWinsInWrittenIndexRecord() async throws {
+        func id3(frames: [(String, String)]) -> Data {
+            var body: [UInt8] = []
+            for (id, text) in frames {
+                let payload = [UInt8(3)] + Array(text.utf8)
+                body += Array(id.utf8)
+                body += [0, 0, 0, UInt8(payload.count), 0, 0]
+                body += payload
+            }
+            let size = body.count
+            let header: [UInt8] = [0x49, 0x44, 0x33, 3, 0, 0,
+                                   UInt8((size >> 21) & 0x7F), UInt8((size >> 14) & 0x7F),
+                                   UInt8((size >> 7) & 0x7F), UInt8(size & 0x7F)]
+            return Data(header + body) + Data("fake-audio".utf8)
+        }
+
+        let dir = try tempDeviceDir("AlbumArtist")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let song = dir.appendingPathComponent("Song.mp3")
+        try id3(frames: [("TPE1", "Track Artist"),
+                         ("TPE2", "Album Artist")]).write(to: song)
+
+        let deviceDir = dir.appendingPathComponent("device", isDirectory: true)
+        try FileManager.default.createDirectory(at: deviceDir, withIntermediateDirectories: true)
+        let (store, _) = connectedStore(to: deviceDir, id: "mock-album-artist")
+        await store.refreshFromDevice()
+        await store.addFiles(urls: [song], kind: .music)
+        await store.startSync()
+
+        let records = try DenPodIndexWriter.readTracks(
+            at: deviceDir.appendingPathComponent(DenPodIndexWriter.fileName))
+        XCTAssertEqual(records.first?.artist, "Album Artist",
+                       "the album artist is the record's artist when the file names one")
     }
 
     func testPendingCountIsThePlansCountAndZeroWithoutOne() {

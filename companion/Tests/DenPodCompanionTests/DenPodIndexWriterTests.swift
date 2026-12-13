@@ -411,6 +411,58 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertEqual(path, [1, 0, 2, 3], "A before b, and Unsorted last")
     }
 
+    // MARK: - canonical (NFD) sort keys and path text
+
+    /// Sort keys are the decomposed form, case-folded: "Émile" sorts by its
+    /// base letter E in every spelling a tagger wrote, composed or not.
+    func testCanonicalSortKeysAreDecomposedAndFolded() {
+        let decomposed = "E\u{301}mile"
+        XCTAssertEqual(Array(DenPodIndexWriter.canonicalSortKey("Émile").utf8),
+                       Array(decomposed.lowercased().utf8))
+        XCTAssertEqual(DenPodIndexWriter.canonicalSortKey("Émile"),
+                       DenPodIndexWriter.canonicalSortKey("E\u{301}mile"))
+        XCTAssertEqual(DenPodIndexWriter.albumSortKey("Über"),
+                       "u\u{308}ber")
+        XCTAssertEqual(DenPodIndexWriter.titleSortKey("Été"),
+                       "e\u{301}te\u{301}")
+        XCTAssertEqual(DenPodIndexWriter.artistSortKey("Émile"),
+                       DenPodIndexWriter.canonicalSortKey("Émile"))
+    }
+
+    /// An accented artist is bucketed by its decomposed base letter:
+    /// "Émile" lands in E (bucket 4), before Z, instead of after the
+    /// alphabet as its composed UTF-8 bytes would put it.
+    func testAccentedArtistBucketsByDecomposedBaseLetter() throws {
+        let index = try parsed([
+            track("Music/1.flac", artist: "Zebra", hashValue: 1),
+            track("Music/2.flac", artist: "Émile", hashValue: 2),
+        ])
+        XCTAssertEqual(artistOrder(index), [1, 0],
+                       "Émile (E) comes before Zebra in the artist order")
+        let anchor = index.anchor(4) // E
+        XCTAssertEqual(anchor.first, 0)
+        XCTAssertEqual(anchor.count, 1)
+    }
+
+    /// The path text stored for a record is NFD — the bytes HFS+ holds on
+    /// the volume — while the display texts (artist, album, title) are
+    /// stored exactly as the tags state them. Compared byte for byte,
+    /// because Swift's `==` treats the two spellings as one string.
+    func testPathTextIsDecomposedWhileDisplayTextIsPreserved() throws {
+        let path = "Music/Björk/Jóga.flac"
+        let index = try parsed([
+            track(path, artist: "Björk", album: "Jóga", title: "Jóga",
+                  hashValue: 7),
+        ])
+        let record = index.record(0)
+        XCTAssertEqual(Array(index.text(at: record.pathOffset).utf8),
+                       Array(path.decomposedStringWithCanonicalMapping.utf8))
+        XCTAssertEqual(Array(index.text(at: record.artistOffset).utf8),
+                       Array("Björk".utf8))
+        XCTAssertEqual(Array(index.text(at: record.titleOffset).utf8),
+                       Array("Jóga".utf8))
+    }
+
     func testEveryOrderIsAPermutationOfTheRecords() throws {
         let tracks = (0..<9).map { index in
             track("Music/\(index).flac",
@@ -809,5 +861,63 @@ final class DenPodIndexWriterTests: XCTestCase {
         let numbers = DenPodIndexWriter.numbers(at: misnamed)
         XCTAssertEqual(numbers.track, 11)
         XCTAssertEqual(numbers.disc, 0)
+    }
+
+    // MARK: - the album artist, from the file's own tags
+
+    /// The album artist is container-specific like the numbers (ID3 `TPE2`,
+    /// MP4 `aART`, Vorbis `ALBUMARTIST`); AVFoundation's common-key
+    /// vocabulary has no key for it.
+    func testAlbumArtistComesFromID3TPE2() {
+        XCTAssertEqual(
+            DenPodIndexWriter.albumArtist(
+                in: id3v2(3, frames: [("TPE1", "Track Artist"),
+                                      ("TPE2", "Album Artist")])),
+            "Album Artist")
+        XCTAssertEqual(
+            DenPodIndexWriter.albumArtist(
+                in: id3v2(2, frames: [("TP2", "Old Album Artist")])),
+            "Old Album Artist")
+        XCTAssertEqual(
+            DenPodIndexWriter.albumArtist(
+                in: id3v2(3, frames: [("TPE1", "Track Artist")])),
+            "")
+    }
+
+    func testAlbumArtistComesFromFLACVorbisComment() {
+        XCTAssertEqual(
+            DenPodIndexWriter.albumArtist(
+                in: flac(comments: ["ARTIST=Track Artist",
+                                    "ALBUMARTIST=Album Artist"])),
+            "Album Artist")
+        XCTAssertEqual(
+            DenPodIndexWriter.albumArtist(
+                in: flac(comments: ["albumartist=lower case key"])),
+            "lower case key")
+        XCTAssertEqual(
+            DenPodIndexWriter.albumArtist(
+                in: flac(comments: ["ARTIST=Track Artist"])),
+            "")
+    }
+
+    func testAlbumArtistComesFromMP4AARTAtom() {
+        func mp4(albumArtist: String?) -> Data {
+            var ilst: [UInt8] = []
+            if let albumArtist {
+                ilst += atom("aART", atom("data", [0, 0, 0, 1, 0, 0, 0, 0]
+                                          + Array(albumArtist.utf8)))
+            }
+            let meta = atom("meta", [0, 0, 0, 0] + atom("ilst", ilst))
+            let moov = atom("moov", atom("udta", meta))
+            let ftyp = atom("ftyp", Array("M4A ".utf8) + [0, 0, 0, 0]
+                                     + Array("M4A ".utf8))
+            return Data(ftyp + moov)
+        }
+
+        XCTAssertEqual(DenPodIndexWriter.albumArtist(in: mp4(albumArtist: "Album Artist")),
+                       "Album Artist")
+        XCTAssertEqual(DenPodIndexWriter.albumArtist(in: mp4(albumArtist: nil)), "")
+        XCTAssertEqual(DenPodIndexWriter.albumArtist(in: Data()), "")
+        XCTAssertEqual(DenPodIndexWriter.albumArtist(in: flac(comments: [])), "")
     }
 }

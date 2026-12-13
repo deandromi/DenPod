@@ -229,7 +229,9 @@ final class DenPodIndexInteropTests: XCTestCase {
         lines.append("FORMATS " + formats.map(String.init).joined(separator: " "))
 
         for (number, track) in tracks.enumerated() {
-            lines.append("REC \(number)|\(track.path)|\(track.artist)"
+            // The path text is the NFD spelling the writer stores (HFS+'s
+            // bytes on the volume); the display texts are stored as given.
+            lines.append("REC \(number)|\(track.path.decomposedStringWithCanonicalMapping)|\(track.artist)"
                 + "|\(track.album)|\(track.title)"
                 + "|\(track.track)|\(track.disc)|\(track.year)"
                 + "|\(track.durationMilliseconds)"

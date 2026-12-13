@@ -511,6 +511,89 @@ final class ExecutorTests: XCTestCase {
         XCTAssertTrue(try inventory().isEmpty)
     }
 
+    // MARK: - atomic publish and the same-file guard
+
+    /// A write lands in a hidden temporary sibling and replaces the
+    /// destination only after verification: a copy whose bytes do not
+    /// match the plan's hash leaves the file already at the destination
+    /// untouched, and no temporary behind in the destination folder.
+    func testAtomicPublishPreservesExistingDestinationOnHashMismatch() throws {
+        let kept = try write(Data("previous contents".utf8),
+                             to: "Music/Song.flac")
+        let track = try addTrack("new.flac", bytes: Data("plan contents".utf8),
+                                 devicePath: "Music/Song.flac")
+        // The upload is a different file than the one the plan named.
+        let other = library.appendingPathComponent("other.flac")
+        try Data("other contents".utf8).write(to: other)
+        let otherHash = try ContentHash.of(fileAt: other)
+        let plan = SyncPlanner.plan(library: [track.track], device: emptyDevice())
+
+        let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            track.track.contentHash: SyncUpload(file: other, hash: otherHash),
+        ])).execute(plan)
+
+        XCTAssertEqual(report.entries.map(\.result), [
+            .failed(.hashMismatch(expected: track.track.contentHash,
+                                  actual: otherHash)),
+        ])
+        XCTAssertEqual(try Data(contentsOf: kept), Data("previous contents".utf8),
+                       "the destination keeps what it held")
+        let musicDir = volume.appendingPathComponent("Music")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: musicDir.path)
+            .filter { $0.hasPrefix(".denpod-tmp-") }
+        XCTAssertTrue(leftovers.isEmpty,
+                      "no temporary publish file is left behind: \(leftovers)")
+        XCTAssertEqual(try inventory().keys.sorted(), ["Music/Song.flac"])
+    }
+
+    /// A staged file that already lives at its destination — on the volume
+    /// itself, or reached through a symlink — is verified and reported as
+    /// the no-op copy, never truncated by copying it onto itself.
+    func testSourceEqualToDestinationIsVerifiedNoOpCopy() throws {
+        let content = Data("already on the volume".utf8)
+        let onVolume = try write(content, to: "Music/Song.flac")
+        let hash = try ContentHash.of(fileAt: onVolume)
+        let track = Track(contentHash: hash, path: "Music/Song.flac",
+                          bytes: UInt64(content.count), format: .flac,
+                          sampleRate: 44_100, bitDepth: 16)
+        let plan = SyncPlanner.plan(library: [track], device: emptyDevice())
+        let attributesBefore = try FileManager.default.attributesOfItem(atPath: onVolume.path)
+        let modifiedBefore = try onVolume.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate
+
+        // Directly: the upload is the destination file itself.
+        let direct = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            hash: SyncUpload(file: onVolume, hash: hash),
+        ])).execute(plan)
+        XCTAssertEqual(direct.entries.map(\.result),
+                       [.copied(bytes: UInt64(content.count))])
+        XCTAssertEqual(try Data(contentsOf: onVolume), content)
+
+        // Through a symlink in the library pointing at the destination.
+        let link = library.appendingPathComponent("linked.flac")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: onVolume)
+        let linked = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            hash: SyncUpload(file: link, hash: hash),
+        ])).execute(plan)
+        XCTAssertEqual(linked.entries.map(\.result),
+                       [.copied(bytes: UInt64(content.count))])
+        XCTAssertEqual(try Data(contentsOf: onVolume), content)
+
+        let attributesAfter = try FileManager.default.attributesOfItem(atPath: onVolume.path)
+        XCTAssertEqual(
+            (attributesAfter[.systemFileNumber] as? NSNumber)?.uint64Value,
+            (attributesBefore[.systemFileNumber] as? NSNumber)?.uint64Value,
+            "the file was not replaced")
+        XCTAssertEqual(
+            try onVolume.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate,
+            modifiedBefore, "the file was not rewritten")
+        let musicDir = volume.appendingPathComponent("Music")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: musicDir.path)
+            .filter { $0.hasPrefix(".denpod-tmp-") }
+        XCTAssertTrue(leftovers.isEmpty, "no temporary file is left behind")
+    }
+
     /// §7.7: "One broken file never holds the library hostage." The queue retries
     /// and the plan finishes; the executor's part is that later lines still run.
     func testABrokenFileDoesNotStopTheRestOfThePlan() throws {

@@ -126,6 +126,11 @@ public final class CompanionStore {
     public var backlightTimeoutSeconds: Int = 15
     public var backlightBrightness: DeviceSettings.BacklightBrightness = .medium
     public var sleepTimerMinutes: Int = 0
+    public var batteryIconVisibility: DeviceSettings.BatteryIconVisibility = .whenCharging
+    /// The volume the device settings carry (0…255). Kept here and
+    /// round-tripped, never replaced with a constant when settings are
+    /// written back, so a settings sync cannot clobber the device's volume.
+    public var volume255: UInt8 = 200
     public var volumeLimitEnabled: Bool = false
     public var equalizerPreset: String = "Off"
     public var repeatMode: DeviceSettings.RepeatMode = .off
@@ -185,6 +190,24 @@ public final class CompanionStore {
     /// What the mounted device holds, as of the last read.
     public private(set) var deviceSnapshot: DeviceSnapshot = DeviceSnapshot(
         entries: [], freeBytes: 0)
+
+    /// The device whose snapshot and playlists were last read cleanly.
+    /// Nil while the first read for the connected device is still running
+    /// (or after a disconnect / device change): until it is set, the
+    /// snapshot is the empty placeholder the store starts with, and a
+    /// settings-only sync must not write an index or playlists from it.
+    public private(set) var snapshotLoadedDeviceID: String?
+
+    /// True when the connected device's snapshot has been read cleanly.
+    public var isSnapshotLoaded: Bool {
+        guard let snapshotLoadedDeviceID,
+              let connectedID = monitor.connectedDevice?.id else { return false }
+        return snapshotLoadedDeviceID == connectedID
+    }
+
+    /// True while a `reloadDevice()` read is in flight, so a sync asked to
+    /// wait for the snapshot joins that read instead of starting a second.
+    @ObservationIgnored private var snapshotLoadInProgress = false
 
     /// The whole sync as computed before anything is written (§7.7).
     public private(set) var currentPlan: SyncPlan?
@@ -294,6 +317,20 @@ public final class CompanionStore {
         currentPlan?.pendingCount ?? 0
     }
 
+    /// Lines the current plan refused, by name — surfaced in the sync footer
+    /// and in post-sync status so a refused line is never a silent skip.
+    public var planRefusals: [PlanRefusal] {
+        currentPlan?.refusals ?? []
+    }
+
+    /// The refusals' sentence for a status line, or "" when there are none.
+    internal static func refusalNote(for refusals: [PlanRefusal]) -> String {
+        guard !refusals.isEmpty else { return "" }
+        let noun = refusals.count == 1 ? "item was" : "items were"
+        return " \(refusals.count) \(noun) not planned: "
+            + refusals.map(\.summary).joined(separator: "; ") + "."
+    }
+
     /// The same count, split per kind, in §7.6's order.
     public var pendingBreakdown: [(LibraryKind, Int)] {
         (currentPlan?.pendingByKind ?? []).map { ($0.kind, $0.count) }
@@ -389,19 +426,35 @@ public final class CompanionStore {
             repeatMode: repeatMode,
             volumeLimit: volumeLimitEnabled,
             eqPreset: DeviceSettings.EQPreset(displayName: equalizerPreset),
-            volume255: 200,
+            volume255: volume255,
             albumViewList: albumViewList,
             showFormat: showFormatAndBitrate,
             replayGain: replayGainMode,
             eqCustomActive: eqCustomActive,
             eqCustomDB: eqCustomBands,
             updatedUnixSeconds: settingsUpdatedUnixSeconds,
-            sleepTimerMinutes: sleepTimerMinutes
+            sleepTimerMinutes: sleepTimerMinutes,
+            batteryIconVisibility: batteryIconVisibility
         )
     }
 
+    /// Advance the settings timestamp past anything written before:
+    /// `max(now, last + 1)`, so it is never 0 and never goes backwards or
+    /// repeats within one second. `last` is seeded from the device's own
+    /// `updatedUnixSeconds` when its settings are applied, so a pushed
+    /// settings file is always strictly newer than the one it replaces.
+    private func advanceSettingsTimestamp() {
+        let now = UInt64(Date().timeIntervalSince1970)
+        let next = settingsUpdatedUnixSeconds == UInt64.max
+            ? now : settingsUpdatedUnixSeconds + 1
+        settingsUpdatedUnixSeconds = max(now, next)
+        if settingsUpdatedUnixSeconds == 0 {
+            settingsUpdatedUnixSeconds = 1
+        }
+    }
+
     public func markSettingsChanged() {
-        settingsUpdatedUnixSeconds = UInt64(Date().timeIntervalSince1970)
+        advanceSettingsTimestamp()
         settingsAndPlaylistsDirty = true
     }
 
@@ -422,6 +475,8 @@ public final class CompanionStore {
         eqCustomActive = settings.eqCustomActive
         eqCustomBands = DeviceSettings.clampedEQBands(settings.eqCustomDB)
         sleepTimerMinutes = settings.sleepTimerMinutes
+        batteryIconVisibility = settings.batteryIconVisibility
+        volume255 = settings.volume255
         settingsUpdatedUnixSeconds = settings.updatedUnixSeconds
         settingsAndPlaylistsDirty = false
     }
@@ -661,7 +716,7 @@ public final class CompanionStore {
             let record = DenPodIndexTrack(
                 contentHash: track.contentHash,
                 path: track.path,
-                artist: facts.artist,
+                artist: facts.displayArtist,
                 album: facts.album,
                 title: facts.title,
                 lengthBytes: track.bytes,
@@ -871,7 +926,21 @@ public final class CompanionStore {
     /// whether that was a reconnect, a sync finishing or just a refresh.
     @discardableResult
     private func reloadDevice() async -> Bool {
+        // Join a read already in flight (the monitor's connect read racing a
+        // sync's own gate) rather than starting a second one over the same
+        // volume: the waiter answers from the finished read's state.
+        if snapshotLoadInProgress {
+            while snapshotLoadInProgress {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                if Task.isCancelled { return isSnapshotLoaded }
+            }
+            return isSnapshotLoaded
+        }
+        snapshotLoadInProgress = true
+        defer { snapshotLoadInProgress = false }
+
         guard let device = monitor.connectedDevice else {
+            snapshotLoadedDeviceID = nil
             deviceSnapshot = DeviceSnapshot(entries: [], freeBytes: 0)
             currentPlan = nil
             serviceModeStatus = nil
@@ -882,8 +951,19 @@ public final class CompanionStore {
             return false
         }
 
+        // A different device than the one last read cleanly: the loaded flag
+        // is stale from the first line of this read, so the UI shows
+        // "Reading device…" until this read finishes and sets it again.
+        let previouslyLoadedForThisDevice = snapshotLoadedDeviceID == device.id
+        if !previouslyLoadedForThisDevice {
+            snapshotLoadedDeviceID = nil
+        }
+
         let snapshot = await monitor.readDeviceSnapshot(from: device)
-        guard monitor.connectedDevice?.id == device.id else { return false }
+        guard monitor.connectedDevice?.id == device.id else {
+            snapshotLoadedDeviceID = nil
+            return false
+        }
 
         // The raw bytes at each path, kept before the identity correction: the
         // executor verifies a move or a removal against what is on the disk.
@@ -924,21 +1004,54 @@ public final class CompanionStore {
             rebuildListeningHistory(
                 storedEntries: loadedState.2 + importedScrobbles)
         } else {
-            let mountedEntries = await Task.detached(priority: .utility) {
-                (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
+            // Dirty local settings stay dirty, but the device's playlists are
+            // still read and merged under any local additions: a settings
+            // change made before the first read finished must not turn into
+            // an empty playlist list that deletes the device's playlists on
+            // the next sync. On a first load the device's volume, battery
+            // visibility and timestamp baseline are likewise hydrated from
+            // the device (the local values are still their defaults then).
+            let loadedState = await Task.detached(priority: .utility) {
+                let settings = try? DeviceSettingsStore.read(from: device.mountURL)
+                let lists = (try? PlaylistDirectory.readAll(from: device.mountURL)) ?? []
+                let scrobbleEntries = (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
+                return (settings, lists, scrobbleEntries)
             }.value
+            if !previouslyLoadedForThisDevice, let deviceSettings = loadedState.0 {
+                volume255 = deviceSettings.volume255
+                batteryIconVisibility = deviceSettings.batteryIconVisibility
+                settingsUpdatedUnixSeconds = max(settingsUpdatedUnixSeconds,
+                                                 deviceSettings.updatedUnixSeconds)
+            }
+            var mergedPlaylists = loadedState.1
+            for local in playlists
+            where !mergedPlaylists.contains(where: {
+                $0.name.caseInsensitiveCompare(local.name) == .orderedSame
+            }) {
+                mergedPlaylists.append(local)
+            }
+            playlists = mergedPlaylists.sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
             loadScrobbleWatermark(from: device.mountURL,
-                                  storedEntries: mountedEntries)
-            pendingScrobbleCount = mountedEntries.count + importedScrobbles.count
+                                  storedEntries: loadedState.2)
+            pendingScrobbleCount = loadedState.2.count + importedScrobbles.count
             rebuildListeningHistory(
-                storedEntries: mountedEntries + importedScrobbles)
+                storedEntries: loadedState.2 + importedScrobbles)
         }
         recomputePlan()
+        // Only now — snapshot, settings and playlists all read cleanly — is
+        // the device "loaded" for the snapshot gate: before this line a
+        // settings-only sync would write an index from the empty starting
+        // snapshot and erase the playlists it never read.
+        if monitor.connectedDevice?.id == device.id {
+            snapshotLoadedDeviceID = device.id
+        }
         // Service Mode status is NOT polled here: it elevates through
         // `osascript`, so it is queried only on explicit user action in
         // the Service Mode UI (`refreshServiceModeStatus()`).
         await checkForUpdates()
-        return true
+        return monitor.connectedDevice?.id == device.id
     }
 
     // MARK: - staging files
@@ -1098,7 +1211,7 @@ public final class CompanionStore {
                 return verified(item, path: item.path)
             case let .rename(from):
                 return verified(item, path: from)
-            case .copy, .reduce, .convert:
+            case .copy, .reduce, .convert, .convertToAAC320:
                 return item
             }
         }
@@ -1140,10 +1253,25 @@ public final class CompanionStore {
             statusMessage = "DenPod is in read-only Service Mode. Unlock write access first."
             return
         }
+        // The snapshot gate: until this device has been read cleanly, the
+        // snapshot is the empty placeholder the store started with, and an
+        // empty-plan/settings-only sync from it would overwrite
+        // `/denpod-index` with zero records and delete the device's
+        // playlists. Join (or run) the read first; only a clean read lets
+        // any write proceed, and the plan below is the one that read made.
+        if !isSnapshotLoaded {
+            let loaded = await reloadDevice()
+            guard loaded, isSnapshotLoaded,
+                  monitor.connectedDevice?.id == device.id else {
+                statusMessage = "Reading device…"
+                return
+            }
+        }
         guard let plan = currentPlan else {
             statusMessage = "Nothing is waiting."
             return
         }
+        let refusalNote = Self.refusalNote(for: plan.refusals)
         if plan.isEmpty {
             // An empty track plan is not an empty sync: settings, playlists
             // and — the E-09 fix — the index itself may still be owed. A
@@ -1156,7 +1284,9 @@ public final class CompanionStore {
             let deviceJSONExists = FileManager.default.fileExists(
                 atPath: DeviceBootstrap.deviceJSONURL(at: device.mountURL).path)
             guard settingsAndPlaylistsDirty || !indexExists || !deviceJSONExists else {
-                statusMessage = "Nothing is waiting."
+                statusMessage = refusalNote.isEmpty
+                    ? "Nothing is waiting."
+                    : "Nothing is waiting." + refusalNote
                 return
             }
 
@@ -1171,9 +1301,9 @@ public final class CompanionStore {
             if failures.isEmpty {
                 statusMessage = (settingsAndPlaylistsDirty
                     ? "Settings and playlists synced."
-                    : "Device index written.") + indexResult.note
+                    : "Device index written.") + indexResult.note + refusalNote
             } else {
-                statusMessage = "Sync failed:" + failures.joined()
+                statusMessage = "Sync failed:" + failures.joined() + refusalNote
             }
             return
         }
@@ -1313,7 +1443,10 @@ public final class CompanionStore {
                 scrobbleNote = " \(sent) scrobble" + (sent == 1 ? "" : "s") + " sent."
             }
         }
-        let extraNotes = indexNote + configNote + scrobbleNote
+        let extraNotes = indexNote + configNote + scrobbleNote + refusalNote
+        // A run with refused lines is finished, not "complete": the status
+        // must not claim every file is synced while the plan declined some.
+        let completionNote = refusalNote.isEmpty ? "Sync complete." : "Sync finished."
 
         isSyncing = false
 
@@ -1322,12 +1455,12 @@ public final class CompanionStore {
                 || pendingCount > 0
             statusMessage = interruptedResumeAvailable
                 ? "Sync interrupted. Reconnect the DenPod to continue." + extraNotes
-                : "Sync complete." + extraNotes
+                : completionNote + extraNotes
         } else if !indexResult.ok {
             // The tracks landed (or not) but the index did not: the run is a
             // failure, however the transfers went, because the device boots
             // from that file (§9.9).
-            statusMessage = "Sync failed." + indexResult.note + configNote + scrobbleNote
+            statusMessage = "Sync failed." + indexResult.note + configNote + scrobbleNote + refusalNote
         } else if !lastFailures.isEmpty {
             statusMessage = (lastFailures.count == 1
                 ? "1 file could not be transferred."
@@ -1337,7 +1470,7 @@ public final class CompanionStore {
             syncProgress = 1
             interruptedWhileSyncing = false
             interruptedResumeAvailable = false
-            statusMessage = "Sync complete." + extraNotes
+            statusMessage = completionNote + extraNotes
         }
     }
 
@@ -1358,9 +1491,10 @@ public final class CompanionStore {
             // had an index (or one written by an older build) gets the current
             // record from the same read.
             let indexResult = await writeDeviceIndexChecked()
+            let refusalNote = Self.refusalNote(for: currentPlan?.refusals ?? [])
             statusMessage = indexResult.ok
-                ? "Everything is already on the device." + indexResult.note
-                : "Sync failed." + indexResult.note
+                ? "Everything is already on the device." + indexResult.note + refusalNote
+                : "Sync failed." + indexResult.note + refusalNote
             return
         }
         await startSync()
@@ -1410,18 +1544,30 @@ public final class CompanionStore {
             return (" The device index could not be written: the DenPod is "
                 + "not connected.", false)
         }
+        // The snapshot gate, at the write itself: an index built from the
+        // not-yet-loaded empty snapshot would erase every record on the
+        // volume, so refuse here even if a caller reached us ungated.
+        guard isSnapshotLoaded else {
+            return (" The device index could not be written: the DenPod has "
+                + "not been read yet.", false)
+        }
         let indexURL = device.mountURL
             .appendingPathComponent(DenPodIndexWriter.fileName)
 
         let previous = (try? DenPodIndexWriter.readTracks(at: indexURL)) ?? []
+        // Keyed by folded path: a record written before paths were spelled
+        // NFD, or under another case, is still this entry's record. The
+        // hash checks below decide whether it may be reused.
         var previousByPath: [String: DenPodIndexTrack] = [:]
         for record in previous {
-            previousByPath[record.path] = record
+            previousByPath[Self.foldedPathKey(record.path)] = record
         }
 
         var stagedByPath: [String: Track] = [:]
+        var stagedBySourceHash: [ContentHash: Track] = [:]
         for track in stagedTracks {
-            stagedByPath[track.path] = track
+            stagedByPath[Self.foldedPathKey(track.path)] = track
+            stagedBySourceHash[track.contentHash] = track
         }
 
         var records: [DenPodIndexTrack] = []
@@ -1429,7 +1575,29 @@ public final class CompanionStore {
         records.reserveCapacity(deviceSnapshot.entries.count)
 
         for entry in deviceSnapshot.entries {
-            if let track = stagedByPath[entry.path] {
+            // Hash-verified reuse, both ways:
+            //
+            //  * Staged metadata is reused only when the entry's effective
+            //    source hash is the staged track's own hash — the entry's
+            //    `sourceHash`, corrected through `sourceHashByDeviceHash`
+            //    for a file this session wrote reduced/converted (whose
+            //    device bytes hash differently), or the path-staged track
+            //    whose hash the entry carries. A same-path file with
+            //    different content keeps the staged tags out of its record.
+            //  * A previous index record is reused only when its stored
+            //    low hash still matches the bytes at the path now
+            //    (`deviceFileHashByPath` first, else the entry's hash) —
+            //    a file replaced behind our back does not inherit the old
+            //    record's artist and title.
+            let deviceFileHash = deviceFileHashByPath[entry.path]
+            let effectiveSourceHash = deviceFileHash
+                .flatMap { sourceHashByDeviceHash[$0] } ?? entry.sourceHash
+            let stagedTrack = stagedBySourceHash[effectiveSourceHash]
+                ?? stagedByPath[Self.foldedPathKey(entry.path)]
+            let stagedHashMatches = stagedTrack.map {
+                effectiveSourceHash == $0.contentHash || entry.sourceHash == $0.contentHash
+            } ?? false
+            if let track = stagedTrack, stagedHashMatches {
                 let record = await indexTrack(for: track, entry: entry,
                                               mountURL: device.mountURL)
                 records.append(record)
@@ -1441,12 +1609,28 @@ public final class CompanionStore {
                 if source != nil || fallbackData != nil {
                     covers.append((record.contentHashLow, source, fallbackData))
                 }
-            } else if let kept = previousByPath[entry.path] {
+            } else if let kept = previousByPath[Self.foldedPathKey(entry.path)],
+                      kept.contentHashLow
+                          == (deviceFileHashByPath[entry.path] ?? entry.sourceHash)
+                              .contentHashLow {
                 records.append(kept)
             } else {
                 records.append(unknownIndexTrack(for: entry,
                                                 mountURL: device.mountURL))
             }
+        }
+
+        // Never overwrite a non-empty index with zero records. The gate
+        // above refuses an index from a snapshot that was never loaded;
+        // this is the same guard at the write itself for the case that
+        // reaches here with an empty snapshot anyway (a settings-only
+        // sync racing a re-read, a snapshot that read no entries from a
+        // volume the previous index plainly holds tracks from): the
+        // previous index stays on the volume and the run reports the
+        // failure, rather than the device booting to an empty library.
+        guard !records.isEmpty || previous.isEmpty else {
+            return (" The device index could not be written: the DenPod "
+                + "has not been read yet.", false)
         }
 
         do {
@@ -1507,6 +1691,12 @@ public final class CompanionStore {
     }
 
     private func writeSettingsAndPlaylists(to mountURL: URL) async -> String {
+        // A pushed settings file is always strictly newer than the last one
+        // written (and never timestamp 0), even if it is written twice in
+        // the same second or the dirty mark is older than the device's own
+        // timestamp — the device picks the newer of its JSON and binary by
+        // this number, so a stale one would silently lose.
+        advanceSettingsTimestamp()
         let settingsToWrite = deviceSettings
         let playlistsToSync = playlists
         let errorNote: String? = await Task.detached(priority: .utility) {
@@ -1590,12 +1780,14 @@ public final class CompanionStore {
         if let file = stagedFiles[track.contentHash] {
             facts = await AudioInspection.indexFacts(for: file)
         } else {
-            facts = IndexFacts(title: "", artist: "", album: "",
+            facts = IndexFacts(title: "", artist: "", albumArtist: "", album: "",
                                year: 0, track: 0, disc: 0,
                                durationMilliseconds: 0)
         }
 
-        let format = Self.resolvedIndexFormat(for: track, entryPath: entry.path)
+        let format = Self.resolvedIndexFormat(
+            for: track, entryPath: entry.path,
+            blanketAAC320: convertAllToAAC320)
         let deviceHash = deviceFileHashByPath[entry.path] ?? track.contentHash
 
         var bitrate: UInt16 = 0
@@ -1619,7 +1811,7 @@ public final class CompanionStore {
 
         return DenPodIndexTrack(contentHash: deviceHash,
                                 path: entry.path,
-                                artist: facts.artist,
+                                artist: facts.displayArtist,
                                 album: facts.album,
                                 title: facts.title,
                                 lengthBytes: entry.bytes,
@@ -1740,8 +1932,20 @@ public final class CompanionStore {
 
     // MARK: - destination paths
 
-    internal static func resolvedIndexFormat(for track: Track,
-                                             entryPath: String) -> AudioFormat {
+    /// The format an index record must carry for a device file. A blanket
+    /// AAC 320 conversion lands in `.m4a`, so when the blanket switch is on
+    /// and the device path is `.m4a`, the record is AAC-LC (format byte 6)
+    /// even though the Mac source was a decodable FLAC/MP3/WAV/AIFF/ALAC —
+    /// the container on the device is the truth the index describes.
+    internal static func resolvedIndexFormat(
+        for track: Track,
+        entryPath: String,
+        blanketAAC320: Bool = false
+    ) -> AudioFormat {
+        if blanketAAC320,
+           (entryPath as NSString).pathExtension.lowercased() == "m4a" {
+            return .aacLC
+        }
         if track.format.deviceDecodable {
             return track.format
         }
@@ -1752,9 +1956,18 @@ public final class CompanionStore {
             forExtension: (entryPath as NSString).pathExtension)
     }
 
-    internal static func plannedDestinationExtension(for urlExtension: String,
-                                                      kind: LibraryKind,
-                                                      format: AudioFormat) -> String {
+    internal static func plannedDestinationExtension(
+        for urlExtension: String,
+        kind: LibraryKind,
+        format: AudioFormat,
+        blanketAAC320: Bool = false
+    ) -> String {
+        // The blanket switch is on at staging time: every audio kind it
+        // applies to lands as AAC `.m4a`, whatever the source extension was.
+        if blanketAAC320, kind != .games, kind != .settings,
+           format.deviceDecodable {
+            return "m4a"
+        }
         if kind != .games && kind != .settings && !format.deviceDecodable {
             switch TranscodePolicy.conversionContainer(for: format) {
             case .alac, .aacLC:
@@ -1774,32 +1987,64 @@ public final class CompanionStore {
         return urlExtension
     }
 
+    /// The folded spelling two destination paths collide under: decomposed
+    /// (NFD, the volume's spelling) and case-folded, so a composed name and
+    /// its decomposed twin, in either case, are one path here as they are
+    /// on HFS+ (§9.4).
+    internal static func foldedPathKey(_ path: String) -> String {
+        path.decomposedStringWithCanonicalMapping.lowercased()
+    }
+
     private func destinationPath(for url: URL, kind: LibraryKind,
                                  hash: ContentHash,
                                  format: AudioFormat = .unknown) -> String {
         let folder = Self.folder(for: kind)
         let base = url.deletingPathExtension().lastPathComponent
+        // The blanket switch is a staging-time fact: a file staged while
+        // "convert everything to AAC 320" is on lands as `.m4a` from the
+        // first plan, so the plan item, the index record and the file on
+        // the volume all name the AAC container.
         let extensionName = Self.plannedDestinationExtension(
             for: url.pathExtension,
             kind: kind,
-            format: format)
+            format: format,
+            blanketAAC320: convertAllToAAC320)
         let safeBase = base.isEmpty ? "track-\(hash.hex.prefix(8))" : base
         let initialName = extensionName.isEmpty
             ? safeBase
             : "\(safeBase).\(extensionName)"
 
+        // Cross-session dedup: a destination taken only on the device —
+        // written by an earlier session, so no staged track names it —
+        // collides just as much as one taken in this session. Without this
+        // check the new file would be planned onto the device's path and
+        // refused (or, worse, overwrite it). The one exception is the
+        // device entry that already holds *this* content: its path is
+        // this track's path, and renaming the staged track away from it
+        // would turn a no-op held match into a pointless move.
+        func taken(_ folded: String) -> Bool {
+            if stagedTracks.contains(where: {
+                Self.foldedPathKey($0.path) == folded
+            }) { return true }
+            return deviceSnapshot.entries.contains(where: {
+                $0.sourceHash != hash && Self.foldedPathKey($0.path) == folded
+            })
+        }
+
         var candidate = "\(folder)/\(initialName)"
         var counter = 2
-        while stagedTracks.contains(where: {
-            $0.path.caseInsensitiveCompare(candidate) == .orderedSame
-        }) {
+        while taken(Self.foldedPathKey(candidate)) {
             let name = extensionName.isEmpty
                 ? "\(safeBase) \(counter)"
                 : "\(safeBase) \(counter).\(extensionName)"
             candidate = "\(folder)/\(name)"
             counter += 1
         }
-        return candidate
+        // HFS+ stores names decomposed, and the index paths and playlist
+        // paths are built the same way, so the destination is spelled NFD:
+        // a composed Mac name would otherwise name a file the volume holds
+        // under its decomposed bytes.
+        return candidate.decomposedStringWithCanonicalMapping
     }
 
     private static func folder(for kind: LibraryKind) -> String {
@@ -1841,11 +2086,20 @@ private struct InspectedFile: Sendable {
 private struct IndexFacts: Sendable {
     let title: String
     let artist: String
+    let albumArtist: String
     let album: String
     let year: UInt16
     let track: UInt16
     let disc: UInt16
     let durationMilliseconds: UInt64
+
+    /// The artist §9.9's record carries: the album artist when the file
+    /// names one (a compilation's tracks credit their own performers, but
+    /// the album belongs to its album artist), else the track artist.
+    var displayArtist: String {
+        let albumArtist = albumArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return albumArtist.isEmpty ? artist : albumArtist
+    }
 }
 
 /// What a Mac file is, for the staged track.
@@ -1860,14 +2114,22 @@ private enum AudioInspection {
 
     static func inspect(_ url: URL) async -> InspectedFile? {
         await Task.detached(priority: .utility) {
+            // A symlink is staged through its target: libraries on external
+            // volumes, and a staged file that itself lives on the device
+            // volume, are commonly links. What must hold is that the link
+            // (or the file itself) resolves to a regular, non-empty file —
+            // a dangling link, a link to a directory, or a link to a
+            // non-regular file is still refused, exactly as the file itself
+            // would be.
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
             let keys: Set<URLResourceKey> = [
                 .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
             ]
-            guard let values = try? url.resourceValues(forKeys: keys),
+            guard let values = try? resolved.resourceValues(forKeys: keys),
                   values.isRegularFile == true,
                   values.isSymbolicLink != true,
                   let size = values.fileSize, size > 0,
-                  let hash = try? ContentHash.of(fileAt: url) else {
+                  let hash = try? ContentHash.of(fileAt: resolved) else {
                 return nil
             }
 
@@ -1928,10 +2190,11 @@ private enum AudioInspection {
     /// §9.9's record fields as the file's own tags state them.
     ///
     /// Common metadata covers title, artist and album across the containers the
-    /// device plays. Track and disc numbers are container-specific tags that
-    /// AVFoundation's `commonKey` vocabulary has no key for — ID3's `TRCK`/`TPOS`,
-    /// MP4's `trkn`/`disk` and FLAC's `TRACKNUMBER`/`DISCNUMBER` — so they are
-    /// read from the file's own bytes by `DenPodIndexWriter`, which is where the
+    /// device plays. Track and disc numbers, and the album artist, are
+    /// container-specific tags that AVFoundation's `commonKey` vocabulary has
+    /// no key for — ID3's `TRCK`/`TPOS`/`TPE2`, MP4's `trkn`/`disk`/`aART` and
+    /// FLAC's `TRACKNUMBER`/`DISCNUMBER`/`ALBUMARTIST` — so they are read from
+    /// the file's own bytes by `DenPodIndexWriter`, which is where the
     /// record's two number fields are defined. A file that does not carry them
     /// is zero, never a guess: a wrong number decides an album's order, and a
     /// missing one falls back to the path.
@@ -1947,6 +2210,12 @@ private enum AudioInspection {
             var year: UInt16 = 0
             var durationMilliseconds: UInt64 = 0
             let numbers = DenPodIndexWriter.numbers(at: url)
+            // AVFoundation's common-key vocabulary has no album-artist key
+            // either (no `commonKeyAlbumArtist` exists): the tag lives in
+            // the container — ID3 `TPE2`, MP4 `aART`, Vorbis `ALBUMARTIST`
+            // — so it is read from the file's own bytes beside the track
+            // and disc numbers, by the same parser.
+            let albumArtist = DenPodIndexWriter.albumArtist(at: url)
 
             if let duration = try? await asset.load(.duration) {
                 let seconds = duration.seconds
@@ -1979,6 +2248,7 @@ private enum AudioInspection {
 
             return IndexFacts(title: title,
                               artist: artist,
+                              albumArtist: albumArtist,
                               album: album,
                               year: year,
                               track: numbers.track,

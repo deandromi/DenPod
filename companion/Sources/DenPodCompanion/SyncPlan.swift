@@ -21,10 +21,18 @@ public enum Action: Equatable, Sendable {
 
     /// Send it in a container the device decodes (§11.3). The plan names the line,
     /// not the target: §7.7's rule makes the target follow the source's
-    /// losslessness, and `TranscodePolicy` is where that decision lives. A blanket
-    /// "convert everything to AAC 320" switch, when it lands, is a planner input
-    /// and not a field on a line.
+    /// losslessness, and `TranscodePolicy` is where that decision lives.
     case convert
+
+    /// Send it re-encoded as AAC-LC at 320 kbps under the blanket
+    /// "convert everything to AAC 320" switch (§7.7). Kept distinct from
+    /// `.convert` because the target does **not** follow the source's
+    /// losslessness here: a FLAC, WAV, AIFF, MP3 or ALAC source all become
+    /// AAC-LC (`.m4a`, index format byte 6), never the lossless ALAC a plain
+    /// `.convert` of a lossless source would have produced. The planner
+    /// rewrites the destination extension to `m4a` for this line, so the plan
+    /// item carries the intent end to end.
+    case convertToAAC320
 
     /// The device already has this content under another name. No transfer: the
     /// file is moved, and §7.7's "a renamed file is not a new transfer" is kept.
@@ -32,6 +40,12 @@ public enum Action: Equatable, Sendable {
 
     /// The device holds it and the library does not.
     case remove
+
+    /// Is this the blanket AAC 320 conversion?
+    public var isBlanketAAC320: Bool {
+        if case .convertToAAC320 = self { return true }
+        return false
+    }
 }
 
 /// One line of a plan.
@@ -73,10 +87,21 @@ public struct PlanItem: Equatable, Sendable {
     /// Does this line move data onto the device?
     public var transfers: Bool {
         switch action {
-        case .copy, .reduce, .convert: return true
+        case .copy, .reduce, .convert, .convertToAAC320: return true
         case .rename, .remove: return false
         }
     }
+
+    /// Is this line the blanket AAC 320 conversion (`Action.convertToAAC320`)?
+    public var isBlanketAAC320: Bool { action.isBlanketAAC320 }
+
+    /// Alias for `isBlanketAAC320`: the plan carries the blanket intent on
+    /// the line itself, so every consumer (transcoder, executor, index
+    /// writer) reads the same fact.
+    public var blanketAAC320: Bool { action.isBlanketAAC320 }
+
+    /// Alias for `isBlanketAAC320`.
+    public var blanketAAC: Bool { action.isBlanketAAC320 }
 }
 
 /// Whether the plan fits, and the number §7.7 asks for when it does not.
@@ -176,6 +201,28 @@ public enum PlanRefusal: Equatable, Sendable {
     /// source is not this case: it is `caseOnlyRename`, and the device keeps the
     /// spelling it has.
     case renameOntoHeldPath(heldPath: String, path: String)
+
+    /// A person's sentence for this refusal, for the sync footer and the
+    /// post-sync status. The paths are the plan's own spellings.
+    public var summary: String {
+        switch self {
+        case let .caseOnlyRename(heldPath, path):
+            return "\(path) is already on the device as \(heldPath)"
+        case let .transferOntoHeldPath(heldPath, path):
+            return "\(path) would overwrite \(heldPath)"
+        case let .renameOntoHeldPath(heldPath, path):
+            return "\(path) would overwrite \(heldPath)"
+        }
+    }
+
+    /// The destination path this refusal concerns.
+    public var path: String {
+        switch self {
+        case let .caseOnlyRename(_, path): return path
+        case let .transferOntoHeldPath(_, path): return path
+        case let .renameOntoHeldPath(_, path): return path
+        }
+    }
 }
 
 /// A whole sync, decided in one go.

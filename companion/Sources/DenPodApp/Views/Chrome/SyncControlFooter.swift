@@ -144,6 +144,17 @@ public struct SyncControlFooter: View {
                     .lineLimit(2)
             }
 
+            if !store.planRefusals.isEmpty && !store.isSyncing {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(store.planRefusals.enumerated()), id: \.offset) { _, refusal in
+                        Text(refusal.summary)
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.roomEmpty)
+                            .lineLimit(2)
+                    }
+                }
+            }
+
             if store.isSyncing {
                 syncProgressBar
             }
@@ -154,7 +165,7 @@ public struct SyncControlFooter: View {
                         await store.startSync()
                     }
                 } label: {
-                    Text(store.isSyncing ? "Syncing…" : "Sync")
+                    Text(syncButtonTitle)
                         .font(DenPodTheme.infoFont)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
@@ -217,10 +228,23 @@ public struct SyncControlFooter: View {
 
     private var canStartSync: Bool {
         store.monitor.connectedDevice != nil
+            && store.isSnapshotLoaded
             && !store.isSyncing
             && store.overflowBytes == nil
             && !(store.isServiceMode && store.serviceModeReadOnly)
             && (store.pendingCount > 0 || store.settingsAndPlaylistsDirty)
+    }
+
+    /// The sync button's title: while the connected device has not been
+    /// read yet there is no snapshot to sync from, so the button says so
+    /// (and `canStartSync` keeps it disabled) instead of offering a sync
+    /// that would write settings and an index from an empty placeholder.
+    private var syncButtonTitle: String {
+        if store.isSyncing { return "Syncing…" }
+        if store.monitor.connectedDevice != nil && !store.isSnapshotLoaded {
+            return "Reading device…"
+        }
+        return "Sync"
     }
 
     private var deviceTitle: String {
@@ -239,6 +263,9 @@ public struct SyncControlFooter: View {
             }
             return "Connect via USB"
         }
+        if !store.isSnapshotLoaded {
+            return "Reading device…"
+        }
         if let overflow = store.overflowBytes {
             return "This is \(formatBytes(overflow)) too much"
         }
@@ -252,11 +279,19 @@ public struct SyncControlFooter: View {
         if store.settingsAndPlaylistsDirty {
             return "Settings or playlists updated"
         }
+        if !store.planRefusals.isEmpty {
+            let noun = store.planRefusals.count == 1 ? "item" : "items"
+            return "\(store.planRefusals.count) \(noun) not planned"
+        }
         return "Up to date"
     }
 
     private var statusColor: Color {
         if store.overflowBytes != nil {
+            return DenPodTheme.roomEmpty
+        }
+        if !store.planRefusals.isEmpty && store.pendingCount == 0
+            && !store.settingsAndPlaylistsDirty {
             return DenPodTheme.roomEmpty
         }
         if store.isSyncing {

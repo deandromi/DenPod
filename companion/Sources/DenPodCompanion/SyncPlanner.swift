@@ -29,10 +29,11 @@ public enum SyncPlanner {
     ///     removal. Pass `false` for additive session staging so pre-existing
     ///     device tracks and their paths stay intact.
     ///   - convertAllToAAC320: §7.7's blanket switch. When `true`, a file the
-    ///     device can already play is `.convert`ed instead of copied or reduced.
-    ///     It is a planner input and not a field on a line: the plan still says
-    ///     only "a different container", and `TranscodePolicy` decides the
-    ///     target from the source as it does for every conversion.
+    ///     device can already play becomes a `.convertToAAC320` line instead of
+    ///     a copy or a reduction, with its destination rewritten to `.m4a`.
+    ///     The intent rides on the line (`Action.convertToAAC320`), so the
+    ///     transcoder, the executor and the index writer all agree the target
+    ///     is AAC-LC at 320 kbps whatever the source container was.
     ///   - lyricsByTrack: each track's already-normalised lyrics, keyed by
     ///     the track's content hash. A track with an entry gains a `.lrc`
     ///     line beside its audio line — a copy when the device does not hold
@@ -177,11 +178,12 @@ public enum SyncPlanner {
             // after the held match so a file already on the device is not
             // planned twice under one content hash.
             if convertAllToAAC320, track.blanketConversionApplies {
-                conversions.append(PlanItem(action: .convert,
-                                             sourceHash: track.contentHash,
-                                             path: track.path,
-                                             bytes: transformedBytes[track.contentHash],
-                                             kind: track.kind))
+                conversions.append(PlanItem(
+                    action: .convertToAAC320,
+                    sourceHash: track.contentHash,
+                    path: Self.blanketAACPath(track.path),
+                    bytes: transformedBytes[track.contentHash],
+                    kind: track.kind))
                 decideLyrics(track: track, held: nil, audioWillRename: false)
                 continue
             }
@@ -317,6 +319,23 @@ public enum SyncPlanner {
         return SyncPlan(items: items, requiredBytes: required, freedBytes: freed,
                         unknownSizes: unknown, freeBytes: device.freeBytes,
                         refusals: refusals, lyricsWarnings: lyricsWarnings)
+    }
+
+    /// The destination a blanket AAC 320 conversion writes: the track's path
+    /// with its extension replaced by `m4a` (appended when it has none). The
+    /// stem is untouched, so the lyric sidecar derived from the track path
+    /// still lands beside it.
+    static func blanketAACPath(_ path: String) -> String {
+        let lastComponentStart = path.lastIndex(of: "/").map { path.index(after: $0) }
+            ?? path.startIndex
+        let lastComponent = path[lastComponentStart...]
+        let stemEnd: String.Index
+        if let dot = lastComponent.lastIndex(of: "."), dot != lastComponent.startIndex {
+            stemEnd = dot
+        } else {
+            stemEnd = path.endIndex
+        }
+        return String(path[..<stemEnd]) + ".m4a"
     }
 
     /// Keep the lines whose destination the volume does not resolve onto a path the

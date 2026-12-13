@@ -245,7 +245,8 @@ public enum DenPodIndexWriter {
                 artistIDs[artistGroupKey] = artistID
             }
 
-            let albumKey = asciiLowercased(track.album)
+            let albumKey = albumSortKey(track.album)
+            let nfdPath = track.path.decomposedStringWithCanonicalMapping
             let identity = AlbumIdentity(artistID: artistID,
                                          album: albumKey,
                                          year: track.year)
@@ -267,10 +268,11 @@ public enum DenPodIndexWriter {
                 artistText: Array(track.artist.utf8),
                 albumSort: Array(albumKey.utf8),
                 albumText: Array(track.album.utf8),
-                titleSort: Array(asciiLowercased(track.title).utf8),
+                titleSort: Array(titleSortKey(track.title).utf8),
                 titleText: Array(track.title.utf8),
-                pathSort: Array(asciiLowercased(track.path).utf8),
-                pathText: Array(track.path.utf8),
+                path: nfdPath,
+                pathSort: Array(canonicalSortKey(nfdPath).utf8),
+                pathText: Array(nfdPath.utf8),
                 bucket: bucket(for: track, artistSort: artistSort)))
         }
 
@@ -307,7 +309,9 @@ public enum DenPodIndexWriter {
             let track = entry.track
 
             put64(&recordBytesArea, at + 0, track.contentHashLow)
-            put32(&recordBytesArea, at + 8, try textOffset(track.path))
+            // The path text is the NFD spelling (`Working.path`), matching
+            // the bytes HFS+ holds on the volume; display text stays as-is.
+            put32(&recordBytesArea, at + 8, try textOffset(entry.path))
             put32(&recordBytesArea, at + 12, try textOffset(track.artist))
             put32(&recordBytesArea, at + 16, try textOffset(track.album))
             put32(&recordBytesArea, at + 20, try textOffset(track.title))
@@ -454,7 +458,19 @@ public enum DenPodIndexWriter {
 
         do {
             try data.write(to: temporary, options: .withoutOverwriting)
+            // `fsync` the temporary before the rename into place: the device
+            // boots from this file, so its bytes must be on the disk before
+            // the name `denpod-index` points at them.
+            let handle = try FileHandle(forWritingTo: temporary)
+            do {
+                try handle.synchronize()
+                try handle.close()
+            } catch {
+                try? handle.close()
+                throw error
+            }
         } catch {
+            try? FileManager.default.removeItem(at: temporary)
             throw IndexError.writeFailed(error.localizedDescription)
         }
 
@@ -658,6 +674,8 @@ public enum DenPodIndexWriter {
         let albumText: [UInt8]
         let titleSort: [UInt8]
         let titleText: [UInt8]
+        /// The record's path in NFD, matching the HFS+ bytes on the volume.
+        let path: String
         let pathSort: [UInt8]
         let pathText: [UInt8]
         let bucket: Int
@@ -677,11 +695,22 @@ public enum DenPodIndexWriter {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    /// A canonical sort key: NFD-decomposed, then ASCII case folded.
+    ///
+    /// Sorting is over the decomposed form so an accented name sorts by its
+    /// base letter ("Émile" under E, not after Z as its composed UTF-8 bytes
+    /// would), and so two spellings of one name — composed by one tagger,
+    /// decomposed by HFS+ — produce one key. Display strings are never
+    /// decomposed; only keys are.
+    static func canonicalSortKey(_ text: String) -> String {
+        asciiLowercased(text.decomposedStringWithCanonicalMapping)
+    }
+
     /// §4.9: the display name, ASCII case folded, with one leading *The*, *A* or *An*
     /// ignored. The articles are tried longest first so "An Apple" loses "An "
     /// and not "A".
     static func artistSortKey(_ artist: String) -> String {
-        var key = asciiLowercased(artist.trimmingCharacters(in: .whitespacesAndNewlines))
+        var key = canonicalSortKey(artist.trimmingCharacters(in: .whitespacesAndNewlines))
         for article in ["the ", "an ", "a "] where key.hasPrefix(article) {
             key.removeFirst(article.count)
             break
@@ -689,16 +718,32 @@ public enum DenPodIndexWriter {
         return key.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The album sort key: the canonical (NFD, ASCII-folded) album name.
+    static func albumSortKey(_ album: String) -> String {
+        canonicalSortKey(album)
+    }
+
+    /// The title sort key: the canonical (NFD, ASCII-folded) title.
+    static func titleSortKey(_ title: String) -> String {
+        canonicalSortKey(title)
+    }
+
     /// A bucket of 0…25 for A–Z, 26 for anything that is not a letter, and 27
     /// for §7.5's `Unknown//Unsorted`, which sorts after every anchored run.
+    ///
+    /// The bucket is read from the decomposed sort key, so "Émile" (NFD:
+    /// `E` + combining acute) lands in E whatever spelling the tag carried.
     private static func bucket(for track: DenPodIndexTrack,
                                artistSort: String) -> Int {
         if track.isUnsorted { return 27 }
-        guard let first = artistSort.utf8.first,
-              first >= UInt8(ascii: "a"), first <= UInt8(ascii: "z") else {
+        let decomposed = artistSort.decomposedStringWithCanonicalMapping
+        guard let first = decomposed.utf8.first else { return 26 }
+        let folded = first >= UInt8(ascii: "A") && first <= UInt8(ascii: "Z")
+            ? first &+ 32 : first
+        guard folded >= UInt8(ascii: "a"), folded <= UInt8(ascii: "z") else {
             return 26
         }
-        return Int(first - UInt8(ascii: "a"))
+        return Int(folded - UInt8(ascii: "a"))
     }
 
     /// §6.2 prints a digit-leading name above the A, so bucket 26 comes first;
@@ -936,6 +981,44 @@ public enum DenPodIndexWriter {
         return numbers(in: data)
     }
 
+    /// The album artist in one file, dispatching on the container's own
+    /// signature like `numbers(in:)`, or "" when the file does not say.
+    ///
+    /// AVFoundation's common-key vocabulary has no album-artist key, so —
+    /// like the track and disc numbers above — this is read where the tag
+    /// lives: ID3's `TPE2` (v2.2's `TP2`), MP4's `aART`, and FLAC's
+    /// `ALBUMARTIST` Vorbis comment. A compilation's tracks each credit
+    /// their own performer under the track artist, while the album belongs
+    /// to its album artist; §9.9's record carries the latter when present.
+    public static func albumArtist(in data: Data) -> String {
+        if data.count >= 10,
+           data[data.startIndex] == 0x49,       // "ID3"
+           data[data.startIndex + 1] == 0x44,
+           data[data.startIndex + 2] == 0x33 {
+            return id3AlbumArtist(in: data)
+        }
+        if data.count >= 4,
+           data[data.startIndex] == 0x66,       // "fLaC"
+           data[data.startIndex + 1] == 0x4C,
+           data[data.startIndex + 2] == 0x61,
+           data[data.startIndex + 3] == 0x43 {
+            return flacAlbumArtist(in: data)
+        }
+        if isMP4(data) {
+            return mp4AlbumArtist(in: data,
+                                   in: data.startIndex..<data.endIndex)
+        }
+        return ""
+    }
+
+    /// The album artist in the file at `url`, mapped like `numbers(at:)`.
+    public static func albumArtist(at url: URL) -> String {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return ""
+        }
+        return albumArtist(in: data)
+    }
+
     /// `"3/12"` is track 3, `"07"` is track 7, and anything that does not begin
     /// with a number is zero. The total after the separator is the disc's or the
     /// album's business, not the record's; §9.9 carries one number.
@@ -1041,6 +1124,58 @@ public enum DenPodIndexWriter {
             in: CharacterSet(charactersIn: "\u{0}").union(.whitespacesAndNewlines))
     }
 
+    /// `TPE2` (v2.2's `TP2`) from an ID3v2 tag: the frame walk `id3Numbers`
+    /// makes, read for the one text frame instead of the two numbers.
+    private static func id3AlbumArtist(in data: Data) -> String {
+        guard data.count >= 10 else { return "" }
+        let base = data.startIndex
+        let major = Int(data[base + 3])
+        let flags = data[base + 5]
+        let declared = major == 2 ? Int(be32(data, at: base + 6))
+                                  : syncsafe(data, at: base + 6)
+        let end = min(data.endIndex, base + 10 + declared)
+        var cursor = base + 10
+
+        if flags & 0x40 != 0 {
+            if major == 4 {
+                guard cursor + 4 <= end else { return "" }
+                cursor += syncsafe(data, at: cursor)
+            } else {
+                guard cursor + 4 <= end else { return "" }
+                let size = Int(be32(data, at: cursor)) + 4
+                guard size >= 4, cursor + size <= end else { return "" }
+                cursor += size
+            }
+        }
+
+        let headerBytes = major == 2 ? 6 : 10
+        let albumArtistID = major == 2 ? "TP2" : "TPE2"
+        while cursor + headerBytes <= end {
+            let idLength = major == 2 ? 3 : 4
+            let id = fourcc(data, at: cursor, length: idLength)
+            if id.isEmpty { break }
+
+            let size: Int
+            if major == 2 {
+                size = Int(be24(data, at: cursor + 3))
+            } else if major == 4 {
+                size = syncsafe(data, at: cursor + 4)
+            } else {
+                size = Int(be32(data, at: cursor + 4))
+            }
+            guard size >= 0 else { break }
+            let payloadStart = cursor + headerBytes
+            guard payloadStart + size <= end else { break }
+
+            if id == albumArtistID {
+                let text = id3Text(data[payloadStart..<(payloadStart + size)])
+                if !text.isEmpty { return text }
+            }
+            cursor = payloadStart + size
+        }
+        return ""
+    }
+
     // MARK: - Vorbis comments (FLAC)
 
     /// The FLAC metadata block chain from `fLaC` to the `VORBIS_COMMENT` block
@@ -1104,6 +1239,58 @@ public enum DenPodIndexWriter {
             if track != 0 && disc != 0 { break }
         }
         return DenPodTagNumbers(track: track, disc: disc)
+    }
+
+    /// The `ALBUMARTIST` comment in a FLAC file's `VORBIS_COMMENT` block:
+    /// the block walk `flacNumbers` makes, read for the one text entry.
+    private static func flacAlbumArtist(in data: Data) -> String {
+        let base = data.startIndex
+        var cursor = base + 4
+        while cursor + 4 <= data.endIndex {
+            let header = data[cursor]
+            let isLast = header & 0x80 != 0
+            let type = header & 0x7F
+            let length = Int(be24(data, at: cursor + 1))
+            let start = cursor + 4
+            guard start + length <= data.endIndex else { break }
+            if type == 4 {
+                return vorbisAlbumArtist(in: data, in: start..<(start + length))
+            }
+            if isLast { break }
+            cursor = start + length
+        }
+        return ""
+    }
+
+    private static func vorbisAlbumArtist(in data: Data,
+                                          in range: Range<Int>) -> String {
+        var cursor = range.lowerBound
+        guard cursor + 4 <= range.upperBound else { return "" }
+        let vendorLength = Int(le32(data, at: cursor))
+        cursor += 4 + vendorLength
+        guard cursor + 4 <= range.upperBound else { return "" }
+        let count = Int(le32(data, at: cursor))
+        cursor += 4
+
+        for _ in 0..<min(count, 4096) {
+            guard cursor + 4 <= range.upperBound else { break }
+            let length = Int(le32(data, at: cursor))
+            cursor += 4
+            guard length >= 0, cursor + length <= range.upperBound else { break }
+            let entry = String(decoding: data[cursor..<(cursor + length)],
+                               as: UTF8.self)
+            cursor += length
+
+            guard let separator = entry.firstIndex(of: "=") else { continue }
+            let key = entry[..<separator].uppercased()
+            let value = String(entry[entry.index(after: separator)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if ["ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"].contains(key),
+               !value.isEmpty {
+                return value
+            }
+        }
+        return ""
     }
 
     // MARK: - MP4 atoms (M4A)
@@ -1207,6 +1394,77 @@ public enum DenPodIndexWriter {
             return UInt16(be16(data, at: base))
         }
         return nil
+    }
+
+    /// The `aART` atom in the `moov/udta/meta/ilst` walk `mp4Numbers`
+    /// makes, read as the text it is instead of a binary tuple.
+    private static func mp4AlbumArtist(in data: Data, in range: Range<Int>,
+                                       depth: Int = 0) -> String {
+        guard depth < 16,
+              range.lowerBound >= data.startIndex,
+              range.upperBound <= data.endIndex else { return "" }
+        var cursor = range.lowerBound
+
+        while cursor + 8 <= range.upperBound {
+            let size32 = be32(data, at: cursor)
+            let type = fourcc(data, at: cursor + 4, length: 4)
+            var header = 8
+            var size = Int(size32)
+            if size32 == 1 {
+                guard cursor + 16 <= range.upperBound else { break }
+                let large = be64(data, at: cursor + 8)
+                guard large <= UInt64(Int.max) else { break }
+                size = Int(large)
+                header = 16
+            } else if size32 == 0 {
+                size = range.upperBound - cursor
+            }
+            guard size >= header, size <= range.upperBound - cursor else { break }
+            let payload = (cursor + header)..<(cursor + size)
+
+            switch type {
+            case "moov", "udta", "ilst":
+                let found = mp4AlbumArtist(in: data, in: payload, depth: depth + 1)
+                if !found.isEmpty { return found }
+            case "meta":
+                let children = payload.count > 4
+                    ? (payload.lowerBound + 4)..<payload.upperBound : payload
+                let found = mp4AlbumArtist(in: data, in: children, depth: depth + 1)
+                if !found.isEmpty { return found }
+            case "aART":
+                let text = mp4TextValue(data, in: payload)
+                if !text.isEmpty { return text }
+            default:
+                break
+            }
+            cursor += size
+        }
+        return ""
+    }
+
+    /// The text inside an `aART` atom: its `data` child with a type
+    /// indicator of 1 (UTF-8), or the atom's own payload where a writer
+    /// stored the text without one.
+    private static func mp4TextValue(_ data: Data, in payload: Range<Int>) -> String {
+        var cursor = payload.lowerBound
+        while cursor + 8 <= payload.upperBound {
+            let size = Int(be32(data, at: cursor))
+            let type = fourcc(data, at: cursor + 4, length: 4)
+            guard size >= 8, cursor + size <= payload.upperBound else { break }
+            if type == "data" {
+                guard size >= 16 else { break }
+                let kind = be32(data, at: cursor + 8) & 0x00FF_FFFF
+                guard kind == 1 else { return "" }
+                let body = (cursor + 16)..<(cursor + size)
+                return String(decoding: data[body], as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\u{0}")
+                        .union(.whitespacesAndNewlines))
+            }
+            cursor += size
+        }
+        return String(decoding: data[payload], as: UTF8.self)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\u{0}")
+                .union(.whitespacesAndNewlines))
     }
 
     /// `ftyp`, `moov`, `mdat`, `free`, `wide`, `skip`, `pnot` are the top-level

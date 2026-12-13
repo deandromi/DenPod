@@ -162,6 +162,20 @@ public struct DeviceSettingsView: View {
 
                     Divider().background(DenPodTheme.hairline)
 
+                    settingRow("Battery icon",
+                               detail: "When the battery icon is shown in the DenPod status bar.") {
+                        Picker("Battery icon", selection: batteryIconBinding(for: store)) {
+                            ForEach(DeviceSettings.BatteryIconVisibility.allCases) { visibility in
+                                Text(visibility.displayName).tag(visibility)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 150)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
                     settingRow("Convert everything to AAC 320",
                                detail: "Transcodes all synced files to AAC 320 kbps to maximize storage capacity.") {
                         toggle("Convert to AAC 320", isOn: $store.convertAllToAAC320)
@@ -182,14 +196,16 @@ public struct DeviceSettingsView: View {
                                     .foregroundStyle(DenPodTheme.muted)
                             }
                             Spacer()
-                            Button("Sync Settings Now") {
+                            Button(store.isSnapshotLoaded
+                                   ? "Sync Settings Now" : "Reading device…") {
                                 Task { @MainActor in
                                     await store.startSync()
                                 }
                             }
                             .buttonStyle(.glassProminent)
                             .tint(store.accent.color)
-                            .disabled(store.isSyncing || (store.isServiceMode && store.serviceModeReadOnly))
+                            .disabled(store.isSyncing || !store.isSnapshotLoaded
+                                      || (store.isServiceMode && store.serviceModeReadOnly))
                         }
                     }
                 }
@@ -577,6 +593,17 @@ public struct DeviceSettingsView: View {
             get: { store.backlightBrightness },
             set: {
                 store.backlightBrightness = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func batteryIconBinding(for store: CompanionStore)
+        -> Binding<DeviceSettings.BatteryIconVisibility> {
+        Binding(
+            get: { store.batteryIconVisibility },
+            set: {
+                store.batteryIconVisibility = $0
                 store.markSettingsChanged()
             }
         )

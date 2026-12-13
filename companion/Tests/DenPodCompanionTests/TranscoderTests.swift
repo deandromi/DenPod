@@ -537,6 +537,43 @@ final class TranscoderTests: XCTestCase {
         }
     }
 
+    /// §7.7's blanket switch, named on the line: a `.convertToAAC320` item's
+    /// target is AAC-LC at 320 kbps in `.m4a` for every playable source —
+    /// FLAC, WAV, AIFF, MP3, ALAC — never the lossless ALAC a plain
+    /// `.convert` of a lossless source would have produced.
+    func testBlanketAAC320TargetIsAACLC320ForPlayableSources() throws {
+        let hash = ContentHash(String(repeating: "c", count: 64))!
+        let item = PlanItem(action: .convertToAAC320, sourceHash: hash,
+                            path: "Music/tone.m4a", bytes: nil)
+
+        for format in [AudioFormat.flac, .wav, .aiff, .mp3, .alac, .aacLC] {
+            let source = TranscodeSource(
+                file: library.appendingPathComponent("unused"),
+                format: format, sampleRate: 44_100, bitDepth: 24)
+            let target = try XCTUnwrap(
+                TranscodePolicy.target(for: item, from: source), format.name)
+            XCTAssertEqual(target.format, .aacLC, format.name)
+            XCTAssertEqual(target.bitrate, 320_000, format.name)
+            XCTAssertEqual(target.bitrate, TranscodePolicy.aacBitrate, format.name)
+            XCTAssertEqual(target.fileExtension, "m4a", format.name)
+            XCTAssertEqual(target.sampleRate, 44_100, format.name)
+            XCTAssertEqual(target.bitDepth, 16, format.name)
+        }
+
+        // The plain `.convert` line still follows losslessness: a FLAC
+        // source becomes lossless ALAC, which is the contrast the blanket
+        // line exists to override.
+        let plainItem = PlanItem(action: .convert, sourceHash: hash,
+                                 path: "Music/tone.m4a", bytes: nil)
+        let flacSource = TranscodeSource(
+            file: library.appendingPathComponent("unused"),
+            format: .flac, sampleRate: 44_100, bitDepth: 16)
+        let plain = try XCTUnwrap(TranscodePolicy.target(for: plainItem,
+                                                         from: flacSource))
+        XCTAssertEqual(plain.format, .alac)
+        XCTAssertNil(plain.bitrate)
+    }
+
     /// A `.reduce` never resamples upward: the device plays 44.1 natively, and an
     /// upward conversion would invent samples. It also never deepens a source.
     func testAReductionNeverUpsamplesOrDeepens() throws {
