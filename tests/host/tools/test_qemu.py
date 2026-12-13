@@ -7,7 +7,7 @@ Two tests, and they are the two claims tools/qemu/den_qemu_run.py makes:
      the alignment self-test's DATA ABORT with FSR 0x1, and the bootloader and
      firmware ELF inspections;
   2. the same two executions through the module's own API, one at a time: the
-     smoke ELF exits 0 after printing all fourteen subsystem markers, and the
+     smoke ELF exits 0 after printing all fifteen subsystem markers, and the
      align-trap ELF really exits non-zero because the unaligned load faulted --
      a negative test that passes when nothing traps would prove nothing.
 
@@ -65,8 +65,8 @@ class QemuRunner(unittest.TestCase):
             text=True, timeout=600)
         output = result.stdout
         self.assertEqual(0, result.returncode, output)
-        # The positive half: fourteen subsystems ran and said so.
-        self.assertIn("QEMU-ARM926: ALL PASS (14/14 subsystems)", output)
+        # The positive half: fifteen subsystems ran and said so.
+        self.assertIn("QEMU-ARM926: ALL PASS (15/15 subsystems)", output)
         # The negative half: the strict-alignment fault really fired.
         self.assertIn("DATA ABORT", output)
         self.assertIn("fsr=0x00000001", output)
@@ -83,9 +83,9 @@ class QemuRunner(unittest.TestCase):
             QEMU, elfs["qemu_arm926_smoke.elf"], timeout=30.0)
         self.assertFalse(smoke.timed_out, smoke.output)
         self.assertEqual(0, smoke.returncode, smoke.output)
-        for number in range(1, 15):
-            self.assertIn("[%d/14]" % number, smoke.output)
-        self.assertIn("QEMU-ARM926: ALL PASS (14/14 subsystems)", smoke.output)
+        for number in range(1, 16):
+            self.assertIn("[%d/15]" % number, smoke.output)
+        self.assertIn("QEMU-ARM926: ALL PASS (15/15 subsystems)", smoke.output)
         self.assertNotIn("FAIL", smoke.output)
 
         trap = den_qemu_run.run_qemu(

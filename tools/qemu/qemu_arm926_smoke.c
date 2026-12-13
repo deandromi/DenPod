@@ -142,7 +142,7 @@ static void smoke_sha256(void)
     };
     uint8_t digest[32];
 
-    qemu_puts("[1/14] sha256...\n");
+    qemu_puts("[1/15] sha256...\n");
     den_sha256_hash((const uint8_t *)"", 0u, digest);
     check(bytes_eq(digest, empty_expect, 32u), "sha256 empty");
 
@@ -190,7 +190,7 @@ static void smoke_ed25519(void)
     };
     uint8_t bad_sig[64];
 
-    qemu_puts("[2/14] ed25519...\n");
+    qemu_puts("[2/15] ed25519...\n");
     check(den_boot_key_public[0] == 0x30u && den_boot_key_public[31] == 0x6bu,
           "boot key bytes");
     check(den_ed25519_verify(pk, sig, msg, 124u) == DEN_REFUSE_NONE,
@@ -312,7 +312,7 @@ static void smoke_state_and_records(void)
     uint8_t val_buf[4];
     static const uint8_t fake_hash[32] = { 0x42u };
 
-    qemu_puts("[3/14] crc32c, records, bootstate, boot_info, state_log...\n");
+    qemu_puts("[3/15] crc32c, records, bootstate, boot_info, state_log...\n");
     check(den_crc32c(0u, "123456789", 9u) == 0xe3069283u, "crc32c 123456789");
 
     memset(s_sectors, 0, sizeof(s_sectors));
@@ -454,7 +454,7 @@ static uint32_t s_mmu_ttb[DEN_MMU_SECTION_COUNT] __attribute__((aligned(16384)))
 
 static void smoke_mmu(void)
 {
-    qemu_puts("[4/14] mmu table build...\n");
+    qemu_puts("[4/15] mmu table build...\n");
     den_mmu_build(s_mmu_ttb);
     check((s_mmu_ttb[0] & 0xFFF0000Eu) == (DEN_BOARD_VECTOR_BASE | 0x0Eu),
           "mmu section 0 -> vector page cached");
@@ -495,7 +495,7 @@ static void smoke_index(void)
     const uint64_t ord_off = 12288u;
     const uint64_t anc_off = 16384u;
 
-    qemu_puts("[5/14] dnix index + cache...\n");
+    qemu_puts("[5/15] dnix index + cache...\n");
     memset(s_dnix_blob, 0, sizeof(s_dnix_blob));
     put_le32(s_dnix_blob + 0, DEN_INDEX_MAGIC);
     put_le16(s_dnix_blob + 4, DEN_INDEX_VERSION);
@@ -599,7 +599,7 @@ static void smoke_hfs(void)
     struct den_hfs_volume vol;
     uint8_t *vh;
 
-    qemu_puts("[6/14] hfs+ unicode & volume probe...\n");
+    qemu_puts("[6/15] hfs+ unicode & volume probe...\n");
     check(den_hfs_fast_unicode_compare(utf16_a, 3u, utf16_b, 3u) == 0,
           "hfs fast unicode compare");
     check(den_hfs_utf16be_to_utf8(utf16_a, 3u, utf8, sizeof(utf8)) == DEN_HFS_OK &&
@@ -843,7 +843,7 @@ static void smoke_audio_and_decoders(void)
     int16_t block[128];
     int32_t expected;
 
-    qemu_puts("[7/14] audio fixed/eq/ring/rg + 6 decoders, PCM CRCs...\n");
+    qemu_puts("[7/15] audio fixed/eq/ring/rg + 6 decoders, PCM CRCs...\n");
 
     check(den_audio_sat16(40000) == 32767 && den_audio_sat16(-40000) == -32768,
           "audio sat16");
@@ -1004,7 +1004,7 @@ static void smoke_model(void)
     den_model_playback pb;
     den_model_track cur = DEN_MODEL_TRACK_NONE;
 
-    qemu_puts("[8/14] model queue & playback...\n");
+    qemu_puts("[8/15] model queue & playback...\n");
     check(den_model_queue_init(&q, slots, 4u) == 1, "queue init");
     check(den_model_queue_set(&q, init_tracks, 3u) == 1, "queue set");
     check(den_model_queue_playing(&q, &cur) == 1 && cur == 10u, "queue playing 0");
@@ -1102,7 +1102,7 @@ static void smoke_storage_msc(void)
     static const uint8_t setup_set_cfg[8] = { 0x00u, 0x09u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
     uint8_t cbw[31];
 
-    qemu_puts("[9/14] storage block + USB MSC...\n");
+    qemu_puts("[9/15] storage block + USB MSC...\n");
     check(den_block_offset(DEN_BLOCK_4TB_SECTORS) == 4096000000000ull,
           "block 64-bit offset");
 
@@ -1399,7 +1399,7 @@ static void smoke_hfs_filesystem(void)
     uint32_t i;
     int pattern_ok = 1;
 
-    qemu_puts("[10/14] hfs+ btree/catalog/extents/filesystem...\n");
+    qemu_puts("[10/15] hfs+ btree/catalog/extents/filesystem...\n");
     hfs_fs_build();
 
     check(den_hfs_filesystem_mount(&fs, hfs_fs_read, NULL, 0u,
@@ -1577,7 +1577,7 @@ static void smoke_boot_verify(void)
     uint32_t i;
     int digest_ok = 1;
 
-    qemu_puts("[11/14] bootloader verify & boot flow...\n");
+    qemu_puts("[11/15] bootloader verify & boot flow...\n");
     boot_ram_reset();
     context.board_id = 0x00000001u; /* DEV_BOARD, as bootimage.py writes it */
     context.window.load_min = 0x08000000u;
@@ -1769,7 +1769,7 @@ static void smoke_sched_watchdog_startup(void)
     den_err status = DEN_ERR_BUSY;
     const den_watchdog_report *slip;
 
-    qemu_puts("[12/14] sched/watchdog/startup/time...\n");
+    qemu_puts("[12/15] sched/watchdog/startup/time...\n");
     check(den_time_init(fake_time_read) == DEN_OK, "time init");
     s_time_us = 1000u;
     check(den_time_now() == 1000u, "time reads the injected source");
@@ -2075,7 +2075,7 @@ static void smoke_ata_disk(void)
     uint32_t i;
     int data_ok = 1;
 
-    qemu_puts("[13/14] ATA LBA48 > 2 TiB & den_disk...\n");
+    qemu_puts("[13/15] ATA LBA48 > 2 TiB & den_disk...\n");
     s_ata_clock_ms = 0u;
     s_ata_busy_forever = 0u;
     s_ata_status = 0x40u; /* DRDY */
@@ -2328,7 +2328,7 @@ static void smoke_model_library(void)
     uint32_t number = 1u;
     uint32_t letter_entry = 99u;
 
-    qemu_puts("[14/14] model library over an in-memory DNIX index...\n");
+    qemu_puts("[14/15] model library over an in-memory DNIX index...\n");
     library_build();
     check(den_index_open(&index, library_read, NULL, sizeof(s_library_blob))
               == DEN_INDEX_OK,
@@ -2423,6 +2423,405 @@ static void smoke_model_library(void)
           "library artist albums end");
 }
 
+/* --- 15. Index v1.1 + 4-way LRU, 32-bit queue/shuffle, ATA standby -----
+ *
+ * Wave 2C. Wave 1B added den_err.h to den_ata.h and Wave 1C widened
+ * den_model_queue's capacity/count/head to uint32_t; subsystem 8 above needs
+ * no change for either (its calls and values are width-identical), and this
+ * subsystem exercises the wide forms on the target.
+ *
+ * den_board_6g_set_cpu_perf / den_board_6g_idle_us are deliberately NOT
+ * called here, and den_board_6g.c is not in SMOKE_SOURCES: both write
+ * S5L8702 hardware (CLKCON1 at 0x3C500004, Timer F/VIC0 for idle) and
+ * versatilepb has no such MMIO, so linking them would dereference addresses
+ * this machine does not have. Their write sequences stay host-tested only;
+ * this subsystem remains free of S5L8702 MMIO writes.
+ *
+ * Every multi-byte field below is written byte by byte (put_le16/32/64), so
+ * building the image is unaligned-safe under SCTLR.A=1 by construction.
+ */
+
+#define S15_BLOB_BYTES 204800u
+#define S15_REC_OFF 4096u
+#define S15_TEXT_OFF 8192u
+#define S15_ORDER_OFF 12288u
+#define S15_ANCHOR_OFF 16384u
+#define S15_ADIR_OFF 20480u
+#define S15_ALBUM_OFF 20512u
+#define S15_AALBUMS_OFF 20584u
+#define S15_HASH_OFF 20608u
+#define S15_TAIL_OFF 20672u
+
+static uint8_t s_smoke15_blob[S15_BLOB_BYTES];
+static uint8_t s_smoke15_pages[16u * DEN_INDEX_PAGE_BYTES];
+static uint32_t s_smoke15_tags[16u];
+static den_model_track s_big_src[600];
+static den_model_track s_big_slots[1024];
+static den_model_playback_shuffle_entry s_shuffle[600];
+static uint32_t s_seen[19u];
+static uint32_t s_rand_state;
+
+static int smoke15_read(void *ctx, uint64_t offset, void *buf, size_t len)
+{
+    (void)ctx;
+    if (offset + (uint64_t)len > (uint64_t)sizeof(s_smoke15_blob))
+        return -1;
+    memcpy(buf, s_smoke15_blob + (size_t)offset, len);
+    return 0;
+}
+
+static uint32_t smoke15_random(void *ctx, uint32_t limit)
+{
+    uint32_t v;
+
+    (void)ctx;
+    s_rand_state = s_rand_state * 1664525u + 1013904223u;
+    v = (s_rand_state >> 16) & 0xffu;
+    if (limit == 0u)
+        return 0u;
+    if (v >= limit)
+        v = limit - 1u;
+    return v;
+}
+
+static void smoke15_record(uint32_t number, uint64_t hash)
+{
+    uint8_t *at = s_smoke15_blob + S15_REC_OFF + number * DEN_INDEX_RECORD_BYTES;
+
+    put_le64(at + 0, hash);
+    put_le32(at + 8, 0u);
+    put_le32(at + 12, 8u);
+    put_le32(at + 16, 16u);
+    put_le32(at + 20, 24u);
+    put_le32(at + 24, 44144u);
+    put_le32(at + 28, 1000u + number);
+}
+
+static void smoke_wave2c(void)
+{
+    static const uint32_t collide_pages[4] = { 0u, 16u, 32u, 48u };
+    static const uint8_t collide_expect[4] = { 0x44u, 0xa1u, 0xb2u, 0xc3u };
+    struct den_index idx15;
+    struct den_index legacy;
+    struct den_index_cache cache15;
+    struct den_index_artist_dir adir;
+    struct den_index_album_dir album;
+    uint32_t first15 = 99u;
+    uint32_t count15 = 99u;
+    uint32_t record15 = 99u;
+    uint32_t i;
+    uint32_t p;
+    uint32_t round;
+    uint64_t misses_after_warmup;
+    uint8_t byte15 = 0u;
+    int lru_ok = 1;
+    den_model_queue q15;
+    den_model_track track15 = DEN_MODEL_TRACK_NONE;
+    int queue_ok = 1;
+    struct den_ata ata15;
+    struct den_ata_ident ident15;
+    struct den_ata_request req15;
+    uint8_t buf15[512];
+    den_ata_status st15 = DEN_ATA_BUSY;
+    uint32_t guard15;
+    int poll_ok = 0;
+
+    qemu_puts("[15/15] index v1.1 dirs/hash + 4-way LRU + 32-bit queue/shuffle + ATA standby...\n");
+
+    /* The v1.1 image: 4 records whose content hashes are not in record order,
+     * 2 artists, 3 albums (artist 10 owns albums 0 and 1, artist 20 album 2),
+     * and a hash index sorted by content_hash for the binary search. */
+    memset(s_smoke15_blob, 0, sizeof(s_smoke15_blob));
+    memset(s_smoke15_blob + 16u * DEN_INDEX_PAGE_BYTES, 0xa1, DEN_INDEX_PAGE_BYTES);
+    memset(s_smoke15_blob + 32u * DEN_INDEX_PAGE_BYTES, 0xb2, DEN_INDEX_PAGE_BYTES);
+    memset(s_smoke15_blob + 48u * DEN_INDEX_PAGE_BYTES, 0xc3, DEN_INDEX_PAGE_BYTES);
+    smoke15_record(0u, 0x2000ull);
+    smoke15_record(1u, 0x4000ull);
+    smoke15_record(2u, 0x1000ull);
+    smoke15_record(3u, 0x3000ull);
+    memcpy(s_smoke15_blob + S15_TEXT_OFF + 0u, "/a.wav", 7u);
+    memcpy(s_smoke15_blob + S15_TEXT_OFF + 8u, "Artist", 7u);
+    memcpy(s_smoke15_blob + S15_TEXT_OFF + 16u, "Album", 6u);
+    memcpy(s_smoke15_blob + S15_TEXT_OFF + 24u, "Song", 5u);
+    for (p = 0u; p < DEN_INDEX_ORDER_COUNT; ++p) {
+        for (i = 0u; i < 4u; ++i)
+            put_le32(s_smoke15_blob + S15_ORDER_OFF + p * 16u + i * 4u, i);
+    }
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 0u, 0u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 4u, 2u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 8u, 10u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 12u, 0u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 16u, 2u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 20u, 2u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 24u, 20u);
+    put_le32(s_smoke15_blob + S15_ADIR_OFF + 28u, 2u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 0u, 0u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 4u, 2u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 8u, 100u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 12u, 10u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 16u, 0u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 24u, 2u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 28u, 1u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 32u, 101u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 36u, 10u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 40u, 2u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 48u, 3u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 52u, 1u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 56u, 102u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 60u, 20u);
+    put_le32(s_smoke15_blob + S15_ALBUM_OFF + 64u, 3u);
+    put_le32(s_smoke15_blob + S15_AALBUMS_OFF + 0u, 10u);
+    put_le32(s_smoke15_blob + S15_AALBUMS_OFF + 4u, 0u);
+    put_le32(s_smoke15_blob + S15_AALBUMS_OFF + 8u, 10u);
+    put_le32(s_smoke15_blob + S15_AALBUMS_OFF + 12u, 1u);
+    put_le32(s_smoke15_blob + S15_AALBUMS_OFF + 16u, 20u);
+    put_le32(s_smoke15_blob + S15_AALBUMS_OFF + 20u, 2u);
+    put_le64(s_smoke15_blob + S15_HASH_OFF + 0u, 0x1000ull);
+    put_le32(s_smoke15_blob + S15_HASH_OFF + 8u, 2u);
+    put_le64(s_smoke15_blob + S15_HASH_OFF + 16u, 0x2000ull);
+    put_le32(s_smoke15_blob + S15_HASH_OFF + 24u, 0u);
+    put_le64(s_smoke15_blob + S15_HASH_OFF + 32u, 0x3000ull);
+    put_le32(s_smoke15_blob + S15_HASH_OFF + 40u, 3u);
+    put_le64(s_smoke15_blob + S15_HASH_OFF + 48u, 0x4000ull);
+    put_le32(s_smoke15_blob + S15_HASH_OFF + 56u, 1u);
+
+    put_le32(s_smoke15_blob + 0, DEN_INDEX_MAGIC);
+    put_le16(s_smoke15_blob + 4, DEN_INDEX_VERSION);
+    put_le16(s_smoke15_blob + 6, DEN_INDEX_HEADER_BYTES);
+    put_le32(s_smoke15_blob + 8, DEN_INDEX_PAGE_BYTES);
+    put_le32(s_smoke15_blob + 12, DEN_INDEX_PAGE_SHIFT);
+    put_le32(s_smoke15_blob + 16, DEN_INDEX_RECORD_BYTES);
+    put_le32(s_smoke15_blob + 20, 4u);
+    put_le64(s_smoke15_blob + 24, S15_REC_OFF);
+    put_le64(s_smoke15_blob + 32, S15_TEXT_OFF);
+    put_le64(s_smoke15_blob + 40, S15_ORDER_OFF);
+    put_le64(s_smoke15_blob + 48, S15_ANCHOR_OFF);
+    put_le64(s_smoke15_blob + 56, S15_TAIL_OFF);
+    put_le64(s_smoke15_blob + 64, S15_TAIL_OFF);
+    put_le32(s_smoke15_blob + 72, 0u);
+    put_le32(s_smoke15_blob + 76, DEN_INDEX_HEADER_FLAG_DIRS);
+    put_le64(s_smoke15_blob + 80, 4u * DEN_INDEX_RECORD_BYTES);
+    put_le64(s_smoke15_blob + 88, 64u);
+    put_le64(s_smoke15_blob + 96, DEN_INDEX_ORDER_COUNT * 4u * 4u);
+    put_le64(s_smoke15_blob + 104, DEN_INDEX_ANCHOR_COUNT * 8u);
+    put_le64(s_smoke15_blob + 112, 0u);
+    put_le64(s_smoke15_blob + 120, 0u);
+    put_le32(s_smoke15_blob + 128, 2u);
+    put_le32(s_smoke15_blob + 132, 3u);
+    put_le64(s_smoke15_blob + 168, S15_ADIR_OFF);
+    put_le64(s_smoke15_blob + 176, 2u * DEN_INDEX_ARTIST_DIR_BYTES);
+    put_le64(s_smoke15_blob + 184, S15_ALBUM_OFF);
+    put_le64(s_smoke15_blob + 192, 3u * DEN_INDEX_ALBUM_DIR_BYTES);
+    put_le64(s_smoke15_blob + 200, S15_AALBUMS_OFF);
+    put_le64(s_smoke15_blob + 208, 3u * DEN_INDEX_ARTIST_ALBUM_BYTES);
+    put_le64(s_smoke15_blob + 216, S15_HASH_OFF);
+    put_le64(s_smoke15_blob + 224, 4u * DEN_INDEX_HASH_ENTRY_BYTES);
+
+    check(den_index_open(&idx15, smoke15_read, NULL,
+                         (uint64_t)sizeof(s_smoke15_blob)) == DEN_INDEX_OK,
+          "v1.1 index open under SCTLR.A=1");
+    check(den_index_has_dirs(&idx15) == 1, "v1.1 has_dirs == 1");
+    check(den_index_open(&legacy, dnix_mem_read, NULL,
+                         (uint64_t)sizeof(s_dnix_blob)) == DEN_INDEX_OK &&
+          den_index_has_dirs(&legacy) == 0,
+          "legacy v1 index has_dirs == 0");
+    check(den_index_artist_dir_read(&idx15, 1u, &adir) == DEN_INDEX_OK &&
+          adir.first == 2u && adir.tracks == 2u && adir.artist_id == 20u &&
+          adir.first_record == 2u,
+          "v1.1 artist_dir_read");
+    check(den_index_artist_dir_read(&idx15, 2u, &adir) == DEN_INDEX_ERR_RANGE,
+          "v1.1 artist_dir_read past the end refused");
+    check(den_index_album_dir_read(&idx15, 2u, &album) == DEN_INDEX_OK &&
+          album.first == 3u && album.tracks == 1u && album.album_id == 102u &&
+          album.artist_id == 20u && album.first_record == 3u,
+          "v1.1 album_dir_read");
+    check(den_index_artist_albums_find(&idx15, 10u, &first15, &count15)
+              == DEN_INDEX_OK && first15 == 0u && count15 == 2u,
+          "v1.1 artist_albums_find artist 10");
+    check(den_index_artist_albums_find(&idx15, 20u, &first15, &count15)
+              == DEN_INDEX_OK && first15 == 2u && count15 == 1u,
+          "v1.1 artist_albums_find artist 20");
+    check(den_index_artist_albums_find(&idx15, 99u, &first15, &count15)
+              == DEN_INDEX_ERR_RANGE && count15 == 0u,
+          "v1.1 artist_albums_find miss is RANGE");
+    check(den_index_hash_find(&idx15, 0x3000ull, &record15) == DEN_INDEX_OK &&
+          record15 == 3u,
+          "v1.1 hash_find locates record 3 by binary search");
+    check(den_index_hash_find(&idx15, 0x9999ull, &record15)
+              == DEN_INDEX_ERR_RANGE,
+          "v1.1 hash_find miss is RANGE");
+
+    /* 4-way LRU: pages 0, 16, 32, 48 all map to set 0 of a 16-slot cache
+     * (4 sets x 4 ways). After one warmup pass they must stay resident
+     * together: eight alternating rounds, zero further misses. */
+    check(den_index_cache_init(&cache15, s_smoke15_pages, s_smoke15_tags, 16u)
+              == DEN_INDEX_OK,
+          "4-way LRU cache init (16 slots, 4 sets)");
+    for (p = 0u; p < 4u; ++p) {
+        uint64_t off = (uint64_t)collide_pages[p] * DEN_INDEX_PAGE_BYTES;
+        if (den_index_cache_read(&cache15, &idx15, off, &byte15, 1u)
+                != DEN_INDEX_OK ||
+            byte15 != collide_expect[p])
+            lru_ok = 0;
+    }
+    misses_after_warmup = cache15.misses;
+    for (round = 0u; round < 8u; ++round) {
+        for (p = 0u; p < 4u; ++p) {
+            uint64_t off = (uint64_t)collide_pages[p] * DEN_INDEX_PAGE_BYTES;
+            if (den_index_cache_read(&cache15, &idx15, off, &byte15, 1u)
+                    != DEN_INDEX_OK ||
+                byte15 != collide_expect[p])
+                lru_ok = 0;
+        }
+    }
+    check(lru_ok == 1, "4-way LRU colliding page bytes are the pages asked for");
+    check(cache15.misses == misses_after_warmup,
+          "4-way LRU: 0 colliding evictions after warmup");
+    check(cache15.hits >= 32u, "4-way LRU: alternating rounds all hit");
+
+    /* 32-bit ring queue: 600 rows, O(1) head moves, physical wrap past the
+     * 1024-row storage end (head 599 + 500 appends wraps to slot 0). */
+    for (i = 0u; i < 600u; ++i)
+        s_big_src[i] = (den_model_track)(i + 1u);
+    check(den_model_queue_init(&q15, s_big_slots, 1024u) == 1,
+          "32-bit queue init capacity 1024");
+    check(den_model_queue_set(&q15, s_big_src, 600u) == 1 &&
+          den_model_queue_count(&q15) == 600u &&
+          den_model_queue_playing(&q15, &track15) == 1 && track15 == 1u,
+          "32-bit queue set 600 rows");
+    check(den_model_queue_play_from(&q15, 599u) == 1 &&
+          den_model_queue_count(&q15) == 1u && q15.head == 599u &&
+          den_model_queue_playing(&q15, &track15) == 1 && track15 == 600u,
+          "32-bit queue play_from moves head O(1) to row 599");
+    for (i = 0u; i < 500u; ++i) {
+        if (den_model_queue_append(&q15, (den_model_track)(1001u + i)) != 1)
+            queue_ok = 0;
+    }
+    check(queue_ok == 1 && den_model_queue_count(&q15) == 501u,
+          "32-bit queue append 500 wraps the ring");
+    check(den_model_queue_row(&q15, 1u, &track15) == 1 && track15 == 1001u &&
+          den_model_queue_row(&q15, 425u, &track15) == 1 && track15 == 1425u &&
+          den_model_queue_row(&q15, 500u, &track15) == 1 && track15 == 1500u,
+          "32-bit queue wrapped rows read back in play order");
+    check(den_model_queue_advance(&q15) == 1 && q15.head == 600u &&
+          den_model_queue_playing(&q15, &track15) == 1 && track15 == 1001u,
+          "32-bit queue advance consumes the playing row");
+    check(den_model_queue_play_from(&q15, 499u) == 1 &&
+          den_model_queue_count(&q15) == 1u &&
+          den_model_queue_playing(&q15, &track15) == 1 && track15 == 1500u,
+          "32-bit queue play_from the last wrapped row");
+
+    /* Blocked smart shuffle over 600 entries (blocks of 512 + 88): exact
+     * permutation, no same-album/artist adjacency anywhere including the
+     * block seam, and just-played entries form each block's suffix (rule 2,
+     * since unique album/artist ids make every entry de-clump-equal). */
+    for (i = 0u; i < 600u; ++i) {
+        s_shuffle[i].track = (den_model_track)(i + 1u);
+        s_shuffle[i].album_id = i + 1u;
+        s_shuffle[i].artist_id = 600u - i;
+        s_shuffle[i].just_played = (i & 7u) == 0u ? 1u : 0u;
+        s_shuffle[i].album_group = 0u;
+        s_shuffle[i].artist_group = 0u;
+    }
+    s_rand_state = 0x12345678u;
+    check(den_model_playback_smart_shuffle(s_shuffle, 600u, 777u, 888u, 1,
+                                           smoke15_random, NULL) == 1,
+          "smart shuffle 600 (blocked >512) runs");
+    memset(s_seen, 0, sizeof(s_seen));
+    {
+        uint32_t perm_ok = 1u;
+        uint32_t counted = 0u;
+
+        for (i = 0u; i < 600u; ++i) {
+            uint32_t idx = (uint32_t)(s_shuffle[i].track - 1u);
+            uint32_t word;
+            uint32_t mask;
+
+            if (idx >= 600u) {
+                perm_ok = 0u;
+                continue;
+            }
+            word = idx >> 5;
+            mask = 1u << (idx & 31u);
+            if ((s_seen[word] & mask) != 0u)
+                perm_ok = 0u;
+            s_seen[word] |= mask;
+            ++counted;
+        }
+        check(perm_ok == 1u && counted == 600u,
+              "smart shuffle 600 is an exact permutation");
+    }
+    {
+        uint32_t seam_ok = 1u;
+
+        for (i = 1u; i < 600u; ++i) {
+            if (s_shuffle[i].album_id == s_shuffle[i - 1u].album_id ||
+                s_shuffle[i].artist_id == s_shuffle[i - 1u].artist_id)
+                seam_ok = 0u;
+        }
+        check(seam_ok == 1u,
+              "smart shuffle seam: no same-album/artist adjacency incl block seam");
+    }
+    {
+        uint32_t suffix_ok = 1u;
+        uint32_t block_start;
+
+        for (block_start = 0u; block_start < 600u; block_start += 512u) {
+            uint32_t block_end = block_start + 512u;
+            uint32_t seen_jp = 0u;
+
+            if (block_end > 600u)
+                block_end = 600u;
+            for (i = block_start; i < block_end; ++i) {
+                if (s_shuffle[i].just_played != 0u)
+                    seen_jp = 1u;
+                else if (seen_jp != 0u)
+                    suffix_ok = 0u;
+            }
+        }
+        check(suffix_ok == 1u,
+              "smart shuffle just-played entries suffix each block");
+    }
+
+    /* ATA STANDBY IMMEDIATE (0xE0) through begin/poll on subsystem 13's fake
+     * port: completion sets sleeping and counts the transition; the next
+     * read clears sleeping when its command is issued. */
+    s_ata_clock_ms = 0u;
+    s_ata_busy_forever = 0u;
+    s_ata_status = 0x40u;
+    s_ata_commands = 0u;
+    s_tf_history_len = 0u;
+    s_ata_data_mode = 0u;
+    s_ata_ident_index = 0u;
+    ata_build_identify(0x200000000ull, 1u);
+    memset(&ata15, 0, sizeof(ata15));
+    ata15.port.in8 = ata_fake_in8;
+    ata15.port.out8 = ata_fake_out8;
+    ata15.clock = ata_fake_clock;
+    ata15.limit_ms = DEN_ATA_ANSWER_MS;
+    check(den_ata_identify(&ata15, &ident15) == DEN_ATA_OK &&
+          ata15.sleeping == 0u && ata15.standby_count == 0u,
+          "ata standby: drive awake before 0xE0");
+    check(den_ata_begin_standby_request(&req15, &ata15, &ident15) == DEN_ATA_OK,
+          "ata begin standby request issues");
+    for (guard15 = 0u; guard15 < 8u; ++guard15) {
+        st15 = den_ata_poll(&req15, &ata15);
+        if (st15 != DEN_ATA_BUSY) {
+            poll_ok = st15 == DEN_ATA_OK ? 1 : 0;
+            break;
+        }
+    }
+    check(poll_ok == 1 && s_ata_last_command == 0xe0u,
+          "ata standby poll completes on STANDBY IMMEDIATE 0xE0");
+    check(ata15.sleeping == 1u && ata15.standby_count == 1u,
+          "ata standby sets sleeping=1 and standby_count==1");
+    check(den_ata_read(&ata15, &ident15, 5u, 1u, buf15) == DEN_ATA_OK &&
+          ata15.sleeping == 0u,
+          "ata read clears sleeping on issue");
+
+    check(1, "board 6g perf/idle kept off versatilepb (no S5L8702 MMIO)");
+}
+
 int den_qemu_main(void)
 {
     qemu_puts("QEMU-ARM926: DenPod bare-metal suite (SCTLR.A=1 strict alignment)\n");
@@ -2442,6 +2841,7 @@ int den_qemu_main(void)
     smoke_sched_watchdog_startup();
     smoke_ata_disk();
     smoke_model_library();
+    smoke_wave2c();
 
     if (s_failures != 0u) {
         qemu_puts("QEMU-ARM926: FAILED count=");
@@ -2450,6 +2850,6 @@ int den_qemu_main(void)
         return 1;
     }
 
-    qemu_puts("QEMU-ARM926: ALL PASS (14/14 subsystems)\n");
+    qemu_puts("QEMU-ARM926: ALL PASS (15/15 subsystems)\n");
     return 0;
 }

@@ -16,8 +16,8 @@ constitution (DEN_WARN, DEN_CODEGEN, DEN_ARCH from the root Makefile, through
 den_gates.py -- one copy, not a second one here):
 
   qemu_align_trap.elf     the negative self-test: an unaligned ldr must trap
-  qemu_arm926_smoke.elf    fourteen subsystems of device modules, linked as the
-                          device links them, must print ALL PASS (14/14)
+  qemu_arm926_smoke.elf    fifteen subsystems of device modules, linked as the
+                          device links them, must print ALL PASS (15/15)
 
 Then it reads the real DenPod ELFs (build/bootloader/bootloader.elf and
 build/firmware/firmware.elf) and checks the facts a header can state: ELF32
@@ -142,8 +142,8 @@ SMOKE_SOURCES = (
 
 ELF_NAMES = ("qemu_align_trap.elf", "qemu_arm926_smoke.elf")
 
-SMOKE_PASS = "QEMU-ARM926: ALL PASS (14/14 subsystems)"
-SMOKE_MARKERS = tuple("[%d/14]" % number for number in range(1, 15))
+SMOKE_PASS = "QEMU-ARM926: ALL PASS (15/15 subsystems)"
+SMOKE_MARKERS = tuple("[%d/15]" % number for number in range(1, 16))
 ABORT_FSR = "fsr=0x00000001"
 
 
