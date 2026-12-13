@@ -84,7 +84,9 @@ public struct DenPodIndexTrack: Hashable, Sendable {
                 bitrateKilobits: UInt16 = 0,
                 seekAnchors: [UInt64]? = nil) {
         self.contentHash = contentHash
-        self.path = path
+        // A NUL in a path is never a name; strip it here so no 0x00 can
+        // survive into the index's text pool as a field terminator.
+        self.path = path.replacingOccurrences(of: "\u{0}", with: "")
         self.artist = Self.trimmed(artist)
         self.album = Self.trimmed(album)
         self.title = Self.trimmed(title)
@@ -107,7 +109,13 @@ public struct DenPodIndexTrack: Hashable, Sendable {
     }
 
     private static func trimmed(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip any remaining NULs at this boundary: the text pool is
+        // NUL-terminated, so a 0x00 inside a field would truncate it on
+        // the device. ID3's multi-value separator is joined with ", " by
+        // `id3Text` before a value reaches here; anything still carrying a
+        // NUL (a hand-built record, an MP4 tag) loses it.
+        text.replacingOccurrences(of: "\u{0}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// §7.5's `Unknown//Unsorted`: no text at all. Whitespace-only fields were
@@ -445,9 +453,11 @@ public enum DenPodIndexWriter {
     ///
     /// The bytes go to a temporary file in the same directory — same volume, so
     /// the replace is a rename rather than a copy — and only after the whole file
-    /// exists is it moved into place. Then the file is read back and its size and
-    /// magic are checked: a write that cannot be read is not an index, and saying
-    /// so here keeps a silent half-file out of §9.9's path.
+    /// exists is it moved into place. Before the move, the temporary file is
+    /// read back and its size and magic are checked (`verifyWrittenIndex`):
+    /// a write that cannot be read is not an index, and refusing it here —
+    /// with the temporary removed — keeps the previous index intact rather
+    /// than replacing it with a silent half-file.
     @discardableResult
     public static func write(_ tracks: [DenPodIndexTrack],
                              to url: URL) throws -> Summary {
@@ -474,6 +484,17 @@ public enum DenPodIndexWriter {
             throw IndexError.writeFailed(error.localizedDescription)
         }
 
+        // Verify the temporary file BEFORE it replaces the index in place:
+        // a write that cannot be read back must never destroy the previous
+        // `/denpod-index`. On failure the temporary is removed and the old
+        // index stays exactly where it was.
+        do {
+            try verifyWrittenIndex(at: temporary, expectedBytes: data.count)
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
+
         do {
             if FileManager.default.fileExists(atPath: url.path) {
                 _ = try FileManager.default.replaceItemAt(url,
@@ -486,7 +507,17 @@ public enum DenPodIndexWriter {
             throw IndexError.writeFailed(error.localizedDescription)
         }
 
-        // Readback: the size and the magic, from the file that is now in place.
+        return Summary(records: tracks.count,
+                       bytes: data.count,
+                       textBytes: textByteCount(of: data))
+    }
+
+    /// Readback verification for a just-written index file: its size must
+    /// be the expected byte count and its header magic must read back.
+    /// `write(_:to:)` runs this on the temporary file after `synchronize()`
+    /// and before the rename into place, so a bad write is refused without
+    /// touching the previous index.
+    static func verifyWrittenIndex(at url: URL, expectedBytes: Int) throws {
         let attributes: [FileAttributeKey: Any]
         do {
             attributes = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -494,9 +525,9 @@ public enum DenPodIndexWriter {
             throw IndexError.verificationFailed(error.localizedDescription)
         }
         let size = (attributes[.size] as? NSNumber)?.intValue ?? -1
-        guard size == data.count else {
+        guard size == expectedBytes else {
             throw IndexError.verificationFailed(
-                "expected \(data.count) bytes, found \(size)")
+                "expected \(expectedBytes) bytes, found \(size)")
         }
 
         do {
@@ -512,10 +543,6 @@ public enum DenPodIndexWriter {
         } catch {
             throw IndexError.verificationFailed(error.localizedDescription)
         }
-
-        return Summary(records: tracks.count,
-                       bytes: data.count,
-                       textBytes: textByteCount(of: data))
     }
 
     // MARK: - reading back
@@ -1120,8 +1147,19 @@ public enum DenPodIndexWriter {
         default: decoded = nil
         }
         guard let text = decoded else { return "" }
-        return text.trimmingCharacters(
-            in: CharacterSet(charactersIn: "\u{0}").union(.whitespacesAndNewlines))
+        return joinedNULSeparated(text)
+    }
+
+    /// ID3 multi-value text frames separate values with NUL (and a single
+    /// trailing NUL terminates the whole frame). Joining the values with
+    /// ", " preserves every credit and guarantees no 0x00 survives into a
+    /// record field — the index text pool is NUL-terminated, so an embedded
+    /// NUL would truncate the field on the device.
+    private static func joinedNULSeparated(_ text: String) -> String {
+        text.components(separatedBy: "\u{0}")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
     }
 
     /// `TPE2` (v2.2's `TP2`) from an ID3v2 tag: the frame walk `id3Numbers`
@@ -1456,15 +1494,12 @@ public enum DenPodIndexWriter {
                 let kind = be32(data, at: cursor + 8) & 0x00FF_FFFF
                 guard kind == 1 else { return "" }
                 let body = (cursor + 16)..<(cursor + size)
-                return String(decoding: data[body], as: UTF8.self)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\u{0}")
-                        .union(.whitespacesAndNewlines))
+                return joinedNULSeparated(
+                    String(decoding: data[body], as: UTF8.self))
             }
             cursor += size
         }
-        return String(decoding: data[payload], as: UTF8.self)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\u{0}")
-                .union(.whitespacesAndNewlines))
+        return joinedNULSeparated(String(decoding: data[payload], as: UTF8.self))
     }
 
     /// `ftyp`, `moov`, `mdat`, `free`, `wide`, `skip`, `pnot` are the top-level

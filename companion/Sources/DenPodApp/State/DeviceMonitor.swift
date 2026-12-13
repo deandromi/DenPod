@@ -157,6 +157,11 @@ public final class DeviceMonitor {
     /// is the answer.
     @ObservationIgnored private var snapshotForTesting: DeviceSnapshot?
 
+    /// Test hook: hold `readDeviceSnapshot` open this long before answering
+    /// with `snapshotForTesting`, so a test can edit settings *during* a
+    /// read deterministically instead of racing the detached read.
+    @ObservationIgnored public var snapshotDelayForTesting: TimeInterval = 0
+
     public init() {
         notifications = NotificationBag(center: NSWorkspace.shared.notificationCenter)
     }
@@ -284,7 +289,13 @@ public final class DeviceMonitor {
     /// the sync as well as during it).
     public func readDeviceSnapshot(from device: ConnectedDevice)
         async -> DeviceSnapshot {
-        if let snapshotForTesting { return snapshotForTesting }
+        if let snapshotForTesting {
+            if snapshotDelayForTesting > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(
+                    snapshotDelayForTesting * 1_000_000_000))
+            }
+            return snapshotForTesting
+        }
         return await Task.detached(priority: .utility) {
             DeviceScan.snapshot(of: device)
         }.value
@@ -613,7 +624,7 @@ private enum DeviceScan {
     // MARK: the snapshot
 
     static func snapshot(of device: ConnectedDevice) -> DeviceSnapshot {
-        // The enumerator reports real paths, and `/var` is a symlink to
+        // The walk reports real paths, and `/var` is a symlink to
         // `/private/var` on macOS. `realpath` rather than Foundation's
         // `resolvingSymlinksInPath()`: the latter leaves a firmlink-mounted path
         // alone, and then every relative path below is rejected by a prefix that
@@ -623,46 +634,41 @@ private enum DeviceScan {
         let fileManager = FileManager.default
         let keys: [URLResourceKey] = [
             .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+            .isDirectoryKey,
         ]
         let keySet = Set(keys)
 
-        guard let enumerator = fileManager.enumerator(
-            at: root,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
-            return DeviceSnapshot(entries: [], freeBytes: device.freeBytes)
-        }
-
+        // The walk is recursive `contentsOfDirectory` calls rather than a
+        // single enumerator, so a directory that cannot be listed is a
+        // caught error with a name: it marks the read unclean instead of
+        // silently looking like an empty part of the volume. An empty
+        // entry list from a failed read must not look like an empty device.
+        var readWasClean = true
         var entries: [DeviceEntry] = []
         var lyricsEntries: [LyricsDeviceEntry] = []
-        while let url = enumerator.nextObject() as? URL {
-            let path = relativePath(of: url, under: root)
-            guard !path.isEmpty else { continue }
 
-            let top = path.split(separator: "/", maxSplits: 1,
-                                 omittingEmptySubsequences: true)
-                .first.map(String.init)?.lowercased() ?? ""
-            if ignoredTopLevel.contains(top) {
-                enumerator.skipDescendants()
-                continue
-            }
-
+        func processFile(_ url: URL, path: String) {
             // A `.lrc` beside a track is the device's lyrics sidecar (§4.4):
             // read it into the snapshot's own list, so the next plan can
             // recognise the copy it wrote instead of sending it again. It is
             // not an audio entry and never becomes one.
             let isLyrics = url.pathExtension.lowercased() == "lrc"
-            guard isLyrics || audioExtensions.contains(url.pathExtension.lowercased()) else {
-                continue
-            }
+            guard isLyrics
+                    || audioExtensions.contains(url.pathExtension.lowercased())
+            else { return }
             guard let values = try? url.resourceValues(forKeys: keySet),
                   values.isRegularFile == true,
                   values.isSymbolicLink != true,
                   let size = values.fileSize, size > 0 else {
-                continue
+                // An audio/lyrics file the walk found but could not read:
+                // the snapshot is missing a track, so it was not clean.
+                readWasClean = false
+                return
             }
-            guard let hash = try? ContentHash.of(fileAt: url) else { continue }
-
+            guard let hash = try? ContentHash.of(fileAt: url) else {
+                readWasClean = false
+                return
+            }
             if isLyrics {
                 lyricsEntries.append(LyricsDeviceEntry(
                     sourceHash: hash, path: path, bytes: UInt64(size),
@@ -675,12 +681,44 @@ private enum DeviceScan {
             }
         }
 
+        func walk(_ dir: URL, topLevel: Bool) {
+            let items: [URL]
+            do {
+                items = try fileManager.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: keys,
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants])
+            } catch {
+                readWasClean = false
+                return
+            }
+            for url in items {
+                let path = relativePath(of: url, under: root)
+                guard !path.isEmpty else { continue }
+                if topLevel {
+                    let top = path.split(separator: "/", maxSplits: 1,
+                                         omittingEmptySubsequences: true)
+                        .first.map(String.init)?.lowercased() ?? ""
+                    if ignoredTopLevel.contains(top) { continue }
+                }
+                let values = try? url.resourceValues(forKeys: keySet)
+                if values?.isDirectory == true,
+                   values?.isSymbolicLink != true {
+                    walk(url, topLevel: false)
+                    continue
+                }
+                processFile(url, path: path)
+            }
+        }
+        walk(root, topLevel: true)
+
         entries.sort { $0.path < $1.path }
         lyricsEntries.sort { $0.path < $1.path }
         return DeviceSnapshot(entries: entries,
                               freeBytes: liveFreeBytes(of: root,
                                                         fallback: device.freeBytes),
-                              lyricsEntries: lyricsEntries)
+                              lyricsEntries: lyricsEntries,
+                              readWasClean: readWasClean)
     }
 
     static func canonicalPath(_ path: String) -> String {

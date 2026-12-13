@@ -500,10 +500,18 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(t.transformation, .reduce(rate: 48_000, depth: nil))
     }
 
-    /// 32 kHz plays, on the codec's 8 MHz master clock (§11.5).
-    func testThirtyTwoPlaysAsItIs() {
+    /// Below 44.1 kHz the HAL has no native path yet (32 kHz is not
+    /// supported there), so the companion normalises the rate up to
+    /// 48 kHz — which preserves the source's full bandwidth —
+    /// instead of sending the file as it is.
+    func testThirtyTwoIsNormalisedToFortyEight() {
         let t = track(1, path: "Music/a.flac", format: .flac, rate: 32_000, depth: 16)
-        XCTAssertEqual(t.transformation, .none)
+        XCTAssertEqual(t.transformation, .reduce(rate: 48_000, depth: nil))
+        let deep = track(1, path: "Music/a.flac", format: .flac, rate: 32_000, depth: 24)
+        XCTAssertEqual(deep.transformation, .reduce(rate: 48_000, depth: 16))
+        let low = track(1, path: "Music/a.flac", format: .flac, rate: 22_050, depth: 16)
+        XCTAssertEqual(low.transformation, .reduce(rate: 48_000, depth: nil))
+        XCTAssertEqual(DeviceLimits.lowestNativeHz, 44_100)
     }
 
     /// §11.6: "A 24-bit file is converted to 16-bit at sync."

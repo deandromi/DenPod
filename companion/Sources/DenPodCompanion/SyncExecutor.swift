@@ -416,6 +416,76 @@ public struct SyncExecutor: Sendable {
         self.uploads = uploads
     }
 
+    // MARK: - stale temporaries
+
+    /// Is `name` one of this companion's hidden temporary file names?
+    ///
+    /// The writers that publish by rename all leave a hidden sibling behind
+    /// when the cable comes out mid-write: the executor's `.denpod-tmp-*`
+    /// copies, the index writer's `.denpod-index-*.tmp`, `DeviceSettings`'s
+    /// `.<name>-tmp-*` atomic writes (settings files and the sync-identity
+    /// map), and the cover writer's `.<name>.<uuid>.tmp`. Matching on those
+    /// exact shapes — never on a user file's name — is what makes the sweep
+    /// below safe to run over a whole volume.
+    public static func isStaleTemporaryName(_ name: String) -> Bool {
+        if name.hasPrefix(".denpod-tmp-") { return true }
+        if name.hasPrefix(".denpod-index-"), name.hasSuffix(".tmp") {
+            return true
+        }
+        // `DeviceSettingsStore.writeAtomically`: ".settings.bin-tmp-<uuid>".
+        if name.hasPrefix("."), name.contains("-tmp-") { return true }
+        // `DenPodCoverWriter`: ".<hash>.rgb68.<uuid>.tmp" — a dotted middle
+        // segment (the cover's own name) before the ".tmp" suffix.
+        if name.hasPrefix("."), name.hasSuffix(".tmp") {
+            let stem = name.dropFirst().dropLast(4)
+            if stem.contains(".") { return true }
+        }
+        return false
+    }
+
+    /// Remove orphaned temporary files under `root`, recursively, hidden
+    /// files included. Returns how many regular files were removed.
+    ///
+    /// A cable pull between a writer's temp file and its rename leaves the
+    /// bytes on the volume forever unless something collects them: the
+    /// `.denpod-tmp-*` copy of a song is album-sized. The sweep runs at sync
+    /// start, while no sync is in flight (so no live temporary can be swept
+    /// from under its writer), and it touches only regular, non-symlink
+    /// files whose names match `isStaleTemporaryName` — directories and
+    /// symlinks are descended past, never removed.
+    @discardableResult
+    public static func sweepStaleTemporaries(at root: URL) -> Int {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root.path, isDirectory: &isDir),
+              isDir.boolValue,
+              let enumerator = fm.enumerator(
+                  at: root,
+                  includingPropertiesForKeys: [.isRegularFileKey,
+                                               .isSymbolicLinkKey],
+                  options: []) else {
+            return 0
+        }
+        var removed = 0
+        for url in enumerator {
+            guard let url = url as? URL,
+                  isStaleTemporaryName(url.lastPathComponent),
+                  let values = try? url.resourceValues(
+                      forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                continue
+            }
+            do {
+                try fm.removeItem(at: url)
+                removed += 1
+            } catch {
+                continue
+            }
+        }
+        return removed
+    }
+
     // MARK: - a whole plan
 
     /// Run every line, in the plan's order, one attempt each.

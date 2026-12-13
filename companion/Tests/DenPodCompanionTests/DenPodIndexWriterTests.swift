@@ -920,4 +920,81 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertEqual(DenPodIndexWriter.albumArtist(in: Data()), "")
         XCTAssertEqual(DenPodIndexWriter.albumArtist(in: flac(comments: [])), "")
     }
+
+    // MARK: - NUL-separated tag values (COMP-10)
+
+    /// ID3 multi-value frames separate values with NUL: the album artist
+    /// must come back joined with ", ", with no 0x00 surviving.
+    func testNULSeparatedID3AlbumArtistIsJoined() {
+        let data = id3v2(3, frames: [("TPE2", "Alpha\u{0}Beta\u{0}")])
+        XCTAssertEqual(DenPodIndexWriter.albumArtist(in: data), "Alpha, Beta")
+        let spaced = id3v2(3, frames: [("TPE2", " Alpha \u{0} Beta\u{0}\u{0}")])
+        XCTAssertEqual(DenPodIndexWriter.albumArtist(in: spaced), "Alpha, Beta")
+    }
+
+    /// A hand-built record carrying NULs loses them at the boundary, and a
+    /// written index read back carries no NUL in its text fields.
+    func testIndexTrackStripsEmbeddedNULs() throws {
+        let hash = ContentHash(String(repeating: "cd", count: 32))!
+        let track = DenPodIndexTrack(contentHash: hash, path: "Music/a\u{0}b.flac",
+                                     artist: "A\u{0}B", album: "X\u{0}",
+                                     title: "\u{0}Title", lengthBytes: 10,
+                                     format: .flac)
+        XCTAssertEqual(track.artist, "AB")
+        XCTAssertEqual(track.album, "X")
+        XCTAssertEqual(track.title, "Title")
+        XCTAssertEqual(track.path, "Music/ab.flac")
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodNul-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent(DenPodIndexWriter.fileName)
+        _ = try DenPodIndexWriter.write([track], to: url)
+        let readBack = try DenPodIndexWriter.readTracks(at: url)
+        XCTAssertEqual(readBack.first?.artist, "AB")
+        XCTAssertFalse(readBack.first?.artist.contains("\u{0}") ?? true)
+    }
+
+    // MARK: - pre-replace verification (COMP-08)
+
+    /// `verifyWrittenIndex` accepts a file `write` produced, and refuses a
+    /// truncated one and a wrong-magic one — the refusal `write` runs on
+    /// its temporary file BEFORE replacing the previous index.
+    func testVerifyWrittenIndexAcceptsGoodAndRefusesBadFiles() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodVerify-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent(DenPodIndexWriter.fileName)
+        let hash = ContentHash(String(repeating: "ab", count: 32))!
+        let summary = try DenPodIndexWriter.write(
+            [DenPodIndexTrack(contentHash: hash, path: "Music/a.flac",
+                              artist: "A", title: "T", lengthBytes: 1,
+                              format: .flac)], to: url)
+        XCTAssertNoThrow(try DenPodIndexWriter.verifyWrittenIndex(
+            at: url, expectedBytes: summary.bytes))
+
+        let truncated = dir.appendingPathComponent("truncated.bin")
+        try Data("DNIX".utf8).write(to: truncated)
+        XCTAssertThrowsError(try DenPodIndexWriter.verifyWrittenIndex(
+            at: truncated, expectedBytes: summary.bytes)) { error in
+            guard case DenPodIndexWriter.IndexError.verificationFailed = error
+            else { XCTFail("expected verificationFailed, got \(error)"); return }
+        }
+
+        let wrongMagic = dir.appendingPathComponent("wrong.bin")
+        var bytes = try Data(contentsOf: url)
+        bytes[0] = 0x58
+        try bytes.write(to: wrongMagic)
+        XCTAssertThrowsError(try DenPodIndexWriter.verifyWrittenIndex(
+            at: wrongMagic, expectedBytes: summary.bytes)) { error in
+            guard case DenPodIndexWriter.IndexError.verificationFailed = error
+            else { XCTFail("expected verificationFailed, got \(error)"); return }
+        }
+        XCTAssertThrowsError(try DenPodIndexWriter.verifyWrittenIndex(
+            at: url, expectedBytes: summary.bytes + 64))
+    }
 }

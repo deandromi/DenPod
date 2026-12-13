@@ -591,6 +591,39 @@ final class TranscoderTests: XCTestCase {
         XCTAssertNil(target.bitrate)
     }
 
+    /// Below 44.1 kHz there is no native device path yet, so the target
+    /// rate is normalised UP to 48 kHz for both a `.reduce` the planner
+    /// named at 48 kHz and a plain `.convert` — 48 kHz preserves the
+    /// source's full bandwidth instead of dropping the file to a rate
+    /// the HAL cannot play as-is.
+    func testSubFortyFourPointOneSourcesAreNormalisedToFortyEightKilohertz() throws {
+        let hash = ContentHash(String(repeating: "e", count: 64))!
+        let source = TranscodeSource(
+            file: library.appendingPathComponent("unused"),
+            format: .flac, sampleRate: 32_000, bitDepth: 16)
+
+        let reduceItem = PlanItem(action: .reduce(rate: 48_000, depth: nil),
+                                  sourceHash: hash, path: "Music/tone.flac",
+                                  bytes: nil)
+        let reduced = try XCTUnwrap(
+            TranscodePolicy.target(for: reduceItem, from: source))
+        XCTAssertEqual(reduced.sampleRate, 48_000)
+
+        let convertItem = PlanItem(action: .convert, sourceHash: hash,
+                                   path: "Music/tone.m4a", bytes: nil)
+        let converted = try XCTUnwrap(
+            TranscodePolicy.target(for: convertItem, from: source))
+        XCTAssertEqual(converted.sampleRate, 48_000)
+
+        // 44.1 kHz itself is untouched: native rates never move.
+        let nativeSource = TranscodeSource(
+            file: library.appendingPathComponent("unused"),
+            format: .flac, sampleRate: 44_100, bitDepth: 16)
+        let native = try XCTUnwrap(
+            TranscodePolicy.target(for: convertItem, from: nativeSource))
+        XCTAssertEqual(native.sampleRate, 44_100)
+    }
+
     // MARK: - the seam
 
     /// §7.7's failure list is one list. The producer's own sentence is the reason a

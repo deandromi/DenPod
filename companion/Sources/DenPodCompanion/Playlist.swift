@@ -19,6 +19,10 @@ public struct DenPodPlaylist: Codable, Equatable, Identifiable, Hashable, Sendab
 public enum PlaylistError: Error, Equatable, LocalizedError {
     case invalidPlaylistName(String)
     case unsafeTrackPath(String)
+    /// An existing `.m3u`/`.m3u8` file on the volume could not be read or
+    /// parsed. Named apart from "no playlists" because silently dropping
+    /// the file would let a later sync delete it as if it never existed.
+    case readFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +30,8 @@ public enum PlaylistError: Error, Equatable, LocalizedError {
             return "invalid playlist name: \"\(name)\""
         case .unsafeTrackPath(let path):
             return "unsafe playlist track path: \"\(path)\""
+        case .readFailed(let path):
+            return "a playlist on the device could not be read: \"\(path)\""
         }
     }
 }
@@ -124,10 +130,16 @@ public enum PlaylistDirectory {
         let dir = directoryURL(for: mountURL)
         let fm = FileManager.default
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+        guard fm.fileExists(atPath: dir.path, isDirectory: &isDir) else {
+            // No `Playlists` directory at all: genuinely no playlists.
             return []
         }
+        guard isDir.boolValue else {
+            throw PlaylistError.readFailed(dir.lastPathComponent)
+        }
 
+        // A listing failure propagates: `[]` here would read as "the
+        // device has no playlists" and the next sync would delete them.
         let items = try fm.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
@@ -138,18 +150,39 @@ public enum PlaylistDirectory {
         for url in items {
             let ext = url.pathExtension.lowercased()
             guard ext == "m3u" || ext == "m3u8" else { continue }
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                  values.isRegularFile == true, values.isSymbolicLink != true,
-                  let data = try? Data(contentsOf: url) else {
-                continue
+            // An existing playlist file that is unreadable, not a regular
+            // file, or unparseable is thrown, never silently dropped: the
+            // caller must leave its own playlist list untouched instead of
+            // syncing an empty one over the device's.
+            let values: URLResourceValues
+            do {
+                values = try url.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            } catch {
+                throw PlaylistError.readFailed(url.lastPathComponent)
+            }
+            guard values.isRegularFile == true,
+                  values.isSymbolicLink != true else {
+                throw PlaylistError.readFailed(url.lastPathComponent)
+            }
+            let data: Data
+            do {
+                data = try Data(contentsOf: url)
+            } catch {
+                throw PlaylistError.readFailed(url.lastPathComponent)
             }
             let content = String(data: data, encoding: .utf8)
                 ?? String(data: data, encoding: .isoLatin1)
-            guard let content else { continue }
+            guard let content else {
+                throw PlaylistError.readFailed(url.lastPathComponent)
+            }
             let name = url.deletingPathExtension().lastPathComponent
-            guard let parsed = try? PlaylistCodec.parseM3U(content, name: name,
-                                                           skipInvalidLines: true) else {
-                continue
+            let parsed: DenPodPlaylist
+            do {
+                parsed = try PlaylistCodec.parseM3U(content, name: name,
+                                                    skipInvalidLines: true)
+            } catch {
+                throw PlaylistError.readFailed(url.lastPathComponent)
             }
             playlists.append(parsed)
         }

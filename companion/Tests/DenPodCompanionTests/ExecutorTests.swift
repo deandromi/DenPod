@@ -891,6 +891,69 @@ final class ExecutorTests: XCTestCase {
                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     }
 
+    // MARK: - stale temporaries (COMP-04)
+
+    /// The sweep removes exactly the hidden temporaries the companion's
+    /// writers can orphan — executor copies, index, settings/identity
+    /// atomic writes, covers — recursively, and nothing else: real music,
+    /// a merely-hidden file, a directory with a temporary's name, and a
+    /// symlink with a temporary's name all survive.
+    func testSweepStaleTemporariesRemovesOnlyOrphanedTemporaries() throws {
+        func plant(_ relative: String) throws -> URL {
+            let url = volume.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data("stale".utf8).write(to: url)
+            return url
+        }
+
+        let stale = [
+            try plant(".denpod-tmp-1111"),
+            try plant("Music/.denpod-tmp-2222"),
+            try plant(".denpod-index-3333.tmp"),
+            try plant(".denpod/.settings.bin-tmp-4444"),
+            try plant(".denpod/.sync-identities.json-tmp-5555"),
+            try plant("Covers/.abcd1234.rgb68.6666.tmp"),
+        ]
+        let kept = [
+            try plant("Music/Song.flac"),
+            try plant(".hidden-notes"),
+            try plant("Music/.normal-hidden"),
+            try plant("Covers/abcd1234.rgb68"),
+        ]
+        let tempDir = volume.appendingPathComponent(".denpod-tmp-dir")
+        try FileManager.default.createDirectory(at: tempDir,
+                                                withIntermediateDirectories: true)
+        let link = volume.appendingPathComponent(".denpod-tmp-link")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: kept[0])
+
+        let removed = SyncExecutor.sweepStaleTemporaries(at: volume)
+
+        XCTAssertEqual(removed, stale.count)
+        for url in stale {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path),
+                           url.lastPathComponent)
+        }
+        for url in kept {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path),
+                          url.lastPathComponent)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: link.path))
+
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".denpod-tmp-x"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".denpod-index-x.tmp"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".settings.json-tmp-x"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".hash.rgb112.x.tmp"))
+        XCTAssertFalse(SyncExecutor.isStaleTemporaryName("Song.flac"))
+        XCTAssertFalse(SyncExecutor.isStaleTemporaryName(".denpod"))
+        XCTAssertFalse(SyncExecutor.isStaleTemporaryName("denpod-index"))
+        XCTAssertEqual(SyncExecutor.sweepStaleTemporaries(
+            at: volume.appendingPathComponent("missing")), 0)
+    }
+
     /// The executor hashes in 64 KiB chunks; a file that crosses three chunk
     /// boundaries must hash as if it had been read in one go.
     func testTheFileHashStreamsAcrossChunkBoundaries() throws {

@@ -79,4 +79,58 @@ final class PlaylistTests: XCTestCase {
             atPath: PlaylistDirectory.directoryURL(for: dir).appendingPathComponent("Old.m3u").path
         ))
     }
+
+    // MARK: - unreadable playlists are thrown, never dropped (COMP-01)
+
+    private func playlistTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodPlaylistsBad-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testReadAllReturnsEmptyWhenPlaylistsDirectoryDoesNotExist() throws {
+        let dir = try playlistTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertEqual(try PlaylistDirectory.readAll(from: dir), [])
+    }
+
+    /// A `.m3u` that is a directory is an existing playlist file that
+    /// cannot be read as one: `readAll` throws rather than dropping it
+    /// (a dropped playlist would be deleted by the next sync).
+    func testReadAllThrowsOnUnreadablePlaylistFile() throws {
+        let dir = try playlistTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let playlistsDir = PlaylistDirectory.directoryURL(for: dir)
+        try FileManager.default.createDirectory(
+            at: playlistsDir.appendingPathComponent("Broken.m3u"),
+            withIntermediateDirectories: true)
+
+        XCTAssertThrowsError(try PlaylistDirectory.readAll(from: dir)) { error in
+            XCTAssertEqual(error as? PlaylistError, .readFailed("Broken.m3u"))
+        }
+    }
+
+    func testReadAllThrowsInsteadOfDroppingABadFileBesideAGoodOne() throws {
+        let dir = try playlistTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try PlaylistDirectory.sync(
+            [DenPodPlaylist(name: "Good", trackPaths: ["Music/a.flac"])], to: dir)
+        let playlistsDir = PlaylistDirectory.directoryURL(for: dir)
+        try FileManager.default.createDirectory(
+            at: playlistsDir.appendingPathComponent("Broken.m3u8"),
+            withIntermediateDirectories: true)
+
+        XCTAssertThrowsError(try PlaylistDirectory.readAll(from: dir))
+    }
+
+    func testReadAllThrowsWhenPlaylistsPathIsAFile() throws {
+        let dir = try playlistTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("not a directory".utf8).write(
+            to: PlaylistDirectory.directoryURL(for: dir))
+
+        XCTAssertThrowsError(try PlaylistDirectory.readAll(from: dir))
+    }
 }

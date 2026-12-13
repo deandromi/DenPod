@@ -17,7 +17,8 @@ public struct DeviceSettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 header
 
-                settingsGroup("Appearance") {
+                settingsGroup("Appearance",
+                              disabled: store.settingsEditingDisabled) {
                     settingRow("Accent colour",
                                detail: "Applies across the companion window and synced to the DenPod display.") {
                         accentPicker(selection: accentBinding(for: store))
@@ -58,7 +59,8 @@ public struct DeviceSettingsView: View {
                     }
                 }
 
-                settingsGroup("Playback & Equalizer") {
+                settingsGroup("Playback & Equalizer",
+                              disabled: store.settingsEditingDisabled) {
                     settingRow("Shuffle",
                                detail: "Shuffles playback order within the current collection.") {
                         toggle("Shuffle", isOn: shuffleBinding(for: store))
@@ -132,7 +134,8 @@ public struct DeviceSettingsView: View {
                     customEQSection(store: store)
                 }
 
-                settingsGroup("Display & Sync") {
+                settingsGroup("Display & Sync",
+                              disabled: store.settingsEditingDisabled) {
                     settingRow("Backlight timeout",
                                detail: "How long the screen stays lit after the last wheel turn.") {
                         Picker("Backlight timeout", selection: backlightBinding(for: store)) {
@@ -337,6 +340,7 @@ public struct DeviceSettingsView: View {
 
     private func settingsGroup<Content: View>(
         _ title: String,
+        disabled: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -355,6 +359,10 @@ public struct DeviceSettingsView: View {
                     .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
             }
         }
+        // While a connected device is still being read, its settings
+        // pickers are disabled (`settingsEditingDisabled`); with nothing
+        // connected they stay enabled.
+        .disabled(disabled)
     }
 
     // MARK: - Accent Swatches & 5-Band EQ

@@ -294,6 +294,91 @@ final class DeviceSettingsTests: XCTestCase {
         XCTAssertEqual(loaded, settings)
     }
 
+    // MARK: - sibling corruption (COMP-09/COMP-06)
+
+    private func settingsTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodSettingsSibling-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// The binary is written FIRST (the firmware reads `.bin` only): after
+    /// a write, `.bin`'s modification time is no later than `.json`'s, so a
+    /// kill between the two writes leaves the firmware's file holding the
+    /// new settings rather than a generation behind.
+    func testStoreWritesBinaryBeforeJSON() throws {
+        let dir = try settingsTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try DeviceSettingsStore.write(DeviceSettings(accentIndex: 2), to: dir)
+
+        let binDate = try XCTUnwrap(
+            FileManager.default.attributesOfItem(
+                atPath: DeviceSettingsStore.binaryURL(for: dir).path)[.modificationDate]
+                as? Date)
+        let jsonDate = try XCTUnwrap(
+            FileManager.default.attributesOfItem(
+                atPath: DeviceSettingsStore.jsonURL(for: dir).path)[.modificationDate]
+                as? Date)
+        XCTAssertTrue(binDate <= jsonDate,
+                      "settings.bin (\(binDate)) written before settings.json (\(jsonDate))")
+    }
+
+    func testReadReturnsValidJSONSiblingWhenBinaryIsCorrupt() throws {
+        let dir = try settingsTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = DeviceSettings(accentIndex: 3, volume255: 42,
+                                      updatedUnixSeconds: 500)
+        try DeviceSettingsStore.write(settings, to: dir)
+        try Data("not a settings binary".utf8).write(
+            to: DeviceSettingsStore.binaryURL(for: dir))
+
+        XCTAssertEqual(try DeviceSettingsStore.read(from: dir), settings)
+    }
+
+    func testReadReturnsValidBinarySiblingWhenJSONIsCorrupt() throws {
+        let dir = try settingsTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = DeviceSettings(accentIndex: 1, volume255: 99,
+                                      updatedUnixSeconds: 700)
+        try DeviceSettingsStore.write(settings, to: dir)
+        try Data("{corrupt json".utf8).write(
+            to: DeviceSettingsStore.jsonURL(for: dir))
+
+        XCTAssertEqual(try DeviceSettingsStore.read(from: dir), settings)
+    }
+
+    func testReadThrowsWhenBothSiblingsAreCorrupt() throws {
+        let dir = try settingsTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try DeviceSettingsStore.write(DeviceSettings(), to: dir)
+        try Data("garbage bin".utf8).write(
+            to: DeviceSettingsStore.binaryURL(for: dir))
+        try Data("garbage json".utf8).write(
+            to: DeviceSettingsStore.jsonURL(for: dir))
+
+        XCTAssertThrowsError(try DeviceSettingsStore.read(from: dir))
+    }
+
+    func testReadThrowsWhenTheOnlySiblingIsCorrupt() throws {
+        let dir = try settingsTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(
+            at: DeviceSettingsStore.directoryURL(for: dir),
+            withIntermediateDirectories: true)
+        try Data("garbage".utf8).write(
+            to: DeviceSettingsStore.binaryURL(for: dir))
+
+        XCTAssertThrowsError(try DeviceSettingsStore.read(from: dir))
+    }
+
+    func testReadReturnsNilWhenNeitherSiblingExists() throws {
+        let dir = try settingsTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNil(try DeviceSettingsStore.read(from: dir))
+    }
+
     func testFirmwareCDecoderMatchesSwiftBinaryOutput() throws {
         let root = repositoryRoot
         let prefsSource = root.appendingPathComponent("firmware/den_prefs.c")

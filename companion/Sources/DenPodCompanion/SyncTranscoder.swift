@@ -15,7 +15,9 @@
 //   * **§11.5, §11.6, §11.16 — the ceiling is 48 kHz and 16-bit**, and it is a
 //     ceiling, not a destination: a 44.1 kHz file stays at 44.1, because
 //     resampling upward would invent samples the source never had. A planner may
-//     ask for a rate below the source's; nothing may ask for one above it.
+//     ask for a rate below the source's; nothing may ask for one above it —
+//     except a source below 44.1 kHz, which the device cannot play natively
+//     yet and which is normalised to 48 kHz (full bandwidth preserved).
 //   * **§14.2 — a number carries its source.** The output format, rate, depth and
 //     (for AAC) bitrate are values the caller can inspect before a byte is
 //     written (`TranscodePolicy`), not something buried in a command line.
@@ -239,10 +241,17 @@ public enum TranscodePolicy {
         source.isLossless ? .alac : .aacLC
     }
 
-    /// A ceiling, not a destination: never above 48 kHz and never above the
-    /// source's own rate, because resampling upward invents samples.
+    /// The rate the artefact is written at. Above the source's own rate is
+    /// never requested for a native-rate source, because resampling upward
+    /// invents samples — with one exception: a source below 44.1 kHz (32 kHz
+    /// and under) has no native path on the device yet, so it is normalised
+    /// to 48 kHz, which preserves its full bandwidth. Everything is capped
+    /// at 48 kHz.
     private static func clamped(rate: UInt32, to sourceRate: UInt32) -> UInt32 {
-        min(rate, sourceRate, DeviceLimits.highestPlayableHz)
+        if sourceRate < DeviceLimits.lowestNativeHz {
+            return DeviceLimits.highestPlayableHz
+        }
+        return min(rate, sourceRate, DeviceLimits.highestPlayableHz)
     }
 
     /// §11.6: 16-bit is what the device plays, and a shallower source is not

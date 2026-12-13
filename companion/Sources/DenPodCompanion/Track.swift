@@ -56,8 +56,16 @@ public struct Track: Hashable, Sendable {
             // so the value here says only "a different container".
             return .convert
         }
-        let rate: UInt32? = sampleRate > DeviceLimits.highestPlayableHz
-            ? DeviceLimits.highestPlayableHz : nil
+        // Above 48 kHz the rate comes down to 48 kHz; below 44.1 kHz it is
+        // normalised up to 48 kHz (the HAL has no 32 kHz path yet, and 48 kHz
+        // preserves the source's full bandwidth). 44.1/48 kHz copy as they are.
+        let rate: UInt32?
+        if sampleRate > DeviceLimits.highestPlayableHz
+            || sampleRate < DeviceLimits.lowestNativeHz {
+            rate = DeviceLimits.highestPlayableHz
+        } else {
+            rate = nil
+        }
         let depth: UInt16? = bitDepth > DeviceLimits.deepestPlayableBits
             ? DeviceLimits.deepestPlayableBits : nil
         if rate == nil && depth == nil { return .none }
@@ -148,10 +156,19 @@ public struct DeviceSnapshot: Sendable {
     /// volume; this module never asks the disk anything.
     public let freeBytes: UInt64
 
+    /// Whether the volume was read cleanly: enumerator creation and every
+    /// directory read succeeded. False means `entries` may be an incomplete
+    /// picture of the volume (a failed read looks exactly like an empty
+    /// device), so an empty write must not be trusted over a non-empty
+    /// index. Defaults to true for snapshots built by hand in tests.
+    public let readWasClean: Bool
+
     public init(entries: [DeviceEntry], freeBytes: UInt64,
-                lyricsEntries: [LyricsDeviceEntry] = []) {
+                lyricsEntries: [LyricsDeviceEntry] = [],
+                readWasClean: Bool = true) {
         self.entries = entries
         self.lyricsEntries = lyricsEntries
         self.freeBytes = freeBytes
+        self.readWasClean = readWasClean
     }
 }

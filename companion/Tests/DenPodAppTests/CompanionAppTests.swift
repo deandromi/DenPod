@@ -402,7 +402,9 @@ final class CompanionAppTests: XCTestCase {
     }
 
     /// The write-side guard of the same gate: an index behind a snapshot
-    /// that read no entries is never overwritten with zero records.
+    /// that read no entries is never overwritten with zero records — when
+    /// the read was NOT clean (`readWasClean == false`), because then the
+    /// empty snapshot may simply be a failed read of a full volume.
     func testIndexGuardRefusesToOverwriteNonEmptyIndexWithZeroRecords() async throws {
         let dir = try tempDeviceDir("GateZero")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -414,7 +416,19 @@ final class CompanionAppTests: XCTestCase {
         _ = try DenPodIndexWriter.write([kept], to: indexURL)
         let indexBefore = try Data(contentsOf: indexURL)
 
-        let (store, _) = connectedStore(to: dir, id: "mock-gate-zero")
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor,
+                                   secretStore: InMemorySecretStore())
+        store.updateFeedURL = ""
+        monitor.setSnapshotForTesting(DeviceSnapshot(
+            entries: [], freeBytes: 50_000_000, readWasClean: false))
+        monitor.setDevicesForTesting(connected: ConnectedDevice(
+            id: "mock-gate-zero", name: "DenPod Classic", mountURL: dir,
+            bsdDisk: "disk99", totalBytes: 100_000_000,
+            freeBytes: 50_000_000,
+            version: DenPodVersion(major: 0, minor: 1, patch: 0),
+            bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+            boardID: 1, failureCode: nil), attached: nil)
         store.markSettingsChanged()
         await store.startSync()
 
@@ -422,6 +436,369 @@ final class CompanionAppTests: XCTestCase {
                        "the non-empty index is preserved byte for byte")
         XCTAssertTrue(store.statusMessage?.contains("could not be written") ?? false,
                       store.statusMessage ?? "nil")
+    }
+
+    /// The other half of the guard: a CLEAN empty read is a genuinely
+    /// empty device, and repairing its index down to zero records is
+    /// allowed — the refusal above is only for unclean reads.
+    func testIndexGuardAllowsEmptyRepairAfterCleanEmptyRead() async throws {
+        let dir = try tempDeviceDir("GateZeroClean")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let indexURL = dir.appendingPathComponent(DenPodIndexWriter.fileName)
+        let kept = DenPodIndexTrack(
+            contentHash: ContentHash(String(repeating: "ab", count: 32))!,
+            path: "Music/Gone.flac", artist: "Kept Artist", album: "Album",
+            title: "Gone", lengthBytes: 10, format: .flac)
+        _ = try DenPodIndexWriter.write([kept], to: indexURL)
+
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor,
+                                   secretStore: InMemorySecretStore())
+        store.updateFeedURL = ""
+        monitor.setSnapshotForTesting(DeviceSnapshot(
+            entries: [], freeBytes: 50_000_000, readWasClean: true))
+        monitor.setDevicesForTesting(connected: ConnectedDevice(
+            id: "mock-gate-zero-clean", name: "DenPod Classic", mountURL: dir,
+            bsdDisk: "disk99", totalBytes: 100_000_000,
+            freeBytes: 50_000_000,
+            version: DenPodVersion(major: 0, minor: 1, patch: 0),
+            bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+            boardID: 1, failureCode: nil), attached: nil)
+        store.markSettingsChanged()
+        await store.startSync()
+
+        let records = try DenPodIndexWriter.readTracks(at: indexURL)
+        XCTAssertTrue(records.isEmpty,
+                      "a clean empty read repairs the index to zero records")
+        XCTAssertFalse(store.statusMessage?.contains("could not be written")
+                       ?? true, store.statusMessage ?? "nil")
+    }
+
+    /// `readWasClean` on the real walk: a readable empty volume is clean,
+    /// a mount that cannot be listed at all is not — the two facts an
+    /// empty entry list cannot tell apart on its own.
+    func testSnapshotReadWasCleanReflectsWhetherTheVolumeCouldBeRead() async throws {
+        let dir = try tempDeviceDir("CleanRead")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func device(at url: URL, id: String) -> ConnectedDevice {
+            ConnectedDevice(
+                id: id, name: "DenPod Classic", mountURL: url,
+                bsdDisk: "disk99", totalBytes: 100_000_000,
+                freeBytes: 50_000_000,
+                version: DenPodVersion(major: 0, minor: 1, patch: 0),
+                bootloaderVersion: DenPodVersion(major: 0, minor: 1, patch: 0),
+                boardID: 1, failureCode: nil)
+        }
+        let monitor = DeviceMonitor()
+
+        let readable = await monitor.readDeviceSnapshot(
+            from: device(at: dir, id: "mock-clean"))
+        XCTAssertTrue(readable.readWasClean)
+        XCTAssertTrue(readable.entries.isEmpty)
+
+        let missing = dir.appendingPathComponent("no-such-volume",
+                                                 isDirectory: true)
+        let unreadable = await monitor.readDeviceSnapshot(
+            from: device(at: missing, id: "mock-unclean"))
+        XCTAssertFalse(unreadable.readWasClean)
+        XCTAssertTrue(unreadable.entries.isEmpty)
+    }
+
+    // MARK: - strict device reads (COMP-01/COMP-03)
+
+    /// A corrupt playlist on the device blocks the load: playlists stay
+    /// exactly as they were locally, the snapshot is not marked loaded,
+    /// and the status says why — instead of syncing an empty list over
+    /// the device's playlists.
+    func testCorruptPlaylistBlocksLoadAndLeavesPlaylistsUntouched() async throws {
+        let dir = try tempDeviceDir("CorruptPlaylist")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try PlaylistDirectory.sync(
+            [DenPodPlaylist(name: "On Device",
+                            trackPaths: ["Music/a.flac"])], to: dir)
+        try FileManager.default.createDirectory(
+            at: PlaylistDirectory.directoryURL(for: dir)
+                .appendingPathComponent("Broken.m3u"),
+            withIntermediateDirectories: true)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-corrupt-playlist")
+        store.playlists = [DenPodPlaylist(name: "Local",
+                                          trackPaths: ["Music/x.flac"])]
+        await store.refreshFromDevice()
+
+        XCTAssertFalse(store.isSnapshotLoaded)
+        XCTAssertNil(store.snapshotLoadedDeviceID)
+        XCTAssertEqual(store.playlists.map(\.name), ["Local"],
+                       "the local playlist list is untouched")
+        XCTAssertTrue(store.statusMessage?
+            .contains("could not be read") ?? false,
+            store.statusMessage ?? "nil")
+    }
+
+    /// The same strictness for settings: both siblings corrupt is a read
+    /// failure with the same blocked outcome, not defaults.
+    func testCorruptSettingsBlockLoad() async throws {
+        let dir = try tempDeviceDir("CorruptSettings")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try DeviceSettingsStore.write(
+            DeviceSettings(batteryIconVisibility: .always), to: dir)
+        try Data("garbage".utf8).write(
+            to: DeviceSettingsStore.binaryURL(for: dir))
+        try Data("garbage".utf8).write(
+            to: DeviceSettingsStore.jsonURL(for: dir))
+
+        let (store, _) = connectedStore(to: dir, id: "mock-corrupt-settings")
+        await store.refreshFromDevice()
+
+        XCTAssertFalse(store.isSnapshotLoaded)
+        XCTAssertTrue(store.statusMessage?
+            .contains("could not be read") ?? false,
+            store.statusMessage ?? "nil")
+    }
+
+    /// An edit made BEFORE the read survives hydration for its field,
+    /// while untouched fields take the device's values — and the store
+    /// stays dirty for the edited ones.
+    func testSettingsEditBeforeReadSurvivesHydrationPerField() async throws {
+        let dir = try tempDeviceDir("DirtyBefore")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try DeviceSettingsStore.write(DeviceSettings(
+            accentIndex: 1, volume255: 73, albumViewList: true,
+            updatedUnixSeconds: 12_345,
+            batteryIconVisibility: .whenCharging), to: dir)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-dirty-before")
+        store.batteryIconVisibility = .always
+        store.accent = .red
+        store.markSettingsChanged()
+
+        await store.refreshFromDevice()
+
+        XCTAssertTrue(store.isSnapshotLoaded)
+        XCTAssertEqual(store.batteryIconVisibility, .always,
+                       "the pre-read edit wins for its field")
+        XCTAssertEqual(store.accent, .red)
+        XCTAssertEqual(store.volume255, 73, "untouched fields hydrate")
+        XCTAssertTrue(store.albumViewList)
+        XCTAssertTrue(store.settingsAndPlaylistsDirty)
+    }
+
+    /// No edits: hydration is total and the store ends clean.
+    func testCleanHydrationAppliesEveryFieldAndClearsDirty() async throws {
+        let dir = try tempDeviceDir("CleanHydrate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try DeviceSettingsStore.write(DeviceSettings(
+            accentIndex: 1, volume255: 73, albumViewList: true,
+            updatedUnixSeconds: 12_345,
+            batteryIconVisibility: .always), to: dir)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-clean-hydrate")
+        await store.refreshFromDevice()
+
+        XCTAssertTrue(store.isSnapshotLoaded)
+        XCTAssertEqual(store.accent, .blue)
+        XCTAssertEqual(store.batteryIconVisibility, .always)
+        XCTAssertEqual(store.volume255, 73)
+        XCTAssertTrue(store.albumViewList)
+        XCTAssertFalse(store.settingsAndPlaylistsDirty)
+    }
+
+    /// An edit made DURING "Reading device…" (the snapshot read held open
+    /// by the test delay hook) likewise survives: the dirty bitset is
+    /// captured before the first await and re-consulted after it.
+    func testSettingsEditDuringReadSurvivesHydrationPerField() async throws {
+        let dir = try tempDeviceDir("DirtyDuring")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try DeviceSettingsStore.write(DeviceSettings(
+            volume255: 73, updatedUnixSeconds: 12_345,
+            batteryIconVisibility: .whenCharging), to: dir)
+
+        let (store, monitor) = connectedStore(to: dir, id: "mock-dirty-during")
+        monitor.snapshotDelayForTesting = 0.6
+        let refresh = Task { @MainActor in
+            await store.refreshFromDevice()
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        store.batteryIconVisibility = .always
+        store.markSettingsChanged()
+        await refresh.value
+
+        XCTAssertTrue(store.isSnapshotLoaded)
+        XCTAssertEqual(store.batteryIconVisibility, .always,
+                       "the mid-read edit wins for its field")
+        XCTAssertEqual(store.volume255, 73, "untouched fields still hydrate")
+        XCTAssertTrue(store.settingsAndPlaylistsDirty)
+    }
+
+    /// The pickers disable ONLY while a device is connected and not yet
+    /// read: disconnected editing stays allowed (and dirty-tracked).
+    func testSettingsEditingDisabledOnlyWhileConnectedAndNotLoaded() async throws {
+        let disconnected = CompanionStore(
+            monitor: DeviceMonitor(), secretStore: InMemorySecretStore())
+        XCTAssertFalse(disconnected.settingsEditingDisabled)
+
+        let dir = try tempDeviceDir("EditingDisabled")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (store, _) = connectedStore(to: dir, id: "mock-editing-disabled")
+        XCTAssertTrue(store.settingsEditingDisabled)
+
+        await store.refreshFromDevice()
+        XCTAssertTrue(store.isSnapshotLoaded)
+        XCTAssertFalse(store.settingsEditingDisabled)
+    }
+
+    // MARK: - inspected device codec (COMP-02)
+
+    /// The codec inspected from the device file wins over the blanket
+    /// toggle and over the Mac source; only with no inspection does the
+    /// blanket inference apply.
+    func testResolvedIndexFormatPrefersInspectedDeviceCodec() {
+        let hash = ContentHash(String(repeating: "d", count: 64))!
+        let track = Track(contentHash: hash, path: "Music/Song.bin",
+                          bytes: 1, format: .flac, sampleRate: 44_100,
+                          bitDepth: 16)
+        for ext in ["m4a", "m4b", "mp4"] {
+            XCTAssertEqual(
+                CompanionStore.resolvedIndexFormat(
+                    for: track, entryPath: "Music/Song.\(ext)",
+                    blanketAAC320: true, deviceFormat: .alac),
+                .alac, ext)
+            XCTAssertEqual(
+                CompanionStore.resolvedIndexFormat(
+                    for: track, entryPath: "Music/Song.\(ext)",
+                    blanketAAC320: true, deviceFormat: nil),
+                .aacLC, "\(ext) fallback keeps the blanket inference")
+        }
+        XCTAssertEqual(
+            CompanionStore.resolvedIndexFormat(
+                for: track, entryPath: "Music/Song.m4a",
+                blanketAAC320: true, deviceFormat: .aacLC),
+            .aacLC)
+        XCTAssertEqual(
+            CompanionStore.unknownIndexFormat(
+                entryPath: "Music/Song.m4a", deviceFormat: .alac),
+            .alac)
+        XCTAssertEqual(
+            CompanionStore.unknownIndexFormat(
+                entryPath: "Music/Song.m4a", deviceFormat: nil),
+            .aacLC)
+        XCTAssertEqual(
+            CompanionStore.unknownIndexFormat(
+                entryPath: "Music/Song.flac", deviceFormat: nil),
+            .flac)
+    }
+
+    // MARK: - persisted sync identities (COMP-05)
+
+    /// A persisted identity map merges on load (before the snapshot's
+    /// identities are corrected), prunes hashes no longer on the device,
+    /// and makes `destinationPath` dedup a reduced file against its
+    /// source across sessions.
+    func testPersistedSyncIdentitiesMergePruneAndDedup() async throws {
+        let dir = try tempDeviceDir("Identities")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let deviceFile = dir.appendingPathComponent("Music/Song.flac")
+        try FileManager.default.createDirectory(
+            at: deviceFile.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try Data("device-reduced-bytes".utf8).write(to: deviceFile)
+        let deviceHash = try ContentHash.of(fileAt: deviceFile)
+
+        let libraryDir = dir.appendingPathComponent("library", isDirectory: true)
+        let sourceDir = libraryDir.appendingPathComponent("other",
+                                                          isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: sourceDir, withIntermediateDirectories: true)
+        let sourceFile = sourceDir.appendingPathComponent("Song.flac")
+        try Data("source-bytes".utf8).write(to: sourceFile)
+        let sourceHash = try ContentHash.of(fileAt: sourceFile)
+        let staleHash = try ContentHash.of(
+            fileAt: {
+                let f = libraryDir.appendingPathComponent("gone.flac")
+                try Data("gone".utf8).write(to: f)
+                return f
+            }())
+
+        try FileManager.default.createDirectory(
+            at: DeviceSettingsStore.directoryURL(for: dir),
+            withIntermediateDirectories: true)
+        let persisted: [String: String] = [
+            deviceHash.hex: sourceHash.hex,
+            staleHash.hex: sourceHash.hex,
+        ]
+        try JSONEncoder().encode(persisted).write(
+            to: CompanionStore.syncIdentitiesURL(for: dir))
+
+        let (store, _) = connectedStore(to: dir, id: "mock-identities")
+        await store.refreshFromDevice()
+
+        XCTAssertTrue(store.isSnapshotLoaded)
+        XCTAssertEqual(store.deviceSnapshot.entries.first?.sourceHash,
+                       sourceHash,
+                       "the persisted identity corrects the snapshot entry")
+        XCTAssertEqual(store.sourceHashByDeviceHash,
+                       [deviceHash: sourceHash],
+                       "the stale persisted entry is pruned")
+
+        await store.addFiles(urls: [sourceFile], kind: .music)
+        XCTAssertEqual(store.stagedTracks.map(\.path), ["Music/Song.flac"],
+                       "cross-session dedup recognises the reduced file")
+    }
+
+    /// Writing a file records its device->source pair in
+    /// `.denpod/sync-identities.json` immediately, so the next session
+    /// merges it instead of re-transferring.
+    func testSyncPersistsSyncIdentities() async throws {
+        let dir = try tempDeviceDir("PersistIdentities")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let libraryDir = dir.appendingPathComponent("library", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: libraryDir, withIntermediateDirectories: true)
+        let song = libraryDir.appendingPathComponent("Song.flac")
+        let bytes = Data("persisted-sync-bytes".utf8)
+        try bytes.write(to: song)
+        let songHash = try ContentHash.of(fileAt: song)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-persist-identities")
+        await store.refreshFromDevice()
+        await store.addFiles(urls: [song], kind: .music)
+        await store.startSync()
+
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: CompanionStore.syncIdentitiesURL(for: dir).path))
+        XCTAssertEqual(CompanionStore.loadSyncIdentities(from: dir),
+                       [songHash: songHash],
+                       "a plain copy persists device hash -> its source")
+    }
+
+    /// Interrupted-sync temporaries planted on the volume are gone after
+    /// the next sync starts (the sweep at sync start).
+    func testSyncSweepsStaleTemporariesAtStart() async throws {
+        let dir = try tempDeviceDir("SweepAtSync")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let staleRoot = dir.appendingPathComponent(".denpod-tmp-stale")
+        try Data("stale".utf8).write(to: staleRoot)
+        let staleMusic = dir.appendingPathComponent("Music/.denpod-index-x.tmp")
+        try FileManager.default.createDirectory(
+            at: staleMusic.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try Data("stale".utf8).write(to: staleMusic)
+
+        let libraryDir = dir.appendingPathComponent("library", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: libraryDir, withIntermediateDirectories: true)
+        let song = libraryDir.appendingPathComponent("Song.flac")
+        try Data("sweep-sync-bytes".utf8).write(to: song)
+
+        let (store, _) = connectedStore(to: dir, id: "mock-sweep-sync")
+        await store.refreshFromDevice()
+        await store.addFiles(urls: [song], kind: .music)
+        await store.startSync()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleRoot.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleMusic.path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("Music/Song.flac").path))
     }
 
     // MARK: - cross-session dedup and blanket AAC destinations

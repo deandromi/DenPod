@@ -81,9 +81,14 @@ public enum AudioFormat: String, CaseIterable, Sendable {
 /// §11.5 and §11.6, as numbers rather than prose.
 public enum DeviceLimits {
     /// "44.1 and 48 kHz play natively. Everything above 48 kHz is converted to
-    /// 48 kHz by the companion." 32 kHz also plays — see §11.5's last paragraph —
-    /// which is why the test is a ceiling and not a whitelist.
+    /// 48 kHz by the companion." The HAL does not yet support 32 kHz, so a
+    /// rate below 44.1 kHz is normalised to 48 kHz by the companion instead
+    /// of being sent as it is: 48 kHz preserves the source's full bandwidth.
     public static let highestPlayableHz: UInt32 = 48_000
+
+    /// The lowest rate that plays natively. Anything below it (32 kHz and
+    /// under) is normalised up to `highestPlayableHz` at sync.
+    public static let lowestNativeHz: UInt32 = 44_100
 
     /// "16-bit ... A 24-bit file is converted to 16-bit at sync."
     public static let deepestPlayableBits: UInt16 = 16

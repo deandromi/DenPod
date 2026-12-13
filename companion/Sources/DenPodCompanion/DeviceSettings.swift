@@ -504,16 +504,24 @@ public enum DeviceSettingsStore {
         let jsonData = try encoder.encode(settings)
         let binData = settings.encodeBinary()
 
-        try writeAtomically(jsonData, to: jsonURL(for: mountURL))
+        // Binary first: the firmware reads `.bin` only, and the companion's
+        // own read picks the newer timestamp of the two. Writing `.bin`
+        // first means a kill between the two writes leaves the firmware's
+        // file already holding the new settings (and the companion read
+        // agreeing with it), rather than the firmware's file lagging a
+        // generation behind the JSON.
         try writeAtomically(binData, to: binaryURL(for: mountURL))
+        try writeAtomically(jsonData, to: jsonURL(for: mountURL))
     }
 
     /// Write `data` to a hidden temporary sibling, `fsync` it
     /// (`synchronize()`), then atomically replace the destination. A cable
     /// pull mid-write leaves either the old file or the new one at the
     /// destination, never a partial `settings.bin` the firmware would refuse
-    /// or, worse, half-read.
-    private static func writeAtomically(_ data: Data, to url: URL) throws {
+    /// or, worse, half-read. Public because the companion's other small
+    /// `.denpod` files (the sync-identity map) are written the same way —
+    /// one atomic-write implementation, not one per file (§3.1.2).
+    public static func writeAtomically(_ data: Data, to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         let temporary = directory.appendingPathComponent(
             ".\(url.lastPathComponent)-tmp-\(UUID().uuidString)")
@@ -548,13 +556,31 @@ public enum DeviceSettingsStore {
 
         guard hasBin || hasJSON else { return nil }
 
-        let decodedBin: DeviceSettings? = try hasBin
-            ? DeviceSettings.decodeBinary(try Data(contentsOf: binPath))
-            : nil
-        let decodedJSON: DeviceSettings? = try hasJSON
-            ? JSONDecoder().decode(DeviceSettings.self,
-                                   from: try Data(contentsOf: jsonPath))
-            : nil
+        // Decode each sibling independently: one corrupt file must not
+        // lose the valid other (a cable pull can stale one of them), and
+        // "both unreadable" is a real error to surface, not an empty
+        // settings object the caller would treat as defaults.
+        var decodedBin: DeviceSettings?
+        var binError: Error?
+        if hasBin {
+            do {
+                decodedBin = try DeviceSettings.decodeBinary(
+                    try Data(contentsOf: binPath))
+            } catch {
+                binError = error
+            }
+        }
+        var decodedJSON: DeviceSettings?
+        var jsonError: Error?
+        if hasJSON {
+            do {
+                decodedJSON = try JSONDecoder().decode(
+                    DeviceSettings.self,
+                    from: try Data(contentsOf: jsonPath))
+            } catch {
+                jsonError = error
+            }
+        }
 
         switch (decodedBin, decodedJSON) {
         case let (.some(bin), .some(json)):
@@ -564,7 +590,10 @@ public enum DeviceSettingsStore {
         case let (.none, .some(json)):
             return json
         case (.none, .none):
-            return nil
+            // At least one file exists (guarded above) and neither decoded:
+            // throw the captured error rather than returning nil, which
+            // means "no settings were ever written".
+            throw binError ?? jsonError!
         }
     }
 }

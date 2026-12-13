@@ -110,35 +110,115 @@ public final class CompanionStore {
 
     public var selectedSection: SidebarSection = .albums
     public var selectedTrackID: String?
-    public var accent: DenPodAccent = .terracotta
+    public var accent: DenPodAccent = .terracotta {
+        didSet { noteSettingsFieldEdited(.accent) }
+    }
     public var density: LibraryDensity = .compact
 
     // MARK: - settings
+
+    /// One device-settings field a person can edit, for `dirtySettingsFields`.
+    /// Hydration from the device applies only the fields NOT in that set, so
+    /// an edit made before or during a device read survives it.
+    public struct SettingsFields: OptionSet, Sendable {
+        public let rawValue: UInt32
+        public init(rawValue: UInt32) { self.rawValue = rawValue }
+        public static let accent = SettingsFields(rawValue: 1 << 0)
+        public static let showFormat = SettingsFields(rawValue: 1 << 1)
+        public static let shuffle = SettingsFields(rawValue: 1 << 2)
+        public static let backlightTimeout = SettingsFields(rawValue: 1 << 3)
+        public static let brightness = SettingsFields(rawValue: 1 << 4)
+        public static let sleepTimer = SettingsFields(rawValue: 1 << 5)
+        public static let batteryIcon = SettingsFields(rawValue: 1 << 6)
+        public static let volume = SettingsFields(rawValue: 1 << 7)
+        public static let volumeLimit = SettingsFields(rawValue: 1 << 8)
+        public static let eqPreset = SettingsFields(rawValue: 1 << 9)
+        public static let repeatMode = SettingsFields(rawValue: 1 << 10)
+        public static let replayGain = SettingsFields(rawValue: 1 << 11)
+        public static let albumViewList = SettingsFields(rawValue: 1 << 12)
+        public static let eqCustom = SettingsFields(rawValue: 1 << 13)
+    }
 
     public var convertAllToAAC320: Bool = false {
         didSet {
             if oldValue != convertAllToAAC320 { recomputePlan() }
         }
     }
-    public var showFormatAndBitrate: Bool = true
-    public var smartShuffling: Bool = false
+    public var showFormatAndBitrate: Bool = true {
+        didSet { noteSettingsFieldEdited(.showFormat) }
+    }
+    public var smartShuffling: Bool = false {
+        didSet { noteSettingsFieldEdited(.shuffle) }
+    }
     public var scrobblingEnabled: Bool = false
-    public var backlightTimeoutSeconds: Int = 15
-    public var backlightBrightness: DeviceSettings.BacklightBrightness = .medium
-    public var sleepTimerMinutes: Int = 0
-    public var batteryIconVisibility: DeviceSettings.BatteryIconVisibility = .whenCharging
+    public var backlightTimeoutSeconds: Int = 15 {
+        didSet { noteSettingsFieldEdited(.backlightTimeout) }
+    }
+    public var backlightBrightness: DeviceSettings.BacklightBrightness = .medium {
+        didSet { noteSettingsFieldEdited(.brightness) }
+    }
+    public var sleepTimerMinutes: Int = 0 {
+        didSet { noteSettingsFieldEdited(.sleepTimer) }
+    }
+    public var batteryIconVisibility: DeviceSettings.BatteryIconVisibility = .whenCharging {
+        didSet { noteSettingsFieldEdited(.batteryIcon) }
+    }
     /// The volume the device settings carry (0…255). Kept here and
     /// round-tripped, never replaced with a constant when settings are
     /// written back, so a settings sync cannot clobber the device's volume.
-    public var volume255: UInt8 = 200
-    public var volumeLimitEnabled: Bool = false
-    public var equalizerPreset: String = "Off"
-    public var repeatMode: DeviceSettings.RepeatMode = .off
-    public var replayGainMode: DeviceSettings.ReplayGainMode = .off
-    public var albumViewList: Bool = false
-    public var eqCustomActive: Bool = false
-    public var eqCustomBands: [Int8] = [0, 0, 0, 0, 0]
+    public var volume255: UInt8 = 200 {
+        didSet { noteSettingsFieldEdited(.volume) }
+    }
+    public var volumeLimitEnabled: Bool = false {
+        didSet { noteSettingsFieldEdited(.volumeLimit) }
+    }
+    public var equalizerPreset: String = "Off" {
+        didSet { noteSettingsFieldEdited(.eqPreset) }
+    }
+    public var repeatMode: DeviceSettings.RepeatMode = .off {
+        didSet { noteSettingsFieldEdited(.repeatMode) }
+    }
+    public var replayGainMode: DeviceSettings.ReplayGainMode = .off {
+        didSet { noteSettingsFieldEdited(.replayGain) }
+    }
+    public var albumViewList: Bool = false {
+        didSet { noteSettingsFieldEdited(.albumViewList) }
+    }
+    public var eqCustomActive: Bool = false {
+        didSet { noteSettingsFieldEdited(.eqCustom) }
+    }
+    public var eqCustomBands: [Int8] = [0, 0, 0, 0, 0] {
+        didSet { noteSettingsFieldEdited(.eqCustom) }
+    }
     public var metadataLookupEnabled: Bool = false
+
+    /// Fields edited since the last clean hydration/write. Captured by
+    /// `reloadDevice()` before its first `await` and consulted again after,
+    /// so neither a pre-read edit nor one made during "Reading device…"
+    /// is overwritten by the device's values.
+    @ObservationIgnored var dirtySettingsFields: SettingsFields = []
+
+    /// Playlists edited since the last clean hydration/write, tracked
+    /// apart from the settings fields because hydration merges local
+    /// playlists under the device's instead of replacing them.
+    @ObservationIgnored private var playlistsDirty = false
+
+    /// True while `applyDeviceSettings`/`hydrateDeviceSettings` assigns
+    /// fields: those assignments are the device's values arriving, not
+    /// edits, and must not mark themselves dirty.
+    @ObservationIgnored private var isApplyingDeviceSettings = false
+
+    /// Bumped on every settings edit (field edit or `markSettingsChanged()`).
+    /// `reloadDevice()` captures it before awaiting and compares after, so
+    /// an edit landing mid-read is known even when it named no field.
+    @ObservationIgnored private var settingsEditGeneration: UInt64 = 0
+
+    private func noteSettingsFieldEdited(_ field: SettingsFields) {
+        guard !isApplyingDeviceSettings else { return }
+        dirtySettingsFields.insert(field)
+        settingsEditGeneration &+= 1
+        settingsAndPlaylistsDirty = true
+    }
 
     // MARK: - playlists, podcasts and Service Mode
 
@@ -205,6 +285,15 @@ public final class CompanionStore {
         return snapshotLoadedDeviceID == connectedID
     }
 
+    /// Belt-and-braces alongside the dirty-field hydration: while a device
+    /// is connected but its snapshot has not been read cleanly yet, the
+    /// settings controls are disabled so an edit cannot even start racing
+    /// the read. With nothing connected the controls stay enabled — the
+    /// settings are editable (and dirty-tracked) before a device arrives.
+    public var settingsEditingDisabled: Bool {
+        monitor.connectedDevice != nil && !isSnapshotLoaded
+    }
+
     /// True while a `reloadDevice()` read is in flight, so a sync asked to
     /// wait for the snapshot joins that read instead of starting a second.
     @ObservationIgnored private var snapshotLoadInProgress = false
@@ -266,13 +355,66 @@ public final class CompanionStore {
     /// session-only map keeps a file the app just wrote from looking like a new
     /// transfer on the next plan. It is measured from the device, not a second
     /// library.
+    /// Internal (not private) so the suite can assert the persisted-map
+    /// merge and pruning directly; the app itself never reads it back out.
     @ObservationIgnored
-    private var sourceHashByDeviceHash: [ContentHash: ContentHash] = [:]
+    var sourceHashByDeviceHash: [ContentHash: ContentHash] = [:]
 
     /// The hash of the bytes actually at each device path, before the correction
     /// above is applied. A removal or a rename is verified by the executor against
     /// the bytes on the disk, which for a reduced file is not the source hash.
     @ObservationIgnored private var deviceFileHashByPath: [String: ContentHash] = [:]
+
+    /// `.denpod/sync-identities.json`: the persisted
+    /// `deviceHashHex -> sourceHashHex` map (see `sourceHashByDeviceHash`).
+    internal nonisolated static let syncIdentitiesFileName = "sync-identities.json"
+
+    internal nonisolated static func syncIdentitiesURL(for mountURL: URL) -> URL {
+        DeviceSettingsStore.directoryURL(for: mountURL)
+            .appendingPathComponent(syncIdentitiesFileName)
+    }
+
+    /// Load the persisted identity map from a volume, best-effort: a
+    /// missing or corrupt file (or a malformed hex pair in it) yields what
+    /// could be read, never a failure — the map is a cross-session cache,
+    /// and losing it costs a re-transfer, not a blocked sync.
+    internal nonisolated static func loadSyncIdentities(
+        from mountURL: URL
+    ) -> [ContentHash: ContentHash] {
+        guard let data = try? Data(contentsOf: syncIdentitiesURL(for: mountURL)),
+              let raw = try? JSONDecoder().decode([String: String].self,
+                                                  from: data) else {
+            return [:]
+        }
+        var loaded: [ContentHash: ContentHash] = [:]
+        for (deviceHex, sourceHex) in raw {
+            if let deviceHash = ContentHash(deviceHex),
+               let sourceHash = ContentHash(sourceHex) {
+                loaded[deviceHash] = sourceHash
+            }
+        }
+        return loaded
+    }
+
+    /// Persist `sourceHashByDeviceHash` to `.denpod/sync-identities.json`,
+    /// atomically with `fsync` (the `DeviceSettingsStore.writeAtomically`
+    /// pattern), so the next session's `reloadDevice()` can merge it back
+    /// instead of re-transferring every reduced/converted file.
+    private func persistSyncIdentities(to mountURL: URL) {
+        // The `.denpod` directory may not exist yet on a first sync (the
+        // atomic write's temporary sibling lives inside it).
+        try? FileManager.default.createDirectory(
+            at: DeviceSettingsStore.directoryURL(for: mountURL),
+            withIntermediateDirectories: true)
+        let raw = Dictionary(uniqueKeysWithValues: sourceHashByDeviceHash.map {
+            ($0.key.hex, $0.value.hex)
+        })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(raw) else { return }
+        try? DeviceSettingsStore.writeAtomically(
+            data, to: Self.syncIdentitiesURL(for: mountURL))
+    }
     @ObservationIgnored private let serviceModeTransport: any ServiceModeTransport
     @ObservationIgnored private let secretStore: any SecretStore
     @ObservationIgnored private var settingsUpdatedUnixSeconds: UInt64 = 0
@@ -455,10 +597,13 @@ public final class CompanionStore {
 
     public func markSettingsChanged() {
         advanceSettingsTimestamp()
+        settingsEditGeneration &+= 1
         settingsAndPlaylistsDirty = true
     }
 
     public func applyDeviceSettings(_ settings: DeviceSettings) {
+        isApplyingDeviceSettings = true
+        defer { isApplyingDeviceSettings = false }
         let index = Int(settings.accentIndex)
         if DenPodAccent.allCases.indices.contains(index) {
             accent = DenPodAccent.allCases[index]
@@ -478,7 +623,66 @@ public final class CompanionStore {
         batteryIconVisibility = settings.batteryIconVisibility
         volume255 = settings.volume255
         settingsUpdatedUnixSeconds = settings.updatedUnixSeconds
+        dirtySettingsFields = []
+        playlistsDirty = false
         settingsAndPlaylistsDirty = false
+    }
+
+    /// Hydrate from the device's settings, field by field: every field the
+    /// person has NOT edited takes the device's value (and its dirty flag
+    /// clears with the assignment), every edited field keeps the person's
+    /// value and stays dirty — including edits made while the read that
+    /// produced `settings` was still in flight, which `dirtySettingsFields`
+    /// has already recorded by the time this runs. The timestamp baseline
+    /// only ever moves forwards.
+    private func hydrateDeviceSettings(_ settings: DeviceSettings) {
+        let dirty = dirtySettingsFields
+        isApplyingDeviceSettings = true
+        defer { isApplyingDeviceSettings = false }
+        if !dirty.contains(.accent) {
+            let index = Int(settings.accentIndex)
+            if DenPodAccent.allCases.indices.contains(index) {
+                accent = DenPodAccent.allCases[index]
+            }
+        }
+        if !dirty.contains(.backlightTimeout) {
+            backlightTimeoutSeconds = settings.backlight.seconds
+        }
+        if !dirty.contains(.brightness) {
+            backlightBrightness = settings.brightness
+        }
+        if !dirty.contains(.shuffle) { smartShuffling = settings.shuffle }
+        if !dirty.contains(.repeatMode) { repeatMode = settings.repeatMode }
+        if !dirty.contains(.volumeLimit) {
+            volumeLimitEnabled = settings.volumeLimit
+        }
+        if !dirty.contains(.eqPreset) {
+            equalizerPreset = settings.eqPreset.displayName
+        }
+        if !dirty.contains(.albumViewList) {
+            albumViewList = settings.albumViewList
+        }
+        if !dirty.contains(.showFormat) {
+            showFormatAndBitrate = settings.showFormat
+        }
+        if !dirty.contains(.replayGain) {
+            replayGainMode = settings.replayGain
+        }
+        if !dirty.contains(.eqCustom) {
+            eqCustomActive = settings.eqCustomActive
+            eqCustomBands = DeviceSettings.clampedEQBands(settings.eqCustomDB)
+        }
+        if !dirty.contains(.sleepTimer) {
+            sleepTimerMinutes = settings.sleepTimerMinutes
+        }
+        if !dirty.contains(.batteryIcon) {
+            batteryIconVisibility = settings.batteryIconVisibility
+        }
+        if !dirty.contains(.volume) { volume255 = settings.volume255 }
+        settingsUpdatedUnixSeconds = max(settingsUpdatedUnixSeconds,
+                                         settings.updatedUnixSeconds)
+        settingsAndPlaylistsDirty = !dirtySettingsFields.isEmpty
+            || playlistsDirty
     }
 
     public func setEQBand(_ index: Int, decibels: Int8) {
@@ -508,6 +712,7 @@ public final class CompanionStore {
         playlists.sort {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
+        playlistsDirty = true
         settingsAndPlaylistsDirty = true
     }
 
@@ -518,6 +723,7 @@ public final class CompanionStore {
         }
         if !playlists[index].trackPaths.contains(normalizedPath) {
             playlists[index].trackPaths.append(normalizedPath)
+            playlistsDirty = true
             settingsAndPlaylistsDirty = true
         }
     }
@@ -526,6 +732,7 @@ public final class CompanionStore {
         let before = playlists.count
         playlists.removeAll { $0.id == id }
         if playlists.count != before {
+            playlistsDirty = true
             settingsAndPlaylistsDirty = true
         }
     }
@@ -959,11 +1166,22 @@ public final class CompanionStore {
             snapshotLoadedDeviceID = nil
         }
 
+        // Capture the edit state BEFORE the first await: a field edited
+        // before this read starts is already in `dirtySettingsFields`, and
+        // one edited while "Reading device…" shows lands there (and bumps
+        // the generation) before hydration below consults it. Either way the
+        // person's value wins over the device's for that field only.
+        let dirtyFieldsAtReadStart = dirtySettingsFields
+        let playlistsDirtyAtReadStart = playlistsDirty
+        let editGenerationAtReadStart = settingsEditGeneration
+        _ = dirtyFieldsAtReadStart
+
         let snapshot = await monitor.readDeviceSnapshot(from: device)
         guard monitor.connectedDevice?.id == device.id else {
             snapshotLoadedDeviceID = nil
             return false
         }
+        let editedDuringRead = settingsEditGeneration != editGenerationAtReadStart
 
         // The raw bytes at each path, kept before the identity correction: the
         // executor verifies a move or a removal against what is on the disk.
@@ -972,9 +1190,35 @@ public final class CompanionStore {
                 + snapshot.lyricsEntries.map { ($0.path, $0.sourceHash) },
             uniquingKeysWith: { first, _ in first })
 
-        // §9.9's index will make this permanent. Until then, a file this session
-        // wrote is given back the identity it came from, so a reduction is not a
-        // new transfer on the very next plan.
+        // Cross-session identities (`.denpod/sync-identities.json`): load
+        // and merge the persisted device->source map BEFORE the snapshot's
+        // identities are corrected below, so a file an earlier session
+        // wrote reduced/converted is recognised as that source's content
+        // again — never a new transfer, and `destinationPath` dedups
+        // against it. Entries whose device hash is no longer on the volume
+        // are pruned, in the merged map as in the file's next write.
+        let snapshotDeviceHashes = Set(snapshot.entries.map(\.sourceHash))
+        let persistedIdentities = await Task.detached(priority: .utility) {
+            Self.loadSyncIdentities(from: device.mountURL)
+        }.value
+        guard monitor.connectedDevice?.id == device.id else {
+            snapshotLoadedDeviceID = nil
+            return false
+        }
+        for (deviceHash, source) in persistedIdentities
+        where snapshotDeviceHashes.contains(deviceHash) {
+            if sourceHashByDeviceHash[deviceHash] == nil {
+                sourceHashByDeviceHash[deviceHash] = source
+            }
+        }
+        sourceHashByDeviceHash = sourceHashByDeviceHash.filter {
+            snapshotDeviceHashes.contains($0.key)
+        }
+
+        // §9.9's index will make this permanent. Until then, a file this
+        // session (or an earlier one, via the persisted map above) wrote is
+        // given back the identity it came from, so a reduction is not a new
+        // transfer on the very next plan.
         let entries = snapshot.entries.map { entry -> DeviceEntry in
             guard let source = sourceHashByDeviceHash[entry.sourceHash],
                   source != entry.sourceHash else { return entry }
@@ -985,45 +1229,58 @@ public final class CompanionStore {
         }
 
         deviceSnapshot = DeviceSnapshot(entries: entries,
-                                        freeBytes: snapshot.freeBytes,
-                                        lyricsEntries: snapshot.lyricsEntries)
-        if !settingsAndPlaylistsDirty {
-            let loadedState = await Task.detached(priority: .utility) {
-                let settings = try? DeviceSettingsStore.read(from: device.mountURL)
-                let lists = (try? PlaylistDirectory.readAll(from: device.mountURL)) ?? []
-                let scrobbleEntries = (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
-                return (settings, lists, scrobbleEntries)
+                                         freeBytes: snapshot.freeBytes,
+                                         lyricsEntries: snapshot.lyricsEntries,
+                                         readWasClean: snapshot.readWasClean)
+
+        // Settings and playlists are read strictly: a corrupt settings
+        // file or an unreadable playlist is a failure the person must see,
+        // never an empty list. On ANY such error the local playlists stay
+        // untouched, the device is NOT marked loaded (so every sync stays
+        // blocked behind the snapshot gate), and the reason is the status.
+        let loadedState: (settings: DeviceSettings?,
+                          lists: [DenPodPlaylist],
+                          scrobbles: [ScrobbleEntry])
+        do {
+            loadedState = try await Task.detached(priority: .utility) {
+                let settings = try DeviceSettingsStore.read(
+                    from: device.mountURL)
+                let lists = try PlaylistDirectory.readAll(
+                    from: device.mountURL)
+                let scrobbles = (try? ScrobbleHistoryStore.read(
+                    from: device.mountURL)) ?? []
+                return (settings, lists, scrobbles)
             }.value
-            if let settings = loadedState.0 {
-                applyDeviceSettings(settings)
+        } catch {
+            statusMessage = "The device settings or playlists could not "
+                + "be read: " + error.localizedDescription
+                + " Sync is blocked until the device can be read cleanly."
+            snapshotLoadedDeviceID = nil
+            recomputePlan()
+            return false
+        }
+        guard monitor.connectedDevice?.id == device.id else {
+            snapshotLoadedDeviceID = nil
+            return false
+        }
+
+        // Hydrate only the fields nobody edited (before or during the
+        // read); edited fields keep the person's values and stay dirty.
+        if let settings = loadedState.settings {
+            hydrateDeviceSettings(settings)
+            if editedDuringRead {
+                // A mark/edit landed mid-read: something is pending even
+                // if it named no field the bitset can see.
+                settingsAndPlaylistsDirty = true
             }
-            playlists = loadedState.1
-            loadScrobbleWatermark(from: device.mountURL,
-                                  storedEntries: loadedState.2)
-            pendingScrobbleCount = loadedState.2.count + importedScrobbles.count
-            rebuildListeningHistory(
-                storedEntries: loadedState.2 + importedScrobbles)
-        } else {
-            // Dirty local settings stay dirty, but the device's playlists are
-            // still read and merged under any local additions: a settings
-            // change made before the first read finished must not turn into
-            // an empty playlist list that deletes the device's playlists on
-            // the next sync. On a first load the device's volume, battery
-            // visibility and timestamp baseline are likewise hydrated from
-            // the device (the local values are still their defaults then).
-            let loadedState = await Task.detached(priority: .utility) {
-                let settings = try? DeviceSettingsStore.read(from: device.mountURL)
-                let lists = (try? PlaylistDirectory.readAll(from: device.mountURL)) ?? []
-                let scrobbleEntries = (try? ScrobbleHistoryStore.read(from: device.mountURL)) ?? []
-                return (settings, lists, scrobbleEntries)
-            }.value
-            if !previouslyLoadedForThisDevice, let deviceSettings = loadedState.0 {
-                volume255 = deviceSettings.volume255
-                batteryIconVisibility = deviceSettings.batteryIconVisibility
-                settingsUpdatedUnixSeconds = max(settingsUpdatedUnixSeconds,
-                                                 deviceSettings.updatedUnixSeconds)
-            }
-            var mergedPlaylists = loadedState.1
+        }
+
+        if playlistsDirty || playlistsDirtyAtReadStart {
+            // Local playlist edits (before or during the read) merge under
+            // the device's list: a settings change made before the first
+            // read finished must not turn into an empty playlist list that
+            // deletes the device's playlists on the next sync.
+            var mergedPlaylists = loadedState.lists
             for local in playlists
             where !mergedPlaylists.contains(where: {
                 $0.name.caseInsensitiveCompare(local.name) == .orderedSame
@@ -1031,14 +1288,18 @@ public final class CompanionStore {
                 mergedPlaylists.append(local)
             }
             playlists = mergedPlaylists.sorted {
-                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                $0.name.localizedCaseInsensitiveCompare($1.name)
+                    == .orderedAscending
             }
-            loadScrobbleWatermark(from: device.mountURL,
-                                  storedEntries: loadedState.2)
-            pendingScrobbleCount = loadedState.2.count + importedScrobbles.count
-            rebuildListeningHistory(
-                storedEntries: loadedState.2 + importedScrobbles)
+        } else {
+            playlists = loadedState.lists
         }
+        loadScrobbleWatermark(from: device.mountURL,
+                              storedEntries: loadedState.scrobbles)
+        pendingScrobbleCount = loadedState.scrobbles.count
+            + importedScrobbles.count
+        rebuildListeningHistory(
+            storedEntries: loadedState.scrobbles + importedScrobbles)
         recomputePlan()
         // Only now — snapshot, settings and playlists all read cleanly — is
         // the device "loaded" for the snapshot gate: before this line a
@@ -1267,6 +1528,13 @@ public final class CompanionStore {
                 return
             }
         }
+        // Collect the hidden temporaries an interrupted earlier sync left
+        // on the volume (`.denpod-tmp-*` copies and friends). This runs
+        // before `isSyncing` is set and while no writer is active, so no
+        // live temporary can be swept from under its writer.
+        _ = await Task.detached(priority: .utility) {
+            SyncExecutor.sweepStaleTemporaries(at: device.mountURL)
+        }.value
         guard let plan = currentPlan else {
             statusMessage = "Nothing is waiting."
             return
@@ -1403,6 +1671,10 @@ public final class CompanionStore {
                         $0.path == item.path
                     }?.contentHash ?? item.sourceHash
                     sourceHashByDeviceHash[deviceHash] = identity
+                    // Persisted at once, not at sync end: a cable pull
+                    // after this line must not lose the pair, or the next
+                    // session re-transfers the file this one just wrote.
+                    persistSyncIdentities(to: device.mountURL)
                 }
                 queue.complete(.succeeded)
 
@@ -1615,20 +1887,24 @@ public final class CompanionStore {
                               .contentHashLow {
                 records.append(kept)
             } else {
-                records.append(unknownIndexTrack(for: entry,
-                                                mountURL: device.mountURL))
+                records.append(await unknownIndexTrack(
+                    for: entry, mountURL: device.mountURL))
             }
         }
 
-        // Never overwrite a non-empty index with zero records. The gate
-        // above refuses an index from a snapshot that was never loaded;
-        // this is the same guard at the write itself for the case that
-        // reaches here with an empty snapshot anyway (a settings-only
-        // sync racing a re-read, a snapshot that read no entries from a
-        // volume the previous index plainly holds tracks from): the
+        // Never overwrite a non-empty index with zero records from a
+        // snapshot that was not read cleanly. The gate above refuses an
+        // index from a snapshot that was never loaded; this is the same
+        // guard at the write itself for the case that reaches here with
+        // an empty snapshot anyway (a settings-only sync racing a re-read,
+        // a snapshot that read no entries from a volume the previous
+        // index plainly holds tracks from, because its read failed): the
         // previous index stays on the volume and the run reports the
         // failure, rather than the device booting to an empty library.
-        guard !records.isEmpty || previous.isEmpty else {
+        // A CLEAN empty read is the opposite fact — the device really is
+        // empty — and repairing its index down to zero records is allowed.
+        guard !records.isEmpty || previous.isEmpty
+                || deviceSnapshot.readWasClean else {
             return (" The device index could not be written: the DenPod "
                 + "has not been read yet.", false)
         }
@@ -1711,6 +1987,8 @@ public final class CompanionStore {
         if let errorNote {
             return errorNote
         }
+        dirtySettingsFields = []
+        playlistsDirty = false
         settingsAndPlaylistsDirty = false
         return ""
     }
@@ -1785,9 +2063,19 @@ public final class CompanionStore {
                                durationMilliseconds: 0)
         }
 
+        // The codec actually on the device wins over the Mac source and
+        // over the blanket toggle: a `.m4a` written as ALAC in an earlier
+        // session must not be labelled AAC-LC just because the toggle is
+        // on now. `actualFormat` is the device file's own format
+        // description; nil (unreadable in a pure unit test) falls back to
+        // the extension/source rules in `resolvedIndexFormat`.
+        let deviceURL = mountURL.appendingPathComponent(entry.path)
+        let inspectedDeviceFormat = await AudioInspection.actualFormat(
+            for: deviceURL)
         let format = Self.resolvedIndexFormat(
             for: track, entryPath: entry.path,
-            blanketAAC320: convertAllToAAC320)
+            blanketAAC320: convertAllToAAC320,
+            deviceFormat: inspectedDeviceFormat)
         let deviceHash = deviceFileHashByPath[entry.path] ?? track.contentHash
 
         var bitrate: UInt16 = 0
@@ -1799,7 +2087,6 @@ public final class CompanionStore {
 
         let seekAnchors: [UInt64]?
         if format == .mp3 {
-            let deviceURL = mountURL.appendingPathComponent(entry.path)
             let fallbackURL = stagedFiles[track.contentHash]
             seekAnchors = await Task.detached(priority: .utility) {
                 MP3SeekTableBuilder.anchors(at: deviceURL)
@@ -1828,13 +2115,29 @@ public final class CompanionStore {
     /// carrying its path, its bytes and its identity, and nothing invented.
     /// The format still comes from the extension, so a file the device can
     /// decode is not flagged unplayable just because its tags are missing.
+    /// The format for a device file with no staged/previous metadata: the
+    /// codec inspected from the mounted file itself when that is available
+    /// (ALAC in an `.m4a` stays ALAC), else the extension's format.
+    internal static func unknownIndexFormat(
+        entryPath: String,
+        deviceFormat: AudioFormat?
+    ) -> AudioFormat {
+        if let deviceFormat, deviceFormat != .unknown {
+            return deviceFormat
+        }
+        return AudioInspection.format(
+            forExtension: (entryPath as NSString).pathExtension)
+    }
+
     private func unknownIndexTrack(for entry: DeviceEntry,
-                                   mountURL: URL) -> DenPodIndexTrack {
+                                   mountURL: URL) async -> DenPodIndexTrack {
         let deviceHash = deviceFileHashByPath[entry.path] ?? entry.sourceHash
-        let format = AudioInspection.format(
-            forExtension: (entry.path as NSString).pathExtension)
+        let deviceURL = mountURL.appendingPathComponent(entry.path)
+        let inspected = await AudioInspection.actualFormat(for: deviceURL)
+        let format = Self.unknownIndexFormat(entryPath: entry.path,
+                                             deviceFormat: inspected)
         let seekAnchors: [UInt64]? = format == .mp3
-            ? MP3SeekTableBuilder.anchors(at: mountURL.appendingPathComponent(entry.path))
+            ? MP3SeekTableBuilder.anchors(at: deviceURL)
             : nil
         return DenPodIndexTrack(contentHash: deviceHash,
                                 path: entry.path,
@@ -1932,18 +2235,28 @@ public final class CompanionStore {
 
     // MARK: - destination paths
 
-    /// The format an index record must carry for a device file. A blanket
-    /// AAC 320 conversion lands in `.m4a`, so when the blanket switch is on
-    /// and the device path is `.m4a`, the record is AAC-LC (format byte 6)
-    /// even though the Mac source was a decodable FLAC/MP3/WAV/AIFF/ALAC —
-    /// the container on the device is the truth the index describes.
+    /// The format an index record must carry for a device file.
+    ///
+    /// The codec inspected from the file on the device (`deviceFormat`,
+    /// from its own format description) is the truth the index describes
+    /// and wins over everything else: an `.m4a`/`.m4b`/`.mp4` holding ALAC
+    /// is ALAC even when the blanket switch has since been turned on.
+    /// Only when no inspection is available (a pure unit test, an
+    /// unreadable file) does the older inference apply: a blanket AAC 320
+    /// conversion lands in `.m4a`, so with the switch on and an
+    /// `.m4a`/`.m4b`/`.mp4` device path the record is AAC-LC (format
+    /// byte 6) even though the Mac source was decodable.
     internal static func resolvedIndexFormat(
         for track: Track,
         entryPath: String,
-        blanketAAC320: Bool = false
+        blanketAAC320: Bool = false,
+        deviceFormat: AudioFormat? = nil
     ) -> AudioFormat {
-        if blanketAAC320,
-           (entryPath as NSString).pathExtension.lowercased() == "m4a" {
+        if let deviceFormat, deviceFormat != .unknown {
+            return deviceFormat
+        }
+        let ext = (entryPath as NSString).pathExtension.lowercased()
+        if blanketAAC320, ext == "m4a" || ext == "m4b" || ext == "mp4" {
             return .aacLC
         }
         if track.format.deviceDecodable {
@@ -2026,8 +2339,22 @@ public final class CompanionStore {
             if stagedTracks.contains(where: {
                 Self.foldedPathKey($0.path) == folded
             }) { return true }
-            return deviceSnapshot.entries.contains(where: {
-                $0.sourceHash != hash && Self.foldedPathKey($0.path) == folded
+            return deviceSnapshot.entries.contains(where: { entry in
+                guard Self.foldedPathKey(entry.path) == folded else {
+                    return false
+                }
+                // The device entry holding THIS content keeps its path —
+                // by its (identity-corrected) source hash, or by the raw
+                // device hash through the merged identity map, which is
+                // what makes cross-session dedup work for a file an
+                // earlier session wrote reduced/converted.
+                if entry.sourceHash == hash { return false }
+                let rawDeviceHash = deviceFileHashByPath[entry.path]
+                    ?? entry.sourceHash
+                if sourceHashByDeviceHash[rawDeviceHash] == hash {
+                    return false
+                }
+                return true
             })
         }
 
@@ -2140,6 +2467,43 @@ private enum AudioInspection {
                                  sampleRate: technical.sampleRate,
                                  bitDepth: technical.bitDepth)
         }.value
+    }
+
+    /// The codec the file at `url` actually is, from its own audio stream
+    /// description (`kAudioFormatAppleLossless` vs `kAudioFormatMPEG4AAC`
+    /// and friends) — or nil when the file has no readable audio track, in
+    /// which case callers fall back to extension/source inference. This is
+    /// what stops an ALAC `.m4a` on the device being labelled AAC-LC just
+    /// because the blanket toggle is currently on.
+    static func actualFormat(for url: URL) async -> AudioFormat? {
+        let asset = AVURLAsset(url: url)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
+              let track = tracks.first,
+              let descriptions = try? await track.load(.formatDescriptions),
+              let description = descriptions.first,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+                  description)?.pointee else {
+            return nil
+        }
+        switch asbd.mFormatID {
+        case kAudioFormatAppleLossless:
+            return .alac
+        case kAudioFormatMPEG4AAC:
+            return .aacLC
+        case kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2:
+            return .heAAC
+        case kAudioFormatFLAC:
+            return .flac
+        case kAudioFormatMPEGLayer3:
+            return .mp3
+        case kAudioFormatOpus:
+            return .opus
+        case kAudioFormatLinearPCM:
+            return format(forExtension: url.pathExtension) == .aiff
+                ? .aiff : .wav
+        default:
+            return nil
+        }
     }
 
     private static func technicalFacts(for url: URL)
