@@ -21,6 +21,7 @@
 #define R_LCD_WDATA 0x38300040u
 
 #define R_PDAT6 0x3CF000C4u
+#define R_GPIOCMD 0x3CF00200u
 
 #define R_DMA_INTTCCLR 0x38200008u
 #define R_DMA_INTERRCLR 0x38200010u
@@ -579,6 +580,10 @@ void fp_note_wait_us(uint32_t us)
 
 uint32_t fp_read(uint32_t addr)
 {
+    if (addr == R_GPIOCMD)
+    {
+        return m.st.gpiocmd;
+    }
     if ((addr >= GPIO_BASE) && (addr < GPIO_END))
     {
         if (addr == R_PDAT6)
@@ -665,6 +670,16 @@ uint32_t fp_read(uint32_t addr)
 
 void fp_write(uint32_t addr, uint32_t value)
 {
+    if (addr == R_GPIOCMD)
+    {
+        if (m.st.gpiocmd_writes < 12u)
+        {
+            m.st.gpiocmd_hist[m.st.gpiocmd_writes] = value;
+        }
+        m.st.gpiocmd_writes++;
+        m.st.gpiocmd = value;
+        return;
+    }
     if ((addr >= GPIO_BASE) && (addr < GPIO_END))
     {
         return;     /* no output pins are modelled */

@@ -25,11 +25,12 @@
  *   SWIDTH 16, DWIDTH 16      one halfword per transfer, stereo pairs
  *   source increment on       the buffer walks forward
  *   destination increment off I2STXDB0 is one address
- *   both buses AHB master 1
+ *   both buses AHB1 (0)       DMAC_MASTER_AHB1=0 (PL080; donor pcm-s5l8702.c,
+ *                             as den_lcd.c's control word already has it)
  *   PROT cacheable|bufferable|privileged
  *   terminal count request on (I), so the controller records the completion we
- *   poll; the channel's own interrupt is masked in CONFIG below, so raising the
- *   request costs no vector.
+ *   poll; CONFIG below enables the request (IE|ITC) but no handler is taken,
+ *   so raising it costs no vector.
  *
  * Source: `dma_play_ch_cfg` in `pcm-s5l8702.c` and `dmac_ch_init()`.
  */
@@ -37,18 +38,19 @@
                            | ((uint32_t)1u << 15)   /* DBSIZE 4 */ \
                            | ((uint32_t)1u << 18)   /* SWIDTH 16 */ \
                            | ((uint32_t)1u << 21)   /* DWIDTH 16 */ \
-                           | ((uint32_t)1u << 24)   /* S: master 1 */ \
-                           | ((uint32_t)1u << 25)   /* D: master 1 */ \
                            | ((uint32_t)1u << 26)   /* source inc */ \
                            | ((uint32_t)7u << 28)   /* PROT */ \
                            | ((uint32_t)1u << 31))  /* terminal count */
 
 /* DMACCxConfig for memory -> peripheral DMA. The source peripheral field is
  * masked to four bits (`DMAC_PERI_NONE` is 0x80, of which only the low nibble
- * is written by the donor too); IIS0 TX is peripheral 0xA.
+ * is written by the donor too); IIS0 TX is peripheral 0xA. IE|ITC (bits
+ * 14|15) lets a terminal count be signalled as a request, as in `pl080.c`.
  * Source: `dma_play_ch_cfg` and `s5l8702_dmac0` in `dma-s5l8702.h`. */
 #define DMAC_CONFIG_VALUE   (((uint32_t)0x0Au << 6)   /* destination IIS0 TX */ \
-                           | ((uint32_t)1u << 11))  /* flow: memory -> peri */
+                           | ((uint32_t)1u << 11)    /* flow: memory -> peri */ \
+                           | ((uint32_t)1u << 14)    /* IE */ \
+                           | ((uint32_t)1u << 15))   /* ITC */
 
 #define DMAC_CONFIG_E_BIT ((uint32_t)1u << 0)
 #define DMAC_CONFIG_A_BIT ((uint32_t)1u << 17)
@@ -123,8 +125,8 @@ static void i2s_arm(den_i2s *i2s, uint8_t half)
 }
 
 /* Look once at the channel. Active falls when the transfer retires, and that is
- * the completion this module polls — not the interrupt, which stays masked in
- * CONFIG. A retired transfer with nothing queued behind it is an underrun; it
+ * the completion this module polls — not the interrupt, which no handler takes.
+ * A retired transfer with nothing queued behind it is an underrun; it
  * is counted once, because the next call sees the channel idle (0xFF) and
  * returns before counting again. */
 static void i2s_recycle(den_i2s *i2s)
@@ -208,6 +210,11 @@ den_err den_i2s_init(den_i2s *i2s, uint32_t sample_rate_hz)
     den_hw_write32(DEN_I2S_TXCOM, DEN_I2S_TXCOM_STOP);
     den_hw_write32(DEN_I2S_CLKDIV, divider);
 
+    /* DMAC0's own gate, before any DMAC0 register is programmed. */
+    err = den_clock_enable(DEN_CLOCK_GATE_DMAC0);
+    if (err != DEN_OK) {
+        return err;
+    }
     den_hw_write32(DEN_DMAC0_CH2_CONFIG, DMAC_CONFIG_VALUE);
     den_hw_write32(DEN_DMAC0_CONFIG,
                    den_hw_read32(DEN_DMAC0_CONFIG) | DMAC_CONFIG_E_BIT);

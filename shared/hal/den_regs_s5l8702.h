@@ -84,6 +84,16 @@
 #define DEN_PDAT3_ADDR 0x3CF00064u
 #define DEN_PDAT3_CODEC_RESET_BIT (1u << 3)
 
+/* --- GPIO command register ------------------------------------------------- */
+
+/* GPIOCMD, GPIO_BASE + 0x200 on the S5L8702 (GPIO_BASE 0x3CF00000; the
+ * S5L8720's +0x1E0 is a different chip). A write is one pin command word:
+ * port, pin, function nibble, value bit. Source: `s5l87xx.h` GPIOCMD and the
+ * donor's ipod6g/power-6g.c usb_charging_maxcurrent_change(). */
+#define DEN_GPIO_BASE_ADDR 0x3CF00000u
+#define DEN_GPIOCMD_ADDR (DEN_GPIO_BASE_ADDR + 0x200u)
+#define DEN_GPIOCMD DEN_GPIOCMD_ADDR
+
 /* --- IIS (I2S) transmit interface --------------------------------------- */
 
 /* Source: `s5l87xx.h` I2S_BASE 0x3CA00000 and the register offsets beside it.

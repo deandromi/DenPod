@@ -193,7 +193,8 @@ static void case_init_sequence(void)
     DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL1), 0x2Eu);
     DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x0Bu);
     DEN_CHECK_EQ(fp_i2c_codec_register(REG_MISCCTL), 0x1Cu);
-    DEN_CHECK_EQ(fp_i2c_codec_register(REG_PWRCTL1), 0x07u);
+    /* 0x0E: PDN_CHRG|PDN_ADCA|PDN_ADCB, PDN_CODEC=0 — the DAC is powered on. */
+    DEN_CHECK_EQ(fp_i2c_codec_register(REG_PWRCTL1), 0x0Eu);
     DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLSHCTL), 0x30u);
 
     /* Digital master at 0 dB (§11.10) and line at 0 dB behind a powered-down

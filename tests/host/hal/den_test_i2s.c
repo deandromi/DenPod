@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "den_check.h"
+#include "den_clock.h"
 #include "den_fake_clock.h"
 #include "den_i2s.h"
 
@@ -234,8 +235,9 @@ static void boot(uint32_t rate)
     DEN_CHECK_EQ(den_i2s_start(&g_i2s), DEN_OK);
 }
 
-/* The channel's configuration word's fields, as `pl080.h` numbers them. */
-#define DMAC_CONFIG_MEM_TO_IIS0 0x00000A80u
+/* The channel's configuration word's fields, as `pl080.h` numbers them:
+ * peripheral 0xA at <<6, flow at <<11, IE|ITC at (3u<<14). */
+#define DMAC_CONFIG_MEM_TO_IIS0 0x0000CA80u
 #define CONTROL_COUNT_MASK 0x00000FFFu
 
 /* --- init ----------------------------------------------------------------- */
@@ -250,9 +252,11 @@ static void case_init(void)
     DEN_CHECK_EQ(s_txcom, 0x0Au);       /* stopped */
     DEN_CHECK_EQ(s_clkdiv, 272u);       /* 12 MHz / 44100 */
     DEN_CHECK_EQ(s_ch_config, DMAC_CONFIG_MEM_TO_IIS0);
+    DEN_CHECK_EQ(s_ch_config & (3u << 14), (3u << 14)); /* IE|ITC */
     DEN_CHECK_EQ(s_dmac_config, 1u);    /* the controller is enabled */
 
     DEN_CHECK(den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0));
     DEN_CHECK_EQ(g_i2s.initialised, 1u);
     DEN_CHECK_EQ(g_i2s.running, 0u);
     DEN_CHECK_EQ(g_i2s.active, 0xFFu);
@@ -354,6 +358,8 @@ static void case_write_arms_one_half(void)
     DEN_CHECK_EQ(s_ch_link, 0u);
     DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK,
                  DEN_I2S_BUFFER_FRAMES * 2u);
+    /* Both buses AHB1 (0): neither master bit is set. */
+    DEN_CHECK_EQ(s_ch_control & ((1u << 24) | (1u << 25)), 0u);
     DEN_CHECK((s_ch_control & (1u << 31)) != 0u); /* terminal count request */
     DEN_CHECK((s_ch_control & (1u << 26)) != 0u); /* source increments */
     DEN_CHECK((s_ch_control & (1u << 27)) == 0u); /* destination fixed */

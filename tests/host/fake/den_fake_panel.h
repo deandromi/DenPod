@@ -76,6 +76,10 @@ typedef struct fp_state
     uint32_t wait_us;                   /* total microseconds requested */
     uint32_t cache_lines;               /* lines the driver asked to be cleaned */
 
+    uint32_t gpiocmd;                   /* last GPIOCMD write (GPIO_BASE+0x200) */
+    uint32_t gpiocmd_writes;
+    uint32_t gpiocmd_hist[12];
+
     uint8_t display_on;
     uint8_t light_on;                   /* the backlight, as the PMU reports it */
     uint8_t asleep;

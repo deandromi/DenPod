@@ -88,6 +88,8 @@
 #define B_EPCTL_EPTYP_MASK (0x3u << 18)
 #define B_EPCTL_USBAEP (1u << 15)
 #define B_EPINT_XFRC (1u << 0)
+/* Bit 3: STUP in OUT, TOC (timeout) in IN — the model spells both. */
+#define B_EPINT_TOC (1u << 3)
 #define B_EPINT_STUP (1u << 3)
 #define B_TSIZ_PKTCNT_MASK (0x3FFu << 19)
 #define B_TSIZ_XFERSIZE_MASK 0x7FFFFu
@@ -107,6 +109,7 @@ static uint32_t s_cache_cleans;
 static uint32_t s_cache_bytes;
 static uint32_t s_waits;
 static uint32_t s_wait_us;
+static uint32_t s_ghwcfg2_stall_reads; /* reads that still answer zero */
 static den_usb *s_dut;
 
 static uint32_t *otg_slot(uint32_t offset)
@@ -172,6 +175,13 @@ uint32_t den_hw_read32(uint32_t address)
         if (offset == R_DAINT)
         {
             return model_daint();
+        }
+        if ((offset == R_GHWCFG2) && (s_ghwcfg2_stall_reads != 0u))
+        {
+            /* A core still settling after the PHY sequence: zero for a few
+             * reads, then the real value. */
+            s_ghwcfg2_stall_reads--;
+            return 0u;
         }
         return s_otg[offset >> 2];
     }
@@ -244,6 +254,7 @@ static void model_reset(void)
     s_cache_bytes = 0u;
     s_waits = 0u;
     s_wait_us = 0u;
+    s_ghwcfg2_stall_reads = 0u;
     s_dut = NULL;
 
     /* A core with nine endpoints, internal DMA, dedicated FIFOs and the
@@ -278,6 +289,12 @@ static void model_ep0_in_complete(void)
 {
     *otg_slot(R_DIEPTSIZ(0)) &= ~0x7Fu;
     *otg_slot(R_DIEPINT(0)) |= B_EPINT_XFRC;
+    model_irq(B_GINTSTS_IEPINT);
+}
+
+static void model_ep0_in_timeout(void)
+{
+    *otg_slot(R_DIEPINT(0)) |= B_EPINT_TOC;
     model_irq(B_GINTSTS_IEPINT);
 }
 
@@ -452,9 +469,31 @@ static int case_init_refuses_the_qemu_core(void)
              DEN_ERR_UNSUPPORTED);
     CHECK_EQ(g_usb.initialised, 0u);
     CHECK_EQ(g_usb.powered, 0u);
-    CHECK_EQ(s_phy_writes, 0u); /* the PHY was never touched */
+    /* PHY-first (the donor's order): the PHY sequence ran before the bounded
+     * GHWCFG2 poll gave up, and the refusal powered it back down — OPHYPWR
+     * all ones, ORSTCON shutdown, PCGCCTL stopped — with both gates closed. */
+    CHECK(s_phy_writes > 0u);
+    CHECK_EQ(s_phy[R_OPHYPWR >> 2], 0xFu);
+    CHECK_EQ(s_phy[R_ORSTCON >> 2], 7u);
+    CHECK_EQ(reg(R_PCGCCTL), 1u);
+    CHECK(s_wait_us >= 10000u); /* the bounded poll, not an unbounded hang */
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBOTG), 0);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBPHY), 0);
+    return 0;
+}
+
+static int case_init_tolerates_a_settling_core(void)
+{
+    fresh();
+    s_ghwcfg2_stall_reads = 3u; /* GHWCFG2 reads zero three times, then real */
+
+    CHECK_EQ(init_ok(), 0);
+    CHECK_EQ(s_ghwcfg2_stall_reads, 0u);
+    CHECK_EQ(g_usb.powered, 1u);
+    CHECK_EQ(reg(R_PCGCCTL), 0u); /* PHY clock on, as the donor leaves it */
+    CHECK_EQ(s_phy[R_OPHYPWR >> 2], 0u);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBOTG), 1);
+    CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_USBPHY), 1);
     return 0;
 }
 
@@ -487,6 +526,8 @@ static int case_init_powers_and_configures(void)
     CHECK_EQ(s_phy[R_OPHYUNK3 >> 2], 0x600u);
     CHECK_EQ(s_phy[R_OPHYCLK >> 2], 0u);
     CHECK_EQ(s_phy[R_ORSTCON >> 2], 0u);
+    CHECK_EQ(reg(R_PCGCCTL), 0u); /* PHY clock on before the GHWCFG checks */
+    CHECK_EQ(reg(R_DIEPMSK), B_EPINT_XFRC | B_EPINT_TOC);
 
     CHECK_EQ(reg(R_GRXFSIZ), FIFO_RX_WORDS);
     CHECK_EQ(reg(R_GNPTXFSIZ), (FIFO_NPTX_WORDS << 16) | FIFO_RX_WORDS);
@@ -586,6 +627,44 @@ static int case_ep0_setup_then_data_in(void)
     den_usb_poll(&g_usb);
     CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_SETUP);
     CHECK_EQ(reg(R_DOEPCTL(0)) & B_EPCTL_EPENA, B_EPCTL_EPENA);
+    return 0;
+}
+
+static int case_ep0_toc_timeout_rearms_setup(void)
+{
+    static const uint8_t setup[8] =
+    {
+        0x80u, 0x06u, 0x00u, 0x01u, 0x00u, 0x00u, 0x12u, 0x00u
+    };
+
+    fresh();
+    CHECK_EQ(init_ok(), 0);
+
+    g_cap.reply_mode = REPLY_SEND;
+    g_cap.reply_len = 18u;
+    g_cap.reply[0] = 0x12u;
+    g_cap.reply[1] = 0x01u;
+
+    model_setup(setup);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_DATA_IN);
+    CHECK_EQ(g_usb.timeouts, 0u);
+
+    /* The host never answers the IN packet: TOC fires, the transfer is
+     * aborted back through IDLE, counted, and EP0 SETUP is re-armed so the
+     * next request is not wedged. */
+    model_ep0_in_timeout();
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.timeouts, 1u);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_SETUP);
+    CHECK_EQ(reg(R_DIEPCTL(0)) & B_EPCTL_EPENA, 0u);
+    CHECK_EQ(reg(R_DOEPCTL(0)) & B_EPCTL_EPENA, B_EPCTL_EPENA);
+
+    /* And EP0 answers the next SETUP as usual. */
+    g_cap.reply_mode = REPLY_NONE;
+    model_setup(setup);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_cap.setup_calls, 2u);
     return 0;
 }
 
@@ -996,10 +1075,12 @@ int main(void)
     static const struct den_test_case cases[] =
     {
         { "init refuses the qemu core", case_init_refuses_the_qemu_core },
+        { "init tolerates a settling core", case_init_tolerates_a_settling_core },
         { "init times out and powers off", case_init_times_out_and_powers_off },
         { "init powers and configures", case_init_powers_and_configures },
         { "reset, enumeration and address", case_reset_enumeration_and_address },
         { "ep0 setup then data in", case_ep0_setup_then_data_in },
+        { "ep0 toc timeout re-arms setup", case_ep0_toc_timeout_rearms_setup },
         { "ep0 ack and stall", case_ep0_ack_and_stall },
         { "set configuration is the driver's", case_set_configuration_is_the_driver_s },
         { "bulk endpoints", case_bulk_endpoints },

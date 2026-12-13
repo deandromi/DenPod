@@ -734,6 +734,47 @@ static int case_board_power_off(void)
     return 0;
 }
 
+/* --- hold switch and USB current pins ------------------------------------- */
+
+static int case_board_hold_and_usb_power(void)
+{
+    den_pmu uninit;
+    uint8_t held = 0u;
+    const fp_state *st;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    memset(&uninit, 0, sizeof uninit);
+
+    CHECK_EQ(den_board_6g_hold(NULL, &held), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_board_6g_hold(&uninit, &held), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_pmu_init(&g_pmu), DEN_OK);
+    CHECK_EQ(den_board_6g_hold(&g_pmu, NULL), DEN_ERR_ARGUMENT);
+
+    /* GPIOSTAT GPIO2 is active-low: set is released, clear is held. */
+    fp_i2c_set_register(0x87u, 0x02u);
+    CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_OK);
+    CHECK_EQ(held, 0u);
+    fp_i2c_set_register(0x87u, 0x00u);
+    CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_OK);
+    CHECK_EQ(held, 1u);
+
+    /* SUSP, HPWR, charge-disable — 100 mA, then 500 mA. */
+    den_board_6g_usb_power(0u, 0u);
+    st = fp_get();
+    CHECK_EQ(st->gpiocmd_writes, 3u);
+    CHECK_EQ(st->gpiocmd_hist[0], 0xb070eu);
+    CHECK_EQ(st->gpiocmd_hist[1], 0xb060eu);
+    CHECK_EQ(st->gpiocmd_hist[2], 0xc010fu);
+
+    den_board_6g_usb_power(1u, 1u);
+    st = fp_get();
+    CHECK_EQ(st->gpiocmd_writes, 6u);
+    CHECK_EQ(st->gpiocmd_hist[3], 0xb070fu);
+    CHECK_EQ(st->gpiocmd_hist[4], 0xb060fu);
+    CHECK_EQ(st->gpiocmd_hist[5], 0xc010eu);
+    return 0;
+}
+
 /* --- the warm handoff: attach must not touch what is already showing ------ */
 
 static int case_backlight_attach(void)
@@ -962,6 +1003,7 @@ int main(void)
         { "guards", case_guards },
         { "6G cold-boot preinit and ATA rail", case_board_preinit },
         { "6G standby power-off", case_board_power_off },
+        { "6G hold switch and USB power pins", case_board_hold_and_usb_power },
         { "warm backlight attach", case_backlight_attach },
         { "warm panel attach", case_lcd_attach },
         { "warm bring-up attach", case_bringup_attach },

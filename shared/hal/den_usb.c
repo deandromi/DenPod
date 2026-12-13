@@ -75,6 +75,11 @@
 #define USB_EPTYP_BULK 2u
 
 #define USB_EPINT_XFRC (1u << 0)
+/* Bit 3 is STUP in an OUT endpoint's interrupt register and TOC (transfer
+ * timeout) in an IN endpoint's: same number, different register. TOC is
+ * enabled in DIEPMSK so a host that stops answering an EP0 IN transfer is
+ * reported instead of wedging EP0 (donor usb-designware.c). */
+#define USB_EPINT_TOC (1u << 3)
 #define USB_EPINT_STUP (1u << 3)
 
 #define USB_TSIZ_PKTCNT(x) ((x) << 19)
@@ -589,7 +594,21 @@ static void usb_handle_endpoint_irqs(den_usb *usb)
                 uint32_t ints = usb_read(DEN_OTG_DIEPINT(ep));
 
                 usb_write(DEN_OTG_DIEPINT(ep), ints);
-                if ((ints & USB_EPINT_XFRC) != 0u)
+                if ((ep == 0u) && ((ints & USB_EPINT_TOC) != 0u))
+                {
+                    /* The host timed out on an EP0 IN transfer. Abort it the
+                     * donor's way (usb_dw_abort_endpoint(): disable, flush),
+                     * count it, and re-arm EP0 SETUP so the next request is
+                     * not wedged behind a transfer that will never complete. */
+                    usb->timeouts++;
+                    usb->ep0_state = DEN_USB_EP0_IDLE;
+                    usb_write(DEN_OTG_DIEPCTL(0u),
+                              usb_read(DEN_OTG_DIEPCTL(0u))
+                              & ~USB_EPCTL_EPENA);
+                    usb_flush_tx_fifo(usb, 0u);
+                    usb_arm_ep0_setup(usb);
+                }
+                else if ((ints & USB_EPINT_XFRC) != 0u)
                 {
                     if (ep == 0u)
                     {
@@ -657,11 +676,40 @@ den_err den_usb_init(den_usb *usb, const den_usb_callbacks *cb, void *cb_ctx)
         return err;
     }
 
-    /* The identity check comes before the PHY. QEMU's S5L8702 machine leaves
-     * the OTG block unmodelled and reads zero here; a board without the core
-     * does the same. Both are a refusal, not a driver that pokes a PHY it does
-     * not have. */
-    ghwcfg2 = usb_read(DEN_OTG_GHWCFG2);
+    /* --- PHY first, as the donor does (usb-s5l8702.c
+     * usb_dw_target_enable_clocks(), called before usb_dw_init()'s hardware
+     * check): both clock gates, then power up, reset and clock select, then
+     * the PHY clock on in PCGCCTL. The core's identity registers are only
+     * meaningful once the PHY has come up, so GHWCFG checks follow. --- */
+    usb_write(DEN_USBPHY_OPHYPWR, USB_PHY_POWER_UP);
+    den_hw_wait_us(10u);
+    usb_write(DEN_USBPHY_OPHYUNK1, USB_PHY_UNK1);
+    usb_write(DEN_USBPHY_OPHYUNK2, USB_PHY_UNK2);
+    usb_write(DEN_USBPHY_ORSTCON, USB_PHY_RESET_ASSERT);
+    den_hw_wait_us(10u);
+    usb_write(DEN_USBPHY_ORSTCON, USB_PHY_RESET_RELEASE);
+    den_hw_wait_us(10u);
+    usb_write(DEN_USBPHY_OPHYUNK3, USB_PHY_UNK3);
+    usb_write(DEN_USBPHY_OPHYCLK, USB_PHY_CLOCK);
+    den_hw_wait_us(400u);
+    usb->powered = 1u;
+    usb_write(DEN_OTG_PCGCCTL, 0u);
+
+    /* Bounded poll for GHWCFG2: a core still settling after the PHY sequence
+     * clears within a few polls, while QEMU's S5L8702 machine (OTG block
+     * unmodelled, reads zero forever) and a board without the core still fail
+     * quickly. Every refusal below powers the PHY back down and closes both
+     * gates through usb_power_off(), so it cannot leave a clock running. */
+    {
+        uint32_t polls;
+
+        ghwcfg2 = usb_read(DEN_OTG_GHWCFG2);
+        for (polls = 0u; (polls < 100u) && (ghwcfg2 == 0u); polls++)
+        {
+            den_hw_wait_us(100u);
+            ghwcfg2 = usb_read(DEN_OTG_GHWCFG2);
+        }
+    }
     if (ghwcfg2 == 0u)
     {
         usb_power_off(usb);
@@ -688,25 +736,10 @@ den_err den_usb_init(den_usb *usb, const den_usb_callbacks *cb, void *cb_ctx)
         return DEN_ERR_UNSUPPORTED;
     }
 
-    /* --- PHY: power up, reset, clock select. Donor usb-s5l8702.c. --- */
-    usb_write(DEN_USBPHY_OPHYPWR, USB_PHY_POWER_UP);
-    den_hw_wait_us(10u);
-    usb_write(DEN_USBPHY_OPHYUNK1, USB_PHY_UNK1);
-    usb_write(DEN_USBPHY_OPHYUNK2, USB_PHY_UNK2);
-    usb_write(DEN_USBPHY_ORSTCON, USB_PHY_RESET_ASSERT);
-    den_hw_wait_us(10u);
-    usb_write(DEN_USBPHY_ORSTCON, USB_PHY_RESET_RELEASE);
-    den_hw_wait_us(10u);
-    usb_write(DEN_USBPHY_OPHYUNK3, USB_PHY_UNK3);
-    usb_write(DEN_USBPHY_OPHYCLK, USB_PHY_CLOCK);
-    den_hw_wait_us(400u);
-    usb->powered = 1u;
-
-    /* PHY clock on, then the core's PHY interface: 16-bit UTMI+ with the
-     * donor's turnaround of 5 for the S5L8702. The type is checked on its own
-     * first, as usb_dw_check_hw() does; the turnaround is written after the
-     * reset, where usb_dw_init() writes it. */
-    usb_write(DEN_OTG_PCGCCTL, 0u);
+    /* The core's PHY interface: 16-bit UTMI+ with the donor's turnaround of 5
+     * for the S5L8702. The type is checked on its own first, as
+     * usb_dw_check_hw() does; the turnaround is written after the reset,
+     * where usb_dw_init() writes it. */
     gusbcfg = USB_GUSBCFG_PHYIF16 | USB_GUSBCFG_TRDT(5u);
     usb_write(DEN_OTG_GUSBCFG, USB_GUSBCFG_PHYIF16);
     if ((usb_read(DEN_OTG_GUSBCFG) & USB_GUSBCFG_PHYIF16) == 0u)
@@ -750,7 +783,7 @@ den_err den_usb_init(den_usb *usb, const den_usb_callbacks *cb, void *cb_ctx)
               USB_DTHRCTL_ARPEN | USB_DTHRCTL_RXTHRLEN(8u)
               | USB_DTHRCTL_RXTHREN);
     usb_write(DEN_OTG_DOEPMSK, USB_EPINT_STUP | USB_EPINT_XFRC);
-    usb_write(DEN_OTG_DIEPMSK, USB_EPINT_XFRC);
+    usb_write(DEN_OTG_DIEPMSK, USB_EPINT_XFRC | USB_EPINT_TOC);
     usb_write(DEN_OTG_DAINTMSK, 0xFFFFFFFFu);
     usb_write(DEN_OTG_GINTMSK,
               USB_GINTSTS_USBRST | USB_GINTSTS_ENUMDNE

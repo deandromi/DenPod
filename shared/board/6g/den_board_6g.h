@@ -41,6 +41,21 @@ den_err den_board_6g_power_off(den_pmu *pmu);
  * (§12.11). */
 den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected);
 
+/* Whether the hold switch is engaged, from the PCF50635's GPIOSTAT (reg 0x87)
+ * GPIO2 bit (0x02). GPIO2 is active-low on this board: the bit clear is held,
+ * set is released (donor ipod6g/pmu-6g.c pmu_read_inputs_gpio()). Returns
+ * DEN_ERR_ARGUMENT for a missing or uninitialised PMU or a missing output,
+ * `*held` is written only on success, and the bus's error is propagated. */
+den_err den_board_6g_hold(den_pmu *pmu, uint8_t *held);
+
+/* Drive the LTC4066's USB current-control pins through the S5L8702's GPIOCMD
+ * register (donor ipod6g/power-6g.c usb_charging_maxcurrent_change()):
+ * port 11 pin 7 is SUSP (non-zero `suspend` stops any draw over USB), port 11
+ * pin 6 is HPWR (non-zero `high_power` selects the 500 mA limit, zero the
+ * 100 mA limit), and port 12 pin 1 disables battery charge except at the
+ * high-power limit. */
+void den_board_6g_usb_power(uint8_t high_power, uint8_t suspend);
+
 /* One reading of the battery: the voltage the PMU measures, the percentage the
  * voltage maps to, and what the charge state machine says.
  *

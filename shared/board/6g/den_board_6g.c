@@ -49,6 +49,11 @@
 #define DEN_PDAT6_PANEL_MASK 0x30u
 #define DEN_PCON14 (DEN_GPIO_BASE + (14u * DEN_GPIO_STRIDE))
 
+/* GPIOCMD: GPIO_BASE + 0x200 on the S5L8702. One write is one pin command.
+ * The same address is DEN_GPIOCMD_ADDR in den_regs_s5l8702.h (HAL lane);
+ * this board file keeps its own spelling beside its other GPIO facts. */
+#define DEN_GPIOCMD_ADDR (DEN_GPIO_BASE + 0x200u)
+
 /* S5L8702 clickwheel controller (donor s5l87xx.h WHEEL_BASE 0x3C200000). */
 #define DEN_WHEEL_BASE 0x3C200000u
 #define DEN_WHEEL_CON  (DEN_WHEEL_BASE + 0x00u)
@@ -88,6 +93,11 @@
  * reads this register on both edges, so the same read is valid from a poll. */
 #define DEN_PMU_REG_OOCSTAT 0x12u
 #define DEN_PMU_OOCSTAT_EXTON2 0x04u
+
+/* GPIOSTAT (PCF50635 reg 0x87): GPIO2 is the hold switch, active-low. Donor
+ * ipod6g/pmu-target.h names the register and bit; pmu-6g.c inverts the bit. */
+#define DEN_PMU_REG_GPIOSTAT 0x87u
+#define DEN_PMU_GPIOSTAT_GPIO2 0x02u
 
 /* Battery and charge state. Register numbers and field values are
  * `firmware/export/pcf5063x.h`; the channel's configuration is the donor's
@@ -691,6 +701,42 @@ den_err den_board_6g_usb_vbus(den_pmu *pmu, uint8_t *connected)
 
     *connected = ((status & DEN_PMU_OOCSTAT_EXTON2) != 0u) ? 1u : 0u;
     return DEN_OK;
+}
+
+den_err den_board_6g_hold(den_pmu *pmu, uint8_t *held)
+{
+    uint8_t status = 0u;
+    den_err err;
+
+    if ((pmu == NULL) || (pmu->initialised == 0u) || (held == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    err = den_pmu_read(pmu, DEN_PMU_REG_GPIOSTAT, &status);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+
+    /* GPIO2 is active-low: clear is held, set is released. */
+    *held = ((status & DEN_PMU_GPIOSTAT_GPIO2) == 0u) ? 1u : 0u;
+    return DEN_OK;
+}
+
+void den_board_6g_usb_power(uint8_t high_power, uint8_t suspend)
+{
+    /* Port 11 pin 7: LTC4066 SUSP. High stops any USB draw (USB suspend). */
+    den_hw_write32(DEN_GPIOCMD_ADDR,
+                   0xb070eu | ((suspend != 0u) ? 1u : 0u));
+    /* Port 11 pin 6: LTC4066 HPWR. High selects 500 mA, low 100 mA. */
+    den_hw_write32(DEN_GPIOCMD_ADDR,
+                   0xb060eu | ((high_power != 0u) ? 1u : 0u));
+    /* Port 12 pin 1: disable battery charge while the USB commitment is
+     * below the high-power limit, so a weak source is not oscillated by the
+     * charge current on top of the device's own draw. */
+    den_hw_write32(DEN_GPIOCMD_ADDR,
+                   0xc010eu | ((high_power != 0u) ? 0u : 1u));
 }
 
 /* The donor's discharge curve, one point per 10%: `percent_to_volt_discharge`

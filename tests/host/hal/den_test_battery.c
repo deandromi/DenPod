@@ -31,6 +31,12 @@
 #define FAKE_PWRCON_HI 0x3C500050u
 #define FAKE_GPIO_LO 0x3CF00000u
 #define FAKE_GPIO_HI 0x3CF00200u
+/* GPIOCMD itself, at GPIO_BASE + 0x200: just outside the range above. */
+#define FAKE_GPIOCMD 0x3CF00200u
+
+static uint32_t s_gpiocmd;
+static uint32_t s_gpiocmd_writes;
+static uint32_t s_gpiocmd_hist[16];
 
 static void unexpected(uint32_t address)
 {
@@ -41,6 +47,9 @@ static void unexpected(uint32_t address)
 
 uint32_t den_hw_read32(uint32_t address)
 {
+    if (address == FAKE_GPIOCMD) {
+        return s_gpiocmd;
+    }
     if ((address >= FAKE_IIC_LO) && (address < FAKE_IIC_HI)) {
         return fp_i2c_read(address);
     }
@@ -56,6 +65,14 @@ uint32_t den_hw_read32(uint32_t address)
 
 void den_hw_write32(uint32_t address, uint32_t value)
 {
+    if (address == FAKE_GPIOCMD) {
+        if (s_gpiocmd_writes < 16u) {
+            s_gpiocmd_hist[s_gpiocmd_writes] = value;
+        }
+        s_gpiocmd_writes++;
+        s_gpiocmd = value;
+        return;
+    }
     if ((address >= FAKE_IIC_LO) && (address < FAKE_IIC_HI)) {
         fp_i2c_write(address, value);
         return;
@@ -89,6 +106,7 @@ void den_hw_wait_us(uint32_t us)
 #define REG_ADCC2 0x53u
 #define REG_ADCC1 0x54u
 #define REG_OOCSTAT 0x12u
+#define REG_GPIOSTAT 0x87u
 
 #define OOCSTAT_EXTON2 0x04u
 #define MBCS1_ADAPTPRES 0x04u
@@ -100,6 +118,9 @@ static void fresh(void)
     fp_i2c_reset();
     den_fake_clock_reset();
     memset(&g_pmu, 0, sizeof g_pmu);
+    s_gpiocmd = 0u;
+    s_gpiocmd_writes = 0u;
+    memset(s_gpiocmd_hist, 0, sizeof s_gpiocmd_hist);
 }
 
 static void boot(void)
@@ -296,6 +317,80 @@ static void case_guards_and_bus_errors(void)
     DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, &status), DEN_ERR_UNSUPPORTED);
 }
 
+/* --- hold switch and USB current pins ------------------------------------- */
+
+static void case_hold_switch(void)
+{
+    uint8_t held = 0u;
+    den_pmu cold;
+
+    fresh();
+    boot();
+
+    DEN_CHECK_EQ(den_board_6g_hold(NULL, &held), DEN_ERR_ARGUMENT);
+    DEN_CHECK_EQ(den_board_6g_hold(&g_pmu, NULL), DEN_ERR_ARGUMENT);
+
+    memset(&cold, 0, sizeof cold);
+    DEN_CHECK_EQ(den_board_6g_hold(&cold, &held), DEN_ERR_ARGUMENT);
+
+    /* GPIO2 high: released. Low: held (active-low). Other bits are noise. */
+    fp_i2c_set_register(REG_GPIOSTAT, 0x02u);
+    DEN_CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_OK);
+    DEN_CHECK_EQ(held, 0u);
+
+    fp_i2c_set_register(REG_GPIOSTAT, 0x00u);
+    DEN_CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_OK);
+    DEN_CHECK_EQ(held, 1u);
+
+    fp_i2c_set_register(REG_GPIOSTAT, 0xFFu);
+    DEN_CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_OK);
+    DEN_CHECK_EQ(held, 0u);
+
+    fp_i2c_set_register(REG_GPIOSTAT, 0xFDu);
+    DEN_CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_OK);
+    DEN_CHECK_EQ(held, 1u);
+
+    /* A NAK is the bus's refusal and leaves the output untouched. */
+    held = 0xABu;
+    fp_i2c_set_nack(1u);
+    DEN_CHECK_EQ(den_board_6g_hold(&g_pmu, &held), DEN_ERR_UNSUPPORTED);
+    DEN_CHECK_EQ(held, 0xABu);
+}
+
+static void case_usb_power_pins(void)
+{
+    fresh();
+
+    /* 100 mA, not suspended: SUSP low, HPWR low, charge disabled. */
+    den_board_6g_usb_power(0u, 0u);
+    DEN_CHECK_EQ(s_gpiocmd_writes, 3u);
+    DEN_CHECK_EQ(s_gpiocmd_hist[0], 0xb070eu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[1], 0xb060eu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[2], 0xc010fu);
+
+    /* 500 mA: HPWR high, charge enabled. */
+    den_board_6g_usb_power(1u, 0u);
+    DEN_CHECK_EQ(s_gpiocmd_writes, 6u);
+    DEN_CHECK_EQ(s_gpiocmd_hist[3], 0xb070eu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[4], 0xb060fu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[5], 0xc010eu);
+
+    /* Suspend at 100 mA: SUSP high, nothing drawn. */
+    den_board_6g_usb_power(0u, 1u);
+    DEN_CHECK_EQ(s_gpiocmd_writes, 9u);
+    DEN_CHECK_EQ(s_gpiocmd_hist[6], 0xb070fu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[7], 0xb060eu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[8], 0xc010fu);
+
+    /* Suspend flag with high power: SUSP and HPWR both high. */
+    den_board_6g_usb_power(1u, 1u);
+    DEN_CHECK_EQ(s_gpiocmd_writes, 12u);
+    DEN_CHECK_EQ(s_gpiocmd_hist[9], 0xb070fu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[10], 0xb060fu);
+    DEN_CHECK_EQ(s_gpiocmd_hist[11], 0xc010eu);
+    DEN_CHECK_EQ(s_gpiocmd, 0xc010eu);
+}
+
 int main(void)
 {
     case_conversion();
@@ -303,6 +398,8 @@ int main(void)
     case_usb_present_and_charging();
     case_timeout();
     case_guards_and_bus_errors();
+    case_hold_switch();
+    case_usb_power_pins();
 
     return den_check_report("den_test_battery");
 }

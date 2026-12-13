@@ -161,10 +161,13 @@ typedef struct den_usb
 
 /* Power the PHY and the core, reset the core, split the FIFOs and soft-connect.
  *
- * Refuses with DEN_ERR_UNSUPPORTED before touching the PHY when GHWCFG2 reads
- * zero — the QEMU S5L8702 model and any board without the core answer that —
- * or when the core reports no internal DMA, no dedicated FIFOs, or less FIFO
- * memory than the split below needs. A refusal leaves both clock gates off.
+ * The donor's order (usb-s5l8702.c, then usb-designware.c): both clock gates,
+ * the PHY power-up/reset/clock sequence and PCGCCTL, then a bounded poll of
+ * GHWCFG2. Refuses with DEN_ERR_UNSUPPORTED when GHWCFG2 stays zero through
+ * that poll — the QEMU S5L8702 model and any board without the core answer
+ * that — or when the core reports no internal DMA, no dedicated FIFOs, or
+ * less FIFO memory than the split below needs. A refusal powers the PHY back
+ * down and leaves both clock gates off.
  */
 den_err den_usb_init(den_usb *usb, const den_usb_callbacks *cb, void *cb_ctx);
 
