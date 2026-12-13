@@ -1047,6 +1047,225 @@ static int test_one_album_run_longer_than_a_page(void)
     return 0;
 }
 
+static int test_display_text_fits_and_truncates_ascii(void)
+{
+    struct den_index_record record;
+    den_model_track reference;
+    char buffer[128];
+    char strict[128];
+    uint32_t length;
+
+    CHECK(ensure_library() == 0);
+    CHECK_EQ(den_model_library_reference(&library, 77u, &reference),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_index_record(&index_reader, &cache, 77u, &record),
+             DEN_INDEX_OK);
+    CHECK_EQ(den_model_library_title(&library, reference, strict,
+                                     sizeof(strict)),
+             DEN_MODEL_LIBRARY_OK);
+    length = (uint32_t)strlen(strict);
+    CHECK_EQ(length, 11u); /* "Track 00077" */
+
+    /* A full fit is the strict accessor's answer, byte for byte. */
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, buffer,
+                                            (uint32_t)sizeof(buffer)),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, strict);
+
+    /* An exact fit -- capacity is length + 1, terminator included -- is a
+     * fit, not a truncation. */
+    memset(buffer, 'x', sizeof(buffer));
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, buffer, length + 1u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, strict);
+    CHECK_EQ(buffer[length], '\0');
+
+    /* ASCII truncation: capacity - 1 characters and a terminator, OK, and
+     * nothing past the terminator is written. The strict accessor refuses
+     * this same capacity with BUFFER: a truncated path is a different file,
+     * and that refusal is untouched by the display variant existing. */
+    memset(buffer, 'x', sizeof(buffer));
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, buffer, 6u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "Track");
+    CHECK_EQ(buffer[5], '\0');
+    CHECK_EQ(buffer[6], 'x');
+    CHECK_EQ(den_model_library_title(&library, reference, buffer, 6u),
+             DEN_MODEL_LIBRARY_ERR_BUFFER);
+
+    memset(buffer, 'x', sizeof(buffer));
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, buffer, 2u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "T");
+
+    /* A zero length is a valid empty string at any real capacity. */
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset, 0u,
+                                            buffer, 8u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "");
+    return 0;
+}
+
+static int test_display_text_refuses_bad_arguments(void)
+{
+    struct den_index_record record;
+    char buffer[16];
+    char unchanged[16];
+    uint32_t length = 11u; /* "Track 00077", as above */
+
+    CHECK(ensure_library() == 0);
+    CHECK_EQ(den_index_record(&index_reader, &cache, 77u, &record),
+             DEN_INDEX_OK);
+
+    /* Zero capacity is ARGUMENT and writes nothing, like the strict
+     * accessors; so are a null library and a null output. */
+    memset(buffer, 'x', sizeof(buffer));
+    memcpy(unchanged, buffer, sizeof(buffer));
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, buffer, 0u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_text_display(NULL, record.title_offset, length,
+                                            buffer, 8u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, NULL, 8u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(memcmp(buffer, unchanged, sizeof(buffer)), 0);
+
+    /* Capacity one is "" and OK after validation, not a refusal. */
+    CHECK_EQ(den_model_library_text_display(&library, record.title_offset,
+                                            length, buffer, 1u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "");
+
+    /* Past the text pool, a length that runs past it, and a sum that would
+     * wrap a 32-bit offset: all refused before a byte is written. Capacity
+     * one does not rescue an out-of-pool range. */
+    memset(buffer, 'x', sizeof(buffer));
+    memcpy(unchanged, buffer, sizeof(buffer));
+    CHECK_EQ(den_model_library_text_display(
+                 &library, (uint32_t)library.index->header.text_bytes, 1u,
+                 buffer, 8u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_text_display(
+                 &library, record.title_offset,
+                 (uint32_t)library.index->header.text_bytes, buffer, 8u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_text_display(&library, 0xffffffffu, 2u, buffer,
+                                            8u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_text_display(&library, 0xffffffffu, 1u, buffer,
+                                            1u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(memcmp(buffer, unchanged, sizeof(buffer)), 0);
+    return 0;
+}
+
+static int test_display_text_never_splits_a_codepoint(void)
+{
+    /* "A" + U+00E9 (2 bytes) + U+20AC (3) + U+1F3B5 (4) + "Z": 11 bytes in
+     * the pool where record 0's title ("Track 00000", 11 bytes) already
+     * sits, written there the way the album-run case rewrites its fixture.
+     * Hex escapes, so the suite's bytes do not depend on its source charset. */
+    static const uint8_t bytes[] = { 'A', 0xC3u, 0xA9u, 0xE2u, 0x82u, 0xACu,
+                                     0xF0u, 0x9Fu, 0x8Eu, 0xB5u, 'Z' };
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_model_library local_library;
+    struct den_index_record record;
+    uint8_t *pool;
+    char buffer[32];
+    uint32_t length = (uint32_t)sizeof(bytes);
+
+    CHECK(open_local(&local_library, &local, &local_file, 64u) == 0);
+    CHECK_EQ(den_index_record(local_library.index, local_library.cache, 0u,
+                              &record),
+             DEN_INDEX_OK);
+    pool = local.bytes +
+           (size_t)local_library.index->header.text_offset +
+           record.title_offset;
+    memcpy(pool, bytes, sizeof(bytes));
+    pool[sizeof(bytes)] = 0u;
+    den_index_cache_clear(local_library.cache);
+
+    /* Full fit, and the exact fit at capacity == length + 1. */
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, (uint32_t)sizeof(buffer)),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5Z");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, length + 1u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5Z");
+
+    /* Kept intact: a codepoint ending exactly at capacity - 1 survives
+     * whole -- 2-byte at 3, 3-byte at 6 and 4-byte at 10 bytes shown. */
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 4u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 7u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 11u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5");
+
+    /* Cut inside: 2-byte one short; 3-byte one and two short; 4-byte one,
+     * two and three short. Each leaves valid UTF-8 before the cut. */
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 3u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 5u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 6u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 8u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 9u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC");
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 10u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A\xC3\xA9\xE2\x82\xAC");
+
+    /* And the ASCII head alone at the smallest truncating capacity. */
+    CHECK_EQ(den_model_library_text_display(&local_library,
+                                            record.title_offset, length,
+                                            buffer, 2u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, "A");
+
+    index_fixture_free(&local);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1087,6 +1306,12 @@ int main(void)
           test_a_malformed_order_is_a_named_refusal },
         { "null and bad vocabulary are refusals",
           test_null_and_bad_vocabulary_are_refusals },
+        { "display text fits and truncates ASCII",
+          test_display_text_fits_and_truncates_ascii },
+        { "display text refuses bad arguments",
+          test_display_text_refuses_bad_arguments },
+        { "display text never splits a codepoint",
+          test_display_text_never_splits_a_codepoint },
     };
 
     return den_test_run("model library", cases,

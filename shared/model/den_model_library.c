@@ -549,6 +549,19 @@ int den_model_library_track(struct den_model_library *library,
 }
 
 /*
+ * Whether `[offset, offset + length)` lies inside the index's text region.
+ * One bounds check for both text readers below: text_length asks for one byte
+ * (its NUL), the display accessor for the caller's whole length. The sum is
+ * 64-bit, so a wrapped 32-bit offset-plus-length cannot pass as a small range
+ * inside the pool.
+ */
+static int text_range_ok(const struct den_index *index, uint32_t offset,
+                         uint32_t length)
+{
+    return (uint64_t)offset + (uint64_t)length <= index->header.text_bytes;
+}
+
+/*
  * The length of the string at `offset`, without writing one: the same byte walk
  * den_index_text does, but counting. A text accessor uses it to refuse a buffer
  * that is too small before the caller's bytes are touched; it is not a second
@@ -561,7 +574,7 @@ static int text_length(struct den_index *index, struct den_index_cache *cache,
     uint64_t base;
     size_t used = 0;
 
-    if ((uint64_t)offset >= index->header.text_bytes)
+    if (!text_range_ok(index, offset, 1u))
         return DEN_INDEX_ERR_RANGE;
 
     base = index->header.text_offset + offset;
@@ -667,6 +680,111 @@ int den_model_library_album_name(struct den_model_library *library,
 {
     return text_for(library, track, DEN_MODEL_LIBRARY_TEXT_ALBUM, buffer,
                     capacity);
+}
+
+/*
+ * The truncating display counterpart of text_for above, which is left exactly
+ * as strict as it was: a path that does not fit is BUFFER there, never a
+ * prefix. Here a prefix is the contract, so the only refusals are a bad
+ * argument, a range outside the text pool, or a failed read. See the header.
+ */
+int den_model_library_text_display(struct den_model_library *library,
+                                   uint32_t offset, uint32_t length,
+                                   char *out, uint32_t capacity)
+{
+    uint64_t base;
+    uint32_t count;
+    uint32_t end;
+    int rc;
+
+    if (library == NULL || out == NULL || library->index == NULL ||
+        library->cache == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (capacity == 0u)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    if (!text_range_ok(library->index, offset, length))
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    if (capacity == 1u)
+    {
+        out[0] = '\0';
+        return DEN_MODEL_LIBRARY_OK;
+    }
+
+    /* A full fit reads `length` bytes; a truncation reads capacity - 1 and
+     * leaves the last byte for the terminator. The branches converge on
+     * `count`, and only the truncation branch needs the UTF-8 trim below. */
+    count = length < capacity ? length : capacity - 1u;
+    base = library->index->header.text_offset + (uint64_t)offset;
+    rc = den_index_cache_read(library->cache, library->index, base, out,
+                              (size_t)count);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    end = count;
+    if (length >= capacity && end != 0u)
+    {
+        /* The cut may fall inside a codepoint. Find the lead byte of the
+         * codepoint the cut lands in by stepping back over at most three
+         * continuation bytes (10xxxxxx), then compare how many bytes that
+         * lead promises with how many the buffer actually holds:
+         *
+         *   - fewer present than promised: the sequence is incomplete, so
+         *     drop back to the lead byte;
+         *   - exactly as many present: the codepoint ends right at the cut
+         *     and is kept whole -- counting continuations alone would
+         *     wrongly drop it;
+         *   - no continuation at all and the last byte is a bare lead: a
+         *     multi-byte sequence whose continuations are past the cut, so
+         *     the lead goes too. An ASCII last byte promises one byte and
+         *     is complete as it stands.
+         *
+         * A buffer of nothing but continuation bytes has no lead in reach;
+         * it is all incomplete sequence, and goes whole. */
+        uint32_t pos = end;
+        uint32_t scanned = 0u;
+
+        while (pos != 0u && scanned < 3u &&
+               (((uint8_t)out[pos - 1u] & 0xC0u) == 0x80u))
+        {
+            --pos;
+            ++scanned;
+        }
+        if (pos < end)
+        {
+            if (pos == 0u)
+            {
+                end = 0u;
+            }
+            else
+            {
+                uint8_t lead = (uint8_t)out[pos - 1u];
+                uint32_t expected;
+
+                if ((lead & 0xF8u) == 0xF0u)
+                    expected = 4u;
+                else if ((lead & 0xF0u) == 0xE0u)
+                    expected = 3u;
+                else if ((lead & 0xE0u) == 0xC0u)
+                    expected = 2u;
+                else
+                    expected = 1u;
+                if ((end - (pos - 1u)) < expected)
+                    end = pos - 1u;
+            }
+        }
+        else
+        {
+            uint8_t last = (uint8_t)out[end - 1u];
+
+            if (((last & 0xF8u) == 0xF0u) || ((last & 0xF0u) == 0xE0u) ||
+                ((last & 0xE0u) == 0xC0u))
+                --end;
+        }
+    }
+
+    out[end] = '\0';
+    return DEN_MODEL_LIBRARY_OK;
 }
 
 int den_model_library_reference(const struct den_model_library *library,

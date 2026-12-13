@@ -319,6 +319,38 @@ int den_model_library_album_name(struct den_model_library *library,
                                  size_t capacity);
 
 /*
+ * Display text from the text region, by offset and byte length. This is the
+ * truncating counterpart of the strict accessors above, and the difference is
+ * the point of the pair: the strict functions refuse a buffer that is too
+ * small with BUFFER, because a truncated path is a different file (§9.9) and
+ * den_index_text says so in as many words. A screen drawing a name has no such
+ * excuse and no such option — it must show a prefix — so this accessor reads
+ * at most `capacity - 1` bytes, NUL-terminates, and returns OK instead of
+ * refusing. `capacity` includes the terminator; `length` is the byte length
+ * of the string at `offset` in the text region, as the caller measured it, and
+ * no NUL is searched for.
+ *
+ * Truncation never leaves part of a codepoint: when the cut falls inside a
+ * multi-byte UTF-8 sequence the incomplete sequence is dropped whole, and a
+ * codepoint that ends exactly at `capacity - 1` is kept intact. That is the
+ * whole of the trimming; the bytes before the cut are the pool's, valid UTF-8
+ * as the writer wrote them.
+ *
+ * Refused with ARGUMENT — leaving `out` untouched, because every check here
+ * runs before a byte is written — for a null library, index, cache or `out`,
+ * a zero capacity, or an `[offset, offset + length)` range outside the text
+ * region. A capacity of one is not a refusal: it yields "" and OK, after the
+ * same validation, without reading. A failed read through the cache is
+ * INDEX_READ / INDEX_FORMAT, as library_error maps it, with the raw index
+ * error kept for den_model_library_index_error(). Non-const, like the other
+ * reading accessors: the cache is mutated by a read, and the index error is
+ * recorded on failure.
+ */
+int den_model_library_text_display(struct den_model_library *library,
+                                   uint32_t offset, uint32_t length,
+                                   char *out, uint32_t capacity);
+
+/*
  * The mapping in both directions. `number` is the record's position in file
  * order (the index reader's `number`), not a position in any sort order.
  * reference refuses ARGUMENT on a null pointer and RANGE when `number` is past
