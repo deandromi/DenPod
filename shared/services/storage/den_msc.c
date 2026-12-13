@@ -1216,6 +1216,17 @@ static void msc_data_out_done(struct den_msc *msc, uint32_t length)
         msc->data_residue = 0u;
 
     if ((length != 0u) && !msc->disk.read_only) {
+        /* A short or unaligned OUT packet is refused before anything is
+         * stored: msc_store_block writes floor(length / 512) sectors, so
+         * checking after it would put a partial block on the media before
+         * the phase error was reported. */
+        if (((length & (DEN_MSC_SECTOR_BYTES - 1u)) != 0u) ||
+            ((length < requested) && (msc->status == DEN_MSC_CSW_PASSED))) {
+            msc->status = DEN_MSC_CSW_PHASE_ERROR;
+            msc->data_remaining = 0u;
+            msc_status_begin(msc);
+            return;
+        }
         if (!msc_store_block(msc, length)) {
             msc_sense_set(msc, DEN_MSC_SENSE_MEDIUM_ERROR,
                           DEN_MSC_ASC_WRITE_ERROR, 0u);
@@ -1224,12 +1235,6 @@ static void msc_data_out_done(struct den_msc *msc, uint32_t length)
                 msc_status_begin(msc);
             else
                 msc->phase = DEN_MSC_PHASE_DRAIN;
-            return;
-        }
-        if ((length & (DEN_MSC_SECTOR_BYTES - 1u)) != 0u) {
-            msc->status = DEN_MSC_CSW_PHASE_ERROR;
-            msc->data_remaining = 0u;
-            msc_status_begin(msc);
             return;
         }
     }

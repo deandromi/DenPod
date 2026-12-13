@@ -55,6 +55,18 @@ static void write32(uint8_t *p, uint32_t value)
     p[3] = (uint8_t)(value >> 24);
 }
 
+static void write16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+static void write64(uint8_t *p, uint64_t value)
+{
+    write32(p, (uint32_t)value);
+    write32(p + 4, (uint32_t)(value >> 32));
+}
+
 /* One fixture and one open reader, shared by the cases that only read. */
 static struct index_fixture fixture;
 static struct memory_file file;
@@ -539,6 +551,154 @@ static int test_malformed_headers_are_refused(void)
     return 0;
 }
 
+/*
+ * Two non-empty regions naming the same bytes is a malformed header, even
+ * when both stay inside the file: the reader would decode one region's
+ * bytes as another's. Each mutation keeps every region in bounds, so only
+ * the pairwise overlap check can refuse it.
+ */
+static int test_overlapping_regions_are_refused(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_index opened;
+    uint8_t *copy;
+
+    CHECK(index_fixture_build(&local, 64u, 1u, 8u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK(den_index_open(&probe, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+
+    copy = malloc(local.size);
+    CHECK(copy != NULL);
+    if (copy == NULL) {
+        index_fixture_free(&local);
+        return 1;
+    }
+
+    /* The text region moved on top of the records region. */
+    memcpy(copy, local.bytes, local.size);
+    write64(copy + 32, probe.header.records_offset);
+    {
+        struct memory_file mutated = { copy, local.size, 0 };
+        CHECK(den_index_open(&opened, memory_read, &mutated,
+                             (uint64_t)mutated.size) == DEN_INDEX_ERR_HEADER);
+    }
+
+    /* The records region moved on top of the header itself. */
+    memcpy(copy, local.bytes, local.size);
+    write64(copy + 24, 0u);
+    {
+        struct memory_file mutated = { copy, local.size, 0 };
+        CHECK(den_index_open(&opened, memory_read, &mutated,
+                             (uint64_t)mutated.size) == DEN_INDEX_ERR_HEADER);
+    }
+
+    /* The anchors region moved on top of the orders region. */
+    memcpy(copy, local.bytes, local.size);
+    write64(copy + 48, probe.header.orders_offset);
+    {
+        struct memory_file mutated = { copy, local.size, 0 };
+        CHECK(den_index_open(&opened, memory_read, &mutated,
+                             (uint64_t)mutated.size) == DEN_INDEX_ERR_HEADER);
+    }
+
+    free(copy);
+    index_fixture_free(&local);
+    return 0;
+}
+
+/*
+ * B starting where A starts is still non-decreasing, so the monotonic
+ * check passes it; the runs naming the same records is what refuses it.
+ */
+static int test_overlapping_anchors_are_refused(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    struct den_index opened;
+    struct den_index_anchor anchor;
+    uint8_t *anchors;
+    uint32_t a_first;
+    uint32_t a_count;
+
+    CHECK(index_fixture_build(&local, 64u, 1u, 8u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK(den_index_open(&probe, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+
+    anchors = local.bytes + probe.header.anchors_offset;
+    a_first = read32(anchors);
+    a_count = read32(anchors + 4u);
+    CHECK(a_count > 0u);
+    CHECK(read32(anchors + 8u + 4u) > 0u);
+    write32(anchors + 8u, a_first);
+
+    memset(&opened, 0, sizeof(opened));
+    CHECK(den_index_open(&opened, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_ERR_HEADER);
+    CHECK(den_index_anchor(&opened, 0, &anchor) == DEN_INDEX_OK);
+    CHECK_U64(anchor.first, 0);
+    CHECK_U64(anchor.count, 0);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
+/*
+ * The empty library is a valid file: header plus anchors, every other
+ * region zero bytes parked at the end. Zero-byte regions overlap nothing,
+ * so the pairwise check must let it open.
+ */
+static int test_an_empty_index_is_valid(void)
+{
+    uint8_t bytes[DEN_INDEX_HEADER_BYTES + DEN_INDEX_ANCHOR_COUNT * 8u];
+    struct memory_file empty_file;
+    struct den_index opened;
+    struct den_index_anchor anchor;
+
+    memset(bytes, 0, sizeof(bytes));
+    write32(bytes + 0, DEN_INDEX_MAGIC);
+    write16(bytes + 4, (uint16_t)DEN_INDEX_VERSION);
+    write16(bytes + 6, (uint16_t)DEN_INDEX_HEADER_BYTES);
+    write32(bytes + 8, DEN_INDEX_PAGE_BYTES);
+    write32(bytes + 12, DEN_INDEX_PAGE_SHIFT);
+    write32(bytes + 16, DEN_INDEX_RECORD_BYTES);
+    write32(bytes + 20, 0u);
+    write64(bytes + 24, DEN_INDEX_HEADER_BYTES);
+    write64(bytes + 32, DEN_INDEX_HEADER_BYTES);
+    write64(bytes + 40, DEN_INDEX_HEADER_BYTES);
+    write64(bytes + 48, DEN_INDEX_HEADER_BYTES);
+    write64(bytes + 56, sizeof(bytes));
+    write64(bytes + 64, sizeof(bytes));
+    write32(bytes + 72, 0u);
+    write32(bytes + 76, 0u);
+    write64(bytes + 80, 0u);
+    write64(bytes + 88, 0u);
+    write64(bytes + 96, 0u);
+    write64(bytes + 104, DEN_INDEX_ANCHOR_COUNT * 8u);
+    write64(bytes + 112, 0u);
+    write64(bytes + 120, 0u);
+
+    empty_file.bytes = bytes;
+    empty_file.size = sizeof(bytes);
+    empty_file.reads = 0;
+    memset(&opened, 0, sizeof(opened));
+    CHECK(den_index_open(&opened, memory_read, &empty_file,
+                         (uint64_t)empty_file.size) == DEN_INDEX_OK);
+    CHECK_U64(opened.header.records, 0);
+    CHECK(den_index_anchor(&opened, 26u, &anchor) == DEN_INDEX_OK);
+    CHECK_U64(anchor.first, 0);
+    CHECK_U64(anchor.count, 0);
+    return 0;
+}
+
 static int test_arguments_and_bounds(void)
 {
     uint8_t pages[SLOTS * DEN_INDEX_PAGE_BYTES];
@@ -588,6 +748,11 @@ int main(void)
           test_seek_region_opens_on_the_first_seek },
         { "the cache on a sequential pass", test_cache_on_a_sequential_pass },
         { "a malformed header is refused", test_malformed_headers_are_refused },
+        { "overlapping regions are refused",
+          test_overlapping_regions_are_refused },
+        { "overlapping anchors are refused",
+          test_overlapping_anchors_are_refused },
+        { "an empty index is valid", test_an_empty_index_is_valid },
         { "arguments and bounds", test_arguments_and_bounds },
     };
 

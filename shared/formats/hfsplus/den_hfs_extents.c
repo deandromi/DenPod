@@ -120,6 +120,27 @@ static int cursor_fetch_overflow(struct den_hfs_extents *extents,
             cursor->overflow[i].count >
                 extents->volume->blocks - cursor->overflow[i].start)
             return DEN_HFS_ERR_FORMAT;
+        /* The volume's own predicate (den_hfs_volume.c), applied here: an
+         * overflow extent may not alias an inline extent or an earlier
+         * extent in the same batch. */
+        for (unsigned int j = 0; j < i; ++j) {
+            const struct den_hfs_extent *old = &cursor->overflow[j];
+            if (cursor->overflow[i].start <
+                    (uint64_t)old->start + old->count &&
+                old->start < (uint64_t)cursor->overflow[i].start +
+                                 cursor->overflow[i].count)
+                return DEN_HFS_ERR_FORMAT;
+        }
+        for (unsigned int j = 0; j < DEN_HFS_EXTENT_COUNT; ++j) {
+            const struct den_hfs_extent *old = &cursor->fork->extents[j];
+            if (old->count == 0)
+                continue;
+            if (cursor->overflow[i].start <
+                    (uint64_t)old->start + old->count &&
+                old->start < (uint64_t)cursor->overflow[i].start +
+                                 cursor->overflow[i].count)
+                return DEN_HFS_ERR_FORMAT;
+        }
         cursor->overflow_count = i + 1u;
     }
     if (cursor->overflow_count == 0)

@@ -1108,6 +1108,97 @@ static int case_write_translation(void)
     return 0;
 }
 
+/*
+ * One WRITE whose DATA OUT packet arrives reported short: the host queue
+ * holds the full block so the endpoint arms, but the completion reports
+ * `reported_length`. That is the cable delivering a short packet.
+ */
+static int run_short_out(const uint8_t *cdb, uint8_t cdb_length,
+                         uint32_t transfer_length, uint32_t reported_length)
+{
+    uint8_t cbw[31];
+    uint32_t tag = next_tag++;
+    uint32_t guard;
+
+    host_reset();
+    fake_usb.device_length = 0u;
+    fake_usb.got_csw = 0u;
+    fake_usb.last_data_length = 0u;
+    fake_usb.current_tag = tag;
+    build_cbw(cbw, tag, transfer_length, false, 0u, cdb, cdb_length);
+    host_append(cbw, 31u);
+    host_append(transfer, transfer_length);
+
+    CHECK(den_msc_poll(&msc) == DEN_OK);
+    CHECK(fake_usb.rx_pending == 1u);
+    fake_rx_complete();
+
+    for (guard = 0u; guard < 64u; ++guard) {
+        den_err error = den_msc_poll(&msc);
+
+        if (fake_usb.rx_pending != 0u) {
+            fake_usb.rx_length = reported_length;
+            fake_rx_complete();
+            continue;
+        }
+        if (fake_usb.tx_pending != 0u) {
+            fake_tx_complete();
+            if (fake_usb.got_csw != 0u)
+                return 0;
+            continue;
+        }
+        if ((error == DEN_ERR_STATE) || (error == DEN_ERR_ARGUMENT))
+            return -1;
+        if ((error == DEN_ERR_BUSY) || ((error == DEN_OK) && den_msc_idle(&msc)))
+            break;
+    }
+    return -1;
+}
+
+static int case_short_out_packet_writes_nothing(void)
+{
+    uint8_t cdb[10];
+    uint32_t i;
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+
+    memset(transfer, 0x5Au, 4096u);
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x2Au;
+    cdb[8] = 1u;
+
+    /* 512 bytes of the requested 4096: aligned, but short. Phase error,
+     * and not one sector reaches the backing media. */
+    CHECK(run_short_out(cdb, 10u, 4096u, 512u) == 0);
+    CHECK(expect_csw(2u) == 0);
+    CHECK(fake_disk.write_requests == 0u);
+
+    /* 1000 bytes: short and not a whole number of sectors. */
+    CHECK(run_short_out(cdb, 10u, 4096u, 1000u) == 0);
+    CHECK(expect_csw(2u) == 0);
+    CHECK(fake_disk.write_requests == 0u);
+
+    /* A full aligned block still stores and passes. */
+    CHECK(run_bot(cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.write_requests == 1u);
+    CHECK(fake_disk.last_write_count == 8u);
+    for (i = 0u; i < 4096u; ++i)
+        CHECK(fake_disk.bytes[i] == 0x5Au);
+
+    /* At a 512-byte logical block size the requested chunk is 512 bytes,
+     * so a 512-byte packet is in full (not short) and stores its sector. */
+    CHECK(den_msc_set_block_bytes(&msc, 512u) == DEN_OK);
+    CHECK(run_bot(cdb, 10u, 512u, false, transfer, 512u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.write_requests == 2u);
+    CHECK(fake_disk.last_write_count == 1u);
+    return 0;
+}
+
 static int case_read_only_write_drains(void)
 {
     uint8_t cdb[10];
@@ -2428,6 +2519,8 @@ static const struct storage_case cases[] = {
     {"read translation, 4K to 512", case_read_translation},
     {"translation above the 2 TiB line", case_above_two_tib},
     {"write translation and flush", case_write_translation},
+    {"short or unaligned OUT packet writes nothing",
+     case_short_out_packet_writes_nothing},
     {"read-only write drains before DATA PROTECT", case_read_only_write_drains},
     {"start stop eject and load", case_eject},
     {"prevent and allow removal", case_prevent_allow},

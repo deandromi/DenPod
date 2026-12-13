@@ -13,6 +13,7 @@
 #include "test_support.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint8_t scratch[DEN_HFS_SCRATCH_SIZE];
@@ -165,6 +166,164 @@ static void test_a_failed_extent_read_is_io(struct test_image_file *image)
     failing.armed = 0;
 }
 
+static uint32_t read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void write_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value >> 24);
+    p[1] = (uint8_t)(value >> 16);
+    p[2] = (uint8_t)(value >> 8);
+    p[3] = (uint8_t)value;
+}
+
+/*
+ * An overflow extent aliasing an inline extent, or an earlier extent in
+ * its own batch, is a malformed image (DEN_HFS_ERR_FORMAT), never a read
+ * from the aliased blocks. The first overflow record of big.bin is found
+ * by walking the extents tree, scribbled on an in-memory copy, and the
+ * mutated extent is shrunk to one block so only the overlap can refuse
+ * the read. Each mutation is read through a fresh mount, so no cached
+ * tree node can hide it.
+ */
+static void test_overlapping_overflow_extents(const char *directory)
+{
+    static uint8_t overflow_scratch[DEN_HFS_SCRATCH_SIZE];
+    char path[1024];
+    struct test_image_file image;
+    struct test_memory_image memory;
+    struct den_hfs_filesystem filesystem;
+    struct den_hfs_entry entry;
+    struct den_hfs_btree_iter iter;
+    struct den_hfs_btree_record record;
+    uint8_t *pristine;
+    uint64_t inline_blocks;
+    uint64_t inline_bytes;
+    uint64_t logical;
+    uint64_t first_extent_bytes;
+    size_t physical;
+    uint32_t inline_start;
+    uint32_t overflow0_start;
+    uint32_t overflow0_count;
+    uint32_t overflow1_count;
+    size_t done = 0;
+    int rc;
+
+    snprintf(path, sizeof(path), "%s/good.hfs", directory);
+    if (test_image_open(&image, path) != 0)
+        return;
+    memory.size = (size_t)image.size;
+    memory.bytes = (uint8_t *)malloc(memory.size);
+    memory.reads = 0;
+    if (memory.bytes == NULL ||
+        test_image_read(&image, 0, memory.bytes, memory.size) != 0) {
+        free(memory.bytes);
+        test_image_close(&image);
+        return;
+    }
+    test_image_close(&image);
+
+    pristine = (uint8_t *)malloc(memory.size);
+    if (pristine == NULL) {
+        test_note("overflow overlap: pristine copy allocation failed");
+        free(memory.bytes);
+        return;
+    }
+    memcpy(pristine, memory.bytes, memory.size);
+
+    rc = den_hfs_filesystem_mount(&filesystem, test_memory_read, &memory, 0,
+                                  memory.size, overflow_scratch,
+                                  sizeof(overflow_scratch));
+    CHECK_EQ(rc, DEN_HFS_OK);
+    if (rc != DEN_HFS_OK) {
+        free(pristine);
+        free(memory.bytes);
+        return;
+    }
+    rc = den_hfs_filesystem_lookup(&filesystem, "/Fragment/big.bin", &entry);
+    CHECK_EQ(rc, DEN_HFS_OK);
+    inline_blocks = den_hfs_fork_inline_blocks(&entry.data);
+    CHECK(entry.data.blocks > inline_blocks);
+    inline_bytes = inline_blocks * filesystem.volume.block_size;
+    inline_start = entry.data.extents[0].start;
+    CHECK(entry.data.extents[0].count > 0);
+
+    /* The control read at the first overflow byte must succeed. */
+    rc = den_hfs_filesystem_read(&filesystem, "/Fragment/big.bin",
+                                  inline_bytes, buffer, 4096u, &done);
+    CHECK_EQ(rc, DEN_HFS_OK);
+    CHECK_EQ(done, 4096u);
+
+    /* Walk the extents tree to the record that continues this fork. */
+    rc = den_hfs_btree_first(&filesystem.extents.tree, &iter, &record);
+    while (rc == DEN_HFS_OK &&
+           !(record.key_length == 10u && record.key[0] == 0u &&
+             read_be32(record.key + 2) == entry.id &&
+             read_be32(record.key + 6) == (uint32_t)inline_blocks))
+        rc = den_hfs_btree_next(&filesystem.extents.tree, &iter, &record);
+    CHECK_EQ(rc, DEN_HFS_OK);
+    if (rc != DEN_HFS_OK) {
+        free(pristine);
+        free(memory.bytes);
+        return;
+    }
+    CHECK(record.data_length >= 16u);
+    logical = (uint64_t)record.node * filesystem.extents.tree.header.node_size +
+              (uint64_t)(record.data - filesystem.extents.tree.node);
+    first_extent_bytes =
+        (uint64_t)filesystem.extents.tree.fork.extents[0].count *
+        filesystem.volume.block_size;
+    CHECK(logical < first_extent_bytes);
+    if (logical >= first_extent_bytes) {
+        free(pristine);
+        free(memory.bytes);
+        return;
+    }
+    physical = (size_t)((uint64_t)filesystem.extents.tree.fork.extents[0].start *
+                            filesystem.volume.block_size +
+                        logical);
+    overflow0_start = read_be32(memory.bytes + physical);
+    overflow0_count = read_be32(memory.bytes + physical + 4u);
+    overflow1_count = read_be32(memory.bytes + physical + 12u);
+    CHECK(overflow0_start > 0u);
+    CHECK(overflow0_count > 0u);
+
+    /* Aliasing the first inline extent. */
+    memcpy(memory.bytes, pristine, memory.size);
+    write_be32(memory.bytes + physical, inline_start);
+    write_be32(memory.bytes + physical + 4u, 1u);
+    rc = den_hfs_filesystem_mount(&filesystem, test_memory_read, &memory, 0,
+                                  memory.size, overflow_scratch,
+                                  sizeof(overflow_scratch));
+    CHECK_EQ(rc, DEN_HFS_OK);
+    rc = den_hfs_filesystem_read(&filesystem, "/Fragment/big.bin",
+                                  inline_bytes, buffer, 4096u, &done);
+    CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+
+    /* Aliasing the earlier extent in the same overflow batch. */
+    if (overflow1_count > 0u) {
+        memcpy(memory.bytes, pristine, memory.size);
+        write_be32(memory.bytes + physical + 8u, overflow0_start);
+        write_be32(memory.bytes + physical + 12u, 1u);
+        rc = den_hfs_filesystem_mount(&filesystem, test_memory_read, &memory,
+                                      0, memory.size, overflow_scratch,
+                                      sizeof(overflow_scratch));
+        CHECK_EQ(rc, DEN_HFS_OK);
+        rc = den_hfs_filesystem_read(&filesystem, "/Fragment/big.bin",
+                                      inline_bytes, buffer, 4096u, &done);
+        CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+    } else {
+        test_note("overflow overlap: first batch carries one extent, "
+                  "intra-batch case not exercised");
+    }
+
+    free(pristine);
+    free(memory.bytes);
+}
+
 static void read_and_check(struct den_hfs_filesystem *filesystem,
                            const char *path, size_t expected_size)
 {
@@ -290,6 +449,7 @@ int main(int argc, char **argv)
 
     test_a_bound_file_costs_one_catalog_descent(&filesystem, &image);
     test_a_failed_extent_read_is_io(&image);
+    test_overlapping_overflow_extents(argv[1]);
 
     test_note("file: %llu reads, %llu bytes through the callback",
               (unsigned long long)image.reads,

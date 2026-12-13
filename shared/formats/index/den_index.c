@@ -71,6 +71,19 @@ static int region_within(const struct den_index *index, uint64_t offset,
     return bytes <= index->length - offset;
 }
 
+/* Two non-empty regions overlap when each starts before the other ends.
+ * A zero-byte region overlaps nothing: an empty index parks its empty
+ * regions at the file end, and that is not an overlap. Both regions have
+ * already passed region_within, so neither end can wrap. */
+static int regions_overlap(uint64_t first_offset, uint64_t first_bytes,
+                           uint64_t second_offset, uint64_t second_bytes)
+{
+    if ((first_bytes == 0u) || (second_bytes == 0u))
+        return 0;
+    return first_offset < second_offset + second_bytes &&
+           second_offset < first_offset + first_bytes;
+}
+
 int den_index_fetch(struct den_index *index, uint64_t offset, void *buffer,
                     size_t length)
 {
@@ -170,6 +183,40 @@ static int parse_header(struct den_index *index, const uint8_t *header)
                        index->header.seek_data_bytes))
         return DEN_INDEX_ERR_HEADER;
 
+    /* Within the file is not enough: the header and the six regions are
+     * distinct parts of one file, so no two non-empty ones may name the
+     * same bytes. Zero-byte regions are skipped (regions_overlap). */
+    {
+        const uint64_t offsets[] = {
+            0u,
+            index->header.records_offset,
+            index->header.text_offset,
+            index->header.orders_offset,
+            index->header.anchors_offset,
+            index->header.seek_index_offset,
+            index->header.seek_data_offset,
+        };
+        const uint64_t sizes[] = {
+            DEN_INDEX_HEADER_BYTES,
+            index->header.records_bytes,
+            index->header.text_bytes,
+            index->header.orders_bytes,
+            index->header.anchors_bytes,
+            index->header.seek_index_bytes,
+            index->header.seek_data_bytes,
+        };
+
+        for (unsigned int first = 0;
+             first < sizeof(offsets) / sizeof(offsets[0]); ++first) {
+            for (unsigned int second = first + 1u;
+                 second < sizeof(offsets) / sizeof(offsets[0]); ++second) {
+                if (regions_overlap(offsets[first], sizes[first],
+                                    offsets[second], sizes[second]))
+                    return DEN_INDEX_ERR_HEADER;
+            }
+        }
+    }
+
     return DEN_INDEX_OK;
 }
 
@@ -231,6 +278,33 @@ int den_index_open(struct den_index *index, den_index_read_fn read,
             first < previous_first)
             return DEN_INDEX_ERR_HEADER;
         previous_first = first;
+    }
+
+    /*
+     * Non-decreasing firsts still let two A-Z runs name the same records
+     * (B starting inside A's run), so the non-empty A-Z intervals must also
+     * be pairwise disjoint. The 27th bucket stays exempt, as above: it
+     * carries no ladder order. Gaps between runs are not refused — an
+     * anchor may sit inside its run rather than at its first record, and
+     * the ladder resolves that (§6.2).
+     */
+    for (unsigned int first_letter = 0;
+         first_letter < DEN_INDEX_ANCHOR_COUNT - 1u; ++first_letter) {
+        uint32_t first_first = le32(raw + first_letter * 8u);
+        uint32_t first_count = le32(raw + first_letter * 8u + 4u);
+        if (first_count == 0u)
+            continue;
+        for (unsigned int second_letter = first_letter + 1u;
+             second_letter < DEN_INDEX_ANCHOR_COUNT - 1u; ++second_letter) {
+            uint32_t second_first = le32(raw + second_letter * 8u);
+            uint32_t second_count = le32(raw + second_letter * 8u + 4u);
+            if (second_count == 0u)
+                continue;
+            if (first_first <
+                    (uint64_t)second_first + second_count &&
+                second_first < (uint64_t)first_first + first_count)
+                return DEN_INDEX_ERR_HEADER;
+        }
     }
 
     for (unsigned int letter = 0; letter < DEN_INDEX_ANCHOR_COUNT; ++letter) {
