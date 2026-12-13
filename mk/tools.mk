@@ -54,13 +54,14 @@ TOOLS_RENDER ?= tools/render
 TOOLS_QEMU   ?= tools/qemu
 TOOLS_FUZZ   ?= tools/fuzz
 TOOLS_FUZZ_ITERS ?= 500
+TOOLS_MKS5LBOOT := build/tools/mks5lboot
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += tools-gates
 CHECK_TARGETS += tools-gates tools-repro tools-stack tools-gallery tools-qemu
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-qemu-ipod tools-fuzz tools-release-local
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-qemu-ipod tools-fuzz tools-release-local tools-mks5lboot
 
 tools: tools-gates
 
@@ -110,6 +111,32 @@ tools-qemu-ipod:
 
 tools-fuzz:
 	@$(TOOLS_PYTHON) $(TOOLS_FUZZ)/run_fuzz.py --iters $(TOOLS_FUZZ_ITERS) --seed 42
+
+# --- mks5lboot: the vendored Rockbox DFU installer-builder ------------------
+#   make -f mk/tools.mk tools-mks5lboot
+#
+# The C sources in tools/mks5lboot/ are verbatim Rockbox utils/mks5lboot/
+# (GPL-2.0-or-later; see tools/mks5lboot/NOTICE), including the bin2c-generated
+# dualboot.c/dualboot.h arrays, so a macOS host build needs no ARM
+# cross-compiler and no libusb. The IOKit backend is macOS-only, so this
+# target exists only on Darwin and refuses elsewhere. It is deliberately
+# absent from ALL_TARGETS/CHECK_TARGETS/TEST_TARGETS: the tools-test suite
+# (tests/host/tools/test_mks5lboot.py, skipped off Darwin) builds it itself,
+# and a root `make test` on a non-macOS host must not fail on a macOS-only
+# framework. The -Wno-* flags suppress warnings in the verbatim upstream
+# sources (unused parameters, sign compares, the intentionally unterminated
+# fixed-size Im3Info string fields, and the deprecated kIOMasterPortDefault)
+# rather than editing those files.
+tools-mks5lboot: $(TOOLS_MKS5LBOOT)
+
+$(TOOLS_MKS5LBOOT): tools/mks5lboot/main.c tools/mks5lboot/mkdfu.c tools/mks5lboot/ipoddfu.c tools/mks5lboot/dualboot.c tools/mks5lboot/dualboot.h tools/mks5lboot/mks5lboot.h
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+	  mkdir -p build/tools && \
+	  cc -O2 -Wall -Wextra -Wno-sign-compare -Wno-unterminated-string-initialization -Wno-deprecated-declarations -Wno-unused-parameter -DVERSION='"denpod-1"' tools/mks5lboot/main.c tools/mks5lboot/mkdfu.c tools/mks5lboot/ipoddfu.c tools/mks5lboot/dualboot.c -framework IOKit -framework CoreFoundation -o $(TOOLS_MKS5LBOOT); \
+	else \
+	  echo "mks5lboot: Darwin IOKit build is macOS-only"; \
+	  exit 1; \
+	fi
 
 # The gates' and the comparison's own tests: that the verdict distinguishes
 # known/new/changed/fixed, that the checks' registry is the one list of checks and
