@@ -28,13 +28,9 @@ static den_err den_ui_battery_fill(den_ui_frame *frame, uint16_t x,
     return den_ui_fill(frame, rect, role);
 }
 
-den_err den_ui_battery_draw(const den_ui_frame *frame,
+den_err den_ui_battery_draw(den_ui_frame *frame,
                             uint8_t percent_255, uint8_t charging)
 {
-    /* den_ui_fill updates the frame's counters, so drawing needs the
-     * mutable frame the fb pointee already is; the caller's frame object
-     * is the one that was bound. */
-    den_ui_frame *draw_frame;
     uint32_t fill_w;
     den_ui_role outline_role;
     den_ui_role fill_role;
@@ -50,8 +46,6 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
     {
         return DEN_ERR_STATE;
     }
-    draw_frame = (den_ui_frame *)frame;
-
     fill_w = (((uint32_t)percent_255 * 16u) + 128u) >> 8;
     if (fill_w > 16u)
     {
@@ -73,7 +67,7 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
         fill_role = DEN_UI_INK;
     }
 
-    err = den_ui_battery_fill(draw_frame,
+    err = den_ui_battery_fill(frame,
                               (uint16_t)DEN_UI_BATTERY_X,
                               (uint16_t)DEN_UI_BATTERY_Y,
                               (uint16_t)DEN_UI_BATTERY_W, 1u, outline_role);
@@ -82,14 +76,14 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
         return err;
     }
     err = den_ui_battery_fill(
-        draw_frame, (uint16_t)DEN_UI_BATTERY_X,
+        frame, (uint16_t)DEN_UI_BATTERY_X,
         (uint16_t)(DEN_UI_BATTERY_Y + DEN_UI_BATTERY_H - 1u),
         (uint16_t)DEN_UI_BATTERY_W, 1u, outline_role);
     if (err != DEN_OK)
     {
         return err;
     }
-    err = den_ui_battery_fill(draw_frame,
+    err = den_ui_battery_fill(frame,
                               (uint16_t)DEN_UI_BATTERY_X,
                               (uint16_t)(DEN_UI_BATTERY_Y + 1u), 1u, 8u,
                               outline_role);
@@ -98,7 +92,7 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
         return err;
     }
     err = den_ui_battery_fill(
-        draw_frame,
+        frame,
         (uint16_t)(DEN_UI_BATTERY_X + DEN_UI_BATTERY_W - 1u),
         (uint16_t)(DEN_UI_BATTERY_Y + 1u), 1u, 8u, outline_role);
     if (err != DEN_OK)
@@ -107,7 +101,7 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
     }
     /* Terminal nub: x=275, y=14, 2x4. */
     err = den_ui_battery_fill(
-        draw_frame, (uint16_t)(DEN_UI_BATTERY_X + DEN_UI_BATTERY_W),
+        frame, (uint16_t)(DEN_UI_BATTERY_X + DEN_UI_BATTERY_W),
         (uint16_t)(DEN_UI_BATTERY_Y + 3u), 2u, 4u, outline_role);
     if (err != DEN_OK)
     {
@@ -116,7 +110,7 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
 
     if (fill_w > 0u)
     {
-        err = den_ui_battery_fill(draw_frame,
+        err = den_ui_battery_fill(frame,
                                   (uint16_t)(DEN_UI_BATTERY_X + 2u),
                                   (uint16_t)(DEN_UI_BATTERY_Y + 2u),
                                   (uint16_t)fill_w, 6u, fill_role);
@@ -155,7 +149,7 @@ den_err den_ui_battery_draw(const den_ui_frame *frame,
                     {
                         bolt_role = DEN_UI_INK;
                     }
-                    err = den_ui_battery_fill(draw_frame, (uint16_t)x,
+                    err = den_ui_battery_fill(frame, (uint16_t)x,
                                               (uint16_t)y, 1u, 1u, bolt_role);
                     if (err != DEN_OK)
                     {

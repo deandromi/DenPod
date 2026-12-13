@@ -8,6 +8,7 @@
 #define ALBUMS_HEADER_Y 22u
 #define ALBUMS_HEADER_RULE_Y 32u
 #define ALBUMS_META_RIGHT 276u
+#define ALBUMS_META_GAP 8u
 #define ALBUMS_ROOM_X 284u
 #define ALBUMS_ROOM_Y 4u
 #define ALBUMS_GRID_X0 12u
@@ -125,11 +126,43 @@ void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
                 ? (uint16_t)DEN_UI_BATTERY_META_RIGHT
                 : (uint16_t)ALBUMS_META_RIGHT;
         uint32_t mw = den_ui_type_width(DEN_UI_META, right_meta);
-        uint16_t mx = (mw < (uint32_t)meta_right)
-                          ? (uint16_t)((uint32_t)meta_right - mw)
-                          : ALBUMS_MARGIN;
-        (void)den_ui_type_draw(frame, DEN_UI_META, mx, 21u, right_meta,
-                               DEN_UI_MUTED);
+        uint32_t left_floor = ALBUMS_MARGIN;
+        uint32_t desired;
+        uint32_t mx;
+
+        /* The meta may not run left into the title (or the margin), nor
+         * right past meta_right into the battery icon or the room logo.
+         * A short meta keeps its usual right-aligned start, so ordinary
+         * headers are pixel-identical; a long one starts at the floor
+         * after the title and is truncated on a glyph boundary. */
+        if (title != NULL)
+        {
+            uint32_t tw = den_ui_type_width(DEN_UI_NAME, title);
+
+            if (tw >= (uint32_t)meta_right)
+            {
+                left_floor = (uint32_t)meta_right;
+            }
+            else
+            {
+                left_floor =
+                    (uint32_t)ALBUMS_MARGIN + tw + (uint32_t)ALBUMS_META_GAP;
+                if (left_floor > (uint32_t)meta_right)
+                {
+                    left_floor = (uint32_t)meta_right;
+                }
+            }
+        }
+        desired = (mw < (uint32_t)meta_right)
+                      ? ((uint32_t)meta_right - mw)
+                      : left_floor;
+        mx = (desired < left_floor) ? left_floor : desired;
+        if (mx < (uint32_t)meta_right)
+        {
+            (void)den_ui_type_draw_width(
+                frame, DEN_UI_META, (uint16_t)mx, 21u, right_meta,
+                DEN_UI_MUTED, (uint32_t)meta_right - mx);
+        }
     }
     (void)den_ui_room_draw(frame, ALBUMS_ROOM_X, ALBUMS_ROOM_Y, room_state);
     if (frame->battery_visible != 0u)

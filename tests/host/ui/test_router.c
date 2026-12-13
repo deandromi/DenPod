@@ -1167,18 +1167,46 @@ static int test_battery_icon_setting_and_draw(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD),
              DEN_OK);
 
-    /* Unplugged and not always-visible: no icon beside the room logo, and
-     * the caller's frame is not rewritten by the router's copy. */
+    /* Unplugged and not always-visible: no icon beside the room logo.
+     * The draw installs the router's palette and battery seam directly
+     * on the caller's frame, so its palette pointer and fill counters
+     * update as promised. */
     CHECK_EQ(den_ui_router_set_battery(&router, 255u, 0u, 0u), DEN_OK);
+    frame.fills = 0u;
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_GROUND]);
     CHECK_EQ(frame.battery_visible, 0u);
+    CHECK(frame.palette == &router.palette);
+    CHECK(frame.fills != 0u);
 
-    /* Plugged: the icon appears in the charging colours. */
+    /* Plugged but not charging (100% on a wall adapter): the icon
+     * appears with a muted outline and ink fill, without the bolt. The
+     * bolt pixel at (264,14) stays ink instead of being knocked out. */
     CHECK_EQ(den_ui_router_set_battery(&router, 255u, 0u, 1u), DEN_OK);
+    frame.fills = 0u;
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_MUTED]);
+    CHECK_EQ(pixel_at(257u, 13u), ref.rgb[DEN_UI_INK]);
+    CHECK_EQ(pixel_at(264u, 14u), ref.rgb[DEN_UI_INK]);
+    CHECK_EQ(frame.battery_visible, 1u);
+    CHECK_EQ(frame.battery_charging, 0u);
+    CHECK_EQ(frame.battery_percent_255, 255u);
+    CHECK(frame.palette == &router.palette);
+    CHECK(frame.fills != 0u);
+
+    /* Actively charging: accent outline/fill plus the bolt. At 50%
+     * (128/255) fill_w is 8, so the bolt pixel at x=264 is knocked
+     * out in ground where it lies over the fill. */
+    CHECK_EQ(den_ui_router_set_battery(&router, 128u, 1u, 1u), DEN_OK);
+    frame.fills = 0u;
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_ACCENT]);
     CHECK_EQ(pixel_at(257u, 13u), ref.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(264u, 14u), ref.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(frame.battery_visible, 1u);
+    CHECK_EQ(frame.battery_charging, 1u);
+    CHECK(frame.palette == &router.palette);
+    CHECK(frame.fills != 0u);
 
     /* Always-visible while unplugged: muted outline, ink fill. */
     CHECK_EQ(den_ui_router_set_battery(&router, 255u, 0u, 0u), DEN_OK);

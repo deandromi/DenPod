@@ -16,7 +16,7 @@
 /* Draw the battery outline, fill and, when charging, the bolt at 255,11.
  * `percent_255` is 0 (empty) to 255 (full). DEN_ERR_ARGUMENT for a NULL
  * frame, DEN_ERR_STATE for an unbound frame. */
-den_err den_ui_battery_draw(const den_ui_frame *frame,
+den_err den_ui_battery_draw(den_ui_frame *frame,
                             uint8_t percent_255, uint8_t charging);
 
 #endif /* DEN_UI_BATTERY_H_INCLUDED */

@@ -1497,7 +1497,6 @@ den_err den_ui_router_handle_event(den_ui_router *router,
 
 den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
 {
-    den_ui_frame draw_frame;
     den_ui_screen active;
 
     if ((frame == NULL) || (router == NULL))
@@ -1511,82 +1510,81 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
 
     /* One palette for every screen: §5.6's accent is a setting and the setting
      * is the router's, so the screen never has to know the accent changed.
-     * The battery seam rides on a copy, so the caller's frame is never
-     * rewritten behind its back. */
-    draw_frame = *frame;
+     * Installed directly on the caller's frame, so its palette pointer and
+     * fill counters update exactly as den_ui_router_draw's contract promises.
+     * `plugged` alone (100% on a wall adapter) shows the icon without the
+     * active-charging bolt; only `charging` drives the bolt. */
     active = router->active;
-    draw_frame.battery_visible =
+    frame->battery_visible =
         (uint8_t)((active != DEN_UI_SCREEN_CHARGING) &&
                   ((router->battery_always_visible != 0u) ||
                    (router->battery_plugged != 0u) ||
                    (router->battery_charging != 0u)));
-    draw_frame.battery_percent_255 = router->battery_percent_255;
-    draw_frame.battery_charging =
-        ((router->battery_charging != 0u) || (router->battery_plugged != 0u))
-            ? 1u
-            : 0u;
-    den_ui_frame_set_palette(&draw_frame, &router->palette);
+    frame->battery_percent_255 = router->battery_percent_255;
+    frame->battery_charging =
+        (router->battery_charging != 0u) ? 1u : 0u;
+    den_ui_frame_set_palette(frame, &router->palette);
 
     switch (router->active)
     {
     case DEN_UI_SCREEN_ROOT:
-        return den_ui_root_draw(&draw_frame, &router->root);
+        return den_ui_root_draw(frame, &router->root);
 
     case DEN_UI_SCREEN_ALBUMS:
         if (router->library.albums == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_albums_draw(&draw_frame, router->library.albums);
+        return den_ui_albums_draw(frame, router->library.albums);
 
     case DEN_UI_SCREEN_ARTISTS:
         if (router->library.artists == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_artists_draw(&draw_frame, router->library.artists);
+        return den_ui_artists_draw(frame, router->library.artists);
 
     case DEN_UI_SCREEN_PLAYLISTS:
         if (router->library.playlists == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_playlists_draw(&draw_frame, router->library.playlists);
+        return den_ui_playlists_draw(frame, router->library.playlists);
 
     case DEN_UI_SCREEN_PODCASTS:
         if (router->library.podcasts == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_podcasts_draw(&draw_frame, router->library.podcasts);
+        return den_ui_podcasts_draw(frame, router->library.podcasts);
 
     case DEN_UI_SCREEN_AUDIOBOOKS:
         if (router->library.audiobooks == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_audiobooks_draw(&draw_frame, router->library.audiobooks);
+        return den_ui_audiobooks_draw(frame, router->library.audiobooks);
 
     case DEN_UI_SCREEN_RECENT:
         if (router->library.recent == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_recent_draw(&draw_frame, router->library.recent);
+        return den_ui_recent_draw(frame, router->library.recent);
 
     case DEN_UI_SCREEN_ALBUM_INFO:
         if (router->library.album_info == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_album_info_draw(&draw_frame, router->library.album_info);
+        return den_ui_album_info_draw(frame, router->library.album_info);
 
     case DEN_UI_SCREEN_ARTIST_DETAIL:
         if (router->library.artist_detail == NULL)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_artist_detail_draw(&draw_frame,
+        return den_ui_artist_detail_draw(frame,
                                           router->library.artist_detail);
 
     case DEN_UI_SCREEN_PLAYLIST_DETAIL:
@@ -1594,7 +1592,7 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_playlist_detail_draw(&draw_frame,
+        return den_ui_playlist_detail_draw(frame,
                                            router->library.playlist_detail);
 
     case DEN_UI_SCREEN_PODCAST_DETAIL:
@@ -1602,7 +1600,7 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_podcast_detail_draw(&draw_frame,
+        return den_ui_podcast_detail_draw(frame,
                                           router->library.podcast_detail);
 
     case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
@@ -1610,35 +1608,35 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
         {
             return DEN_ERR_STATE;
         }
-        return den_ui_audiobook_detail_draw(&draw_frame,
+        return den_ui_audiobook_detail_draw(frame,
                                             router->library.audiobook_detail);
 
     case DEN_UI_SCREEN_SETTINGS:
-        return den_ui_settings_draw(&draw_frame, &router->settings);
+        return den_ui_settings_draw(frame, &router->settings);
 
     case DEN_UI_SCREEN_EQUALIZER:
-        return den_ui_equalizer_draw(&draw_frame, &router->equalizer);
+        return den_ui_equalizer_draw(frame, &router->equalizer);
 
     case DEN_UI_SCREEN_NOW_PLAYING:
-        return den_ui_now_playing_draw(&draw_frame, &router->now_playing);
+        return den_ui_now_playing_draw(frame, &router->now_playing);
 
     case DEN_UI_SCREEN_CHARGING:
-        return den_ui_charging_draw(&draw_frame, &router->charging);
+        return den_ui_charging_draw(frame, &router->charging);
 
     case DEN_UI_SCREEN_SYNC:
-        return den_ui_sync_draw(&draw_frame, &router->sync);
+        return den_ui_sync_draw(frame, &router->sync);
 
     case DEN_UI_SCREEN_ERROR:
-        return den_ui_error_draw(&draw_frame, &router->error);
+        return den_ui_error_draw(frame, &router->error);
 
     case DEN_UI_SCREEN_GAMES:
-        return den_ui_games_draw(&draw_frame, &router->games);
+        return den_ui_games_draw(frame, &router->games);
 
     case DEN_UI_SCREEN_GAME2048:
-        return den_ui_game2048_draw(&draw_frame, &router->game2048);
+        return den_ui_game2048_draw(frame, &router->game2048);
 
     case DEN_UI_SCREEN_SUDOKU:
-        return den_ui_sudoku_draw(&draw_frame, &router->sudoku);
+        return den_ui_sudoku_draw(frame, &router->sudoku);
 
     case DEN_UI_SCREEN_COUNT:
     default:

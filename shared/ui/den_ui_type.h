@@ -88,9 +88,10 @@ extern const den_ui_font den_ui_font_meta;
 const den_ui_font *den_ui_type_font(den_ui_style style);
 
 /* The width of a UTF-8 string in pixels: the sum of the advances, which is what
- * a layout needs and is not the same as the ink's bounding box. A code point
- * the atlas does not carry advances by nothing and is skipped, so an unseen
- * name is short rather than wrong. */
+ * a layout needs and is not the same as the ink's bounding box. A missing
+ * non-combining code point draws '?' and advances by '?'s advance width, so
+ * width, fit and drawing all advance the same way; a standalone combining
+ * mark is skipped with 0 advance. */
 uint32_t den_ui_type_width(den_ui_style style, const char *text);
 uint32_t den_ui_type_width_n(den_ui_style style, const char *text, size_t len);
 

@@ -197,7 +197,7 @@ typedef struct den_ui_router
     den_ui_router_library library;        /* the caller's, by pointer */
 } den_ui_router;
 
-/* Root, §5.6's terracotta accent, the eleven settings rows with "Accent colour"
+/* Root, §5.6's terracotta accent, the twelve settings rows with "Accent colour"
  * showing the accent's name, and every owned screen at its own default. The
  * library pointers are NULL: nothing has been loaded into them yet.
  *

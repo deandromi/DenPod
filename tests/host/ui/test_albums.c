@@ -243,13 +243,99 @@ static int test_album_info_draw_editorial_and_tracks(void)
     return 0;
 }
 
+static den_rgb565 ref_pixels[DEN_FB_PIXELS];
+
+static void save_ref_pixels(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        ref_pixels[i] = pixels[i];
+    }
+}
+
+/* Pixels in [x0, x1) x [0, 32) that differ from the saved reference
+ * render (same title, room and battery state, but no right meta).
+ * Anything the meta drew outside its allowed slot shows up here. */
+static uint32_t meta_diffs_in(uint32_t x0, uint32_t x1)
+{
+    uint32_t x;
+    uint32_t y;
+    uint32_t diffs = 0u;
+
+    for (y = 0u; y < 32u; y++)
+    {
+        for (x = x0; x < x1; x++)
+        {
+            if (pixel_at((uint16_t)x, (uint16_t)y) !=
+                ref_pixels[(y * DEN_FB_W) + x])
+            {
+                diffs++;
+            }
+        }
+    }
+    return diffs;
+}
+
+static int test_albums_header_long_meta_clipped(void)
+{
+    /* 60 characters: far wider than the slot beside the title. */
+    static const char long_meta[] =
+        "1234567890" "1234567890" "1234567890"
+        "1234567890" "1234567890" "1234567890";
+    uint32_t title_end =
+        12u + den_ui_type_width(DEN_UI_NAME, "Albums");
+
+    /* With the battery icon visible the meta ends at 247: no meta
+     * pixel may land at x >= 255 (the battery), at x >= 284 (the
+     * room logo) or over the title, but some must land in its slot. */
+    setup_frame();
+    (void)den_ui_frame_clear(&frame, DEN_UI_GROUND);
+    frame.battery_visible = 1u;
+    frame.battery_percent_255 = 255u;
+    frame.battery_charging = 0u;
+    den_ui_albums_draw_header(&frame, "Albums", NULL, DEN_UI_ROOM_QUIET);
+    save_ref_pixels();
+
+    setup_frame();
+    (void)den_ui_frame_clear(&frame, DEN_UI_GROUND);
+    frame.battery_visible = 1u;
+    frame.battery_percent_255 = 255u;
+    frame.battery_charging = 0u;
+    den_ui_albums_draw_header(&frame, "Albums", long_meta,
+                              DEN_UI_ROOM_QUIET);
+    CHECK_EQ(meta_diffs_in(255u, DEN_FB_W), 0u);
+    CHECK_EQ(meta_diffs_in(284u, DEN_FB_W), 0u);
+    CHECK_EQ(meta_diffs_in(0u, title_end), 0u);
+    CHECK(meta_diffs_in(title_end, 247u) > 0u);
+
+    /* Without the icon the meta ends at 276, still clear of the
+     * room logo at x >= 284 and of the title. */
+    setup_frame();
+    (void)den_ui_frame_clear(&frame, DEN_UI_GROUND);
+    den_ui_albums_draw_header(&frame, "Albums", NULL, DEN_UI_ROOM_QUIET);
+    save_ref_pixels();
+
+    setup_frame();
+    (void)den_ui_frame_clear(&frame, DEN_UI_GROUND);
+    den_ui_albums_draw_header(&frame, "Albums", long_meta,
+                              DEN_UI_ROOM_QUIET);
+    CHECK_EQ(meta_diffs_in(284u, DEN_FB_W), 0u);
+    CHECK_EQ(meta_diffs_in(0u, title_end), 0u);
+    CHECK(meta_diffs_in(title_end, 276u) > 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "albums_guards_and_empty", test_albums_guards_and_empty },
     { "albums_grid_scroll_and_select", test_albums_grid_scroll_and_select },
     { "albums_draw_ring_and_covers", test_albums_draw_ring_and_covers },
     { "album_info_guards_and_scroll", test_album_info_guards_and_scroll },
     { "album_info_draw_editorial_and_tracks",
-      test_album_info_draw_editorial_and_tracks }
+      test_album_info_draw_editorial_and_tracks },
+    { "albums_header_long_meta_clipped",
+      test_albums_header_long_meta_clipped }
 };
 
 int main(void)
