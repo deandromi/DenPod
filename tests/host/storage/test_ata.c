@@ -26,6 +26,10 @@ static void setup(void)
     ata.clock = den_fake_ata_clock;
     ata.clock_context = &fake;
     ata.limit_ms = DEN_ATA_ANSWER_MS;
+    ata.sleeping = 0u;
+    ata.standby_count = 0u;
+    ata.sleep_count = 0u;
+    ata.power_since_us = 0u;
 }
 
 static void drive_4tb(void)
@@ -933,6 +937,87 @@ static int test_read_28_bit_drive_refuses_crossing_28_bit_line(void)
     return 0;
 }
 
+static int test_standby_and_sleep(void)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+
+    /* One-shot standby: bounded poll to completion, state and count set. */
+    CHECK(den_ata_begin_standby(&ata, 1000ull) == DEN_OK);
+    CHECK_U64(ata.sleeping, 1);
+    CHECK_U64(ata.standby_count, 1);
+    CHECK_U64(ata.power_since_us, 1000);
+    CHECK_U64(fake.last_command, 0xe0u);
+    CHECK_U64(fake.standbys, 1);
+
+    /* The next read wakes transparently: sleeping clears as it is issued. */
+    CHECK(den_ata_read(&ata, &ident, 0ull, 1u, buffer) == DEN_ATA_OK);
+    CHECK_U64(ata.sleeping, 0);
+
+    /* One-shot sleep, then a flush wakes. */
+    CHECK(den_ata_begin_sleep(&ata, 2000ull) == DEN_OK);
+    CHECK_U64(ata.sleeping, 1);
+    CHECK_U64(ata.sleep_count, 1);
+    CHECK_U64(fake.last_command, 0xe6u);
+    CHECK_U64(fake.sleeps, 1);
+    CHECK(den_ata_begin_flush(&request, &ata, &ident) == DEN_ATA_OK);
+    CHECK_U64(ata.sleeping, 0);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+
+    /* The request-driven forms complete through poll, counter per command. */
+    CHECK(den_ata_begin_standby_request(&request, &ata, &ident) ==
+          DEN_ATA_OK);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK_U64(ata.sleeping, 1);
+    CHECK_U64(ata.standby_count, 2);
+
+    CHECK(den_ata_begin_sleep_request(&request, &ata, &ident) == DEN_ATA_OK);
+    do {
+        status = den_ata_poll(&request, &ata);
+    } while (status == DEN_ATA_BUSY);
+    CHECK(status == DEN_ATA_OK);
+    CHECK_U64(ata.sleeping, 1);
+    CHECK_U64(ata.sleep_count, 2);
+
+    /* A write wakes too. */
+    CHECK(den_ata_begin_write(&request, &ata, &ident, 0ull, 1u, buffer) ==
+          DEN_ATA_OK);
+    CHECK_U64(ata.sleeping, 0);
+    return 0;
+}
+
+static int test_power_refusals(void)
+{
+    struct den_ata_request request;
+    struct den_ata zero;
+
+    drive_4tb();
+    CHECK(den_ata_identify(&ata, &ident) == DEN_ATA_OK);
+    CHECK(den_ata_begin_standby(NULL, 0ull) == DEN_ERR_ARGUMENT);
+    CHECK(den_ata_begin_sleep(NULL, 0ull) == DEN_ERR_ARGUMENT);
+    memset(&zero, 0, sizeof(zero));
+    CHECK(den_ata_begin_standby(&zero, 0ull) == DEN_ERR_ARGUMENT);
+    CHECK(den_ata_begin_sleep_request(&request, &zero, &ident) ==
+          DEN_ATA_PARAM);
+    CHECK(den_ata_begin_standby_request(NULL, &ata, &ident) == DEN_ATA_PARAM);
+
+    /* A drive that never becomes ready: §10.9's refusal, no state change. */
+    fake.busy_stuck = 1u;
+    CHECK(den_ata_begin_sleep(&ata, 0ull) == DEN_ERR_TIMEOUT);
+    CHECK_U64(ata.sleeping, 0);
+    CHECK_U64(ata.sleep_count, 0);
+    return 0;
+}
+
 int main(void)
 {
     static const struct storage_case cases[] = {
@@ -1000,6 +1085,9 @@ int main(void)
           test_flush_uses_e7_on_a_28_bit_drive },
         { "read: 28-bit drive refuses crossing 28-bit line",
           test_read_28_bit_drive_refuses_crossing_28_bit_line },
+        { "power: standby and sleep, wake on next command",
+          test_standby_and_sleep },
+        { "power: refusals are named", test_power_refusals },
     };
     return storage_run("ata", cases, (int)(sizeof(cases) / sizeof(cases[0])));
 }

@@ -69,6 +69,15 @@
 /* Bit 2: a sparse seek table exists for this track (§11.9). */
 #define DEN_INDEX_FLAG_SEEK_TABLE 0x04u
 
+/* Header bit 0 of `flags`: the v1.1 directory regions are present. A legacy
+ * v1 file clears it and opens with zeroed directory fields. */
+#define DEN_INDEX_HEADER_FLAG_DIRS 0x00000001u
+
+#define DEN_INDEX_ARTIST_DIR_BYTES 16u
+#define DEN_INDEX_ALBUM_DIR_BYTES 24u
+#define DEN_INDEX_ARTIST_ALBUM_BYTES 8u
+#define DEN_INDEX_HASH_ENTRY_BYTES 16u
+
 /* §11.9: twelve anchors per track, eight bytes each. */
 #define DEN_INDEX_SEEK_ANCHORS 12u
 #define DEN_INDEX_SEEK_ANCHOR_BYTES 8u
@@ -95,6 +104,14 @@ struct den_index_header {
     uint64_t seek_data_bytes;
     uint32_t seek_entries;
     uint32_t flags;
+    /* The v1.1 directories (header bytes 128..231); zero without the flag. */
+    uint32_t artist_count;
+    uint32_t album_count;
+    uint32_t format_counts[7];
+    uint64_t artist_dir_offset, artist_dir_bytes;
+    uint64_t album_dir_offset, album_dir_bytes;
+    uint64_t artist_albums_offset, artist_albums_bytes;
+    uint64_t hash_index_offset, hash_index_bytes;
 };
 
 /* One record, decoded. The order of the fields is the on-disk order. */
@@ -115,6 +132,32 @@ struct den_index_record {
     uint8_t reserved;
     uint32_t album_id;
     uint32_t artist_id;
+};
+
+/* The v1.1 directory entries, decoded. Field order is the on-disk order. */
+struct den_index_artist_dir {
+    uint32_t first;
+    uint32_t tracks;
+    uint32_t artist_id;
+    uint32_t first_record;
+};
+
+struct den_index_album_dir {
+    uint32_t first;
+    uint32_t tracks;
+    uint32_t album_id;
+    uint32_t artist_id;
+    uint32_t first_record;
+};
+
+struct den_index_artist_album {
+    uint32_t artist_id;
+    uint32_t album_index;
+};
+
+struct den_index_hash_entry {
+    uint64_t content_hash;
+    uint32_t record;
 };
 
 /* One A-Z anchor: where its run starts in the artist order, and how long it is. */
@@ -217,6 +260,30 @@ int den_index_seek_anchor(struct den_index *index,
                           struct den_index_cache *cache, uint32_t record,
                           unsigned int anchor, uint64_t *position);
 
+/*
+ * The v1.1 directories. den_index_open never reads them; each call reads its
+ * entry (or, for the finds, O(log n) entries) through the file callback.
+ * Without DEN_INDEX_HEADER_FLAG_DIRS every reader refuses with
+ * DEN_INDEX_ERR_UNSUPPORTED and has_dirs is 0; an index past the directory
+ * is DEN_INDEX_ERR_RANGE. A find that misses is DEN_INDEX_ERR_RANGE with
+ * the outputs reporting the empty result (artist_albums_find sets
+ * *out_first to the insertion point and *out_count to 0).
+ */
+int den_index_has_dirs(const struct den_index *index);
+int den_index_artist_dir_read(const struct den_index *index,
+                              uint32_t artist_idx,
+                              struct den_index_artist_dir *out);
+int den_index_album_dir_read(const struct den_index *index,
+                             uint32_t album_idx,
+                             struct den_index_album_dir *out);
+int den_index_artist_album_at(const struct den_index *index, uint32_t pos,
+                              struct den_index_artist_album *out);
+int den_index_artist_albums_find(const struct den_index *index,
+                                 uint32_t artist_id, uint32_t *out_first,
+                                 uint32_t *out_count);
+int den_index_hash_find(const struct den_index *index, uint64_t content_hash,
+                        uint32_t *out_record);
+
 const struct den_index_counters *den_index_counters(const struct den_index *index);
 
 /* Errors, as §13.14 asks: the subset a caller can actually see. */
@@ -230,7 +297,8 @@ enum den_index_error {
     DEN_INDEX_ERR_ARGUMENT = -6,
     DEN_INDEX_ERR_BUFFER = -7,
     DEN_INDEX_ERR_NO_RECORD = -8,
-    DEN_INDEX_ERR_NO_SEEK_TABLE = -9
+    DEN_INDEX_ERR_NO_SEEK_TABLE = -9,
+    DEN_INDEX_ERR_UNSUPPORTED = -10
 };
 
 const char *den_index_strerror(int error);

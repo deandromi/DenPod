@@ -3,12 +3,15 @@
  * The page cache of §12.13: 4 KiB pages over the index file, and a second path
  * that bypasses it.
  *
- * Direct-mapped, not LRU. A slot is chosen by `page % slots`, so a hit costs
- * one modulo and no list surgery, and the worst case is stated instead of
- * hoped for: two pages that share a slot evict each other on every alternating
- * access. The page orders the companion writes are sequential (§9.11), which is
- * the pattern this is for; the suite measures the miss rate rather than
- * asserting it is low (§14.10).
+ * Four-way set-associative, with no divide and no modulo anywhere: the slot
+ * count is a power of two, the set is `page & set_mask`
+ * (`sets = slots >> 2`), and the way inside a set is chosen by a true LRU
+ * order kept packed in one byte per set (four 2-bit way numbers, MRU first).
+ * Four pages that collide in one set stay resident together — the alternating
+ * access that defeated a direct-mapped slot — and the fifth evicts the least
+ * recently used way. The slot count is capped at DEN_INDEX_CACHE_MAX_SLOTS so
+ * that packed order always has somewhere to live; the suite measures the miss
+ * rate rather than asserting it is low (§14.10).
  *
  * The cache owns no memory. The slot bytes and the tags are two buffers the
  * caller passes in at init, which is §12.10's no-heap rule arriving here as an
@@ -32,6 +35,10 @@
  * which at 4 KiB is 16 TiB — past §9.8's ceiling. */
 #define DEN_INDEX_TAG_EMPTY 0xffffffffu
 
+/* 512 sets * 4 ways: the largest cache whose per-set LRU bytes fit here. */
+#define DEN_INDEX_CACHE_MAX_SETS 512u
+#define DEN_INDEX_CACHE_MAX_SLOTS (DEN_INDEX_CACHE_MAX_SETS * 4u)
+
 struct den_index_cache {
     uint8_t *pages;   /* slots * DEN_INDEX_PAGE_BYTES */
     uint32_t *tags;   /* slots, each a page number or DEN_INDEX_TAG_EMPTY */
@@ -41,12 +48,19 @@ struct den_index_cache {
     uint64_t hits;
     uint64_t misses;
     uint64_t bytes;
+
+    /* Set geometry and replacement state, appended. set_lru[s] packs a set's
+     * way order MRU-to-LRU as four 2-bit fields (MRU in bits 1:0). */
+    unsigned int sets;
+    uint32_t set_mask;
+    uint8_t set_lru[DEN_INDEX_CACHE_MAX_SETS];
 };
 
 /*
  * `pages` holds slots * 4096 bytes and `tags` holds slots uint32_t, each
  * 4-byte aligned. Both are borrowed for the life of the cache. Returns
- * DEN_INDEX_ERR_ARGUMENT when either is missing or `slots` is zero.
+ * DEN_INDEX_ERR_ARGUMENT when either is missing, when `slots` is below 4 or
+ * not a power of two, or when it exceeds DEN_INDEX_CACHE_MAX_SLOTS.
  */
 int den_index_cache_init(struct den_index_cache *cache, uint8_t *pages,
                          uint32_t *tags, unsigned int slots);

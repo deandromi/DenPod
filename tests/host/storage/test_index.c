@@ -729,6 +729,348 @@ static int test_arguments_and_bounds(void)
     return 0;
 }
 
+/*
+ * A v1.1 copy of the small legacy fixture: the legacy bytes with the flag
+ * set, the directory header patched in at bytes 128..231, and the four
+ * regions appended after them. Written here, not by the reader, so a wrong
+ * offset on either side cannot agree with itself.
+ */
+struct v11_fixture {
+    struct index_fixture legacy;
+    uint8_t *bytes;
+    size_t size;
+    uint64_t artist_dir_offset;
+    uint64_t album_dir_offset;
+    uint64_t artist_albums_offset;
+    uint64_t hash_index_offset;
+};
+
+#define V11_RECORDS 64u
+#define V11_ARTISTS 3u
+#define V11_ALBUMS 4u
+
+static int build_v11(struct v11_fixture *fx)
+{
+    uint32_t format_counts[7] = { 0 };
+    uint64_t at;
+
+    memset(fx, 0, sizeof(*fx));
+    if (index_fixture_build(&fx->legacy, V11_RECORDS, 1u, 8u) != 0)
+        return -1;
+    fx->artist_dir_offset = (uint64_t)fx->legacy.size;
+    fx->album_dir_offset =
+        fx->artist_dir_offset + (uint64_t)V11_ARTISTS * DEN_INDEX_ARTIST_DIR_BYTES;
+    fx->artist_albums_offset =
+        fx->album_dir_offset + (uint64_t)V11_ALBUMS * DEN_INDEX_ALBUM_DIR_BYTES;
+    fx->hash_index_offset =
+        fx->artist_albums_offset +
+        (uint64_t)V11_ALBUMS * DEN_INDEX_ARTIST_ALBUM_BYTES;
+    fx->size = (size_t)(fx->hash_index_offset +
+                        (uint64_t)V11_RECORDS * DEN_INDEX_HASH_ENTRY_BYTES);
+    fx->bytes = calloc(1, fx->size);
+    if (fx->bytes == NULL) {
+        index_fixture_free(&fx->legacy);
+        return -1;
+    }
+    memcpy(fx->bytes, fx->legacy.bytes, fx->legacy.size);
+
+    for (uint32_t i = 0; i < V11_RECORDS; ++i)
+        ++format_counts[index_fixture_format(i)];
+
+    write32(fx->bytes + 76, DEN_INDEX_HEADER_FLAG_DIRS);
+    write32(fx->bytes + 128, V11_ARTISTS);
+    write32(fx->bytes + 132, V11_ALBUMS);
+    for (unsigned int format = 0; format < 7u; ++format)
+        write32(fx->bytes + 136u + format * 4u, format_counts[format]);
+    write64(fx->bytes + 168, fx->artist_dir_offset);
+    write64(fx->bytes + 176, (uint64_t)V11_ARTISTS * DEN_INDEX_ARTIST_DIR_BYTES);
+    write64(fx->bytes + 184, fx->album_dir_offset);
+    write64(fx->bytes + 192, (uint64_t)V11_ALBUMS * DEN_INDEX_ALBUM_DIR_BYTES);
+    write64(fx->bytes + 200, fx->artist_albums_offset);
+    write64(fx->bytes + 208, (uint64_t)V11_ALBUMS * DEN_INDEX_ARTIST_ALBUM_BYTES);
+    write64(fx->bytes + 216, fx->hash_index_offset);
+    write64(fx->bytes + 224, (uint64_t)V11_RECORDS * DEN_INDEX_HASH_ENTRY_BYTES);
+
+    /* Artist directory: (first, tracks, artist_id, first_record). */
+    {
+        static const uint32_t rows[V11_ARTISTS][4] = {
+            { 0u, 10u, 100u, 0u },
+            { 10u, 20u, 200u, 10u },
+            { 30u, 34u, 300u, 30u },
+        };
+        for (uint32_t row = 0; row < V11_ARTISTS; ++row) {
+            at = fx->artist_dir_offset + (uint64_t)row * DEN_INDEX_ARTIST_DIR_BYTES;
+            for (unsigned int field = 0; field < 4u; ++field)
+                write32(fx->bytes + at + field * 4u, rows[row][field]);
+        }
+    }
+    /* Album directory: (first, tracks, album_id, artist_id, first_record). */
+    {
+        static const uint32_t rows[V11_ALBUMS][5] = {
+            { 0u, 10u, 1000u, 100u, 0u },
+            { 10u, 10u, 1001u, 200u, 10u },
+            { 20u, 10u, 1002u, 300u, 20u },
+            { 30u, 34u, 1003u, 300u, 30u },
+        };
+        for (uint32_t row = 0; row < V11_ALBUMS; ++row) {
+            at = fx->album_dir_offset + (uint64_t)row * DEN_INDEX_ALBUM_DIR_BYTES;
+            for (unsigned int field = 0; field < 5u; ++field)
+                write32(fx->bytes + at + field * 4u, rows[row][field]);
+        }
+    }
+    /* Artist-to-albums, sorted by (artist_id, album_index). */
+    {
+        static const uint32_t rows[V11_ALBUMS][2] = {
+            { 100u, 0u },
+            { 200u, 1u },
+            { 300u, 2u },
+            { 300u, 3u },
+        };
+        for (uint32_t row = 0; row < V11_ALBUMS; ++row) {
+            at = fx->artist_albums_offset +
+                 (uint64_t)row * DEN_INDEX_ARTIST_ALBUM_BYTES;
+            write32(fx->bytes + at, rows[row][0]);
+            write32(fx->bytes + at + 4u, rows[row][1]);
+        }
+    }
+    /* Hash index, sorted by content hash: the fixture's hashes grow with
+     * the record number, so sorted order is record order. */
+    for (uint32_t i = 0; i < V11_RECORDS; ++i) {
+        at = fx->hash_index_offset + (uint64_t)i * DEN_INDEX_HASH_ENTRY_BYTES;
+        write64(fx->bytes + at, 0x100000000ull + 0x1000u + i);
+        write32(fx->bytes + at + 8u, i);
+    }
+    return 0;
+}
+
+static void free_v11(struct v11_fixture *fx)
+{
+    free(fx->bytes);
+    index_fixture_free(&fx->legacy);
+    memset(fx, 0, sizeof(*fx));
+}
+
+static int test_index_v11_dirs_and_finds(void)
+{
+    struct v11_fixture fx;
+    struct memory_file vfile;
+    struct den_index opened;
+    struct den_index_artist_dir artist;
+    struct den_index_album_dir album;
+    struct den_index_artist_album link;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t record = 0;
+    uint32_t format_total = 0;
+
+    CHECK(build_v11(&fx) == 0);
+    vfile.bytes = fx.bytes;
+    vfile.size = fx.size;
+    vfile.reads = 0;
+    CHECK(den_index_open(&opened, memory_read, &vfile, (uint64_t)vfile.size) ==
+          DEN_INDEX_OK);
+    CHECK(den_index_has_dirs(&opened) == 1);
+    CHECK_U64(opened.header.artist_count, V11_ARTISTS);
+    CHECK_U64(opened.header.album_count, V11_ALBUMS);
+    CHECK_U64(opened.header.artist_dir_bytes,
+              (uint64_t)V11_ARTISTS * DEN_INDEX_ARTIST_DIR_BYTES);
+    CHECK_U64(opened.header.album_dir_bytes,
+              (uint64_t)V11_ALBUMS * DEN_INDEX_ALBUM_DIR_BYTES);
+    CHECK_U64(opened.header.artist_albums_bytes,
+              (uint64_t)V11_ALBUMS * DEN_INDEX_ARTIST_ALBUM_BYTES);
+    CHECK_U64(opened.header.hash_index_bytes,
+              (uint64_t)V11_RECORDS * DEN_INDEX_HASH_ENTRY_BYTES);
+    for (unsigned int format = 0; format < 7u; ++format)
+        format_total += opened.header.format_counts[format];
+    CHECK_U64(format_total, V11_RECORDS);
+
+    CHECK(den_index_artist_dir_read(&opened, 1u, &artist) == DEN_INDEX_OK);
+    CHECK_U64(artist.first, 10);
+    CHECK_U64(artist.tracks, 20);
+    CHECK_U64(artist.artist_id, 200);
+    CHECK_U64(artist.first_record, 10);
+    CHECK(den_index_artist_dir_read(&opened, V11_ARTISTS, &artist) ==
+          DEN_INDEX_ERR_RANGE);
+
+    CHECK(den_index_album_dir_read(&opened, 2u, &album) == DEN_INDEX_OK);
+    CHECK_U64(album.first, 20);
+    CHECK_U64(album.tracks, 10);
+    CHECK_U64(album.album_id, 1002);
+    CHECK_U64(album.artist_id, 300);
+    CHECK_U64(album.first_record, 20);
+    CHECK(den_index_album_dir_read(&opened, V11_ALBUMS, &album) ==
+          DEN_INDEX_ERR_RANGE);
+
+    CHECK(den_index_artist_album_at(&opened, 3u, &link) == DEN_INDEX_OK);
+    CHECK_U64(link.artist_id, 300);
+    CHECK_U64(link.album_index, 3);
+    CHECK(den_index_artist_album_at(&opened, V11_ALBUMS, &link) ==
+          DEN_INDEX_ERR_RANGE);
+
+    CHECK(den_index_artist_albums_find(&opened, 300u, &first, &count) ==
+          DEN_INDEX_OK);
+    CHECK_U64(first, 2);
+    CHECK_U64(count, 2);
+    CHECK(den_index_artist_albums_find(&opened, 100u, &first, &count) ==
+          DEN_INDEX_OK);
+    CHECK_U64(first, 0);
+    CHECK_U64(count, 1);
+    CHECK(den_index_artist_albums_find(&opened, 999u, &first, &count) ==
+          DEN_INDEX_ERR_RANGE);
+    CHECK_U64(count, 0);
+
+    CHECK(den_index_hash_find(&opened, 0x100000000ull + 0x1000u + 37u,
+                              &record) == DEN_INDEX_OK);
+    CHECK_U64(record, 37);
+    CHECK(den_index_hash_find(&opened, 0x100000000ull + 0x1000u, &record) ==
+          DEN_INDEX_OK);
+    CHECK_U64(record, 0);
+    CHECK(den_index_hash_find(&opened, 0xdeadbeefull, &record) ==
+          DEN_INDEX_ERR_RANGE);
+
+    CHECK(den_index_artist_dir_read(&opened, 0u, NULL) ==
+          DEN_INDEX_ERR_ARGUMENT);
+    CHECK(den_index_hash_find(NULL, 0ull, &record) == DEN_INDEX_ERR_ARGUMENT);
+    free_v11(&fx);
+    return 0;
+}
+
+static int test_index_legacy_has_no_dirs(void)
+{
+    struct den_index_artist_dir artist;
+    struct den_index_album_dir album;
+    struct den_index_artist_album link;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t record = 0;
+
+    CHECK(ensure_fixture() == 0);
+    CHECK(den_index_has_dirs(&reader) == 0);
+    CHECK_U64(reader.header.artist_count, 0);
+    CHECK_U64(reader.header.album_count, 0);
+    CHECK_U64(reader.header.hash_index_bytes, 0);
+    CHECK(den_index_artist_dir_read(&reader, 0u, &artist) ==
+          DEN_INDEX_ERR_UNSUPPORTED);
+    CHECK(den_index_album_dir_read(&reader, 0u, &album) ==
+          DEN_INDEX_ERR_UNSUPPORTED);
+    CHECK(den_index_artist_album_at(&reader, 0u, &link) ==
+          DEN_INDEX_ERR_UNSUPPORTED);
+    CHECK(den_index_artist_albums_find(&reader, 0u, &first, &count) ==
+          DEN_INDEX_ERR_UNSUPPORTED);
+    CHECK(den_index_hash_find(&reader, 0ull, &record) ==
+          DEN_INDEX_ERR_UNSUPPORTED);
+    CHECK(den_index_has_dirs(NULL) == 0);
+    return 0;
+}
+
+static int test_index_v11_malformed_regions_are_refused(void)
+{
+    struct v11_fixture fx;
+    struct den_index opened;
+
+    /* A directory length that disagrees with its count. */
+    CHECK(build_v11(&fx) == 0);
+    write64(fx.bytes + 176, (uint64_t)V11_ARTISTS * DEN_INDEX_ARTIST_DIR_BYTES + 16u);
+    {
+        struct memory_file mutated = { fx.bytes, fx.size, 0 };
+        CHECK(den_index_open(&opened, memory_read, &mutated,
+                             (uint64_t)mutated.size) == DEN_INDEX_ERR_HEADER);
+    }
+    free_v11(&fx);
+
+    /* The hash index moved on top of the artist directory. */
+    CHECK(build_v11(&fx) == 0);
+    write64(fx.bytes + 216, fx.artist_dir_offset);
+    {
+        struct memory_file mutated = { fx.bytes, fx.size, 0 };
+        CHECK(den_index_open(&opened, memory_read, &mutated,
+                             (uint64_t)mutated.size) == DEN_INDEX_ERR_HEADER);
+    }
+    free_v11(&fx);
+    return 0;
+}
+
+static int test_cache_four_way_collisions_stay_resident(void)
+{
+    static const uint32_t colliding[4] = { 0u, 16u, 32u, 48u };
+    uint8_t pages[SLOTS * DEN_INDEX_PAGE_BYTES];
+    uint32_t tags[SLOTS];
+    struct den_index_cache cache;
+
+    CHECK(ensure_fixture() == 0);
+    CHECK(den_index_cache_init(&cache, pages, tags, SLOTS) == DEN_INDEX_OK);
+    CHECK_U64(cache.sets, SLOTS / 4u);
+    CHECK_U64(cache.set_mask, SLOTS / 4u - 1u);
+
+    /* Pages 0, 16, 32, 48 share set 0 (16 sets): a direct-mapped cache of
+     * 64 slots holds one of them; four ways hold all four, so after the
+     * first round every alternating access hits. */
+    for (unsigned int round = 0; round < 10u; ++round) {
+        for (unsigned int i = 0; i < 4u; ++i) {
+            uint64_t offset = (uint64_t)colliding[i] * DEN_INDEX_PAGE_BYTES;
+            uint8_t byte = 0;
+            CHECK(offset < (uint64_t)fixture.size);
+            CHECK(den_index_cache_read(&cache, &reader, offset, &byte, 1) ==
+                  DEN_INDEX_OK);
+            CHECK_U64(byte, fixture.bytes[offset]);
+        }
+    }
+    CHECK_U64(cache.misses, 4);
+    CHECK_U64(cache.hits, 36);
+    return 0;
+}
+
+static int test_cache_lru_evicts_the_least_recent(void)
+{
+    uint8_t pages[4u * DEN_INDEX_PAGE_BYTES];
+    uint32_t tags[4u];
+    struct den_index_cache cache;
+
+    CHECK(ensure_fixture() == 0);
+
+    /* Geometries that are not a power-of-two of at least 4 are refused. */
+    CHECK(den_index_cache_init(&cache, pages, tags, 3u) ==
+          DEN_INDEX_ERR_ARGUMENT);
+    CHECK(den_index_cache_init(&cache, pages, tags, 6u) ==
+          DEN_INDEX_ERR_ARGUMENT);
+    CHECK(den_index_cache_init(&cache, pages, tags,
+                               DEN_INDEX_CACHE_MAX_SLOTS + 4u) ==
+          DEN_INDEX_ERR_ARGUMENT);
+
+    /* One set, four ways. Fill 0,1,2,3; touch 0; load 4 evicts 1 (the LRU),
+     * not 0: that is what tells LRU from FIFO. */
+    CHECK(den_index_cache_init(&cache, pages, tags, 4u) == DEN_INDEX_OK);
+    for (uint32_t page = 0; page < 5u; ++page) {
+        uint8_t byte = 0;
+        uint64_t offset = (uint64_t)page * DEN_INDEX_PAGE_BYTES;
+        if (page == 4u) {
+            uint8_t again = 0;
+            CHECK(den_index_cache_read(&cache, &reader, 0u, &again, 1) ==
+                  DEN_INDEX_OK);
+        }
+        if (page == 4u)
+            CHECK_U64(cache.hits, 1);
+        CHECK(den_index_cache_read(&cache, &reader, offset, &byte, 1) ==
+              DEN_INDEX_OK);
+        if (page == 4u) {
+            uint8_t zero = 0;
+            CHECK(den_index_cache_read(&cache, &reader, 0u, &zero, 1) ==
+                  DEN_INDEX_OK);
+            CHECK_U64(cache.hits, 2); /* page 0 survived the eviction */
+            CHECK(den_index_cache_read(&cache, &reader,
+                                       DEN_INDEX_PAGE_BYTES, &zero, 1) ==
+                  DEN_INDEX_OK);
+            CHECK_U64(cache.misses, 6); /* page 1 was the victim */
+            CHECK(den_index_cache_read(&cache, &reader,
+                                       4ull * DEN_INDEX_PAGE_BYTES, &zero,
+                                       1) == DEN_INDEX_OK);
+            CHECK_U64(cache.hits, 3); /* page 4 is resident too */
+        }
+    }
+    CHECK_U64(cache.misses, 6);
+    return 0;
+}
+
 int main(void)
 {
     const struct storage_case cases[] = {
@@ -754,6 +1096,16 @@ int main(void)
           test_overlapping_anchors_are_refused },
         { "an empty index is valid", test_an_empty_index_is_valid },
         { "arguments and bounds", test_arguments_and_bounds },
+        { "v1.1: directories, finds and hash lookup",
+          test_index_v11_dirs_and_finds },
+        { "v1.1: a legacy file has no directories",
+          test_index_legacy_has_no_dirs },
+        { "v1.1: malformed directory regions are refused",
+          test_index_v11_malformed_regions_are_refused },
+        { "cache: four colliding pages stay resident",
+          test_cache_four_way_collisions_stay_resident },
+        { "cache: LRU evicts the least recent way",
+          test_cache_lru_evicts_the_least_recent },
     };
 
     int result = storage_run("index",

@@ -169,6 +169,49 @@ static int parse_header(struct den_index *index, const uint8_t *header)
         index->header.seek_data_bytes)
         return DEN_INDEX_ERR_HEADER;
 
+    /*
+     * The v1.1 directories (header bytes 128..231, all little-endian). With
+     * the flag clear they are not parsed at all and stay zero, so a legacy
+     * v1 file opens exactly as it did. With it set, each region's length
+     * must agree with the count it describes before any bound is drawn.
+     */
+    index->header.artist_count = 0u;
+    index->header.album_count = 0u;
+    clear_bytes(index->header.format_counts, sizeof(index->header.format_counts));
+    index->header.artist_dir_offset = 0u;
+    index->header.artist_dir_bytes = 0u;
+    index->header.album_dir_offset = 0u;
+    index->header.album_dir_bytes = 0u;
+    index->header.artist_albums_offset = 0u;
+    index->header.artist_albums_bytes = 0u;
+    index->header.hash_index_offset = 0u;
+    index->header.hash_index_bytes = 0u;
+    if ((index->header.flags & DEN_INDEX_HEADER_FLAG_DIRS) != 0u) {
+        index->header.artist_count = le32(header + 128);
+        index->header.album_count = le32(header + 132);
+        for (unsigned int format = 0; format < 7u; ++format)
+            index->header.format_counts[format] = le32(header + 136u + format * 4u);
+        /* Byte 164 is reserved and ignored. */
+        index->header.artist_dir_offset = le64(header + 168);
+        index->header.artist_dir_bytes = le64(header + 176);
+        index->header.album_dir_offset = le64(header + 184);
+        index->header.album_dir_bytes = le64(header + 192);
+        index->header.artist_albums_offset = le64(header + 200);
+        index->header.artist_albums_bytes = le64(header + 208);
+        index->header.hash_index_offset = le64(header + 216);
+        index->header.hash_index_bytes = le64(header + 224);
+
+        if (index->header.artist_dir_bytes !=
+                (uint64_t)index->header.artist_count * DEN_INDEX_ARTIST_DIR_BYTES ||
+            index->header.album_dir_bytes !=
+                (uint64_t)index->header.album_count * DEN_INDEX_ALBUM_DIR_BYTES ||
+            index->header.artist_albums_bytes !=
+                (uint64_t)index->header.album_count * DEN_INDEX_ARTIST_ALBUM_BYTES ||
+            index->header.hash_index_bytes !=
+                (uint64_t)index->header.records * DEN_INDEX_HASH_ENTRY_BYTES)
+            return DEN_INDEX_ERR_HEADER;
+    }
+
     if (!region_within(index, index->header.records_offset,
                        index->header.records_bytes) ||
         !region_within(index, index->header.text_offset,
@@ -180,7 +223,15 @@ static int parse_header(struct den_index *index, const uint8_t *header)
         !region_within(index, index->header.seek_index_offset,
                        index->header.seek_index_bytes) ||
         !region_within(index, index->header.seek_data_offset,
-                       index->header.seek_data_bytes))
+                       index->header.seek_data_bytes) ||
+        !region_within(index, index->header.artist_dir_offset,
+                       index->header.artist_dir_bytes) ||
+        !region_within(index, index->header.album_dir_offset,
+                       index->header.album_dir_bytes) ||
+        !region_within(index, index->header.artist_albums_offset,
+                       index->header.artist_albums_bytes) ||
+        !region_within(index, index->header.hash_index_offset,
+                       index->header.hash_index_bytes))
         return DEN_INDEX_ERR_HEADER;
 
     /* Within the file is not enough: the header and the six regions are
@@ -195,6 +246,10 @@ static int parse_header(struct den_index *index, const uint8_t *header)
             index->header.anchors_offset,
             index->header.seek_index_offset,
             index->header.seek_data_offset,
+            index->header.artist_dir_offset,
+            index->header.album_dir_offset,
+            index->header.artist_albums_offset,
+            index->header.hash_index_offset,
         };
         const uint64_t sizes[] = {
             DEN_INDEX_HEADER_BYTES,
@@ -204,6 +259,10 @@ static int parse_header(struct den_index *index, const uint8_t *header)
             index->header.anchors_bytes,
             index->header.seek_index_bytes,
             index->header.seek_data_bytes,
+            index->header.artist_dir_bytes,
+            index->header.album_dir_bytes,
+            index->header.artist_albums_bytes,
+            index->header.hash_index_bytes,
         };
 
         for (unsigned int first = 0;
@@ -435,7 +494,7 @@ static int seek_entry(struct den_index *index, struct den_index_cache *cache,
     uint32_t low = 0;
     uint32_t high = index->header.seek_entries;
     while (low < high) {
-        uint32_t mid = low + (high - low) / 2u;
+        uint32_t mid = low + ((high - low) >> 1u);
         uint8_t raw[SEEK_ENTRY_BYTES];
         int rc = den_index_cache_read(
             cache, index,
@@ -495,6 +554,218 @@ int den_index_seek_anchor(struct den_index *index,
     return DEN_INDEX_OK;
 }
 
+int den_index_has_dirs(const struct den_index *index)
+{
+    if (index == NULL)
+        return 0;
+    return (index->header.flags & DEN_INDEX_HEADER_FLAG_DIRS) != 0u ? 1 : 0;
+}
+
+/*
+ * One directory entry through the file callback. The signatures name the
+ * index const — has_dirs and the reads mutate nothing but the counters, and
+ * den_index_fetch is the counted read — so the const is cast away here, the
+ * one place that knows why it is safe.
+ */
+static int read_artist_album_entry(const struct den_index *index, uint32_t pos,
+                                   struct den_index_artist_album *out)
+{
+    uint8_t raw[DEN_INDEX_ARTIST_ALBUM_BYTES];
+    int rc = den_index_fetch(
+        (struct den_index *)index,
+        index->header.artist_albums_offset +
+            (uint64_t)pos * DEN_INDEX_ARTIST_ALBUM_BYTES,
+        raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    out->artist_id = le32(raw);
+    out->album_index = le32(raw + 4);
+    return DEN_INDEX_OK;
+}
+
+static int read_hash_entry(const struct den_index *index, uint32_t pos,
+                           struct den_index_hash_entry *out)
+{
+    uint8_t raw[DEN_INDEX_HASH_ENTRY_BYTES];
+    int rc = den_index_fetch(
+        (struct den_index *)index,
+        index->header.hash_index_offset +
+            (uint64_t)pos * DEN_INDEX_HASH_ENTRY_BYTES,
+        raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    out->content_hash = le64(raw);
+    out->record = le32(raw + 8);
+    return DEN_INDEX_OK;
+}
+
+/* Lower bound of `artist_id` in the artist_albums run starting at `first`. */
+static int artist_albums_lower(const struct den_index *index,
+                               uint32_t artist_id, uint32_t first,
+                               uint32_t *out_pos)
+{
+    uint32_t low = first;
+    uint32_t high = index->header.album_count;
+
+    while (low < high) {
+        uint32_t mid = low + ((high - low) >> 1u);
+        struct den_index_artist_album entry;
+        int rc = read_artist_album_entry(index, mid, &entry);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if (entry.artist_id < artist_id)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    *out_pos = low;
+    return DEN_INDEX_OK;
+}
+
+/* Upper bound of `artist_id` in the artist_albums run starting at `first`. */
+static int artist_albums_upper(const struct den_index *index,
+                               uint32_t artist_id, uint32_t first,
+                               uint32_t *out_pos)
+{
+    uint32_t low = first;
+    uint32_t high = index->header.album_count;
+
+    while (low < high) {
+        uint32_t mid = low + ((high - low) >> 1u);
+        struct den_index_artist_album entry;
+        int rc = read_artist_album_entry(index, mid, &entry);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if (entry.artist_id <= artist_id)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    *out_pos = low;
+    return DEN_INDEX_OK;
+}
+
+int den_index_artist_dir_read(const struct den_index *index,
+                              uint32_t artist_idx,
+                              struct den_index_artist_dir *out)
+{
+    uint8_t raw[DEN_INDEX_ARTIST_DIR_BYTES];
+    int rc;
+
+    if (index == NULL || out == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_index_has_dirs(index) == 0)
+        return DEN_INDEX_ERR_UNSUPPORTED;
+    if (artist_idx >= index->header.artist_count)
+        return DEN_INDEX_ERR_RANGE;
+    rc = den_index_fetch(
+        (struct den_index *)index,
+        index->header.artist_dir_offset +
+            (uint64_t)artist_idx * DEN_INDEX_ARTIST_DIR_BYTES,
+        raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    out->first = le32(raw);
+    out->tracks = le32(raw + 4);
+    out->artist_id = le32(raw + 8);
+    out->first_record = le32(raw + 12);
+    return DEN_INDEX_OK;
+}
+
+int den_index_album_dir_read(const struct den_index *index, uint32_t album_idx,
+                             struct den_index_album_dir *out)
+{
+    uint8_t raw[DEN_INDEX_ALBUM_DIR_BYTES];
+    int rc;
+
+    if (index == NULL || out == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_index_has_dirs(index) == 0)
+        return DEN_INDEX_ERR_UNSUPPORTED;
+    if (album_idx >= index->header.album_count)
+        return DEN_INDEX_ERR_RANGE;
+    rc = den_index_fetch(
+        (struct den_index *)index,
+        index->header.album_dir_offset +
+            (uint64_t)album_idx * DEN_INDEX_ALBUM_DIR_BYTES,
+        raw, sizeof(raw));
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    out->first = le32(raw);
+    out->tracks = le32(raw + 4);
+    out->album_id = le32(raw + 8);
+    out->artist_id = le32(raw + 12);
+    out->first_record = le32(raw + 16);
+    return DEN_INDEX_OK;
+}
+
+int den_index_artist_album_at(const struct den_index *index, uint32_t pos,
+                              struct den_index_artist_album *out)
+{
+    if (index == NULL || out == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_index_has_dirs(index) == 0)
+        return DEN_INDEX_ERR_UNSUPPORTED;
+    if (pos >= index->header.album_count)
+        return DEN_INDEX_ERR_RANGE;
+    return read_artist_album_entry(index, pos, out);
+}
+
+int den_index_artist_albums_find(const struct den_index *index,
+                                 uint32_t artist_id, uint32_t *out_first,
+                                 uint32_t *out_count)
+{
+    uint32_t first = 0;
+    uint32_t past = 0;
+    int rc;
+
+    if (index == NULL || out_first == NULL || out_count == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_index_has_dirs(index) == 0)
+        return DEN_INDEX_ERR_UNSUPPORTED;
+    rc = artist_albums_lower(index, artist_id, 0u, &first);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    rc = artist_albums_upper(index, artist_id, first, &past);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    *out_first = first;
+    *out_count = past - first;
+    if (past == first)
+        return DEN_INDEX_ERR_RANGE;
+    return DEN_INDEX_OK;
+}
+
+int den_index_hash_find(const struct den_index *index, uint64_t content_hash,
+                        uint32_t *out_record)
+{
+    uint32_t low = 0;
+    uint32_t high = index == NULL ? 0u : index->header.records;
+
+    if (index == NULL || out_record == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_index_has_dirs(index) == 0)
+        return DEN_INDEX_ERR_UNSUPPORTED;
+    while (low < high) {
+        uint32_t mid = low + ((high - low) >> 1u);
+        struct den_index_hash_entry entry;
+        int rc = read_hash_entry(index, mid, &entry);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if (entry.content_hash == content_hash) {
+            if (entry.record >= index->header.records)
+                return DEN_INDEX_ERR_HEADER;
+            *out_record = entry.record;
+            return DEN_INDEX_OK;
+        }
+        if (entry.content_hash < content_hash)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    return DEN_INDEX_ERR_RANGE;
+}
+
 const char *den_index_strerror(int error)
 {
     switch (error) {
@@ -508,6 +779,7 @@ const char *den_index_strerror(int error)
     case DEN_INDEX_ERR_BUFFER: return "buffer too small";
     case DEN_INDEX_ERR_NO_RECORD: return "no such record";
     case DEN_INDEX_ERR_NO_SEEK_TABLE: return "no seek table for this track";
+    case DEN_INDEX_ERR_UNSUPPORTED: return "index has no directory regions";
     default: return "unknown index error";
     }
 }

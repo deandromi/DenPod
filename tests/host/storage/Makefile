@@ -29,7 +29,8 @@ CC ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c99 $(DEN_WARN) -Wstrict-prototypes -fwrapv -fno-strict-aliasing
 CPPFLAGS += -I../../../shared/formats/hfsplus -I../../../shared/formats/index \
-            -I../../../shared/services/storage -I../../../shared/services/state
+            -I../../../shared/services/storage -I../../../shared/services/state \
+            -I../../../shared/core
 
 HFS = ../../../shared/formats/hfsplus
 INDEX = ../../../shared/formats/index

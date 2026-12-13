@@ -178,6 +178,16 @@ static void fake_command(struct den_fake_ata *fake, uint8_t command)
         fake->remaining = 0u;
         ++fake->flushes;
     }
+    if (command == 0xe0u) {
+        fake->phase = 0u;
+        fake->remaining = 0u;
+        ++fake->standbys;
+    }
+    if (command == 0xe6u) {
+        fake->phase = 0u;
+        fake->remaining = 0u;
+        ++fake->sleeps;
+    }
 }
 
 static uint8_t fake_in8(void *context, enum den_ata_reg reg)

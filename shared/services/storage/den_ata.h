@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "den_block.h"
+#include "den_err.h"
 
 /* The width is stated because this crosses an interface (§13.7). */
 typedef uint8_t den_ata_status;
@@ -64,7 +65,18 @@ struct den_ata {
     den_ata_clock clock;
     void *clock_context;
     uint32_t limit_ms;
+    /* Power state (§9.7's drive budget), appended so existing positional
+     * initialisers keep their meaning. `sleeping` is set when a STANDBY
+     * IMMEDIATE or SLEEP command completes through den_ata_poll, and is
+     * cleared when the next read, write or flush is issued: the wake is
+     * transparent to the caller. The counts are completed transitions. */
+    uint8_t sleeping;
+    uint32_t standby_count;
+    uint32_t sleep_count;
+    uint64_t power_since_us;
 };
+
+typedef struct den_ata den_ata;
 
 /* What IDENTIFY DEVICE told us. Strings are trimmed and NUL-terminated. */
 struct den_ata_ident {
@@ -94,6 +106,7 @@ struct den_ata_request {
     uint32_t start_ms;
     uint8_t phase;
     uint8_t write; /* 1 for a write; poll moves the bytes the other way */
+    uint8_t power; /* non-data power command: 0 none, 1 standby, 2 sleep */
 };
 
 /*
@@ -148,6 +161,32 @@ den_ata_status den_ata_begin_write(struct den_ata_request *request,
 den_ata_status den_ata_begin_flush(struct den_ata_request *request,
                                    const struct den_ata *ata,
                                    const struct den_ata_ident *ident);
+
+/*
+ * Non-data power commands, driven through den_ata_poll like FLUSH: begin
+ * issues STANDBY IMMEDIATE (0xE0) or SLEEP (0xE6) once the drive is ready,
+ * poll waits for BSY clear with RDY set, and completion sets ata->sleeping
+ * and increments the matching counter. The next read, write or flush clears
+ * `sleeping` when its command is issued.
+ */
+den_ata_status den_ata_begin_standby_request(struct den_ata_request *request,
+                                             const struct den_ata *ata,
+                                             const struct den_ata_ident *ident);
+den_ata_status den_ata_begin_sleep_request(struct den_ata_request *request,
+                                           const struct den_ata *ata,
+                                           const struct den_ata_ident *ident);
+
+/*
+ * The same power transitions as one bounded call, for a caller that has no
+ * request of its own to poll: the command is issued and then polled to
+ * completion under ata->limit_ms (§10.9), exactly as den_ata_read drives a
+ * read. `now_us` is recorded in ata->power_since_us; the deadline itself is
+ * taken from ata->clock, the only clock this module trusts. Returns DEN_OK
+ * when the drive has entered the state, DEN_ERR_TIMEOUT when the limit
+ * expires first, and DEN_ERR_ARGUMENT for an unusable ata.
+ */
+den_err den_ata_begin_standby(struct den_ata *ata, uint64_t now_us);
+den_err den_ata_begin_sleep(struct den_ata *ata, uint64_t now_us);
 
 /*
  * Move the request forward and return. DEN_ATA_BUSY means "still working, come

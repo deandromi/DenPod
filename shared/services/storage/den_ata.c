@@ -26,6 +26,8 @@
 #define DEN_ATA_COMMAND_WRITE_LBA48 0x34u
 #define DEN_ATA_COMMAND_FLUSH 0xe7u
 #define DEN_ATA_COMMAND_FLUSH_LBA48 0xeau
+#define DEN_ATA_COMMAND_STANDBY 0xE0u
+#define DEN_ATA_COMMAND_SLEEP 0xE6u
 #define DEN_ATA_DEVICE_LBA 0x40u
 
 #define DEN_ATA_IDENTIFY_BYTES 512u
@@ -37,6 +39,10 @@
 #define DEN_ATA_PHASE_FINISH 3u
 #define DEN_ATA_PHASE_DONE 4u
 #define DEN_ATA_PHASE_FLUSH 5u
+#define DEN_ATA_PHASE_POWER 6u
+#define DEN_ATA_POWER_NONE 0u
+#define DEN_ATA_POWER_STANDBY 1u
+#define DEN_ATA_POWER_SLEEP 2u
 #define DEN_ATA_SECTOR_BYTES 512u
 
 /* The 28-bit ceiling, where the old command cannot reach (§9.8). */
@@ -55,6 +61,18 @@ static den_ata_status den_ata_ready(const struct den_ata *ata)
         ata->clock == NULL || ata->limit_ms == 0u)
         return DEN_ATA_PARAM;
     return DEN_ATA_OK;
+}
+
+/*
+ * The power state lives on the caller's struct, which the const-qualified
+ * poll and begin signatures borrow. Issuing a data command is the wake, so
+ * clearing `sleeping` here is what makes it transparent.
+ */
+static void den_ata_clear_sleeping(const struct den_ata *ata)
+{
+    struct den_ata *mutable_ata = (struct den_ata *)ata;
+
+    mutable_ata->sleeping = 0u;
 }
 
 static uint8_t den_ata_in(const struct den_ata *ata, enum den_ata_reg reg)
@@ -407,6 +425,7 @@ den_ata_status den_ata_identify(const struct den_ata *ata,
         return result;
 
     den_ata_parse_identify(data, out);
+    den_ata_clear_sleeping(ata);
     return DEN_ATA_OK;
 }
 
@@ -503,6 +522,7 @@ static den_ata_status den_ata_begin_transfer(
     request->count = count;
     request->done = 0u;
     request->write = write;
+    request->power = DEN_ATA_POWER_NONE;
     request->phase = DEN_ATA_PHASE_READY;
     request->start_ms = ata->clock(ata->clock_context);
 
@@ -546,6 +566,7 @@ static den_ata_status den_ata_begin_transfer(
     else
         den_ata_write_lba28(ata, sector, count, command);
     den_ata_settle(ata);
+    den_ata_clear_sleeping(ata);
     return DEN_ATA_OK;
 }
 
@@ -585,6 +606,7 @@ den_ata_status den_ata_begin_flush(struct den_ata_request *request,
     request->count = 0u;
     request->done = 0u;
     request->write = 0u;
+    request->power = DEN_ATA_POWER_NONE;
     request->phase = DEN_ATA_PHASE_FLUSH;
     request->start_ms = ata->clock(ata->clock_context);
 
@@ -616,7 +638,116 @@ den_ata_status den_ata_begin_flush(struct den_ata_request *request,
                     ? DEN_ATA_COMMAND_FLUSH_LBA48
                     : DEN_ATA_COMMAND_FLUSH);
     den_ata_settle(ata);
+    den_ata_clear_sleeping(ata);
     return DEN_ATA_OK;
+}
+
+/*
+ * A non-data power command (STANDBY IMMEDIATE, SLEEP): the same readiness
+ * gate and the same completion shape as FLUSH, with no sector and no buffer.
+ * `ident` may be NULL for the one-shot calls below, which have no ident to
+ * check; when it is present the sector size is refused as everywhere else.
+ */
+static den_ata_status den_ata_begin_power(
+    struct den_ata_request *request, const struct den_ata *ata,
+    const struct den_ata_ident *ident, uint8_t command, uint8_t power)
+{
+    den_ata_status status;
+
+    if (request == NULL)
+        return DEN_ATA_PARAM;
+    if (den_ata_ready(ata) != DEN_ATA_OK)
+        return DEN_ATA_PARAM;
+    if (ident != NULL && ident->sector_bytes != 512u)
+        return DEN_ATA_UNSUPPORTED;
+
+    request->buffer = NULL;
+    request->count = 0u;
+    request->done = 0u;
+    request->write = 0u;
+    request->power = power;
+    request->phase = DEN_ATA_PHASE_POWER;
+    request->start_ms = ata->clock(ata->clock_context);
+
+    status = den_ata_wait_ready(ata, request->start_ms, NULL);
+    if (status != DEN_ATA_OK) {
+        request->phase = DEN_ATA_PHASE_IDLE;
+        request->power = DEN_ATA_POWER_NONE;
+        return status;
+    }
+
+    /* Like FLUSH, a power command names no sector: DVR=0 first. */
+    den_ata_out(ata, DEN_ATA_REG_LBA3, 0u);
+    den_ata_settle(ata);
+    den_ata_out(ata, DEN_ATA_REG_STATUS, command);
+    den_ata_settle(ata);
+    return DEN_ATA_OK;
+}
+
+den_ata_status den_ata_begin_standby_request(struct den_ata_request *request,
+                                             const struct den_ata *ata,
+                                             const struct den_ata_ident *ident)
+{
+    return den_ata_begin_power(request, ata, ident, DEN_ATA_COMMAND_STANDBY,
+                               DEN_ATA_POWER_STANDBY);
+}
+
+den_ata_status den_ata_begin_sleep_request(struct den_ata_request *request,
+                                           const struct den_ata *ata,
+                                           const struct den_ata_ident *ident)
+{
+    return den_ata_begin_power(request, ata, ident, DEN_ATA_COMMAND_SLEEP,
+                               DEN_ATA_POWER_SLEEP);
+}
+
+static den_err den_ata_power_err(den_ata_status status)
+{
+    switch (status) {
+    case DEN_ATA_OK:
+        return DEN_OK;
+    case DEN_ATA_TIMEOUT:
+        return DEN_ERR_TIMEOUT;
+    case DEN_ATA_PARAM:
+        return DEN_ERR_ARGUMENT;
+    case DEN_ATA_UNSUPPORTED:
+        return DEN_ERR_UNSUPPORTED;
+    case DEN_ATA_BUSY:
+        return DEN_ERR_BUSY;
+    case DEN_ATA_IO:
+    case DEN_ATA_NO_DRIVE:
+        return DEN_ERR_STATE;
+    }
+    return DEN_ERR_STATE;
+}
+
+static den_err den_ata_power_now(struct den_ata *ata, uint64_t now_us,
+                                 uint8_t command, uint8_t power)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+
+    if (ata == NULL)
+        return DEN_ERR_ARGUMENT;
+    ata->power_since_us = now_us;
+    status = den_ata_begin_power(&request, ata, NULL, command, power);
+    if (status != DEN_ATA_OK)
+        return den_ata_power_err(status);
+    do {
+        status = den_ata_poll(&request, ata);
+    } while (status == DEN_ATA_BUSY);
+    return den_ata_power_err(status);
+}
+
+den_err den_ata_begin_standby(struct den_ata *ata, uint64_t now_us)
+{
+    return den_ata_power_now(ata, now_us, DEN_ATA_COMMAND_STANDBY,
+                             DEN_ATA_POWER_STANDBY);
+}
+
+den_err den_ata_begin_sleep(struct den_ata *ata, uint64_t now_us)
+{
+    return den_ata_power_now(ata, now_us, DEN_ATA_COMMAND_SLEEP,
+                             DEN_ATA_POWER_SLEEP);
 }
 
 /*
@@ -640,7 +771,8 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
     if (request->phase != DEN_ATA_PHASE_READY &&
         request->phase != DEN_ATA_PHASE_SECTOR &&
         request->phase != DEN_ATA_PHASE_FINISH &&
-        request->phase != DEN_ATA_PHASE_FLUSH)
+        request->phase != DEN_ATA_PHASE_FLUSH &&
+        request->phase != DEN_ATA_PHASE_POWER)
         return DEN_ATA_PARAM;
 
     status = den_ata_status_now(ata);
@@ -652,6 +784,24 @@ den_ata_status den_ata_poll(struct den_ata_request *request,
         if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
             return DEN_ATA_IO;
         if ((status & DEN_ATA_STATUS_DRDY) != 0) {
+            request->phase = DEN_ATA_PHASE_DONE;
+            return DEN_ATA_OK;
+        }
+        return den_ata_expired(ata, request->start_ms) != 0u ? DEN_ATA_TIMEOUT
+                                                             : DEN_ATA_BUSY;
+    }
+
+    if (request->phase == DEN_ATA_PHASE_POWER) {
+        struct den_ata *mutable_ata = (struct den_ata *)ata;
+
+        if ((status & (DEN_ATA_STATUS_ERR | DEN_ATA_STATUS_DF)) != 0)
+            return DEN_ATA_IO;
+        if ((status & DEN_ATA_STATUS_DRDY) != 0) {
+            if (request->power == DEN_ATA_POWER_STANDBY)
+                ++mutable_ata->standby_count;
+            else if (request->power == DEN_ATA_POWER_SLEEP)
+                ++mutable_ata->sleep_count;
+            mutable_ata->sleeping = 1u;
             request->phase = DEN_ATA_PHASE_DONE;
             return DEN_ATA_OK;
         }
@@ -736,6 +886,7 @@ den_ata_status den_ata_read(const struct den_ata *ata,
     request.start_ms = 0u;
     request.phase = DEN_ATA_PHASE_IDLE;
     request.write = 0u;
+    request.power = DEN_ATA_POWER_NONE;
 
     status = den_ata_begin(&request, ata, ident, sector, count, buffer);
     if (status != DEN_ATA_OK)

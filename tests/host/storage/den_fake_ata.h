@@ -43,6 +43,8 @@ struct den_fake_ata {
     uint32_t accesses;      /* how many register accesses were made */
     uint32_t writes;        /* bytes the host has written to DATA */
     uint32_t flushes;       /* FLUSH CACHE commands the drive received */
+    uint32_t standbys;      /* STANDBY IMMEDIATE commands received */
+    uint32_t sleeps;        /* SLEEP commands received */
 
     /*
      * Which status register the host read. Both answer the same bits, as they
