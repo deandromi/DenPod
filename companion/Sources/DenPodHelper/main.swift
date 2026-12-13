@@ -46,8 +46,8 @@ struct HelperResponse: Codable {
 let usage = """
 usage: DenPodHelper <command> [arguments]
   unmount   <disk>                     diskutil unmountDisk /dev/<disk>
-  verify    <slice>                    diskutil verifyVolume /dev/<slice>
-  repair    <slice>                    diskutil repairVolume /dev/<slice>
+  verify    <slice|disk>               diskutil verifyVolume /dev/<slice|disk>
+  repair    <slice|disk>               diskutil repairVolume /dev/<slice|disk>
   raw-image <disk> <destination.img>   dd if=/dev/r<disk> of=<destination.img>
   dfu-flash <image>                    dfu-util -a 0 -D <image>
   install-firmware <disk> <part.img|part.part> <seekSectors>
@@ -220,6 +220,18 @@ guard FileManager.default.isExecutableFile(atPath: executable) else {
          subcommand: subcommand, code: 69)
 }
 
+// A shrouded sync-mode LUN must never receive a partition table or raw
+// sectors at physical offsets (§9.2): refuse by name before anything runs.
+switch command {
+case .prepareNewDevice(let disk, _, _, _),
+     .installFirmwarePartition(let disk, _, _):
+    if let refusal = ShroudedLUNGuard.refusal(forBSDDisk: disk) {
+        fail(refusal, subcommand: subcommand, code: 64)
+    }
+default:
+    break
+}
+
 // MARK: - run
 
 let process = Process()
@@ -255,16 +267,86 @@ pipeGroup.wait()
 
 process.waitUntilExit()
 let status = process.terminationStatus
-let stdoutText = String(decoding: outBox.data, as: UTF8.self)
+var stdoutText = String(decoding: outBox.data, as: UTF8.self)
 let stderrText = String(decoding: errBox.data, as: UTF8.self)
 
-emit(HelperResponse(ok: status == 0,
+// `partitionDisk` leaves DENSTATE as untyped free space. The DenPod finds
+// its state log by the 0xDF entry type and the DNB1 bank headers (§9.5),
+// so a successful prepare finishes the layout before it reports success.
+var stateInitError: String?
+if status == 0, case .prepareNewDevice(let disk, _, _, _) = command {
+    stateInitError = initializeStatePartition(bsdDisk: disk)
+    if stateInitError == nil {
+        stdoutText += "DENSTATE entry typed 0xDF; empty DNB1 bank headers written.\n"
+    }
+}
+
+emit(HelperResponse(ok: status == 0 && stateInitError == nil,
                     subcommand: subcommand,
                     executable: executable,
                     arguments: arguments,
                     exitCode: status,
                     stdout: stdoutText,
                     stderr: stderrText,
-                    error: status == 0 ? nil : "command exited with status \(status)"))
+                    error: stateInitError
+                        ?? (status == 0 ? nil : "command exited with status \(status)")))
 
-exit(status)
+exit(stateInitError != nil ? 1 : status)
+
+// MARK: - DENSTATE initialisation
+
+/// Patch the MBR's DENSTATE entry to type `0xDF` and write both empty
+/// `DNB1` bank headers, through the raw device. The disk is unmounted
+/// first — the MBR is not a mounted volume's to cache — and remounted
+/// after, best effort. Returns an error sentence, or nil on success.
+func initializeStatePartition(bsdDisk: String) -> String? {
+    runDiskutil(["unmountDisk", "/dev/\(bsdDisk)"])
+
+    let rawPath = "/dev/r\(bsdDisk)"
+    guard let handle = try? FileHandle(forUpdating: URL(fileURLWithPath: rawPath)) else {
+        return "partitioned, but the DENSTATE entry could not be typed 0xDF: "
+            + "the raw device \(rawPath) could not be opened for writing"
+    }
+    defer { try? handle.close() }
+
+    do {
+        try handle.seek(toOffset: 0)
+        guard let mbr = try handle.read(upToCount: 512),
+              let patched = StatePartitionPatch.patchedMBR(mbr),
+              let startSector = StatePartitionPatch.stateStartSector(in: patched),
+              startSector > 0 else {
+            return "partitioned, but the DENSTATE entry could not be typed 0xDF: "
+                + "sector 0 is not an MBR with a DENSTATE entry"
+        }
+        let stateOffset = UInt64(startSector) * 512
+        let bank0 = StatePartitionPatch.bankHeaderSector(sequence: 1)
+        let bank1 = StatePartitionPatch.bankHeaderSector(sequence: 0)
+
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: patched)
+        try handle.seek(toOffset: stateOffset)
+        try handle.write(contentsOf: bank0)
+        try handle.seek(toOffset: stateOffset + 32 * 1024 * 1024)
+        try handle.write(contentsOf: bank1)
+    } catch {
+        return "partitioned, but the DENSTATE entry could not be typed 0xDF: "
+            + error.localizedDescription
+    }
+
+    runDiskutil(["mountDisk", "/dev/\(bsdDisk)"])
+    return nil
+}
+
+func runDiskutil(_ diskutilArguments: [String]) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: PrivilegedCommand.diskutilPath)
+    process.arguments = diskutilArguments
+    process.standardOutput = Pipe()
+    process.standardError = Pipe()
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        // Best effort: the caller's own verdict already stands.
+    }
+}

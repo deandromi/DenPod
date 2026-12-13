@@ -51,6 +51,19 @@ struct InstallWizardView: View {
     @State private var healthOutput: String?
 
     @State private var dfuConfirmed = false
+    @State private var bootloaderImage: URL?
+    @State private var skipBootloaderFlash = false
+    @State private var dfuFlashResultText: String?
+
+    /// The DFU/Recovery device on the USB bus right now, if any. A device
+    /// in DFU mounts no volume, so this — not `connectedDevice` — is the
+    /// evidence the DFU step can honestly act on.
+    private var attachedDFUDevice: AttachedDevice? {
+        guard let attached = store.monitor.attachedDevice, attached.isDFU else {
+            return nil
+        }
+        return attached
+    }
 
     @State private var firmwareImage: URL?
     @State private var firmwarePackage: FirmwarePackage?
@@ -227,6 +240,9 @@ struct InstallWizardView: View {
                 infoLine("Library items reported", "\(detectedEntryCount)")
             } else if let attached = store.monitor.attachedDevice {
                 infoLine("Device", attached.name)
+                if attached.isDFU {
+                    infoLine("Mode", "DFU/Recovery — no volume mounts in DFU, by design")
+                }
                 infoLine("Volume", attached.isMounted ? "Mounted" : "Not mounted — connect the device so its volume mounts")
             } else {
                 Text("No device connected. Connect a DenPod with a cable.")
@@ -256,7 +272,10 @@ struct InstallWizardView: View {
         }
 
         detectedDevice = device
-        detectedSlice = mountedSlice(for: device.mountURL)
+        // A superfloppy volume mounts as the whole disk itself (`disk7`,
+        // no slice); the journal check names the whole disk then, which
+        // the helper accepts. The BSD disk is the fallback either way.
+        detectedSlice = mountedSlice(for: device.mountURL) ?? device.bsdDisk
         detectedEntryCount = store.deviceSnapshot.entries.count
         if let refusal = model.recordDetection(
             deviceName: device.name,
@@ -336,15 +355,22 @@ struct InstallWizardView: View {
             .joined(separator: "\n")
         healthOutput = combined.isEmpty ? outcome.displayText : combined
 
-        if outcome.ok {
+        // Only a volume failure is the dirty-journal stop. A helper refusal
+        // — a malformed identifier, a missing executable, a cancelled
+        // authorisation — is reported as itself and the step can be retried;
+        // it must not trap the wizard as "dirty journal forever".
+        switch InstallWizardModel.classifyHealthCheck(
+            ok: outcome.ok, exitCode: outcome.exitCode, output: outcome.displayText) {
+        case .verified:
             if let refusal = model.recordHealthVerified(detail: outcome.displayText) {
                 errorText = refusal.message
             }
-        } else {
-            // A failed verifyVolume is treated as the dirty/invalid-journal
-            // stop: the model's blocked state, with repair guidance, and no
-            // write of any kind from here.
+        case .dirtyJournal:
             _ = model.recordDirtyJournal(detail: outcome.displayText)
+        case .helperError(let detail):
+            errorText = "The journal check could not run (\(detail)). "
+                + "This is a helper problem, not a dirty journal — check the "
+                + "helper installation and run the check again."
         }
     }
 
@@ -362,7 +388,14 @@ struct InstallWizardView: View {
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                PrepareNewDeviceSheet(device: device) { _ in
+                PrepareNewDeviceSheet(
+                    device: device,
+                    manifestBoardID: store.activeManifest?.boardID,
+                    manifestVersion: store.activeManifest?.firmware.version.numberText,
+                    manifestBootloader: store.activeManifest?.bootloader.version.numberText,
+                    attachedUSBProductName: attachedDevice(forDisk: device.bsdDisk, in: store.monitor.attachedDevice)?.name,
+                    attachedUSBVendorID: attachedDevice(forDisk: device.bsdDisk, in: store.monitor.attachedDevice)?.vendorID,
+                    attachedUSBProductID: attachedDevice(forDisk: device.bsdDisk, in: store.monitor.attachedDevice)?.productID) { _ in
                     // The sheet's Format button enables only on claimed &&
                     // verifiedRawImage && understandsLoss && typedNameMatches,
                     // and its runFormat re-guards the same gates; a format that
@@ -395,10 +428,28 @@ struct InstallWizardView: View {
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
 
-            Text("The device must be in DFU for the flash that follows. Follow these steps in order.")
+            Text("To flash a bootloader the device must be in DFU — and DFU and a mounted music volume are mutually exclusive states of the same device. This step says which one it can actually see:")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.ink)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let dfu = attachedDFUDevice {
+                infoLine("USB device", "\(dfu.name) · Apple 0x05AC:0x\(String(format: "%04X", dfu.productID))")
+                Text("A DFU/Recovery device is detected on the USB bus. No volume is mounted in DFU; that is expected, not a missing device.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if store.monitor.connectedDevice != nil {
+                Text("A mounted music volume is present, so the device is not in DFU right now. Put it into DFU (screen stays dark) for a bootloader flash, or skip the flash below if the bootloader is already installed — the firmware step then runs against the mounted disk.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("No DFU device is detected on the USB bus yet.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(UpdatesAndRepairView.dfuSteps.enumerated()), id: \.offset) { index, step in
@@ -415,6 +466,67 @@ struct InstallWizardView: View {
                 }
             }
 
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button(bootloaderImage == nil
+                       ? "Choose Bootloader Image…"
+                       : "Choose Another Image…") {
+                    chooseBootloaderImage()
+                }
+                .disabled(isWorking)
+
+                if let bootloaderImage {
+                    Text(bootloaderImage.lastPathComponent)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button("Flash Bootloader via DFU") {
+                    Task { await flashBootloaderViaDFU() }
+                }
+                .disabled(attachedDFUDevice == nil || bootloaderImage == nil || isWorking)
+
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if attachedDFUDevice == nil {
+                Text("The DFU flash runs only against a device the USB bus reports in DFU/Recovery. A mounted volume is never claimed to be in DFU.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let dfuFlashResultText {
+                Text(dfuFlashResultText)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Toggle("Bootloader already installed — skip the DFU flash (firmware only). No DFU flash is performed; the device stays in its normal mounted state for the firmware step.",
+                   isOn: $skipBootloaderFlash)
+                .toggleStyle(.checkbox)
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .onChange(of: skipBootloaderFlash) { _, skipped in
+                    if skipped {
+                        dfuConfirmed = true
+                        _ = model.recordDFUConfirmed(true)
+                    } else if dfuFlashResultText == nil {
+                        // Withdrawing the skip withdraws its confirmation;
+                        // a completed DFU flash stands on its own result.
+                        dfuConfirmed = false
+                        _ = model.recordDFUConfirmed(false)
+                    }
+                }
+
             Toggle("The device is in DFU mode (its screen stays dark) and the cable is connected. Keep it connected until the flash finishes — do not unplug.",
                    isOn: $dfuConfirmed)
                 .toggleStyle(.checkbox)
@@ -424,6 +536,45 @@ struct InstallWizardView: View {
                 .onChange(of: dfuConfirmed) { _, confirmed in
                     _ = model.recordDFUConfirmed(confirmed)
                 }
+        }
+    }
+
+    private func chooseBootloaderImage() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the bootloader image"
+        panel.prompt = "Choose"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = ["dfu", "bin", "img"].compactMap {
+            UTType(filenameExtension: $0)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        bootloaderImage = url
+        dfuFlashResultText = nil
+    }
+
+    private func flashBootloaderViaDFU() async {
+        guard let dfu = attachedDFUDevice else {
+            dfuFlashResultText = "No DFU/Recovery device is detected on the USB bus, so no bootloader flash was attempted."
+            return
+        }
+        guard let image = bootloaderImage else {
+            dfuFlashResultText = "Choose the bootloader image before flashing."
+            return
+        }
+
+        isWorking = true
+        errorText = nil
+        defer { isWorking = false }
+
+        let outcome = await DenPodHelperRunner.run(["dfu-flash", image.path])
+        if outcome.ok {
+            dfuFlashResultText = "Bootloader flashed to \(dfu.name) (Apple 0x05AC:0x\(String(format: "%04X", dfu.productID))) from \(image.lastPathComponent). The device is no longer in DFU for the firmware step that follows."
+            dfuConfirmed = true
+            _ = model.recordDFUConfirmed(true)
+        } else {
+            dfuFlashResultText = outcome.displayText
         }
     }
 
@@ -572,6 +723,17 @@ struct InstallWizardView: View {
             return
         }
 
+        // A sync-mode LUN behind this identifier is not the physical disk:
+        // raw sectors at physical offsets would corrupt the volume. The
+        // helper refuses again as the backstop.
+        let facts = rawDiskFacts(forDisk: disk,
+                                 attached: store.monitor.attachedDevice,
+                                 wholeDiskLayoutKnown: true)
+        if RawDiskSafety.assess(facts) == .shroudedSyncLUN {
+            errorText = RawDiskSafety.shroudedLUNRefusalMessage
+            return
+        }
+
         isWorking = true
         errorText = nil
         defer { isWorking = false }
@@ -594,6 +756,10 @@ struct InstallWizardView: View {
             errorText = "The firmware was not written to /dev/\(disk): \(outcome.displayText)"
             return
         }
+
+        // The disk is unmounted by the write; refresh device.json if the
+        // volume has already remounted (the next sync writes it anyway).
+        store.writeDeviceJSONToConnectedDevice()
 
         if let refusal = model.recordFlashCompleted() {
             errorText = refusal.message
@@ -626,7 +792,7 @@ struct InstallWizardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("Re-checks the part that was written — board, slot, length and payload SHA-256 against the active release manifest when one is present (`verifyFirmwarePart`, the same check that gated the flash) — and records that verification. It does not read sectors back from the device; no such read-back exists in the Updates flow either.")
+            Text("Re-hashes the packed part that was written and compares it with the SHA-256 recorded at verification and — when a release manifest is active — with the manifest (board, slot, length and payload SHA-256 via `verifyFirmwarePart`, the same check that gated the flash), then records that verification. It does not read sectors back from the device; no such read-back exists in the Updates flow either, and this step does not claim one.")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -656,6 +822,17 @@ struct InstallWizardView: View {
         isWorking = true
         errorText = nil
         defer { isWorking = false }
+
+        // The bytes being confirmed are the bytes that were flashed: the
+        // packed part is re-hashed and held to the digest recorded when it
+        // was verified, so a swapped or truncated temporary cannot pass.
+        if let package = firmwarePackage, let recorded = model.firmwareImageSHA256 {
+            let actual = try? ContentHash.of(fileAt: package.url)
+            guard actual?.hex == recorded.lowercased() else {
+                errorText = "The packed part no longer hashes to the SHA-256 recorded at verification (\(recorded)), so the verification cannot be recorded."
+                return
+            }
+        }
 
         if let manifest = store.activeManifest {
             guard let package = firmwarePackage else {
@@ -728,9 +905,29 @@ struct InstallWizardView: View {
         errorText = nil
         defer { isWorking = false }
 
+        // Before the device leaves, make sure a remounted volume carries
+        // its empty index and real device.json — the files the next boot
+        // reads first. Best effort here: the next sync writes both anyway,
+        // and a failure is appended to the eject result, not hidden.
+        var bootstrapNote = ""
+        if let device = store.monitor.connectedDevice {
+            do {
+                try store.writeDeviceBootstrapFiles(
+                    at: device.mountURL,
+                    deviceName: device.name,
+                    version: store.activeManifest?.firmware.version.numberText,
+                    bootloader: store.activeManifest?.bootloader.version.numberText,
+                    boardID: store.activeManifest?.boardID ?? device.boardID)
+            } catch {
+                bootstrapNote = " Its bootstrap files could not be written: "
+                    + error.localizedDescription
+            }
+        }
+
         let outcome = await DenPodHelperRunner.run(["unmount", disk])
         guard outcome.ok else {
             errorText = "The disk /dev/\(disk) could not be ejected: \(outcome.displayText)"
+                + bootstrapNote
             return
         }
 
@@ -739,6 +936,7 @@ struct InstallWizardView: View {
             return
         }
         ejectResultText = "Ejected /dev/\(disk). It is now safe to disconnect the cable."
+            + bootstrapNote
     }
 
     // MARK: - done

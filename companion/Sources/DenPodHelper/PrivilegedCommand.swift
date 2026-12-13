@@ -124,13 +124,39 @@ public enum PrivilegedCommand: Equatable, Sendable {
     /// `/bin/dd` — §8.7 step 2's whole-disk raw read.
     public static let ddPath = "/bin/dd"
 
-    /// The bootloader flasher, at Homebrew's Apple-silicon prefix.
-    ///
-    /// A fixed absolute path rather than a `PATH` lookup: §7.9's helper must not
-    /// let the environment choose which program runs as root. If the tool is not
-    /// installed at this path, the helper reports that it is missing; it does not
-    /// go looking for another one.
-    public static let dfuUtilPath = "/opt/homebrew/bin/dfu-util"
+    /// The bootloader flasher's accepted homes, in one order: Homebrew on
+    /// Apple silicon, Homebrew on Intel, then whatever `PATH` names.
+    /// `resolveDFUUtilPath()` is the one place the choice is made, so the
+    /// argument vector and the missing-tool message agree.
+    public static let dfuUtilCandidatePaths = [
+        "/opt/homebrew/bin/dfu-util",
+        "/usr/local/bin/dfu-util",
+    ]
+
+    /// The first candidate `dfu-util` that exists and is executable, else
+    /// the first `dfu-util` on `PATH`, else the Apple-silicon Homebrew path
+    /// (named in the helper's not-installed refusal).
+    public static func resolveDFUUtilPath(
+        fileManager: FileManager = .default,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        for candidate in dfuUtilCandidatePaths
+        where fileManager.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        if let path = environment["PATH"] {
+            for directory in path.split(separator: ":", omittingEmptySubsequences: true) {
+                let candidate = "\(directory)/dfu-util"
+                if fileManager.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        return dfuUtilCandidatePaths[0]
+    }
+
+    /// Backwards-compatible spelling: the resolved flasher path.
+    public static var dfuUtilPath: String { resolveDFUUtilPath() }
 
     /// §8.7 step 1: claim the disk by unmounting the whole device, not one slice.
     case unmountDisk(bsdDisk: String)
@@ -215,6 +241,38 @@ public enum PrivilegedCommand: Equatable, Sendable {
         return value.allSatisfy { $0 >= "0" && $0 <= "9" }
     }
 
+    /// A volume `verifyVolume`/`repairVolume` may name: a slice
+    /// (`disk7s2`) or a whole non-system disk (`disk7`). A superfloppy
+    /// volume — JHFS+ written straight to the whole disk, no partition
+    /// table — mounts as `/dev/disk7` itself, and `diskutil verifyVolume
+    /// /dev/disk7` is the correct command for it; refusing the whole-disk
+    /// spelling left such a volume unverifiable, and the wizard read the
+    /// resulting refusal as a dirty journal forever. `disk0` stays refused
+    /// by name in both spellings.
+    public static func validateBSDVolume(_ value: String) -> Bool {
+        if validateBSDSlice(value) {
+            // A slice of the startup disk is the startup disk for repair
+            // purposes; only verify spelled it permissively before, and
+            // neither verb may be pointed at `disk0`'s slices here.
+            guard let separator = value.range(of: "s", options: .backwards) else {
+                return false
+            }
+            return !isSystemDisk(String(value[..<separator.lowerBound]))
+        }
+        if validateBSDDisk(value) { return !isSystemDisk(value) }
+        return false
+    }
+
+    /// The refusal for a `verifyVolume`/`repairVolume` target that
+    /// `validateBSDVolume` rejected: the system disk by name, anything else
+    /// as a malformed slice identifier.
+    private static func volumeRefusal(for value: String) -> PrivilegedCommandError {
+        if validateBSDDisk(value), isSystemDisk(value) {
+            return .refusedSystemDisk(value)
+        }
+        return .invalidBSDSlice(value)
+    }
+
     /// `disk0` in every spelling whose number is zero: `disk0`, `disk00`, and
     /// so on. The startup disk is the one whole disk §7.9's helper must never
     /// write, and it must not be reachable by a second spelling either.
@@ -247,10 +305,16 @@ public enum PrivilegedCommand: Equatable, Sendable {
     ///
     /// This is HFS+'s own limit (31 characters) plus the characters that stop
     /// being a name and start being something else: `/` and `:` are path syntax,
-    /// `..` is a climb, and quotes, `\`, `$`, `` ` ``, `;`, `|`, `&`, `<` and `>`
+    /// `..` is a climb, and `"`, `\`, `$`, `` ` ``, `;`, `|`, `&`, `<` and `>`
     /// are all syntax to a shell or to `diskutil` a reader might later copy the
     /// invocation into. Only printable ASCII survives, so a newline or a
     /// lookalike character cannot hide inside a name.
+    ///
+    /// An apostrophe is allowed: it is a name (`DEANDRO'S IPOD`), not syntax,
+    /// because `diskutil` is executed with this name as one `argv` element —
+    /// no shell ever sees it. Mirrors `VolumeNameValidator` in
+    /// `DenPodCompanion`, which the app uses to pre-validate in the prepare UI;
+    /// this copy is the check that cannot be bypassed.
     public static func validateVolumeName(_ value: String) -> Bool {
         guard !value.isEmpty, value.count <= 31 else { return false }
         guard value.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
@@ -258,7 +322,7 @@ public enum PrivilegedCommand: Equatable, Sendable {
         }
         guard value.first != " ", value.last != " " else { return false }
         guard !value.contains("..") else { return false }
-        let refused: Set<Character> = ["/", ":", "\"", "'", "\\", "$", "`", ";", "|", "&", "<", ">"]
+        let refused: Set<Character> = ["/", ":", "\"", "\\", "$", "`", ";", "|", "&", "<", ">"]
         return !value.contains(where: { refused.contains($0) })
     }
 
@@ -337,14 +401,14 @@ public enum PrivilegedCommand: Equatable, Sendable {
             return [Self.diskutilPath, "unmountDisk", "/dev/\(bsdDisk)"]
 
         case .verifyVolume(let bsdSlice):
-            guard Self.validateBSDSlice(bsdSlice) else {
-                throw PrivilegedCommandError.invalidBSDSlice(bsdSlice)
+            guard Self.validateBSDVolume(bsdSlice) else {
+                throw Self.volumeRefusal(for: bsdSlice)
             }
             return [Self.diskutilPath, "verifyVolume", "/dev/\(bsdSlice)"]
 
         case .repairVolume(let bsdSlice):
-            guard Self.validateBSDSlice(bsdSlice) else {
-                throw PrivilegedCommandError.invalidBSDSlice(bsdSlice)
+            guard Self.validateBSDVolume(bsdSlice) else {
+                throw Self.volumeRefusal(for: bsdSlice)
             }
             return [Self.diskutilPath, "repairVolume", "/dev/\(bsdSlice)"]
 
@@ -472,4 +536,85 @@ public enum SCSIServiceAction: String, Equatable, Sendable {
     case status
     case unlock
     case relock
+}
+
+/// The 0xDF/DNB1 bytes `prepare-new-device` leaves in the DENSTATE gap
+/// (§9.2, §9.5): entry 1's MBR type patched to `0xDF` and one empty `DNB1`
+/// bank header per 32 MiB bank. The canonical, tested layout is
+/// `StatePartitionLayout` in `DenPodCompanion`; this is the helper's runtime
+/// mirror (the helper target imports no library, by §7.9's design), kept
+/// byte-for-byte identical and held to the same fixtures by the suite.
+public enum StatePartitionPatch {
+
+    public static let statePartitionType: UInt8 = 0xDF
+    public static let entryTableOffset = 446
+    public static let entryBytes = 16
+    public static let stateEntryIndex = 1
+
+    /// CRC-32C (Castagnoli), the `den_crc32c` convention: bitwise, reflected,
+    /// seeded with the previous result.
+    public static func crc32c(_ bytes: [UInt8], seed: UInt32 = 0) -> UInt32 {
+        var crc = seed ^ 0xFFFF_FFFF
+        for byte in bytes {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x82F6_3B78 : crc >> 1
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    private static func put16(_ value: UInt16, into bytes: inout [UInt8], at offset: Int) {
+        bytes[offset] = UInt8(truncatingIfNeeded: value)
+        bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    }
+
+    private static func put32(_ value: UInt32, into bytes: inout [UInt8], at offset: Int) {
+        put16(UInt16(truncatingIfNeeded: value), into: &bytes, at: offset)
+        put16(UInt16(truncatingIfNeeded: value >> 16), into: &bytes, at: offset + 2)
+    }
+
+    /// The state entry's type-byte offset in a signed 512-byte MBR, or nil.
+    public static func stateTypeByteOffset(in mbr: [UInt8]) -> Int? {
+        guard mbr.count >= 512, mbr[510] == 0x55, mbr[511] == 0xAA else { return nil }
+        return entryTableOffset + stateEntryIndex * entryBytes + 4
+    }
+
+    /// The MBR with entry 1 typed `0xDF`, or nil when not an MBR.
+    public static func patchedMBR(_ mbr: Data) -> Data? {
+        var bytes = [UInt8](mbr)
+        guard let offset = stateTypeByteOffset(in: bytes) else { return nil }
+        bytes[offset] = statePartitionType
+        return Data(bytes)
+    }
+
+    /// Entry 1's start-LBA word as `diskutil` wrote it.
+    public static func stateStartSector(in mbr: Data) -> UInt32? {
+        let bytes = [UInt8](mbr)
+        guard let offset = stateTypeByteOffset(in: bytes) else { return nil }
+        let at = offset + 4
+        return UInt32(bytes[at])
+            | (UInt32(bytes[at + 1]) << 8)
+            | (UInt32(bytes[at + 2]) << 16)
+            | (UInt32(bytes[at + 3]) << 24)
+    }
+
+    /// The 20-byte `DNB1` bank header: magic, version 1, sequence, used,
+    /// CRC-32C over the first 16 bytes (`den_state_log.h`).
+    public static func bankHeader(sequence: UInt32, used: UInt32 = 512) -> Data {
+        var header = [UInt8](repeating: 0, count: 20)
+        header.replaceSubrange(0..<4, with: Array("DNB1".utf8))
+        put16(1, into: &header, at: 4)
+        put32(sequence, into: &header, at: 8)
+        put32(used, into: &header, at: 12)
+        put32(crc32c(Array(header[0..<16])), into: &header, at: 16)
+        return Data(header)
+    }
+
+    /// One 512-byte sector: bank header plus the clean-end zeros.
+    public static func bankHeaderSector(sequence: UInt32) -> Data {
+        var sector = [UInt8](repeating: 0, count: 512)
+        sector.replaceSubrange(0..<20, with: [UInt8](bankHeader(sequence: sequence)))
+        return Data(sector)
+    }
 }

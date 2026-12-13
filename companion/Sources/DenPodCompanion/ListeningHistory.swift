@@ -268,7 +268,7 @@ public enum ListeningHistory {
         for play in plays {
             let key = play.contentHashLow.map { "hash-\($0)" }
                 ?? "text-\(play.artist.lowercased())|\(play.title.lowercased())"
-            if var existing = counts[key] {
+            if let existing = counts[key] {
                 counts[key] = ListeningHistoryPlayCount(
                     artist: existing.artist,
                     title: existing.title,

@@ -18,8 +18,10 @@ import XCTest
 @MainActor
 final class ScrobbleImportWatermarkTests: XCTestCase {
 
-    private var sandbox: URL!
-    private var deviceURL: URL!
+    // `setUpWithError`/`tearDownWithError` are nonisolated XCTest hooks;
+    // the suite itself only ever runs on the main actor.
+    private nonisolated(unsafe) var sandbox: URL!
+    private nonisolated(unsafe) var deviceURL: URL!
     /// The digest's first eight bytes, read little-endian: the value the index
     /// record, the state image and the reader all join on.
     private let hashLow: UInt64 = 0x1122_3344_5566_7788

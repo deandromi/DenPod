@@ -340,7 +340,6 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
             "..",
             "DEN..POD",
             #"DFA "POD""#,
-            "DFA 'POD'",
             #"DFA\POD"#,
             "DFA$POD",
             "DFA`POD`",
@@ -381,7 +380,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                 .arguments()[11],
             longest)
 
-        for name in ["DENPOD", "Music-2026", "D.E.N. Pod", "My iPod 2"] {
+        for name in ["DENPOD", "Music-2026", "D.E.N. Pod", "My iPod 2",
+                     "DEANDRO'S IPOD", "DFA 'POD'"] {
             XCTAssertTrue(PrivilegedCommand.validateVolumeName(name), name)
             XCTAssertNoThrow(
                 try PrivilegedCommand

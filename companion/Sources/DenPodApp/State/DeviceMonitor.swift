@@ -99,15 +99,28 @@ public struct AttachedDevice: Equatable, Sendable {
     /// True when the USB product string reports Service Mode (`DenPod Service`).
     public let isServiceMode: Bool
 
+    /// True when the device is an Apple DFU/Recovery device
+    /// (`DeviceSignature.isDFU`), which has no mounted volume by design.
+    public let isDFU: Bool
+
+    /// The USB serial number, when the device reports one. Carried through
+    /// `Presence` so swapping one device for another on the same cable —
+    /// or a BSD-node transition — is a change the window reacts to.
+    public let serial: String?
+
     public init(name: String, vendorID: UInt16, productID: UInt16,
                 bsdDisks: [String], isMounted: Bool,
-                isServiceMode: Bool = false) {
+                isServiceMode: Bool = false,
+                isDFU: Bool = false,
+                serial: String? = nil) {
         self.name = name
         self.vendorID = vendorID
         self.productID = productID
         self.bsdDisks = bsdDisks
         self.isMounted = isMounted
         self.isServiceMode = isServiceMode
+        self.isDFU = isDFU
+        self.serial = serial
     }
 }
 
@@ -212,20 +225,26 @@ public final class DeviceMonitor {
     /// whether a device is on the bus at all. A device that enumerates without
     /// mounting changes this even though `connectedDevice` stays nil, which is
     /// what lets the window say "connected, not mounted" without a refresh.
-    private struct Presence: Equatable {
+    struct Presence: Equatable {
         let connectedID: String?
         let attachedVendorID: UInt16?
         let attachedProductID: UInt16?
         let attachedIsMounted: Bool
         let attachedIsServiceMode: Bool
+        let attachedIsDFU: Bool
+        let attachedSerial: String?
+        let attachedBSDDisks: [String]
     }
 
-    private func presence() -> Presence {
+    func presence() -> Presence {
         Presence(connectedID: connectedDevice?.id,
                  attachedVendorID: attachedDevice?.vendorID,
                  attachedProductID: attachedDevice?.productID,
                  attachedIsMounted: attachedDevice?.isMounted ?? false,
-                 attachedIsServiceMode: attachedDevice?.isServiceMode ?? false)
+                 attachedIsServiceMode: attachedDevice?.isServiceMode ?? false,
+                 attachedIsDFU: attachedDevice?.isDFU ?? false,
+                 attachedSerial: attachedDevice?.serial,
+                 attachedBSDDisks: attachedDevice?.bsdDisks.sorted() ?? [])
     }
 
     /// Test hook allowing unit tests to inject a simulated mounted volume or USB identity.
@@ -360,7 +379,9 @@ private enum DeviceScan {
                 productID: usb.productID,
                 bsdDisks: usb.bsdNames.sorted(),
                 isMounted: mounted,
-                isServiceMode: DeviceSignature.isServiceMode(usb))
+                isServiceMode: DeviceSignature.isServiceMode(usb),
+                isDFU: DeviceSignature.isDFU(usb),
+                serial: usb.serialNumber)
         }
         let attached = attachedDevices.first(where: \.isMounted)
             ?? attachedDevices.first

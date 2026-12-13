@@ -1,0 +1,168 @@
+// DenPod helper — refuse raw writes to a shrouded sync-mode LUN (§8.8, §9.6).
+//
+// DenPod's USB sync mode (and Apple's Disk Mode) presents one shrouded,
+// music-only LUN whose byte offsets are not the physical disk's. Aiming
+// `prepare-new-device`'s partition table or `install-firmware`'s sector
+// write at that LUN corrupts the volume. The helper therefore inspects the
+// target before either command runs — the USB identity above the BSD media
+// (`ioreg`) and `diskutil info -plist` — and refuses, by name, when the
+// disk is a sync LUN. The pure decision below mirrors `RawDiskSafety` in
+// `DenPodCompanion` (the app's UI copy); this target imports no library, so
+// the mirror is held to the same fixtures by the suite. Only positive
+// shrouded evidence refuses here: a card reader with no USB identity above
+// it proceeds.
+
+import Foundation
+import IOKit
+
+/// The facts the shrouded-LUN decision is made from.
+public struct ShroudedLUNFacts: Equatable, Sendable {
+    public var usbProductName: String?
+    public var usbVendorID: UInt16?
+    public var usbProductID: UInt16?
+    public var wholeDiskLayoutKnown: Bool
+
+    public init(usbProductName: String? = nil,
+                usbVendorID: UInt16? = nil,
+                usbProductID: UInt16? = nil,
+                wholeDiskLayoutKnown: Bool = false) {
+        self.usbProductName = usbProductName
+        self.usbVendorID = usbVendorID
+        self.usbProductID = usbProductID
+        self.wholeDiskLayoutKnown = wholeDiskLayoutKnown
+    }
+}
+
+public enum ShroudedLUNDecision: Equatable, Sendable {
+    case unshroudedWholeDisk
+    case shroudedSyncLUN
+    case unknown
+
+    public static func assess(_ facts: ShroudedLUNFacts) -> ShroudedLUNDecision {
+        let product = normalize(facts.usbProductName)
+        if product.contains("denpodservice") {
+            return .unshroudedWholeDisk
+        }
+        let isDenPodUSB = (facts.usbVendorID == 0x1209
+            && facts.usbProductID == 0x0001)
+            || product.contains("denpod")
+        if isDenPodUSB {
+            return .shroudedSyncLUN
+        }
+        if facts.usbVendorID == 0x05AC
+            && (product.contains("ipod") || product.contains("dfu")) {
+            return .shroudedSyncLUN
+        }
+        return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .unknown
+    }
+
+    private static func normalize(_ text: String?) -> String {
+        guard let text else { return "" }
+        return text.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+}
+
+public enum ShroudedLUNGuard {
+
+    public static let refusalMessage =
+        "refusing raw write: /dev/disk is the shrouded USB sync-mode LUN, "
+        + "not the physical disk — partitioning or flashing it over this cable "
+        + "would corrupt the volume. Hold Play+Centre while booting the DenPod "
+        + "to enter Service Mode (“DenPod Service”), or remove the card and use "
+        + "a direct SD-card reader, then try again."
+
+    /// The refusal sentence for `bsdDisk`, or nil when the disk may be
+    /// written. Only positive sync-LUN evidence refuses.
+    public static func refusal(forBSDDisk bsdDisk: String) -> String? {
+        let facts = facts(forBSDDisk: bsdDisk)
+        guard ShroudedLUNDecision.assess(facts) == .shroudedSyncLUN else { return nil }
+        return refusalMessage.replacingOccurrences(
+            of: "/dev/disk", with: "/dev/\(bsdDisk)")
+    }
+
+    /// USB identity from the registry ancestors of the BSD media, plus the
+    /// whole-disk layout fact from `diskutil info -plist`.
+    public static func facts(forBSDDisk bsdDisk: String) -> ShroudedLUNFacts {
+        var facts = ShroudedLUNFacts(wholeDiskLayoutKnown: diskutilShowsWholeDisk(bsdDisk))
+        guard let media = findMedia(bsdDisk: bsdDisk) else { return facts }
+        defer { IOObjectRelease(media) }
+
+        var current = media
+        IOObjectRetain(current)
+        var depth = 0
+        while current != 0 && depth < 16 {
+            if facts.usbVendorID == nil {
+                facts.usbVendorID = uint16Property(current, "idVendor")
+            }
+            if facts.usbProductID == nil {
+                facts.usbProductID = uint16Property(current, "idProduct")
+            }
+            if facts.usbProductName == nil {
+                facts.usbProductName = stringProperty(current, "USB Product Name")
+            }
+            if facts.usbVendorID != nil && facts.usbProductName != nil {
+                break
+            }
+            var parent: io_registry_entry_t = 0
+            let result = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            if result != KERN_SUCCESS { break }
+            current = parent
+            depth += 1
+        }
+        if current != 0 {
+            IOObjectRelease(current)
+        }
+        return facts
+    }
+
+    private static func diskutilShowsWholeDisk(_ bsdDisk: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: PrivilegedCommand.diskutilPath)
+        process.arguments = ["info", "-plist", "/dev/\(bsdDisk)"]
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            return false
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let plist = try? PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil) as? [String: Any] else {
+            return false
+        }
+        if let whole = plist["WholeDisk"] as? NSNumber, whole.boolValue {
+            return true
+        }
+        return (plist["DeviceIdentifier"] as? String) == bsdDisk
+    }
+
+    private static func findMedia(bsdDisk: String) -> io_service_t? {
+        guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdDisk) else {
+            return nil
+        }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        return service != 0 ? service : nil
+    }
+
+    private static func uint16Property(_ entry: io_registry_entry_t, _ key: String) -> UInt16? {
+        guard let cf = IORegistryEntryCreateCFProperty(
+            entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return nil
+        }
+        if let number = cf as? NSNumber { return number.uint16Value }
+        if let data = cf as? Data, data.count >= 2 {
+            return UInt16(data[0]) | (UInt16(data[1]) << 8)
+        }
+        return nil
+    }
+
+    private static func stringProperty(_ entry: io_registry_entry_t, _ key: String) -> String? {
+        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String
+    }
+}

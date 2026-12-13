@@ -88,6 +88,15 @@ enum DeviceSignature {
     /// so the product name has to carry the rest of the evidence.
     static let appleVendorID: UInt16 = 0x05AC
 
+    /// Apple DFU/Recovery product IDs. In DFU a device reports none of the
+    /// strings the sync-mode rules look for — no `iPod`, often not even a
+    /// product name — so the PID itself is the evidence. `0x1227` is DFU,
+    /// `0x1281` recovery mode — the two a person flashing a bootloader over
+    /// DFU actually meets; the rest are Apple's sibling DFU PIDs.
+    static let dfuProductIDs: Set<UInt16> = [
+        0x1227, 0x1222, 0x1223, 0x1224, 0x1225, 0x1281,
+    ]
+
     /// A DenPod, by the pair the firmware announces or by the name it sends.
     static func isDenPod(_ device: USBIdentity) -> Bool {
         if device.vendorID == denPodVendorID
@@ -107,8 +116,16 @@ enum DeviceSignature {
                 && mentions(device.vendorName, "ipod"))
     }
 
+    /// An Apple DFU/Recovery device, recognised by PID even when the
+    /// product string says nothing an iPod rule can match.
+    static func isDFU(_ device: USBIdentity) -> Bool {
+        guard device.vendorID == appleVendorID else { return false }
+        if dfuProductIDs.contains(device.productID) { return true }
+        return mentions(device.productName, "dfu")
+    }
+
     static func isDevice(_ device: USBIdentity) -> Bool {
-        isDenPod(device) || isIPod(device)
+        isDenPod(device) || isIPod(device) || isDFU(device)
     }
 
     /// True when the USB device advertises `"DenPod Service"` (boot/recovery

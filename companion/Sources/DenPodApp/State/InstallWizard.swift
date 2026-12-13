@@ -409,6 +409,44 @@ public struct InstallWizardModel: Equatable, Sendable {
         self = InstallWizardModel()
     }
 
+    // MARK: - reading a health-check failure honestly
+
+    /// What a failed read-only `verifyVolume` run actually says. A helper
+    /// refusal (a malformed identifier, a missing `diskutil`, a cancelled
+    /// authorisation) is not a dirty journal, and treating it as one
+    /// trapped the wizard in the stop state forever — most visibly for a
+    /// whole-disk superfloppy volume the helper once rejected by spelling.
+    public enum HealthCheckVerdict: Equatable, Sendable {
+        case verified
+        case dirtyJournal
+        case helperError(detail: String)
+    }
+
+    /// Classify one helper `verify` outcome. Exit codes 64 (usage and
+    /// validation), 69 (the fixed executable is not installed) and 70
+    /// (it could not be started) are the helper's own refusals per its
+    /// header; anything else that failed is `diskutil`/`fsck_hfs`
+    /// reporting the volume itself, which is the dirty-journal stop.
+    public static func classifyHealthCheck(ok: Bool,
+                                           exitCode: Int32?,
+                                           output: String) -> HealthCheckVerdict {
+        if ok { return .verified }
+        if let exitCode, [64, 69, 70].contains(exitCode) {
+            return .helperError(detail: output)
+        }
+        let lowered = output.lowercased()
+        let helperRefusals = [
+            "not a bsd", "not a validated", "not an acceptable",
+            "denpodhelper was not found", "required executable is not installed",
+            "could not start", "administrator authorization was cancelled",
+            "usage:", "unknown command", "refusing to write",
+        ]
+        if helperRefusals.contains(where: { lowered.contains($0) }) {
+            return .helperError(detail: output)
+        }
+        return .dirtyJournal
+    }
+
     // MARK: - facts the model states plainly
 
     /// The startup-disk refusal, stated for a whole-disk identifier: `disk0`

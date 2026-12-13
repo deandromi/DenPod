@@ -161,8 +161,14 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertThrowsError(try PrivilegedCommand.unmountDisk(bsdDisk: "/dev/disk7").arguments()) { error in
             XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDDisk("/dev/disk7"))
         }
-        XCTAssertThrowsError(try PrivilegedCommand.repairVolume(bsdSlice: "disk7").arguments()) { error in
-            XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDSlice("disk7"))
+        // A whole-disk superfloppy volume is a valid verify/repair target;
+        // the system disk by that spelling is refused by name.
+        XCTAssertNoThrow(try PrivilegedCommand.repairVolume(bsdSlice: "disk7").arguments())
+        XCTAssertThrowsError(try PrivilegedCommand.repairVolume(bsdSlice: "disk0").arguments()) { error in
+            XCTAssertEqual(error as? PrivilegedCommandError, .refusedSystemDisk("disk0"))
+        }
+        XCTAssertThrowsError(try PrivilegedCommand.verifyVolume(bsdSlice: "disk7x").arguments()) { error in
+            XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDSlice("disk7x"))
         }
     }
 
@@ -196,7 +202,8 @@ final class CompanionAppTests: XCTestCase {
     func testDFUAcceptsOnlyTheThreeBootloaderExtensions() throws {
         for path in ["/tmp/denpod.dfu", "/tmp/denpod.bin", "/tmp/denpod.img"] {
             let argv = try PrivilegedCommand.dfuFlashBootloader(imagePath: path).arguments()
-            XCTAssertEqual(argv.first, "/opt/homebrew/bin/dfu-util")
+            XCTAssertTrue(PrivilegedCommand.dfuUtilCandidatePaths.contains(argv[0]),
+                          "dfu-util resolves to a fixed candidate, got \(argv[0])")
             XCTAssertEqual(Array(argv.suffix(2)), ["-D", path])
         }
     }
@@ -322,6 +329,9 @@ final class CompanionAppTests: XCTestCase {
         )
         monitor.setDevicesForTesting(connected: serviceDevice, attached: nil)
         await store.refreshFromDevice()
+        // Service status is queried on explicit action only, never polled
+        // by a device refresh (it elevates through osascript).
+        await store.refreshServiceModeStatus()
 
         XCTAssertTrue(store.isServiceMode)
         XCTAssertTrue(store.serviceModeReadOnly)

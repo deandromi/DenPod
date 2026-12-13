@@ -144,6 +144,13 @@ public struct ContentView: View {
                     false)
         }
         if let attached = store.attachedButUnmounted {
+            if attached.isDFU {
+                return ("\(attached.name) · DFU/Recovery",
+                        DenPodTheme.roomError,
+                        "DFU/Recovery mode: no volume mounts in DFU. "
+                            + "Open Updates & Repair to flash the bootloader.",
+                        true)
+            }
             if store.isServiceMode {
                 return ("\(attached.name) · Service Mode",
                         DenPodTheme.roomError,

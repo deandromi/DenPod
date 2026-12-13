@@ -106,7 +106,16 @@ public struct UpdatesAndRepairView: View {
         }
         .sheet(isPresented: $showingPrepareSheet) {
             if let target = formatTarget {
-                PrepareNewDeviceSheet(device: target)
+                let attached = attachedDevice(forDisk: target.bsdDisk,
+                                              in: store.monitor.attachedDevice)
+                PrepareNewDeviceSheet(
+                    device: target,
+                    manifestBoardID: store.activeManifest?.boardID,
+                    manifestVersion: store.activeManifest?.firmware.version.numberText,
+                    manifestBootloader: store.activeManifest?.bootloader.version.numberText,
+                    attachedUSBProductName: attached?.name,
+                    attachedUSBVendorID: attached?.vendorID,
+                    attachedUSBProductID: attached?.productID)
             }
         }
         .sheet(isPresented: $showingInstallWizard) {
@@ -629,9 +638,9 @@ public struct UpdatesAndRepairView: View {
                 + prepared
                 + " Choose “Write to SD Card / Disk…” and select the iFlash card."
         } else if store.monitor.connectedDevice != nil {
-            updateResult = "The connected device did not report a whole disk, so no firmware target can be named. "
+            updateResult = "The connected device is reachable only as a shrouded sync-mode LUN (or reported no whole disk), so the firmware cannot be written over this cable at physical offsets. "
                 + prepared
-                + " Choose “Write to SD Card / Disk…” and select the card."
+                + " Enter Service Mode (hold Play+Centre at boot), or choose “Write to SD Card / Disk…” and select the card."
         } else {
             updateResult = "No writable disk is attached. "
                 + prepared
@@ -639,12 +648,17 @@ public struct UpdatesAndRepairView: View {
         }
     }
 
-    /// A mounted DenPod is reachable; a device the Mac can see but has not
-    /// mounted is the shrouded sync-mode case and is never a raw write target.
+    /// A mounted DenPod in Service Mode is a whole-disk raw write target;
+    /// a DenPod (or iPod) in USB sync mode is the shrouded-LUN case and is
+    /// never one — its LUN offsets are not the physical disk's.
     private func writableDeviceDisk() -> String? {
-        guard store.monitor.connectedDevice != nil,
-              let disk = store.monitor.connectedDevice?.bsdDisk,
+        guard let device = store.monitor.connectedDevice,
+              let disk = device.bsdDisk,
               !FirmwareDisks.isSystemDisk(disk) else { return nil }
+        let facts = rawDiskFacts(forDisk: disk,
+                                 attached: store.monitor.attachedDevice,
+                                 wholeDiskLayoutKnown: device.isServiceMode)
+        guard RawDiskSafety.assess(facts) != .shroudedSyncLUN else { return nil }
         return disk
     }
 
@@ -675,6 +689,16 @@ public struct UpdatesAndRepairView: View {
     private func writeFirmware(_ package: FirmwarePackage, to disk: String) async {
         guard !FirmwareDisks.isSystemDisk(disk) else {
             updateResult = "Refusing to write the macOS startup disk (/dev/\(disk))."
+            return
+        }
+
+        // The picker only offers whole disks; a sync-mode LUN behind the
+        // same identifier is still refused here, before any sector moves.
+        let facts = rawDiskFacts(forDisk: disk,
+                                 attached: store.monitor.attachedDevice,
+                                 wholeDiskLayoutKnown: true)
+        if RawDiskSafety.assess(facts) == .shroudedSyncLUN {
+            updateResult = RawDiskSafety.shroudedLUNRefusalMessage
             return
         }
 
@@ -710,6 +734,10 @@ public struct UpdatesAndRepairView: View {
         if package.url != package.source {
             try? FileManager.default.removeItem(at: package.url)
         }
+        // The disk was unmounted for the write; if the volume has already
+        // remounted, its device.json is refreshed now with the manifest's
+        // board, and the next sync writes it in any case.
+        store.writeDeviceJSONToConnectedDevice()
         updateResult = "Firmware written to /dev/\(disk) at sector "
             + "\(FirmwarePacker.seekSectors): \(bytesText(package.bytes)) from "
             + "\(package.source.lastPathComponent), SHA-256 \(package.sha256). "
@@ -838,11 +866,25 @@ public struct UpdatesAndRepairView: View {
                             .font(DenPodTheme.metaFont)
                             .foregroundStyle(DenPodTheme.muted)
                     }
+                    if let statusError = store.serviceModeStatusError {
+                        Text("Status unknown: \(statusError)")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.roomError)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 Spacer()
 
                 if store.isServiceMode {
+                    Button("Refresh Service Status") {
+                        Task { @MainActor in
+                            await store.refreshServiceModeStatus()
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .help("Query the device over USB. This elevates once, on your action — it is not polled in the background.")
+
                     if store.serviceModeReadOnly {
                         Button("Request Write Unlock") {
                             Task { @MainActor in
@@ -1179,7 +1221,16 @@ public struct UpdatesAndRepairView: View {
     @ViewBuilder
     private var firstInstallAvailability: some View {
         if let device = store.monitor.connectedDevice {
-            if device.bsdDisk == nil {
+            if device.bsdDisk.map({
+                RawDiskSafety.assess(rawDiskFacts(
+                    forDisk: $0, attached: store.monitor.attachedDevice,
+                    wholeDiskLayoutKnown: device.isServiceMode)) == .shroudedSyncLUN
+            }) == true {
+                Text(RawDiskSafety.shroudedLUNRefusalMessage)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if device.bsdDisk == nil {
                 Text("Unavailable: the disk identifier could not be read, so no raw image can be taken.")
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
@@ -1208,7 +1259,11 @@ public struct UpdatesAndRepairView: View {
     private var canPrepareNewDevice: Bool {
         guard hasReadDevice,
               let device = store.monitor.connectedDevice,
-              device.bsdDisk != nil else { return false }
+              let disk = device.bsdDisk else { return false }
+        let facts = rawDiskFacts(forDisk: disk,
+                                 attached: store.monitor.attachedDevice,
+                                 wholeDiskLayoutKnown: device.isServiceMode)
+        if RawDiskSafety.assess(facts) == .shroudedSyncLUN { return false }
         return store.deviceSnapshot.entries.isEmpty
     }
 
@@ -1545,6 +1600,21 @@ private struct RawImageCaptureControl: View {
 struct PrepareNewDeviceSheet: View {
     let device: ConnectedDevice
 
+    /// The verified release's facts, when one is active, so the
+    /// `device.json` written after the format carries the real board
+    /// (`0x36470001`, never `0`) and versions. Nil is honest: the device's
+    /// own reported facts are used instead.
+    var manifestBoardID: UInt32? = nil
+    var manifestVersion: String? = nil
+    var manifestBootloader: String? = nil
+
+    /// The USB identity of the attached device behind this disk, when the
+    /// caller could match one to it. The shrouded-LUN guard (`RawDiskSafety`)
+    /// refuses the format when this is a sync-mode DenPod/iPod.
+    var attachedUSBProductName: String? = nil
+    var attachedUSBVendorID: UInt16? = nil
+    var attachedUSBProductID: UInt16? = nil
+
     /// Called once, with the verified raw image, when the format above has
     /// run. Nil on the Updates page's own presentation; the wizard uses it to
     /// record the prepare facts its model gates on.
@@ -1704,11 +1774,24 @@ struct PrepareNewDeviceSheet: View {
                 .padding(.vertical, 6)
                 .frame(maxWidth: 320)
                 .denPodBlockHairline()
+
+            if !typedName.isEmpty && !VolumeNameValidator.isValid(typedName) {
+                Text("That cannot be a volume name: 1–31 printable characters, "
+                     + "no leading or trailing space (an apostrophe is fine).")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+            } else if !VolumeNameValidator.isValid(device.name) {
+                Text("This device's name cannot be written as a volume name, "
+                     + "so the format is refused before the helper is asked.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+            }
         }
     }
 
     private var gatesAreMet: Bool {
         rawImage != nil && understandsLoss && typedName == device.name
+            && VolumeNameValidator.isValid(device.name)
     }
 
     private func claim() async {
@@ -1732,6 +1815,19 @@ struct PrepareNewDeviceSheet: View {
         guard gatesAreMet,
               let disk = device.bsdDisk,
               let verified = rawImage else { return }
+
+        // A shrouded sync-mode LUN must never be partitioned at physical
+        // offsets; the helper refuses again as the backstop.
+        let facts = RawDiskFacts(
+            usbProductName: attachedUSBProductName,
+            usbVendorID: attachedUSBVendorID,
+            usbProductID: attachedUSBProductID,
+            wholeDiskLayoutKnown: device.isServiceMode)
+        if RawDiskSafety.assess(facts) == .shroudedSyncLUN {
+            error = RawDiskSafety.shroudedLUNRefusalMessage
+            return
+        }
+
         isWorking = true
         error = nil
         formatResult = nil
@@ -1747,9 +1843,55 @@ struct PrepareNewDeviceSheet: View {
         if outcome.ok {
             formatResult = "Device formatted and partitioned for DenPod (\(outcome.displayText)). Verified raw image SHA-256: \(verified.hash)."
             onPrepared?(verified)
+            await writeBootstrapFilesAfterFormat()
         } else {
             error = outcome.displayText
         }
+    }
+
+    /// Once the new volume remounts, give it an empty `/denpod-index` and a
+    /// real `.denpod/device.json`, so the first boot does not stop at E-09.
+    /// Polls briefly because `partitionDisk` remounts asynchronously; if the
+    /// volume has not appeared, says so rather than claiming the files.
+    private func writeBootstrapFilesAfterFormat() async {
+        let mountURL = URL(fileURLWithPath: "/Volumes/\(device.name)",
+                           isDirectory: true)
+        for _ in 0..<20 {
+            if FileManager.default.fileExists(atPath: mountURL.path) {
+                let boardID: UInt32? = {
+                    if let manifestBoardID, manifestBoardID != 0 { return manifestBoardID }
+                    return device.boardID != 0 ? device.boardID : nil
+                }()
+                let version = manifestVersion
+                    ?? (device.version.major != 0 || device.version.minor != 0
+                        || device.version.patch != 0
+                        ? device.version.numberText : nil)
+                let bootloader = manifestBootloader
+                    ?? (device.bootloaderVersion.major != 0
+                        || device.bootloaderVersion.minor != 0
+                        || device.bootloaderVersion.patch != 0
+                        ? device.bootloaderVersion.numberText : nil)
+                do {
+                    try DeviceBootstrap.writeBootstrapFiles(
+                        at: mountURL,
+                        deviceName: device.name,
+                        version: version,
+                        bootloader: bootloader,
+                        boardID: boardID)
+                    formatResult = (formatResult ?? "")
+                        + " An empty /denpod-index and .denpod/device.json have been written."
+                } catch {
+                    formatResult = (formatResult ?? "")
+                        + " The volume mounted, but its bootstrap files could not be written: "
+                        + error.localizedDescription
+                }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        formatResult = (formatResult ?? "")
+            + " The volume has not remounted yet; its empty index and device.json "
+            + "will be written on the next sync."
     }
 }
 
@@ -1793,6 +1935,28 @@ private struct RepairOutcome: Equatable {
 /// `ConnectedDevice.bsdDisk` is the whole disk (`disk7`), deliberately, because
 /// the update and raw-image paths work on the whole device. The repair needs the
 /// volume, so it asks `statfs` for the device path behind the mount.
+/// The USB-attached device behind `disk`, when the attached device's media
+/// children include it — the identity a shrouded-LUN assessment is made
+/// from. Nil when no attached device claims the disk (a card reader).
+// Internal: InstallWizardView makes the same assessment for its flash step.
+func attachedDevice(forDisk disk: String?, in attached: AttachedDevice?) -> AttachedDevice? {
+    guard let disk, let attached else { return nil }
+    return attached.bsdDisks.map(DeviceSignature.rootDisk).contains(disk)
+        ? attached : nil
+}
+
+/// `RawDiskFacts` for a whole-disk raw write to `disk`: the attached USB
+/// identity behind it, if any, plus the caller's layout knowledge.
+func rawDiskFacts(forDisk disk: String,
+                  attached: AttachedDevice?,
+                  wholeDiskLayoutKnown: Bool) -> RawDiskFacts {
+    let match = attachedDevice(forDisk: disk, in: attached)
+    return RawDiskFacts(usbProductName: match?.name,
+                        usbVendorID: match?.vendorID,
+                        usbProductID: match?.productID,
+                        wholeDiskLayoutKnown: wholeDiskLayoutKnown)
+}
+
 // Internal: the install wizard's journal check needs the same mounted slice.
 func mountedSlice(for volume: URL) -> String? {
     var info = statfs()

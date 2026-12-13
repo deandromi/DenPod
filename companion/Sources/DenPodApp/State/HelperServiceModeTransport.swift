@@ -30,14 +30,12 @@ public struct HelperServiceModeTransport: ServiceModeTransport {
     private func invoke(subcommand: String) async throws -> ServiceModeStatus {
         let disk = await diskProvider()
         guard let disk, !disk.isEmpty else {
-            if subcommand == "service-unlock" {
-                throw ServiceModeError.hardwareConfirmationPending
-            }
-            return ServiceModeStatus(version: 1,
-                                     isReadOnly: true,
-                                     canUnlock: true,
-                                     unlockedOnce: false,
-                                     refusalCode: 0)
+            // No disk, no invented status: a fabricated "read-only, can
+            // unlock" here is how the window came to promise a write the
+            // device never granted. The caller shows the error as written.
+            throw NSError(domain: "DenPodServiceMode", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey:
+                            "No DenPod disk is attached, so Service Mode cannot be queried."])
         }
 
         let outcome: (ok: Bool, stdout: String, error: String?)

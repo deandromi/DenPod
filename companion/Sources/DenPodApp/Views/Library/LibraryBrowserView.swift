@@ -762,6 +762,23 @@ public struct LibraryBrowserView: View {
                     .foregroundStyle(DenPodTheme.muted)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 380)
+
+                // A device on the USB bus with no mounted volume (sync
+                // mode, Service Mode, or DFU) is not an empty library: say
+                // what state it is in and where its actions live, instead
+                // of dead-ending every section (§7.6).
+                if let guidance = store.attachedDeviceGuidance {
+                    Text(guidance)
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+
+                    Button("Open Updates & Repair") {
+                        store.selectedSection = .updatesAndRepair
+                    }
+                    .buttonStyle(.glass)
+                }
             }
 
             if supportsAudioImport {

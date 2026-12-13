@@ -157,6 +157,10 @@ public final class CompanionStore {
     public var fetchedCovers: [ContentHash: Data] = [:]
     public private(set) var downloadingEpisodeIDs: Set<String> = []
     public private(set) var serviceModeStatus: ServiceModeStatus?
+    /// Why the last explicit Service Mode query failed, when it did. The
+    /// status is then unknown (`serviceModeStatus == nil`) rather than a
+    /// fabricated "read-only, can unlock".
+    public private(set) var serviceModeStatusError: String?
     public private(set) var serviceModeAwaitingConfirm: Bool = false
     public private(set) var settingsAndPlaylistsDirty: Bool = false
     public let editorialCache = EditorialCacheStore()
@@ -327,6 +331,32 @@ public final class CompanionStore {
             || monitor.attachedDevice?.isServiceMode == true
     }
 
+    /// True when the USB-attached device is in Apple DFU/Recovery mode,
+    /// where no volume mounts by design.
+    public var attachedDeviceIsDFU: Bool {
+        monitor.attachedDevice?.isDFU == true
+    }
+
+    /// What a person with a cable in and no mounted volume should do next.
+    /// Non-nil exactly in the attached-but-unmounted state, so no view has
+    /// to dead-end on "No DenPod" while the device is on the bus (§7.6).
+    public var attachedDeviceGuidance: String? {
+        guard monitor.connectedDevice == nil,
+              let attached = monitor.attachedDevice else { return nil }
+        if attached.isDFU {
+            return "\(attached.name) is in DFU/Recovery mode, so no volume "
+                + "mounts — that is expected. Flash the bootloader from "
+                + "Updates & Repair, or reboot the device to leave DFU."
+        }
+        if attached.isServiceMode {
+            return "\(attached.name) is in Service Mode over USB but its "
+                + "music volume is not mounted. Check Disk Utility."
+        }
+        return "\(attached.name) is connected over USB, but its music "
+            + "volume is not mounted. Check Disk Utility, or use Service Mode "
+            + "for raw disk access."
+    }
+
     public var serviceModeReadOnly: Bool {
         serviceModeStatus?.isReadOnly ?? isServiceMode
     }
@@ -445,23 +475,31 @@ public final class CompanionStore {
         }
     }
 
+    /// Query Service Mode status on explicit user action only. This is
+    /// deliberately not called from `reloadDevice()`: the query elevates
+    /// through `osascript`, and polling it on every device refresh put an
+    /// administrator prompt on a timer. A failed query leaves the status
+    /// unknown with the error carried, never a fabricated fallback.
     public func refreshServiceModeStatus() async {
         guard isServiceMode else {
             serviceModeStatus = nil
+            serviceModeStatusError = nil
             serviceModeAwaitingConfirm = false
             return
         }
         do {
             let status = try await serviceModeTransport.queryStatus()
             serviceModeStatus = status
+            serviceModeStatusError = nil
             if !status.isReadOnly {
                 serviceModeAwaitingConfirm = false
             }
         } catch {
-            serviceModeStatus = ServiceModeStatus(isReadOnly: true,
-                                                  canUnlock: true,
-                                                  unlockedOnce: false,
-                                                  refusalCode: 0)
+            serviceModeStatus = nil
+            serviceModeAwaitingConfirm = false
+            serviceModeStatusError = error.localizedDescription
+            statusMessage = "Service Mode status could not be read: "
+                + error.localizedDescription
         }
     }
 
@@ -471,6 +509,7 @@ public final class CompanionStore {
         do {
             let status = try await serviceModeTransport.requestWriteUnlock()
             serviceModeStatus = status
+            serviceModeStatusError = nil
             serviceModeAwaitingConfirm = status.isReadOnly
             statusMessage = status.isReadOnly
                 ? "Hold Centre on the DenPod to confirm write unlock."
@@ -821,9 +860,8 @@ public final class CompanionStore {
             }
         } else if !interruptedWhileSyncing {
             interruptedResumeAvailable = false
-            if let attached = monitor.attachedDevice, !attached.isMounted {
-                statusMessage = "\(attached.name) is connected, but its music "
-                    + "volume is not mounted. Check Disk Utility."
+            if monitor.attachedDevice != nil {
+                statusMessage = attachedDeviceGuidance
                 await checkForUpdates()
             }
         }
@@ -837,6 +875,7 @@ public final class CompanionStore {
             deviceSnapshot = DeviceSnapshot(entries: [], freeBytes: 0)
             currentPlan = nil
             serviceModeStatus = nil
+            serviceModeStatusError = nil
             serviceModeAwaitingConfirm = false
             pendingScrobbleCount = importedScrobbles.count
             rebuildListeningHistory(storedEntries: importedScrobbles)
@@ -895,7 +934,9 @@ public final class CompanionStore {
                 storedEntries: mountedEntries + importedScrobbles)
         }
         recomputePlan()
-        await refreshServiceModeStatus()
+        // Service Mode status is NOT polled here: it elevates through
+        // `osascript`, so it is queried only on explicit user action in
+        // the Service Mode UI (`refreshServiceModeStatus()`).
         await checkForUpdates()
         return true
     }
@@ -1104,13 +1145,35 @@ public final class CompanionStore {
             return
         }
         if plan.isEmpty {
+            // An empty track plan is not an empty sync: settings, playlists
+            // and — the E-09 fix — the index itself may still be owed. A
+            // volume with no `/denpod-index` gets one now (with 0 device
+            // tracks when that is what it holds), and a failure to write it
+            // is the sync's failure, not a note under "synced".
+            let indexURL = device.mountURL
+                .appendingPathComponent(DenPodIndexWriter.fileName)
+            let indexExists = FileManager.default.fileExists(atPath: indexURL.path)
+            let deviceJSONExists = FileManager.default.fileExists(
+                atPath: DeviceBootstrap.deviceJSONURL(at: device.mountURL).path)
+            guard settingsAndPlaylistsDirty || !indexExists || !deviceJSONExists else {
+                statusMessage = "Nothing is waiting."
+                return
+            }
+
+            var failures: [String] = []
             if settingsAndPlaylistsDirty {
                 let note = await writeSettingsAndPlaylists(to: device.mountURL)
-                statusMessage = note.isEmpty
+                if !note.isEmpty { failures.append(note) }
+            }
+            let indexResult = await writeDeviceIndexChecked()
+            if !indexResult.ok { failures.append(indexResult.note) }
+
+            if failures.isEmpty {
+                statusMessage = (settingsAndPlaylistsDirty
                     ? "Settings and playlists synced."
-                    : "Settings sync failed:" + note
+                    : "Device index written.") + indexResult.note
             } else {
-                statusMessage = "Nothing is waiting."
+                statusMessage = "Sync failed:" + failures.joined()
             }
             return
         }
@@ -1236,9 +1299,12 @@ public final class CompanionStore {
         await reloadDevice()
 
         // §9.9's index describes the same device the read just measured, so it
-        // is written after that read and before the run is called finished. A
-        // failure to write it is reported, not hidden behind "Sync complete".
-        let indexNote = interrupted ? "" : await writeDeviceIndex()
+        // is written after that read and before the run is called finished —
+        // including after an interrupted run, so whatever tracks landed get
+        // a consistent index instead of booting E-09. A failure to write it
+        // fails the run below; it is never folded into a success note.
+        let indexResult = await writeDeviceIndexChecked()
+        let indexNote = indexResult.note
         let configNote = interrupted ? "" : await writeSettingsAndPlaylists(to: device.mountURL)
         var scrobbleNote = ""
         if !interrupted && scrobblingEnabled && pendingScrobbleCount > 0 {
@@ -1255,8 +1321,13 @@ public final class CompanionStore {
             interruptedResumeAvailable = monitor.connectedDevice == nil
                 || pendingCount > 0
             statusMessage = interruptedResumeAvailable
-                ? "Sync interrupted. Reconnect the DenPod to continue."
+                ? "Sync interrupted. Reconnect the DenPod to continue." + extraNotes
                 : "Sync complete." + extraNotes
+        } else if !indexResult.ok {
+            // The tracks landed (or not) but the index did not: the run is a
+            // failure, however the transfers went, because the device boots
+            // from that file (§9.9).
+            statusMessage = "Sync failed." + indexResult.note + configNote + scrobbleNote
         } else if !lastFailures.isEmpty {
             statusMessage = (lastFailures.count == 1
                 ? "1 file could not be transferred."
@@ -1286,8 +1357,10 @@ public final class CompanionStore {
             // to catch up: the device was just read, and a volume that has never
             // had an index (or one written by an older build) gets the current
             // record from the same read.
-            let indexNote = await writeDeviceIndex()
-            statusMessage = "Everything is already on the device." + indexNote
+            let indexResult = await writeDeviceIndexChecked()
+            statusMessage = indexResult.ok
+                ? "Everything is already on the device." + indexResult.note
+                : "Sync failed." + indexResult.note
             return
         }
         await startSync()
@@ -1306,10 +1379,37 @@ public final class CompanionStore {
     /// anything else is an ordinary `Unknown//Unsorted` record, which §9.9 says
     /// is exactly what the flag is for.
     ///
-    /// The return value is a sentence for `statusMessage`: empty on success so
-    /// the run's own message stays as written, or the failure with a reason.
+    /// Write an empty valid `/denpod-index` (when absent) and a real
+    /// `.denpod/device.json` on a mounted volume. The prepare sheet and the
+    /// install wizard call this once the volume is mounted, so a freshly
+    /// prepared device never boots to E-09 over a missing index.
+    public func writeDeviceBootstrapFiles(at mountURL: URL,
+                                          deviceName: String,
+                                          version: String?,
+                                          bootloader: String?,
+                                          boardID: UInt32?) throws {
+        try DeviceBootstrap.writeBootstrapFiles(at: mountURL,
+                                                deviceName: deviceName,
+                                                version: version,
+                                                bootloader: bootloader,
+                                                boardID: boardID)
+    }
+
+    /// The format's own sentence for `statusMessage`, for callers that only
+    /// report. Sync paths use `writeDeviceIndexChecked()` so a failure
+    /// fails the run instead of riding along as a note.
     private func writeDeviceIndex() async -> String {
-        guard let device = monitor.connectedDevice else { return "" }
+        await writeDeviceIndexChecked().note
+    }
+
+    /// Write the index and `device.json`, reporting success separately from
+    /// the sentence: a failed index write is a failed sync (§9.9), never a
+    /// "Sync complete" with a footnote.
+    private func writeDeviceIndexChecked() async -> (note: String, ok: Bool) {
+        guard let device = monitor.connectedDevice else {
+            return (" The device index could not be written: the DenPod is "
+                + "not connected.", false)
+        }
         let indexURL = device.mountURL
             .appendingPathComponent(DenPodIndexWriter.fileName)
 
@@ -1354,13 +1454,56 @@ public final class CompanionStore {
                 try DenPodIndexWriter.write(records, to: indexURL)
             }.value
             let coverNote = await writeCovers(covers, to: device.mountURL)
-            return " Index written: \(summary.records) record"
+            // `.denpod/device.json` is rewritten from what is known for
+            // real — the manifest's board and versions when a release is
+            // active, else the connected device's own report — so the
+            // volume stops reporting board 0x00000000. Fields the new
+            // record does not know are preserved by the merge.
+            try writeDeviceJSON(for: device)
+            return (" Index written: \(summary.records) record"
                 + (summary.records == 1 ? "" : "s")
-                + ", \(summary.bytes) bytes." + coverNote
+                + ", \(summary.bytes) bytes." + coverNote, true)
         } catch {
-            return " The device index could not be written: "
-                + error.localizedDescription
+            return (" The device index could not be written: "
+                + error.localizedDescription, false)
         }
+    }
+
+    /// Write `.denpod/device.json` for the connected device. The board is
+    /// the verified manifest's when one is active (a real board such as
+    /// `0x36470001`, never the `0` a missing file used to report), else the
+    /// device's own reported board.
+    private func writeDeviceJSON(for device: ConnectedDevice) throws {
+        let manifest = activeManifest
+        let versionText = manifest?.firmware.version.numberText
+            ?? nonzeroVersionText(device.version)
+        let bootloaderText = manifest?.bootloader.version.numberText
+            ?? nonzeroVersionText(device.bootloaderVersion)
+        let boardID: UInt32? = {
+            if let manifestBoard = manifest?.boardID, manifestBoard != 0 {
+                return manifestBoard
+            }
+            return device.boardID != 0 ? device.boardID : nil
+        }()
+        try DeviceBootstrap.writeDeviceJSON(at: device.mountURL,
+                                            deviceName: device.name,
+                                            version: versionText,
+                                            bootloader: bootloaderText,
+                                            boardID: boardID)
+    }
+
+    /// Write `device.json` on the connected device (firmware flash and
+    /// prepare paths call this once the volume is mounted again).
+    public func writeDeviceJSONToConnectedDevice() {
+        guard let device = monitor.connectedDevice else { return }
+        try? writeDeviceJSON(for: device)
+    }
+
+    private func nonzeroVersionText(_ version: DenPodVersion) -> String? {
+        guard version.major != 0 || version.minor != 0 || version.patch != 0 else {
+            return nil
+        }
+        return version.numberText
     }
 
     private func writeSettingsAndPlaylists(to mountURL: URL) async -> String {

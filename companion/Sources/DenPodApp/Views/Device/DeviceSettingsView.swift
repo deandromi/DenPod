@@ -450,6 +450,17 @@ public struct DeviceSettingsView: View {
                         ? "Service Mode (Read-Only)"
                         : "Service Mode (Write Unlocked)")
             }
+        } else if let attached = store.monitor.attachedDevice {
+            infoRow("Device", attached.name)
+            infoRow("Connection", attached.isDFU
+                    ? "USB — DFU/Recovery (no volume mounts)"
+                    : "USB connected (volume not mounted)")
+            if let guidance = store.attachedDeviceGuidance {
+                Text(guidance)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } else {
             Text("No DenPod connected.")
                 .font(DenPodTheme.infoFont)
