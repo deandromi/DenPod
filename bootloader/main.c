@@ -473,14 +473,15 @@ void den_main(void)
      * The Play+Select Service Mode hold is sampled here too, BEFORE the ATA
      * power/open below: a dead or hanging disk must not be able to keep the
      * device out of Service Mode. den_boot_dfu_wait()'s settle window runs
-     * first (it is the only settle this boot has), then the raw word is
-     * sampled once. */
+     * first (it is the only settle this boot has), then the hold is polled
+     * across a short debounced window so contact bounce cannot enter
+     * Service Mode and a hold begun just after the settle still counts. */
     err = den_board_6g_wheel_init();
     if (err == DEN_OK)
     {
         den_boot_dfu_wait(den_board_6g_wheel_read, den_timer_now_us);
-        if ((den_board_6g_wheel_read() & DEN_BOOT_SERVICE_HOLD_RAW)
-            == DEN_BOOT_SERVICE_HOLD_RAW)
+        if (den_boot_service_hold_requested(den_board_6g_wheel_read,
+                                            den_timer_now_us) != 0u)
         {
             want_service = 1u;
         }

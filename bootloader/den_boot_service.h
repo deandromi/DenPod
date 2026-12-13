@@ -41,6 +41,13 @@
 #define DEN_BOOT_SERVICE_CONFIRM_HOLD_US 500000u
 #define DEN_BOOT_SERVICE_HOLD_RAW (DEN_WHEEL_RAW_PLAY | DEN_WHEEL_RAW_CENTRE)
 
+/* The early-boot Service Mode entry window: Play+Centre must be sampled
+ * inside this window after the DFU settle, held continuously for the
+ * debounce interval. 250 ms bounds the boot pause the gesture may add;
+ * 20 ms rejects contact bounce and a glancing brush of both contacts. */
+#define DEN_BOOT_SERVICE_DETECT_WINDOW_US 250000u
+#define DEN_BOOT_SERVICE_DEBOUNCE_US 20000u
+
 typedef struct den_boot_service_media
 {
     void *context;
@@ -93,6 +100,17 @@ typedef struct den_boot_service
     uint8_t ejected;
     uint8_t write_unlocked;
 } den_boot_service;
+
+/* Poll the Play+Centre hold for up to DEN_BOOT_SERVICE_DETECT_WINDOW_US,
+ * requiring DEN_BOOT_SERVICE_HOLD_RAW held continuously for at least
+ * DEN_BOOT_SERVICE_DEBOUNCE_US; returns 1u as soon as that threshold is met
+ * and 0u when the window expires (a hold begun too near the window's end to
+ * debounce inside it is a miss, never an extension of the window).
+ * `wheel_read`/`now_us` are the injected readers' shapes; a NULL
+ * `wheel_read` returns 0u at once, and a NULL `now_us` degrades to one
+ * raw sample. Elapsed time uses wrap-safe unsigned subtraction. */
+uint8_t den_boot_service_hold_requested(uint32_t (*wheel_read)(void),
+                                        uint32_t (*now_us)(void));
 
 /* Returns 1 when battery is strictly below 10% and neither USB nor charging
  * is present; returns 0 otherwise. */

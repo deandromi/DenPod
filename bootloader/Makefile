@@ -78,8 +78,9 @@ BOOT_BUILD ?= $(abspath $(BOOT_DIR)/../build/bootloader)
 
 # --- the key, and where a release build finds it (§10.4) ------------------
 # DEN_KEY_DIR is the directory holding den_boot_key.c and den_boot_key.h that a
-# build compiles in. It defaults to this lane's own development key, so every
-# default target is unchanged:
+# build compiles in. It defaults to the development key in Layer 3
+# (shared/services/state/, home of the one crypto implementation both programs
+# share), so every default target is unchanged:
 #
 #   make -f mk/boot.mk boot-image DEN_RELEASE=1 DEN_KEY_DIR=/path/to/release/key
 #
@@ -87,27 +88,27 @@ BOOT_BUILD ?= $(abspath $(BOOT_DIR)/../build/bootloader)
 # den_boot_key.h for DEN_BOOT_KEY_ID, and den_boot_key.c defines the public
 # bytes. Both must come from the same directory, or a release image would carry
 # the release id over the development key -- the exact mix check-key exists to
-# refuse. BOOT_KEY_INCLUDE therefore puts the key directory ahead of this lane's
-# own, and only when it is another directory, so a default build's command line
-# does not change.
+# refuse. BOOT_KEY_INCLUDE therefore names the key directory, and only when it
+# is another directory, so a default build's command line does not change.
 #
-# The host suites never see it: HOST_CFLAGS keeps -I$(BOOT_DIR), so the
-# development key still signs every vector test whatever DEN_KEY_DIR says.
+# The host suites never see it: they always build the key from
+# shared/services/state/, so the development key still signs every vector test
+# whatever DEN_KEY_DIR says.
 #
 # DEN_KEY_DIR is part of the configuration, not a search path: the objects that
 # include the header embed the id and the bytes. Their .d files name the key
 # directory by absolute path, so a build that switches it in one BOOT_BUILD is
 # a configuration change -- give it its own BOOT_BUILD, or clean first.
-DEN_KEY_DIR ?= $(BOOT_DIR)
-BOOT_KEY_INCLUDE := $(if $(filter-out $(BOOT_DIR),$(DEN_KEY_DIR)),-I$(DEN_KEY_DIR))
-# A quoted include searches the including file's own directory before any -I, and
-# den_verify.c and den_boot_flow.c sit beside den_boot_key.h -- the -I order alone
-# cannot shadow it. The key directory's header is therefore force-included too:
-# its guard makes the local #include a no-op, so the id and the public key
-# declaration are DEN_KEY_DIR's in every device C object. It is not in
-# BOOT_CFLAGS because entry.S is assembled with those flags and a C header is not
-# assembly.
-BOOT_KEY_FORCE := $(if $(filter-out $(BOOT_DIR),$(DEN_KEY_DIR)),-include $(DEN_KEY_DIR)/den_boot_key.h)
+DEN_KEY_DIR ?= $(ROOT)/shared/services/state
+BOOT_KEY_INCLUDE := $(if $(filter-out $(ROOT)/shared/services/state,$(DEN_KEY_DIR)),-I$(DEN_KEY_DIR))
+# -I$(ROOT)/shared/services/state is in BOOT_CFLAGS ahead of BOOT_KEY_INCLUDE,
+# so -I order alone cannot shadow the default key when DEN_KEY_DIR is another
+# directory. The key directory's header is therefore force-included too: its
+# guard makes the later #include "den_boot_key.h" a no-op, so the id and the
+# public key declaration are DEN_KEY_DIR's in every device C object. It is not
+# in BOOT_CFLAGS because entry.S is assembled with those flags and a C header
+# is not assembly.
+BOOT_KEY_FORCE := $(if $(filter-out $(ROOT)/shared/services/state,$(DEN_KEY_DIR)),-include $(DEN_KEY_DIR)/den_boot_key.h)
 
 # --- the flags of §13.8, one set, and it is the build's -------------------
 # The image and the modules are built from the same tree, in the same
@@ -169,9 +170,9 @@ IMAGE_C := bootloader/main.c \
            bootloader/den_verify.c \
            shared/services/state/den_records.c \
            shared/services/state/den_state_log.c \
-           bootloader/den_sha256.c \
-           bootloader/den_ed25519.c \
-           bootloader/den_boot_key.c \
+           shared/services/state/den_sha256.c \
+           shared/services/state/den_ed25519.c \
+           shared/services/state/den_boot_key.c \
            shared/core/den_time.c \
            shared/board/6g/den_board_6g.c \
            shared/hal/den_backlight.c \
@@ -193,9 +194,9 @@ IMAGE_S := bootloader/entry.S
 
 UNLINKED_C :=
 
-MODULE_UNITS := den_verify den_boot_flow den_boot_diag den_boot_dfu den_sha256 den_ed25519 \
-                den_boot_key
-MODULE_STATE_UNITS := den_crc32c den_records den_bootstate den_boot_info
+MODULE_UNITS := den_verify den_boot_flow den_boot_diag den_boot_dfu
+MODULE_STATE_UNITS := den_crc32c den_records den_bootstate den_boot_info \
+                      den_sha256 den_ed25519 den_boot_key
 MODULE_SRC := $(addprefix $(BOOT_DIR)/,$(addsuffix .c,$(MODULE_UNITS)))
 
 IMAGE_OBJS := $(addprefix $(BOOT_BUILD)/obj/,$(IMAGE_C:.c=.o)) \
@@ -250,9 +251,9 @@ SPLASH_TEST_SRC := $(ROOT)/bootloader/den_boot_splash.c \
 
 DISK_TEST_SRC := $(ROOT)/bootloader/den_boot_disk.c \
                  $(ROOT)/bootloader/den_verify.c \
-                 $(ROOT)/bootloader/den_sha256.c \
-                 $(ROOT)/bootloader/den_ed25519.c \
-                 $(ROOT)/bootloader/den_boot_key.c \
+                 $(ROOT)/shared/services/state/den_sha256.c \
+                 $(ROOT)/shared/services/state/den_ed25519.c \
+                 $(ROOT)/shared/services/state/den_boot_key.c \
                  $(ROOT)/shared/services/state/den_records.c \
                  $(ROOT)/shared/services/state/den_crc32c.c \
                  $(ROOT)/shared/services/storage/den_ata.c \
@@ -365,9 +366,9 @@ $(BOOT_BUILD)/modules/%.o: $(ROOT)/shared/services/state/%.c $(STAMP)
 # they are held to the same header.
 #
 # The host object is deliberately not here: $(BOOT_BUILD)/host/den_boot_key.o is
-# built by the host rules from $(BOOT_DIR), so host suites keep the development
-# key under any DEN_KEY_DIR.
-$(BOOT_BUILD)/obj/bootloader/den_boot_key.o: $(DEN_KEY_DIR)/den_boot_key.c \
+# built by the host rules from shared/services/state/, so host suites keep the
+# development key under any DEN_KEY_DIR.
+$(BOOT_BUILD)/obj/shared/services/state/den_boot_key.o: $(DEN_KEY_DIR)/den_boot_key.c \
                                             $(DEN_KEY_DIR)/den_boot_key.h $(STAMP)
 	@mkdir -p $(dir $@)
 	$(BOOT_CC) $(BOOT_C_CFLAGS) -MMD -MP -c $< -o $@

@@ -139,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true",
                         help="this is a release build (DEN_RELEASE=1)")
-    parser.add_argument("--root", default=os.path.dirname(os.path.abspath(__file__)),
+    parser.add_argument("--root", default=os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shared", "services", "state")),
                         help="the directory holding den_boot_key.c and .h")
     parser.add_argument("--selftest", action="store_true",
                         help="prove the gate refuses the development key by bytes")

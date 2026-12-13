@@ -90,6 +90,51 @@ void den_boot_service_low_battery_shutdown(den_boot_splash *splash,
         (void)den_board_6g_power_off(pmu);
 }
 
+/* --- debounced Play+Centre Service Mode entry ---------------------------- */
+
+uint8_t den_boot_service_hold_requested(uint32_t (*wheel_read)(void),
+                                        uint32_t (*now_us)(void))
+{
+    uint32_t start;
+    uint32_t hold_since = 0u;
+    uint8_t holding = 0u;
+
+    if (wheel_read == NULL)
+        return 0u;
+    if (now_us == NULL)
+    {
+        return ((wheel_read() & DEN_BOOT_SERVICE_HOLD_RAW)
+                == DEN_BOOT_SERVICE_HOLD_RAW)
+               ? 1u
+               : 0u;
+    }
+
+    start = now_us();
+    for (;;)
+    {
+        uint32_t now = now_us();
+        uint32_t raw = wheel_read();
+
+        if ((raw & DEN_BOOT_SERVICE_HOLD_RAW) == DEN_BOOT_SERVICE_HOLD_RAW)
+        {
+            if (holding == 0u)
+            {
+                holding = 1u;
+                hold_since = now;
+            }
+            if ((uint32_t)(now - hold_since) >= DEN_BOOT_SERVICE_DEBOUNCE_US)
+                return 1u;
+        }
+        else
+        {
+            holding = 0u;
+        }
+
+        if ((uint32_t)(now - start) >= DEN_BOOT_SERVICE_DETECT_WINDOW_US)
+            return 0u;
+    }
+}
+
 /* --- §8.5 refusal logging into valid 0xDF -------------------------------- */
 
 struct svc_part_window

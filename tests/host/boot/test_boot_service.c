@@ -118,6 +118,45 @@ static uint32_t fake_now_us(void)
     return s_clock_us;
 }
 
+/* Scripted clock/wheel for the hold-window cases: the clock advances a
+ * fixed 1 ms per call and the wheel reports the hold raw word for polls in
+ * [press, release). den_boot_service_hold_requested() reads the clock once
+ * for its start instant and once per poll, so poll k is sampled at elapsed
+ * k ms -- the poll counts asserted below are that coupling, stated. */
+static uint32_t s_hold_now_us;
+static uint32_t s_hold_now_calls;
+static uint32_t s_hold_wheel_polls;
+static uint32_t s_hold_press_poll;
+static uint32_t s_hold_release_poll;
+
+static uint32_t hold_now_stub(void)
+{
+    uint32_t now = s_hold_now_us;
+
+    ++s_hold_now_calls;
+    s_hold_now_us += 1000u; /* uint32 wrap is defined behaviour */
+    return now;
+}
+
+static uint32_t hold_wheel_stub(void)
+{
+    ++s_hold_wheel_polls;
+    if ((s_hold_wheel_polls >= s_hold_press_poll)
+        && (s_hold_wheel_polls < s_hold_release_poll))
+        return DEN_BOOT_SERVICE_HOLD_RAW;
+    return 0u;
+}
+
+static void hold_reset(uint32_t start_us, uint32_t press_poll,
+                       uint32_t release_poll)
+{
+    s_hold_now_us = start_us;
+    s_hold_now_calls = 0u;
+    s_hold_wheel_polls = 0u;
+    s_hold_press_poll = press_poll;
+    s_hold_release_poll = release_poll;
+}
+
 static void put_le32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -795,6 +834,71 @@ static int case_service_mode_dead_disk_zero_sectors(void)
     return 0;
 }
 
+static int case_service_hold_requested(void)
+{
+    CHECK_EQ(DEN_BOOT_SERVICE_DETECT_WINDOW_US, 250000u);
+    CHECK_EQ(DEN_BOOT_SERVICE_DEBOUNCE_US, 20000u);
+
+    /* Held from the first poll: debounced at 21 ms (poll 21), long before
+     * the window expires, and returned at once rather than at its end. */
+    hold_reset(0u, 1u, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub,
+                                             hold_now_stub),
+             1u);
+    CHECK_EQ(s_hold_wheel_polls, 21u);
+
+    /* Pressed slightly late, at 101 ms inside the 250 ms window, and held:
+     * debounced 20 ms after the press, at poll 121. */
+    hold_reset(0u, 101u, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub,
+                                             hold_now_stub),
+             1u);
+    CHECK_EQ(s_hold_wheel_polls, 121u);
+
+    /* A 10 ms glitch (polls 1..10) never reaches the 20 ms debounce and is
+     * ignored; the window then expires unpressed. */
+    hold_reset(0u, 1u, 11u);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub,
+                                             hold_now_stub),
+             0u);
+    CHECK_EQ(s_hold_wheel_polls, 250u);
+
+    /* Never pressed: the window expires and the answer is 0. */
+    hold_reset(0u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub,
+                                             hold_now_stub),
+             0u);
+    CHECK_EQ(s_hold_wheel_polls, 250u);
+
+    /* A hold begun at 241 ms has only 9 ms inside the window: bounded by
+     * the window, not extended by the debounce still owed. */
+    hold_reset(0u, 241u, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub,
+                                             hold_now_stub),
+             0u);
+    CHECK_EQ(s_hold_wheel_polls, 250u);
+
+    /* Wrap-safe across UINT32_MAX: the counter wraps between the first
+     * polls, and the unsigned subtractions still measure 20 ms. */
+    hold_reset(0xFFFFFF00u, 1u, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub,
+                                             hold_now_stub),
+             1u);
+    CHECK_EQ(s_hold_wheel_polls, 21u);
+
+    /* Degenerate readers: no wheel is an immediate miss without touching
+     * the clock; no clock degrades to the one raw sample. */
+    hold_reset(0u, 1u, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(NULL, hold_now_stub), 0u);
+    CHECK_EQ(s_hold_now_calls, 0u);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub, NULL), 1u);
+    CHECK_EQ(s_hold_wheel_polls, 1u);
+    hold_reset(0u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    CHECK_EQ(den_boot_service_hold_requested(hold_wheel_stub, NULL), 0u);
+    CHECK_EQ(s_hold_wheel_polls, 1u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "low battery <10% cutoff and #C63A2E blink",
       case_low_battery_cutoff_and_blink },
@@ -805,7 +909,9 @@ static const struct den_test_case cases[] = {
     { "0xDF refusal logger plain 512-byte MBR units first",
       case_refusal_logging_plain_512_units },
     { "service mode dead disk: 0 sectors enumerates NOT READY",
-      case_service_mode_dead_disk_zero_sectors }
+      case_service_mode_dead_disk_zero_sectors },
+    { "service mode Play+Centre hold window and debounce",
+      case_service_hold_requested }
 };
 
 int main(void)
