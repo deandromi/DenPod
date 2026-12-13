@@ -114,8 +114,14 @@ static void put_be32(uint8_t *p, uint32_t value)
 static uint8_t drive_byte(const struct fake_drive *d, uint64_t sector,
                           uint32_t offset)
 {
+    /* The HFS+ volume header the bridge's shroud probe validates: 'H+',
+     * version 4, at the shroud base +1024 (sector +2). */
+    static const uint8_t hfs_header[4] = { 0x48u, 0x2Bu, 0u, 4u };
+
     if ((sector == 0u) && (d->mbr_present != 0u))
         return d->mbr[offset];
+    if ((sector == (TEST_SHROUD + 2u)) && (offset < 4u))
+        return hfs_header[offset];
     return (uint8_t)(((sector * 31u) + (uint64_t)offset) & 0xFFu);
 }
 
@@ -327,6 +333,9 @@ struct fake_cable
     uint8_t ep_in_enabled;
     uint8_t ep_out_enabled;
     uint8_t address;
+    /* The host is on the bus sending resets/SETUPs: cable_poll then bumps
+     * usb->setups, which is how the real controller reports host activity. */
+    uint8_t host_activity;
 
     /* What the teardown looked like at the moment the controller was stopped:
      * the flush count and the ATA rail. The order is a requirement, not an
@@ -361,8 +370,9 @@ static den_err cable_stop(den_usb *usb)
 
 static void cable_poll(den_usb *usb)
 {
-    (void)usb;
     ++cable.polls;
+    if ((cable.host_activity != 0u) && (usb != NULL))
+        usb->setups++;
 }
 
 static den_err cable_ep0_send(den_usb *usb, const void *data, uint32_t length)
@@ -564,16 +574,43 @@ static void cable_unplug(void)
     now_ms += DEN_USB_BRIDGE_VBUS_MS + 1u;
 }
 
+/* Cable in: the PHY soft-connects before any ATA work (PHY first). */
+static int plug_and_connect_phy(void)
+{
+    cable_plug();
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_PHY_UP_NO_HOST);
+    CHECK_EQ(cable.inits, 1u);
+    CHECK(cable.cb != NULL);
+    return 0;
+}
+
+/* The host speaks (bus activity), the rail settles, the controller powers
+ * up, IDENTIFY answers: the sliced bring-up reaches READY. */
+static int host_appears_and_ready(void)
+{
+    cable.host_activity = 1u;
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    CHECK_EQ(bridge.active, 1u);
+    now_ms += DEN_USB_BRIDGE_RAIL_SETTLE_MS + 1u;
+    den_usb_bridge_poll(&bridge); /* settle done: controller power-up */
+    den_usb_bridge_poll(&bridge); /* IDENTIFY + window selection */
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_READY);
+    return 0;
+}
+
 /* Cable in, connect, one configuration: the state a host leaves the device in
  * before it sends the first CBW. */
 static int attach(void)
 {
     if (fresh() != 0)
         return 1;
-    cable_plug();
-    den_usb_bridge_poll(&bridge);
-    CHECK_EQ(bridge.active, 1u);
-    CHECK(cable.cb != NULL);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
     cable_configure(1u);
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(cable.rx_armed, 1u);
@@ -587,10 +624,10 @@ static int attach_high_speed(void)
     if (fresh() != 0)
         return 1;
     bridge.usb.high_speed = 1u;
-    cable_plug();
-    den_usb_bridge_poll(&bridge);
-    CHECK_EQ(bridge.active, 1u);
-    CHECK(cable.cb != NULL);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
     cable_configure(1u);
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(cable.rx_armed, 1u);
@@ -736,17 +773,27 @@ static int case_connect_needs_vbus(void)
     CHECK_EQ(cable.inits, 0u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
 
-    cable_plug();
-    den_usb_bridge_poll(&bridge);
-
-    CHECK_EQ(bridge.active, 1u);
+    /* PHY first: the soft-connect lands with no ATA rail, no controller
+     * power-up, and a zero-sector media-absent LUN. */
+    if (plug_and_connect_phy() != 0)
+        return 1;
     CHECK_EQ(bridge.usb_ready, 1u);
-    CHECK_EQ(cable.inits, 1u);
+    CHECK_EQ(ata_model.powered, 0u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
+    CHECK_EQ(bridge.msc.media_present, 0u);
+    CHECK_EQ(bridge.msc.disk.sector_count_512, 0u);
+
+    /* Host activity starts the sliced ATA bring-up to READY. */
+    if (host_appears_and_ready() != 0)
+        return 1;
     CHECK_EQ(ata_model.powered, 1u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 1u);
+    CHECK_EQ(bridge.msc.media_present, 1u);
     CHECK_EQ(bridge.msc.disk.base_sector_512, TEST_SHROUD);
     CHECK_EQ(bridge.msc.disk.sector_count_512, TEST_SECTORS - TEST_SHROUD);
     CHECK_EQ(bridge.msc.disk.read_only, false);
+    /* The shroud window is 8-sector aligned: 4096-byte host blocks. */
+    CHECK_EQ(bridge.msc.block_log2, DEN_MSC_BLOCK_LOG2);
     CHECK_EQ(bridge.msc.high_speed, 0u);
     CHECK_EQ(bridge.msc.configured, 0u);
     return 0;
@@ -758,12 +805,17 @@ static int case_connect_without_shroud(void)
         return 1;
     drive_build(0u);
 
-    cable_plug();
-    den_usb_bridge_poll(&bridge);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
 
     CHECK_EQ(bridge.active, 1u);
     CHECK_EQ(bridge.msc.disk.base_sector_512, 0u);
     CHECK_EQ(bridge.msc.disk.sector_count_512, TEST_SECTORS);
+    /* Whole-disk fallback is 512-byte blocks, never 4096 over a 512-unit
+     * table (that would shift every host LBA by 8x). */
+    CHECK_EQ(bridge.msc.block_log2, DEN_MSC_SMALL_BLOCK_LOG2);
     return 0;
 }
 
@@ -890,17 +942,21 @@ static int case_read_10(void)
     return write_one_block();
 }
 
-static int case_eject_flushes_and_restarts(void)
+static int case_eject_latches_without_reset(void)
 {
     if (attach() != 0)
         return 1;
     if (start_stop_eject() != 0)
         return 1;
 
-    /* The CSW has been answered, so the bridge can take the LUN down. */
+    /* The CSW has been answered, so the bridge can take the LUN down —
+     * and latch: no reset (that looped eject→reboot→remount forever), and
+     * no re-attach while VBUS simply stays high. */
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.active, 0u);
-    CHECK_EQ(bridge.should_reset, 1u);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_EJECTED_LATCHED);
+    CHECK_EQ(bridge.require_vbus_cycle, 1u);
+    CHECK_EQ(bridge.should_reset, 0u);
     CHECK_EQ(cable.stops, 1u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
     CHECK(drive.flushes >= 2u); /* once for the eject, once for the teardown */
@@ -908,6 +964,20 @@ static int case_eject_flushes_and_restarts(void)
      * still up when the controller went down. */
     CHECK_EQ(cable.flushes_at_stop, 2u);
     CHECK_EQ(cable.rail_at_stop, 1u);
+
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(cable.inits, 1u); /* still latched: no new session */
+    CHECK_EQ(bridge.active, 0u);
+
+    /* A VBUS cycle (0 then 1) starts a fresh session. */
+    cable_unplug();
+    den_usb_bridge_poll(&bridge);
+    cable_plug();
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(cable.inits, 2u);
+    /* The fake host is still talking, so the fresh PHY session found host
+     * activity in its first poll and went straight to enumerating. */
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
     return 0;
 }
 
@@ -919,16 +989,18 @@ static int case_vbus_drop_without_write_does_not_reset(void)
     cable_unplug();
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.active, 0u);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_DETACHED);
     CHECK_EQ(bridge.should_reset, 0u);
     CHECK_EQ(cable.stops, 1u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
-    CHECK_EQ(drive.flushes, 1u);
-    CHECK_EQ(cable.flushes_at_stop, 1u); /* flushed before the stop */
-    CHECK_EQ(cable.rail_at_stop, 1u);    /* rail off after the stop, not before */
+    /* Nothing was written, so nothing is owed a flush. */
+    CHECK_EQ(drive.flushes, 0u);
+    CHECK_EQ(cable.flushes_at_stop, 0u);
+    CHECK_EQ(cable.rail_at_stop, 1u); /* rail off after the stop, not before */
     return 0;
 }
 
-static int case_vbus_drop_after_write_restarts(void)
+static int case_vbus_drop_after_write_flushes_without_reset(void)
 {
     if (attach() != 0)
         return 1;
@@ -938,7 +1010,11 @@ static int case_vbus_drop_after_write_restarts(void)
     cable_unplug();
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.active, 0u);
-    CHECK_EQ(bridge.should_reset, 1u);
+    /* The write was flushed cleanly on the way out: reusable, no reset.
+     * (should_reset is now only a write whose flush itself failed.) */
+    CHECK_EQ(bridge.should_reset, 0u);
+    CHECK_EQ(drive.flushes, 1u);
+    CHECK_EQ(cable.flushes_at_stop, 1u);
     CHECK_EQ(cable.stops, 1u);
     return 0;
 }
@@ -975,8 +1051,10 @@ static int case_slow_spin_up_connects(void)
         return 1;
     drive.spin_up_until = now_ms + 5000u;
 
-    cable_plug();
-    den_usb_bridge_poll(&bridge);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
 
     CHECK_EQ(bridge.active, 1u);
     CHECK_EQ(bridge.last_err, DEN_OK);
@@ -987,8 +1065,10 @@ static int case_slow_spin_up_connects(void)
     return 0;
 }
 
-/* A connect that fails while the cable is attached must not cut AUTOLDO: the
- * cut restarts the spin-up and is the livelock the fix removes. The cable
+/* An ATA bring-up that fails while the cable is attached must not cut
+ * AUTOLDO (the cut restarts spin-up), and must not drop the USB device:
+ * the host still sees the enumerated device with no medium, and IDENTIFY
+ * retries throttled without re-resetting the controller. The cable
  * leaving is what removes the rail. */
 static int case_failed_connect_keeps_the_rail(void)
 {
@@ -998,14 +1078,24 @@ static int case_failed_connect_keeps_the_rail(void)
         return 1;
     drive.spin_up_until = 0xFFFFFFFFu; /* never ready */
 
-    cable_plug();
-    den_usb_bridge_poll(&bridge);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    cable.host_activity = 1u;
+    den_usb_bridge_poll(&bridge); /* ENUMERATING: rail settle starts */
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    now_ms += DEN_USB_BRIDGE_RAIL_SETTLE_MS + 1u;
+    den_usb_bridge_poll(&bridge); /* controller power-up */
+    den_usb_bridge_poll(&bridge); /* IDENTIFY attempt 1: times out */
 
-    CHECK_EQ(bridge.active, 0u);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    CHECK_EQ(bridge.active, 1u); /* USB stays up for the host */
+    CHECK_EQ(bridge.msc.media_present, 0u);
     CHECK_EQ(bridge.last_err, DEN_ERR_TIMEOUT);
+    CHECK_EQ(bridge.identify_tries, 1u);
     CHECK_EQ(bridge.rail_on, 1u);
     CHECK_EQ(ata_model.powered, 1u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 1u);
+    CHECK_EQ(cable.inits, 1u);
 
     cable_unplug();
     writes = fp_i2c_get()->register_writes;
@@ -1016,7 +1106,77 @@ static int case_failed_connect_keeps_the_rail(void)
     return 0;
 }
 
-static int case_missing_core_is_not_retried(void)
+static int case_charger_timeout_and_late_host(void)
+{
+    if (fresh() != 0)
+        return 1;
+
+    /* VBUS with no host activity: PHY up, rail off, then CHARGER_IDLE. */
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
+
+    now_ms += DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS + 1u;
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_CHARGER_IDLE);
+    CHECK_EQ(bridge.active, 0u); /* the Charging screen may show now */
+    CHECK_EQ(bridge.usb_ready, 1u); /* but the PHY stayed connected */
+    CHECK_EQ(cable.stops, 0u);
+    CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
+
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_CHARGER_IDLE);
+
+    /* A host arrives late on the same cable: enumeration resumes with no
+     * PHY re-init. */
+    if (host_appears_and_ready() != 0)
+        return 1;
+    CHECK_EQ(cable.inits, 1u);
+    CHECK_EQ(bridge.msc.disk.base_sector_512, TEST_SHROUD);
+    return 0;
+}
+
+static int case_precaptured_music_window(void)
+{
+    /* Aligned window: exposed verbatim at 4096-byte blocks. */
+    if (fresh() != 0)
+        return 1;
+    drive_build(0u);
+    den_usb_bridge_set_music_window(&bridge, 0x10000u, 0x8000u);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
+    CHECK_EQ(bridge.msc.disk.base_sector_512, 0x10000u);
+    CHECK_EQ(bridge.msc.disk.sector_count_512, 0x8000u);
+    CHECK_EQ(bridge.msc.block_log2, DEN_MSC_BLOCK_LOG2);
+
+    /* Unaligned base: 512-byte blocks. */
+    if (fresh() != 0)
+        return 1;
+    drive_build(0u);
+    den_usb_bridge_set_music_window(&bridge, 0x10001u, 0x8000u);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
+    CHECK_EQ(bridge.msc.disk.base_sector_512, 0x10001u);
+    CHECK_EQ(bridge.msc.block_log2, DEN_MSC_SMALL_BLOCK_LOG2);
+
+    /* A window that no longer fits the drive is ignored: the probed
+     * shroud window of this (shrouded) drive is exposed instead. */
+    if (fresh() != 0)
+        return 1;
+    den_usb_bridge_set_music_window(&bridge, TEST_SECTORS - 16u, 0x1000u);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    if (host_appears_and_ready() != 0)
+        return 1;
+    CHECK_EQ(bridge.msc.disk.base_sector_512, TEST_SHROUD);
+    return 0;
+}
+
+static int case_missing_core_latches_until_replug(void)
 {
     if (fresh() != 0)
         return 1;
@@ -1029,9 +1189,20 @@ static int case_missing_core_is_not_retried(void)
     CHECK_EQ(cable.inits, 1u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
 
+    /* While this attach lasts the dead core is not asked again (QEMU must
+     * not spam ATA/init on every poll)... */
     now_ms += 5000u;
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(cable.inits, 1u);
+
+    /* ...but VBUS falling clears the latch, so a replug retries. */
+    cable_unplug();
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.unsupported, 0u);
+    cable_plug();
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(cable.inits, 2u);
+    CHECK_EQ(bridge.unsupported, 1u);
     return 0;
 }
 
@@ -1047,13 +1218,15 @@ int main(void)
         { "full speed is 64 bytes", case_full_speed_64 },
         { "read(10) streams a block", case_read_10 },
         { "write(10) reaches the drive", case_write_10 },
-        { "eject flushes and restarts", case_eject_flushes_and_restarts },
+        { "eject latches for a vbus cycle, no reset", case_eject_latches_without_reset },
         { "vbus drop without a write", case_vbus_drop_without_write_does_not_reset },
-        { "vbus drop after a write", case_vbus_drop_after_write_restarts },
+        { "vbus drop after a write flushes, no reset", case_vbus_drop_after_write_flushes_without_reset },
         { "vbus is read every 20 ms", case_vbus_read_is_throttled },
         { "a slow spin-up still connects", case_slow_spin_up_connects },
         { "a failed connect keeps the rail", case_failed_connect_keeps_the_rail },
-        { "missing core is not retried", case_missing_core_is_not_retried }
+        { "charger timeout, then a late host", case_charger_timeout_and_late_host },
+        { "a precaptured music window wins", case_precaptured_music_window },
+        { "missing core latches until replug", case_missing_core_latches_until_replug }
     };
 
     drive_build(1u);

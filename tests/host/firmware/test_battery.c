@@ -265,6 +265,91 @@ static int case_dismiss_and_return_after_30s(void)
     return 0;
 }
 
+/* den_app_force_charging: the program shows Charging itself (the USB
+ * bridge's charger-idle entry), owns it, and clears any dismissal. */
+static int case_force_charging_shows_and_owns(void)
+{
+    fresh();
+    app.charging_dismissed = 1u;
+
+    den_app_force_charging(&app);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    CHECK_EQ(app.battery_charging_auto, 1u);
+    CHECK_EQ(app.charging_dismissed, 0u);
+
+    den_app_force_charging(NULL); /* a NULL app is a no-op, not a crash */
+    return 0;
+}
+
+/* The exit rule is !(charging || (present && full)): a cable still on the
+ * port but neither charging nor full no longer holds the screen. */
+static int case_charging_exit_when_present_but_idle(void)
+{
+    den_battery_status batt;
+
+    fresh();
+    batt = reading(80u, 1u, 0u, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+
+    batt = reading(80u, 0u, 0u, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.battery_charging_auto, 0u);
+    return 0;
+}
+
+/* Menu on the Charging screen dismisses it and sets the dismissal flag,
+ * so the next battery poll within the idle window does not snap back. */
+static int case_menu_dismisses_charging(void)
+{
+    den_battery_status batt;
+    uint32_t i;
+
+    fp_configure(0u, (uint16_t)DEN_LCD_CMD_8, (uint16_t)FP_W, (uint16_t)FP_H,
+                 0u);
+    fp_set_dma_polls(1u);
+    den_fake_time_reset();
+    den_fake_wheel_reset();
+    (void)den_time_init(den_fake_time_read);
+    memset(&app, 0, sizeof app);
+    fp_register_region(app.bringup.pixels,
+                       (uint32_t)sizeof app.bringup.pixels);
+    fp_register_region(app.bringup.lli, (uint32_t)sizeof app.bringup.lli);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), NULL, den_fake_wheel_read),
+             DEN_OK);
+    for (i = 0u; i < 16u; ++i)
+    {
+        den_err st = den_app_poll(&app);
+        if (st == DEN_OK)
+            break;
+        CHECK_EQ(st, DEN_ERR_BUSY);
+    }
+    CHECK_EQ(app.booted, 1u);
+
+    batt = reading(70u, 1u, 0u, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 1);
+    den_fake_time_advance(1000u);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.charging_dismissed, 1u);
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 0);
+    den_fake_time_advance(1000u);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+
+    /* No snap-back on the next reading inside the idle window. */
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    return 0;
+}
+
 static int case_in_place_track_text_change_repaints(void)
 {
     den_battery_status batt = reading(55u, 1u, 0u, 1u);
@@ -306,7 +391,13 @@ int main(void)
         { "Charging dismisses on button press and returns after 30 s idle",
           case_dismiss_and_return_after_30s },
         { "in-place track metadata changes trigger Charging repaint",
-          case_in_place_track_text_change_repaints }
+          case_in_place_track_text_change_repaints },
+        { "force_charging shows and owns the screen",
+          case_force_charging_shows_and_owns },
+        { "present but not charging leaves Charging",
+          case_charging_exit_when_present_but_idle },
+        { "Menu dismisses Charging without snap-back",
+          case_menu_dismisses_charging }
     };
 
     return den_test_run("battery", cases,

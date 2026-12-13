@@ -39,10 +39,22 @@
  *    seconds to answer IDENTIFY. The loop yields between blocks (§12.12) and
  *    this file never waits on the host.
  *
- * `should_reset` is the program's answer and latches: after an eject, or after
- * a cable left with bytes written, the volume is not in a state the next boot
- * may reuse without reading the medium again. den_main resets when it is set
- * and this module never clears it.
+ * `should_reset` is the program's answer and latches, but it is narrow:
+ * only a cable leaving after a write whose flush itself failed sets it.
+ * An eject does not (the medium is flushed and withdrawn, then the bridge
+ * waits latched for a VBUS cycle — resetting on eject was an infinite
+ * eject→reboot→remount loop), and neither does a clean unplug after
+ * writes. den_main resets when it is set and this module never clears it.
+ *
+ * PHY first, ATA later (§7.8's cable): a VBUS rising edge soft-connects the
+ * PHY with a zero-sector, media-absent LUN before the drive is touched, so
+ * a host (or a wall charger) sees a USB device within a pass, not after a
+ * spin-up. Only host activity (a bus reset, a SETUP, or configuration) —
+ * never VBUS alone — powers the ATA rail, after fw_release_for_usb has
+ * given the drive up: 300 ms of settle, one controller power-up, then
+ * IDENTIFY retries that do not re-reset the controller between tries.
+ * A wall charger that never speaks leaves the PHY connected but the rail
+ * off (CHARGER_IDLE) after 3 s, still watching for a late host.
  */
 #ifndef DEN_USB_BRIDGE_H_INCLUDED
 #define DEN_USB_BRIDGE_H_INCLUDED
@@ -68,6 +80,43 @@
 /* A refused connect (no drive, a PHY that will not reset) is retried at human
  * speed, not at loop speed. */
 #define DEN_USB_BRIDGE_RETRY_MS 1000u
+
+/* A refused PHY init (other than DEN_ERR_UNSUPPORTED, which latches for the
+ * attach — see den_usb_bridge_poll) is retried this soon after the failed
+ * attempt, measured from a fresh clock read taken after it, so a slow
+ * attempt cannot make the retry spin back-to-back. */
+#define DEN_USB_BRIDGE_PHY_RETRY_MS 500u
+
+/* After the ATA rail is switched on at the start of enumeration, the drive
+ * gets this long across passes before the controller is powered up: the
+ * rail-change glitch right after the storage window was released must be
+ * history, not a race the IDENTIFY pays for. */
+#define DEN_USB_BRIDGE_RAIL_SETTLE_MS 300u
+
+/* VBUS with no host data activity for this long is a wall charger, not a
+ * host: the PHY stays connected for a late host, the ATA rail stays off,
+ * and `active` drops so the Charging screen may show. */
+#define DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS 3000u
+
+/* The bridge's states. DETACHED is no cable (or an unsupported core, whose
+ * latch is cleared when VBUS falls); PHY_UP_NO_HOST is soft-connected and
+ * waiting to learn whether a host is there; ENUMERATING is the sliced ATA
+ * bring-up; READY is the exposed LUN; CHARGER_IDLE is PHY-up, rail-off,
+ * still listening; EJECTED_LATCHED is post-eject until a VBUS 0→1 cycle. */
+#define DEN_USB_BRIDGE_DETACHED 0u
+#define DEN_USB_BRIDGE_PHY_UP_NO_HOST 1u
+#define DEN_USB_BRIDGE_ENUMERATING 2u
+#define DEN_USB_BRIDGE_READY 3u
+#define DEN_USB_BRIDGE_CHARGER_IDLE 4u
+#define DEN_USB_BRIDGE_EJECTED_LATCHED 5u
+
+/* The sliced ATA bring-up inside ENUMERATING, one step per stretch of
+ * passes: rail settle, one controller power-up, IDENTIFY (with window
+ * selection on success). */
+#define DEN_USB_BRIDGE_ATA_NONE 0u
+#define DEN_USB_BRIDGE_ATA_RAIL_SETTLE 1u
+#define DEN_USB_BRIDGE_ATA_POWER_UP 2u
+#define DEN_USB_BRIDGE_ATA_IDENTIFY 3u
 
 /* How long the drive gets to answer the connect path, and why it is not
  * DEN_ATA_ANSWER_MS (§10.9's 2 s): a 6G HDD that has been idle spins down, and
@@ -148,13 +197,33 @@ typedef struct den_usb_bridge
     uint8_t vbus;         /* the last sample the PMU answered */
     uint8_t vbus_seen;    /* one sample has been taken */
     uint8_t rail_on;      /* the ATA rail is powered and must be removed */
-    uint8_t active;       /* the LUN is up and the loop drives the MSC */
+    uint8_t active;       /* the PHY is connecting, or a host is active:
+                           * the loop drives the MSC and shows Sync */
     uint8_t usb_ready;    /* den_usb_init succeeded and stop is owed */
     uint8_t unsupported;  /* the OTG core is not there: no retry, ever */
     uint8_t ejected;      /* the host asked for the medium */
     uint8_t wrote;        /* a WRITE reached the drive since the connect */
     uint8_t should_reset; /* den_main reads this and never clears it */
     uint8_t configuring;  /* applying SET_CONFIGURATION to den_msc */
+
+    /* The Wave-2B state machine (see the header's top note). `state` is one
+     * of the DEN_USB_BRIDGE_* names above; `ata_step` slices ENUMERATING. */
+    uint8_t state;
+    uint8_t ata_step;
+    uint8_t host_seen;           /* bus reset / SETUP / configured observed */
+    uint8_t require_vbus_cycle;  /* ejected: wait for VBUS 0, then 1 */
+    uint8_t msc_ready;           /* den_msc_init has bound this session */
+    uint8_t ata_powered_up;      /* den_ata_6g_power_up ran this session */
+    uint8_t ident_ready;         /* a validated IDENTIFY is in hand */
+    uint8_t last_high_speed;     /* speed last synced into den_msc */
+    uint8_t identify_tries;      /* IDENTIFY attempts since power-up */
+    uint8_t have_music_window;   /* a pre-captured window awaits ATA */
+    uint32_t snap_resets;        /* usb.resets when the PHY connected */
+    uint32_t snap_setups;        /* usb.setups when the PHY connected */
+    uint32_t phy_started_ms;     /* when the PHY soft-connected */
+    uint32_t rail_on_ms;         /* when the ATA rail was switched on */
+    uint64_t music_base_sec;     /* pre-captured window, 512-byte sectors */
+    uint64_t music_count_sec;
 } den_usb_bridge;
 
 /*
@@ -168,24 +237,41 @@ den_err den_usb_bridge_init(den_usb_bridge *bridge, den_pmu *pmu,
                             uint32_t (*clock_ms)(void *), void *clock_ctx);
 
 /*
+ * Capture the music window (in 512-byte sectors) the program found while
+ * the storage window was still open, for the next enumeration to expose
+ * verbatim when it still fits the identified drive. A zero count clears a
+ * stale capture. The program calls this as it releases the drive for USB.
+ */
+void den_usb_bridge_set_music_window(den_usb_bridge *bridge,
+                                     uint64_t base_sector_512,
+                                     uint64_t sector_count_512);
+
+/*
  * One pass of §12.11's loop.
  *
- * When VBUS appears and the LUN is down, this powers the ATA rail, brings the
- * controller up, identifies the drive and connects the OTG core. When the host
- * ejests or the cable leaves, it flushes the drive's cache, stops the
- * controller and removes the rail. While the LUN is up it polls the controller
- * and then the mass-storage state machine, in that order, so a completion
- * delivered inside the controller's poll is answered in the same pass.
+ * On a VBUS rising edge — from any screen, including with the storage
+ * window closed — the PHY soft-connects first (`active` rises) with a
+ * media-absent LUN. Host activity then starts the sliced ATA bring-up
+ * (rail settle, controller power-up, IDENTIFY, window selection) while
+ * ops.poll and den_msc_poll keep answering the host every pass; a failed
+ * ATA bring-up leaves the enumerated USB device present with
+ * media_present false (02/3A/00) and a throttled retry. No host activity
+ * for DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS drops to CHARGER_IDLE (rail off,
+ * PHY kept, `active` cleared) and a late bus reset or SETUP resumes
+ * enumeration seamlessly. An eject flushes, withdraws the medium, stops
+ * the PHY and latches until a VBUS cycle, without setting should_reset.
+ * A cable leaving flushes only what was written and sets should_reset
+ * only when that flush failed. In every connected state the controller
+ * is polled before the mass-storage machine, so a completion delivered
+ * inside the controller's poll is answered in the same pass.
  *
- * It never waits on the host and never calls den_usb_poll from a callback. A
- * missing core (QEMU's S5L8702 model reads GHWCFG2 as zero) is remembered:
- * such a board is not asked again on every pass.
- *
- * A refused connect while the cable is attached keeps the ATA rail powered and
- * retries at DEN_USB_BRIDGE_RETRY_MS; only a cable that has left (or a core
- * that is not there) removes the rail. Cutting AUTOLDO between retries restarts
- * the drive's spin-up and was the livelock that kept the bridge from ever
- * reaching den_usb_init. The last outcome is in `last_err`.
+ * It never waits on the host and never calls den_usb_poll from a callback.
+ * A missing core (QEMU's S5L8702 model reads GHWCFG2 as zero) latches
+ * `unsupported` for the current attach only: it is cleared when VBUS
+ * falls (and on the next rising edge), so a replug retries a transient
+ * refusal while a permanently absent core is not asked on every pass.
+ * Other PHY refusals retry at DEN_USB_BRIDGE_PHY_RETRY_MS from a fresh
+ * clock read. The last outcome is in `last_err`.
  */
 void den_usb_bridge_poll(den_usb_bridge *bridge);
 

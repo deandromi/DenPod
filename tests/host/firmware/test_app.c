@@ -303,7 +303,7 @@ static int case_registered_steps(void){
      * startup table in case_gaps; this case pins the registration itself. */
     CHECK_EQ(app.startup.count, 1u);
     CHECK_EQ(app.panel.step.group, 0u);
-    CHECK_EQ(app.panel.step.on_expiry, DEN_START_REFUSE);
+    CHECK_EQ(app.panel.step.on_expiry, DEN_START_DEGRADE);
     CHECK(app.panel.step.timeout_us != 0u);
 
     /* §11.13's order: the wheel is polled before the painter, so a slow band can
@@ -328,7 +328,10 @@ static int case_registered_steps(void){
 
 /* --- the refusal ---------------------------------------------------------- */
 
-static int case_refuse_without_panel(void)
+/* The panel step degrades on failure rather than refusing the boot: a
+ * slow panel (whose own init waits outrun the guessed limit) comes up
+ * late instead of reset-looping. The failure is recorded, not hidden. */
+static int case_degrade_without_panel(void)
 {
     const fp_state *panel;
 
@@ -336,25 +339,37 @@ static int case_refuse_without_panel(void)
     CHECK_EQ(wire_light(), DEN_OK);
     CHECK_EQ(den_app_init(&app, NULL, &light, den_fake_wheel_read), DEN_OK);
 
-    CHECK_EQ(den_app_poll(&app), DEN_ERR_TIMEOUT);
-    CHECK_EQ(app.booted, 0u);
-    CHECK_EQ(den_startup_outcome(&app.startup), DEN_START_REFUSED);
+    CHECK_EQ(den_app_poll(&app), DEN_OK);
+    CHECK_EQ(app.booted, 1u);
+    CHECK_EQ(den_startup_outcome(&app.startup), DEN_START_DEGRADED);
     /* The reason survives, and it is the display service's own vocabulary. */
     CHECK_EQ(app.panel_error, DEN_ERR_ARGUMENT);
     CHECK_STR(den_startup_failed_step(&app.startup), "panel");
-
-    /* Sticky: calling again does not restart the sequence and does not enter
-     * the loop. */
-    CHECK_EQ(den_app_poll(&app), DEN_ERR_TIMEOUT);
-    CHECK_EQ(app.booted, 0u);
-    CHECK_EQ(den_sched_passes(&app.sched), 0u);
-    CHECK_EQ(app.bringup.fb.stat.flushes, 0u);
 
     panel = fp_get();
     CHECK_EQ(panel->display_on, 0u);
     CHECK_EQ(panel->light_on, 0u);
     CHECK_EQ(panel->pixels_written, 0u);
     CHECK_EQ(panel->faults_light_before_picture, 0u);
+    return 0;
+}
+
+/* Warm-boot brightness: with no prefs partition to load a level from, the
+ * boot completion still applies the router's level to the light, instead
+ * of leaving it at whatever the light was initialised with. */
+static int case_boot_applies_brightness_without_prefs(void)
+{
+    fresh();
+    CHECK_EQ(den_pmu_init(&pmu), DEN_OK);
+    CHECK_EQ(den_backlight_init(&light, &pmu, 0x3Fu), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    /* The router's default level (index 1, 0x20) reached the PMU. */
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS),
+             den_ui_router_brightness_level(&app.ui_router));
+    CHECK(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS) != 0x3Fu);
     return 0;
 }
 
@@ -756,6 +771,32 @@ static int case_sleep_timer_cancels(void)
     den_fake_time_advance(30u * 60u * 1000000u);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_expired, 0u);
+    return 0;
+}
+
+/* While the Sync screen owns the cable the sleep timer is disarmed: its
+ * deadline does not fire (powering the device off mid-sync), and it does
+ * not fire deferred on the first pass after the cable leaves either. */
+static int case_sleep_timer_disarmed_while_sync(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+
+    /* Keep the backlight timeout out of this case: its 15 s would fire
+     * during the long advance below and muddy the sleep assertion. */
+    app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value =
+        "Always on";
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
+    CHECK(pass_ok());
+    CHECK(app.sleep_deadline_us != 0u);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_deadline_us, 0u);
+
+    den_fake_time_advance(15u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.light_off, 0u);
     return 0;
 }
 
@@ -1175,7 +1216,9 @@ static const struct den_test_case cases[] = {
     {"the order, and the light last", case_boot},
     {"a warm handoff writes nothing", case_warm_boot_attaches_without_a_flash},
     {"the steps this image registers", case_registered_steps},
-    {"a panel that will not come up", case_refuse_without_panel},
+    {"a panel that will not come up degrades", case_degrade_without_panel},
+    {"boot applies brightness without prefs",
+     case_boot_applies_brightness_without_prefs},
     {"one band per pass", case_loop_one_band_per_pass},
     {"an idle pass touches nothing", case_loop_idle_touches_nothing},
     {"the boot lands in the Root screen", case_boot_lands_in_root},
@@ -1184,6 +1227,8 @@ static const struct den_test_case cases[] = {
     {"the backlight times out and wakes", case_backlight_timeout_and_wake},
     {"the sleep timer fires once", case_sleep_timer_fires},
     {"the sleep timer cancels", case_sleep_timer_cancels},
+    {"the sleep timer is disarmed while syncing",
+     case_sleep_timer_disarmed_while_sync},
     {"the accent persists across a boot", case_accent_persists},
     {"the backlight timeout persists", case_backlight_persists},
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},

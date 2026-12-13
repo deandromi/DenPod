@@ -23,6 +23,7 @@
 #include <stddef.h>
 
 #include "den_board_6g.h"
+#include "den_storage.h"
 
 /* The caller's struct arrives with whatever the stack held; there is no
  * memset in this image (-nostdlib), and a byte loop cannot be turned into a
@@ -426,25 +427,64 @@ static void bridge_rail_off(den_usb_bridge *b)
     b->rail_on = 0u;
 }
 
-/* A connect that did not finish. The limit goes back to §10.9's answer budget
- * before returning, so the steady-state MSC callbacks keep their two seconds.
- *
- * The rail is the point of this function. A spun-down 6G can take longer than
- * one retry to answer IDENTIFY, and cutting AUTOLDO restarts that wait from
- * zero: the old path power-cycled the drive every 1 s and never connected.
- * While the cable is attached the drive stays powered across retries. Only a
- * cable that has left, or a core that will never be there, removes the rail. */
-static den_err bridge_fail(den_usb_bridge *b, den_err err)
+/* An HFS+ volume header answers at this sector: 'H+', version 4, the pair
+ * den_storage's music validator asks for. */
+static uint8_t bridge_hfs_header_at(den_usb_bridge *b, uint64_t sector)
 {
-    b->last_err = err;
-    b->ata.limit_ms = DEN_ATA_ANSWER_MS;
-    if (b->usb_ready != 0u) {
-        (void)b->ops.stop(&b->usb);
-        b->usb_ready = 0u;
-    }
-    if ((b->vbus == 0u) || (err == DEN_ERR_UNSUPPORTED) || (b->unsupported != 0u))
-        bridge_rail_off(b);
-    return err;
+    uint8_t header[DEN_MSC_SECTOR_BYTES];
+
+    if (!bridge_disk_read(b, sector, 1u, header))
+        return 0u;
+    return (uint8_t)(((header[0] == 0x48u) && (header[1] == 0x2Bu)
+                      && (header[2] == 0u) && (header[3] == 4u))
+                         ? 1u
+                         : 0u);
+}
+
+/* A candidate music window (512-byte sectors) validates when a header
+ * answers at its primary (+1024) or alternate (1024 from its end) spot. */
+static uint8_t bridge_music_valid_sectors(den_usb_bridge *b, uint64_t base,
+                                          uint64_t count)
+{
+    if (count < 3u)
+        return 0u;
+    if (bridge_hfs_header_at(b, base + 2u) != 0u)
+        return 1u;
+    return bridge_hfs_header_at(b, base + count - 2u);
+}
+
+/* den_storage_probe_io's music validator, in bytes, over the bridge's ATA. */
+static int bridge_music_valid_bytes(void *context, uint64_t base_bytes,
+                                    uint64_t length_bytes)
+{
+    den_usb_bridge *b = (den_usb_bridge *)context;
+
+    if ((b == NULL) || (length_bytes < (3u * DEN_MSC_SECTOR_BYTES)))
+        return 0;
+    return (bridge_music_valid_sectors(
+                b, base_bytes >> DEN_MSC_SECTOR_LOG2,
+                length_bytes >> DEN_MSC_SECTOR_LOG2)
+            != 0u)
+               ? 1
+               : 0;
+}
+
+static int bridge_read_sector_ctx(void *context, uint64_t sector, uint8_t *out)
+{
+    den_usb_bridge *b = (den_usb_bridge *)context;
+
+    if ((b == NULL) || (out == NULL))
+        return 0;
+    return bridge_disk_read(b, sector, 1u, out) ? 1 : 0;
+}
+
+/* Flush the drive's cache when there is a drive to flush. Returns 1 when
+ * the medium is flushed (or nothing was owed), 0 when the flush refused. */
+static uint8_t bridge_flush_media(den_usb_bridge *b)
+{
+    if ((b->rail_on == 0u) || (b->ident_ready == 0u))
+        return 1u;
+    return bridge_disk_flush(b) ? 1u : 0u;
 }
 
 /* The shroud: Apple's Disk Mode hides the firmware area, so LBA 0 of the LUN is
@@ -465,46 +505,247 @@ static uint64_t bridge_shrouded_base(den_usb_bridge *b)
     return den_msc_detect_shrouded_base(&probe);
 }
 
-static den_err bridge_start(den_usb_bridge *b)
+/* Probe for a validated music window on the identified drive, reusing the
+ * storage lane's own discovery (den_storage_probe_mbr and its nested/GPT
+ * helpers — one implementation, §3.1.2) over a scratch storage whose only
+ * fact is the sector count. Falls back to a validated shroud boundary,
+ * then to a raw HFS+ superfloppy at sector 0. Returns 1 when found. */
+static uint8_t bridge_probe_window(den_usb_bridge *b, uint64_t *base_out,
+                                   uint64_t *count_out)
+{
+    uint8_t mbr[DEN_MSC_SECTOR_BYTES];
+
+    if (bridge_disk_read(b, 0u, 1u, mbr) && (mbr[510] == 0x55u)
+        && (mbr[511] == 0xAAu))
+    {
+        den_storage scratch;
+        den_storage_probe_io probe;
+        uint8_t *scratch_bytes = (uint8_t *)&scratch;
+        uint32_t i;
+        uint64_t shroud;
+
+        for (i = 0u; i < (uint32_t)sizeof scratch; ++i)
+            scratch_bytes[i] = 0u;
+        scratch.ident.sectors = b->ident.sectors;
+        probe.context = b;
+        probe.state_valid = NULL;
+        probe.music_valid = bridge_music_valid_bytes;
+
+        if ((den_storage_probe_mbr(&scratch, mbr, &probe) != 0)
+            && (scratch.have_music != 0u))
+        {
+            *base_out = scratch.music_base >> DEN_MSC_SECTOR_LOG2;
+            *count_out = scratch.music_length >> DEN_MSC_SECTOR_LOG2;
+            return 1u;
+        }
+        if ((den_storage_probe_nested_mbr(&scratch, mbr, &probe,
+                                          bridge_read_sector_ctx, b)
+             != 0)
+            && (scratch.have_music != 0u))
+        {
+            *base_out = scratch.music_base >> DEN_MSC_SECTOR_LOG2;
+            *count_out = scratch.music_length >> DEN_MSC_SECTOR_LOG2;
+            return 1u;
+        }
+        if ((den_storage_probe_gpt(&scratch, mbr, &probe,
+                                   bridge_read_sector_ctx, b)
+             != 0)
+            && (scratch.have_music != 0u))
+        {
+            *base_out = scratch.music_base >> DEN_MSC_SECTOR_LOG2;
+            *count_out = scratch.music_length >> DEN_MSC_SECTOR_LOG2;
+            return 1u;
+        }
+        shroud = bridge_shrouded_base(b);
+        if ((shroud != 0u) && (shroud < b->ident.sectors)
+            && (bridge_music_valid_sectors(b, shroud,
+                                           b->ident.sectors - shroud)
+                != 0u))
+        {
+            *base_out = shroud;
+            *count_out = b->ident.sectors - shroud;
+            return 1u;
+        }
+    }
+    if (bridge_music_valid_sectors(b, 0u, b->ident.sectors) != 0u)
+    {
+        *base_out = 0u;
+        *count_out = b->ident.sectors;
+        return 1u;
+    }
+    return 0u;
+}
+
+/* Choose the LUN window: a pre-captured music window that still fits,
+ * else a probed validated one (4096-byte blocks when both edges are
+ * 8-sector aligned), else the whole disk at 512-byte blocks — a whole-disk
+ * 4096 exposure over a 512-unit table would shift every host LBA by 8x. */
+static void bridge_pick_window(den_usb_bridge *b, uint64_t *base_out,
+                               uint64_t *count_out, uint32_t *block_out)
+{
+    uint64_t sectors = b->ident.sectors;
+    uint8_t have = 0u;
+
+    if ((b->have_music_window != 0u) && (b->music_count_sec != 0u)
+        && (b->music_base_sec <= sectors)
+        && (b->music_count_sec <= (sectors - b->music_base_sec)))
+    {
+        *base_out = b->music_base_sec;
+        *count_out = b->music_count_sec;
+        have = 1u;
+    }
+    else if (bridge_probe_window(b, base_out, count_out) != 0u)
+    {
+        have = 1u;
+    }
+    else
+    {
+        *base_out = 0u;
+        *count_out = sectors;
+    }
+
+    if (have == 0u)
+        *block_out = DEN_MSC_SECTOR_BYTES;
+    else
+        *block_out = (uint32_t)((((*base_out) & 7u) == 0u)
+                                        && (((*count_out) & 7u) == 0u)
+                                    ? DEN_MSC_BLOCK_BYTES
+                                    : DEN_MSC_SECTOR_BYTES);
+}
+
+/* Expose the picked window and present the medium. A setter refusal
+ * (outside the LBA48 ceiling) keeps the medium withdrawn and retries the
+ * identify step throttled rather than presenting a broken window. */
+static void bridge_expose_window(den_usb_bridge *b)
+{
+    uint64_t base = 0u;
+    uint64_t count = 0u;
+    uint32_t block = DEN_MSC_SECTOR_BYTES;
+
+    bridge_pick_window(b, &base, &count, &block);
+    if (b->ident.serial[0] != '\0')
+        (void)den_msc_set_serial(&b->msc, b->ident.serial);
+    if ((den_msc_set_disk_window(&b->msc, base, count) != DEN_OK)
+        || (den_msc_set_block_bytes(&b->msc, block) != DEN_OK))
+    {
+        b->last_err = DEN_ERR_STATE;
+        den_msc_set_media_present(&b->msc, false);
+        b->ata_step = DEN_USB_BRIDGE_ATA_IDENTIFY;
+        b->next_try_ms = b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;
+        return;
+    }
+    den_msc_set_media_present(&b->msc, true);
+    b->state = DEN_USB_BRIDGE_READY;
+    b->ata_step = DEN_USB_BRIDGE_ATA_NONE;
+    b->last_err = DEN_OK;
+    b->ejected = 0u;
+    b->wrote = 0u;
+}
+
+/* One sliced step of the ATA bring-up. Runs only from ENUMERATING, with
+ * ops.poll and den_msc_poll already serviced this pass, so the host keeps
+ * its descriptors and commands answered while the drive wakes. */
+static void bridge_enum_step(den_usb_bridge *b, uint32_t now)
+{
+    den_err err;
+    den_ata_status status;
+
+    if (b->ata_step == DEN_USB_BRIDGE_ATA_RAIL_SETTLE)
+    {
+        if (b->rail_on == 0u)
+        {
+            err = den_board_6g_ata_power(b->pmu, 1u);
+            if (err != DEN_OK)
+            {
+                b->last_err = err;
+                b->next_try_ms =
+                    b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;
+                return;
+            }
+            b->rail_on = 1u;
+            b->rail_on_ms = now;
+        }
+        if ((uint32_t)(now - b->rail_on_ms) < DEN_USB_BRIDGE_RAIL_SETTLE_MS)
+            return;
+        b->ata_step = DEN_USB_BRIDGE_ATA_POWER_UP;
+        b->next_try_ms = now;
+    }
+
+    if (b->ata_step == DEN_USB_BRIDGE_ATA_POWER_UP)
+    {
+        if (!bridge_deadline_reached(now, b->next_try_ms))
+            return;
+        /* The one-time connect budget (§10.9's answer budget would refuse
+         * a spun-down 6G); restored when IDENTIFY answers, so no MSC
+         * callback inherits it. */
+        b->ata.limit_ms = DEN_USB_BRIDGE_CONNECT_MS;
+        err = den_ata_6g_power_up(&b->ata_dev, b->clock_ms, b->clock_ctx);
+        if (err != DEN_OK)
+        {
+            b->ata.limit_ms = DEN_ATA_ANSWER_MS;
+            b->last_err = err;
+            b->next_try_ms =
+                b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;
+            return;
+        }
+        b->ata_powered_up = 1u;
+        b->identify_tries = 0u;
+        b->ata_step = DEN_USB_BRIDGE_ATA_IDENTIFY;
+        b->next_try_ms = now;
+        return; /* IDENTIFY on a later pass: the slice is the point */
+    }
+
+    if (b->ata_step == DEN_USB_BRIDGE_ATA_IDENTIFY)
+    {
+        if (!bridge_deadline_reached(now, b->next_try_ms))
+            return;
+        b->ata.limit_ms = DEN_USB_BRIDGE_CONNECT_MS;
+        status = den_ata_identify(&b->ata, &b->ident);
+        if ((b->ata_dev.port_timeout != 0u) || (status != DEN_ATA_OK)
+            || (b->ident.sectors == 0u) || (b->ident.sector_bytes != 512u))
+        {
+            den_err ferr;
+
+            if ((b->ata_dev.port_timeout != 0u)
+                || (status == DEN_ATA_TIMEOUT))
+                ferr = DEN_ERR_TIMEOUT;
+            else if ((b->ident.sectors == 0u)
+                     || (b->ident.sector_bytes != 512u))
+                ferr = DEN_ERR_STATE;
+            else
+                ferr = bridge_ata_error(status);
+            b->last_err = ferr;
+            /* The controller is not re-reset between IDENTIFY tries: a
+             * slow spin-up answers on a later try with the same power-up.
+             * Only three failures buy a fresh power-up. */
+            b->identify_tries++;
+            if (b->identify_tries >= 3u)
+            {
+                b->ata_powered_up = 0u;
+                b->ata_step = DEN_USB_BRIDGE_ATA_POWER_UP;
+                b->identify_tries = 0u;
+                b->ata.limit_ms = DEN_ATA_ANSWER_MS;
+            }
+            b->next_try_ms =
+                b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;
+            return;
+        }
+        b->ident_ready = 1u;
+        b->ata.limit_ms = DEN_ATA_ANSWER_MS;
+        bridge_expose_window(b);
+    }
+}
+
+/* Bind den_msc to a zero-sector, media-absent disk: the LUN a host sees
+ * while the PHY connects and the ATA side is still asleep. */
+static den_err bridge_msc_bind_zero(den_usb_bridge *b)
 {
     struct den_msc_disk disk;
     struct den_msc_usb transport;
-    den_ata_status status;
-    uint64_t base;
     den_err err;
 
-    err = den_board_6g_ata_power(b->pmu, 1u);
-    if (err != DEN_OK)
-        return bridge_fail(b, err);
-    b->rail_on = 1u;
-
-    /* The one-time connect gets the drive's spin-up budget, not §10.9's answer
-     * budget. It is restored by bridge_fail or at the end of a successful
-     * start, so no MSC callback inherits it. */
-    b->ata.limit_ms = DEN_USB_BRIDGE_CONNECT_MS;
-
-    err = den_ata_6g_power_up(&b->ata_dev, b->clock_ms, b->clock_ctx);
-    if (err != DEN_OK)
-        return bridge_fail(b, err);
-
-    status = den_ata_identify(&b->ata, &b->ident);
-    if (b->ata_dev.port_timeout != 0u)
-        return bridge_fail(b, DEN_ERR_TIMEOUT);
-    if (status != DEN_ATA_OK)
-        return bridge_fail(b, bridge_ata_error(status));
-
-    /* The shroud probe reads the MBR through den_ata_read, so it is part of
-     * the same one-time connect and runs under the same budget. */
-    base = bridge_shrouded_base(b);
-    /* A shroud that does not fit the drive it was read from is not a window:
-     * expose the whole disk rather than a negative length. */
-    if (base >= b->ident.sectors)
-        base = 0u;
-
-    b->ata.limit_ms = DEN_ATA_ANSWER_MS;
-
-    disk.sector_count_512 = b->ident.sectors - base;
-    disk.base_sector_512 = base;
+    disk.sector_count_512 = 0u;
+    disk.base_sector_512 = 0u;
     disk.read_only = false;
     disk.read_512 = bridge_disk_read;
     disk.write_512 = bridge_disk_write;
@@ -524,24 +765,53 @@ static den_err bridge_start(den_usb_bridge *b)
 
     err = den_msc_init(&b->msc, &transport, &disk);
     if (err != DEN_OK)
-        return bridge_fail(b, err);
-    /* The controller's packets are 64 bytes; the descriptor must say so. */
-    den_msc_set_speed(&b->msc, false);
+        return err;
+    b->msc_ready = 1u;
+    den_msc_set_media_present(&b->msc, false);
+    b->last_high_speed = b->usb.high_speed;
+    den_msc_set_speed(&b->msc, b->usb.high_speed != 0u);
+    return DEN_OK;
+}
 
+/* PHY first: bind the absent-medium LUN, take the 100 mA limit, then
+ * soft-connect the core — all before the ATA rail is touched. */
+static den_err bridge_phy_start(den_usb_bridge *b, uint32_t now)
+{
+    den_err err;
+
+    err = bridge_msc_bind_zero(b);
+    if (err != DEN_OK)
+    {
+        b->last_err = err;
+        b->next_try_ms =
+            b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_PHY_RETRY_MS;
+        return err;
+    }
+    den_board_6g_usb_power(0u, 0u);
     err = b->ops.init(&b->usb, &bridge_callbacks, b);
-    if (err != DEN_OK) {
-        /* A core that is not there will not be there on the next pass either:
-         * QEMU's S5L8702 model leaves GHWCFG2 zero and den_usb refuses before
-         * touching the PHY. Remember it instead of powering the drive up once
-         * a second forever. */
+    if (err != DEN_OK)
+    {
+        b->last_err = err;
+        /* A core that is not there (QEMU's GHWCFG2 reads zero) latches for
+         * this attach only — cleared when VBUS falls, so a replug retries
+         * while a dead core is not asked on every pass. Any other refusal
+         * retries from a fresh clock read taken after the attempt, so a
+         * slow attempt cannot spin back-to-back. */
         if (err == DEN_ERR_UNSUPPORTED)
             b->unsupported = 1u;
-        return bridge_fail(b, err);
+        b->next_try_ms =
+            b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_PHY_RETRY_MS;
+        return err;
     }
-
-    b->last_err = DEN_OK;
     b->usb_ready = 1u;
     b->active = 1u;
+    b->last_err = DEN_OK;
+    b->snap_resets = b->usb.resets;
+    b->snap_setups = b->usb.setups;
+    b->host_seen = 0u;
+    b->state = DEN_USB_BRIDGE_PHY_UP_NO_HOST;
+    b->ata_step = DEN_USB_BRIDGE_ATA_NONE;
+    b->phy_started_ms = now;
     b->ejected = 0u;
     b->wrote = 0u;
     b->rx_dst = NULL;
@@ -549,17 +819,57 @@ static den_err bridge_start(den_usb_bridge *b)
     return DEN_OK;
 }
 
-/* `restart` is the answer to "may the next boot trust the volume as it is?".
- * The flush comes first because it is the only step whose data cannot be
- * recovered afterwards. */
-static void bridge_stop(den_usb_bridge *b, uint8_t restart)
+/* A host has spoken: 500 mA, and the sliced ATA bring-up begins. */
+static void bridge_begin_enumerating(den_usb_bridge *b, uint32_t now)
 {
-    struct den_ata_request request;
+    b->host_seen = 1u;
+    b->active = 1u;
+    b->state = DEN_USB_BRIDGE_ENUMERATING;
+    b->ata_step = DEN_USB_BRIDGE_ATA_RAIL_SETTLE;
+    b->next_try_ms = now;
+    den_board_6g_usb_power(1u, 0u);
+}
 
-    if (den_ata_begin_flush(&request, &b->ata, &b->ident) == DEN_ATA_OK) {
-        while (den_ata_poll(&request, &b->ata) == DEN_ATA_BUSY) {
-        }
-    }
+/* The cable left. Flush only what was written (the flush comes first
+ * because it is the only step whose data cannot be recovered afterwards);
+ * should_reset latches only when that flush itself failed — a clean
+ * unplug, written or not, is an ordinary stop the next boot re-reads. */
+static void bridge_detach(den_usb_bridge *b)
+{
+    uint8_t flush_ok = 1u;
+
+    if ((b->wrote != 0u) && (b->rail_on != 0u))
+        flush_ok = bridge_flush_media(b);
+    bridge_rail_off(b);
+    if (flush_ok == 0u)
+        b->should_reset = 1u;
+    if (b->msc_ready != 0u)
+        den_msc_set_media_present(&b->msc, false);
+
+    b->active = 0u;
+    b->ejected = 0u;
+    b->wrote = 0u;
+    b->rx_dst = NULL;
+    b->rx_len = 0u;
+    b->state = DEN_USB_BRIDGE_DETACHED;
+    b->ata_step = DEN_USB_BRIDGE_ATA_NONE;
+    b->host_seen = 0u;
+    b->require_vbus_cycle = 0u;
+    b->unsupported = 0u;
+    b->ata_powered_up = 0u;
+    b->ident_ready = 0u;
+    b->identify_tries = 0u;
+}
+
+/* The host ejected the medium and den_msc is idle: flush, withdraw,
+ * stop everything, and latch until a VBUS cycle. Deliberately no
+ * should_reset — resetting here rebooted into a remount the host then
+ * ejected again, forever. */
+static void bridge_eject_latch(den_usb_bridge *b)
+{
+    (void)bridge_flush_media(b);
+    if (b->msc_ready != 0u)
+        den_msc_set_media_present(&b->msc, false);
     bridge_rail_off(b);
 
     b->active = 0u;
@@ -567,9 +877,19 @@ static void bridge_stop(den_usb_bridge *b, uint8_t restart)
     b->wrote = 0u;
     b->rx_dst = NULL;
     b->rx_len = 0u;
-    if (restart != 0u)
-        b->should_reset = 1u;
-    b->next_try_ms = b->clock_ms(b->clock_ctx) + DEN_USB_BRIDGE_RETRY_MS;
+    b->state = DEN_USB_BRIDGE_EJECTED_LATCHED;
+    b->ata_step = DEN_USB_BRIDGE_ATA_NONE;
+    b->host_seen = 0u;
+    b->require_vbus_cycle = 1u;
+    b->ata_powered_up = 0u;
+    b->ident_ready = 0u;
+    b->identify_tries = 0u;
+}
+
+static void bridge_maybe_eject(den_usb_bridge *b)
+{
+    if ((b->ejected != 0u) && den_msc_idle(&b->msc))
+        bridge_eject_latch(b);
 }
 
 /* --- the public surface -------------------------------------------------- */
@@ -605,11 +925,31 @@ den_err den_usb_bridge_init(den_usb_bridge *bridge, den_pmu *pmu,
     bridge->ata.limit_ms = DEN_ATA_ANSWER_MS;
 
     den_msc_set_speed(&bridge->msc, false);
+    bridge->state = DEN_USB_BRIDGE_DETACHED;
+    bridge->ata_step = DEN_USB_BRIDGE_ATA_NONE;
 
     /* The first connect is immediate: the deadline is one retry in the past,
      * and the subtraction stays right across a clock wrap (§1.2). */
     bridge->next_try_ms = clock_ms(clock_ctx) - DEN_USB_BRIDGE_RETRY_MS;
     return DEN_OK;
+}
+
+void den_usb_bridge_set_music_window(den_usb_bridge *bridge,
+                                     uint64_t base_sector_512,
+                                     uint64_t sector_count_512)
+{
+    if (bridge == NULL)
+        return;
+    if (sector_count_512 == 0u)
+    {
+        bridge->have_music_window = 0u;
+        bridge->music_base_sec = 0u;
+        bridge->music_count_sec = 0u;
+        return;
+    }
+    bridge->music_base_sec = base_sector_512;
+    bridge->music_count_sec = sector_count_512;
+    bridge->have_music_window = 1u;
 }
 
 static void bridge_sample_vbus(den_usb_bridge *b, uint32_t now)
@@ -631,55 +971,146 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
 {
     den_usb_bridge *b = bridge;
     uint32_t now;
+    uint8_t prev_vbus;
+    uint8_t had_sample;
+    uint8_t rising;
 
     if ((b == NULL) || (b->clock_ms == NULL) || (b->pmu == NULL))
         return;
     now = b->clock_ms(b->clock_ctx);
 
+    prev_vbus = b->vbus;
+    had_sample = b->vbus_seen;
     bridge_sample_vbus(b, now);
 
-    if (b->active == 0u) {
-        if (b->vbus == 0u) {
-            /* A failed connect keeps the rail up while the cable is attached;
-             * the pass that first sees the cable gone is the one that removes
-             * it. bridge_rail_off is idempotent, so the common unplugged case
-             * costs one branch and no I2C write. */
-            if (b->rail_on != 0u)
-                bridge_rail_off(b);
-            return;
-        }
+    /* VBUS gone is final for this pass: the host cannot need an answer.
+     * Detach flushes what was written, stops the PHY, removes the rail,
+     * and clears the unsupported latch so the next plug retries. */
+    if (b->vbus == 0u)
+    {
+        if ((b->state != DEN_USB_BRIDGE_DETACHED) || (b->active != 0u)
+            || (b->usb_ready != 0u) || (b->rail_on != 0u))
+            bridge_detach(b);
+        else
+            b->unsupported = 0u;
+        return;
+    }
+
+    /* A rising edge (including the first sample ever, a boot onto a cable)
+     * clears the unsupported latch: never permanently dead. */
+    rising = (uint8_t)(((had_sample == 0u) || (prev_vbus == 0u)) ? 1u : 0u);
+    if (rising != 0u)
+    {
+        b->unsupported = 0u;
+        if (b->state == DEN_USB_BRIDGE_EJECTED_LATCHED)
+            b->state = DEN_USB_BRIDGE_DETACHED;
+    }
+    if (b->state == DEN_USB_BRIDGE_EJECTED_LATCHED)
+    {
+        b->require_vbus_cycle = 1u;
+        return; /* PHY stopped: nothing answers until the cycle completes */
+    }
+
+    if (b->state == DEN_USB_BRIDGE_DETACHED)
+    {
         if (b->unsupported != 0u)
             return;
         if (!bridge_deadline_reached(now, b->next_try_ms))
             return;
-        if (bridge_start(b) != DEN_OK) {
-            b->next_try_ms = now + DEN_USB_BRIDGE_RETRY_MS;
+        if (bridge_phy_start(b, now) != DEN_OK)
             return;
-        }
-        /* Attach is enumeration: the host has not sent a command yet. */
-        return;
+        /* Fall through: this same pass polls the fresh PHY. */
     }
+
+    if (b->usb_ready == 0u)
+        return;
 
     b->ops.poll(&b->usb);
 
-    /* A cable that left is gone now: the host cannot need an answer. An eject
-     * is different — the host is still there and is owed the CSW — so it waits
-     * until den_msc has nothing in flight. */
-    if (b->vbus == 0u) {
-        bridge_stop(b, (uint8_t)(b->wrote != 0u ? 1u : 0u));
-        return;
+    /* The negotiated speed reaches den_msc the pass it changes. */
+    if (b->usb.high_speed != b->last_high_speed)
+    {
+        b->last_high_speed = b->usb.high_speed;
+        if (b->msc_ready != 0u)
+            den_msc_set_speed(&b->msc, b->usb.high_speed != 0u);
     }
-    if ((b->ejected != 0u) && den_msc_idle(&b->msc)) {
-        bridge_stop(b, 1u);
-        return;
+
+    /* Host activity — a bus reset, a SETUP, or configuration since the
+     * PHY connected — is what powers the ATA rail. In CHARGER_IDLE the
+     * same test wakes enumeration seamlessly on a late host. */
+    if (((b->state == DEN_USB_BRIDGE_PHY_UP_NO_HOST)
+         || (b->state == DEN_USB_BRIDGE_CHARGER_IDLE))
+        && (b->host_seen == 0u)
+        && ((b->usb.resets != b->snap_resets)
+            || (b->usb.setups != b->snap_setups)
+            || (b->usb.configured != 0u)))
+    {
+        bridge_begin_enumerating(b, now);
     }
-    (void)den_msc_poll(&b->msc);
+
+    switch (b->state)
+    {
+    case DEN_USB_BRIDGE_PHY_UP_NO_HOST:
+        if ((uint32_t)(now - b->phy_started_ms)
+            >= DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS)
+        {
+            /* A wall charger: PHY stays for a late host, rail stays off,
+             * and `active` drops so Charging may show. */
+            b->state = DEN_USB_BRIDGE_CHARGER_IDLE;
+            b->active = 0u;
+        }
+        if (b->msc_ready != 0u)
+            (void)den_msc_poll(&b->msc);
+        break;
+    case DEN_USB_BRIDGE_CHARGER_IDLE:
+        b->active = 0u;
+        if (b->msc_ready != 0u)
+            (void)den_msc_poll(&b->msc);
+        break;
+    case DEN_USB_BRIDGE_ENUMERATING:
+        b->active = 1u;
+        /* An eject whose CSW has completed (in ops.poll above) latches
+         * before den_msc_poll re-arms the CBW pipe. */
+        bridge_maybe_eject(b);
+        if (b->state == DEN_USB_BRIDGE_ENUMERATING)
+        {
+            if (b->msc_ready != 0u)
+                (void)den_msc_poll(&b->msc);
+            bridge_enum_step(b, now);
+        }
+        break;
+    case DEN_USB_BRIDGE_READY:
+        b->active = 1u;
+        bridge_maybe_eject(b);
+        if ((b->state == DEN_USB_BRIDGE_READY) && (b->msc_ready != 0u))
+            (void)den_msc_poll(&b->msc);
+        break;
+    default:
+        break;
+    }
 }
 
 void den_usb_bridge_shutdown(den_usb_bridge *bridge)
 {
     if ((bridge == NULL) || (bridge->clock_ms == NULL))
         return;
-    if (bridge->active != 0u)
-        bridge_stop(bridge, 0u);
+    if ((bridge->active != 0u) || (bridge->usb_ready != 0u)
+        || (bridge->rail_on != 0u))
+    {
+        (void)bridge_flush_media(bridge);
+        bridge_rail_off(bridge);
+        if (bridge->msc_ready != 0u)
+            den_msc_set_media_present(&bridge->msc, false);
+        bridge->active = 0u;
+        bridge->ejected = 0u;
+        bridge->wrote = 0u;
+        bridge->rx_dst = NULL;
+        bridge->rx_len = 0u;
+        bridge->state = DEN_USB_BRIDGE_DETACHED;
+        bridge->ata_step = DEN_USB_BRIDGE_ATA_NONE;
+        bridge->host_seen = 0u;
+        bridge->ata_powered_up = 0u;
+        bridge->ident_ready = 0u;
+        bridge->identify_tries = 0u;
+    }
 }

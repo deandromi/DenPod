@@ -21,6 +21,7 @@
  * eight magic bytes; a page that does not is not one this image claims to
  * understand, and the boot is cold. */
 #include "den_backlight.h"
+#include "den_block.h"
 #include "den_board_6g.h"
 #include "den_boot_info.h"
 #include "den_codec.h"
@@ -76,6 +77,16 @@ static uint8_t s_warm_boot;
 
 static uint32_t s_battery_ms;
 static uint8_t s_battery_seen;
+static den_battery_status s_battery_last;
+static uint8_t s_battery_valid;
+static uint8_t s_battery_failures;
+
+/* The hold switch, read at the wheel's own cadence: the PMU read behind
+ * den_board_6g_hold is I2C, so it is throttled to every 20 ms here and the
+ * last answer is OR'd into the raw wheel word den_input polls. */
+static uint32_t s_hold_ms;
+static uint8_t s_hold_seen;
+static uint8_t s_hold_state;
 
 static uint32_t s_clock_last_us;
 static uint32_t s_clock_ms_acc;
@@ -98,9 +109,35 @@ static uint32_t fw_clock_ms(void *context)
     return s_clock_ms_acc;
 }
 
+/* The wheel word den_app's input service polls: the board's raw word plus
+ * the hold switch OR'd in (§6.6). The hold read is I2C, throttled to every
+ * 20 ms; between reads the last answer stands, so a switch flip is seen
+ * within one wheel poll of the throttle expiring, never later than 20 ms. */
+static uint32_t fw_wheel_read(void)
+{
+    uint32_t raw = den_board_6g_wheel_read();
+    uint32_t now = fw_clock_ms(NULL);
+
+    if ((s_hold_seen == 0u) || ((uint32_t)(now - s_hold_ms) >= 20u))
+    {
+        uint8_t held = 0u;
+
+        s_hold_seen = 1u;
+        s_hold_ms = now;
+        if (den_board_6g_hold(&s_pmu, &held) == DEN_OK)
+            s_hold_state = held;
+    }
+    if (s_hold_state != 0u)
+        raw |= DEN_WHEEL_RAW_HOLD;
+    return raw;
+}
+
 /* §3.6's charging screen, on the PMU's own cadence: one ADC conversion every
  * two seconds, and the screen decides for itself whether the cable owns it. A
- * refused reading is not an error: the previous one stays on the screen. */
+ * refused reading keeps the previous one — but only briefly: three refusals
+ * in a row (the PMU is not answering at all) are applied as "no cable", so
+ * the Charging screen leaves cleanly instead of standing on a dead reading
+ * forever. A single success resets the count. */
 static void fw_poll_battery(uint32_t now)
 {
     den_battery_status batt;
@@ -111,7 +148,26 @@ static void fw_poll_battery(uint32_t now)
     s_battery_seen = 1u;
     s_battery_ms = now;
     if (den_board_6g_battery(&s_pmu, &batt) == DEN_OK)
+    {
+        s_battery_last = batt;
+        s_battery_valid = 1u;
+        s_battery_failures = 0u;
         (void)den_app_update_battery(&s_app, &batt, s_usb.active);
+    }
+    else if (s_battery_valid != 0u)
+    {
+        s_battery_failures++;
+        if (s_battery_failures >= 3u)
+        {
+            den_battery_status gone = s_battery_last;
+
+            gone.usb_present = 0u;
+            gone.charging = 0u;
+            gone.full = 0u;
+            (void)den_app_update_battery(&s_app, &gone, s_usb.active);
+            s_battery_failures = 0u;
+        }
+    }
 }
 
 /* The ends of .bss, from firmware.ld. They are addresses, not objects: the
@@ -140,6 +196,11 @@ extern uint8_t _bss_end[];
 static uint32_t s_last_vbus_ms;
 static uint8_t s_vbus_seen;
 static uint8_t s_storage_released; /* the rail was given to the bridge */
+/* The drive belongs to USB from the first VBUS sample until a reclaim
+ * (or a give-up) completes — set even when storage never opened, so a
+ * cable present at boot goes straight to USB without opening the drive
+ * first, and the bridge is never polled while storage owns the rail. */
+static uint8_t s_usb_session_owned;
 
 /* Open §9.5's partition through the storage window, if the MBR named one. A
  * partition that is absent or whose headers do not validate is not an error:
@@ -162,12 +223,18 @@ static void fw_bind_prefs(void)
     }
 }
 
-/* Release the drive before a cable makes the USB bridge power the same rail. */
+/* Release the drive before a cable makes the USB bridge power the same
+ * rail — and claim the session even when the drive was never opened, so
+ * USB mode is entered from any screen and any storage state. The
+ * validated music window is captured into the bridge before the rail is
+ * given up (and cleared when none was validated, never stale). */
 static void fw_release_for_usb(uint32_t now)
 {
     uint8_t vbus = 0u;
+    uint64_t base = 0u;
+    uint64_t length = 0u;
 
-    if (s_storage.open == 0u)
+    if (s_usb_session_owned != 0u)
         return;
     if ((s_vbus_seen != 0u)
         && ((uint32_t)(now - s_last_vbus_ms) < DEN_MAIN_VBUS_MS))
@@ -176,8 +243,27 @@ static void fw_release_for_usb(uint32_t now)
     s_last_vbus_ms = now;
     if (den_board_6g_usb_vbus(&s_pmu, &vbus) != DEN_OK)
         return;
+    /* The bridge's own last sample counts too: either source seeing the
+     * cable releases the drive before the rail is contested. */
+    if ((vbus == 0u) && (s_usb.vbus != 0u))
+        vbus = 1u;
     if (vbus == 0u)
+    {
+        den_usb_bridge_set_music_window(&s_usb, 0u, 0u);
         return;
+    }
+
+    if ((s_storage.open != 0u)
+        && (den_storage_music_window(&s_storage, &base, &length) != 0))
+    {
+        den_usb_bridge_set_music_window(
+            &s_usb, base >> DEN_BLOCK_SECTOR_LOG2,
+            length >> DEN_BLOCK_SECTOR_LOG2);
+    }
+    else
+    {
+        den_usb_bridge_set_music_window(&s_usb, 0u, 0u);
+    }
 
     /* The bridge is about to own the rail. The player stops, the settings
      * unbind, and §9.5's window is closed before the controller is touched. */
@@ -186,8 +272,10 @@ static void fw_release_for_usb(uint32_t now)
     den_library_bridge_close(&s_library);
     (void)den_app_set_library(&s_app, NULL);
     den_playback_bridge_bind_library(&s_playback, NULL);
-    den_storage_release(&s_storage);
+    if (s_storage.open != 0u)
+        den_storage_release(&s_storage);
     s_storage_released = 1u;
+    s_usb_session_owned = 1u;
 }
 
 static void fw_import_companion_settings(void)
@@ -202,18 +290,37 @@ static void fw_import_companion_settings(void)
 
 static uint8_t s_reclaim_pending;
 static uint32_t s_reclaim_ms;
+static uint8_t s_reclaim_attempts;
 
-/* The cable has left and the bridge has stopped: take the drive back, re-read
- * its partitions (the companion may have changed them) and rebuild the index.
- * Leaves s_storage_released set if reopen refuses so the main loop can retry. */
-static void fw_reclaim_after_usb(void)
+/* Bounded reclaim retries at DEN_USB_BRIDGE_RETRY_MS: five attempts, then
+ * the Error screen (whose Centre retries through the same reopen path)
+ * instead of power-cycling the drive every few milliseconds forever. */
+#define DEN_MAIN_RECLAIM_ATTEMPTS 5u
+
+/* The library bridge's degraded outcome on the Error screen, with its
+ * safe-mode offer. One place: boot, reclaim and Centre-retry all land here. */
+static void fw_show_library_error(uint32_t log_detail)
 {
-    if ((s_storage_released == 0u) || (s_storage.open != 0u))
-        return;
+    s_app.ui_router.error.code_text = s_library.error_code;
+    s_app.ui_router.error.title = s_library.error_title;
+    s_app.ui_router.error.detail_text = s_library.error_detail;
+    s_app.ui_router.error.safe_mode_available = 1u;
+    (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE, 9u,
+                                log_detail, 0u);
+    (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
+}
+
+/* Reopen the drive, rebind prefs and the index, and restore the queue.
+ * Returns 1 when the library opened (the caller shows the Root). Shared
+ * by the post-USB reclaim and the Error screen's Centre retry. */
+static uint8_t fw_reopen_and_bind_library(void)
+{
     if (den_storage_reopen(&s_storage) != DEN_OK)
-        return;
+        return 0u;
     s_storage_released = 0u;
+    s_usb_session_owned = 0u;
     s_reclaim_pending = 0u;
+    s_reclaim_attempts = 0u;
     fw_bind_prefs();
     den_library_bridge_init(&s_library, &s_app);
     if (den_library_bridge_open_hfs(&s_library, &s_storage) == DEN_OK)
@@ -222,15 +329,40 @@ static void fw_reclaim_after_usb(void)
         den_playback_bridge_bind_library(&s_playback, &s_library);
         fw_import_companion_settings();
         den_playback_bridge_restore_queue(&s_playback);
+        return 1u;
     }
-    else if (s_library.degraded != 0u)
+    if (s_library.degraded != 0u)
+        fw_show_library_error(1u);
+    return 0u;
+}
+
+/* The cable has left and the bridge has stopped: take the drive back, re-read
+ * its partitions (the companion may have changed them) and rebuild the index.
+ * Throttled by the caller to DEN_USB_BRIDGE_RETRY_MS between attempts. */
+static void fw_reclaim_after_usb(void)
+{
+    if ((s_usb_session_owned == 0u) || (s_storage.open != 0u))
+        return;
+    if (fw_reopen_and_bind_library() != 0u)
     {
-        s_app.ui_router.error.code_text = s_library.error_code;
-        s_app.ui_router.error.title = s_library.error_title;
-        s_app.ui_router.error.detail_text = s_library.error_detail;
+        (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
+        return;
+    }
+    if (s_storage.open != 0u)
+        return; /* the drive is back; only the library degraded (Error shown) */
+    s_reclaim_attempts++;
+    if (s_reclaim_attempts >= DEN_MAIN_RECLAIM_ATTEMPTS)
+    {
+        /* Give up cleanly: ownership ends, the Error screen stands, and
+         * Centre-to-retry (or the next cable) drives the next attempt. */
+        s_reclaim_pending = 0u;
+        s_reclaim_attempts = 0u;
+        s_usb_session_owned = 0u;
+        s_app.ui_router.error.code_text = "E-04";
+        s_app.ui_router.error.title = "Disk read timeout";
+        s_app.ui_router.error.detail_text =
+            "Code E-04 - Drive did not answer after USB";
         s_app.ui_router.error.safe_mode_available = 1u;
-        (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
-                                    9u, 1u, 0u);
         (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
     }
 }
@@ -309,7 +441,7 @@ void den_main(void)
     }
 
     if (den_app_init(&s_app, den_board_6g_panel(), &s_light,
-                     den_board_6g_wheel_read) != DEN_OK) {
+                     fw_wheel_read) != DEN_OK) {
         den_power_reset();
     }
     (void)den_app_set_warm_boot(&s_app, s_warm_boot);
@@ -336,8 +468,29 @@ void den_main(void)
         if (status == DEN_OK) {
             break;
         }
-        if (status != DEN_ERR_BUSY) {
+        /* Only DEN_ERR_ARGUMENT resets: the panel step now degrades on
+         * expiry (a slow panel still boots), so a reset here on anything
+         * else would loop a slow-but-working panel forever. */
+        if (status == DEN_ERR_ARGUMENT) {
             den_power_reset();
+        }
+    }
+
+    /* A cable already on the port at boot owns the drive from the first
+     * loop pass: claim the USB session now and skip the storage/library
+     * open entirely, rather than opening the drive only to release it. */
+    {
+        uint8_t vbus = 0u;
+
+        if (den_board_6g_usb_vbus(&s_pmu, &vbus) == DEN_OK) {
+            s_vbus_seen = 1u;
+            s_last_vbus_ms = fw_clock_ms(NULL);
+            s_usb.vbus = vbus;
+            s_usb.vbus_seen = 1u;
+            if (vbus != 0u) {
+                s_usb_session_owned = 1u;
+                s_storage_released = 1u;
+            }
         }
     }
 
@@ -345,8 +498,10 @@ void den_main(void)
      * named. A drive that answers nothing is not a refusal to boot; the
      * settings then live for the session (§9.4). The binding happens after the
      * boot, so den_app_set_prefs restores the accent and the timeout now. */
-    if (den_storage_open(&s_storage, &s_pmu, fw_clock_ms, NULL) == DEN_OK) {
-        fw_bind_prefs();
+    if (s_usb_session_owned == 0u) {
+        if (den_storage_open(&s_storage, &s_pmu, fw_clock_ms, NULL) == DEN_OK) {
+            fw_bind_prefs();
+        }
     }
 
     /* §10.5's promotion, and only after the program's own self-test: the panel
@@ -383,13 +538,7 @@ void den_main(void)
         fw_import_companion_settings();
         den_playback_bridge_restore_queue(&s_playback);
     } else if ((s_storage.open != 0u) && (s_library.degraded != 0u)) {
-        s_app.ui_router.error.code_text = s_library.error_code;
-        s_app.ui_router.error.title = s_library.error_title;
-        s_app.ui_router.error.detail_text = s_library.error_detail;
-        s_app.ui_router.error.safe_mode_available = 1u;
-        (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
-                                    9u, 0u, 0u);
-        (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
+        fw_show_library_error(0u);
     }
 
     /* §11.2's last jump: the codec and the transmitter. Either can refuse and
@@ -417,10 +566,11 @@ void den_main(void)
      * every pass.
      *
      * The bridge runs beside the screen. `should_reset` is its one answer to
-     * the program: an ejected volume, or a cable that left with bytes written,
-     * is a volume the next boot must not trust without reading it again. */
+     * the program, and it is narrow: only a cable that left after a write
+     * whose flush refused is a volume the next boot must not reuse blind. */
     {
         uint8_t was_usb_active = 0u;
+        uint8_t was_charger_idle = 0u;
 
         fw_poll_battery(fw_clock_ms(NULL));
 
@@ -433,6 +583,22 @@ void den_main(void)
 
             if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
                 den_power_reset();
+            }
+
+            /* Error screen, Centre: retry the failed drive/library open
+             * through the same path the post-USB reclaim uses. Success
+             * shows the Root; failure leaves an updated Error screen. */
+            if (den_ui_router_take_error_retry(&s_app.ui_router) != 0u) {
+                uint8_t ok = 0u;
+
+                if ((s_storage.open == 0u) && (s_usb.active == 0u)) {
+                    ok = fw_reopen_and_bind_library();
+                }
+                if (ok != 0u) {
+                    (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
+                } else if (s_storage.open == 0u) {
+                    (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
+                }
             }
 
             /* §4.1's sleep timer fired: den_app has already cleared it, dropped
@@ -454,29 +620,61 @@ void den_main(void)
                 }
             }
 
-            den_usb_bridge_poll(&s_usb);
+            /* The bridge may not power the ATA rail while storage owns it:
+             * it is polled only once the session is USB's (or the drive is
+             * closed). fw_release_for_usb above ran first this pass, so a
+             * cable seen this pass is handled this pass. */
+            if ((s_storage.open == 0u) || (s_usb_session_owned != 0u)) {
+                den_usb_bridge_poll(&s_usb);
+            }
             if (s_usb.should_reset != 0u) {
                 den_power_reset();
             }
-            if ((s_usb.active != 0u) && (was_usb_active == 0u)) {
+
+            /* USB mode always takes over: while the bridge is active the
+             * Sync screen is level-asserted every pass, from any screen
+             * the person was on. */
+            if (s_usb.active != 0u) {
                 was_usb_active = 1u;
+                was_charger_idle = 0u;
                 s_reclaim_pending = 0u;
-                (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_SYNC);
-            } else if (s_usb.active == 0u) {
+                s_reclaim_attempts = 0u;
+                if (s_app.ui_router.active != DEN_UI_SCREEN_SYNC) {
+                    (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_SYNC);
+                }
+            } else {
                 if (was_usb_active != 0u) {
                     was_usb_active = 0u;
-                    s_reclaim_pending = 1u;
-                    s_reclaim_ms = now - DEN_MAIN_VBUS_MS;
                     (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
-                } else if ((s_storage_released != 0u) && (s_usb.vbus == 0u)
-                           && (s_reclaim_pending == 0u)) {
-                    /* Storage was released for VBUS before a failed connect:
-                     * reclaim once VBUS leaves even though active stayed 0. */
+                    if ((s_usb.vbus == 0u) && (s_usb_session_owned != 0u)
+                        && (s_reclaim_pending == 0u)) {
+                        /* First reclaim attempt is immediate; the loop
+                         * below throttles retries to DEN_USB_BRIDGE_RETRY_MS. */
+                        s_reclaim_pending = 1u;
+                        s_reclaim_ms = now - DEN_USB_BRIDGE_RETRY_MS;
+                    }
+                }
+                /* A wall charger (VBUS, no host): the bridge kept the PHY
+                 * up and dropped `active`; show Charging once, on entry. */
+                if (s_usb.state == DEN_USB_BRIDGE_CHARGER_IDLE) {
+                    if (was_charger_idle == 0u) {
+                        was_charger_idle = 1u;
+                        den_app_force_charging(&s_app);
+                    }
+                } else {
+                    was_charger_idle = 0u;
+                }
+                if ((s_usb_session_owned != 0u) && (s_usb.vbus == 0u)
+                    && (s_reclaim_pending == 0u)) {
+                    /* Released for VBUS before the bridge ever went active
+                     * (charger timeout, unsupported core, eject): reclaim
+                     * once VBUS leaves all the same. */
                     s_reclaim_pending = 1u;
-                    s_reclaim_ms = now - DEN_MAIN_VBUS_MS;
+                    s_reclaim_ms = now - DEN_USB_BRIDGE_RETRY_MS;
                 }
                 if ((s_reclaim_pending != 0u)
-                    && ((uint32_t)(now - s_reclaim_ms) >= DEN_MAIN_VBUS_MS)) {
+                    && ((uint32_t)(now - s_reclaim_ms)
+                        >= DEN_USB_BRIDGE_RETRY_MS)) {
                     s_reclaim_ms = now;
                     fw_reclaim_after_usb();
                 }

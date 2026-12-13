@@ -1071,6 +1071,33 @@ static int case_app_hold_timers_and_safe_mode(void)
     CHECK_EQ(den_ui_router_safe_mode(&app.ui_router), 1u);
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
 
+    /* A countdown that completes while the person has navigated away from
+     * the Error screen must not yank them back to the Root: only an Error
+     * screen in front is left by completion. */
+    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    app.ui_router.error.safe_mode_available = 1u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    pump_app(1u, DEN_APP_SAFE_MODE_HOLD_US + 50000u);
+    CHECK_EQ(app.safe_mode_counting, 1u);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    /* Now Playing (a system screen, so it replaces the Error top slot even
+     * at full stack depth) stands in for "navigated away". */
+    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_NOW_PLAYING),
+             DEN_OK);
+    for (s = 0u; s < 10u; ++s)
+        pump_app(1u, 1000000u);
+    CHECK_EQ(app.safe_mode_counting, 0u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+
+    /* Centre on the Error screen requests a retry, taken exactly once:
+     * this is the flag main.c polls to reopen the drive and library. */
+    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    app.ui_router.error.safe_mode_available = 0u;
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER),
+             DEN_OK);
+    CHECK_EQ(den_ui_router_take_error_retry(&app.ui_router), 1u);
+    CHECK_EQ(den_ui_router_take_error_retry(&app.ui_router), 0u);
+
     index_fixture_free(&fx);
     return 0;
 }

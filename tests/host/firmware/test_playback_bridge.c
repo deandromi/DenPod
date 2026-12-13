@@ -1145,6 +1145,46 @@ static int case_smart_shuffle_de_clumps_the_tail(void)
     return 0;
 }
 
+/* A restore that cannot run (no prefs store here — the reclaim-after-USB
+ * shape) must still leave an empty queue: stale track ids from the
+ * previous index must never point into the newly synced one. */
+static int case_restore_clears_stale_queue_first(void)
+{
+    den_model_track stale[3];
+    uint32_t i;
+
+    fresh();
+    stale[0] = (den_model_track)41u;
+    stale[1] = (den_model_track)42u;
+    stale[2] = (den_model_track)43u;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, stale, 3u), 1);
+    for (i = 0u; i < 3u; ++i)
+        bridge.orig_slots[i] = stale[i];
+    bridge.orig_count = 3u;
+    bridge.current = stale[0];
+    bridge.history[0] = stale[2];
+    bridge.history_count = 1u;
+    bridge.playing_number = 2u;
+
+    /* app.prefs is NULL after fresh(): restore refuses immediately. */
+    den_playback_bridge_restore_queue(&bridge);
+
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 0u);
+    CHECK_EQ(bridge.orig_count, 0u);
+    CHECK_EQ(bridge.current, DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(bridge.history_count, 0u);
+    CHECK_EQ(bridge.playing_number, 0u);
+    for (i = 0u; i < DEN_PLAYBACK_QUEUE_ROWS; ++i)
+    {
+        CHECK_EQ(bridge.slots[i], DEN_MODEL_TRACK_NONE);
+        CHECK_EQ(bridge.orig_slots[i], DEN_MODEL_TRACK_NONE);
+    }
+
+    /* A NULL bridge is still just a no-op. */
+    den_playback_bridge_restore_queue(NULL);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1182,7 +1222,9 @@ int main(void)
         { "sleep timer off never fades or stops",
           case_sleep_timer_off_never_fades_or_stops },
         { "smart shuffle de-clumps the tail",
-          case_smart_shuffle_de_clumps_the_tail }
+          case_smart_shuffle_de_clumps_the_tail },
+        { "restore clears a stale queue before refusing",
+          case_restore_clears_stale_queue_first }
     };
 
     if (tsm_init() != 0)

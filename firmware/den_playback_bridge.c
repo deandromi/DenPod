@@ -2776,8 +2776,30 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     uint16_t rcount = 0u;
     uint16_t i;
 
-    if ((bridge == NULL) || (bridge->app == NULL)
-        || (bridge->app->prefs == NULL) || (bridge->library == NULL))
+    if (bridge == NULL)
+        return;
+
+    /* Clear first, before any early return: after a USB reclaim the index
+     * may be a different file than the one these track ids came from, and
+     * a stale id pointing into the new index is a wrong song (or a track
+     * past its end), never a queue worth keeping. Every refusal below
+     * therefore restores to the empty queue, not to the previous sync's. */
+    bridge->queue.carrying = 0u;
+    bridge->queue.carried = 0u;
+    bridge->queue.origin = 0u;
+    (void)den_model_queue_clear(&bridge->queue);
+    for (i = 0u; i < DEN_PLAYBACK_QUEUE_ROWS; ++i)
+    {
+        bridge->slots[i] = DEN_MODEL_TRACK_NONE;
+        bridge->orig_slots[i] = DEN_MODEL_TRACK_NONE;
+    }
+    bridge->orig_count = 0u;
+    bridge->current = DEN_MODEL_TRACK_NONE;
+    bridge->history_count = 0u;
+    bridge->playing_number = 0u;
+
+    if ((bridge->app == NULL) || (bridge->app->prefs == NULL)
+        || (bridge->library == NULL))
         return;
     if (den_prefs_load_queue(bridge->app->prefs, &rec) != DEN_OK)
         return;

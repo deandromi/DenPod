@@ -127,16 +127,21 @@ typedef struct den_storage_probe_io
  *
  *   - Two readings are tried: the words as 512-byte sectors, and the words as
  *     4 KiB blocks (<< DEN_MSC_BLOCK_SHIFT sectors).
- *   - A reading is admissible only when every non-empty HFS+ (0xAF) or state
- *     (0xDF) entry fits inside the identified drive; a recognised entry past
- *     the drive disqualifies the whole reading, not just that entry.
+ *   - An entry whose span passes the drive disqualifies only that entry:
+ *     it is skipped, and the rest of the reading is still judged. (One stale
+ *     or padded entry left by a repartition tool must not poison a music
+ *     window the disk itself answers for.)
  *   - A reading validates when at least one of its windows passes its
  *     validator: the first 0xAF entry whose HFS+ header answers, or the first
  *     0xDF entry whose state log opens. Unvalidated kinds are not exposed.
  *   - Exactly one reading validates: its windows are exposed. Both validate
  *     with identical windows (the readings coincide): they are exposed. Both
- *     validate differently, or neither validates: nothing is exposed — an
- *     ambiguous or unrecognised table stays fail-closed, as an absent one is.
+ *     validate differently: the reading that found a music window wins —
+ *     exposing the music volume beats exposing nothing, and a state-only
+ *     reading on one side is not a reason to hide a volume the other side
+ *     validated. When both found music at different places, or neither
+ *     found any window under a consistent reading, nothing is exposed: an
+ *     ambiguous table stays fail-closed, as an absent one is.
  *
  * The drive's sector count is the caller's ident.sectors, already set. Any
  * windows recorded by a previous probe are cleared first, so the result is a
@@ -146,6 +151,39 @@ typedef struct den_storage_probe_io
  * over a sparse disk image. */
 int den_storage_probe_mbr(den_storage *storage, const uint8_t *mbr,
                           const den_storage_probe_io *probe);
+
+/* Read one 512-byte sector through a caller's seam (the production seam is
+ * the ATA-backed storage_read_512; a suite's is its sparse disk). Returns 1
+ * when `out512` was filled, 0 when the sector could not be read. */
+typedef int (*den_storage_read_sector_fn)(void *context, uint64_t sector,
+                                           uint8_t *out512);
+
+/* Nested MBR: a protective-style outer table whose 0xAF entry points at a
+ * sector that is itself an MBR (55 AA) rather than an HFS+ header. The
+ * nested entries' words are relative to the outer entry's start, in the
+ * same unit as each reading being tried; a nested 0xAF entry that fits the
+ * drive and passes the music validator exposes the music window (absolute
+ * bytes). Returns 1 when a window was exposed. */
+int den_storage_probe_nested_mbr(den_storage *storage, const uint8_t *outer_mbr,
+                                 const den_storage_probe_io *probe,
+                                 den_storage_read_sector_fn read_sector,
+                                 void *read_context);
+
+/* GPT: when `outer_mbr` is present it must carry a protective 0xEE entry.
+ * Probes the GPT header at LBA 1 (512-byte units) or LBA 8 (4 KiB units),
+ * walks the partition entries for Apple's HFS+ GUID
+ * ({0x48465300-0000-11AA-AA11-00306543ECAC}, mixed-endian on disk), and
+ * exposes the first such partition that fits the drive and passes the
+ * music validator. Returns 1 when a window was exposed. */
+int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
+                          const den_storage_probe_io *probe,
+                          den_storage_read_sector_fn read_sector,
+                          void *read_context);
+
+/* Raw HFS+ superfloppy: the volume header answers at sector 0 itself, so
+ * the whole drive is the music window. Returns 1 when exposed. */
+int den_storage_probe_raw_hfs(den_storage *storage,
+                              const den_storage_probe_io *probe);
 
 /* The two windows, in bytes, for a caller that wants one. False when the MBR
  * carried no partition of that kind. */

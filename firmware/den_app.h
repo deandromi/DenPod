@@ -294,6 +294,13 @@ den_err den_app_poll(den_app *app);
  * and mark the framebuffer dirty for the display participant. */
 den_err den_app_show_screen(den_app *app, den_ui_screen screen);
 
+/* §3.6's charging screen, entered by the program rather than by a battery
+ * reading: the USB bridge's charger-idle state (a cable with VBUS but no
+ * host) calls this once, so the screen is the program's (battery_charging_auto)
+ * and a later battery reading's exit rule may leave it. Also clears any
+ * earlier button dismissal. A NULL app is a no-op. */
+void den_app_force_charging(den_app *app);
+
 /* Bind §9.5's state partition, or unbind it with NULL. A bound store is read
  * once at boot (or immediately when this is called after the boot) to restore
  * §5.6's accent, and written whenever the accent changes. A NULL store — the

@@ -403,9 +403,17 @@ static int visit_screen(den_ui_screen screen)
     /* The screen reached the glass, not only the buffer. */
     CHECK(panel->pixels_written > pixels_before);
 
-    /* §4.6: Menu is one pop, back to the Root. */
+    /* §4.6: Menu is one pop, back to the Root — except on Sync, where it
+     * does nothing (the host owns that screen); Menu held still leaves. */
     CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_MENU),
              DEN_OK);
+    if (screen == DEN_UI_SCREEN_SYNC)
+    {
+        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SYNC);
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router,
+                                            DEN_UI_INPUT_MENU_HOLD),
+                 DEN_OK);
+    }
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
     CHECK_EQ(app.ui_router.depth, 1u);
     CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);

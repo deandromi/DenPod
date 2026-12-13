@@ -634,7 +634,16 @@ static void app_service_timers(den_app *app)
                                      : 0u;
     }
 
-    if ((app->sleep_deadline_us != 0u)
+    /* While the cable owns the screen the sleep timer must not power the
+     * device off mid-sync: disarm it outright rather than deferring the
+     * expiry to the first pass after the cable leaves. */
+    if (app->ui_router.active == DEN_UI_SCREEN_SYNC)
+    {
+        app->sleep_deadline_us = 0u;
+    }
+
+    if ((app->ui_router.active != DEN_UI_SCREEN_SYNC)
+        && (app->sleep_deadline_us != 0u)
         && den_time_reached(den_time_now(), app->sleep_deadline_us))
     {
         app->sleep_deadline_us = 0u;
@@ -680,7 +689,14 @@ static void app_service_timers(den_app *app)
                 app->safe_mode_counting = 0u;
                 app->ui_router.error.safe_mode_countdown = 0u;
                 den_ui_router_set_safe_mode(&app->ui_router, 1u);
-                (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ROOT);
+                /* Only the error screen is left by a completed countdown:
+                 * a person who navigated away during it (or a cable that
+                 * took the screen) is not yanked back to the Root. */
+                if (app->ui_router.active == DEN_UI_SCREEN_ERROR)
+                {
+                    (void)den_ui_router_show(&app->ui_router,
+                                             DEN_UI_SCREEN_ROOT);
+                }
             }
             (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
             app->ui_dirty = 1u;
@@ -732,6 +748,11 @@ static void app_enter_loop(den_app *app)
      * before the first frame is drawn so the person sees the settings they
      * chose, not the defaults followed by a repaint. */
     app_load_settings(app);
+    /* Apply the level unconditionally: with no prefs partition the load
+     * above applied nothing, and a warm handoff's light (or a cold boot's
+     * provisional level) would otherwise stand at whatever the light was
+     * initialised with instead of the router's remembered level. */
+    app_apply_brightness(app);
     (void)den_app_update_about(app);
 
     /* The light is on (den_bringup_boot left it on) and this pass is the first
@@ -1419,13 +1440,15 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->panel_error = DEN_OK;
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and
-     * the expiry is a refusal: a panel that will not come up is the one thing
-     * this image promises, so there is nothing to degrade to. */
+     * the expiry DEGRADES rather than refuses: a slow panel still comes up
+     * (its own waits routinely outrun a guessed limit), and refusing turned
+     * every slow-panel boot into a reset loop. The failure is still recorded
+     * (panel_error, the failed step) — degraded is reported, not hidden. */
     app->panel.step.name = "panel";
     app->panel.step.timeout_us = DEN_APP_PANEL_LIMIT_US;
     app->panel.step.step = panel_step;
     app->panel.step.group = 0u;
-    app->panel.step.on_expiry = (uint8_t)DEN_START_REFUSE;
+    app->panel.step.on_expiry = (uint8_t)DEN_START_DEGRADE;
     app->panel.app = app;
 
     /* The wheel's service, and the participant that drives it. §1.2 allows one
@@ -1563,6 +1586,17 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen)
     }
     app->ui_dirty = 1u;
     return DEN_OK;
+}
+
+void den_app_force_charging(den_app *app)
+{
+    if (app == NULL)
+    {
+        return;
+    }
+    app->battery_charging_auto = 1u;
+    app->charging_dismissed = 0u;
+    (void)den_app_show_screen(app, DEN_UI_SCREEN_CHARGING);
 }
 
 den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
@@ -1898,44 +1932,55 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         charging->playback_state = pb_state;
     }
 
-    if ((usb_data_active == 0u)
-        && ((batt->charging != 0u)
-            || ((batt->usb_present != 0u) && (batt->full != 0u))))
+    /* The cable owns the screen exactly while it is charging the cell, or
+     * a full cell still sits on the adapter. Every other reading — cable
+     * gone, or present but neither charging nor full — is the exit. */
     {
-        if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
-            && ((app->charging_dismissed == 0u)
-                || (den_time_since(app->last_activity_us)
-                    >= APP_CHARGING_IDLE_US)))
+        uint8_t cable_charging =
+            (uint8_t)(((batt->charging != 0u)
+                       || ((batt->usb_present != 0u) && (batt->full != 0u)))
+                          ? 1u
+                          : 0u);
+
+        if ((usb_data_active == 0u) && (cable_charging != 0u))
         {
-            if (den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_CHARGING)
-                == DEN_OK)
+            if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
+                && ((app->charging_dismissed == 0u)
+                    || (den_time_since(app->last_activity_us)
+                        >= APP_CHARGING_IDLE_US)))
             {
+                if (den_ui_router_show(&app->ui_router,
+                                       DEN_UI_SCREEN_CHARGING)
+                    == DEN_OK)
+                {
+                    app->battery_charging_auto = 1u;
+                    app->charging_dismissed = 0u;
+                    changed = 1u;
+                }
+            }
+            else if (app->ui_router.active == DEN_UI_SCREEN_CHARGING)
+            {
+                /* Already showing the cable's state: it stays the program's
+                 * to leave, even if the person turned the wheel on it. */
                 app->battery_charging_auto = 1u;
-                app->charging_dismissed = 0u;
-                changed = 1u;
             }
         }
-        else if (app->ui_router.active == DEN_UI_SCREEN_CHARGING)
+        else if (cable_charging == 0u)
         {
-            /* Already showing the cable's state: it stays the program's to
-             * leave, even if the person turned the wheel on it. */
-            app->battery_charging_auto = 1u;
-        }
-    }
-    else if ((batt->usb_present == 0u) && (batt->charging == 0u))
-    {
-        app->charging_dismissed = 0u;
-        if (app->battery_charging_auto != 0u)
-        {
-            /* The cable that put the screen there has gone. If the screen is
-             * still in front, it leaves; if a Sync or a person's screen took it
-             * while the cable was in, only the flag is cleared. */
-            if (app->ui_router.active == DEN_UI_SCREEN_CHARGING)
+            app->charging_dismissed = 0u;
+            if (app->battery_charging_auto != 0u)
             {
-                (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ROOT);
-                changed = 1u;
+                /* The cable's claim is over. If the screen is still in
+                 * front, it leaves; if a Sync or a person's screen took it
+                 * while the cable was in, only the flag is cleared. */
+                if (app->ui_router.active == DEN_UI_SCREEN_CHARGING)
+                {
+                    (void)den_ui_router_show(&app->ui_router,
+                                             DEN_UI_SCREEN_ROOT);
+                    changed = 1u;
+                }
+                app->battery_charging_auto = 0u;
             }
-            app->battery_charging_auto = 0u;
         }
     }
 
