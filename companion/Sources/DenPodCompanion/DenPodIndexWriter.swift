@@ -6,7 +6,8 @@
 // from that header and from `den_index.c`'s `parse_header`/`parse_record`
 // rather than re-invented here (§3.1.2: one contract, one owner).
 //
-// The on-disk header, of which the first 128 bytes are used:
+// The on-disk header (512 bytes). The first 128 bytes are the v1 header;
+// bytes 128…231 are Contract A's v1.1 additions and 232…511 stay zero:
 //
 //   0   u32 magic "DNIX"       32  u64 text offset
 //   4   u16 version            40  u64 orders offset
@@ -21,6 +22,14 @@
 //                             104  u64 anchors bytes
 //                             112  u64 seek index bytes
 //                             120  u64 seek data bytes
+// 128 u32 artist count        168  u64 artist_dir offset
+// 132 u32 album count         176  u64 artist_dir bytes
+// 136 7×u32 format counts     184  u64 album_dir offset
+// 164 u32 zero                192  u64 album_dir bytes
+//                             200  u64 artist_albums offset
+//                             208  u64 artist_albums bytes
+//                             216  u64 hash_index offset
+//                             224  u64 hash_index bytes
 //
 // The regions start on §12.13's 4 KiB page boundaries — the same layout the
 // storage lane's `index_fixture.c` writes, and the reason a 64-byte record is
@@ -177,6 +186,21 @@ public enum DenPodIndexWriter {
     public static let flagUnsorted: UInt8 = 0x02
     public static let flagSeekTable: UInt8 = 0x04
 
+    // Index v1.1 (Contract A). The v1 regions keep their exact offsets and
+    // layouts, so a legacy reader still opens the file; the v1.1 directory
+    // regions are appended after `seekData`, each on its own page boundary,
+    // and only readers that test `headerFlagDirs` look at them.
+    /// `DEN_INDEX_HEADER_FLAG_DIRS` — the header carries the v1.1 counts at
+    /// offset 128 and the `artist_dir`/`album_dir`/`artist_albums`/
+    /// `hash_index` regions follow `seekData`.
+    public static let headerFlagDirs: UInt32 = 0x0000_0001
+    public static let artistDirEntryBytes = 16
+    public static let albumDirEntryBytes = 24
+    public static let artistAlbumsEntryBytes = 8
+    public static let hashIndexEntryBytes = 16
+    /// `formatCounts` holds one count per `DEN_INDEX_FORMAT_*` value, 0…6.
+    public static let formatKindCount = 7
+
     /// The name §9.9's index has at the root of the music volume. Device
     /// discovery already reads this name as evidence of a DenPod.
     public static let fileName = "denpod-index"
@@ -193,9 +217,55 @@ public enum DenPodIndexWriter {
         }
     }
 
+    /// The v1.1 header fields at offsets 128…231, decoded. Present on every
+    /// file this writer emits; on a legacy v1 file the counts are zero and
+    /// `flags & headerFlagDirs == 0` says the regions are not there.
+    public struct V11Header: Equatable, Sendable {
+        public let flags: UInt32
+        public let artistCount: UInt32
+        public let albumCount: UInt32
+        /// One count per `DEN_INDEX_FORMAT_*` value (`formatByte`), 0…6.
+        public let formatCounts: [UInt32]
+        public let artistDirOffset: UInt64
+        public let artistDirBytes: UInt64
+        public let albumDirOffset: UInt64
+        public let albumDirBytes: UInt64
+        public let artistAlbumsOffset: UInt64
+        public let artistAlbumsBytes: UInt64
+        public let hashIndexOffset: UInt64
+        public let hashIndexBytes: UInt64
+
+        public init(flags: UInt32,
+                    artistCount: UInt32,
+                    albumCount: UInt32,
+                    formatCounts: [UInt32],
+                    artistDirOffset: UInt64,
+                    artistDirBytes: UInt64,
+                    albumDirOffset: UInt64,
+                    albumDirBytes: UInt64,
+                    artistAlbumsOffset: UInt64,
+                    artistAlbumsBytes: UInt64,
+                    hashIndexOffset: UInt64,
+                    hashIndexBytes: UInt64) {
+            self.flags = flags
+            self.artistCount = artistCount
+            self.albumCount = albumCount
+            self.formatCounts = formatCounts
+            self.artistDirOffset = artistDirOffset
+            self.artistDirBytes = artistDirBytes
+            self.albumDirOffset = albumDirOffset
+            self.albumDirBytes = albumDirBytes
+            self.artistAlbumsOffset = artistAlbumsOffset
+            self.artistAlbumsBytes = artistAlbumsBytes
+            self.hashIndexOffset = hashIndexOffset
+            self.hashIndexBytes = hashIndexBytes
+        }
+    }
+
     public enum IndexError: Error, Equatable, LocalizedError {
         case tooManyRecords
         case textTableTooLarge
+        case indexTooLarge
         case notAnIndex(String)
         case inconsistentHeader(String)
         case verificationFailed(String)
@@ -205,6 +275,8 @@ public enum DenPodIndexWriter {
             switch self {
             case .tooManyRecords:
                 return "an index cannot hold more than 2^32-1 records"
+            case .indexTooLarge:
+                return "the index regions exceed the format's u32 offsets"
             case .textTableTooLarge:
                 return "the index text table is larger than the format's u32 offsets"
             case .notAnIndex(let detail):
@@ -291,6 +363,80 @@ public enum DenPodIndexWriter {
         let pathOrder = pathOrder(working)
         let anchors = anchors(working)
 
+        // The v1.1 directories, grouped exactly as the device groups them
+        // (`den_model_library.c`): artists are the contiguous runs of one
+        // `artist_id` in the artist order, albums the contiguous runs of one
+        // `album_id` in the album order. The counts are the run counts, never
+        // a distinct-name count taken before sorting.
+        var artistDir: [(first: Int, tracks: Int, artistID: UInt32,
+                         firstRecord: Int)] = []
+        var position = 0
+        while position < artistOrder.count {
+            let artistID = working[artistOrder[position]].artistID
+            var end = position + 1
+            while end < artistOrder.count,
+                  working[artistOrder[end]].artistID == artistID {
+                end += 1
+            }
+            artistDir.append((first: position, tracks: end - position,
+                              artistID: artistID,
+                              firstRecord: artistOrder[position]))
+            position = end
+        }
+
+        var albumDir: [(first: Int, tracks: Int, albumID: UInt32,
+                        artistID: UInt32, firstRecord: Int)] = []
+        position = 0
+        while position < albumOrder.count {
+            let albumID = working[albumOrder[position]].albumID
+            var end = position + 1
+            while end < albumOrder.count,
+                  working[albumOrder[end]].albumID == albumID {
+                end += 1
+            }
+            let firstRecord = albumOrder[position]
+            albumDir.append((first: position, tracks: end - position,
+                             albumID: albumID,
+                             artistID: working[firstRecord].artistID,
+                             firstRecord: firstRecord))
+            position = end
+        }
+        let artistCount = artistDir.count
+        let albumCount = albumDir.count
+
+        // One tally per format byte (`DEN_INDEX_FORMAT_*`, 0…6): the same
+        // tally `den_model_library_counts` makes in file order.
+        var formatCounts = [UInt32](repeating: 0, count: formatKindCount)
+        for entry in working {
+            formatCounts[Int(formatByte(entry.track.format))] += 1
+        }
+
+        // `artist_albums`: every album under its artist, sorted by
+        // (artistID, albumIndex), where albumIndex is the album's position
+        // in `album_dir` — so an artist's albums are one contiguous segment.
+        let artistAlbums: [(artistID: UInt32, albumIndex: Int)] = albumDir
+            .enumerated()
+            .map { (artistID: $0.element.artistID, albumIndex: $0.offset) }
+            .sorted {
+                if $0.artistID != $1.artistID {
+                    return $0.artistID < $1.artistID
+                }
+                return $0.albumIndex < $1.albumIndex
+            }
+
+        // `hash_index`: every record by content hash, ties by record number,
+        // so a hash lookup is a binary search over a sorted table.
+        let hashIndex: [(contentHash: UInt64, record: Int)] = working
+            .enumerated()
+            .map { (contentHash: $0.element.track.contentHashLow,
+                    record: $0.offset) }
+            .sorted {
+                if $0.contentHash != $1.contentHash {
+                    return $0.contentHash < $1.contentHash
+                }
+                return $0.record < $1.record
+            }
+
         // The text table: offset 0 is the empty string, so "" is always a real
         // offset and never a special case.
         var text: [UInt8] = [0]
@@ -376,7 +522,13 @@ public enum DenPodIndexWriter {
         var seekDataArea = [UInt8](repeating: 0, count: seekDataBytes)
         for (slot, table) in seekTables.enumerated() {
             let entryAt = slot * seekEntryBytes
-            let dataOffset = slot * seekTableBytes
+            let (dataOffset, offsetOverflow) =
+                slot.multipliedReportingOverflow(by: seekTableBytes)
+            // The seek index stores the table offset as a u32; a table past
+            // that is refused here instead of trapping on the conversion.
+            guard !offsetOverflow, dataOffset <= Int(UInt32.max) else {
+                throw IndexError.indexTooLarge
+            }
             put32(&seekIndexArea, entryAt + 0, table.record)
             put32(&seekIndexArea, entryAt + 4, UInt32(dataOffset))
             put16(&seekIndexArea, entryAt + 8, UInt16(seekAnchorCount))
@@ -386,24 +538,101 @@ public enum DenPodIndexWriter {
             }
         }
 
+        // The v1.1 region bytes, each field at its contract offset from the
+        // region's first entry. Every entry is little-endian, like the rest
+        // of the file.
+        var artistDirArea = [UInt8](repeating: 0,
+                                    count: artistCount * artistDirEntryBytes)
+        for (index, entry) in artistDir.enumerated() {
+            let at = index * artistDirEntryBytes
+            put32(&artistDirArea, at + 0, UInt32(entry.first))
+            put32(&artistDirArea, at + 4, UInt32(entry.tracks))
+            put32(&artistDirArea, at + 8, entry.artistID)
+            put32(&artistDirArea, at + 12, UInt32(entry.firstRecord))
+        }
+
+        var albumDirArea = [UInt8](repeating: 0,
+                                   count: albumCount * albumDirEntryBytes)
+        for (index, entry) in albumDir.enumerated() {
+            let at = index * albumDirEntryBytes
+            put32(&albumDirArea, at + 0, UInt32(entry.first))
+            put32(&albumDirArea, at + 4, UInt32(entry.tracks))
+            put32(&albumDirArea, at + 8, entry.albumID)
+            put32(&albumDirArea, at + 12, entry.artistID)
+            put32(&albumDirArea, at + 16, UInt32(entry.firstRecord))
+            put32(&albumDirArea, at + 20, 0)
+        }
+
+        var artistAlbumsArea = [UInt8](
+            repeating: 0, count: albumCount * artistAlbumsEntryBytes)
+        for (index, entry) in artistAlbums.enumerated() {
+            let at = index * artistAlbumsEntryBytes
+            put32(&artistAlbumsArea, at + 0, entry.artistID)
+            put32(&artistAlbumsArea, at + 4, UInt32(entry.albumIndex))
+        }
+
+        var hashIndexArea = [UInt8](repeating: 0,
+                                    count: records * hashIndexEntryBytes)
+        for (index, entry) in hashIndex.enumerated() {
+            let at = index * hashIndexEntryBytes
+            put64(&hashIndexArea, at + 0, entry.contentHash)
+            put32(&hashIndexArea, at + 8, UInt32(entry.record))
+            put32(&hashIndexArea, at + 12, 0)
+        }
+
+        // Page alignment with the arithmetic checked: an offset that would
+        // wrap `Int` (or pass the format's u32 region offsets) is a refused
+        // index, never a runtime trap.
+        func pageAlignChecked(_ value: Int) throws -> Int {
+            let (sum, overflow) = value.addingReportingOverflow(pageBytes - 1)
+            guard !overflow else { throw IndexError.indexTooLarge }
+            return sum & ~(pageBytes - 1)
+        }
+        func checkedAdd(_ lhs: Int, _ rhs: Int) throws -> Int {
+            let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+            guard !overflow else { throw IndexError.indexTooLarge }
+            return sum
+        }
+
         // The regions, each on its own page boundary. `index_fixture.c` writes
         // the same shape: page zero holds the 512-byte header, and every later
         // region starts at a 4 KiB multiple so a record never straddles a page.
+        // The v1.1 regions follow `seekData` in the order artist_dir,
+        // album_dir, artist_albums, hash_index; no v1 offset moves.
         let recordsOffset = pageBytes
         let recordsBytes = records * recordBytes
-        let textOffset = pageAlign(recordsOffset + recordsBytes)
-        let ordersOffset = pageAlign(textOffset + text.count)
+        let textOffset = try pageAlignChecked(recordsOffset + recordsBytes)
+        let ordersOffset = try pageAlignChecked(textOffset + text.count)
         let ordersBytes = records * Int(orderCount) * 4
-        let anchorsOffset = pageAlign(ordersOffset + ordersBytes)
+        let anchorsOffset = try pageAlignChecked(ordersOffset + ordersBytes)
         let anchorsBytes = anchorCount * anchorBytes
         let seekIndexOffset = anchorsOffset + pageAlign(anchorsBytes)
         let seekDataOffset = seekEntries == 0
             ? seekIndexOffset
             : pageAlign(seekIndexOffset + seekIndexBytes)
-        let total = seekEntries == 0
-            ? seekDataOffset
-            : seekDataOffset + seekDataBytes
-        let headerFlags: UInt32 = seekEntries > 0 ? UInt32(flagSeekTable) : 0
+        // The seek region's end is a u32 region offset in this layout (the
+        // seek index's table offsets are u32, and every v1.1 region follows
+        // it), so a `seekDataOffset` past `UInt32.max` — or one whose end
+        // wraps — is refused with a clear error instead of trapping.
+        guard seekDataOffset <= Int(UInt32.max) else {
+            throw IndexError.indexTooLarge
+        }
+        let seekEnd = try checkedAdd(seekDataOffset, seekDataBytes)
+        guard seekEnd <= Int(UInt32.max) else {
+            throw IndexError.indexTooLarge
+        }
+        let artistDirOffset = try pageAlignChecked(seekEnd)
+        let albumDirOffset = try pageAlignChecked(
+            try checkedAdd(artistDirOffset, artistDirArea.count))
+        let artistAlbumsOffset = try pageAlignChecked(
+            try checkedAdd(albumDirOffset, albumDirArea.count))
+        let hashIndexOffset = try pageAlignChecked(
+            try checkedAdd(artistAlbumsOffset, artistAlbumsArea.count))
+        let total = try checkedAdd(hashIndexOffset, hashIndexArea.count)
+        var headerFlags: UInt32 = headerFlagDirs
+        if seekEntries > 0 {
+            headerFlags |= UInt32(flagSeekTable)
+        }
 
         var file = [UInt8](repeating: 0, count: total)
 
@@ -429,6 +658,22 @@ public enum DenPodIndexWriter {
         put64(&file, 104, UInt64(anchorsBytes))
         put64(&file, 112, UInt64(seekIndexBytes))
         put64(&file, 120, UInt64(seekDataBytes))
+        // The v1.1 header, bytes 128...231 of the 512-byte header; 232...511
+        // stay zero (the file started as zeroes and nothing writes there).
+        put32(&file, 128, UInt32(artistCount))
+        put32(&file, 132, UInt32(albumCount))
+        for index in 0..<formatKindCount {
+            put32(&file, 136 + index * 4, formatCounts[index])
+        }
+        put32(&file, 164, 0)
+        put64(&file, 168, UInt64(artistDirOffset))
+        put64(&file, 176, UInt64(artistCount) * UInt64(artistDirEntryBytes))
+        put64(&file, 184, UInt64(albumDirOffset))
+        put64(&file, 192, UInt64(albumCount) * UInt64(albumDirEntryBytes))
+        put64(&file, 200, UInt64(artistAlbumsOffset))
+        put64(&file, 208, UInt64(albumCount) * UInt64(artistAlbumsEntryBytes))
+        put64(&file, 216, UInt64(hashIndexOffset))
+        put64(&file, 224, UInt64(records) * UInt64(hashIndexEntryBytes))
 
         file.replaceSubrange(recordsOffset..<(recordsOffset + recordBytesArea.count),
                              with: recordBytesArea)
@@ -442,6 +687,22 @@ public enum DenPodIndexWriter {
                                  with: seekIndexArea)
             file.replaceSubrange(seekDataOffset..<(seekDataOffset + seekDataArea.count),
                                  with: seekDataArea)
+        }
+        if !artistDirArea.isEmpty {
+            file.replaceSubrange(artistDirOffset..<(artistDirOffset + artistDirArea.count),
+                                 with: artistDirArea)
+        }
+        if !albumDirArea.isEmpty {
+            file.replaceSubrange(albumDirOffset..<(albumDirOffset + albumDirArea.count),
+                                 with: albumDirArea)
+        }
+        if !artistAlbumsArea.isEmpty {
+            file.replaceSubrange(artistAlbumsOffset..<(artistAlbumsOffset + artistAlbumsArea.count),
+                                 with: artistAlbumsArea)
+        }
+        if !hashIndexArea.isEmpty {
+            file.replaceSubrange(hashIndexOffset..<(hashIndexOffset + hashIndexArea.count),
+                                 with: hashIndexArea)
         }
 
         return Data(file)
@@ -538,10 +799,152 @@ public enum DenPodIndexWriter {
                   read32(header, at: 0) == magic else {
                 throw IndexError.verificationFailed("the header magic did not read back")
             }
+            // Contract A: when the dirs flag is set, the v1.1 counts and
+            // regions must read back as written too — sizes matching their
+            // counts, every region page-aligned, in file bounds, and laid
+            // out sequentially after `seekData`. A legacy file (flag clear)
+            // skips this and is verified on its v1 header alone.
+            let v11 = try v11HeaderFields(in: header)
+            try validateV11Header(v11,
+                                  reserved164: read32(header, at: 164),
+                                  records: read32(header, at: 20),
+                                  seekDataOffset: read64(header, at: 64),
+                                  seekDataBytes: read64(header, at: 120),
+                                  fileBytes: expectedBytes)
+            guard (232..<headerBytes).allSatisfy({ header[$0] == 0 }) else {
+                throw IndexError.verificationFailed(
+                    "the v1.1 header padding did not read back as zero")
+            }
         } catch let error as IndexError {
             throw error
         } catch {
             throw IndexError.verificationFailed(error.localizedDescription)
+        }
+    }
+
+    /// The v1.1 header fields decoded from a whole index file, validated
+    /// against the file's own size (see `validateV11Header`). A legacy file
+    /// with the dirs flag clear decodes to zero counts and offsets.
+    public static func decodedV11Header(from rawData: Data) throws -> V11Header {
+        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+        guard data.count >= headerBytes else {
+            throw IndexError.notAnIndex("shorter than the 512-byte header")
+        }
+        let header = try v11HeaderFields(in: data)
+        try validateV11Header(header,
+                              reserved164: read32(data, at: 164),
+                              records: read32(data, at: 20),
+                              seekDataOffset: read64(data, at: 64),
+                              seekDataBytes: read64(data, at: 120),
+                              fileBytes: data.count)
+        return header
+    }
+
+    /// The v1.1 fields at their literal header offsets, with no bounds
+    /// validation beyond the bytes being there: the readback checks pair
+    /// this with `validateV11Header`, which needs the file's size rather
+    /// than the header slice's.
+    private static func v11HeaderFields(in data: Data) throws -> V11Header {
+        guard data.count >= 232 else {
+            throw IndexError.notAnIndex("shorter than the v1.1 header fields")
+        }
+        guard read32(data, at: 0) == magic else {
+            throw IndexError.notAnIndex("the magic is not DNIX")
+        }
+        guard read16(data, at: 4) == version else {
+            throw IndexError.notAnIndex("unsupported version \(read16(data, at: 4))")
+        }
+        return V11Header(
+            flags: read32(data, at: 76),
+            artistCount: read32(data, at: 128),
+            albumCount: read32(data, at: 132),
+            formatCounts: (0..<formatKindCount).map { read32(data, at: 136 + $0 * 4) },
+            artistDirOffset: read64(data, at: 168),
+            artistDirBytes: read64(data, at: 176),
+            albumDirOffset: read64(data, at: 184),
+            albumDirBytes: read64(data, at: 192),
+            artistAlbumsOffset: read64(data, at: 200),
+            artistAlbumsBytes: read64(data, at: 208),
+            hashIndexOffset: read64(data, at: 216),
+            hashIndexBytes: read64(data, at: 224))
+    }
+
+    /// Contract A's readback validation, applied only when the header's
+    /// dirs flag is set: region sizes must match their counts, the format
+    /// tally must sum to the record count, the reserved word at 164 must be
+    /// zero, and the four regions must sit page-aligned, sequentially after
+    /// `seekData`, inside the file. Every check is overflow-safe `UInt64`
+    /// arithmetic, so a corrupt header is refused, never trapped on.
+    private static func validateV11Header(_ header: V11Header,
+                                          reserved164: UInt32,
+                                          records: UInt32,
+                                          seekDataOffset: UInt64,
+                                          seekDataBytes: UInt64,
+                                          fileBytes: Int) throws {
+        guard header.flags & headerFlagDirs != 0 else { return }
+        guard reserved164 == 0 else {
+            throw IndexError.inconsistentHeader(
+                "v1.1 header reserved field at 164 is not zero")
+        }
+        guard header.artistDirBytes
+                == UInt64(header.artistCount) * UInt64(artistDirEntryBytes),
+              header.albumDirBytes
+                == UInt64(header.albumCount) * UInt64(albumDirEntryBytes),
+              header.artistAlbumsBytes
+                == UInt64(header.albumCount) * UInt64(artistAlbumsEntryBytes),
+              header.hashIndexBytes
+                == UInt64(records) * UInt64(hashIndexEntryBytes) else {
+            throw IndexError.inconsistentHeader(
+                "a v1.1 region size does not match its count")
+        }
+        let formatTotal = header.formatCounts.reduce(UInt64(0)) {
+            $0 + UInt64($1)
+        }
+        guard header.formatCounts.count == formatKindCount,
+              formatTotal == UInt64(records) else {
+            throw IndexError.inconsistentHeader(
+                "the v1.1 format counts do not sum to the record count")
+        }
+        guard fileBytes >= 0 else {
+            throw IndexError.inconsistentHeader("the file size is negative")
+        }
+        let regions: [(offset: UInt64, bytes: UInt64)] = [
+            (header.artistDirOffset, header.artistDirBytes),
+            (header.albumDirOffset, header.albumDirBytes),
+            (header.artistAlbumsOffset, header.artistAlbumsBytes),
+            (header.hashIndexOffset, header.hashIndexBytes),
+        ]
+        for region in regions {
+            guard region.offset % UInt64(pageBytes) == 0 else {
+                throw IndexError.inconsistentHeader(
+                    "a v1.1 region is not page-aligned")
+            }
+            guard region.offset <= UInt64(fileBytes),
+                  region.bytes <= UInt64(fileBytes) - region.offset else {
+                throw IndexError.inconsistentHeader(
+                    "a v1.1 region is outside the file")
+            }
+        }
+        let (seekEnd, seekOverflow) =
+            seekDataOffset.addingReportingOverflow(seekDataBytes)
+        guard !seekOverflow else {
+            throw IndexError.inconsistentHeader("the seek region wraps the file")
+        }
+        func pageAligned(_ value: UInt64) throws -> UInt64 {
+            let (sum, overflow) =
+                value.addingReportingOverflow(UInt64(pageBytes - 1))
+            guard !overflow else {
+                throw IndexError.inconsistentHeader("a v1.1 region offset wraps the file")
+            }
+            return sum & ~(UInt64(pageBytes) - 1)
+        }
+        var expected = try pageAligned(seekEnd)
+        for region in regions {
+            guard region.offset == expected else {
+                throw IndexError.inconsistentHeader(
+                    "a v1.1 region is not laid out sequentially after seekData")
+            }
+            expected = try pageAligned(region.offset + region.bytes)
         }
     }
 
@@ -581,6 +984,17 @@ public enum DenPodIndexWriter {
               read32(data, at: 16) == UInt32(recordBytes) else {
             throw IndexError.inconsistentHeader("page or record size")
         }
+
+        // Contract A: a file whose header carries the dirs flag must also
+        // carry consistent v1.1 counts and region bounds. A legacy v1 file
+        // (flag clear) is read on its v1 regions alone, exactly as before.
+        let v11 = try v11HeaderFields(in: data)
+        try validateV11Header(v11,
+                              reserved164: read32(data, at: 164),
+                              records: read32(data, at: 20),
+                              seekDataOffset: read64(data, at: 64),
+                              seekDataBytes: read64(data, at: 120),
+                              fileBytes: data.count)
 
         guard let records = Int(exactly: read32(data, at: 20)),
               let recordsOffset = Int(exactly: read64(data, at: 24)),

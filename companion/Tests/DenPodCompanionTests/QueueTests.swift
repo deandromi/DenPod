@@ -118,4 +118,31 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(queue.outstanding, 0)
         XCTAssertNil(queue.next())
     }
+
+    /// At scale the head index must behave exactly like the array it
+    /// replaced: 10,000 items in order, the one failure retried once at
+    /// the back, and the counters landing where the small cases put them.
+    func testLargeQueueDrainsInOrderWithOneRetryAtTheBack() {
+        let count = 10_000
+        var queue = SyncQueue(plan: plan(Array(0..<count)))
+        XCTAssertEqual(queue.outstanding, count)
+
+        XCTAssertEqual(queue.next()?.path, "Music/0.flac")
+        queue.complete(.failed)
+        XCTAssertEqual(queue.outstanding, count)
+
+        var handedOut: [String] = []
+        handedOut.reserveCapacity(count)
+        while let next = queue.next() {
+            handedOut.append(next.path)
+            queue.complete(.succeeded)
+        }
+
+        XCTAssertEqual(handedOut,
+                       (1..<count).map { "Music/\($0).flac" } + ["Music/0.flac"])
+        XCTAssertTrue(queue.isFinished)
+        XCTAssertEqual(queue.completed, count)
+        XCTAssertEqual(queue.attempted, count + 1)
+        XCTAssertTrue(queue.failures.isEmpty)
+    }
 }

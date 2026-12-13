@@ -139,11 +139,21 @@ public enum SyncPlanner {
         // them, so a write that the volume resolves onto one of these would
         // truncate a file the plan still needs. A removal's path is absent on
         // purpose: removals run first and vacate theirs.
-        var heldPaths: [String] = []
+        //
+        // Keyed by the folded path (`lowercased()`, exactly the fold
+        // `volumeTreatsAsOnePath` compares with) so a collision check is one
+        // dictionary lookup instead of a linear scan over every destination
+        // already admitted — O(1) where the scan was O(N) per line. The value
+        // is the first spelling inserted for that fold, which is the spelling
+        // the old first-match scan named in a refusal.
+        var heldPathsByFoldedPath: [String: String] = [:]
 
         for track in library {
             if let held = bySource.removeValue(forKey: track.contentHash) {
-                heldPaths.append(held.path)
+                let folded = held.path.lowercased()
+                if heldPathsByFoldedPath[folded] == nil {
+                    heldPathsByFoldedPath[folded] = held.path
+                }
 
                 // §7.7: the content is what identifies a track, so a different
                 // path is a move and not a transfer.
@@ -219,10 +229,13 @@ public enum SyncPlanner {
         // two transfers that resolve to one file, because the earlier one's bytes
         // would be truncated before the sync could report either. See
         // `PlanRefusal.transferOntoHeldPath`.
-        var occupied = heldPaths
+        var occupied = heldPathsByFoldedPath
         if !removeUnlistedDeviceEntries {
             for entry in bySource.values.sorted(by: { $0.path < $1.path }) {
-                occupied.append(entry.path)
+                let folded = entry.path.lowercased()
+                if occupied[folded] == nil {
+                    occupied[folded] = entry.path
+                }
             }
         }
         copies = admitted(copies, occupied: &occupied,
@@ -349,20 +362,23 @@ public enum SyncPlanner {
     /// destinations are as occupied as the device's own paths. `refusing` names the
     /// kind of line that gives way — the refusal case, not a second rule.
     private static func admitted(_ group: [PlanItem],
-                                 occupied: inout [String],
+                                 occupied: inout [String: String],
                                  refusing makeRefusal: (String, String) -> PlanRefusal,
                                  refusals: inout [PlanRefusal]) -> [PlanItem]
     {
         var kept: [PlanItem] = []
         kept.reserveCapacity(group.count)
         for item in group {
-            if let heldPath = occupied.first(where: {
-                volumeTreatsAsOnePath($0, item.path)
-            }) {
+            // `occupied` maps the folded destination to the first spelling
+            // the plan held for it, so this lookup folds exactly as
+            // `volumeTreatsAsOnePath` does (`lowercased()` on both sides)
+            // while naming the held spelling a refusal has always named.
+            let folded = item.path.lowercased()
+            if let heldPath = occupied[folded] {
                 refusals.append(makeRefusal(heldPath, item.path))
             } else {
                 kept.append(item)
-                occupied.append(item.path)
+                occupied[folded] = item.path
             }
         }
         return kept

@@ -98,6 +98,45 @@ final class DenPodIndexWriterTests: XCTestCase {
         var seekIndexBytes: UInt64 { u64(112) }
         var seekDataBytes: UInt64 { u64(120) }
 
+        // Contract A's v1.1 header fields, at their literal offsets.
+        var artistCount: Int { Int(u32(128)) }
+        var albumCount: Int { Int(u32(132)) }
+        func formatCount(_ index: Int) -> UInt32 { u32(136 + index * 4) }
+        var reserved164: UInt32 { u32(164) }
+        var artistDirOffset: Int { Int(u64(168)) }
+        var artistDirBytes: UInt64 { u64(176) }
+        var albumDirOffset: Int { Int(u64(184)) }
+        var albumDirBytes: UInt64 { u64(192) }
+        var artistAlbumsOffset: Int { Int(u64(200)) }
+        var artistAlbumsBytes: UInt64 { u64(208) }
+        var hashIndexOffset: Int { Int(u64(216)) }
+        var hashIndexBytes: UInt64 { u64(224) }
+
+        func artistDir(_ index: Int) -> (first: UInt32, tracks: UInt32,
+                                          artistID: UInt32, firstRecord: UInt32) {
+            let at = artistDirOffset + index * 16
+            return (u32(at), u32(at + 4), u32(at + 8), u32(at + 12))
+        }
+
+        func albumDir(_ index: Int) -> (first: UInt32, tracks: UInt32,
+                                        albumID: UInt32, artistID: UInt32,
+                                        firstRecord: UInt32, reserved: UInt32) {
+            let at = albumDirOffset + index * 24
+            return (u32(at), u32(at + 4), u32(at + 8), u32(at + 12),
+                    u32(at + 16), u32(at + 20))
+        }
+
+        func artistAlbum(_ index: Int) -> (artistID: UInt32, albumIndex: UInt32) {
+            let at = artistAlbumsOffset + index * 8
+            return (u32(at), u32(at + 4))
+        }
+
+        func hashIndex(_ index: Int) -> (contentHash: UInt64, record: UInt32,
+                                         reserved: UInt32) {
+            let at = hashIndexOffset + index * 16
+            return (u64(at), u32(at + 8), u32(at + 12))
+        }
+
         func text(at offset: UInt32) -> String {
             let start = textOffset + Int(offset)
             var end = start
@@ -186,7 +225,8 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertEqual(index.recordBytes, 64)
         XCTAssertEqual(index.records, 3)
         XCTAssertEqual(index.seekEntries, 0, "the companion writes no seek tables")
-        XCTAssertEqual(index.flags, 0)
+        XCTAssertEqual(index.flags, DenPodIndexWriter.headerFlagDirs,
+                       "Contract A: the dirs flag is set, and no seek flag without seek tables")
 
         XCTAssertEqual(index.recordsOffset, 4096,
                        "records start on the second page")
@@ -207,8 +247,299 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertEqual(index.seekIndexBytes, 0)
         XCTAssertEqual(index.seekDataBytes, 0)
         XCTAssertEqual(index.seekDataOffset, index.seekIndexOffset)
-        XCTAssertEqual(index.data.count, index.seekDataOffset,
-                       "the file ends where the empty seek region starts")
+        // The v1.1 regions follow the (empty) seek region; the file ends at
+        // the end of `hash_index`, not where v1 used to end.
+        XCTAssertEqual(UInt64(index.data.count),
+                       UInt64(index.hashIndexOffset) + index.hashIndexBytes,
+                       "the file ends where hash_index ends")
+        XCTAssertGreaterThan(index.data.count, index.seekDataOffset)
+    }
+
+    // MARK: - Contract A v1.1 regions
+
+    /// Five artist groups (one of them `Unknown//Unsorted`) and six album
+    /// groups across all seven format bytes, so every v1.1 count is small
+    /// enough to state exactly.
+    private func v11Fixture() -> [DenPodIndexTrack] {
+        [
+            track("Music/beatles-abbey1.flac", artist: "The Beatles",
+                  album: "Abbey Road", title: "One", year: 1969,
+                  format: .flac, hashValue: 11),
+            track("Music/beatles-abbey2.m4a", artist: "Beatles",
+                  album: "Abbey Road", title: "Two", year: 1969,
+                  format: .alac, hashValue: 22),
+            track("Music/beatles-letitbe.mp3", artist: "The Beatles",
+                  album: "Let It Be", title: "Three", year: 1970,
+                  format: .mp3, hashValue: 33),
+            track("Music/apc.wav", artist: "A Perfect Circle",
+                  album: "Mer de Noms", title: "Four", year: 2000,
+                  format: .wav, hashValue: 44),
+            track("Music/3dd.aiff", artist: "3 Doors Down",
+                  album: "The Better Life", title: "Five", year: 2000,
+                  format: .aiff, hashValue: 55),
+            track("Music/zebra.m4a", artist: "Zebra", album: "Zebra",
+                  title: "Six", year: 1983, format: .aacLC, hashValue: 66),
+            track("Music/unknown.bin", format: .unknown, hashValue: 77),
+        ]
+    }
+
+    func testV11HeaderFieldsCountsAlignmentsAndSequentialLayout() throws {
+        let index = try parsed(v11Fixture())
+
+        XCTAssertEqual(index.flags & DenPodIndexWriter.headerFlagDirs,
+                       DenPodIndexWriter.headerFlagDirs)
+        XCTAssertEqual(index.artistCount, 5,
+                       "3 Doors Down, Beatles, A Perfect Circle, Zebra, Unsorted")
+        XCTAssertEqual(index.albumCount, 6,
+                       "Abbey Road is one album for both Beatles spellings")
+        XCTAssertEqual((0..<7).map { index.formatCount($0) },
+                       [1, 1, 1, 1, 1, 1, 1],
+                       "one record per format byte, UNKNOWN through AAC")
+        XCTAssertEqual(index.reserved164, 0)
+
+        XCTAssertEqual(index.artistDirBytes, UInt64(5 * 16))
+        XCTAssertEqual(index.albumDirBytes, UInt64(6 * 24))
+        XCTAssertEqual(index.artistAlbumsBytes, UInt64(6 * 8))
+        XCTAssertEqual(index.hashIndexBytes, UInt64(7 * 16))
+
+        for offset in [index.artistDirOffset, index.albumDirOffset,
+                       index.artistAlbumsOffset, index.hashIndexOffset] {
+            XCTAssertEqual(offset % 4096, 0, "every v1.1 region is page-aligned")
+        }
+
+        func pageAligned(_ value: Int) -> Int { (value + 4095) & ~4095 }
+        let seekEnd = index.seekDataOffset + Int(index.seekDataBytes)
+        XCTAssertEqual(index.artistDirOffset, pageAligned(seekEnd),
+                       "artist_dir follows seekData")
+        XCTAssertEqual(index.albumDirOffset,
+                       pageAligned(index.artistDirOffset + Int(index.artistDirBytes)))
+        XCTAssertEqual(index.artistAlbumsOffset,
+                       pageAligned(index.albumDirOffset + Int(index.albumDirBytes)))
+        XCTAssertEqual(index.hashIndexOffset,
+                       pageAligned(index.artistAlbumsOffset + Int(index.artistAlbumsBytes)))
+        XCTAssertEqual(UInt64(index.data.count),
+                       UInt64(index.hashIndexOffset) + index.hashIndexBytes)
+
+        for byte in 232..<512 {
+            XCTAssertEqual(index.data[byte], 0, "header byte \(byte) is zero padding")
+        }
+    }
+
+    /// The directories are the device's runs, reconstructed here from the
+    /// orders and records alone — the same walk `den_model_library.c` makes.
+    func testArtistDirAndAlbumDirMatchDeviceRunGrouping() throws {
+        let index = try parsed(v11Fixture())
+
+        var expectedArtists: [(first: UInt32, tracks: UInt32, artistID: UInt32,
+                               firstRecord: UInt32)] = []
+        var position = 0
+        while position < index.records {
+            let firstRecord = index.order(0, position)
+            let artistID = index.record(Int(firstRecord)).artistID
+            var end = position + 1
+            while end < index.records,
+                  index.record(Int(index.order(0, end))).artistID == artistID {
+                end += 1
+            }
+            expectedArtists.append((UInt32(position), UInt32(end - position),
+                                    artistID, firstRecord))
+            position = end
+        }
+        XCTAssertEqual(index.artistCount, expectedArtists.count)
+        for entry in expectedArtists.indices {
+            let expected = expectedArtists[entry]
+            let actual = index.artistDir(entry)
+            XCTAssertEqual(actual.first, expected.first, "artist \(entry)")
+            XCTAssertEqual(actual.tracks, expected.tracks, "artist \(entry)")
+            XCTAssertEqual(actual.artistID, expected.artistID, "artist \(entry)")
+            XCTAssertEqual(actual.firstRecord, expected.firstRecord, "artist \(entry)")
+        }
+
+        var expectedAlbums: [(first: UInt32, tracks: UInt32, albumID: UInt32,
+                              artistID: UInt32, firstRecord: UInt32)] = []
+        position = 0
+        while position < index.records {
+            let firstRecord = index.order(1, position)
+            let albumID = index.record(Int(firstRecord)).albumID
+            var end = position + 1
+            while end < index.records,
+                  index.record(Int(index.order(1, end))).albumID == albumID {
+                end += 1
+            }
+            expectedAlbums.append((UInt32(position), UInt32(end - position),
+                                   albumID,
+                                   index.record(Int(firstRecord)).artistID,
+                                   firstRecord))
+            position = end
+        }
+        XCTAssertEqual(index.albumCount, expectedAlbums.count)
+        for entry in expectedAlbums.indices {
+            let expected = expectedAlbums[entry]
+            let actual = index.albumDir(entry)
+            XCTAssertEqual(actual.first, expected.first, "album \(entry)")
+            XCTAssertEqual(actual.tracks, expected.tracks, "album \(entry)")
+            XCTAssertEqual(actual.albumID, expected.albumID, "album \(entry)")
+            XCTAssertEqual(actual.artistID, expected.artistID, "album \(entry)")
+            XCTAssertEqual(actual.firstRecord, expected.firstRecord, "album \(entry)")
+            XCTAssertEqual(actual.reserved, 0, "album \(entry)")
+        }
+    }
+
+    func testArtistAlbumsAndHashIndexAreSortedAsContracted() throws {
+        let index = try parsed(v11Fixture())
+
+        XCTAssertEqual(index.artistAlbumsBytes,
+                       UInt64(index.albumCount) * 8)
+        var seenAlbums = Set<UInt32>()
+        var previous: (artistID: UInt32, albumIndex: UInt32)?
+        for entry in 0..<index.albumCount {
+            let actual = index.artistAlbum(entry)
+            XCTAssertEqual(actual.artistID,
+                           index.albumDir(Int(actual.albumIndex)).artistID,
+                           "artist_albums \(entry) names its album's artist")
+            XCTAssertTrue(seenAlbums.insert(actual.albumIndex).inserted,
+                          "album \(actual.albumIndex) listed twice")
+            if let previous {
+                XCTAssertLessThanOrEqual(
+                    previous.artistID, actual.artistID,
+                    "artist_albums is sorted by artistID first")
+                if previous.artistID == actual.artistID {
+                    XCTAssertLessThan(previous.albumIndex, actual.albumIndex,
+                                      "then by albumIndex")
+                }
+            }
+            previous = actual
+        }
+        XCTAssertEqual(seenAlbums.count, index.albumCount)
+
+        var previousHash: (contentHash: UInt64, record: UInt32,
+                           reserved: UInt32)?
+        var seenRecords = Set<UInt32>()
+        for entry in 0..<index.records {
+            let actual = index.hashIndex(entry)
+            XCTAssertEqual(actual.contentHash,
+                           index.record(Int(actual.record)).contentHash,
+                           "hash_index \(entry) is its record's hash")
+            XCTAssertEqual(actual.reserved, 0, "hash_index \(entry)")
+            XCTAssertTrue(seenRecords.insert(actual.record).inserted,
+                          "record \(actual.record) listed twice")
+            if let previousHash {
+                XCTAssertLessThanOrEqual(
+                    previousHash.contentHash, actual.contentHash,
+                    "hash_index is sorted by contentHash")
+                if previousHash.contentHash == actual.contentHash {
+                    XCTAssertLessThan(previousHash.record, actual.record,
+                                      "then by record")
+                }
+            }
+            previousHash = actual
+        }
+        XCTAssertEqual(seenRecords.count, index.records)
+    }
+
+    func testHashIndexOrdersEqualHashesByRecordNumber() throws {
+        // The varying byte is digest byte 0 — the least significant byte of
+        // the stored `content_hash` — so the low eight bytes read back as
+        // the byte's value followed by zeroes.
+        func firstByteTrack(_ path: String, _ byte: Int) -> DenPodIndexTrack {
+            let hex = String(format: "%02x", byte)
+                + String(repeating: "00", count: 31)
+            return DenPodIndexTrack(contentHash: ContentHash(hex)!,
+                                    path: path, artist: "Artist",
+                                    album: "Album", title: "Title",
+                                    lengthBytes: 1_000, format: .flac)
+        }
+        let tracks = [
+            firstByteTrack("Music/a.flac", 40),
+            firstByteTrack("Music/b.flac", 10),
+            firstByteTrack("Music/c.flac", 30),
+            firstByteTrack("Music/d.flac", 20),
+            firstByteTrack("Music/e.flac", 20),
+            firstByteTrack("Music/f.flac", 50),
+        ]
+        let index = try parsed(tracks)
+        let expected: [(UInt64, UInt32)] =
+            [(10, 1), (20, 3), (20, 4), (30, 2), (40, 0), (50, 5)]
+        for entry in expected.indices {
+            let actual = index.hashIndex(entry)
+            XCTAssertEqual(actual.contentHash, expected[entry].0, "entry \(entry)")
+            XCTAssertEqual(actual.record, expected[entry].1, "entry \(entry)")
+            XCTAssertEqual(actual.reserved, 0, "entry \(entry)")
+        }
+    }
+
+    func testV11HeaderDecodesThroughTheReadbackAccessor() throws {
+        let index = try parsed(v11Fixture())
+        let decoded = try DenPodIndexWriter.decodedV11Header(from: index.data)
+
+        XCTAssertEqual(decoded.flags, index.flags)
+        XCTAssertEqual(decoded.artistCount, UInt32(index.artistCount))
+        XCTAssertEqual(decoded.albumCount, UInt32(index.albumCount))
+        XCTAssertEqual(decoded.formatCounts, (0..<7).map { index.formatCount($0) })
+        XCTAssertEqual(decoded.artistDirOffset, UInt64(index.artistDirOffset))
+        XCTAssertEqual(decoded.artistDirBytes, index.artistDirBytes)
+        XCTAssertEqual(decoded.albumDirOffset, UInt64(index.albumDirOffset))
+        XCTAssertEqual(decoded.albumDirBytes, index.albumDirBytes)
+        XCTAssertEqual(decoded.artistAlbumsOffset, UInt64(index.artistAlbumsOffset))
+        XCTAssertEqual(decoded.artistAlbumsBytes, index.artistAlbumsBytes)
+        XCTAssertEqual(decoded.hashIndexOffset, UInt64(index.hashIndexOffset))
+        XCTAssertEqual(decoded.hashIndexBytes, index.hashIndexBytes)
+    }
+
+    /// Backward compatibility, in the reader's terms: strip the v1.1 header
+    /// and regions away and the v1 file that remains still reads back the
+    /// same tracks, because no v1 offset moved.
+    func testLegacyV1FileStillReadsWhenV11HeaderIsAbsent() throws {
+        let index = try parsed(v11Fixture())
+        var legacy = index.data
+        legacy[76] &= ~UInt8(DenPodIndexWriter.headerFlagDirs)
+        for byte in 128..<512 { legacy[byte] = 0 }
+        let seekEnd = index.seekDataOffset + Int(index.seekDataBytes)
+        let truncated = Data(legacy[0..<seekEnd])
+
+        let readBack = try DenPodIndexWriter.readTracks(from: truncated)
+        XCTAssertEqual(readBack.map(\.path), v11Fixture().map(\.path))
+        XCTAssertEqual(readBack.map(\.artist), v11Fixture().map(\.artist))
+    }
+
+    func testReadTracksRefusesCorruptV11HeaderFields() throws {
+        let base = try DenPodIndexWriter.encode(v11Fixture())
+
+        for offset in [136, 168, 176, 184, 216, 224] {
+            var corrupted = base
+            corrupted[offset] ^= 0xFF
+            XCTAssertThrowsError(try DenPodIndexWriter.readTracks(from: corrupted)) {
+                error in
+                guard case DenPodIndexWriter.IndexError.inconsistentHeader = error else {
+                    XCTFail("expected inconsistentHeader for byte \(offset), got \(error)")
+                    return
+                }
+            }
+        }
+
+        var reserved = base
+        reserved[164] = 1
+        XCTAssertThrowsError(try DenPodIndexWriter.readTracks(from: reserved)) { error in
+            guard case DenPodIndexWriter.IndexError.inconsistentHeader = error else {
+                XCTFail("expected inconsistentHeader for reserved 164, got \(error)")
+                return
+            }
+        }
+
+        // The pre-replace verification refuses the same corruption before a
+        // bad write could replace a good index.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodV11Verify-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(DenPodIndexWriter.fileName)
+        var corruptedFile = base
+        corruptedFile[176] ^= 0xFF
+        try corruptedFile.write(to: url)
+        XCTAssertThrowsError(try DenPodIndexWriter.verifyWrittenIndex(
+            at: url, expectedBytes: corruptedFile.count))
     }
 
     // MARK: - records
@@ -577,6 +908,17 @@ final class DenPodIndexWriterTests: XCTestCase {
             XCTAssertEqual(index.anchor(letter).count, 0, "letter \(letter)")
         }
         XCTAssertEqual(index.data.count, index.seekDataOffset)
+        // Contract A on an empty library: the flag is set and every v1.1
+        // region is empty at the one shared page-aligned offset.
+        XCTAssertEqual(index.flags, DenPodIndexWriter.headerFlagDirs)
+        XCTAssertEqual(index.artistCount, 0)
+        XCTAssertEqual(index.albumCount, 0)
+        XCTAssertEqual(index.artistDirBytes, 0)
+        XCTAssertEqual(index.albumDirBytes, 0)
+        XCTAssertEqual(index.artistAlbumsBytes, 0)
+        XCTAssertEqual(index.hashIndexBytes, 0)
+        XCTAssertEqual(index.artistDirOffset % 4096, 0)
+        XCTAssertEqual(index.hashIndexOffset, index.seekDataOffset)
     }
 
     // MARK: - writing and reading back

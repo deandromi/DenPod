@@ -38,6 +38,10 @@ public struct SyncQueue: Sendable {
     }
 
     private var pending: [Pending]
+    /// Index of the next item to hand out. Advancing the head is O(1);
+    /// `removeFirst()` would shift every remaining element on each
+    /// completion, making a whole sync O(N²).
+    private var pendingHead = 0
     private var inFlight: Bool
     public private(set) var failures: [Failure]
     public private(set) var completed: Int
@@ -45,6 +49,7 @@ public struct SyncQueue: Sendable {
 
     public init(plan: SyncPlan) {
         self.pending = plan.items.map { Pending(item: $0, attempted: false) }
+        self.pendingHead = 0
         self.inFlight = false
         self.failures = []
         self.completed = 0
@@ -52,10 +57,10 @@ public struct SyncQueue: Sendable {
     }
 
     /// How many items are still to be handed out, including retries.
-    public var outstanding: Int { pending.count }
+    public var outstanding: Int { pending.count - pendingHead }
 
     /// Everything has run: nothing is left and nothing is in flight.
-    public var isFinished: Bool { pending.isEmpty && !inFlight }
+    public var isFinished: Bool { outstanding == 0 && !inFlight }
 
     /// The next thing to do, or nil when the sync is over.
     ///
@@ -64,18 +69,19 @@ public struct SyncQueue: Sendable {
     /// caller has lost an item, and finishing one item short is worse than
     /// stopping.
     public mutating func next() -> PlanItem? {
-        guard !inFlight, !pending.isEmpty else { return nil }
+        guard !inFlight, pendingHead < pending.count else { return nil }
         inFlight = true
         attempted += 1
-        return pending[0].item
+        return pending[pendingHead].item
     }
 
     /// Answer for the item `next()` handed out. Ignored when nothing is in
     /// flight, so a late callback from a cancelled transfer cannot corrupt the
     /// order of what is left.
     public mutating func complete(_ outcome: SyncOutcome) {
-        guard inFlight, !pending.isEmpty else { return }
-        var current = pending.removeFirst()
+        guard inFlight, pendingHead < pending.count else { return }
+        var current = pending[pendingHead]
+        pendingHead += 1
         inFlight = false
 
         switch outcome {
@@ -88,10 +94,19 @@ public struct SyncQueue: Sendable {
                 failures.append(Failure(item: current.item,
                                         attempts: Self.maxAttempts))
             } else {
-                // To the back, once.
+                // To the back, once. Appending past the head keeps the
+                // retry behind everything still outstanding.
                 current.attempted = true
                 pending.append(current)
             }
+        }
+
+        if pendingHead == pending.count {
+            // Nothing is outstanding: drop the consumed prefix so a long
+            // sync does not retain every item it already handed out. Each
+            // element is dropped once, so this stays amortised O(1) per item.
+            pending.removeAll(keepingCapacity: false)
+            pendingHead = 0
         }
     }
 

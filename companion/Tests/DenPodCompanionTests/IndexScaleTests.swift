@@ -259,6 +259,173 @@ final class IndexScaleTests: XCTestCase {
         XCTAssertLessThan(writeSeconds, 300,
                           "writing 200,000 records took \(writeSeconds) s")
 
+        // Contract A at scale, decoded from the written bytes at literal
+        // offsets (never through the writer's helpers): the v1.1 header
+        // counts and region bounds, and each directory region against the
+        // runs reconstructed from the orders and records in the same file.
+        // The device reader below still opens the file on its v1 regions —
+        // that is the backward-compatibility claim, measured at 200,000.
+        let written = try Data(contentsOf: indexURL)
+        func w32(_ offset: Int) -> UInt32 {
+            UInt32(written[offset])
+                | (UInt32(written[offset + 1]) << 8)
+                | (UInt32(written[offset + 2]) << 16)
+                | (UInt32(written[offset + 3]) << 24)
+        }
+        func w64(_ offset: Int) -> UInt64 {
+            UInt64(w32(offset)) | (UInt64(w32(offset + 4)) << 32)
+        }
+        let trackTotal = Int(w32(20))
+        let recordsBase = Int(w64(24))
+        let ordersBase = Int(w64(40))
+        let artistTotal = Int(w32(128))
+        let albumTotal = Int(w32(132))
+
+        XCTAssertEqual(trackTotal, Self.trackCount)
+        XCTAssertEqual(w32(76) & DenPodIndexWriter.headerFlagDirs,
+                       DenPodIndexWriter.headerFlagDirs)
+        XCTAssertEqual(w32(164), 0, "the v1.1 reserved word is zero")
+        for byte in 232..<512 {
+            XCTAssertEqual(written[byte], 0, "header padding byte \(byte)")
+        }
+        let formatTallies = (0..<7).map { w32(136 + $0 * 4) }
+        XCTAssertEqual(formatTallies.reduce(UInt64(0)) { $0 + UInt64($1) },
+                       UInt64(Self.trackCount),
+                       "the format counts sum to the record count")
+        XCTAssertEqual(formatTallies[0], 0, "no UNKNOWN records in the fixture")
+        for format in 1...6 {
+            XCTAssertGreaterThan(formatTallies[format], 0,
+                                 "format \(format) is missing at scale")
+        }
+
+        let regionOffsets = [Int(w64(168)), Int(w64(184)),
+                             Int(w64(200)), Int(w64(216))]
+        let regionSizes: [UInt64] = [w64(176), w64(192), w64(208), w64(224)]
+        XCTAssertEqual(regionSizes, [UInt64(artistTotal) * 16,
+                                     UInt64(albumTotal) * 24,
+                                     UInt64(albumTotal) * 8,
+                                     UInt64(Self.trackCount) * 16])
+        func pageAligned(_ value: Int) -> Int { (value + 4095) & ~4095 }
+        var expectedRegion = pageAligned(Int(w64(64)) + Int(w64(120)))
+        for (offset, size) in zip(regionOffsets, regionSizes) {
+            XCTAssertEqual(offset % 4096, 0, "v1.1 region \(offset) is page-aligned")
+            XCTAssertEqual(offset, expectedRegion,
+                           "v1.1 regions are sequential after seekData")
+            XCTAssertLessThanOrEqual(offset + Int(size), written.count)
+            expectedRegion = pageAligned(offset + Int(size))
+        }
+        XCTAssertEqual(written.count, regionOffsets[3] + Int(regionSizes[3]),
+                       "the file ends at the end of hash_index")
+
+        func recordField(_ record: Int, _ field: Int) -> UInt32 {
+            w32(recordsBase + record * 64 + field)
+        }
+        func orderRecord(_ order: Int, _ position: Int) -> Int {
+            Int(w32(ordersBase + order * trackTotal * 4 + position * 4))
+        }
+
+        // artist_dir: the runs of one artist_id in the artist order.
+        var runPosition = 0
+        var dirIndex = 0
+        while runPosition < trackTotal {
+            let firstRecord = orderRecord(0, runPosition)
+            let artistID = recordField(firstRecord, 48)
+            var runEnd = runPosition + 1
+            while runEnd < trackTotal,
+                  recordField(orderRecord(0, runEnd), 48) == artistID {
+                runEnd += 1
+            }
+            let at = regionOffsets[0] + dirIndex * 16
+            XCTAssertEqual(Int(w32(at)), runPosition, "artist_dir \(dirIndex) first")
+            XCTAssertEqual(Int(w32(at + 4)), runEnd - runPosition,
+                           "artist_dir \(dirIndex) tracks")
+            XCTAssertEqual(w32(at + 8), artistID, "artist_dir \(dirIndex) artistID")
+            XCTAssertEqual(Int(w32(at + 12)), firstRecord,
+                           "artist_dir \(dirIndex) firstRecord")
+            runPosition = runEnd
+            dirIndex += 1
+        }
+        XCTAssertEqual(dirIndex, artistTotal,
+                       "artist_dir holds one entry per artist-order run")
+        XCTAssertGreaterThanOrEqual(artistTotal, 1000)
+
+        // album_dir: the runs of one album_id in the album order.
+        runPosition = 0
+        dirIndex = 0
+        while runPosition < trackTotal {
+            let firstRecord = orderRecord(1, runPosition)
+            let albumID = recordField(firstRecord, 44)
+            var runEnd = runPosition + 1
+            while runEnd < trackTotal,
+                  recordField(orderRecord(1, runEnd), 44) == albumID {
+                runEnd += 1
+            }
+            let at = regionOffsets[1] + dirIndex * 24
+            XCTAssertEqual(Int(w32(at)), runPosition, "album_dir \(dirIndex) first")
+            XCTAssertEqual(Int(w32(at + 4)), runEnd - runPosition,
+                           "album_dir \(dirIndex) tracks")
+            XCTAssertEqual(w32(at + 8), albumID, "album_dir \(dirIndex) albumID")
+            XCTAssertEqual(w32(at + 12), recordField(firstRecord, 48),
+                           "album_dir \(dirIndex) artistID")
+            XCTAssertEqual(Int(w32(at + 16)), firstRecord,
+                           "album_dir \(dirIndex) firstRecord")
+            XCTAssertEqual(w32(at + 20), 0, "album_dir \(dirIndex) reserved")
+            runPosition = runEnd
+            dirIndex += 1
+        }
+        XCTAssertEqual(dirIndex, albumTotal,
+                       "album_dir holds one entry per album-order run")
+        XCTAssertGreaterThanOrEqual(albumTotal, 5000)
+
+        // artist_albums: sorted by (artistID, albumIndex), a permutation of
+        // album_dir naming each album's artist.
+        var seenAlbums = Set<UInt32>()
+        seenAlbums.reserveCapacity(albumTotal)
+        var previousAlbum: (artistID: UInt32, albumIndex: UInt32)?
+        for entry in 0..<albumTotal {
+            let at = regionOffsets[2] + entry * 8
+            let artistID = w32(at)
+            let albumIndex = w32(at + 4)
+            XCTAssertEqual(artistID,
+                           w32(regionOffsets[1] + Int(albumIndex) * 24 + 12),
+                           "artist_albums \(entry) artistID")
+            XCTAssertTrue(seenAlbums.insert(albumIndex).inserted,
+                          "album \(albumIndex) listed twice at scale")
+            if let previousAlbum {
+                XCTAssertLessThanOrEqual(previousAlbum.artistID, artistID)
+                if previousAlbum.artistID == artistID {
+                    XCTAssertLessThan(previousAlbum.albumIndex, albumIndex)
+                }
+            }
+            previousAlbum = (artistID, albumIndex)
+        }
+
+        // hash_index: sorted by (contentHash, record), a permutation of the
+        // records, each entry carrying its record's hash.
+        var seenHashRecords = Set<UInt32>()
+        seenHashRecords.reserveCapacity(trackTotal)
+        var previousHash: (hash: UInt64, record: UInt32)?
+        for entry in 0..<trackTotal {
+            let at = regionOffsets[3] + entry * 16
+            let hash = w64(at)
+            let record = w32(at + 8)
+            XCTAssertEqual(w32(at + 12), 0, "hash_index \(entry) reserved")
+            XCTAssertEqual(hash, w64(recordsBase + Int(record) * 64),
+                           "hash_index \(entry) hash")
+            XCTAssertTrue(seenHashRecords.insert(record).inserted,
+                          "record \(record) listed twice in hash_index")
+            if let previousHash {
+                XCTAssertLessThanOrEqual(previousHash.hash, hash)
+                if previousHash.hash == hash {
+                    XCTAssertLessThan(previousHash.record, record)
+                }
+            }
+            previousHash = (hash, record)
+        }
+        XCTAssertEqual(seenHashRecords.count, trackTotal)
+        print("SCALE v1.1 verified: artists=\(artistTotal) "
+            + "albums=\(albumTotal) regions=\(regionOffsets)")
+
         // The C verifier: layer 4 and layer 5, as the device compiles them.
         let verifierURL = directory.appendingPathComponent("scale-verify.c")
         try Data(Self.verifierSource.utf8).write(to: verifierURL)
