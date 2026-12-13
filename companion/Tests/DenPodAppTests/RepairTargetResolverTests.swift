@@ -21,6 +21,42 @@ final class RepairTargetResolverTests: XCTestCase {
             fromPropertyList: plist, format: .xml, options: 0)
     }
 
+    /// The shape macOS actually prints for `diskutil list -plist /dev/diskN`:
+    /// `AllDisksAndPartitions` holds the whole-disk scheme entry, and the
+    /// partition entries live nested inside its `Partitions` array (with
+    /// further keys and arrays alongside them).
+    private func realisticPlistData(
+        wholeDisk: String,
+        scheme: String = "FDisk_partition_scheme",
+        partitions: [(content: String, identifier: String)]
+    ) throws -> Data {
+        let entries: [[String: Any]] = partitions.map { partition in
+            var entry: [String: Any] = [
+                "Content": partition.content,
+                "DeviceIdentifier": partition.identifier,
+                "Size": 1_234_567,
+            ]
+            if partition.identifier != wholeDisk {
+                entry["MountPoint"] = "/Volumes/DenPod"
+            }
+            return entry
+        }
+        let wholeDiskEntry: [String: Any] = [
+            "Content": scheme,
+            "DeviceIdentifier": wholeDisk,
+            "Partitions": entries,
+            "Volumes": partitions.map(\.identifier),
+            "Size": 9_876_543,
+        ]
+        let plist: [String: Any] = [
+            "AllDisks": [wholeDisk],
+            "AllDisksAndPartitions": [wholeDiskEntry],
+            "WholeDisks": [wholeDisk],
+        ]
+        return try PropertyListSerialization.data(
+            fromPropertyList: plist, format: .xml, options: 0)
+    }
+
     private func connected(bSDDisk: String? = "disk7", id: String = "disk7") -> ConnectedDevice {
         ConnectedDevice(
             id: id, name: "DenPod Classic",
@@ -35,10 +71,12 @@ final class RepairTargetResolverTests: XCTestCase {
                           bsdDisks: [String],
                           isMounted: Bool = false,
                           isServiceMode: Bool = false,
-                          isDFU: Bool = false) -> AttachedDevice {
+                          isDFU: Bool = false,
+                          serial: String? = nil) -> AttachedDevice {
         AttachedDevice(name: name, vendorID: 0x1209, productID: 0x0001,
                        bsdDisks: bsdDisks, isMounted: isMounted,
-                       isServiceMode: isServiceMode, isDFU: isDFU)
+                       isServiceMode: isServiceMode, isDFU: isDFU,
+                       serial: serial)
     }
 
     private func resolve(connected: ConnectedDevice? = nil,
@@ -140,14 +178,95 @@ final class RepairTargetResolverTests: XCTestCase {
         XCTAssertEqual(resolved?.isMounted, false)
     }
 
-    func testUnmountedServiceModeFallsBackToAnySlice() {
+    func testUnmountedServiceModeWithoutVerifiedHFSYieldsNilSlice() {
+        // No plist answer at all: no slice is verified HFS+, so the slice
+        // is nil — never the first slice the device happens to carry.
         let resolved = resolve(
             attached: attached(name: "DenPod Service",
                                bsdDisks: ["disk8", "disk8s1", "disk8s3"],
                                isServiceMode: true))
         XCTAssertEqual(resolved?.bsdDisk, "disk8")
-        XCTAssertEqual(resolved?.bsdSlice, "disk8s1",
-                       "with no plist answer, any slice the device carries")
+        XCTAssertNil(resolved?.bsdSlice,
+                     "unverified slices are never guessed at in Service Mode")
+    }
+
+    func testUnmountedServiceModeWithOnlyNonHFSPartitionYieldsNilSlice() throws {
+        // A partitioned Service Mode disk whose only listed partition is the
+        // DENBOOT (FAT) slice: targeting it would repair the bootloader.
+        let plist = try realisticPlistData(wholeDisk: "disk8", partitions: [
+            ("DOS_FAT_32", "disk8s1"),
+        ])
+        let resolved = resolve(
+            attached: attached(name: "DenPod Service",
+                               bsdDisks: ["disk8", "disk8s1"],
+                               isServiceMode: true),
+            plist: plist)
+        XCTAssertEqual(resolved?.bsdDisk, "disk8")
+        XCTAssertNil(resolved?.bsdSlice,
+                     "disk8s1 (DENBOOT) must never be picked as the HFS slice")
+        XCTAssertEqual(resolved?.isMounted, false)
+    }
+
+    func testFindHFSSliceWalksTheNestedPartitionsArray() throws {
+        let data = try realisticPlistData(wholeDisk: "disk8", partitions: [
+            ("DOS_FAT_32", "disk8s1"),
+            ("Apple_HFS", "disk8s3"),
+            ("DOS_FAT_32", "disk8s4"),
+        ])
+        XCTAssertEqual(RepairTargetResolver.findHFSSlice(inPlist: data, wholeDisk: "disk8"),
+                       "disk8s3",
+                       "the HFS slice is found inside the whole disk's Partitions")
+        XCTAssertNil(RepairTargetResolver.findHFSSlice(inPlist: data, wholeDisk: "disk9"),
+                     "another disk's nested slice is not this disk's")
+    }
+
+    func testUnmountedServiceModeUsesTheNestedPlistSlice() throws {
+        let plist = try realisticPlistData(wholeDisk: "disk8", partitions: [
+            ("DOS_FAT_32", "disk8s1"),
+            ("Apple_HFSX", "disk8s3"),
+        ])
+        let resolved = resolve(
+            attached: attached(name: "DenPod Service",
+                               bsdDisks: ["disk8", "disk8s1", "disk8s3"],
+                               isServiceMode: true),
+            plist: plist)
+        XCTAssertEqual(resolved?.bsdDisk, "disk8")
+        XCTAssertEqual(resolved?.bsdSlice, "disk8s3")
+    }
+
+    // MARK: - fall-through and USB serial
+
+    func testConnectedWithNilBSDDiskFallsThroughToAttachedDevice() throws {
+        let plist = try realisticPlistData(wholeDisk: "disk7", partitions: [
+            ("Apple_HFS", "disk7s2"),
+        ])
+        let resolved = resolve(
+            connected: connected(bSDDisk: nil, id: "/Volumes/DenPod Classic"),
+            attached: attached(bsdDisks: ["disk7", "disk7s2"],
+                               serial: "SERIAL-FALLTHROUGH"),
+            plist: plist)
+        XCTAssertEqual(resolved?.bsdDisk, "disk7",
+                       "the attached device names the disk the mount could not")
+        XCTAssertEqual(resolved?.bsdSlice, "disk7s2")
+        XCTAssertEqual(resolved?.isMounted, false)
+        XCTAssertEqual(resolved?.usbSerial, "SERIAL-FALLTHROUGH")
+    }
+
+    func testResolvedTargetPropagatesTheUSBSerial() {
+        let mounted = resolve(
+            connected: connected(),
+            attached: attached(bsdDisks: ["disk7"], serial: "SERIAL-MOUNTED"),
+            slice: "disk7s1")
+        XCTAssertEqual(mounted?.usbSerial, "SERIAL-MOUNTED")
+        XCTAssertEqual(mounted?.isMounted, true)
+
+        let unmounted = resolve(
+            attached: attached(bsdDisks: ["disk7"], serial: "SERIAL-UNMOUNTED"))
+        XCTAssertEqual(unmounted?.usbSerial, "SERIAL-UNMOUNTED")
+
+        let noBusFacts = resolve(connected: connected(), slice: "disk7s1")
+        XCTAssertNil(noBusFacts?.usbSerial,
+                     "no attached device, no serial — and no invention")
     }
 
     // MARK: - refusals

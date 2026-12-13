@@ -185,11 +185,25 @@ default:
 
 switch command {
 case .serviceStatus, .serviceUnlock, .serviceRelock:
+    var unmountWarning = ""
     do {
         let target = try command.validatedServiceTarget()
+        // Prove from IORegistry, before touching the disk, that this BSD
+        // disk is a DenPod in Service Mode — never a Sync Mode LUN or an
+        // arbitrary external drive.
+        try SCSIPassthrough.verifyServiceModeTarget(bsdDisk: target.bsdDisk)
         // A mounted volume holds the exclusive SCSI access the 0xE0 task
-        // needs; claim the disk first, whatever the query.
-        runDiskutil(["unmountDisk", "force", "/dev/\(target.bsdDisk)"])
+        // needs; claim the disk first, whatever the query. A non-zero
+        // unmount is not ignored: it rides along as a warning (the
+        // exclusive-access retry in `SCSIPassthrough` absorbs teardown
+        // lag, and an already-unmounted disk is a legitimate state).
+        let unmount = runDiskutil(["unmountDisk", "force", "/dev/\(target.bsdDisk)"])
+        if unmount.exitCode != 0 {
+            unmountWarning = "warning: diskutil unmountDisk force "
+                + "/dev/\(target.bsdDisk) exited \(unmount.exitCode): "
+                + unmount.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                + "\n"
+        }
         let payload = try SCSIPassthrough.execute(bsdDisk: target.bsdDisk,
                                                   action: target.action)
         let encoder = JSONEncoder()
@@ -202,13 +216,13 @@ case .serviceStatus, .serviceUnlock, .serviceRelock:
                             arguments: [target.action.rawValue, target.bsdDisk],
                             exitCode: 0,
                             stdout: payloadJSON,
-                            stderr: "",
+                            stderr: unmountWarning,
                             error: nil))
         exit(0)
     } catch let error as PrivilegedCommandError {
         fail(error.localizedDescription, subcommand: subcommand, code: 64)
     } catch {
-        fail(error.localizedDescription, subcommand: subcommand, code: 1)
+        fail(unmountWarning + error.localizedDescription, subcommand: subcommand, code: 1)
     }
 default:
     break
@@ -250,8 +264,17 @@ case .installFirmwarePartition(let disk, let partPath, let seek):
     // `arguments()` and the shrouded-LUN guard above have already vetted this
     // write. Force-unmount, then write in-process — aligned, MBR-checked and
     // read-back verified — instead of a blind `dd` that cannot tell a
-    // records-origin image from a partition-origin one.
-    runDiskutil(["unmountDisk", "force", "/dev/\(disk)"])
+    // records-origin image from a partition-origin one. The honest
+    // `executable` is therefore this helper's own write, not the `dd`
+    // vector `arguments()` documents for the allowlist.
+    let unmount = runDiskutil(["unmountDisk", "force", "/dev/\(disk)"])
+    var unmountWarning = ""
+    if unmount.exitCode != 0 {
+        unmountWarning = "warning: diskutil unmountDisk force /dev/\(disk) "
+            + "exited \(unmount.exitCode): "
+            + unmount.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            + "\n"
+    }
     do {
         let proof = try FirmwareImageWriter.writeAlignedAndVerify(
             partPath: partPath,
@@ -259,23 +282,50 @@ case .installFirmwarePartition(let disk, let partPath, let seek):
             seekSectors: seek)
         emit(HelperResponse(ok: true,
                             subcommand: subcommand,
-                            executable: "IOKit.rawdisk",
+                            executable: "DenPodHelper.installFirmware",
                             arguments: arguments,
                             exitCode: 0,
                             stdout: proof,
-                            stderr: "",
+                            stderr: unmountWarning,
                             error: nil))
         exit(0)
     } catch {
-        fail(error.localizedDescription, subcommand: subcommand, code: 1)
+        fail(unmountWarning + error.localizedDescription, subcommand: subcommand, code: 1)
     }
 
 case .repairVolume(let slice):
     let result = runRepairFlow(slice: slice)
+    emit(HelperResponse(ok: result.exitCode == 0,
+                        subcommand: subcommand,
+                        executable: result.executable,
+                        arguments: result.arguments,
+                        exitCode: result.exitCode,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        error: result.exitCode == 0
+                            ? nil
+                            : "command exited with status \(result.exitCode)"))
+    exit(result.exitCode)
+
+case .ejectDisk(let disk):
+    var result = runProcessCaptured(executable: executable, arguments: arguments)
+    if result.status != 0 {
+        // A busy volume refuses a plain eject; force-unmount it and retry
+        // the eject once in the same run, rather than reporting failure.
+        let force = runDiskutil(["unmountDisk", "force", "/dev/\(disk)"])
+        result.stdout += force.stdout
+        result.stderr += force.stderr
+        let retry = runProcessCaptured(
+            executable: PrivilegedCommand.diskutilPath,
+            arguments: ["eject", "/dev/\(disk)"])
+        result.stdout += retry.stdout
+        result.stderr += retry.stderr
+        result.status = retry.status
+    }
     emit(HelperResponse(ok: result.status == 0,
                         subcommand: subcommand,
-                        executable: PrivilegedCommand.diskutilPath,
-                        arguments: ["repairVolume", "/dev/\(slice)"],
+                        executable: executable,
+                        arguments: arguments,
                         exitCode: result.status,
                         stdout: result.stdout,
                         stderr: result.stderr,
@@ -403,18 +453,49 @@ func initializeStatePartition(bsdDisk: String) -> String? {
     return nil
 }
 
-func runDiskutil(_ diskutilArguments: [String]) {
+/// Run one fixed `diskutil` invocation, draining both pipes on background
+/// queues so output larger than a pipe buffer (64 KB) cannot deadlock the
+/// child against `waitUntilExit`. Returns the exit code and both streams;
+/// a process that cannot start is status 70 with the refusal in stderr.
+/// Callers that must not ignore a failure check `exitCode` explicitly.
+@discardableResult
+func runDiskutil(_ diskutilArguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: PrivilegedCommand.diskutilPath)
     process.arguments = diskutilArguments
-    process.standardOutput = Pipe()
-    process.standardError = Pipe()
+
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    process.standardOutput = stdoutPipe
+    process.standardError = stderrPipe
+
     do {
         try process.run()
-        process.waitUntilExit()
     } catch {
-        // Best effort: the caller's own verdict already stands.
+        return (exitCode: 70, stdout: "",
+                stderr: "could not start \(PrivilegedCommand.diskutilPath): \(error)")
     }
+
+    final class HelperDiskutilPipeBox: @unchecked Sendable { var data = Data() }
+    let outBox = HelperDiskutilPipeBox()
+    let errBox = HelperDiskutilPipeBox()
+    let pipeGroup = DispatchGroup()
+    pipeGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.leave()
+    }
+    pipeGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.leave()
+    }
+    pipeGroup.wait()
+
+    process.waitUntilExit()
+    return (exitCode: process.terminationStatus,
+            stdout: String(decoding: outBox.data, as: UTF8.self),
+            stderr: String(decoding: errBox.data, as: UTF8.self))
 }
 
 // MARK: - captured process runs
@@ -478,46 +559,95 @@ func rootDiskName(_ sliceOrDisk: String) -> String {
 }
 
 /// §8.7's repair, with the E-08 journal-replay fallbacks the Sync Mode
-/// superfloppy needs:
+/// superfloppy needs. Stdout labels every step so a transcript says which
+/// tool actually repaired, unmounted and verified the volume:
 ///
-///   1. force-unmount the whole disk, so nothing remounts mid-repair;
-///   2. `diskutil repairVolume` (which reaches `fsck_hfs`);
-///   3. on failure — the common case for an unmounted superfloppy — fall
-///      back to `/sbin/fsck_hfs -fy` on the raw device, a genuine HFS+
-///      journal replay (never `-d`, never an erase);
-///   4. on success, force-unmount again at once, so macOS cannot leave the
-///      volume auto-remounted with `kHFSVolumeUnmountedBit` clear, then
-///      verify read-only with `/sbin/fsck_hfs -n -f` and fail if it fails.
-func runRepairFlow(slice: String) -> CapturedRun {
+///   * preamble: force-unmount the whole disk, so nothing remounts
+///     mid-repair (its exit code is reported, not fatal — the disk may
+///     legitimately already be unmounted);
+///   * Step A: `diskutil repairVolume` (which reaches `fsck_hfs`); on
+///     failure — the common case for an unmounted superfloppy — fall back
+///     to `/sbin/fsck_hfs -fy` on the raw device, a genuine HFS+ journal
+///     replay (never `-d`, never an erase);
+///   * Step B: on success, force-unmount again at once, so macOS cannot
+///     leave the volume auto-remounted with `kHFSVolumeUnmountedBit`
+///     clear. A non-zero Step B is an explicit failure: verification is
+///     not run against a volume that may have remounted;
+///   * Step C: read-only verification with `/sbin/fsck_hfs -n -f`, failing
+///     the whole run if it fails.
+///
+/// The returned `executable`/`arguments` name the tool whose result
+/// decided the run: `diskutil` for a plain Step A success or a Step B
+/// failure, `/sbin/fsck_hfs -fy` when the fallback replay ran, and
+/// `/sbin/fsck_hfs -n -f` when verification failed.
+func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: String,
+                                      executable: String, arguments: [String]) {
     let rootDisk = rootDiskName(slice)
-    runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+    var stdoutText = ""
+    var stderrText = ""
 
-    var result = runProcessCaptured(
+    let initialUnmount = runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+    stdoutText += "Pre-repair unmount: diskutil unmountDisk force "
+        + "/dev/\(rootDisk) exited \(initialUnmount.exitCode).\n"
+    stdoutText += initialUnmount.stdout
+    stderrText += initialUnmount.stderr
+
+    stdoutText += "Step A: diskutil repairVolume /dev/\(slice)\n"
+    let stepA = runProcessCaptured(
         executable: PrivilegedCommand.diskutilPath,
         arguments: ["repairVolume", "/dev/\(slice)"])
+    stdoutText += stepA.stdout
+    stderrText += stepA.stderr
 
-    if result.status != 0 {
+    var status = stepA.status
+    var executable = PrivilegedCommand.diskutilPath
+    var responseArguments = ["repairVolume", "/dev/\(slice)"]
+
+    if status != 0 {
+        stdoutText += "Step A fallback: /sbin/fsck_hfs -fy /dev/r\(slice)\n"
         let fallback = runProcessCaptured(
             executable: "/sbin/fsck_hfs",
             arguments: ["-fy", "/dev/r\(slice)"])
-        result.stdout += fallback.stdout
-        result.stderr += fallback.stderr
-        result.status = fallback.status
+        stdoutText += fallback.stdout
+        stderrText += fallback.stderr
+        status = fallback.status
+        executable = "/sbin/fsck_hfs"
+        responseArguments = ["-fy", "/dev/r\(slice)"]
     }
 
-    if result.status == 0 {
-        runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
-        let verification = runProcessCaptured(
-            executable: "/sbin/fsck_hfs",
-            arguments: ["-n", "-f", "/dev/r\(slice)"])
-        result.stdout += verification.stdout
-        result.stderr += verification.stderr
-        if verification.status != 0 {
-            result.status = verification.status
-        }
+    guard status == 0 else {
+        return (exitCode: status, stdout: stdoutText, stderr: stderrText,
+                executable: executable, arguments: responseArguments)
     }
 
-    return result
+    stdoutText += "Step B: diskutil unmountDisk force /dev/\(rootDisk)\n"
+    let stepB = runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+    stdoutText += stepB.stdout
+    stderrText += stepB.stderr
+    guard stepB.exitCode == 0 else {
+        stderrText += "Step B failed: diskutil unmountDisk force "
+            + "/dev/\(rootDisk) exited \(stepB.exitCode); refusing to verify "
+            + "a volume that may have remounted.\n"
+        return (exitCode: stepB.exitCode, stdout: stdoutText, stderr: stderrText,
+                executable: PrivilegedCommand.diskutilPath,
+                arguments: ["unmountDisk", "force", "/dev/\(rootDisk)"])
+    }
+
+    stdoutText += "Step C: /sbin/fsck_hfs -n -f /dev/r\(slice) "
+        + "(read-only verification)\n"
+    let verification = runProcessCaptured(
+        executable: "/sbin/fsck_hfs",
+        arguments: ["-n", "-f", "/dev/r\(slice)"])
+    stdoutText += verification.stdout
+    stderrText += verification.stderr
+    guard verification.status == 0 else {
+        return (exitCode: verification.status, stdout: stdoutText,
+                stderr: stderrText, executable: "/sbin/fsck_hfs",
+                arguments: ["-n", "-f", "/dev/r\(slice)"])
+    }
+
+    return (exitCode: status, stdout: stdoutText, stderr: stderrText,
+            executable: executable, arguments: responseArguments)
 }
 
 /// Flash a bootloader with Apple's device helpers held still. The stopped

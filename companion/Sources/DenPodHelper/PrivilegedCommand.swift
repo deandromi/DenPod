@@ -453,6 +453,11 @@ public enum PrivilegedCommand: Equatable, Sendable {
             guard Self.validateBSDDisk(bsdDisk) else {
                 throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
             }
+            // The startup disk is refused here as everywhere else: unmounting
+            // `disk0` would detach the machine from its own boot volume.
+            guard !Self.isSystemDisk(bsdDisk) else {
+                throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
+            }
             return [Self.diskutilPath, "unmountDisk", "/dev/\(bsdDisk)"]
 
         case .ejectDisk(let bsdDisk):
@@ -481,6 +486,11 @@ public enum PrivilegedCommand: Equatable, Sendable {
         case .rawImageDisk(let bsdDisk, let destinationPath):
             guard Self.validateBSDDisk(bsdDisk) else {
                 throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
+            }
+            // Reading the startup disk raw is refused by name, as the
+            // firmware write and the one format already are.
+            guard !Self.isSystemDisk(bsdDisk) else {
+                throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
             }
             guard Self.validateImagePath(destinationPath, allowedExtensions: ["img"]) else {
                 throw PrivilegedCommandError.invalidImagePath(destinationPath)

@@ -92,9 +92,15 @@ enum DeviceSignature {
     /// strings the sync-mode rules look for — no `iPod`, often not even a
     /// product name — so the PID itself is the evidence. `0x1227` is DFU,
     /// `0x1281` recovery mode — the two a person flashing a bootloader over
-    /// DFU actually meets; the rest are Apple's sibling DFU PIDs.
+    /// DFU actually meets. The rest is Apple's full S5L8702 DFU + WTF range,
+    /// matching Rockbox's `ipoddfu.c`; normal-mode Classic PIDs such as
+    /// `0x1261` are deliberately not in this set.
     static let dfuProductIDs: Set<UInt16> = [
-        0x1227, 0x1222, 0x1223, 0x1224, 0x1225, 0x1281,
+        0x1220, 0x1222, 0x1223, 0x1224, 0x1225, 0x1227,
+        0x1231, 0x1232, 0x1233, 0x1234,
+        0x1240, 0x1241, 0x1242, 0x1243, 0x1244, 0x1245, 0x1246, 0x1247,
+        0x1248, 0x1249, 0x124A,
+        0x1250, 0x1281,
     ]
 
     /// A DenPod, by the pair the firmware announces or by the name it sends.

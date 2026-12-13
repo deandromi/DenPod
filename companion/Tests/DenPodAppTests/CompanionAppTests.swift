@@ -1430,4 +1430,130 @@ final class CompanionAppTests: XCTestCase {
         )
         XCTAssertNotNil(UpdatesAndRepairView.verifyFirmwarePart(at: partURL, against: wrongLenManifest))
     }
+
+    // MARK: - Wave 2A regression tests
+
+    func testDFUSignatureRecognisesWTFProductIDs() {
+        for pid in [UInt16(0x1223), 0x1245] {
+            let dfu = USBIdentity(vendorID: 0x05AC, productID: pid,
+                                  vendorName: "Apple Inc.", productName: nil)
+            XCTAssertTrue(DeviceSignature.isDFU(dfu),
+                          String(format: "0x%04X should be DFU/WTF", pid))
+            XCTAssertTrue(DeviceSignature.isDevice(dfu))
+        }
+        let normalClassic = USBIdentity(vendorID: 0x05AC, productID: 0x1261,
+                                        vendorName: "Apple Inc.",
+                                        productName: "Apple Mobile Device (USB Multi-mode)")
+        XCTAssertFalse(DeviceSignature.isDFU(normalClassic),
+                       "a normal-mode Classic PID is not DFU")
+    }
+
+    func testHelperOutcomeDisplayTextSurfacesRealStderrOverGenericExitStatus() {
+        let outcome = DenPodHelperRunner.Outcome(
+            ok: false, stdout: "", stderr: "disk7: resource busy\n",
+            error: "command exited with status 1", exitCode: 1)
+        XCTAssertEqual(outcome.displayText, "disk7: resource busy")
+
+        let stdoutOutcome = DenPodHelperRunner.Outcome(
+            ok: false, stdout: "volume is dirty", stderr: "",
+            error: "DenPodHelper exited with status 1.", exitCode: 1)
+        XCTAssertEqual(stdoutOutcome.displayText, "volume is dirty")
+
+        let named = DenPodHelperRunner.Outcome(
+            ok: false, stdout: "", stderr: "raw stderr",
+            error: "a named refusal", exitCode: 1)
+        XCTAssertEqual(named.displayText, "a named refusal",
+                       "a named error still wins over the streams")
+    }
+
+    func testCheckForUpdatesWithDFUDeviceDoesNotRefuseWrongBoard() async {
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor,
+                                   secretStore: InMemorySecretStore())
+        store.updateFeedURL = ""
+        let release = UpdateManifest.localDevelopment(
+            boardID: 6,
+            bootloaderVersion: DenPodVersion(major: 1, minor: 0, patch: 0),
+            firmwareVersion: DenPodVersion(major: 2, minor: 0, patch: 0),
+            firmwareSHA256: ContentHash(String(repeating: "ab", count: 32))!,
+            firmwareLength: 1024)
+        store.releaseManifestProvider = { release }
+        monitor.setDevicesForTesting(
+            connected: nil,
+            attached: AttachedDevice(
+                name: "Apple Mobile Device (DFU Mode)",
+                vendorID: 0x05AC, productID: 0x1227,
+                bsdDisks: [], isMounted: false, isDFU: true))
+
+        await store.checkForUpdates()
+
+        XCTAssertNil(store.availableUpdate,
+                     "DFU has no board to decide against: \(String(describing: store.availableUpdate))")
+        if case let .refused(refusal)? = store.availableUpdate {
+            XCTFail("DFU must not emit a refusal: \(refusal)")
+        }
+        XCTAssertEqual(store.activeManifest?.boardID, 6,
+                       "the manifest is still populated for the DFU card")
+        XCTAssertTrue(store.statusMessage?.contains("DFU") ?? false,
+                      "status: \(store.statusMessage ?? "nil")")
+    }
+
+    func testBundledManifestFallbackVerificationPassesEvenIfActiveManifestDiffers() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodBundledFallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payloadBytes: [UInt8] = Array("DENPOD-RAW-PAYLOAD-704-BYTES-0123456789".utf8)
+            + [UInt8](repeating: 0x5A, count: 665)
+        let digest = SHA256.hash(data: Data(payloadBytes))
+        let payloadHash = ContentHash(digest.map { String(format: "%02x", $0) }.joined())!
+        let signature = Ed25519Signature((0..<64).map { UInt8($0 &+ 1) })!
+
+        let bootManifest = BootManifestRecord(
+            slot: .zero, boardID: 0x06, loadAddress: 0x0800_0000,
+            imageLength: UInt32(payloadBytes.count), imageSector: 0x4100,
+            keyID: 0x64B1, imageSHA256: payloadHash, signature: signature)
+        let bundled = UpdateManifest(
+            boardID: 0x06,
+            bootloader: UpdateManifest.BootloaderRelease(
+                version: DenPodVersion(major: 0, minor: 1, patch: 0),
+                imageLength: 1024, appleChecksum: 1, imageSHA256: payloadHash),
+            firmware: UpdateManifest.FirmwareRelease(
+                version: DenPodVersion(major: 0, minor: 1, patch: 1),
+                slot: .zero, loadAddress: 0x0800_0000,
+                imageLength: UInt32(payloadBytes.count), keyID: 0x64B1,
+                imageSHA256: payloadHash, signature: signature))
+        // A drifted feed manifest: different board and payload length.
+        let active = UpdateManifest(
+            boardID: 0x07,
+            bootloader: bundled.bootloader,
+            firmware: UpdateManifest.FirmwareRelease(
+                version: DenPodVersion(major: 0, minor: 2, patch: 0),
+                slot: .zero, loadAddress: 0x0800_0000,
+                imageLength: UInt32(payloadBytes.count + 64), keyID: 0x64B1,
+                imageSHA256: payloadHash, signature: signature))
+
+        var part = Data(repeating: 0, count: 256 * 512)
+        part.replaceSubrange(0..<8, with: Array("DENPBOOT".utf8))
+        part.replaceSubrange(512..<1024, with: bootManifest.encoded())
+        part.append(contentsOf: payloadBytes)
+        part.append(contentsOf: [UInt8](repeating: 0, count: 512 - (payloadBytes.count % 512)))
+        let partURL = dir.appendingPathComponent("bundled.part")
+        try part.write(to: partURL)
+
+        // The bundled file verifies against the bundled manifest...
+        XCTAssertNil(UpdatesAndRepairView.verifyFirmwarePart(at: partURL, against: bundled))
+        // ...and the drifted active manifest would refuse the same bytes,
+        // which is exactly why bundled verification prefers bundled.
+        XCTAssertNotNil(UpdatesAndRepairView.verifyFirmwarePart(at: partURL, against: active))
+        XCTAssertEqual(
+            FirmwareVerification.preferredManifest(
+                bundled: bundled, active: active, isBundledFile: true),
+            bundled)
+        XCTAssertEqual(
+            FirmwareVerification.preferredManifest(
+                bundled: bundled, active: active, isBundledFile: false),
+            active)
+    }
 }

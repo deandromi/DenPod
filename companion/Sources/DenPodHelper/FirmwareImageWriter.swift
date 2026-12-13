@@ -40,6 +40,7 @@ public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError
     case manifestVersion(found: UInt16)
     case manifestSlot(found: UInt16)
     case manifestChecksum(stored: UInt32, computed: UInt32)
+    case unsignedManifest
     case imageLength(value: UInt32)
     case truncatedPayload(expectedBytes: UInt64, actualBytes: UInt64)
     case payloadDigestMismatch(expected: String, actual: String)
@@ -66,6 +67,9 @@ public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError
             return "slot 0 manifest CRC-32C mismatch (stored "
                 + String(format: "0x%08X", stored) + ", computed "
                 + String(format: "0x%08X", computed) + ")"
+        case .unsignedManifest:
+            return "slot 0 manifest signature (bytes 68..<132) is all-zero: "
+                + "unsigned firmware images are refused"
         case .imageLength(let value):
             return "firmware image length \(value) is outside 1…8,388,608 bytes"
         case .truncatedPayload(let expectedBytes, let actualBytes):
@@ -185,6 +189,12 @@ public enum FirmwareImageWriter {
         guard slot == 0 else {
             throw FirmwareImageWriterError.manifestSlot(found: slot)
         }
+        // An unsigned image carries an all-zero signature field (bytes
+        // 68..<132). Refuse it here, before any sector is written and even
+        // if its CRC has been resealed over the zeroed field.
+        guard manifest[68..<132].contains(where: { $0 != 0 }) else {
+            throw FirmwareImageWriterError.unsignedManifest
+        }
         let storedCRC = u32(manifest, at: 508)
         var zeroed = manifest
         zeroed[508] = 0
@@ -232,6 +242,81 @@ public enum FirmwareImageWriter {
             writeSectors: (resident + sectorBytes - 1) / sectorBytes)
     }
 
+    // MARK: - device sizing
+
+    /// `DKIOCGETBLOCKSIZE` on macOS: block size (bytes) of a disk.
+    private static let dkIOCGetBlockSize: UInt = 0x4004_6418
+    /// `DKIOCGETBLOCKCOUNT` on macOS: block count of a disk.
+    private static let dkIOCGetBlockCount: UInt = 0x4008_6419
+
+    /// The exact byte count of the file or device behind `fd`.
+    ///
+    /// A macOS block/character device (`/dev/diskN`, `/dev/rdiskN`) reports
+    /// `st_size == 0` and `seekToEnd()` is unreliable (typically 0), so a
+    /// size taken from either would silently skip the MBR overlap check.
+    /// For such a device the size is `blockSize * blockCount` from
+    /// `DKIOCGETBLOCKSIZE`/`DKIOCGETBLOCKCOUNT`, and any failure to obtain
+    /// a non-zero total is refused — never a fail-open guess. A regular
+    /// file (unit-test fixtures) is sized by `st_size`, refusing 0.
+    public static func targetByteCount(forPath path: String,
+                                       atFileDescriptor fd: Int32) throws -> UInt64 {
+        guard fd >= 0 else {
+            throw FirmwareImageWriterError.ioFailure(
+                "refusing to size \(path): invalid file descriptor \(fd)")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw FirmwareImageWriterError.ioFailure(
+                "refusing to size \(path): fstat failed (errno \(errno))")
+        }
+        // `S_ISCHR`/`S_ISBLK` are function-like C macros unavailable to
+        // Swift; comparing `st_mode & S_IFMT` is their exact spelling.
+        let kind = st.st_mode & S_IFMT
+        if kind == S_IFCHR || kind == S_IFBLK {
+            var blockSize: UInt32 = 0
+            let sizeKR = withUnsafeMutablePointer(to: &blockSize) { pointer in
+                ioctl(fd, dkIOCGetBlockSize, pointer)
+            }
+            guard sizeKR == 0 else {
+                throw FirmwareImageWriterError.ioFailure(
+                    "refusing to size device \(path): DKIOCGETBLOCKSIZE failed "
+                    + "(errno \(errno))")
+            }
+            var blockCount: UInt64 = 0
+            let countKR = withUnsafeMutablePointer(to: &blockCount) { pointer in
+                ioctl(fd, dkIOCGetBlockCount, pointer)
+            }
+            guard countKR == 0 else {
+                throw FirmwareImageWriterError.ioFailure(
+                    "refusing to size device \(path): DKIOCGETBLOCKCOUNT failed "
+                    + "(errno \(errno))")
+            }
+            guard blockSize > 0, blockCount > 0 else {
+                throw FirmwareImageWriterError.ioFailure(
+                    "refusing to size device \(path): block size \(blockSize), "
+                    + "block count \(blockCount)")
+            }
+            let (total, overflow) = UInt64(blockSize)
+                .multipliedReportingOverflow(by: blockCount)
+            guard !overflow, total > 0 else {
+                throw FirmwareImageWriterError.ioFailure(
+                    "refusing to size device \(path): \(blockSize) * \(blockCount) "
+                    + "is not a usable byte count")
+            }
+            return total
+        }
+        if kind == S_IFREG {
+            guard st.st_size > 0 else {
+                throw FirmwareImageWriterError.ioFailure(
+                    "refusing to size \(path): regular file is empty (0 bytes)")
+            }
+            return UInt64(st.st_size)
+        }
+        throw FirmwareImageWriterError.ioFailure(
+            "refusing to size \(path): neither a regular file nor a "
+            + "block/character device (mode \(String(kind, radix: 8)))")
+    }
+
     // MARK: - the MBR overlap check
 
     /// Refuse a write that would land on a validated `0xAF` HFS+ or `0xDF`
@@ -261,8 +346,13 @@ public enum FirmwareImageWriter {
         }
         defer { try? handle.close() }
 
-        let fileSize = try handle.seekToEnd()
-        guard fileSize >= 512 else { return }
+        // Never fail open on a device size: `/dev/rdiskN` reports
+        // `seekToEnd() == 0`, which used to skip this check entirely.
+        // `targetByteCount` sizes a device by ioctl (and refuses if it
+        // cannot), a regular file by `st_size`.
+        let deviceSize = try targetByteCount(forPath: targetURL.path,
+                                             atFileDescriptor: handle.fileDescriptor)
+        guard deviceSize >= 512 else { return }
         try handle.seek(toOffset: 0)
         guard let mbrData = try handle.read(upToCount: 512), mbrData.count == 512 else {
             return
@@ -319,12 +409,11 @@ public enum FirmwareImageWriter {
             unitBytes = 4096
         } else {
             // Neither reading validates (a synthetic or freshly partitioned
-            // disk): a span past the end of a regular target file
-            // disqualifies that reading; if size decides nothing, the
-            // Apple 4 KiB reading stands.
-            let isRegularFile = ((try? targetURL.resourceValues(
-                forKeys: [.isRegularFileKey]))?.isRegularFile == true)
-            let size = isRegularFile ? fileSize : UInt64.max
+            // disk): a span past the end of the target disqualifies that
+            // reading; if size decides nothing, the Apple 4 KiB reading
+            // stands. `deviceSize` is the ioctl-backed size above, for a
+            // regular file and a raw device alike.
+            let size = deviceSize
             let fits512 = candidates.allSatisfy {
                 ($0.start + $0.count) * 512 <= size
             }

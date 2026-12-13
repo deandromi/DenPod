@@ -82,36 +82,45 @@ public enum ShroudedLUNGuard {
 
     /// USB identity from the registry ancestors of the BSD media, plus the
     /// whole-disk layout fact from `diskutil info -plist`.
+    ///
+    /// Vendor ID, product ID and product name are read coherently from the
+    /// one USB device node — the first ancestor carrying `idVendor` or
+    /// `idProduct` — never mixed across unrelated ancestors, which could
+    /// stitch one device's vendor to another's product name.
+    ///
+    /// Ownership: the walk owns one retained reference in `current`. Each
+    /// step releases that reference exactly once and clears `current`
+    /// before deciding whether to continue, so a failed
+    /// `IORegistryEntryGetParentEntry` can never release the same object
+    /// again after the loop.
     public static func facts(forBSDDisk bsdDisk: String) -> ShroudedLUNFacts {
         var facts = ShroudedLUNFacts(wholeDiskLayoutKnown: diskutilShowsWholeDisk(bsdDisk))
         guard let media = findMedia(bsdDisk: bsdDisk) else { return facts }
         defer { IOObjectRelease(media) }
 
-        var current = media
-        IOObjectRetain(current)
+        var current: io_registry_entry_t? = media
+        IOObjectRetain(media)
         var depth = 0
-        while current != 0 && depth < 16 {
-            if facts.usbVendorID == nil {
-                facts.usbVendorID = uint16Property(current, "idVendor")
-            }
-            if facts.usbProductID == nil {
-                facts.usbProductID = uint16Property(current, "idProduct")
-            }
-            if facts.usbProductName == nil {
-                facts.usbProductName = stringProperty(current, "USB Product Name")
-            }
-            if facts.usbVendorID != nil && facts.usbProductName != nil {
+        while let entry = current, depth < 16 {
+            let vendorID = uint16Property(entry, "idVendor")
+            let productID = uint16Property(entry, "idProduct")
+            if vendorID != nil || productID != nil {
+                facts.usbVendorID = vendorID
+                facts.usbProductID = productID
+                facts.usbProductName = stringProperty(entry, "USB Product Name")
+                    ?? stringProperty(entry, "kUSBProductString")
                 break
             }
             var parent: io_registry_entry_t = 0
-            let result = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
-            IOObjectRelease(current)
-            if result != KERN_SUCCESS { break }
+            let result = IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent)
+            IOObjectRelease(entry)
+            current = nil
+            guard result == KERN_SUCCESS, parent != 0 else { break }
             current = parent
             depth += 1
         }
-        if current != 0 {
-            IOObjectRelease(current)
+        if let entry = current {
+            IOObjectRelease(entry)
         }
         return facts
     }

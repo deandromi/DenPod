@@ -56,17 +56,37 @@ public struct DeviceJSONFile: Codable, Equatable, Sendable {
     /// Newer non-empty fields win; a field the newer record does not know —
     /// an absent bootloader or a zero board — keeps the value already on the
     /// volume instead of erasing real information with an unknown.
+    ///
+    /// The placeholder version `"0.0.0"` (what a development manifest that was
+    /// never stamped carries) is treated as unset for this purpose: a newer
+    /// `"0.0.0"` firmware or bootloader version never erases a real reported
+    /// version already on the volume, and a newer zero board never erases a
+    /// non-zero one (`effectiveBoardID` already ignores zero).
     public func merging(newer: DeviceJSONFile) -> DeviceJSONFile {
         DeviceJSONFile(
             name: nonEmpty(newer.name) ?? name,
-            version: nonEmpty(newer.version) ?? version,
-            bootloader: newer.effectiveBootloaderVersion ?? effectiveBootloaderVersion,
+            version: meaningfulVersion(newer.version)
+                ?? meaningfulVersion(version)
+                ?? newer.version ?? version,
+            bootloader: meaningfulVersion(newer.effectiveBootloaderVersion)
+                ?? meaningfulVersion(effectiveBootloaderVersion)
+                ?? newer.effectiveBootloaderVersion ?? effectiveBootloaderVersion,
             board: newer.effectiveBoardID ?? effectiveBoardID,
             failureCode: newer.failureCode ?? failureCode)
     }
 
     private func nonEmpty(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// A version that carries information: present, and not the `"0.0.0"`
+    /// placeholder a development build writes before anything is stamped.
+    private func meaningfulVersion(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        guard value.trimmingCharacters(in: .whitespacesAndNewlines) != "0.0.0" else {
+            return nil
+        }
         return value
     }
 

@@ -56,12 +56,34 @@ public enum DenPodHelperRunner {
             self.exitCode = exitCode
         }
 
+        /// Whether `error` is only the generic exit-status wrapper the helper
+        /// stamps on a failed run (`"command exited with status 1"`, and this
+        /// runner's own `"DenPodHelper exited with status 1."` fallback) —
+        /// carrying no information beyond the streams it arrived with.
+        private var isGenericExitStatusError: Bool {
+            guard let error, !error.isEmpty else { return false }
+            let text = error.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return text.hasPrefix("command exited with status")
+                || text.hasPrefix("denpodhelper exited with status")
+        }
+
         public var displayText: String {
-            if let error, !error.isEmpty { return error }
+            // An explicit, named error wins — unless it is the generic
+            // exit-status wrapper and the run's own streams say more, in
+            // which case the streams are the diagnostics and the wrapper
+            // must not hide them behind "command exited with status 1".
+            if let error, !error.isEmpty, !isGenericExitStatusError {
+                return error
+            }
             let errorText = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !errorText.isEmpty { return errorText }
             let output = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !errorText.isEmpty && !output.isEmpty {
+                return errorText + "\n" + output
+            }
+            if !errorText.isEmpty { return errorText }
             if !output.isEmpty { return output }
+            if let error, !error.isEmpty { return error }
             return ok ? "Done." : "The helper failed."
         }
     }
@@ -209,6 +231,40 @@ public enum DenPodHelperRunner {
 
     // MARK: - running
 
+    /// The process a run is currently driving, so structured cancellation can
+    /// reach it. `requestTermination` before the process exists (or before it
+    /// is handed over) is remembered and honoured as soon as it starts.
+    private final class ActiveProcessBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var terminationRequested = false
+
+        func set(_ process: Process?) {
+            lock.lock()
+            self.process = process
+            lock.unlock()
+        }
+
+        func requestTermination() {
+            lock.lock()
+            terminationRequested = true
+            let process = self.process
+            lock.unlock()
+            if let process, process.isRunning {
+                process.terminate()
+            }
+        }
+
+        /// Consume a termination requested before the process was handed over.
+        func takeTerminationRequest() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let requested = terminationRequested
+            terminationRequested = false
+            return requested
+        }
+    }
+
     /// Runs `DenPodHelper <arguments>` and waits for it.
     ///
     /// The waiting happens on a detached task, because reading a `Pipe` to EOF
@@ -216,6 +272,13 @@ public enum DenPodHelperRunner {
     /// once, here: a subcommand that needs root goes through `osascript`, and
     /// everything else — including every command when the app already runs as
     /// root — executes the helper directly.
+    ///
+    /// Cancelling the awaiting task terminates a directly-run (non-elevated)
+    /// process at once, via `withTaskCancellationHandler` and the active
+    /// process box: a long-running command such as `raw-image` must not keep
+    /// reading the disk after the person (or the task) has walked away. An
+    /// elevated run goes through `osascript`, whose child this app cannot
+    /// signal, so cancellation there is not forced into that process.
     public static func run(_ arguments: [String], elevateIfNeeded: Bool = true) async -> Outcome {
         guard let helper = locateHelper() else {
             return Outcome(ok: false,
@@ -230,21 +293,29 @@ public enum DenPodHelperRunner {
             && geteuid() != 0
 
         let helperPath = helper.path
-        return await Task.detached(priority: .userInitiated) {
-            if needsAdministrator {
-                return execute(executablePath: osascriptPath,
-                               arguments: ["-e",
-                                           appleScriptCommand(helperPath: helperPath,
-                                                              arguments: arguments)])
-            }
-            return execute(executablePath: helperPath, arguments: arguments)
-        }.value
+        let processBox = ActiveProcessBox()
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                if needsAdministrator {
+                    return execute(executablePath: osascriptPath,
+                                   arguments: ["-e",
+                                               appleScriptCommand(helperPath: helperPath,
+                                                                  arguments: arguments)])
+                }
+                return execute(executablePath: helperPath, arguments: arguments,
+                               processBox: processBox)
+            }.value
+        } onCancel: {
+            guard !needsAdministrator else { return }
+            processBox.requestTermination()
+        }
     }
 
     /// Starts one process, reads both pipes, and decodes the result.
     ///
     /// Never called on the main actor: a `Pipe` read to EOF blocks the thread.
-    private static func execute(executablePath: String, arguments: [String]) -> Outcome {
+    private static func execute(executablePath: String, arguments: [String],
+                                processBox: ActiveProcessBox? = nil) -> Outcome {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -263,6 +334,12 @@ public enum DenPodHelperRunner {
                            error: "Could not start \(executablePath): \(error.localizedDescription)",
                            exitCode: nil)
         }
+
+        processBox?.set(process)
+        if processBox?.takeTerminationRequest() == true, process.isRunning {
+            process.terminate()
+        }
+        defer { processBox?.set(nil) }
 
         final class DataBox: @unchecked Sendable { var data = Data() }
         let outBox = DataBox()

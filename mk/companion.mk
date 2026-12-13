@@ -9,9 +9,10 @@
 #   make -f mk/companion.mk companion-app      a clickable DenPod.app
 #   make test                                  from the root, with every lane
 #
-# `companion-app` is the three products assembled the way LaunchServices expects:
-# `Contents/MacOS/DenPodApp`, `Contents/Helpers/DenPodHelper` and the bundle's
-# `Info.plist`, with the helper signed before the bundle that seals it. The
+# `companion-app` is the products assembled the way LaunchServices expects:
+# `Contents/MacOS/DenPodApp`, `Contents/Helpers/DenPodHelper`,
+# `Contents/Helpers/mks5lboot` and the bundle's
+# `Info.plist`, with the helpers signed before the bundle that seals it. The
 # signature is ad-hoc (`--sign -`), because this is a development build and not
 # a distributed one; §7.9's real signing identity arrives with publication and
 # is not invented here.
@@ -98,6 +99,13 @@ companion-app:
 	cp "$$bin/DenPodApp" $(COMPANION_APP)/Contents/MacOS/DenPodApp; \
 	cp "$$bin/DenPodHelper" $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
 	cp $(COMPANION_SIM_DYLIB) $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
+	$(MAKE) --no-print-directory -f mk/tools.mk tools-mks5lboot; \
+	cp build/tools/mks5lboot $(COMPANION_APP)/Contents/Helpers/mks5lboot; \
+	chmod 755 $(COMPANION_APP)/Contents/Helpers/mks5lboot; \
+	if [ ! -x "$(COMPANION_APP)/Contents/Helpers/mks5lboot" ]; then \
+	  echo "companion-app: REFUSED — bundled mks5lboot is missing or not executable: $(COMPANION_APP)/Contents/Helpers/mks5lboot"; \
+	  exit 1; \
+	fi; \
 	cp $(COMPANION_PLIST) $(COMPANION_APP)/Contents/Info.plist; \
 	if command -v python3 >/dev/null && [ -f $(COMPANION_DIR)/Packaging/make_icon.py ]; then \
 	  python3 $(COMPANION_DIR)/Packaging/make_icon.py $(COMPANION_APP)/Contents/Resources/AppIcon.icns; \
@@ -161,8 +169,13 @@ companion-app:
 	  '    fh.write("\n")' \
 	  'print("companion-app: bundle-info.json gitCommit=%s artifacts=%d" % (commit[:12], len(arts)))' \
 	  | python3 - $(COMPANION_APP)/Contents/Resources/Firmware; \
+	if [ ! -x "$(COMPANION_APP)/Contents/Helpers/mks5lboot" ]; then \
+	  echo "companion-app: REFUSED — bundled mks5lboot is missing or not executable: $(COMPANION_APP)/Contents/Helpers/mks5lboot"; \
+	  exit 1; \
+	fi; \
 	codesign --force --sign - $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	codesign --force --sign - $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
+	codesign --force --sign - $(COMPANION_APP)/Contents/Helpers/mks5lboot; \
 	codesign --force --sign - $(COMPANION_APP); \
 	codesign --verify --deep --strict $(COMPANION_APP); \
 	echo "companion-app: $(COMPANION_APP)"

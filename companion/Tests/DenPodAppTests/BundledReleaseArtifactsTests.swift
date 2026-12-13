@@ -144,6 +144,107 @@ final class BundledReleaseArtifactsTests: XCTestCase {
             try ContentHash.of(fileAt: bundledDenpod).hex)
     }
 
+    // MARK: - mks5lboot discovery
+
+    private func writeExecutable(_ contents: [UInt8], _ name: String,
+                                 in dir: URL) throws -> URL {
+        let url = try write(contents, name, in: dir)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    func testDiscoverFindsMks5lbootInTheBundleHelpersFirst() throws {
+        let root = try tempDir("Mks5lbootBundle")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Bundle: Contents/Helpers/mks5lboot (the shipped location).
+        let bundle = root.appendingPathComponent("DenPod.app", isDirectory: true)
+        let helpers = bundle.appendingPathComponent("Contents/Helpers",
+                                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: helpers,
+                                                withIntermediateDirectories: true)
+        let bundled = try writeExecutable([0xB1],
+                                          BundledReleaseArtifacts.mks5lbootFileName,
+                                          in: helpers)
+
+        // Workspace tools copy too — the bundle's must win.
+        let tools = root.appendingPathComponent("build/tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: tools,
+                                                withIntermediateDirectories: true)
+        _ = try writeExecutable([0xB2],
+                                BundledReleaseArtifacts.mks5lbootFileName,
+                                in: tools)
+
+        let discovered = BundledReleaseArtifacts.discover(
+            resourceURL: nil, workspaceRoot: root,
+            bundleURL: bundle, executableURL: nil)
+        XCTAssertEqual(discovered.mks5lbootURL, bundled)
+    }
+
+    func testDiscoverFindsMks5lbootBesideTheExecutableThenInWorkspaceTools() throws {
+        let root = try tempDir("Mks5lbootSibling")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Beside the running executable (a SwiftPM development run).
+        let binDir = root.appendingPathComponent("debug", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir,
+                                                withIntermediateDirectories: true)
+        let sibling = try writeExecutable(
+            [0x51], BundledReleaseArtifacts.mks5lbootFileName, in: binDir)
+        let executable = binDir.appendingPathComponent("DenPodApp")
+
+        let tools = root.appendingPathComponent("build/tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: tools,
+                                                withIntermediateDirectories: true)
+        _ = try writeExecutable([0x52],
+                                BundledReleaseArtifacts.mks5lbootFileName,
+                                in: tools)
+
+        let withSibling = BundledReleaseArtifacts.discover(
+            resourceURL: nil, workspaceRoot: root,
+            bundleURL: nil, executableURL: executable)
+        XCTAssertEqual(withSibling.mks5lbootURL, sibling)
+
+        // Without the sibling, the workspace build/tools copy answers.
+        try FileManager.default.removeItem(at: sibling)
+        let workspaceOnly = BundledReleaseArtifacts.discover(
+            resourceURL: nil, workspaceRoot: root,
+            bundleURL: nil, executableURL: executable)
+        XCTAssertEqual(workspaceOnly.mks5lbootURL,
+                       tools.appendingPathComponent(
+                           BundledReleaseArtifacts.mks5lbootFileName))
+    }
+
+    func testDiscoverIgnoresANonExecutableMks5lboot() throws {
+        let root = try tempDir("Mks5lbootPlain")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundle = root.appendingPathComponent("DenPod.app", isDirectory: true)
+        let helpers = bundle.appendingPathComponent("Contents/Helpers",
+                                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: helpers,
+                                                withIntermediateDirectories: true)
+        let plain = try write([0x61], BundledReleaseArtifacts.mks5lbootFileName,
+                              in: helpers)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644], ofItemAtPath: plain.path)
+
+        let tools = root.appendingPathComponent("build/tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: tools,
+                                                withIntermediateDirectories: true)
+        let tool = try writeExecutable([0x62],
+                                       BundledReleaseArtifacts.mks5lbootFileName,
+                                       in: tools)
+
+        let discovered = BundledReleaseArtifacts.discover(
+            resourceURL: nil, workspaceRoot: root,
+            bundleURL: bundle, executableURL: nil)
+        XCTAssertEqual(discovered.mks5lbootURL, tool,
+                       "a non-executable file is not a tool and is passed over")
+        XCTAssertNil(BundledReleaseArtifacts.scan(directory: helpers).mks5lbootURL)
+    }
+
     func testDiscoverAcceptsTheReleaseManifestSpelling() throws {
         let root = try tempDir("Manifest")
         defer { try? FileManager.default.removeItem(at: root) }

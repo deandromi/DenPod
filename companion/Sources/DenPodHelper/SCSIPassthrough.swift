@@ -1,6 +1,7 @@
 // DenPod helper — direct IOKit SCSITaskDeviceInterface passthrough for
 // Service Mode vendor SCSI command `0xE0` (`shared/services/storage/den_msc.c`).
 
+import Darwin
 import Foundation
 import IOKit
 import IOKit.scsi
@@ -33,6 +34,7 @@ public struct ServiceModeStatusPayload: Codable, Equatable, Sendable {
 public enum SCSIPassthroughError: Error, Equatable, LocalizedError {
     case diskNotFound(String)
     case notADenPodDevice(String)
+    case notServiceModeDevice(String)
     case scsiInterfaceUnavailable(String)
     case exclusiveAccessDenied(Int32)
     case taskFailed(String)
@@ -45,6 +47,9 @@ public enum SCSIPassthroughError: Error, Equatable, LocalizedError {
             return "BSD disk /dev/\(disk) not found in IORegistry"
         case .notADenPodDevice(let disk):
             return "refusing SCSI passthrough on /dev/\(disk): not a DenPod USB device"
+        case .notServiceModeDevice(let disk):
+            return "refusing SCSI passthrough on /dev/\(disk): not a DenPod in "
+                + "Service Mode (expected a \"DenPod Service\" USB device)"
         case .scsiInterfaceUnavailable(let detail):
             return "SCSI task interface unavailable: \(detail)"
         case .exclusiveAccessDenied(let code):
@@ -122,6 +127,60 @@ public enum SCSIPassthrough {
         return try sendCommands(to: scsiService, action: action)
     }
 
+    /// Confirm, from IORegistry alone and before anything is unmounted,
+    /// that `bsdDisk` belongs to a DenPod in Service Mode.
+    ///
+    /// The USB product name is read coherently from the USB device node
+    /// above the BSD media (see `coherentUSBProductName`), and must name
+    /// DenPod Service. A DenPod in Sync Mode — whose shrouded LUN must
+    /// never receive SCSI vendor commands — and any arbitrary external
+    /// drive fail here, before `diskutil unmountDisk force` touches them.
+    public static func verifyServiceModeTarget(bsdDisk: String) throws {
+        let media = try findMedia(bsdDisk: bsdDisk)
+        defer { IOObjectRelease(media) }
+
+        guard let product = coherentUSBProductName(from: media) else {
+            throw SCSIPassthroughError.notServiceModeDevice(bsdDisk)
+        }
+        let lowered = product.lowercased()
+        let normalized = lowered.filter { $0.isLetter || $0.isNumber }
+        guard lowered.contains("denpodservice")
+            || normalized.contains("denpodservice") else {
+            throw SCSIPassthroughError.notServiceModeDevice(bsdDisk)
+        }
+    }
+
+    /// The USB product name of the first ancestor carrying USB identity
+    /// properties (`idVendor`/`idProduct`), read from that one node.
+    /// Ownership follows the same one-reference rule as
+    /// `ShroudedLUNGuard.facts`: release exactly once, clear `current`,
+    /// never release again after the loop.
+    private static func coherentUSBProductName(from entry: io_registry_entry_t) -> String? {
+        var current: io_registry_entry_t? = entry
+        IOObjectRetain(entry)
+        var depth = 0
+        var product: String?
+        while let node = current, depth < 16 {
+            if uint16Property(node, "idVendor") != nil
+                || uint16Property(node, "idProduct") != nil {
+                product = stringProperty(node, "USB Product Name")
+                    ?? stringProperty(node, "kUSBProductString")
+                break
+            }
+            var parent: io_registry_entry_t = 0
+            let kr = IORegistryEntryGetParentEntry(node, kIOServicePlane, &parent)
+            IOObjectRelease(node)
+            current = nil
+            guard kr == KERN_SUCCESS, parent != 0 else { break }
+            current = parent
+            depth += 1
+        }
+        if let node = current {
+            IOObjectRelease(node)
+        }
+        return product
+    }
+
     // MARK: - IORegistry traversal
 
     private static func findMedia(bsdDisk: String) throws -> io_service_t {
@@ -135,63 +194,70 @@ public enum SCSIPassthrough {
         return service
     }
 
+    // Ownership in both walks below: `current` holds exactly one retained
+    // reference. Advancing releases it once and clears `current` before
+    // the next step is decided, so a failed parent lookup can never
+    // release the same object a second time after the loop.
     private static func ancestorHasDenPodUSBIdentity(_ entry: io_registry_entry_t) -> Bool {
-        var current = entry
-        IOObjectRetain(current)
+        var current: io_registry_entry_t? = entry
+        IOObjectRetain(entry)
         var depth = 0
-        while current != 0 && depth < 16 {
-            let vid = uint16Property(current, "idVendor")
-            let pid = uint16Property(current, "idProduct")
+        while let node = current, depth < 16 {
+            let vid = uint16Property(node, "idVendor")
+            let pid = uint16Property(node, "idProduct")
             if vid == denPodVendorID && pid == denPodProductID {
-                IOObjectRelease(current)
+                IOObjectRelease(node)
+                current = nil
                 return true
             }
-            if let product = stringProperty(current, "USB Product Name")?.lowercased(),
+            if let product = stringProperty(node, "USB Product Name")?.lowercased(),
                product.contains("denpod") {
-                IOObjectRelease(current)
+                IOObjectRelease(node)
+                current = nil
                 return true
             }
-            if let vendor = stringProperty(current, "USB Vendor Name")?.lowercased(),
+            if let vendor = stringProperty(node, "USB Vendor Name")?.lowercased(),
                vendor.contains("denpod") {
-                IOObjectRelease(current)
+                IOObjectRelease(node)
+                current = nil
                 return true
             }
 
             var parent: io_registry_entry_t = 0
-            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
-            IOObjectRelease(current)
-            if kr != KERN_SUCCESS {
-                return false
-            }
+            let kr = IORegistryEntryGetParentEntry(node, kIOServicePlane, &parent)
+            IOObjectRelease(node)
+            current = nil
+            guard kr == KERN_SUCCESS, parent != 0 else { return false }
             current = parent
             depth += 1
         }
-        if current != 0 {
-            IOObjectRelease(current)
+        if let node = current {
+            IOObjectRelease(node)
         }
         return false
     }
 
     private static func findSCSITaskService(belowOrAbove entry: io_registry_entry_t) throws -> io_service_t {
-        var current = entry
-        IOObjectRetain(current)
+        var current: io_registry_entry_t? = entry
+        IOObjectRetain(entry)
         var depth = 0
-        while current != 0 && depth < 16 {
-            if IOObjectConformsTo(current, "IOSCSIPeripheralDeviceNub") != 0
-                || IOObjectConformsTo(current, "IOSCSIPeripheralDeviceType00") != 0 {
-                return current
+        while let node = current, depth < 16 {
+            if IOObjectConformsTo(node, "IOSCSIPeripheralDeviceNub") != 0
+                || IOObjectConformsTo(node, "IOSCSIPeripheralDeviceType00") != 0 {
+                // Ownership of this one reference transfers to the caller,
+                // which releases it; returning here must not release again.
+                return node
             }
             var parent: io_registry_entry_t = 0
-            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
-            IOObjectRelease(current)
-            if kr != KERN_SUCCESS {
-                break
-            }
+            let kr = IORegistryEntryGetParentEntry(node, kIOServicePlane, &parent)
+            IOObjectRelease(node)
+            current = nil
+            guard kr == KERN_SUCCESS, parent != 0 else { break }
             current = parent
             depth += 1
         }
-        if current != 0 {
-            IOObjectRelease(current)
+        if let node = current {
+            IOObjectRelease(node)
         }
         throw SCSIPassthroughError.scsiInterfaceUnavailable("no IOSCSIPeripheralDeviceNub ancestor")
     }
@@ -270,16 +336,34 @@ public enum SCSIPassthrough {
         }
         defer { _ = scsiDeviceVtbl.pointee.Release(scsiDevice) }
 
-        let exclusiveKR = scsiDeviceVtbl.pointee.ObtainExclusiveAccess(scsiDevice)
-        guard exclusiveKR == kIOReturnSuccess else {
+        // macOS storage-stack teardown after `unmountDisk force` is
+        // asynchronous: the exclusive-access claim can legitimately refuse
+        // for a moment while the volume finishes unmounting. Retry up to
+        // six attempts, 200 ms apart, before refusing.
+        var exclusiveKR: IOReturn = kIOReturnError
+        var obtainedExclusiveAccess = false
+        for attempt in 0..<6 {
+            exclusiveKR = scsiDeviceVtbl.pointee.ObtainExclusiveAccess(scsiDevice)
+            if exclusiveKR == kIOReturnSuccess {
+                obtainedExclusiveAccess = true
+                break
+            }
+            if attempt < 5 {
+                usleep(200_000)
+            }
+        }
+        guard obtainedExclusiveAccess else {
             throw SCSIPassthroughError.exclusiveAccessDenied(exclusiveKR)
         }
         defer { _ = scsiDeviceVtbl.pointee.ReleaseExclusiveAccess(scsiDevice) }
 
         var awaitingConfirm = false
+        var unlockReturnedGood = false
         if action != .status {
             let result = try runOneTask(device: scsiDevice, vtbl: scsiDeviceVtbl, cdb: cdb(for: action), readBytes: 0)
-            if action == .unlock && result.taskStatus == kSCSITaskStatus_CHECK_CONDITION {
+            if action == .unlock && result.taskStatus == kSCSITaskStatus_GOOD {
+                unlockReturnedGood = true
+            } else if action == .unlock && result.taskStatus == kSCSITaskStatus_CHECK_CONDITION {
                 let senseKey = result.sense.SENSE_KEY & 0x0F
                 if senseKey == 0x07 { // DATA_PROTECT
                     awaitingConfirm = true
@@ -291,12 +375,37 @@ public enum SCSIPassthrough {
             }
         }
 
-        let statusResult = try runOneTask(
-            device: scsiDevice,
-            vtbl: scsiDeviceVtbl,
-            cdb: cdb(for: .status),
-            readBytes: statusBytes
-        )
+        // A status query right after a successful unlock can fail
+        // transiently while the device settles; retry it once before
+        // throwing. Only an unlock that returned GOOD earns the retry —
+        // a DATA_PROTECT refusal has no unlocked state to re-read.
+        var statusResult: (taskStatus: SCSITaskStatus, sense: SCSI_Sense_Data, data: Data)
+        do {
+            statusResult = try runOneTask(
+                device: scsiDevice,
+                vtbl: scsiDeviceVtbl,
+                cdb: cdb(for: .status),
+                readBytes: statusBytes
+            )
+        } catch {
+            guard unlockReturnedGood else { throw error }
+            usleep(100_000)
+            statusResult = try runOneTask(
+                device: scsiDevice,
+                vtbl: scsiDeviceVtbl,
+                cdb: cdb(for: .status),
+                readBytes: statusBytes
+            )
+        }
+        if statusResult.taskStatus != kSCSITaskStatus_GOOD && unlockReturnedGood {
+            usleep(100_000)
+            statusResult = try runOneTask(
+                device: scsiDevice,
+                vtbl: scsiDeviceVtbl,
+                cdb: cdb(for: .status),
+                readBytes: statusBytes
+            )
+        }
         guard statusResult.taskStatus == kSCSITaskStatus_GOOD else {
             throw SCSIPassthroughError.taskFailed("status query failed with \(statusResult.taskStatus.rawValue)")
         }

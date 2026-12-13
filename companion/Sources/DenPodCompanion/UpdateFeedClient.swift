@@ -81,8 +81,16 @@ public struct UpdateFeedClient: Sendable {
     /// `manifestInvalid`: the caller's next step is the same for all of them, and
     /// `UpdateManifest.decode`'s named refusals remain available to a suite that
     /// wants the specific one.
+    /// A request with a short timeout, so an offline or unreachable feed
+    /// stalls a connect for seconds rather than the 60-second default.
+    private func makeRequest(url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        return request
+    }
+
     public func fetchManifest(from url: URL) async throws -> UpdateManifest {
-        let (data, response) = try await transport.data(for: URLRequest(url: url))
+        let (data, response) = try await transport.data(for: makeRequest(url: url))
         guard (200..<300).contains(response.statusCode) else {
             throw UpdateFeedError.httpStatus(response.statusCode)
         }
@@ -105,7 +113,7 @@ public struct UpdateFeedClient: Sendable {
         role: UpdateImageRole,
         destinationDirectory: URL
     ) async throws -> VerifiedUpdateArtifact {
-        let (data, response) = try await transport.data(for: URLRequest(url: url))
+        let (data, response) = try await transport.data(for: makeRequest(url: url))
         guard (200..<300).contains(response.statusCode) else {
             throw UpdateFeedError.httpStatus(response.statusCode)
         }

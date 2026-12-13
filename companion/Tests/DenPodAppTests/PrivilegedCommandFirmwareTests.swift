@@ -117,6 +117,37 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         }
     }
 
+    func testUnmountAndRawImageRefuseTheSystemDisk() throws {
+        for disk in ["disk0", "disk00", "disk000"] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand.unmountDisk(bsdDisk: disk).arguments(),
+                disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .refusedSystemDisk(disk))
+            }
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .rawImageDisk(bsdDisk: disk,
+                                  destinationPath: "/tmp/denpod-raw.img")
+                    .arguments(),
+                disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .refusedSystemDisk(disk))
+            }
+        }
+
+        // A non-system disk is unaffected by the refusal.
+        XCTAssertEqual(
+            try PrivilegedCommand.unmountDisk(bsdDisk: "disk7").arguments(),
+            ["/usr/sbin/diskutil", "unmountDisk", "/dev/disk7"])
+        XCTAssertEqual(
+            try PrivilegedCommand
+                .rawImageDisk(bsdDisk: "disk7",
+                              destinationPath: "/tmp/denpod-raw.img")
+                .arguments(),
+            ["/bin/dd", "if=/dev/rdisk7", "of=/tmp/denpod-raw.img", "bs=1m"])
+    }
+
     // MARK: - the disk identifier
 
     func testOnlyABareWholeDiskIsAccepted() {
@@ -686,6 +717,65 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
             try FirmwareImageWriter.inspectPartImage(at: badManifest.path)) { error in
             guard case .manifestChecksum = error as? FirmwareImageWriterError else {
                 return XCTFail("expected manifestChecksum, got \(error)")
+            }
+        }
+    }
+
+    func testInspectPartRefusesAnUnsignedManifestSignature() throws {
+        let payload = writerPayload()
+        var unsigned = recordsPart(payload: payload)
+        // Zero the slot 0 signature field (bytes 68..<132 of the manifest
+        // sector at offset 512) and reseal the CRC over it, so only the
+        // missing signature — never a checksum — can refuse this image.
+        let manifestStart = 512
+        for index in (manifestStart + 68)..<(manifestStart + 132) {
+            unsigned[index] = 0
+        }
+        var manifestBlock = Array(unsigned[manifestStart..<(manifestStart + 512)])
+        resealSector(&manifestBlock)
+        unsigned.replaceSubrange(manifestStart..<(manifestStart + 512),
+                                   with: manifestBlock)
+
+        let url = try writerTempFile(unsigned, name: "unsigned.part")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.inspectPartImage(at: url.path)) { error in
+            XCTAssertEqual(error as? FirmwareImageWriterError, .unsignedManifest)
+        }
+    }
+
+    func testTargetByteCountSizesARegularFileExactly() throws {
+        let url = try writerTempFile(Data(repeating: 0x5A, count: 12_345),
+                                     name: "sized.img")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let size = try FirmwareImageWriter.targetByteCount(
+            forPath: url.path, atFileDescriptor: handle.fileDescriptor)
+        XCTAssertEqual(size, 12_345)
+    }
+
+    func testTargetByteCountRefusesAnEmptyFileAndAnInvalidDescriptor() throws {
+        let emptyURL = try writerTempFile(Data(), name: "empty.img")
+        defer { try? FileManager.default.removeItem(at: emptyURL.deletingLastPathComponent()) }
+        let emptyHandle = try FileHandle(forReadingFrom: emptyURL)
+        defer { try? emptyHandle.close() }
+
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.targetByteCount(
+                forPath: emptyURL.path,
+                atFileDescriptor: emptyHandle.fileDescriptor)) { error in
+            guard case .ioFailure = error as? FirmwareImageWriterError else {
+                return XCTFail("expected ioFailure for an empty file, got \(error)")
+            }
+        }
+
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.targetByteCount(
+                forPath: emptyURL.path, atFileDescriptor: -1)) { error in
+            guard case .ioFailure = error as? FirmwareImageWriterError else {
+                return XCTFail("expected ioFailure for an invalid fd, got \(error)")
             }
         }
     }

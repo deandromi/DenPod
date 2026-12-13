@@ -97,6 +97,15 @@ public enum ScrobbleProviderKind: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// The exact result of asking Service Mode for write access, so a caller
+/// never writes blindly into a disk that is still read-only: only
+/// `.unlocked` means the volume accepts writes.
+public enum ServiceUnlockOutcome: Equatable, Sendable {
+    case unlocked
+    case awaitingHardwareConfirm
+    case failed(String)
+}
+
 /// The window's state: settings, the staged library, the device and the sync.
 @Observable
 @MainActor
@@ -250,6 +259,11 @@ public final class CompanionStore {
     public private(set) var settingsAndPlaylistsDirty: Bool = false
     public let editorialCache = EditorialCacheStore()
     public private(set) var activeManifest: UpdateManifest?
+    /// The release manifest bundled with this app build, loaded from
+    /// `BundledReleaseArtifacts.discover()`'s manifest. Kept separately from
+    /// `activeManifest` (which an online feed may replace) so bundled-artifact
+    /// verification always has the manifest matching the bundle.
+    public private(set) var bundledManifest: UpdateManifest?
 
     /// Where §7.8's startup check looks for a release when the environment does
     /// not point somewhere else: the preview manifest published with the
@@ -427,6 +441,26 @@ public final class CompanionStore {
     @ObservationIgnored private var lastStateLogSnapshot: StateLogSnapshot?
     @ObservationIgnored private var lastHistoryIndexTracks: [DenPodIndexTrack] = []
 
+    /// The manifest bundled with this build (`DenPodUpdate.bin` in the app's
+    /// Firmware resources, or a repository checkout's
+    /// `build/release/denpod-update-manifest`), or nil when none is bundled.
+    internal nonisolated static func loadBundledManifest() -> UpdateManifest? {
+        func decode(at url: URL) -> UpdateManifest? {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? UpdateManifest.decode([UInt8](data))
+        }
+        if let url = BundledReleaseArtifacts.discover().updateManifestURL,
+           let manifest = decode(at: url) {
+            return manifest
+        }
+        if let url = Bundle.main.url(forResource: "DenPodUpdate",
+                                     withExtension: "bin"),
+           let manifest = decode(at: url) {
+            return manifest
+        }
+        return nil
+    }
+
     public init(monitor: DeviceMonitor = DeviceMonitor(),
                 serviceModeTransport: (any ServiceModeTransport)? = nil,
                 secretStore: any SecretStore = KeychainSecretStore()) {
@@ -440,6 +474,7 @@ public final class CompanionStore {
         self.lastFMAPIKey = secretStore.read(account: "lastfm.apiKey") ?? ""
         self.lastFMSessionKey = secretStore.read(account: "lastfm.sessionKey") ?? ""
         self.lastFMAPISecret = secretStore.read(account: "lastfm.apiSecret") ?? ""
+        self.bundledManifest = Self.loadBundledManifest()
 
         // §7.6: a cable going in has to change the window without a person
         // pressing Refresh. The monitor calls this only when the device that
@@ -765,8 +800,14 @@ public final class CompanionStore {
         }
     }
 
-    public func requestServiceWriteUnlock() async {
-        guard isServiceMode else { return }
+    /// Ask Service Mode for write access and report the exact outcome:
+    /// `.unlocked` only when the device confirmed writable, so no caller
+    /// writes into a disk that is still read-only.
+    @discardableResult
+    public func requestServiceWriteUnlock() async -> ServiceUnlockOutcome {
+        guard isServiceMode else {
+            return .failed("The DenPod is not in Service Mode.")
+        }
         serviceModeAwaitingConfirm = true
         do {
             let status = try await serviceModeTransport.requestWriteUnlock()
@@ -776,11 +817,14 @@ public final class CompanionStore {
             statusMessage = status.isReadOnly
                 ? "Hold Centre on the DenPod to confirm write unlock."
                 : "Write access unlocked for this repair session."
+            return status.isReadOnly ? .awaitingHardwareConfirm : .unlocked
         } catch let error as ServiceModeError where error == .hardwareConfirmationPending {
             statusMessage = error.errorDescription
+            return .awaitingHardwareConfirm
         } catch {
             serviceModeAwaitingConfirm = false
             statusMessage = error.localizedDescription
+            return .failed(error.localizedDescription)
         }
     }
 
@@ -1150,9 +1194,16 @@ public final class CompanionStore {
             snapshotLoadedDeviceID = nil
             deviceSnapshot = DeviceSnapshot(entries: [], freeBytes: 0)
             currentPlan = nil
-            serviceModeStatus = nil
-            serviceModeStatusError = nil
-            serviceModeAwaitingConfirm = false
+            // Claim/Unlock unmount the volume while the device stays on the
+            // bus in Service Mode: the status and the pending hardware
+            // confirmation are exactly what the person is acting on, so a
+            // volume unmount must not wipe them. They clear only when the
+            // device is no longer in Service Mode (or is gone entirely).
+            if monitor.attachedDevice?.isServiceMode != true {
+                serviceModeStatus = nil
+                serviceModeStatusError = nil
+                serviceModeAwaitingConfirm = false
+            }
             pendingScrobbleCount = importedScrobbles.count
             rebuildListeningHistory(storedEntries: importedScrobbles)
             return false
@@ -1930,20 +1981,25 @@ public final class CompanionStore {
     }
 
     /// Write `.denpod/device.json` for the connected device. The board is
-    /// the verified manifest's when one is active (a real board such as
-    /// `0x36470001`, never the `0` a missing file used to report), else the
-    /// device's own reported board.
+    /// the device's own reported board when it knows one (this file describes
+    /// this device), else the verified manifest's board, else the fallback
+    /// board `1` — never the `0` a missing file used to report. A zero
+    /// (`0.0.0`) manifest version is a placeholder: it never overwrites a
+    /// non-zero version (here, or in the merge `DeviceBootstrap` performs).
     private func writeDeviceJSON(for device: ConnectedDevice) throws {
         let manifest = activeManifest
-        let versionText = manifest?.firmware.version.numberText
+        let versionText = manifest.flatMap { nonzeroVersionText($0.firmware.version) }
             ?? nonzeroVersionText(device.version)
-        let bootloaderText = manifest?.bootloader.version.numberText
+        let bootloaderText = manifest.flatMap { nonzeroVersionText($0.bootloader.version) }
             ?? nonzeroVersionText(device.bootloaderVersion)
         let boardID: UInt32? = {
+            if device.boardID != 0 {
+                return device.boardID
+            }
             if let manifestBoard = manifest?.boardID, manifestBoard != 0 {
                 return manifestBoard
             }
-            return device.boardID != 0 ? device.boardID : nil
+            return 1
         }()
         try DeviceBootstrap.writeDeviceJSON(at: device.mountURL,
                                             deviceName: device.name,
@@ -2155,6 +2211,22 @@ public final class CompanionStore {
     /// result for the corner. No network call lives here — the feed is §3.10's
     /// business and is not invented in the window.
     public func checkForUpdates() async {
+        // The bundled manifest is refreshed alongside whichever manifest
+        // becomes active, so bundled-artifact verification always has the
+        // manifest matching this build even when an online feed differs.
+        let loadedBundled = await Task.detached(priority: .utility) {
+            Self.loadBundledManifest()
+        }.value
+        bundledManifest = loadedBundled
+
+        // A DFU device has no volume and reports no board or versions: there
+        // is nothing to decide against a release, and running the decision
+        // with a fabricated board 0 would only manufacture a fake
+        // `.refused(.wrongBoard)`. The Bootloader DFU card handles DFU
+        // directly from the manifest populated below.
+        let isDFUWithoutVolume = monitor.connectedDevice == nil
+            && monitor.attachedDevice?.isDFU == true
+
         let boardID: UInt32
         let bootloaderVersion: DenPodVersion
         let firmwareVersion: DenPodVersion
@@ -2182,23 +2254,53 @@ public final class CompanionStore {
             fetchedManifest = try? await UpdateFeedClient().fetchManifest(from: feedURL)
         }
 
-        let manifest: UpdateManifest
+        let manifest: UpdateManifest?
         if let fetchedManifest {
             manifest = fetchedManifest
         } else if let provider = releaseManifestProvider,
                   let provided = await provider() {
             manifest = provided
         } else {
-            manifest = await Task.detached(priority: .utility) {
+            let loaded = await Task.detached(priority: .utility) {
                 ReleaseFeed.load()
-            }.value ?? ReleaseFeed.localFallback(
-                boardID: boardID,
-                bootloaderVersion: bootloaderVersion,
-                firmwareVersion: firmwareVersion)
+            }.value
+            if let loaded {
+                manifest = loaded
+            } else if isDFUWithoutVolume {
+                // No fabricated local fallback for a DFU device: the bundled
+                // manifest, when one is loadable, is the release it flashes.
+                manifest = bundledManifest
+            } else {
+                manifest = ReleaseFeed.localFallback(
+                    boardID: boardID,
+                    bootloaderVersion: bootloaderVersion,
+                    firmwareVersion: firmwareVersion)
+            }
+        }
+
+        if isDFUWithoutVolume {
+            activeManifest = manifest
+            availableUpdate = nil
+            statusMessage = "The DenPod is in DFU/Recovery mode; "
+                + "flash the bootloader from Updates & Repair."
+            return
+        }
+
+        guard let manifest else {
+            activeManifest = nil
+            availableUpdate = nil
+            return
         }
         activeManifest = manifest
 
-        let state = DeviceUpdateState(boardID: boardID,
+        // A fresh volume with no `.denpod/device.json` yet reports board 0.
+        // That is "unknown", not "wrong board": evaluate it against the
+        // release's own board (1) so a fresh device is never falsely
+        // refused as `.wrongBoard`.
+        let effectiveBoardID = (boardID == 0 && monitor.connectedDevice != nil)
+            ? manifest.boardID : boardID
+
+        let state = DeviceUpdateState(boardID: effectiveBoardID,
                                       bootloader: bootloaderVersion,
                                       firmware: firmwareVersion)
         let decision = manifest.decision(for: state)
@@ -2788,6 +2890,12 @@ private enum ReleaseFeed {
         if let bundled = Bundle.main.url(forResource: "update",
                                          withExtension: "bin") {
             urls.append(bundled)
+        }
+        // A repository checkout has no bundle: `discover()` finds the
+        // workspace's `build/release/denpod-update-manifest` (after the
+        // bundle's own copy), so a development run sees the same release.
+        if let discovered = BundledReleaseArtifacts.discover().updateManifestURL {
+            urls.append(discovered)
         }
         return urls
     }

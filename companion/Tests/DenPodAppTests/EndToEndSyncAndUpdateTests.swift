@@ -503,6 +503,55 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
                        .refused(.wrongBoard(manifest: 6, device: 7)))
     }
 
+    /// Wave 2A: a fresh mounted volume reports board 0 ("unknown", no
+    /// device.json yet) and must evaluate against the manifest's board —
+    /// never a fabricated `.refused(.wrongBoard)`.
+    func testMountedBoardZeroDeviceEvaluatesAgainstManifestBoard() async {
+        let result = await decision(deviceFirmware: version(1, 0, 0),
+                                    deviceBootloader: version(1, 0, 0),
+                                    releaseBootloader: version(1, 0, 0),
+                                    releaseFirmware: version(2, 0, 0),
+                                    deviceBoard: 0,
+                                    releaseBoard: 6)
+        XCTAssertEqual(result.decision,
+                       .firmwareOnly(UpdateOrder(steps: [.installFirmware, .restart],
+                                                 conditions: [])))
+        XCTAssertEqual(result.message, "Firmware 2.0.0 is available.")
+    }
+
+    /// Wave 2A: a DFU device (no volume, no board) gets no decision at
+    /// all — and specifically not `.refused(.wrongBoard)` with a
+    /// fabricated board 0. The DFU card flashes from the manifest alone.
+    func testDFUDeviceWithNoVolumeGetsNoWrongBoardRefusal() async {
+        let monitor = DeviceMonitor()
+        let store = CompanionStore(monitor: monitor,
+                                   secretStore: InMemorySecretStore())
+        store.updateFeedURL = ""
+        let release = UpdateManifest.localDevelopment(
+            boardID: 6,
+            bootloaderVersion: version(1, 0, 0),
+            firmwareVersion: version(2, 0, 0),
+            firmwareSHA256: ContentHash(String(repeating: "ab", count: 32))!,
+            firmwareLength: 1024)
+        store.releaseManifestProvider = { release }
+        monitor.setDevicesForTesting(
+            connected: nil,
+            attached: AttachedDevice(
+                name: "Apple Mobile Device (DFU Mode)",
+                vendorID: 0x05AC, productID: 0x1227,
+                bsdDisks: [], isMounted: false, isDFU: true))
+
+        await store.checkForUpdates()
+
+        XCTAssertNil(store.availableUpdate)
+        if case let .refused(refusal)? = store.availableUpdate {
+            XCTFail("DFU must not emit .refused(.wrongBoard): \(refusal)")
+        }
+        XCTAssertEqual(store.activeManifest, release)
+        XCTAssertTrue(store.statusMessage?.contains("DFU") ?? false,
+                      "status: \(store.statusMessage ?? "nil")")
+    }
+
     // MARK: - §7.8: the firmware .part, checked before a sector is written
 
     private func part(record: BootManifestRecord,

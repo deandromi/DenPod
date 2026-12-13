@@ -45,6 +45,7 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
     public static let bundledManifestFileName = "DenPodUpdate.bin"
     public static let releaseManifestFileName = "denpod-update-manifest"
     public static let bundleInfoFileName = "bundle-info.json"
+    public static let mks5lbootFileName = "mks5lboot"
 
     public let gitCommit: String?
     public let builtAtUTC: String?
@@ -57,6 +58,10 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
     public let bootloaderURL: URL?
     public let updateManifestURL: URL?
     public let bundleInfoURL: URL?
+    /// The `mks5lboot` executable DFU flashing runs, when one is found beside
+    /// the app (see `locateMks5lboot`). Nil when no executable copy exists —
+    /// a non-executable file at one of those paths is not a tool.
+    public let mks5lbootURL: URL?
 
     public init(gitCommit: String? = nil,
                 builtAtUTC: String? = nil,
@@ -66,7 +71,8 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
                 firmwareBinURL: URL? = nil,
                 bootloaderURL: URL? = nil,
                 updateManifestURL: URL? = nil,
-                bundleInfoURL: URL? = nil) {
+                bundleInfoURL: URL? = nil,
+                mks5lbootURL: URL? = nil) {
         self.gitCommit = gitCommit
         self.builtAtUTC = builtAtUTC
         self.artifacts = artifacts
@@ -76,6 +82,7 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
         self.bootloaderURL = bootloaderURL
         self.updateManifestURL = updateManifestURL
         self.bundleInfoURL = bundleInfoURL
+        self.mks5lbootURL = mks5lbootURL
     }
 
     /// Find the bundled images: `Bundle.main`'s `Firmware/` resources first,
@@ -83,7 +90,9 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
     /// `build/firmware/` and `build/bootloader/` folders.
     public static func discover(
         resourceURL: URL? = Bundle.main.resourceURL,
-        workspaceRoot: URL? = nil
+        workspaceRoot: URL? = nil,
+        bundleURL: URL? = Bundle.main.bundleURL,
+        executableURL: URL? = Bundle.main.executableURL
     ) -> BundledReleaseArtifacts {
         let root = workspaceRoot ?? FirmwarePacker.workspaceRoot()
         var directories: [URL] = []
@@ -95,7 +104,39 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
             directories.append(root.appendingPathComponent("build/firmware", isDirectory: true))
             directories.append(root.appendingPathComponent("build/bootloader", isDirectory: true))
         }
-        return resolve(inDirectories: directories)
+        let mks5lboot = locateMks5lboot(bundleURL: bundleURL,
+                                        executableURL: executableURL,
+                                        workspaceRoot: root)
+        return resolve(inDirectories: directories, mks5lbootURL: mks5lboot)
+    }
+
+    /// Find an executable `mks5lboot`, in the order a bundled app, a SwiftPM
+    /// development run, and a repository checkout would each offer one:
+    /// `Contents/Helpers/mks5lboot` inside the app bundle, beside the running
+    /// executable, then `<workspaceRoot>/build/tools/mks5lboot`. Only a file
+    /// that is actually executable counts.
+    public static func locateMks5lboot(
+        bundleURL: URL? = Bundle.main.bundleURL,
+        executableURL: URL? = Bundle.main.executableURL,
+        workspaceRoot: URL? = nil
+    ) -> URL? {
+        var candidates: [URL] = []
+        if let bundleURL {
+            candidates.append(bundleURL
+                .appendingPathComponent("Contents/Helpers/\(mks5lbootFileName)"))
+        }
+        if let executableURL {
+            candidates.append(executableURL.deletingLastPathComponent()
+                .appendingPathComponent(mks5lbootFileName))
+        }
+        let root = workspaceRoot ?? FirmwarePacker.workspaceRoot()
+        if let root {
+            candidates.append(root
+                .appendingPathComponent("build/tools/\(mks5lbootFileName)"))
+        }
+        return candidates.first {
+            FileManager.default.isExecutableFile(atPath: $0.path)
+        }
     }
 
     /// Scan one directory for the bundled images and its `bundle-info.json`.
@@ -106,7 +147,8 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
 
     /// Resolve every artifact across `directories`, first match winning,
     /// then measure each file found and decode the first `bundle-info.json`.
-    static func resolve(inDirectories directories: [URL]) -> BundledReleaseArtifacts {
+    static func resolve(inDirectories directories: [URL],
+                        mks5lbootURL: URL? = nil) -> BundledReleaseArtifacts {
         func firstExisting(_ names: [String]) -> URL? {
             for directory in directories {
                 for name in names {
@@ -156,6 +198,7 @@ public struct BundledReleaseArtifacts: Equatable, Sendable {
             firmwareBinURL: firmwareBinURL,
             bootloaderURL: bootloaderURL,
             updateManifestURL: updateManifestURL,
-            bundleInfoURL: bundleInfoURL)
+            bundleInfoURL: bundleInfoURL,
+            mks5lbootURL: mks5lbootURL)
     }
 }

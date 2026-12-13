@@ -328,6 +328,57 @@ final class FirmwareUpdatePackageTests: XCTestCase {
         }
     }
 
+    // MARK: - device.json merging: "0.0.0" is a placeholder, not a version
+
+    func testDeviceJSONMergingPreservesNonZeroVersionsOverZeroPlaceholder() {
+        let existing = DeviceJSONFile(
+            name: "DenPod Classic",
+            version: "1.2.3",
+            bootloaderVersion: "0.9.0",
+            boardID: 1)
+        let newer = DeviceJSONFile(
+            name: "DenPod Classic",
+            version: "0.0.0",
+            bootloaderVersion: "0.0.0",
+            boardID: 0)
+
+        let merged = existing.merging(newer: newer)
+        XCTAssertEqual(merged.version, "1.2.3",
+                       "a development 0.0.0 must not erase the reported firmware version")
+        XCTAssertEqual(merged.effectiveBootloaderVersion, "0.9.0",
+                       "a development 0.0.0 must not erase the reported bootloader version")
+        XCTAssertEqual(merged.effectiveBoardID, 1,
+                       "a zero board must not erase a non-zero board")
+    }
+
+    func testDeviceJSONMergingNewerRealValuesWin() {
+        let existing = DeviceJSONFile(
+            name: "DenPod Classic",
+            version: "1.2.3",
+            bootloaderVersion: "0.9.0",
+            boardID: 1)
+        let newer = DeviceJSONFile(
+            name: "DenPod Classic",
+            version: "2.0.0",
+            bootloaderVersion: "1.0.0",
+            boardID: 6)
+
+        let merged = existing.merging(newer: newer)
+        XCTAssertEqual(merged.version, "2.0.0")
+        XCTAssertEqual(merged.effectiveBootloaderVersion, "1.0.0")
+        XCTAssertEqual(merged.effectiveBoardID, 6)
+    }
+
+    func testDeviceJSONMergingZeroPlaceholderOverNothingStaysPlaceholder() {
+        let merged = DeviceJSONFile().merging(newer: DeviceJSONFile(
+            version: "0.0.0", bootloaderVersion: "0.0.0", boardID: 0))
+        // With nothing real on the volume to preserve, the placeholder is
+        // what remains — merging over an absence invents no version.
+        XCTAssertEqual(merged.version, "0.0.0")
+        XCTAssertEqual(merged.effectiveBootloaderVersion, "0.0.0")
+        XCTAssertNil(merged.effectiveBoardID)
+    }
+
     func testStageRefusesATamperedPackageAndWritesNothing() throws {
         var tampered = payload
         tampered[10] ^= 0xFF

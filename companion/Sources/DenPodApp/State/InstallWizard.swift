@@ -30,7 +30,9 @@
 //     check, and `UpdatesAndRepairView.verifyFirmwarePart` against the active
 //     release manifest when one is present — the mandatory SHA-256 check the
 //     Updates page runs before writing sectors).
-//   * verify: the flash completed and the verified part is the one recorded.
+//   * verify: the flash completed, the verified part is the one recorded, and
+//     real proof is held — the helper's on-device read-back captured at flash,
+//     or a verified staged `.denpod` — never a silent pass with no check.
 //   * eject: the verification was recorded, then the helper unmounts.
 //   * done: terminal; the model's image name and SHA-256 are the summary.
 
@@ -86,6 +88,10 @@ public enum InstallWizardRefusal: Equatable, Sendable {
     case firmwareNotVerified
     case invalidFirmwareDigest(String)
     case flashNotCompleted
+    /// Verification was asked for with no proof of what landed on the
+    /// device: neither the helper's on-device read-back nor a verified
+    /// staged `.denpod` package. Nothing is marked verified on no check.
+    case missingReadBackProof
     case verificationNotCompleted
     case ejectNotCompleted
     case alreadyDone
@@ -119,6 +125,8 @@ public enum InstallWizardRefusal: Equatable, Sendable {
             return "Refusing firmware digest “\(digest)” — expected a 64-character SHA-256 hex string."
         case .flashNotCompleted:
             return "The firmware has not been flashed yet."
+        case .missingReadBackProof:
+            return "Verification needs real proof — the helper's on-device read-back, or a verified staged .denpod package. Nothing is marked verified without a check."
         case .verificationNotCompleted:
             return "The firmware verification has not been recorded yet."
         case .ejectNotCompleted:
@@ -168,6 +176,35 @@ public struct InstallWizardPrepareFacts: Equatable, Sendable {
     }
 }
 
+/// What detection found, as one value — including the USB serial and
+/// Service Mode facts that let a later step re-find the same physical
+/// device after a DFU reboot or re-enumeration moved its BSD name, instead
+/// of trusting a stale `diskN`. An unmounted Service Mode device reports
+/// its serial and whole disk from the bus; `reportsNoLibrary` stays false
+/// there because an unmounted volume's library is unknown, not empty.
+public struct InstallWizardDetectFacts: Equatable, Sendable {
+    public var deviceName: String
+    public var bsdDisk: String?
+    public var boardID: UInt32
+    public var reportsNoLibrary: Bool
+    public var usbSerial: String?
+    public var isServiceMode: Bool
+
+    public init(deviceName: String,
+                bsdDisk: String?,
+                boardID: UInt32,
+                reportsNoLibrary: Bool,
+                usbSerial: String? = nil,
+                isServiceMode: Bool = false) {
+        self.deviceName = deviceName
+        self.bsdDisk = bsdDisk
+        self.boardID = boardID
+        self.reportsNoLibrary = reportsNoLibrary
+        self.usbSerial = usbSerial
+        self.isServiceMode = isServiceMode
+    }
+}
+
 /// The wizard's whole state. A value type with no UI and no I/O: the view
 /// performs the helper runs and file work, and records their outcomes here.
 public struct InstallWizardModel: Equatable, Sendable {
@@ -179,10 +216,21 @@ public struct InstallWizardModel: Equatable, Sendable {
     public private(set) var detectedDeviceName: String?
     public private(set) var detectedBSDDisk: String?
     public private(set) var detectedBoardID: UInt32?
+    /// The USB serial reported at detection, when the bus gave one. This is
+    /// the identity a live disk is re-resolved against after re-enumeration;
+    /// a different serial is a different device, however similar its name.
+    public private(set) var detectedUSBSerial: String?
+    public private(set) var detectedIsServiceMode = false
     /// The first-install condition: the read snapshot holds no entries.
     public private(set) var deviceReportsNoLibrary = false
 
     public private(set) var prepareFacts = InstallWizardPrepareFacts.unmet
+    /// Prepare was deliberately skipped because the device is already set
+    /// up (a guided firmware update on a prepared DenPod is not the
+    /// first-install format). Skipping records no prepare facts; it only
+    /// opens the gate past prepare, for the later steps' own gates.
+    public private(set) var prepareSkipped = false
+    public private(set) var alreadyPrepared = false
     public private(set) var dfuConfirmed = false
 
     // The verified firmware part. Name and digest are what the Done step
@@ -193,6 +241,12 @@ public struct InstallWizardModel: Equatable, Sendable {
     public private(set) var firmwarePartVerified = false
 
     public private(set) var flashCompleted = false
+    /// The proof of what landed, captured at flash: the helper's on-device
+    /// read-back sentence for a raw write, or the verified staged-package
+    /// sentence for a Sync Mode `.denpod`. Verification requires it (or a
+    /// proof supplied at verification, from re-verifying the staged
+    /// package) — never a silent pass.
+    public private(set) var readBackProof: String?
     public private(set) var verificationRecorded = false
     public private(set) var ejected = false
 
@@ -208,6 +262,13 @@ public struct InstallWizardModel: Equatable, Sendable {
 
     public var hasDetectedDevice: Bool { detectedDeviceName != nil }
 
+    /// Short spellings of the recorded detection facts.
+    public var usbSerial: String? { detectedUSBSerial }
+    public var isServiceMode: Bool { detectedIsServiceMode }
+    public var skipPrepare: Bool { prepareSkipped }
+
+    public var hasReadBackProof: Bool { Self.normalizedProof(readBackProof) != nil }
+
     public var isBlocked: Bool {
         if case .dirtyJournal = health { return true }
         return false
@@ -217,7 +278,8 @@ public struct InstallWizardModel: Equatable, Sendable {
     /// reports no library (the condition the Updates page's own Prepare
     /// button requires before its sheet may open).
     public var prepareGateIsMet: Bool {
-        prepareFacts.isMet && deviceReportsNoLibrary
+        (prepareFacts.isMet && deviceReportsNoLibrary)
+            || (prepareSkipped && alreadyPrepared)
     }
 
     public var nextStep: InstallWizardStep? { step.next }
@@ -240,6 +302,10 @@ public struct InstallWizardModel: Equatable, Sendable {
         case .prepare:
             return healthIsVerified ? nil : .healthNotVerified
         case .dfu:
+            // An already-prepared device skips the first-install format
+            // cleanly: it may well report a library, which is exactly why
+            // the format is not offered — not a reason to dead-end here.
+            if prepareSkipped && alreadyPrepared { return nil }
             if !prepareFacts.isMet { return .prepareGateUnmet }
             return deviceReportsNoLibrary ? nil : .deviceReportsLibrary
         case .flash:
@@ -265,23 +331,84 @@ public struct InstallWizardModel: Equatable, Sendable {
     // MARK: - recordings
 
     /// Records the detected device. Only at the detect step, only for a named
-    /// device on a named, non-system whole disk.
+    /// device on a named, non-system whole disk. The serial and Service
+    /// Mode facts default to unknown so a mounted-only detection (and every
+    /// existing caller) keeps its meaning.
     @discardableResult
     public mutating func recordDetection(deviceName: String,
                                          bsdDisk: String?,
                                          boardID: UInt32,
-                                         reportsNoLibrary: Bool) -> InstallWizardRefusal? {
+                                         reportsNoLibrary: Bool,
+                                         usbSerial: String? = nil,
+                                         isServiceMode: Bool = false) -> InstallWizardRefusal? {
+        recordDetection(InstallWizardDetectFacts(
+            deviceName: deviceName,
+            bsdDisk: bsdDisk,
+            boardID: boardID,
+            reportsNoLibrary: reportsNoLibrary,
+            usbSerial: usbSerial,
+            isServiceMode: isServiceMode))
+    }
+
+    /// Records detection from one facts value — the mounted volume's facts,
+    /// or an unmounted Service Mode device's bus facts (serial, whole disk,
+    /// `reportsNoLibrary == false` because its library is unknown).
+    @discardableResult
+    public mutating func recordDetection(_ facts: InstallWizardDetectFacts) -> InstallWizardRefusal? {
         if let refusal = blockedRefusal() { return refusal }
         guard step == .detect else { return .wrongStep(expected: .detect) }
-        let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = facts.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return .noDeviceDetected }
-        guard let disk = bsdDisk, !disk.isEmpty else { return .missingBSDDisk }
+        guard let disk = facts.bsdDisk, !disk.isEmpty else { return .missingBSDDisk }
         guard !Self.isSystemDisk(disk) else { return .systemDisk(disk) }
 
         detectedDeviceName = name
         detectedBSDDisk = disk
-        detectedBoardID = boardID
-        deviceReportsNoLibrary = reportsNoLibrary
+        detectedBoardID = facts.boardID
+        deviceReportsNoLibrary = facts.reportsNoLibrary
+        detectedUSBSerial = Self.normalizedSerial(facts.usbSerial)
+        detectedIsServiceMode = facts.isServiceMode
+        return nil
+    }
+
+    /// The whole disk the recorded device is on *now*, from live bus facts:
+    /// the first non-system whole disk the attached device with the
+    /// recorded serial currently claims. A serial mismatch is a different
+    /// device and resolves to nil rather than the stale recorded disk; with
+    /// no live disk (or no serial ever recorded) the recorded disk stands.
+    public func liveBSDDisk(attachedSerial: String?,
+                            attachedBSDDisks: [String]) -> String? {
+        if let detectedUSBSerial, let attachedSerial,
+           Self.normalizedSerial(attachedSerial) != detectedUSBSerial {
+            return nil
+        }
+        if let whole = attachedBSDDisks
+            .compactMap(Self.wholeDiskIdentifier)
+            .first(where: { !Self.isSystemDisk($0) }) {
+            return whole
+        }
+        return detectedBSDDisk
+    }
+
+    /// Records a re-resolved disk once a later step has re-found the device
+    /// by serial (the flash step, after DFU/re-enumeration moved the BSD
+    /// name). Refuses the startup disk here as detection does.
+    @discardableResult
+    public mutating func recordReresolvedDisk(_ disk: String,
+                                              usbSerial: String? = nil,
+                                              isServiceMode: Bool? = nil) -> InstallWizardRefusal? {
+        if let refusal = blockedRefusal() { return refusal }
+        guard step != .done else { return .alreadyDone }
+        let disk = disk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !disk.isEmpty else { return .missingBSDDisk }
+        guard !Self.isSystemDisk(disk) else { return .systemDisk(disk) }
+        detectedBSDDisk = disk
+        if let usbSerial {
+            detectedUSBSerial = Self.normalizedSerial(usbSerial)
+        }
+        if let isServiceMode {
+            detectedIsServiceMode = isServiceMode
+        }
         return nil
     }
 
@@ -310,6 +437,22 @@ public struct InstallWizardModel: Equatable, Sendable {
     public mutating func recordPrepare(_ facts: InstallWizardPrepareFacts) -> InstallWizardRefusal? {
         if let refusal = refuseUnlessStep(.prepare) { return refusal }
         prepareFacts = facts
+        // Formatting for real supersedes an earlier skip: the gate must
+        // then stand on the facts, not on the stale skip.
+        prepareSkipped = false
+        alreadyPrepared = false
+        return nil
+    }
+
+    /// Records that prepare is skipped because the device is already set
+    /// up — a guided update, not a first install. No format facts are
+    /// claimed; the skip opens the gate past prepare only, and every later
+    /// step keeps its own gate (journal, DFU choice, verified part, proof).
+    @discardableResult
+    public mutating func recordPrepareSkipped(alreadyPrepared: Bool = true) -> InstallWizardRefusal? {
+        if let refusal = refuseUnlessStep(.prepare) { return refusal }
+        prepareSkipped = true
+        self.alreadyPrepared = alreadyPrepared
         return nil
     }
 
@@ -337,6 +480,7 @@ public struct InstallWizardModel: Equatable, Sendable {
         firmwareImageSHA256 = sha256.lowercased()
         firmwarePartVerified = true
         flashCompleted = false
+        readBackProof = nil
         verificationRecorded = false
         ejected = false
         return nil
@@ -352,29 +496,52 @@ public struct InstallWizardModel: Equatable, Sendable {
         firmwareImageSHA256 = nil
         firmwarePartVerified = false
         flashCompleted = false
+        readBackProof = nil
         verificationRecorded = false
         ejected = false
         return nil
     }
 
-    /// Records that the verified part was written. Refused — the flash-before-
-    /// verify refusal — until `recordFirmwarePartVerified` has succeeded.
+    /// Records that the verified part was written, with the proof of what
+    /// landed when the write produced one: the helper's on-device read-back
+    /// sentence (`outcome.stdout`) for a raw write, or the staged-package
+    /// sentence for a Sync Mode `.denpod`. Refused — the flash-before-verify
+    /// refusal — until `recordFirmwarePartVerified` has succeeded. A flash
+    /// recorded without proof may still stand as *attempted*; verification
+    /// is the step that refuses to pass without proof.
     @discardableResult
-    public mutating func recordFlashCompleted() -> InstallWizardRefusal? {
+    public mutating func recordFlashCompleted(
+        readBackProof suppliedProof: String? = nil
+    ) -> InstallWizardRefusal? {
         if let refusal = refuseUnlessStep(.flash) { return refusal }
         guard firmwarePartVerified else { return .firmwareNotVerified }
         guard dfuConfirmed else { return .dfuNotConfirmed }
         flashCompleted = true
+        if let proof = Self.normalizedProof(suppliedProof) {
+            readBackProof = proof
+        }
         return nil
     }
 
     /// Records the post-flash verification of the part that was written: the
-    /// same named part, verified, with the flash behind it.
+    /// same named part, verified, with the flash behind it — and real proof.
+    /// The proof is the one supplied here (a staged `.denpod` re-verified
+    /// against the manifest at this step) or the one captured at flash (the
+    /// helper's read-back). With neither, the recording is refused as
+    /// `.missingReadBackProof` and the model is unchanged: verification is
+    /// never recorded on no check, least of all when no package remains.
     @discardableResult
-    public mutating func recordVerificationConfirmed() -> InstallWizardRefusal? {
+    public mutating func recordVerificationConfirmed(
+        readBackProof suppliedProof: String? = nil
+    ) -> InstallWizardRefusal? {
         if let refusal = refuseUnlessStep(.verify) { return refusal }
         guard firmwarePartVerified else { return .firmwareNotVerified }
         guard flashCompleted else { return .flashNotCompleted }
+        guard let proof = Self.normalizedProof(suppliedProof)
+            ?? Self.normalizedProof(readBackProof) else {
+            return .missingReadBackProof
+        }
+        readBackProof = proof
         verificationRecorded = true
         return nil
     }
@@ -437,14 +604,48 @@ public struct InstallWizardModel: Equatable, Sendable {
         let lowered = output.lowercased()
         let helperRefusals = [
             "not a bsd", "not a validated", "not an acceptable",
-            "denpodhelper was not found", "required executable is not installed",
+            "denpodhelper was not found", "not found beside the app",
+            "required executable is not installed",
             "could not start", "administrator authorization was cancelled",
             "usage:", "unknown command", "refusing to write",
+            "no such file or directory",
         ]
         if helperRefusals.contains(where: { lowered.contains($0) }) {
             return .helperError(detail: output)
         }
         return .dirtyJournal
+    }
+
+    /// Classify one helper `verify` outcome from all three of its texts at
+    /// once: `stdout`, `stderr` and the runner's `displayText` (which is
+    /// itself stdout/stderr/error precedence-merged, so a refusal carried
+    /// on any one stream is still seen — and seen once).
+    public static func classifyHealthCheck(ok: Bool,
+                                           exitCode: Int32?,
+                                           stdout: String,
+                                           stderr: String,
+                                           displayText: String) -> HealthCheckVerdict {
+        classifyHealthCheck(
+            ok: ok, exitCode: exitCode,
+            output: combinedDiagnosticOutput(stdout: stdout,
+                                             stderr: stderr,
+                                             displayText: displayText))
+    }
+
+    /// The three diagnostic texts, trimmed, de-duplicated in first-seen
+    /// order, and joined — the one string a health verdict is read from
+    /// and the one a page can show under Technical details.
+    public static func combinedDiagnosticOutput(stdout: String,
+                                                stderr: String,
+                                                displayText: String) -> String {
+        var seen: Set<String> = []
+        var parts: [String] = []
+        for raw in [stdout, stderr, displayText] {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(text).inserted else { continue }
+            parts.append(text)
+        }
+        return parts.joined(separator: "\n")
     }
 
     // MARK: - facts the model states plainly
@@ -461,6 +662,27 @@ public struct InstallWizardModel: Equatable, Sendable {
         guard !digits.isEmpty,
               digits.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
         return digits.drop(while: { $0 == "0" }).isEmpty
+    }
+
+    /// The whole-disk identifier inside a BSD name: `disk7s1` → `disk7`,
+    /// `disk7` → itself, anything not starting `disk<digits>` → nil.
+    public static func wholeDiskIdentifier(_ value: String) -> String? {
+        guard value.hasPrefix("disk") else { return nil }
+        let digits = value.dropFirst(4).prefix(while: { $0 >= "0" && $0 <= "9" })
+        guard !digits.isEmpty else { return nil }
+        return "disk\(digits)"
+    }
+
+    /// A proof or serial with surrounding whitespace removed, or nil when
+    /// nothing but whitespace was supplied — empty proof is no proof.
+    static func normalizedProof(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func normalizedSerial(_ value: String?) -> String? {
+        normalizedProof(value)
     }
 
     /// A SHA-256 hex digest: exactly 64 hexadecimal characters.

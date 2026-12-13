@@ -61,7 +61,8 @@ final class InstallWizardTests: XCTestCase {
         var model = modelAtFlash()
         XCTAssertNil(model.recordFirmwarePartVerified(imageName: "firmware.part",
                                                       sha256: sha256))
-        XCTAssertNil(model.recordFlashCompleted())
+        XCTAssertNil(model.recordFlashCompleted(
+            readBackProof: "on-device read-back: payload SHA-256 verified"))
         XCTAssertNil(model.advance())
         XCTAssertEqual(model.step, .verify)
         return model
@@ -102,9 +103,11 @@ final class InstallWizardTests: XCTestCase {
 
         XCTAssertNil(model.recordFirmwarePartVerified(imageName: "firmware.part",
                                                       sha256: sha256))
-        XCTAssertNil(model.recordFlashCompleted())
+        XCTAssertNil(model.recordFlashCompleted(
+            readBackProof: "on-device read-back: payload SHA-256 verified"))
         XCTAssertNil(model.advance()); visited.append(model.step)
 
+        // The proof captured at flash is the proof verification stands on.
         XCTAssertNil(model.recordVerificationConfirmed())
         XCTAssertNil(model.advance()); visited.append(model.step)
 
@@ -172,6 +175,68 @@ final class InstallWizardTests: XCTestCase {
         XCTAssertFalse(InstallWizardModel.isSystemDisk("disk"))
     }
 
+    func testUnmountedServiceModeDetectionTracksUSBSerial() {
+        // An unmounted Service Mode device arrives by bus facts, not a
+        // mount: whole disk + serial + Service Mode, library unknown
+        // (reportsNoLibrary false — never a guessed-empty format).
+        var model = InstallWizardModel()
+        XCTAssertNil(model.recordDetection(InstallWizardDetectFacts(
+            deviceName: "DenPod Service",
+            bsdDisk: "disk9",
+            boardID: 0,
+            reportsNoLibrary: false,
+            usbSerial: "SER-1234",
+            isServiceMode: true)))
+        XCTAssertTrue(model.hasDetectedDevice)
+        XCTAssertEqual(model.detectedBSDDisk, "disk9")
+        XCTAssertEqual(model.detectedUSBSerial, "SER-1234")
+        XCTAssertEqual(model.usbSerial, "SER-1234")
+        XCTAssertTrue(model.isServiceMode)
+        XCTAssertTrue(model.detectedIsServiceMode)
+        XCTAssertFalse(model.deviceReportsNoLibrary)
+        XCTAssertTrue(model.canAdvance)
+
+        // The old mounted-only spelling defaults the new facts to unknown.
+        var mounted = InstallWizardModel()
+        XCTAssertNil(mounted.recordDetection(deviceName: "DenPod",
+                                             bsdDisk: "disk7",
+                                             boardID: 0x1234,
+                                             reportsNoLibrary: true))
+        XCTAssertNil(mounted.usbSerial)
+        XCTAssertFalse(mounted.isServiceMode)
+    }
+
+    func testLiveDiskReresolutionFollowsTheSerialNotTheStaleDisk() {
+        var model = InstallWizardModel()
+        XCTAssertNil(model.recordDetection(
+            deviceName: "DenPod Service",
+            bsdDisk: "disk7",
+            boardID: 0,
+            reportsNoLibrary: false,
+            usbSerial: "SER-1234",
+            isServiceMode: true))
+
+        // After re-enumeration the same serial is on a new BSD name:
+        // the live disk wins over the recorded one.
+        XCTAssertEqual(
+            model.liveBSDDisk(attachedSerial: "SER-1234",
+                              attachedBSDDisks: ["disk9s1", "disk9"]),
+            "disk9")
+        XCTAssertNil(model.recordReresolvedDisk("disk9",
+                                                usbSerial: "SER-1234",
+                                                isServiceMode: true))
+        XCTAssertEqual(model.detectedBSDDisk, "disk9")
+
+        // A different serial is a different device: no live disk resolves,
+        // and the startup disk is refused by name.
+        XCTAssertNil(model.liveBSDDisk(attachedSerial: "OTHER-9",
+                                       attachedBSDDisks: ["disk11"]))
+        XCTAssertEqual(model.recordReresolvedDisk("disk0"), .systemDisk("disk0"))
+        XCTAssertEqual(model.detectedBSDDisk, "disk9")
+        XCTAssertEqual(InstallWizardModel.wholeDiskIdentifier("disk11s2"), "disk11")
+        XCTAssertNil(InstallWizardModel.wholeDiskIdentifier("usb-thing"))
+    }
+
     // MARK: - health gate and the dirty-journal stop
 
     func testAdvanceFromHealthRequiresTheCheckToHavePassed() {
@@ -215,6 +280,45 @@ final class InstallWizardTests: XCTestCase {
         XCTAssertEqual(model.health, .dirtyJournal(detail: "journal is dirty"))
     }
 
+    func testClassifyHealthCheckOnCombinedDiagnosticOutput() {
+        // A helper refusal carried on stderr (while stdout is empty and
+        // displayText repeats it) is a helper error, seen once.
+        XCTAssertEqual(
+            InstallWizardModel.combinedDiagnosticOutput(
+                stdout: "  ",
+                stderr: "DenPodHelper was not found beside the app.",
+                displayText: "DenPodHelper was not found beside the app."),
+            "DenPodHelper was not found beside the app.")
+        XCTAssertEqual(
+            InstallWizardModel.combinedDiagnosticOutput(
+                stdout: "line one\n", stderr: "line one", displayText: "line two"),
+            "line one\nline two")
+        if case .helperError = InstallWizardModel.classifyHealthCheck(
+            ok: false, exitCode: 1,
+            stdout: "",
+            stderr: "DenPodHelper was not found beside the app.",
+            displayText: "DenPodHelper was not found beside the app.") {
+        } else {
+            XCTFail("a helper refusal on any stream must classify as helperError")
+        }
+
+        // A volume failure in the combined text is the dirty-journal stop.
+        XCTAssertEqual(
+            InstallWizardModel.classifyHealthCheck(
+                ok: false, exitCode: 1,
+                stdout: "",
+                stderr: "fsck_hfs: journal is dirty",
+                displayText: "fsck_hfs: journal is dirty"),
+            .dirtyJournal)
+
+        // And a passing run is verified whatever the streams say.
+        XCTAssertEqual(
+            InstallWizardModel.classifyHealthCheck(
+                ok: true, exitCode: 0,
+                stdout: "volume is OK", stderr: "", displayText: "volume is OK"),
+            .verified)
+    }
+
     func testResetAfterADirtyJournalClearsTheStop() {
         var model = modelAtHealth()
         XCTAssertNil(model.recordDirtyJournal(detail: "journal is dirty"))
@@ -255,6 +359,35 @@ final class InstallWizardTests: XCTestCase {
         XCTAssertTrue(model.prepareGateIsMet)
         XCTAssertNil(model.advance())
         XCTAssertEqual(model.step, .dfu)
+    }
+
+    func testSkippingPrepareWhenAlreadyPreparedOpensTheGatePastIt() {
+        // A guided update on an already-set-up DenPod: it reports a
+        // library, so no format is ever offered — but skipping prepare
+        // cleanly (recording no format facts) opens the gate to DFU.
+        var model = detectedModel(reportsNoLibrary: false)
+        XCTAssertEqual(model.recordPrepareSkipped(),
+                       .wrongStep(expected: .prepare))
+        XCTAssertNil(model.advance())
+        XCTAssertNil(model.recordHealthVerified(detail: "volume is OK"))
+        XCTAssertNil(model.advance())
+        XCTAssertEqual(model.step, .prepare)
+        XCTAssertFalse(model.prepareGateIsMet)
+
+        XCTAssertNil(model.recordPrepareSkipped())
+        XCTAssertTrue(model.prepareSkipped)
+        XCTAssertTrue(model.skipPrepare)
+        XCTAssertTrue(model.alreadyPrepared)
+        XCTAssertEqual(model.prepareFacts, .unmet)
+        XCTAssertTrue(model.prepareGateIsMet)
+        XCTAssertNil(model.advance())
+        XCTAssertEqual(model.step, .dfu)
+
+        // Recording real prepare facts afterwards supersedes the skip.
+        var formatted = modelAtPrepare()
+        XCTAssertNil(formatted.recordPrepareSkipped(alreadyPrepared: false))
+        XCTAssertFalse(formatted.prepareGateIsMet)
+        XCTAssertEqual(formatted.advance(), .prepareGateUnmet)
     }
 
     func testDeviceReportingALibraryIsNeverPrepared() {
@@ -376,6 +509,56 @@ final class InstallWizardTests: XCTestCase {
         XCTAssertEqual(model.recordVerificationConfirmed(),
                        .wrongStep(expected: .verify))
         XCTAssertFalse(model.verificationRecorded)
+    }
+
+    func testVerifyRequiresRealReadBackProof() {
+        // A flash recorded with no proof (and no package left to check)
+        // must never silently verify: the recording is refused unchanged.
+        var model = modelAtFlash()
+        XCTAssertNil(model.recordFirmwarePartVerified(imageName: "firmware.part",
+                                                      sha256: sha256))
+        XCTAssertNil(model.recordFlashCompleted())
+        XCTAssertNil(model.readBackProof)
+        XCTAssertFalse(model.hasReadBackProof)
+        XCTAssertNil(model.advance())
+        XCTAssertEqual(model.step, .verify)
+
+        let before = model
+        XCTAssertEqual(model.recordVerificationConfirmed(),
+                       .missingReadBackProof)
+        XCTAssertEqual(model, before)
+        XCTAssertFalse(model.verificationRecorded)
+        XCTAssertEqual(model.recordVerificationConfirmed(readBackProof: "   "),
+                       .missingReadBackProof)
+        XCTAssertEqual(model, before)
+
+        // A verified staged-package proof supplied at verification counts.
+        XCTAssertNil(model.recordVerificationConfirmed(
+            readBackProof: "Staged .denpod package re-verified on the volume"))
+        XCTAssertTrue(model.verificationRecorded)
+        XCTAssertEqual(model.readBackProof,
+                       "Staged .denpod package re-verified on the volume")
+    }
+
+    func testFlashCapturedProofSatisfiesVerification() {
+        var model = modelAtVerify()
+        XCTAssertEqual(model.readBackProof,
+                       "on-device read-back: payload SHA-256 verified")
+        XCTAssertTrue(model.hasReadBackProof)
+        XCTAssertNil(model.recordVerificationConfirmed())
+        XCTAssertTrue(model.verificationRecorded)
+
+        // A new part clears the old part's proof with its flash.
+        var reflashed = modelAtFlash()
+        XCTAssertNil(reflashed.recordFirmwarePartVerified(
+            imageName: "one.part", sha256: sha256))
+        XCTAssertNil(reflashed.recordFlashCompleted(
+            readBackProof: "on-device read-back: one"))
+        XCTAssertNil(reflashed.recordFirmwarePartVerified(
+            imageName: "two.part",
+            sha256: String(repeating: "b", count: 64)))
+        XCTAssertNil(reflashed.readBackProof)
+        XCTAssertFalse(reflashed.flashCompleted)
     }
 
     func testAdvanceToDoneRequiresTheEject() {
