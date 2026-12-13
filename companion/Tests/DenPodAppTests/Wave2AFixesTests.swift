@@ -129,6 +129,56 @@ final class Wave2AFixesTests: XCTestCase {
                      "helper and library mirrors agree byte for byte")
     }
 
+    /// What a real `diskutil partitionDisk` leaves: entry 0 `0xAF` only,
+    /// entries 1...3 zeroed, so the helper must synthesise entry 1 whole.
+    private func diskutilMBR(hfsStart: UInt32) -> Data {
+        var mbr = [UInt8](repeating: 0, count: 512)
+        mbr[446 + 4] = 0xAF
+        for (index, value) in [hfsStart, UInt32(1_000_000)].enumerated() {
+            let at = 446 + 8 + index * 4
+            mbr[at] = UInt8(truncatingIfNeeded: value)
+            mbr[at + 1] = UInt8(truncatingIfNeeded: value >> 8)
+            mbr[at + 2] = UInt8(truncatingIfNeeded: value >> 16)
+            mbr[at + 3] = UInt8(truncatingIfNeeded: value >> 24)
+        }
+        mbr[510] = 0x55
+        mbr[511] = 0xAA
+        return Data(mbr)
+    }
+
+    func testHelperPatchSynthesisesEntry1ForARealDiskutilMBR() throws {
+        let hfsStart: UInt32 = 396_000
+        let mbr = diskutilMBR(hfsStart: hfsStart)
+        let patched = try XCTUnwrap(StatePartitionPatch.patchedMBR(mbr))
+        let bytes = [UInt8](patched)
+        let original = [UInt8](mbr)
+        let expectedStart = ((hfsStart - 131_072) / 8) * 8
+
+        XCTAssertEqual(Array(bytes[446..<462]), Array(original[446..<462]),
+                       "entry 0 (the HFS+ volume) is untouched")
+        XCTAssertEqual(bytes[462], 0x00, "inactive")
+        XCTAssertEqual(Array(bytes[463..<466]), [0xFE, 0xFF, 0xFF], "CHS first")
+        XCTAssertEqual(bytes[466], 0xDF, "DENSTATE type")
+        XCTAssertEqual(Array(bytes[467..<470]), [0xFE, 0xFF, 0xFF], "CHS last")
+        XCTAssertEqual(expectedStart % 8, 0, "8-sector (4 KiB) aligned")
+        let start = UInt32(bytes[470]) | (UInt32(bytes[471]) << 8)
+            | (UInt32(bytes[472]) << 16) | (UInt32(bytes[473]) << 24)
+        let count = UInt32(bytes[474]) | (UInt32(bytes[475]) << 8)
+            | (UInt32(bytes[476]) << 16) | (UInt32(bytes[477]) << 24)
+        XCTAssertEqual(start, expectedStart)
+        XCTAssertEqual(count, 131_072)
+        XCTAssertEqual(StatePartitionPatch.stateStartSector(in: patched),
+                       expectedStart)
+        XCTAssertNotEqual(StatePartitionPatch.stateStartSector(in: patched), 0)
+        XCTAssertEqual(patched, StatePartitionLayout.patchedMBR(mbr),
+                       "helper and library synthesise the same entry")
+    }
+
+    func testHelperPatchRefusesARealDiskutilMBRWithTooSmallAGap() {
+        XCTAssertNil(StatePartitionPatch.patchedMBR(
+            diskutilMBR(hfsStart: 375_039)))
+    }
+
     func testHelperShroudedDecisionMatchesTheLibrary() {
         let sync = ShroudedLUNFacts(usbProductName: "DenPod Classic",
                                     usbVendorID: 0x1209, usbProductID: 0x0001,

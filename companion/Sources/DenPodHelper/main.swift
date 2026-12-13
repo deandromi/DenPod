@@ -58,7 +58,7 @@ usage: DenPodHelper <command> [arguments]
   service-relock <disk>                SCSI 0xE0 relock read-only on DenPod disk
   prepare-new-device <disk> <volumeName> <backupSha256> <backupPath>
                                        diskutil partitionDisk /dev/<disk> MBR
-                                       DENBOOT 128M DENSTATE 64M JHFS+ <volumeName>
+                                       DENBOOT 135M DENSTATE 68M JHFS+ <volumeName>
 """
 
 func emit(_ response: HelperResponse) {
@@ -270,9 +270,11 @@ let status = process.terminationStatus
 var stdoutText = String(decoding: outBox.data, as: UTF8.self)
 let stderrText = String(decoding: errBox.data, as: UTF8.self)
 
-// `partitionDisk` leaves DENSTATE as untyped free space. The DenPod finds
-// its state log by the 0xDF entry type and the DNB1 bank headers (§9.5),
-// so a successful prepare finishes the layout before it reports success.
+// `partitionDisk` leaves DENSTATE as untyped free space (on a real Mac it
+// writes only entry 0 and zeroes entries 1...3, so `patchedMBR`
+// synthesises entry 1 whole). The DenPod finds its state log by the 0xDF
+// entry type and the DNB1 bank headers (§9.5), so a successful prepare
+// finishes the layout before it reports success.
 var stateInitError: String?
 if status == 0, case .prepareNewDevice(let disk, _, _, _) = command {
     stateInitError = initializeStatePartition(bsdDisk: disk)

@@ -190,6 +190,62 @@ final class Wave2ACompanionTests: XCTestCase {
                      "no 0x55AA signature, no patch")
     }
 
+    /// What a real `diskutil partitionDisk ... DENBOOT ... DENSTATE ...
+    /// JHFS+` leaves behind: only entry 0 (`0xAF`), entries 1...3 zeroed.
+    private func diskutilMBR(hfsStart: UInt32) -> Data {
+        var mbr = [UInt8](repeating: 0, count: 512)
+        mbr[446 + 4] = 0xAF
+        for (index, value) in [hfsStart, UInt32(1_000_000)].enumerated() {
+            let at = 446 + 8 + index * 4
+            mbr[at] = UInt8(truncatingIfNeeded: value)
+            mbr[at + 1] = UInt8(truncatingIfNeeded: value >> 8)
+            mbr[at + 2] = UInt8(truncatingIfNeeded: value >> 16)
+            mbr[at + 3] = UInt8(truncatingIfNeeded: value >> 24)
+        }
+        mbr[510] = 0x55
+        mbr[511] = 0xAA
+        return Data(mbr)
+    }
+
+    private func littleEndian(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    func testPatchedMBRSynthesisesEntry1ForARealDiskutilMBR() throws {
+        let hfsStart: UInt32 = 396_000
+        let mbr = diskutilMBR(hfsStart: hfsStart)
+        let patched = try XCTUnwrap(StatePartitionLayout.patchedMBR(mbr))
+        let bytes = [UInt8](patched)
+        let original = [UInt8](mbr)
+
+        XCTAssertEqual(Array(bytes[446..<462]), Array(original[446..<462]),
+                       "entry 0 (the HFS+ volume) is untouched")
+        XCTAssertTrue(bytes[478..<510].allSatisfy { $0 == 0 },
+                      "entries 2 and 3 stay zeroed")
+        XCTAssertEqual(bytes[462], 0x00, "inactive")
+        XCTAssertEqual(Array(bytes[463..<466]), [0xFE, 0xFF, 0xFF], "CHS first")
+        XCTAssertEqual(bytes[466], 0xDF, "DENSTATE type")
+        XCTAssertEqual(Array(bytes[467..<470]), [0xFE, 0xFF, 0xFF], "CHS last")
+
+        let expectedStart = ((hfsStart - 131_072) / 8) * 8
+        XCTAssertEqual(expectedStart, 264_928)
+        XCTAssertEqual(expectedStart % 8, 0, "8-sector (4 KiB) aligned")
+        XCTAssertGreaterThanOrEqual(expectedStart, 262_144)
+        XCTAssertLessThanOrEqual(expectedStart + 131_072, hfsStart)
+        XCTAssertEqual(littleEndian(bytes, at: 470), expectedStart)
+        XCTAssertEqual(littleEndian(bytes, at: 474), 131_072)
+        XCTAssertEqual(StatePartitionLayout.stateStartSector(in: patched),
+                       expectedStart)
+        XCTAssertNotEqual(StatePartitionLayout.stateStartSector(in: patched), 0)
+    }
+
+    func testPatchedMBRRefusesARealDiskutilMBRWithTooSmallAGap() {
+        // 183 MiB of decimal-megabyte reserving: 375,039 < 393,216 sectors.
+        XCTAssertNil(StatePartitionLayout.patchedMBR(
+            diskutilMBR(hfsStart: 375_039)))
+    }
+
     func testEmptyBankSectorsAreValidDNB1Headers() throws {
         let (bank0, bank1) = StatePartitionLayout.emptyBankSectors()
         for (sector, sequence) in [(bank0, UInt32(1)), (bank1, UInt32(0))] {

@@ -272,8 +272,8 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
             "partitionDisk",
             "/dev/disk7",
             "MBR",
-            "Free Space", "DENBOOT", "128M",
-            "Free Space", "DENSTATE", "64M",
+            "Free Space", "DENBOOT", "135M",
+            "Free Space", "DENSTATE", "68M",
             "JHFS+", "DENPOD", "R",
         ])
         XCTAssertEqual(argv.count, 13,

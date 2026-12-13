@@ -185,9 +185,11 @@ public enum PrivilegedCommand: Equatable, Sendable {
                                   partImagePath: String,
                                   seekSectors: UInt64)
 
-    /// §8.8's single exception: first-install MBR + boot (128M) + state (64M)
+    /// §8.8's single exception: first-install MBR + boot (135M) + state (68M)
     /// + JHFS+ music volume, allowed ONLY when a non-empty regular backup file on
-    /// disk hashes to the supplied 64-hex SHA-256 digest.
+    /// disk hashes to the supplied 64-hex SHA-256 digest. `diskutil`'s `M` is
+    /// decimal megabytes (10^6 bytes), so 135M + 68M = 203 MB ≈ 193.6 MiB
+    /// preserves the >= 128 MiB boot + 64 MiB state this layout assumes.
     case prepareNewDevice(bsdDisk: String,
                           volumeName: String,
                           verifiedBackupSHA256: String,
@@ -483,16 +485,18 @@ public enum PrivilegedCommand: Equatable, Sendable {
             }
             try Self.verifyBackupFile(at: verifiedBackupPath,
                                       expectedSHA256: verifiedBackupSHA256)
-            // §8.8's one layout, as one argv: MBR, an unformatted 128M boot
-            // partition, an unformatted 64M state partition, and the rest of the
-            // disk as the JHFS+ music volume. `R` means the remaining space, so
+            // §8.8's one layout, as one argv: MBR, an unformatted 135M boot
+            // partition, an unformatted 68M state partition, and the rest of the
+            // disk as the JHFS+ music volume. `diskutil`'s `M` is decimal
+            // megabytes, so 203 MB ≈ 193.6 MiB still reserves >= 128 MiB +
+            // 64 MiB before the HFS+ volume. `R` means the remaining space, so
             // the helper never has to know the device's capacity.
             return [Self.diskutilPath,
                     "partitionDisk",
                     "/dev/\(bsdDisk)",
                     "MBR",
-                    "Free Space", "DENBOOT", "128M",
-                    "Free Space", "DENSTATE", "64M",
+                    "Free Space", "DENBOOT", "135M",
+                    "Free Space", "DENSTATE", "68M",
                     "JHFS+", volumeName, "R"]
 
         case .serviceStatus(let bsdDisk),
@@ -540,16 +544,24 @@ public enum SCSIServiceAction: String, Equatable, Sendable {
 
 /// The 0xDF/DNB1 bytes `prepare-new-device` leaves in the DENSTATE gap
 /// (§9.2, §9.5): entry 1's MBR type patched to `0xDF` and one empty `DNB1`
-/// bank header per 32 MiB bank. The canonical, tested layout is
-/// `StatePartitionLayout` in `DenPodCompanion`; this is the helper's runtime
-/// mirror (the helper target imports no library, by §7.9's design), kept
-/// byte-for-byte identical and held to the same fixtures by the suite.
+/// bank header per 32 MiB bank. On a real Mac `partitionDisk` writes only
+/// entry 0 (`0xAF`), leaving entry 1 zeroed, so an empty entry 1 is
+/// synthesised whole immediately before the HFS+ volume. The canonical,
+/// tested layout is `StatePartitionLayout` in `DenPodCompanion`; this is
+/// the helper's runtime mirror (the helper target imports no library, by
+/// §7.9's design), kept byte-for-byte identical and held to the same
+/// fixtures by the suite.
 public enum StatePartitionPatch {
 
     public static let statePartitionType: UInt8 = 0xDF
     public static let entryTableOffset = 446
     public static let entryBytes = 16
     public static let stateEntryIndex = 1
+    /// 128 MiB in 512-byte sectors: a synthesised DENSTATE entry must
+    /// never start inside the boot/records area below it.
+    public static let minBootSectors: UInt32 = 262_144
+    /// 64 MiB in 512-byte sectors (8-sector / 4 KiB aligned): DENSTATE.
+    public static let stateSectors: UInt32 = 131_072
 
     /// CRC-32C (Castagnoli), the `den_crc32c` convention: bitwise, reflected,
     /// seeded with the previous result.
@@ -574,17 +586,62 @@ public enum StatePartitionPatch {
         put16(UInt16(truncatingIfNeeded: value >> 16), into: &bytes, at: offset + 2)
     }
 
+    private static func get32(from bytes: [UInt8], at offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+
     /// The state entry's type-byte offset in a signed 512-byte MBR, or nil.
     public static func stateTypeByteOffset(in mbr: [UInt8]) -> Int? {
         guard mbr.count >= 512, mbr[510] == 0x55, mbr[511] == 0xAA else { return nil }
         return entryTableOffset + stateEntryIndex * entryBytes + 4
     }
 
-    /// The MBR with entry 1 typed `0xDF`, or nil when not an MBR.
+    /// The MBR with entry 1 typed `0xDF`, or nil when not an MBR, or when
+    /// neither the legacy nor the synthesised shape fits. Mirrors
+    /// `StatePartitionLayout.patchedMBR` exactly: a populated entry 1
+    /// keeps every byte but its type; an all-zero entry 1 (what a real
+    /// `diskutil partitionDisk` leaves) is synthesised whole, 64 MiB
+    /// immediately before the `0xAF` HFS+ entry, 8-sector aligned and
+    /// never starting below `minBootSectors`.
     public static func patchedMBR(_ mbr: Data) -> Data? {
         var bytes = [UInt8](mbr)
         guard let offset = stateTypeByteOffset(in: bytes) else { return nil }
-        bytes[offset] = statePartitionType
+        let entryStart = entryTableOffset + stateEntryIndex * entryBytes
+        if get32(from: bytes, at: entryStart + 8) != 0
+            || get32(from: bytes, at: entryStart + 12) != 0 {
+            bytes[offset] = statePartitionType
+            return Data(bytes)
+        }
+        guard bytes[entryStart..<(entryStart + entryBytes)]
+            .allSatisfy({ $0 == 0 }) else { return nil }
+
+        var hfsStart: UInt32?
+        for index in 0..<4 {
+            let entry = entryTableOffset + index * entryBytes
+            guard bytes[entry + 4] == 0xAF else { continue }
+            guard get32(from: bytes, at: entry + 12) > 0 else { continue }
+            hfsStart = get32(from: bytes, at: entry + 8)
+            break
+        }
+        guard let hfsStart,
+              hfsStart >= minBootSectors + stateSectors else { return nil }
+        let stateStart = ((hfsStart - stateSectors) / 8) * 8
+        guard stateStart >= minBootSectors,
+              stateStart + stateSectors <= hfsStart else { return nil }
+
+        bytes[entryStart] = 0x00
+        bytes[entryStart + 1] = 0xFE
+        bytes[entryStart + 2] = 0xFF
+        bytes[entryStart + 3] = 0xFF
+        bytes[entryStart + 4] = statePartitionType
+        bytes[entryStart + 5] = 0xFE
+        bytes[entryStart + 6] = 0xFF
+        bytes[entryStart + 7] = 0xFF
+        put32(stateStart, into: &bytes, at: entryStart + 8)
+        put32(stateSectors, into: &bytes, at: entryStart + 12)
         return Data(bytes)
     }
 
