@@ -468,6 +468,76 @@ class WritePart(TemporaryDirectoryCase):
             self.assertEqual(bytes(8), self.read_at(disk, RECORDS_OFFSET, 8),
                              "a refusal writes nothing")
 
+    def apple_disk(self, name, start, count, total_sectors, sign=False):
+        """A disk whose MBR words are 4 KiB units, Apple-style (§9.2)."""
+        mbr = make_mbr({0: (0xAF, start, count)})
+        path = self.make_disk_image(name, mbr, total_sectors)
+        if sign:
+            with open(path, "r+b") as handle:
+                handle.seek(start * 4096 + 1024)
+                handle.write(b"H+")          # the HFS+ volume header signature
+        return path, mbr
+
+    def test_apple_4kib_units_fit_where_512_looks_small(self):
+        # start * 4096 clears the payload while start * 512 is far below
+        # RECORDS_OFFSET: the old 512-only check refused this table.
+        start, count = 2064, 1000
+        self.assertGreaterEqual(start * 4096, RECORDS_OFFSET + 8192)
+        self.assertLess(start * 512, RECORDS_OFFSET + 8192)
+        disk, mbr = self.apple_disk("apple.img", start, count, 30000,
+                                    sign=True)
+        part = self.write("fw.part", self.records_part())
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part])
+        self.assertEqual(0, code, err.getvalue())
+        self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
+        self.assertEqual(b"DENPBOOT", self.read_at(disk, RECORDS_OFFSET, 8))
+        self.assertEqual(self.records_part(),
+                         self.read_at(disk, RECORDS_OFFSET, 8192))
+
+    def test_4kib_units_fit_without_a_signature_on_a_large_disk(self):
+        # No header answers at either candidate base, but the disk is large
+        # enough for the 4 KiB span: the size decides nothing, so the Apple
+        # reading is used and the payload fits.
+        disk, _ = self.apple_disk("apple.img", 2064, 1000, 30000)
+        part = self.write("fw.part", self.records_part())
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = lib.main(["write-part", "--target", disk, "--part", part])
+        self.assertEqual(0, code)
+        self.assertEqual(b"DENPBOOT", self.read_at(disk, RECORDS_OFFSET, 8))
+
+    def test_genuine_overlap_under_both_units_still_refused(self):
+        # 1024 * 4096 is still below the payload's end, and this disk's size
+        # fits only the 512-byte span, confirming the 512-byte reading: the
+        # refusal for a genuine overlap is unchanged.
+        disk, mbr = self.disk("disk.img", {0: (0xAF, 1024, 5000)})
+        part = self.write("fw.part", self.records_part())
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part])
+        self.assertEqual(1, code)
+        self.assertIn("overlap", err.getvalue())
+        self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root ignores file mode bits")
+    def test_permission_denied_names_service_mode_unlock(self):
+        disk, _ = self.disk("disk.img", {0: (0xAF, 50000, 20000)})
+        part = self.write("fw.part", self.records_part())
+        os.chmod(disk, 0o444)
+        self.addCleanup(os.chmod, disk, 0o644)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part])
+        self.assertEqual(1, code)
+        text = err.getvalue()
+        self.assertIn("Service Mode unlock", text)
+        self.assertIn("0xE0", text)
+        self.assertIn("Sync Mode", text)
+
     def test_refuses_a_target_without_an_mbr(self):
         disk = self.path("disk.img")
         with open(disk, "wb") as handle:

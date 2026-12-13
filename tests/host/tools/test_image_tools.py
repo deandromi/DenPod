@@ -321,6 +321,154 @@ class UpdateManifestBlock(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout)
 
 
+class UpdatePackage(unittest.TestCase):
+    """`den_fw_pack.py --out-update`: the dual-slot signed package."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.payload = b"denpod-update-payload" * 40 + bytes(range(256))
+        self.payload_path = write(self.path("firmware.bin"), self.payload)
+
+    def path(self, name):
+        return os.path.join(self.directory, name)
+
+    def pack(self, name="update.denpod", extra=("--dev",)):
+        output = self.path(name)
+        code = den_fw_pack.main(
+            ["--bin", self.payload_path, "--out-update", output, "--quiet"]
+            + list(extra))
+        self.assertEqual(0, code)
+        with open(output, "rb") as handle:
+            return handle.read(), output
+
+    @staticmethod
+    def u(block, at, width):
+        return int.from_bytes(block[at:at + width], "little")
+
+    def crc_ok(self, block):
+        return self.u(block, 508, 4) == den_fw_pack.crc32c(
+            block[:508] + b"\x00" * 4)
+
+    def test_valid_package_decodes_field_by_field(self):
+        package, _ = self.pack()
+        # The helper and the CLI build byte-identical packages.
+        self.assertEqual(
+            den_fw_pack.update_package_for(
+                self.payload, 1, 0x08000000, den_fw_pack.DEV_SEED),
+            package)
+        self.assertEqual(1536 + len(self.payload), len(package))
+
+        header = package[0:512]
+        self.assertEqual(b"DENPUPD1", header[0:8])
+        self.assertEqual(1, self.u(header, 8, 2))          # format version
+        self.assertEqual(0, self.u(header, 10, 2))         # flags
+        self.assertEqual(1, self.u(header, 12, 4))         # board id
+        self.assertEqual(0x08000000, self.u(header, 16, 4))
+        self.assertEqual(len(self.payload), self.u(header, 20, 4))
+        self.assertEqual(0x64B1, self.u(header, 24, 2))    # key id
+        self.assertEqual(0, self.u(header, 26, 2))         # reserved
+        self.assertEqual(hashlib.sha256(self.payload).digest(), header[28:60])
+        self.assertEqual(b"\x00" * 448, header[60:508])
+        self.assertTrue(self.crc_ok(header), "update header crc32c")
+
+        for slot, sector, image_sector in ((0, 1, 0x4100), (1, 2, 0x8100)):
+            manifest = package[sector * 512:(sector + 1) * 512]
+            self.assertEqual(b"DENPMANI", manifest[0:8])
+            self.assertEqual(1, self.u(manifest, 8, 2))
+            self.assertEqual(slot, self.u(manifest, 10, 2))
+            self.assertEqual(1, self.u(manifest, 12, 4))
+            self.assertEqual(0x08000000, self.u(manifest, 16, 4))
+            self.assertEqual(len(self.payload), self.u(manifest, 20, 4))
+            self.assertEqual(image_sector, self.u(manifest, 24, 8))
+            self.assertEqual(0x64B1, self.u(manifest, 32, 2))
+            self.assertEqual(hashlib.sha256(self.payload).digest(),
+                             manifest[36:68])
+            self.assertTrue(self.crc_ok(manifest),
+                            "slot %d manifest crc32c" % slot)
+            self.assertTrue(
+                den_fw_pack.verify(
+                    den_fw_pack.DEV_PUBLIC_KEY, manifest[68:132],
+                    den_fw_pack.manifest_signing_bytes(manifest)),
+                "slot %d manifest signature" % slot)
+
+        # No tail padding: the payload is the file's last bytes, exactly.
+        self.assertEqual(self.payload, package[1536:])
+
+    def test_custom_key_and_key_id_sign_both_slots(self):
+        package, _ = self.pack(
+            "custom.denpod",
+            ("--privkey-hex", FIRMWARE_SEED.hex(), "--key-id", "0x1234"))
+        public = den_fw_pack.public_key(FIRMWARE_SEED)
+        self.assertEqual(0x1234, self.u(package[0:512], 24, 2))
+        for sector in (1, 2):
+            manifest = package[sector * 512:(sector + 1) * 512]
+            self.assertEqual(0x1234, self.u(manifest, 32, 2))
+            self.assertTrue(den_fw_pack.verify(
+                public, manifest[68:132],
+                den_fw_pack.manifest_signing_bytes(manifest)))
+            self.assertFalse(den_fw_pack.verify(
+                den_fw_pack.DEV_PUBLIC_KEY, manifest[68:132],
+                den_fw_pack.manifest_signing_bytes(manifest)))
+
+    def test_tampering_breaks_crc_signature_or_digest(self):
+        package, _ = self.pack()
+
+        header = bytearray(package)
+        header[12] ^= 0x01                                # board id in sector 0
+        self.assertFalse(self.crc_ok(bytes(header[0:512])))
+
+        payload = bytearray(package)
+        payload[1536] ^= 0x01
+        self.assertNotEqual(package[28:60],
+                            hashlib.sha256(bytes(payload[1536:])).digest())
+
+        for sector in (1, 2):
+            manifest = bytearray(package)
+            manifest[sector * 512 + 68] ^= 0x01           # signature byte
+            block = bytes(manifest[sector * 512:(sector + 1) * 512])
+            self.assertFalse(den_fw_pack.verify(
+                den_fw_pack.DEV_PUBLIC_KEY, block[68:132],
+                den_fw_pack.manifest_signing_bytes(block)))
+            manifest = bytearray(package)
+            manifest[sector * 512 + 12] ^= 0x01           # board id field
+            block = bytes(manifest[sector * 512:(sector + 1) * 512])
+            self.assertFalse(self.crc_ok(block))
+            self.assertFalse(den_fw_pack.verify(
+                den_fw_pack.DEV_PUBLIC_KEY, block[68:132],
+                den_fw_pack.manifest_signing_bytes(block)))
+
+    def test_refusal_without_a_key_writes_nothing(self):
+        output = self.path("nokey.denpod")
+        with self.assertRaises(SystemExit) as caught:
+            den_fw_pack.main(["--bin", self.payload_path,
+                              "--out-update", output, "--quiet"])
+        self.assertIn("needs a key", str(caught.exception))
+        self.assertFalse(os.path.exists(output))
+
+    def test_refusal_of_an_out_of_range_key_id(self):
+        output = self.path("bad-key.denpod")
+        with self.assertRaises(SystemExit) as caught:
+            den_fw_pack.main(["--bin", self.payload_path,
+                              "--out-update", output, "--dev",
+                              "--key-id", "0x10000", "--quiet"])
+        self.assertIn("--key-id must fit in 16 bits", str(caught.exception))
+        self.assertFalse(os.path.exists(output))
+
+    def test_summary_names_the_package_and_its_digest(self):
+        output = self.path("summary.denpod")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(0, den_fw_pack.main(
+                ["--bin", self.payload_path, "--out-update", output, "--dev"]))
+        text = out.getvalue()
+        with open(output, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        self.assertIn("update package", text)
+        self.assertIn("update sha256", text)
+        self.assertIn(digest, text)
+
+
 class ReleaseTarget(unittest.TestCase):
     """The local bundle target exists and names every artifact it writes."""
 
@@ -330,9 +478,12 @@ class ReleaseTarget(unittest.TestCase):
             text = handle.read()
         self.assertIn("tools-release-local:", text)
         for artifact in ("bootloader-ipod6g.ipod", "firmware.bin",
-                         "firmware-ipod6g-dev.part", "denpod-update-manifest",
-                         "SHA256SUMS.txt"):
+                         "firmware-ipod6g-dev.part",
+                         "denpod-firmware-update.denpod",
+                         "denpod-update-manifest", "SHA256SUMS.txt"):
             self.assertIn(artifact, text)
+        self.assertIn("--out-update", text)
+        self.assertIn("shared/services/state/den_boot_key.h", text)
         self.assertIn("shasum -a 256", text)
 
 

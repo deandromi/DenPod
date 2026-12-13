@@ -30,6 +30,7 @@ failed; the CLI prints it as `REFUSED: ...` and exits 1.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import plistlib
@@ -40,6 +41,7 @@ import sys
 from pathlib import Path
 
 SECTOR = 512
+MBR_BLOCK_BYTES = 4096                  # Apple's 4 KiB MBR units (§9.2)
 RECORDS_SECTOR = 0x4000                 # den_records.h DEN_RECORDS_SECTOR
 RECORDS_OFFSET = RECORDS_SECTOR * SECTOR
 DENPBOOT_MAGIC = b"DENPBOOT"
@@ -714,6 +716,13 @@ def _cmd_inspect_part(args):
 
 
 def _first_partition_start(mbr_bytes):
+    """The first partition's start in raw MBR words.
+
+    The words are in one unit per table -- 512-byte sectors (diskutil) or
+    4 KiB blocks (Apple's own tables, §9.2) -- so this number alone is not a
+    byte offset. `_choose_mbr_unit_bytes` picks the unit for a real target;
+    this stays the raw-word answer for callers that only need the words.
+    """
     entries = mbr_entries(mbr_bytes)
     hfs = _find_hfs_entry(entries)
     first = hfs["lba_start"]
@@ -721,6 +730,131 @@ def _first_partition_start(mbr_bytes):
     if state is not None and state["lba_start"]:
         first = min(first, state["lba_start"])
     return first
+
+
+def _mbr_first_candidates(mbr_bytes):
+    """Every HFS+/state entry with a start, HFS+ required as before."""
+    entries = mbr_entries(mbr_bytes)
+    _find_hfs_entry(entries)
+    return [entry for entry in entries
+            if entry["type"] in (MBR_TYPE_HFS, MBR_TYPE_STATE)
+            and entry["lba_start"]]
+
+
+def _candidate_validates(handle, entry, unit_bytes, raw):
+    """Does the disk itself answer at this entry under this unit reading?
+
+    The firmware's `den_storage_probe_mbr` chooses an MBR unit exactly this
+    way: an HFS+ volume header (signature at +1024) or a `DNB1` state bank
+    header at the candidate base. A zero-filled synthetic disk validates
+    under neither reading, which the caller falls back from.
+    """
+    base = entry["lba_start"] * unit_bytes
+    try:
+        if entry["type"] == MBR_TYPE_HFS:
+            sig = _read_exact_at(handle, base + 1024, 2, raw=raw)
+            return sig in (b"H+", b"HX")
+        if entry["type"] == MBR_TYPE_STATE:
+            return _read_exact_at(handle, base, 4, raw=raw) == STATE_BANK_MAGIC
+    except OSError:
+        return False
+    return False
+
+
+def _disk_size_bytes(handle, raw):
+    """A regular target's size in bytes; None for a raw device or unknown."""
+    if raw:
+        return None
+    try:
+        size = os.fstat(handle.fileno()).st_size
+    except (OSError, ValueError, AttributeError):
+        return None
+    return size if size > 0 else None
+
+
+def _choose_mbr_unit_bytes(handle, mbr_bytes, raw=False):
+    """512 or 4096: the unit this table's start/count words are written in.
+
+    Mirrors `den_storage_probe_mbr` / `den_msc_detect_shrouded_base`: try
+    both readings and let the disk validate one -- an HFS+ signature or a
+    state bank at the candidate base. Both readings validating at different
+    places is an ambiguous table and is refused. When neither validates
+    (a synthetic or freshly partitioned disk), an entry span that runs past
+    the end of a regular target file disqualifies that reading, as a span
+    past the drive disqualifies an entry in the firmware probe; if the size
+    decides nothing, the Apple 4 KiB reading is used, so a table whose
+    `start * 4096` clears the payload is not refused for looking small in
+    512-byte sectors.
+    """
+    candidates = _mbr_first_candidates(mbr_bytes)
+    if handle is None:
+        return MBR_BLOCK_BYTES
+    valid_512 = any(_candidate_validates(handle, entry, SECTOR, raw)
+                    for entry in candidates)
+    valid_4096 = any(_candidate_validates(handle, entry, MBR_BLOCK_BYTES, raw)
+                     for entry in candidates)
+    if valid_512 and valid_4096:
+        raise ValueError(
+            "ambiguous MBR: both the 512-byte and the 4 KiB readings "
+            "validate at different partition starts, so either reading "
+            "could be the window a payload would overlap; refusing to guess")
+    if valid_512:
+        return SECTOR
+    if valid_4096:
+        return MBR_BLOCK_BYTES
+    size = _disk_size_bytes(handle, raw)
+    if size is not None:
+        fits_512 = all((entry["lba_start"] + entry["lba_count"]) * SECTOR <= size
+                       for entry in candidates)
+        fits_4096 = all(
+            (entry["lba_start"] + entry["lba_count"]) * MBR_BLOCK_BYTES <= size
+            for entry in candidates)
+        if fits_512 and not fits_4096:
+            return SECTOR
+    return MBR_BLOCK_BYTES
+
+
+def _first_partition_limit_bytes(handle, mbr_bytes, raw=False):
+    """`(byte limit, unit bytes, first start word)` for the fit check."""
+    first = _first_partition_start(mbr_bytes)
+    unit = _choose_mbr_unit_bytes(handle, mbr_bytes, raw=raw)
+    return first * unit, unit, first
+
+
+def _check_part_fits_before_first_partition(handle, mbr_bytes, end_offset,
+                                            raw=False):
+    """Refuse a payload ending at `end_offset` that reaches the first partition.
+
+    The limit is the first partition's first byte under the unit this table
+    actually uses (see `_choose_mbr_unit_bytes`): a genuine overlap under
+    that reading is refused, and a payload that fits in 4 KiB units is not
+    refused merely because `start * 512` looks small. Returns
+    `(first_start_word, limit_bytes, unit_bytes)`.
+    """
+    limit, unit, first = _first_partition_limit_bytes(handle, mbr_bytes, raw=raw)
+    if end_offset > limit:
+        raise ValueError(
+            "the payload ending at byte %d would overlap the first "
+            "partition at MBR word %d (byte %d in %d-byte units, byte %d "
+            "in 512-byte sectors); refusing to write it"
+            % (end_offset, first, limit, unit, first * SECTOR))
+    return first, limit, unit
+
+
+def _os_error_message(error):
+    """An OSError as one refusal line, with unlock guidance when denied.
+
+    A raw write denied with EACCES/EROFS/EPERM usually means the device is
+    still locked: the actionable fix is a Service Mode unlock (0xE0, via
+    the Companion) or a Sync Mode update, not a different target path.
+    """
+    text = str(error)
+    if getattr(error, "errno", None) in (errno.EACCES, errno.EROFS, errno.EPERM) \
+            and "Service Mode unlock" not in text:
+        text += ("; write permission denied -- unlock the device with "
+                 "Service Mode unlock (0xE0 / Companion) or use a Sync Mode "
+                 "update, then retry")
+    return text
 
 
 def _cmd_write_part(args):
@@ -732,15 +866,9 @@ def _cmd_write_part(args):
         if len(mbr) != SECTOR:
             raise ValueError("%s is shorter than one 512-byte MBR sector"
                              % args.target)
-        first_start = _first_partition_start(mbr)
         end_offset = RECORDS_OFFSET + payload_size
-        limit = first_start * SECTOR
-        if end_offset > limit:
-            raise ValueError(
-                "the payload (%d bytes at sector %d, ending at byte %d) "
-                "would overlap the first partition at sector %d (byte %d); "
-                "refusing to write it" % (payload_size, RECORDS_SECTOR,
-                                          end_offset, first_start, limit))
+        first_start, limit, _unit = _check_part_fits_before_first_partition(
+            target, mbr, end_offset, raw=raw)
         padded_size = payload_size
         if raw:
             padded_size = ((payload_size + 4095) // 4096) * 4096
@@ -847,7 +975,7 @@ def main(argv=None):
         print("REFUSED: %s" % error, file=sys.stderr)
         return 1
     except OSError as error:
-        print("REFUSED: %s" % error, file=sys.stderr)
+        print("REFUSED: %s" % _os_error_message(error), file=sys.stderr)
         return 1
 
 

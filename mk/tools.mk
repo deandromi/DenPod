@@ -272,7 +272,7 @@ tools-repro: $(DEN_PIN_STAMP)
 # and only the signature differs.
 #
 # The manifest's key id is the bootloader's own label, read from
-# den_boot_key.h: the bootloader refuses a manifest that names another id
+# shared/services/state/den_boot_key.h: the bootloader refuses a manifest that names another id
 # before it verifies anything (§10.4), so a release signed with the right key
 # and the wrong label would be refused by the very bootloader it installs.
 # check_key.py stays the authority for the release gate; this only carries the
@@ -288,9 +288,10 @@ TOOLS_RELEASE_FW_BUILD     ?= build/firmware
 TOOLS_RELEASE_BOOT_VERSION ?= 0.0.0
 TOOLS_RELEASE_FW_VERSION   ?= 0.0.0
 TOOLS_RELEASE_KEY_ID       ?= $(shell sed -n \
-  's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' bootloader/den_boot_key.h)
+  's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' shared/services/state/den_boot_key.h)
 TOOLS_RELEASE_ARTIFACTS    := bootloader-ipod6g.ipod firmware.bin \
-                             firmware-ipod6g-dev.part denpod-update-manifest
+                             firmware-ipod6g-dev.part denpod-firmware-update.denpod \
+                             denpod-update-manifest
 
 ifneq ($(strip $(DEN_RELEASE_KEY_DIR)),)
 TOOLS_RELEASE_SIGN := --privkey-hex "$$(cat $(DEN_RELEASE_KEY_DIR)/release.seed.hex)"
@@ -311,12 +312,13 @@ tools-release-local:
 	  $(TOOLS_RELEASE_DIR)/bootloader-ipod6g.ipod
 	@cp $(TOOLS_RELEASE_FW_BUILD)/firmware.bin $(TOOLS_RELEASE_DIR)/firmware.bin
 	@if [ -z "$(TOOLS_RELEASE_KEY_ID)" ]; then \
-	  echo "release: REFUSED — no DEN_BOOT_KEY_ID in bootloader/den_boot_key.h"; \
+	  echo "release: REFUSED — no DEN_BOOT_KEY_ID in shared/services/state/den_boot_key.h"; \
 	  exit 1; \
 	fi
 	@$(TOOLS_PYTHON) tools/image/den_fw_pack.py \
 	  --bin $(TOOLS_RELEASE_DIR)/firmware.bin \
 	  --out-part $(TOOLS_RELEASE_DIR)/firmware-ipod6g-dev.part \
+	  --out-update $(TOOLS_RELEASE_DIR)/denpod-firmware-update.denpod \
 	  --key-id $(TOOLS_RELEASE_KEY_ID) \
 	  $(TOOLS_RELEASE_SIGN) --quiet
 	@$(TOOLS_PYTHON) tools/image/den_update_manifest.py \

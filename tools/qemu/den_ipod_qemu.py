@@ -322,7 +322,7 @@ def pack_boot_partition(root, build_dir, firmware_bin, key_id):
 
 def boot_key_id(root):
     """DEN_BOOT_KEY_ID from its one definition, den_boot_key.h (§3.1.2)."""
-    header = Path(root) / "bootloader" / "den_boot_key.h"
+    header = Path(root) / "shared" / "services" / "state" / "den_boot_key.h"
     try:
         text = header.read_text()
     except OSError as error:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """den_fw_pack.py — the firmware, measured and packed into §9.6's records.
 
-One input, two artefacts:
+One input, three artefacts:
 
     --out-bin    the linked firmware as raw bytes. This is what an image slot
                  holds: objcopy's binary output of the ELF, with nothing wrapped
@@ -10,9 +10,14 @@ One input, two artefacts:
                  `DENPBOOT` header, a `DENPMANI` manifest for slot 0 signed with
                  ed25519, a `DENPSTAT` boot state marking slot 0 `trying` (or
                  `good`), and the payload at `DEN_SEC_IMAGE0`.
+    --out-update a dual-slot signed update package (`.denpod`): a `DENPUPD1`
+                 envelope header sector, a signed `DENPMANI` manifest for
+                 slot 0 and one for slot 1, then the exact raw payload with no
+                 tail padding. The firmware and the Swift companion read the
+                 same bytes at the same fixed offsets.
 
 Every offset and every constant below is `bootloader/den_records.h`'s wire table
-and `bootloader/den_boot_key.h`'s key id, mirrored rather than re-derived: the
+and `shared/services/state/den_boot_key.h`'s key id, mirrored rather than re-derived: the
 header is the format, and the companion writes the same bytes from it (§9.1,
 §7.3). Two consequences:
 
@@ -59,8 +64,8 @@ Refusals this tool makes rather than reports (§1.4, §10.3, §12.8):
   * the payload may not be empty, may not exceed `DEN_IMAGE_MAX_BYTES` (8 MiB,
     the slot capacity `den_verify_slot` enforces), and may not run past the DRAM
     window of §1.4 (0x08000000-0x0C000000);
-  * `--out-part` needs `--dev` or `--privkey-hex`, and both at once is a
-    refusal, not a preference.
+  * `--out-part` and `--out-update` need `--dev` or `--privkey-hex`, and both
+    at once is a refusal, not a preference.
 
 Standard library only, per §13.13. `--selftest` builds a dummy firmware, packs
 it, decodes every record back with literal offsets and literal sector numbers,
@@ -92,6 +97,15 @@ FORMAT_VERSION = 1
 HEADER_MAGIC = b"DENPBOOT"
 MANIFEST_MAGIC = b"DENPMANI"
 STATE_MAGIC = b"DENPSTAT"
+
+# The dual-slot update package (`--out-update`): a DENPUPD1 envelope header
+# (sector 0), the slot-0 and slot-1 DENPMANI manifests (sectors 1 and 2), then
+# the raw payload at byte 1536 with no tail padding. Little-endian at fixed
+# offsets, byte-for-byte the format the firmware and the Swift companion read.
+UPDATE_MAGIC = b"DENPUPD1"
+UPDATE_FORMAT_VERSION = 1
+UPDATE_HEADER_SECTORS = 3
+UPDATE_HEADER_BYTES = UPDATE_HEADER_SECTORS * SECTOR   # 1536
 
 # den_boot_key.h: a label, never a selector.
 KEY_ID = 0x64B1
@@ -367,6 +381,77 @@ def part_image(records, payload, origin="partition", records_sector=RECORDS_SECT
     return bytes(image)
 
 
+def update_header_block(board_id, load_address=DEFAULT_LOAD_ADDRESS,
+                        image_length=None, payload_sha256=None, key_id=KEY_ID,
+                        *, payload=None, flags=0):
+    """The DENPUPD1 envelope header, one 512-byte sector.
+
+    Field by field, little-endian at fixed offsets: magic 0..8, format
+    version 8..10, flags 10..12, board id 12..16, load address 16..20, image
+    length 20..24, key id 24..26, reserved 26..28, the payload's SHA-256 at
+    28..60, zero padding 60..508 and the CRC-32C at 508..512 over the whole
+    sector with the CRC field itself zeroed. `payload=` is accepted as an
+    alternative to naming the length and digest separately, and a bytes
+    payload may also be passed as the first argument with the board id and
+    load address following it, mirroring `update_package_for`'s order.
+    """
+    if isinstance(board_id, (bytes, bytearray, memoryview)):
+        # update_header_block(payload, board_id, load_address, ...)
+        payload = bytes(board_id)
+        board_id = load_address
+        load_address = DEFAULT_LOAD_ADDRESS if image_length is None else image_length
+        if isinstance(payload_sha256, int):
+            key_id = payload_sha256
+        image_length = None
+        payload_sha256 = None
+    if payload is not None:
+        if image_length is None:
+            image_length = len(payload)
+        if payload_sha256 is None:
+            payload_sha256 = hashlib.sha256(payload).digest()
+    if image_length is None:
+        raise SystemExit("REFUSED: update_header_block needs an image length "
+                         "or a payload")
+    if payload_sha256 is None:
+        raise SystemExit("REFUSED: update_header_block needs the payload's "
+                         "sha256 or a payload")
+    if len(payload_sha256) != 32:
+        raise SystemExit("REFUSED: a payload sha256 is 32 bytes, got %d"
+                         % len(payload_sha256))
+    block = bytearray(SECTOR)
+    block[0:8] = UPDATE_MAGIC
+    _put(block, 8, UPDATE_FORMAT_VERSION, 2)
+    _put(block, 10, flags, 2)
+    _put(block, 12, board_id, 4)
+    _put(block, 16, load_address, 4)
+    _put(block, 20, image_length, 4)
+    _put(block, 24, key_id, 2)
+    _put(block, 26, 0, 2)               # reserved
+    block[28:60] = payload_sha256
+    # 60..508 stay zero: the padding is part of the format, not slack.
+    _put(block, 508, crc32c(block), 4)
+    return bytes(block)
+
+
+def update_package_for(payload, board_id, load_address, seed, key_id=KEY_ID):
+    """The whole dual-slot update package for one payload.
+
+    Sector 0 is the DENPUPD1 envelope, sectors 1 and 2 are the signed
+    DENPMANI manifests for slot 0 (image sector 0x4100) and slot 1 (image
+    sector 0x8100), and the payload follows at byte 1536 exactly as given --
+    this is the bytes the bootloader hashes, so no padding is added or
+    needed. Both manifests describe the same payload; the slot words differ.
+    """
+    digest = hashlib.sha256(payload).digest()
+    header = update_header_block(board_id, load_address, len(payload), digest,
+                                 key_id=key_id)
+    manifest0 = manifest_block(0, image_sector_for(0), len(payload), digest,
+                               board_id, load_address, seed, key_id=key_id)
+    manifest1 = manifest_block(1, image_sector_for(1), len(payload), digest,
+                               board_id, load_address, seed, key_id=key_id)
+    return header + manifest0 + manifest1 + payload
+
+
 # --- reading and measuring --------------------------------------------------
 def read_elf(path):
     """The ELF this tool will describe, or a refusal that says which field is
@@ -442,9 +527,9 @@ def seed_from(args):
                              "is 32" % len(seed))
         return seed, "caller-supplied seed"
     raise SystemExit(
-        "REFUSED: --out-part signs the manifest, so it needs a key: --dev (the "
-        "public development seed) or --privkey-hex (32 bytes, from the release "
-        "key's owner)")
+        "REFUSED: --out-part/--out-update signs the manifest, so it needs a key: "
+        "--dev (the public development seed) or --privkey-hex (32 bytes, from "
+        "the release key's owner)")
 
 
 # --- the command ------------------------------------------------------------
@@ -474,8 +559,10 @@ def run(args):
     parser = args
     if not parser.elf and not parser.bin_path:
         raise SystemExit("REFUSED: one of --elf or --bin is required")
-    if not parser.out_bin and not parser.out_part:
-        raise SystemExit("REFUSED: one of --out-bin or --out-part is required")
+    out_update = getattr(parser, "out_update", None)
+    if not parser.out_bin and not parser.out_part and not out_update:
+        raise SystemExit(
+            "REFUSED: one of --out-bin, --out-part or --out-update is required")
     _validate_widths(parser)
 
     if parser.elf:
@@ -500,6 +587,13 @@ def run(args):
                ("load address", "0x%08x" % parser.load_address),
                ("board id", "0x%08x" % parser.board_id)]
 
+    seed = key_note = public = None
+    if parser.out_part or out_update:
+        if not (0 <= parser.key_id <= 0xFFFF):
+            raise SystemExit("REFUSED: --key-id must fit in 16 bits (0..0xffff)")
+        seed, key_note = seed_from(parser)
+        public = public_key(seed)
+
     if parser.out_bin:
         with open(parser.out_bin, "wb") as handle:
             handle.write(payload)
@@ -507,9 +601,6 @@ def run(args):
                         % (parser.out_bin, len(payload))))
 
     if parser.out_part:
-        if not (0 <= parser.key_id <= 0xFFFF):
-            raise SystemExit("REFUSED: --key-id must fit in 16 bits (0..0xffff)")
-        seed, key_note = seed_from(parser)
         records = records_for(payload, parser.board_id, parser.load_address,
                               seed, slot_state=parser.slot_state,
                               apple_sector=parser.apple_sector,
@@ -518,7 +609,6 @@ def run(args):
         image = part_image(records, payload, origin=parser.part_origin)
         with open(parser.out_part, "wb") as handle:
             handle.write(image)
-        public = public_key(seed)
         summary += [
             ("signing key", "%s (%s)" % (public.hex(), key_note)),
             ("image sector", "%d (record-area sector %d)"
@@ -531,6 +621,22 @@ def run(args):
             ("part sha256", hashlib.sha256(image).hexdigest()),
         ]
         if public != DEV_PUBLIC_KEY:
+            summary.append(("notice", "the bootloader must be compiled with this "
+                                      "public key; DEN_BOOT_KEY_ID is only a label"))
+
+    if out_update:
+        package = update_package_for(payload, parser.board_id,
+                                     parser.load_address, seed,
+                                     key_id=parser.key_id)
+        with open(out_update, "wb") as handle:
+            handle.write(package)
+        if not parser.out_part:
+            summary.append(("signing key", "%s (%s)" % (public.hex(), key_note)))
+        summary += [
+            ("update package", "%s (%d bytes)" % (out_update, len(package))),
+            ("update sha256", hashlib.sha256(package).hexdigest()),
+        ]
+        if not parser.out_part and public != DEV_PUBLIC_KEY:
             summary.append(("notice", "the bootloader must be compiled with this "
                                       "public key; DEN_BOOT_KEY_ID is only a label"))
 
@@ -552,6 +658,10 @@ def build_parser():
     parser.add_argument("--out-bin", help="write the raw firmware image")
     parser.add_argument("--out-part",
                         help="write the boot-partition image with §9.6's records")
+    parser.add_argument("--out-update",
+                        help="write the dual-slot signed update package "
+                             "(DENPUPD1 envelope, slot 0 and slot 1 manifests, "
+                             "then the raw payload)")
     parser.add_argument("--board-id", type=lambda text: int(text, 0),
                         default=DEV_BOARD_ID,
                         help="the board id in the header and manifest "
@@ -813,6 +923,102 @@ def _check_tampering(work, part):
     assert _u(block, 508, 4) != _crc_over(block), "a changed header must break its crc"
 
 
+def _check_update_package(work):
+    def verify_package(package, public):
+        assert len(package) == 1536 + len(work.payload), \
+            "update package is %d bytes, not 1536 + payload (%d)" \
+            % (len(package), len(work.payload))
+        header = package[0:_SECTOR]
+        assert header[0:8] == b"DENPUPD1", "update header magic"
+        assert _u(header, 8, 2) == 1, "update format version"
+        assert _u(header, 10, 2) == 0, "update flags"
+        assert _u(header, 12, 4) == 0x00000001, "update board id"
+        assert _u(header, 16, 4) == 0x08000000, "update load address"
+        assert _u(header, 20, 4) == len(work.payload), "update image length"
+        assert _u(header, 24, 2) == 0x64B1, "update key id"
+        assert _u(header, 26, 2) == 0, "update reserved word"
+        assert header[28:60] == hashlib.sha256(work.payload).digest(), \
+            "update payload sha256"
+        assert header[60:508] == b"\x00" * 448, "update header padding"
+        assert _u(header, 508, 4) == _crc_over(header), "update header crc32c"
+        for slot, sector, image_sector in ((0, 1, 0x4100), (1, 2, 0x8100)):
+            manifest = package[sector * _SECTOR:(sector + 1) * _SECTOR]
+            assert manifest[0:8] == b"DENPMANI", "slot %d manifest magic" % slot
+            assert _u(manifest, 8, 2) == 1, "slot %d manifest version" % slot
+            assert _u(manifest, 10, 2) == slot, "slot %d manifest slot word" % slot
+            assert _u(manifest, 12, 4) == 0x00000001, "slot %d board id" % slot
+            assert _u(manifest, 16, 4) == 0x08000000, "slot %d load address" % slot
+            assert _u(manifest, 20, 4) == len(work.payload), \
+                "slot %d image length" % slot
+            assert _u(manifest, 24, 8) == image_sector, \
+                "slot %d image sector must be 0x%04x" % (slot, image_sector)
+            assert _u(manifest, 32, 2) == 0x64B1, "slot %d key id" % slot
+            assert manifest[36:68] == hashlib.sha256(work.payload).digest(), \
+                "slot %d digest" % slot
+            assert _u(manifest, 508, 4) == _crc_over(manifest), \
+                "slot %d manifest crc32c" % slot
+            assert verify(public, manifest[68:132],
+                          manifest_signing_bytes(manifest)), \
+                "slot %d manifest signature" % slot
+        assert package[1536:] == work.payload, \
+            "the payload follows the 1536-byte header byte for byte"
+
+    direct = update_package_for(work.payload, 0x00000001, DRAM_BASE, DEV_SEED)
+    verify_package(direct, DEV_PUBLIC_KEY)
+
+    out = work.path("update.denpod")
+    assert main(["--bin", work.payload_path, "--out-update", out,
+                 "--dev", "--quiet"]) == 0
+    with open(out, "rb") as handle:
+        cli = handle.read()
+    assert cli == direct, "--out-update and update_package_for disagree"
+    verify_package(cli, DEV_PUBLIC_KEY)
+
+    # Tampering: the header CRC, both signatures and the payload digest each
+    # refuse a flipped byte in the field they cover.
+    tampered = bytearray(direct)
+    tampered[12] ^= 0x01
+    assert _u(tampered[0:_SECTOR], 508, 4) != _crc_over(tampered[0:_SECTOR]), \
+        "a changed update header must break its crc32c"
+    tampered = bytearray(direct)
+    tampered[1536] ^= 0x01
+    assert hashlib.sha256(bytes(tampered[1536:])).digest() != direct[28:60], \
+        "a flipped payload byte must change the digest"
+    for sector in (1, 2):
+        tampered = bytearray(direct)
+        tampered[sector * _SECTOR + 68] ^= 0x01       # signature's first byte
+        block = tampered[sector * _SECTOR:(sector + 1) * _SECTOR]
+        assert not verify(DEV_PUBLIC_KEY, block[68:132],
+                          manifest_signing_bytes(block)), \
+            "a flipped signature byte must not verify (sector %d)" % sector
+        tampered = bytearray(direct)
+        tampered[sector * _SECTOR + 12] ^= 0x01       # board id field
+        block = tampered[sector * _SECTOR:(sector + 1) * _SECTOR]
+        assert _u(block, 508, 4) != _crc_over(block), \
+            "a changed manifest field must break its crc (sector %d)" % sector
+        assert not verify(DEV_PUBLIC_KEY, block[68:132],
+                          manifest_signing_bytes(block)), \
+            "a changed manifest field must break its signature (sector %d)" % sector
+
+
+def _check_update_rules(work):
+    nokey = work.path("update-nokey.denpod")
+    _refusal(lambda: main(["--bin", work.payload_path,
+                           "--out-update", nokey, "--quiet"]),
+             "needs a key")
+    assert not os.path.exists(nokey), "a refusal wrote an update package"
+    _refusal(lambda: main(["--bin", work.payload_path,
+                           "--out-update", work.path("update-both.denpod"),
+                           "--dev", "--privkey-hex", DEV_SEED.hex(), "--quiet"]),
+             "two keys")
+    bad_key = work.path("update-bad-key.denpod")
+    _refusal(lambda: main(["--bin", work.payload_path,
+                           "--out-update", bad_key, "--dev",
+                           "--key-id", "0x10000", "--quiet"]),
+             "--key-id must fit in 16 bits")
+    assert not os.path.exists(bad_key), "an out-of-range key id wrote a package"
+
+
 def selftest():
     work = _Workspace()
     cases = []
@@ -835,10 +1041,14 @@ def selftest():
              lambda: _check_elf_refusals(work))
         case("bounds are §1.4's window and the slot capacity", _check_bounds)
         case("a key is required, exactly one", lambda: _check_key_rules(work))
+        case("an update package needs a key and a 16-bit key id",
+             lambda: _check_update_rules(work))
 
         part = work.pack()
         case("records decode field by field", lambda: _check_records(work, part))
         case("tampering breaks the crc or the digest", lambda: _check_tampering(work, part))
+        case("the update package decodes field by field, both slots signed",
+             lambda: _check_update_package(work))
 
         def files():
             binary = work.path("out.bin")
@@ -922,6 +1132,18 @@ def selftest():
             text = out.getvalue()
             assert "payload sha256" in text and hashlib.sha256(work.payload).hexdigest() in text
             assert "part sha256" in text and "8 MiB" not in text
+
+            out = io.StringIO()
+            update = work.path("summary.denpod")
+            with contextlib.redirect_stdout(out):
+                assert main(["--bin", work.payload_path,
+                             "--out-update", update, "--dev"]) == 0
+            text = out.getvalue()
+            with open(update, "rb") as handle:
+                package = handle.read()
+            assert "update package" in text and update in text, text
+            assert "update sha256" in text and \
+                hashlib.sha256(package).hexdigest() in text, text
         case("the summary prints the digests and sizes", summary)
     finally:
         work.close()
