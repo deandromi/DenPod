@@ -238,9 +238,17 @@ static uint8_t boot_vbus_read(void *context)
  * usually still up. Resetting at once would re-enumerate Service Mode in a
  * loop, so the reset waits here for VBUS to actually drop — the user
  * unplugging is what ends a host-ejected Service Mode session. */
+/* Section 10.9: every wait on hardware has a limit. Fifteen seconds mirrors
+ * the Service Mode entry wait in den_main (15000000u): long enough for a
+ * user to unplug after a host eject, short enough that the reset that
+ * follows is always reached. */
+#define DEN_BOOT_VBUS_DROP_TIMEOUT_US 15000000u
 static void boot_wait_vbus_drop(void)
 {
-    while (boot_vbus_read(NULL) != 0u)
+    uint32_t start = den_timer_now_us();
+
+    while ((boot_vbus_read(NULL) != 0u) &&
+           (den_timer_elapsed_us(start) < DEN_BOOT_VBUS_DROP_TIMEOUT_US))
     {
         boot_dwell(10000u);
     }

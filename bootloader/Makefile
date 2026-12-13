@@ -322,11 +322,21 @@ all: image check
 #
 # The constitution is the prerequisite: the pin, the refusal and the compiler's
 # path all live in the root Makefile now, so a changed pin rebuilds the stamp and
-# is checked again. A compiler swapped without a pin change is still found only
-# when the stamp is rebuilt (`make clean`, or deleting it) — the same bargain the
-# root's own stamp makes, and reported here rather than hidden.
-$(STAMP): $(ROOT)/Makefile
-	$(call den-require-pinned,$@)
+# is checked again. FORCE makes the check run on every invocation, so a compiler
+# swapped at the same path is caught at once; the stamp file itself is rewritten
+# only when the recorded identity actually changes (cmp -s against a fresh
+# temp), so an unchanged identity preserves the stamp's mtime and every object
+# that depends on it stays up to date on an incremental build.
+.PHONY: FORCE
+FORCE:
+
+$(STAMP): $(ROOT)/Makefile FORCE
+	$(call den-require-pinned,$(STAMP).tmp)
+	@if test -f $(STAMP) && cmp -s $(STAMP).tmp $(STAMP); then \
+	      rm -f $(STAMP).tmp; \
+	    else \
+	      mv $(STAMP).tmp $(STAMP); \
+	    fi
 
 # --- device objects -------------------------------------------------------
 $(BOOT_BUILD)/obj/%.o: $(ROOT)/%.c $(STAMP)
@@ -375,7 +385,7 @@ $(BOOT_BUILD)/modules/den_boot_flow.o: $(DEN_KEY_DIR)/den_boot_key.h
 # --- the image ------------------------------------------------------------
 image: $(BOOT_IPOD)
 
-$(BOOT_ELF): $(IMAGE_OBJS) $(BOOT_DIR)/bootloader.ld $(STAMP)
+$(BOOT_ELF): $(IMAGE_OBJS) $(BOOT_DIR)/bootloader.ld $(STAMP) | check-key
 	@mkdir -p $(BOOT_BUILD)
 	$(BOOT_CC) $(BOOT_CFLAGS) $(BOOT_LDFLAGS) -o $@ $(IMAGE_OBJS)
 	$(BOOT_SIZE) $@
