@@ -47,9 +47,10 @@
  *
  * Memory: none (§12.10). The caller owns the row storage and hands it to
  * init, the way den_audio_ring takes a chunk count rather than allocating.
- * The capacity is a uint16_t ceiling the caller chose; a queue longer than
- * 65,535 rows is a caller that wants a different structure, not a bigger
- * field.
+ * The capacity is a uint32_t ceiling the caller chose. The storage is a
+ * circular ring: logical rows 0..count-1 start at `head`, and consuming the
+ * front rows (advance, play_from) moves `head` O(1) rather than shifting
+ * every remaining row.
  *
  * What is deliberately not here: the row that is *highlighted* (that is the
  * screen's, and no model function takes it), the drawing of the carried row
@@ -67,10 +68,11 @@
 typedef struct den_model_queue
 {
     den_model_track *slots; /* the caller's row storage, capacity long */
-    uint16_t capacity;      /* rows the storage can hold */
-    uint16_t count;         /* rows in the run, the playing row included */
-    uint16_t carried;       /* where the carried row is now (§6.5) */
-    uint16_t origin;        /* where it was picked up; Menu returns it there */
+    uint32_t capacity;      /* rows the storage can hold */
+    uint32_t count;         /* rows in the run, the playing row included */
+    uint32_t head;          /* physical slot of logical row 0 (ring start) */
+    uint32_t carried;       /* where the carried row is now (§6.5) */
+    uint32_t origin;        /* where it was picked up; Menu returns it there */
     uint8_t carrying;       /* 1 while §6.5's row is held */
 } den_model_queue;
 
@@ -80,20 +82,20 @@ typedef struct den_model_queue
  * usable, and 0 without touching anything.
  */
 int den_model_queue_init(den_model_queue *queue, den_model_track *slots,
-                         uint16_t capacity);
+                         uint32_t capacity);
 
 /* Rows in the run, the playing row included. Zero means nothing is playing. */
-uint16_t den_model_queue_count(const den_model_queue *queue);
+uint32_t den_model_queue_count(const den_model_queue *queue);
 
 /* How many rows play next: count minus the playing row, or zero when empty. */
-uint16_t den_model_queue_upcoming(const den_model_queue *queue);
+uint32_t den_model_queue_upcoming(const den_model_queue *queue);
 
 /*
  * The row at `row`, in play order. Row 0 is the row that is playing; row 1 is
  * what plays next. Refused when the row is past the end, so a caller that
  * asks without checking count gets nothing rather than stale storage.
  */
-int den_model_queue_row(const den_model_queue *queue, uint16_t row,
+int den_model_queue_row(const den_model_queue *queue, uint32_t row,
                         den_model_track *track);
 
 /* The playing row: row 0. Refused when nothing is playing. */
@@ -116,7 +118,7 @@ int den_model_queue_next(const den_model_queue *queue, den_model_track *track);
  * (den_model_playback_start); a zero count is a clear, and stops it.
  */
 int den_model_queue_set(den_model_queue *queue, const den_model_track *tracks,
-                        uint16_t count);
+                        uint32_t count);
 
 /*
  * §4.5's "adding happens in the lists": the last row of the run. Refused when
@@ -131,7 +133,7 @@ int den_model_queue_append(den_model_queue *queue, den_model_track track);
  * removable, for the same reason it is not pickable — when the row is past
  * the end, or while a row is carried. Rows below move up; nothing else moves.
  */
-int den_model_queue_remove(den_model_queue *queue, uint16_t row);
+int den_model_queue_remove(den_model_queue *queue, uint32_t row);
 
 /*
  * §6.5's pickup: "Holding Play/Pause in the queue picks up the highlighted
@@ -139,7 +141,7 @@ int den_model_queue_remove(den_model_queue *queue, uint16_t row);
  * another row is already carried, when the row is past the end, or when
  * nothing is playing.
  */
-int den_model_queue_pick_up(den_model_queue *queue, uint16_t row);
+int den_model_queue_pick_up(den_model_queue *queue, uint32_t row);
 
 /* 1 while a row is carried — the state §6.5's accent and §5's hairline read. */
 int den_model_queue_carrying(const den_model_queue *queue);
@@ -149,7 +151,7 @@ int den_model_queue_carrying(const den_model_queue *queue);
  * steps can still find it after the queue clamped a step. Refused when
  * nothing is carried.
  */
-int den_model_queue_carry_row(const den_model_queue *queue, uint16_t *row);
+int den_model_queue_carry_row(const den_model_queue *queue, uint32_t *row);
 
 /*
  * §6.5's wheel: "moves it — and only it — up or down." Steps are signed:
@@ -159,7 +161,7 @@ int den_model_queue_carry_row(const den_model_queue *queue, uint16_t *row);
  * and do not bounce. Zero steps is a turn of the wheel that moved nothing,
  * and succeeds. Refused when nothing is carried.
  */
-int den_model_queue_carry_move(den_model_queue *queue, int16_t steps);
+int den_model_queue_carry_move(den_model_queue *queue, int32_t steps);
 
 /*
  * §6.5's Centre: "drops it where it lands." The carried row stays where it
@@ -176,7 +178,8 @@ int den_model_queue_carry_cancel(den_model_queue *queue);
 
 /*
  * The playing track ended: its row is consumed and the next row becomes the
- * playing row. Returns 1 whenever a row was consumed — including the last
+ * playing row. The ring head moves O(1); no other row shifts. Returns 1
+ * whenever a row was consumed — including the last
  * one, after which the queue is empty and the run is over, which the caller
  * reads from count. The caller restarts the playback clock on a nonempty
  * result, because row 0 changed; an empty result is a stop. Refused when
@@ -189,12 +192,13 @@ int den_model_queue_advance(den_model_queue *queue);
 /*
  * §6.4's Centre in the queue: "play from here." The rows above the chosen
  * one are skipped and it becomes the playing row; what follows it is
- * unchanged. Choosing row 0 is allowed and changes nothing, because the
+ * unchanged. Skipping is an O(1) ring-head move, not a shift. Choosing
+ * row 0 is allowed and changes nothing, because the
  * playing row already plays. A successful call restarts the playback clock;
  * the chosen row is a new track even when it is row 0. Refused when the row
  * is past the end, when nothing is playing, or while a row is carried.
  */
-int den_model_queue_play_from(den_model_queue *queue, uint16_t row);
+int den_model_queue_play_from(den_model_queue *queue, uint32_t row);
 
 /*
  * Nothing is playing and no row is carried. The caller stops the playback

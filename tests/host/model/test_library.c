@@ -1327,6 +1327,269 @@ static int test_display_text_read_failure_empties_the_output(void)
     return 0;
 }
 
+static int test_v11_open_takes_counts_from_the_header(void)
+{
+    struct library_v11 v11;
+    struct memory_file local_file;
+    struct den_model_library vlib;
+    struct den_model_library_counts counts;
+    uint32_t format;
+    uint32_t total = 0;
+    uint32_t letter;
+    uint32_t answer = 0;
+
+    CHECK(library_v11_build(&v11, RECORDS, 0u) == 0);
+    CHECK_EQ(v11.artists, 26u);
+    CHECK_EQ(v11.albums, 400u);
+    CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
+    CHECK(den_index_has_dirs(vlib.index) != 0);
+
+    /* Zero cache pages filled, and exactly the header + anchors bypass reads
+     * den_index_open made: the counts came from the decoded header. */
+    CHECK(vlib.cache->misses == 0u);
+    CHECK_EQ(vlib.index->counters.bypass_reads, 2u);
+
+    CHECK_EQ(den_model_library_counts(&vlib, &counts), DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(counts.tracks, RECORDS);
+    CHECK_EQ(counts.artists, 26u);
+    CHECK_EQ(counts.albums, 400u);
+    for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
+    {
+        CHECK_EQ(counts.formats[format], format < 3u ? 572u : 571u);
+        total += counts.formats[format];
+    }
+    CHECK_EQ(total, RECORDS);
+
+    /* The ladder survives the header path: one artist per letter, so each
+     * letter answers its own entry index, resolved over the directory. */
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    {
+        CHECK_EQ(den_model_library_letter_entry(&vlib, (char)('A' + letter),
+                                                &answer),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(answer, letter);
+    }
+
+    library_v11_free(&v11);
+    return 0;
+}
+
+static int test_v11_artist_and_album_at_are_direct(void)
+{
+    struct library_v11 v11;
+    struct memory_file local_file;
+    struct den_model_library vlib;
+    struct den_model_library_entry entry;
+    struct den_model_library_track_info info;
+    den_model_track expected;
+    uint64_t misses;
+
+    /* 400 artists and 400 albums: indices past 128 are ordinary here, which
+     * the shared fixture's 26 artists can never show. */
+    CHECK(library_v11_build_many_artists(&v11, RECORDS) == 0);
+    CHECK_EQ(v11.artists, 400u);
+    CHECK_EQ(v11.albums, 400u);
+    CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
+    CHECK_EQ(vlib.counts.artists, 400u);
+    CHECK_EQ(vlib.counts.albums, 400u);
+
+    misses = vlib.cache->misses;
+
+    CHECK_EQ(den_model_library_artist_at(&vlib, 129u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.id, 129u);
+    CHECK_EQ(entry.tracks, 10u);
+    CHECK_EQ(entry.first, 1290u);
+    CHECK_EQ(den_model_library_reference(&vlib, 1290u, &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.track, expected);
+    CHECK_EQ(den_model_library_track(&vlib, entry.track, &info),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(info.artist_id, 129u);
+
+    CHECK_EQ(den_model_library_artist_at(&vlib, 399u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.id, 399u);
+    CHECK_EQ(entry.first, 3990u);
+    CHECK_EQ(den_model_library_reference(&vlib, 3990u, &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.track, expected);
+
+    CHECK_EQ(den_model_library_artist_at(&vlib, 0u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.id, 0u);
+    CHECK_EQ(entry.first, 0u);
+
+    /* Album order is descending album id, as the fixture wrote it. */
+    CHECK_EQ(den_model_library_album_at(&vlib, 0u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.id, 399u);
+    CHECK_EQ(entry.tracks, 10u);
+    CHECK_EQ(entry.first, 0u);
+    CHECK_EQ(den_model_library_reference(&vlib, 3990u, &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.track, expected);
+
+    CHECK_EQ(den_model_library_album_at(&vlib, 129u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.id, 270u);
+    CHECK_EQ(entry.first, 1290u);
+    CHECK_EQ(den_model_library_reference(&vlib, 2700u, &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.track, expected);
+    CHECK_EQ(den_model_library_track(&vlib, entry.track, &info),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(info.album_id, 270u);
+    CHECK_EQ(info.artist_id, 270u);
+
+    /* Direct means direct: snapshot after the track() calls above (which do
+     * read through the cache), then two more direct reads fill nothing. */
+    misses = vlib.cache->misses;
+    CHECK_EQ(den_model_library_artist_at(&vlib, 399u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_album_at(&vlib, 399u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK(vlib.cache->misses == misses);
+
+    /* Past the end is RANGE and writes nothing; nulls are ARGUMENT. */
+    entry.id = 0xabcdefu;
+    CHECK_EQ(den_model_library_artist_at(&vlib, 400u, &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(entry.id, 0xabcdefu);
+    CHECK_EQ(den_model_library_album_at(&vlib, 400u, &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(entry.id, 0xabcdefu);
+    CHECK_EQ(den_model_library_artist_at(NULL, 0u, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_at(&vlib, 0u, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_album_at(NULL, 0u, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_album_at(&vlib, 0u, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+
+    library_v11_free(&v11);
+    return 0;
+}
+
+static int test_find_by_hash_on_v11_and_v1(void)
+{
+    static const uint32_t hits[] = { 0u, 37u, 3999u };
+    struct library_v11 v11;
+    struct memory_file local_file;
+    struct den_model_library vlib;
+    den_model_track track;
+    den_model_track expected;
+    uint64_t misses;
+    size_t i;
+
+    CHECK(ensure_library() == 0);
+    den_index_cache_clear(&cache);
+
+    /* The v1 fallback: one sequential pass, the same answers. */
+    for (i = 0; i < sizeof(hits) / sizeof(hits[0]); ++i)
+    {
+        CHECK_EQ(den_model_library_find_by_hash(
+                     &library, 0x100000000ull + 0x1000ull + hits[i], &track),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(den_model_library_reference(&library, hits[i], &expected),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(track, expected);
+    }
+    track = (den_model_track)77u;
+    CHECK_EQ(den_model_library_find_by_hash(&library, 0xdeadbeefcafebabeull,
+                                            &track),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(track, (den_model_track)77u);
+
+    /* The v1.1 path: the sorted hash index, no cache page filled. */
+    CHECK(library_v11_build(&v11, RECORDS, 0u) == 0);
+    CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
+
+    misses = vlib.cache->misses;
+    for (i = 0; i < sizeof(hits) / sizeof(hits[0]); ++i)
+    {
+        CHECK_EQ(den_model_library_find_by_hash(
+                     &vlib, 0x100000000ull + 0x1000ull + hits[i], &track),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(den_model_library_reference(&vlib, hits[i], &expected),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(track, expected);
+    }
+    CHECK(vlib.cache->misses == misses);
+
+    track = (den_model_track)77u;
+    CHECK_EQ(den_model_library_find_by_hash(&vlib, 0xdeadbeefcafebabeull,
+                                            &track),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(track, (den_model_track)77u);
+    CHECK_EQ(den_model_library_find_by_hash(NULL, 0ull, &track),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_find_by_hash(&vlib, 0ull, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+
+    library_v11_free(&v11);
+    return 0;
+}
+
+static int test_v1_direct_access_matches_the_walks(void)
+{
+    struct den_model_library_entry entry;
+    den_model_track expected;
+    uint32_t id;
+    uint32_t position = 0;
+    uint32_t album_idx;
+
+    CHECK(ensure_library() == 0);
+    /* Earlier cases ran other files through this cache; its tags are page
+     * numbers, not file identities, so start from empty pages. */
+    den_index_cache_clear(&cache);
+
+    /* Every artist by index against the walk's concrete answers. */
+    for (id = 0; id < 26u; ++id)
+    {
+        uint32_t tracks = id < 22u ? 154u : 153u;
+
+        CHECK_EQ(den_model_library_artist_at(&library, id, &entry),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.id, id);
+        CHECK_EQ(entry.tracks, tracks);
+        CHECK_EQ(entry.first, position);
+        /* The run's first record in file order is record `id` itself: the
+         * fixture's artist ids cycle with the record number. */
+        CHECK_EQ(den_model_library_reference(&library, id, &expected),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.track, expected);
+        position += tracks;
+    }
+
+    /* Every album by index, past 128 included: descending ids, ten each,
+     * first record (399 - idx) * 10. */
+    for (album_idx = 0; album_idx < 400u; ++album_idx)
+    {
+        uint32_t album_id = 399u - album_idx;
+
+        CHECK_EQ(den_model_library_album_at(&library, album_idx, &entry),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.id, album_id);
+        CHECK_EQ(entry.tracks, 10u);
+        CHECK_EQ(entry.first, album_idx * 10u);
+        CHECK_EQ(den_model_library_reference(&library, album_id * 10u,
+                                             &expected),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.track, expected);
+    }
+
+    entry.id = 0xabcdefu;
+    CHECK_EQ(den_model_library_artist_at(&library, 26u, &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(entry.id, 0xabcdefu);
+    CHECK_EQ(den_model_library_album_at(&library, 400u, &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(entry.id, 0xabcdefu);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1375,6 +1638,13 @@ int main(void)
           test_display_text_never_splits_a_codepoint },
         { "display text read failure empties the output",
           test_display_text_read_failure_empties_the_output },
+        { "v1.1 open takes counts from the header",
+          test_v11_open_takes_counts_from_the_header },
+        { "v1.1 artist and album at are direct",
+          test_v11_artist_and_album_at_are_direct },
+        { "find by hash on v1.1 and v1", test_find_by_hash_on_v11_and_v1 },
+        { "v1 direct access matches the walks",
+          test_v1_direct_access_matches_the_walks },
     };
 
     return den_test_run("model library", cases,

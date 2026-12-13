@@ -188,21 +188,23 @@ static void shuffle_spend_group(den_model_playback_shuffle_entry *entries,
     }
 }
 
-int den_model_playback_smart_shuffle(
+/*
+ * The whole-run smart shuffle over one block of entries, unchanged in
+ * every particular: the same tiers, the same group spending, the same
+ * random tie-break clamped the same way. den_model_playback_smart_shuffle
+ * calls it directly for a run of at most DEN_MODEL_SHUFFLE_BLOCK_MAX, and
+ * once per block — with the previous block's last placed entry as the
+ * predecessor — for anything larger. The caller has already refused a
+ * null array and a missing random_fn; a block of one needs neither the
+ * counting nor the picking loop, and both are skipped here.
+ */
+static int den_model_playback_shuffle_block(
     den_model_playback_shuffle_entry *entries, uint32_t count,
     uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
     den_model_playback_random_fn random_fn, void *random_context)
 {
     uint32_t out;
 
-    if (entries == 0)
-    {
-        return 0;
-    }
-    if ((count > 1u) && (random_fn == 0))
-    {
-        return 0;
-    }
     if (count <= 1u)
     {
         return 1;
@@ -327,6 +329,71 @@ int den_model_playback_smart_shuffle(
          * remaining entry that shared its album or artist. The counts
          * travelled with the entries through the swap above. */
         shuffle_spend_group(entries, out + 1u, count, &entries[out]);
+    }
+    return 1;
+}
+
+int den_model_playback_smart_shuffle(
+    den_model_playback_shuffle_entry *entries, uint32_t count,
+    uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    den_model_playback_random_fn random_fn, void *random_context)
+{
+    uint32_t offset;
+    uint32_t seam_album_id;
+    uint32_t seam_artist_id;
+    int seam_has_prev;
+
+    if (entries == 0)
+    {
+        return 0;
+    }
+    if ((count > 1u) && (random_fn == 0))
+    {
+        return 0;
+    }
+    if (count <= 1u)
+    {
+        return 1;
+    }
+    if (count <= DEN_MODEL_SHUFFLE_BLOCK_MAX)
+    {
+        /* The whole run is one block: the order above, exactly. */
+        return den_model_playback_shuffle_block(entries, count,
+                                                prev_album_id, prev_artist_id,
+                                                has_prev, random_fn,
+                                                random_context);
+    }
+
+    /* Larger runs shuffle in blocks of up to DEN_MODEL_SHUFFLE_BLOCK_MAX,
+     * partitioned by subtraction — never a divide. Each block after the
+     * first takes the previous block's last placed entry as its
+     * predecessor, so the first pick of a block is de-clumped against the
+     * seam exactly as position 0 is against the caller's track. The cost
+     * is one block's quadratic work per block: DEN_MODEL_SHUFFLE_BLOCK_MAX
+     * comparisons per entry, linear in count. */
+    offset = 0u;
+    seam_album_id = prev_album_id;
+    seam_artist_id = prev_artist_id;
+    seam_has_prev = has_prev;
+    while (offset < count)
+    {
+        uint32_t remaining = count - offset;
+        uint32_t block = (remaining > DEN_MODEL_SHUFFLE_BLOCK_MAX)
+                             ? DEN_MODEL_SHUFFLE_BLOCK_MAX
+                             : remaining;
+        const den_model_playback_shuffle_entry *seam_entry;
+
+        if (den_model_playback_shuffle_block(
+                entries + offset, block, seam_album_id, seam_artist_id,
+                seam_has_prev, random_fn, random_context) != 1)
+        {
+            return 0;
+        }
+        seam_entry = &entries[offset + block - 1u];
+        seam_album_id = seam_entry->album_id;
+        seam_artist_id = seam_entry->artist_id;
+        seam_has_prev = 1;
+        offset += block;
     }
     return 1;
 }

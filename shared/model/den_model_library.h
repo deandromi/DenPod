@@ -56,14 +56,19 @@
  * files an album under one artist (§4.9) gives the album's records that id, and
  * the first record then speaks for the album. The filter reads no other track.
  *
- * COUNTS. The index header carries the track count and nothing about artists,
- * albums or formats, so opening the library counts artists and albums by
- * galloping run boundaries in artist and album order (`run_end`), and tallies
- * format counts in one sequential pass over the records. That is the
- * library's open cost, not the index's: den_index_open still reads only the
- * header and the anchors (§12.13). The library is opened when browsing starts,
- * not at boot. The ladder's 26 entry indices ride the same artist walk, so
- * they add no read to that cost.
+ * COUNTS. A v1 index's header carries the track count and nothing about
+ * artists, albums or formats, so opening the library counts artists and albums
+ * by galloping run boundaries in artist and album order (`run_end`), and tallies
+ * format counts in one sequential pass over the records. A v1.1 index
+ * (DEN_INDEX_HEADER_FLAG_DIRS) carries the artist count, the album count and
+ * the seven format counts in its header, so opening takes them from there
+ * directly and fills no cache page at all: den_index_open still reads only the
+ * header and the anchors through the bypass (§12.13), and the ladder's binary
+ * search over the artist directory reads through the file callback, never the
+ * cache. Either way that is the library's open cost, not the index's. The
+ * library is opened when browsing starts, not at boot. On a v1 file the
+ * ladder's 26 entry indices ride the same artist walk, so they add no read to
+ * that cost.
  *
  * THE LADDER. §6.2's A-Z anchors are the writer's, precomputed into the index
  * (§9.9), and each is a record position in the artist order. A screen scrolls
@@ -74,11 +79,15 @@
  * above the A — and the mapping is the anchor's, not "letter minus A": the
  * device trusts the companion's table, as §9.9 asks it to.
  *
- * THE ARTIST'S ALBUMS. §4.3's Artist screen holds "that artist's albums", and
- * the format has no per-artist album index to ask. The answer is a documented
- * filter over the album walk — O(albums) entry steps, one record read per
- * album, the §4.9 order unchanged — and it is named a filter so nobody mistakes
- * it for an index.
+ * THE ARTIST'S ALBUMS. §4.3's Artist screen holds "that artist's albums". On
+ * a v1 file the format has no per-artist album index to ask, and the grouped
+ * cursor below is a documented filter over the album walk — O(albums) entry
+ * steps, one record read per album, the §4.9 order unchanged — named a filter
+ * so nobody mistakes it for an index. A v1.1 file carries a sorted
+ * artist-to-albums region instead, and den_model_library_artist_album_count /
+ * den_model_library_artist_album_at answer from it in O(log albums) / O(1);
+ * on a v1 file they fall back to scanning the album walk with no allocation.
+ * The cursor's filter semantics are unchanged on both.
  *
  * MEMORY AND OWNERSHIP. None is allocated (§12.10). The caller owns the
  * library struct, the struct den_index beside it, and the page cache's pages
@@ -260,9 +269,11 @@ struct den_model_library
  * cache must be ready — its init accepted the two buffers and the slot count —
  * and this call refuses a null or unready one before it reads.
  *
- * The header and the anchors are already decoded by den_index_open; this call
- * computes the counts and ladder through the cache, as the note above says.
- * Returns
+ * The header and the anchors are already decoded by den_index_open. On a v1.1
+ * index this call takes the counts from that header and resolves the ladder
+ * by binary search over the artist directory, filling no cache page; on a v1
+ * index it computes the counts and ladder through the cache, as the note
+ * above says. Returns
  * DEN_MODEL_LIBRARY_OK, or
  * DEN_MODEL_LIBRARY_ERR_ARGUMENT for a null pointer or an unready cache, or
  * DEN_MODEL_LIBRARY_ERR_INDEX_OPEN when `index` was never opened or its
@@ -455,5 +466,67 @@ int den_model_library_artist_albums_next(
     struct den_model_library *library,
     struct den_model_library_artist_albums *cursor,
     struct den_model_library_entry *entry);
+
+/*
+ * Direct entry access by index — the random-access counterparts of the
+ * grouped walks above. On a v1.1 index DEN_INDEX_HEADER_FLAG_DIRS is set and
+ * each answer is one directory read through the file callback (O(1)), or a
+ * binary search over a sorted directory region (O(log n)); no cache page is
+ * filled. `entry.track` is reference_for(first_record): the run's first
+ * record by reference, exactly as the walks above produce it. On a v1 index
+ * each falls back to galloping the corresponding order walk (or, for
+ * find_by_hash, one sequential pass over the records), with identical
+ * answers. Refused with ARGUMENT for a null pointer, RANGE for an index past
+ * the list, or INDEX_READ / INDEX_FORMAT; `entry` (and every other output)
+ * is untouched on every refusal except the documented miss of
+ * artist_album_count, which writes its insertion point.
+ */
+int den_model_library_artist_at(struct den_model_library *library,
+                                uint32_t artist_idx,
+                                struct den_model_library_entry *entry);
+int den_model_library_album_at(struct den_model_library *library,
+                               uint32_t album_idx,
+                               struct den_model_library_entry *entry);
+
+/*
+ * One artist's albums in the artist-to-albums order: the albums whose first
+ * record carries `artist_id`, ordered by album index within the artist.
+ * `*out_first` is the first position of that artist's run in the sorted
+ * artist-to-albums array and `*out_count` its length, so the run is positions
+ * *out_first .. *out_first + *out_count - 1 of den_model_library_artist_album_at.
+ * An artist with no albums answers DEN_MODEL_LIBRARY_ERR_RANGE with
+ * *out_first at the insertion point and *out_count 0 — the one refusal that
+ * writes its outputs, mirroring den_index_artist_albums_find. On a v1 index
+ * the same pair is computed by one scan of the album walk, an album's artist
+ * being its first record's artist_id, as the filter above reads it.
+ */
+int den_model_library_artist_album_count(struct den_model_library *library,
+                                         uint32_t artist_id,
+                                         uint32_t *out_first,
+                                         uint32_t *out_count);
+
+/*
+ * The album at absolute position `aa_pos` of the artist-to-albums array: on
+ * a v1.1 index one read of that entry plus one album-directory read; on a v1
+ * index the same album found by scanning the album walk (no allocation, no
+ * sort storage). `*out_album_index` is that album's index in the album list
+ * — the argument den_model_library_album_at takes — and `*entry` its entry,
+ * written only on success. Refused with RANGE for a position past the array.
+ */
+int den_model_library_artist_album_at(struct den_model_library *library,
+                                      uint32_t aa_pos,
+                                      uint32_t *out_album_index,
+                                      struct den_model_library_entry *entry);
+
+/*
+ * The track carrying `content_hash`, by reference: reference_for(record) for
+ * the record den_index_hash_find names on a v1.1 index (O(log tracks)), or
+ * the first record in file order carrying it on a v1 index (one sequential
+ * pass). Refused with RANGE when no record carries it; `*out_track` is
+ * untouched then and on every other refusal.
+ */
+int den_model_library_find_by_hash(struct den_model_library *library,
+                                   uint64_t content_hash,
+                                   den_model_track *out_track);
 
 #endif /* DEN_MODEL_LIBRARY_H */

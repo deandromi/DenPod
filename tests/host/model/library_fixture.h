@@ -66,4 +66,39 @@ int open_local(struct den_model_library *local_library,
                struct index_fixture *local, struct memory_file *local_file,
                uint32_t records);
 
+/*
+ * A v1.1 copy of a legacy fixture: the legacy bytes with
+ * DEN_INDEX_HEADER_FLAG_DIRS set, the directory header patched in at bytes
+ * 128..231, and the four regions appended after them. The directories are
+ * derived from the legacy bytes themselves (the orders and records as
+ * written): artist and album runs of their orders, the artist-to-albums
+ * array sorted by (artist_id, album_index), the hash index sorted by
+ * content hash, and the format tally. Written here, like the storage
+ * suite's builder, so a wrong offset cannot agree with itself.
+ */
+struct library_v11 {
+    struct index_fixture legacy;
+    uint8_t *bytes;
+    size_t size;
+    uint32_t records;
+    uint32_t artists;
+    uint32_t albums;
+};
+
+int library_v11_build(struct library_v11 *v11, uint32_t records,
+                      uint32_t unsorted);
+/* One artist per album (records / 10 artists): artist_at past index 128
+ * needs a fixture with more than 128 artists, and the shared one's 26 are
+ * fixed by its A-Z naming. Records are rewritten before the directories are
+ * derived: artist_id becomes the album id, the artist order becomes file
+ * order, and the anchors are rebuilt over the new runs. */
+int library_v11_build_many_artists(struct library_v11 *v11, uint32_t records);
+void library_v11_free(struct library_v11 *v11);
+
+/* Open a library over a built v1.1 file through the local index and cache,
+ * like reopen_local, with `file` describing the v1.1 bytes. */
+int open_library_v11(struct den_model_library *local_library,
+                     struct library_v11 *v11,
+                     struct memory_file *local_file);
+
 #endif /* LIBRARY_FIXTURE_H */

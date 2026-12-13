@@ -33,7 +33,7 @@
 #define ID_E ((den_model_track)14)
 
 static int rows_match(const den_model_queue *queue, const den_model_track *want,
-                       uint16_t count)
+                       uint32_t count)
 {
     den_model_track got;
     uint32_t i;
@@ -41,7 +41,7 @@ static int rows_match(const den_model_queue *queue, const den_model_track *want,
     for (i = 0u; i < (uint32_t)count; i++)
     {
         got = DEN_MODEL_TRACK_NONE;
-        if (den_model_queue_row(queue, (uint16_t)i, &got) != 1)
+        if (den_model_queue_row(queue, (uint32_t)i, &got) != 1)
         {
             return 0;
         }
@@ -175,7 +175,7 @@ static int test_pick_up_holds_one_row_and_names_where_it_is(void)
 {
     den_model_queue queue;
     den_model_track slots[4];
-    uint16_t row = 99u;
+    uint32_t row = 99u;
     const den_model_track three[3] = { ID_A, ID_B, ID_C };
 
     CHECK_EQ(den_model_queue_init(&queue, slots, 4u), 1);
@@ -206,7 +206,7 @@ static int test_the_wheel_moves_it_and_only_it(void)
 {
     den_model_queue queue;
     den_model_track slots[4];
-    uint16_t row = 0u;
+    uint32_t row = 0u;
     const den_model_track four[4] = { ID_A, ID_B, ID_C, ID_D };
     const den_model_track b_last[4] = { ID_A, ID_C, ID_D, ID_B };
 
@@ -474,6 +474,225 @@ static int test_capacity_one_holds_only_the_playing_row(void)
     return 0;
 }
 
+/* The ring: logical rows are (head + row) wrapped by one subtract, so every
+ * edit — advance, play_from, append, remove, carry — is exercised here with
+ * head away from slot 0 and rows living on both sides of the physical end.
+ * The queue carries no repeat word of its own (repeat is
+ * den_model_playback's setting), so advance always consumes: the repeated
+ * advances below are the ring being walked to and past its wrap point. */
+static int test_ring_wraparound_for_every_edit(void)
+{
+    den_model_queue queue;
+    den_model_track slots[8];
+    den_model_track got;
+    uint32_t row = 0u;
+    const den_model_track eight[8] = {
+        ID_A, ID_B, ID_C, ID_D, ID_E, (den_model_track)15, (den_model_track)16,
+        (den_model_track)17
+    };
+    const den_model_track after_advance[5] = { ID_D, ID_E, (den_model_track)15,
+                                               (den_model_track)16,
+                                               (den_model_track)17 };
+    const den_model_track after_play_from[3] = { (den_model_track)15,
+                                                 (den_model_track)16,
+                                                 (den_model_track)17 };
+    const den_model_track refilled[8] = { (den_model_track)15,
+                                          (den_model_track)16,
+                                          (den_model_track)17,
+                                          (den_model_track)18,
+                                          (den_model_track)19,
+                                          (den_model_track)20,
+                                          (den_model_track)21,
+                                          (den_model_track)22 };
+    const den_model_track after_remove[7] = { (den_model_track)15,
+                                              (den_model_track)17,
+                                              (den_model_track)18,
+                                              (den_model_track)19,
+                                              (den_model_track)20,
+                                              (den_model_track)21,
+                                              (den_model_track)22 };
+    const den_model_track carried_up[7] = { (den_model_track)15,
+                                            (den_model_track)17,
+                                            (den_model_track)21,
+                                            (den_model_track)18,
+                                            (den_model_track)19,
+                                            (den_model_track)20,
+                                            (den_model_track)22 };
+    const den_model_track dropped[7] = { (den_model_track)15,
+                                         (den_model_track)17,
+                                         (den_model_track)18,
+                                         (den_model_track)19,
+                                         (den_model_track)20,
+                                         (den_model_track)22,
+                                         (den_model_track)21 };
+    const den_model_track wrapped_tail[4] = { (den_model_track)19,
+                                              (den_model_track)20,
+                                              (den_model_track)22,
+                                              (den_model_track)21 };
+    const den_model_track wrapped_play[3] = { (den_model_track)21,
+                                              (den_model_track)22,
+                                              (den_model_track)23 };
+    const den_model_track two[2] = { ID_A, ID_B };
+
+    CHECK_EQ(den_model_queue_init(&queue, slots, 8u), 1);
+    CHECK_EQ(den_model_queue_set(&queue, eight, 8u), 1);
+    CHECK_EQ(queue.head, 0u);
+
+    /* Advance is a head move, not a shift: three rows consumed, head at 3,
+     * and the remaining rows read exactly as they did when added. */
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(queue.head, 3u);
+    CHECK_EQ(den_model_queue_count(&queue), 5u);
+    CHECK(rows_match(&queue, after_advance, 5u));
+
+    /* Play-from skips by re-homing head on the chosen row. */
+    CHECK_EQ(den_model_queue_play_from(&queue, 2u), 1);
+    CHECK_EQ(queue.head, 5u);
+    CHECK_EQ(den_model_queue_count(&queue), 3u);
+    CHECK(rows_match(&queue, after_play_from, 3u));
+
+    /* Appending past the physical end wraps into the low slots. */
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)18), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)19), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)20), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)21), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)22), 1);
+    CHECK_EQ(den_model_queue_count(&queue), 8u);
+    CHECK(rows_match(&queue, refilled, 8u));
+    CHECK_EQ(queue.slots[0], (den_model_track)18);
+    CHECK_EQ(queue.slots[4], (den_model_track)22);
+
+    /* Remove shifts the rows below up, across the wrap. */
+    CHECK_EQ(den_model_queue_remove(&queue, 1u), 1);
+    CHECK(rows_match(&queue, after_remove, 7u));
+
+    /* The carry moves through the ring in both directions, and Menu puts
+     * the row back at its origin through the wrap too. */
+    CHECK_EQ(den_model_queue_pick_up(&queue, 5u), 1);
+    CHECK_EQ(den_model_queue_carry_move(&queue, -3), 1);
+    CHECK(rows_match(&queue, carried_up, 7u));
+    CHECK_EQ(den_model_queue_carry_row(&queue, &row), 1);
+    CHECK_EQ(row, 2u);
+    CHECK_EQ(den_model_queue_carry_cancel(&queue), 1);
+    CHECK(rows_match(&queue, after_remove, 7u));
+    CHECK_EQ(den_model_queue_pick_up(&queue, 6u), 1);
+    CHECK_EQ(den_model_queue_carry_move(&queue, -1), 1);
+    CHECK_EQ(den_model_queue_carry_drop(&queue), 1);
+    CHECK(rows_match(&queue, dropped, 7u));
+
+    /* Walking head off the physical end wraps it to slot 0. */
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(queue.head, 0u);
+    CHECK_EQ(den_model_queue_count(&queue), 4u);
+    CHECK(rows_match(&queue, wrapped_tail, 4u));
+    CHECK_EQ(den_model_queue_play_from(&queue, 0u), 1);
+    CHECK(rows_match(&queue, wrapped_tail, 4u));
+
+    /* Emptying the run and setting a fresh one re-homes the ring. */
+    CHECK_EQ(den_model_queue_play_from(&queue, 3u), 1);
+    CHECK_EQ(den_model_queue_playing(&queue, &got), 1);
+    CHECK_EQ(got, (den_model_track)21);
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(den_model_queue_count(&queue), 0u);
+    CHECK_EQ(den_model_queue_set(&queue, two, 2u), 1);
+    CHECK_EQ(queue.head, 0u);
+    CHECK(rows_match(&queue, two, 2u));
+
+    /* Play-from itself wraps: head 6 + row 5 crosses capacity 8 to slot 3. */
+    CHECK_EQ(den_model_queue_set(&queue, eight, 8u), 1);
+    CHECK_EQ(den_model_queue_play_from(&queue, 6u), 1);
+    CHECK_EQ(queue.head, 6u);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)18), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)19), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)20), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)21), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)22), 1);
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)23), 1);
+    CHECK_EQ(den_model_queue_play_from(&queue, 5u), 1);
+    CHECK_EQ(queue.head, 3u);
+    CHECK_EQ(den_model_queue_count(&queue), 3u);
+    CHECK(rows_match(&queue, wrapped_play, 3u));
+    return 0;
+}
+
+/* More rows than 8,192 — and past the old 65,535 ceiling, which is the
+ * point of the widening: a run that simply did not fit the old type. */
+#define LARGE_ROWS 70000u
+
+static int test_more_than_8192_rows_in_one_run(void)
+{
+    static den_model_track slots[LARGE_ROWS];
+    static den_model_track source[LARGE_ROWS];
+    den_model_queue queue;
+    den_model_track got;
+    uint32_t row = 0u;
+    uint32_t i;
+    const den_model_track two[2] = { 700001u, 700002u };
+
+    for (i = 0u; i < LARGE_ROWS; i++)
+    {
+        source[i] = (den_model_track)(i + 1u);
+    }
+    CHECK_EQ(den_model_queue_init(&queue, slots, LARGE_ROWS), 1);
+    CHECK_EQ(den_model_queue_set(&queue, source, LARGE_ROWS), 1);
+    CHECK_EQ(den_model_queue_count(&queue), LARGE_ROWS);
+    CHECK_EQ(den_model_queue_upcoming(&queue), LARGE_ROWS - 1u);
+    CHECK(rows_match(&queue, source, LARGE_ROWS));
+    CHECK_EQ(den_model_queue_row(&queue, LARGE_ROWS - 1u, &got), 1);
+    CHECK_EQ(got, (den_model_track)LARGE_ROWS);
+    CHECK_EQ(den_model_queue_row(&queue, LARGE_ROWS, &got), 0);
+
+    /* Play from past the old ceiling: 4,464 rows remain, head re-homed. */
+    CHECK_EQ(den_model_queue_play_from(&queue, 65536u), 1);
+    CHECK_EQ(queue.head, 65536u);
+    CHECK_EQ(den_model_queue_count(&queue), LARGE_ROWS - 65536u);
+    CHECK(rows_match(&queue, &source[65536u], LARGE_ROWS - 65536u));
+
+    /* Appending at the wrapped end lands in physical slot 0. */
+    CHECK_EQ(den_model_queue_append(&queue, (den_model_track)700001u), 1);
+    CHECK_EQ(queue.slots[0], (den_model_track)700001u);
+    CHECK_EQ(den_model_queue_row(&queue, 4464u, &got), 1);
+    CHECK_EQ(got, (den_model_track)700001u);
+
+    /* Remove and carry behave at the far end of a wrapped large run. */
+    CHECK_EQ(den_model_queue_remove(&queue, 1u), 1);
+    CHECK_EQ(den_model_queue_count(&queue), 4464u);
+    CHECK_EQ(den_model_queue_row(&queue, 1u, &got), 1);
+    CHECK_EQ(got, (den_model_track)65539u);
+    CHECK_EQ(den_model_queue_pick_up(&queue, 4463u), 1);
+    CHECK_EQ(den_model_queue_carry_move(&queue, -2), 1);
+    CHECK_EQ(den_model_queue_carry_row(&queue, &row), 1);
+    CHECK_EQ(row, 4461u);
+    CHECK_EQ(den_model_queue_row(&queue, row, &got), 1);
+    CHECK_EQ(got, (den_model_track)700001u);
+    CHECK_EQ(den_model_queue_carry_cancel(&queue), 1);
+    CHECK_EQ(den_model_queue_row(&queue, 4463u, &got), 1);
+    CHECK_EQ(got, (den_model_track)700001u);
+
+    /* Advancing through all but the last row leaves the appended track
+     * playing at the physical end; one more advance wraps head to slot 0
+     * and empties the run. */
+    for (i = 0u; i < 4463u; i++)
+    {
+        CHECK_EQ(den_model_queue_advance(&queue), 1);
+    }
+    CHECK_EQ(queue.head, 69999u);
+    CHECK_EQ(den_model_queue_count(&queue), 1u);
+    CHECK_EQ(den_model_queue_playing(&queue, &got), 1);
+    CHECK_EQ(got, (den_model_track)700001u);
+    CHECK_EQ(den_model_queue_advance(&queue), 1);
+    CHECK_EQ(queue.head, 0u);
+    CHECK_EQ(den_model_queue_count(&queue), 0u);
+    CHECK_EQ(den_model_queue_set(&queue, two, 2u), 1);
+    CHECK_EQ(queue.head, 0u);
+    CHECK(rows_match(&queue, two, 2u));
+    return 0;
+}
+
 /* --- the second implementation the long carry run is checked against -----
  *
  * Two passes where the module splices in one: take the row out, then put it
@@ -486,7 +705,7 @@ static int test_capacity_one_holds_only_the_playing_row(void)
  */
 #define SHADOW_ROWS 8u
 
-static void shadow_remove(den_model_track *rows, uint16_t at,
+static void shadow_remove(den_model_track *rows, uint32_t at,
                           den_model_track *out)
 {
     uint32_t i;
@@ -498,7 +717,7 @@ static void shadow_remove(den_model_track *rows, uint16_t at,
     }
 }
 
-static void shadow_insert(den_model_track *rows, uint16_t at,
+static void shadow_insert(den_model_track *rows, uint32_t at,
                           den_model_track value)
 {
     uint32_t i;
@@ -523,8 +742,8 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
     den_model_track shadow[SHADOW_ROWS];
     uint32_t state = 1u; /* fixed: the run is the same on every machine */
     uint32_t step;
-    uint16_t carried = 0u;
-    uint16_t origin = 0u;
+    uint32_t carried = 0u;
+    uint32_t origin = 0u;
     const den_model_track eight[SHADOW_ROWS] = {
         ID_A, ID_B, ID_C, ID_D, (den_model_track)15, (den_model_track)16,
         (den_model_track)17, (den_model_track)18
@@ -544,7 +763,7 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
         if (den_model_queue_carrying(&queue) == 0)
         {
             /* The suite may divide; the module may not. */
-            carried = (uint16_t)(1u + (roll % (SHADOW_ROWS - 1u)));
+            carried = (uint32_t)(1u + (roll % (SHADOW_ROWS - 1u)));
             origin = carried;
             CHECK_EQ(den_model_queue_pick_up(&queue, carried), 1);
         }
@@ -563,9 +782,9 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
                 target = (int32_t)(SHADOW_ROWS - 1u);
             }
             shadow_remove(shadow, carried, &held);
-            shadow_insert(shadow, (uint16_t)target, held);
-            carried = (uint16_t)target;
-            CHECK_EQ(den_model_queue_carry_move(&queue, (int16_t)steps), 1);
+            shadow_insert(shadow, (uint32_t)target, held);
+            carried = (uint32_t)target;
+            CHECK_EQ(den_model_queue_carry_move(&queue, steps), 1);
         }
         else if ((roll % 5u) == 3u)
         {
@@ -600,11 +819,11 @@ static int test_carry_and_drop_survive_a_long_interleaving(void)
         }
         if (den_model_queue_carrying(&queue) == 1)
         {
-            uint16_t where = 0u;
+            uint32_t where = 0u;
 
             CHECK_EQ(den_model_queue_carry_row(&queue, &where), 1);
             CHECK(where >= 1u);
-            CHECK(where <= (uint16_t)(SHADOW_ROWS - 1u));
+            CHECK(where <= (uint32_t)(SHADOW_ROWS - 1u));
             CHECK_EQ(where, carried);
         }
     }
@@ -616,7 +835,7 @@ static int test_null_is_survivable(void)
     den_model_queue queue;
     den_model_track slots[4];
     den_model_track got = ID_A;
-    uint16_t row = 7u;
+    uint32_t row = 7u;
     const den_model_track two[2] = { ID_A, ID_B };
 
     CHECK_EQ(den_model_queue_init(&queue, slots, 4u), 1);
@@ -679,6 +898,10 @@ int main(void)
           test_append_is_the_lists_act_not_the_queues },
         { "capacity one holds only the playing row",
           test_capacity_one_holds_only_the_playing_row },
+        { "ring wraparound for every edit",
+          test_ring_wraparound_for_every_edit },
+        { "more than 8192 rows in one run",
+          test_more_than_8192_rows_in_one_run },
         { "carry and drop survive a long interleaving",
           test_carry_and_drop_survive_a_long_interleaving },
         { "null is survivable", test_null_is_survivable },

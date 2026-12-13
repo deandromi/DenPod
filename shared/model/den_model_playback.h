@@ -142,6 +142,15 @@ int den_model_playback_set_repeat(den_model_playback *playback,
 den_model_repeat den_model_playback_repeat(const den_model_playback *playback);
 
 /*
+ * The largest run the whole-run smart shuffle is applied to at once. At or
+ * below this count the policy above runs over the whole run exactly as
+ * written; above it the run is shuffled in blocks of this size (see
+ * den_model_playback_smart_shuffle), so the cost stays linear in count
+ * instead of growing with its square.
+ */
+#define DEN_MODEL_SHUFFLE_BLOCK_MAX 512u
+
+/*
  * §4.7's smart shuffling, as an ordering policy over plain facts.
  *
  * The definition, in the order it is applied at each position of the run:
@@ -181,11 +190,20 @@ den_model_repeat den_model_playback_repeat(const den_model_playback *playback);
  * believed. The entries are reordered in place; the same entries come
  * out, permuted. Nothing is allocated: the group counts of (3) are
  * computed once into the entries' own album_group/artist_group fields
- * and decremented as entries are placed, so the whole order is quadratic
- * in count — at the firmware's 128-row queue cap, tens of thousands of
- * comparisons, not millions. Refused, touching nothing, when entries is
- * null or when count exceeds one and random_fn is null. A count of zero
- * or one is a success that changes nothing and never calls random_fn.
+ * and decremented as entries are placed. For count at or below
+ * DEN_MODEL_SHUFFLE_BLOCK_MAX that whole-run order is applied exactly —
+ * quadratic in count, tens of thousands of comparisons at a few hundred
+ * rows. For a larger count the run is partitioned, by subtraction only,
+ * into blocks of up to DEN_MODEL_SHUFFLE_BLOCK_MAX entries and the same
+ * policy is applied inside each block, with the previous block's last
+ * placed entry passed as the predecessor for the next block's first
+ * position, so the seam between blocks is de-clumped against it too.
+ * Group sizes then count within a block, and the cost is
+ * DEN_MODEL_SHUFFLE_BLOCK_MAX comparisons per entry — linear in count
+ * (8,192 rows is millions of simple comparisons, not 67 million).
+ * Refused, touching nothing, when entries is null or when count exceeds
+ * one and random_fn is null. A count of zero or one is a success that
+ * changes nothing and never calls random_fn.
  */
 typedef uint32_t (*den_model_playback_random_fn)(void *context,
                                                  uint32_t limit);

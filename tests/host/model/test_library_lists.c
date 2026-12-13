@@ -471,6 +471,189 @@ static int test_artist_album_refusals_leave_outputs_untouched(void)
     return 0;
 }
 
+static int test_v11_artist_album_count_and_at_past_128(void)
+{
+    struct library_v11 v11;
+    struct memory_file local_file;
+    struct den_model_library vlib;
+    struct den_model_library_entry entry;
+    den_model_track expected;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t album_index = 0;
+    uint64_t misses;
+
+    /* One album per artist, 400 of each: the artist-to-albums array is the
+     * identity over artists, with album indices descending (the album order
+     * runs 399 down to 0), so position 200 is artist 200's only album. */
+    CHECK(library_v11_build_many_artists(&v11, RECORDS) == 0);
+    CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
+
+    misses = vlib.cache->misses;
+
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 200u, &first, &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(first, 200u);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 0u, &first, &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(first, 0u);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 399u, &first, &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(first, 399u);
+    CHECK_EQ(count, 1u);
+
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, 200u, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(album_index, 199u);
+    CHECK_EQ(entry.id, 200u);
+    CHECK_EQ(entry.tracks, 10u);
+    CHECK_EQ(entry.first, 1990u);
+    CHECK_EQ(den_model_library_reference(&vlib, 2000u, &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.track, expected);
+
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, 399u, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(album_index, 0u);
+    CHECK_EQ(entry.id, 399u);
+
+    /* The finds filled no cache page. */
+    CHECK(vlib.cache->misses == misses);
+
+    /* A miss writes the empty result at the insertion point: artist 400
+     * sorts past every artist in the array. */
+    first = 0xabcdefu;
+    count = 0xabcdefu;
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 400u, &first, &count),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(first, 400u);
+    CHECK_EQ(count, 0u);
+
+    album_index = 0xabcdefu;
+    entry.id = 0xabcdefu;
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, 400u, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(album_index, 0xabcdefu);
+    CHECK_EQ(entry.id, 0xabcdefu);
+
+    CHECK_EQ(den_model_library_artist_album_count(NULL, 0u, &first, &count),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 0u, NULL, &count),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 0u, &first, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_album_at(NULL, 0u, &album_index, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, 0u, NULL, &entry),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, 0u, &album_index, NULL),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+
+    library_v11_free(&v11);
+    return 0;
+}
+
+static int test_v11_artist_albums_match_the_filter(void)
+{
+    struct library_v11 v11;
+    struct memory_file local_file;
+    struct den_model_library vlib;
+    struct den_model_library_entry entry;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t album_index = 0;
+    uint32_t step;
+
+    CHECK(library_v11_build(&v11, RECORDS, 0u) == 0);
+    CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
+
+    /* Artist 12 owns the same 31 albums the filter test walks (399, 386,
+     * ..., 9). Its run starts at 185 in the sorted array: the six artists
+     * below it that own albums (0, 2, 4, 6, 8, 10) hold 31+31+31+30+31+31.
+     * Both numbers are past 128, through the binary-searched directory. */
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 12u, &first, &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(first, 185u);
+    CHECK_EQ(count, 31u);
+
+    for (step = 0; step < 31u; ++step)
+    {
+        CHECK_EQ(den_model_library_artist_album_at(&vlib, first + step,
+                                                   &album_index, &entry),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.id, 399u - step * 13u);
+        CHECK_EQ(album_index, step * 13u);
+        CHECK_EQ(entry.tracks, 10u);
+        CHECK_EQ(entry.first, step * 13u * 10u);
+    }
+
+    /* Artist 1 starts no album: RANGE, with the insertion point (artist 0's
+     * 31 albums come first) and a zero count. */
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 1u, &first, &count),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(first, 31u);
+    CHECK_EQ(count, 0u);
+
+    library_v11_free(&v11);
+    return 0;
+}
+
+static int test_v1_artist_album_count_and_at_fallback(void)
+{
+    struct den_model_library_entry entry;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t album_index = 0;
+    uint32_t step;
+
+    CHECK(ensure_library() == 0);
+    den_index_cache_clear(&cache);
+
+    /* Identical answers to the v1.1 directory, by scanning the album walk:
+     * artist 12's run still starts at 185 and holds the same 31 albums. */
+    CHECK_EQ(den_model_library_artist_album_count(&library, 12u, &first,
+                                                  &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(first, 185u);
+    CHECK_EQ(count, 31u);
+
+    for (step = 0; step < 31u; ++step)
+    {
+        CHECK_EQ(den_model_library_artist_album_at(&library, first + step,
+                                                   &album_index, &entry),
+                 DEN_MODEL_LIBRARY_OK);
+        CHECK_EQ(entry.id, 399u - step * 13u);
+        CHECK_EQ(album_index, step * 13u);
+    }
+
+    CHECK_EQ(den_model_library_artist_album_count(&library, 1u, &first, &count),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(first, 31u);
+    CHECK_EQ(count, 0u);
+
+    /* Position 0 of the array is artist 0's first album in album order:
+     * album 390 (10 * 390 is divisible by 26), at album index 9. */
+    CHECK_EQ(den_model_library_artist_album_at(&library, 0u, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(album_index, 9u);
+    CHECK_EQ(entry.id, 390u);
+
+    album_index = 0xabcdefu;
+    entry.id = 0xabcdefu;
+    CHECK_EQ(den_model_library_artist_album_at(&library, 400u, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_ERR_RANGE);
+    CHECK_EQ(album_index, 0xabcdefu);
+    CHECK_EQ(entry.id, 0xabcdefu);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -491,6 +674,12 @@ int main(void)
         { "an album entry is read once", test_an_album_entry_is_read_once },
         { "artist album refusals leave outputs untouched",
           test_artist_album_refusals_leave_outputs_untouched },
+        { "v1.1 artist album count and at past 128",
+          test_v11_artist_album_count_and_at_past_128 },
+        { "v1.1 artist albums match the filter",
+          test_v11_artist_albums_match_the_filter },
+        { "v1 artist album count and at fallback",
+          test_v1_artist_album_count_and_at_fallback },
     };
 
     return den_test_run("model library lists", cases,

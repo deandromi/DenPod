@@ -93,6 +93,29 @@ static int library_error(struct den_model_library *library, int error)
 }
 
 /*
+ * The same translation for the v1.1 directory readers, which name a miss
+ * DEN_INDEX_ERR_RANGE — an answer this module also spells RANGE. Keeping the
+ * mapping separate leaves library_error's answers for the order/record reads
+ * exactly as they were.
+ */
+static int library_error_for_dir(struct den_model_library *library, int error)
+{
+    library->index_error = error;
+
+    switch (error)
+    {
+    case DEN_INDEX_ERR_ARGUMENT:
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    case DEN_INDEX_ERR_IO:
+        return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
+    case DEN_INDEX_ERR_RANGE:
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+    default:
+        return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
+    }
+}
+
+/*
  * The run one entry owns in `kind`'s order begins with `record`. Artists group
  * by artist_id, albums by album_id; §9.9's writer keeps a group contiguous.
  */
@@ -326,6 +349,78 @@ static int entry_step(struct den_model_library *library, unsigned int order,
 }
 
 /*
+ * The grouped entry at `wanted` of `kind`'s list by walking the order with
+ * run jumps — the v1 fallback behind the direct accessors below. Counts were
+ * built at open, so an index past them is RANGE before a read is made. When
+ * `artist_id` is non-null it receives the run's first record's artist, the
+ * album filter's key. `entry` is written only on success.
+ */
+static int grouped_entry_at(struct den_model_library *library,
+                            den_model_library_kind kind, uint32_t wanted,
+                            struct den_model_library_entry *entry,
+                            uint32_t *artist_id)
+{
+    struct den_model_library_entry candidate;
+    uint32_t total = kind == DEN_MODEL_LIBRARY_ARTISTS
+                         ? library->counts.artists
+                         : library->counts.albums;
+    uint32_t records = library->index->header.records;
+    uint32_t position = 0;
+    uint32_t current = 0;
+    uint32_t next = 0;
+    uint32_t found_artist = 0;
+    int rc;
+
+    if (wanted >= total)
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+    while (position < records)
+    {
+        rc = entry_step(library, kind_order(kind), kind, position, &candidate,
+                        &next, &found_artist);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+        if (current == wanted)
+        {
+            *entry = candidate;
+            if (artist_id != NULL)
+                *artist_id = found_artist;
+            return DEN_MODEL_LIBRARY_OK;
+        }
+        ++current;
+        position = next;
+    }
+    return DEN_MODEL_LIBRARY_ERR_RANGE;
+}
+
+/*
+ * A directory entry as a grouped entry. The directory's `first_record` is a
+ * record number in file order, so the run's first track is its reference —
+ * the same value entry_step builds from the order walk. A first_record past
+ * the records disagrees with the header that counted them: INDEX_FORMAT,
+ * recorded as the header refusal it is. Writes `entry` only on success.
+ */
+static int entry_from_dir(struct den_model_library *library, uint32_t id,
+                          uint32_t tracks, uint32_t first, uint32_t first_record,
+                          struct den_model_library_entry *entry)
+{
+    struct den_model_library_entry candidate;
+
+    if (first_record >= library->index->header.records)
+    {
+        library->index_error = DEN_INDEX_ERR_HEADER;
+        return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
+    }
+
+    candidate.id = id;
+    candidate.tracks = tracks;
+    candidate.first = first;
+    candidate.track = reference_for(library, first_record);
+    *entry = candidate;
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
  * The counts: the header's record count, the runs of each grouping id in its
  * order, and one tally per format byte. A run costs one read at its start and
  * then run_end's jump, so the two grouped walks are O(runs log run) reads; the
@@ -434,6 +529,61 @@ static int count_kinds(struct den_model_library *library,
 }
 
 /*
+ * The v1.1 counts and ladder, from the header den_index_open already decoded.
+ * No cache page is filled: the counts are header fields, the anchors are the
+ * in-memory table den_index_anchor reads, and the ladder's binary search
+ * reads artist-directory entries through the file callback. The ladder
+ * answer for a letter is the first artist entry whose run starts at or after
+ * the letter's anchor — the same answer count_kinds gives: an anchor inside
+ * a run answers the next entry, an empty bucket's anchor starts the next run,
+ * and a letter past the last artist clamps to the last entry.
+ */
+static int count_kinds_v11(struct den_model_library *library,
+                           struct den_model_library_counts *counts,
+                           uint32_t *ladder)
+{
+    unsigned int format;
+    uint32_t letter;
+
+    counts->tracks = library->index->header.records;
+    counts->artists = library->index->header.artist_count;
+    counts->albums = library->index->header.album_count;
+    for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
+        counts->formats[format] = library->index->header.format_counts[format];
+
+    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    {
+        struct den_index_anchor anchor;
+        uint32_t lo = 0;
+        uint32_t hi = counts->artists;
+        int rc;
+
+        rc = den_index_anchor(library->index, (unsigned int)letter, &anchor);
+        if (rc != DEN_INDEX_OK)
+            return library_error(library, rc);
+
+        while (lo < hi)
+        {
+            struct den_index_artist_dir dir;
+            uint32_t mid = lo + ((hi - lo) >> 1);
+
+            rc = den_index_artist_dir_read(library->index, mid, &dir);
+            if (rc != DEN_INDEX_OK)
+                return library_error_for_dir(library, rc);
+            if (dir.first < anchor.first)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        ladder[letter] = lo >= counts->artists
+                             ? (counts->artists == 0u ? 0u
+                                                      : counts->artists - 1u)
+                             : lo;
+    }
+    return DEN_MODEL_LIBRARY_OK;
+}
+
+/*
  * The cache is ready when den_index_cache_init() accepted it: both buffers are
  * present and there is a slot. The query belongs in den_index_cache.h, and the
  * storage lane owns it; until it exists this is its one copy in the model,
@@ -476,7 +626,9 @@ int den_model_library_open(struct den_model_library *library,
     library->cache = cache;
     library->index_error = DEN_INDEX_OK;
 
-    rc = count_kinds(library, &counts, ladder);
+    rc = den_index_has_dirs(index) != 0
+             ? count_kinds_v11(library, &counts, ladder)
+             : count_kinds(library, &counts, ladder);
     if (rc != DEN_MODEL_LIBRARY_OK)
         return rc;
 
@@ -983,4 +1135,300 @@ int den_model_library_artist_albums_next(
      * end so repeating the call is the same answer without walking again. */
     cursor->position = position;
     return 0;
+}
+
+int den_model_library_artist_at(struct den_model_library *library,
+                                uint32_t artist_idx,
+                                struct den_model_library_entry *entry)
+{
+    if (library == NULL || entry == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    if (den_index_has_dirs(library->index) != 0)
+    {
+        struct den_index_artist_dir dir;
+        int rc;
+
+        if (artist_idx >= library->counts.artists)
+            return DEN_MODEL_LIBRARY_ERR_RANGE;
+        rc = den_index_artist_dir_read(library->index, artist_idx, &dir);
+        if (rc != DEN_INDEX_OK)
+            return library_error_for_dir(library, rc);
+        return entry_from_dir(library, dir.artist_id, dir.tracks, dir.first,
+                              dir.first_record, entry);
+    }
+
+    return grouped_entry_at(library, DEN_MODEL_LIBRARY_ARTISTS, artist_idx,
+                            entry, NULL);
+}
+
+int den_model_library_album_at(struct den_model_library *library,
+                               uint32_t album_idx,
+                               struct den_model_library_entry *entry)
+{
+    if (library == NULL || entry == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    if (den_index_has_dirs(library->index) != 0)
+    {
+        struct den_index_album_dir dir;
+        int rc;
+
+        if (album_idx >= library->counts.albums)
+            return DEN_MODEL_LIBRARY_ERR_RANGE;
+        rc = den_index_album_dir_read(library->index, album_idx, &dir);
+        if (rc != DEN_INDEX_OK)
+            return library_error_for_dir(library, rc);
+        return entry_from_dir(library, dir.album_id, dir.tracks, dir.first,
+                              dir.first_record, entry);
+    }
+
+    return grouped_entry_at(library, DEN_MODEL_LIBRARY_ALBUMS, album_idx,
+                            entry, NULL);
+}
+
+int den_model_library_artist_album_count(struct den_model_library *library,
+                                         uint32_t artist_id,
+                                         uint32_t *out_first,
+                                         uint32_t *out_count)
+{
+    if (library == NULL || out_first == NULL || out_count == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    if (den_index_has_dirs(library->index) != 0)
+    {
+        uint32_t first = 0;
+        uint32_t count = 0;
+        int rc = den_index_artist_albums_find(library->index, artist_id, &first,
+                                              &count);
+
+        if (rc == DEN_INDEX_OK)
+        {
+            *out_first = first;
+            *out_count = count;
+            return DEN_MODEL_LIBRARY_OK;
+        }
+        if (rc == DEN_INDEX_ERR_RANGE)
+        {
+            /* The documented miss: the outputs carry the empty result. */
+            *out_first = first;
+            *out_count = count;
+            library->index_error = rc;
+            return DEN_MODEL_LIBRARY_ERR_RANGE;
+        }
+        return library_error_for_dir(library, rc);
+    }
+
+    {
+        struct den_model_library_entry candidate;
+        uint32_t records = library->index->header.records;
+        uint32_t position = 0;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        uint32_t next = 0;
+        uint32_t album_artist = 0;
+
+        while (position < records)
+        {
+            int rc = entry_step(library, DEN_INDEX_ORDER_ALBUM,
+                                DEN_MODEL_LIBRARY_ALBUMS, position, &candidate,
+                                &next, &album_artist);
+
+            if (rc != DEN_MODEL_LIBRARY_OK)
+                return rc;
+            if (album_artist < artist_id)
+                ++first;
+            else if (album_artist == artist_id)
+                ++count;
+            position = next;
+        }
+
+        *out_first = first;
+        *out_count = count;
+        return count != 0u ? DEN_MODEL_LIBRARY_OK
+                           : DEN_MODEL_LIBRARY_ERR_RANGE;
+    }
+}
+
+int den_model_library_artist_album_at(struct den_model_library *library,
+                                      uint32_t aa_pos,
+                                      uint32_t *out_album_index,
+                                      struct den_model_library_entry *entry)
+{
+    if (library == NULL || out_album_index == NULL || entry == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    if (den_index_has_dirs(library->index) != 0)
+    {
+        struct den_index_artist_album link;
+        struct den_index_album_dir dir;
+        int rc;
+
+        rc = den_index_artist_album_at(library->index, aa_pos, &link);
+        if (rc != DEN_INDEX_OK)
+            return library_error_for_dir(library, rc);
+
+        rc = den_index_album_dir_read(library->index, link.album_index, &dir);
+        if (rc != DEN_INDEX_OK)
+            return library_error_for_dir(library, rc);
+
+        /* entry_from_dir writes `entry` only on success, and the album index
+         * is committed here for the same reason entry_step commits at the
+         * end: a refusal above left both outputs untouched. */
+        rc = entry_from_dir(library, dir.album_id, dir.tracks, dir.first,
+                            dir.first_record, entry);
+        if (rc != DEN_MODEL_LIBRARY_OK)
+            return rc;
+        *out_album_index = link.album_index;
+        return DEN_MODEL_LIBRARY_OK;
+    }
+
+    {
+        struct den_model_library_entry candidate;
+        uint32_t records = library->index->header.records;
+        uint32_t position;
+        uint32_t next = 0;
+        uint32_t album_artist = 0;
+        uint32_t remaining = aa_pos;
+        uint32_t target = 0;
+        uint32_t within = 0;
+        uint32_t previous = 0;
+        uint32_t seen = 0;
+        uint32_t album_index = 0;
+        int have_previous = 0;
+        int rc;
+
+        if (aa_pos >= library->counts.albums)
+            return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+        /*
+         * The sorted array groups albums by artist, so walk its distinct
+         * artists in ascending order — each step the smallest album artist
+         * past the previous group, found by one scan of the album walk —
+         * subtracting group lengths until `remaining` lands inside one. No
+         * storage is held between scans; the walk is re-read, in cache.
+         */
+        for (;;)
+        {
+            uint32_t best = 0;
+            uint32_t group = 0;
+            int have_best = 0;
+
+            position = 0;
+            while (position < records)
+            {
+                rc = entry_step(library, DEN_INDEX_ORDER_ALBUM,
+                                DEN_MODEL_LIBRARY_ALBUMS, position, &candidate,
+                                &next, &album_artist);
+                if (rc != DEN_MODEL_LIBRARY_OK)
+                    return rc;
+                if (have_previous && album_artist <= previous)
+                {
+                    position = next;
+                    continue;
+                }
+                if (!have_best || album_artist < best)
+                {
+                    best = album_artist;
+                    have_best = 1;
+                }
+                position = next;
+            }
+            if (!have_best)
+                return DEN_MODEL_LIBRARY_ERR_RANGE;
+
+            position = 0;
+            while (position < records)
+            {
+                rc = entry_step(library, DEN_INDEX_ORDER_ALBUM,
+                                DEN_MODEL_LIBRARY_ALBUMS, position, &candidate,
+                                &next, &album_artist);
+                if (rc != DEN_MODEL_LIBRARY_OK)
+                    return rc;
+                if (album_artist == best)
+                    ++group;
+                position = next;
+            }
+
+            if (remaining < group)
+            {
+                target = best;
+                within = remaining;
+                break;
+            }
+            remaining -= group;
+            previous = best;
+            have_previous = 1;
+        }
+
+        position = 0;
+        while (position < records)
+        {
+            rc = entry_step(library, DEN_INDEX_ORDER_ALBUM,
+                            DEN_MODEL_LIBRARY_ALBUMS, position, &candidate,
+                            &next, &album_artist);
+            if (rc != DEN_MODEL_LIBRARY_OK)
+                return rc;
+            if (album_artist == target)
+            {
+                if (seen == within)
+                {
+                    *out_album_index = album_index;
+                    *entry = candidate;
+                    return DEN_MODEL_LIBRARY_OK;
+                }
+                ++seen;
+            }
+            ++album_index;
+            position = next;
+        }
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+    }
+}
+
+int den_model_library_find_by_hash(struct den_model_library *library,
+                                   uint64_t content_hash,
+                                   den_model_track *out_track)
+{
+    if (library == NULL || out_track == NULL)
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+
+    if (den_index_has_dirs(library->index) != 0)
+    {
+        uint32_t record = 0;
+        int rc = den_index_hash_find(library->index, content_hash, &record);
+
+        if (rc == DEN_INDEX_OK)
+        {
+            *out_track = reference_for(library, record);
+            return DEN_MODEL_LIBRARY_OK;
+        }
+        if (rc == DEN_INDEX_ERR_RANGE)
+        {
+            library->index_error = rc;
+            return DEN_MODEL_LIBRARY_ERR_RANGE;
+        }
+        return library_error_for_dir(library, rc);
+    }
+
+    {
+        struct den_index_record record;
+        uint32_t records = library->index->header.records;
+        uint32_t number;
+
+        for (number = 0; number < records; ++number)
+        {
+            int rc = den_index_record(library->index, library->cache, number,
+                                      &record);
+
+            if (rc != DEN_INDEX_OK)
+                return library_error(library, rc);
+            if (record.content_hash == content_hash)
+            {
+                *out_track = reference_for(library, number);
+                return DEN_MODEL_LIBRARY_OK;
+            }
+        }
+        return DEN_MODEL_LIBRARY_ERR_RANGE;
+    }
 }

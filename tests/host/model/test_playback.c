@@ -662,6 +662,158 @@ static int test_smart_shuffle_varies_with_the_seed(void)
     return 0;
 }
 
+/* --- blocked smart shuffle past DEN_MODEL_SHUFFLE_BLOCK_MAX ---------------
+ * Large runs are shuffled in blocks of up to DEN_MODEL_SHUFFLE_BLOCK_MAX,
+ * each block taking the previous block's last placed entry as its seam
+ * predecessor. The fixture makes a clump-free order provably available in
+ * every block — each album (and its tied artist) appears exactly twice per
+ * 512-row block, so at every position a non-clumping entry remains until
+ * the last two, and the mate left last differs from the entry before it —
+ * which makes "zero clumps, seams included" an exact expectation rather
+ * than a hope about one seed. Permutation is checked exactly too: the
+ * track ids encode the original index, so every index must appear once. */
+
+static void shuffle_fill_blocked(den_model_playback_shuffle_entry *entries,
+                                 uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0u; i < count; ++i)
+    {
+        entries[i].track = SHUFFLE_TRACK(i);
+        entries[i].album_id = (i % 256u) + 1u;
+        entries[i].artist_id = entries[i].album_id + 1000u;
+        entries[i].just_played = 0u;
+    }
+}
+
+static int shuffle_large_is_permutation(
+    const den_model_playback_shuffle_entry *entries, uint32_t count)
+{
+    static uint8_t seen[8192];
+    uint32_t i;
+
+    if (count > (uint32_t)(sizeof(seen) / sizeof(seen[0])))
+        return 0;
+    for (i = 0u; i < count; ++i)
+        seen[i] = 0u;
+    for (i = 0u; i < count; ++i)
+    {
+        uint32_t origin;
+
+        if (entries[i].track < (den_model_track)100u)
+            return 0;
+        origin = (uint32_t)entries[i].track - 100u;
+        if ((origin >= count) || (seen[origin] != 0u))
+            return 0;
+        seen[origin] = 1u;
+    }
+    return 1;
+}
+
+static int shuffle_seams_never_clump(
+    const den_model_playback_shuffle_entry *entries, uint32_t count)
+{
+    uint32_t seam;
+
+    for (seam = DEN_MODEL_SHUFFLE_BLOCK_MAX; seam < count;
+         seam += DEN_MODEL_SHUFFLE_BLOCK_MAX)
+    {
+        const den_model_playback_shuffle_entry *prev = &entries[seam - 1u];
+        const den_model_playback_shuffle_entry *cur = &entries[seam];
+
+        if (((prev->album_id != 0u) && (prev->album_id == cur->album_id))
+            || ((prev->artist_id != 0u)
+                && (prev->artist_id == cur->artist_id)))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_smart_shuffle_4096_rows_blocked_and_anchored(void)
+{
+    static den_model_playback_shuffle_entry entries[4096];
+    struct shuffle_rng rng = { 0x2545F491u, 0u };
+
+    shuffle_fill_blocked(entries, 4096u);
+    /* Anchor on track 0's own ids: the first placed entry must not clump
+     * with the predecessor, in the blocked path as in the whole-run one. */
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 4096u, 1u, 1001u, 1,
+                                              shuffle_rng_lcg, &rng),
+             1);
+    CHECK(shuffle_large_is_permutation(entries, 4096u));
+    CHECK_EQ(shuffle_clumps(entries, 4096u), 0u);
+    CHECK(shuffle_seams_never_clump(entries, 4096u));
+    CHECK(entries[0].album_id != 1u);
+    CHECK(entries[0].artist_id != 1001u);
+    CHECK(rng.calls > 0u);
+    return 0;
+}
+
+static int test_smart_shuffle_8192_rows_is_a_deterministic_permutation(void)
+{
+    static den_model_playback_shuffle_entry entries[8192];
+    static den_model_playback_shuffle_entry again[8192];
+    struct shuffle_rng rng = { 0x1234567u, 0u };
+    uint32_t i;
+    int varied = 0;
+
+    shuffle_fill_blocked(entries, 8192u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 8192u, 0u, 0u, 0,
+                                              shuffle_rng_lcg, &rng),
+             1);
+    CHECK(shuffle_large_is_permutation(entries, 8192u));
+    CHECK_EQ(shuffle_clumps(entries, 8192u), 0u);
+    CHECK(shuffle_seams_never_clump(entries, 8192u));
+
+    /* Same input, same seed: the identical order out. */
+    shuffle_fill_blocked(again, 8192u);
+    rng.state = 0x1234567u;
+    rng.calls = 0u;
+    CHECK_EQ(den_model_playback_smart_shuffle(again, 8192u, 0u, 0u, 0,
+                                              shuffle_rng_lcg, &rng),
+             1);
+    CHECK(shuffle_large_is_permutation(again, 8192u));
+    CHECK(shuffle_same_order(entries, again, 8192u));
+
+    /* A different seed still permutes and de-clumps, and (for this fixed
+     * seed pair) lands somewhere else. */
+    shuffle_fill_blocked(again, 8192u);
+    rng.state = 0x89ABCDEFu;
+    rng.calls = 0u;
+    CHECK_EQ(den_model_playback_smart_shuffle(again, 8192u, 0u, 0u, 0,
+                                              shuffle_rng_lcg, &rng),
+             1);
+    CHECK(shuffle_large_is_permutation(again, 8192u));
+    CHECK_EQ(shuffle_clumps(again, 8192u), 0u);
+    for (i = 0u; i < 8192u; ++i)
+    {
+        if (again[i].track != entries[i].track)
+            varied = 1;
+    }
+    CHECK(varied);
+    return 0;
+}
+
+static int test_smart_shuffle_one_row_past_a_block(void)
+{
+    static den_model_playback_shuffle_entry entries[513];
+    struct shuffle_rng rng = { 99u, 0u };
+
+    shuffle_fill_blocked(entries, 513u);
+    CHECK_EQ(den_model_playback_smart_shuffle(entries, 513u, 0u, 0u, 0,
+                                              shuffle_rng_lcg, &rng),
+             1);
+    CHECK(shuffle_large_is_permutation(entries, 513u));
+    /* The 512-row block is clump-free by the fixture's construction; the
+     * lone entry of the second block can only clump at the seam, and only
+     * when nothing in its one-entry block could avoid the predecessor. */
+    CHECK(shuffle_clumps(entries, 513u) <= 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -702,6 +854,12 @@ int main(void)
           test_smart_shuffle_refusals_and_trivial_counts },
         { "smart shuffle varies with the seed",
           test_smart_shuffle_varies_with_the_seed },
+        { "smart shuffle 4096 rows blocked and anchored",
+          test_smart_shuffle_4096_rows_blocked_and_anchored },
+        { "smart shuffle 8192 rows deterministic permutation",
+          test_smart_shuffle_8192_rows_is_a_deterministic_permutation },
+        { "smart shuffle one row past a block",
+          test_smart_shuffle_one_row_past_a_block },
     };
 
     return den_test_run("model playback", cases,
