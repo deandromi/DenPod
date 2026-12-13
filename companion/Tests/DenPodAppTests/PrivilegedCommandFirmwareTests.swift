@@ -1125,4 +1125,24 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                                                        exitCode: 1)
         XCTAssertEqual(silentFailure.displayText, "The helper failed.")
     }
+
+    func testDecodeOutcomeUnwrapsHelperJSONFromOsascriptExecutionError() {
+        let reply = #"{"arguments":["repairVolume","/dev/disk4s2"],"error":"command exited with status 124","executable":"/usr/sbin/diskutil","exitCode":124,"ok":false,"stderr":"Timed out after 1200s.\n","stdout":"Step A: diskutil repairVolume /dev/disk4s2\nChecking extended attributes file\n","subcommand":"repair"}"#
+        let wrapped = "0:172: execution error: \(reply) (124)\n"
+        let outcome = DenPodHelperRunner.decodeOutcome(
+            outData: Data(),
+            errData: Data(wrapped.utf8),
+            terminationStatus: 1)
+
+        XCTAssertFalse(outcome.ok)
+        XCTAssertEqual(outcome.exitCode, 124)
+        XCTAssertEqual(outcome.subcommand, "repair")
+        XCTAssertEqual(outcome.executable, "/usr/sbin/diskutil")
+        XCTAssertEqual(outcome.arguments, ["repairVolume", "/dev/disk4s2"])
+        XCTAssertTrue(outcome.stdout.contains("Checking extended attributes file"))
+        XCTAssertTrue(outcome.stderr.contains("Timed out after 1200s."))
+        XCTAssertFalse(outcome.displayText.contains("execution error"))
+        XCTAssertFalse(outcome.displayText.contains("0:172"))
+        XCTAssertTrue(outcome.displayText.contains("Timed out after 1200s."))
+    }
 }

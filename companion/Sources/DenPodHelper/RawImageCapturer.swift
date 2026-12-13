@@ -102,6 +102,15 @@ public enum RawImageCapturer {
         let srcFD = Darwin.open(sourcePath, O_RDONLY)
         guard srcFD >= 0 else {
             let openedErrno = errno
+            if openedErrno == EPERM {
+                throw CaptureError.cannotOpenSource(
+                    "could not open \(sourcePath) for reading (errno \(openedErrno)): "
+                    + String(cString: strerror(openedErrno))
+                    + ". macOS blocked raw-device access (Operation not permitted): "
+                    + "grant Full Disk Access to DenPod in System Settings → "
+                    + "Privacy & Security → Full Disk Access, or choose "
+                    + "\"Skip backup — repair directly\".")
+            }
             throw CaptureError.cannotOpenSource(
                 "could not open \(sourcePath) for reading (errno \(openedErrno)): "
                 + String(cString: strerror(openedErrno)))

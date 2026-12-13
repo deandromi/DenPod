@@ -439,7 +439,14 @@ public final class RepairWizardController {
         let probe = await helperRunner(["journal-check", slice], 60)
         appendTranscript(probe.displayText)
         if Task.isCancelled { return }
-        if Self.isHelperLevelFailure(probe) {
+        let probeCombined = [probe.error, probe.stderr, probe.stdout, probe.displayText]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+        let isTCCBlockedProbe = !probe.ok
+            && probeCombined.localizedCaseInsensitiveContains("operation not permitted")
+        if isTCCBlockedProbe {
+            appendTranscript("Quick raw-device journal check unavailable under macOS TCC without Full Disk Access; continuing directly to macOS Disk Utility repair.")
+        } else if Self.isHelperLevelFailure(probe) {
             fail(stage: "Journal Check", message: probe.displayText, backup: verifiedBackup)
             return
         }
@@ -535,7 +542,7 @@ public final class RepairWizardController {
 
         // 5. Repair the journal on the slice.
         phase = .repairing
-        let repair = await helperRunner(["repair", slice], 360)
+        let repair = await helperRunner(["repair", slice], 1260)
         appendTranscript(repair.displayText)
         if Task.isCancelled { return }
         guard repair.ok else {

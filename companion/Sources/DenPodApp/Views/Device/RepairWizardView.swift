@@ -475,7 +475,7 @@ struct RepairWizardView: View {
     private var repairingContent: some View {
         VStack(alignment: .center, spacing: 16) {
             heroHeadline("Repairing volume…")
-            heroCopy("Replaying the HFS+ journal and verifying cleanly. Keep the cable connected — do not unplug.")
+            heroCopy("Replaying the HFS+ journal and checking the volume via macOS Disk Utility. On large iPod drives over USB this can take several minutes — keep the cable connected.")
         }
         .frame(maxWidth: .infinity)
     }

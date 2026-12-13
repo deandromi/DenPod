@@ -768,11 +768,12 @@ func rootDiskName(_ sliceOrDisk: String) -> String {
 ///   * preamble: force-unmount the whole disk (30 s), so nothing remounts
 ///     mid-repair (its exit code is reported, not fatal — the disk may
 ///     legitimately already be unmounted);
-///   * Step A: `/sbin/fsck_hfs -fy` on the raw device FIRST (300 s) — a
-///     genuine HFS+ journal replay (never `-d`, never an erase) that
-///     needs no mounted volume, where StorageKit's mount/verify path can
-///     hang on an unmounted or dirty superfloppy; on failure, fall back
-///     to `diskutil repairVolume` (180 s);
+///   * Step A: `diskutil repairVolume` FIRST (1200 s) — StorageKit's
+///     entitled `storagekitd` opens the raw device where an
+///     `osascript`-elevated `fsck_hfs` is blocked by macOS TCC without
+///     Full Disk Access; on a non-timeout failure, fall back to
+///     `/sbin/fsck_hfs -fy` on the raw device (1200 s) — a genuine HFS+
+///     journal replay (never `-d`, never an erase);
 ///   * Step B: on success, force-unmount again at once (30 s), so macOS
 ///     cannot leave the volume auto-remounted with
 ///     `kHFSVolumeUnmountedBit` clear. A non-zero Step B is an explicit
@@ -780,11 +781,14 @@ func rootDiskName(_ sliceOrDisk: String) -> String {
 ///     remounted;
 ///   * Step C: fast read-only journal check with `/sbin/fsck_hfs -q`
 ///     (45 s) — deterministic on large disks without re-walking 160 GB of
-///     B-trees — failing the whole run if it fails.
+///     B-trees — failing the whole run if it fails, except when TCC
+///     blocks the raw device (`Operation not permitted`): then the
+///     check is reported as skipped in stdout and the run succeeds on
+///     Step A's repair plus Step B's clean unmount.
 ///
 /// The returned `executable`/`arguments` name the tool whose result
-/// decided the run: `/sbin/fsck_hfs -fy` for a plain Step A success,
-/// `diskutil repairVolume` when the fallback ran, and
+/// decided the run: `diskutil repairVolume` for a plain Step A success,
+/// `/sbin/fsck_hfs -fy` when the fallback ran, and
 /// `/sbin/fsck_hfs -q` when verification failed.
 func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: String,
                                       executable: String, arguments: [String]) {
@@ -799,29 +803,29 @@ func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: S
     stdoutText += initialUnmount.stdout
     stderrText += initialUnmount.stderr
 
-    stdoutText += "Step A: /sbin/fsck_hfs -fy /dev/r\(slice)\n"
+    stdoutText += "Step A: diskutil repairVolume /dev/\(slice)\n"
     let stepA = runProcessCaptured(
-        executable: "/sbin/fsck_hfs",
-        arguments: ["-fy", "/dev/r\(slice)"],
-        timeoutSeconds: 300)
+        executable: PrivilegedCommand.diskutilPath,
+        arguments: ["repairVolume", "/dev/\(slice)"],
+        timeoutSeconds: 1200)
     stdoutText += stepA.stdout
     stderrText += stepA.stderr
 
     var status = stepA.status
-    var executable = "/sbin/fsck_hfs"
-    var responseArguments = ["-fy", "/dev/r\(slice)"]
+    var executable = PrivilegedCommand.diskutilPath
+    var responseArguments = ["repairVolume", "/dev/\(slice)"]
 
-    if status != 0 {
-        stdoutText += "Step A fallback: diskutil repairVolume /dev/\(slice)\n"
+    if status != 0 && status != 124 {
+        stdoutText += "Step A fallback: /sbin/fsck_hfs -fy /dev/r\(slice)\n"
         let fallback = runProcessCaptured(
-            executable: PrivilegedCommand.diskutilPath,
-            arguments: ["repairVolume", "/dev/\(slice)"],
-            timeoutSeconds: 180)
+            executable: "/sbin/fsck_hfs",
+            arguments: ["-fy", "/dev/r\(slice)"],
+            timeoutSeconds: 1200)
         stdoutText += fallback.stdout
         stderrText += fallback.stderr
         status = fallback.status
-        executable = PrivilegedCommand.diskutilPath
-        responseArguments = ["repairVolume", "/dev/\(slice)"]
+        executable = "/sbin/fsck_hfs"
+        responseArguments = ["-fy", "/dev/r\(slice)"]
     }
 
     guard status == 0 else {
@@ -852,6 +856,12 @@ func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: S
     stdoutText += verification.stdout
     stderrText += verification.stderr
     guard verification.status == 0 else {
+        let combinedVerification = verification.stdout + verification.stderr
+        if combinedVerification.localizedCaseInsensitiveContains("operation not permitted") {
+            stdoutText += "Step C: direct raw-device check skipped (macOS TCC Operation not permitted); Step A repair and Step B clean unmount succeeded.\n"
+            return (exitCode: 0, stdout: stdoutText, stderr: stderrText,
+                    executable: executable, arguments: responseArguments)
+        }
         return (exitCode: verification.status, stdout: stdoutText,
                 stderr: stderrText, executable: "/sbin/fsck_hfs",
                 arguments: ["-q", "/dev/r\(slice)"])

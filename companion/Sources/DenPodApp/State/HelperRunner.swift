@@ -43,17 +43,26 @@ public enum DenPodHelperRunner {
         public let stderr: String
         public let error: String?
         public let exitCode: Int32?
+        public let subcommand: String?
+        public let executable: String?
+        public let arguments: [String]?
 
         public init(ok: Bool,
                     stdout: String,
                     stderr: String,
                     error: String?,
-                    exitCode: Int32?) {
+                    exitCode: Int32?,
+                    subcommand: String? = nil,
+                    executable: String? = nil,
+                    arguments: [String]? = nil) {
             self.ok = ok
             self.stdout = stdout
             self.stderr = stderr
             self.error = error
             self.exitCode = exitCode
+            self.subcommand = subcommand
+            self.executable = executable
+            self.arguments = arguments
         }
 
         /// Whether `error` is only the generic exit-status wrapper the helper
@@ -83,6 +92,9 @@ public enum DenPodHelperRunner {
             }
             if !errorText.isEmpty { return errorText }
             if !output.isEmpty { return output }
+            if exitCode == 124 {
+                return "The command timed out."
+            }
             if let error, !error.isEmpty { return error }
             return ok ? "Done." : "The helper failed."
         }
@@ -93,6 +105,9 @@ public enum DenPodHelperRunner {
     /// module and the app must not import the helper's code into its own binary.
     private struct Reply: Decodable {
         let ok: Bool
+        let subcommand: String?
+        let executable: String?
+        let arguments: [String]?
         let exitCode: Int32?
         let stdout: String?
         let stderr: String?
@@ -186,7 +201,10 @@ public enum DenPodHelperRunner {
     /// Turns the bytes a helper run produced into one `Outcome`.
     ///
     /// Three shapes arrive here. A helper that ran prints the JSON envelope, and
-    /// that envelope wins, `ok` included. `osascript` reports a dismissed
+    /// that envelope wins, `ok` included. When `osascript` elevates a run that
+    /// exits non-zero, it wraps that same envelope in an `execution error: {...}`
+    /// line on stderr instead; that embedded JSON is unwrapped the same way.
+    /// `osascript` reports a dismissed
     /// authorisation dialog on stderr as "User canceled" or error `-128`, and
     /// that is named as a cancellation rather than shown as a raw AppleScript
     /// error. Anything else falls back to the raw streams and the exit status,
@@ -202,7 +220,35 @@ public enum DenPodHelperRunner {
                            stdout: reply.stdout ?? stdout,
                            stderr: reply.stderr ?? stderr,
                            error: reply.error,
-                           exitCode: reply.exitCode ?? terminationStatus)
+                           exitCode: reply.exitCode ?? terminationStatus,
+                           subcommand: reply.subcommand,
+                           executable: reply.executable,
+                           arguments: reply.arguments)
+        }
+
+        if let start = stderr.firstIndex(of: "{"),
+           let end = stderr.lastIndex(of: "}"),
+           start < end,
+           let reply = try? JSONDecoder().decode(
+               Reply.self,
+               from: Data(String(stderr[start...end]).utf8)) {
+            let replyErrorEmpty = (reply.error ?? "").isEmpty
+            let replyStderrEmpty = (reply.stderr ?? "").isEmpty
+            let replyStdoutEmpty = (reply.stdout ?? "").isEmpty
+            let effectiveStderr: String
+            if replyErrorEmpty && replyStderrEmpty && replyStdoutEmpty {
+                effectiveStderr = stderr
+            } else {
+                effectiveStderr = reply.stderr ?? ""
+            }
+            return Outcome(ok: reply.ok,
+                           stdout: reply.stdout ?? "",
+                           stderr: effectiveStderr,
+                           error: reply.error,
+                           exitCode: reply.exitCode ?? terminationStatus,
+                           subcommand: reply.subcommand,
+                           executable: reply.executable,
+                           arguments: reply.arguments)
         }
 
         let errorText = stderr.trimmingCharacters(in: .whitespacesAndNewlines)

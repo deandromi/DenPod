@@ -18,6 +18,7 @@ private final class HelperScript: @unchecked Sendable {
     private let lock = NSLock()
     private var queues: [String: [DenPodHelperRunner.Outcome]]
     private var recordedCalls: [[String]] = []
+    private var recordedTimeouts: [TimeInterval?] = []
     private var recordedEvents: [String] = []
     private let fallback: DenPodHelperRunner.Outcome
 
@@ -28,10 +29,11 @@ private final class HelperScript: @unchecked Sendable {
         self.fallback = fallback
     }
 
-    func next(_ args: [String]) -> DenPodHelperRunner.Outcome {
+    func next(_ args: [String], timeout: TimeInterval? = nil) -> DenPodHelperRunner.Outcome {
         lock.lock()
         defer { lock.unlock() }
         recordedCalls.append(args)
+        recordedTimeouts.append(timeout)
         if let subcommand = args.first {
             recordedEvents.append(subcommand)
             if var queue = queues[subcommand], !queue.isEmpty {
@@ -53,6 +55,16 @@ private final class HelperScript: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recordedCalls
+    }
+
+    func timeout(forSubcommand subcommand: String) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        for (call, timeout) in zip(recordedCalls, recordedTimeouts)
+        where call.first == subcommand {
+            return timeout
+        }
+        return nil
     }
 
     var subcommands: [String] {
@@ -189,7 +201,7 @@ final class RepairWizardTests: XCTestCase {
         let state = serviceState ?? ServiceStateBox(serviceMode: false, readOnly: false)
         return RepairWizardController(
             targetResolver: { [target = resolvedTarget()] in target },
-            helperRunner: { args, _ in script.next(args) },
+            helperRunner: { args, timeout in script.next(args, timeout: timeout) },
             diskSizeProvider: { _ in targetBytes },
             freeSpaceProvider: { _ in freeBytes },
             fileSizeProvider: { _ in 0 },
@@ -558,5 +570,32 @@ final class RepairWizardTests: XCTestCase {
         XCTAssertNotNil(success)
         XCTAssertEqual(success?.backup, controller.verifiedBackup)
         XCTAssertEqual(success?.ranRepair, true)
+    }
+
+    func testTCCBlockedJournalCheckProceedsToRepairWithExtendedTimeout() async {
+        let script = HelperScript(queues: [
+            "unmount": [ok("unmounted /dev/disk4")],
+            "journal-check": [DenPodHelperRunner.Outcome(
+                ok: false, stdout: "",
+                stderr: "Can't open /dev/rdisk4: Operation not permitted\n",
+                error: "command exited with status 8", exitCode: 8)],
+            "repair": [ok("replayed journal")],
+            "eject": [ok("ejected")],
+        ])
+        let controller = makeController(script: script)
+        await controller.refreshTarget()
+
+        controller.startRepair()
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(script.subcommands, ["unmount", "journal-check", "repair", "eject"])
+        let repairTimeout = script.timeout(forSubcommand: "repair")
+        XCTAssertNotNil(repairTimeout)
+        XCTAssertGreaterThanOrEqual(repairTimeout ?? 0, 1200)
+        let success = successValue(controller)
+        XCTAssertNotNil(success)
+        XCTAssertEqual(success?.ranRepair, true)
+        XCTAssertTrue(success?.transcript.contains(
+            "Quick raw-device journal check unavailable under macOS TCC without Full Disk Access; continuing directly to macOS Disk Utility repair.") ?? false)
     }
 }
