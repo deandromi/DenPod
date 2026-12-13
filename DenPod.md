@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 59 · 2dc9f30 · 2026-12-13
+> Revision: 60 · b16df2a · 2026-12-13
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3256,6 +3256,9 @@ which items those are.** At this moment:
 | Service Mode `UNIT ATTENTION` (`06/28/00`) unlock/relock re-probe and 4 KiB-aligned `install-firmware` write + read-back on macOS | §7.9, `shared/services/storage/den_msc.c`, `companion/Sources/DenPodHelper/FirmwareImageWriter.swift` |
 | `E-08` dirty HFS+ journal replay (`diskutil repairVolume` / `fsck_hfs -fy` fallback), post-repair clean unmount, and safe eject over Sync Mode USB | §8.7, §9.12, `companion/Sources/DenPodHelper/main.swift` |
 | End-to-end DFU bootloader flash via `DenPod.app` bundled `mks5lboot --bl-inst` on a physical 6G/7G (`0x05AC:0x1223`) | §7.8, §10.2, `tools/mks5lboot/`, `companion/Sources/DenPodHelper/PrivilegedCommand.swift` |
+| S5L8702 3-tier CPU/voltage scaling (216/108/54 MHz at 1.1V/1.0V), Timer F/VIC0 WFI idle, panel sleep, and PMU `GOSTDBY` current draw across a 7-day (14 h playback + 154 h standby) battery run | §6.9, §11.7, `shared/board/6g/den_board_6g.c`, `firmware/den_app.c` |
+| 32 MiB DRAM prefetch ring (4 MiB low / 28 MiB high), 16-segment gapless lookahead, 4,096-frame I2S DMA, and ATA `STANDBY IMMEDIATE` (`0xE0`) spin-up latency without audio underrun on spinning HDD and flash-modded 6G/7G | §11.7, §11.11, `firmware/den_playback_bridge.c`, `firmware/den_storage.c` |
+| Index v1.1 (`DEN_INDEX_HEADER_FLAG_DIRS`) 200,000-track open latency, 4 MiB 4-way cache hit rate, and sliding-window scrolling throughput on physical hardware | §9.1, §10.9, `shared/formats/index/den_index.c`, `firmware/den_library_bridge.c` |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
