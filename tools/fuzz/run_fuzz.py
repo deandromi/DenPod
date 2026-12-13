@@ -165,6 +165,11 @@ def target_signature(name):
         for header in sorted(directory.rglob("*.h")):
             info = header.stat()
             parts.append("%s:%d:%d" % (header, info.st_mtime_ns, info.st_size))
+    # TOOL-08: FUZZ_DIR is on every target's include path (build_target adds
+    # it), so its headers — den_fuzz_common.h above all — are inputs too.
+    for header in sorted(FUZZ_DIR.rglob("*.h")):
+        info = header.stat()
+        parts.append("%s:%d:%d" % (header, info.st_mtime_ns, info.st_size))
     return "\n".join(parts)
 
 

@@ -52,7 +52,11 @@ EM_ARM = 40
 
 
 def read_elf_entry(elf_path):
-    data = open(elf_path, "rb").read()
+    try:
+        with open(elf_path, "rb") as handle:
+            data = handle.read()
+    except OSError as error:
+        raise SystemExit("REFUSED: %s: %s" % (elf_path, error))
     if len(data) < ELF_HEADER_BYTES:
         raise SystemExit("%s: is %d bytes, shorter than the %d-byte ELF header"
                          % (elf_path, len(data), ELF_HEADER_BYTES))
@@ -114,7 +118,11 @@ def main():
 
     header = struct.pack(">I", checksum(payload)) + MODEL_NAME
     image = header + payload
-    open(args.out, "wb").write(image)
+    try:
+        with open(args.out, "wb") as handle:
+            handle.write(image)
+    except OSError as error:
+        raise SystemExit("REFUSED: %s: %s" % (args.out, error))
 
     if not args.quiet:
         digest = hashlib.sha256(image).hexdigest()

@@ -35,6 +35,7 @@ before.
 """
 
 import argparse
+import fcntl
 import hashlib
 import os
 import stat
@@ -169,22 +170,40 @@ def write_outputs(out_dir, force=False):
              "header": os.path.join(out_dir, HEADER_FILE),
              "source": os.path.join(out_dir, SOURCE_FILE)}
 
-    existing = sorted(path for path in paths.values() if os.path.exists(path))
-    if existing and not force:
-        raise SystemExit(
-            "REFUSED: %s already exists; --force replaces a key that cannot be "
-            "regenerated" % ", ".join(existing))
+    # TOOL-07: the existence check and all three writes are one critical
+    # section. Without the exclusive lock two concurrent runs could both
+    # pass the check and interleave a header from one keypair with the
+    # seed of another. The lock file is left in place (cleanly, unlocked)
+    # on exit rather than unlinked-and-recreated by the next run.
+    lock_path = os.path.join(out_dir, ".den-key-gen.lock")
+    try:
+        lock_handle = open(lock_path, "a+")
+    except OSError as error:
+        raise SystemExit("REFUSED: %s: %s" % (lock_path, error))
+    try:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
 
-    seed = os.urandom(SEED_BYTES)
-    public = ed25519_pubkey(seed)
-    identifier = key_id_for(public)
+        existing = sorted(path for path in paths.values() if os.path.exists(path))
+        if existing and not force:
+            raise SystemExit(
+                "REFUSED: %s already exists; --force replaces a key that cannot be "
+                "regenerated" % ", ".join(existing))
 
-    _write_atomic(paths["header"], header_text(identifier).encode("utf-8"), 0o644)
-    _write_atomic(paths["source"], source_text(public).encode("utf-8"), 0o644)
-    # The secret last: if an earlier write fails, no new private key is left
-    # without the public half that names it.
-    _write_atomic(paths["seed"], (seed.hex() + "\n").encode("ascii"), 0o600)
-    return seed, public, identifier, paths
+        seed = os.urandom(SEED_BYTES)
+        public = ed25519_pubkey(seed)
+        identifier = key_id_for(public)
+
+        _write_atomic(paths["header"], header_text(identifier).encode("utf-8"), 0o644)
+        _write_atomic(paths["source"], source_text(public).encode("utf-8"), 0o644)
+        # The secret last: if an earlier write fails, no new private key is left
+        # without the public half that names it.
+        _write_atomic(paths["seed"], (seed.hex() + "\n").encode("ascii"), 0o600)
+        return seed, public, identifier, paths
+    finally:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 def build_parser():

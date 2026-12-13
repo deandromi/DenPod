@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 DEVICE_DIRS = ("bootloader", "firmware", "shared")
 SOURCE_SUFFIXES = (".c", ".h", ".S")
@@ -164,10 +165,15 @@ def read_text(path):
 
 
 QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+ANGLE_INCLUDE = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.MULTILINE)
 
 
 def quoted_includes(path):
     return QUOTED_INCLUDE.findall(read_text(path))
+
+
+def angle_includes(path):
+    return ANGLE_INCLUDE.findall(read_text(path))
 
 
 def layer_of(path, root):
@@ -266,8 +272,16 @@ def check_layers(root, index=None):
             continue
         includer_root = root_of(path, root)
         own_header = os.path.normpath(os.path.splitext(path)[0] + ".h")
-        for include in quoted_includes(path):
+        includes = [(include, False) for include in quoted_includes(path)]
+        includes += [(include, True) for include in angle_includes(path)]
+        for include, is_angle in includes:
             target, matches = resolve_include(path, include, root, index)
+            if target is None and is_angle and not matches:
+                # TOOL-04: an unresolved <...> include is a system header
+                # (<stdint.h>, <stddef.h>, ...) unless resolve_include found
+                # it in header_index, in which case it is an in-repo header
+                # and the layer rule below applies exactly as for "...".
+                continue
             if target is None:
                 if len(matches) > 1:
                     relatives = ", ".join(sorted(
@@ -429,8 +443,9 @@ def divide_callers(objects_root, nm):
     return callers, sorted(helpers), unreadable
 
 
-def check_divide(objects_root, nm, elf):
+def check_divide(objects_root, nm, elf, decoder_stems=None):
     offences = []
+    decoder_stems = set(decoder_stems) if decoder_stems else set()
     callers, helpers, unreadable = divide_callers(objects_root, nm)
 
     for path, error in unreadable:
@@ -449,8 +464,11 @@ def check_divide(objects_root, nm, elf):
         report.append("    %-52s unreadable (%s)" % (path, error))
     for path, symbols in sorted(callers.items()):
         report.append("    %-52s %s" % (path, " ".join(symbols)))
-        # §13.9's own row: a divide inside a decoder.
-        if "formats/decoders" in path.replace(os.sep, "/"):
+        # §13.9's own row: a divide inside a decoder. TOOL-01: an object
+        # built into a flat directory has no formats/decoders in its path,
+        # so its stem is matched against the decoder sources' stems too.
+        normpath = path.replace(os.sep, "/")
+        if "formats/decoders" in normpath or Path(path).stem in decoder_stems:
             offences.append(Offence(path, "a decoder divides (§11.4)"))
 
     if callers and elf is not None:
@@ -653,6 +671,18 @@ def selftest_layers(probe):
     write_tree(tree, "shared/services/den_client.c", '#include "den_twin.h"\n')
     probe.expect("layers", "ambiguous", check_layers(tree))
 
+    # TOOL-04: an angle include of an in-repo header is checked like a
+    # quoted one; a system header that resolves nowhere in the tree is not.
+    tree = probe.tree()
+    write_tree(tree, "shared/ui/den_ui.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c", '#include <den_ui.h>\n')
+    probe.expect("layers", "angle-up", check_layers(tree))
+
+    tree = probe.tree()
+    write_tree(tree, "shared/services/den_client.c", '#include <stdint.h>\n')
+    probe.expect("layers", "angle-system", check_layers(tree),
+                 should_refuse=False)
+
 
 def selftest_duplicates(probe):
     tree = probe.tree()
@@ -717,6 +747,23 @@ def selftest_divide(probe):
     write_tree(tree, "broken.o", "not an object\n")
     offences, _ = check_divide(tree, probe.nm, None)
     probe.expect("divide", "nm", offences)
+
+    # TOOL-01: a flat build directory has no formats/decoders in the
+    # object's path; the stem matching shared/formats/decoders/den_probe.c
+    # is what classifies it as a decoder.
+    tree = probe.tree()
+    write_tree(tree, "shared/formats/decoders/den_probe.c",
+               "unsigned den_probe(unsigned a, unsigned b) { return a / b; }\n")
+    flat = os.path.join(tree, "flat")
+    os.makedirs(flat)
+    compiled = compile_fixture(
+        probe.cc,
+        "unsigned den_probe(unsigned a, unsigned b) { return a / b; }\n",
+        flat)
+    os.rename(compiled, os.path.join(flat, "den_probe.o"))
+    offences, _ = check_divide(tree, probe.nm, None,
+                               decoder_stems={"den_probe"})
+    probe.expect("divide", "flat-layout", offences)
 
 
 def selftest_size(probe):
@@ -849,7 +896,10 @@ def run_float(context):
 
 
 def run_divide(context):
-    offences, report = check_divide(context.objects, context.nm, context.elf)
+    decoders_dir = Path(context.repo) / "shared" / "formats" / "decoders"
+    decoder_stems = {Path(p).stem for p in decoders_dir.rglob("*.c")}
+    offences, report = check_divide(context.objects, context.nm, context.elf,
+                                    decoder_stems=decoder_stems)
     for line in report:
         print(line)
     return offences
@@ -914,6 +964,13 @@ def main():
         wanted = list(CHECKS)
     else:
         wanted = [check for check in CHECKS if check.name == args.check]
+
+    # TOOL-03: a check whose `needs` input was not given is a usage error
+    # (parser.error, exit 2), not a TypeError from deep inside the check.
+    supplied = {"elf": args.elf, "objects": args.objects, "ipod": args.ipod}
+    for check in wanted:
+        if check.needs != "none" and supplied.get(check.needs) is None:
+            parser.error("%s requires --%s" % (check.name, check.needs))
 
     context = Context(repo=args.repo, elf=args.elf, ipod=args.ipod,
                       objects=args.objects, nm=args.nm, objdump=args.objdump,

@@ -315,8 +315,9 @@ class Analysis(object):
 
     @property
     def proven(self):
-        """False when a cycle was cut: depth is a lower bound, not the worst case."""
-        return not self.recursion
+        """False when a cycle was cut or an indirect call's target is unknown:
+        depth is a lower bound."""
+        return (not self.recursion) and (not self.indirect)
 
     @property
     def percent(self):
@@ -342,8 +343,8 @@ class Analysis(object):
                          % (step["function"], step["frame"],
                             step["cumulative"]))
         if not self.proven:
-            lines.append("  (a lower bound: a recursion cycle was cut, see "
-                     "--allow-recursion)")
+            lines.append("  (a lower bound: recursion and/or unresolved "
+                     "indirect calls, see --allow-recursion)")
         raise StackRefusal("\n".join(lines), self)
 
     def as_dict(self):
@@ -836,7 +837,8 @@ def build_firmware(repo, toolchain, build_dir, budget, verbose,
 def print_report(name, analysis, out=sys.stdout, verbose=False):
     print("== %s: %s" % (name, analysis.elf), file=out)
     label = ("worst-case static stack" if analysis.proven
-             else "static stack lower bound (recursion cut)")
+             else "static stack lower bound (recursion and/or unresolved "
+                  "indirect calls)")
     print("   %s: %d of %d bytes (%.1f%%), from %s"
           % (label, analysis.depth, analysis.budget, analysis.percent,
              analysis.chain[0]["function"]), file=out)
@@ -973,7 +975,7 @@ def main(argv=None):
     if summary:
         print("den_stack: " + ", ".join(summary)
               + ("" if failures else " - within budget")
-              + (" (lower bound: a recursion cycle was cut)"
+              + (" (lower bound: recursion and/or unresolved indirect calls)"
                  if unproven and not failures else ""))
     if failures:
         return 1

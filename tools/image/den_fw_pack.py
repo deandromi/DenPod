@@ -259,7 +259,11 @@ def crc32c(data):
 
 
 def _put(block, at, value, width):
-    block[at:at + width] = int(value).to_bytes(width, "little")
+    number = int(value)
+    if not 0 <= number < (1 << (8 * width)):
+        raise SystemExit(
+            "REFUSED: value %r does not fit in %d byte(s)" % (value, width))
+    block[at:at + width] = number.to_bytes(width, "little")
 
 
 def header_block(board_id, apple_sector=0, apple_bytes=0, capacity=IMAGE_MAX_BYTES):
@@ -444,12 +448,35 @@ def seed_from(args):
 
 
 # --- the command ------------------------------------------------------------
+def _validate_widths(args):
+    """TOOL-02: the four sized fields, refused before any input is read or
+    any output is written — an out-of-range --board-id must not leave a
+    --out-bin behind describing a pack that was refused."""
+    fields = (
+        ("--board-id", args.board_id, 32,
+         "--board-id must fit in 32 bits (0..0xffffffff)"),
+        ("--apple-sector", args.apple_sector, 64,
+         "--apple-sector must fit in 64 bits (0..0xffffffffffffffff)"),
+        ("--apple-bytes", args.apple_bytes, 32,
+         "--apple-bytes must fit in 32 bits (0..0xffffffff)"),
+        ("--key-id", args.key_id, 16,
+         "--key-id must fit in 16 bits (0..0xffff)"),
+    )
+    for name, value, bits, wording in fields:
+        if value is None:
+            continue
+        if not 0 <= value <= (1 << bits) - 1:
+            raise SystemExit("REFUSED: %s; got %s %r"
+                             % (wording, name, value))
+
+
 def run(args):
     parser = args
     if not parser.elf and not parser.bin_path:
         raise SystemExit("REFUSED: one of --elf or --bin is required")
     if not parser.out_bin and not parser.out_part:
         raise SystemExit("REFUSED: one of --out-bin or --out-part is required")
+    _validate_widths(parser)
 
     if parser.elf:
         entry = read_elf(parser.elf)

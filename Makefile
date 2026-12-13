@@ -129,14 +129,23 @@ define den-require-pinned
    exit 1; \
  fi; \
  echo "toolchain: $$identity"; \
- echo "$$identity" > $(1)
+ if [ -f "$(1)" ] && [ "$$(cat "$(1)")" = "$$identity" ]; then \
+   :; \
+ else \
+   echo "$$identity" > $(1); \
+ fi
 endef
 
 # The Makefile is a prerequisite so that a changed pin rebuilds the stamp and
-# is checked again; a compiler swapped without a pin change is still found only
-# when the stamp is rebuilt (`make clean`, or deleting it). That is the same
-# bargain the boot lane's own stamp made, and it is reported rather than hidden.
-$(DEN_PIN_STAMP): $(DEN_MAKEFILE)
+# is checked again. FORCE makes the check itself run on every invocation, so
+# a compiler swapped without a pin change is caught too; the stamp file is
+# rewritten only when the identity text differs (see den-require-pinned
+# above), so an unchanged compiler does not invalidate every object that
+# depends on the stamp.
+.PHONY: FORCE
+FORCE:
+
+$(DEN_PIN_STAMP): $(DEN_MAKEFILE) FORCE
 	$(call den-require-pinned,$@)
 
 # The aggregate targets stay out of constitution-only mode: a fragment invoked

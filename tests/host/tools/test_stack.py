@@ -302,6 +302,8 @@ __attribute__((noinline)) int indirect_root(den_fn fn, int x)
         self.assertGreaterEqual(frames["indirect_target"], 48)
         self.assertGreaterEqual(
             analysis.depth, frames["tail_caller"] + frames["indirect_target"])
+        # TOOL-05: an unresolved indirect call makes the depth a lower bound.
+        self.assertFalse(analysis.proven)
 
 
 @unittest.skipUnless(HAVE_TOOLCHAIN,
@@ -348,7 +350,9 @@ class RealImages(unittest.TestCase):
         self.assertLessEqual(firmware["depth"], 65536)
         self.assertEqual([], firmware["dynamic"])
         self.assertEqual([], firmware["recursion"])
-        self.assertTrue(firmware["proven"])
+        # TOOL-05: unresolved indirect calls make the depth a lower bound.
+        self.assertFalse(firmware["proven"])
+        self.assertGreater(firmware["indirect_count"], 0)
 
 
 class SuFormat(unittest.TestCase):

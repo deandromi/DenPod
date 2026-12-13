@@ -85,12 +85,13 @@ tools-stack: $(DEN_PIN_STAMP)
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_stack.py
 
 tools-gallery:
-	@[ -f build/ui/gen/den_ui_atlas.c ] || $(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null
+	@$(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null
 	@$(TOOLS_PYTHON) $(TOOLS_RENDER)/den_screen_gallery.py --auto-build --check-baseline $(TOOLS_RENDER)/baseline_hashes.json
 
 tools-qemu: $(DEN_PIN_STAMP)
-	@[ -f build/bootloader/bootloader.elf ] || $(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image >/dev/null
-	@[ -f build/firmware/firmware.elf ] || ( $(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null && $(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image >/dev/null )
+	@$(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image >/dev/null
+	@$(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null
+	@$(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image >/dev/null
 	@$(TOOLS_PYTHON) $(TOOLS_QEMU)/den_qemu_run.py
 
 # --- the S5L8702 iPod-Classic machine ---------------------------------------

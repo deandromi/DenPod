@@ -559,8 +559,11 @@ def check_baseline(
     except (OSError, json.JSONDecodeError) as exc:
         print(f"baseline: cannot read {baseline_path}: {exc}", file=sys.stderr)
         return 2
-    if not isinstance(baseline, dict) or not isinstance(
-        baseline.get("frames"), dict
+    if (
+        not isinstance(baseline, dict)
+        or not isinstance(baseline.get("frames"), dict)
+        or type(baseline.get("version")) is not int
+        or baseline.get("version") != 1
     ):
         print(
             f"baseline: {baseline_path} is not a version 1 baseline",
@@ -638,7 +641,8 @@ def parse_args(argv) -> argparse.Namespace:
     parser.add_argument(
         "--auto-build",
         action="store_true",
-        help="run `make -f mk/firmware.mk firmware-sim` when the dylib is missing",
+        help="run `make -f mk/firmware.mk firmware-sim` before capturing "
+        "(incremental, run unconditionally)",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -689,27 +693,28 @@ def main(argv=None) -> int:
     if not out_dir.is_absolute():
         out_dir = Path.cwd() / out_dir
 
-    if not dylib.exists():
-        if args.auto_build:
-            try:
-                subprocess.run(
-                    ["make", "-f", "mk/firmware.mk", "firmware-sim"],
-                    cwd=REPO_ROOT,
-                    check=True,
-                )
-            except (OSError, subprocess.CalledProcessError) as exc:
-                print(
-                    f"den_screen_gallery: the simulator build failed: {exc}",
-                    file=sys.stderr,
-                )
-                return 2
-        if not dylib.exists():
+    # TOOL-06: --auto-build invokes the incremental firmware-sim target
+    # unconditionally; an existence-only guard would capture a stale dylib.
+    if args.auto_build:
+        try:
+            subprocess.run(
+                ["make", "-f", "mk/firmware.mk", "firmware-sim"],
+                cwd=REPO_ROOT,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
             print(
-                f"den_screen_gallery: {dylib} is missing; build it with "
-                "`make -f mk/firmware.mk firmware-sim` or pass --auto-build",
+                f"den_screen_gallery: the simulator build failed: {exc}",
                 file=sys.stderr,
             )
             return 2
+    if not dylib.exists():
+        print(
+            f"den_screen_gallery: {dylib} is missing; build it with "
+            "`make -f mk/firmware.mk firmware-sim` or pass --auto-build",
+            file=sys.stderr,
+        )
+        return 2
 
     sim = Simulator(dylib)
     # The ABI check comes before every other call into the library.
