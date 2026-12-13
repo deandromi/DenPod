@@ -1266,6 +1266,67 @@ static int test_display_text_never_splits_a_codepoint(void)
     return 0;
 }
 
+static int test_display_text_read_failure_empties_the_output(void)
+{
+    /* X-03: the cache copies page by page into `out`, so a read that fails
+     * on a later page can leave a partial prefix behind. The documented
+     * answer on a read failure is `""`, not that prefix. The string here
+     * straddles a page boundary by construction -- two bytes on the first
+     * page, the rest on the second -- and the injected failure is on the
+     * second page's fetch, so the first chunk really is in `out` when the
+     * failure lands. The buffer starts as non-zero canary, so `buffer[0]`
+     * can only read '\0' afterwards if the function emptied it. */
+    static const char text[] = "ABCDEFGHIJK";
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_model_library local_library;
+    uint8_t *pool;
+    uint64_t text_offset;
+    uint64_t next_page;
+    uint32_t offset;
+    char buffer[32];
+
+    CHECK(open_local(&local_library, &local, &local_file, 200u) == 0);
+    text_offset = local_library.index->header.text_offset;
+    next_page = (text_offset &
+                 ~(uint64_t)(DEN_INDEX_PAGE_BYTES - 1u)) +
+                (uint64_t)DEN_INDEX_PAGE_BYTES;
+    offset = (uint32_t)(next_page - text_offset - 2u);
+    CHECK((uint64_t)offset + (uint64_t)(sizeof(text) - 1u) <=
+          local_library.index->header.text_bytes);
+
+    pool = local.bytes + (size_t)text_offset + (size_t)offset;
+    memcpy(pool, text, sizeof(text) - 1u);
+    pool[sizeof(text) - 1u] = 0u;
+    den_index_cache_clear(local_library.cache);
+
+    memset(buffer, 'x', sizeof(buffer));
+    local_file.fail_offset = next_page;
+    local_file.fail_after = 1u;
+    local_file.fail_seen = 0u;
+    CHECK_EQ(den_model_library_text_display(&local_library, offset,
+                                            (uint32_t)(sizeof(text) - 1u),
+                                            buffer,
+                                            (uint32_t)sizeof(buffer)),
+             DEN_MODEL_LIBRARY_ERR_INDEX_READ);
+    CHECK_EQ(buffer[0], '\0');
+    CHECK_STR(buffer, "");
+
+    /* The refusal poisons nothing: with the read working again, the same
+     * call returns the whole string. */
+    local_file.fail_after = 0u;
+    memset(buffer, 'x', sizeof(buffer));
+    CHECK_EQ(den_model_library_text_display(&local_library, offset,
+                                            (uint32_t)(sizeof(text) - 1u),
+                                            buffer,
+                                            (uint32_t)sizeof(buffer)),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(buffer, text);
+
+    index_fixture_free(&local);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1312,6 +1373,8 @@ int main(void)
           test_display_text_refuses_bad_arguments },
         { "display text never splits a codepoint",
           test_display_text_never_splits_a_codepoint },
+        { "display text read failure empties the output",
+          test_display_text_read_failure_empties_the_output },
     };
 
     return den_test_run("model library", cases,

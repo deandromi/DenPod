@@ -719,7 +719,14 @@ int den_model_library_text_display(struct den_model_library *library,
     rc = den_index_cache_read(library->cache, library->index, base, out,
                               (size_t)count);
     if (rc != DEN_INDEX_OK)
+    {
+        /* The cache copies page by page, so a failed later page may already
+         * have left a partial prefix in `out`. `out` is non-null and
+         * `capacity` > 1 here (checked above), so empty it before refusing:
+         * a caller that ignores the error must not display half a string. */
+        out[0] = '\0';
         return library_error(library, rc);
+    }
 
     end = count;
     if (length >= capacity && end != 0u)

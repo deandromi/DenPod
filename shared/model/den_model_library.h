@@ -345,6 +345,12 @@ int den_model_library_album_name(struct den_model_library *library,
  * error kept for den_model_library_index_error(). Non-const, like the other
  * reading accessors: the cache is mutated by a read, and the index error is
  * recorded on failure.
+ *
+ * On such a read failure, when `capacity` >= 1, `out` is NUL-terminated
+ * (`""`) before the error is returned, even if the cache had already copied
+ * a partial prefix into it. `out` is left untouched only on an ARGUMENT
+ * refusal — a null library, index, cache or `out`, a zero capacity, or a
+ * range outside the text region — each checked before a byte is written.
  */
 int den_model_library_text_display(struct den_model_library *library,
                                    uint32_t offset, uint32_t length,
