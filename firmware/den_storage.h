@@ -217,6 +217,36 @@ den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot);
  * be promoted are both DEN_ERR_STATE. */
 den_err den_storage_promote_active_io(const den_sector_io *io);
 
+/* The record layer's sector seam on an open drive: the seam itself first
+ * (the one downcast den_sector_io.h allows), then the drive under it and the
+ * absolute sector the records were found at. The base is what turns the
+ * record layer's partition-relative sector numbers into the drive's. */
+typedef struct den_storage_record_io
+{
+    den_sector_io io;
+    den_storage *storage;
+    uint64_t base_sector;
+} den_storage_record_io;
+
+/* Locate §9.6's boot records on an open drive the way the bootloader does
+ * (base 0, the MBR's partition starts and ends, the known Apple 6G/7G
+ * shrouded boundaries, each with its ±8-sector 4 KiB neighbours) and fill
+ * `out` with the sector seam over them, reporting the base in
+ * `records_base_out` when it is not NULL. One locate, one implementation:
+ * promotion and the on-device updater share it (§3.1.2).
+ *
+ * Errors: DEN_ERR_ARGUMENT (a NULL storage or out), DEN_ERR_STATE (the
+ * drive is not open/ready, or the records are not found). */
+den_err den_storage_open_records(den_storage *storage,
+                                 den_storage_record_io *out,
+                                 uint64_t *records_base_out);
+
+/* Flush the drive's cache to the medium and poll to completion. Errors:
+ * DEN_ERR_ARGUMENT (a NULL storage), DEN_ERR_TIMEOUT (the ATA command or
+ * the port timed out), DEN_ERR_STATE (the drive is closed/not ready, or
+ * another ATA failure). */
+den_err den_storage_flush_media(den_storage *storage);
+
 /* The same on an open drive: locate §9.6's boot records the way the bootloader
  * does (base 0, the MBR's partition starts and ends, the known Apple 6G/7G
  * shrouded boundaries, each with its ±8-sector 4 KiB neighbours), promote the

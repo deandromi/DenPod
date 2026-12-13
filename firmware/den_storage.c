@@ -766,17 +766,12 @@ int den_storage_state_window(const den_storage *storage, uint64_t *base,
  * The base is what turns the record layer's partition-relative sector numbers
  * into the drive's absolute ones.
  */
-typedef struct storage_record_io
-{
-    den_sector_io io;      /* first, the seam the record layer holds */
-    den_storage *storage;
-    uint64_t base_sector;
-} storage_record_io;
-
+/* The seam's concrete type is den_storage_record_io (den_storage.h): the
+ * record layer holds its first member and the drive and base are below. */
 static den_refusal storage_record_read(den_sector_io *self, uint64_t sector,
                                        uint32_t count, uint8_t *into)
 {
-    storage_record_io *records = (storage_record_io *)self;
+    den_storage_record_io *records = (den_storage_record_io *)self;
     den_storage *s;
     den_ata_status status;
     uint64_t lba;
@@ -810,7 +805,7 @@ static den_refusal storage_record_read(den_sector_io *self, uint64_t sector,
 static den_refusal storage_record_write(den_sector_io *self, uint64_t sector,
                                         uint32_t count, const uint8_t *from)
 {
-    storage_record_io *records = (storage_record_io *)self;
+    den_storage_record_io *records = (den_storage_record_io *)self;
     den_storage *s;
     struct den_ata_request request;
     den_ata_status status;
@@ -921,7 +916,7 @@ den_err den_storage_promote_active_io(const den_sector_io *io)
 
 /* One candidate base, accepted when its header validates. The bound is the
  * bootloader's: the records have to fit between `base` and the drive's end. */
-static uint8_t storage_try_record_base(storage_record_io *records, uint64_t base)
+static uint8_t storage_try_record_base(den_storage_record_io *records, uint64_t base)
 {
     den_boot_header header;
 
@@ -938,7 +933,7 @@ static uint8_t storage_try_record_base(storage_record_io *records, uint64_t base
 /* A candidate and its ±1 4 KiB block neighbours (±8 512-byte sectors): Apple
  * Disk Mode may map USB block 0 to the partition boundary or synthesize a
  * virtual MBR in front of it (bootloader/den_boot_disk.c's own comment). */
-static uint8_t storage_try_record_near(storage_record_io *records,
+static uint8_t storage_try_record_near(den_storage_record_io *records,
                                        uint64_t candidate)
 {
     if (storage_try_record_base(records, candidate) != 0u)
@@ -958,7 +953,7 @@ static uint8_t storage_try_record_near(storage_record_io *records,
  * Apple 6G/7G shrouded boundaries. The two lists are the bootloader's numbers
  * because they are facts about Apple's partition layouts, not a second policy
  * (§3.1.2: the bootloader owns the layout and this is the same list). */
-static uint8_t storage_locate_records(storage_record_io *records)
+static uint8_t storage_locate_records(den_storage_record_io *records)
 {
     static const uint64_t shrouded_bases[] = {
         0x000601f8u, 0x00060000u, 0x000603f0u,
@@ -1014,67 +1009,83 @@ static uint8_t storage_locate_records(storage_record_io *records)
     return 0u;
 }
 
-/* A flush after the promotion, best effort and only meaningful once the drive
- * has answered IDENTIFY (the same rule den_storage_release follows). */
-static void storage_flush(den_storage *s)
+den_err den_storage_open_records(den_storage *storage,
+                                 den_storage_record_io *out,
+                                 uint64_t *records_base_out)
+{
+    if ((storage == NULL) || (out == NULL))
+        return DEN_ERR_ARGUMENT;
+    if ((storage->open == 0u) || (storage->ready == 0u))
+        return DEN_ERR_STATE;
+
+    out->io.read = storage_record_read;
+    out->io.write = storage_record_write;
+    out->io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
+    out->storage = storage;
+    out->base_sector = 0u;
+
+    if (storage_locate_records(out) == 0u)
+        return DEN_ERR_STATE;
+    if (records_base_out != NULL)
+        *records_base_out = out->base_sector;
+    return DEN_OK;
+}
+
+den_err den_storage_flush_media(den_storage *storage)
 {
     struct den_ata_request request;
+    den_ata_status status;
 
-    if (s->ready == 0u)
-        return;
-    if (den_ata_begin_flush(&request, &s->ata, &s->ident) != DEN_ATA_OK)
-        return;
-    while (den_ata_poll(&request, &s->ata) == DEN_ATA_BUSY)
+    if (storage == NULL)
+        return DEN_ERR_ARGUMENT;
+    if ((storage->open == 0u) || (storage->ready == 0u))
+        return DEN_ERR_STATE;
+
+    den_ata_6g_latch_clear(&storage->ata_dev);
+    status = den_ata_begin_flush(&request, &storage->ata, &storage->ident);
+    if ((status == DEN_ATA_TIMEOUT) || (storage->ata_dev.port_timeout != 0u))
+        return DEN_ERR_TIMEOUT;
+    if (status != DEN_ATA_OK)
+        return DEN_ERR_STATE;
+
+    for (;;)
     {
+        status = den_ata_poll(&request, &storage->ata);
+        if ((status == DEN_ATA_TIMEOUT) || (storage->ata_dev.port_timeout != 0u))
+            return DEN_ERR_TIMEOUT;
+        if (status == DEN_ATA_OK)
+            return DEN_OK;
+        if (status != DEN_ATA_BUSY)
+            return DEN_ERR_STATE;
     }
 }
 
 den_err den_storage_promote_slot(den_storage *storage, uint32_t slot)
 {
-    storage_record_io records;
+    den_storage_record_io records;
     den_err err;
 
-    if (storage == NULL)
-        return DEN_ERR_ARGUMENT;
-    if ((storage->open == 0u) || (storage->ready == 0u))
-        return DEN_ERR_STATE;
-
-    records.io.read = storage_record_read;
-    records.io.write = storage_record_write;
-    records.io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
-    records.storage = storage;
-    records.base_sector = 0u;
-
-    if (storage_locate_records(&records) == 0u)
-        return DEN_ERR_STATE;
+    err = den_storage_open_records(storage, &records, NULL);
+    if (err != DEN_OK)
+        return err;
 
     err = den_storage_promote_io(&records.io, slot);
     if (err == DEN_OK)
-        storage_flush(storage);
+        (void)den_storage_flush_media(storage);
     return err;
 }
 
 den_err den_storage_promote_active(den_storage *storage)
 {
-    storage_record_io records;
+    den_storage_record_io records;
     den_err err;
 
-    if (storage == NULL)
-        return DEN_ERR_ARGUMENT;
-    if ((storage->open == 0u) || (storage->ready == 0u))
-        return DEN_ERR_STATE;
-
-    records.io.read = storage_record_read;
-    records.io.write = storage_record_write;
-    records.io.sector_bytes = DEN_BLOCK_SECTOR_BYTES;
-    records.storage = storage;
-    records.base_sector = 0u;
-
-    if (storage_locate_records(&records) == 0u)
-        return DEN_ERR_STATE;
+    err = den_storage_open_records(storage, &records, NULL);
+    if (err != DEN_OK)
+        return err;
 
     err = den_storage_promote_active_io(&records.io);
     if (err == DEN_OK)
-        storage_flush(storage);
+        (void)den_storage_flush_media(storage);
     return err;
 }

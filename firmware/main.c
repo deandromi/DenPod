@@ -22,6 +22,7 @@
  * understand, and the boot is cold. */
 #include "den_backlight.h"
 #include "den_block.h"
+#include "den_board.h"
 #include "den_board_6g.h"
 #include "den_boot_info.h"
 #include "den_codec.h"
@@ -35,6 +36,7 @@
 #include "den_prefs.h"
 #include "den_promote.h"
 #include "den_storage.h"
+#include "den_update.h"
 #include "den_usb_bridge.h"
 #include "main.h"
 
@@ -52,6 +54,9 @@ static den_storage    s_storage;
 static den_prefs      s_prefs;
 static den_library_bridge s_library;
 static den_playback_bridge s_playback;
+/* The update check's workspace, in .bss like every other arena here: its
+ * 4 KiB chunk must never sit on the stack. */
+static den_update_work s_update_work;
 
 /* §11.2's last jump, in .bss: the CS42L55 and the S5L8702's IIS transmitter.
  * Both are brought up after the panel has a picture, because a codec that is
@@ -187,6 +192,10 @@ extern uint8_t _bss_end[];
  * six bits, saw 0x00, and drove no current, so the panel stayed dark. */
 #define DEN_MAIN_LIGHT_LEVEL 0x20u
 
+/* The board this program is built for, matching the bootloader's
+ * DEN_BOOT_BOARD_ID: the update envelope must name the same board. */
+#define DEN_MAIN_BOARD_ID 1u
+
 static uint8_t s_storage_released; /* the rail was given to the bridge */
 /* A reclaim queued while VBUS stayed high (charger-idle or eject) is
  * latched for this attach, so the session is not reclaimed twice; the
@@ -317,6 +326,34 @@ static void fw_show_library_error(uint32_t log_detail)
     (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
 }
 
+/* A staged update package on a clean volume: stage it into the inactive
+ * slot and reboot into it. A refusal is logged and the boot continues;
+ * no package is DEN_UPDATE_NONE and stays silent. */
+static void fw_check_staged_update(void)
+{
+    den_update_result res;
+
+    if ((s_storage.open == 0u) || (s_library.has_filesystem == 0u)
+        || (s_library.filesystem.volume.journal_dirty != 0u))
+        return;
+    res = den_update_apply_from_hfs(&s_storage, &s_library.filesystem,
+                                    DEN_UPDATE_DEFAULT_PATH,
+                                    DEN_MAIN_BOARD_ID, &s_update_work);
+    if (res == DEN_UPDATE_STAGED_REBOOT)
+    {
+        if (s_playback.app != NULL)
+            den_playback_bridge_stop(&s_playback);
+        den_storage_release(&s_storage);
+        den_power_reset();
+    }
+    else if ((res >= DEN_UPDATE_REFUSED_FORMAT)
+             && (res <= DEN_UPDATE_REFUSED_IO))
+    {
+        (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
+                                    10u, (uint32_t)res, 0u);
+    }
+}
+
 /* Reopen the drive, rebind prefs and the index, and restore the queue.
  * Returns 1 when the library opened (the caller shows the Root). Shared
  * by the post-USB reclaim and the Error screen's Centre retry. */
@@ -330,13 +367,21 @@ static uint8_t fw_reopen_and_bind_library(void)
     s_reclaim_attempts = 0u;
     fw_bind_prefs();
     den_library_bridge_init(&s_library, &s_app);
-    if (den_library_bridge_open_hfs(&s_library, &s_storage) == DEN_OK)
     {
-        (void)den_app_set_library(&s_app, &s_library);
-        den_playback_bridge_bind_library(&s_playback, &s_library);
-        fw_import_companion_settings();
-        den_playback_bridge_restore_queue(&s_playback);
-        return 1u;
+        den_err open_err = den_library_bridge_open_hfs(&s_library, &s_storage);
+
+        /* Even an index-missing return carries a clean filesystem, so the
+         * update check runs before that refusal is handled below. */
+        if (s_library.has_filesystem != 0u)
+            fw_check_staged_update();
+        if (open_err == DEN_OK)
+        {
+            (void)den_app_set_library(&s_app, &s_library);
+            den_playback_bridge_bind_library(&s_playback, &s_library);
+            fw_import_companion_settings();
+            den_playback_bridge_restore_queue(&s_playback);
+            return 1u;
+        }
     }
     if (s_library.degraded != 0u)
         fw_show_library_error(1u);
@@ -531,6 +576,8 @@ void den_main(void)
      * may open. The playback bridge is composed even when the index is absent —
      * an empty queue is the stopped state, not an error. */
     fw_open_library();
+    if (s_library.has_filesystem != 0u)
+        fw_check_staged_update();
     den_playback_bridge_init(&s_playback, &s_app);
     if (s_library.open != 0u) {
         den_playback_bridge_bind_library(&s_playback, &s_library);

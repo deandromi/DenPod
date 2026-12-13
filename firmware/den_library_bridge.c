@@ -2201,6 +2201,10 @@ den_err den_library_bridge_open_hfs(den_library_bridge *bridge,
         bridge->degraded = 1u;
         return DEN_ERR_STATE;
     }
+    /* A clean volume is usable even when the index is absent or damaged:
+     * the updater inspects /.denpod/update.denpod through this filesystem
+     * before the library below is refused. */
+    bridge->has_filesystem = 1u;
     if (den_hfs_filesystem_open_file(&bridge->filesystem, "/denpod-index",
                                      &bridge->index_file)
         != DEN_HFS_OK)

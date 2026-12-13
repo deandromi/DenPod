@@ -48,6 +48,15 @@ FW_DIR   := firmware
 FW_TESTS := tests/host/firmware
 FW_BUILD := build/firmware
 
+# The release key, mirroring bootloader/Makefile: DEN_KEY_DIR holds the
+# den_boot_key.c/.h pair a device build compiles in (default the
+# development key in shared/services/state/). A different directory's
+# header is force-included in device objects only, so the id and the
+# public bytes are that directory's; host objects never see it.
+DEN_KEY_DIR ?= $(FW_ROOT)/shared/services/state
+FW_KEY_INCLUDE := $(if $(filter-out $(FW_ROOT)/shared/services/state,$(DEN_KEY_DIR)),-I$(DEN_KEY_DIR))
+FW_KEY_FORCE := $(if $(filter-out $(FW_ROOT)/shared/services/state,$(DEN_KEY_DIR)),-include $(DEN_KEY_DIR)/den_boot_key.h)
+
 # Explicit lists, not wildcards: a build that silently picks up a new file is a
 # build that changes when somebody saves a draft. The files under shared/ and
 # tests/host/fake/ are named one by one for a second reason — this list is the
@@ -55,11 +64,13 @@ FW_BUILD := build/firmware
 FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c \
                  $(FW_DIR)/den_prefs.c $(FW_DIR)/den_usb_bridge.c \
                  $(FW_DIR)/den_storage.c $(FW_DIR)/den_library_bridge.c \
-                 $(FW_DIR)/den_playback_bridge.c $(FW_DIR)/den_promote.c
+                 $(FW_DIR)/den_playback_bridge.c $(FW_DIR)/den_promote.c \
+                 $(FW_DIR)/den_update.c
 FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_DIR)/den_runtime.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
 FW_UNITS      := main den_runtime den_app den_gaps den_prefs den_usb_bridge \
-                 den_storage den_library_bridge den_playback_bridge den_promote
+                 den_storage den_library_bridge den_playback_bridge den_promote \
+                 den_update
 
 # The USB mass-storage bridge's dependencies, named as this lane's dependency
 # list and readable as one (§3.1): the OTG controller and the 6G ATA block are
@@ -75,7 +86,10 @@ FW_STORAGE_SRC := shared/hal/den_usb.c shared/hal/den_ata_6g.c \
                   shared/services/state/den_state_log.c \
                   shared/services/state/den_records.c \
                   shared/services/state/den_bootstate.c \
-                  shared/services/state/den_boot_info.c
+                  shared/services/state/den_boot_info.c \
+                  shared/services/state/den_sha256.c \
+                  shared/services/state/den_ed25519.c \
+                  shared/services/state/den_boot_key.c
 
 # The UI lane's modules, named here because this fragment must stand alone: the
 # root Makefile includes mk/*.mk in sorted order, so mk/ui.mk is read *after*
@@ -174,7 +188,8 @@ FW_TESTS_C   := $(FW_TESTS)/test_app.c $(FW_TESTS)/test_prefs.c \
                 $(FW_TESTS)/test_promote.c \
                 $(FW_TESTS)/test_storage_mbr.c \
                 $(FW_TESTS)/test_player_interactions.c \
-                $(FW_TESTS)/test_full_screen_pass.c
+                $(FW_TESTS)/test_full_screen_pass.c \
+                $(FW_TESTS)/test_update.c
 FW_TESTS_BIN := $(patsubst $(FW_TESTS)/%.c,$(FW_BUILD)/%,$(FW_TESTS_C))
 
 # The clock case runs in its own binary. It links den_timer.c and the timer's
@@ -245,7 +260,8 @@ CHECK_TARGETS += firmware-checks
 TEST_TARGETS  += firmware-test
 
 .PHONY: firmware-all firmware firmware-test firmware-checks firmware-selftest \
-        firmware-image firmware-sim firmware-size firmware-measure firmware-clean
+        firmware-image firmware-sim firmware-size firmware-measure firmware-clean \
+        firmware-check-key
 
 firmware-all: firmware-checks firmware-test firmware-image
 
@@ -347,7 +363,8 @@ FW_DEVICE_CFLAGS := $(DEN_CODEGEN) \
                     -Ishared/services/state -Ishared/ui \
                     -Ishared/formats/hfsplus -Ishared/formats/index \
                     -Ishared/model -Ishared/services/audio \
-                    -Ishared/formats/decoders
+                    -Ishared/formats/decoders \
+                    $(FW_KEY_INCLUDE) $(FW_KEY_FORCE)
 
 FW_OBJS := $(patsubst %,$(FW_BUILD)/obj/%.o,$(FW_UNITS))
 
@@ -358,6 +375,16 @@ FW_OBJS := $(patsubst %,$(FW_BUILD)/obj/%.o,$(FW_UNITS))
 $(FW_BUILD)/obj/%.o: $(FW_DIR)/%.c $(DEN_PIN_STAMP)
 	@mkdir -p $(FW_BUILD)/obj
 	$(FW_CC) $(FW_DEVICE_CFLAGS) -MMD -MP -c $< -o $@
+
+# The key pair is compiled as one unit from DEN_KEY_DIR (see the bootloader
+# Makefile's reason): den_boot_key.o from that directory's .c and .h, and
+# den_update.o held to the same header because it reads DEN_BOOT_KEY_ID
+# and verifies against den_boot_key_public.
+$(FW_BUILD)/device/shared/services/state/den_boot_key.o: $(DEN_KEY_DIR)/den_boot_key.c $(DEN_KEY_DIR)/den_boot_key.h $(DEN_PIN_STAMP)
+	@mkdir -p $(dir $@)
+	$(FW_CC) $(FW_DEVICE_CFLAGS) -MMD -MP -c $< -o $@
+
+$(FW_BUILD)/obj/den_update.o: $(DEN_KEY_DIR)/den_boot_key.h
 
 # --- the image (§12.6, §12.8, §13.4) --------------------------------------
 # The firmware's own units above, plus the device bodies of the modules the
@@ -428,7 +455,7 @@ $(FW_ATLAS_OBJ): $(wildcard $(FW_ATLAS)) $(DEN_PIN_STAMP) | $(FW_ATLAS_GUARD)
 # the entry itself from being collected.
 firmware-image: $(FW_BIN)
 
-$(FW_ELF): $(FW_OBJS) $(FW_IMAGE_DEVICE_OBJS) $(FW_LD) $(DEN_PIN_STAMP)
+$(FW_ELF): $(FW_OBJS) $(FW_IMAGE_DEVICE_OBJS) $(FW_LD) $(DEN_PIN_STAMP) | firmware-check-key
 	@mkdir -p $(FW_BUILD)
 	$(FW_CC) $(DEN_ARCH) -nostdlib -Wl,--gc-sections \
 	  -Wl,-T,$(FW_LD) -Wl,-Map,$(FW_BUILD)/firmware.map \
@@ -470,7 +497,14 @@ $(FW_BIN): $(FW_ELF)
 # stale the day every module on it landed.
 FW_ALLOC_CALL := \b(malloc|calloc|realloc|free)[[:space:]]*\(
 
-firmware-checks: $(FW_OBJS) firmware-selftest
+# §10.4's release gate, the bootloader's own check: a release build
+# (DEN_RELEASE=1) refuses the development key by its bytes, and the
+# selftest proves the gate refuses and accepts before it is trusted.
+firmware-check-key:
+	@python3 bootloader/check_key.py --root $(DEN_KEY_DIR) $(if $(filter 1,$(DEN_RELEASE)),--release,)
+	@python3 bootloader/check_key.py --selftest
+
+firmware-checks: $(FW_OBJS) firmware-selftest firmware-check-key
 	@echo "firmware: pinned compiler identity"
 	@$(FW_CC) --version | sed -n 1p | grep -q '$(DEN_PIN)' || \
 	  { echo "firmware: compiler is not pinned $(DEN_PIN) (§13.11)"; exit 1; }
