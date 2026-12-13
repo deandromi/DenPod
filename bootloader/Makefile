@@ -247,7 +247,8 @@ SPLASH_TEST_SRC := $(ROOT)/bootloader/den_boot_splash.c \
                    $(ROOT)/tests/host/fake/den_hw_host.c \
                    $(ROOT)/tests/host/fake/den_fake_panel.c \
                    $(ROOT)/tests/host/fake/den_fake_clock.c \
-                   $(ROOT)/tests/host/fake/den_fake_i2c.c
+                   $(ROOT)/tests/host/fake/den_fake_i2c.c \
+                   $(ROOT)/tests/host/fake/den_fake_hw.c
 
 DISK_TEST_SRC := $(ROOT)/bootloader/den_boot_disk.c \
                  $(ROOT)/bootloader/den_verify.c \
