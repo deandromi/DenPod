@@ -1624,6 +1624,7 @@ static bool fake_write_unlock(void *context, bool unlock)
 static int case_service_mode_vendor(void)
 {
     uint8_t inquiry_cdb[6] = {0x12u, 0x00u, 0x00u, 0x00u, 36u, 0x00u};
+    uint8_t tur_cdb[6] = {0x00u, 0u, 0u, 0u, 0u, 0u};
     uint8_t mode_sense6[6] = {0x1Au, 0x00u, 0x3Fu, 0x00u, 12u, 0x00u};
     uint8_t status_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
                               (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
@@ -1703,11 +1704,24 @@ static int case_service_mode_vendor(void)
     CHECK(get_le32(&fake_usb.device[8]) == 1024u);
     CHECK(get_le32(&fake_usb.device[12]) == 0u);
 
-    /* Allow unlock, confirm WRITE(10) succeeds and MODE SENSE WP clears. */
+    /* Allow unlock, confirm WRITE(10) succeeds and MODE SENSE WP clears.
+     * The unlock transitions read-only, so the first media command first
+     * fails UNIT ATTENTION (06/28/00) exactly once. */
     unlock_hook_allow = true;
     CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(den_msc_is_read_only(&msc) == false);
+    CHECK(msc.unit_attention_pending == 1u);
+
+    CHECK(run_bot(tur_cdb, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(msc.unit_attention_pending == 0u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x06u);
+    CHECK(sense[12] == 0x28u);
+    CHECK(sense[13] == 0x00u);
+    CHECK(run_bot(tur_cdb, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
 
     CHECK(run_bot(mode_sense6, 6u, 12u, true, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
@@ -1732,12 +1746,26 @@ static int case_service_mode_vendor(void)
     CHECK(unlock_hook_last_arg == false);
     CHECK(den_msc_is_read_only(&msc) == true);
 
+    /* The relock transitions read-only back, so the next WRITE first
+     * drains and fails UNIT ATTENTION (06/28/00) with nothing stored;
+     * the WRITE after that reaches the read-only DATA PROTECT refusal. */
+    CHECK(msc.unit_attention_pending == 1u);
+    memset(transfer, 0x5Au, 4096u);
+    CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_disk.write_requests == 1u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x06u);
+    CHECK(sense[12] == 0x28u);
+    CHECK(sense[13] == 0x00u);
+
     memset(transfer, 0x5Au, 4096u);
     CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
     CHECK(expect_csw(1u) == 0);
     CHECK(fake_disk.write_requests == 1u);
     CHECK(get_sense(sense) == 0);
     CHECK(sense[2] == 0x07u);
+    CHECK(sense[12] == 0x27u);
 
     /* Direct read-only setter obeys write_512 presence. */
     den_msc_set_read_only(&msc, false);
@@ -1748,6 +1776,119 @@ static int case_service_mode_vendor(void)
     CHECK(run_bot(inquiry_cdb, 6u, 36u, true, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(memcmp(&fake_usb.device[16], "Classic         ", 16u) == 0);
+    return 0;
+}
+
+static int case_service_mode_unit_attention(void)
+{
+    uint8_t inquiry_cdb[6] = {0x12u, 0x00u, 0x00u, 0x00u, 36u, 0x00u};
+    uint8_t tur_cdb[6] = {0x00u, 0u, 0u, 0u, 0u, 0u};
+    uint8_t mode_sense6[6] = {0x1Au, 0x00u, 0x3Fu, 0x00u, 12u, 0x00u};
+    uint8_t mode_sense10[10] = {0x5Au, 0x00u, 0x3Fu, 0x00u, 0u,
+                                0u,    0u,    0u,    16u,   0x00u};
+    uint8_t report_luns_cdb[12] = {0xA0u, 0u, 0u, 0u, 0u, 0u,
+                                   0u,    0u, 0u, 0u, 0u, 0u};
+    uint8_t status_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_STATUS,
+                              0u, 0u, 0u, 0u};
+    uint8_t unlock_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_UNLOCK,
+                              (uint8_t)'R', (uint8_t)'W', (uint8_t)'O',
+                              (uint8_t)'K'};
+    uint8_t relock_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_RELOCK,
+                              (uint8_t)'R', (uint8_t)'O', (uint8_t)'L',
+                              (uint8_t)'K'};
+    uint8_t write_cdb[10] = {0x2Au, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u};
+    uint8_t sense[18];
+    uint32_t write_requests;
+
+    if (msc_setup(true, 1024u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    unlock_hook_called = 0;
+    unlock_hook_allow = true;
+    CHECK(den_msc_set_write_unlock(&msc, true, fake_write_unlock, NULL)
+          == DEN_OK);
+    CHECK(msc.unit_attention_pending == 0u);
+
+    /* The unlock's own vendor RESULT passes, and the read-only transition
+     * leaves UNIT ATTENTION pending for the next media command. */
+    CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(den_msc_is_read_only(&msc) == false);
+    CHECK(msc.unit_attention_pending == 1u);
+
+    /* Vendor STATUS, INQUIRY and REPORT LUNS pass without consuming it. */
+    CHECK(run_bot(status_cdb, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(msc.unit_attention_pending == 1u);
+    CHECK(run_bot(inquiry_cdb, 6u, 36u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(msc.unit_attention_pending == 1u);
+    CHECK(run_bot(report_luns_cdb, 12u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 16u);
+    CHECK(msc.unit_attention_pending == 1u);
+
+    /* The next TEST UNIT READY fails CHECK CONDITION with sense 06/28/00,
+     * REQUEST SENSE reports it, and the UA is spent exactly once. */
+    CHECK(run_bot(tur_cdb, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(msc.unit_attention_pending == 0u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x06u);
+    CHECK(sense[12] == 0x28u);
+    CHECK(sense[13] == 0x00u);
+
+    /* TEST UNIT READY passes again, both MODE SENSE forms report the
+     * write-protect bit cleared, and WRITE(10) stores. */
+    CHECK(run_bot(tur_cdb, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(run_bot(mode_sense6, 6u, 12u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK((fake_usb.device[2] & 0x80u) == 0u);
+    CHECK(run_bot(mode_sense10, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK((fake_usb.device[3] & 0x80u) == 0u);
+    memset(transfer, 0xA5, 4096u);
+    CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.write_requests == 1u);
+    CHECK(fake_disk.bytes[0] == 0xA5u);
+
+    /* Relock restores read-only and raises UNIT ATTENTION again. A
+     * WRITE(10) issued while it is pending drains its whole OUT stage,
+     * stores nothing and answers 06/28/00 with the pipe still in phase:
+     * the following TUR passes and the next WRITE reaches DATA PROTECT. */
+    CHECK(run_bot(relock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(den_msc_is_read_only(&msc) == true);
+    CHECK(msc.unit_attention_pending == 1u);
+    write_requests = fake_disk.write_requests;
+    memset(transfer, 0x5Au, 4096u);
+    CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.host_pos == fake_usb.host_length);
+    CHECK(fake_disk.write_requests == write_requests);
+    CHECK(msc.unit_attention_pending == 0u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x06u);
+    CHECK(sense[12] == 0x28u);
+    CHECK(sense[13] == 0x00u);
+    CHECK(run_bot(tur_cdb, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    memset(transfer, 0x5Au, 4096u);
+    CHECK(run_bot(write_cdb, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_disk.write_requests == write_requests);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x07u);
+    CHECK(sense[12] == 0x27u);
     return 0;
 }
 
@@ -2531,6 +2672,8 @@ static const struct storage_case cases[] = {
     {"VERIFY(10) takes no data", case_verify_ten},
     {"Service Mode vendor unlock, relock, status and identity",
      case_service_mode_vendor},
+    {"Service Mode vendor UNIT ATTENTION on unlock and relock",
+     case_service_mode_unit_attention},
     {"CBW direction mismatch stalls both bulk pipes",
      case_cbw_direction_mismatch_stalls},
     {"large LUN block counts saturate 32-bit MSC descriptors",

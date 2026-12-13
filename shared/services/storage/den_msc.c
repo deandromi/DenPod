@@ -841,6 +841,8 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
                      DEN_MSC_ASC_WRITE_PROTECTED, 0u);
             return;
         }
+        if (msc->disk.read_only)
+            msc->unit_attention_pending = 1u;
         msc->disk.read_only = false;
         msc->unlocked_once = 1u;
         msc_no_data(msc);
@@ -860,6 +862,8 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
         }
         if (msc->on_write_unlock != NULL)
             (void)msc->on_write_unlock(msc->unlock_context, false);
+        if (!msc->disk.read_only)
+            msc->unit_attention_pending = 1u;
         msc->disk.read_only = true;
         msc_no_data(msc);
         return;
@@ -984,6 +988,24 @@ static void msc_command(struct den_msc *msc)
         default:
             break;
         }
+    }
+
+    /* UNIT ATTENTION (06/28/00) after a vendor unlock/relock changed the
+     * write-protect state. INQUIRY, REQUEST SENSE, REPORT LUNS and the
+     * vendor command itself pass without consuming it, so the host can
+     * still identify the device and the service can still answer STATUS;
+     * the first other command fails and clears it, exactly once.
+     * msc_fail_cdb keeps the BOT pipe in phase: OUT stages drain, IN
+     * stages stall, no-data commands answer with the CSW alone. */
+    if ((msc->unit_attention_pending != 0u)
+        && (opcode != DEN_MSC_SCSI_INQUIRY)
+        && (opcode != DEN_MSC_SCSI_REQUEST_SENSE)
+        && (opcode != DEN_MSC_SCSI_REPORT_LUNS)
+        && (opcode != DEN_MSC_SCSI_VENDOR_DENPOD)) {
+        msc->unit_attention_pending = 0u;
+        msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_UNIT_ATTENTION,
+                     DEN_MSC_ASC_MEDIUM_CHANGED, 0u);
+        return;
     }
 
     switch (opcode) {
@@ -1323,6 +1345,7 @@ den_err den_msc_init(struct den_msc *msc, const struct den_msc_usb *usb,
     msc->halted_out = 0u;
     msc->allow_write_unlock = 0u;
     msc->unlocked_once = 0u;
+    msc->unit_attention_pending = 0u;
     msc->has_product_override = 0u;
     msc->service_refusal_code = 0u;
     msc_zero((uint8_t *)msc->product_override, (uint32_t)DEN_MSC_PRODUCT_MAX);
@@ -1856,6 +1879,7 @@ void den_msc_reset(struct den_msc *msc)
      * unlock never enabled) keeps its initial `read_only`. */
     if (msc->allow_write_unlock != 0u)
         msc->disk.read_only = true;
+    msc->unit_attention_pending = 0u;
     msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_IN, false);
     msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_OUT, false);
 }

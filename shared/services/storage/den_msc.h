@@ -63,6 +63,11 @@
 #define DEN_MSC_STATUS_FLAG_CAN_UNLOCK 0x02u
 #define DEN_MSC_STATUS_FLAG_UNLOCKED_ONCE 0x04u
 
+/* UNIT ATTENTION raised when a vendor unlock/relock changes the medium's
+ * write-protect state: sense key 06, ASC 28, ASCQ 00 (medium changed). */
+#define DEN_MSC_SENSE_UNIT_ATTENTION 0x06u
+#define DEN_MSC_ASC_MEDIUM_CHANGED 0x28u
+
 /*
  * The USB side, as the eight things the transport must do. The callback
  * signatures are deliberately the smallest ones a USB device controller needs:
@@ -182,6 +187,11 @@ struct den_msc {
     uint8_t halted_out;
     uint8_t allow_write_unlock;
     uint8_t unlocked_once;
+    /* Set when a vendor unlock/relock transitions `disk.read_only`; the next
+     * non-exempt SCSI command fails UNIT ATTENTION / MEDIUM CHANGED and this
+     * clears. INQUIRY, REQUEST SENSE, REPORT LUNS and the vendor command
+     * itself pass without consuming it. */
+    uint8_t unit_attention_pending;
     uint8_t has_product_override;
     uint16_t service_refusal_code;
     char product_override[DEN_MSC_PRODUCT_MAX];
