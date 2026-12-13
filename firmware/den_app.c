@@ -61,6 +61,14 @@ static uint32_t app_wheel_idle(void)
     return 0u;
 }
 
+/* The idle reference in the unit the standby thresholds are stated in. The
+ * divisor is the constant APP_US_PER_MS, folded by the compiler — the same
+ * shape the held-time arithmetic below already uses. */
+static uint32_t app_now_ms(void)
+{
+    return (uint32_t)(den_time_now() / APP_US_PER_MS);
+}
+
 /* The playback picture as last drawn. `/ 1000u` is the constant divisor the
  * file already uses for held times, so no divide helper appears. */
 static void app_snapshot_take(den_app *app)
@@ -73,6 +81,85 @@ static void app_snapshot_take(den_app *app)
     app->last_drawn_playing = app->ui_router.now_playing.playing;
     app->last_drawn_track_hash =
         (app->playback != NULL) ? app->playback->current_hash : 0u;
+    /* The rest of the drawn picture, so the poll can tell "only the clock
+     * moved" from "the screen changed" (Wave 4's clock-band redraw). The
+     * track hash above guards the text buffers the bridge rewrites in
+     * place: a new track is a full draw even when a pointer is reused. */
+    app->snap_title = app->ui_router.now_playing.title;
+    app->snap_artist = app->ui_router.now_playing.artist;
+    app->snap_album = app->ui_router.now_playing.album;
+    app->snap_track_of = app->ui_router.now_playing.track_of;
+    app->snap_cover = app->ui_router.now_playing.cover_112;
+    app->snap_lyrics = app->ui_router.now_playing.lyrics;
+    app->snap_lyric_count = app->ui_router.now_playing.lyric_count;
+    app->snap_lyric_first = app->ui_router.now_playing.lyric_first;
+    app->snap_queue = app->ui_router.now_playing.queue;
+    app->snap_queue_count = app->ui_router.now_playing.queue_count;
+    app->snap_queue_selected = app->ui_router.now_playing.queue_selected;
+    app->snap_queue_first = app->ui_router.now_playing.queue_first;
+    app->snap_queue_base = app->ui_router.now_playing.queue_base;
+    app->snap_queue_window = app->ui_router.now_playing.queue_window;
+    app->snap_queue_count_text =
+        app->ui_router.now_playing.queue_count_text;
+    app->snap_view = app->ui_router.now_playing.view;
+    app->snap_shuffle = app->ui_router.now_playing.shuffle;
+    app->snap_repeat = app->ui_router.now_playing.repeat;
+    app->snap_show_format = app->ui_router.now_playing.show_format;
+    app->snap_volume_visible = app->ui_router.now_playing.volume_visible;
+    app->snap_scrub_active = app->ui_router.now_playing.scrub_active;
+    app->snap_queue_carrying = app->ui_router.now_playing.queue_carrying;
+    app->snap_valid = 1u;
+}
+
+/* 1 when the Now Playing change since the last clean draw is the clock
+ * alone — elapsed/remaining/progress (and the vinyl phase, which the FULL
+ * view does not paint) — with every other rendered field exactly as drawn.
+ * Only then is den_ui_now_playing_draw_clock's ~54-row band a complete
+ * repaint; anything else (a new track, play state, cover, view, the volume
+ * overlay, a dirty full transition already waiting) takes the full draw. */
+static uint8_t app_np_clock_only_ok(const den_app *app)
+{
+    const den_ui_now_playing *np = &app->ui_router.now_playing;
+
+    if ((app->snap_valid == 0u)
+        || (app->ui_router.active != DEN_UI_SCREEN_NOW_PLAYING)
+        || (np->view != (uint8_t)DEN_UI_NP_VIEW_FULL)
+        || (app->light_off != 0u) || (app->panel_asleep != 0u)
+        || (app->draw_pending != 0u) || (app->ui_dirty != 0u)
+        || (app->bringup.fb.flushing != 0u))
+    {
+        return 0u;
+    }
+    if ((app->playback != NULL)
+        && (app->playback->current_hash != app->last_drawn_track_hash))
+    {
+        return 0u;
+    }
+    if ((np->title != app->snap_title) || (np->artist != app->snap_artist)
+        || (np->album != app->snap_album)
+        || (np->track_of != app->snap_track_of)
+        || (np->cover_112 != app->snap_cover)
+        || (np->lyrics != app->snap_lyrics)
+        || (np->lyric_count != app->snap_lyric_count)
+        || (np->lyric_first != app->snap_lyric_first)
+        || (np->queue != app->snap_queue)
+        || (np->queue_count != app->snap_queue_count)
+        || (np->queue_selected != app->snap_queue_selected)
+        || (np->queue_first != app->snap_queue_first)
+        || (np->queue_base != app->snap_queue_base)
+        || (np->queue_window != app->snap_queue_window)
+        || (np->queue_count_text != app->snap_queue_count_text)
+        || (np->view != app->snap_view) || (np->shuffle != app->snap_shuffle)
+        || (np->repeat != app->snap_repeat)
+        || (np->show_format != app->snap_show_format)
+        || (np->volume_visible != app->snap_volume_visible)
+        || (np->scrub_active != app->snap_scrub_active)
+        || (np->queue_carrying != app->snap_queue_carrying)
+        || (np->playing != app->last_drawn_playing))
+    {
+        return 0u;
+    }
+    return 1u;
 }
 
 /* The one draw door for this file. A clean draw refreshes the snapshot
@@ -82,11 +169,27 @@ static void app_snapshot_take(den_app *app)
  * flush_begin. The pending flag clears only on a clean draw. */
 static den_err app_draw_router(den_app *app)
 {
-    den_err err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
+    den_err err;
+
+    /* While the panel sleeps nothing is drawn into the framebuffer for the
+     * glass: the change is remembered owed (redraw_needed_on_wake) and the
+     * wake path repaints it whole. Answering DEN_OK keeps callers from
+     * treating a dark pass as a refusal; the display participant clears
+     * ui_dirty while asleep, so no flush is ever started on a sleeping
+     * panel. */
+    if (app->panel_asleep != 0u)
+    {
+        app->redraw_needed_on_wake = 1u;
+        app->draw_pending = 1u;
+        return DEN_OK;
+    }
+
+    err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
 
     if (err == DEN_OK)
     {
         app_snapshot_take(app);
+        app->pb_clock_dirty = 0u;
         app->ui_dirty = 1u;
         app->draw_pending =
             (app->bringup.fb.flushing != 0u) ? 1u : 0u;
@@ -662,22 +765,177 @@ static void app_persist_settings(den_app *app)
     app_persist_extra_settings(app);
 }
 
+/* 1 when a panel actually booted and can be slept and woken. A degraded
+ * boot (no panel table, or the panel step refused) keeps the plain
+ * backlight behaviour: there is no glass to put to sleep. */
+static uint8_t app_panel_usable(const den_app *app)
+{
+    return ((app->panel_table != NULL) && (app->panel_error == DEN_OK))
+               ? 1u
+               : 0u;
+}
+
+/* Push whatever the framebuffer holds to completion, synchronously. The
+ * panel sleep below must not cut a transfer in flight, and the wake flush
+ * must finish inside the wake pass: both are the one moment a bounded
+ * synchronous flush is the right shape. An in-flight band is stepped to
+ * done (den_bringup_flush would refuse a second begin); otherwise the
+ * bring-up's own flush loop runs. */
+static void app_flush_complete(den_app *app)
+{
+    if (app->bringup.fb.flushing != 0u)
+    {
+        uint8_t done = 0u;
+        uint32_t steps = 0u;
+
+        while ((done == 0u) && (steps < DEN_BRINGUP_MAX_FLUSH_STEPS))
+        {
+            if (den_fb_flush_step(&app->bringup.fb, &done) != DEN_OK)
+            {
+                break;
+            }
+            steps++;
+        }
+    }
+    else if (den_fb_dirty_rows(&app->bringup.fb) != 0u)
+    {
+        (void)den_bringup_flush(&app->bringup);
+    }
+}
+
+/* The light_off 0 -> 1 transition (Wave 4): the backlight goes out at the
+ * user's own timeout — never earlier, never shortened — and the panel then
+ * sleeps behind it (den_bringup_sleep, which turns the light off first
+ * itself and then runs den_lcd_sleep), the LCD clock is gated, and the
+ * panel is recorded asleep. Repeated calls while already off are no-ops,
+ * so the sleep sequence runs exactly once per dark period. */
+static void app_enter_light_off(den_app *app)
+{
+    uint8_t slept = 0u;
+
+    if (app->light_off != 0u)
+    {
+        return;
+    }
+    if (app->light != NULL)
+    {
+        (void)den_backlight_off(app->light);
+    }
+    app->light_off = 1u;
+    if (app_panel_usable(app) != 0u)
+    {
+        app_flush_complete(app);
+        (void)den_bringup_sleep(&app->bringup);
+        slept = 1u;
+    }
+    if (app->lcd_clock_fn != NULL)
+    {
+        app->lcd_clock_fn(app->lcd_clock_ctx, 0u);
+    }
+    if (slept != 0u)
+    {
+        app->panel_asleep = 1u;
+    }
+}
+
 /* A person touched the device. The light comes back without moving anything
  * (§3.6: "wake without moving" is the dark screen's rule), and the idle timer
  * restarts from here. A sleep that already fired is cancelled by the same
- * touch: with no power-off in this tree the panel is the sleep. */
+ * touch. On a panel wake the order is the panel's own: the LCD clock is
+ * restored first, den_bringup_wake repairs the frame and lights the panel
+ * last (its contract), and a picture that changed while dark is then
+ * redrawn and flushed to completion inside this same pass — no pass ever
+ * shows the light on over a stale frame. */
 static void app_note_activity(den_app *app)
 {
     app->last_activity_us = den_time_now();
+    app->last_input_ms = app_now_ms();
+    app->auto_standby_due = 0u;
     if (app->light_off != 0u)
     {
+        uint8_t was_asleep = app->panel_asleep;
+        uint8_t need_redraw = (uint8_t)(
+            (app->redraw_needed_on_wake != 0u) || (app->draw_pending != 0u)
+                ? 1u
+                : 0u);
+        uint8_t woke = 0u;
+
         app->light_off = 0u;
-        if (app->light != NULL)
+        if (was_asleep != 0u)
+        {
+            if (app->lcd_clock_fn != NULL)
+            {
+                app->lcd_clock_fn(app->lcd_clock_ctx, 1u);
+            }
+            if (app_panel_usable(app) != 0u)
+            {
+                if (den_bringup_wake(&app->bringup) == DEN_OK)
+                {
+                    woke = 1u;
+                }
+            }
+            app->panel_asleep = 0u;
+            if ((woke != 0u) && (need_redraw != 0u))
+            {
+                if (app_draw_router(app) == DEN_OK)
+                {
+                    app->ui_dirty = 1u;
+                    app_flush_complete(app);
+                    if ((app->bringup.fb.flushing == 0u)
+                        && (den_fb_dirty_rows(&app->bringup.fb) == 0u))
+                    {
+                        app->ui_dirty = 0u;
+                        app->draw_pending = 0u;
+                    }
+                }
+            }
+            app->redraw_needed_on_wake = 0u;
+            if ((woke == 0u) && (app->light != NULL))
+            {
+                (void)den_backlight_on(app->light);
+            }
+        }
+        else if (app->light != NULL)
         {
             (void)den_backlight_on(app->light);
         }
     }
     app->sleep_expired = 0u;
+}
+
+/* §6.6's auto-standby (Wave 4), once per pass. Due only when nothing is
+ * playing, nothing is plugged in (charging_active, set by main.c from VBUS,
+ * USB activity or the charging screen), and the idle reference is older
+ * than the threshold — 90 s, or 30 s under Hold. The reference is the last
+ * input, reset again whenever playback pauses or stops, so pausing after
+ * hours of playback earns the full grace after the pause instead of an
+ * instant power-off. */
+static void app_service_auto_standby(den_app *app)
+{
+    uint8_t playing =
+        (app->playback != NULL)
+            ? den_playback_bridge_is_playing(app->playback)
+            : 0u;
+    uint32_t now_ms = app_now_ms();
+    uint32_t limit;
+
+    if ((app->prev_playing != 0u) && (playing == 0u))
+    {
+        app->last_input_ms = now_ms;
+    }
+    app->prev_playing = playing;
+
+    if ((playing != 0u) || (app->charging_active != 0u))
+    {
+        app->auto_standby_due = 0u;
+        return;
+    }
+    limit = (app->hold_active != 0u) ? DEN_APP_HOLD_STANDBY_MS
+                                     : DEN_APP_AUTO_STANDBY_MS;
+    if ((uint32_t)(now_ms - app->last_input_ms) >= limit)
+    {
+        app->auto_standby_due = 1u;
+    }
 }
 
 /* §4.7 row 5's backlight timeout and §4.1's sleep timer, once per loop pass.
@@ -695,16 +953,15 @@ static void app_service_timers(den_app *app)
         return;
     }
 
+    /* The user's own timeout, at exactly its length: app_enter_light_off
+     * only adds the panel sleep and the LCD clock gate behind the same
+     * backlight edge, so no timeout is shortened by a millisecond. */
     timeout_ms = den_ui_router_backlight_timeout_ms(&app->ui_router);
     if ((timeout_ms > 0u) && (app->light_off == 0u)
         && (den_time_since(app->last_activity_us)
             >= timeout_ms * APP_US_PER_MS))
     {
-        if (app->light != NULL)
-        {
-            (void)den_backlight_off(app->light);
-        }
-        app->light_off = 1u;
+        app_enter_light_off(app);
     }
 
     /* Arm on a change of mode, and only then: re-arming every pass would make
@@ -737,11 +994,7 @@ static void app_service_timers(den_app *app)
         app->sleep_deadline_us = 0u;
         app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
         den_ui_router_clear_sleep(&app->ui_router);
-        if (app->light != NULL)
-        {
-            (void)den_backlight_off(app->light);
-        }
-        app->light_off = 1u;
+        app_enter_light_off(app);
         app->sleep_expired = 1u;
         (void)app_draw_router(app);
         app->ui_dirty = 1u;
@@ -753,15 +1006,15 @@ static void app_service_timers(den_app *app)
         app->sleep_deadline_us = 0u;
         app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
         den_ui_router_clear_sleep(&app->ui_router);
-        if (app->light != NULL)
-        {
-            (void)den_backlight_off(app->light);
-        }
-        app->light_off = 1u;
+        app_enter_light_off(app);
         app->sleep_expired = 1u;
         (void)app_draw_router(app);
         app->ui_dirty = 1u;
     }
+
+    /* §6.6's standby, beside the two timers above: same pass cadence, same
+     * "the program acts on the flag" split (main.c powers off). */
+    app_service_auto_standby(app);
 
     if (app->safe_mode_counting != 0u)
     {
@@ -846,6 +1099,8 @@ static void app_enter_loop(den_app *app)
     /* The light is on (den_bringup_boot left it on) and this pass is the first
      * activity there has ever been, so both timers start from here. */
     app->last_activity_us = den_time_now();
+    app->last_input_ms = app_now_ms();
+    app->prev_playing = 0u;
     app->light_off = 0u;
     app->sleep_expired = 0u;
     app->sleep_deadline_us = 0u;
@@ -939,6 +1194,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     {
         return;
     }
+    app->hold_active = (ev.hold != 0u) ? 1u : 0u;
 
     /* §6.6: flipping hold ON cancels any held buttons without fabricating a
      * release edge, and keeps a dark screen asleep. */
@@ -964,6 +1220,10 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         app->next_scrub_active = 0u;
         app->menu_down = 0u;
         app->menu_hold_fired = 0u;
+        /* Engaging Hold is an interaction (the 30 s standby counts from
+         * here) but it never wakes a dark screen: §6.6's hold blocks the
+         * wheel and every button, this switch included as a wake. */
+        app->last_input_ms = app_now_ms();
         return;
     }
 
@@ -979,6 +1239,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             return;
         }
         app->last_activity_us = den_time_now();
+        app->last_input_ms = app_now_ms();
     }
 
     /* §3.6 / §6.6: any button edge dismisses the Charging screen back to Root
@@ -1480,6 +1741,15 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
         return; /* §10.8's order owns the boot; the loop begins after it */
     }
 
+    /* A sleeping panel is never flushed to: background churn while dark
+     * keeps ui_dirty clean, and the wake path repaints and flushes whole
+     * before the light returns (app_note_activity). */
+    if (app->panel_asleep != 0u)
+    {
+        app->ui_dirty = 0u;
+        return;
+    }
+
     if (fb->flushing == 0u)
     {
         /* A draw that refused, or landed while the LCD was flushing, is
@@ -1495,6 +1765,7 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
         if (den_fb_dirty_rows(fb) == 0u)
         {
             app->ui_dirty = 0u; /* the screen on the glass matches the buffer */
+            app->pb_clock_dirty = 0u;
             return;
         }
         err = den_fb_flush_begin(fb);
@@ -1515,6 +1786,7 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
     if (done != 0u)
     {
         app->ui_dirty = 0u;
+        app->pb_clock_dirty = 0u;
     }
 }
 
@@ -1650,7 +1922,13 @@ den_err den_app_poll(den_app *app)
     if ((app->library != NULL)
         && (den_library_bridge_service(app->library) != 0))
     {
-        if (app_draw_router(app) == DEN_OK)
+        /* A rebuilt window while dark is remembered, not drawn: the panel
+         * is asleep and the wake repaints the new window whole. */
+        if ((app->light_off != 0u) || (app->panel_asleep != 0u))
+        {
+            app->redraw_needed_on_wake = 1u;
+        }
+        else if (app_draw_router(app) == DEN_OK)
         {
             app->ui_dirty = 1u;
         }
@@ -1664,20 +1942,55 @@ den_err den_app_poll(den_app *app)
          * remaining and progress every pass, but nothing redrew for it.
          * Redraw when the visible second, progress byte, play state or
          * track changed since the last clean draw, on the two screens
-         * that show them; elsewhere just resync the snapshot. */
+         * that show them; elsewhere just resync the snapshot.
+         *
+         * Wave 4 splits that redraw in two. While the light is off the
+         * one-second tick is suppressed completely — the snapshot stays
+         * stale on purpose, redraw_needed_on_wake remembers the debt, and
+         * the wake repaints once instead of waking the panel every second.
+         * While lit in the FULL view, a clock-only change redraws just
+         * the ~54-row transport band (draw_clock_only_count counts them);
+         * anything else falls through to the full draw. */
         {
             uint32_t elapsed_s =
                 den_playback_bridge_elapsed(app->playback) / 1000u;
+            uint8_t changed =
+                ((elapsed_s != app->last_drawn_elapsed_s)
+                 || (app->ui_router.now_playing.progress_255
+                     != app->last_drawn_progress_255)
+                 || (app->ui_router.now_playing.playing
+                     != app->last_drawn_playing)
+                 || (app->playback->current_hash
+                     != app->last_drawn_track_hash))
+                    ? 1u
+                    : 0u;
 
-            if ((elapsed_s != app->last_drawn_elapsed_s)
-                || (app->ui_router.now_playing.progress_255
-                    != app->last_drawn_progress_255)
-                || (app->ui_router.now_playing.playing
-                    != app->last_drawn_playing)
-                || (app->playback->current_hash
-                    != app->last_drawn_track_hash))
+            if (changed != 0u)
             {
-                if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                if ((app->light_off != 0u) || (app->panel_asleep != 0u))
+                {
+                    app->redraw_needed_on_wake = 1u;
+                }
+                else if (app_np_clock_only_ok(app) != 0u)
+                {
+                    den_err clock_err = den_ui_now_playing_draw_clock(
+                        &app->ui_frame, &app->ui_router.now_playing);
+
+                    if (clock_err == DEN_OK)
+                    {
+                        app_snapshot_take(app);
+                        app->ui_dirty = 1u;
+                        app->pb_clock_dirty = 1u;
+                        app->draw_clock_only_count++;
+                        app->draw_pending =
+                            (app->bringup.fb.flushing != 0u) ? 1u : 0u;
+                    }
+                    else
+                    {
+                        (void)app_draw_router(app);
+                    }
+                }
+                else if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
                     || (app->ui_router.active == DEN_UI_SCREEN_ROOT))
                 {
                     (void)app_draw_router(app);
@@ -1730,6 +2043,7 @@ void den_app_force_charging(den_app *app)
     {
         return;
     }
+    app->charging_active = 1u;
     app->battery_charging_auto = 1u;
     app->charging_dismissed = 0u;
     (void)den_app_show_screen(app, DEN_UI_SCREEN_CHARGING);
@@ -1790,6 +2104,131 @@ den_err den_app_set_playback(den_app *app, struct den_playback_bridge *playback)
     }
     app->playback = playback;
     return DEN_OK;
+}
+
+void den_app_set_lcd_clock(den_app *app, den_app_lcd_clock_fn fn,
+                           void *context)
+{
+    if (app == NULL)
+    {
+        return;
+    }
+    app->lcd_clock_fn = fn;
+    app->lcd_clock_ctx = context;
+}
+
+/* --- the power governor (Wave 4) -------------------------------------------
+ *
+ * Pure policy, exported for main.c and for the host suite: the same answers
+ * in both places, from the same numbers. No clock is read here — now_ms and
+ * last_disk_ms are the caller's — and no register is touched.
+ */
+
+/* BOOST whenever the machine has real work at full speed: a USB session, a
+ * burst or refill the bridge says needs it, an awake disk under an open
+ * library (ATA PIO wants HCLK at its full 108 MHz), or an actively lit
+ * screen (drawing, flushing, or a half-second from the last touch, inside
+ * §6.7's 33 ms feel). CRUISE only in the pocket case: light off, no USB, no
+ * boost owed, and the disk already asleep while playback runs from the
+ * RAM ring. Everything else — lit idle — is NORMAL. */
+uint8_t den_app_desired_cpu_perf(const den_app *app, uint8_t usb_active,
+                                 uint8_t disk_sleeping, uint8_t needs_boost,
+                                 uint32_t now_ms)
+{
+    uint8_t disk_open;
+
+    if (app == NULL)
+    {
+        return (uint8_t)DEN_BOARD_PERF_NORMAL;
+    }
+    if ((usb_active != 0u) || (needs_boost != 0u))
+    {
+        return (uint8_t)DEN_BOARD_PERF_BOOST;
+    }
+    disk_open =
+        ((app->library != NULL) && (app->library->open != 0u)) ? 1u : 0u;
+    if ((disk_sleeping == 0u) && (disk_open != 0u))
+    {
+        return (uint8_t)DEN_BOARD_PERF_BOOST;
+    }
+    if ((app->light_off == 0u)
+        && ((app->bringup.fb.flushing != 0u) || (app->ui_dirty != 0u)
+            || (app->draw_pending != 0u)
+            || ((uint32_t)(now_ms - app->last_input_ms) < 500u)))
+    {
+        return (uint8_t)DEN_BOARD_PERF_BOOST;
+    }
+    if ((app->light_off != 0u) && (usb_active == 0u)
+        && (needs_boost == 0u) && (disk_sleeping != 0u))
+    {
+        return (uint8_t)DEN_BOARD_PERF_CRUISE;
+    }
+    return (uint8_t)DEN_BOARD_PERF_NORMAL;
+}
+
+/* The WFI budget for the next loop pass. Zero — no sleep — while USB is up,
+ * disk IO is busy, or a frame is still being pushed. Lit idle gets 8 ms, so
+ * a wheel turn or button still lands well inside the 33 ms pass budget.
+ * Dark playback gets 45 ms: the 1 MiB PCM ring holds ~5.9 s and each
+ * 4,096-frame I2S half ~93 ms, so a 45 ms park cannot starve either. Dark
+ * and paused gets the full 100 ms on the way to auto-standby. */
+uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
+                                 uint8_t busy_io)
+{
+    if (app == NULL)
+    {
+        return 0u;
+    }
+    if ((usb_active != 0u) || (busy_io != 0u)
+        || (app->bringup.fb.flushing != 0u) || (app->ui_dirty != 0u))
+    {
+        return 0u;
+    }
+    if (app->light_off == 0u)
+    {
+        return 8000u;
+    }
+    if ((app->playback != NULL)
+        && (den_playback_bridge_is_playing(app->playback) != 0u))
+    {
+        return 45000u;
+    }
+    return 100000u;
+}
+
+/* The disk-sleep moment. While playing, the burst's end is the moment when
+ * the ring can run alone: dark, immediately once the bridge says the disk
+ * may sleep; lit, after 2 s quiet so a tap that needs the disk does not pay
+ * a spin-up. Paused or browsing, 4 s of disk quiet. Already asleep, closed,
+ * or no app: never (again). */
+uint8_t den_app_should_sleep_disk(const den_app *app, uint8_t disk_open,
+                                  uint8_t disk_sleeping,
+                                  uint8_t disk_can_sleep,
+                                  uint32_t last_disk_ms, uint32_t now_ms)
+{
+    uint8_t playing;
+
+    if ((app == NULL) || (disk_open == 0u) || (disk_sleeping != 0u))
+    {
+        return 0u;
+    }
+    playing =
+        (app->playback != NULL)
+            ? den_playback_bridge_is_playing(app->playback)
+            : 0u;
+    if (playing != 0u)
+    {
+        if (disk_can_sleep == 0u)
+        {
+            return 0u;
+        }
+        if (app->light_off != 0u)
+        {
+            return 1u;
+        }
+        return ((uint32_t)(now_ms - last_disk_ms) >= 2000u) ? 1u : 0u;
+    }
+    return ((uint32_t)(now_ms - last_disk_ms) >= 4000u) ? 1u : 0u;
 }
 
 /* --- the charging screen and the About row ------------------------------- */
@@ -2101,6 +2540,9 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
                           ? 1u
                           : 0u);
 
+        /* The standby interlock reads the same fact the screen does. */
+        app->charging_active = cable_charging;
+
         if ((usb_data_active == 0u) && (cable_charging != 0u))
         {
             if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
@@ -2151,11 +2593,21 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         (uint8_t)(((batt->usb_present != 0u) || (batt->full != 0u)) ? 1u : 0u);
     app->battery_usb_data_active = usb_data_active;
 
+    if (usb_data_active != 0u)
+    {
+        app->charging_active = 1u;
+    }
+
     if ((changed != 0u) && (app->ui_frame.fb != NULL))
     {
         /* The active screen, whichever it is: entering and leaving Charging is
-         * a picture change, and a reading that moved a number is one too. */
-        if (app_draw_router(app) == DEN_OK)
+         * a picture change, and a reading that moved a number is one too.
+         * While dark the change is owed to the wake repaint, not drawn. */
+        if ((app->light_off != 0u) || (app->panel_asleep != 0u))
+        {
+            app->redraw_needed_on_wake = 1u;
+        }
+        else if (app_draw_router(app) == DEN_OK)
         {
             app->ui_dirty = 1u;
         }

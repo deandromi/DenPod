@@ -57,13 +57,38 @@
 #include "den_wav.h"
 
 /* The queue's arena. A run longer than this keeps the first rows; the queue's
- * capacity is the caller's choice and this is the program's. */
-#define DEN_PLAYBACK_QUEUE_ROWS 128u
+ * capacity is the caller's choice and this is the program's. 8,192 rows is
+ * `uint32_t` throughout (the widened den_model_queue), so selecting track
+ * #500 of a long album never clamps to a byte-sized row. */
+#define DEN_PLAYBACK_QUEUE_ROWS 8192u
 
-/* Four chunks of 1,024 stereo pairs: 16 KiB of ring, §12.9's fixed-chunk shape.
- * The chunk is the unit §12.12 yields at. */
-#define DEN_PLAYBACK_RING_CHUNKS 4u
+/* The Now Playing queue view shows a 32-row window of that arena, never the
+ * whole run: ui_queue_* below hold only the visible window around
+ * `queue_first`, published with `queue_base`/`queue_window`. */
+#define DEN_PLAYBACK_UI_QUEUE_WINDOW 32u
+
+/* Decoded PCM ring: 256 chunks of 1,024 stereo pairs = 1 MiB (5.94 s at
+ * 44.1 kHz), §12.9's fixed-chunk shape. The chunk is the unit §12.12 yields
+ * at; 256 is a power of two so indexing is a mask, never a divide. */
+#define DEN_PLAYBACK_RING_CHUNKS 256u
+#define DEN_PLAYBACK_RING_MASK (DEN_PLAYBACK_RING_CHUNKS - 1u)
 #define DEN_PLAYBACK_CHUNK_PAIRS 1024u
+
+/* Compressed prefetch ring: 32 MiB of the 64 MiB DRAM holds the next
+ * tracks' compressed bytes, so a whole burst (to the 28 MiB high watermark,
+ * past several tracks) plays from RAM while the HDD sleeps. Power of two:
+ * every index is `& DEN_PLAYBACK_PREFETCH_MASK`, no divide or modulo. The
+ * guard lets a host build shrink it, but the default is the device size and
+ * host instances are `static` (33.5 MiB never fits a stack frame). */
+#ifndef DEN_PLAYBACK_PREFETCH_BYTES
+#define DEN_PLAYBACK_PREFETCH_BYTES (1u << 25)
+#endif
+#define DEN_PLAYBACK_PREFETCH_MASK (DEN_PLAYBACK_PREFETCH_BYTES - 1u)
+#define DEN_PLAYBACK_PREFETCH_LOW (DEN_PLAYBACK_PREFETCH_BYTES >> 3)
+#define DEN_PLAYBACK_PREFETCH_HIGH \
+    (DEN_PLAYBACK_PREFETCH_BYTES - DEN_PLAYBACK_PREFETCH_LOW)
+#define DEN_PLAYBACK_PREFETCH_CHUNK 65536u
+#define DEN_PLAYBACK_PREFETCH_SEGMENTS 16u
 
 /* The feed window. The largest atomic unit the accepted streams declare is a
  * FLAC frame under 37 KiB (den_flac.h), so 64 KiB leaves room for a frame plus
@@ -90,6 +115,32 @@ typedef int (*den_playback_track_source_fn)(void *context,
                                             uint64_t *out_length);
 
 struct den_library_bridge;
+
+/* One track's run inside the prefetch ring. Segments are queued in play
+ * order: segment 0 is the track the decoder is feeding from, the tail is
+ * the last track whose bytes are still being burst in. `ring_start` +
+ * `ring_bytes` locate the segment's bytes in the circular ring (wrapping
+ * at DEN_PLAYBACK_PREFETCH_MASK); `read_cursor` counts segment bytes
+ * already handed to the decoder window, `file_filled` counts disk bytes
+ * already read into the ring. `base_offset` is the file offset at
+ * `ring_start` (non-zero only for a segment seeded by a seek, whose ring
+ * bytes begin mid-file). */
+typedef struct den_playback_prefetch_segment
+{
+    uint8_t valid;
+    uint8_t eof;
+    uint8_t format;
+    uint8_t reserved;
+    den_model_track track;
+    uint64_t file_len;
+    uint64_t file_filled;
+    uint32_t ring_start;
+    uint32_t ring_bytes;
+    uint32_t read_cursor;
+    uint64_t base_offset;
+    den_playback_read_fn read;
+    void *read_context;
+} den_playback_prefetch_segment;
 
 typedef struct den_playback_bridge
 {
@@ -137,6 +188,45 @@ typedef struct den_playback_bridge
      * a host suite drives the composed path to the ring and stops there. */
     den_codec *codec;
     den_i2s *i2s;
+    den_pmu *pmu; /* borrowed by bind_pmu; the codec's lazy power-off door */
+
+    /* Lazy codec power-off: 5 s after playback stops being `running` the
+     * codec is powered down (den_codec_power_off) and brought back muted
+     * by the next pb_audio_begin. `pause_since_ms` is stamped from
+     * den_time_now() at the transition; `pause_since_valid` distinguishes
+     * "never paused" from a stamp of zero. */
+    uint8_t codec_powered_down;
+    uint8_t pause_since_valid;
+    uint32_t pause_since_ms;
+    uint32_t last_clock_ms;
+    uint32_t last_clock_sec;
+    uint8_t last_clock_valid;
+
+    /* The 32 MiB compressed prefetch ring and its segment queue. Static
+     * `.bss` on device (~33.5 MiB of 64 MiB DRAM with the PCM ring); a host
+     * instance is likewise file-static, never a stack local. */
+    uint8_t prefetch_ring[DEN_PLAYBACK_PREFETCH_BYTES]
+        __attribute__((aligned(4)));
+    den_playback_prefetch_segment
+        prefetch_segments[DEN_PLAYBACK_PREFETCH_SEGMENTS];
+    uint32_t prefetch_segment_count;
+    uint32_t prefetch_buffered_bytes; /* ring bytes not yet handed to a window */
+    uint32_t prefetch_write_pos;
+    uint8_t prefetch_filling;  /* a burst is reading from storage */
+    uint8_t prefetch_no_next;  /* tail is EOF and no next segment could open */
+    uint32_t prefetch_bursts;  /* bursts completed (high watermark or all EOF) */
+    uint32_t prefetch_reads;   /* bounded disk reads performed for the ring */
+
+    /* One assembled DMA batch: up to DEN_I2S_HALF_FRAMES (4,096 frames =
+     * four 1,024-pair chunks) copied out of consecutive ring chunks and
+     * handed to den_i2s_write in one call. `i2s_batch_pairs` counts the
+     * frames each contributing chunk supplied, in ring order, so a chunk's
+     * clock/scrobbling is accounted exactly when its frames are accepted. */
+    int16_t i2s_batch[DEN_I2S_HALF_FRAMES * 2u];
+    uint32_t i2s_batch_len;
+    uint32_t i2s_batch_accepted;
+    uint32_t i2s_batch_pairs[16];
+    uint32_t i2s_batch_chunk_count;
 
     /* The chunk being handed to the DMA, and how much of it has been accepted.
      * A ring chunk is popped only once `den_i2s_write` has taken every pair,
@@ -211,7 +301,7 @@ typedef struct den_playback_bridge
     uint8_t rg_scanned;
 
     den_model_track orig_slots[DEN_PLAYBACK_QUEUE_ROWS];
-    uint16_t orig_count;
+    uint32_t orig_count;
     uint8_t shuffle_seen;
     uint32_t rng_state;
 
@@ -222,7 +312,7 @@ typedef struct den_playback_bridge
     uint32_t current_album_id;
     uint32_t consecutive_bad_tracks;
     uint32_t pending_seek_ms;
-    uint8_t gapless_tail_chunks;
+    uint32_t gapless_tail_chunks; /* PCM ring chunks of the old track left */
     uint8_t gapless_pending;
     uint8_t lyric_user_scrolled;
     uint8_t eq_custom_seen;
@@ -230,10 +320,10 @@ typedef struct den_playback_bridge
     uint8_t queue_mixed_spoken;
     uint32_t lyric_last_active;
 
-    den_ui_np_queue_item ui_queue_items[DEN_PLAYBACK_QUEUE_ROWS];
-    char ui_queue_nums[DEN_PLAYBACK_QUEUE_ROWS][6];
-    char ui_queue_titles[DEN_PLAYBACK_QUEUE_ROWS][DEN_PLAYBACK_TEXT_BYTES];
-    char ui_queue_durs[DEN_PLAYBACK_QUEUE_ROWS][DEN_PLAYBACK_TIME_BYTES];
+    den_ui_np_queue_item ui_queue_items[DEN_PLAYBACK_UI_QUEUE_WINDOW];
+    char ui_queue_nums[DEN_PLAYBACK_UI_QUEUE_WINDOW][6];
+    char ui_queue_titles[DEN_PLAYBACK_UI_QUEUE_WINDOW][DEN_PLAYBACK_TEXT_BYTES];
+    char ui_queue_durs[DEN_PLAYBACK_UI_QUEUE_WINDOW][DEN_PLAYBACK_TIME_BYTES];
     char ui_queue_count_text[24];
 
     int8_t eq_levels[DEN_AUDIO_EQ_BANDS];
@@ -347,5 +437,31 @@ void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge);
  * next arm uses it without rescanning the log. */
 void den_playback_bridge_set_sleep_timer_minutes(den_playback_bridge *bridge,
                                                  uint8_t minutes);
+
+/* Contract D (Wave 4A power hooks). Borrow the PMU the codec's supply and
+ * bus live on, so the lazy codec power-off can re-initialise it; NULL
+ * unbinds (no lazy power-off then). */
+void den_playback_bridge_bind_pmu(den_playback_bridge *bridge, den_pmu *pmu);
+
+/* 1 while a stream is actually sounding toward the ring: started, running
+ * and not refused. 0 for NULL. */
+uint8_t den_playback_bridge_is_playing(const den_playback_bridge *bridge);
+
+/* 1 when the HDD may sleep: nothing is started, or a burst has completed
+ * (filling stopped at/above the low watermark), or every queued track is
+ * buffered to EOF. Drops to 0 the moment a burst is filling or the
+ * buffered bytes fall below DEN_PLAYBACK_PREFETCH_LOW. */
+uint8_t den_playback_bridge_disk_can_sleep(const den_playback_bridge *bridge);
+
+/* 1 while a prefetch burst is reading storage, or while playing with the
+ * decoded PCM ring below half full (fast decode refill); else the CPU
+ * governor may cruise. */
+uint8_t den_playback_bridge_needs_cpu_boost(const den_playback_bridge *bridge);
+
+/* DMA-only pump, signature-identical to den_disk_yield_fn: while playing,
+ * hand already-decoded PCM (up to DEN_I2S_HALF_FRAMES) to the I2S without
+ * touching storage, the app, or starting any disk read. Safe to call from
+ * a storage wake yield during HDD spin-up. `context` is the bridge. */
+void den_playback_bridge_service_dma_only(void *context);
 
 #endif /* DEN_PLAYBACK_BRIDGE_H_INCLUDED */

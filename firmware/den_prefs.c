@@ -30,6 +30,14 @@ struct prefs_scan
     uint64_t u64_val;
     uint8_t found_queue;
     den_prefs_queue_record *queue_out;
+    /* The chunked queue assembly: a manifest seen, the chunks it still
+     * waits for, and which of them have arrived (one bit per chunk index,
+     * at most DEN_PREFS_QUEUE_CHUNKS_MAX of them). */
+    uint8_t queue_chunked;
+    uint16_t queue_total;
+    uint16_t queue_chunks_needed;
+    uint16_t queue_chunk_mask;
+    uint16_t queue_chunk_full_mask;
     uint8_t found_failure;
     den_prefs_failure_record failure_out;
 };
@@ -80,6 +88,49 @@ static void prefs_put64(uint8_t *p, uint64_t value)
 {
     prefs_put32(&p[0], (uint32_t)(value & 0xFFFFFFFFu));
     prefs_put32(&p[4], (uint32_t)(value >> 32));
+}
+
+/* The chunk arithmetic, by subtraction only: this image has no divide
+ * (§1.2), and at most nine iterations separate the two spellings. */
+static uint16_t prefs_queue_chunks_needed(uint16_t total)
+{
+    uint16_t needed = 0u;
+    uint16_t remaining = total;
+
+    while (remaining > 0u)
+    {
+        uint16_t take = (remaining > DEN_PREFS_QUEUE_CHUNK_TRACKS)
+                            ? (uint16_t)DEN_PREFS_QUEUE_CHUNK_TRACKS
+                            : remaining;
+
+        remaining = (uint16_t)(remaining - take);
+        ++needed;
+    }
+    return needed;
+}
+
+/* How many hashes chunk `index` of a `total`-track queue must carry: a full
+ * chunk everywhere but the last, where the remainder (1..chunk) rides. */
+static uint16_t prefs_queue_chunk_expected(uint16_t total, uint16_t index)
+{
+    uint16_t remaining = total;
+    uint16_t i;
+
+    for (i = 0u; i < index; ++i)
+    {
+        if (remaining > DEN_PREFS_QUEUE_CHUNK_TRACKS)
+        {
+            remaining = (uint16_t)(remaining
+                                   - DEN_PREFS_QUEUE_CHUNK_TRACKS);
+        }
+        else
+        {
+            remaining = 0u;
+        }
+    }
+    return (remaining > DEN_PREFS_QUEUE_CHUNK_TRACKS)
+               ? (uint16_t)DEN_PREFS_QUEUE_CHUNK_TRACKS
+               : remaining;
 }
 
 static void prefs_scan_init(struct prefs_scan *scan, uint16_t type, uint32_t key)
@@ -165,8 +216,13 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
     {
         return DEN_STATE_OK;
     }
-    if ((type != scan->type)
-        || ((scan->match_any_key == 0u) && (key != scan->key)))
+    /* A queue scan takes the manifest type and its chunk type together; the
+     * chunk assembly below is what tells a live chunk from a stale one. */
+    if (((type != scan->type)
+         && !((scan->type == DEN_PREFS_TYPE_QUEUE)
+              && (type == DEN_PREFS_TYPE_QUEUE_CHUNK)))
+        || ((scan->match_any_key == 0u) && (key != scan->key)
+            && (type != DEN_PREFS_TYPE_QUEUE_CHUNK)))
     {
         return DEN_STATE_OK;
     }
@@ -207,26 +263,96 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
     {
         uint16_t count = prefs_le16(&bytes[0]);
         uint16_t cursor = prefs_le16(&bytes[2]);
-        uint32_t expected;
 
-        if (count <= DEN_PREFS_QUEUE_MAX_TRACKS)
+        if ((count <= DEN_PREFS_QUEUE_CHUNK_TRACKS)
+            && (length
+                == DEN_PREFS_QUEUE_HEADER_BYTES + ((uint32_t)count * 8u)))
         {
-            expected = DEN_PREFS_QUEUE_HEADER_BYTES + ((uint32_t)count * 8u);
-            if (length == expected)
-            {
-                uint32_t i;
+            /* The legacy single record, complete on its own — including
+             * every record an older firmware wrote. It supersedes any
+             * chunked assembly in progress: chunk records still in the log
+             * from an earlier, larger queue are not this queue's tail. */
+            uint32_t i;
 
-                scan->found_queue = 1u;
-                scan->queue_out->count = count;
-                scan->queue_out->cursor = cursor;
-                scan->queue_out->elapsed_ms = prefs_le32(&bytes[4]);
-                for (i = 0u; i < (uint32_t)count; ++i)
-                {
-                    scan->queue_out->hashes[i] =
-                        prefs_le64(&bytes[DEN_PREFS_QUEUE_HEADER_BYTES
-                                          + (i * 8u)]);
-                }
+            scan->queue_chunked = 0u;
+            scan->queue_total = count;
+            scan->queue_chunks_needed = 1u;
+            scan->queue_chunk_mask = 0u;
+            scan->queue_chunk_full_mask = 0u;
+            scan->found_queue = 1u;
+            scan->queue_out->count = count;
+            scan->queue_out->cursor = cursor;
+            scan->queue_out->elapsed_ms = prefs_le32(&bytes[4]);
+            for (i = 0u; i < (uint32_t)count; ++i)
+            {
+                scan->queue_out->hashes[i] =
+                    prefs_le64(&bytes[DEN_PREFS_QUEUE_HEADER_BYTES
+                                      + (i * 8u)]);
             }
+        }
+        else if ((count > DEN_PREFS_QUEUE_CHUNK_TRACKS)
+                 && (count <= DEN_PREFS_QUEUE_MAX_TRACKS)
+                 && (length == DEN_PREFS_QUEUE_HEADER_BYTES))
+        {
+            /* The chunked manifest: header alone, hashes in the chunk
+             * records that follow it (compaction preserves that order, so
+             * the live manifest still precedes its live chunks). The
+             * assembly starts empty; refusal to complete is a torn save,
+             * answered by found_queue staying clear. */
+            uint16_t i;
+
+            scan->queue_chunked = 1u;
+            scan->queue_total = count;
+            scan->queue_chunks_needed = prefs_queue_chunks_needed(count);
+            scan->queue_chunk_mask = 0u;
+            scan->queue_chunk_full_mask = 0u;
+            for (i = 0u; i < scan->queue_chunks_needed; ++i)
+            {
+                scan->queue_chunk_full_mask
+                    = (uint16_t)(scan->queue_chunk_full_mask
+                                 | (uint16_t)(1u << i));
+            }
+            scan->found_queue = 0u;
+            scan->queue_out->count = count;
+            scan->queue_out->cursor = cursor;
+            scan->queue_out->elapsed_ms = prefs_le32(&bytes[4]);
+        }
+    }
+    else if ((type == DEN_PREFS_TYPE_QUEUE_CHUNK)
+             && (scan->queue_out != NULL) && (scan->queue_chunked != 0u)
+             && (length >= DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES))
+    {
+        uint16_t chunk_count = prefs_le16(&bytes[0]);
+        uint16_t chunk_index = prefs_le16(&bytes[2]);
+        uint16_t total = prefs_le16(&bytes[4]);
+        uint16_t bit;
+
+        /* Only this assembly's chunks count: the total is the manifest's
+         * identity here, so a chunk left by another queue (above all one
+         * with a different total) cannot splice into this one. */
+        if ((total == scan->queue_total)
+            && (chunk_index < scan->queue_chunks_needed)
+            && (chunk_count
+                == prefs_queue_chunk_expected(total, chunk_index))
+            && (chunk_count <= DEN_PREFS_QUEUE_CHUNK_TRACKS)
+            && (length == DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES
+                            + ((uint32_t)chunk_count * 8u)))
+        {
+            uint32_t offset = (uint32_t)chunk_index
+                                * DEN_PREFS_QUEUE_CHUNK_TRACKS;
+            uint32_t i;
+
+            for (i = 0u; i < (uint32_t)chunk_count; ++i)
+            {
+                scan->queue_out->hashes[offset + i] =
+                    prefs_le64(&bytes[DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES
+                                      + (i * 8u)]);
+            }
+            bit = (uint16_t)(1u << chunk_index);
+            scan->queue_chunk_mask
+                = (uint16_t)(scan->queue_chunk_mask | bit);
+            if (scan->queue_chunk_mask == scan->queue_chunk_full_mask)
+                scan->found_queue = 1u;
         }
     }
     else if ((type == DEN_PREFS_TYPE_FAILURE)
@@ -778,9 +904,12 @@ den_err den_prefs_load_queue(den_prefs *prefs, den_prefs_queue_record *out)
 
 den_err den_prefs_save_queue(den_prefs *prefs, const den_prefs_queue_record *q)
 {
+    /* One chunk's worth of payload at a time — the old single-record buffer
+     * grew with the queue, and 1024 hashes are 8 KiB of stack this frame
+     * does not have to spend (§12.10's arena is the caller's, not a local's). */
     uint8_t payload[DEN_PREFS_QUEUE_HEADER_BYTES
-                    + (DEN_PREFS_QUEUE_MAX_TRACKS * 8u)];
-    uint32_t len;
+                    + (DEN_PREFS_QUEUE_CHUNK_TRACKS * 8u)];
+    den_err err;
     uint32_t i;
 
     if ((prefs == NULL) || (q == NULL)
@@ -792,17 +921,70 @@ den_err den_prefs_save_queue(den_prefs *prefs, const den_prefs_queue_record *q)
     {
         return DEN_ERR_STATE;
     }
+
+    if (q->count <= DEN_PREFS_QUEUE_CHUNK_TRACKS)
+    {
+        /* The legacy one-record queue, byte for byte: a device that never
+         * heard of chunks reads it exactly as it always has. */
+        uint32_t len;
+
+        prefs_put16(&payload[0], q->count);
+        prefs_put16(&payload[2], q->cursor);
+        prefs_put32(&payload[4], q->elapsed_ms);
+        for (i = 0u; i < (uint32_t)q->count; ++i)
+        {
+            prefs_put64(&payload[DEN_PREFS_QUEUE_HEADER_BYTES + (i * 8u)],
+                        q->hashes[i]);
+        }
+        len = DEN_PREFS_QUEUE_HEADER_BYTES + ((uint32_t)q->count * 8u);
+        return prefs_append(prefs, DEN_PREFS_TYPE_QUEUE,
+                            DEN_PREFS_KEY_QUEUE_STATE, payload, len);
+    }
+
+    /* Manifest first, then the chunks in order — the order the loader's
+     * assembly and compaction's replay both preserve. A chunk the medium
+     * refuses leaves a torn queue the loader answers DEN_ERR_STATE, never a
+     * spliced one: the chunks carry the total they belong to. */
     prefs_put16(&payload[0], q->count);
     prefs_put16(&payload[2], q->cursor);
     prefs_put32(&payload[4], q->elapsed_ms);
-    for (i = 0u; i < (uint32_t)q->count; ++i)
+    err = prefs_append(prefs, DEN_PREFS_TYPE_QUEUE, DEN_PREFS_KEY_QUEUE_STATE,
+                       payload, DEN_PREFS_QUEUE_HEADER_BYTES);
+    if (err != DEN_OK)
+        return err;
+
     {
-        prefs_put64(&payload[DEN_PREFS_QUEUE_HEADER_BYTES + (i * 8u)],
-                    q->hashes[i]);
+        uint32_t offset = 0u;
+        uint32_t index = 0u;
+
+        while (offset < (uint32_t)q->count)
+        {
+            uint32_t remaining = (uint32_t)q->count - offset;
+            uint32_t chunk_count = (remaining > DEN_PREFS_QUEUE_CHUNK_TRACKS)
+                                       ? DEN_PREFS_QUEUE_CHUNK_TRACKS
+                                       : remaining;
+            uint32_t len;
+
+            prefs_put16(&payload[0], (uint16_t)chunk_count);
+            prefs_put16(&payload[2], (uint16_t)index);
+            prefs_put16(&payload[4], q->count);
+            prefs_put16(&payload[6], 0u);
+            for (i = 0u; i < chunk_count; ++i)
+            {
+                prefs_put64(&payload[DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES
+                                     + (i * 8u)],
+                            q->hashes[offset + i]);
+            }
+            len = DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES + (chunk_count * 8u);
+            err = prefs_append(prefs, DEN_PREFS_TYPE_QUEUE_CHUNK, index,
+                               payload, len);
+            if (err != DEN_OK)
+                return err;
+            offset += chunk_count;
+            ++index;
+        }
     }
-    len = DEN_PREFS_QUEUE_HEADER_BYTES + ((uint32_t)q->count * 8u);
-    return prefs_append(prefs, DEN_PREFS_TYPE_QUEUE, DEN_PREFS_KEY_QUEUE_STATE,
-                        payload, len);
+    return DEN_OK;
 }
 
 den_err den_prefs_log_failure(den_prefs *prefs, uint16_t source, uint16_t code,

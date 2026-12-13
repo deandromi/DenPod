@@ -44,6 +44,194 @@ static void storage_port_settle(void *context)
     den_ata_6g_settle(context);
 }
 
+/* --- sleep, wake and the yield --------------------------------------------
+ *
+ * One order on the way down: flush (so the medium holds everything the cache
+ * did), STANDBY IMMEDIATE (the drive parks itself), the controller clock
+ * gate (den_ata_6g_shutdown), then optionally the rail. The way back up is
+ * the rail first with a yielded settle, then the controller bring-up
+ * den_storage_open itself uses — den_ata_6g_power_up, which is also what
+ * re-opens the clock gate — and, only when the rail was cut, an IDENTIFY.
+ * The windows recorded at open are the partition map's facts and survive
+ * both directions; nothing here re-reads the MBR.
+ */
+
+static void storage_yield(den_storage *s)
+{
+    if ((s != NULL) && (s->yield_fn != NULL))
+        s->yield_fn(s->yield_ctx);
+}
+
+void den_storage_set_yield(den_storage *s, den_disk_yield_fn fn, void *ctx)
+{
+    if (s == NULL)
+        return;
+    s->yield_fn = fn;
+    s->yield_ctx = ctx;
+}
+
+/* The ATA power calls take microseconds; this module's clock is the
+ * millisecond one den_storage_open was handed. The conversion is one
+ * multiply, and a missing clock records zero rather than inventing a time. */
+static uint64_t storage_now_us(const den_storage *s)
+{
+    if ((s == NULL) || (s->clock_ms == NULL))
+        return 0u;
+    return (uint64_t)s->clock_ms(s->clock_ctx) * 1000u;
+}
+
+/* The rail settle, in slices: yield first (audio gets its slice), then pace
+ * the slice out on the millisecond clock when one is ticking. The spin bound
+ * is the count form of the settle — a clock that never advances ends the
+ * slice by bound, never by hanging the wake. No divide: the slice length is
+ * the constant DEN_STORAGE_RAIL_SETTLE_CHUNK_MS, waited out by subtraction. */
+static void storage_rail_settle(den_storage *s)
+{
+    uint32_t chunk;
+
+    for (chunk = 0u; chunk < DEN_STORAGE_RAIL_SETTLE_CHUNKS; ++chunk)
+    {
+        uint32_t spins;
+
+        storage_yield(s);
+        if (s->clock_ms == NULL)
+            continue;
+        {
+            uint32_t start = s->clock_ms(s->clock_ctx);
+
+            for (spins = 0u; spins < 1000000u; ++spins)
+            {
+                if ((uint32_t)(s->clock_ms(s->clock_ctx) - start)
+                    >= DEN_STORAGE_RAIL_SETTLE_CHUNK_MS)
+                    break;
+            }
+        }
+    }
+}
+
+/* Poll one ATA request to completion, yielding between BUSY slices — the
+ * same wait den_ata_read performs without a yield, with one here instead. */
+static den_ata_status storage_poll_wait(den_storage *s,
+                                        struct den_ata_request *request)
+{
+    den_ata_status status;
+
+    for (;;)
+    {
+        status = den_ata_poll(request, &s->ata);
+        if (status != DEN_ATA_BUSY)
+            return status;
+        storage_yield(s);
+    }
+}
+
+static den_err storage_ata_error(den_ata_status status)
+{
+    if (status == DEN_ATA_OK)
+        return DEN_OK;
+    if (status == DEN_ATA_TIMEOUT)
+        return DEN_ERR_TIMEOUT;
+    if (status == DEN_ATA_PARAM)
+        return DEN_ERR_ARGUMENT;
+    return DEN_ERR_STATE;
+}
+
+den_err den_storage_sleep(den_storage *s, uint8_t cut_rail)
+{
+    den_err err;
+
+    if (s == NULL)
+        return DEN_ERR_ARGUMENT;
+    if (s->open == 0u)
+        return DEN_ERR_STATE;
+    if (s->disk_sleeping != 0u)
+        return DEN_OK;
+
+    /* A flush is only meaningful once IDENTIFY has answered; an unready
+     * drive has no cache worth the medium's time. A flush that refuses
+     * aborts the sleep: parking over an unflushed cache is the write the
+     * teardown order exists to keep off the medium. */
+    if (s->ready != 0u)
+    {
+        err = den_storage_flush_media(s);
+        if (err != DEN_OK)
+            return err;
+    }
+
+    err = den_ata_begin_standby(&s->ata, storage_now_us(s));
+    if (err != DEN_OK)
+        return err;
+
+    den_ata_6g_shutdown();
+    s->disk_sleeping = 1u;
+    s->rail_cut = 0u;
+    ++s->sleep_count;
+
+    if (cut_rail != 0u)
+    {
+        err = den_board_6g_ata_power(s->pmu, 0u);
+        if (err != DEN_OK)
+            /* Standby and the gated clock are already in place, and a wake
+             * through those alone is well-defined, so the recorded state
+             * stays truthful and the PMU's refusal reaches the caller. */
+            return err;
+        s->rail_cut = 1u;
+    }
+    return DEN_OK;
+}
+
+den_err den_storage_wake(den_storage *s)
+{
+    den_err err;
+    den_ata_status status;
+    uint8_t was_rail_cut;
+
+    if (s == NULL)
+        return DEN_ERR_ARGUMENT;
+    if (s->open == 0u)
+        return DEN_ERR_STATE;
+    if (s->disk_sleeping == 0u)
+        return DEN_OK;
+
+    was_rail_cut = s->rail_cut;
+    if (was_rail_cut != 0u)
+    {
+        err = den_board_6g_ata_power(s->pmu, 1u);
+        if (err != DEN_OK)
+            return err; /* still asleep, rail still recorded as cut */
+        s->powered = 1u;
+        storage_rail_settle(s);
+    }
+
+    /* The controller bring-up den_storage_open uses: pin mux, clock gate
+     * re-opened, resets, PIO timing, ARM wait. It runs for every wake
+     * because sleep gated the clock whether or not the rail went with it. */
+    err = den_ata_6g_power_up(&s->ata_dev, s->clock_ms, s->clock_ctx);
+    if (err != DEN_OK)
+        return err; /* still asleep; a retry re-powers the rail, idempotently */
+
+    if (was_rail_cut != 0u)
+    {
+        /* A drive that lost its rail is a drive that does not remember
+         * being identified; a merely stood-by drive does. The windows in
+         * this struct are deliberately not re-probed: they are facts of
+         * the partition table, and IDENTIFY does not change them. */
+        den_ata_6g_latch_clear(&s->ata_dev);
+        status = den_ata_identify(&s->ata, &s->ident);
+        if (s->ata_dev.port_timeout != 0u)
+            return DEN_ERR_TIMEOUT;
+        if (status != DEN_ATA_OK)
+            return storage_ata_error(status);
+    }
+
+    s->ata.sleeping = 0u;
+    s->ready = 1u;
+    s->disk_sleeping = 0u;
+    s->rail_cut = 0u;
+    ++s->wake_count;
+    return DEN_OK;
+}
+
 static uint32_t get_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
@@ -59,14 +247,87 @@ static bool storage_read_512(void *context, uint64_t sector, uint32_t count,
                              void *buffer)
 {
     den_storage *s = (den_storage *)context;
+    struct den_ata_request request;
+    den_ata_status status;
 
     if ((s == NULL) || (buffer == NULL) || (count == 0u))
         return false;
+    /* The probe seam is also a sector I/O path over this drive: a sleeping
+     * drive wakes transparently here, exactly as it does on the record seam
+     * and the public read/write below. During open this is never asleep. */
+    if ((s->disk_sleeping != 0u) && (den_storage_wake(s) != DEN_OK))
+        return false;
     den_ata_6g_latch_clear(&s->ata_dev);
-    if (den_ata_read(&s->ata, &s->ident, (den_lba_t)sector, count, buffer)
-        != DEN_ATA_OK)
+    status = den_ata_begin(&request, &s->ata, &s->ident, (den_lba_t)sector,
+                           count, buffer);
+    if (status != DEN_ATA_OK)
+        return false;
+    status = storage_poll_wait(s, &request);
+    if (status != DEN_ATA_OK)
         return false;
     return (s->ata_dev.port_timeout == 0u) ? true : false;
+}
+
+den_err den_storage_read(den_storage *s, uint64_t sector, uint32_t count,
+                         void *buffer)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+    den_err err;
+
+    if ((s == NULL) || (buffer == NULL) || (count == 0u))
+        return DEN_ERR_ARGUMENT;
+    if ((s->open == 0u) || (s->ready == 0u))
+        return DEN_ERR_STATE;
+    if (!den_block_range_within((den_lba_t)sector, count, s->ident.sectors))
+        return DEN_ERR_ARGUMENT;
+    err = den_storage_wake(s);
+    if (err != DEN_OK)
+        return err;
+    den_ata_6g_latch_clear(&s->ata_dev);
+    status = den_ata_begin(&request, &s->ata, &s->ident, (den_lba_t)sector,
+                           count, buffer);
+    if (status != DEN_ATA_OK)
+        return (status == DEN_ATA_TIMEOUT) || (s->ata_dev.port_timeout != 0u)
+                   ? DEN_ERR_TIMEOUT
+                   : storage_ata_error(status);
+    status = storage_poll_wait(s, &request);
+    if ((status != DEN_ATA_OK) || (s->ata_dev.port_timeout != 0u))
+        return (status == DEN_ATA_TIMEOUT)
+                   ? DEN_ERR_TIMEOUT
+                   : storage_ata_error(status);
+    return DEN_OK;
+}
+
+den_err den_storage_write(den_storage *s, uint64_t sector, uint32_t count,
+                          const void *buffer)
+{
+    struct den_ata_request request;
+    den_ata_status status;
+    den_err err;
+
+    if ((s == NULL) || (buffer == NULL) || (count == 0u))
+        return DEN_ERR_ARGUMENT;
+    if ((s->open == 0u) || (s->ready == 0u))
+        return DEN_ERR_STATE;
+    if (!den_block_range_within((den_lba_t)sector, count, s->ident.sectors))
+        return DEN_ERR_ARGUMENT;
+    err = den_storage_wake(s);
+    if (err != DEN_OK)
+        return err;
+    den_ata_6g_latch_clear(&s->ata_dev);
+    status = den_ata_begin_write(&request, &s->ata, &s->ident,
+                                 (den_lba_t)sector, count, buffer);
+    if (status != DEN_ATA_OK)
+        return (status == DEN_ATA_TIMEOUT) || (s->ata_dev.port_timeout != 0u)
+                   ? DEN_ERR_TIMEOUT
+                   : storage_ata_error(status);
+    status = storage_poll_wait(s, &request);
+    if ((status != DEN_ATA_OK) || (s->ata_dev.port_timeout != 0u))
+        return (status == DEN_ATA_TIMEOUT)
+                   ? DEN_ERR_TIMEOUT
+                   : storage_ata_error(status);
+    return DEN_OK;
 }
 
 /* One reading of an entry's words: `shift` is DEN_MSC_BLOCK_SHIFT for the
@@ -93,8 +354,14 @@ static int storage_state_valid(den_storage *s, uint64_t base, uint64_t length)
 
     if (length < (uint64_t)DEN_STATE_PARTITION_BYTES)
         return 0;
+    if ((s->disk_sleeping != 0u) && (den_storage_wake(s) != DEN_OK))
+        return 0;
+    /* The window's yield is this storage's: the one place a den_disk window
+     * is opened over the drive, so the pump the caller installed is the pump
+     * den_disk_read/den_disk_write wait through. */
     if (den_disk_open_state(&window, &s->ata, &s->ident, base,
-                            (den_offset_t)DEN_STATE_PARTITION_BYTES, NULL, NULL)
+                            (den_offset_t)DEN_STATE_PARTITION_BYTES,
+                            s->yield_fn, s->yield_ctx)
         != 0)
         return 0;
     /* Open, never format: a partition whose headers do not validate is not a
@@ -568,6 +835,14 @@ den_err den_storage_open(den_storage *storage, den_pmu *pmu,
     storage->have_music = 0u;
     storage->have_state = 0u;
     storage->ready = 0u;
+    /* A fresh open starts awake with no yield installed; the caller installs
+     * its pump with den_storage_set_yield once the drive is up. */
+    storage->disk_sleeping = 0u;
+    storage->rail_cut = 0u;
+    storage->sleep_count = 0u;
+    storage->wake_count = 0u;
+    storage->yield_fn = NULL;
+    storage->yield_ctx = NULL;
 
     err = den_board_6g_ata_power(pmu, 1u);
     if (err != DEN_OK)
@@ -703,27 +978,39 @@ void den_storage_release(den_storage *storage)
     if (storage == NULL)
         return;
     storage->open = 0u;
-    if (storage->powered == 0u)
-        return;
-    /* A flush is best effort and only meaningful after IDENTIFY answered: the
-     * one-time connect's own failure path arrives here with no task file that
-     * has ever been talked to, and flushing then would drive a register the
-     * controller did not arm. */
-    if ((storage->ready != 0u) && (storage->clock_ms != NULL))
+    if (storage->powered != 0u)
     {
-        struct den_ata_request request;
-
-        if (den_ata_begin_flush(&request, &storage->ata, &storage->ident)
-            == DEN_ATA_OK)
+        /* A flush is best effort and only meaningful after IDENTIFY answered: the
+         * one-time connect's own failure path arrives here with no task file that
+         * has ever been talked to, and flushing then would drive a register the
+         * controller did not arm. A sleeping drive was flushed before it slept,
+         * and waking it only to release it would spin the disk for nothing. */
+        if ((storage->ready != 0u) && (storage->clock_ms != NULL)
+            && (storage->disk_sleeping == 0u))
         {
-            while (den_ata_poll(&request, &storage->ata) == DEN_ATA_BUSY)
+            struct den_ata_request request;
+
+            if (den_ata_begin_flush(&request, &storage->ata, &storage->ident)
+                == DEN_ATA_OK)
             {
+                while (den_ata_poll(&request, &storage->ata) == DEN_ATA_BUSY)
+                {
+                    storage_yield(storage);
+                }
             }
         }
+        (void)den_board_6g_ata_power(storage->pmu, 0u);
+        storage->powered = 0u;
     }
-    (void)den_board_6g_ata_power(storage->pmu, 0u);
-    storage->powered = 0u;
     storage->ready = 0u;
+    /* Release forgets the sleep state with the hardware state: the next open
+     * starts awake, and its pump is installed afresh by the caller. */
+    storage->disk_sleeping = 0u;
+    storage->rail_cut = 0u;
+    storage->sleep_count = 0u;
+    storage->wake_count = 0u;
+    storage->yield_fn = NULL;
+    storage->yield_ctx = NULL;
 }
 
 den_err den_storage_reopen(den_storage *storage)
@@ -731,7 +1018,9 @@ den_err den_storage_reopen(den_storage *storage)
     if (storage == NULL)
         return DEN_ERR_ARGUMENT;
     if (storage->open != 0u)
-        return DEN_OK;
+        /* Already open is left alone — except asleep, where reopen's caller
+         * plainly wants a usable drive, which is the wake. */
+        return den_storage_wake(storage);
     return den_storage_open(storage, storage->pmu, storage->clock_ms,
                             storage->clock_ctx);
 }
@@ -789,8 +1078,23 @@ static den_refusal storage_record_read(den_sector_io *self, uint64_t sector,
     if (!den_block_range_within((den_lba_t)lba, count, s->ident.sectors))
         return DEN_REFUSE_RANGE;
 
+    if (s->disk_sleeping != 0u)
+    {
+        den_err err = den_storage_wake(s);
+
+        if (err != DEN_OK)
+            return (err == DEN_ERR_TIMEOUT) ? DEN_REFUSE_TIMEOUT
+                                            : DEN_REFUSE_IO;
+    }
     den_ata_6g_latch_clear(&s->ata_dev);
-    status = den_ata_read(&s->ata, &s->ident, (den_lba_t)lba, count, into);
+    {
+        struct den_ata_request request;
+
+        status = den_ata_begin(&request, &s->ata, &s->ident, (den_lba_t)lba,
+                               count, into);
+        if (status == DEN_ATA_OK)
+            status = storage_poll_wait(s, &request);
+    }
     if ((status == DEN_ATA_TIMEOUT) || (s->ata_dev.port_timeout != 0u))
         return DEN_REFUSE_TIMEOUT;
     if (status != DEN_ATA_OK)
@@ -800,8 +1104,8 @@ static den_refusal storage_record_read(den_sector_io *self, uint64_t sector,
 
 /* A record write is one command polled to completion: the record layer writes
  * a 512-byte sector and waits for it, exactly as den_state_write's contract
- * says. There is no yield here because the promotion runs once, after the boot,
- * with a screen already painted. */
+ * says. The installed yield still runs between polls, so a promotion write
+ * gives the loop its slice like any other wait in this module. */
 static den_refusal storage_record_write(den_sector_io *self, uint64_t sector,
                                         uint32_t count, const uint8_t *from)
 {
@@ -824,6 +1128,14 @@ static den_refusal storage_record_write(den_sector_io *self, uint64_t sector,
     if (!den_block_range_within((den_lba_t)lba, count, s->ident.sectors))
         return DEN_REFUSE_RANGE;
 
+    if (s->disk_sleeping != 0u)
+    {
+        den_err err = den_storage_wake(s);
+
+        if (err != DEN_OK)
+            return (err == DEN_ERR_TIMEOUT) ? DEN_REFUSE_TIMEOUT
+                                            : DEN_REFUSE_IO;
+    }
     den_ata_6g_latch_clear(&s->ata_dev);
     status = den_ata_begin_write(&request, &s->ata, &s->ident,
                                  (den_lba_t)lba, count, from);
@@ -840,6 +1152,7 @@ static den_refusal storage_record_write(den_sector_io *self, uint64_t sector,
             break;
         if (status != DEN_ATA_BUSY)
             return DEN_REFUSE_IO;
+        storage_yield(s);
     }
     return DEN_REFUSE_NONE;
 }
@@ -1015,7 +1328,16 @@ den_err den_storage_open_records(den_storage *storage,
 {
     if ((storage == NULL) || (out == NULL))
         return DEN_ERR_ARGUMENT;
-    if ((storage->open == 0u) || (storage->ready == 0u))
+    if (storage->open == 0u)
+        return DEN_ERR_STATE;
+    {
+        den_err err = den_storage_wake(storage);
+
+        if (err != DEN_OK)
+            return (err == DEN_ERR_TIMEOUT) ? DEN_ERR_TIMEOUT
+                                            : DEN_ERR_STATE;
+    }
+    if (storage->ready == 0u)
         return DEN_ERR_STATE;
 
     out->io.read = storage_record_read;
@@ -1035,10 +1357,19 @@ den_err den_storage_flush_media(den_storage *storage)
 {
     struct den_ata_request request;
     den_ata_status status;
+    den_err err;
 
     if (storage == NULL)
         return DEN_ERR_ARGUMENT;
-    if ((storage->open == 0u) || (storage->ready == 0u))
+    if (storage->open == 0u)
+        return DEN_ERR_STATE;
+    /* A flush is disk I/O like any other: asleep, it wakes first. (Sleep
+     * itself flushes before it sets the asleep flag, so this is a no-op on
+     * that path.) */
+    err = den_storage_wake(storage);
+    if (err != DEN_OK)
+        return err;
+    if (storage->ready == 0u)
         return DEN_ERR_STATE;
 
     den_ata_6g_latch_clear(&storage->ata_dev);
@@ -1048,16 +1379,12 @@ den_err den_storage_flush_media(den_storage *storage)
     if (status != DEN_ATA_OK)
         return DEN_ERR_STATE;
 
-    for (;;)
-    {
-        status = den_ata_poll(&request, &storage->ata);
-        if ((status == DEN_ATA_TIMEOUT) || (storage->ata_dev.port_timeout != 0u))
-            return DEN_ERR_TIMEOUT;
-        if (status == DEN_ATA_OK)
-            return DEN_OK;
-        if (status != DEN_ATA_BUSY)
-            return DEN_ERR_STATE;
-    }
+    status = storage_poll_wait(storage, &request);
+    if ((status == DEN_ATA_TIMEOUT) || (storage->ata_dev.port_timeout != 0u))
+        return DEN_ERR_TIMEOUT;
+    if (status != DEN_ATA_OK)
+        return DEN_ERR_STATE;
+    return DEN_OK;
 }
 
 den_err den_storage_promote_slot(den_storage *storage, uint32_t slot)

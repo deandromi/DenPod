@@ -755,6 +755,200 @@ static int case_battery_icon_round_trips_and_settings_bin_byte33(void)
     return 0;
 }
 
+/* --- the chunked queue (1024 tracks, 120 per state record) ---------------- */
+
+static den_prefs_queue_record queue_in;
+static den_prefs_queue_record queue_out;
+
+static uint64_t queue_hash(uint64_t base, uint32_t i)
+{
+    return base + (((uint64_t)i) * 0x9E3779B97F4A7C15ull);
+}
+
+static void fill_queue(den_prefs_queue_record *q, uint16_t count,
+                       uint16_t cursor, uint32_t elapsed_ms, uint64_t base)
+{
+    uint32_t i;
+
+    q->count = count;
+    q->cursor = cursor;
+    q->elapsed_ms = elapsed_ms;
+    for (i = 0u; i < (uint32_t)count; ++i)
+    {
+        q->hashes[i] = queue_hash(base, i);
+    }
+}
+
+static int check_queue(const den_prefs_queue_record *q, uint16_t count,
+                       uint16_t cursor, uint32_t elapsed_ms, uint64_t base)
+{
+    uint32_t i;
+
+    CHECK_EQ(q->count, count);
+    CHECK_EQ(q->cursor, cursor);
+    CHECK_EQ(q->elapsed_ms, elapsed_ms);
+    for (i = 0u; i < (uint32_t)count; ++i)
+    {
+        CHECK_EQ(q->hashes[i], queue_hash(base, i));
+    }
+    return 0;
+}
+
+static void put_le16(uint8_t *at, uint16_t value)
+{
+    at[0] = (uint8_t)(value & 0xFFu);
+    at[1] = (uint8_t)((value >> 8) & 0xFFu);
+}
+
+static void put_le32(uint8_t *at, uint32_t value)
+{
+    at[0] = (uint8_t)(value & 0xFFu);
+    at[1] = (uint8_t)((value >> 8) & 0xFFu);
+    at[2] = (uint8_t)((value >> 16) & 0xFFu);
+    at[3] = (uint8_t)((value >> 24) & 0xFFu);
+}
+
+static void put_le64(uint8_t *at, uint64_t value)
+{
+    put_le32(at, (uint32_t)(value & 0xFFFFFFFFu));
+    put_le32(at + 4, (uint32_t)(value >> 32));
+}
+
+/* One legacy single-record queue appended by hand, the way an older firmware
+ * wrote it — this is the record the chunked loader must keep reading. */
+static int append_legacy_queue(uint16_t count, uint16_t cursor,
+                               uint32_t elapsed_ms, uint64_t base)
+{
+    uint8_t payload[DEN_PREFS_QUEUE_HEADER_BYTES
+                    + (DEN_PREFS_QUEUE_CHUNK_TRACKS * 8u)];
+    uint32_t i;
+
+    put_le16(&payload[0], count);
+    put_le16(&payload[2], cursor);
+    put_le32(&payload[4], elapsed_ms);
+    for (i = 0u; i < (uint32_t)count; ++i)
+    {
+        put_le64(&payload[DEN_PREFS_QUEUE_HEADER_BYTES + (i * 8u)],
+                 queue_hash(base, i));
+    }
+    CHECK_EQ(den_state_log_append(&prefs.log, DEN_PREFS_TYPE_QUEUE,
+                                  DEN_PREFS_KEY_QUEUE_STATE, payload,
+                                  DEN_PREFS_QUEUE_HEADER_BYTES
+                                      + ((uint32_t)count * 8u)),
+             DEN_STATE_OK);
+    return 0;
+}
+
+static int case_queue_counts_round_trip(void)
+{
+    static const struct
+    {
+        uint16_t count;
+        uint32_t writes; /* 1 legacy record, or manifest + chunks */
+    } table[] = {
+        { 0u, 1u }, { 120u, 1u }, { 121u, 3u }, { 500u, 6u },
+        { 1024u, 10u }
+    };
+    struct den_state_media handle = tsm_handle();
+    uint32_t t;
+
+    for (t = 0u; t < (uint32_t)(sizeof table / sizeof table[0]); ++t)
+    {
+        uint16_t count = table[t].count;
+        uint16_t cursor = (count > 0u) ? (uint16_t)(count - 1u) : 0u;
+        uint64_t base = 0x1000000000000000ull + ((uint64_t)t << 32);
+
+        if (formatted_store() != 0)
+            return 1;
+        fill_queue(&queue_in, count, cursor, 61000u + t, base);
+        CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_OK);
+        CHECK_EQ(prefs.writes, table[t].writes);
+        CHECK_EQ(den_prefs_load_queue(&prefs, &queue_out), DEN_OK);
+        if (check_queue(&queue_out, count, cursor, 61000u + t, base) != 0)
+            return 1;
+
+        /* And across a reboot, a second handle on the same medium. */
+        CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+        CHECK_EQ(den_prefs_load_queue(&prefs_again, &queue_out), DEN_OK);
+        if (check_queue(&queue_out, count, cursor, 61000u + t, base) != 0)
+            return 1;
+    }
+
+    /* One past the maximum is refused and writes nothing. */
+    if (formatted_store() != 0)
+        return 1;
+    fill_queue(&queue_in, 1024u, 0u, 0u, 0x2000u);
+    queue_in.count = 1025u;
+    CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_queue(NULL, &queue_in), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_queue(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_queue(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(prefs.writes, 0u);
+    return 0;
+}
+
+static int case_queue_legacy_record_loads(void)
+{
+    if (formatted_store() != 0)
+        return 1;
+
+    /* A hand-appended legacy record (37 tracks, older firmware's format):
+     * the chunked loader reads it as the whole queue. */
+    if (append_legacy_queue(37u, 5u, 12345u, 0x3000u) != 0)
+        return 1;
+    CHECK_EQ(den_prefs_load_queue(&prefs, &queue_out), DEN_OK);
+    if (check_queue(&queue_out, 37u, 5u, 12345u, 0x3000u) != 0)
+        return 1;
+
+    /* A legacy record supersedes an earlier chunked queue whole: its stale
+     * chunk records still live in the log, but the live manifest is a
+     * complete single record and they are not its tail. */
+    if (formatted_store() != 0)
+        return 1;
+    fill_queue(&queue_in, 500u, 499u, 777u, 0x4000u);
+    CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_OK);
+    if (append_legacy_queue(10u, 3u, 999u, 0x5000u) != 0)
+        return 1;
+    CHECK_EQ(den_prefs_load_queue(&prefs, &queue_out), DEN_OK);
+    if (check_queue(&queue_out, 10u, 3u, 999u, 0x5000u) != 0)
+        return 1;
+    return 0;
+}
+
+static int case_queue_chunked_overwrite_and_compaction(void)
+{
+    if (formatted_store() != 0)
+        return 1;
+
+    /* 1024 tracks, then a smaller chunked queue over it: the smaller
+     * manifest's total is what its chunks answer to, so the bigger
+     * queue's leftover chunks cannot splice into it. */
+    fill_queue(&queue_in, 1024u, 1023u, 1000u, 0x6000u);
+    CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_OK);
+    fill_queue(&queue_in, 500u, 250u, 2000u, 0x7000u);
+    CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_OK);
+    CHECK_EQ(den_prefs_load_queue(&prefs, &queue_out), DEN_OK);
+    if (check_queue(&queue_out, 500u, 250u, 2000u, 0x7000u) != 0)
+        return 1;
+
+    /* Compaction keeps one record per (type, key) in log order; the live
+     * manifest still precedes its live chunks, and the queue survives. */
+    CHECK_EQ(den_state_log_compact(&prefs.log, prefs.scratch,
+                                   (uint32_t)sizeof prefs.scratch),
+             DEN_STATE_OK);
+    CHECK_EQ(den_prefs_load_queue(&prefs, &queue_out), DEN_OK);
+    if (check_queue(&queue_out, 500u, 250u, 2000u, 0x7000u) != 0)
+        return 1;
+
+    /* And a full 1024-track queue over the compacted log round-trips. */
+    fill_queue(&queue_in, 1024u, 17u, 3000u, 0x8000u);
+    CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_OK);
+    CHECK_EQ(den_prefs_load_queue(&prefs, &queue_out), DEN_OK);
+    if (check_queue(&queue_out, 1024u, 17u, 3000u, 0x8000u) != 0)
+        return 1;
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -781,6 +975,12 @@ int main(void)
           case_scrobble_ring_keeps_the_last_32 },
         { "a zero scrobble hash is refused",
           case_scrobble_zero_hash_is_refused },
+        { "queue counts 0, 120, 121, 500 and 1024 round-trip",
+          case_queue_counts_round_trip },
+        { "a legacy <=120-track queue record loads",
+          case_queue_legacy_record_loads },
+        { "a chunked queue overwrites and survives compaction",
+          case_queue_chunked_overwrite_and_compaction },
         { "null arguments are refused", case_null_arguments }
     };
 

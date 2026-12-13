@@ -1096,7 +1096,8 @@ static int case_centre_on_a_collection_queues_its_run(void)
 {
     struct index_fixture fixture;
     static den_library_bridge library;
-    den_playback_bridge playback;
+    /* static, always: the bridge is ~33 MiB and no stack frame holds it. */
+    static den_playback_bridge playback;
     den_model_track playing = DEN_MODEL_TRACK_NONE;
     char data[512];
     char path[128];
@@ -1276,6 +1277,328 @@ static int case_poll_redraws_the_live_clock(void)
     return 0;
 }
 
+/* --- Wave 4: panel deep sleep, clock band, standby, governor -------------- */
+
+struct lcd_clock_rec
+{
+    uint8_t calls;
+    uint8_t last_on;
+    uint8_t seen_off;
+    uint8_t seen_on;
+};
+
+static void test_lcd_clock_cb(void *context, uint8_t on)
+{
+    struct lcd_clock_rec *rec = (struct lcd_clock_rec *)context;
+
+    rec->calls++;
+    rec->last_on = on;
+    if (on != 0u)
+    {
+        rec->seen_on = 1u;
+    }
+    else
+    {
+        rec->seen_off = 1u;
+    }
+}
+
+/* Light-off puts the panel to sleep behind the backlight at the user's own
+ * timeout; the one-second Now Playing tick is then suppressed whole (no
+ * framebuffer marks, ui_dirty clean), and the wake press repaints the
+ * changed picture and relights without moving the selection. */
+static int case_panel_sleep_suppresses_clock_and_wakes(void)
+{
+    static den_playback_bridge playback;
+    struct lcd_clock_rec rec;
+    uint32_t marks;
+    uint32_t clock_count;
+    uint32_t timeout_ms;
+
+    memset(&rec, 0, sizeof rec);
+    CHECK_EQ(boot_the_app(), 0);
+    memset(&playback, 0, sizeof playback);
+    den_playback_bridge_init(&playback, &app);
+    CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+    den_app_set_lcd_clock(&app, test_lcd_clock_cb, &rec);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+
+    playback.current_hash = 0x1234u;
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 3000u), 1);
+    app.ui_router.now_playing.progress_255 = 90u;
+    app.ui_router.now_playing.playing = 1u;
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK_EQ(app.panel_asleep, 0u);
+    CHECK_EQ(rec.calls, 0u);
+
+    marks = app.bringup.fb.stat.dirty_marks;
+    clock_count = app.draw_clock_only_count;
+    timeout_ms = den_ui_router_backlight_timeout_ms(&app.ui_router);
+    CHECK(timeout_ms != 0u);
+    den_fake_time_advance((timeout_ms * 1000u) + 1u);
+    CHECK(pass_ok());
+
+    /* The transition: backlight off at the chosen timeout, panel asleep,
+     * LCD clock gated — in that one pass and no earlier one. */
+    CHECK_EQ(app.light_off, 1u);
+    CHECK_EQ(app.panel_asleep, 1u);
+    CHECK_EQ(rec.calls, 1u);
+    CHECK_EQ(rec.last_on, 0u);
+    CHECK(rec.seen_off != 0u);
+    CHECK_EQ(fp_get()->light_on, 0u);
+    CHECK_EQ(fp_get()->display_on, 0u);
+
+    /* The clock ticks while dark: suppressed completely. */
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 8000u), 1);
+    CHECK(pass_ok());
+    CHECK(pass_ok());
+    CHECK_EQ(app.bringup.fb.stat.dirty_marks, marks);
+    CHECK_EQ(app.ui_dirty, 0u);
+    CHECK_EQ(app.draw_clock_only_count, clock_count);
+    CHECK_EQ(app.redraw_needed_on_wake, 1u);
+
+    /* The wake press: clock restored, panel woken and repainted, light on,
+     * selection untouched (the press is consumed by the wake). */
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    (void)flush_to_idle();
+    CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(app.panel_asleep, 0u);
+    CHECK(rec.seen_on != 0u);
+    CHECK_EQ(rec.last_on, 1u);
+    CHECK(rec.calls >= 2u);
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(fp_get()->display_on, 1u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(app.redraw_needed_on_wake, 0u);
+    CHECK_EQ(app.last_drawn_elapsed_s, 8u);
+
+    den_app_set_lcd_clock(&app, NULL, NULL);
+    app.playback = NULL;
+    return 0;
+}
+
+/* A lit FULL view whose only change is the elapsed second redraws the
+ * clock band, not the screen: draw_clock_only_count is the count. */
+static int case_clock_only_redraw_while_lit(void)
+{
+    static den_playback_bridge playback;
+    uint32_t baseline;
+
+    CHECK_EQ(boot_the_app(), 0);
+    memset(&playback, 0, sizeof playback);
+    den_playback_bridge_init(&playback, &app);
+    CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+
+    playback.current_hash = 0x4321u;
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 3000u), 1);
+    app.ui_router.now_playing.progress_255 = 140u;
+    app.ui_router.now_playing.playing = 1u;
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    baseline = app.draw_clock_only_count;
+
+    /* Only the second moves: no track, play state, cover or view change. */
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 4000u), 1);
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+
+    CHECK_EQ(app.draw_clock_only_count, baseline + 1u);
+    CHECK_EQ(app.last_drawn_elapsed_s, 4u);
+    CHECK_EQ(app.light_off, 0u);
+
+    app.playback = NULL;
+    return 0;
+}
+
+/* §6.6's 90 s: paused and unplugged, standby comes due at the threshold
+ * and not before. */
+static int case_auto_standby_after_90s_paused(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK_EQ(app.auto_standby_due, 0u);
+    CHECK_EQ(app.charging_active, 0u);
+
+    den_fake_time_advance(89u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(2u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 1u);
+    return 0;
+}
+
+/* Under Hold the same grace is 30 s, counted from engaging the switch. */
+static int case_auto_standby_30s_under_hold(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 1);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.hold_active, 1u);
+
+    den_fake_time_advance(29u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(2u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 1u);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 0);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    return 0;
+}
+
+/* Playing never fires standby, pausing restarts the full grace (hours of
+ * playback do not carry over), and charging blocks it outright. */
+static int case_auto_standby_pause_reset_and_charging_guard(void)
+{
+    static den_playback_bridge playback;
+
+    CHECK_EQ(boot_the_app(), 0);
+    memset(&playback, 0, sizeof playback);
+    den_playback_bridge_init(&playback, &app);
+    CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+
+    playback.started = 1u;
+    playback.refused = 0u;
+    playback.running = 1u;
+    playback.ui_playing = 1u;
+    app.ui_router.now_playing.playing = 1u;
+    CHECK(pass_ok());
+
+    den_fake_time_advance(120u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(den_playback_bridge_is_playing(&playback), 1u);
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    /* The pause edge, through the UI bit as on the device. */
+    app.ui_router.now_playing.playing = 0u;
+    CHECK(pass_ok());
+    CHECK_EQ(den_playback_bridge_is_playing(&playback), 0u);
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(89u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    app.charging_active = 1u;
+    den_fake_time_advance(5u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    app.charging_active = 0u;
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 1u);
+
+    app.playback = NULL;
+    return 0;
+}
+
+/* The governor's pure answers: BOOST on USB/boost/active UI, NORMAL lit
+ * idle, CRUISE dark with the disk asleep; the idle budgets 0/8/45/100 ms;
+ * and the disk-sleep moments (dark immediate, lit 2 s, paused 4 s). */
+static int case_power_governor_helpers(void)
+{
+    static den_playback_bridge playback;
+    static den_library_bridge library;
+    const uint32_t now = 100000u;
+
+    CHECK_EQ(boot_the_app(), 0);
+    (void)flush_to_idle();
+    memset(&playback, 0, sizeof playback);
+    den_playback_bridge_init(&playback, &app);
+    CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+    memset(&library, 0, sizeof library);
+    library.open = 1u;
+
+    app.bringup.fb.flushing = 0u;
+    app.ui_dirty = 0u;
+    app.draw_pending = 0u;
+
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 1u, 1u, 0u, now),
+             DEN_BOARD_PERF_BOOST);
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 1u, now),
+             DEN_BOARD_PERF_BOOST);
+
+    app.last_input_ms = now - 100u;
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+             DEN_BOARD_PERF_BOOST);
+
+    app.last_input_ms = now - 5000u;
+    app.bringup.fb.flushing = 1u;
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+             DEN_BOARD_PERF_BOOST);
+    app.bringup.fb.flushing = 0u;
+
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+             DEN_BOARD_PERF_NORMAL);
+
+    app.library = &library;
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 0u, 0u, now),
+             DEN_BOARD_PERF_BOOST);
+    app.library = NULL;
+
+    app.light_off = 1u;
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+             DEN_BOARD_PERF_CRUISE);
+
+    CHECK_EQ(den_app_desired_idle_us(&app, 1u, 0u), 0u);
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 1u), 0u);
+    app.bringup.fb.flushing = 1u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 0u);
+    app.bringup.fb.flushing = 0u;
+    app.ui_dirty = 1u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 0u);
+    app.ui_dirty = 0u;
+
+    app.light_off = 0u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 8000u);
+    app.light_off = 1u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 100000u);
+
+    playback.started = 1u;
+    playback.refused = 0u;
+    playback.running = 1u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 45000u);
+
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now, now), 1u);
+    app.light_off = 0u;
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now - 1000u, now),
+             0u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now - 2000u, now),
+             1u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now - 10000u, now),
+             0u);
+
+    playback.running = 0u;
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now - 4000u, now),
+             1u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now - 3000u, now),
+             0u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 0u, 0u, 1u, now - 4000u, now),
+             0u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 1u, 1u, now - 4000u, now),
+             0u);
+
+    app.light_off = 0u;
+    app.playback = NULL;
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -1305,6 +1628,14 @@ static const struct den_test_case cases[] = {
      case_short_menu_after_wake_does_not_hold},
     {"a poll redraws the live Now Playing clock",
      case_poll_redraws_the_live_clock},
+    {"panel deep sleep suppresses and wakes",
+     case_panel_sleep_suppresses_clock_and_wakes},
+    {"the clock band redraws alone while lit", case_clock_only_redraw_while_lit},
+    {"standby after 90 s paused", case_auto_standby_after_90s_paused},
+    {"standby after 30 s under Hold", case_auto_standby_30s_under_hold},
+    {"standby resets on pause, never while charging",
+     case_auto_standby_pause_reset_and_charging_guard},
+    {"the power governor's pure answers", case_power_governor_helpers},
 };
 
 int main(void)

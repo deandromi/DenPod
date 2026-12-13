@@ -71,6 +71,7 @@ struct test_source_map
 };
 
 static struct test_source_map src_map;
+static uint32_t s_wave_reads;
 
 struct test_lrc_ctx
 {
@@ -190,6 +191,7 @@ static int wav_read_cb(void *context, uint64_t offset, void *buffer,
         || ((uint64_t)length > (uint64_t)w->size - offset))
         return -1;
     memcpy(buffer, w->bytes + (size_t)offset, length);
+    s_wave_reads++;
     return 0;
 }
 
@@ -1162,6 +1164,59 @@ static int case_gapless_skips_unopenable_track_without_corruption(void)
     return 0;
 }
 
+/* Wave 3B through the app: the Queue UI materialises a 32-row window
+ * (queue_base/queue_window) over a long upcoming run, and the DMA-only
+ * pump (the den_disk_yield_fn-shaped hook) issues no storage read. */
+static int case_wave3b_queue_window_and_dma_only_pump(void)
+{
+    den_model_track w0;
+    uint32_t reads_before;
+    uint32_t i;
+
+    if (boot_full_env(0u) != 0)
+        return 1;
+    if (open_fixture_library(30u) != 0)
+        return 1;
+
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 100);
+    w0 = den_library_bridge_find_by_hash(&library, 0x100001003ULL);
+    CHECK(w0 != DEN_MODEL_TRACK_NONE);
+    src_map.wav_a_track = w0;
+
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w0, 0u),
+             1);
+    for (i = 0u; i < 69u; ++i)
+    {
+        CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback,
+                                                                w0, 0u),
+                 1);
+    }
+    CHECK_EQ(den_model_queue_count(&playback.queue), 70u);
+
+    app.ui_router.now_playing.queue_first = 40u;
+    app.ui_router.now_playing.queue_selected = 45u;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&playback), 1);
+    CHECK_EQ(den_playback_bridge_queue_drop(&playback), 1);
+    CHECK_EQ(app.ui_router.now_playing.queue_count, 69u);
+    CHECK_EQ(app.ui_router.now_playing.queue_window,
+             DEN_PLAYBACK_UI_QUEUE_WINDOW);
+    /* Window backfilled to the last full 32 rows: [37, 69). */
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 37u);
+
+    /* Let the decoder publish PCM, then pump DMA-only: the track source
+     * is not read again (the prefetch ring owns the bytes now). */
+    app.ui_router.now_playing.playing = 1u;
+    for (i = 0u; i < 24u; ++i)
+        den_playback_bridge_service(&playback);
+    reads_before = s_wave_reads;
+    for (i = 0u; i < 8u; ++i)
+        den_playback_bridge_service_dma_only(&playback);
+    CHECK_EQ(s_wave_reads, reads_before);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1180,7 +1235,9 @@ int main(void)
         { "app hold timers and Error 3s + 10s Safe Mode countdown",
           case_app_hold_timers_and_safe_mode },
         { "gapless skips unopenable track without queue/history corruption",
-          case_gapless_skips_unopenable_track_without_corruption }
+          case_gapless_skips_unopenable_track_without_corruption },
+        { "wave 3b queue window and dma-only pump read nothing",
+          case_wave3b_queue_window_and_dma_only_pump }
     };
 
     return den_test_run("player_interactions", cases,

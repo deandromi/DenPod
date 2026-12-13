@@ -227,6 +227,7 @@ FW_DISPLAY_SRC := shared/services/display/den_fb.c \
                   shared/services/display/den_bringup.c
 FW_FAKE_SRC    := tests/host/fake/den_fake_panel.c tests/host/fake/den_fake_clock.c \
                   tests/host/fake/den_fake_i2c.c tests/host/fake/den_hw_host.c \
+                  tests/host/fake/den_fake_hw.c \
                   tests/host/fake/den_fake_time.c tests/host/fake/den_fake_wheel.c
 
 # The suite links the UI lane's modules and the generated atlas for the same

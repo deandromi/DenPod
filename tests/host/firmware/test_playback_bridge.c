@@ -636,13 +636,13 @@ static int start_run(const den_model_track *run, uint32_t count, uint32_t at)
 {
     uint32_t i;
 
-    bridge.orig_count = (uint16_t)count;
+    bridge.orig_count = count;
     for (i = 0u; i < count; ++i)
         bridge.orig_slots[i] = run[i];
     bridge.history_count = 0u;
     bridge.consecutive_bad_tracks = 0u;
-    CHECK_EQ(den_model_queue_set(&bridge.queue, run, (uint16_t)count), 1);
-    CHECK_EQ(den_model_queue_play_from(&bridge.queue, (uint16_t)at), 1);
+    CHECK_EQ(den_model_queue_set(&bridge.queue, run, count), 1);
+    CHECK_EQ(den_model_queue_play_from(&bridge.queue, at), 1);
     bridge.current = run[at];
     bridge.playing_number = at + 1u;
     app.ui_router.now_playing.playing = 1u;
@@ -745,8 +745,10 @@ static int case_repeat_all_wraps_to_a_good_track(void)
              DEN_OK);
 
     CHECK_EQ(start_run(run, 4u, 2u), 0);
-    /* bad2, bad3, then the wrap plays good0. */
-    CHECK_EQ(s_attempts, 3u);
+    /* bad2, bad3, then the wrap plays good0 — plus one lookahead probe:
+     * the burst resolves the wrapped run's next track (bad1) into a
+     * segment, finds it unopenable, and stops there. */
+    CHECK_EQ(s_attempts, 4u);
     CHECK_EQ(bridge.refused, 0u);
     CHECK_EQ(bridge.started, 1u);
     CHECK_EQ(bridge.current, run[0]);
@@ -1877,6 +1879,317 @@ static int case_mp3_final_frame_from_eof_tail(void)
     return 0;
 }
 
+/* Wave 3B: a burst reads the file into the 32 MiB ring and completes
+ * (bursts increments, disk may sleep); the watermark boundaries are the
+ * 4 MiB low / 28 MiB high marks, driven directly on the bridge fields. */
+static int case_prefetch_burst_fills_and_disk_sleeps(void)
+{
+    uint32_t passes = 0u;
+
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    while ((bridge.prefetch_bursts == 0u) && (passes < 2000u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(bridge.prefetch_bursts >= 1u);
+    CHECK(bridge.prefetch_reads >= 1u);
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 1u);
+    CHECK_EQ(den_playback_bridge_is_playing(&bridge),
+             (bridge.running != 0u) ? 1u : 0u);
+
+    /* Watermark boundaries, field-driven: sleeper at/above LOW once the
+     * burst has stopped, awake below LOW, awake while filling. */
+    fresh();
+    bridge.started = 1u;
+    bridge.running = 1u;
+    bridge.prefetch_segment_count = 1u;
+    bridge.prefetch_segments[0].valid = 1u;
+    bridge.prefetch_segments[0].eof = 0u;
+    bridge.prefetch_filling = 0u;
+    bridge.prefetch_buffered_bytes = DEN_PLAYBACK_PREFETCH_HIGH;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 1u);
+    bridge.prefetch_buffered_bytes = DEN_PLAYBACK_PREFETCH_LOW;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 1u);
+    bridge.prefetch_buffered_bytes = DEN_PLAYBACK_PREFETCH_LOW - 1u;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 0u);
+    bridge.prefetch_filling = 1u;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 0u);
+    CHECK_EQ(den_playback_bridge_needs_cpu_boost(&bridge), 1u);
+    /* All queued EOF: the disk sleeps even with nothing buffered. */
+    bridge.prefetch_filling = 0u;
+    bridge.prefetch_segments[0].eof = 1u;
+    bridge.prefetch_no_next = 1u;
+    bridge.prefetch_buffered_bytes = 0u;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 1u);
+    /* Boost falls away when stopped with a full decode ring. */
+    bridge.running = 0u;
+    bridge.prefetch_segments[0].eof = 0u;
+    bridge.prefetch_no_next = 0u;
+    CHECK_EQ(den_playback_bridge_needs_cpu_boost(&bridge), 0u);
+    CHECK_EQ(den_playback_bridge_is_playing(NULL), 0u);
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(NULL), 0u);
+    return 0;
+}
+
+/* Wave 3B: multi-track lookahead reads track 2 into the same burst, so
+ * the track 1 -> 2 transition itself reads zero further bytes. */
+static int case_gapless_lookahead_reads_ahead_in_the_burst(void)
+{
+    struct index_fixture fx;
+    den_model_track run[2];
+    uint32_t passes = 0u;
+    uint32_t transition_second_reads = 0u;
+    uint32_t transition_total_reads = 0u;
+    uint32_t after_total_reads;
+    uint32_t i;
+
+    if (open_gapless_run(&fx, run) != 0)
+        return 1;
+    big_wav_build_rate(&s_gap_second, 44100u);
+
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    /* Let the burst read track 2 (80,044 bytes: one 64 KiB chunk plus the
+     * remainder) while track 1 is still the playing row. */
+    while ((passes < 2000u) && (s_gap_second.reads < 2u)
+           && (bridge.current == run[0]))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(s_gap_second.reads >= 2u);
+    CHECK_EQ(bridge.current, run[0]);
+
+    while ((passes < 20000u) && (bridge.current != run[1]))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK_EQ(bridge.current, run[1]);
+    transition_second_reads = s_gap_second.reads;
+    transition_total_reads = source.reads + s_gap_second.reads;
+    CHECK_EQ(transition_second_reads, 2u);
+
+    /* Track 2 now plays out of the RAM ring: further passes (and its
+     * window refills) read nothing more from storage. */
+    for (i = 0u; i < 30u; ++i)
+        den_playback_bridge_service(&bridge);
+    after_total_reads = source.reads + s_gap_second.reads;
+    CHECK_EQ(after_total_reads, transition_total_reads);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Wave 3B: selecting from a loaded album copies the window starting at
+ * the chosen track (Contract C count/copy), row 0 at the selection. */
+static int case_select_copies_window_from_chosen_track(void)
+{
+    struct index_fixture fx;
+    den_model_track chosen;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+
+    app.ui_router.active = DEN_UI_SCREEN_ALBUM_INFO;
+    CHECK_EQ(den_library_bridge_service(&lib), 1);
+
+    /* Find the loaded album's WAV-format row through Contract C itself:
+     * copy each row out and ask the library for its format. (The
+     * fixture's WAV rows are the records whose index is 3 mod 7.) */
+    chosen = DEN_MODEL_TRACK_NONE;
+    {
+        uint32_t at = 0u;
+        uint32_t album_count =
+            den_library_bridge_album_track_count(&lib);
+
+        CHECK(album_count > 0u);
+        for (; at < album_count; ++at)
+        {
+            struct den_model_library_track_info info;
+            den_model_track row_track = DEN_MODEL_TRACK_NONE;
+
+            CHECK_EQ(den_library_bridge_copy_album_tracks(&lib, at,
+                                                          &row_track, 1u),
+                     1u);
+            CHECK_EQ(den_library_bridge_track_info(&lib, row_track, &info),
+                     0);
+            if (info.format == DEN_INDEX_FORMAT_WAV)
+            {
+                chosen = row_track;
+                break;
+            }
+        }
+        CHECK(chosen != DEN_MODEL_TRACK_NONE);
+        map_source(chosen, &source);
+
+        den_playback_bridge_select(&bridge, at);
+        CHECK_EQ(bridge.current, chosen);
+        CHECK_EQ(bridge.started, 1u);
+        CHECK_EQ(bridge.playing_number, at + 1u);
+        /* The window from the chosen track to the album's end. */
+        CHECK_EQ(bridge.orig_count, album_count - at);
+        CHECK_EQ(den_model_queue_count(&bridge.queue), album_count - at);
+    }
+
+    /* Past the loaded album is a no-op, not a clamp to the last row. */
+    den_playback_bridge_select(&bridge, 99u);
+    CHECK_EQ(bridge.current, chosen);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Wave 3B: the queue UI materialises only a 32-row window around
+ * `queue_first` (queue_base/queue_window), and rows past 128 — up to
+ * row 499 here — are reachable without clamping. */
+static int case_long_queue_ui_window_and_row_499(void)
+{
+    struct index_fixture fx;
+    den_model_track run[30];
+    den_model_track w0;
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (fill_run(run, 30u, 0u) != 0)
+        return 1;
+    w0 = run[3]; /* the WAV-format record: the mapped, playable one */
+    map_source(w0, &source);
+
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, w0, 0u),
+             1);
+    for (i = 0u; i < 30u; ++i)
+    {
+        if (run[i] != w0)
+        {
+            CHECK_EQ(den_playback_bridge_queue_play_or_append_track(
+                         &bridge, run[i], 0u),
+                     1);
+        }
+    }
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 30u);
+
+    /* 29 upcoming rows fit one window whole: base 0, window = upcoming. */
+    app.ui_router.now_playing.queue_first = 10u;
+    app.ui_router.now_playing.queue_selected = 12u;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&bridge), 1);
+    CHECK_EQ(den_playback_bridge_queue_drop(&bridge), 1);
+    CHECK_EQ(app.ui_router.now_playing.queue_count, 29u);
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 0u);
+    CHECK_EQ(app.ui_router.now_playing.queue_window, 29u);
+    CHECK(strcmp(bridge.ui_queue_nums[0], "02") == 0);
+
+    /* Grow past 32 upcoming rows with the playable track, then window
+     * around first=40: exactly 32 rows materialise. */
+    for (i = 30u; i < 70u; ++i)
+    {
+        CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, w0,
+                                                                0u),
+                 1);
+    }
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 70u);
+    app.ui_router.now_playing.queue_first = 40u;
+    app.ui_router.now_playing.queue_selected = 45u;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&bridge), 1);
+    CHECK_EQ(den_playback_bridge_queue_drop(&bridge), 1);
+    CHECK_EQ(app.ui_router.now_playing.queue_count, 69u);
+    /* first=40 is past the last full-window start (69-32=37): the window
+     * backfills to [37, 69) so it always holds 32 rows to the run's end. */
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 37u);
+    CHECK_EQ(app.ui_router.now_playing.queue_window,
+             DEN_PLAYBACK_UI_QUEUE_WINDOW);
+    CHECK(strcmp(bridge.ui_queue_nums[0], "39") == 0);
+
+    /* Row 499 (0-based model row 499, UI selected 498 of upcoming) plays:
+     * no 128-row clamp anywhere in the path. */
+    for (i = 70u; i < 600u; ++i)
+    {
+        CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, w0,
+                                                                0u),
+                 1);
+    }
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 600u);
+    app.ui_router.now_playing.queue_selected = 498u;
+    app.ui_router.now_playing.queue_first = 480u;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&bridge), 1);
+    CHECK_EQ(den_playback_bridge_queue_drop(&bridge), 1);
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 480u);
+    CHECK_EQ(app.ui_router.now_playing.queue_window,
+             DEN_PLAYBACK_UI_QUEUE_WINDOW);
+    CHECK_EQ(den_playback_bridge_queue_play_from(&bridge), 1);
+    CHECK_EQ(bridge.playing_number, 500u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 101u);
+    CHECK_EQ(bridge.current, w0);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Wave 3B: the saved queue round-trips at the 1,024-track prefs ceiling. */
+static int case_queue_prefs_roundtrip_at_1024_tracks(void)
+{
+    struct index_fixture fx;
+    static den_model_track many[DEN_PREFS_QUEUE_MAX_TRACKS];
+    static den_prefs_queue_record rec_out;
+    den_model_track w0;
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (open_store() != 0)
+    {
+        index_fixture_free(&fx);
+        return 1;
+    }
+    w0 = den_library_bridge_find_by_hash(&lib, 0x100001003ULL);
+    CHECK(w0 != DEN_MODEL_TRACK_NONE);
+    map_source(w0, &source);
+
+    for (i = 0u; i < DEN_PREFS_QUEUE_MAX_TRACKS; ++i)
+    {
+        many[i] = w0;
+        bridge.orig_slots[i] = w0;
+    }
+    bridge.orig_count = DEN_PREFS_QUEUE_MAX_TRACKS;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, many,
+                                 DEN_PREFS_QUEUE_MAX_TRACKS),
+             1);
+    bridge.current = w0;
+    bridge.playing_number = 1u;
+
+    den_playback_bridge_save_queue(&bridge);
+    CHECK_EQ(den_prefs_load_queue(&prefs, &rec_out), DEN_OK);
+    CHECK_EQ(rec_out.count, (uint16_t)DEN_PREFS_QUEUE_MAX_TRACKS);
+    CHECK_EQ(rec_out.hashes[DEN_PREFS_QUEUE_MAX_TRACKS - 1u],
+             0x100001003ULL);
+
+    /* Clear the in-memory run, then restore it whole from the store. */
+    den_playback_bridge_stop(&bridge);
+    (void)den_model_queue_clear(&bridge.queue);
+    for (i = 0u; i < DEN_PLAYBACK_QUEUE_ROWS; ++i)
+    {
+        bridge.slots[i] = DEN_MODEL_TRACK_NONE;
+        bridge.orig_slots[i] = DEN_MODEL_TRACK_NONE;
+    }
+    bridge.orig_count = 0u;
+    bridge.current = DEN_MODEL_TRACK_NONE;
+
+    den_playback_bridge_restore_queue(&bridge);
+    CHECK_EQ(den_model_queue_count(&bridge.queue),
+             DEN_PREFS_QUEUE_MAX_TRACKS);
+    CHECK_EQ(bridge.orig_count, DEN_PREFS_QUEUE_MAX_TRACKS);
+    CHECK_EQ(bridge.slots[0], w0);
+    CHECK_EQ(bridge.slots[DEN_PREFS_QUEUE_MAX_TRACKS - 1u], w0);
+    CHECK_EQ(bridge.running, 0u); /* restored paused, as before */
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1936,7 +2249,17 @@ int main(void)
         { "queue removal updates the Repeat All list",
           case_queue_remove_updates_repeat_all_list },
         { "the final MP3 frame is fed from the EOF tail",
-          case_mp3_final_frame_from_eof_tail }
+          case_mp3_final_frame_from_eof_tail },
+        { "prefetch burst completes and the disk may sleep at watermarks",
+          case_prefetch_burst_fills_and_disk_sleeps },
+        { "gapless lookahead buffers track 2 in the same burst",
+          case_gapless_lookahead_reads_ahead_in_the_burst },
+        { "select copies the window from the chosen track",
+          case_select_copies_window_from_chosen_track },
+        { "32-row queue UI window and row 499 without clamping",
+          case_long_queue_ui_window_and_row_499 },
+        { "queue prefs round-trip at 1024 tracks",
+          case_queue_prefs_roundtrip_at_1024_tracks }
     };
 
     if (tsm_init() != 0)

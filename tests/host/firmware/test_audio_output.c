@@ -221,7 +221,7 @@ static int case_pause_mutes_and_resume_unmutes(void)
                                       &source, source.size),
              DEN_OK);
     /* Bounded latency check: the first chunk reaches I2S immediately without
-     * waiting to fill all four ring chunks, and advances elapsed for music. */
+     * waiting to fill the 256-chunk PCM ring, and advances elapsed. */
     for (i = 0u; (i < 16u) && (den_playback_bridge_elapsed(&bridge) == 0u);
          ++i) {
         den_playback_bridge_service(&bridge);
@@ -472,6 +472,132 @@ static int case_seek_restarts_the_transmitter(void)
     return 0;
 }
 
+/* Wave 3B: the DMA-only pump hands already-decoded PCM to the I2S and
+ * starts no storage read; paused, it hands over nothing at all. */
+static int case_service_dma_only_pumps_without_reads(void)
+{
+    uint32_t reads_before;
+    uint32_t frames_before;
+    uint32_t i;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    for (i = 0u; (i < 200u) && (i2s.frames_submitted == 0u); ++i)
+        den_playback_bridge_service(&bridge);
+    CHECK(i2s.frames_submitted > 0u);
+
+    reads_before = source.reads;
+    frames_before = i2s.frames_submitted;
+    for (i = 0u; i < 16u; ++i)
+        den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(source.reads, reads_before);
+    CHECK(i2s.frames_submitted >= frames_before);
+
+    /* Paused: is_playing is false and the pump is a no-op. */
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(den_playback_bridge_is_playing(&bridge), 0u);
+    frames_before = i2s.frames_submitted;
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(i2s.frames_submitted, frames_before);
+    CHECK_EQ(source.reads, reads_before);
+
+    den_playback_bridge_service_dma_only(NULL);
+    return 0;
+}
+
+/* Wave 3B: with the 1 MiB PCM ring holding decoded chunks, one DMA-only
+ * pump hands a full 4,096-frame I2S half (four 1,024-pair chunks) in a
+ * single den_i2s_write. Decoded with no I2S bound so the ring accumulates
+ * instead of draining per pass. */
+static int case_dma_batch_is_a_full_i2s_half(void)
+{
+    uint32_t passes = 0u;
+    uint32_t frames_before;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    den_playback_bridge_bind_audio(&bridge, &codec, NULL);
+    while ((den_audio_ring_filled(&bridge.ring) < 6u) && (passes < 4000u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(den_audio_ring_filled(&bridge.ring) >= 4u);
+
+    /* Rebind (stopped) and assemble the batch; the stopped transmitter
+     * refuses it, so the batch is held intact in the bridge. */
+    den_playback_bridge_bind_audio(&bridge, &codec, &i2s);
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(den_i2s_start(&i2s), DEN_OK);
+
+    frames_before = i2s.frames_submitted;
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(i2s.frames_submitted - frames_before, DEN_I2S_HALF_FRAMES);
+    return 0;
+}
+
+/* Wave 3B: lazy codec power-off gate. Bound to the PMU, a pause stamps
+ * the transition and nothing powers down before 5 s; the gate also needs
+ * the PMU bound at the crossing. The den_codec_power_off/den_codec_init
+ * calls themselves touch CLKCON3, which this suite's fake clock model
+ * aborts on (see fresh()'s comment on the hand-built codec state — the
+ * HAL codec suite proves those sequences against its own hw model), so
+ * the powered-down state is staged exactly as power_off leaves it and
+ * the resume half proves pb_audio_begin clears it in its ordered start. */
+static int case_codec_powers_off_after_five_seconds_paused(void)
+{
+    if (fresh() != 0)
+        return 1;
+    den_playback_bridge_bind_pmu(&bridge, &pmu);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    CHECK_EQ(codec.initialised, 1u);
+    CHECK_EQ(codec.muted, 0u);
+
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(bridge.codec_powered_down, 0u);
+    CHECK_EQ(bridge.pause_since_valid, 1u);
+    CHECK_EQ(codec.initialised, 1u);
+
+    den_fake_time_advance(4999000u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.codec_powered_down, 0u);
+    CHECK_EQ(codec.initialised, 1u);
+
+    /* Past 5 s with no PMU bound the gate cannot fire (and must not call
+     * into the codec at all). */
+    den_playback_bridge_bind_pmu(&bridge, NULL);
+    den_fake_time_advance(100000u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.codec_powered_down, 0u);
+
+    /* Stage the state den_codec_power_off leaves behind, then resume:
+     * pb_audio_begin clears the powered-down flag (its muted-first
+     * den_codec_init runs only with a PMU bound — unbound here, per the
+     * comment above) and runs the ordered start. */
+    codec.initialised = 0u;
+    codec.muted = 1u;
+    bridge.codec_powered_down = 1u;
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.codec_powered_down, 0u);
+    CHECK_EQ(codec.initialised, 0u);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(bridge.running, 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -490,7 +616,13 @@ int main(void)
         { "no output is a quiet device, not a refusal",
           case_a_missing_output_is_not_a_refusal },
         { "a seek restarts the transmitter and lands on target",
-          case_seek_restarts_the_transmitter }
+          case_seek_restarts_the_transmitter },
+        { "service_dma_only pumps PCM with no storage reads",
+          case_service_dma_only_pumps_without_reads },
+        { "one DMA pump hands a full 4096-frame I2S half",
+          case_dma_batch_is_a_full_i2s_half },
+        { "codec lazy power-off gate waits 5 s and needs the PMU",
+          case_codec_powers_off_after_five_seconds_paused }
     };
 
     if (tsm_init() != 0)

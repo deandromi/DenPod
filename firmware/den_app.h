@@ -108,6 +108,14 @@
 #define DEN_APP_SAFE_MODE_HOLD_US 3000000u
 #define DEN_APP_SAFE_MODE_SECONDS 10u
 
+/* §6.6's auto-standby: a paused/stopped, unplugged device powers off after
+ * 90 s idle, or 30 s when the Hold switch is engaged. The user's backlight
+ * timeout (default 15 s / 30 s / 60 s / Always on) is separate and unchanged:
+ * standby is the power-off that follows a long dark idle, never a shortened
+ * backlight. */
+#define DEN_APP_AUTO_STANDBY_MS 90000u
+#define DEN_APP_HOLD_STANDBY_MS 30000u
+
 typedef struct den_app den_app;
 
 /* The two bridges this program composes (firmware/den_library_bridge.h and
@@ -117,6 +125,13 @@ typedef struct den_app den_app;
  * not copied). */
 struct den_library_bridge;
 struct den_playback_bridge;
+
+/* The LCD clock-gate seam (Wave 4 power hooks). Bound by main.c to
+ * den_board_6g_lcd_clock so the panel's clock gate follows the panel's own
+ * sleep: gated off when the panel sleeps on light-off, restored before the
+ * panel wakes. `on` non-zero ungates the clock. NULL (the default) leaves
+ * the gate exactly as the board code left it. */
+typedef void (*den_app_lcd_clock_fn)(void *context, uint8_t on);
 
 /* den_sched.h's first-member idiom, three times: the participant and the step
  * are the first members of their own structs, so each step function recovers its
@@ -205,6 +220,17 @@ struct den_app
     uint8_t              menu_hold_fired; /* this press has already held (§4.6) */
     uint8_t              light_off;   /* the backlight timeout put the light out */
     uint8_t              sleep_expired; /* §4.1's timer fired; main.c acts on it */
+    uint8_t              panel_asleep; /* light-off also slept the panel (Wave 4) */
+    uint8_t              auto_standby_due; /* §6.6 idle power-off; main.c acts on it */
+    uint8_t              charging_active; /* plugged/USB/charging; blocks standby */
+    uint8_t              hold_active; /* §6.6 Hold as of the last input poll */
+    uint8_t              pb_clock_dirty; /* last draw was the clock band only */
+    uint8_t              redraw_needed_on_wake; /* the picture changed while dark */
+    uint8_t              prev_playing; /* playing last pass; pause resets idle */
+    uint32_t             last_input_ms; /* last input or pause, ms (idle ref) */
+    uint32_t             draw_clock_only_count; /* clock-band-only redraws */
+    den_app_lcd_clock_fn lcd_clock_fn; /* panel clock gate, or NULL */
+    void                *lcd_clock_ctx;
     uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
     uint8_t              accent_saved; /* the accent last loaded or persisted */
     uint8_t              backlight_saved; /* §4.7 row 5 index last loaded/persisted */
@@ -260,6 +286,32 @@ struct den_app
     uint8_t              last_drawn_progress_255;
     uint8_t              last_drawn_playing;
     uint8_t              draw_pending;
+    /* The Now Playing picture as last drawn, field by field: when only the
+     * clock group (elapsed/duration/remaining/progress/vinyl phase) moved,
+     * the poll redraws the ~54-row clock band instead of the whole screen. */
+    const char          *snap_title;
+    const char          *snap_artist;
+    const char          *snap_album;
+    const char          *snap_track_of;
+    const den_rgb565    *snap_cover;
+    const char *const   *snap_lyrics;
+    const den_ui_np_queue_item *snap_queue;
+    const char          *snap_queue_count_text;
+    uint32_t             snap_lyric_count;
+    uint32_t             snap_lyric_first;
+    uint32_t             snap_queue_count;
+    uint32_t             snap_queue_selected;
+    uint32_t             snap_queue_first;
+    uint32_t             snap_queue_base;
+    uint32_t             snap_queue_window;
+    uint8_t              snap_view;
+    uint8_t              snap_shuffle;
+    uint8_t              snap_repeat;
+    uint8_t              snap_show_format;
+    uint8_t              snap_volume_visible;
+    uint8_t              snap_scrub_active;
+    uint8_t              snap_queue_carrying;
+    uint8_t              snap_valid;
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 
@@ -362,5 +414,24 @@ den_err den_app_update_about(den_app *app);
 /* Decode and import Companion /.denpod/settings.bin when its timestamp is new. */
 den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
                                     size_t length);
+
+/* Bind the LCD clock gate (Wave 4). main.c binds den_board_6g_lcd_clock at
+ * startup; NULL unbinds. A NULL app is a no-op. */
+void den_app_set_lcd_clock(den_app *app, den_app_lcd_clock_fn fn,
+                           void *context);
+
+/* The power governor's pure policy (Wave 4): no register, no clock read —
+ * every input arrives as an argument, so a host suite decides BOOST/NORMAL/
+ * CRUISE, the WFI budget and the disk-sleep moment exactly as main.c will.
+ * DEN_BOARD_PERF_* are den_board_6g.h's levels. */
+uint8_t den_app_desired_cpu_perf(const den_app *app, uint8_t usb_active,
+                                 uint8_t disk_sleeping, uint8_t needs_boost,
+                                 uint32_t now_ms);
+uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
+                                 uint8_t busy_io);
+uint8_t den_app_should_sleep_disk(const den_app *app, uint8_t disk_open,
+                                  uint8_t disk_sleeping,
+                                  uint8_t disk_can_sleep,
+                                  uint32_t last_disk_ms, uint32_t now_ms);
 
 #endif /* DEN_APP_H_INCLUDED */

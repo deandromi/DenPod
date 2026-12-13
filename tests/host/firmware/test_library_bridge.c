@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "den_library_bridge.h"
@@ -142,9 +143,9 @@ static int case_open_populates_the_lists(void)
         return 1;
 
     CHECK_EQ(bridge.open, 1u);
-    /* §12.13's sixty-four slots: 256 KiB of pages, and the count is the header's. */
+    /* §12.13's 1024 slots: 4 MiB of pages, and the count is the header's. */
     CHECK_EQ(sizeof bridge.cache_pages, DEN_LIBRARY_CACHE_BYTES);
-    CHECK_EQ(DEN_LIBRARY_CACHE_BYTES, 262144u);
+    CHECK_EQ(DEN_LIBRARY_CACHE_BYTES, 4194304u);
     CHECK_EQ(bridge.cache.slots, DEN_LIBRARY_CACHE_SLOTS);
     CHECK_EQ(bridge.library.counts.tracks, 60u);
 
@@ -635,9 +636,11 @@ static int case_five_thousand_tracks_stay_whole(void)
     CHECK_EQ(bridge.library.counts.tracks, 5000u);
     CHECK_EQ(bridge.library.counts.albums, 500u);
     CHECK_EQ(bridge.library.counts.artists, 26u);
-    /* The arena caps the rows a screen draws; the header keeps the truth. */
-    CHECK_EQ(bridge.album_count, DEN_LIBRARY_ALBUMS_MAX);
+    /* The counts are the header's whole truth; only the window is bounded. */
+    CHECK_EQ(bridge.album_count, 500u);
     CHECK_EQ(bridge.artist_count, 26u);
+    CHECK_EQ(app.albums.count, 500u);
+    CHECK_EQ(app.albums.items_window, DEN_LIBRARY_WINDOW);
     CHECK_STR(bridge.album_count_text, "500");
     CHECK_STR(bridge.artist_count_text, "26");
     /* The last record is reachable by its identity: a count that wrapped at
@@ -689,7 +692,7 @@ static int case_large_library_spoken_and_bounded_reads(void)
     struct index_fixture fixture;
 
     fresh();
-    CHECK_EQ(sizeof bridge.cache_pages, 64u * DEN_INDEX_PAGE_BYTES);
+    CHECK_EQ(sizeof bridge.cache_pages, 1024u * DEN_INDEX_PAGE_BYTES);
     /* 260 records: [0, 240) sorted, [240, 260) unsorted. */
     if (index_fixture_build(&fixture, 260u, 20u, 0u) != 0)
         return 1;
@@ -1052,6 +1055,602 @@ static int case_stale_podcast_episode_stays_unplayed(void)
     return 0;
 }
 
+
+/* --- Wave 3A: unbounded counts behind 32-entry windows -------------------- */
+
+static uint8_t *fx_record(uint8_t *file, uint32_t i)
+{
+    return file + 4096u + (size_t)i * DEN_INDEX_RECORD_BYTES;
+}
+
+static uint64_t fx_header64(const uint8_t *file, uint32_t at)
+{
+    uint64_t v = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < 8u; ++i)
+        v |= (uint64_t)file[at + i] << (i * 8u);
+    return v;
+}
+
+static void fx_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void fx_put64(uint8_t *p, uint64_t v)
+{
+    fx_put32(p, (uint32_t)v);
+    fx_put32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t *fx_order(uint8_t *file, uint32_t order, uint32_t records)
+{
+    uint64_t at = fx_header64(file, 40u);
+
+    return (uint32_t *)(file + at + (size_t)order * records * 4u);
+}
+
+static int open_records(struct index_fixture *fixture, uint32_t records)
+{
+    fresh();
+    if (index_fixture_build(fixture, records, 0u, 0u) != 0)
+        return 1;
+    source.bytes = fixture->bytes;
+    source.size = (uint64_t)fixture->size;
+    source.reads = 0u;
+    return den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                         source.size) == DEN_OK
+               ? 0
+               : 1;
+}
+
+/* >128 albums behind the window: album #199 opens and drills down exactly. */
+static int case_many_albums_window_and_drill(void)
+{
+    struct index_fixture fixture;
+
+    if (open_records(&fixture, 2000u) != 0)
+        return 1;
+    CHECK_EQ(bridge.album_count, 200u);
+    CHECK_EQ(app.albums.count, 200u);
+    CHECK_EQ(app.albums.items_window, DEN_LIBRARY_WINDOW);
+
+    den_ui_albums_select(&app.albums, 199u);
+    app.ui_router.active = DEN_UI_SCREEN_ALBUMS;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK(app.albums.items_base <= 199u);
+    CHECK(199u < app.albums.items_base + app.albums.items_window);
+    CHECK_STR(app.albums.items[199u - app.albums.items_base].title,
+              "Album 00000");
+
+    app.ui_router.active = DEN_UI_SCREEN_ALBUM_INFO;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(bridge.album_loaded_index, 199u);
+    CHECK_EQ(app.album_info.track_count, 10u);
+    CHECK_EQ(den_library_bridge_album_track_count(&bridge), 10u);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* A 500-track album: the count says 500, the window scrolls to track #499,
+ * and the copy accessor reaches it without any window at all. */
+static int case_big_album_500_tracks(void)
+{
+    struct index_fixture fixture;
+    uint32_t *order;
+    uint32_t *keep;
+    uint32_t pos = 500u;
+    uint32_t i;
+    den_model_track expected = DEN_MODEL_TRACK_NONE;
+    den_model_track out[4];
+
+    fresh();
+    if (index_fixture_build(&fixture, 2000u, 0u, 0u) != 0)
+        return 1;
+    for (i = 0u; i < 500u; ++i)
+        fx_put32(fx_record(fixture.bytes, i) + 44, 9999u);
+    keep = (uint32_t *)malloc(2000u * sizeof(uint32_t));
+    CHECK(keep != NULL);
+    order = fx_order(fixture.bytes, DEN_INDEX_ORDER_ALBUM, 2000u);
+    memcpy(keep, order, 2000u * sizeof(uint32_t));
+    for (i = 0u; i < 500u; ++i)
+        order[i] = i;
+    for (i = 0u; i < 2000u; ++i)
+    {
+        if (keep[i] >= 500u)
+            order[pos++] = keep[i];
+    }
+    free(keep);
+    CHECK_EQ(pos, 2000u);
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    /* One 500-run plus the remaining 150 albums of ten. */
+    CHECK_EQ(bridge.album_count, 151u);
+
+    app.ui_router.active = DEN_UI_SCREEN_ALBUM_INFO;
+    app.albums.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.album_info.track_count, 500u);
+    CHECK_EQ(den_library_bridge_album_track_count(&bridge), 500u);
+    CHECK_STR(bridge.album_meta_line1, "500 tracks");
+
+    CHECK_EQ(den_model_library_order_track(
+                 &bridge.library, DEN_MODEL_LIBRARY_ORDER_ALBUM, 499u,
+                 &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_library_bridge_copy_album_tracks(&bridge, 499u, out, 4u),
+             1u);
+    CHECK_EQ(out[0], expected);
+    CHECK_EQ(den_library_bridge_copy_album_tracks(&bridge, 0u, out, 4u), 4u);
+
+    den_ui_album_info_select(&app.album_info, 499u);
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK(app.album_info.tracks_base <= 499u);
+    CHECK(499u < app.album_info.tracks_base + app.album_info.tracks_window);
+    CHECK_EQ(bridge.album_refs[499u - app.album_info.tracks_base], expected);
+    CHECK_STR(app.album_info.tracks[499u - app.album_info.tracks_base].title,
+              "Track 00499");
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* >128 artists behind the window, and the artist's own album joins exactly. */
+static int case_many_artists_window_and_join(void)
+{
+    struct index_fixture fixture;
+    uint32_t *order;
+    uint32_t first = 0u;
+    uint32_t count = 0u;
+    uint32_t global = 0xFFFFFFFFu;
+    struct den_model_library_entry entry;
+    uint32_t i;
+
+    fresh();
+    if (index_fixture_build(&fixture, 2000u, 0u, 0u) != 0)
+        return 1;
+    for (i = 0u; i < 2000u; ++i)
+        fx_put32(fx_record(fixture.bytes, i) + 48, i / 8u);
+    order = fx_order(fixture.bytes, DEN_INDEX_ORDER_ARTIST, 2000u);
+    for (i = 0u; i < 2000u; ++i)
+        order[i] = i;
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.artist_count, 250u);
+    CHECK_EQ(app.artists.count, 250u);
+
+    den_ui_artists_select(&app.artists, 249u);
+    app.ui_router.active = DEN_UI_SCREEN_ARTISTS;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK(app.artists.items_base <= 249u);
+    CHECK(249u < app.artists.items_base + app.artists.items_window);
+
+    /* Artist 248 owns album 199 (its first record is that album's first). */
+    app.artists.selected = 248u;
+    app.ui_router.active = DEN_UI_SCREEN_ARTIST_DETAIL;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(bridge.artist_loaded_index, 248u);
+    CHECK_EQ(den_model_library_artist_album_count(&bridge.library, 248u,
+                                                  &first, &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(app.artist_detail.album_count, count);
+    CHECK(count >= 1u);
+    CHECK_EQ(den_model_library_artist_album_at(&bridge.library, first,
+                                               &global, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(bridge.artist_album_global[0], global);
+
+    app.artist_detail.selected = 0u;
+    app.ui_router.active = DEN_UI_SCREEN_ALBUM_INFO;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(bridge.album_loaded_index, global);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* One artist with 150 albums: the detail window scrolls to album row #149
+ * and opens that exact global album, with no 128-row scan anywhere. */
+static int case_artist_with_150_albums(void)
+{
+    struct index_fixture fixture;
+    uint32_t *order;
+    uint32_t first = 0u;
+    uint32_t count = 0u;
+    uint32_t global = 0u;
+    struct den_model_library_entry entry;
+    uint32_t i;
+    uint32_t id;
+    uint32_t pos = 0u;
+
+    fresh();
+    if (index_fixture_build(&fixture, 2000u, 0u, 0u) != 0)
+        return 1;
+    for (i = 0u; i < 2000u; ++i)
+    {
+        uint32_t artist = ((i % 10u == 0u) && (i < 1500u)) ? 7u : (i % 26u);
+
+        fx_put32(fx_record(fixture.bytes, i) + 48, artist);
+    }
+    order = fx_order(fixture.bytes, DEN_INDEX_ORDER_ARTIST, 2000u);
+    for (id = 0u; id < 26u; ++id)
+    {
+        for (i = 0u; i < 2000u; ++i)
+        {
+            uint32_t artist = ((i % 10u == 0u) && (i < 1500u)) ? 7u : (i % 26u);
+
+            if (artist == id)
+                order[pos++] = i;
+        }
+    }
+    CHECK_EQ(pos, 2000u);
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+
+    app.artists.selected = 7u;
+    app.ui_router.active = DEN_UI_SCREEN_ARTIST_DETAIL;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(den_model_library_artist_album_count(&bridge.library, 7u, &first,
+                                                  &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(count, 150u);
+    CHECK_EQ(app.artist_detail.album_count, 150u);
+
+    CHECK_EQ(den_model_library_artist_album_at(&bridge.library, first + 149u,
+                                               &global, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    den_ui_artist_detail_select(&app.artist_detail, 149u);
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK(app.artist_detail.albums_base <= 149u);
+    CHECK(149u
+          < app.artist_detail.albums_base + app.artist_detail.albums_window);
+    CHECK_EQ(bridge.artist_album_global[149u - app.artist_detail.albums_base],
+             global);
+    CHECK(global != 0u);
+
+    app.ui_router.active = DEN_UI_SCREEN_ALBUM_INFO;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(bridge.album_loaded_index, global);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* A >96-track, >16 KiB in-memory playlist, plus playlists past the old 32. */
+static int case_big_playlist_and_many_playlists(void)
+{
+    static char data[40000];
+    struct index_fixture fixture;
+    uint32_t at = 0u;
+    uint32_t i;
+    den_model_track out[2];
+
+    if (open_fixture(&fixture) != 0)
+        return 1;
+    for (i = 0u; i < 500u; ++i)
+    {
+        char path[128];
+
+        index_fixture_path(i % 60u, path, sizeof path);
+        at += (uint32_t)snprintf(&data[at], sizeof data - at, "%s\n", path);
+    }
+    CHECK(at > DEN_LIBRARY_PLAYLIST_BYTES);
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, "Big", data, at),
+             DEN_OK);
+    CHECK_EQ(bridge.playlist_data[0].track_count, 500u);
+    CHECK_EQ(bridge.playlist_data[0].count, 500u);
+    CHECK_STR(bridge.playlist_metas[0], "500 tracks");
+
+    app.ui_router.active = DEN_UI_SCREEN_PLAYLIST_DETAIL;
+    app.playlists.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, 499u, out, 2u),
+             1u);
+    CHECK_EQ(out[0], order_track(499u % 60u));
+    CHECK_EQ(app.playlist_detail.track_count, 500u);
+    CHECK_EQ(den_library_bridge_playlist_track_count(&bridge), 500u);
+    den_ui_playlist_detail_select(&app.playlist_detail, 499u);
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK(app.playlist_detail.tracks_base <= 499u);
+    CHECK(499u
+          < app.playlist_detail.tracks_base + app.playlist_detail.tracks_window);
+    CHECK_STR(app.playlist_detail
+                  .tracks[499u - app.playlist_detail.tracks_base]
+                  .title,
+              "Track 00019");
+
+    for (i = 0u; i < 40u; ++i)
+    {
+        char name[24];
+        char path[128];
+        uint32_t len;
+
+        (void)snprintf(name, sizeof name, "Extra %u", i);
+        index_fixture_path(0u, path, sizeof path);
+        len = (uint32_t)snprintf(data, sizeof data, "%s\n", path);
+        CHECK_EQ(den_library_bridge_add_playlist_m3u(&bridge, name, data, len),
+                 DEN_OK);
+    }
+    CHECK_EQ(bridge.playlist_count, 41u);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* >32 shows and books, and one show with 200 episodes behind the window. */
+static int case_many_spoken_groups_and_episodes(void)
+{
+    struct index_fixture fixture;
+    den_library_spoken_source row;
+    den_model_track out[2];
+    uint32_t i;
+    uint32_t e;
+
+    if (open_fixture(&fixture) != 0)
+        return 1;
+    memset(&row, 0, sizeof row);
+    for (i = 0u; i < 40u; ++i)
+    {
+        char album[48];
+
+        (void)snprintf(album, sizeof album, "Show %02u", i);
+        row.album = album;
+        row.path = "Podcasts/S/ep.mp3";
+        for (e = 0u; e < 3u; ++e)
+        {
+            row.track = order_track((i * 3u + e) % 60u);
+            row.content_hash = 0xE000000000000000ull + i * 3u + e;
+            CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+        }
+    }
+    for (i = 0u; i < 40u; ++i)
+    {
+        char album[48];
+
+        (void)snprintf(album, sizeof album, "Book %02u", i);
+        row.album = album;
+        row.path = "Audiobooks/B/ch.mp3";
+        for (e = 0u; e < 3u; ++e)
+        {
+            row.track = order_track((i * 3u + e) % 60u);
+            row.content_hash = 0xF000000000000000ull + i * 3u + e;
+            CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+        }
+    }
+    CHECK_EQ(bridge.podcast_count, 40u);
+    CHECK_EQ(bridge.audiobook_count, 40u);
+
+    row.album = "Big Show";
+    row.path = "Podcasts/Big/ep.mp3";
+    for (e = 0u; e < 200u; ++e)
+    {
+        row.track = order_track(e % 60u);
+        row.content_hash = 0xB160000000000000ull + e;
+        CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    }
+    CHECK_EQ(bridge.podcast_count, 41u);
+    CHECK_EQ(bridge.podcast_groups[40].total, 200u);
+    CHECK_EQ(bridge.podcast_groups[40].count, 200u);
+
+    app.ui_router.active = DEN_UI_SCREEN_PODCAST_DETAIL;
+    app.podcasts.selected = 40u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.podcast_detail.episode_count, 200u);
+    CHECK_EQ(den_library_bridge_podcast_track_count(&bridge), 200u);
+    CHECK_EQ(den_library_bridge_copy_podcast_tracks(&bridge, 199u, out, 2u),
+             1u);
+    CHECK_EQ(out[0], order_track(199u % 60u));
+
+    den_ui_podcast_detail_select(&app.podcast_detail, 199u);
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK(app.podcast_detail.episodes_base <= 199u);
+    CHECK(199u < app.podcast_detail.episodes_base
+                     + app.podcast_detail.episodes_window);
+    CHECK_STR(app.podcast_detail
+                  .episodes[199u - app.podcast_detail.episodes_base]
+                  .title,
+              "Track 00019");
+
+    app.ui_router.active = DEN_UI_SCREEN_AUDIOBOOK_DETAIL;
+    app.audiobooks.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.audiobook_detail.chapter_count, 3u);
+    CHECK_EQ(den_library_bridge_audiobook_track_count(&bridge), 3u);
+    CHECK_EQ(den_library_bridge_copy_audiobook_tracks(&bridge, 2u, out, 2u),
+             1u);
+    CHECK_EQ(out[0], order_track(2u));
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* A v1.1 copy of the 60-record fixture: header dirs appended, hashes sorted.
+ * Written here, not by the reader, so a wrong offset cannot agree with itself. */
+struct v11_bridge_fixture
+{
+    struct index_fixture legacy;
+    uint8_t *bytes;
+    size_t size;
+};
+
+static int build_v11_bridge(struct v11_bridge_fixture *fx)
+{
+    uint32_t format_counts[7] = { 0 };
+    uint64_t artist_dir_off;
+    uint64_t album_dir_off;
+    uint64_t artist_albums_off;
+    uint64_t hash_off;
+    uint64_t at;
+    uint32_t i;
+    uint32_t k;
+
+    memset(fx, 0, sizeof(*fx));
+    if (index_fixture_build(&fx->legacy, 60u, 0u, 0u) != 0)
+        return -1;
+    artist_dir_off = (uint64_t)fx->legacy.size;
+    album_dir_off = artist_dir_off + 26u * DEN_INDEX_ARTIST_DIR_BYTES;
+    artist_albums_off = album_dir_off + 6u * DEN_INDEX_ALBUM_DIR_BYTES;
+    hash_off = artist_albums_off + 6u * DEN_INDEX_ARTIST_ALBUM_BYTES;
+    fx->size = (size_t)(hash_off + 60u * DEN_INDEX_HASH_ENTRY_BYTES);
+    fx->bytes = (uint8_t *)calloc(1, fx->size);
+    if (fx->bytes == NULL)
+    {
+        index_fixture_free(&fx->legacy);
+        return -1;
+    }
+    memcpy(fx->bytes, fx->legacy.bytes, fx->legacy.size);
+    for (i = 0u; i < 60u; ++i)
+        ++format_counts[index_fixture_format(i)];
+    fx_put32(fx->bytes + 76, DEN_INDEX_HEADER_FLAG_DIRS);
+    fx_put32(fx->bytes + 128, 26u);
+    fx_put32(fx->bytes + 132, 6u);
+    for (k = 0u; k < 7u; ++k)
+        fx_put32(fx->bytes + 136u + k * 4u, format_counts[k]);
+    fx_put64(fx->bytes + 168, artist_dir_off);
+    fx_put64(fx->bytes + 176, 26u * DEN_INDEX_ARTIST_DIR_BYTES);
+    fx_put64(fx->bytes + 184, album_dir_off);
+    fx_put64(fx->bytes + 192, 6u * DEN_INDEX_ALBUM_DIR_BYTES);
+    fx_put64(fx->bytes + 200, artist_albums_off);
+    fx_put64(fx->bytes + 208, 6u * DEN_INDEX_ARTIST_ALBUM_BYTES);
+    fx_put64(fx->bytes + 216, hash_off);
+    fx_put64(fx->bytes + 224, 60u * DEN_INDEX_HASH_ENTRY_BYTES);
+
+    {
+        uint32_t first = 0u;
+
+        for (k = 0u; k < 26u; ++k)
+        {
+            uint32_t tracks = 0u;
+            uint32_t first_record = k;
+
+            for (i = k; i < 60u; i += 26u)
+                ++tracks;
+            at = artist_dir_off + (uint64_t)k * DEN_INDEX_ARTIST_DIR_BYTES;
+            fx_put32(fx->bytes + at, first);
+            fx_put32(fx->bytes + at + 4, tracks);
+            fx_put32(fx->bytes + at + 8, k);
+            fx_put32(fx->bytes + at + 12, first_record);
+            first += tracks;
+        }
+    }
+    for (k = 0u; k < 6u; ++k)
+    {
+        uint32_t album_id = 5u - k;
+
+        at = album_dir_off + (uint64_t)k * DEN_INDEX_ALBUM_DIR_BYTES;
+        fx_put32(fx->bytes + at, k * 10u);
+        fx_put32(fx->bytes + at + 4, 10u);
+        fx_put32(fx->bytes + at + 8, album_id);
+        fx_put32(fx->bytes + at + 12, (album_id * 10u) % 26u);
+        fx_put32(fx->bytes + at + 16, album_id * 10u);
+    }
+    {
+        /* (artist_id, album_index) sorted by artist then album index. */
+        uint32_t rows[6][2];
+        uint32_t r = 0u;
+
+        for (k = 0u; k < 6u; ++k)
+        {
+            uint32_t album_id = 5u - k;
+
+            rows[r][0] = (album_id * 10u) % 26u;
+            rows[r][1] = k;
+            ++r;
+        }
+        for (i = 0u; i < 6u; ++i)
+        {
+            for (k = i + 1u; k < 6u; ++k)
+            {
+                if ((rows[k][0] < rows[i][0])
+                    || ((rows[k][0] == rows[i][0]) && (rows[k][1] < rows[i][1])))
+                {
+                    uint32_t a0 = rows[i][0];
+                    uint32_t a1 = rows[i][1];
+
+                    rows[i][0] = rows[k][0];
+                    rows[i][1] = rows[k][1];
+                    rows[k][0] = a0;
+                    rows[k][1] = a1;
+                }
+            }
+        }
+        for (k = 0u; k < 6u; ++k)
+        {
+            at = artist_albums_off + (uint64_t)k * DEN_INDEX_ARTIST_ALBUM_BYTES;
+            fx_put32(fx->bytes + at, rows[k][0]);
+            fx_put32(fx->bytes + at + 4, rows[k][1]);
+        }
+    }
+    for (i = 0u; i < 60u; ++i)
+    {
+        at = hash_off + (uint64_t)i * DEN_INDEX_HASH_ENTRY_BYTES;
+        fx_put64(fx->bytes + at, 0x100000000ull + 0x1000u + i);
+        fx_put32(fx->bytes + at + 8, i);
+    }
+    return 0;
+}
+
+static int case_v11_hash_resolution(void)
+{
+    struct v11_bridge_fixture fx;
+    uint64_t hashes[5];
+    den_model_track resolved[5];
+    den_model_track expected = DEN_MODEL_TRACK_NONE;
+    uint32_t reads_before;
+
+    fresh();
+    CHECK_EQ(build_v11_bridge(&fx), 0);
+    source.bytes = fx.bytes;
+    source.size = (uint64_t)fx.size;
+    source.reads = 0u;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.library.counts.artists, 26u);
+    CHECK_EQ(bridge.library.counts.albums, 6u);
+    CHECK_EQ(app.albums.count, 6u);
+
+    hashes[0] = 0x100000000ull + 0x1000u + 59u;
+    hashes[1] = 0xDEADBEEFull;
+    hashes[2] = 0x100000000ull + 0x1000u;
+    hashes[3] = 0x100000000ull + 0x1000u + 30u;
+    hashes[4] = hashes[0];
+    reads_before = source.reads;
+    den_library_bridge_resolve_hashes(&bridge, hashes, 5u, resolved);
+    CHECK_EQ(den_model_library_reference(&bridge.library, 59u, &expected),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(resolved[0], expected);
+    CHECK_EQ(resolved[1], DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(resolved[3] != DEN_MODEL_TRACK_NONE, 1);
+    CHECK_EQ(resolved[4], expected);
+    /* Five hash-index probes cost a handful of reads, not a 60-record walk
+     * of page fills per hash. */
+    CHECK(source.reads - reads_before < 60u);
+    CHECK_EQ(den_library_bridge_find_by_hash(&bridge, hashes[3]),
+             resolved[3]);
+
+    free(fx.bytes);
+    index_fixture_free(&fx.legacy);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1082,7 +1681,21 @@ int main(void)
           case_display_text_truncates },
         { "a dirty journal is refused with E-08", case_dirty_journal_is_refused_e08 },
         { "a stale episode stays unplayed despite a hash-0 resume",
-          case_stale_podcast_episode_stays_unplayed }
+          case_stale_podcast_episode_stays_unplayed },
+        { "album 199 of 200 opens behind the window",
+          case_many_albums_window_and_drill },
+        { "a 500-track album scrolls and copies to track 499",
+          case_big_album_500_tracks },
+        { "artist 249 of 250 joins its album exactly",
+          case_many_artists_window_and_join },
+        { "an artist with 150 albums opens row 149 exactly",
+          case_artist_with_150_albums },
+        { "a 500-track playlist past 16 KiB, and 41 playlists",
+          case_big_playlist_and_many_playlists },
+        { "40 shows and books, one with 200 episodes",
+          case_many_spoken_groups_and_episodes },
+        { "v1.1 hash resolution through the hash index",
+          case_v11_hash_resolution }
     };
 
     if (tsm_init() != 0)

@@ -58,6 +58,26 @@ static uint32_t pb_chunk_ms(den_playback_bridge *b, uint32_t pairs,
     return ms;
 }
 
+/* Wall clock in milliseconds, through the file's own divide (a runtime `/`
+ * would be __aeabi_uidiv in the -nostdlib image). */
+static uint32_t pb_now_ms(void)
+{
+    return pb_udiv64((uint64_t)(uint32_t)den_time_now(), 1000u);
+}
+
+static int pb_resolve_track_source(den_playback_bridge *b, den_model_track track,
+                                   den_playback_read_fn *out_read,
+                                   void **out_ctx, uint64_t *out_len);
+static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
+static void pb_prefetch_flush(den_playback_bridge *b);
+static void pb_prefetch_maybe_fill(den_playback_bridge *b);
+static void pb_prefetch_step(den_playback_bridge *b);
+static den_err pb_start_stream(den_playback_bridge *b, uint8_t format,
+                               den_playback_read_fn read, void *context,
+                               uint64_t length, int32_t adopt_index);
+static void pb_stop_stream_ex(den_playback_bridge *b, uint8_t save_resume,
+                              uint8_t flush_prefetch);
+
 static void pb_text(char *out, uint32_t capacity, const char *text)
 {
     uint32_t i = 0u;
@@ -491,26 +511,45 @@ static void pb_queue_two_digits(char *out, uint32_t capacity, uint32_t val)
 
 static void pb_sync_queue_ui(den_playback_bridge *b)
 {
-    uint16_t total;
-    uint32_t ui_count;
+    uint32_t total;
+    uint32_t upcoming;
+    uint32_t window;
+    uint32_t base;
     uint32_t i;
 
     if (b->app == NULL)
         return;
 
     total = den_model_queue_count(&b->queue);
-    ui_count = (total > 1u) ? (uint32_t)(total - 1u) : 0u;
-    if (ui_count > DEN_PLAYBACK_QUEUE_ROWS)
-        ui_count = DEN_PLAYBACK_QUEUE_ROWS;
+    upcoming = (total > 1u) ? (total - 1u) : 0u;
+    window = (upcoming > DEN_PLAYBACK_UI_QUEUE_WINDOW)
+                 ? DEN_PLAYBACK_UI_QUEUE_WINDOW
+                 : upcoming;
 
-    for (i = 0u; i < ui_count; ++i)
+    /* The window starts at the screen's scroll top (`queue_first`), then
+     * moves only as far as it must so the selected row is inside it and
+     * the window never runs past the end of the run. Only these <=32 rows
+     * are materialised; `queue_count` stays the full upcoming count the
+     * screen's scrolling arithmetic already speaks. */
+    base = b->app->ui_router.now_playing.queue_first;
+    if (base > (upcoming - window))
+        base = upcoming - window;
+    if (b->app->ui_router.now_playing.queue_selected < base)
+        base = b->app->ui_router.now_playing.queue_selected;
+    else if (b->app->ui_router.now_playing.queue_selected >= (base + window))
+        base = b->app->ui_router.now_playing.queue_selected - window + 1u;
+    if (base > (upcoming - window))
+        base = upcoming - window;
+
+    for (i = 0u; i < window; ++i)
     {
         den_model_track trk = DEN_MODEL_TRACK_NONE;
         struct den_model_library_track_info info;
 
-        (void)den_model_queue_row(&b->queue, (uint16_t)(i + 1u), &trk);
+        (void)den_model_queue_row(&b->queue, base + i + 1u, &trk);
         pb_queue_two_digits(b->ui_queue_nums[i],
-                            (uint32_t)sizeof b->ui_queue_nums[i], i + 2u);
+                            (uint32_t)sizeof b->ui_queue_nums[i],
+                            base + i + 2u);
         b->ui_queue_titles[i][0] = '\0';
         b->ui_queue_durs[i][0] = '\0';
         if ((b->library != NULL) && (trk != DEN_MODEL_TRACK_NONE))
@@ -563,19 +602,23 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
     }
 
     b->app->ui_router.now_playing.queue =
-        (ui_count > 0u) ? b->ui_queue_items : NULL;
-    b->app->ui_router.now_playing.queue_count = ui_count;
+        (window > 0u) ? b->ui_queue_items : NULL;
+    b->app->ui_router.now_playing.queue_count = upcoming;
+    b->app->ui_router.now_playing.queue_base = base;
+    b->app->ui_router.now_playing.queue_window = window;
     b->app->ui_router.now_playing.queue_count_text =
         (total > 0u) ? b->ui_queue_count_text : NULL;
-    if (ui_count == 0u)
+    if (upcoming == 0u)
     {
         b->app->ui_router.now_playing.queue_selected = 0u;
         b->app->ui_router.now_playing.queue_first = 0u;
         b->app->ui_router.now_playing.queue_carrying = 0u;
+        b->app->ui_router.now_playing.queue_base = 0u;
+        b->app->ui_router.now_playing.queue_window = 0u;
     }
-    else if (b->app->ui_router.now_playing.queue_selected >= ui_count)
+    else if (b->app->ui_router.now_playing.queue_selected >= upcoming)
     {
-        b->app->ui_router.now_playing.queue_selected = ui_count - 1u;
+        b->app->ui_router.now_playing.queue_selected = upcoming - 1u;
     }
 }
 
@@ -734,7 +777,7 @@ static void pb_sync_equaliser(den_playback_bridge *b)
 static void pb_sync_shuffle(den_playback_bridge *b)
 {
     uint8_t shuf;
-    uint16_t count;
+    uint32_t count;
 
     if (b->app == NULL)
         return;
@@ -752,7 +795,7 @@ static void pb_sync_shuffle(den_playback_bridge *b)
     {
         if (b->rng_state == 0u)
             b->rng_state = (uint32_t)den_time_now() ^ (uint32_t)b->current_hash;
-        pb_shuffle_slots(b, 1u, (uint32_t)count);
+        pb_shuffle_slots(b, 1u, count);
     }
     else if (b->orig_count > 0u)
     {
@@ -802,6 +845,8 @@ static void pb_sync_shuffle(den_playback_bridge *b)
 
 /* --- Now Playing's live text --------------------------------------------- */
 
+static void pb_update_clock(den_playback_bridge *b);
+
 static void pb_set_metadata(den_playback_bridge *b)
 {
     struct den_model_library_track_info info;
@@ -830,6 +875,7 @@ static void pb_set_metadata(den_playback_bridge *b)
     pb_text(b->now_format, sizeof b->now_format, pb_format_name(b->format));
     pb_time(b->now_duration, sizeof b->now_duration, info.duration_ms);
     b->duration_ms = info.duration_ms;
+    b->last_clock_valid = 0u; /* a new duration repaints the clock band */
 
     count = (uint32_t)den_model_queue_count(&b->queue);
     if (b->playing_number == 0u)
@@ -853,6 +899,7 @@ static void pb_set_metadata(den_playback_bridge *b)
      * palette fallback is the absent-cover state. */
     b->app->ui_router.now_playing.cover_112 =
         den_library_bridge_cover_112(b->library, info.content_hash);
+    pb_update_clock(b);
 }
 
 static void pb_update_clock(den_playback_bridge *b)
@@ -860,24 +907,53 @@ static void pb_update_clock(den_playback_bridge *b)
     uint32_t elapsed;
     uint32_t remaining;
     uint32_t progress;
+    uint32_t sec_start;
 
     if ((b->app == NULL) || (b->current == DEN_MODEL_TRACK_NONE))
         return;
     elapsed = den_model_playback_elapsed(&b->playback);
     if ((b->duration_ms != 0u) && (elapsed > b->duration_ms))
         elapsed = b->duration_ms;
-    remaining = (b->duration_ms > elapsed) ? (b->duration_ms - elapsed) : 0u;
-    pb_time(b->now_elapsed, sizeof b->now_elapsed, elapsed);
-    pb_time(b->now_remaining, sizeof b->now_remaining, remaining);
-    progress = (b->duration_ms != 0u)
-                   ? pb_udiv64((uint64_t)elapsed * 255u, b->duration_ms)
-                   : 0u;
-    if (progress > 255u)
-        progress = 255u;
 
-    b->app->ui_router.now_playing.elapsed = b->now_elapsed;
-    b->app->ui_router.now_playing.remaining = b->now_remaining;
-    b->app->ui_router.now_playing.progress_255 = (uint8_t)progress;
+    /* Displayed mm:ss strings change across a 1-second boundary of either
+     * elapsed or remaining (e.g. an exact-second duration drops remaining from
+     * 0:45 at 0 ms to 0:44 at 1..999 ms). Sub-second elapsed changes still
+     * update progress_255 so the scrub bar moves promptly, while paused idle
+     * (unchanged elapsed) executes zero divides. */
+    if ((b->last_clock_valid != 0u) && (elapsed == b->last_clock_ms))
+    {
+        /* same ms: neither clock strings nor progress changed */
+    }
+    else
+    {
+        uint32_t prev_remaining =
+            (b->duration_ms > b->last_clock_ms)
+                ? (b->duration_ms - b->last_clock_ms)
+                : 0u;
+
+        remaining =
+            (b->duration_ms > elapsed) ? (b->duration_ms - elapsed) : 0u;
+        sec_start = b->last_clock_sec * 1000u;
+        if ((b->last_clock_valid == 0u) || (elapsed < sec_start)
+            || (elapsed >= (sec_start + 1000u))
+            || (pb_udiv64(remaining, 1000u)
+                != pb_udiv64(prev_remaining, 1000u)))
+        {
+            pb_time(b->now_elapsed, sizeof b->now_elapsed, elapsed);
+            pb_time(b->now_remaining, sizeof b->now_remaining, remaining);
+            b->app->ui_router.now_playing.elapsed = b->now_elapsed;
+            b->app->ui_router.now_playing.remaining = b->now_remaining;
+            b->last_clock_sec = pb_udiv64(elapsed, 1000u);
+        }
+        progress = (b->duration_ms != 0u)
+                       ? pb_udiv64((uint64_t)elapsed * 255u, b->duration_ms)
+                       : 0u;
+        if (progress > 255u)
+            progress = 255u;
+        b->app->ui_router.now_playing.progress_255 = (uint8_t)progress;
+        b->last_clock_ms = elapsed;
+        b->last_clock_valid = 1u;
+    }
 
     if ((b->library != NULL) && (b->library->lyric_count > 0u)
         && (b->app->ui_router.now_playing.lyrics == b->library->lyric_ptrs))
@@ -1068,6 +1144,17 @@ static void pb_audio_begin(den_playback_bridge *b)
 {
     uint32_t rate;
 
+    /* Lazy power-off recovery: a codec powered down after 5 s idle comes
+     * back through its own init, which leaves the master mute engaged —
+     * the unmute below is still the only step from silence to sound. */
+    if (b->codec_powered_down != 0u)
+    {
+        if ((b->codec != NULL) && (b->pmu != NULL))
+            (void)den_codec_init(b->codec, b->pmu);
+        b->codec_powered_down = 0u;
+    }
+    b->pause_since_valid = 0u;
+
     if (b->app == NULL)
         return;
     rate = (b->sample_rate != 0u) ? b->sample_rate : DEN_AUDIO_EQ_RATE_44100;
@@ -1099,6 +1186,39 @@ static void pb_audio_silence(den_playback_bridge *b)
     if (pb_i2s_ready(b) != 0u)
         (void)den_i2s_stop(b->i2s);
     b->audio_unmuted = 0u;
+}
+
+/* Stamp the moment playback stopped being `running`. The first stamp
+ * wins until a start clears it: a stop inside a track change is followed
+ * at once by pb_audio_begin, which clears the stamp again. */
+static void pb_note_pause(den_playback_bridge *b)
+{
+    if (b->pause_since_valid == 0u)
+    {
+        b->pause_since_ms = pb_now_ms();
+        b->pause_since_valid = 1u;
+    }
+}
+
+/* Lazy codec power-off: with a PMU bound, 5 s after the transition away
+ * from playing the codec (LDO4, MCLK, output stage) is powered down.
+ * Unsigned subtraction is wrap-safe across the millisecond clock. */
+static void pb_codec_power_service(den_playback_bridge *b)
+{
+    if ((b->codec == NULL) || (b->pmu == NULL)
+        || (b->codec_powered_down != 0u) || (b->running != 0u))
+        return;
+    if (b->pause_since_valid == 0u)
+    {
+        pb_note_pause(b);
+        return;
+    }
+    if ((uint32_t)(pb_now_ms() - b->pause_since_ms) >= 5000u)
+    {
+        (void)den_codec_power_off(b->codec);
+        b->codec_powered_down = 1u;
+        b->audio_unmuted = 0u;
+    }
 }
 
 /* --- §6.8's resume, for spoken audio ------------------------------------- */
@@ -1282,8 +1402,10 @@ static int pb_refill(den_playback_bridge *b)
     size_t room;
     size_t want;
     uint32_t i;
-    uint64_t read_at;
-    int got;
+    den_playback_prefetch_segment *seg;
+    uint32_t avail;
+    uint32_t at;
+    uint32_t first;
 
     if (b->read == NULL)
         return 0;
@@ -1299,43 +1421,93 @@ static int pb_refill(den_playback_bridge *b)
     b->window_len = (uint32_t)keep;
     b->window_pos = 0u;
 
-    if (b->file_offset >= b->file_length)
+    /* The decoder window is filled from the RAM prefetch ring (segment 0),
+     * never from storage: pb_prefetch_step bursts disk bytes into the
+     * ring ahead of the decoder, and this copy is the only hand-off. A
+     * segment that has not been seeded yet (a stream started before the
+     * ring existed, or one seeded mid-file by a seek) is created here
+     * from the bridge's own stream description. */
+    pb_prefetch_maybe_fill(b);
+    if ((b->prefetch_segment_count == 0u) || (b->prefetch_segments[0].valid == 0u))
     {
-        if (b->finished == 0u)
-        {
-            pb_decoder_finish(b);
-            b->finished = 1u;
-        }
-        return 0;
+        if (b->finished != 0u)
+            return 0;
+        /* Seed segment 0 at the current window position (see the seek
+         * seeding in den_playback_bridge_seek_ms for the same shape). */
+        seg = &b->prefetch_segments[0];
+        seg->valid = 1u;
+        seg->eof = 0u;
+        seg->format = (uint8_t)b->format;
+        seg->reserved = 0u;
+        seg->track = b->current;
+        seg->file_len = b->file_length;
+        seg->file_filled = b->file_offset;
+        seg->ring_start = b->prefetch_write_pos;
+        seg->ring_bytes = 0u;
+        seg->read_cursor = 0u;
+        seg->base_offset = b->file_offset;
+        seg->read = b->read;
+        seg->read_context = b->read_context;
+        b->prefetch_segment_count = 1u;
+        b->prefetch_filling = 1u;
     }
+    seg = &b->prefetch_segments[0];
+
+    avail = seg->ring_bytes - seg->read_cursor;
+    if (avail == 0u)
+    {
+        if (seg->eof == 0u)
+        {
+            /* Nothing buffered yet: burst one bounded chunk (the same
+             * single read pb_step performs per pass), then copy. A read
+             * error marks the segment EOF inside the burst, which is the
+             * finish below — the retry budget lives in the burst, so a
+             * persistent failure is attempted three times in total. */
+            pb_prefetch_step(b);
+            avail = seg->ring_bytes - seg->read_cursor;
+        }
+        if (avail == 0u)
+        {
+            if ((seg->eof != 0u) && (b->finished == 0u))
+            {
+                pb_decoder_finish(b);
+                b->finished = 1u;
+            }
+            return 0;
+        }
+    }
+
+    /* At/beyond the file end the ring is exhausted: finish (the EOF tail
+     * already in the window is fed by pb_step's finished branch). */
     space = (size_t)DEN_PLAYBACK_WINDOW_BYTES - keep;
     if (space == 0u)
         return 0;
-    room = (size_t)(b->file_length - b->file_offset);
+    room = avail;
     want = (room < space) ? room : space;
-    read_at = b->file_offset;
-    /* A transient ATA read error is not EOF: retry the same range up
-     * to two times (three attempts) before declaring the stream
-     * finished. file_offset has not moved, so each retry re-reads
-     * exactly what failed. */
-    got = b->read(b->read_context, read_at, b->window + keep, want);
-    if (got != 0)
-        got = b->read(b->read_context, read_at, b->window + keep, want);
-    if (got != 0)
-        got = b->read(b->read_context, read_at, b->window + keep, want);
-    if (got != 0)
-    {
-        if (b->finished == 0u)
-        {
-            pb_decoder_finish(b);
-            b->finished = 1u;
-        }
+    if (want == 0u)
         return 0;
-    }
-    if (read_at == 0u)
+
+    at = (seg->ring_start + seg->read_cursor) & DEN_PLAYBACK_PREFETCH_MASK;
+    first = DEN_PLAYBACK_PREFETCH_BYTES - at;
+    if (first > want)
+        first = (uint32_t)want;
+    for (i = 0u; i < first; ++i)
+        b->window[keep + i] = b->prefetch_ring[at + i];
+    if (want > first)
     {
-        den_audio_rg_scan_header(b->window, (uint32_t)(keep + want),
-                                 &b->track_rg);
+        uint32_t rest = (uint32_t)want - first;
+
+        for (i = 0u; i < rest; ++i)
+            b->window[keep + first + i] = b->prefetch_ring[i];
+    }
+    seg->read_cursor += (uint32_t)want;
+    if (b->prefetch_buffered_bytes >= (uint32_t)want)
+        b->prefetch_buffered_bytes -= (uint32_t)want;
+    else
+        b->prefetch_buffered_bytes = 0u;
+    if ((seg->base_offset == 0u) && (b->file_offset == 0u) && (keep == 0u))
+    {
+        den_audio_rg_scan_header(b->window, (uint32_t)want, &b->track_rg);
         b->rg_scanned = 1u;
         pb_sync_replaygain(b, 1u);
     }
@@ -1360,6 +1532,336 @@ static int pb_resolve_track_source(den_playback_bridge *b, den_model_track track
                                            out_len);
 }
 
+/* --- the 32 MiB compressed prefetch ring -----------------------------------
+ *
+ * Disk bursts fill the ring ahead of the decoder: one bounded read of at
+ * most DEN_PLAYBACK_PREFETCH_CHUNK per pb_step pass for the tail segment,
+ * opening the next queued track's segment the moment the tail reaches
+ * EOF — without waiting for the decoder to finish the current track. A
+ * burst ends at the high watermark (28 MiB) or when every queued track is
+ * buffered to EOF; it resumes when the buffered bytes fall below the low
+ * watermark (4 MiB). Seek, queue jump, stop and error flush the ring;
+ * a gapless transition pops the finished segment and plays straight out
+ * of the next segment's RAM bytes. */
+
+static void pb_prefetch_flush(den_playback_bridge *b)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_PLAYBACK_PREFETCH_SEGMENTS; ++i)
+    {
+        b->prefetch_segments[i].valid = 0u;
+        b->prefetch_segments[i].eof = 0u;
+        b->prefetch_segments[i].ring_bytes = 0u;
+        b->prefetch_segments[i].read_cursor = 0u;
+    }
+    b->prefetch_segment_count = 0u;
+    b->prefetch_buffered_bytes = 0u;
+    b->prefetch_write_pos = 0u;
+    b->prefetch_filling = 0u;
+    b->prefetch_no_next = 0u;
+}
+
+static void pb_prefetch_seed_segment(den_playback_bridge *b, uint32_t index,
+                                     den_model_track track, uint8_t format,
+                                     den_playback_read_fn read, void *context,
+                                     uint64_t length, uint64_t base_offset)
+{
+    den_playback_prefetch_segment *seg = &b->prefetch_segments[index];
+
+    seg->valid = 1u;
+    seg->eof = (length <= base_offset) ? 1u : 0u;
+    seg->format = format;
+    seg->reserved = 0u;
+    seg->track = track;
+    seg->file_len = length;
+    seg->file_filled = base_offset;
+    seg->ring_start = b->prefetch_write_pos;
+    seg->ring_bytes = 0u;
+    seg->read_cursor = 0u;
+    seg->base_offset = base_offset;
+    seg->read = read;
+    seg->read_context = context;
+}
+
+/* Segment 0 is finished with: drop it and shift the lookahead segments
+ * down. The new segment 0 keeps its ring bytes, read cursor and write
+ * position; only the dead head segment's unconsumed tail leaves the
+ * buffered count. */
+static void pb_prefetch_pop_active(den_playback_bridge *b)
+{
+    uint32_t i;
+    uint32_t dead;
+
+    if (b->prefetch_segment_count == 0u)
+        return;
+    dead = b->prefetch_segments[0].ring_bytes
+        - b->prefetch_segments[0].read_cursor;
+    if (b->prefetch_buffered_bytes >= dead)
+        b->prefetch_buffered_bytes -= dead;
+    else
+        b->prefetch_buffered_bytes = 0u;
+    for (i = 1u; i < b->prefetch_segment_count; ++i)
+        b->prefetch_segments[i - 1u] = b->prefetch_segments[i];
+    b->prefetch_segment_count--;
+    b->prefetch_segments[b->prefetch_segment_count].valid = 0u;
+    b->prefetch_no_next = 0u;
+}
+
+static uint8_t pb_prefetch_all_eof(const den_playback_bridge *b)
+{
+    if ((b->prefetch_segment_count == 0u) || (b->prefetch_no_next == 0u))
+        return 0u;
+    return (b->prefetch_segments[b->prefetch_segment_count - 1u].eof != 0u)
+               ? 1u
+               : 0u;
+}
+
+/* Open the segment after the tail, in the same burst. Resolves the next
+ * queue track (or the Repeat All wrap) through track_info plus the same
+ * source resolution playback itself uses. Sets `prefetch_no_next` when
+ * there is nothing (more) to open, so the attempt is not retried every
+ * pass. Returns 1 when a segment was opened. */
+static int pb_prefetch_open_next(den_playback_bridge *b)
+{
+    den_ui_np_repeat rep = DEN_UI_NP_REPEAT_OFF;
+    den_model_track next_track = DEN_MODEL_TRACK_NONE;
+    struct den_model_library_track_info info;
+    den_library_read_fn read = NULL;
+    void *context = NULL;
+    uint64_t length = 0u;
+    uint8_t format = (uint8_t)b->format;
+
+    if (b->prefetch_segment_count >= DEN_PLAYBACK_PREFETCH_SEGMENTS)
+        return 0;
+    if (b->app != NULL)
+        rep = den_ui_router_repeat(&b->app->ui_router);
+    if (rep == DEN_UI_NP_REPEAT_ONE)
+    {
+        /* The loop re-seeds the same file at its transition; no second
+         * copy is opened into the ring. */
+        b->prefetch_no_next = 1u;
+        return 0;
+    }
+    /* Segments are in queue order (segment 0 is queue row 0), so the
+     * track after the tail segment is model row `segment_count` — not
+     * merely den_model_queue_next (row 1), which would re-open the same
+     * second track as segment after segment. */
+    if (den_model_queue_row(&b->queue, b->prefetch_segment_count,
+                            &next_track)
+        != 1)
+    {
+        if ((rep == DEN_UI_NP_REPEAT_ALL) && (b->orig_count > 0u)
+            && (b->shuffle_seen == 0u)
+            && (b->prefetch_segment_count >= den_model_queue_count(&b->queue)))
+        {
+            next_track = b->orig_slots[0];
+        }
+        else
+        {
+            b->prefetch_no_next = 1u;
+            return 0;
+        }
+    }
+    if (b->library != NULL)
+    {
+        if (den_library_bridge_track_info(b->library, next_track, &info) != 0)
+        {
+            b->prefetch_no_next = 1u;
+            return 0;
+        }
+        if ((info.format == DEN_INDEX_FORMAT_UNKNOWN)
+            || (info.format > DEN_INDEX_FORMAT_AAC)
+            || ((info.flags & DEN_INDEX_FLAG_UNPLAYABLE) != 0u))
+        {
+            b->prefetch_no_next = 1u;
+            return 0;
+        }
+        format = info.format;
+        if ((b->app != NULL)
+            && (den_ui_router_sleep_mode(&b->app->ui_router)
+                == DEN_UI_SLEEP_ALBUM)
+            && (info.album_id != b->current_album_id))
+        {
+            b->prefetch_no_next = 1u;
+            return 0;
+        }
+    }
+    if ((pb_resolve_track_source(b, next_track, &read, &context, &length) != 0)
+        || (read == NULL) || (length == 0u))
+    {
+        b->prefetch_no_next = 1u;
+        return 0;
+    }
+    b->prefetch_segment_count++;
+    pb_prefetch_seed_segment(b, b->prefetch_segment_count - 1u, next_track,
+                             format, read, context, length, 0u);
+    return 1;
+}
+
+/* One bounded disk read for the tail segment, wrapping cleanly at the
+ * ring end. A transient error retries the same range twice more (three
+ * attempts, the refill budget this file has always had); a persistent
+ * one marks the segment EOF so the decoder finishes instead of spinning. */
+static int pb_prefetch_read_tail(den_playback_bridge *b)
+{
+    den_playback_prefetch_segment *seg;
+    uint64_t room;
+    uint32_t want;
+    uint32_t first;
+    uint32_t at;
+    int got = -1;
+    uint32_t attempt;
+
+    if (b->prefetch_segment_count == 0u)
+        return 0;
+    seg = &b->prefetch_segments[b->prefetch_segment_count - 1u];
+    if ((seg->valid == 0u) || (seg->eof != 0u) || (seg->read == NULL))
+        return 0;
+    if (seg->file_filled >= seg->file_len)
+    {
+        seg->eof = 1u;
+        return 0;
+    }
+    if (b->prefetch_buffered_bytes >= DEN_PLAYBACK_PREFETCH_BYTES)
+        return 0;
+    room = seg->file_len - seg->file_filled;
+    if (room > (uint64_t)DEN_PLAYBACK_PREFETCH_CHUNK)
+        room = (uint64_t)DEN_PLAYBACK_PREFETCH_CHUNK;
+    if (room > (uint64_t)(DEN_PLAYBACK_PREFETCH_BYTES
+                          - b->prefetch_buffered_bytes))
+    {
+        room = (uint64_t)(DEN_PLAYBACK_PREFETCH_BYTES
+                          - b->prefetch_buffered_bytes);
+    }
+    want = (uint32_t)room;
+    if (want == 0u)
+        return 0;
+
+    at = b->prefetch_write_pos;
+    first = DEN_PLAYBACK_PREFETCH_BYTES - at;
+    if (first > want)
+        first = want;
+    for (attempt = 0u; attempt < 3u; ++attempt)
+    {
+        got = seg->read(seg->read_context, seg->file_filled,
+                        &b->prefetch_ring[at], (size_t)first);
+        if ((got == 0) && (want > first))
+        {
+            got = seg->read(seg->read_context, seg->file_filled + first,
+                            &b->prefetch_ring[0], (size_t)(want - first));
+        }
+        if (got == 0)
+            break;
+    }
+    if (got != 0)
+    {
+        seg->eof = 1u;
+        return 0;
+    }
+    b->prefetch_reads++;
+    seg->file_filled += (uint64_t)want;
+    seg->ring_bytes += want;
+    b->prefetch_buffered_bytes += want;
+    b->prefetch_write_pos = (at + want) & DEN_PLAYBACK_PREFETCH_MASK;
+    if (seg->file_filled >= seg->file_len)
+        seg->eof = 1u;
+    return 1;
+}
+
+static void pb_prefetch_maybe_fill(den_playback_bridge *b)
+{
+    den_playback_prefetch_segment *tail;
+
+    if (b->started == 0u)
+    {
+        b->prefetch_filling = 0u;
+        return;
+    }
+    if (b->prefetch_segment_count == 0u)
+    {
+        if (b->read == NULL)
+            return;
+        pb_prefetch_seed_segment(b, 0u, b->current, (uint8_t)b->format,
+                                 b->read, b->read_context, b->file_length,
+                                 b->file_offset);
+        b->prefetch_segment_count = 1u;
+        b->prefetch_no_next = 0u;
+    }
+    if (b->prefetch_filling != 0u)
+        return;
+    if (b->prefetch_buffered_bytes >= DEN_PLAYBACK_PREFETCH_LOW)
+        return;
+    tail = &b->prefetch_segments[b->prefetch_segment_count - 1u];
+    if ((tail->eof != 0u) && (b->prefetch_no_next != 0u))
+        return; /* everything queued is already in the ring */
+    if ((tail->eof != 0u)
+        && (b->prefetch_segment_count >= DEN_PLAYBACK_PREFETCH_SEGMENTS))
+        return; /* wait for a transition to pop a segment */
+    b->prefetch_filling = 1u;
+}
+
+static void pb_prefetch_step(den_playback_bridge *b)
+{
+    den_playback_prefetch_segment *tail;
+
+    if (b->started == 0u)
+    {
+        b->prefetch_filling = 0u;
+        return;
+    }
+    pb_prefetch_maybe_fill(b);
+    if (b->prefetch_filling == 0u)
+        return;
+    if (b->prefetch_segment_count == 0u)
+    {
+        b->prefetch_filling = 0u;
+        return;
+    }
+    if (b->prefetch_buffered_bytes >= DEN_PLAYBACK_PREFETCH_HIGH)
+    {
+        b->prefetch_filling = 0u;
+        b->prefetch_bursts++;
+        return;
+    }
+
+    tail = &b->prefetch_segments[b->prefetch_segment_count - 1u];
+    if (tail->eof != 0u)
+    {
+        if (pb_prefetch_open_next(b) == 0)
+        {
+            b->prefetch_filling = 0u;
+            b->prefetch_bursts++;
+            return;
+        }
+        /* a new tail was opened in this burst: read it below */
+    }
+    (void)pb_prefetch_read_tail(b);
+
+    if (b->prefetch_buffered_bytes >= DEN_PLAYBACK_PREFETCH_HIGH)
+    {
+        b->prefetch_filling = 0u;
+        b->prefetch_bursts++;
+        return;
+    }
+    tail = &b->prefetch_segments[b->prefetch_segment_count - 1u];
+    if (tail->eof != 0u)
+    {
+        if ((b->prefetch_segment_count < DEN_PLAYBACK_PREFETCH_SEGMENTS)
+            && (pb_prefetch_open_next(b) == 0))
+        {
+            b->prefetch_filling = 0u;
+            b->prefetch_bursts++;
+        }
+        else if (b->prefetch_segment_count >= DEN_PLAYBACK_PREFETCH_SEGMENTS)
+        {
+            b->prefetch_filling = 0u;
+            b->prefetch_bursts++;
+        }
+        /* else a next segment opened: filling continues next pass */
+    }
+}
+
 static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
 
 /* Log one track failure and return 1 when the queue still has an untried
@@ -1375,7 +1877,7 @@ static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
 static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
                                    uint32_t detail, uint64_t ctx)
 {
-    uint16_t count = den_model_queue_count(&b->queue);
+    uint32_t count = den_model_queue_count(&b->queue);
     den_ui_np_repeat rep =
         (b->app != NULL) ? den_ui_router_repeat(&b->app->ui_router)
                          : DEN_UI_NP_REPEAT_OFF;
@@ -1388,8 +1890,7 @@ static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
     b->consecutive_bad_tracks++;
     if (rep == DEN_UI_NP_REPEAT_ALL)
     {
-        uint32_t limit = (b->orig_count > count) ? (uint32_t)b->orig_count
-                                                 : (uint32_t)count;
+        uint32_t limit = (b->orig_count > count) ? b->orig_count : count;
 
         if (limit > DEN_PLAYBACK_QUEUE_ROWS)
             limit = DEN_PLAYBACK_QUEUE_ROWS;
@@ -1509,6 +2010,7 @@ static void pb_play_current(den_playback_bridge *b)
         void *context = NULL;
         uint64_t length = 0u;
         uint8_t has_source;
+        int32_t adopt_index = -1;
 
         if ((b->library == NULL)
             || (den_model_queue_playing(&b->queue, &track) != 1))
@@ -1545,7 +2047,22 @@ static void pb_play_current(den_playback_bridge *b)
             }
             return;
         }
-        if (pb_resolve_track_source(b, track, &read, &context, &length) != 0)
+        /* A lookahead segment for exactly this track is already in the
+         * ring (its source was resolved when the burst opened it): reuse
+         * its bytes and its resolution instead of resolving again. The
+         * transition then reads zero bytes from storage. */
+        if ((b->prefetch_segment_count >= 2u)
+            && (b->prefetch_segments[1].valid != 0u)
+            && (b->prefetch_segments[1].track == track)
+            && (b->prefetch_segments[1].format == info.format))
+        {
+            adopt_index = 1;
+            read = b->prefetch_segments[1].read;
+            context = b->prefetch_segments[1].read_context;
+            length = b->prefetch_segments[1].file_len;
+        }
+        if ((adopt_index < 0)
+            && (pb_resolve_track_source(b, track, &read, &context, &length) != 0))
         {
             /* A host suite without an audio source keeps queue & screen intact. */
             if (has_source != 0u)
@@ -1573,7 +2090,7 @@ static void pb_play_current(den_playback_bridge *b)
             b->current_spoken = pb_is_spoken_track(b, track, b->current_spoken);
         b->scrobble_played_ms = 0u;
         b->scrobble_logged = 0u;
-        if (den_playback_bridge_play(b, info.format, read, context, length)
+        if (pb_start_stream(b, info.format, read, context, length, adopt_index)
             != DEN_OK)
         {
             if ((pb_record_track_failure(b, (uint16_t)info.format, 1u,
@@ -1656,6 +2173,7 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     uint64_t length = 0u;
     uint32_t tail;
     uint8_t transition = 0u;
+    uint8_t adopt_segment = 0u;
 
     if ((b->library == NULL) || (den_model_queue_carrying(&b->queue) != 0))
         return 0;
@@ -1709,8 +2227,24 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
         || (info.format > DEN_INDEX_FORMAT_AAC)
         || ((info.flags & DEN_INDEX_FLAG_UNPLAYABLE) != 0u))
         return 0;
-    if (pb_resolve_track_source(b, next_track, &read, &context, &length) != 0)
+    /* The lookahead segment for this exact track, when the burst opened
+     * one, carries both its bytes and its source resolution: adopting it
+     * makes the transition read zero bytes from storage. */
+    if ((transition != 0u) && (b->prefetch_segment_count >= 2u)
+        && (b->prefetch_segments[1].valid != 0u)
+        && (b->prefetch_segments[1].track == next_track)
+        && (b->prefetch_segments[1].format == info.format))
+    {
+        adopt_segment = 1u;
+        read = b->prefetch_segments[1].read;
+        context = b->prefetch_segments[1].read_context;
+        length = b->prefetch_segments[1].file_len;
+    }
+    else if (pb_resolve_track_source(b, next_track, &read, &context, &length)
+             != 0)
+    {
         return 0;
+    }
     if ((read == NULL) || (length == 0u))
         return 0;
 
@@ -1755,6 +2289,20 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     den_audio_rg_init(&b->track_rg);
     pb_decoder_init(b);
 
+    if (adopt_segment != 0u)
+    {
+        /* Pop the finished track's segment; the lookahead segment (and
+         * any behind it) stay in the ring as the new head. */
+        pb_prefetch_pop_active(b);
+    }
+    else
+    {
+        pb_prefetch_flush(b);
+        pb_prefetch_seed_segment(b, 0u, next_track, info.format, read,
+                                 context, length, 0u);
+        b->prefetch_segment_count = 1u;
+    }
+
     if (tail == 0u)
     {
         b->gapless_tail_chunks = 0u;
@@ -1769,7 +2317,7 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     }
     else
     {
-        b->gapless_tail_chunks = (uint8_t)tail;
+        b->gapless_tail_chunks = tail;
         b->gapless_pending = 1u;
     }
     den_playback_bridge_save_queue(b);
@@ -1845,52 +2393,111 @@ static void pb_consume(den_playback_bridge *b)
     pb_on_ring_pop(b);
 }
 
-/* The same consumption, through the DMA. A chunk is the ring's until every
- * pair has been accepted by den_i2s_write, so the pop happens only when the
- * last pair lands; a refused write is back-pressure and the caller comes back
- * on the next pass (§12.12). The chunk the bridge is in the middle of is
- * `i2s_chunk`, and `i2s_out_pos` counts the pairs already handed over. */
-static void pb_drain_i2s(den_playback_bridge *b)
+/* The same consumption, through the DMA. Up to DEN_I2S_HALF_FRAMES
+ * (4,096 frames = four consecutive 1,024-pair chunks) are assembled into
+ * one batch and handed to den_i2s_write in a single call, filling a DMA
+ * half exactly. Chunks are copied out of the ring as the batch assembles;
+ * a chunk's clock and scrobble accounting lands only when its frames have
+ * been accepted, in ring order, so a batch that straddles a gapless tail
+ * still pops the tail chunk by chunk. A write that accepts fewer frames
+ * than the batch (back-pressure, §12.12) keeps the unaccepted remainder
+ * compacted at the batch head for the next pass; nothing is re-read and
+ * no frame is handed over twice. */
+static void pb_drain_pcm(den_playback_bridge *b)
 {
-    uint32_t index = 0u;
-    uint32_t pairs;
     uint32_t rate;
+    uint32_t accepted;
+    uint32_t accounted;
 
-    if (den_audio_ring_next_read(&b->ring, &index) != 1)
-    {
-        b->i2s_draining = 0u;
+    if (pb_i2s_ready(b) == 0u)
         return;
-    }
-    if ((b->i2s_draining == 0u) || (b->i2s_chunk != index))
+
+    if (b->i2s_batch_len == 0u)
     {
-        b->i2s_chunk = index;
-        b->i2s_out_pos = 0u;
-        b->i2s_draining = 1u;
+        uint32_t total = 0u;
+
+        while (total < DEN_I2S_HALF_FRAMES)
+        {
+            uint32_t index = 0u;
+            uint32_t pairs;
+            uint32_t i;
+
+            if (b->i2s_batch_chunk_count >=
+                (uint32_t)(sizeof b->i2s_batch_pairs
+                           / sizeof b->i2s_batch_pairs[0]))
+            {
+                break;
+            }
+            if (den_audio_ring_next_read(&b->ring, &index) != 1)
+                break;
+            pairs = b->chunk_pairs[index];
+            if ((pairs == 0u) || ((total + pairs) > DEN_I2S_HALF_FRAMES))
+                break;
+            for (i = 0u; i < (pairs * 2u); ++i)
+                b->i2s_batch[total * 2u + i] = b->chunks[index][i];
+            b->i2s_batch_pairs[b->i2s_batch_chunk_count] = pairs;
+            b->i2s_batch_chunk_count++;
+            (void)den_audio_ring_consume(&b->ring);
+            total += pairs;
+        }
+        b->i2s_batch_len = total;
+        b->i2s_batch_accepted = 0u;
+        if (total == 0u)
+            return;
     }
 
-    pairs = b->chunk_pairs[index];
-    if (b->i2s_out_pos < pairs)
-    {
-        uint32_t accepted =
-            den_i2s_write(b->i2s, &b->chunks[index][b->i2s_out_pos * 2u],
-                          pairs - b->i2s_out_pos);
-
-        b->i2s_out_pos += accepted;
-        if (b->i2s_out_pos < pairs)
-            return; /* back-pressure: the rest goes on the next pass */
-    }
+    accepted = den_i2s_write(b->i2s,
+                             &b->i2s_batch[b->i2s_batch_accepted * 2u],
+                             b->i2s_batch_len - b->i2s_batch_accepted);
+    if (accepted == 0u)
+        return; /* back-pressure: the batch goes on the next pass */
+    b->i2s_batch_accepted += accepted;
+    accounted = 0u;
 
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
+    while ((b->i2s_batch_chunk_count > 0u)
+           && (b->i2s_batch_accepted >= b->i2s_batch_pairs[0]))
     {
+        uint32_t pairs = b->i2s_batch_pairs[0];
         uint32_t ms = pb_chunk_ms(b, pairs, rate);
+        uint32_t i;
 
+        b->i2s_batch_accepted -= pairs;
+        accounted += pairs;
         den_model_playback_advance(&b->playback, ms);
         pb_maybe_scrobble(b, ms);
+        for (i = 1u; i < b->i2s_batch_chunk_count; ++i)
+            b->i2s_batch_pairs[i - 1u] = b->i2s_batch_pairs[i];
+        b->i2s_batch_chunk_count--;
+        pb_on_ring_pop(b);
     }
-    (void)den_audio_ring_consume(&b->ring);
-    b->i2s_out_pos = 0u;
-    b->i2s_draining = 0u;
-    pb_on_ring_pop(b);
+    if (b->i2s_batch_chunk_count == 0u)
+    {
+        b->i2s_batch_len = 0u;
+        b->i2s_batch_accepted = 0u;
+        return;
+    }
+    if (b->i2s_batch_accepted > 0u)
+    {
+        /* Partial acceptance inside the head chunk: compact the frames
+         * still owed to the head of the batch. */
+        uint32_t skip = accounted + b->i2s_batch_accepted;
+        uint32_t remain = b->i2s_batch_len - skip;
+        uint32_t i;
+
+        for (i = 0u; i < (remain * 2u); ++i)
+            b->i2s_batch[i] = b->i2s_batch[skip * 2u + i];
+        b->i2s_batch_pairs[0] -= b->i2s_batch_accepted;
+        b->i2s_batch_len = remain;
+        b->i2s_batch_accepted = 0u;
+    }
+}
+
+/* The pre-256-chunk name, kept as the drain's internal caller spelling in
+ * pb_step's older branches. */
+static void pb_drain_i2s(den_playback_bridge *b)
+{
+    pb_drain_pcm(b);
 }
 
 /* One bounded step: hand a ready chunk to an idle DMA, publish a chunk, consume
@@ -1906,9 +2513,15 @@ static void pb_step(den_playback_bridge *b)
     if ((b->started == 0u) || (b->running == 0u))
         return;
 
+    /* One bounded prefetch read per pass, ahead of the decode step: the
+     * burst runs alongside decoding and draining (even with a full PCM
+     * ring), at most DEN_PLAYBACK_PREFETCH_CHUNK from storage, so the UI
+     * pass that calls service never waits on a multi-megabyte burst. */
+    pb_prefetch_step(b);
+
     /* Feed the DMA immediately whenever a ring chunk is waiting and at least
      * both ping-pong halves are empty / idle, so the first chunk reaches I2S
-     * without waiting for all four ring chunks to fill. */
+     * without waiting for the 256-chunk PCM ring to fill. */
     if ((pb_i2s_ready(b) != 0u) && (den_audio_ring_filled(&b->ring) > 0u)
         && ((b->i2s->active == 0xFFu)
             || ((b->i2s->ready[0] == 0u) && (b->i2s->ready[1] == 0u))))
@@ -2106,6 +2719,19 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->library = NULL;
     bridge->codec = NULL;
     bridge->i2s = NULL;
+    bridge->pmu = NULL;
+    bridge->codec_powered_down = 0u;
+    bridge->pause_since_valid = 0u;
+    bridge->pause_since_ms = 0u;
+    bridge->last_clock_ms = 0u;
+    bridge->last_clock_sec = 0u;
+    bridge->last_clock_valid = 0u;
+    bridge->prefetch_bursts = 0u;
+    bridge->prefetch_reads = 0u;
+    pb_prefetch_flush(bridge);
+    bridge->i2s_batch_len = 0u;
+    bridge->i2s_batch_accepted = 0u;
+    bridge->i2s_batch_chunk_count = 0u;
     bridge->read = NULL;
     bridge->read_context = NULL;
     bridge->file_length = 0u;
@@ -2170,7 +2796,7 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->refused = 0u;
 
     (void)den_model_queue_init(&bridge->queue, bridge->slots,
-                               (uint16_t)DEN_PLAYBACK_QUEUE_ROWS);
+                               DEN_PLAYBACK_QUEUE_ROWS);
     (void)den_model_playback_init(&bridge->playback);
     (void)den_audio_ring_init(&bridge->ring, DEN_PLAYBACK_RING_CHUNKS);
     bridge->eq_ready = (uint8_t)den_audio_eq_init(&bridge->eq,
@@ -2205,6 +2831,8 @@ void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
     pb_audio_silence(bridge);
     bridge->codec = codec;
     bridge->i2s = i2s;
+    bridge->codec_powered_down = 0u;
+    bridge->pause_since_valid = 0u;
     bridge->i2s_out_pos = 0u;
     bridge->i2s_draining = 0u;
     bridge->last_vol_255 = 0u;
@@ -2212,14 +2840,28 @@ void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
     bridge->last_effective_vol_255 = 0u;
 }
 
-den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
-                                 den_playback_read_fn read, void *context,
-                                 uint64_t length)
+static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
+                               den_playback_read_fn read, void *context,
+                               uint64_t length, int32_t adopt_index)
 {
+    uint8_t have_adopted = 0u;
+    uint32_t pops;
+
     if ((bridge == NULL) || (read == NULL) || (length == 0u))
         return DEN_ERR_ARGUMENT;
     if ((format == DEN_INDEX_FORMAT_UNKNOWN) || (format > DEN_INDEX_FORMAT_AAC))
         return DEN_ERR_UNSUPPORTED;
+
+    /* Adopting a lookahead segment: the stop below keeps the ring, and
+     * the segments ahead of the adopted one are popped afterwards, so
+     * the adopted segment's RAM bytes — and every segment behind it —
+     * survive the track change. */
+    if ((adopt_index >= 0)
+        && ((uint32_t)adopt_index < bridge->prefetch_segment_count)
+        && (bridge->prefetch_segments[adopt_index].valid != 0u))
+    {
+        have_adopted = 1u;
+    }
 
     /* A new stream replacing the old one is a track change, not a fresh
      * start: the sleep countdown is carried across the stop inside this
@@ -2231,12 +2873,19 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
         uint32_t remaining = bridge->sleep_remaining_us;
         den_time_t last = bridge->sleep_last_us;
 
-        pb_stop_stream(bridge, 0u);
+        pb_stop_stream_ex(bridge, 0u, (have_adopted == 0u) ? 1u : 0u);
         bridge->sleep_timer_armed = armed;
         bridge->sleep_timer_minutes = minutes;
         bridge->sleep_deadline_us = deadline;
         bridge->sleep_remaining_us = remaining;
         bridge->sleep_last_us = last;
+    }
+    if (have_adopted != 0u)
+    {
+        for (pops = 0u; pops < (uint32_t)adopt_index; ++pops)
+            pb_prefetch_pop_active(bridge);
+        bridge->prefetch_no_next = 0u;
+        bridge->prefetch_filling = 0u;
     }
     bridge->format = format;
     bridge->read = read;
@@ -2257,6 +2906,21 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
                              : 0u;
     bridge->i2s_out_pos = 0u;
     bridge->i2s_draining = 0u;
+    bridge->i2s_batch_len = 0u;
+    bridge->i2s_batch_accepted = 0u;
+    bridge->i2s_batch_chunk_count = 0u;
+    bridge->last_clock_valid = 0u;
+    bridge->last_clock_ms = 0u;
+    bridge->last_clock_sec = 0u;
+    if (have_adopted == 0u)
+    {
+        /* Fresh stream: seed segment 0 at the file start. The stop above
+         * flushed any previous ring, as a queue jump must. */
+        pb_prefetch_seed_segment(bridge, 0u, bridge->current, format, read,
+                                 context, length, 0u);
+        bridge->prefetch_segment_count = 1u;
+        bridge->prefetch_no_next = 0u;
+    }
     bridge->gapless_tail_chunks = 0u;
     bridge->gapless_pending = 0u;
     bridge->pending_seek_ms = 0u;
@@ -2276,7 +2940,15 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
     return DEN_OK;
 }
 
-static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
+den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
+                                 den_playback_read_fn read, void *context,
+                                 uint64_t length)
+{
+    return pb_start_stream(bridge, format, read, context, length, -1);
+}
+
+static void pb_stop_stream_ex(den_playback_bridge *b, uint8_t save_resume,
+                              uint8_t flush_prefetch)
 {
     /* A stop (including the stop inside a track change) is a flush
      * point for a debounced volume write. */
@@ -2304,8 +2976,22 @@ static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
     b->current_hash = 0u;
     b->scrobble_played_ms = 0u;
     b->scrobble_logged = 0u;
+    b->i2s_batch_len = 0u;
+    b->i2s_batch_accepted = 0u;
+    b->i2s_batch_chunk_count = 0u;
+    /* Stop flushes the prefetch ring (unless the caller is adopting a
+     * lookahead segment out of it) and stamps the pause for the lazy
+     * codec power-off; a start clears the stamp in pb_audio_begin. */
+    if (flush_prefetch != 0u)
+        pb_prefetch_flush(b);
+    pb_note_pause(b);
     (void)den_model_playback_stop(&b->playback);
     pb_audio_silence(b);
+}
+
+static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
+{
+    pb_stop_stream_ex(b, save_resume, 1u);
 }
 
 void den_playback_bridge_stop(den_playback_bridge *bridge)
@@ -2318,32 +3004,27 @@ void den_playback_bridge_stop(den_playback_bridge *bridge)
         bridge->app->ui_router.now_playing.playing = 0u;
 }
 
-static void pb_select_run(den_playback_bridge *bridge,
-                          const den_model_track *refs, uint32_t count,
-                          uint32_t track_index, uint8_t spoken)
+/* Start the run already copied into `orig_slots` (row 0 is the chosen
+ * track; `track_index` is its index in the full list, kept only for the
+ * "n of m" number). Copying always starts at the chosen track, so a
+ * selection past the 8,192-row arena still plays at row 0 with up to
+ * 8,192 upcoming tracks behind it — never clamped to row 127. */
+static void pb_start_selected_run(den_playback_bridge *bridge,
+                                  uint32_t track_index, uint8_t spoken)
 {
     den_model_track track = DEN_MODEL_TRACK_NONE;
-    uint32_t cap;
-    uint32_t i;
 
-    if ((bridge == NULL) || (refs == NULL) || (count == 0u)
-        || (track_index >= count))
+    if ((bridge == NULL) || (bridge->orig_count == 0u))
         return;
     if (bridge->current != DEN_MODEL_TRACK_NONE)
         pb_resume_save(bridge);
-    cap = (count > DEN_PLAYBACK_QUEUE_ROWS) ? DEN_PLAYBACK_QUEUE_ROWS : count;
-    for (i = 0u; i < cap; ++i)
-        bridge->orig_slots[i] = refs[i];
-    bridge->orig_count = (uint16_t)cap;
     bridge->history_count = 0u;
     bridge->consecutive_bad_tracks = 0u;
     bridge->album_sleep_expired = 0u;
 
-    if (den_model_queue_set(&bridge->queue, refs, (uint16_t)cap) != 1)
-        return;
-    if (track_index >= cap)
-        track_index = cap - 1u;
-    if (den_model_queue_play_from(&bridge->queue, (uint16_t)track_index) != 1)
+    if (den_model_queue_set(&bridge->queue, bridge->orig_slots,
+                            bridge->orig_count)
+        != 1)
         return;
     bridge->playing_number = track_index + 1u;
     bridge->current_spoken = (spoken != 0u) ? 1u : 0u;
@@ -2352,12 +3033,12 @@ static void pb_select_run(den_playback_bridge *bridge,
     if ((bridge->app != NULL)
         && (den_ui_router_shuffle(&bridge->app->ui_router) != 0u))
     {
-        uint16_t c = den_model_queue_count(&bridge->queue);
+        uint32_t c = den_model_queue_count(&bridge->queue);
 
         bridge->shuffle_seen = 1u;
         if (bridge->rng_state == 0u)
             bridge->rng_state = (uint32_t)den_time_now() ^ track_index;
-        pb_shuffle_slots(bridge, 1u, (uint32_t)c);
+        pb_shuffle_slots(bridge, 1u, c);
     }
     else
     {
@@ -2377,52 +3058,116 @@ static void pb_select_run(den_playback_bridge *bridge,
     }
 }
 
-void den_playback_bridge_select(den_playback_bridge *bridge,
-                                uint32_t track_index)
+static void pb_select_run(den_playback_bridge *bridge,
+                          const den_model_track *refs, uint32_t count,
+                          uint32_t track_index, uint8_t spoken)
+{
+    uint32_t cap;
+    uint32_t i;
+
+    if ((bridge == NULL) || (refs == NULL) || (count == 0u)
+        || (track_index >= count))
+        return;
+    cap = count - track_index;
+    if (cap > DEN_PLAYBACK_QUEUE_ROWS)
+        cap = DEN_PLAYBACK_QUEUE_ROWS;
+    for (i = 0u; i < cap; ++i)
+        bridge->orig_slots[i] = refs[track_index + i];
+    bridge->orig_count = cap;
+    pb_start_selected_run(bridge, track_index, spoken);
+}
+
+/* Contract C (Wave 3A): the loaded list's count and a windowed copy out
+ * of it. Copying starts at `track_index`, so the chosen track is row 0
+ * however long the list is. */
+#define PB_SELECT_ALBUM 0u
+#define PB_SELECT_PLAYLIST 1u
+#define PB_SELECT_PODCAST 2u
+#define PB_SELECT_AUDIOBOOK 3u
+
+static void pb_select_library_run(den_playback_bridge *bridge, uint32_t kind,
+                                  uint32_t track_index, uint8_t spoken)
 {
     uint32_t count = 0u;
-    const den_model_track *refs;
+    uint32_t cap;
+    uint32_t copied;
 
     if ((bridge == NULL) || (bridge->library == NULL))
         return;
-    refs = den_library_bridge_album_tracks(bridge->library, &count);
-    pb_select_run(bridge, refs, count, track_index, 0u);
+    switch (kind)
+    {
+    case PB_SELECT_ALBUM:
+        count = den_library_bridge_album_track_count(bridge->library);
+        break;
+    case PB_SELECT_PLAYLIST:
+        count = den_library_bridge_playlist_track_count(bridge->library);
+        break;
+    case PB_SELECT_PODCAST:
+        count = den_library_bridge_podcast_track_count(bridge->library);
+        break;
+    default:
+        count = den_library_bridge_audiobook_track_count(bridge->library);
+        break;
+    }
+    if ((count == 0u) || (track_index >= count))
+        return;
+    cap = count - track_index;
+    if (cap > DEN_PLAYBACK_QUEUE_ROWS)
+        cap = DEN_PLAYBACK_QUEUE_ROWS;
+    switch (kind)
+    {
+    case PB_SELECT_ALBUM:
+        copied = den_library_bridge_copy_album_tracks(bridge->library,
+                                                      track_index,
+                                                      bridge->orig_slots, cap);
+        break;
+    case PB_SELECT_PLAYLIST:
+        copied = den_library_bridge_copy_playlist_tracks(bridge->library,
+                                                         track_index,
+                                                         bridge->orig_slots,
+                                                         cap);
+        break;
+    case PB_SELECT_PODCAST:
+        copied = den_library_bridge_copy_podcast_tracks(bridge->library,
+                                                        track_index,
+                                                        bridge->orig_slots,
+                                                        cap);
+        break;
+    default:
+        copied = den_library_bridge_copy_audiobook_tracks(bridge->library,
+                                                          track_index,
+                                                          bridge->orig_slots,
+                                                          cap);
+        break;
+    }
+    if (copied == 0u)
+        return;
+    bridge->orig_count = copied;
+    pb_start_selected_run(bridge, track_index, spoken);
+}
+
+void den_playback_bridge_select(den_playback_bridge *bridge,
+                                uint32_t track_index)
+{
+    pb_select_library_run(bridge, PB_SELECT_ALBUM, track_index, 0u);
 }
 
 void den_playback_bridge_select_playlist(den_playback_bridge *bridge,
                                          uint32_t track_index)
 {
-    uint32_t count = 0u;
-    const den_model_track *refs;
-
-    if ((bridge == NULL) || (bridge->library == NULL))
-        return;
-    refs = den_library_bridge_playlist_tracks(bridge->library, &count);
-    pb_select_run(bridge, refs, count, track_index, 0u);
+    pb_select_library_run(bridge, PB_SELECT_PLAYLIST, track_index, 0u);
 }
 
 void den_playback_bridge_select_podcast(den_playback_bridge *bridge,
                                         uint32_t track_index)
 {
-    uint32_t count = 0u;
-    const den_model_track *refs;
-
-    if ((bridge == NULL) || (bridge->library == NULL))
-        return;
-    refs = den_library_bridge_podcast_tracks(bridge->library, &count);
-    pb_select_run(bridge, refs, count, track_index, 1u);
+    pb_select_library_run(bridge, PB_SELECT_PODCAST, track_index, 1u);
 }
 
 void den_playback_bridge_select_audiobook(den_playback_bridge *bridge,
                                           uint32_t track_index)
 {
-    uint32_t count = 0u;
-    const den_model_track *refs;
-
-    if ((bridge == NULL) || (bridge->library == NULL))
-        return;
-    refs = den_library_bridge_audiobook_tracks(bridge->library, &count);
-    pb_select_run(bridge, refs, count, track_index, 1u);
+    pb_select_library_run(bridge, PB_SELECT_AUDIOBOOK, track_index, 1u);
 }
 
 /* Explicit mapping between the UI repeat vocabulary (OFF=0, ALL=1, ONE=2) and
@@ -2478,6 +3223,11 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
                 if (bridge->started == 0u)
                     (void)den_model_playback_stop(&bridge->playback);
                 pb_audio_silence(bridge);
+                /* The pause the lazy codec power-off counts from, and a
+                 * paused burst stops reading: the HDD may sleep on the
+                 * buffered bytes while the person is paused. */
+                pb_note_pause(bridge);
+                bridge->prefetch_filling = 0u;
             }
             else if (bridge->current != DEN_MODEL_TRACK_NONE)
             {
@@ -2511,6 +3261,7 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
      * an expiry here clears the UI bit it stops, so no stale edge in this
      * same pass can restart the stream it just ended. */
     pb_sleep_timer_service(bridge);
+    pb_codec_power_service(bridge);
     pb_step(bridge);
     pb_update_clock(bridge);
 }
@@ -2547,7 +3298,7 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
     {
         den_model_track prev_trk = bridge->history[bridge->history_count - 1u];
         uint32_t prev_num = bridge->history_numbers[bridge->history_count - 1u];
-        uint16_t count = den_model_queue_count(&bridge->queue);
+        uint32_t count = den_model_queue_count(&bridge->queue);
         uint32_t i;
 
         bridge->history_count--;
@@ -2556,7 +3307,7 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
         for (i = count; i > 0u; --i)
             bridge->slots[i] = bridge->slots[i - 1u];
         bridge->slots[0] = prev_trk;
-        bridge->queue.count = (uint16_t)(count + 1u);
+        bridge->queue.count = count + 1u;
         bridge->playing_number = prev_num;
         (void)den_model_playback_start(&bridge->playback);
         pb_sync_queue_ui(bridge);
@@ -2723,6 +3474,18 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
     bridge->finished = 0u;
     bridge->i2s_out_pos = 0u;
     bridge->i2s_draining = 0u;
+    bridge->i2s_batch_len = 0u;
+    bridge->i2s_batch_accepted = 0u;
+    bridge->i2s_batch_chunk_count = 0u;
+    bridge->last_clock_valid = 0u;
+    /* A seek flushes the prefetch ring and re-seeds segment 0 at the new
+     * file position; bursts resume from there on the next passes. */
+    pb_prefetch_flush(bridge);
+    pb_prefetch_seed_segment(bridge, 0u, bridge->current,
+                             (uint8_t)bridge->format, bridge->read,
+                             bridge->read_context, bridge->file_length,
+                             byte_off);
+    bridge->prefetch_segment_count = 1u;
     bridge->gapless_tail_chunks = 0u;
     bridge->gapless_pending = 0u;
     (void)den_audio_ring_init(&bridge->ring, DEN_PLAYBACK_RING_CHUNKS);
@@ -2785,11 +3548,11 @@ void den_playback_bridge_scrub_end(den_playback_bridge *bridge)
 
 int den_playback_bridge_queue_pick_up(den_playback_bridge *bridge)
 {
-    uint16_t model_row;
+    uint32_t model_row;
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
-    model_row = (uint16_t)(bridge->app->ui_router.now_playing.queue_selected + 1u);
+    model_row = bridge->app->ui_router.now_playing.queue_selected + 1u;
     if (den_model_queue_pick_up(&bridge->queue, model_row) != 1)
         return 0;
     bridge->app->ui_router.now_playing.queue_carrying = 1u;
@@ -2799,16 +3562,16 @@ int den_playback_bridge_queue_pick_up(den_playback_bridge *bridge)
 int den_playback_bridge_queue_move_carry(den_playback_bridge *bridge,
                                          int32_t steps)
 {
-    uint16_t carried = 0u;
+    uint32_t carried = 0u;
     uint32_t ui_row;
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
-    if (den_model_queue_carry_move(&bridge->queue, (int16_t)steps) != 1)
+    if (den_model_queue_carry_move(&bridge->queue, steps) != 1)
         return 0;
     if (den_model_queue_carry_row(&bridge->queue, &carried) != 1)
         return 0;
-    ui_row = (carried > 0u) ? (uint32_t)(carried - 1u) : 0u;
+    ui_row = (carried > 0u) ? (carried - 1u) : 0u;
     bridge->app->ui_router.now_playing.queue_selected = ui_row;
     if (ui_row < bridge->app->ui_router.now_playing.queue_first)
         bridge->app->ui_router.now_playing.queue_first = ui_row;
@@ -2837,7 +3600,7 @@ int den_playback_bridge_queue_drop(den_playback_bridge *bridge)
 
 int den_playback_bridge_queue_cancel(den_playback_bridge *bridge)
 {
-    uint16_t origin;
+    uint32_t origin;
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
@@ -2846,20 +3609,18 @@ int den_playback_bridge_queue_cancel(den_playback_bridge *bridge)
         return 0;
     bridge->app->ui_router.now_playing.queue_carrying = 0u;
     if (origin > 0u)
-        bridge->app->ui_router.now_playing.queue_selected =
-            (uint32_t)(origin - 1u);
+        bridge->app->ui_router.now_playing.queue_selected = origin - 1u;
     pb_sync_queue_ui(bridge);
     return 1;
 }
 
 int den_playback_bridge_queue_remove(den_playback_bridge *bridge)
 {
-    uint16_t model_row;
+    uint32_t model_row;
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
-    model_row =
-        (uint16_t)(bridge->app->ui_router.now_playing.queue_selected + 1u);
+    model_row = bridge->app->ui_router.now_playing.queue_selected + 1u;
     {
         den_model_track removed = DEN_MODEL_TRACK_NONE;
 
@@ -2894,19 +3655,18 @@ int den_playback_bridge_queue_remove(den_playback_bridge *bridge)
 
 int den_playback_bridge_queue_play_from(den_playback_bridge *bridge)
 {
-    uint16_t model_row;
+    uint32_t model_row;
     den_model_track trk = DEN_MODEL_TRACK_NONE;
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
     bridge->consecutive_bad_tracks = 0u;
-    model_row =
-        (uint16_t)(bridge->app->ui_router.now_playing.queue_selected + 1u);
+    model_row = bridge->app->ui_router.now_playing.queue_selected + 1u;
     if (bridge->current != DEN_MODEL_TRACK_NONE)
         pb_push_history(bridge, bridge->current, bridge->playing_number);
     if (den_model_queue_play_from(&bridge->queue, model_row) != 1)
         return 0;
-    bridge->playing_number += (uint32_t)model_row;
+    bridge->playing_number += model_row;
     bridge->app->ui_router.now_playing.queue_carrying = 0u;
     bridge->app->ui_router.now_playing.queue_selected = 0u;
     bridge->app->ui_router.now_playing.queue_first = 0u;
@@ -2941,16 +3701,24 @@ int den_playback_bridge_queue_play_or_append_track(den_playback_bridge *bridge,
         bridge->orig_slots[bridge->orig_count] = track;
         bridge->orig_count++;
     }
+    /* A newly appended track is a next segment the burst may now open. */
+    bridge->prefetch_no_next = 0u;
     pb_sync_queue_ui(bridge);
     den_playback_bridge_save_queue(bridge);
     return 1;
 }
 
+/* The persisted queue record is 8 KiB of hashes (1,024 tracks): file-static
+ * workspace, never a stack frame on either side of the save/restore pair. */
+static den_prefs_queue_record s_pb_save_rec;
+static den_prefs_queue_record s_pb_restore_rec;
+static den_model_track s_pb_restore_resolved[DEN_PLAYBACK_QUEUE_ROWS];
+
 void den_playback_bridge_save_queue(den_playback_bridge *bridge)
 {
-    den_prefs_queue_record rec;
-    uint16_t count;
-    uint16_t i;
+    den_prefs_queue_record *rec = &s_pb_save_rec;
+    uint32_t count;
+    uint32_t i;
 
     if ((bridge == NULL) || (bridge->app == NULL)
         || (bridge->app->prefs == NULL) || (bridge->library == NULL))
@@ -2958,21 +3726,25 @@ void den_playback_bridge_save_queue(den_playback_bridge *bridge)
     count = den_model_queue_count(&bridge->queue);
     if (count > DEN_PREFS_QUEUE_MAX_TRACKS)
         count = DEN_PREFS_QUEUE_MAX_TRACKS;
-    rec.count = count;
-    rec.cursor = 0u;
-    rec.elapsed_ms = den_model_playback_elapsed(&bridge->playback);
+    rec->count = (uint16_t)count;
+    rec->cursor = 0u;
+    rec->elapsed_ms = den_model_playback_elapsed(&bridge->playback);
     for (i = 0u; i < count; ++i)
     {
         struct den_model_library_track_info info;
-        rec.hashes[i] = 0u;
-        if (den_library_bridge_track_info(bridge->library, bridge->slots[i],
-                                          &info)
-            == 0)
+        den_model_track track = DEN_MODEL_TRACK_NONE;
+
+        rec->hashes[i] = 0u;
+        /* Logical rows, not physical slots: the queue ring's head moves
+         * as tracks are consumed, and the saved order is play order. */
+        if ((den_model_queue_row(&bridge->queue, i, &track) == 1)
+            && (den_library_bridge_track_info(bridge->library, track, &info)
+                == 0))
         {
-            rec.hashes[i] = info.content_hash;
+            rec->hashes[i] = info.content_hash;
         }
     }
-    (void)den_prefs_save_queue(bridge->app->prefs, &rec);
+    (void)den_prefs_save_queue(bridge->app->prefs, rec);
 }
 
 typedef char den_pb_restore_cap_ok[
@@ -2980,10 +3752,11 @@ typedef char den_pb_restore_cap_ok[
 
 void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
 {
-    den_prefs_queue_record rec;
-    den_model_track resolved[DEN_PLAYBACK_QUEUE_ROWS];
-    uint16_t rcount = 0u;
-    uint16_t i;
+    den_prefs_queue_record *rec = &s_pb_restore_rec;
+    den_model_track *resolved = s_pb_restore_resolved;
+    uint32_t rcount = 0u;
+    uint32_t i;
+    uint32_t saved_elapsed = 0u;
 
     if (bridge == NULL)
         return;
@@ -3010,16 +3783,17 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     if ((bridge->app == NULL) || (bridge->app->prefs == NULL)
         || (bridge->library == NULL))
         return;
-    if (den_prefs_load_queue(bridge->app->prefs, &rec) != DEN_OK)
+    if (den_prefs_load_queue(bridge->app->prefs, rec) != DEN_OK)
         return;
-    if (rec.count == 0u)
+    if (rec->count == 0u)
         return;
-    if (rec.count > DEN_PLAYBACK_QUEUE_ROWS)
-        rec.count = DEN_PLAYBACK_QUEUE_ROWS;
+    if (rec->count > DEN_PLAYBACK_QUEUE_ROWS)
+        rec->count = (uint16_t)DEN_PLAYBACK_QUEUE_ROWS;
+    saved_elapsed = rec->elapsed_ms;
 
-    den_library_bridge_resolve_hashes(bridge->library, rec.hashes, rec.count,
+    den_library_bridge_resolve_hashes(bridge->library, rec->hashes, rec->count,
                                       resolved);
-    for (i = 0u; i < rec.count; ++i)
+    for (i = 0u; i < (uint32_t)rec->count; ++i)
     {
         if (resolved[i] != DEN_MODEL_TRACK_NONE)
         {
@@ -3040,10 +3814,12 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     bridge->queue_mixed_spoken = 1u;
     pb_sync_queue_ui(bridge);
     pb_play_current(bridge);
-    if (rec.elapsed_ms > 0u)
+    /* Restored paused (pause stamp for the codec's lazy power-off). */
+    pb_note_pause(bridge);
+    if (saved_elapsed > 0u)
     {
-        (void)den_model_playback_seek(&bridge->playback, rec.elapsed_ms);
-        bridge->pending_seek_ms = rec.elapsed_ms;
+        (void)den_model_playback_seek(&bridge->playback, saved_elapsed);
+        bridge->pending_seek_ms = saved_elapsed;
     }
     /* Restored paused so rebooting never blasts audio unexpectedly. */
     bridge->running = 0u;
@@ -3061,4 +3837,68 @@ void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge)
 {
     if (bridge != NULL)
         bridge->lyric_user_scrolled = 1u;
+}
+
+/* --- Contract D: Wave 4A power hooks -------------------------------------- */
+
+void den_playback_bridge_bind_pmu(den_playback_bridge *bridge, den_pmu *pmu)
+{
+    if (bridge != NULL)
+        bridge->pmu = pmu;
+}
+
+uint8_t den_playback_bridge_is_playing(const den_playback_bridge *bridge)
+{
+    if (bridge == NULL)
+        return 0u;
+    return ((bridge->started != 0u) && (bridge->running != 0u)
+            && (bridge->refused == 0u))
+               ? 1u
+               : 0u;
+}
+
+uint8_t den_playback_bridge_disk_can_sleep(const den_playback_bridge *bridge)
+{
+    if (bridge == NULL)
+        return 0u;
+    if (bridge->started == 0u)
+        return 1u;
+    if (pb_prefetch_all_eof(bridge) != 0u)
+        return 1u;
+    if ((bridge->prefetch_filling == 0u)
+        && (bridge->prefetch_buffered_bytes >= DEN_PLAYBACK_PREFETCH_LOW))
+        return 1u;
+    return 0u;
+}
+
+uint8_t den_playback_bridge_needs_cpu_boost(const den_playback_bridge *bridge)
+{
+    if (bridge == NULL)
+        return 0u;
+    if (bridge->prefetch_filling != 0u)
+        return 1u;
+    if ((bridge->started != 0u) && (bridge->running != 0u)
+        && (bridge->refused == 0u)
+        && (den_audio_ring_filled(&bridge->ring)
+            < (DEN_PLAYBACK_RING_CHUNKS >> 1u)))
+    {
+        return 1u;
+    }
+    return 0u;
+}
+
+void den_playback_bridge_service_dma_only(void *context)
+{
+    den_playback_bridge *bridge = (den_playback_bridge *)context;
+
+    if (bridge == NULL)
+        return;
+    if (den_playback_bridge_is_playing(bridge) == 0u)
+        return;
+    /* Already-decoded PCM only: no storage read is started here, which is
+     * what makes this safe as a den_disk_yield_fn during HDD spin-up. */
+    if (pb_i2s_ready(bridge) != 0u)
+        pb_drain_pcm(bridge);
+    else
+        pb_consume(bridge);
 }

@@ -65,6 +65,20 @@
 #define DEN_STORAGE_TYPE_HFS 0xAFu
 #define DEN_STORAGE_TYPE_STATE 0xDFu
 
+/* The yield the disk waits through: the same shape den_disk.h spells inline
+ * for its windows (`void (*)(void *)`), named here because storage owns the
+ * callback the caller (the audio DMA pump) hands in once, and every wait this
+ * module makes — a read, a write, a flush, and the wake settle below — calls
+ * it between polls so playback never stutters through a disk wait. */
+typedef void (*den_disk_yield_fn)(void *context);
+
+/* The rail settle on a wake that re-powers the ATA rail: ten slices of 1 ms
+ * (about one audio DMA period each), the yield called between slices. The
+ * slice count is the bound, so a frozen clock cannot hang the wake; the clock
+ * is only asked to pace each slice when it is ticking. */
+#define DEN_STORAGE_RAIL_SETTLE_CHUNKS 10u
+#define DEN_STORAGE_RAIL_SETTLE_CHUNK_MS 1u
+
 typedef struct den_storage
 {
     den_pmu *pmu;
@@ -85,6 +99,15 @@ typedef struct den_storage
     uint8_t open;    /* the drive is powered and the windows are valid */
     uint8_t powered; /* the ATA rail is this module's to remove */
     uint8_t ready;   /* IDENTIFY has answered; a flush is meaningful */
+
+    /* Sleep state (den_storage_sleep/wake). Zeroed on open and on release;
+     * the yield is (re)installed by den_storage_set_yield after open. */
+    uint8_t disk_sleeping; /* STANDBY sent and the controller clock gated */
+    uint8_t rail_cut;      /* the ATA rail was also removed by the PMU */
+    uint32_t sleep_count;  /* completed sleeps since open */
+    uint32_t wake_count;   /* completed wakes since open */
+    den_disk_yield_fn yield_fn; /* called between polls and in the settle */
+    void *yield_ctx;
 } den_storage;
 
 /* Power the rail, bring the controller up, identify the drive and read the MBR.
@@ -107,6 +130,44 @@ void den_storage_release(den_storage *storage);
  * have changed the table while the cable was attached. An already-open storage
  * is left alone. */
 den_err den_storage_reopen(den_storage *storage);
+
+/* Install the yield called between every disk poll this module makes and
+ * through the rail settle in den_storage_wake. The caller passes its audio
+ * DMA pump (Wave 4's den_playback_bridge_service_dma_only); NULL fn clears
+ * it. Call after den_storage_open: open and release zero the pair. */
+void den_storage_set_yield(den_storage *storage, den_disk_yield_fn fn,
+                           void *ctx);
+
+/* Flush the write cache, send STANDBY IMMEDIATE, gate the ATA controller
+ * clock, and — when cut_rail is non-zero — remove the ATA rail through the
+ * PMU. Idempotent while asleep. The partition windows stay recorded, so a
+ * later wake needs no MBR re-read.
+ *
+ * Errors: DEN_ERR_ARGUMENT (a NULL storage), DEN_ERR_STATE (not open, or
+ * the standby/flush was refused), DEN_ERR_TIMEOUT (the ATA limit expired).
+ * A rail cut the PMU refuses is returned as its error with the drive left
+ * in the clock-gated standby state (rail_cut recorded as 0), from which
+ * den_storage_wake still recovers. */
+den_err den_storage_sleep(den_storage *storage, uint8_t cut_rail);
+
+/* Undo den_storage_sleep: when the rail was cut, power it and let it settle
+ * in small slices with the yield called between them, re-arm the controller
+ * (den_ata_6g_power_up — the same bring-up den_storage_open uses, and the
+ * only way back through the gated clock) and, only for a cut rail,
+ * re-identify. The recorded windows are preserved. A no-op when awake.
+ *
+ * Errors: DEN_ERR_ARGUMENT, DEN_ERR_STATE (not open, or IDENTIFY refused),
+ * DEN_ERR_TIMEOUT. A failed wake leaves the drive asleep so it can retry. */
+den_err den_storage_wake(den_storage *storage);
+
+/* Read or write whole 512-byte sectors at an absolute drive sector, waking
+ * the drive transparently first and yielding between ATA polls. Errors:
+ * DEN_ERR_ARGUMENT (a NULL, a zero count, or a range past the drive),
+ * DEN_ERR_STATE (not open/ready, or an ATA refusal), DEN_ERR_TIMEOUT. */
+den_err den_storage_read(den_storage *storage, uint64_t sector,
+                         uint32_t count, void *buffer);
+den_err den_storage_write(den_storage *storage, uint64_t sector,
+                          uint32_t count, const void *buffer);
 
 /* The validators den_storage_probe_mbr decides with. Each answers 1 when the
  * candidate window, in bytes, is what it claims to be: the state validator

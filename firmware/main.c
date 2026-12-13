@@ -97,6 +97,32 @@ static uint32_t s_clock_last_us;
 static uint32_t s_clock_ms_acc;
 static uint32_t s_clock_rem_us;
 
+/* Wave 4's adaptive poll cadence. Lit (or plugged): the battery ADC every
+ * 2 s, the hold switch and the USB bridge every 20 ms — the numbers this
+ * loop has always run at. Dark and unplugged (pocket playback): the ADC
+ * stretches to 30 s and hold/USB to 100 ms, because nothing on a dark,
+ * cable-less device can arrive faster than a pocket allows. The loop
+ * rewrites all three each pass from the same condition. */
+#define DEN_MAIN_BATTERY_DARK_MS 30000u
+#define DEN_MAIN_POLL_MS 20u
+#define DEN_MAIN_POLL_DARK_MS 100u
+
+static uint32_t s_battery_interval_ms = DEN_MAIN_BATTERY_MS;
+static uint32_t s_hold_interval_ms = DEN_MAIN_POLL_MS;
+static uint32_t s_usb_interval_ms = DEN_MAIN_POLL_MS;
+static uint32_t s_usb_poll_ms;
+
+/* The governor's memory: when the disk last worked, the counters it was
+ * last seen at, the perf level actually applied (the board's own state is
+ * the read-back, this is the loop's "did it change" — one write per change,
+ * never per pass), and the hold level the wheel rail was last set for. */
+static uint32_t s_last_disk_active_ms;
+static uint32_t s_last_wake_count;
+static uint32_t s_last_prefetch_reads;
+static uint8_t s_perf_level = DEN_BOARD_PERF_NORMAL;
+static uint8_t s_wheel_power_seen;
+static uint8_t s_wheel_power_last;
+
 /* The bridge's monotonic millisecond clock, accumulated from deltas on the
  * wrapping 32-bit microsecond timer so dividing by DEN_US_PER_MS never jumps
  * backwards every 71.6 minutes. DEN_US_PER_MS is a constant, so division and
@@ -114,6 +140,14 @@ static uint32_t fw_clock_ms(void *context)
     return s_clock_ms_acc;
 }
 
+/* Wave 4's LCD clock gate, bound into den_app: the panel's sleep gates the
+ * LCD clock and its wake restores it, in den_app's own transition order. */
+static void fw_lcd_clock_cb(void *context, uint8_t on)
+{
+    (void)context;
+    (void)den_board_6g_lcd_clock(on);
+}
+
 /* The wheel word den_app's input service polls: the board's raw word plus
  * the hold switch OR'd in (§6.6). The hold read is I2C, throttled to every
  * 20 ms; between reads the last answer stands, so a switch flip is seen
@@ -123,7 +157,8 @@ static uint32_t fw_wheel_read(void)
     uint32_t raw = den_board_6g_wheel_read();
     uint32_t now = fw_clock_ms(NULL);
 
-    if ((s_hold_seen == 0u) || ((uint32_t)(now - s_hold_ms) >= 20u))
+    if ((s_hold_seen == 0u)
+        || ((uint32_t)(now - s_hold_ms) >= s_hold_interval_ms))
     {
         uint8_t held = 0u;
 
@@ -148,7 +183,7 @@ static void fw_poll_battery(uint32_t now)
     den_battery_status batt;
 
     if ((s_battery_seen != 0u)
-        && ((uint32_t)(now - s_battery_ms) < DEN_MAIN_BATTERY_MS))
+        && ((uint32_t)(now - s_battery_ms) < s_battery_interval_ms))
         return;
     s_battery_seen = 1u;
     s_battery_ms = now;
@@ -173,6 +208,22 @@ static void fw_poll_battery(uint32_t now)
             s_battery_failures = 0u;
         }
     }
+}
+
+/* Wave 4's startup bindings, after the clocks, the PMU, the panel and the
+ * drive are up: the unused IRAM1 clock goes (nothing runs from it once the
+ * DRAM copy is the program), the playback bridge borrows the PMU for its
+ * lazy codec power-off, den_app learns the LCD clock gate, and every disk
+ * wait in storage yields into the audio DMA pump so playback never
+ * stutters through a spin-up. Rebound after a post-USB reopen, whose open
+ * zeroes the yield pair again. */
+static void fw_bind_power_hooks(void)
+{
+    (void)den_board_6g_disable_unused_sram();
+    den_playback_bridge_bind_pmu(&s_playback, &s_pmu);
+    den_app_set_lcd_clock(&s_app, fw_lcd_clock_cb, NULL);
+    den_storage_set_yield(&s_storage, den_playback_bridge_service_dma_only,
+                           &s_playback);
 }
 
 /* The ends of .bss, from firmware.ld. They are addresses, not objects: the
@@ -365,6 +416,7 @@ static uint8_t fw_reopen_and_bind_library(void)
     s_usb_session_owned = 0u;
     s_reclaim_pending = 0u;
     s_reclaim_attempts = 0u;
+    fw_bind_power_hooks();
     fw_bind_prefs();
     den_library_bridge_init(&s_library, &s_app);
     {
@@ -604,6 +656,7 @@ void den_main(void)
         den_playback_bridge_bind_audio(&s_playback, codec, i2s);
     }
     (void)den_app_set_playback(&s_app, &s_playback);
+    fw_bind_power_hooks();
 
     /* §12.11's loop: one pass per poll, no sleep, no timer interrupt, and the
      * watchdog inside den_sched measuring each participant against the slice it
@@ -643,16 +696,30 @@ void den_main(void)
                 }
             }
 
-            /* §4.1's sleep timer fired: den_app has already cleared it, dropped
-             * the light and marked the flag. The program turns the device off
-             * through the PMU's own standby path — the same act as the power
-             * button — after stopping the cable and the drive, so a write is
-             * never cut in half. */
-            if (s_app.sleep_expired != 0u) {
+            /* §4.1's sleep timer fired, or §6.6's auto-standby came due:
+             * den_app has already cleared its timer, dropped the light and
+             * marked the flag. The program turns the device off through the
+             * PMU's own standby path (GOSTDBY) — the same act as the power
+             * button — stepping the CPU back to NORMAL first, saving the
+             * queue while the drive is still open, and stopping the cable,
+             * the codec and the drive in that order, so a write is never
+             * cut in half. */
+            if ((s_app.auto_standby_due != 0u)
+                || (s_app.sleep_expired != 0u)) {
+                s_app.auto_standby_due = 0u;
                 s_app.sleep_expired = 0u;
+                if (den_board_6g_set_cpu_perf(&s_pmu,
+                                              DEN_BOARD_PERF_NORMAL) == DEN_OK) {
+                    s_perf_level = DEN_BOARD_PERF_NORMAL;
+                }
+                if ((s_storage.open != 0u) && (s_library.open != 0u)) {
+                    den_playback_bridge_save_queue(&s_playback);
+                }
                 den_playback_bridge_stop(&s_playback);
                 (void)den_codec_power_off(&s_codec);
                 (void)den_i2s_stop(&s_i2s);
+                (void)den_bringup_sleep(&s_app.bringup);
+                (void)den_board_6g_lcd_clock(0u);
                 den_usb_bridge_shutdown(&s_usb);
                 den_storage_release(&s_storage);
                 if (den_board_6g_power_off(&s_pmu) != DEN_OK) {
@@ -662,12 +729,62 @@ void den_main(void)
                 }
             }
 
+            /* Wave 4's per-pass power state, before anything polls at a
+             * cadence this pass chooses: the standby interlock (plugged —
+             * VBUS, a USB session, or the charging screen — never powers
+             * off), the adaptive poll intervals (dark and unplugged
+             * stretches the ADC to 30 s and hold/USB to 100 ms), and the
+             * clickwheel rail, which follows Hold so the wheel controller
+             * is unpowered exactly while it is blocked. */
+            s_app.charging_active =
+                ((s_usb.vbus != 0u) || (s_usb.active != 0u)
+                 || (s_app.ui_router.active == DEN_UI_SCREEN_CHARGING))
+                    ? 1u
+                    : 0u;
+            if ((s_app.light_off != 0u) && (s_usb.vbus == 0u)
+                && (s_usb.active == 0u)) {
+                s_battery_interval_ms = DEN_MAIN_BATTERY_DARK_MS;
+                s_hold_interval_ms = DEN_MAIN_POLL_DARK_MS;
+                s_usb_interval_ms = DEN_MAIN_POLL_DARK_MS;
+            } else {
+                s_battery_interval_ms = DEN_MAIN_BATTERY_MS;
+                s_hold_interval_ms = DEN_MAIN_POLL_MS;
+                s_usb_interval_ms = DEN_MAIN_POLL_MS;
+            }
+            if ((s_wheel_power_seen == 0u)
+                || (s_hold_state != s_wheel_power_last)) {
+                (void)den_board_6g_wheel_power(
+                    &s_pmu, (uint8_t)((s_hold_state != 0u) ? 0u : 1u));
+                s_wheel_power_last = s_hold_state;
+                s_wheel_power_seen = 1u;
+            }
+
+            /* The sliding window, serviced here as well as in den_app_poll:
+             * when it rebuilds, the new rows are drawn and flagged, so
+             * scrolling repaints the fresh window on the next bands. While
+             * dark the rebuild is owed to the wake repaint instead. */
+            if (s_app.library != NULL) {
+                if (den_library_bridge_service(s_app.library) != 0) {
+                    s_last_disk_active_ms = now;
+                    if ((s_app.light_off != 0u)
+                        || (s_app.panel_asleep != 0u)) {
+                        s_app.redraw_needed_on_wake = 1u;
+                    } else if (den_ui_router_draw(&s_app.ui_frame,
+                                                  &s_app.ui_router)
+                               == DEN_OK) {
+                        s_app.ui_dirty = 1u;
+                    }
+                }
+            }
+
             /* The bridge may not power the ATA rail while storage owns it:
              * fw_bridge_poll_allowed runs it beside the open drive only
              * in its pre-ATA states. The pass a host is seen (`active`
              * rises) releases the drive below, still inside the rail
              * settle, before any IDENTIFY is attempted. */
-            if (fw_bridge_poll_allowed() != 0u) {
+            if ((fw_bridge_poll_allowed() != 0u)
+                && ((uint32_t)(now - s_usb_poll_ms) >= s_usb_interval_ms)) {
+                s_usb_poll_ms = now;
                 den_usb_bridge_poll(&s_usb);
             }
             if (s_usb.should_reset != 0u) {
@@ -746,6 +863,79 @@ void den_main(void)
             /* §3.6's cable, after USB data state settles so a host connection
              * enters Sync first and Charging stays for wall adapters. */
             fw_poll_battery(now);
+
+            /* Wave 4's governor, last in the pass: track the disk's last
+             * work (a wake, a prefetch read, or a burst still filling),
+             * wake it at full clocks before anything needs it, sleep it
+             * when den_app's policy says the ring can run alone, apply the
+             * CPU level only when it actually changes, and park in WFI
+             * for whatever budget the policy grants. */
+            {
+                uint8_t usb_active =
+                    ((s_usb.active != 0u) || (s_usb.vbus != 0u)) ? 1u : 0u;
+                uint8_t needs_boost =
+                    den_playback_bridge_needs_cpu_boost(&s_playback);
+                uint8_t disk_sleeping = s_storage.disk_sleeping;
+                uint8_t disk_can_sleep =
+                    den_playback_bridge_disk_can_sleep(&s_playback);
+                uint8_t busy_io =
+                    (s_playback.prefetch_filling != 0u) ? 1u : 0u;
+                uint8_t target;
+                uint32_t idle_us;
+
+                if ((s_storage.wake_count != s_last_wake_count)
+                    || (s_playback.prefetch_reads != s_last_prefetch_reads)) {
+                    s_last_wake_count = s_storage.wake_count;
+                    s_last_prefetch_reads = s_playback.prefetch_reads;
+                    s_last_disk_active_ms = now;
+                }
+                if (s_playback.prefetch_filling != 0u) {
+                    s_last_disk_active_ms = now;
+                }
+
+                /* A sleeping disk that is about to be needed — a burst
+                 * filling, or the bridge saying it can no longer sleep —
+                 * is woken with HCLK already at BOOST, so the ATA PIO
+                 * itself never runs at a divided clock. */
+                if ((s_storage.open != 0u) && (disk_sleeping != 0u)
+                    && (s_usb_session_owned == 0u)
+                    && ((s_playback.prefetch_filling != 0u)
+                        || (disk_can_sleep == 0u))) {
+                    if (den_board_6g_set_cpu_perf(&s_pmu,
+                                                  DEN_BOARD_PERF_BOOST)
+                        == DEN_OK) {
+                        s_perf_level = DEN_BOARD_PERF_BOOST;
+                    }
+                    if (den_storage_wake(&s_storage) == DEN_OK) {
+                        s_last_disk_active_ms = now;
+                    }
+                    disk_sleeping = s_storage.disk_sleeping;
+                }
+
+                if ((s_storage.open != 0u)
+                    && (s_usb_session_owned == 0u)
+                    && (den_app_should_sleep_disk(
+                            &s_app, s_storage.open, disk_sleeping,
+                            disk_can_sleep, s_last_disk_active_ms, now)
+                        != 0u)) {
+                    (void)den_storage_sleep(&s_storage, 1u);
+                    disk_sleeping = s_storage.disk_sleeping;
+                }
+
+                target = den_app_desired_cpu_perf(
+                    &s_app, usb_active, disk_sleeping, needs_boost, now);
+                if (target != s_perf_level) {
+                    if (den_board_6g_set_cpu_perf(&s_pmu, target) == DEN_OK) {
+                        s_perf_level = target;
+                    }
+                }
+
+                idle_us = den_app_desired_idle_us(&s_app, usb_active,
+                                                  busy_io);
+                if (idle_us > 0u) {
+                    (void)den_board_6g_idle_us(idle_us);
+                }
+            }
         }
     }
 }

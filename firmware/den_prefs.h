@@ -56,6 +56,9 @@
 #define DEN_PREFS_TYPE_QUEUE 3u
 #define DEN_PREFS_TYPE_FAILURE 4u
 #define DEN_PREFS_TYPE_SCROBBLE 5u
+/* The queue's continuation chunks (see DEN_PREFS_QUEUE_MAX_TRACKS): one record
+ * per chunk after the manifest, keyed by chunk index (0-based). */
+#define DEN_PREFS_TYPE_QUEUE_CHUNK 6u
 
 #define DEN_PREFS_KEY_ACCENT 1u
 #define DEN_PREFS_KEY_BACKLIGHT 2u
@@ -76,8 +79,30 @@
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
 
-#define DEN_PREFS_QUEUE_MAX_TRACKS 120u
+/* The saved queue holds up to 1024 tracks. One state-log record holds a
+ * 1024-byte payload, so at most 120 hashes (8 header bytes + 120 x 8 = 968)
+ * ride in the single legacy record. Above that the queue is a manifest plus
+ * continuation chunks, with the manifest first:
+ *
+ *   manifest   type DEN_PREFS_TYPE_QUEUE, key DEN_PREFS_KEY_QUEUE_STATE,
+ *              payload the 8-byte header alone (total count, cursor,
+ *              elapsed), written only when the total exceeds one chunk.
+ *   chunks     type DEN_PREFS_TYPE_QUEUE_CHUNK, key = chunk index,
+ *              payload an 8-byte chunk header (hashes in this chunk, chunk
+ *              index, total count, reserved zero) then the hashes.
+ *
+ * A queue of at most 120 tracks keeps the exact legacy single-record format,
+ * so every record an older firmware wrote loads unchanged, and a later
+ * small queue supersedes an earlier chunked one whole: its single record is
+ * complete on its own and the loader ignores chunk records once a legacy
+ * record is the live manifest. The chunked live set is at most nine chunk
+ * keys beside the manifest — comfortably inside DEN_PREFS_INDEX_SLOTS, and
+ * compaction keeps them beside the settings as one record per (type, key). */
+#define DEN_PREFS_QUEUE_MAX_TRACKS 1024u
+#define DEN_PREFS_QUEUE_CHUNK_TRACKS 120u
+#define DEN_PREFS_QUEUE_CHUNKS_MAX 9u
 #define DEN_PREFS_QUEUE_HEADER_BYTES 8u
+#define DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES 8u
 #define DEN_PREFS_EQ_CUSTOM_BYTES 6u
 #define DEN_PREFS_FAILURE_BYTES 16u
 
@@ -159,11 +184,12 @@ typedef struct den_prefs_settings_bin
     uint8_t battery_always_visible;
 } den_prefs_settings_bin;
 
-/* One live record per slot: a setting, a resume record per spoken track, and
- * the 32-slot scrobble ring. One hundred and twenty-eight slots is room for all
- * of them and a compaction with slack; a log whose live set is larger is refused
- * by compaction rather than silently truncated. The count is a power of two
- * because den_state_log_compact indexes with a mask. */
+/* One live record per slot: a setting, a resume record per spoken track, the
+ * 32-slot scrobble ring, and the queue's manifest plus at most nine chunk
+ * records. The slots are room for all of them and a compaction with slack; a
+ * log whose live set is larger is refused by compaction rather than silently
+ * truncated. The count is a power of two because den_state_log_compact
+ * indexes with a mask. */
 #define DEN_PREFS_INDEX_SLOTS 1024u
 
 typedef struct den_prefs

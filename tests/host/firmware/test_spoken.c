@@ -342,6 +342,82 @@ static int case_long_spoken_titles_group_together(void)
     return 0;
 }
 
+/* Wave 3A: runs far past the old 64-episode wall stay spoken, windowed, and
+ * playable from their last row. */
+static int case_a_long_spoken_run_stays_spoken(void)
+{
+    struct index_fixture fixture;
+    den_model_track playing = DEN_MODEL_TRACK_NONE;
+    uint32_t k;
+
+    if (open_fixture(&fixture) != 0)
+        return 1;
+
+    for (k = 0u; k < 200u; ++k)
+    {
+        if (add_spoken(order_track(k % 60u), 0xA100000000000000ull + k,
+                       "Podcasts/Long/e.mp3", "Long Show")
+            != 0)
+            return 1;
+    }
+    for (k = 0u; k < 100u; ++k)
+    {
+        if (add_spoken(order_track(k % 60u), 0xB100000000000000ull + k,
+                       "Audiobooks/LongBook/c.m4b", "Long Book")
+            != 0)
+            return 1;
+    }
+    CHECK_EQ(library.podcast_groups[0].total, 200u);
+    CHECK_EQ(library.podcast_groups[0].count, 200u);
+    CHECK_EQ(library.audiobook_groups[0].total, 100u);
+    CHECK_EQ(library.audiobook_groups[0].count, 100u);
+
+    app.ui_router.active = DEN_UI_SCREEN_PODCAST_DETAIL;
+    app.podcasts.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&library), 1);
+    CHECK_EQ(app.podcast_detail.episode_count, 200u);
+    CHECK_EQ(den_library_bridge_podcast_track_count(&library), 200u);
+
+    den_ui_podcast_detail_select(&app.podcast_detail, 199u);
+    CHECK_EQ(den_library_bridge_service(&library), 1);
+    CHECK(app.podcast_detail.episodes_base <= 199u);
+    CHECK(199u < app.podcast_detail.episodes_base
+                     + app.podcast_detail.episodes_window);
+    CHECK_STR(app.podcast_detail
+                  .episodes[199u - app.podcast_detail.episodes_base]
+                  .title,
+              "Track 00019");
+
+    den_playback_bridge_select_podcast(&playback, 199u);
+    CHECK_EQ(playback.current_spoken, 1u);
+    CHECK_EQ(den_model_queue_playing(&playback.queue, &playing), 1);
+    CHECK_EQ(playing, order_track(19u));
+
+    app.ui_router.active = DEN_UI_SCREEN_AUDIOBOOK_DETAIL;
+    app.audiobooks.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&library), 1);
+    CHECK_EQ(app.audiobook_detail.chapter_count, 100u);
+    CHECK_EQ(den_library_bridge_audiobook_track_count(&library), 100u);
+
+    den_ui_audiobook_detail_select(&app.audiobook_detail, 99u);
+    CHECK_EQ(den_library_bridge_service(&library), 1);
+    CHECK(app.audiobook_detail.chapters_base <= 99u);
+    CHECK(99u < app.audiobook_detail.chapters_base
+                  + app.audiobook_detail.chapters_window);
+    CHECK_STR(app.audiobook_detail
+                  .chapters[99u - app.audiobook_detail.chapters_base]
+                  .title,
+              "Track 00039");
+
+    den_playback_bridge_select_audiobook(&playback, 99u);
+    CHECK_EQ(playback.current_spoken, 1u);
+    CHECK_EQ(den_model_queue_playing(&playback.queue, &playing), 1);
+    CHECK_EQ(playing, order_track(39u));
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -356,7 +432,9 @@ int main(void)
           case_a_podcast_marks_unplayed },
         { "no library is a no-op", case_no_library_is_a_no_op },
         { "long spoken titles group by full album key",
-          case_long_spoken_titles_group_together }
+          case_long_spoken_titles_group_together },
+        { "a 200-episode run stays spoken to its last row",
+          case_a_long_spoken_run_stays_spoken }
     };
 
     return den_test_run("spoken", cases,

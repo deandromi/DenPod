@@ -25,7 +25,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "den_fake_i2c.h"
+#include "den_hw.h"
 #include "den_msc.h"
+#include "den_pmu.h"
 #include "den_state_log.h"
 #include "den_storage.h"
 #include "den_test.h"
@@ -251,6 +254,292 @@ static int check_no_windows(void)
     CHECK_EQ(storage.have_state, 0u);
     CHECK_EQ(den_storage_music_window(&storage, &base, &length), 0);
     CHECK_EQ(den_storage_state_window(&storage, &base, &length), 0);
+    return 0;
+}
+
+/* --- a fake drive for sleep/wake: the ATA port, the controller registers,
+ *     the PMU rail and the millisecond clock, all as counters --------------- */
+
+#define FAKE_SECTOR 7u
+#define FAKE_DRIVE_SECTORS 100000u
+/* The ATA clock gate's PWRCON word and its bit 5 (DEN_ATA_6G_CLOCK_GATE),
+ * as den_clock.c spells them: a set bit is the gate masked off. */
+#define FAKE_PWRCON_ADDR 0x3C500048u
+#define FAKE_ATA_GATE_BIT (1u << 5)
+/* The PMU's AUTOLDO register (den_board_6g_ata_power's rail), reg 0x1B. */
+#define FAKE_PMU_AUTOENA 0x1Bu
+
+enum {
+    FAKE_MODE_NONE = 0,
+    FAKE_MODE_READ,
+    FAKE_MODE_WRITE,
+    FAKE_MODE_IDENTIFY
+};
+
+static uint8_t fake_disk[SECTOR_BYTES];
+static uint8_t fake_ident[SECTOR_BYTES];
+static uint32_t fake_now_ms;
+static uint32_t fake_yield_count;
+static uint32_t fake_mmio_writes;
+static uint32_t fake_standby_cmds;
+static uint32_t fake_flush_cmds;
+static uint32_t fake_identify_cmds;
+static uint32_t fake_read_cmds;
+static uint32_t fake_write_cmds;
+static uint32_t fake_mode;
+static uint32_t fake_pos;         /* bytes moved in the current transfer */
+static uint32_t fake_total;       /* bytes the current transfer will move */
+static uint32_t fake_sector_pos;  /* bytes moved inside the current sector */
+static uint32_t fake_cur_sector;
+static uint32_t fake_count_reg;
+static uint32_t fake_lba0;
+static uint32_t fake_lba1;
+static uint32_t fake_lba2;
+static uint32_t fake_lba3;
+
+/* A millisecond clock that ticks on every read: the controller bring-up's
+ * waited-out delays and the ATA limits both terminate against it. */
+static uint32_t fake_clock_ms(void *context)
+{
+    uint32_t *now = (uint32_t *)context;
+
+    *now += 1u;
+    return *now;
+}
+
+static void fake_yield(void *context)
+{
+    uint32_t *count = (uint32_t *)context;
+
+    *count += 1u;
+}
+
+/* The controller's register file, as power_up reads it: PIO_READY always
+ * armed. Writes are counted, not stored — the sequence is the claim. */
+static uint32_t fake_mmio_read(void *context, uint32_t address)
+{
+    (void)context;
+    if (address == 0x38700078u) /* DEN_ATA_6G_PIO_READY */
+        return 0x00000002u;     /* DEN_ATA_6G_READY_ARM */
+    return 0u;
+}
+
+static void fake_mmio_write(void *context, uint32_t address, uint32_t value)
+{
+    (void)context;
+    (void)address;
+    (void)value;
+    fake_mmio_writes += 1u;
+}
+
+static uint32_t fake_captured_sector(void)
+{
+    return fake_lba0 | (fake_lba1 << 8) | (fake_lba2 << 16)
+           | ((fake_lba3 & 0x0Fu) << 24);
+}
+
+static void fake_advance_sector(void)
+{
+    fake_pos += 1u;
+    fake_sector_pos += 1u;
+    if (fake_sector_pos >= SECTOR_BYTES)
+    {
+        fake_sector_pos = 0u;
+        fake_cur_sector += 1u;
+    }
+}
+
+static uint8_t fake_in8(void *context, enum den_ata_reg reg)
+{
+    (void)context;
+    if (reg == DEN_ATA_REG_DATA)
+    {
+        uint8_t byte = 0xFFu;
+
+        if (fake_mode == FAKE_MODE_IDENTIFY)
+        {
+            byte = (fake_pos < SECTOR_BYTES) ? fake_ident[fake_pos] : 0u;
+            fake_advance_sector();
+        }
+        else if (fake_mode == FAKE_MODE_READ)
+        {
+            if ((fake_cur_sector == FAKE_SECTOR)
+                && (fake_sector_pos < SECTOR_BYTES))
+                byte = fake_disk[fake_sector_pos];
+            else
+                byte = 0u;
+            fake_advance_sector();
+        }
+        return byte;
+    }
+    if ((reg == DEN_ATA_REG_STATUS) || (reg == DEN_ATA_REG_ALT_STATUS))
+    {
+        /* den_ata reads its status byte from ALT_STATUS (the read that does
+         * not clear a pending interrupt); RDY alone when idle or done,
+         * RDY|DRQ while data is moving. */
+        if ((fake_mode == FAKE_MODE_READ)
+            || (fake_mode == FAKE_MODE_WRITE)
+            || (fake_mode == FAKE_MODE_IDENTIFY))
+        {
+            return (fake_pos < fake_total) ? 0x48u : 0x40u;
+        }
+        return 0x40u;
+    }
+    return 0u;
+}
+
+static void fake_out8(void *context, enum den_ata_reg reg, uint8_t value)
+{
+    (void)context;
+    if (reg == DEN_ATA_REG_DATA)
+    {
+        if ((fake_mode == FAKE_MODE_WRITE)
+            && (fake_cur_sector == FAKE_SECTOR)
+            && (fake_sector_pos < SECTOR_BYTES))
+        {
+            fake_disk[fake_sector_pos] = value;
+        }
+        if (fake_mode == FAKE_MODE_WRITE)
+            fake_advance_sector();
+        return;
+    }
+    if (reg == DEN_ATA_REG_COUNT)
+        fake_count_reg = value;
+    else if (reg == DEN_ATA_REG_LBA0)
+        fake_lba0 = value;
+    else if (reg == DEN_ATA_REG_LBA1)
+        fake_lba1 = value;
+    else if (reg == DEN_ATA_REG_LBA2)
+        fake_lba2 = value;
+    else if (reg == DEN_ATA_REG_LBA3)
+        fake_lba3 = value;
+    else if (reg == DEN_ATA_REG_STATUS)
+    {
+        uint32_t sectors = (fake_count_reg == 0u) ? 256u : fake_count_reg;
+
+        fake_pos = 0u;
+        fake_sector_pos = 0u;
+        fake_cur_sector = fake_captured_sector();
+        if (value == 0xECu) /* IDENTIFY DEVICE */
+        {
+            fake_mode = FAKE_MODE_IDENTIFY;
+            fake_total = SECTOR_BYTES;
+            fake_identify_cmds += 1u;
+        }
+        else if ((value == 0x20u) || (value == 0x24u)) /* READ SECTORS (EXT) */
+        {
+            fake_mode = FAKE_MODE_READ;
+            fake_total = sectors * SECTOR_BYTES;
+            fake_read_cmds += 1u;
+        }
+        else if ((value == 0x30u) || (value == 0x34u)) /* WRITE SECTORS (EXT) */
+        {
+            fake_mode = FAKE_MODE_WRITE;
+            fake_total = sectors * SECTOR_BYTES;
+            fake_write_cmds += 1u;
+        }
+        else if (value == 0xE0u) /* STANDBY IMMEDIATE */
+        {
+            fake_mode = FAKE_MODE_NONE;
+            fake_total = 0u;
+            fake_standby_cmds += 1u;
+        }
+        else if ((value == 0xE7u) || (value == 0xEAu)) /* FLUSH CACHE (EXT) */
+        {
+            fake_mode = FAKE_MODE_NONE;
+            fake_total = 0u;
+            fake_flush_cmds += 1u;
+        }
+        else
+        {
+            fake_mode = FAKE_MODE_NONE;
+            fake_total = 0u;
+        }
+    }
+}
+
+static void fake_settle(void *context)
+{
+    (void)context;
+}
+
+static den_storage sleep_storage;
+static den_pmu sleep_pmu;
+
+static int setup_sleep_storage(void)
+{
+    uint32_t i;
+    uint64_t base = 0u;
+    uint64_t length = 0u;
+
+    memset(&sleep_storage, 0, sizeof sleep_storage);
+    memset(fake_disk, 0, sizeof fake_disk);
+    memset(fake_ident, 0, sizeof fake_ident);
+    fake_now_ms = 0u;
+    fake_yield_count = 0u;
+    fake_mmio_writes = 0u;
+    fake_standby_cmds = 0u;
+    fake_flush_cmds = 0u;
+    fake_identify_cmds = 0u;
+    fake_read_cmds = 0u;
+    fake_write_cmds = 0u;
+    fake_mode = FAKE_MODE_NONE;
+    fake_pos = 0u;
+    fake_total = 0u;
+    fake_sector_pos = 0u;
+    fake_cur_sector = 0u;
+    fake_count_reg = 0u;
+    fake_lba0 = 0u;
+    fake_lba1 = 0u;
+    fake_lba2 = 0u;
+    fake_lba3 = 0u;
+    for (i = 0u; i < SECTOR_BYTES; ++i)
+    {
+        fake_disk[i] = (uint8_t)i;
+    }
+    /* IDENTIFY data: word 60/61 = the sector count (little-endian words,
+     * so one LE32 at byte 120), everything else zero — 512-byte sectors,
+     * no LBA48, per den_ata_parse_identify's defaults. */
+    put_le32(&fake_ident[120], FAKE_DRIVE_SECTORS);
+
+    fp_i2c_reset();
+    CHECK_EQ(den_pmu_init(&sleep_pmu), DEN_OK);
+    fp_i2c_set_register(FAKE_PMU_AUTOENA, 1u);
+
+    sleep_storage.pmu = &sleep_pmu;
+    sleep_storage.clock_ms = fake_clock_ms;
+    sleep_storage.clock_ctx = &fake_now_ms;
+    sleep_storage.ata_dev.mmio.read32 = fake_mmio_read;
+    sleep_storage.ata_dev.mmio.write32 = fake_mmio_write;
+    sleep_storage.ata_dev.mmio.context = NULL;
+    sleep_storage.ata.port.context = NULL;
+    sleep_storage.ata.port.in8 = fake_in8;
+    sleep_storage.ata.port.out8 = fake_out8;
+    sleep_storage.ata.port.settle = fake_settle;
+    sleep_storage.ata.clock = fake_clock_ms;
+    sleep_storage.ata.clock_context = &fake_now_ms;
+    sleep_storage.ata.limit_ms = DEN_ATA_ANSWER_MS;
+    sleep_storage.ident.sectors = FAKE_DRIVE_SECTORS;
+    sleep_storage.ident.sector_bytes = 512u;
+    sleep_storage.ident.lba48 = 0u;
+    sleep_storage.open = 1u;
+    sleep_storage.ready = 1u;
+    sleep_storage.powered = 1u;
+    /* Windows worth preserving across a rail-cut wake. */
+    sleep_storage.music_base = 0x112233445566ull;
+    sleep_storage.music_length = 0x7788u;
+    sleep_storage.state_base = 0x99AABBu;
+    sleep_storage.state_length = 0xCCDDEEu;
+    sleep_storage.have_music = 1u;
+    sleep_storage.have_state = 1u;
+
+    den_storage_set_yield(&sleep_storage, fake_yield, &fake_yield_count);
+
+    /* The ATA gate enabled (bit clear) before each case. */
+    den_hw_write32(FAKE_PWRCON_ADDR, 0u);
+
+    CHECK_EQ(den_storage_music_window(&sleep_storage, &base, &length), 1);
+    CHECK_EQ(base, 0x112233445566ull);
     return 0;
 }
 
@@ -501,6 +790,165 @@ static int case_raw_hfs_at_sector_zero(void)
     return 0;
 }
 
+static int case_sleep_cuts_rail_and_wake_restores(void)
+{
+    uint32_t yields_before;
+    uint64_t base = 0u;
+    uint64_t length = 0u;
+
+    if (setup_sleep_storage() != 0)
+        return 1;
+
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 1u), DEN_OK);
+    CHECK_EQ(sleep_storage.disk_sleeping, 1u);
+    CHECK_EQ(sleep_storage.rail_cut, 1u);
+    CHECK_EQ(sleep_storage.sleep_count, 1u);
+    /* Flushed first, then STANDBY IMMEDIATE reached the drive. */
+    CHECK(fake_flush_cmds >= 1u);
+    CHECK_EQ(fake_standby_cmds, 1u);
+    /* The controller clock is gated and the rail is off. */
+    CHECK((den_hw_read32(FAKE_PWRCON_ADDR) & FAKE_ATA_GATE_BIT) != 0u);
+    CHECK_EQ(fp_i2c_register(FAKE_PMU_AUTOENA), 0u);
+
+    /* Asleep is asleep: a second sleep changes nothing. */
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 1u), DEN_OK);
+    CHECK_EQ(sleep_storage.sleep_count, 1u);
+    CHECK_EQ(fake_standby_cmds, 1u);
+
+    yields_before = fake_yield_count;
+    CHECK_EQ(den_storage_wake(&sleep_storage), DEN_OK);
+    CHECK_EQ(sleep_storage.disk_sleeping, 0u);
+    CHECK_EQ(sleep_storage.rail_cut, 0u);
+    CHECK_EQ(sleep_storage.wake_count, 1u);
+    /* Rail back on, clock gate re-opened by the controller bring-up, and a
+     * cut rail means the drive was re-identified. */
+    CHECK_EQ(fp_i2c_register(FAKE_PMU_AUTOENA), 1u);
+    CHECK_EQ(den_hw_read32(FAKE_PWRCON_ADDR) & FAKE_ATA_GATE_BIT, 0u);
+    CHECK_EQ(fake_identify_cmds, 1u);
+    /* The settle yielded between its slices, so audio kept its turns. */
+    CHECK(fake_yield_count - yields_before >= DEN_STORAGE_RAIL_SETTLE_CHUNKS);
+    /* The partition windows survived the round trip untouched. */
+    CHECK_EQ(den_storage_music_window(&sleep_storage, &base, &length), 1);
+    CHECK_EQ(base, 0x112233445566ull);
+    CHECK_EQ(length, 0x7788u);
+    CHECK_EQ(den_storage_state_window(&sleep_storage, &base, &length), 1);
+    CHECK_EQ(base, 0x99AABBu);
+    CHECK_EQ(length, 0xCCDDEEu);
+
+    /* Awake is awake: a second wake is a no-op. */
+    CHECK_EQ(den_storage_wake(&sleep_storage), DEN_OK);
+    CHECK_EQ(sleep_storage.wake_count, 1u);
+    return 0;
+}
+
+static int case_sleep_without_rail_wakes_on_flush(void)
+{
+    uint32_t flushes_before;
+
+    if (setup_sleep_storage() != 0)
+        return 1;
+
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 0u), DEN_OK);
+    CHECK_EQ(sleep_storage.disk_sleeping, 1u);
+    CHECK_EQ(sleep_storage.rail_cut, 0u);
+    CHECK_EQ(fp_i2c_register(FAKE_PMU_AUTOENA), 1u); /* rail never cut */
+    CHECK((den_hw_read32(FAKE_PWRCON_ADDR) & FAKE_ATA_GATE_BIT) != 0u);
+
+    flushes_before = fake_flush_cmds;
+    CHECK_EQ(den_storage_flush_media(&sleep_storage), DEN_OK);
+    CHECK_EQ(sleep_storage.disk_sleeping, 0u);
+    CHECK_EQ(sleep_storage.wake_count, 1u);
+    CHECK(fake_flush_cmds > flushes_before);
+    /* No rail was cut, so no re-identify was needed on the way back. */
+    CHECK_EQ(fake_identify_cmds, 0u);
+    CHECK_EQ(den_hw_read32(FAKE_PWRCON_ADDR) & FAKE_ATA_GATE_BIT, 0u);
+    return 0;
+}
+
+static int case_read_write_wake_transparently(void)
+{
+    uint8_t buffer[SECTOR_BYTES];
+    uint8_t written[SECTOR_BYTES];
+    uint32_t yields_before;
+    uint32_t i;
+
+    if (setup_sleep_storage() != 0)
+        return 1;
+
+    /* Read: asleep, the call wakes the drive and serves the sector. */
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 0u), DEN_OK);
+    memset(buffer, 0, sizeof buffer);
+    yields_before = fake_yield_count;
+    CHECK_EQ(den_storage_read(&sleep_storage, FAKE_SECTOR, 1u, buffer),
+             DEN_OK);
+    CHECK_EQ(sleep_storage.disk_sleeping, 0u);
+    CHECK_EQ(sleep_storage.wake_count, 1u);
+    for (i = 0u; i < SECTOR_BYTES; ++i)
+    {
+        CHECK_EQ(buffer[i], (uint8_t)i);
+    }
+    /* The yield ran between the transfer's polls. */
+    CHECK(fake_yield_count > yields_before);
+
+    /* Write: asleep again, the call wakes it and the bytes land. */
+    for (i = 0u; i < SECTOR_BYTES; ++i)
+    {
+        written[i] = (uint8_t)(0xA5u ^ i);
+    }
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 0u), DEN_OK);
+    CHECK_EQ(sleep_storage.sleep_count, 2u);
+    CHECK_EQ(den_storage_write(&sleep_storage, FAKE_SECTOR, 1u, written),
+             DEN_OK);
+    CHECK_EQ(sleep_storage.wake_count, 2u);
+    CHECK_EQ(fake_write_cmds, 1u);
+
+    memset(buffer, 0, sizeof buffer);
+    CHECK_EQ(den_storage_read(&sleep_storage, FAKE_SECTOR, 1u, buffer),
+             DEN_OK);
+    for (i = 0u; i < SECTOR_BYTES; ++i)
+    {
+        CHECK_EQ(buffer[i], written[i]);
+    }
+
+    /* An out-of-range read is refused before any wake: still asleep. */
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 0u), DEN_OK);
+    CHECK_EQ(den_storage_read(&sleep_storage, FAKE_DRIVE_SECTORS, 1u, buffer),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(sleep_storage.disk_sleeping, 1u);
+    CHECK_EQ(sleep_storage.wake_count, 2u);
+    return 0;
+}
+
+static int case_sleep_refusals_and_release(void)
+{
+    den_storage closed;
+
+    if (setup_sleep_storage() != 0)
+        return 1;
+
+    CHECK_EQ(den_storage_sleep(NULL, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_wake(NULL), DEN_ERR_ARGUMENT);
+    den_storage_set_yield(NULL, fake_yield, &fake_yield_count);
+
+    memset(&closed, 0, sizeof closed);
+    CHECK_EQ(den_storage_sleep(&closed, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_storage_wake(&closed), DEN_ERR_STATE);
+
+    /* Release while asleep does not wake the drive to say goodbye, cuts
+     * the rail it owns, and zeroes the sleep state with the hardware. */
+    CHECK_EQ(den_storage_sleep(&sleep_storage, 1u), DEN_OK);
+    den_storage_release(&sleep_storage);
+    CHECK_EQ(sleep_storage.open, 0u);
+    CHECK_EQ(sleep_storage.disk_sleeping, 0u);
+    CHECK_EQ(sleep_storage.rail_cut, 0u);
+    CHECK_EQ(sleep_storage.sleep_count, 0u);
+    CHECK_EQ(sleep_storage.wake_count, 0u);
+    CHECK(sleep_storage.yield_fn == NULL);
+    CHECK_EQ(fake_identify_cmds, 0u);
+    CHECK_EQ(fp_i2c_register(FAKE_PMU_AUTOENA), 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -525,7 +973,15 @@ int main(void)
         { "a nested MBR reaches the music volume",
           case_nested_mbr_reaches_music },
         { "GPT behind a protective entry", case_gpt_behind_protective_entry },
-        { "raw HFS+ at sector 0", case_raw_hfs_at_sector_zero }
+        { "raw HFS+ at sector 0", case_raw_hfs_at_sector_zero },
+        { "sleep flushes, stands by, gates the clock and cuts the rail; wake restores",
+          case_sleep_cuts_rail_and_wake_restores },
+        { "a flush wakes a rail-kept sleep without re-identifying",
+          case_sleep_without_rail_wakes_on_flush },
+        { "read and write wake transparently and yield between polls",
+          case_read_write_wake_transparently },
+        { "sleep/wake refusals and release while asleep",
+          case_sleep_refusals_and_release }
     };
 
     return den_test_run("storage_mbr", cases,
