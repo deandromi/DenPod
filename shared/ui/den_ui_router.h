@@ -187,6 +187,7 @@ typedef struct den_ui_router
 
     uint8_t eq_custom_active;
     uint8_t safe_mode;
+    uint8_t error_retry_requested;
 
     den_ui_router_library library;        /* the caller's, by pointer */
 } den_ui_router;
@@ -347,6 +348,13 @@ den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router);
  * a no-op. */
 void den_ui_router_clear_sleep(den_ui_router *router);
 
+/* Centre on the error screen asks whoever put the error there to retry the
+ * operation that failed. The request is one-shot: this reads it and clears
+ * it, returning 1u once and 0u thereafter. Leaving the error screen clears
+ * any request nobody took, so a stale retry cannot fire on a later error.
+ * A NULL router reads 0u. */
+uint8_t den_ui_router_take_error_retry(den_ui_router *router);
+
 /* Show a screen the product enters without a button: charging on a cable, sync
  * on the companion, error on a failure, now playing from a row. Browsing screens
  * past depth 4 return DEN_ERR_STATE (§4.2); anywhere/system screens (Now
@@ -364,9 +372,11 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen);
  *   settings   "Equalizer" pushes the equalizer; "Accent colour" advances the
  *              accent through all five (§5.6), live; other rows do nothing yet
  *   now playing  next view in §4.4's stack
- *   charging/sync/error  nothing
+ *   charging/sync  nothing
+ *   error        request a retry, taken with den_ui_router_take_error_retry
  *
- * Menu pops one level and does nothing at the root (§4.6); Menu held clears the
+ * Menu pops one level and does nothing at the root or on the sync screen
+ * (§4.6); Menu held clears the
  * stack. Play/Pause toggles the playing flag without leaving the screen, and
  * Prev/Next are the model's business, not the router's.
  *

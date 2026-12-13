@@ -165,6 +165,11 @@ static uint8_t den_ui_router_push(den_ui_router *router, den_ui_screen screen)
     {
         return 0u;
     }
+    if ((router->active == DEN_UI_SCREEN_ERROR)
+        && (screen != DEN_UI_SCREEN_ERROR))
+    {
+        router->error_retry_requested = 0u;
+    }
     router->stack[router->depth] = screen;
     router->depth++;
     router->active = screen;
@@ -189,6 +194,11 @@ static uint8_t den_ui_router_push_or_replace(den_ui_router *router,
     {
         return den_ui_router_push(router, screen);
     }
+    if ((router->active == DEN_UI_SCREEN_ERROR)
+        && (screen != DEN_UI_SCREEN_ERROR))
+    {
+        router->error_retry_requested = 0u;
+    }
     router->depth = DEN_UI_ROUTER_DEPTH;
     router->stack[DEN_UI_ROUTER_DEPTH - 1u] = screen;
     router->active = screen;
@@ -197,18 +207,33 @@ static uint8_t den_ui_router_push_or_replace(den_ui_router *router,
 
 static void den_ui_router_pop(den_ui_router *router)
 {
+    den_ui_screen previous = router->active;
+    den_ui_screen next;
+
     if (router->depth <= 1u)
     {
+        next = DEN_UI_SCREEN_ROOT;
         router->depth = 1u;
-        router->active = DEN_UI_SCREEN_ROOT;
-        return;
+        router->active = next;
     }
-    router->depth--;
-    router->active = router->stack[router->depth - 1u];
+    else
+    {
+        router->depth--;
+        next = router->stack[router->depth - 1u];
+        router->active = next;
+    }
+    if ((previous == DEN_UI_SCREEN_ERROR) && (next != DEN_UI_SCREEN_ERROR))
+    {
+        router->error_retry_requested = 0u;
+    }
 }
 
 static void den_ui_router_hold(den_ui_router *router)
 {
+    if (router->active == DEN_UI_SCREEN_ERROR)
+    {
+        router->error_retry_requested = 0u;
+    }
     router->depth = 1u;
     router->stack[0] = DEN_UI_SCREEN_ROOT;
     router->active = DEN_UI_SCREEN_ROOT;
@@ -682,9 +707,11 @@ static void den_ui_router_center(den_ui_router *router)
         }
         break;
     }
+    case DEN_UI_SCREEN_ERROR:
+        router->error_retry_requested = 1u;
+        break;
     case DEN_UI_SCREEN_CHARGING:
     case DEN_UI_SCREEN_SYNC:
-    case DEN_UI_SCREEN_ERROR:
     default:
         break;
     }
@@ -692,6 +719,12 @@ static void den_ui_router_center(den_ui_router *router)
 
 static void den_ui_router_menu(den_ui_router *router)
 {
+    if (router->active == DEN_UI_SCREEN_SYNC)
+    {
+        /* Menu does not pop out of an active sync session, mirroring the
+         * root: leaving here would strand the USB device half-unbound. */
+        return;
+    }
     if (router->active == DEN_UI_SCREEN_SUDOKU)
     {
         /* An open entry is cancelled, not written, and Menu does not also
@@ -778,6 +811,7 @@ void den_ui_router_init(den_ui_router *router)
 
     router->eq_custom_active = 0u;
     router->safe_mode = 0u;
+    router->error_retry_requested = 0u;
 
     router->library.albums = NULL;
     router->library.artists = NULL;
@@ -1310,6 +1344,19 @@ void den_ui_router_clear_sleep(den_ui_router *router)
     }
     router->root.sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
     router->root.sleep_cursor = (uint8_t)DEN_UI_SLEEP_OFF;
+}
+
+uint8_t den_ui_router_take_error_retry(den_ui_router *router)
+{
+    uint8_t requested;
+
+    if (router == NULL)
+    {
+        return 0u;
+    }
+    requested = (router->error_retry_requested != 0u) ? 1u : 0u;
+    router->error_retry_requested = 0u;
+    return requested;
 }
 
 den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)

@@ -1038,6 +1038,81 @@ static int test_play_hold_and_safe_mode_and_ladder(void)
     return 0;
 }
 
+static int test_sync_menu_cannot_pop(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SYNC);
+    CHECK_EQ(router.depth, 2u);
+
+    /* Menu cannot pop out of an active sync session, mirroring the root. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SYNC);
+    CHECK_EQ(router.depth, 2u);
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SYNC);
+    CHECK_EQ(router.depth, 2u);
+    return 0;
+}
+
+static int test_error_retry_flag(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+    CHECK_EQ(router.error_retry_requested, 0u);
+    CHECK_EQ(den_ui_router_take_error_retry(&router), 0u);
+    CHECK_EQ(den_ui_router_take_error_retry(NULL), 0u);
+
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ERROR);
+
+    /* Centre on the error screen requests a retry exactly once. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ERROR);
+    CHECK_EQ(router.error_retry_requested, 1u);
+    CHECK_EQ(den_ui_router_take_error_retry(&router), 1u);
+    CHECK_EQ(router.error_retry_requested, 0u);
+    CHECK_EQ(den_ui_router_take_error_retry(&router), 0u);
+
+    /* Leaving the error screen via Menu clears an unconsumed request. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.error_retry_requested, 1u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.error_retry_requested, 0u);
+    CHECK_EQ(den_ui_router_take_error_retry(&router), 0u);
+
+    /* Leaving via show(ROOT) also clears it. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.error_retry_requested, 1u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.error_retry_requested, 0u);
+
+    /* Leaving via Menu held also clears it. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.error_retry_requested, 1u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD),
+             DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(router.error_retry_requested, 0u);
+
+    /* Leaving via show() to another screen also clears it. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.error_retry_requested, 1u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(router.error_retry_requested, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -1063,7 +1138,9 @@ static const struct den_test_case cases[] = {
     { "volume_setter", test_volume_setter },
     { "repeat_replaygain_custom_eq", test_repeat_replaygain_custom_eq },
     { "play_hold_and_safe_mode_and_ladder",
-      test_play_hold_and_safe_mode_and_ladder }
+      test_play_hold_and_safe_mode_and_ladder },
+    { "sync_menu_cannot_pop", test_sync_menu_cannot_pop },
+    { "error_retry_flag", test_error_retry_flag }
 };
 
 int main(void)
