@@ -660,14 +660,27 @@ func runDFUFlash(executable: String, arguments: [String]) -> CapturedRun {
     return runProcessCaptured(executable: executable, arguments: arguments)
 }
 
+func isProcessAlreadyStopped(_ pid: pid_t) -> Bool {
+    let probe = runProcessCaptured(executable: "/bin/ps",
+                                   arguments: ["-o", "state=", "-p", "\(pid)"])
+    return probe.status == 0
+        && probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("T")
+}
+
 /// `SIGSTOP` every running Apple device helper that would claim the DFU
 /// device mid-flash, found by exact name through `/usr/bin/pgrep -x`.
+/// A PID that is already stopped (state `T`) is skipped entirely: it is
+/// not re-stopped and not appended to the returned list, so the caller's
+/// `defer { resumeAppleDeviceHelpers(stopped) }` never `SIGCONT`s a
+/// process the open DFU Wizard already paused.
 func stopAppleDeviceHelpers() -> [pid_t] {
     var stopped: [pid_t] = []
     let names = [
-        "AMPDevicesAgent",
         "AMPDeviceDiscoveryAgent",
+        "AMPDevicesAgent",
         "com.apple.amp.devicesui",
+        "MobileDeviceUpdater",
+        "AppleMobileDeviceHelper",
         "iTunesHelper",
     ]
     for name in names {
@@ -677,6 +690,7 @@ func stopAppleDeviceHelpers() -> [pid_t] {
         for line in lookup.stdout.split(separator: "\n") {
             let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let pid = pid_t(text), pid > 0 else { continue }
+            if isProcessAlreadyStopped(pid) { continue }
             if kill(pid, SIGSTOP) == 0 {
                 stopped.append(pid)
             }

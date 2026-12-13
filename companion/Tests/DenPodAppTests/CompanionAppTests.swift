@@ -1556,4 +1556,34 @@ final class CompanionAppTests: XCTestCase {
                 bundled: bundled, active: active, isBundledFile: false),
             active)
     }
+
+    // MARK: - Wave 3 regression tests
+
+    func testDFUWizardMorphVisualStateMapsEveryPhaseAndDFUStepsArePreserved() {
+        XCTAssertFalse(UpdatesAndRepairView.dfuSteps.isEmpty,
+                       "the shared DFU guide must survive the card refactor")
+        XCTAssertEqual(UpdatesAndRepairView.dfuSteps, BootloaderDFUCard.dfuSteps)
+
+        let device = DFUDetectedDevice(
+            vendorID: 0x05AC, productID: 0x1223,
+            modelName: "iPod Nano 3G / Classic", mode: "DFU",
+            dfuState: 2, rawOutput: "[INFO] IOKit: found [05ac:1223]")
+        let phases: [(DFUUpdateWizardPhase, DFUMorphVisualState)] = [
+            (.scanning(attempt: 3), .scanning),
+            (.detected(device), .detected),
+            (.flashing(device), .flashing),
+            (.succeeded(DFUFlashSuccess(
+                device: device, imageName: "bootloader.ipod",
+                usedElevation: false, transcript: "flashed")), .succeeded),
+            (.failed(DFUFlashFailure(
+                message: "flash failed", detail: "flash failed",
+                device: device)), .failed),
+        ]
+        for (phase, expected) in phases {
+            XCTAssertEqual(DFUUpdateWizardView.morphVisualState(for: phase), expected,
+                           "\(phase) must morph to \(expected)")
+        }
+        XCTAssertEqual(Set(phases.map { $0.1 }), Set(DFUMorphVisualState.allCases),
+                       "all five phases map 1-to-1 onto the morph states")
+    }
 }
