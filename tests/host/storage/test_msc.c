@@ -706,11 +706,22 @@ static int case_malformed_cbw(void)
     CHECK(den_msc_idle(&msc) == false);
     CHECK(den_msc_poll(&msc) == DEN_ERR_STATE);
 
-    /* BULK_ONLY_RESET is the only thing that clears them. */
+    /*
+     * BULK_ONLY_RESET restarts the BOT state machine but does not clear
+     * the halts or their data toggles (BOT §3.1): the transport is idle
+     * again with both pipes still stalled, and the host's CLEAR_FEATURE
+     * is what clears each halt.
+     */
     CHECK(control(0x21u, 0xFFu, 0u, 0u, 0u) == DEN_OK);
-    CHECK(fake_usb.halted_in == 0u);
-    CHECK(fake_usb.halted_out == 0u);
     CHECK(den_msc_idle(&msc));
+    CHECK(msc.halted_in == 1u);
+    CHECK(msc.halted_out == 1u);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_in == 0u);
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_OUT, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_out == 0u);
 
     /* A short CBW is the same refusal. */
     host_reset();
@@ -720,6 +731,12 @@ static int case_malformed_cbw(void)
     fake_rx_complete();
     CHECK(fake_usb.stall_in_calls == 2u);
     CHECK(control(0x21u, 0xFFu, 0u, 0u, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    CHECK(control(0x02u, 0x01u, 0u, DEN_MSC_EP_OUT, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_in == 0u);
+    CHECK(fake_usb.halted_out == 0u);
 
     /* A CBW whose CB length is zero is malformed as well. */
     build_cbw(cbw, 1u, 0u, false, 0u, cdb, 6u);
@@ -1878,6 +1895,526 @@ static int case_mid_transfer_failures(void)
     return 0;
 }
 
+static int case_set_block_bytes(void)
+{
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+
+    /* `den_msc_init` defaults: 4096-byte blocks, medium present, whatever
+     * the caller left in the struct. */
+    CHECK(msc.block_log2 == DEN_MSC_BLOCK_LOG2);
+    CHECK(msc.block_shift == DEN_MSC_BLOCK_SHIFT);
+    CHECK(msc.media_present == 1u);
+
+    CHECK(den_msc_set_block_bytes(NULL, 512u) == DEN_ERR_ARGUMENT);
+
+    CHECK(den_msc_set_block_bytes(&msc, 512u) == DEN_OK);
+    CHECK(msc.block_log2 == 9u);
+    CHECK(msc.block_shift == 0u);
+
+    /* Every other size is refused and leaves the selection unchanged. */
+    CHECK(den_msc_set_block_bytes(&msc, 0u) == DEN_ERR_ARGUMENT);
+    CHECK(msc.block_log2 == 9u);
+    CHECK(msc.block_shift == 0u);
+    CHECK(den_msc_set_block_bytes(&msc, 1024u) == DEN_ERR_ARGUMENT);
+    CHECK(msc.block_log2 == 9u);
+    CHECK(msc.block_shift == 0u);
+    CHECK(den_msc_set_block_bytes(&msc, 8192u) == DEN_ERR_ARGUMENT);
+    CHECK(msc.block_log2 == 9u);
+    CHECK(msc.block_shift == 0u);
+
+    CHECK(den_msc_set_block_bytes(&msc, 4096u) == DEN_OK);
+    CHECK(msc.block_log2 == 12u);
+    CHECK(msc.block_shift == 3u);
+    CHECK(den_msc_set_block_bytes(&msc, 0u) == DEN_ERR_ARGUMENT);
+    CHECK(msc.block_log2 == 12u);
+    CHECK(msc.block_shift == 3u);
+
+    /* The staging buffer is 4096 bytes at either logical block size. */
+    CHECK(sizeof(msc.block) == DEN_MSC_BLOCK_BYTES);
+    return 0;
+}
+
+static int case_block_size_512_translation(void)
+{
+    uint8_t cdb10[10];
+    uint8_t cdb16[16];
+    uint8_t sense[18];
+    uint32_t i;
+
+    if (msc_setup(false, 512u, 16u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    CHECK(den_msc_set_block_bytes(&msc, 512u) == DEN_OK);
+    fake_disk.patterned = 1u;
+
+    /* 512 sectors at a 512-byte block size: 512 logical blocks, last 511. */
+    memset(cdb10, 0, sizeof(cdb10));
+    cdb10[0] = 0x25u;
+    CHECK(run_bot(cdb10, 10u, 8u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 8u);
+    CHECK(get_be32(&fake_usb.device[0]) == 511u);
+    CHECK(get_be32(&fake_usb.device[4]) == 512u);
+
+    memset(cdb16, 0, sizeof(cdb16));
+    cdb16[0] = 0x9Eu;
+    cdb16[1] = 0x10u;
+    CHECK(run_bot(cdb16, 16u, 32u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(get_be64(&fake_usb.device[0]) == 511u);
+    CHECK(get_be32(&fake_usb.device[8]) == 512u);
+
+    /* A single 512-byte block moves 512 bytes and reads one sector. */
+    memset(cdb10, 0, sizeof(cdb10));
+    cdb10[0] = 0x28u;
+    cdb10[8] = 1u;
+    CHECK(run_bot(cdb10, 10u, 512u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 512u);
+    CHECK(fake_disk.read_requests == 1u);
+    CHECK(fake_disk.last_read_sector == 16u);
+    CHECK(fake_disk.last_read_count == 1u);
+    for (i = 0u; i < 512u; ++i) {
+        uint64_t sector = 16u + (i >> 9);
+        CHECK(fake_usb.device[i] == fake_pattern(sector, i & 511u));
+    }
+
+    /* Two blocks: shift 0 translation, one sector per block. */
+    memset(cdb10, 0, sizeof(cdb10));
+    cdb10[0] = 0x28u;
+    cdb10[5] = 5u;
+    cdb10[8] = 2u;
+    CHECK(run_bot(cdb10, 10u, 1024u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 1024u);
+    CHECK(fake_disk.read_requests == 3u);
+    CHECK(fake_disk.last_read_sector == (16u + 6u));
+    CHECK(fake_disk.last_read_count == 1u);
+    for (i = 0u; i < 1024u; ++i) {
+        uint64_t sector = 16u + 5u + (i >> 9);
+        CHECK(fake_usb.device[i] == fake_pattern(sector, i & 511u));
+    }
+
+    /* WRITE(10) at the small size writes one sector per block. */
+    memset(transfer, 0x6B, 1024u);
+    memset(cdb10, 0, sizeof(cdb10));
+    cdb10[0] = 0x2Au;
+    cdb10[5] = 3u;
+    cdb10[8] = 2u;
+    CHECK(run_bot(cdb10, 10u, 1024u, false, transfer, 1024u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.write_requests == 2u);
+    CHECK(fake_disk.last_write_sector == (16u + 4u));
+    CHECK(fake_disk.last_write_count == 1u);
+    for (i = 0u; i < 1024u; ++i)
+        CHECK(fake_disk.bytes[((16u + 3u + (i >> 9)) << 9) + (i & 511u)]
+              == 0x6Bu);
+
+    /* WRITE(16) and READ(16) use the same shift-0 translation. */
+    memset(transfer, 0x33, 512u);
+    memset(cdb16, 0, sizeof(cdb16));
+    cdb16[0] = 0x8Au;
+    cdb16[9] = 7u;
+    cdb16[13] = 1u;
+    CHECK(run_bot(cdb16, 16u, 512u, false, transfer, 512u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.last_write_sector == (16u + 7u));
+    CHECK(fake_disk.last_write_count == 1u);
+
+    memset(cdb16, 0, sizeof(cdb16));
+    cdb16[0] = 0x88u;
+    cdb16[8] = 1u; /* LBA 511 = 0x01FF */
+    cdb16[9] = 0xFFu;
+    cdb16[13] = 1u;
+    CHECK(run_bot(cdb16, 16u, 512u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_disk.last_read_sector == (16u + 511u));
+    CHECK(fake_disk.last_read_count == 1u);
+
+    /* LBA 512 is outside a 512-block window at this block size. */
+    memset(cdb10, 0, sizeof(cdb10));
+    cdb10[0] = 0x28u;
+    cdb10[4] = 2u; /* LBA 512, big-endian in bytes 2..5 */
+    cdb10[8] = 1u;
+    CHECK(run_bot(cdb10, 10u, 512u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(csw_residue() == 512u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x05u);
+    CHECK(sense[12] == 0x21u);
+    return 0;
+}
+
+static int case_media_present_false(void)
+{
+    uint8_t tur[6] = {0x00u, 0u, 0u, 0u, 0u, 0u};
+    uint8_t inquiry[6] = {0x12u, 0x00u, 0u, 0u, 36u, 0x00u};
+    uint8_t evpd[6] = {0x12u, 0x01u, 0x80u, 0u, 32u, 0x00u};
+    uint8_t mode6[6] = {0x1Au, 0x00u, 0x3Fu, 0x00u, 12u, 0x00u};
+    uint8_t mode10[10] = {0x5Au, 0x00u, 0x3Fu, 0x00u, 0u,
+                          0u,    0u,    0u,    16u,   0x00u};
+    uint8_t cap10[10];
+    uint8_t cap16[16];
+    uint8_t read10[10];
+    uint8_t read16[16];
+    uint8_t write10[10];
+    uint8_t write16[16];
+    uint8_t sync_cdb[10];
+    uint8_t verify_cdb[10];
+    uint8_t sense[18];
+    uint32_t reads;
+    uint32_t writes;
+    uint32_t flushes;
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+
+    CHECK(run_bot(tur, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+
+    den_msc_set_media_present(NULL, false);
+    den_msc_set_media_present(&msc, false);
+    CHECK(msc.media_present == 0u);
+    reads = fake_disk.read_requests;
+    writes = fake_disk.write_requests;
+    flushes = fake_disk.flush_requests;
+
+    /* INQUIRY, standard and EVPD, still answers cleanly. */
+    CHECK(run_bot(inquiry, 6u, 36u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 36u);
+    CHECK(memcmp(&fake_usb.device[8], "DenPod  ", 8u) == 0);
+
+    CHECK(run_bot(evpd, 6u, 32u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.device[1] == 0x80u);
+    CHECK(fake_usb.device[3] == 16u);
+
+    /* MODE SENSE(6) and (10) still answer cleanly. */
+    CHECK(run_bot(mode6, 6u, 12u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 12u);
+    CHECK(run_bot(mode10, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 16u);
+
+    /* TEST UNIT READY fails NOT READY / MEDIUM NOT PRESENT. */
+    CHECK(run_bot(tur, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+    CHECK(sense[13] == 0x00u);
+
+    /* READ CAPACITY(10) and (16) fail the same way, IN stalled (Case 4). */
+    memset(cap10, 0, sizeof(cap10));
+    cap10[0] = 0x25u;
+    CHECK(run_bot(cap10, 10u, 8u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.last_data_length == 0u);
+    CHECK(csw_residue() == 8u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    memset(cap16, 0, sizeof(cap16));
+    cap16[0] = 0x9Eu;
+    cap16[1] = 0x10u;
+    CHECK(run_bot(cap16, 16u, 32u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.last_data_length == 0u);
+    CHECK(csw_residue() == 32u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    /* READ(10) and READ(16) fail without touching the disk. */
+    memset(read10, 0, sizeof(read10));
+    read10[0] = 0x28u;
+    read10[8] = 1u;
+    CHECK(run_bot(read10, 10u, 4096u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.last_data_length == 0u);
+    CHECK(csw_residue() == 4096u);
+    CHECK(fake_disk.read_requests == reads);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    memset(read16, 0, sizeof(read16));
+    read16[0] = 0x88u;
+    read16[13] = 1u;
+    CHECK(run_bot(read16, 16u, 4096u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_disk.read_requests == reads);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    /* WRITE(10) and WRITE(16) drain the OUT stage, then fail. */
+    memset(transfer, 0xA5, 4096u);
+    memset(write10, 0, sizeof(write10));
+    write10[0] = 0x2Au;
+    write10[8] = 1u;
+    CHECK(run_bot(write10, 10u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.host_pos == fake_usb.host_length);
+    CHECK(csw_residue() == 0u);
+    CHECK(fake_disk.write_requests == writes);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    memset(write16, 0, sizeof(write16));
+    write16[0] = 0x8Au;
+    write16[13] = 1u;
+    CHECK(run_bot(write16, 16u, 4096u, false, transfer, 4096u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.host_pos == fake_usb.host_length);
+    CHECK(fake_disk.write_requests == writes);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    /* SYNCHRONIZE CACHE and VERIFY(10) fail without flushing. */
+    memset(sync_cdb, 0, sizeof(sync_cdb));
+    sync_cdb[0] = 0x35u;
+    CHECK(run_bot(sync_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_disk.flush_requests == flushes);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    memset(verify_cdb, 0, sizeof(verify_cdb));
+    verify_cdb[0] = 0x2Fu;
+    CHECK(run_bot(verify_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+    CHECK(sense[13] == 0x00u);
+
+    /* REQUEST SENSE itself keeps answering (the get_sense calls above). */
+
+    /* Transition: bind a new window and present the medium again. */
+    CHECK(den_msc_set_disk_window(&msc, 16u, 512u) == DEN_OK);
+    CHECK(msc.disk.base_sector_512 == 16u);
+    CHECK(msc.disk.sector_count_512 == 512u);
+    den_msc_set_media_present(&msc, true);
+    CHECK(msc.media_present == 1u);
+
+    CHECK(run_bot(tur, 6u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+
+    memset(cap10, 0, sizeof(cap10));
+    cap10[0] = 0x25u;
+    CHECK(run_bot(cap10, 10u, 8u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(get_be32(&fake_usb.device[0]) == 63u);
+    CHECK(get_be32(&fake_usb.device[4]) == 4096u);
+
+    memset(read10, 0, sizeof(read10));
+    read10[0] = 0x28u;
+    read10[8] = 1u;
+    CHECK(run_bot(read10, 10u, 4096u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 4096u);
+    CHECK(fake_disk.last_read_sector == 16u);
+    return 0;
+}
+
+static int case_zero_sector_window(void)
+{
+    uint8_t cap10[10];
+    uint8_t cap16[16];
+    uint8_t sense[18];
+
+    /* Init with no sectors at all: the bridge's before-ATA state. The
+     * `msc_setup` check is the init itself succeeding. */
+    if (msc_setup(false, 0u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    CHECK(msc.disk.sector_count_512 == 0u);
+
+    /* Effective block count zero: READ CAPACITY refuses NOT READY instead
+     * of subtracting one and wrapping, or faking a block. */
+    memset(cap10, 0, sizeof(cap10));
+    cap10[0] = 0x25u;
+    CHECK(run_bot(cap10, 10u, 8u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.last_data_length == 0u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+    CHECK(sense[13] == 0x00u);
+
+    memset(cap16, 0, sizeof(cap16));
+    cap16[0] = 0x9Eu;
+    cap16[1] = 0x10u;
+    CHECK(run_bot(cap16, 16u, 32u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(1u) == 0);
+    CHECK(fake_usb.last_data_length == 0u);
+    CHECK(get_sense(sense) == 0);
+    CHECK(sense[2] == 0x02u);
+    CHECK(sense[12] == 0x3Au);
+
+    /* Binding a real window (no re-init) makes the same commands answer. */
+    CHECK(den_msc_set_disk_window(&msc, 0u, 512u) == DEN_OK);
+    CHECK(run_bot(cap10, 10u, 8u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(get_be32(&fake_usb.device[0]) == 63u);
+    CHECK(get_be32(&fake_usb.device[4]) == 4096u);
+    den_msc_set_media_present(&msc, false);
+    CHECK(den_msc_set_disk_window(&msc, 0u, 0u) == DEN_OK);
+    CHECK(msc.disk.sector_count_512 == 0u);
+    return 0;
+}
+
+static int case_set_disk_window_validation(void)
+{
+    const uint64_t limit = 1ull << 48; /* DEN_BLOCK_LBA48_LIMIT */
+
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+
+    CHECK(den_msc_set_disk_window(NULL, 0u, 512u) == DEN_ERR_ARGUMENT);
+
+    CHECK(den_msc_set_disk_window(&msc, 16u, 512u) == DEN_OK);
+    CHECK(msc.disk.base_sector_512 == 16u);
+    CHECK(msc.disk.sector_count_512 == 512u);
+
+    /* Overflow of base+count: refused, window unchanged. */
+    CHECK(den_msc_set_disk_window(&msc, 0xFFFFFFFFFFFFFFFFull, 1u)
+          == DEN_ERR_ARGUMENT);
+    CHECK(msc.disk.base_sector_512 == 16u);
+    CHECK(msc.disk.sector_count_512 == 512u);
+
+    /* Past the LBA48 ceiling in its three forms, window unchanged. */
+    CHECK(den_msc_set_disk_window(&msc, 0u, limit + 1u)
+          == DEN_ERR_ARGUMENT);
+    CHECK(den_msc_set_disk_window(&msc, limit, 1u) == DEN_ERR_ARGUMENT);
+    CHECK(den_msc_set_disk_window(&msc, limit + 1u, 0u)
+          == DEN_ERR_ARGUMENT);
+    CHECK(msc.disk.base_sector_512 == 16u);
+    CHECK(msc.disk.sector_count_512 == 512u);
+
+    /* An end exactly at the ceiling is the init rule's boundary: accepted,
+     * including the zero-count window at the ceiling. */
+    CHECK(den_msc_set_disk_window(&msc, 0u, limit) == DEN_OK);
+    CHECK(msc.disk.sector_count_512 == limit);
+    CHECK(den_msc_set_disk_window(&msc, limit, 0u) == DEN_OK);
+    CHECK(msc.disk.base_sector_512 == limit);
+    CHECK(msc.disk.sector_count_512 == 0u);
+    return 0;
+}
+
+static int case_bot_reset_and_bus_reset(void)
+{
+    uint8_t cbw[31];
+    uint8_t unlock_cdb[10] = {DEN_MSC_SCSI_VENDOR_DENPOD,
+                              (uint8_t)'D', (uint8_t)'E', (uint8_t)'N',
+                              (uint8_t)'P', DEN_MSC_VENDOR_UNLOCK,
+                              (uint8_t)'R', (uint8_t)'W', (uint8_t)'O',
+                              (uint8_t)'K'};
+
+    /* --- BOT reset: phase resets, halts and toggles are preserved. --- */
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    unlock_hook_called = 0;
+    unlock_hook_allow = true;
+    CHECK(den_msc_set_write_unlock(&msc, true, fake_write_unlock, NULL)
+          == DEN_OK);
+    den_msc_set_read_only(&msc, false);
+    CHECK(den_msc_is_read_only(&msc) == false);
+    msc.ejected = 1u;
+
+    /* A malformed CBW stalls both pipes and wedges the transport. */
+    memset(cbw, 0, sizeof(cbw));
+    host_reset();
+    host_append(cbw, 31u);
+    CHECK(den_msc_poll(&msc) == DEN_OK);
+    CHECK(fake_usb.rx_pending == 1u);
+    fake_rx_complete();
+    CHECK(fake_usb.stall_in_calls == 1u);
+    CHECK(fake_usb.stall_out_calls == 1u);
+    CHECK(den_msc_poll(&msc) == DEN_ERR_STATE);
+
+    den_msc_bot_reset(&msc);
+    CHECK(den_msc_idle(&msc));
+    CHECK(msc.halted_in == 1u);
+    CHECK(msc.halted_out == 1u);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+    CHECK(fake_usb.stall_in_calls == 1u);
+    CHECK(fake_usb.stall_out_calls == 1u);
+    /* Medium and unlock state are not transfer state: preserved. */
+    CHECK(msc.ejected == 1u);
+    CHECK(msc.media_present == 1u);
+    CHECK(den_msc_is_read_only(&msc) == false);
+
+    /* The BULK_ONLY_RESET class request takes the same path. */
+    CHECK(control(0x21u, 0xFFu, 0u, 0u, 0u) == DEN_OK);
+    CHECK(fake_usb.ep0_acks == 1u);
+    CHECK(den_msc_idle(&msc));
+    CHECK(msc.halted_in == 1u);
+    CHECK(msc.halted_out == 1u);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+
+    den_msc_bot_reset(NULL);
+
+    /* --- bus reset: halts cleared, and the unlock relocks. --- */
+    if (msc_setup(true, 512u, 0u) != 0)
+        return 1;
+    if (configure() != 0)
+        return 1;
+    unlock_hook_called = 0;
+    unlock_hook_allow = true;
+    CHECK(den_msc_set_write_unlock(&msc, true, fake_write_unlock, NULL)
+          == DEN_OK);
+    CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(den_msc_is_read_only(&msc) == false);
+
+    CHECK(control(0x02u, 0x03u, 0u, DEN_MSC_EP_IN, 0u) == DEN_OK);
+    CHECK(control(0x02u, 0x03u, 0u, DEN_MSC_EP_OUT, 0u) == DEN_OK);
+    CHECK(fake_usb.halted_in == 1u);
+    CHECK(fake_usb.halted_out == 1u);
+
+    den_msc_reset(&msc);
+    CHECK(den_msc_idle(&msc));
+    CHECK(msc.halted_in == 0u);
+    CHECK(msc.halted_out == 0u);
+    CHECK(fake_usb.halted_in == 0u);
+    CHECK(fake_usb.halted_out == 0u);
+    CHECK(den_msc_is_read_only(&msc) == true);
+
+    /* SET_CONFIGURATION is a bus-reset path: it relocks the same way. */
+    CHECK(run_bot(unlock_cdb, 10u, 0u, false, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(den_msc_is_read_only(&msc) == false);
+    CHECK(control(0x00u, 0x09u, 1u, 0u, 0u) == DEN_OK);
+    CHECK(fake_usb.configured == 1u);
+    CHECK(den_msc_is_read_only(&msc) == true);
+
+    /* --- a normally writable disk is not relocked by a bus reset. --- */
+    if (msc_setup(false, 512u, 0u) != 0)
+        return 1;
+    CHECK(den_msc_is_read_only(&msc) == false);
+    den_msc_reset(&msc);
+    CHECK(den_msc_is_read_only(&msc) == false);
+    den_msc_reset(NULL);
+    return 0;
+}
+
 static const struct storage_case cases[] = {
     {"endpoint zero descriptors", case_descriptors},
     {"string descriptors", case_strings},
@@ -1906,7 +2443,17 @@ static const struct storage_case cases[] = {
     {"large LUN block counts saturate 32-bit MSC descriptors",
      case_large_lun_block_count_saturates},
     {"mid-transfer READ/WRITE failures and zero-block READ",
-     case_mid_transfer_failures}
+     case_mid_transfer_failures},
+    {"logical block size selection and refusals", case_set_block_bytes},
+    {"512-byte logical block capacity and translation",
+     case_block_size_512_translation},
+    {"media withdrawn: inquiry answers, media commands refuse",
+     case_media_present_false},
+    {"zero-sector window init and READ CAPACITY refusal",
+     case_zero_sector_window},
+    {"disk window LBA48 validation", case_set_disk_window_validation},
+    {"BOT reset preserves halts; bus reset clears and relocks",
+     case_bot_reset_and_bus_reset}
 };
 
 int main(void)

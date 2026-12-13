@@ -429,9 +429,23 @@ static void msc_data_in(struct den_msc *msc, uint32_t length)
         msc->phase = DEN_MSC_PHASE_DATA_IN;
 }
 
+/* The host-visible logical block in bytes: a shift, never a divide. The
+ * staging buffer is `DEN_MSC_BLOCK_BYTES` regardless; one poll step moves
+ * one logical block (`msc->block` holds 8 x 512-byte blocks or 1 x 4096). */
+static uint32_t msc_block_bytes(const struct den_msc *msc)
+{
+    return 1u << msc->block_log2;
+}
+
+/* No medium to talk to: withdrawn by the bridge, or ejected by the host. */
+static bool msc_media_absent(const struct den_msc *msc)
+{
+    return (msc->media_present == 0u) || (msc->ejected != 0u);
+}
+
 static uint64_t msc_block_count(const struct den_msc *msc)
 {
-    return msc->disk.sector_count_512 >> DEN_MSC_BLOCK_SHIFT;
+    return msc->disk.sector_count_512 >> msc->block_shift;
 }
 
 static uint32_t msc_block_count_32(const struct den_msc *msc)
@@ -454,7 +468,7 @@ static bool msc_lba_range(const struct den_msc *msc, uint64_t lba,
 /* Start a READ: `blocks` USB blocks, clamped to the host's byte count. */
 static void msc_read_start(struct den_msc *msc, uint64_t lba, uint64_t blocks)
 {
-    uint64_t bytes = blocks << DEN_MSC_BLOCK_LOG2;
+    uint64_t bytes = blocks << msc->block_log2;
 
     if (bytes > (uint64_t)msc->data_expected)
         bytes = (uint64_t)msc->data_expected;
@@ -477,7 +491,7 @@ static void msc_read_start(struct den_msc *msc, uint64_t lba, uint64_t blocks)
 /* Start a WRITE. The CBW's byte count must agree with the CDB's blocks. */
 static void msc_write_start(struct den_msc *msc, uint64_t lba, uint64_t blocks)
 {
-    uint64_t bytes = blocks << DEN_MSC_BLOCK_LOG2;
+    uint64_t bytes = blocks << msc->block_log2;
 
     if (bytes != (uint64_t)msc->data_expected) {
         msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
@@ -566,7 +580,7 @@ static void msc_mode_sense_6(struct den_msc *msc, const uint8_t *cdb)
             blocks = 0xFFFFFFu;
         msc_put_be32(&msc->block[4], blocks);
         msc->block[8] = 0u; /* reserved */
-        msc_put_be24(&msc->block[9], DEN_MSC_BLOCK_BYTES);
+        msc_put_be24(&msc->block[9], msc_block_bytes(msc));
     }
     msc_data_in(msc, total);
 }
@@ -589,7 +603,7 @@ static void msc_mode_sense_10(struct den_msc *msc, const uint8_t *cdb)
     if (!dbd) {
         msc_put_be32(&msc->block[8], blocks);
         msc->block[12] = 0u; /* reserved */
-        msc_put_be24(&msc->block[13], DEN_MSC_BLOCK_BYTES);
+        msc_put_be24(&msc->block[13], msc_block_bytes(msc));
     }
     msc_data_in(msc, total);
 }
@@ -597,15 +611,22 @@ static void msc_mode_sense_10(struct den_msc *msc, const uint8_t *cdb)
 static void msc_read_capacity_10(struct den_msc *msc)
 {
     uint64_t blocks = msc_block_count(msc);
-    uint32_t last = 0u;
+    uint64_t value;
+    uint32_t last;
 
-    if (blocks != 0u) {
-        uint64_t value = blocks - 1u;
-        last = (value > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)value;
+    /* No medium, or a window with no whole logical block in it (a zero
+     * sector count before ATA comes up): NOT READY, never a wrapped or
+     * faked last LBA. `msc_fail` stalls EP_IN for the short IN stage. */
+    if ((blocks == 0u) || msc_media_absent(msc)) {
+        msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
+                 DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
+        return;
     }
+    value = blocks - 1u;
+    last = (value > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)value;
     msc_zero(msc->block, 8u);
     msc_put_be32(&msc->block[0], last);
-    msc_put_be32(&msc->block[4], DEN_MSC_BLOCK_BYTES);
+    msc_put_be32(&msc->block[4], msc_block_bytes(msc));
     msc_data_in(msc, 8u);
 }
 
@@ -613,16 +634,24 @@ static void msc_read_capacity_16(struct den_msc *msc, const uint8_t *cdb)
 {
     uint8_t service = (uint8_t)(cdb[1] & 0x1Fu);
     uint64_t blocks = msc_block_count(msc);
-    uint64_t last = (blocks == 0u) ? 0u : (blocks - 1u);
+    uint64_t last;
 
     if (service != 0x10u) {
         msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                  DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
     }
+    /* As READ CAPACITY(10): no medium or no whole logical block is
+     * NOT READY, never a wrapped last LBA. */
+    if ((blocks == 0u) || msc_media_absent(msc)) {
+        msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
+                 DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
+        return;
+    }
+    last = blocks - 1u;
     msc_zero(msc->block, 32u);
     msc_put_be64(&msc->block[0], last);
-    msc_put_be32(&msc->block[8], DEN_MSC_BLOCK_BYTES);
+    msc_put_be32(&msc->block[8], msc_block_bytes(msc));
     msc_data_in(msc, 32u);
 }
 
@@ -634,7 +663,7 @@ static void msc_read_format_capacities(struct den_msc *msc)
     msc_put_be32(&msc->block[0], 8u); /* capacity list length */
     msc_put_be32(&msc->block[4], blocks);
     msc->block[8] = 0x02u; /* formatted media */
-    msc_put_be24(&msc->block[9], DEN_MSC_BLOCK_BYTES);
+    msc_put_be24(&msc->block[9], msc_block_bytes(msc));
     msc_data_in(msc, 12u);
 }
 
@@ -651,7 +680,7 @@ static void msc_read_10(struct den_msc *msc, const uint8_t *cdb)
     uint64_t lba = (uint64_t)msc_get_be32(&cdb[2]);
     uint32_t blocks = (uint32_t)msc_get_be16(&cdb[7]);
 
-    if (msc->ejected) {
+    if (msc_media_absent(msc)) {
         msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
                  DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
         return;
@@ -669,14 +698,14 @@ static void msc_read_16(struct den_msc *msc, const uint8_t *cdb)
     uint64_t lba = msc_get_be64(&cdb[2]);
     uint32_t blocks = msc_get_be32(&cdb[10]);
 
-    if (msc->ejected) {
+    if (msc_media_absent(msc)) {
         msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
                  DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
         return;
     }
     /* The byte count is the CBW's 32-bit field; a block count that cannot fit
      * it is a CDB this transport cannot carry. */
-    if (blocks > (0xFFFFFFFFu >> DEN_MSC_BLOCK_LOG2)) {
+    if (blocks > (0xFFFFFFFFu >> msc->block_log2)) {
         msc_fail(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                  DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
@@ -694,7 +723,7 @@ static void msc_write_10(struct den_msc *msc, const uint8_t *cdb)
     uint64_t lba = (uint64_t)msc_get_be32(&cdb[2]);
     uint32_t blocks = (uint32_t)msc_get_be16(&cdb[7]);
 
-    if (msc->ejected) {
+    if (msc_media_absent(msc)) {
         msc_fail_drain(msc, DEN_MSC_SENSE_NOT_READY,
                        DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
         return;
@@ -717,7 +746,7 @@ static void msc_write_16(struct den_msc *msc, const uint8_t *cdb)
     uint64_t lba = msc_get_be64(&cdb[2]);
     uint32_t blocks = msc_get_be32(&cdb[10]);
 
-    if (msc->ejected) {
+    if (msc_media_absent(msc)) {
         msc_fail_drain(msc, DEN_MSC_SENSE_NOT_READY,
                        DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
         return;
@@ -727,7 +756,7 @@ static void msc_write_16(struct den_msc *msc, const uint8_t *cdb)
                        DEN_MSC_ASC_WRITE_PROTECTED, 0u);
         return;
     }
-    if (blocks > (0xFFFFFFFFu >> DEN_MSC_BLOCK_LOG2)) {
+    if (blocks > (0xFFFFFFFFu >> msc->block_log2)) {
         msc_fail_drain(msc, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                        DEN_MSC_ASC_INVALID_FIELD, 0u);
         return;
@@ -959,7 +988,7 @@ static void msc_command(struct den_msc *msc)
 
     switch (opcode) {
     case DEN_MSC_SCSI_TEST_UNIT_READY:
-        if (msc->ejected)
+        if (msc_media_absent(msc))
             msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
                      DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
         else
@@ -1017,12 +1046,19 @@ static void msc_command(struct den_msc *msc)
         break;
 
     case DEN_MSC_SCSI_VERIFY_10:
-        msc_no_data(msc);
+        if (msc_media_absent(msc))
+            msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
+                     DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
+        else
+            msc_no_data(msc);
         break;
 
     case DEN_MSC_SCSI_SYNCHRONIZE_CACHE_10:
-        if ((msc->disk.flush != NULL)
-            && !msc->disk.flush(msc->disk.context))
+        if (msc_media_absent(msc))
+            msc_fail(msc, DEN_MSC_SENSE_NOT_READY,
+                     DEN_MSC_ASC_MEDIUM_NOT_PRESENT, 0u);
+        else if ((msc->disk.flush != NULL)
+                 && !msc->disk.flush(msc->disk.context))
             msc_fail(msc, DEN_MSC_SENSE_MEDIUM_ERROR,
                      DEN_MSC_ASC_WRITE_ERROR, 0u);
         else
@@ -1096,14 +1132,15 @@ static void msc_cbw_received(struct den_msc *msc, uint32_t length)
 
 static uint64_t msc_physical_sector(const struct den_msc *msc, uint64_t lba)
 {
-    return msc->disk.base_sector_512 + (lba << DEN_MSC_BLOCK_SHIFT);
+    return msc->disk.base_sector_512 + (lba << msc->block_shift);
 }
 
 static bool msc_load_block(struct den_msc *msc)
 {
+    /* One logical block: 8 sectors at 4096 bytes, 1 at 512. */
     return msc->disk.read_512(msc->disk.context,
                               msc_physical_sector(msc, msc->lba),
-                              (uint32_t)DEN_MSC_SECTORS_PER_BLOCK, msc->block);
+                              (uint32_t)(1u << msc->block_shift), msc->block);
 }
 
 static bool msc_store_block(struct den_msc *msc, uint32_t length)
@@ -1158,7 +1195,7 @@ static void msc_data_in_done(struct den_msc *msc, uint32_t length)
         return;
     }
     if (msc->streaming) {
-        msc->lba += 1u; /* the next 4096-byte block, not eight sectors */
+        msc->lba += 1u; /* the next logical block, not its sectors */
         msc->block_ready = 0u;
     }
 }
@@ -1204,7 +1241,7 @@ static void msc_data_out_done(struct den_msc *msc, uint32_t length)
         msc_status_begin(msc);
         return;
     }
-    msc->lba += 1u; /* the next 4096-byte block */
+    msc->lba += 1u; /* the next logical block */
 }
 
 static void msc_drain_done(struct den_msc *msc, uint32_t length)
@@ -1227,7 +1264,7 @@ static void msc_drain_done(struct den_msc *msc, uint32_t length)
         msc_status_begin(msc);
         return;
     }
-    msc->lba += 1u; /* the next 4096-byte block */
+    msc->lba += 1u; /* the next logical block */
     msc->block_ready = 0u;
 }
 
@@ -1273,6 +1310,9 @@ den_err den_msc_init(struct den_msc *msc, const struct den_msc_usb *usb,
     msc->config_value = 0u;
     msc->address = 0u;
     msc->ejected = 0u;
+    msc->block_log2 = (uint8_t)DEN_MSC_BLOCK_LOG2;
+    msc->block_shift = (uint8_t)DEN_MSC_BLOCK_SHIFT;
+    msc->media_present = 1u;
     msc->prevent = 0u;
     msc->halted_in = 0u;
     msc->halted_out = 0u;
@@ -1295,6 +1335,49 @@ void den_msc_set_speed(struct den_msc *msc, bool high_speed)
 {
     if (msc != NULL)
         msc->high_speed = high_speed ? 1u : 0u;
+}
+
+den_err den_msc_set_block_bytes(struct den_msc *msc, uint32_t block_bytes)
+{
+    if (msc == NULL)
+        return DEN_ERR_ARGUMENT;
+    if (block_bytes == DEN_MSC_SECTOR_BYTES) {
+        msc->block_log2 = (uint8_t)DEN_MSC_SMALL_BLOCK_LOG2;
+        msc->block_shift = (uint8_t)DEN_MSC_SMALL_BLOCK_SHIFT;
+        return DEN_OK;
+    }
+    if (block_bytes == DEN_MSC_BLOCK_BYTES) {
+        msc->block_log2 = (uint8_t)DEN_MSC_BLOCK_LOG2;
+        msc->block_shift = (uint8_t)DEN_MSC_BLOCK_SHIFT;
+        return DEN_OK;
+    }
+    return DEN_ERR_ARGUMENT;
+}
+
+void den_msc_set_media_present(struct den_msc *msc, bool present)
+{
+    if (msc != NULL)
+        msc->media_present = present ? 1u : 0u;
+}
+
+den_err den_msc_set_disk_window(struct den_msc *msc,
+                                uint64_t base_sector_512,
+                                uint64_t sector_count_512)
+{
+    if (msc == NULL)
+        return DEN_ERR_ARGUMENT;
+    /* The same LBA48 ceiling `den_msc_init` applies, overflow first so the
+     * subtraction below cannot wrap. A zero count passes both checks. */
+    if (sector_count_512 > (((uint64_t)0 - (uint64_t)1) - base_sector_512))
+        return DEN_ERR_ARGUMENT;
+    if (base_sector_512 > DEN_BLOCK_LBA48_LIMIT)
+        return DEN_ERR_ARGUMENT;
+    if (sector_count_512
+        > (DEN_BLOCK_LBA48_LIMIT - base_sector_512))
+        return DEN_ERR_ARGUMENT;
+    msc->disk.base_sector_512 = base_sector_512;
+    msc->disk.sector_count_512 = sector_count_512;
+    return DEN_OK;
 }
 
 den_err den_msc_set_serial(struct den_msc *msc, const char *serial)
@@ -1591,7 +1674,7 @@ den_err den_msc_handle_setup(struct den_msc *msc, const uint8_t setup[8])
         if ((request == DEN_MSC_REQ_BULK_ONLY_RESET)
             && ((type & DEN_MSC_REQ_IN) == 0u)
             && (recipient == DEN_MSC_RECIPIENT_INTERFACE)) {
-            den_msc_reset(msc);
+            den_msc_bot_reset(msc);
             msc->usb.ep0_ack(msc->usb.context);
             return DEN_OK;
         }
@@ -1639,9 +1722,12 @@ den_err den_msc_poll(struct den_msc *msc)
                 }
                 msc->block_ready = 1u;
             }
-            msc->chunk = (msc->data_remaining < DEN_MSC_BLOCK_BYTES)
+            /* One logical block per step: 4096 bytes at the default size,
+             * 512 at the small size, so a single small block moves 512
+             * bytes and the done callbacks advance `lba` by one block. */
+            msc->chunk = (msc->data_remaining < msc_block_bytes(msc))
                              ? msc->data_remaining
-                             : (uint32_t)DEN_MSC_BLOCK_BYTES;
+                             : msc_block_bytes(msc);
             msc->busy = 1u;
             if (!msc->usb.bulk_tx(msc->usb.context, msc->block, msc->chunk)) {
                 msc->busy = 0u;
@@ -1655,9 +1741,9 @@ den_err den_msc_poll(struct den_msc *msc)
                 msc_status_begin(msc);
                 continue;
             }
-            msc->chunk = (msc->data_remaining < DEN_MSC_BLOCK_BYTES)
+            msc->chunk = (msc->data_remaining < msc_block_bytes(msc))
                              ? msc->data_remaining
-                             : (uint32_t)DEN_MSC_BLOCK_BYTES;
+                             : msc_block_bytes(msc);
             msc->busy = 1u;
             if (!msc->usb.bulk_rx(msc->usb.context, msc->block, msc->chunk)) {
                 msc->busy = 0u;
@@ -1733,7 +1819,7 @@ bool den_msc_idle(const struct den_msc *msc)
     return (msc->phase == DEN_MSC_PHASE_IDLE) && (msc->busy == 0u);
 }
 
-void den_msc_reset(struct den_msc *msc)
+void den_msc_bot_reset(struct den_msc *msc)
 {
     if (msc == NULL)
         return;
@@ -1745,9 +1831,26 @@ void den_msc_reset(struct den_msc *msc)
     msc->chunk = 0u;
     msc->streaming = 0u;
     msc->block_ready = 0u;
+    msc_sense_clear(msc);
+    /* `halted_in`/`halted_out` (and their endpoint stalls and data
+     * toggles) are deliberately untouched: a Bulk-Only Reset restarts the
+     * BOT state machine, and the host's CLEAR_FEATURE is what clears a
+     * halt. `ejected`, media presence, block size and `read_only` are
+     * medium/config state, not transfer state, and survive too. */
+}
+
+void den_msc_reset(struct den_msc *msc)
+{
+    if (msc == NULL)
+        return;
+    den_msc_bot_reset(msc);
     msc->halted_in = 0u;
     msc->halted_out = 0u;
-    msc_sense_clear(msc);
+    /* A bus reset / SET_CONFIGURATION ends any Service Mode unlock, so it
+     * cannot leak across a re-enumeration. A normally writable disk (write
+     * unlock never enabled) keeps its initial `read_only`. */
+    if (msc->allow_write_unlock != 0u)
+        msc->disk.read_only = true;
     msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_IN, false);
     msc->usb.bulk_stall(msc->usb.context, DEN_MSC_EP_OUT, false);
 }

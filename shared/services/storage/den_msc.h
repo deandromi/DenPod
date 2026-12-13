@@ -11,7 +11,11 @@
  *
  * The unit the host sees is not the 512-byte ATA sector. macOS formats and
  * mounts a 4096-byte logical block (§9.7), so one USB block is eight ATA
- * sectors. Both directions are `<< 3` and `>> 3`; this module has no divide.
+ * sectors by default; a bridge may select a 512-byte logical block with
+ * `den_msc_set_block_bytes`. Both directions are shifts by the runtime
+ * `block_shift`/`block_log2` stored in `struct den_msc`; this module has no
+ * divide. The staging buffer `block` stays `DEN_MSC_BLOCK_BYTES` (4096)
+ * either way: it holds eight 512-byte blocks or one 4096-byte block.
  *
  * §16.8 fixes the LUN: the music volume while connected, the whole disk in
  * service mode (§8.6). That difference is a base and a length in
@@ -25,13 +29,19 @@
 
 #include "den_err.h"
 
-/* The host's logical block (§9.7), and the ATA sectors inside it (§9.8). */
+/* The default host logical block (§9.7), and the ATA sectors inside it
+ * (§9.8). `DEN_MSC_BLOCK_BYTES` is also the size of the staging buffer in
+ * `struct den_msc`, which does not change when a 512-byte logical block is
+ * selected at runtime. */
 #define DEN_MSC_BLOCK_LOG2 12u
 #define DEN_MSC_BLOCK_BYTES (1u << DEN_MSC_BLOCK_LOG2)
 #define DEN_MSC_SECTOR_LOG2 9u
 #define DEN_MSC_SECTOR_BYTES (1u << DEN_MSC_SECTOR_LOG2)
 #define DEN_MSC_BLOCK_SHIFT 3u /* one 4 KiB block is eight 512-byte sectors */
 #define DEN_MSC_SECTORS_PER_BLOCK (1u << DEN_MSC_BLOCK_SHIFT)
+/* The other logical block size a bridge may select (one ATA sector). */
+#define DEN_MSC_SMALL_BLOCK_LOG2 9u
+#define DEN_MSC_SMALL_BLOCK_SHIFT 0u
 
 /* The two bulk endpoints of the one interface this module describes. */
 #define DEN_MSC_EP_IN 0x81u
@@ -155,6 +165,18 @@ struct den_msc {
     uint8_t config_value;
     uint8_t address;
     uint8_t ejected;
+    /* The host-visible logical block size, as `den_msc_init` defaults it and
+     * `den_msc_set_block_bytes` may change it: the block is
+     * `1u << block_log2` bytes and contains `1u << block_shift` 512-byte
+     * sectors. Runtime state in `den_msc`, not in `den_msc_disk`, because
+     * existing callers build `den_msc_disk` field-by-field on the stack
+     * without zeroing it. */
+    uint8_t block_log2;
+    uint8_t block_shift;
+    /* 0 while no medium is presented (`den_msc_set_media_present`): the
+     * inquiry/sense/mode commands still answer, and the media commands
+     * fail NOT READY / MEDIUM NOT PRESENT. */
+    uint8_t media_present;
     uint8_t prevent;
     uint8_t halted_in;
     uint8_t halted_out;
@@ -174,7 +196,10 @@ struct den_msc {
  *
  * DEN_ERR_ARGUMENT for a missing struct or the callbacks every command needs,
  * for a writable disk with no writer (which is legal only when `read_only`),
- * or for a window that passes LBA48's ceiling.
+ * or for a window that passes LBA48's ceiling. A zero `sector_count_512` is
+ * accepted (with `den_msc_set_media_present` withdrawn, the state a bridge
+ * wants before ATA comes up). Defaults set here regardless of how the
+ * caller zeroed the struct: 4096-byte logical blocks, medium present.
  */
 den_err den_msc_init(struct den_msc *msc, const struct den_msc_usb *usb,
                      const struct den_msc_disk *disk);
@@ -185,6 +210,39 @@ den_err den_msc_init(struct den_msc *msc, const struct den_msc_usb *usb,
  * speed before the host reads the configuration.
  */
 void den_msc_set_speed(struct den_msc *msc, bool high_speed);
+
+/*
+ * Select the host-visible logical block size: 512 bytes (`block_log2` 9,
+ * `block_shift` 0) or 4096 bytes (`block_log2` 12, `block_shift` 3, the
+ * `den_msc_init` default). DEN_ERR_ARGUMENT for a missing struct or any
+ * other size; a refusal leaves the current size unchanged. The staging
+ * buffer stays `DEN_MSC_BLOCK_BYTES` either way.
+ */
+den_err den_msc_set_block_bytes(struct den_msc *msc, uint32_t block_bytes);
+
+/*
+ * Present or withdraw the medium, independently of the disk window. While
+ * absent, INQUIRY (standard and EVPD), REQUEST SENSE and MODE SENSE(6)/(10)
+ * still answer cleanly, while TEST UNIT READY, READ CAPACITY(10)/(16),
+ * READ(10)/(16), WRITE(10)/(16), SYNCHRONIZE CACHE and VERIFY(10) return
+ * CHECK CONDITION with NOT READY / MEDIUM NOT PRESENT (02/3A/00) — IN data
+ * stages stall EP_IN (BOT Case 4) and OUT data stages are drained before
+ * the CSW, so the pipe stays in phase. A NULL `msc` is ignored.
+ */
+void den_msc_set_media_present(struct den_msc *msc, bool present);
+
+/*
+ * Replace the exposed window: `base_sector_512` and `sector_count_512` in
+ * 512-byte ATA sectors, exactly as `den_msc_init` validates them against
+ * the LBA48 ceiling (`DEN_BLOCK_LBA48_LIMIT`, no overflow, end within the
+ * ceiling). A zero count is accepted, so a bridge can bind the window
+ * before the ATA side is up; while the effective logical block count is
+ * zero, READ CAPACITY refuses NOT READY rather than wrapping. A refusal
+ * leaves the current window unchanged.
+ */
+den_err den_msc_set_disk_window(struct den_msc *msc,
+                                uint64_t base_sector_512,
+                                uint64_t sector_count_512);
 
 /* The serial string descriptor's text, up to 16 ASCII characters. */
 den_err den_msc_set_serial(struct den_msc *msc, const char *serial);
@@ -247,9 +305,23 @@ void den_msc_tx_done(struct den_msc *msc, uint32_t length);
 bool den_msc_idle(const struct den_msc *msc);
 
 /*
- * Abandon the command in flight, clear both halts and wait for a CBW again.
- * This is BULK_ONLY_RESET (0xFF) and the USB bus-reset path. It does not eject
- * or load the medium and does not change the configuration.
+ * Abandon the command in flight and wait for a CBW again, preserving the
+ * endpoint halt state: `halted_in`/`halted_out` are kept and
+ * `bulk_stall(..., false)` is not called, so the endpoint data toggles are
+ * preserved (USB MSC BOT §3.1) — the host clears a halt with
+ * CLEAR_FEATURE(ENDPOINT_HALT) when its recovery procedure calls for it.
+ * `ejected`, media presence, the logical block size and `read_only` are
+ * likewise preserved. This is the BULK_ONLY_RESET (0xFF) path.
+ */
+void den_msc_bot_reset(struct den_msc *msc);
+
+/*
+ * Abandon the command in flight, clear both halts (calling
+ * `bulk_stall(..., false)` on each endpoint) and wait for a CBW again.
+ * This is the USB bus-reset / SET_CONFIGURATION path. It does not eject or
+ * load the medium and does not change the configuration, but when write
+ * unlock was enabled (`allow_write_unlock`) it restores `read_only`, so a
+ * Service Mode unlock never leaks across a bus reset or re-enumeration.
  */
 void den_msc_reset(struct den_msc *msc);
 
