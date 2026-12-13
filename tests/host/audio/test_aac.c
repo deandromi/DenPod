@@ -570,6 +570,7 @@ static int test_adts_resync(void)
     uint32_t clean = 0u;
     uint32_t pairs = 0u;
     uint32_t frame;
+    uint32_t frame2;
     uint32_t damaged_len;
     uint8_t junk[200];
     uint32_t i;
@@ -622,7 +623,39 @@ static int test_adts_resync(void)
     CHECK_EQ(s_decoder.bad_frames, 1u);
     CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
 
-    printf("  adts resync: split sync held, one region counted once\n");
+    /* A header that keeps its sync word but is itself refused (here a
+     * frame_length below the header, on the second frame's boundary) is a
+     * damaged frame, not a refused stream: §11.14 skips it by resync and
+     * playback continues at the third frame. The output count is the clean
+     * decode's with exactly that one frame (1,024 pairs) removed. */
+    frame2 = adts_frame_length(s_file + frame);
+    CHECK(frame2 >= 7u);
+    CHECK((frame + frame2) < len);
+    CHECK(clean > 1024u);
+    memcpy(s_ref, s_file, len);
+    s_ref[frame + 3u] = (uint8_t)(s_ref[frame + 3u] & 0xfcu);
+    s_ref[frame + 4u] = 0u;
+    s_ref[frame + 5u] = (uint8_t)(s_ref[frame + 5u] & 0x1fu);
+    CHECK_EQ(s_ref[frame], 0xffu);
+    CHECK_EQ((uint32_t)(s_ref[frame + 1u] & 0xf6u), 0xf0u);
+    CHECK(adts_frame_length(s_ref + frame) < 7u);
+    CHECK(run_decode(&s_decoder, s_ref, len, 4096u, PULL_CHUNK, s_out2,
+                     &pairs) == DEN_AAC_DONE);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK_EQ(pairs, clean - 1024u);
+    CHECK(pairs > 2048u);
+    /* Exact before the gap, and exact again from the second frame after
+     * it: clean-minus-one-frame. The one frame decoded straight after a
+     * skipped packet is not compared: its MDCT overlap tail comes from
+     * the frame before the gap, not from the skipped frame, so its first
+     * samples cannot be the clean decode's (measured on this corpus:
+     * pairs 1024..1599 differ, pair 1024 first). */
+    CHECK(memcmp(s_out, s_out2, 1024u * 4u) == 0);
+    CHECK(memcmp(s_out + (2u * 3072u), s_out2 + (2u * 2048u),
+                 (size_t)(pairs - 2048u) * 4u) == 0);
+
+    printf("  adts resync: split sync held, one region counted once, "
+           "corrupt header skipped once\n");
     return 0;
 }
 

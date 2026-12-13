@@ -8272,7 +8272,16 @@ static int32_t den_aac_adts(den_aac *a, const uint8_t *bytes, uint32_t len,
                                  &sf_index, &channels);
         if (st != DEN_AAC_OK)
         {
-            return st;
+            if (im->core_ready == 0u)
+            {
+                return st; /* first frame: stream scope/format refusal */
+            }
+            if (im->adts_lost == 0u)
+            {
+                im->adts_lost = 1u;
+                a->bad_frames += 1u;
+            }
+            return den_aac_adts_resync(a, bytes, len, consumed);
         }
         if (im->core_ready == 0u)
         {
