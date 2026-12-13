@@ -27,7 +27,16 @@ den_err den_bringup_flush(den_bringup *b)
         /* Out of steps with a band still in flight. The error is the answer,
          * but leaving `flushing` set would also refuse every later draw and
          * every later flush, turning one slow frame into a framebuffer that
-         * never draws again (§12.16). */
+         * never draws again (§12.16). Drain any in-flight LCD DMA push first,
+         * before re-marking the band dirty: each poll increments push_polls
+         * up to DEN_LCD_POLL_LIMIT, which clears push_pending and disables
+         * the channel cleanly, so this loop is bounded. */
+        uint8_t lcd_done = 0u;
+
+        while ((den_lcd_push_poll(b->fb.lcd, &lcd_done) == DEN_OK)
+               && (lcd_done == 0u))
+        {
+        }
         if (b->fb.band_active != 0u)
         {
             uint32_t row;
@@ -51,6 +60,11 @@ den_err den_bringup_boot(den_bringup *b, const den_lcd_panel *panel,
                          den_backlight *light)
 {
     den_err err;
+
+    if ((b == NULL) || (panel == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
 
     den_selftest_init(&b->report);
     b->light = light;

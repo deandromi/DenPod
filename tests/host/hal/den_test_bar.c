@@ -114,6 +114,18 @@ static void test_saturation_at_the_edge(void)
     DEN_CHECK_EQ(at((uint16_t)(W - 1u), s_bar.row0), INK);
 }
 
+static void test_int32_min_clamps_to_limit(void)
+{
+    /* HAL-01: negating INT32_MIN wraps under -fwrapv, so clamp_extent must
+     * compare delta against -limit before negating. INT32_MIN must clamp
+     * cleanly to the positive limit (left edge at extent W/2), not wrap to a
+     * negative magnitude that truncates to extent 0. */
+    setup();
+    DEN_CHECK_EQ(den_wheel_bar_update(&s_bar, INT32_MIN), DEN_OK);
+    DEN_CHECK_EQ(s_bar.extent, (uint16_t)(W / 2u));
+    DEN_CHECK_EQ(at(0u, s_bar.row0), INK);
+}
+
 static void test_nothing_before_init(void)
 {
     den_wheel_bar fresh;
@@ -134,6 +146,7 @@ int main(void)
     test_the_other_side();
     test_a_reversal_costs_the_old_side();
     test_saturation_at_the_edge();
+    test_int32_min_clamps_to_limit();
     test_nothing_before_init();
     return den_check_report("bar");
 }

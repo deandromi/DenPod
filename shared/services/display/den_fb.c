@@ -112,6 +112,11 @@ uint32_t den_fb_dirty_rows(const den_fb *fb)
     uint32_t row;
     uint32_t count = 0u;
 
+    if (fb == NULL)
+    {
+        return 0u;
+    }
+
     for (row = 0u; row < DEN_FB_H; row++)
     {
         if (fb_row_is_dirty(fb, (uint16_t)row) != 0u)

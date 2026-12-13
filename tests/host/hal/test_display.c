@@ -978,6 +978,115 @@ static int case_dma_bus_error_preserves_dirty_rows(void)
     return 0;
 }
 
+/* --- HAL-02: step exhaustion drains the in-flight push --------------------- */
+
+static int case_step_exhaustion_drains_push(void)
+{
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    /* Two bands, each transfer slow enough that neither band reaches
+     * DEN_LCD_POLL_LIMIT on its own, but together they exhaust the bring-up
+     * flush-step budget (DEN_BRINGUP_MAX_FLUSH_STEPS) in the second band:
+     * each band takes ~60,002 steps, the budget is 100,256. */
+    fp_set_dma_polls(60000u);
+    den_fb_fill_rect(&b.fb, 0u, 10u, (uint16_t)DEN_FB_W, 4u,
+                     (den_rgb565)DEN_RGB565_GREEN);
+    den_fb_fill_rect(&b.fb, 0u, 30u, (uint16_t)DEN_FB_W, 4u,
+                     (den_rgb565)DEN_RGB565_BLUE);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 8u);
+
+    /* Step exhaustion must drain the in-flight DMA push before re-marking
+     * the band dirty and clearing the flush state, leaving a clean idle LCD. */
+    CHECK_EQ(den_bringup_flush(&b), DEN_ERR_TIMEOUT);
+    CHECK_EQ(b.lcd.push_pending, 0u);
+    CHECK_EQ(b.fb.flushing, 0u);
+    CHECK_EQ(b.fb.band_active, 0u);
+    /* The first band completed before exhaustion; the second is re-marked. */
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);
+
+    /* A following flush on the now-idle channel delivers the remaining band. */
+    fp_set_dma_polls(1u);
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 0u);
+    CHECK_EQ(b.lcd.push_pending, 0u);
+    CHECK_EQ(fp_pixel(0u, 10u), DEN_RGB565_GREEN);
+    CHECK_EQ(fp_pixel(0u, 30u), DEN_RGB565_BLUE);
+    return 0;
+}
+
+/* --- HAL-03: NULL is refused, never dereferenced --------------------------- */
+
+static int case_null_guards(void)
+{
+    const den_lcd_panel *panel = den_board_6g_panel();
+    den_lcd unprobed;
+    uint8_t done = 0u;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    memset(&unprobed, 0, sizeof unprobed);
+
+    /* NULL lcd is DEN_ERR_ARGUMENT, matching den_lcd_probe and
+     * den_lcd_push_poll, and is checked before lcd->panel is touched. */
+    CHECK_EQ(den_lcd_power_on(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_init_panel(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_display_on(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_display_off(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_window(NULL, 0u, 0u, 1u, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_push_start(NULL, b.pixels, 1u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_push_poll(NULL, &done), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_sleep(NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_lcd_wake_prepare(NULL), DEN_ERR_ARGUMENT);
+
+    /* A valid lcd with no panel probed keeps the existing DEN_ERR_STATE. */
+    CHECK_EQ(den_lcd_power_on(&unprobed), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_init_panel(&unprobed), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_display_on(&unprobed), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_display_off(&unprobed), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_window(&unprobed, 0u, 0u, 1u, 1u), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_push_start(&unprobed, b.pixels, 1u), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_sleep(&unprobed), DEN_ERR_STATE);
+    CHECK_EQ(den_lcd_wake_prepare(&unprobed), DEN_ERR_STATE);
+
+    CHECK_EQ(den_fb_dirty_rows(NULL), 0u);
+
+    CHECK_EQ(den_bringup_boot(NULL, panel, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_bringup_boot(&b, NULL, NULL), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+/* --- HAL-04: wake_prepare refuses while a push is in flight ---------------- */
+
+static int case_wake_prepare_while_push_pending(void)
+{
+    uint8_t done = 0u;
+    uint32_t guard;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    fp_set_dma_polls(100u);
+    den_fb_fill_rect(&b.fb, 0u, 10u, (uint16_t)DEN_FB_W, 1u,
+                     (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
+    CHECK_EQ(den_fb_flush_step(&b.fb, &done), DEN_OK);
+    CHECK_EQ(done, 0u);
+    CHECK_EQ(b.lcd.push_pending, 1u);
+
+    /* Like display_on/off, window, push_start and sleep, wake_prepare must
+     * refuse with DEN_ERR_BUSY rather than power on over a running DMA. */
+    CHECK_EQ(den_lcd_wake_prepare(&b.lcd), DEN_ERR_BUSY);
+    CHECK_EQ(b.lcd.push_pending, 1u);
+
+    for (guard = 0u; (guard < 200u) && (done == 0u); guard++)
+    {
+        CHECK_EQ(den_fb_flush_step(&b.fb, &done), DEN_OK);
+    }
+    CHECK_EQ(done, 1u);
+    CHECK_EQ(b.lcd.push_pending, 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1010,7 +1119,13 @@ int main(void)
         { "wedged DMA times out and keeps rows dirty",
           case_wedged_dma_times_out_and_keeps_rows_dirty },
         { "DMA bus error preserves dirty rows",
-          case_dma_bus_error_preserves_dirty_rows }
+          case_dma_bus_error_preserves_dirty_rows },
+        { "step exhaustion drains in-flight push",
+          case_step_exhaustion_drains_push },
+        { "NULL arguments are refused without a dereference",
+          case_null_guards },
+        { "wake prepare refuses while a push is pending",
+          case_wake_prepare_while_push_pending }
     };
 
     return den_test_run("hal/panel",

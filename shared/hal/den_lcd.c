@@ -291,6 +291,10 @@ den_err den_lcd_power_on(den_lcd *lcd)
 {
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if (lcd->panel == NULL)
     {
         return DEN_ERR_STATE;
@@ -364,6 +368,10 @@ den_err den_lcd_init_panel(den_lcd *lcd)
 {
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if (lcd->panel == NULL)
     {
         return DEN_ERR_STATE;
@@ -393,6 +401,10 @@ den_err den_lcd_display_on(den_lcd *lcd)
 {
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if ((lcd->panel == NULL) || (lcd->initialised == 0u))
     {
         return DEN_ERR_STATE;
@@ -425,6 +437,10 @@ den_err den_lcd_display_off(den_lcd *lcd)
 {
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if ((lcd->panel == NULL) || (lcd->powered == 0u) || (lcd->display_on == 0u))
     {
         return DEN_ERR_STATE;
@@ -456,6 +472,10 @@ den_err den_lcd_window(den_lcd *lcd, uint16_t x, uint16_t y,
     uint16_t ye;
     uint32_t i;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if ((lcd->panel == NULL) || (lcd->powered == 0u))
     {
         return DEN_ERR_STATE;
@@ -550,6 +570,10 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
     uint32_t used;
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if ((lcd->panel == NULL) || (lcd->powered == 0u) || (lcd->initialised == 0u))
     {
         return DEN_ERR_STATE;
@@ -727,6 +751,10 @@ den_err den_lcd_sleep(den_lcd *lcd)
 {
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if ((lcd->panel == NULL) || (lcd->initialised == 0u))
     {
         return DEN_ERR_STATE;
@@ -771,9 +799,17 @@ den_err den_lcd_wake_prepare(den_lcd *lcd)
 {
     den_err err;
 
+    if (lcd == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
     if ((lcd->panel == NULL) || (lcd->initialised == 0u))
     {
         return DEN_ERR_STATE;
+    }
+    if (lcd->push_pending != 0u)
+    {
+        return DEN_ERR_BUSY;
     }
 
     err = den_lcd_power_on(lcd);

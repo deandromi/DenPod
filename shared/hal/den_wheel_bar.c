@@ -38,8 +38,21 @@ static uint16_t centre_column(const den_wheel_bar *bar)
  * this free of a divide (§1.2: a divide on this chip is a library call). */
 static uint16_t clamp_extent(const den_wheel_bar *bar, int32_t delta)
 {
-    int32_t magnitude = (delta < 0) ? -delta : delta;
+    int32_t magnitude;
     int32_t limit = (int32_t)(bar->width / 2u);
+
+    if (delta < 0)
+    {
+        if (delta < -limit)
+        {
+            return (uint16_t)limit;
+        }
+        magnitude = -delta;
+    }
+    else
+    {
+        magnitude = delta;
+    }
 
     if (magnitude > limit)
     {
