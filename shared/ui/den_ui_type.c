@@ -128,6 +128,260 @@ static const den_ui_glyph *ui_glyph(const den_ui_font *font, uint32_t cp)
     return NULL;
 }
 
+static uint8_t ui_is_combining(uint32_t cp)
+{
+    return ((cp >= 0x0300u) && (cp <= 0x036Fu)) ? 1u : 0u;
+}
+
+/* Latin-1 composition of an ASCII base with one combining mark. Only the
+ * pairs that have a precomposed Latin-1 code point compose; any other pair
+ * leaves the base letter as-is and the mark is skipped on its own. */
+static uint8_t ui_compose(uint32_t base, uint32_t mark, uint32_t *out_cp)
+{
+    uint32_t offset;
+
+    switch (mark)
+    {
+    case 0x0300u:
+        offset = 0u;
+        break;
+    case 0x0301u:
+        offset = 1u;
+        break;
+    case 0x0302u:
+        offset = 2u;
+        break;
+    case 0x0303u:
+        offset = 3u;
+        break;
+    case 0x0308u:
+        offset = 4u;
+        break;
+    case 0x030Au:
+        offset = 5u;
+        break;
+    default:
+        offset = 6u;
+        break;
+    }
+
+    /* E, I and U have no tilde form in Latin-1, and their diaeresis sits
+     * where the tilde would have been in the block: grave, acute,
+     * circumflex and diaeresis are four in a row. */
+    if ((mark == 0x0303u) &&
+        ((base == (uint32_t)'E') || (base == (uint32_t)'e') ||
+         (base == (uint32_t)'I') || (base == (uint32_t)'i') ||
+         (base == (uint32_t)'U') || (base == (uint32_t)'u')))
+    {
+        return 0u;
+    }
+    if ((mark == 0x0308u) &&
+        ((base == (uint32_t)'E') || (base == (uint32_t)'e') ||
+         (base == (uint32_t)'I') || (base == (uint32_t)'i') ||
+         (base == (uint32_t)'U') || (base == (uint32_t)'u')))
+    {
+        offset = 3u;
+    }
+
+    switch (base)
+    {
+    case 'A':
+        if (offset <= 5u)
+        {
+            *out_cp = 0x00C0u + offset;
+            return 1u;
+        }
+        break;
+    case 'a':
+        if (offset <= 5u)
+        {
+            *out_cp = 0x00E0u + offset;
+            return 1u;
+        }
+        break;
+    case 'E':
+        if (offset <= 3u)
+        {
+            *out_cp = 0x00C8u + offset;
+            return 1u;
+        }
+        break;
+    case 'e':
+        if (offset <= 3u)
+        {
+            *out_cp = 0x00E8u + offset;
+            return 1u;
+        }
+        break;
+    case 'I':
+        if (offset <= 3u)
+        {
+            *out_cp = 0x00CCu + offset;
+            return 1u;
+        }
+        break;
+    case 'i':
+        if (offset <= 3u)
+        {
+            *out_cp = 0x00ECu + offset;
+            return 1u;
+        }
+        break;
+    case 'O':
+        if (offset <= 4u)
+        {
+            *out_cp = 0x00D2u + offset;
+            return 1u;
+        }
+        break;
+    case 'o':
+        if (offset <= 4u)
+        {
+            *out_cp = 0x00F2u + offset;
+            return 1u;
+        }
+        break;
+    case 'U':
+        if (offset <= 3u)
+        {
+            *out_cp = 0x00D9u + offset;
+            return 1u;
+        }
+        break;
+    case 'u':
+        if (offset <= 3u)
+        {
+            *out_cp = 0x00F9u + offset;
+            return 1u;
+        }
+        break;
+    case 'N':
+        if (mark == 0x0303u)
+        {
+            *out_cp = 0x00D1u;
+            return 1u;
+        }
+        break;
+    case 'n':
+        if (mark == 0x0303u)
+        {
+            *out_cp = 0x00F1u;
+            return 1u;
+        }
+        break;
+    case 'C':
+        if (mark == 0x0327u)
+        {
+            *out_cp = 0x00C7u;
+            return 1u;
+        }
+        break;
+    case 'c':
+        if (mark == 0x0327u)
+        {
+            *out_cp = 0x00E7u;
+            return 1u;
+        }
+        break;
+    case 'Y':
+        if (mark == 0x0301u)
+        {
+            *out_cp = 0x00DDu;
+            return 1u;
+        }
+        break;
+    case 'y':
+        if (mark == 0x0301u)
+        {
+            *out_cp = 0x00FDu;
+            return 1u;
+        }
+        if (mark == 0x0308u)
+        {
+            *out_cp = 0x00FFu;
+            return 1u;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0u;
+}
+
+/* The one place a run of text becomes a glyph: decode, compose NFD pairs,
+ * normalise common punctuation, and fall back to '?' for a code point the
+ * atlas does not carry, so width, fit and drawing all advance the same way.
+ * Standalone combining marks (U+0300..U+036F) are skipped, consuming their
+ * bytes with the glyph that follows (or alone at the end of the run). */
+static const den_ui_glyph *ui_resolve_glyph(const den_ui_font *font,
+                                            const char *text, size_t len,
+                                            size_t *used)
+{
+    size_t total = 0u;
+    size_t step = 0u;
+    uint32_t cp = 0u;
+    const den_ui_glyph *glyph;
+
+    *used = 1u;
+    if ((font == NULL) || (text == NULL))
+    {
+        return NULL;
+    }
+    for (;;)
+    {
+        if ((total >= len) || (text[total] == '\0'))
+        {
+            *used = (total > 0u) ? total : 1u;
+            return NULL;
+        }
+        cp = ui_utf8(text + total, len - total, &step);
+        if (step == 0u)
+        {
+            step = 1u;
+        }
+        if (ui_is_combining(cp) == 0u)
+        {
+            break;
+        }
+        total += step;
+    }
+    total += step;
+
+    if ((total < len) && (text[total] != '\0'))
+    {
+        size_t mark_step = 0u;
+        uint32_t mark = ui_utf8(text + total, len - total, &mark_step);
+        uint32_t composed = 0u;
+
+        if ((mark_step > 0u) && (ui_compose(cp, mark, &composed) != 0u))
+        {
+            cp = composed;
+            total += mark_step;
+        }
+    }
+
+    if ((cp == 0x2013u) || (cp == 0x2014u))
+    {
+        cp = (uint32_t)'-';
+    }
+    else if ((cp == 0x2018u) || (cp == 0x2019u))
+    {
+        cp = (uint32_t)'\'';
+    }
+    else if ((cp == 0x201Cu) || (cp == 0x201Du))
+    {
+        cp = (uint32_t)'"';
+    }
+
+    glyph = ui_glyph(font, cp);
+    if (glyph == NULL)
+    {
+        glyph = ui_glyph(font, (uint32_t)'?');
+    }
+    *used = total;
+    return glyph;
+}
+
 static uint32_t ui_width(const den_ui_font *font, const char *text, size_t len,
                          uint8_t tracking)
 {
@@ -141,7 +395,7 @@ static uint32_t ui_width(const den_ui_font *font, const char *text, size_t len,
     while ((i < len) && (text[i] != '\0'))
     {
         size_t used = 0u;
-        const den_ui_glyph *g = ui_glyph(font, ui_utf8(text + i, len - i, &used));
+        const den_ui_glyph *g = ui_resolve_glyph(font, text + i, len - i, &used);
 
         if (g != NULL)
         {
@@ -194,8 +448,8 @@ size_t den_ui_type_fit(den_ui_style style, const char *text, uint32_t width)
     while (text[i] != '\0')
     {
         size_t step = 0u;
-        const den_ui_glyph *g = ui_glyph(font, ui_utf8(text + i, (size_t)-1,
-                                                      &step));
+        const den_ui_glyph *g = ui_resolve_glyph(font, text + i, (size_t)-1,
+                                                 &step);
 
         if (g != NULL)
         {
@@ -372,7 +626,7 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
     while ((text[0] != '\0') && (limit != 0u))
     {
         size_t used = 0u;
-        const den_ui_glyph *g = ui_glyph(font, ui_utf8(text, (size_t)-1, &used));
+        const den_ui_glyph *g = ui_resolve_glyph(font, text, (size_t)-1, &used);
 
         if (g != NULL)
         {

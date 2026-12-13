@@ -58,7 +58,8 @@ UI_BUILD  := build/ui
 # build that changes when somebody saves a draft. §12.6 gives shared/ui four
 # jobs — layout, text, the room, the screens — and this fragment names the one
 # that exists.
-UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c \
+UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_battery.c \
+            $(UI_DIR)/den_ui_type.c \
             $(UI_DIR)/den_ui_list.c $(UI_DIR)/den_ui_room.c \
             $(UI_DIR)/den_ui_root.c $(UI_DIR)/den_ui_albums.c \
             $(UI_DIR)/den_ui_album_info.c $(UI_DIR)/den_ui_now_playing.c \
@@ -72,8 +73,8 @@ UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_type.c \
             $(UI_DIR)/den_ui_games.c $(UI_DIR)/den_ui_game2048.c \
             $(UI_DIR)/den_ui_sudoku.c \
             $(UI_DIR)/den_ui_router.c
-UI_UNITS := den_ui_frame den_ui_type den_ui_list den_ui_room den_ui_root \
-            den_ui_albums den_ui_album_info den_ui_now_playing \
+UI_UNITS := den_ui_frame den_ui_battery den_ui_type den_ui_list den_ui_room \
+            den_ui_root den_ui_albums den_ui_album_info den_ui_now_playing \
             den_ui_artists den_ui_artist_detail \
             den_ui_playlists den_ui_playlist_detail \
             den_ui_podcasts den_ui_podcast_detail \
@@ -81,7 +82,8 @@ UI_UNITS := den_ui_frame den_ui_type den_ui_list den_ui_room den_ui_root \
             den_ui_recent den_ui_settings den_ui_equalizer \
             den_ui_charging den_ui_sync den_ui_error den_ui_games \
             den_ui_game2048 den_ui_sudoku den_ui_router
-UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_type.h \
+UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_battery.h \
+            $(UI_DIR)/den_ui_type.h \
             $(UI_DIR)/den_ui_list.h $(UI_DIR)/den_ui_room.h \
             $(UI_DIR)/den_ui_root.h $(UI_DIR)/den_ui_albums.h \
             $(UI_DIR)/den_ui_album_info.h $(UI_DIR)/den_ui_now_playing.h \
@@ -134,7 +136,8 @@ UI_HOST_CFLAGS := -std=c99 -O2 -g $(DEN_WARN) -Wno-unused-function \
                   -fwrapv -fno-strict-aliasing -DDEN_TIMER_HOST \
                   $(UI_INCLUDES)
 
-UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_type.c \
+UI_TESTS_C := $(UI_TESTS)/test_frame.c $(UI_TESTS)/test_battery.c \
+              $(UI_TESTS)/test_type.c \
               $(UI_TESTS)/test_list.c $(UI_TESTS)/test_root.c \
               $(UI_TESTS)/test_albums.c $(UI_TESTS)/test_now_playing.c \
               $(UI_TESTS)/test_artists.c $(UI_TESTS)/test_ui_stress.c \
@@ -180,13 +183,15 @@ ui: ui-all
 # The frame suite links the framebuffer and the fake panel; the type suite adds
 # the generated atlas, because a glyph table is exactly what it is checking.
 # ppm.c is the renderers' writer and not a suite's.
-ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
+ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_battery \
+         $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
          $(UI_BUILD)/test_root $(UI_BUILD)/test_albums \
          $(UI_BUILD)/test_now_playing $(UI_BUILD)/test_artists \
          $(UI_BUILD)/test_playlists $(UI_BUILD)/test_spoken \
          $(UI_BUILD)/test_remaining $(UI_BUILD)/test_router \
          $(UI_BUILD)/test_ui_stress $(UI_BUILD)/test_games
-	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_type \
+	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_battery \
+	  $(UI_BUILD)/test_type \
 	  $(UI_BUILD)/test_list $(UI_BUILD)/test_root \
 	  $(UI_BUILD)/test_albums $(UI_BUILD)/test_now_playing \
 	  $(UI_BUILD)/test_artists $(UI_BUILD)/test_playlists \
@@ -196,6 +201,12 @@ ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_type $(UI_BUILD)/test_list \
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_battery: $(UI_TESTS)/test_battery.c $(UI_SRC) \
+                         $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                         tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 

@@ -45,7 +45,7 @@ static int test_init_defaults(void)
     CHECK_EQ(router.stack[0], DEN_UI_SCREEN_ROOT);
     CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
 
-    CHECK_EQ(router.settings.count, 11u);
+    CHECK_EQ(router.settings.count, 12u);
     CHECK_STR(router.setting_rows[0].label, "Album view");
     CHECK_STR(router.setting_rows[2].label, "Equalizer");
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].label, "About");
@@ -61,7 +61,16 @@ static int test_init_defaults(void)
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].label,
               "Brightness");
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BRIGHTNESS].value, "50%");
-    CHECK_STR(router.settings.count_text, "11 items");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BATTERY_ICON].label,
+              "Battery icon");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BATTERY_ICON].value,
+              "When charging");
+    CHECK_EQ(router.battery_percent_255, 255u);
+    CHECK_EQ(router.battery_charging, 0u);
+    CHECK_EQ(router.battery_plugged, 0u);
+    CHECK_EQ(router.battery_always_visible, 0u);
+    CHECK_EQ(den_ui_router_battery_always_visible(&router), 0u);
+    CHECK_STR(router.settings.count_text, "12 items");
 
     (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_TERRACOTTA);
     CHECK_EQ(router.palette.rgb[DEN_UI_ACCENT], ref.rgb[DEN_UI_ACCENT]);
@@ -1113,6 +1122,80 @@ static int test_error_retry_flag(void)
     return 0;
 }
 
+static int test_battery_icon_setting_and_draw(void)
+{
+    den_ui_router router;
+    den_ui_palette ref;
+
+    setup_frame();
+    den_ui_router_init(&router);
+    (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_TERRACOTTA);
+
+    /* The setter stores the level and normalises both flags to 0 or 1. */
+    CHECK_EQ(den_ui_router_set_battery(&router, 128u, 2u, 3u), DEN_OK);
+    CHECK_EQ(router.battery_percent_255, 128u);
+    CHECK_EQ(router.battery_charging, 1u);
+    CHECK_EQ(router.battery_plugged, 1u);
+    CHECK_EQ(den_ui_router_set_battery(NULL, 0u, 0u, 0u), DEN_ERR_ARGUMENT);
+
+    /* Always-visible setter, getter and their refusals. */
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_battery_always_visible(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BATTERY_ICON].value,
+              "Always");
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&router, 2u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_battery_always_visible(&router), 1u);
+    CHECK_EQ(den_ui_router_set_battery_always_visible(NULL, 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_battery_always_visible(NULL), 0u);
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&router, 0u), DEN_OK);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BATTERY_ICON].value,
+              "When charging");
+
+    /* Centre on row 11 toggles the same setting the setter writes. */
+    den_ui_root_move(&router.root, 8);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BATTERY_ICON);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_battery_always_visible(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BATTERY_ICON].value,
+              "Always");
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_battery_always_visible(&router), 0u);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD),
+             DEN_OK);
+
+    /* Unplugged and not always-visible: no icon beside the room logo, and
+     * the caller's frame is not rewritten by the router's copy. */
+    CHECK_EQ(den_ui_router_set_battery(&router, 255u, 0u, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(frame.battery_visible, 0u);
+
+    /* Plugged: the icon appears in the charging colours. */
+    CHECK_EQ(den_ui_router_set_battery(&router, 255u, 0u, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(257u, 13u), ref.rgb[DEN_UI_ACCENT]);
+
+    /* Always-visible while unplugged: muted outline, ink fill. */
+    CHECK_EQ(den_ui_router_set_battery(&router, 255u, 0u, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_MUTED]);
+    CHECK_EQ(pixel_at(260u, 15u), ref.rgb[DEN_UI_INK]);
+
+    /* The Charging screen itself suppresses the header icon. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_CHARGING), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK(pixel_at(255u, 11u) != ref.rgb[DEN_UI_ACCENT]);
+    CHECK(pixel_at(255u, 11u) != ref.rgb[DEN_UI_MUTED]);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -1140,7 +1223,8 @@ static const struct den_test_case cases[] = {
     { "play_hold_and_safe_mode_and_ladder",
       test_play_hold_and_safe_mode_and_ladder },
     { "sync_menu_cannot_pop", test_sync_menu_cannot_pop },
-    { "error_retry_flag", test_error_retry_flag }
+    { "error_retry_flag", test_error_retry_flag },
+    { "battery_icon_setting_and_draw", test_battery_icon_setting_and_draw }
 };
 
 int main(void)

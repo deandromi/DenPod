@@ -1,6 +1,8 @@
 /* den_ui_root.c — the DenPod root screen, 4px-grid editorial layout. */
 #include "den_ui_root.h"
 
+#include "den_ui_battery.h"
+
 #define ROOT_MARGIN 12u
 #define ROOT_HEADER_Y 22u
 #define ROOT_HEADER_RULE_Y 32u
@@ -420,6 +422,11 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
         room_state = DEN_UI_ROOM_PLAYING;
     }
     (void)den_ui_room_draw(frame, 284u, 4u, room_state);
+    if (frame->battery_visible != 0u)
+    {
+        (void)den_ui_battery_draw(frame, frame->battery_percent_255,
+                                  frame->battery_charging);
+    }
     (void)den_ui_hairline(frame, ROOT_MARGIN, ROOT_HEADER_RULE_Y,
                           DEN_UI_COLUMN);
 

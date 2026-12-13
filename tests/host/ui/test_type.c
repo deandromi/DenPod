@@ -242,17 +242,121 @@ static int test_fit_never_splits_a_codepoint(void)
     return 0;
 }
 
-static int test_a_missing_code_point_is_skipped(void)
+static int test_a_missing_code_point_falls_back(void)
 {
     ink_box box;
+    ink_box plain;
+    const uint32_t question = den_ui_type_width(DEN_UI_NAME, "?");
+
+    CHECK(question > 0u);
+    /* A code point the atlas does not carry (U+4E2D here) advances and
+     * draws as '?', so the word around it never collapses. */
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xE4\xB8\xAD"), question);
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "A\xE4\xB8\xAD" "B"),
+             den_ui_type_width(DEN_UI_NAME, "A?B"));
 
     reset();
-    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xE4\xB8\xAD"), 0u);
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 10, 40, "AB", DEN_UI_INK),
+             DEN_OK);
+    plain = ink();
+
+    reset();
     CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 10, 40, "A\xE4\xB8\xAD" "B",
                               DEN_UI_INK),
              DEN_OK);
     box = ink();
-    CHECK(box.count > 0u);
+    CHECK(box.count > plain.count);
+    CHECK(box.x1 > plain.x1);
+    return 0;
+}
+
+static int test_nfd_composes_to_latin1(void)
+{
+    static const char *const pairs[][2] = {
+        { "Beyonc\x65\xcc\x81", "Beyonc\xc3\xa9" },
+        { "Cafe\xcc\x81", "Caf\xc3\xa9" },
+        { "nai\xcc\x88ve", "na\xc3\xafve" },
+        { "Espa" "n\xcc\x83" "a", "Espa\xc3\xb1" "a" },
+        { "\x41\xcc\x8angstr\x6f\xcc\x88m", "\xc3\x85ngstr\xc3\xb6m" },
+        { "\x63\xcc\xa7", "\xc3\xa7" },
+        { "\x55\xcc\x88", "\xc3\x9c" }
+    };
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)(sizeof(pairs) / sizeof(pairs[0])); i++)
+    {
+        CHECK_EQ(den_ui_type_width(DEN_UI_NAME, pairs[i][0]),
+                 den_ui_type_width(DEN_UI_NAME, pairs[i][1]));
+        CHECK_EQ(den_ui_type_width(DEN_UI_META, pairs[i][0]),
+                 den_ui_type_width(DEN_UI_META, pairs[i][1]));
+    }
+
+    /* The drawn ink is the precomposed glyph's ink, not the base letter's
+     * plus a dropped mark. */
+    reset();
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 10, 60,
+                              "Beyonc\xc3\xa9", DEN_UI_INK),
+             DEN_OK);
+    {
+        ink_box want = ink();
+
+        reset();
+        CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_NAME, 10, 60,
+                                  "Beyonc\x65\xcc\x81", DEN_UI_INK),
+                 DEN_OK);
+        {
+            ink_box got = ink();
+
+            CHECK_EQ(got.count, want.count);
+            CHECK_EQ(got.x0, want.x0);
+            CHECK_EQ(got.x1, want.x1);
+            CHECK_EQ(got.y0, want.y0);
+            CHECK_EQ(got.y1, want.y1);
+        }
+    }
+    return 0;
+}
+
+static int test_standalone_combining_marks_are_skipped(void)
+{
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xcc\x81"), 0u);
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xcc\x81" "ab"),
+             den_ui_type_width(DEN_UI_NAME, "ab"));
+    /* A second acute after a composed pair is standalone and skipped. */
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "a\xcc\x81\xcc\x81"),
+             den_ui_type_width(DEN_UI_NAME, "\xc3\xa1"));
+    return 0;
+}
+
+static int test_punctuation_outside_latin1_normalises(void)
+{
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xe2\x80\x93"),
+             den_ui_type_width(DEN_UI_NAME, "-"));
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xe2\x80\x94"),
+             den_ui_type_width(DEN_UI_NAME, "-"));
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xe2\x80\x98"),
+             den_ui_type_width(DEN_UI_NAME, "'"));
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xe2\x80\x99"),
+             den_ui_type_width(DEN_UI_NAME, "'"));
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xe2\x80\x9c"),
+             den_ui_type_width(DEN_UI_NAME, "\""));
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "\xe2\x80\x9d"),
+             den_ui_type_width(DEN_UI_NAME, "\""));
+    CHECK_EQ(den_ui_type_width(DEN_UI_NAME, "a\xe2\x80\x94" "b"),
+             den_ui_type_width(DEN_UI_NAME, "a-b"));
+    return 0;
+}
+
+static int test_fit_never_splits_an_nfd_pair(void)
+{
+    const char *word = "Beyonc\x65\xcc\x81"; /* 6 letters + e + combining */
+    const uint32_t whole = den_ui_type_width(DEN_UI_NAME, word);
+    const uint32_t prefix = den_ui_type_width(DEN_UI_NAME, "Beyonc");
+
+    CHECK_EQ(den_ui_type_fit(DEN_UI_NAME, word, whole), 9u);
+    /* One pixel short of the composed é: the answer stops before the 'e',
+     * never between the base letter and its combining mark. */
+    CHECK_EQ(den_ui_type_fit(DEN_UI_NAME, word, prefix + 1u), 6u);
     return 0;
 }
 
@@ -330,7 +434,14 @@ static const struct den_test_case cases[] = {
     {"advance moves the pen", test_advance_moves_the_pen},
     {"draw clips at the viewport", test_draw_clips_at_the_viewport},
     {"fit never splits a code point", test_fit_never_splits_a_codepoint},
-    {"a missing code point is skipped", test_a_missing_code_point_is_skipped},
+    {"a missing code point falls back",
+     test_a_missing_code_point_falls_back},
+    {"nfd composes to latin1", test_nfd_composes_to_latin1},
+    {"standalone combining marks are skipped",
+     test_standalone_combining_marks_are_skipped},
+    {"punctuation outside latin1 normalises",
+     test_punctuation_outside_latin1_normalises},
+    {"fit never splits an nfd pair", test_fit_never_splits_an_nfd_pair},
     {"blend stays between the two roles", test_blend_stays_between_the_two_roles},
     {"draw marks only the rows it wrote",
      test_draw_marks_only_the_rows_it_wrote},

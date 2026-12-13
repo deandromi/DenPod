@@ -2,6 +2,8 @@
 #include "den_ui_albums.h"
 #include "den_ui_list.h"
 
+#include "den_ui_battery.h"
+
 #define ALBUMS_MARGIN 12u
 #define ALBUMS_HEADER_Y 22u
 #define ALBUMS_HEADER_RULE_Y 32u
@@ -118,14 +120,23 @@ void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
     }
     if (right_meta != NULL)
     {
+        uint16_t meta_right =
+            (frame->battery_visible != 0u)
+                ? (uint16_t)DEN_UI_BATTERY_META_RIGHT
+                : (uint16_t)ALBUMS_META_RIGHT;
         uint32_t mw = den_ui_type_width(DEN_UI_META, right_meta);
-        uint16_t mx = (mw < ALBUMS_META_RIGHT)
-                          ? (uint16_t)(ALBUMS_META_RIGHT - mw)
+        uint16_t mx = (mw < (uint32_t)meta_right)
+                          ? (uint16_t)((uint32_t)meta_right - mw)
                           : ALBUMS_MARGIN;
         (void)den_ui_type_draw(frame, DEN_UI_META, mx, 21u, right_meta,
                                DEN_UI_MUTED);
     }
     (void)den_ui_room_draw(frame, ALBUMS_ROOM_X, ALBUMS_ROOM_Y, room_state);
+    if (frame->battery_visible != 0u)
+    {
+        (void)den_ui_battery_draw(frame, frame->battery_percent_255,
+                                  frame->battery_charging);
+    }
     (void)den_ui_hairline(frame, ALBUMS_MARGIN, ALBUMS_HEADER_RULE_Y,
                           DEN_UI_COLUMN);
 }

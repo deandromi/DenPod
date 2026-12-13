@@ -86,6 +86,9 @@ void den_ui_frame_bind(den_ui_frame *frame, den_fb *fb)
     frame->clip.y = 0u;
     frame->clip.w = (uint16_t)DEN_FB_W;
     frame->clip.h = (uint16_t)DEN_FB_H;
+    frame->battery_visible = 0u;
+    frame->battery_percent_255 = 0u;
+    frame->battery_charging = 0u;
     frame->fills = 0u;
     frame->clipped = 0u;
     frame->refused = 0u;

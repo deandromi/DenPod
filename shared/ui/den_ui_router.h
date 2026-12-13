@@ -69,7 +69,7 @@
 #define DEN_UI_ROUTER_DEPTH 4u
 
 /* §4.7's seven rows, §5.6's accent, Repeat, ReplayGain and Brightness. */
-#define DEN_UI_ROUTER_ROWS 11u
+#define DEN_UI_ROUTER_ROWS 12u
 #define DEN_UI_ROUTER_ROW_ALBUM_VIEW 0u
 #define DEN_UI_ROUTER_ROW_FORMAT 1u
 #define DEN_UI_ROUTER_ROW_EQUALIZER 2u
@@ -81,6 +81,7 @@
 #define DEN_UI_ROUTER_ROW_REPEAT 8u
 #define DEN_UI_ROUTER_ROW_REPLAYGAIN 9u
 #define DEN_UI_ROUTER_ROW_BRIGHTNESS 10u
+#define DEN_UI_ROUTER_ROW_BATTERY_ICON 11u
 
 typedef enum den_ui_rg_mode
 {
@@ -188,6 +189,10 @@ typedef struct den_ui_router
     uint8_t eq_custom_active;
     uint8_t safe_mode;
     uint8_t error_retry_requested;
+    uint8_t battery_percent_255;
+    uint8_t battery_charging;
+    uint8_t battery_plugged;
+    uint8_t battery_always_visible;
 
     den_ui_router_library library;        /* the caller's, by pointer */
 } den_ui_router;
@@ -333,6 +338,19 @@ den_err den_ui_router_set_backlight_index(den_ui_router *router, uint8_t index);
 uint8_t den_ui_router_brightness_index(const den_ui_router *router);
 den_err den_ui_router_set_brightness_index(den_ui_router *router, uint8_t index);
 uint8_t den_ui_router_brightness_level(const den_ui_router *router);
+
+/* The header battery icon's state. The setter normalises `charging` and
+ * `plugged` to 0 or 1; DEN_ERR_ARGUMENT for a NULL router. The
+ * always-visible setting is the "Battery icon" Settings row: 0 draws the
+ * icon only while plugged or charging, 1 draws it always (except on the
+ * Charging screen, which the draw path suppresses). A NULL router reads 0;
+ * a value above 1 is DEN_ERR_ARGUMENT and changes nothing. */
+den_err den_ui_router_set_battery(den_ui_router *router,
+                                  uint8_t percent_255, uint8_t charging,
+                                  uint8_t plugged);
+uint8_t den_ui_router_battery_always_visible(const den_ui_router *router);
+den_err den_ui_router_set_battery_always_visible(den_ui_router *router,
+                                                 uint8_t always_visible);
 
 /* §4.1's inline sleep timer. sleep_mode is the root's choice: Off, 15 minutes,
  * 30 minutes or End of album. sleep_minutes is that choice in minutes for the

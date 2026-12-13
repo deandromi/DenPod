@@ -93,6 +93,9 @@ typedef struct den_ui_frame
     den_fb *fb;                 /* the one buffer; never this module's */
     const den_ui_palette *palette;
     den_ui_rect clip;           /* the viewport, in panel pixels */
+    uint8_t battery_visible;
+    uint8_t battery_percent_255;
+    uint8_t battery_charging;
     uint32_t fills;             /* fills issued, summed */
     uint32_t clipped;           /* fills the viewport reduced, summed */
     uint32_t refused;           /* fills the viewport removed entirely */
