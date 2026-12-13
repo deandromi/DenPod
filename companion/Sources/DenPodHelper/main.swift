@@ -49,7 +49,9 @@ usage: DenPodHelper <command> [arguments]
   verify    <slice|disk>               diskutil verifyVolume /dev/<slice|disk>
   repair    <slice|disk>               diskutil repairVolume /dev/<slice|disk>
   raw-image <disk> <destination.img>   dd if=/dev/r<disk> of=<destination.img>
-  dfu-flash <image>                    dfu-util -a 0 -D <image>
+  eject     <disk>                     diskutil eject /dev/<disk>
+  dfu-flash <image>                    mks5lboot --bl-inst <image.ipod>, or
+                                       dfu-util -a 0 -D <image.dfu|.bin|.img>
   install-firmware <disk> <part.img|part.part> <seekSectors>
                                        dd if=<image> of=/dev/r<disk> bs=512
                                        seek=<seekSectors> conv=sync
@@ -102,6 +104,12 @@ case "unmount":
     }
     command = .unmountDisk(bsdDisk: operands[0])
 
+case "eject":
+    guard operands.count == 1 else {
+        fail("usage: DenPodHelper eject <disk>", subcommand: subcommand, code: 64)
+    }
+    command = .ejectDisk(bsdDisk: operands[0])
+
 case "verify":
     guard operands.count == 1 else {
         fail("usage: DenPodHelper verify <slice>", subcommand: subcommand, code: 64)
@@ -122,7 +130,7 @@ case "raw-image":
 
 case "dfu-flash":
     guard operands.count == 1 else {
-        fail("usage: DenPodHelper dfu-flash <bootloader.dfu|.bin|.img>", subcommand: subcommand, code: 64)
+        fail("usage: DenPodHelper dfu-flash <bootloader.ipod|.dfu|.bin|.img>", subcommand: subcommand, code: 64)
     }
     command = .dfuFlashBootloader(imagePath: operands[0])
 
@@ -179,6 +187,9 @@ switch command {
 case .serviceStatus, .serviceUnlock, .serviceRelock:
     do {
         let target = try command.validatedServiceTarget()
+        // A mounted volume holds the exclusive SCSI access the 0xE0 task
+        // needs; claim the disk first, whatever the query.
+        runDiskutil(["unmountDisk", "force", "/dev/\(target.bsdDisk)"])
         let payload = try SCSIPassthrough.execute(bsdDisk: target.bsdDisk,
                                                   action: target.action)
         let encoder = JSONEncoder()
@@ -234,41 +245,94 @@ default:
 
 // MARK: - run
 
-let process = Process()
-process.executableURL = URL(fileURLWithPath: executable)
-process.arguments = arguments
+switch command {
+case .installFirmwarePartition(let disk, let partPath, let seek):
+    // `arguments()` and the shrouded-LUN guard above have already vetted this
+    // write. Force-unmount, then write in-process — aligned, MBR-checked and
+    // read-back verified — instead of a blind `dd` that cannot tell a
+    // records-origin image from a partition-origin one.
+    runDiskutil(["unmountDisk", "force", "/dev/\(disk)"])
+    do {
+        let proof = try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partPath,
+            targetPath: "/dev/r\(disk)",
+            seekSectors: seek)
+        emit(HelperResponse(ok: true,
+                            subcommand: subcommand,
+                            executable: "IOKit.rawdisk",
+                            arguments: arguments,
+                            exitCode: 0,
+                            stdout: proof,
+                            stderr: "",
+                            error: nil))
+        exit(0)
+    } catch {
+        fail(error.localizedDescription, subcommand: subcommand, code: 1)
+    }
 
-let stdoutPipe = Pipe()
-let stderrPipe = Pipe()
-process.standardOutput = stdoutPipe
-process.standardError = stderrPipe
+case .repairVolume(let slice):
+    let result = runRepairFlow(slice: slice)
+    emit(HelperResponse(ok: result.status == 0,
+                        subcommand: subcommand,
+                        executable: PrivilegedCommand.diskutilPath,
+                        arguments: ["repairVolume", "/dev/\(slice)"],
+                        exitCode: result.status,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        error: result.status == 0
+                            ? nil
+                            : "command exited with status \(result.status)"))
+    exit(result.status)
 
-do {
-    try process.run()
-} catch {
-    fail("could not start \(executable): \(error)", subcommand: subcommand, code: 70)
+case .unmountDisk(let disk):
+    // Claim the disk; a busy volume that refuses a plain unmount is retried
+    // forced, in the same run, rather than reported as a failure.
+    var result = runProcessCaptured(executable: executable, arguments: arguments)
+    var responseArguments = arguments
+    if result.status != 0 {
+        let forceArguments = ["unmountDisk", "force", "/dev/\(disk)"]
+        let retry = runProcessCaptured(
+            executable: PrivilegedCommand.diskutilPath,
+            arguments: forceArguments)
+        result.stdout += retry.stdout
+        result.stderr += retry.stderr
+        result.status = retry.status
+        responseArguments = forceArguments
+    }
+    emit(HelperResponse(ok: result.status == 0,
+                        subcommand: subcommand,
+                        executable: executable,
+                        arguments: responseArguments,
+                        exitCode: result.status,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        error: result.status == 0
+                            ? nil
+                            : "command exited with status \(result.status)"))
+    exit(result.status)
+
+case .dfuFlashBootloader:
+    let result = runDFUFlash(executable: executable, arguments: arguments)
+    emit(HelperResponse(ok: result.status == 0,
+                        subcommand: subcommand,
+                        executable: executable,
+                        arguments: arguments,
+                        exitCode: result.status,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        error: result.status == 0
+                            ? nil
+                            : "command exited with status \(result.status)"))
+    exit(result.status)
+
+default:
+    break
 }
 
-final class HelperPipeBox: @unchecked Sendable { var data = Data() }
-let outBox = HelperPipeBox()
-let errBox = HelperPipeBox()
-let pipeGroup = DispatchGroup()
-pipeGroup.enter()
-DispatchQueue.global(qos: .utility).async {
-    outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    pipeGroup.leave()
-}
-pipeGroup.enter()
-DispatchQueue.global(qos: .utility).async {
-    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-    pipeGroup.leave()
-}
-pipeGroup.wait()
-
-process.waitUntilExit()
-let status = process.terminationStatus
-var stdoutText = String(decoding: outBox.data, as: UTF8.self)
-let stderrText = String(decoding: errBox.data, as: UTF8.self)
+let genericRun = runProcessCaptured(executable: executable, arguments: arguments)
+let status = genericRun.status
+var stdoutText = genericRun.stdout
+let stderrText = genericRun.stderr
 
 // `partitionDisk` leaves DENSTATE as untyped free space (on a real Mac it
 // writes only entry 0 and zeroes entries 1...3, so `patchedMBR`
@@ -350,5 +414,149 @@ func runDiskutil(_ diskutilArguments: [String]) {
         process.waitUntilExit()
     } catch {
         // Best effort: the caller's own verdict already stands.
+    }
+}
+
+// MARK: - captured process runs
+
+struct CapturedRun {
+    var status: Int32
+    var stdout: String
+    var stderr: String
+}
+
+/// Run one fixed executable with one fixed argv, capturing both streams.
+/// A process that cannot start is status 70 with the refusal in stderr —
+/// the caller's envelope says so, as the generic path always has.
+func runProcessCaptured(executable: String, arguments: [String]) -> CapturedRun {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = arguments
+
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    process.standardOutput = stdoutPipe
+    process.standardError = stderrPipe
+
+    do {
+        try process.run()
+    } catch {
+        return CapturedRun(status: 70, stdout: "",
+                           stderr: "could not start \(executable): \(error)")
+    }
+
+    final class HelperPipeBox: @unchecked Sendable { var data = Data() }
+    let outBox = HelperPipeBox()
+    let errBox = HelperPipeBox()
+    let pipeGroup = DispatchGroup()
+    pipeGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.leave()
+    }
+    pipeGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        pipeGroup.leave()
+    }
+    pipeGroup.wait()
+
+    process.waitUntilExit()
+    return CapturedRun(
+        status: process.terminationStatus,
+        stdout: String(decoding: outBox.data, as: UTF8.self),
+        stderr: String(decoding: errBox.data, as: UTF8.self))
+}
+
+/// `disk7s2` → `disk7`; a whole disk names itself.
+func rootDiskName(_ sliceOrDisk: String) -> String {
+    var root = sliceOrDisk
+    while let slice = root.range(of: #"s\d+$"#, options: .regularExpression) {
+        root.removeSubrange(slice)
+    }
+    return root
+}
+
+/// §8.7's repair, with the E-08 journal-replay fallbacks the Sync Mode
+/// superfloppy needs:
+///
+///   1. force-unmount the whole disk, so nothing remounts mid-repair;
+///   2. `diskutil repairVolume` (which reaches `fsck_hfs`);
+///   3. on failure — the common case for an unmounted superfloppy — fall
+///      back to `/sbin/fsck_hfs -fy` on the raw device, a genuine HFS+
+///      journal replay (never `-d`, never an erase);
+///   4. on success, force-unmount again at once, so macOS cannot leave the
+///      volume auto-remounted with `kHFSVolumeUnmountedBit` clear, then
+///      verify read-only with `/sbin/fsck_hfs -n -f` and fail if it fails.
+func runRepairFlow(slice: String) -> CapturedRun {
+    let rootDisk = rootDiskName(slice)
+    runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+
+    var result = runProcessCaptured(
+        executable: PrivilegedCommand.diskutilPath,
+        arguments: ["repairVolume", "/dev/\(slice)"])
+
+    if result.status != 0 {
+        let fallback = runProcessCaptured(
+            executable: "/sbin/fsck_hfs",
+            arguments: ["-fy", "/dev/r\(slice)"])
+        result.stdout += fallback.stdout
+        result.stderr += fallback.stderr
+        result.status = fallback.status
+    }
+
+    if result.status == 0 {
+        runDiskutil(["unmountDisk", "force", "/dev/\(rootDisk)"])
+        let verification = runProcessCaptured(
+            executable: "/sbin/fsck_hfs",
+            arguments: ["-n", "-f", "/dev/r\(slice)"])
+        result.stdout += verification.stdout
+        result.stderr += verification.stderr
+        if verification.status != 0 {
+            result.status = verification.status
+        }
+    }
+
+    return result
+}
+
+/// Flash a bootloader with Apple's device helpers held still. The stopped
+/// processes are always continued — the `defer` runs when this function
+/// returns, before the caller prints and exits (a top-level `exit` would
+/// never run a top-level `defer`).
+func runDFUFlash(executable: String, arguments: [String]) -> CapturedRun {
+    let stopped = stopAppleDeviceHelpers()
+    defer { resumeAppleDeviceHelpers(stopped) }
+    return runProcessCaptured(executable: executable, arguments: arguments)
+}
+
+/// `SIGSTOP` every running Apple device helper that would claim the DFU
+/// device mid-flash, found by exact name through `/usr/bin/pgrep -x`.
+func stopAppleDeviceHelpers() -> [pid_t] {
+    var stopped: [pid_t] = []
+    let names = [
+        "AMPDevicesAgent",
+        "AMPDeviceDiscoveryAgent",
+        "com.apple.amp.devicesui",
+        "iTunesHelper",
+    ]
+    for name in names {
+        let lookup = runProcessCaptured(executable: "/usr/bin/pgrep",
+                                        arguments: ["-x", name])
+        guard lookup.status == 0 else { continue }
+        for line in lookup.stdout.split(separator: "\n") {
+            let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let pid = pid_t(text), pid > 0 else { continue }
+            if kill(pid, SIGSTOP) == 0 {
+                stopped.append(pid)
+            }
+        }
+    }
+    return stopped
+}
+
+func resumeAppleDeviceHelpers(_ pids: [pid_t]) {
+    for pid in pids {
+        _ = kill(pid, SIGCONT)
     }
 }

@@ -13,10 +13,10 @@
 //   * Arguments are always one argv array. The only place a shell is involved is
 //     `osascript`, and it receives a command line this file quoted itself
 //     (`shellQuote`), with every argument wrapped in single quotes.
-//   * Only the subcommands that need root are elevated. `unmount` and `verify`
-//     do not, so they run directly and do not ask for a password; the helper
-//     refuses any subcommand it does not document before it chooses an
-//     executable, so an unknown name has nothing to be privileged for.
+//   * Only the subcommands that need root are elevated. `unmount`, `verify`
+//     and `eject` do not, so they run directly and do not ask for a password;
+//     the helper refuses any subcommand it does not document before it chooses
+//     an executable, so an unknown name has nothing to be privileged for.
 //   * Elevation, when needed, is one `do shell script … with administrator
 //     privileges`. There is no installed privileged daemon and no launchd job;
 //     the helper is the thing that is signed, and the app asks macOS to run that
@@ -125,10 +125,11 @@ public enum DenPodHelperRunner {
     /// Whether a subcommand needs administrator rights.
     ///
     /// Only the eight subcommands that write a disk or talk SCSI to it are
-    /// elevated. `unmount` and `verify` change nothing and run directly, and a
-    /// subcommand the helper does not document is not elevated either: the
-    /// helper refuses it before choosing an executable, so there is nothing to
-    /// privilege and a password prompt would only be noise.
+    /// elevated. `unmount`, `verify` and `eject` change nothing on disk and
+    /// run directly, and a subcommand the helper does not document is not
+    /// elevated either: the helper refuses it before choosing an executable,
+    /// so there is nothing to privilege and a password prompt would only be
+    /// noise.
     public static func requiresElevation(subcommand: String?) -> Bool {
         guard let subcommand else { return false }
         return elevatedSubcommands.contains(subcommand)

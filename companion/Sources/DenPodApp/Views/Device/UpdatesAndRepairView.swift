@@ -73,6 +73,10 @@ public struct UpdatesAndRepairView: View {
 
     @State private var showingInstallWizard = false
 
+    @State private var bundledArtifacts: BundledReleaseArtifacts?
+    @State private var journalCheckText: String?
+    @State private var showingRepairDiskSheet = false
+
     public init() {}
 
     public var body: some View {
@@ -80,6 +84,7 @@ public struct UpdatesAndRepairView: View {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 installWizardEntry
+                bundledSection
                 updatesSection
                 repairSection
                 firstInstallSection
@@ -127,10 +132,18 @@ public struct UpdatesAndRepairView: View {
                 Task { await writeFirmwareToChosenDisk(disk) }
             }
         }
-        .onAppear {
-            if firmwareImage == nil {
-                firmwareImage = FirmwarePacker.defaultImage()
+        .sheet(isPresented: $showingRepairDiskSheet) {
+            RepairDiskPickerSheet { disk in
+                showingRepairDiskSheet = false
+                selectRepairDisk(disk)
             }
+        }
+        .onChange(of: repairPresenceKey) { _, _ in
+            refreshBundledArtifacts()
+            syncRepairTarget()
+        }
+        .onAppear {
+            refreshBundledArtifacts()
         }
     }
 
@@ -253,6 +266,20 @@ public struct UpdatesAndRepairView: View {
                 }
             }
 
+            if canUseSyncModeUpdate {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button("Update Firmware via Sync Mode (No Admin Required)") {
+                        Task { await installFirmwareViaSyncMode() }
+                    }
+                    .disabled(isWorking || isReadingDevice)
+
+                    Text("Stages the verified dual-slot .denpod package at .denpod/update.denpod on the mounted volume, then ejects the DenPod. On reboot the DenPod verifies the Ed25519 signatures and payload hash itself, flashes its inactive A/B slot, and starts the new firmware automatically — no administrator password and no raw-disk access.")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if let decision = store.availableUpdate {
                 updateDecision(decision)
             } else {
@@ -264,6 +291,126 @@ public struct UpdatesAndRepairView: View {
         }
         .padding(.bottom, 24)
         .denPodBlockHairline()
+    }
+
+    /// The facts whose change re-resolves the repair target and refreshes
+    /// the bundled-images panel: the mounted device, and the USB-attached
+    /// device (name, mounted state, disks, Service Mode) behind it. An
+    /// unmounted E-08 DenPod changes this key the moment it enumerates, so
+    /// its repair target appears without a manual refresh.
+    private var repairPresenceKey: String {
+        [
+            store.monitor.connectedDevice?.id ?? "",
+            store.monitor.attachedDevice?.name ?? "",
+            String(store.monitor.attachedDevice?.isMounted ?? false),
+            store.monitor.attachedDevice?.bsdDisks.joined(separator: ",") ?? "",
+            String(store.monitor.attachedDevice?.isServiceMode ?? false),
+        ].joined(separator: "|")
+    }
+
+    private var bundledSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Bundled in this Companion Build")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            if let bundled = bundledArtifacts {
+                if let commit = bundled.gitCommit, !commit.isEmpty {
+                    infoLine("Build commit", String(commit.prefix(12)))
+                }
+                if let builtAt = bundled.builtAtUTC, !builtAt.isEmpty {
+                    infoLine("Built", builtAt)
+                }
+                bundledLine("Firmware update (.denpod)",
+                            url: bundled.denpodURL,
+                            name: BundledReleaseArtifacts.denpodFileName,
+                            artifacts: bundled.artifacts)
+                bundledLine("Firmware part (.part)",
+                            url: bundled.partURL,
+                            name: BundledReleaseArtifacts.partFileName,
+                            artifacts: bundled.artifacts)
+                bundledLine("Firmware binary (.bin)",
+                            url: bundled.firmwareBinURL,
+                            name: BundledReleaseArtifacts.firmwareBinFileName,
+                            artifacts: bundled.artifacts)
+                bundledLine("Bootloader (.ipod)",
+                            url: bundled.bootloaderURL,
+                            name: BundledReleaseArtifacts.bootloaderFileName,
+                            artifacts: bundled.artifacts)
+                bundledLine("Update manifest",
+                            url: bundled.updateManifestURL,
+                            name: BundledReleaseArtifacts.bundledManifestFileName,
+                            artifacts: bundled.artifacts)
+            } else {
+                Text("Looking for the images bundled with this build…")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+            }
+        }
+        .padding(.bottom, 24)
+        .denPodBlockHairline()
+    }
+
+    private func bundledLine(_ label: String, url: URL?, name: String,
+                             artifacts: [String: BundledReleaseArtifacts.ArtifactInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            infoLine(label, url?.lastPathComponent ?? "Not bundled")
+            if let url {
+                Text(url.path)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(DenPodTheme.muted)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let info = artifacts[name] {
+                    Text("SHA-256 \(info.sha256.prefix(16))… · \(bytesText(info.bytes))")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(DenPodTheme.muted)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    /// Re-discover the bundled images and pre-select them: the `.denpod`
+    /// package in Sync Mode (where it installs with no admin), otherwise the
+    /// `.part` (or the workspace ELF), and the bundled `.ipod` bootloader.
+    /// A person's own earlier choice is never overwritten.
+    private func refreshBundledArtifacts() {
+        bundledArtifacts = BundledReleaseArtifacts.discover()
+        guard let bundled = bundledArtifacts else { return }
+        if firmwareImage == nil {
+            let inSyncMode = store.monitor.connectedDevice.map { !$0.isServiceMode } ?? false
+            firmwareImage = inSyncMode
+                ? (bundled.denpodURL ?? bundled.partURL ?? FirmwarePacker.defaultImage())
+                : (bundled.partURL ?? FirmwarePacker.defaultImage())
+        }
+        if bootloaderImage == nil {
+            bootloaderImage = bundled.bootloaderURL
+        }
+    }
+
+    /// True when a mounted DenPod in Sync Mode (not Service Mode) can take a
+    /// staged `.denpod` update over the cable.
+    private var isMountedSyncModeDevice: Bool {
+        guard let device = store.monitor.connectedDevice else { return false }
+        return !device.isServiceMode
+    }
+
+    /// The `.denpod` package a Sync Mode update would stage: the person's
+    /// selection when it is one, else the bundled package.
+    private var syncModeDenpodURL: URL? {
+        if let firmwareImage,
+           firmwareImage.pathExtension.lowercased() == "denpod" {
+            return firmwareImage
+        }
+        return bundledArtifacts?.denpodURL
+    }
+
+    private var canUseSyncModeUpdate: Bool {
+        isMountedSyncModeDevice
+            && store.monitor.connectedDevice?.bsdDisk != nil
+            && syncModeDenpodURL != nil
     }
 
     private func deviceVersions(_ device: ConnectedDevice) -> some View {
@@ -473,7 +620,7 @@ public struct UpdatesAndRepairView: View {
             }
 
             if decision.steps.contains(.dfuBootloader) && bootloaderImage == nil {
-                Text("Choose the bootloader image before the DFU step. The helper accepts .dfu, .bin and .img files.")
+                Text("Choose the bootloader image before the DFU step. The helper accepts .ipod (via mks5lboot), .dfu, .bin and .img files.")
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -506,6 +653,18 @@ public struct UpdatesAndRepairView: View {
         await store.checkForUpdates()
     }
 
+    /// Open-panel types for `extensions`. An extension with no declared
+    /// UTI (`.ipod`, `.denpod`) maps to nil, which would silently make it
+    /// unpickable; the generic data type keeps it selectable and the
+    /// helper's own extension validation remains the refusal.
+    private static func imageContentTypes(forExtensions extensions: [String]) -> [UTType] {
+        var types = extensions.compactMap { UTType(filenameExtension: $0) }
+        if types.count < extensions.count {
+            types.append(.data)
+        }
+        return types
+    }
+
     private func chooseBootloaderImage() {
         let panel = NSOpenPanel()
         panel.title = "Choose the bootloader image"
@@ -513,9 +672,8 @@ public struct UpdatesAndRepairView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = ["dfu", "bin", "img"].compactMap {
-            UTType(filenameExtension: $0)
-        }
+        panel.allowedContentTypes = Self.imageContentTypes(
+            forExtensions: ["ipod", "dfu", "bin", "img"])
         guard panel.runModal() == .OK, let url = panel.url else { return }
         bootloaderImage = url
         bootloaderFlashed = false
@@ -573,7 +731,7 @@ public struct UpdatesAndRepairView: View {
                 }
             }
 
-            Text("A `.elf` is packed by tools/image/den_fw_pack.py with `--part-origin records` and the development key. A `.part` or `.img` must already begin with the `DENPBOOT` record header. The write targets the boot-record sector (0x4000) and never the macOS startup disk.")
+            Text("A `.elf` is packed by tools/image/den_fw_pack.py with `--part-origin records` and the development key. A `.part` or `.img` must already begin with the `DENPBOOT` record header (records- or partition-origin). A `.denpod` dual-slot package installs over Sync Mode by staging (see above). The raw write targets the boot-record sector (0x4000) and never the macOS startup disk.")
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -588,9 +746,8 @@ public struct UpdatesAndRepairView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = ["elf", "part", "img"].compactMap {
-            UTType(filenameExtension: $0)
-        }
+        panel.allowedContentTypes = Self.imageContentTypes(
+            forExtensions: ["denpod", "elf", "part", "img"])
         guard panel.runModal() == .OK, let url = panel.url else { return }
         firmwareImage = url
         firmwarePackage = nil
@@ -609,6 +766,18 @@ public struct UpdatesAndRepairView: View {
         guard !isWorking else { return }
         guard let image = effectiveFirmwareImage else {
             updateResult = "Choose a firmware image first. A `.elf` is packed; a `.part` or `.img` is written as it is."
+            return
+        }
+
+        // A `.denpod` package installs over Sync Mode by staging, not by raw
+        // sectors: route it there whenever the mounted Sync Mode device (or
+        // its bundled package) is the one selected.
+        if image.pathExtension.lowercased() == "denpod" {
+            if isMountedSyncModeDevice {
+                await installFirmwareViaSyncMode()
+            } else {
+                updateResult = "A .denpod update package is installed over USB Sync Mode: connect the DenPod mounted (not in Service Mode), then run the Sync Mode update. In Service Mode, choose the .part image instead."
+            }
             return
         }
 
@@ -648,18 +817,106 @@ public struct UpdatesAndRepairView: View {
         }
     }
 
+    /// Option A: install a dual-slot `.denpod` package in Sync Mode, with no
+    /// administrator password and no raw-disk access. The package is fully
+    /// inspected (envelope, both slot manifests, payload SHA-256), compared
+    /// with the active release manifest when there is one, staged atomically
+    /// at `.denpod/update.denpod`, and the DenPod is ejected — after which it
+    /// verifies the Ed25519 signatures itself, flashes its inactive A/B
+    /// slot and reboots into the new firmware.
+    private func installFirmwareViaSyncMode() async {
+        guard !isWorking else { return }
+        guard let device = store.monitor.connectedDevice,
+              !device.isServiceMode,
+              let disk = device.bsdDisk,
+              !FirmwareDisks.isSystemDisk(disk) else {
+            updateResult = "Sync Mode update needs a mounted DenPod in Sync Mode (not Service Mode) with a readable disk identifier."
+            return
+        }
+        guard let packageURL = syncModeDenpodURL else {
+            updateResult = "No .denpod update package is available. Choose one, or use a build that bundles one."
+            return
+        }
+
+        isWorking = true
+        defer { isWorking = false }
+        updateResult = "Verifying the update package…"
+
+        let inspected: FirmwareUpdatePackage
+        do {
+            inspected = try await Task.detached(priority: .userInitiated) {
+                try FirmwareUpdatePackage.inspect(at: packageURL)
+            }.value
+        } catch {
+            updateResult = "Sync Mode update refused: \(error.localizedDescription)"
+            return
+        }
+
+        if let manifest = store.activeManifest,
+           let refusal = FirmwareUpdatePackage.verify(at: packageURL, against: manifest) {
+            updateResult = refusal
+            return
+        }
+
+        let staged: StagedUpdate
+        do {
+            staged = try await Task.detached(priority: .userInitiated) {
+                try FirmwareUpdatePackage.stage(from: packageURL,
+                                                toVolume: device.mountURL)
+            }.value
+        } catch {
+            updateResult = "Sync Mode update refused: \(error.localizedDescription)"
+            return
+        }
+
+        updateResult = "Update staged at .denpod/update.denpod "
+            + "(\(bytesText(staged.totalBytes)), payload SHA-256 "
+            + staged.payloadSHA256.hex.prefix(12)
+            + "… from \(packageURL.lastPathComponent), board "
+            + boardText(inspected.header.boardID)
+            + "). Ejecting the DenPod…"
+
+        let eject = await DenPodHelperRunner.run(["eject", disk])
+        if eject.ok {
+            updateResult = "Update staged and DenPod ejected. On reboot the DenPod will verify the Ed25519 signatures and payload hash, flash its inactive A/B slot, and start the new firmware automatically. Keep the cable connected until it reboots."
+        } else {
+            updateResult = "Update staged at .denpod/update.denpod "
+                + "(\(bytesText(staged.totalBytes))), but the eject failed: "
+                + eject.displayText
+                + " Eject the DenPod cleanly (Disk Utility or Finder), then reconnect power/the cable — on reboot it will verify the signatures, flash its inactive slot and start the new firmware."
+        }
+    }
+
     /// A mounted DenPod in Service Mode is a whole-disk raw write target;
     /// a DenPod (or iPod) in USB sync mode is the shrouded-LUN case and is
     /// never one — its LUN offsets are not the physical disk's.
     private func writableDeviceDisk() -> String? {
-        guard let device = store.monitor.connectedDevice,
-              let disk = device.bsdDisk,
-              !FirmwareDisks.isSystemDisk(disk) else { return nil }
-        let facts = rawDiskFacts(forDisk: disk,
-                                 attached: store.monitor.attachedDevice,
-                                 wholeDiskLayoutKnown: device.isServiceMode)
-        guard RawDiskSafety.assess(facts) != .shroudedSyncLUN else { return nil }
-        return disk
+        if let device = store.monitor.connectedDevice,
+           let disk = device.bsdDisk,
+           !FirmwareDisks.isSystemDisk(disk) {
+            let facts = rawDiskFacts(forDisk: disk,
+                                     attached: store.monitor.attachedDevice,
+                                     wholeDiskLayoutKnown: device.isServiceMode)
+            if RawDiskSafety.assess(facts) == .shroudedSyncLUN { return nil }
+            return disk
+        }
+        // An unmounted DenPod in Service Mode is still a whole-disk raw
+        // write target (its volume need not be mounted to flash it); a DFU
+        // device has no disk at all and is never one.
+        if let attached = store.monitor.attachedDevice,
+           !attached.isDFU, attached.isServiceMode,
+           let disk = attached.bsdDisks
+               .map(DeviceSignature.rootDisk)
+               .first(where: { RepairTargetResolver.isWholeDiskIdentifier($0)
+                   && !FirmwareDisks.isSystemDisk($0) }) {
+            let facts = RawDiskFacts(usbProductName: attached.name,
+                                     usbVendorID: attached.vendorID,
+                                     usbProductID: attached.productID,
+                                     wholeDiskLayoutKnown: true)
+            if RawDiskSafety.assess(facts) == .shroudedSyncLUN { return nil }
+            return disk
+        }
+        return nil
     }
 
     private func writeFirmwareToChosenDisk(_ disk: String) async {
@@ -716,12 +973,28 @@ public struct UpdatesAndRepairView: View {
             return
         }
 
+        // A read-only Service Mode disk refuses the raw write at the device:
+        // request the write unlock (the person holds Centre to confirm),
+        // give macOS a moment to observe the UNIT ATTENTION, write, and
+        // relock — the device returns to read-only either way.
+        let needsUnlock = store.isServiceMode && store.serviceModeReadOnly
+        if needsUnlock {
+            updateResult = "Requesting Service Mode write unlock — hold Centre on the DenPod to confirm…"
+            await store.requestServiceWriteUnlock()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            updateResult = "Writing firmware to /dev/\(disk)…"
+        }
+
         let outcome = await DenPodHelperRunner.run([
             "install-firmware",
             disk,
             package.url.path,
             String(FirmwarePacker.seekSectors),
         ])
+
+        if needsUnlock {
+            await store.relockServiceMode()
+        }
         guard outcome.ok else {
             updateResult = "The firmware was not written to /dev/\(disk): \(outcome.displayText)"
             return
@@ -814,10 +1087,12 @@ public struct UpdatesAndRepairView: View {
                 failureRecord(code)
             }
 
+            e08JournalReplayCard
+
             if let target = repairTarget {
                 repairSteps(target)
             } else {
-                Text("Connect a DenPod to begin a repair.")
+                Text("Connect a DenPod to begin a repair — or use “Select External Disk…” above when the device has not mapped over USB.")
                     .font(DenPodTheme.infoFont)
                     .foregroundStyle(DenPodTheme.muted)
             }
@@ -831,6 +1106,50 @@ public struct UpdatesAndRepairView: View {
         }
         .padding(.bottom, 24)
         .denPodBlockHairline()
+    }
+
+    /// E-08 guidance: a DenPod stopped on a dirty/invalid HFS+ journal may
+    /// not mount at all, and journal replay over USB is the way back — read
+    /// the journal first, replay it behind the mandatory verified-backup
+    /// gate, then eject cleanly so the replayed journal stays replayed.
+    private var e08JournalReplayCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("E-08 Journal Replay (Over USB)")
+                .font(DenPodTheme.nameFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            Text("If the DenPod reports E-08, its HFS+ journal is dirty or invalid and macOS may not mount the volume. Replay the journal over USB instead: check it read-only first, take the verified raw backup (Step 2 — mandatory, repair stays locked without it), then run the repair. The helper unmounts the disk, runs `diskutil repairVolume`, and if that refuses the unmounted volume falls back to `fsck_hfs -fy` — a genuine journal replay, never a journal delete or erase. After a successful repair it unmounts cleanly again so `kHFSVolumeUnmountedBit` stays set, then verifies with `fsck_hfs -n -f`. Eject when done so the cleanly replayed volume detaches without re-dirtying the journal.")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button("Check Journal (Read-Only)") {
+                    Task { await checkJournal() }
+                }
+                .disabled(repairTarget?.bsdSlice == nil && repairTarget?.bsdDisk == nil
+                          || isWorking || isReadingDevice)
+
+                Button("Safely Eject DenPod") {
+                    Task { await ejectRepairTarget() }
+                }
+                .disabled(repairTarget?.bsdDisk == nil || isWorking || isReadingDevice)
+
+                Button("Select External Disk…") {
+                    showingRepairDiskSheet = true
+                }
+                .disabled(isWorking)
+            }
+
+            if let journalCheckText {
+                Text(journalCheckText)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.bottom, 8)
     }
 
     private var serviceModeCard: some View {
@@ -1000,7 +1319,7 @@ public struct UpdatesAndRepairView: View {
             RepairStepRow(
                 number: 3,
                 title: "Run the repair",
-                detail: "`diskutil repairVolume` reaches `fsck_hfs`, which replays the journal. The verified image is the undo path.",
+                detail: "`diskutil repairVolume` reaches `fsck_hfs`, which replays the journal; if it refuses the unmounted volume the helper falls back to `fsck_hfs -fy`, then unmounts cleanly (so `kHFSVolumeUnmountedBit` stays set) and verifies with `fsck_hfs -n -f`. The verified image is the undo path.",
                 status: repairOutcome != nil
                     ? .done
                     : (claimedDisk && rawImage != nil ? .next : .locked)
@@ -1174,23 +1493,106 @@ public struct UpdatesAndRepairView: View {
             finishedAt: Date())
     }
 
+    /// Re-resolve the repair target from the monitor's facts. Mounted and
+    /// unmounted (E-08) devices both resolve; the target is sticky while a
+    /// repair is in progress, because Step 1 unmounts the volume and the
+    /// re-resolution that follows must not wipe the claimed/backup state.
     private func syncRepairTarget() {
-        guard let device = store.monitor.connectedDevice else { return }
-        guard repairTarget?.id != device.id else { return }
+        let resolved = RepairTargetResolver.resolve(
+            connected: store.monitor.connectedDevice,
+            attached: store.monitor.attachedDevice,
+            mountedSliceProvider: { mountedSlice(for: $0) },
+            plistProvider: { Self.diskutilListPlist(wholeDisk: $0) })
+        guard let resolved, let disk = resolved.bsdDisk else { return }
 
-        repairTarget = snapshotTarget(device)
+        if let current = repairTarget, current.bsdDisk == disk {
+            if claimedDisk { return }
+            // Same disk, not yet claimed: keep the freshest slice spelling
+            // (a mount can settle after the target first resolved).
+            repairTarget = RepairTarget(
+                id: resolved.id, name: resolved.name,
+                bsdDisk: resolved.bsdDisk, bsdSlice: resolved.bsdSlice,
+                failureCode: resolved.failureCode ?? current.failureCode)
+            return
+        }
+
+        repairTarget = RepairTarget(
+            id: resolved.id, name: resolved.name,
+            bsdDisk: resolved.bsdDisk, bsdSlice: resolved.bsdSlice,
+            failureCode: resolved.failureCode)
         claimedDisk = false
         rawImage = nil
         repairOutcome = nil
         repairError = nil
+        journalCheckText = nil
     }
 
-    private func snapshotTarget(_ device: ConnectedDevice) -> RepairTarget {
-        RepairTarget(id: device.id,
-                     name: device.name,
-                     bsdDisk: device.bsdDisk,
-                     bsdSlice: mountedSlice(for: device.mountURL),
-                     failureCode: device.failureCode)
+    /// `diskutil list -plist /dev/<disk>` stdout, or empty data when the
+    /// listing cannot be read (the resolver's fallbacks then apply).
+    private static func diskutilListPlist(wholeDisk: String) -> Data {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        process.arguments = ["list", "-plist", "/dev/\(wholeDisk)"]
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = Pipe()
+        do {
+            try process.run()
+        } catch {
+            return Data()
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return process.terminationStatus == 0 ? data : Data()
+    }
+
+    /// Read-only journal check (`DenPodHelper verify`): changes nothing,
+    /// elevates for nothing, and names a dirty journal as itself.
+    private func checkJournal() async {
+        guard let slice = repairTarget?.bsdSlice ?? repairTarget?.bsdDisk else {
+            journalCheckText = "No repair target is identified yet, so the journal cannot be checked."
+            return
+        }
+        isWorking = true
+        defer { isWorking = false }
+
+        let outcome = await DenPodHelperRunner.run(["verify", slice])
+        journalCheckText = outcome.ok
+            ? "Journal check passed for /dev/\(slice): \(outcome.displayText)"
+            : outcome.displayText
+    }
+
+    /// Cleanly detach the repair target (`DenPodHelper eject`), so a
+    /// replayed journal is not re-dirtied by pulling the cable.
+    private func ejectRepairTarget() async {
+        guard let disk = repairTarget?.bsdDisk else {
+            journalCheckText = "No repair target is identified yet, so there is nothing to eject."
+            return
+        }
+        isWorking = true
+        defer { isWorking = false }
+
+        let outcome = await DenPodHelperRunner.run(["eject", disk])
+        if outcome.ok {
+            claimedDisk = false
+            journalCheckText = "Ejected /dev/\(disk). It is now safe to disconnect the cable."
+        } else {
+            journalCheckText = "The DenPod could not be ejected: \(outcome.displayText)"
+        }
+    }
+
+    /// The external-disk fallback: name a whole disk directly (never
+    /// `disk0` — the candidate list excludes it) when USB attach has not
+    /// mapped the device automatically.
+    private func selectRepairDisk(_ disk: String) {
+        repairTarget = RepairTarget(id: disk, name: disk,
+                                    bsdDisk: disk, bsdSlice: disk,
+                                    failureCode: nil)
+        claimedDisk = false
+        rawImage = nil
+        repairOutcome = nil
+        repairError = nil
+        journalCheckText = nil
     }
 
     // MARK: - first-install format (§8.8)
@@ -1310,6 +1712,21 @@ public struct UpdatesAndRepairView: View {
 
     internal static func verifyFirmwarePart(at partURL: URL,
                                             against manifest: UpdateManifest) -> String? {
+        // A DENPUPD1 dual-slot package verifies as a package: envelope,
+        // both slot manifests and the payload digest, then the release
+        // comparison (skipped for a placeholder manifest, inside `verify`).
+        do {
+            let sniff = try FileHandle(forReadingFrom: partURL)
+            defer { try? sniff.close() }
+            try sniff.seek(toOffset: 0)
+            if let first = try sniff.read(upToCount: 8),
+               Array(first) == Array("DENPUPD1".utf8) {
+                return FirmwareUpdatePackage.verify(at: partURL, against: manifest)
+            }
+        } catch {
+            return "The firmware image could not be verified: \(error.localizedDescription)"
+        }
+
         let expectedHash = manifest.imageSHA256(for: .firmware)
         let expectedLength = manifest.imageLength(for: .firmware)
         if expectedHash.hex == String(repeating: "0", count: 64) || expectedLength == 0 {
@@ -1321,7 +1738,28 @@ public struct UpdatesAndRepairView: View {
             defer { try? handle.close() }
 
             let totalSize = try handle.seekToEnd()
-            try handle.seek(toOffset: 512)
+
+            // Records-origin (`DENPBOOT` at 0) or partition-origin
+            // (`DENPBOOT` at sector 0x4000, the prefix skipped): the helper
+            // writes either without touching the MBR/Apple area, and this
+            // check reads the manifest where the image actually carries it.
+            let partitionBase: UInt64 = 0x4000 * UInt64(BootManifestRecord.sectorBytes)
+            func magicAt(_ offset: UInt64) throws -> [UInt8] {
+                try handle.seek(toOffset: offset)
+                guard let data = try handle.read(upToCount: 8) else { return [] }
+                return [UInt8](data)
+            }
+            let base: UInt64
+            if totalSize >= 8, try magicAt(0) == Array("DENPBOOT".utf8) {
+                base = 0
+            } else if totalSize >= partitionBase + 8,
+                      (try? magicAt(partitionBase)) == Array("DENPBOOT".utf8) {
+                base = partitionBase
+            } else {
+                return "Refused firmware image: the file does not begin with the DENPBOOT record header (offset 0 or sector 0x4000)."
+            }
+
+            try handle.seek(toOffset: base + 512)
             guard let sector1 = try handle.read(upToCount: BootManifestRecord.sectorBytes),
                   sector1.count == BootManifestRecord.sectorBytes else {
                 return "The firmware .part is too short to hold a boot manifest record."
@@ -1343,7 +1781,7 @@ public struct UpdatesAndRepairView: View {
                 return "Refused firmware image: record length \(record.imageLength) bytes, expected \(expectedLength) bytes."
             }
 
-            let payloadOffset: UInt64 = 256 * UInt64(BootManifestRecord.sectorBytes)
+            let payloadOffset: UInt64 = base + 256 * UInt64(BootManifestRecord.sectorBytes)
             let requiredEnd = payloadOffset + UInt64(expectedLength)
             guard totalSize >= requiredEnd else {
                 return "Refused firmware image: .part is truncated (\(totalSize) bytes, need \(requiredEnd) bytes)."
@@ -2013,7 +2451,7 @@ private enum FirmwarePackerError: Error, LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .unsupported(let ext):
-            return "“\(ext.isEmpty ? "no extension" : ext)” is not a firmware image (.elf, .part or .img)"
+            return "“\(ext.isEmpty ? "no extension" : ext)” is not a firmware image (.denpod, .elf, .part or .img)"
         case .workspaceNotFound:
             return "the DenPod workspace (tools/image/den_fw_pack.py) was not found; choose a packed .part instead"
         case .scriptNotFound(let path):
@@ -2102,6 +2540,8 @@ enum FirmwarePacker {
             return try pack(elf: image)
         case "part", "img":
             return try verify(image)
+        case "denpod":
+            return try verifyDenpod(image)
         default:
             throw FirmwarePackerError.unsupported(image.pathExtension)
         }
@@ -2170,18 +2610,44 @@ enum FirmwarePacker {
                                sha256: hash.hex)
     }
 
+    /// A `.part`/`.img` in either origin: records (`DENPBOOT` at offset 0)
+    /// or partition (`DENPBOOT` at sector 0x4000 — the helper skips the
+    /// prefix, so the MBR/Apple area is never written).
     private static func verify(_ image: URL) throws -> FirmwarePackage {
         let size = try fileSize(image)
         guard size > 0 else { throw FirmwarePackerError.emptyImage }
         let magic = try firstBytes(image, count: 8)
-        guard magic == Array("DENPBOOT".utf8) else {
+        let partitionBase = 0x4000 * BootManifestRecord.sectorBytes
+        let atRecordArea: [UInt8] = size >= UInt64(partitionBase + 8)
+            ? (try? bytesAt(image, offset: partitionBase, count: 8)) ?? []
+            : []
+        guard magic == Array("DENPBOOT".utf8)
+                || atRecordArea == Array("DENPBOOT".utf8) else {
             throw FirmwarePackerError.notARecordsImage(
-                "the file is a partition image or not firmware; pack the ELF "
-                + "or choose the records-origin .part")
+                "the file does not begin with the DENPBOOT record header "
+                + "at offset 0 or at sector 0x4000; pack the ELF or choose "
+                + "a .part/.img this tool wrote")
         }
         let hash = try ContentHash.of(fileAt: image)
         return FirmwarePackage(url: image, source: image, bytes: size,
                                sha256: hash.hex)
+    }
+
+    /// A dual-slot `.denpod` package, proved by `FirmwareUpdatePackage`
+    /// before it is staged (Sync Mode) or compared with a release manifest.
+    private static func verifyDenpod(_ image: URL) throws -> FirmwarePackage {
+        let package = try FirmwareUpdatePackage.inspect(at: image)
+        let hash = try ContentHash.of(fileAt: image)
+        return FirmwarePackage(url: image, source: image,
+                               bytes: package.totalBytes, sha256: hash.hex)
+    }
+
+    private static func bytesAt(_ url: URL, offset: Int, count: Int) throws -> [UInt8] {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        let data = try handle.read(upToCount: count) ?? Data()
+        return Array(data)
     }
 
     private static func fileSize(_ url: URL) throws -> UInt64 {
@@ -2362,6 +2828,110 @@ private struct FirmwareDiskPickerSheet: View {
                 Button("Write Firmware") {
                     guard let selected else { return }
                     onWrite(selected)
+                }
+                .disabled(selected == nil)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(28)
+        .frame(width: 560, alignment: .leading)
+        .background(DenPodTheme.canvas)
+        .task { await scan() }
+    }
+
+    private func scan() async {
+        candidates = await Task.detached(priority: .userInitiated) {
+            FirmwareDisks.externalWholeDisks()
+        }.value
+        if let selected,
+           !candidates.contains(where: { $0.bsdDisk == selected }) {
+            self.selected = nil
+        }
+        hasScanned = true
+    }
+}
+
+/// The repair fallback for a device USB attach has not mapped: name a whole
+/// external disk directly as the repair target. The candidate list is the
+/// firmware picker's own (`FirmwareDisks.externalWholeDisks()`), which never
+/// offers `disk0`.
+private struct RepairDiskPickerSheet: View {
+    let onSelect: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var candidates: [FirmwareDisks.Candidate] = []
+    @State private var selected: String?
+    @State private var hasScanned = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Repair")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                Text("Select External Disk")
+                    .font(DenPodTheme.displayFont)
+                    .foregroundStyle(DenPodTheme.ink)
+            }
+            .padding(.bottom, 8)
+            .denPodBlockHairline()
+
+            Text("Use this only when the DenPod has not mapped over USB automatically. The chosen whole disk becomes the repair target (its whole-disk spelling, for a Sync Mode superfloppy). The macOS startup disk is never offered.")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if candidates.isEmpty {
+                Text(hasScanned
+                     ? "No external disk is attached. Insert the iFlash card (or the SD card reader) and press Refresh."
+                     : "Looking for external disks…")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(candidates) { candidate in
+                        Button {
+                            selected = candidate.bsdDisk
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("/dev/\(candidate.bsdDisk)")
+                                        .font(DenPodTheme.nameFont)
+                                        .foregroundStyle(DenPodTheme.ink)
+                                    Text(candidate.name)
+                                        .font(DenPodTheme.metaFont)
+                                        .foregroundStyle(DenPodTheme.muted)
+                                }
+                                Spacer(minLength: 12)
+                                Text(candidate.sizeText)
+                                    .font(DenPodTheme.metaFont)
+                                    .foregroundStyle(DenPodTheme.muted)
+                            }
+                            .padding(.vertical, 8)
+                            .padding(.leading, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .denPodSelectionMark(isSelected: selected == candidate.bsdDisk,
+                                              accent: DenPodTheme.ink)
+                    }
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Button("Refresh") {
+                    Task { await scan() }
+                }
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Use This Disk") {
+                    guard let selected else { return }
+                    onSelect(selected)
                 }
                 .disabled(selected == nil)
                 .keyboardShortcut(.defaultAction)

@@ -158,8 +158,61 @@ public enum PrivilegedCommand: Equatable, Sendable {
     /// Backwards-compatible spelling: the resolved flasher path.
     public static var dfuUtilPath: String { resolveDFUUtilPath() }
 
+    /// The iPod bootloader flasher's accepted homes: Homebrew on Apple
+    /// silicon, Homebrew on Intel, then whatever `PATH` names. The bundle's own
+    /// `Contents/Helpers/mks5lboot` and the `DENPOD_MKS5LBOOT` override are
+    /// searched first; see `resolveMks5lbootPath`.
+    public static let mks5lbootCandidatePaths = [
+        "/opt/homebrew/bin/mks5lboot",
+        "/usr/local/bin/mks5lboot",
+    ]
+
+    /// The first `mks5lboot` that exists and is executable, searching in order:
+    /// the bundle's `Contents/Helpers/mks5lboot`, the sibling of the running
+    /// executable, `$DENPOD_MKS5LBOOT`, `/opt/homebrew/bin/mks5lboot`,
+    /// `/usr/local/bin/mks5lboot`, then `PATH`. Falls back to the bundle
+    /// helper's path so the missing-tool refusal names where it belongs.
+    public static func resolveMks5lbootPath(
+        fileManager: FileManager = .default,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleURL: URL = Bundle.main.bundleURL
+    ) -> String {
+        var candidates: [String] = []
+        candidates.append(bundleURL
+            .appendingPathComponent("Contents/Helpers/mks5lboot").path)
+        if let executable = Bundle.main.executableURL {
+            candidates.append(executable.deletingLastPathComponent()
+                .appendingPathComponent("mks5lboot").path)
+        }
+        if let override = environment["DENPOD_MKS5LBOOT"], !override.isEmpty {
+            candidates.append(override)
+        }
+        candidates.append(contentsOf: mks5lbootCandidatePaths)
+
+        for candidate in candidates
+        where fileManager.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        if let path = environment["PATH"] {
+            for directory in path.split(separator: ":", omittingEmptySubsequences: true) {
+                let candidate = "\(directory)/mks5lboot"
+                if fileManager.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        return candidates[0]
+    }
+
+    /// Backwards-compatible spelling: the resolved bootloader flasher path.
+    public static var mks5lbootPath: String { resolveMks5lbootPath() }
+
     /// §8.7 step 1: claim the disk by unmounting the whole device, not one slice.
     case unmountDisk(bsdDisk: String)
+
+    /// Detach the whole device from the bus after a clean unmount, so a
+    /// replayed journal is never re-dirtied by an abrupt cable pull.
+    case ejectDisk(bsdDisk: String)
 
     /// Read the volume without changing it.
     case verifyVolume(bsdSlice: String)
@@ -402,6 +455,17 @@ public enum PrivilegedCommand: Equatable, Sendable {
             }
             return [Self.diskutilPath, "unmountDisk", "/dev/\(bsdDisk)"]
 
+        case .ejectDisk(let bsdDisk):
+            guard Self.validateBSDDisk(bsdDisk) else {
+                throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
+            }
+            // Ejecting the startup disk would detach the machine from its own
+            // boot volume; refused by name, as every other write here is.
+            guard !Self.isSystemDisk(bsdDisk) else {
+                throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
+            }
+            return [Self.diskutilPath, "eject", "/dev/\(bsdDisk)"]
+
         case .verifyVolume(let bsdSlice):
             guard Self.validateBSDVolume(bsdSlice) else {
                 throw Self.volumeRefusal(for: bsdSlice)
@@ -429,8 +493,16 @@ public enum PrivilegedCommand: Equatable, Sendable {
                     "bs=1m"]
 
         case .dfuFlashBootloader(let imagePath):
-            guard Self.validateImagePath(imagePath, allowedExtensions: ["dfu", "bin", "img"]) else {
+            guard Self.validateImagePath(imagePath,
+                                         allowedExtensions: ["ipod", "dfu", "bin", "img"]) else {
                 throw PrivilegedCommandError.invalidImagePath(imagePath)
+            }
+            // An `.ipod` is Apple's bootloader image, flashed with mks5lboot's
+            // `--bl-inst` (install the bootloader) — never `--single`, which
+            // would load it for one boot instead of installing it.
+            let extensionName = (imagePath as NSString).pathExtension.lowercased()
+            if extensionName == "ipod" {
+                return [Self.mks5lbootPath, "--bl-inst", imagePath]
             }
             return [Self.dfuUtilPath, "-a", "0", "-D", imagePath]
 

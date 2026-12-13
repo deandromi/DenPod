@@ -19,6 +19,16 @@
 # Swift is not the device's compiler (§13.11), so nothing here contributes to
 # §13.9's checks: no byte of this lane ends up in an image.
 
+# Read the root Makefile in constitution-only mode when invoked standalone
+# (`make -f mk/companion.mk …`), so $(DEN_CC) and $(DEN_TOOLCHAIN) resolve
+# exactly as the root build defines them — one copy of the pin (§13.11).
+COMPANION_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
+ifndef DEN_ROOT
+DEN_CONSTITUTION_ONLY := 1
+include $(COMPANION_ROOT)/Makefile
+.DEFAULT_GOAL := companion-app
+endif
+
 COMPANION_DIR       = companion
 COMPANION_SWIFT    ?= swift
 COMPANION_CONFIG   ?= debug
@@ -28,6 +38,16 @@ COMPANION_DMG       = build/companion/DenPod.dmg
 COMPANION_PLIST     = $(COMPANION_DIR)/Packaging/Info.plist
 COMPANION_DMG_SH    = $(COMPANION_DIR)/Packaging/make_dmg.sh
 COMPANION_SIM_DYLIB = build/firmware/libdenpod_sim.dylib
+
+# Where the device images bundled into every local DenPod.app come from, and
+# whether building them is the companion's job at all. A release runner has no
+# ARM toolchain, so it stages prebuilt assets into COMPANION_BUNDLE_RELEASE_DIR
+# and passes COMPANION_SKIP_DEVICE_BUILD=1 (see .github/workflows/release.yml);
+# a local build rebuilds them when the pinned compiler is present, so the app
+# always embeds the freshest firmware and bootloader.
+COMPANION_BUNDLE_RELEASE_DIR ?= build/release
+COMPANION_SKIP_DEVICE_BUILD ?= 0
+COMPANION_REQUIRE_BUNDLED_IMAGES ?= 0
 
 TEST_TARGETS  += companion-test
 ALL_TARGETS   += companion-app
@@ -92,10 +112,59 @@ companion-app:
 	          $(COMPANION_APP)/Contents/Helpers/DenPodHelper \
 	          $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	plutil -lint $(COMPANION_APP)/Contents/Info.plist; \
+	if [ "$(COMPANION_SKIP_DEVICE_BUILD)" != "1" ] && [ -x "$(DEN_CC)" ]; then \
+	  $(MAKE) --no-print-directory -f mk/tools.mk tools-release-local TOOLS_RELEASE_DIR=$(COMPANION_BUNDLE_RELEASE_DIR); \
+	fi; \
+	mkdir -p $(COMPANION_APP)/Contents/Resources/Firmware; \
+	for f in denpod-firmware-update.denpod firmware-ipod6g-dev.part firmware.bin bootloader-ipod6g.ipod; do \
+	  if [ -f "$(COMPANION_BUNDLE_RELEASE_DIR)/$$f" ]; then \
+	    cp "$(COMPANION_BUNDLE_RELEASE_DIR)/$$f" $(COMPANION_APP)/Contents/Resources/Firmware/$$f; \
+	  elif [ "$$f" = "bootloader-ipod6g.ipod" ] && [ -f "build/bootloader/bootloader-ipod6g.ipod" ]; then \
+	    cp build/bootloader/bootloader-ipod6g.ipod $(COMPANION_APP)/Contents/Resources/Firmware/$$f; \
+	  fi; \
+	done; \
+	if [ -f "$(COMPANION_BUNDLE_RELEASE_DIR)/denpod-update-manifest" ]; then \
+	  cp "$(COMPANION_BUNDLE_RELEASE_DIR)/denpod-update-manifest" $(COMPANION_APP)/Contents/Resources/Firmware/DenPodUpdate.bin; \
+	  cp "$(COMPANION_BUNDLE_RELEASE_DIR)/denpod-update-manifest" $(COMPANION_APP)/Contents/Resources/DenPodUpdate.bin; \
+	fi; \
+	if [ "$(COMPANION_REQUIRE_BUNDLED_IMAGES)" = "1" ]; then \
+	  missing=0; \
+	  for f in denpod-firmware-update.denpod firmware-ipod6g-dev.part firmware.bin bootloader-ipod6g.ipod DenPodUpdate.bin; do \
+	    if [ ! -f "$(COMPANION_APP)/Contents/Resources/Firmware/$$f" ]; then \
+	      echo "companion-app: REFUSED — required bundled image is missing: $$f"; \
+	      missing=1; \
+	    fi; \
+	  done; \
+	  if [ $$missing -ne 0 ]; then exit 1; fi; \
+	fi; \
+	printf '%s\n' \
+	  'import hashlib, json, os, subprocess, sys' \
+	  'from datetime import datetime, timezone' \
+	  'd = sys.argv[1]' \
+	  'names = ["denpod-firmware-update.denpod", "firmware-ipod6g-dev.part", "firmware.bin", "bootloader-ipod6g.ipod", "DenPodUpdate.bin"]' \
+	  'arts = {}' \
+	  'for n in names:' \
+	  '    p = os.path.join(d, n)' \
+	  '    if os.path.isfile(p):' \
+	  '        h = hashlib.sha256()' \
+	  '        with open(p, "rb") as fh:' \
+	  '            for chunk in iter(lambda: fh.read(65536), b""):' \
+	  '                h.update(chunk)' \
+	  '        arts[n] = {"sha256": h.hexdigest(), "bytes": os.path.getsize(p)}' \
+	  'try:' \
+	  '    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()' \
+	  'except Exception:' \
+	  '    commit = ""' \
+	  'info = {"gitCommit": commit, "builtAtUTC": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "artifacts": arts}' \
+	  'with open(os.path.join(d, "bundle-info.json"), "w") as fh:' \
+	  '    json.dump(info, fh, indent=2, sort_keys=True)' \
+	  '    fh.write("\n")' \
+	  'print("companion-app: bundle-info.json gitCommit=%s artifacts=%d" % (commit[:12], len(arts)))' \
+	  | python3 - $(COMPANION_APP)/Contents/Resources/Firmware; \
 	codesign --force --sign - $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	codesign --force --sign - $(COMPANION_APP)/Contents/Helpers/DenPodHelper; \
 	codesign --force --sign - $(COMPANION_APP); \
-	codesign --verify --strict $(COMPANION_APP); \
+	codesign --verify --deep --strict $(COMPANION_APP); \
 	echo "companion-app: $(COMPANION_APP)"
 
 companion-dmg: companion-app

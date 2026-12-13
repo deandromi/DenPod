@@ -546,9 +546,13 @@ struct InstallWizardView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = ["dfu", "bin", "img"].compactMap {
+        // `.ipod` has no declared UTI; the generic data type keeps it
+        // selectable (the helper's extension check remains the refusal).
+        var types = ["ipod", "dfu", "bin", "img"].compactMap {
             UTType(filenameExtension: $0)
         }
+        if types.count < 4 { types.append(.data) }
+        panel.allowedContentTypes = types
         guard panel.runModal() == .OK, let url = panel.url else { return }
         bootloaderImage = url
         dfuFlashResultText = nil

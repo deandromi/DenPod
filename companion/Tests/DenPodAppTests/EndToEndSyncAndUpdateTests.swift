@@ -642,4 +642,54 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
         let message = try XCTUnwrap(refusal)
         XCTAssertTrue(message.contains("truncated"), message)
     }
+
+    // MARK: - §7.8: the other two image shapes the verifier accepts
+
+    func testVerifyFirmwarePartAcceptsAPartitionOriginPart() throws {
+        let fixture = firmwareFixture()
+        // The partition-origin image: the record area sits at sector
+        // 0x4000 and the MBR prefix before it is skipped, never read as a
+        // manifest.
+        var data = Data(repeating: 0, count: 0x4000 * BootManifestRecord.sectorBytes)
+        data.append(part(record: fixture.record, payload: fixture.payload))
+        XCTAssertNil(try verify(data, against: fixture.manifest))
+    }
+
+    private func denpodPackage(fixture: (payload: [UInt8], hash: ContentHash,
+                                         record: BootManifestRecord,
+                                         manifest: UpdateManifest,
+                                         signature: Ed25519Signature)) -> Data {
+        var header = [UInt8](repeating: 0, count: 512)
+        RecordBytes.put(magic: "DENPUPD1", into: &header, at: 0)
+        RecordBytes.put(UInt16(1), into: &header, at: 8)
+        RecordBytes.put(UInt32(6), into: &header, at: 12)
+        RecordBytes.put(UInt32(0x0800_0000), into: &header, at: 16)
+        RecordBytes.put(UInt32(fixture.payload.count), into: &header, at: 20)
+        RecordBytes.put(UInt16(0x64B1), into: &header, at: 24)
+        header.replaceSubrange(28..<60, with: Array(hex: fixture.hash.hex))
+        let crc = RecordCRC32C.checksumWithFieldZeroed(header, fieldAt: 508)
+        RecordBytes.put(crc, into: &header, at: 508)
+        let slot1 = BootManifestRecord(
+            slot: .one, boardID: 6, loadAddress: 0x0800_0000,
+            imageLength: UInt32(fixture.payload.count), imageSector: 0x8100,
+            keyID: 0x64B1, imageSHA256: fixture.hash, signature: fixture.signature)
+        var data = Data(header)
+        data.append(contentsOf: fixture.record.encoded())
+        data.append(contentsOf: slot1.encoded())
+        data.append(contentsOf: fixture.payload)
+        return data
+    }
+
+    func testVerifyFirmwarePartAcceptsADenpodPackage() throws {
+        let fixture = firmwareFixture()
+        XCTAssertNil(try verify(denpodPackage(fixture: fixture),
+                                against: fixture.manifest))
+    }
+
+    func testVerifyFirmwarePartRefusesATamperedDenpodPackage() throws {
+        let fixture = firmwareFixture()
+        var data = denpodPackage(fixture: fixture)
+        data[data.count - 1] ^= 0xFF
+        XCTAssertNotNil(try verify(data, against: fixture.manifest))
+    }
 }

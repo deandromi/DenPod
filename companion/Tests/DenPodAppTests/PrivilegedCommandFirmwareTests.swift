@@ -485,6 +485,431 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         XCTAssertFalse(DenPodHelperRunner.requiresElevation(subcommand: nil))
     }
 
+    // MARK: - eject
+
+    func testEjectDiskProducesTheFixedVectorAndRefusesTheSystemDisk() throws {
+        XCTAssertEqual(
+            try PrivilegedCommand.ejectDisk(bsdDisk: "disk7").arguments(),
+            ["/usr/sbin/diskutil", "eject", "/dev/disk7"])
+        for disk in ["disk0", "disk00"] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand.ejectDisk(bsdDisk: disk).arguments(), disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError, .refusedSystemDisk(disk))
+            }
+        }
+        for disk in ["/dev/disk7", "disk7s1", "", "disk7 "] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand.ejectDisk(bsdDisk: disk).arguments(), disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDDisk(disk))
+            }
+        }
+        XCTAssertFalse(DenPodHelperRunner.requiresElevation(subcommand: "eject"),
+                       "eject detaches and writes nothing; it runs unprivileged")
+    }
+
+    // MARK: - the .ipod bootloader
+
+    func testIPodBootloaderUsesMks5lbootBlInstAndNeverSingle() throws {
+        for path in ["/tmp/bootloader-ipod6g.ipod", "/tmp/BOOTLOADER.IPOD"] {
+            let argv = try PrivilegedCommand.dfuFlashBootloader(imagePath: path).arguments()
+            XCTAssertEqual(argv.count, 3, path)
+            XCTAssertTrue(argv[0].hasSuffix("/mks5lboot"), argv[0])
+            XCTAssertEqual(argv[1], "--bl-inst", path)
+            XCTAssertEqual(argv[2], path)
+            XCTAssertFalse(argv.contains("--single"),
+                           "--single loads once instead of installing; never for .ipod")
+        }
+    }
+
+    func testDFUAndBinImagesStillUseDFUUtil() throws {
+        for path in ["/tmp/denpod.dfu", "/tmp/denpod.bin", "/tmp/denpod.img"] {
+            let argv = try PrivilegedCommand.dfuFlashBootloader(imagePath: path).arguments()
+            XCTAssertTrue(argv[0].hasSuffix("/dfu-util"), argv[0])
+            XCTAssertEqual(Array(argv.suffix(4)), ["-a", "0", "-D", path])
+        }
+    }
+
+    func testResolveMks5lbootPrefersTheBundleThenTheEnvironmentOverride() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodMks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func executableFile(_ name: String, in parent: URL) throws -> URL {
+            try FileManager.default.createDirectory(
+                at: parent, withIntermediateDirectories: true)
+            let url = parent.appendingPathComponent(name)
+            try Data("#!/bin/sh\n".utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url
+        }
+
+        let bundle = dir.appendingPathComponent("DenPod.app", isDirectory: true)
+        let bundled = try executableFile(
+            "mks5lboot", in: bundle.appendingPathComponent("Contents/Helpers", isDirectory: true))
+        XCTAssertEqual(
+            PrivilegedCommand.resolveMks5lbootPath(
+                fileManager: .default, environment: [:], bundleURL: bundle),
+            bundled.path)
+
+        let override = try executableFile("custom-mks5lboot", in: dir)
+        XCTAssertEqual(
+            PrivilegedCommand.resolveMks5lbootPath(
+                fileManager: .default,
+                environment: ["DENPOD_MKS5LBOOT": override.path],
+                bundleURL: dir.appendingPathComponent("Empty.app", isDirectory: true)),
+            override.path)
+    }
+
+    // MARK: - the firmware image writer
+
+    private func writerTempFile(_ data: Data, name: String = "image") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodWriter-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    private func put16(_ value: UInt16, into block: inout [UInt8], at offset: Int) {
+        block[offset] = UInt8(truncatingIfNeeded: value)
+        block[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    }
+
+    private func put32(_ value: UInt32, into block: inout [UInt8], at offset: Int) {
+        put16(UInt16(truncatingIfNeeded: value), into: &block, at: offset)
+        put16(UInt16(truncatingIfNeeded: value >> 16), into: &block, at: offset + 2)
+    }
+
+    private func resealSector(_ block: inout [UInt8]) {
+        block[508] = 0; block[509] = 0; block[510] = 0; block[511] = 0
+        let crc = StatePartitionPatch.crc32c(block)
+        put32(crc, into: &block, at: 508)
+    }
+
+    private func denpbootHeader() -> [UInt8] {
+        var block = [UInt8](repeating: 0, count: 512)
+        block.replaceSubrange(0..<8, with: Array("DENPBOOT".utf8))
+        put16(1, into: &block, at: 8)
+        put32(6, into: &block, at: 12)
+        resealSector(&block)
+        return block
+    }
+
+    private func slot0Manifest(payload: [UInt8]) -> [UInt8] {
+        var block = [UInt8](repeating: 0, count: 512)
+        block.replaceSubrange(0..<8, with: Array("DENPMANI".utf8))
+        put16(1, into: &block, at: 8)
+        put16(0, into: &block, at: 10)
+        put32(6, into: &block, at: 12)
+        put32(0x0800_0000, into: &block, at: 16)
+        put32(UInt32(payload.count), into: &block, at: 20)
+        put16(0x4100, into: &block, at: 24)
+        put16(0x64B1, into: &block, at: 32)
+        let digest = SHA256.hash(data: Data(payload))
+        block.replaceSubrange(36..<68, with: digest.map { $0 })
+        for i in 68..<132 { block[i] = UInt8(i &+ 1) }
+        resealSector(&block)
+        return block
+    }
+
+    private func recordsPart(payload: [UInt8]) -> Data {
+        var data = Data(repeating: 0, count: 256 * 512)
+        data.replaceSubrange(0..<512, with: denpbootHeader())
+        data.replaceSubrange(512..<1024, with: slot0Manifest(payload: payload))
+        data.append(contentsOf: payload)
+        let remainder = payload.count % 512
+        if remainder != 0 {
+            data.append(contentsOf: [UInt8](repeating: 0, count: 512 - remainder))
+        }
+        return data
+    }
+
+    private func partitionPart(payload: [UInt8]) -> Data {
+        var data = Data(repeating: 0, count: 0x4000 * 512)
+        data.append(recordsPart(payload: payload))
+        return data
+    }
+
+    private func writerPayload() -> [UInt8] {
+        (0..<704).map { UInt8(($0 * 31 + 7) & 0xFF) }
+    }
+
+    func testInspectPartAcceptsRecordsOrigin() throws {
+        let payload = writerPayload()
+        let url = try writerTempFile(recordsPart(payload: payload), name: "fw.part")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let inspected = try FirmwareImageWriter.inspectPartImage(at: url.path)
+        XCTAssertEqual(inspected.origin, .records)
+        XCTAssertEqual(inspected.baseOffset, 0)
+        XCTAssertEqual(inspected.boardID, 6)
+        XCTAssertEqual(inspected.imageLength, UInt32(payload.count))
+        XCTAssertEqual(inspected.imageSHA256,
+                       SHA256.hash(data: Data(payload)).map { String(format: "%02x", $0) }.joined())
+    }
+
+    func testInspectPartAcceptsPartitionOriginSkippingThePrefix() throws {
+        let payload = writerPayload()
+        let url = try writerTempFile(partitionPart(payload: payload), name: "fw.part")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let inspected = try FirmwareImageWriter.inspectPartImage(at: url.path)
+        XCTAssertEqual(inspected.origin, .partition)
+        XCTAssertEqual(inspected.baseOffset, UInt64(0x4000 * 512))
+        XCTAssertEqual(inspected.residentBytes,
+                       UInt64(recordsPart(payload: payload).count))
+    }
+
+    func testInspectPartRefusesTamperedPayloadAndManifest() throws {
+        let payload = writerPayload()
+
+        var tamperedPayload = recordsPart(payload: payload)
+        let payloadOffset = 256 * 512
+        tamperedPayload[payloadOffset + 5] ^= 0xFF
+        let badPayload = try writerTempFile(tamperedPayload, name: "bad.part")
+        defer { try? FileManager.default.removeItem(at: badPayload.deletingLastPathComponent()) }
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.inspectPartImage(at: badPayload.path)) { error in
+            guard case .payloadDigestMismatch = error as? FirmwareImageWriterError else {
+                return XCTFail("expected payloadDigestMismatch, got \(error)")
+            }
+        }
+
+        var tamperedManifest = recordsPart(payload: payload)
+        tamperedManifest[512 + 12] ^= 0x01 // slot 0 board id breaks its CRC
+        let badManifest = try writerTempFile(tamperedManifest, name: "bad2.part")
+        defer { try? FileManager.default.removeItem(at: badManifest.deletingLastPathComponent()) }
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.inspectPartImage(at: badManifest.path)) { error in
+            guard case .manifestChecksum = error as? FirmwareImageWriterError else {
+                return XCTFail("expected manifestChecksum, got \(error)")
+            }
+        }
+    }
+
+    func testWriteAlignedRecordsImageVerifiesAndPreservesNeighbours() throws {
+        let payload = writerPayload()
+        let part = recordsPart(payload: payload)
+        let partURL = try writerTempFile(part, name: "fw.part")
+        let seek: UInt64 = 0x4000
+        let dest = Int(seek) * 512
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: dest + part.count + 8192), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+
+        let proof = try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)
+        XCTAssertTrue(proof.contains("verified DENPBOOT"), proof)
+
+        let written = try Data(contentsOf: targetURL)
+        XCTAssertEqual(Array(written[dest..<(dest + 8)]), Array("DENPBOOT".utf8))
+        XCTAssertEqual(Array(written[dest..<(dest + part.count)]), Array(part))
+        XCTAssertEqual(written[dest - 1], 0xAB, "the sector before the write is untouched")
+        XCTAssertEqual(written[dest + part.count], 0xAB,
+                       "the sector after the write is untouched")
+    }
+
+    func testWriteAlignedPartitionImageSkipsItsPrefix() throws {
+        let payload = writerPayload()
+        let records = recordsPart(payload: payload)
+        let partURL = try writerTempFile(partitionPart(payload: payload), name: "fw.part")
+        let seek: UInt64 = 0x4000
+        let dest = Int(seek) * 512
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: dest + records.count + 8192), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+
+        _ = try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)
+
+        let written = try Data(contentsOf: targetURL)
+        XCTAssertEqual(Array(written[dest..<(dest + records.count)]), Array(records),
+                       "only the record area lands; the zero prefix is never written")
+        XCTAssertEqual(written[dest - 512], 0xAB,
+                       "the area before the record sector (MBR/bootloader side) is untouched")
+    }
+
+    func testWriteAlignedUnalignedSeekPreservesBlockNeighbours() throws {
+        let payload = writerPayload()
+        let part = recordsPart(payload: payload)
+        let partURL = try writerTempFile(part, name: "fw.part")
+        // One sector into a 4 KiB block: the leading sector of the first
+        // block and whatever follows the image in the last block are the
+        // neighbours the read-modify-write must preserve.
+        let seek: UInt64 = 0x4001
+        let dest = Int(seek) * 512
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: dest + part.count + 8192), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+
+        _ = try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)
+
+        let written = try Data(contentsOf: targetURL)
+        XCTAssertTrue(written[(dest - 512)..<dest].allSatisfy { $0 == 0xAB },
+                      "leading neighbour sector in the first 4 KiB block preserved")
+        XCTAssertEqual(Array(written[dest..<(dest + part.count)]), Array(part))
+        let end = dest + part.count
+        let blockEnd = ((end + 4095) / 4096) * 4096
+        XCTAssertLessThan(end, blockEnd, "the fixture must leave a trailing neighbour")
+        XCTAssertTrue(written[end..<blockEnd].allSatisfy { $0 == 0xAB },
+                      "trailing neighbour bytes in the last 4 KiB block preserved")
+    }
+
+    func testWriteAlignedRefusesADigestMismatchBeforeWriting() throws {
+        var bad = recordsPart(payload: writerPayload())
+        bad[256 * 512 + 3] ^= 0xFF
+        let partURL = try writerTempFile(bad, name: "fw.part")
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: 0x4000 * 512 + 4096), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: 0x4000))
+        let untouched = try Data(contentsOf: targetURL)
+        XCTAssertTrue(untouched.allSatisfy { $0 == 0xAB },
+                      "a refused image writes nothing at all")
+    }
+
+    func testVerifyWrittenImageDetectsReadBackCorruption() throws {
+        let payload = writerPayload()
+        let partURL = try writerTempFile(recordsPart(payload: payload), name: "fw.part")
+        let seek: UInt64 = 0x4000
+        let dest = Int(seek) * 512
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: dest + 256 * 512 + 4096), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+        _ = try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)
+
+        var corrupted = try Data(contentsOf: targetURL)
+        corrupted[dest + 256 * 512 + 10] ^= 0xFF
+        try corrupted.write(to: targetURL)
+        XCTAssertThrowsError(try FirmwareImageWriter.verifyWrittenImage(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)) { error in
+            guard case .readBackMismatch = error as? FirmwareImageWriterError else {
+                return XCTFail("expected readBackMismatch, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - the MBR overlap check in both unit readings
+
+    private func mbrTarget(entries: [(type: UInt8, start: UInt32, count: UInt32)],
+                           signatures: [(offset: Int, bytes: [UInt8])],
+                           size: Int) throws -> URL {
+        var data = Data(repeating: 0, count: size)
+        for (index, entry) in entries.enumerated() {
+            let at = 446 + index * 16
+            data[at + 4] = entry.type
+            var startBytes = [UInt8](repeating: 0, count: 4)
+            var countBytes = [UInt8](repeating: 0, count: 4)
+            put32(entry.start, into: &startBytes, at: 0)
+            put32(entry.count, into: &countBytes, at: 0)
+            data.replaceSubrange((at + 8)..<(at + 12), with: startBytes)
+            data.replaceSubrange((at + 12)..<(at + 16), with: countBytes)
+        }
+        data[510] = 0x55
+        data[511] = 0xAA
+        for patch in signatures {
+            data.replaceSubrange(patch.offset..<(patch.offset + patch.bytes.count),
+                                 with: patch.bytes)
+        }
+        return try writerTempFile(data, name: "target-mbr.img")
+    }
+
+    func testCheckMBROverlapRefusesA512UnitHFSPlusOverlap() throws {
+        // HFS+ at 512-unit word 0x100 (byte 131,072), signature at +1024.
+        let url = try mbrTarget(
+            entries: [(0xAF, 0x100, 0x100)],
+            signatures: [(offset: 0x100 * 512 + 1024, bytes: Array("H+".utf8))],
+            size: 0x40000)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x80, writeSectors: 0x100)) { error in
+            guard case .mbrOverlap = error as? FirmwareImageWriterError else {
+                return XCTFail("expected mbrOverlap, got \(error)")
+            }
+        }
+        XCTAssertNoThrow(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x40, writeSectors: 0x40))
+    }
+
+    func testCheckMBROverlapRefusesA512UnitStateOverlap() throws {
+        // DENSTATE at 512-unit word 0x80, DNB1 bank header at its base.
+        let url = try mbrTarget(
+            entries: [(0xDF, 0x80, 0x40)],
+            signatures: [(offset: 0x80 * 512, bytes: Array("DNB1".utf8))],
+            size: 0x40000)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x90, writeSectors: 0x10)) { error in
+            guard case .mbrOverlap = error as? FirmwareImageWriterError else {
+                return XCTFail("expected mbrOverlap, got \(error)")
+            }
+        }
+        XCTAssertNoThrow(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x4000, writeSectors: 0x100))
+    }
+
+    func testCheckMBROverlapRefusesA4KUnitHFSPlusOverlap() throws {
+        // HFS+ at 4 KiB-unit word 2048 (byte 8,388,608, sector 0x4000),
+        // signature at +1024 — validates under the 4 KiB reading only.
+        let base = 2048 * 4096
+        let url = try mbrTarget(
+            entries: [(0xAF, 2048, 16)],
+            signatures: [(offset: base + 1024, bytes: Array("H+".utf8))],
+            size: base + 64 * 1024)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x4000, writeSectors: 8)) { error in
+            guard case .mbrOverlap = error as? FirmwareImageWriterError else {
+                return XCTFail("expected mbrOverlap, got \(error)")
+            }
+        }
+        XCTAssertNoThrow(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x3FF0, writeSectors: 8))
+    }
+
+    func testCheckMBROverlapRefusesAnAmbiguousMBR() throws {
+        // Word 8 validates under both readings: H+ at 8*512+1024 and at
+        // 8*4096+1024. Either reading is guessable; guessing is refused.
+        let url = try mbrTarget(
+            entries: [(0xAF, 8, 4)],
+            signatures: [
+                (offset: 8 * 512 + 1024, bytes: Array("H+".utf8)),
+                (offset: 8 * 4096 + 1024, bytes: Array("HX".utf8)),
+            ],
+            size: 64 * 1024)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x4000, writeSectors: 8)) { error in
+            XCTAssertEqual(error as? FirmwareImageWriterError, .ambiguousMBR)
+        }
+    }
+
     func testShellQuoteMakesOneWordOfAnything() {
         XCTAssertEqual(DenPodHelperRunner.shellQuote(""), "''")
         XCTAssertEqual(DenPodHelperRunner.shellQuote("DENPOD"), "'DENPOD'")

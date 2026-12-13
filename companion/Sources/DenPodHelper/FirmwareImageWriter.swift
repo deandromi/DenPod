@@ -1,0 +1,544 @@
+// DenPod helper — write a boot-partition `.part` image without corrupting
+// the disk around it (§9.6).
+//
+// `install-firmware` used to be one `dd` at sector 0x4000. That is correct
+// only for a `records`-origin image, and only when nothing around the record
+// area matters. A `partition`-origin image (the default `den_fw_pack.py`
+// output) carries the whole boot partition from sector 0 — MBR prefix
+// included — and `dd`-ing it at 0x4000 would stamp a second, wrong partition
+// table over the record area. This writer instead:
+//
+//   * inspects the `.part` first — either origin — and proves the slot-0
+//     manifest (magic, CRC-32C, image length, full payload SHA-256) before
+//     any byte moves;
+//   * refuses a write whose sector range would overlap a validated `0xAF`
+//     HFS+ or `0xDF` state partition, telling 512-byte and 4 KiB Apple MBR
+//     units apart the way `den_storage_probe_mbr` and
+//     `tools/install/den_install_lib.py` do (HFS+ signature at
+//     candidate-base + 1024, `DNB1` at a state candidate base);
+//   * read-modify-writes in 4 KiB blocks at `seekSectors * 512`, so the
+//     untouched neighbour sectors sharing the leading and trailing blocks
+//     survive byte for byte (the final sector is zero-padded to 512);
+//   * `F_FULLFSYNC`s (best effort) and `fsync`s, then reads `DENPBOOT`, the
+//     slot-0 `DENPMANI` and the full payload SHA-256 back from the target
+//     and throws on any mismatch.
+//
+// No `DenPodCompanion` import: §7.9 keeps this target self-contained, so the
+// record bytes are read field by field here and the CRC is
+// `StatePartitionPatch.crc32c`, the helper's own implementation.
+
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Why a firmware image write was refused.
+public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError {
+    case unreadable(String)
+    case badMagic(String)
+    case tooShort(String)
+    case manifestMagic
+    case manifestVersion(found: UInt16)
+    case manifestSlot(found: UInt16)
+    case manifestChecksum(stored: UInt32, computed: UInt32)
+    case imageLength(value: UInt32)
+    case truncatedPayload(expectedBytes: UInt64, actualBytes: UInt64)
+    case payloadDigestMismatch(expected: String, actual: String)
+    case mbrOverlap(detail: String)
+    case ambiguousMBR
+    case readBackMismatch(detail: String)
+    case ioFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadable(let path):
+            return "the firmware image could not be read: \(path)"
+        case .badMagic(let detail):
+            return detail
+        case .tooShort(let detail):
+            return detail
+        case .manifestMagic:
+            return "slot 0 manifest does not begin with DENPMANI"
+        case .manifestVersion(let found):
+            return "slot 0 manifest format version \(found), expected 1"
+        case .manifestSlot(let found):
+            return "slot 0 manifest names slot \(found), expected 0"
+        case .manifestChecksum(let stored, let computed):
+            return "slot 0 manifest CRC-32C mismatch (stored "
+                + String(format: "0x%08X", stored) + ", computed "
+                + String(format: "0x%08X", computed) + ")"
+        case .imageLength(let value):
+            return "firmware image length \(value) is outside 1…8,388,608 bytes"
+        case .truncatedPayload(let expectedBytes, let actualBytes):
+            return "firmware image is truncated: \(actualBytes) payload bytes present, "
+                + "\(expectedBytes) required by the manifest"
+        case .payloadDigestMismatch(let expected, let actual):
+            return "firmware payload SHA-256 \(actual) does not match the manifest digest \(expected)"
+        case .mbrOverlap(let detail):
+            return detail
+        case .ambiguousMBR:
+            return "refusing to write: the MBR validates under both the 512-byte and "
+                + "the 4 KiB readings, so the partition the write would overlap "
+                + "cannot be told apart"
+        case .readBackMismatch(let detail):
+            return detail
+        case .ioFailure(let detail):
+            return detail
+        }
+    }
+}
+
+/// A `.part` image proved ready to write: where its record area starts in
+/// the file, and what its slot-0 manifest claims.
+public struct InspectedPart: Equatable, Sendable {
+    public enum Origin: String, Equatable, Sendable {
+        /// `DENPBOOT` at file offset 0 (`--part-origin records`): the writer
+        /// seeks to the record area itself.
+        case records
+        /// `DENPBOOT` at `0x4000 * 512` (`--part-origin partition`): the
+        /// prefix before the record area is skipped, never written.
+        case partition
+    }
+
+    public let origin: Origin
+    /// The file offset of the `DENPBOOT` header sector (0 or `0x4000 * 512`).
+    public let baseOffset: UInt64
+    public let fileSize: UInt64
+    public let boardID: UInt32
+    public let loadAddress: UInt32
+    public let imageLength: UInt32
+    public let imageSector: UInt64
+    public let keyID: UInt16
+    public let imageSHA256: String
+    /// The file offset of the payload the manifest describes.
+    public let payloadFileOffset: UInt64
+    /// Bytes from the record area to end of file — what the write moves.
+    public let residentBytes: UInt64
+    /// `residentBytes` rounded up to whole 512-byte sectors.
+    public let writeSectors: UInt64
+}
+
+public enum FirmwareImageWriter {
+
+    public static let sectorBytes: UInt64 = 512
+    public static let recordsSector: UInt64 = 0x4000
+    public static let payloadSectorInRecords: UInt64 = 256
+    public static let maximumImageBytes: UInt32 = 0x0080_0000
+
+    // MARK: - inspection
+
+    /// Prove a `.part`/`.img` image before anything is written.
+    ///
+    /// Accepts a records-origin image (`DENPBOOT` at offset 0) or a
+    /// partition-origin image (`DENPBOOT` at `0x4000 * 512`, whose prefix is
+    /// skipped so the MBR and Apple bootloader area are never written).
+    /// Validates the slot-0 `DENPMANI` header and its CRC-32C, the image
+    /// length bound, and the full payload SHA-256 against the manifest.
+    public static func inspectPartImage(at path: String) throws -> InspectedPart {
+        let url = URL(fileURLWithPath: path)
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw FirmwareImageWriterError.unreadable(path)
+        }
+        defer { try? handle.close() }
+
+        let fileSize = try handle.seekToEnd()
+
+        func bytes(at offset: UInt64, count: Int) throws -> [UInt8] {
+            try handle.seek(toOffset: offset)
+            guard let data = try handle.read(upToCount: count) else { return [] }
+            return [UInt8](data)
+        }
+
+        let denpboot = Array("DENPBOOT".utf8)
+        let partitionBase = recordsSector * sectorBytes
+        let baseOffset: UInt64
+        let origin: InspectedPart.Origin
+        if fileSize >= 8, try bytes(at: 0, count: 8) == denpboot {
+            baseOffset = 0
+            origin = .records
+        } else if fileSize >= partitionBase + 8,
+                  (try? bytes(at: partitionBase, count: 8)) == denpboot {
+            baseOffset = partitionBase
+            origin = .partition
+        } else {
+            throw FirmwareImageWriterError.badMagic(
+                "\(path) does not begin with DENPBOOT at offset 0 or at the "
+                + "record area (sector 0x4000)")
+        }
+
+        let manifestOffset = baseOffset + sectorBytes
+        guard fileSize >= manifestOffset + sectorBytes else {
+            throw FirmwareImageWriterError.tooShort(
+                "\(path) is too short to hold a slot 0 manifest record")
+        }
+        let manifest = try bytes(at: manifestOffset, count: 512)
+        guard Array(manifest[0..<8]) == Array("DENPMANI".utf8) else {
+            throw FirmwareImageWriterError.manifestMagic
+        }
+        let version = u16(manifest, at: 8)
+        guard version == 1 else {
+            throw FirmwareImageWriterError.manifestVersion(found: version)
+        }
+        let slot = u16(manifest, at: 10)
+        guard slot == 0 else {
+            throw FirmwareImageWriterError.manifestSlot(found: slot)
+        }
+        let storedCRC = u32(manifest, at: 508)
+        var zeroed = manifest
+        zeroed[508] = 0
+        zeroed[509] = 0
+        zeroed[510] = 0
+        zeroed[511] = 0
+        let computedCRC = StatePartitionPatch.crc32c(zeroed)
+        guard storedCRC == computedCRC else {
+            throw FirmwareImageWriterError.manifestChecksum(stored: storedCRC,
+                                                            computed: computedCRC)
+        }
+
+        let imageLength = u32(manifest, at: 20)
+        guard imageLength >= 1, imageLength <= maximumImageBytes else {
+            throw FirmwareImageWriterError.imageLength(value: imageLength)
+        }
+
+        let payloadOffset = baseOffset + payloadSectorInRecords * sectorBytes
+        guard fileSize >= payloadOffset + UInt64(imageLength) else {
+            throw FirmwareImageWriterError.truncatedPayload(
+                expectedBytes: UInt64(imageLength),
+                actualBytes: fileSize > payloadOffset ? fileSize - payloadOffset : 0)
+        }
+        let expectedHex = manifest[36..<68].map { String(format: "%02x", $0) }.joined()
+        let actualHex = try hashPayload(at: payloadOffset, length: UInt64(imageLength),
+                                        in: handle)
+        guard actualHex == expectedHex else {
+            throw FirmwareImageWriterError.payloadDigestMismatch(expected: expectedHex,
+                                                                 actual: actualHex)
+        }
+
+        let resident = fileSize - baseOffset
+        return InspectedPart(
+            origin: origin,
+            baseOffset: baseOffset,
+            fileSize: fileSize,
+            boardID: u32(manifest, at: 12),
+            loadAddress: u32(manifest, at: 16),
+            imageLength: imageLength,
+            imageSector: u64(manifest, at: 24),
+            keyID: u16(manifest, at: 32),
+            imageSHA256: expectedHex,
+            payloadFileOffset: payloadOffset,
+            residentBytes: resident,
+            writeSectors: (resident + sectorBytes - 1) / sectorBytes)
+    }
+
+    // MARK: - the MBR overlap check
+
+    /// Refuse a write that would land on a validated `0xAF` HFS+ or `0xDF`
+    /// state partition.
+    ///
+    /// Sector 0 is read when it is an MBR (`55 AA` at 510). Its entries are
+    /// read in one unit — 512-byte sectors or Apple's 4 KiB blocks — chosen
+    /// the way the firmware probe chooses: an HFS+ entry validates when
+    /// `H+`/`HX` sits at candidate-base + 1024, a state entry when `DNB1`
+    /// sits at its candidate base. Both readings validating is ambiguous
+    /// and refused; neither validating falls back to the file-size fit
+    /// test, then to the Apple 4 KiB reading. The write range
+    /// `[seekSectors, seekSectors + writeSectors)` (512-byte sectors) must
+    /// not overlap any `0xAF`/`0xDF` entry under the chosen unit.
+    public static func checkMBROverlap(in targetURL: URL,
+                                       seekSectors: UInt64,
+                                       writeSectors: UInt64) throws {
+        guard writeSectors > 0 else { return }
+
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: targetURL)
+        } catch {
+            throw FirmwareImageWriterError.ioFailure(
+                "could not open \(targetURL.path) to check its MBR: "
+                + error.localizedDescription)
+        }
+        defer { try? handle.close() }
+
+        let fileSize = try handle.seekToEnd()
+        guard fileSize >= 512 else { return }
+        try handle.seek(toOffset: 0)
+        guard let mbrData = try handle.read(upToCount: 512), mbrData.count == 512 else {
+            return
+        }
+        let mbr = [UInt8](mbrData)
+        guard mbr[510] == 0x55, mbr[511] == 0xAA else { return }
+
+        struct Entry { let type: UInt8; let start: UInt64; let count: UInt64 }
+        var candidates: [Entry] = []
+        for index in 0..<4 {
+            let at = 446 + index * 16
+            let type = mbr[at + 4]
+            guard type == 0xAF || type == 0xDF else { continue }
+            let start = UInt64(u32(mbr, at: at + 8))
+            let count = UInt64(u32(mbr, at: at + 12))
+            guard start > 0, count > 0 else { continue }
+            candidates.append(Entry(type: type, start: start, count: count))
+        }
+        guard !candidates.isEmpty else { return }
+
+        func signature(at offset: UInt64, count: Int) -> [UInt8] {
+            guard let handle2 = try? FileHandle(forReadingFrom: targetURL) else {
+                return []
+            }
+            defer { try? handle2.close() }
+            do {
+                try handle2.seek(toOffset: offset)
+                guard let data = try handle2.read(upToCount: count) else { return [] }
+                return [UInt8](data)
+            } catch {
+                return []
+            }
+        }
+
+        func validates(_ entry: Entry, unitBytes: UInt64) -> Bool {
+            let base = entry.start * unitBytes
+            if entry.type == 0xAF {
+                let sig = signature(at: base + 1024, count: 2)
+                return sig == Array("H+".utf8) || sig == Array("HX".utf8)
+            }
+            return signature(at: base, count: 4) == Array("DNB1".utf8)
+        }
+
+        let valid512 = candidates.contains { validates($0, unitBytes: 512) }
+        let valid4096 = candidates.contains { validates($0, unitBytes: 4096) }
+        if valid512 && valid4096 {
+            throw FirmwareImageWriterError.ambiguousMBR
+        }
+
+        let unitBytes: UInt64
+        if valid512 {
+            unitBytes = 512
+        } else if valid4096 {
+            unitBytes = 4096
+        } else {
+            // Neither reading validates (a synthetic or freshly partitioned
+            // disk): a span past the end of a regular target file
+            // disqualifies that reading; if size decides nothing, the
+            // Apple 4 KiB reading stands.
+            let isRegularFile = ((try? targetURL.resourceValues(
+                forKeys: [.isRegularFileKey]))?.isRegularFile == true)
+            let size = isRegularFile ? fileSize : UInt64.max
+            let fits512 = candidates.allSatisfy {
+                ($0.start + $0.count) * 512 <= size
+            }
+            let fits4096 = candidates.allSatisfy {
+                ($0.start + $0.count) * 4096 <= size
+            }
+            unitBytes = (fits512 && !fits4096) ? 512 : 4096
+        }
+
+        let writeStart = seekSectors
+        let writeEnd = seekSectors + writeSectors
+        guard writeEnd >= writeStart else {
+            throw FirmwareImageWriterError.mbrOverlap(
+                detail: "refusing to write: sector range \(seekSectors)+\(writeSectors) overflows")
+        }
+        let sectorsPerUnit = unitBytes / sectorBytes
+        for entry in candidates {
+            let partStart = entry.start * sectorsPerUnit
+            let partEnd = (entry.start + entry.count) * sectorsPerUnit
+            if writeStart < partEnd && partStart < writeEnd {
+                let kind = entry.type == 0xAF ? "HFS+ (0xAF)" : "DENSTATE (0xDF)"
+                throw FirmwareImageWriterError.mbrOverlap(
+                    detail: "refusing to write sectors \(writeStart)..<\(writeEnd): "
+                        + "the range overlaps the \(kind) partition at sector "
+                        + "\(partStart) (MBR word \(entry.start) in "
+                        + "\(unitBytes)-byte units)")
+            }
+        }
+    }
+
+    // MARK: - the aligned write
+
+    /// Write an inspected `.part` image to `targetPath` at
+    /// `seekSectors * 512`, 4 KiB-block aligned, and prove it landed.
+    ///
+    /// A partition-origin image's prefix (everything before the record
+    /// area) is skipped, so the target's MBR and Apple bootloader area are
+    /// never written. Neighbour sectors sharing the leading and trailing
+    /// 4 KiB blocks are preserved; the final sector is zero-padded. The
+    /// write is verified by reading `DENPBOOT`, slot 0 `DENPMANI` and the
+    /// full payload SHA-256 back from the target.
+    @discardableResult
+    public static func writeAlignedAndVerify(partPath: String,
+                                             targetPath: String,
+                                             seekSectors: UInt64,
+                                             blockSize: Int = 4096) throws -> String {
+        guard blockSize > 0 else {
+            throw FirmwareImageWriterError.ioFailure("block size must be positive")
+        }
+        let inspected = try inspectPartImage(at: partPath)
+        try checkMBROverlap(in: URL(fileURLWithPath: targetPath),
+                            seekSectors: seekSectors,
+                            writeSectors: inspected.writeSectors)
+
+        let destinationOffset = seekSectors * sectorBytes
+        let sourceLength = inspected.residentBytes
+        let paddedLength = alignUp(sourceLength, to: sectorBytes)
+        let block = UInt64(blockSize)
+        let firstBlock = (destinationOffset / block) * block
+        let lastEnd = alignUp(destinationOffset + paddedLength, to: block)
+
+        let targetURL = URL(fileURLWithPath: targetPath)
+        let targetHandle: FileHandle
+        do {
+            targetHandle = try FileHandle(forUpdating: targetURL)
+        } catch {
+            throw FirmwareImageWriterError.ioFailure(
+                "could not open \(targetPath) for writing: \(error.localizedDescription)")
+        }
+        defer { try? targetHandle.close() }
+
+        let sourceHandle: FileHandle
+        do {
+            sourceHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: partPath))
+        } catch {
+            throw FirmwareImageWriterError.ioFailure(
+                "could not open \(partPath) for reading: \(error.localizedDescription)")
+        }
+        defer { try? sourceHandle.close() }
+
+        var blockStart = firstBlock
+        while blockStart < lastEnd {
+            // Read the current block, zero-padded past end of file, then
+            // overlay the slice of the image that falls inside it.
+            try targetHandle.seek(toOffset: blockStart)
+            var current = [UInt8](repeating: 0, count: blockSize)
+            var readCount = 0
+            while readCount < blockSize {
+                guard let chunk = try targetHandle.read(
+                    upToCount: blockSize - readCount), !chunk.isEmpty else { break }
+                current.replaceSubrange(readCount..<(readCount + chunk.count),
+                                        with: [UInt8](chunk))
+                readCount += chunk.count
+            }
+
+            let overlapStart = max(blockStart, destinationOffset)
+            let overlapEnd = min(blockStart + block, destinationOffset + paddedLength)
+            if overlapStart < overlapEnd {
+                let sourceOffset = inspected.baseOffset + (overlapStart - destinationOffset)
+                let length = Int(overlapEnd - overlapStart)
+                try sourceHandle.seek(toOffset: sourceOffset)
+                if let slice = try sourceHandle.read(upToCount: length) {
+                    let bytes = [UInt8](slice)
+                    let at = Int(overlapStart - blockStart)
+                    current.replaceSubrange(at..<(at + bytes.count), with: bytes)
+                }
+                // Bytes in the zero-padded final sector beyond the source
+                // length are written as zeros.
+                let sourceEnd = destinationOffset + sourceLength
+                if overlapEnd > sourceEnd {
+                    let padStart = Int(max(overlapStart, sourceEnd) - blockStart)
+                    let padEnd = Int(overlapEnd - blockStart)
+                    for i in padStart..<padEnd { current[i] = 0 }
+                }
+            }
+
+            try targetHandle.seek(toOffset: blockStart)
+            try targetHandle.write(contentsOf: Data(current))
+            blockStart += block
+        }
+
+        _ = fcntl(targetHandle.fileDescriptor, F_FULLFSYNC)
+        try? targetHandle.synchronize()
+
+        return try verifyWrittenImage(partPath: partPath,
+                                      targetPath: targetPath,
+                                      seekSectors: seekSectors)
+    }
+
+    /// Read `DENPBOOT`, slot 0 `DENPMANI` and the payload SHA-256 back from
+    /// a written target and throw on any mismatch. Returns the proof sentence.
+    @discardableResult
+    public static func verifyWrittenImage(partPath: String,
+                                          targetPath: String,
+                                          seekSectors: UInt64) throws -> String {
+        let inspected = try inspectPartImage(at: partPath)
+        let destinationOffset = seekSectors * sectorBytes
+
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: targetPath))
+        } catch {
+            throw FirmwareImageWriterError.ioFailure(
+                "could not open \(targetPath) for read-back: \(error.localizedDescription)")
+        }
+        defer { try? handle.close() }
+
+        func readBack(at offset: UInt64, count: Int) throws -> [UInt8] {
+            try handle.seek(toOffset: offset)
+            guard let data = try handle.read(upToCount: count) else { return [] }
+            return [UInt8](data)
+        }
+
+        let bootMagic = try readBack(at: destinationOffset, count: 8)
+        guard bootMagic == Array("DENPBOOT".utf8) else {
+            throw FirmwareImageWriterError.readBackMismatch(
+                detail: "read-back at sector \(seekSectors) is not DENPBOOT: "
+                    + "the write did not land where the bootloader reads it")
+        }
+        let manifestMagic = try readBack(at: destinationOffset + sectorBytes, count: 8)
+        guard manifestMagic == Array("DENPMANI".utf8) else {
+            throw FirmwareImageWriterError.readBackMismatch(
+                detail: "read-back at sector \(seekSectors + 1) is not slot 0 DENPMANI")
+        }
+
+        let payloadOffset = destinationOffset + payloadSectorInRecords * sectorBytes
+        let actualHex = try hashPayload(at: payloadOffset,
+                                        length: UInt64(inspected.imageLength),
+                                        in: handle)
+        guard actualHex == inspected.imageSHA256 else {
+            throw FirmwareImageWriterError.readBackMismatch(
+                detail: "read-back payload SHA-256 \(actualHex) does not match "
+                    + "the manifest digest \(inspected.imageSHA256)")
+        }
+
+        return "wrote \(inspected.residentBytes) bytes from \(partPath) "
+            + "(\(inspected.origin.rawValue)-origin) to \(targetPath) at sector "
+            + "\(seekSectors); verified DENPBOOT, slot 0 DENPMANI and payload "
+            + "SHA-256 \(actualHex.prefix(12))… on read-back"
+    }
+
+    // MARK: - field helpers
+
+    private static func hashPayload(at offset: UInt64, length: UInt64,
+                                    in handle: FileHandle) throws -> String {
+        try handle.seek(toOffset: offset)
+        var remaining = length
+        var hasher = SHA256()
+        while remaining > 0 {
+            let want = Int(min(UInt64(64 * 1024), remaining))
+            guard let chunk = try handle.read(upToCount: want), !chunk.isEmpty else {
+                throw FirmwareImageWriterError.truncatedPayload(
+                    expectedBytes: length, actualBytes: length - remaining)
+            }
+            hasher.update(data: chunk)
+            remaining -= UInt64(chunk.count)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func alignUp(_ value: UInt64, to alignment: UInt64) -> UInt64 {
+        guard alignment > 0 else { return value }
+        return ((value + alignment - 1) / alignment) * alignment
+    }
+
+    private static func u16(_ block: [UInt8], at offset: Int) -> UInt16 {
+        UInt16(block[offset]) | (UInt16(block[offset + 1]) << 8)
+    }
+
+    private static func u32(_ block: [UInt8], at offset: Int) -> UInt32 {
+        UInt32(u16(block, at: offset)) | (UInt32(u16(block, at: offset + 2)) << 16)
+    }
+
+    private static func u64(_ block: [UInt8], at offset: Int) -> UInt64 {
+        UInt64(u32(block, at: offset)) | (UInt64(u32(block, at: offset + 4)) << 32)
+    }
+}

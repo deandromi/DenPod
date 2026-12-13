@@ -2777,6 +2777,11 @@ private enum ReleaseFeed {
         }
 
         if let bundled = Bundle.main.url(forResource: "DenPodUpdate",
+                                         withExtension: "bin",
+                                         subdirectory: "Firmware") {
+            urls.append(bundled)
+        }
+        if let bundled = Bundle.main.url(forResource: "DenPodUpdate",
                                          withExtension: "bin") {
             urls.append(bundled)
         }

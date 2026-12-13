@@ -224,6 +224,25 @@ final class CompanionAppTests: XCTestCase {
         }
     }
 
+    func testEjectDiskIsTheFixedVectorRefusesDiskZeroAndRunsUnprivileged() throws {
+        XCTAssertEqual(try PrivilegedCommand.ejectDisk(bsdDisk: "disk7").arguments(),
+                       ["/usr/sbin/diskutil", "eject", "/dev/disk7"])
+        XCTAssertThrowsError(try PrivilegedCommand.ejectDisk(bsdDisk: "disk0").arguments()) { error in
+            XCTAssertEqual(error as? PrivilegedCommandError, .refusedSystemDisk("disk0"))
+        }
+        XCTAssertFalse(DenPodHelperRunner.requiresElevation(subcommand: "eject"))
+    }
+
+    func testIPodBootloaderFlashesWithMks5lbootBlInstNeverSingle() throws {
+        let argv = try PrivilegedCommand
+            .dfuFlashBootloader(imagePath: "/tmp/bootloader-ipod6g.ipod").arguments()
+        XCTAssertEqual(argv.count, 3)
+        XCTAssertTrue(argv[0].hasSuffix("/mks5lboot"), argv[0])
+        XCTAssertEqual(argv[1], "--bl-inst")
+        XCTAssertEqual(argv[2], "/tmp/bootloader-ipod6g.ipod")
+        XCTAssertFalse(argv.contains("--single"))
+    }
+
     // MARK: - §7.6/§7.7: the store before anything happens
 
     func testStoreStartsEmptyAndIdle() {
