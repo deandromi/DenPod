@@ -137,7 +137,7 @@ TIMER_TESTS  = $(BUILD)/den_test_timer
 
 DISPLAY_FAKES = ../fake/den_fake_panel.c ../fake/den_hw_host.c \
                 ../fake/den_fake_i2c.c ../fake/den_fake_clock.c \
-                ../fake/den_fake_time.c
+                ../fake/den_fake_time.c ../fake/den_fake_hw.c
 
 CORE_FAKES    = ../fake/den_fake_time.c ../fake/den_fake_wheel.c
 
@@ -158,7 +158,7 @@ USB_SHARED = ../../../shared/hal/den_usb.c \
              ../../../shared/hal/den_pmu.c \
              ../../../shared/board/6g/den_board_6g.c
 USB_FAKES  = ../fake/den_fake_clock.c ../fake/den_fake_i2c.c \
-             ../fake/den_fake_panel.c
+             ../fake/den_fake_panel.c ../fake/den_fake_hw.c
 
 CODEC_SHARED = ../../../shared/hal/den_codec.c \
                ../../../shared/hal/den_i2c.c \
@@ -180,7 +180,19 @@ BATTERY_SHARED = ../../../shared/board/6g/den_board_6g.c \
                  ../../../shared/hal/den_pmu.c \
                  ../../../shared/hal/den_clock.c
 BATTERY_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
-                 ../fake/den_fake_clock.c
+                 ../fake/den_fake_clock.c ../fake/den_fake_hw.c
+
+# The Wave 1A power primitives: perf levels, the WFI idle and the peripheral
+# gates. The board module, the bus, the PMU, the clock block and the ATA gate
+# they move; the suite's own file is the den_hw body for the clock/timer/VIC
+# registers, and den_fake_hw.c is its den_hw_wfi.
+POWER_SHARED = ../../../shared/board/6g/den_board_6g.c \
+               ../../../shared/hal/den_i2c.c \
+               ../../../shared/hal/den_pmu.c \
+               ../../../shared/hal/den_clock.c \
+               ../../../shared/hal/den_ata_6g.c
+POWER_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
+               ../fake/den_fake_clock.c ../fake/den_fake_hw.c
 
 ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_fb.o $(ARMBUILD)/den_pattern.o \
@@ -299,16 +311,25 @@ $(BUILD)/den_test_battery: den_test_battery.c $(BATTERY_SHARED) \
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_battery.c $(BATTERY_SHARED) \
 	  $(BATTERY_FAKES)
 
+# --- the power primitives ----------------------------------------------------
+
+$(BUILD)/den_test_power: den_test_power.c $(POWER_SHARED) $(POWER_FAKES) \
+                         $(HEADERS) den_check.h ../fake/den_fake_clock.h \
+                         ../fake/den_fake_i2c.h ../fake/den_fake_hw.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_power.c $(POWER_SHARED) \
+	  $(POWER_FAKES)
+
 # --- the targets -----------------------------------------------------------
 
 test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) \
       $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
       $(BUILD)/test_ata_6g $(BUILD)/den_test_codec $(BUILD)/den_test_i2s \
-      $(BUILD)/den_test_battery
+      $(BUILD)/den_test_battery $(BUILD)/den_test_power
 	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c \
 	  $(CORE_TESTS) $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
 	  $(BUILD)/test_ata_6g $(BUILD)/den_test_codec $(BUILD)/den_test_i2s \
-	  $(BUILD)/den_test_battery; do \
+	  $(BUILD)/den_test_battery $(BUILD)/den_test_power; do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns

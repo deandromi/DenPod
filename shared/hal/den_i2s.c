@@ -61,6 +61,15 @@
  * reaching it means the channel is wedged and §10.9 says that is a refusal. */
 #define DEN_I2S_STOP_POLLS 4096u
 
+/* The PL080 transfer count is 12 bits (max 4095 halfword transfers; the LCD
+ * driver states the same limit in den_lcd.h and chains descriptors for a
+ * frame). At 16-bit width one descriptor therefore carries at most 2047
+ * stereo pairs (4094 transfers, pair-aligned), and a full 4096-pair half
+ * chains three descriptors: 2047 + 2047 + 2. The terminal-count bit (31)
+ * is set only on the last descriptor of the chain. */
+#define DEN_I2S_DMAC_MAX_PAIRS 2047u
+#define DEN_I2S_DMAC_TC_BIT ((uint32_t)1u << 31)
+
 /* --- the rate ------------------------------------------------------------- */
 
 /* 12 MHz / 44100 = 272.108..., 12 MHz / 48000 = 250 exactly. The quotients are
@@ -344,19 +353,76 @@ uint32_t den_i2s_write(den_i2s *i2s, const int16_t *stereo_frames,
         pairs = DEN_I2S_BUFFER_FRAMES;
     }
 
-    for (i = 0u; i < (pairs * 2u); i++) {
-        i2s->buf[half][i] = stereo_frames[i];
+    /* Copy one stereo pair (one 32-bit word: L in the low halfsword, R in
+     * the high) at a time while both sides are word-aligned; the buffer is
+     * 32-byte aligned by construction, so only the caller's pointer decides.
+     * An unaligned caller falls back to the halfword loop. No divide. */
+    if (((uintptr_t)stereo_frames & 3u) == 0u) {
+        uint32_t *dst_words = (uint32_t *)i2s->buf[half];
+        const uint32_t *src_words = (const uint32_t *)stereo_frames;
+
+        for (i = 0u; i < pairs; i++) {
+            dst_words[i] = src_words[i];
+        }
+    } else {
+        for (i = 0u; i < (pairs * 2u); i++) {
+            i2s->buf[half][i] = stereo_frames[i];
+        }
     }
 
-    /* The controller reads the buffer and the descriptor from memory, so both
-     * must reach the point of coherency before it is enabled. */
+    /* The controller reads the buffer and the descriptors from memory, so
+     * they must reach the point of coherency before it is enabled. */
     den_hw_clean_dcache(i2s->buf[half], pairs * 4u);
 
-    i2s->lli[half].srcaddr = (uint32_t)(uintptr_t)i2s->buf[half];
-    i2s->lli[half].dstaddr = DEN_I2S_TXDB0;
-    i2s->lli[half].link = 0u;
-    i2s->lli[half].control = DMAC_CONTROL_VALUE | (pairs * 2u);
-    den_hw_clean_dcache(&i2s->lli[half], 16u);
+    /* Build the descriptor chain for this half: chunks of at most
+     * DEN_I2S_DMAC_MAX_PAIRS, each linked to the next, the last with the
+     * terminal-count bit and a zero link. The first descriptor stays in
+     * `lli[half]` (where `i2s_arm` and suites read it); the rest live in
+     * `lli_rest`. The channel follows the links itself, so the CPU arms
+     * the half exactly once however many descriptors it chains. */
+    {
+        uint32_t remaining = pairs;
+        uint32_t offset_bytes = 0u;
+        uint32_t chunk_index = 0u;
+        den_i2s_lli *prev = NULL;
+        const uint32_t buf_addr = (uint32_t)(uintptr_t)i2s->buf[half];
+
+        while (remaining != 0u) {
+            uint32_t chunk_pairs = DEN_I2S_DMAC_MAX_PAIRS;
+            uint32_t after;
+            den_i2s_lli *desc;
+
+            if (chunk_pairs > remaining) {
+                chunk_pairs = remaining;
+            }
+            after = remaining - chunk_pairs;
+
+            if (chunk_index == 0u) {
+                desc = &i2s->lli[half];
+            } else {
+                desc = &i2s->lli_rest[half][chunk_index - 1u];
+            }
+            desc->srcaddr = buf_addr + offset_bytes;
+            desc->dstaddr = DEN_I2S_TXDB0;
+            desc->link = 0u;
+            desc->control = DMAC_CONTROL_VALUE | (chunk_pairs * 2u);
+            if (after != 0u) {
+                desc->control &= ~DEN_I2S_DMAC_TC_BIT;
+            }
+            if (prev != NULL) {
+                prev->link = (uint32_t)(uintptr_t)desc;
+                /* The link word changed after `prev` was cleaned on its own
+                 * iteration, so clean it again with its final value. */
+                den_hw_clean_dcache(prev, 16u);
+            }
+            den_hw_clean_dcache(desc, 16u);
+
+            prev = desc;
+            offset_bytes += chunk_pairs * 4u;
+            remaining = after;
+            chunk_index++;
+        }
+    }
 
     i2s->ready[half] = 1u;
     i2s->frames_submitted += pairs;

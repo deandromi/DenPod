@@ -38,6 +38,64 @@
 #define DEN_PLLMODE (DEN_REG32(0x3c500044u))
 #define DEN_PLLMODE_OSCSEL_BIT (1u << 8)
 
+/* CPU clock dividers (Wave 1A perf levels). Source: Rockbox S5L8702 donor
+ * `soc_set_system_divs` (CLK_BASE 0x3C500000; CLKCON0 +0x00, CLKCON1 +0x04).
+ * CLKCON1 fields updated by that routine: [30:24], [22:16], [14:8], [5:0];
+ * bits 31, 23, 15 and 7:6 are preserved. CLKCON0 bit 15 is the CPU divider
+ * select and bits 30:25 (0x7E000000) are its busy/readback status. */
+#define DEN_CLKCON0_ADDR 0x3C500000u
+#define DEN_CLKCON1_ADDR 0x3C500004u
+#define DEN_CLKCON0_CPU_DIV_BIT (1u << 15)
+#define DEN_CLKCON0_CPU_DIV_BUSY 0x7E000000u
+#define DEN_CLKCON1_PRESERVE_MASK 0x808080C0u
+
+/* SM1 (IRAM1) divider: SM1_BASE 0x38500000 + 0x1000. Source: donor. */
+#define DEN_SM1_BASE_ADDR 0x38500000u
+#define DEN_SM1_DIV_ADDR (DEN_SM1_BASE_ADDR + 0x1000u)
+
+/* PCF50635 DOWN1 (core) regulator registers, as PMU sub-addresses (the codec
+ * registers below are the same kind of fact). DOWN1OUT 0x13 = 1100 mV,
+ * 0x0F = 1000 mV; DOWN1CTL 0x02 sets the 30 us DVM step time. The board file
+ * carries its own copy beside its other DEN_PMU_REG_* facts. */
+#define DEN_PMU_REG_DOWN1OUT 0x1Eu
+#define DEN_PMU_REG_DOWN1CTL 0x20u
+#define DEN_PMU_DOWN1OUT_1100MV 0x13u
+#define DEN_PMU_DOWN1OUT_1000MV 0x0Fu
+#define DEN_PMU_DOWN1CTL_30US 0x02u
+
+/* --- Timer F: the one-shot interval timer used to bound a WFI sleep -------- */
+
+/* Source: `s5l87xx.h` TIMER_BASE 0x3C700000, timer F offsets. TFPRE divides
+ * ECLK (12 MHz): 11 gives the 1 MHz tick `den_board_6g_idle_us` counts in.
+ * TSTAT pending bits for timers E/F/A live at [18:16]; writing 0x07 << 16
+ * clears them. */
+#define DEN_TFCON_ADDR 0x3C7000C0u
+#define DEN_TFCMD_ADDR 0x3C7000C4u
+#define DEN_TFDATA0_ADDR 0x3C7000C8u
+#define DEN_TFPRE_ADDR 0x3C7000D0u
+#define DEN_TSTAT_ADDR 0x3C700118u
+#define DEN_TFCON DEN_TFCON_ADDR
+#define DEN_TFCMD DEN_TFCMD_ADDR
+#define DEN_TFDATA0 DEN_TFDATA0_ADDR
+#define DEN_TFPRE DEN_TFPRE_ADDR
+#define DEN_TSTAT DEN_TSTAT_ADDR
+#define DEN_TSTAT_TF_CLEAR (0x07u << 16)
+#define DEN_TFPRE_1MHZ 11u
+#define DEN_TFCON_INTERVAL_VALUE ((1u << 12) | (4u << 8) | (1u << 6))
+#define DEN_TFCMD_CLEAR_ENABLE 0x03u
+
+/* --- VIC0: the wake sources an idle sleep enables -------------------------- */
+
+/* Source: `s5l87xx.h` VIC0_BASE 0x38E00000. The wake mask is IRQ_TIMER32
+ * (bit 7), IRQ_DMAC0 (bit 16) and IRQ_WHEEL (bit 23): a DMA retirement, a
+ * wheel packet or the Timer F expiry must end the sleep even though the CPU
+ * takes no handler (CPSR I stays set; see den_board_6g_idle_us). */
+#define DEN_VIC0_INTENABLE_ADDR 0x38E00010u
+#define DEN_VIC0_INTENCLEAR_ADDR 0x38E00014u
+#define DEN_VIC0_INTENABLE DEN_VIC0_INTENABLE_ADDR
+#define DEN_VIC0_INTENCLEAR DEN_VIC0_INTENCLEAR_ADDR
+#define DEN_VIC0_WAKE_MASK ((1u << 7) | (1u << 16) | (1u << 23))
+
 /* --- The watchdog, used as the SoC's reset ------------------------------ */
 
 /* WDTCON, and the value that resets the chip. Source: `s5l87xx.h` WDT_BASE

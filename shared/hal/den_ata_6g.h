@@ -115,6 +115,14 @@ void den_ata_6g_latch_clear(den_ata_6g *dev);
 den_err den_ata_6g_power_up(den_ata_6g *dev, uint32_t (*clock_ms)(void *),
                             void *clock_ctx);
 
+/* Gate the ATA controller's clock (DEN_CLOCK_GATE_ATA) off, so the block
+ * draws no clock while the disk's AUTOLDO rail is also cut by the board
+ * (`den_board_6g_ata_power`). This is only the clock gate: flushing or
+ * parking the device is the storage service's sequence and must complete
+ * before this is called. Safe to call in any state; a gate write cannot
+ * fail on a valid gate number. */
+void den_ata_6g_shutdown(void);
+
 /* The task file as bytes over the 16-bit PIO port. `context` is a
  * `den_ata_6g *`. A register number outside 0..8 reads 0xff and writes nothing.
  *

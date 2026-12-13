@@ -42,6 +42,40 @@
 #define DEN_CLKCON0 0x3C500000u
 #define DEN_CLKCON0_SDR_DISABLE (1u << 31)
 
+/* Perf-level clock registers (Wave 1A). Same addresses as DEN_CLKCON0_ADDR /
+ * DEN_CLKCON1_ADDR / DEN_SM1_DIV_ADDR in den_regs_s5l8702.h; this board file
+ * keeps its own spelling beside DEN_CLKCON0, as it does for GPIOCMD. */
+#define DEN_BOARD_CLKCON1 0x3C500004u
+#define DEN_BOARD_CLKCON0_CPU_DIV_BIT (1u << 15)
+#define DEN_BOARD_CLKCON0_CPU_DIV_BUSY 0x7E000000u
+#define DEN_BOARD_CLKCON1_PRESERVE 0x808080C0u
+#define DEN_BOARD_SM1_DIV 0x38501000u
+
+/* DOWN1 (core) regulator: OUT 0x13 = 1100 mV, 0x0F = 1000 mV; CTL 0x02 is
+ * the 30 us DVM step time the perf levels rely on between clock and voltage. */
+#define DEN_BOARD_PMU_DOWN1OUT 0x1Eu
+#define DEN_BOARD_PMU_DOWN1CTL 0x20u
+#define DEN_BOARD_DOWN1_1100MV 0x13u
+#define DEN_BOARD_DOWN1_1000MV 0x0Fu
+#define DEN_BOARD_DOWN1CTL_30US 0x02u
+
+/* LDO6 (clickwheel) control: 0x04 is the GPIO2-gated enable from the
+ * cold-boot table, 0x00 is off (PCF5063x LDOxCTL source bits). */
+#define DEN_BOARD_PMU_LDO6CTL 0x38u
+#define DEN_BOARD_LDO6_GPIO2_ON 0x04u
+#define DEN_BOARD_LDO6_OFF 0x00u
+
+/* Timer F + VIC0 wake (den_board_6g_idle_us). Same addresses as den_regs. */
+#define DEN_BOARD_TFCON 0x3C7000C0u
+#define DEN_BOARD_TFCMD 0x3C7000C4u
+#define DEN_BOARD_TFDATA0 0x3C7000C8u
+#define DEN_BOARD_TFPRE 0x3C7000D0u
+#define DEN_BOARD_TSTAT 0x3C700118u
+#define DEN_BOARD_TSTAT_CLEAR (0x07u << 16)
+#define DEN_BOARD_VIC0_INTENABLE 0x38E00010u
+#define DEN_BOARD_VIC0_INTENCLEAR 0x38E00014u
+#define DEN_BOARD_VIC0_WAKE_MASK ((1u << 7) | (1u << 16) | (1u << 23))
+
 #define DEN_GPIO_BASE 0x3CF00000u
 #define DEN_GPIO_STRIDE 0x20u
 #define DEN_GPIO_GROUPS 16u
@@ -449,6 +483,7 @@ static const uint8_t pmu_init_pairs[][2] =
     { 0x15u, 0x00u }, { 0x16u, 0x07u }, /* GPIO2CFG, GPIO3CFG */
     { 0x22u, 0x2Fu }, { 0x23u, 0x01u }, /* DOWN2 (SDRAM): 1800 mV, on */
     { 0x24u, 0x00u }, { 0x25u, 0x10u }, /* DOWN2CTL, DOWN2MXC */
+    { DEN_BOARD_PMU_DOWN1CTL, DEN_BOARD_DOWN1CTL_30US }, /* DOWN1CTL: 30 us DVM step */
     { 0x26u, 0x09u }, { 0x27u, 0x01u }, /* MEMLDO (SDRAM): 1800 mV, on */
     { 0x1Au, 0x6Fu }, { 0x1Bu, 0x00u }, /* AUTOLDO (HDD): 3400 mV, off */
     { 0x1Cu, 0x00u }, { 0x1Du, 0x59u }, /* AUTOCTL, AUTOMXC */
@@ -1095,4 +1130,224 @@ uint32_t den_board_6g_wheel_read(void)
     }
 
     return s_wheel_buttons | phase_bits[s_wheel_virt_pos & 3u];
+}
+
+/* --- CPU perf levels, WFI idle and peripheral power gates (Wave 1A) -------
+ *
+ * Compact by necessity: this file is linked into the bootloader image
+ * (129,024-byte ceiling), so the perf levels are three small tables and one
+ * step helper, not a state machine per level. */
+
+static const uint32_t den_board_clkcon1_by_perf[3] = {
+    0x00404101u, /* BOOST:  216/108/54 MHz */
+    0x40404101u, /* NORMAL: 108/108/54 MHz */
+    0x41414301u  /* CRUISE:  54/54/27 MHz  */
+};
+static const uint32_t den_board_sm1_div_by_perf[3] = { 3u, 3u, 1u };
+static const uint8_t den_board_down1out_by_perf[3] = {
+    DEN_BOARD_DOWN1_1100MV, DEN_BOARD_DOWN1_1100MV, DEN_BOARD_DOWN1_1000MV
+};
+
+/* The level the clocks were last successfully moved to. Boots at NORMAL,
+ * which is the level the ROM/PLL bring-up already runs at. */
+static uint8_t s_cpu_perf = DEN_BOARD_PERF_NORMAL;
+
+uint8_t den_board_6g_cpu_perf(void)
+{
+    return s_cpu_perf;
+}
+
+/* Apply one level's clock dividers. SM1 first, then CLKCON1 read-modify-write
+ * over the four divider fields ([30:24], [22:16], [14:8], [5:0]) preserving
+ * bits 31/23/15/7:6. When [30:24] changes, CLKCON0's CPU-div bit is cleared
+ * before the write and its busy bits polled after — bounded by
+ * DEN_CLOCK_SPIN_LIMIT so a register that never updates (host fake, QEMU)
+ * exhausts the count instead of hanging the caller. */
+static void den_board_perf_apply_clocks(uint8_t level)
+{
+    uint32_t cur;
+    uint32_t next;
+    uint32_t spins;
+
+    den_hw_write32(DEN_BOARD_SM1_DIV, den_board_sm1_div_by_perf[level]);
+    cur = den_hw_read32(DEN_BOARD_CLKCON1);
+    next = (cur & DEN_BOARD_CLKCON1_PRESERVE)
+           | (den_board_clkcon1_by_perf[level] & ~DEN_BOARD_CLKCON1_PRESERVE);
+    if (((cur ^ next) & 0x7F000000u) != 0u)
+    {
+        uint32_t clkcon0 = den_hw_read32(DEN_CLKCON0);
+
+        if ((clkcon0 & DEN_BOARD_CLKCON0_CPU_DIV_BIT) != 0u)
+        {
+            den_hw_write32(DEN_CLKCON0,
+                           clkcon0 & ~DEN_BOARD_CLKCON0_CPU_DIV_BIT);
+        }
+        den_hw_write32(DEN_BOARD_CLKCON1, next);
+        for (spins = 0u; spins < DEN_CLOCK_SPIN_LIMIT; spins++)
+        {
+            if ((den_hw_read32(DEN_CLKCON0)
+                 & DEN_BOARD_CLKCON0_CPU_DIV_BUSY) == 0u)
+            {
+                break;
+            }
+        }
+    }
+    else
+    {
+        den_hw_write32(DEN_BOARD_CLKCON1, next);
+    }
+}
+
+/* One adjacent step. Up (toward BOOST): voltage first, then clocks, so the
+ * core never runs fast on the cruise voltage. Down: clocks first, then the
+ * voltage is lowered onto a core that is already slow. `s_cpu_perf` moves
+ * with the clocks; a refused downward voltage write therefore leaves the
+ * recorded level at the new (slow-clock, high-voltage) state it really is. */
+static den_err den_board_perf_step(den_pmu *pmu, uint8_t from, uint8_t to)
+{
+    den_err err;
+
+    if (to < from)
+    {
+        if (den_board_down1out_by_perf[to] != den_board_down1out_by_perf[from])
+        {
+            err = den_pmu_write(pmu, DEN_BOARD_PMU_DOWN1OUT,
+                                den_board_down1out_by_perf[to]);
+            if (err != DEN_OK)
+            {
+                return err;
+            }
+        }
+        den_board_perf_apply_clocks(to);
+        s_cpu_perf = to;
+        return DEN_OK;
+    }
+
+    den_board_perf_apply_clocks(to);
+    s_cpu_perf = to;
+    if (den_board_down1out_by_perf[to] != den_board_down1out_by_perf[from])
+    {
+        err = den_pmu_write(pmu, DEN_BOARD_PMU_DOWN1OUT,
+                            den_board_down1out_by_perf[to]);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+    return DEN_OK;
+}
+
+den_err den_board_6g_set_cpu_perf(den_pmu *pmu, uint8_t level)
+{
+    den_err err;
+
+    if ((pmu == NULL) || (pmu->initialised == 0u)
+        || (level > (uint8_t)DEN_BOARD_PERF_CRUISE))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    while (s_cpu_perf != level)
+    {
+        uint8_t next = (level < s_cpu_perf)
+                       ? (uint8_t)(s_cpu_perf - 1u)
+                       : (uint8_t)(s_cpu_perf + 1u);
+
+        err = den_board_perf_step(pmu, s_cpu_perf, next);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+    }
+    return DEN_OK;
+}
+
+den_err den_board_6g_idle_us(uint32_t max_us)
+{
+    uint32_t vic;
+
+    if (max_us == 0u)
+    {
+        return DEN_OK;
+    }
+
+    /* Timer F in interval mode on ECLK at 1 MHz (TFPRE 11 on 12 MHz ECLK):
+     * TFCON = enable | ECLK/1 source | interval. Clear pending, load the
+     * interval, then clear+enable. CPSR I stays set throughout: WFI exits
+     * on any enabled VIC IRQ asserting nIRQ (ARM926EJ-S TRM), so enabling
+     * TIMER32 | DMAC0 | WHEEL in VIC0 is the whole wake mechanism and no
+     * handler or vector is needed. */
+    den_hw_write32(DEN_BOARD_TFPRE, 11u);
+    den_hw_write32(DEN_BOARD_TFCON, (1u << 12) | (4u << 8) | (1u << 6));
+    den_hw_write32(DEN_BOARD_TSTAT, DEN_BOARD_TSTAT_CLEAR);
+    den_hw_write32(DEN_BOARD_TFDATA0, max_us);
+    den_hw_write32(DEN_BOARD_TFCMD, 0x03u);
+
+    vic = den_hw_read32(DEN_BOARD_VIC0_INTENABLE);
+    den_hw_write32(DEN_BOARD_VIC0_INTENABLE, vic | DEN_BOARD_VIC0_WAKE_MASK);
+
+    den_hw_wfi();
+
+    den_hw_write32(DEN_BOARD_TFCMD, 0u);
+    den_hw_write32(DEN_BOARD_TSTAT, DEN_BOARD_TSTAT_CLEAR);
+    den_hw_write32(DEN_BOARD_VIC0_INTENCLEAR, DEN_BOARD_VIC0_WAKE_MASK);
+    return DEN_OK;
+}
+
+den_err den_board_6g_wheel_power(den_pmu *pmu, uint8_t on)
+{
+    den_err err;
+    uint8_t status = 0u;
+    uint8_t held;
+
+    if ((pmu == NULL) || (pmu->initialised == 0u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    if (on == 0u)
+    {
+        err = den_clock_disable(DEN_CLOCK_GATE_CWHEEL);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+        return den_pmu_write(pmu, DEN_BOARD_PMU_LDO6CTL, DEN_BOARD_LDO6_OFF);
+    }
+
+    /* GPIO2-gated LDO6 (0x04): the rail follows the hold pin in hardware, so
+     * this cannot power the wheel while Hold is engaged. The clock gate is
+     * only opened when the switch is in fact released (GPIO2 set). */
+    err = den_pmu_write(pmu, DEN_BOARD_PMU_LDO6CTL, DEN_BOARD_LDO6_GPIO2_ON);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    err = den_pmu_read(pmu, DEN_PMU_REG_GPIOSTAT, &status);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    held = ((status & DEN_PMU_GPIOSTAT_GPIO2) == 0u) ? 1u : 0u;
+    if (held != 0u)
+    {
+        return den_clock_disable(DEN_CLOCK_GATE_CWHEEL);
+    }
+    return den_clock_enable(DEN_CLOCK_GATE_CWHEEL);
+}
+
+den_err den_board_6g_lcd_clock(uint8_t on)
+{
+    /* Only the LCD gate. DMAC0 (gate 25) is shared by the LCD channel and
+     * the I2S audio channel; gating it here would stop audio playback, so
+     * it is never touched from display power management. */
+    return (on != 0u) ? den_clock_enable(DEN_CLOCK_GATE_LCD)
+                      : den_clock_disable(DEN_CLOCK_GATE_LCD);
+}
+
+den_err den_board_6g_disable_unused_sram(void)
+{
+    /* SM1/IRAM1 only: DenPod runs from DRAM (see the header). SMX, the SDRAM
+     * controller DenPod does run on, is untouched. */
+    return den_clock_disable(DEN_CLOCK_GATE_SM1);
 }

@@ -205,6 +205,11 @@ den_err den_ata_6g_power_up(den_ata_6g *dev, uint32_t (*clock_ms)(void *),
     return DEN_ERR_TIMEOUT;
 }
 
+void den_ata_6g_shutdown(void)
+{
+    (void)den_clock_disable(DEN_ATA_6G_CLOCK_GATE);
+}
+
 /* --- the controller's 16-bit port -----------------------------------------
  *
  * Every access is the same three steps: wait for ARM, touch the register (the

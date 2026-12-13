@@ -30,6 +30,7 @@
 
 #include "den_ata_6g.h"
 #include "den_check.h"
+#include "den_clock.h"
 #include "den_fake_clock.h"
 
 /* --- the model's register map ---------------------------------------------
@@ -574,8 +575,23 @@ static int case_den_hw_fallback(void)
     return 0;
 }
 
+/* The shutdown is only the clock gate: on, then gated off through the same
+ * den_clock model the power sequence enables it through, and idempotent. */
+static int case_shutdown(void)
+{
+    hw_reset();
+    DEN_CHECK_EQ(den_clock_enable(DEN_ATA_6G_CLOCK_GATE), DEN_OK);
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_ATA_6G_CLOCK_GATE), 1);
+    den_ata_6g_shutdown();
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_ATA_6G_CLOCK_GATE), 0);
+    den_ata_6g_shutdown();
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_ATA_6G_CLOCK_GATE), 0);
+    return 0;
+}
+
 int main(void)
 {
+    (void)case_shutdown();
     (void)case_port_bridge();
     (void)case_port_timeouts();
     (void)case_power_up();

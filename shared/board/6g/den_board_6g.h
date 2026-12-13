@@ -92,6 +92,74 @@ den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out);
  * (donor firmware/target/arm/s5l8702/ipod6g/lcd-6g.c lcd_target_get_info). */
 const den_lcd_panel *den_board_6g_panel(void);
 
+/* CPU performance levels for `den_board_6g_set_cpu_perf`. The numeric order
+ * is the step order: BOOST (216/108/54 MHz) steps up through NORMAL
+ * (108/108/54) to CRUISE (54/54/27), and BOOST <-> CRUISE always passes
+ * through NORMAL. The boot default is NORMAL. */
+enum {
+    DEN_BOARD_PERF_BOOST = 0u,
+    DEN_BOARD_PERF_NORMAL = 1u,
+    DEN_BOARD_PERF_CRUISE = 2u
+};
+
+/* Set the CPU/perf level: CLKCON1 dividers, the SM1 (IRAM1) divider and the
+ * DOWN1 core voltage together (Rockbox `soc_set_system_divs` values).
+ *   BOOST:  CLKCON1 0x00404101, SM1_DIV 3, DOWN1OUT 0x13 (1100 mV)
+ *   NORMAL: CLKCON1 0x40404101, SM1_DIV 3, DOWN1OUT 0x13 (1100 mV)
+ *   CRUISE: CLKCON1 0x41414301, SM1_DIV 1, DOWN1OUT 0x0F (1000 mV)
+ * Voltage ordering is the safety rule: DOWN1OUT is raised BEFORE stepping
+ * the clocks up and lowered only AFTER stepping them down, and a move
+ * between BOOST and CRUISE steps through NORMAL one level at a time.
+ * Reserved CLKCON1 bits (31, 23, 15, 7:6) are preserved; when the [30:24]
+ * field changes, CLKCON0's CPU-div bit is cleared and its busy bits are
+ * polled with the bounded DEN_CLOCK_SPIN_LIMIT (a fake that never clears
+ * them exhausts the count and the call proceeds — it cannot hang).
+ * The current level is tracked in board state (default NORMAL) and read
+ * back with `den_board_6g_cpu_perf`. Returns DEN_ERR_ARGUMENT for a missing
+ * or uninitialised PMU or a level outside the enum, and the PMU bus error
+ * if a voltage write is refused (an upward step then never touches the
+ * clocks; a downward step's clocks have moved but the voltage is still
+ * the higher, safe one).
+ * This file is also linked into the bootloader, so the implementation is
+ * deliberately only tables and one step helper. */
+den_err den_board_6g_set_cpu_perf(den_pmu *pmu, uint8_t level);
+
+/* The perf level the board state currently records. */
+uint8_t den_board_6g_cpu_perf(void);
+
+/* Sleep the CPU for up to `max_us` microseconds with zero handlers: Timer F
+ * counts the interval on ECLK at 1 MHz (TFPRE 11), VIC0INTENABLE gains the
+ * TIMER32 | DMAC0 | WHEEL wake mask, and `den_hw_wfi` parks the core until
+ * any enabled VIC IRQ asserts nIRQ — on ARM926EJ-S that ends WFI even with
+ * CPSR I=1, so interrupts stay masked and no entry code is touched. Timer F
+ * and the VIC0 enables are torn down before returning. `max_us == 0` is an
+ * immediate DEN_OK with no register touched. */
+den_err den_board_6g_idle_us(uint32_t max_us);
+
+/* Power the clickwheel: the PCF50635 LDO6 rail (reg 0x38) and the CWHEEL
+ * clock gate together. On writes LDO6CTL 0x04 — the GPIO2-gated enable the
+ * cold-boot table uses — so the rail cannot rise while the hold switch
+ * (PMU GPIO2, active-low) is engaged: the call is safe on Hold by
+ * construction, and while held the wheel clock gate is left off as well.
+ * Off gates the clock first, then clears LDO6CTL. Idempotent: repeating a
+ * call rewrites the same values. Returns DEN_ERR_ARGUMENT for a missing or
+ * uninitialised PMU, and the bus/clock error otherwise. */
+den_err den_board_6g_wheel_power(den_pmu *pmu, uint8_t on);
+
+/* Gate the LCD clock (DEN_CLOCK_GATE_LCD) on or off. DMAC0 is deliberately
+ * NOT gated here: DMAC0 channel 0 feeds the LCD but channel 2 feeds I2S
+ * audio, so killing DMAC0 to save LCD power would stop playing audio.
+ * Never gate DMAC0 from a display-power path while audio may be playing.
+ * Returns what the clock gate returns. */
+den_err den_board_6g_lcd_clock(uint8_t on);
+
+/* Gate off the SM1 (IRAM1) clock. DenPod executes from DRAM (SMX/SDRAM), so
+ * after bring-up nothing runs from IRAM1 and its clock is waste. Call only
+ * once no code or stack lives in IRAM1 — the bootloader's early path enables
+ * SM1 in `den_board_6g_preinit` and must not call this before its DRAM copy
+ * is the one running. Returns what the clock gate returns. */
+den_err den_board_6g_disable_unused_sram(void);
+
 /* Enable the S5L8702 clickwheel clock gate, port 14 pin mux, and controller
  * (donor button-clickwheel.c s5l_clickwheel_init). */
 den_err den_board_6g_wheel_init(void);

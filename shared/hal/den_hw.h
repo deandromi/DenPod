@@ -36,4 +36,13 @@ void den_hw_clean_dcache(const void *base, uint32_t bytes);
  * part of the HAL rather than a convenience. */
 void den_hw_wait_us(uint32_t us);
 
+/* Wait for interrupt: execute the ARM926EJ-S WFI (`MCR p15, 0, Rd, c7, c0, 4`)
+ * and return when an enabled VIC IRQ asserts nIRQ. Zero-handler by design:
+ * the caller enables exactly the wake sources it wants in VIC0INTENABLE and
+ * keeps CPSR I set — on this core WFI exits whenever an enabled VIC IRQ
+ * asserts nIRQ even with I=1, so no entry.S vector or handler is involved.
+ * The host fake counts calls (and may advance its fake clock) instead of
+ * sleeping. The only inline asm is in den_hw_device.c (this seam's body). */
+void den_hw_wfi(void);
+
 #endif /* DEN_HW_H_INCLUDED */

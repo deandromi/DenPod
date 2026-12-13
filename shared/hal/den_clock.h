@@ -51,6 +51,11 @@
 #define DEN_CLOCK_GATE_I2S0   39u
 #define DEN_CLOCK_GATE_GPIO   44u
 
+/* Bound for divider-busy/readback polls (e.g. CLKCON0 CPU-div status after a
+ * perf-level change): a register that never updates its busy bits — a host
+ * fake, QEMU — must exhaust the count and proceed, never hang. */
+#define DEN_CLOCK_SPIN_LIMIT 4096u
+
 /* Clear (enable) or set (disable) one gate. DEN_ERR_ARGUMENT for a gate number
  * this block does not have; there is no other failure a register write can
  * report. */

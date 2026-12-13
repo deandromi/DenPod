@@ -36,6 +36,15 @@ void den_hw_clean_dcache(const void *base, uint32_t bytes)
     __asm__ volatile ("mcr p15, 0, %0, c7, c10, 4" : : "r" (0) : "memory");
 }
 
+void den_hw_wfi(void)
+{
+    uint32_t r0 = 0u;
+
+    /* WFI: wait for interrupt. Exits when an enabled VIC IRQ asserts nIRQ,
+     * even with CPSR I=1 (ARM926EJ-S TRM); no handler runs. */
+    __asm__ volatile ("mcr p15, 0, %0, c7, c0, 4" : : "r" (r0) : "memory");
+}
+
 void den_hw_wait_us(uint32_t us)
 {
     /* The S5L8702 runs at 108 MHz after ROM boot and 216 MHz under PLL2.

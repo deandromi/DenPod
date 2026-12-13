@@ -264,6 +264,11 @@ static void case_init(void)
     DEN_CHECK_EQ(g_i2s.underruns, 0u);
     DEN_CHECK_EQ(g_i2s.dma_starts, 0u);
 
+    /* A half is 4096 stereo pairs now (16 KiB): ~92.9 ms at 44.1 kHz, a
+     * quarter of the DMA arms of the old 1024-pair half. */
+    DEN_CHECK_EQ(DEN_I2S_BUFFER_FRAMES, 4096u);
+    DEN_CHECK_EQ(DEN_I2S_HALF_FRAMES, DEN_I2S_BUFFER_FRAMES);
+
     /* The buffers are one cache line apart at least, and the descriptors are
      * where the controller may read them. */
     DEN_CHECK_EQ(((uint32_t)(uintptr_t)g_i2s.buf[0] & 31u), 0u);
@@ -355,23 +360,39 @@ static void case_write_arms_one_half(void)
     src = (uint32_t)(uintptr_t)g_i2s.buf[0];
     DEN_CHECK_EQ(s_ch_src, src);
     DEN_CHECK_EQ(s_ch_dst, R_I2S_TXDB0);
-    DEN_CHECK_EQ(s_ch_link, 0u);
-    DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK,
-                 DEN_I2S_BUFFER_FRAMES * 2u);
+    /* The PL080 count field is 12 bits (4095 halfword transfers at most), so
+     * a full 4096-pair half chains three descriptors — 2047 + 2047 + 2
+     * pairs — and this first one's link points at the second. The channel
+     * follows the chain itself; the CPU armed it once (dma_starts == 1). */
+    DEN_CHECK_EQ(s_ch_link,
+                 (uint32_t)(uintptr_t)&g_i2s.lli_rest[0][0]);
+    DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK, 2047u * 2u);
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][0].srcaddr, src + (2047u * 4u));
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][0].dstaddr, R_I2S_TXDB0);
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][0].control & CONTROL_COUNT_MASK,
+                 2047u * 2u);
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][0].link,
+                 (uint32_t)(uintptr_t)&g_i2s.lli_rest[0][1]);
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][1].srcaddr, src + (4094u * 4u));
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][1].control & CONTROL_COUNT_MASK, 2u * 2u);
+    DEN_CHECK_EQ(g_i2s.lli_rest[0][1].link, 0u);
     /* Both buses AHB1 (0): neither master bit is set. */
     DEN_CHECK_EQ(s_ch_control & ((1u << 24) | (1u << 25)), 0u);
-    DEN_CHECK((s_ch_control & (1u << 31)) != 0u); /* terminal count request */
+    /* Terminal-count request only on the chain's last descriptor. */
+    DEN_CHECK_EQ(s_ch_control & (1u << 31), 0u);
+    DEN_CHECK((g_i2s.lli_rest[0][1].control & (1u << 31)) != 0u);
     DEN_CHECK((s_ch_control & (1u << 26)) != 0u); /* source increments */
     DEN_CHECK((s_ch_control & (1u << 27)) == 0u); /* destination fixed */
     DEN_CHECK((s_ch_config & CONFIG_E) != 0u);
 
-    /* The bytes were copied, the cache was cleaned for the half and the
-     * descriptor. */
+    /* The bytes were copied, the cache was cleaned for the half and every
+     * descriptor in its chain. */
     DEN_CHECK_EQ(g_i2s.buf[0][0], g_frames[0]);
-    DEN_CHECK_EQ(g_i2s.buf[0][2047], g_frames[2047]);
+    DEN_CHECK_EQ(g_i2s.buf[0][DEN_I2S_BUFFER_FRAMES * 2u - 1u],
+                 g_frames[DEN_I2S_BUFFER_FRAMES * 2u - 1u]);
     DEN_CHECK(g_i2s.buf[0][0] != g_i2s.buf[1][0]);
     DEN_CHECK(s_cache_bytes >= ((DEN_I2S_BUFFER_FRAMES * 4u) + 16u));
-    DEN_CHECK_EQ(s_cache_calls, 2u);
+    DEN_CHECK(s_cache_calls >= 4u); /* buffer + three chained descriptors */
 }
 
 static void case_ping_pong_refills_the_finished_half(void)
@@ -453,12 +474,46 @@ static void case_write_clamps_and_guards(void)
     DEN_CHECK_EQ(den_i2s_write(&g_i2s, NULL, 1u), 0u);
     DEN_CHECK_EQ(den_i2s_write(&g_i2s, g_frames, 0u), 0u);
 
-    /* 3000 pairs requested, one half accepted: the count says so. */
+    /* 9000 pairs requested, one half accepted: the count says so, and the
+     * first descriptor of the chain carries the PL080-maximum chunk. */
     fill_frames(0);
-    DEN_CHECK_EQ(den_i2s_write(&g_i2s, g_frames, 3000u),
+    DEN_CHECK_EQ(den_i2s_write(&g_i2s, g_frames, 9000u),
                  DEN_I2S_BUFFER_FRAMES);
-    DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK,
-                 DEN_I2S_BUFFER_FRAMES * 2u);
+    DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK, 2047u * 2u);
+}
+
+/* The word-wise copy (one 32-bit word per stereo pair when the source is
+ * word-aligned) and its unaligned fallback; a short write is one descriptor
+ * with a zero link and the terminal-count bit on it. */
+static void case_write_word_copy_and_fallback(void)
+{
+    static int16_t aligned_frames[16] __attribute__((aligned(4)));
+    uint32_t i;
+
+    fresh();
+    boot(44100u);
+
+    for (i = 0u; i < 16u; i++) {
+        aligned_frames[i] = (int16_t)(300 + (int)i);
+    }
+    DEN_CHECK_EQ(den_i2s_write(&g_i2s, aligned_frames, 5u), 5u);
+    DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK, 10u);
+    DEN_CHECK_EQ(s_ch_link, 0u);
+    DEN_CHECK((s_ch_control & (1u << 31)) != 0u); /* sole descriptor: TC on */
+    for (i = 0u; i < 10u; i++) {
+        DEN_CHECK_EQ(g_i2s.buf[0][i], aligned_frames[i]);
+    }
+    DEN_CHECK_EQ(g_i2s.frames_submitted, 5u);
+
+    /* The same half again from a source that is only halfword-aligned
+     * (odd int16 index): the fallback loop must land the same samples. */
+    complete();
+    DEN_CHECK_EQ(den_i2s_write(&g_i2s, aligned_frames + 1, 3u), 3u);
+    DEN_CHECK_EQ(s_ch_control & CONTROL_COUNT_MASK, 6u);
+    for (i = 0u; i < 6u; i++) {
+        DEN_CHECK_EQ(g_i2s.buf[0][i], aligned_frames[1u + i]);
+    }
+    DEN_CHECK_EQ(g_i2s.frames_submitted, 8u);
 }
 
 /* --- rate while running --------------------------------------------------- */
@@ -530,6 +585,7 @@ int main(void)
     case_ping_pong_refills_the_finished_half();
     case_write_counts_an_underrun_once();
     case_write_clamps_and_guards();
+    case_write_word_copy_and_fallback();
     case_rate_change();
     case_restart_ungates_clock();
 

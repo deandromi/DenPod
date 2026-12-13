@@ -8,12 +8,18 @@
  *     whether it needs anything, and a transfer that has retired is noticed the
  *     next time the feeder calls `den_i2s_write`. There is no vector, no
  *     callback and no locking on this side of the DMA.
- *   - **Two halves, owned by the caller.** The 8 KiB of ping-pong buffer and the
- *     two PL080 descriptors live inside `den_i2s`, so the audio arena of §12.8
+ *   - **Two halves, owned by the caller.** The 32 KiB of ping-pong buffer and
+ *     the PL080 descriptors live inside `den_i2s`, so the audio arena of §12.8
  *     pays for them in one known place instead of in a malloc that does not
  *     exist. One half plays while the feeder fills the other; a third write
  *     before the controller has retired anything is refused by returning fewer
- *     pairs, which is back-pressure and not an error (§12.12).
+ *     pairs, which is back-pressure and not an error (§12.12). A half is
+ *     4096 stereo pairs (16 KiB): at 44.1 kHz that is ~92.9 ms of audio per
+ *     DMA arm instead of ~23.2 ms at the old 1024 pairs, so the feeder arms
+ *     the channel a quarter as often. The PL080 transfer-count field is
+ *     12 bits (max 4095 — see den_lcd.h), so a full half chains up to three
+ *     descriptors of at most 2047 pairs each; the channel still retires
+ *     the half as one transfer and the CPU still arms it once.
  *   - **The cache is cleaned, not flushed.** Only the half being handed to the
  *     DMA is cleaned, and only the descriptor that describes it, which is the
  *     reason §12.17's `den_hw_clean_dcache` takes a range.
@@ -36,11 +42,13 @@
  * lane does not edit another lane's shared header for one more. */
 #define DEN_I2S_CLOCK_GATE 39u
 
-/* Frames (stereo pairs) in one half of the ping-pong buffer. 1024 frames is
- * 4096 bytes, so the two halves plus the descriptors are the 8 KiB §12.8's
- * working set counts, and at 44.1 kHz a half is 23 ms — the same order as the
- * 33 ms rule of §6.9. */
-#define DEN_I2S_BUFFER_FRAMES 1024u
+/* Frames (stereo pairs) in one half of the ping-pong buffer. 4096 frames is
+ * 16 KiB per half (32 KiB for both), so the two halves plus the descriptors
+ * are what §12.8's working set counts, and at 44.1 kHz a half is ~92.9 ms.
+ * One stereo pair is one 32-bit word in the buffer (L then R), so the
+ * buffer also reads as 4096 words per half. */
+#define DEN_I2S_BUFFER_FRAMES 4096u
+#define DEN_I2S_HALF_FRAMES DEN_I2S_BUFFER_FRAMES
 
 /* One PL080 linked-list item, laid out exactly as the controller reads it.
  * Source: `pl080.h` `struct dmac_lli`. It is part of this module's contract
@@ -71,6 +79,10 @@ typedef struct den_i2s
      * touches the other half's line (§12.17). */
     int16_t buf[2][DEN_I2S_BUFFER_FRAMES * 2] __attribute__((aligned(32)));
     den_i2s_lli lli[2] __attribute__((aligned(32)));
+    /* Descriptors 2 and 3 of each half's chain (`lli[half]` is the first).
+     * A full half needs three at the PL080's 12-bit count limit; a short
+     * write uses only the first and leaves these unlinked. */
+    den_i2s_lli lli_rest[2][2] __attribute__((aligned(32)));
 } den_i2s;
 
 /* Bring up IIS0 transmit for 16-bit stereo and the DMAC0 channel that feeds it:

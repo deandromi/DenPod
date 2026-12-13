@@ -690,6 +690,7 @@ static int case_board_preinit(void)
     CHECK_EQ(fp_i2c_register(0x32u), 0x01u); /* LDO3ENA: on for LCD */
     CHECK_EQ(fp_i2c_register(0x17u), 0x01u); /* GPOCFG: LED NFET drive */
     CHECK_EQ(fp_i2c_register(0x23u), 0x01u); /* DOWN2ENA: on for SDRAM */
+    CHECK_EQ(fp_i2c_register(0x20u), 0x02u); /* DOWN1CTL: 30 us DVM step */
     CHECK_EQ(fp_i2c_register(0x27u), 0x01u); /* MEMLDOENA: on for SDRAM */
     CHECK_EQ(fp_i2c_register(0x1Bu), 0x00u); /* AUTOENA: HDD off initially */
 
