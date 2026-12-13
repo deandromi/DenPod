@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 58 · 47c5a24 · 2026-12-13
+> Revision: 59 · 2dc9f30 · 2026-12-13
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1641,9 +1641,14 @@ The app's sequence, in this order and no other:
 5. **Draw the conclusion**: what is intact, what was lost, and whether the device
    can be trusted again.
 
-**Step 2 is mandatory.** The app refuses to repair without a verified image, and
-says why. That single rule is what makes a bad repair undone-able instead of
-permanent.
+**Step 2 is mandatory** in the manual flow above — that single rule is what makes
+a bad repair undone-able instead of permanent. **Owner decision (2026-12-13):** in
+the companion's automatic Repair & Recovery Wizard, the person explicitly chooses
+on the pre-start screen whether to create a verified raw backup first (*Yes* —
+full verified `.img` copy before repairing — or *No* — skip whole-disk imaging and
+run claim, read-only journal check, Service Mode Centre-hold unlock when needed,
+journal repair/verification, and safe eject automatically). Choosing *No* means no
+raw rollback image; repair still never formats or erases.
 
 Repairing is allowed. Erasing is not — with one exception, below.
 
@@ -1657,7 +1662,8 @@ destructive actions deserve:
 
 - it is reachable only from the first-install flow, never from the main window;
 - the device must report itself as empty or explicitly repurposed;
-- a verified raw image is taken first (§8.7, step 2), with no exception;
+- a verified raw image of the whole disk is always taken first, with no exception
+  (independent of §8.7's optional backup choice in repair);
 - the person **types the device's name** to confirm — a checkbox is not enough
   for something that cannot be undone;
 - and it is impossible while any music is present unless the person both ticks
