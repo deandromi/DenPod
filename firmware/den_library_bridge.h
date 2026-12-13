@@ -388,6 +388,22 @@ int den_library_bridge_track_info(den_library_bridge *bridge,
                                   den_model_track track,
                                   struct den_model_library_track_info *info);
 
+/* Display text for one track, truncated to the caller's buffer through
+ * den_model_library_text_display: a long title, artist or album shows its
+ * prefix (complete UTF-8 codepoints only) instead of the strict accessor's
+ * BUFFER refusal. Paths stay on the strict accessor: a truncated path
+ * would open a different file. Returns a DEN_MODEL_LIBRARY_* code; the
+ * buffer is NUL-terminated (empty on refusal when capacity allows). */
+int den_library_bridge_display_title(den_library_bridge *bridge,
+                                     den_model_track track, char *out,
+                                     uint32_t capacity);
+int den_library_bridge_display_artist_name(den_library_bridge *bridge,
+                                           den_model_track track, char *out,
+                                           uint32_t capacity);
+int den_library_bridge_display_album_name(den_library_bridge *bridge,
+                                          den_model_track track, char *out,
+                                          uint32_t capacity);
+
 /* Bind the file behind one track for the device path: a path lookup and a
  * den_hfs_file. Returns 0 and fills the reader/length, or -1 when this bridge
  * has no filesystem (a host suite) or the path does not resolve. The file is

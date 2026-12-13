@@ -180,6 +180,121 @@ static uint8_t lb_progress_255(uint32_t elapsed_ms, uint32_t duration_ms)
     return (progress > 255u) ? 255u : (uint8_t)progress;
 }
 
+/* --- display text ----------------------------------------------------------
+ *
+ * The strict accessors refuse a buffer that is too small, which is right
+ * for a path (a truncated path names another file) and wrong for a label
+ * a screen must draw anyway. These helpers resolve the track's record to
+ * its text offset, measure the string (bounded by the caller's capacity:
+ * past it the exact length no longer matters, only that it does not fit),
+ * and read through den_model_library_text_display, which truncates
+ * without splitting a codepoint. */
+enum lb_text_which
+{
+    LB_TEXT_TITLE = 0,
+    LB_TEXT_ARTIST = 1,
+    LB_TEXT_ALBUM = 2
+};
+
+static int lb_display_text(den_library_bridge *b, den_model_track track,
+                           enum lb_text_which which, char *out,
+                           uint32_t capacity)
+{
+    struct den_index_record record;
+    uint32_t number = 0u;
+    uint32_t offset = 0u;
+    uint32_t length = 0u;
+    uint64_t base;
+    uint64_t limit;
+    uint32_t used;
+    int rc;
+
+    if ((b == NULL) || (out == NULL) || (capacity == 0u))
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    rc = den_model_library_number(&b->library, track, &number);
+    if (rc != DEN_MODEL_LIBRARY_OK)
+    {
+        out[0] = '\0';
+        return rc;
+    }
+    rc = den_index_record(&b->index, &b->cache, number, &record);
+    if (rc != DEN_INDEX_OK)
+    {
+        out[0] = '\0';
+        return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
+    }
+    offset = (which == LB_TEXT_TITLE) ? record.title_offset
+             : ((which == LB_TEXT_ARTIST) ? record.artist_offset
+                                          : record.album_offset);
+    if ((uint64_t)offset >= b->index.header.text_bytes)
+    {
+        out[0] = '\0';
+        return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    }
+    if (capacity == 1u)
+    {
+        return den_model_library_text_display(&b->library, offset, 0u, out,
+                                              capacity);
+    }
+    base = b->index.header.text_offset + (uint64_t)offset;
+    limit = b->index.header.text_bytes - (uint64_t)offset;
+    length = capacity;
+    {
+        uint8_t found = 0u;
+
+        for (used = 0u; (used < capacity) && ((uint64_t)used < limit);
+             ++used)
+        {
+            uint8_t byte = 0u;
+
+            rc = den_index_cache_read(&b->cache, &b->index, base + used,
+                                      &byte, 1u);
+            if (rc != DEN_INDEX_OK)
+            {
+                out[0] = '\0';
+                return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
+            }
+            if (byte == 0u)
+            {
+                length = used;
+                found = 1u;
+                break;
+            }
+        }
+        if ((found == 0u) && (limit <= (uint64_t)capacity))
+        {
+            /* No terminator inside the text region: not a string. (When
+             * the region runs past the buffer the string is simply
+             * longer than it, and the display read below truncates.) */
+            out[0] = '\0';
+            return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+        }
+    }
+    return den_model_library_text_display(&b->library, offset, length, out,
+                                          capacity);
+}
+
+int den_library_bridge_display_title(den_library_bridge *bridge,
+                                     den_model_track track, char *out,
+                                     uint32_t capacity)
+{
+    return lb_display_text(bridge, track, LB_TEXT_TITLE, out, capacity);
+}
+
+int den_library_bridge_display_artist_name(den_library_bridge *bridge,
+                                           den_model_track track, char *out,
+                                           uint32_t capacity)
+{
+    return lb_display_text(bridge, track, LB_TEXT_ARTIST, out, capacity);
+}
+
+int den_library_bridge_display_album_name(den_library_bridge *bridge,
+                                          den_model_track track, char *out,
+                                          uint32_t capacity)
+{
+    return lb_display_text(bridge, track, LB_TEXT_ALBUM, out, capacity);
+}
+
 /* --- §9.10's covers ------------------------------------------------------
  *
  * The companion writes `/Covers/<16 lowercase hex of the record's
@@ -466,7 +581,7 @@ static void lb_build_albums(den_library_bridge *b)
 
         lb_copy(b->album_titles[i], DEN_LIBRARY_ALBUM_TITLE_BYTES,
                 "Untitled");
-        if (den_model_library_album_name(&b->library, entry->track,
+        if (den_library_bridge_display_album_name(b, entry->track,
                                          b->album_titles[i],
                                          DEN_LIBRARY_ALBUM_TITLE_BYTES)
             != DEN_MODEL_LIBRARY_OK)
@@ -477,7 +592,7 @@ static void lb_build_albums(den_library_bridge *b)
                     "Untitled");
         }
         lb_copy(b->album_artists[i], DEN_LIBRARY_ALBUM_ARTIST_BYTES, "");
-        if (den_model_library_artist_name(&b->library, entry->track,
+        if (den_library_bridge_display_artist_name(b, entry->track,
                                           b->album_artists[i],
                                           DEN_LIBRARY_ALBUM_ARTIST_BYTES)
             != DEN_MODEL_LIBRARY_OK)
@@ -526,7 +641,7 @@ static void lb_build_artists(den_library_bridge *b)
             break;
 
         lb_copy(b->artist_names[i], DEN_LIBRARY_ARTIST_NAME_BYTES, "Unknown");
-        if (den_model_library_artist_name(&b->library, entry->track,
+        if (den_library_bridge_display_artist_name(b, entry->track,
                                           b->artist_names[i],
                                           DEN_LIBRARY_ARTIST_NAME_BYTES)
             != DEN_MODEL_LIBRARY_OK)
@@ -697,7 +812,7 @@ static den_err lb_add_spoken_group(den_library_bridge *b, uint8_t kind,
             b->audiobooks[*count].cover_kind = (uint8_t)(*count % 6u);
             b->audiobooks[*count].progress_255 = 0u;
             b->audiobook_authors[*count][0] = '\0';
-            (void)den_model_library_artist_name(&b->library, source->track,
+            (void)den_library_bridge_display_artist_name(b, source->track,
                                                 b->audiobook_authors[*count],
                                                 DEN_LIBRARY_ARTIST_META_BYTES);
         }
@@ -883,7 +998,7 @@ static int lb_try_add_spoken_at(den_library_bridge *b, uint32_t position,
         return 1;
 
     album[0] = '\0';
-    (void)den_model_library_album_name(&b->library, track, album, sizeof album);
+    (void)den_library_bridge_display_album_name(b, track, album, sizeof album);
     if (album[0] == '\0')
         lb_copy(album, sizeof album, "Unknown show");
 
@@ -1474,7 +1589,7 @@ static void lb_load_album(den_library_bridge *b, uint32_t index)
                       (uint32_t)sizeof b->track_numbers[i], info.number,
                       NULL);
         lb_copy(b->track_titles[i], DEN_LIBRARY_TRACK_TITLE_BYTES, "");
-        if (den_model_library_title(&b->library, track, b->track_titles[i],
+        if (den_library_bridge_display_title(b, track, b->track_titles[i],
                                     DEN_LIBRARY_TRACK_TITLE_BYTES)
             != DEN_MODEL_LIBRARY_OK)
         {
@@ -1557,7 +1672,7 @@ static void lb_load_artist(den_library_bridge *b, uint32_t index)
 
             lb_copy(b->artist_album_titles[i], DEN_LIBRARY_ALBUM_TITLE_BYTES,
                     "Untitled");
-            if (den_model_library_album_name(&b->library, entry.track,
+            if (den_library_bridge_display_album_name(b, entry.track,
                                              b->artist_album_titles[i],
                                              DEN_LIBRARY_ALBUM_TITLE_BYTES)
                 != DEN_MODEL_LIBRARY_OK)
@@ -1629,11 +1744,11 @@ static void lb_load_playlist(den_library_bridge *b, uint32_t index)
                       NULL);
         lb_copy(b->playlist_track_titles[i], DEN_LIBRARY_TRACK_TITLE_BYTES,
                 "Untitled");
-        (void)den_model_library_title(&b->library, track,
+        (void)den_library_bridge_display_title(b, track,
                                       b->playlist_track_titles[i],
                                       DEN_LIBRARY_TRACK_TITLE_BYTES);
         artist[0] = '\0';
-        (void)den_model_library_artist_name(&b->library, track, artist,
+        (void)den_library_bridge_display_artist_name(b, track, artist,
                                             sizeof artist);
         if (den_model_library_track(&b->library, track, &info)
             == DEN_MODEL_LIBRARY_OK)
@@ -1714,7 +1829,7 @@ static void lb_load_podcast(den_library_bridge *b, uint32_t index)
     b->podcast_meta_line1[0] = '\0';
     if (group->count > 0u)
     {
-        (void)den_model_library_artist_name(&b->library, group->refs[0],
+        (void)den_library_bridge_display_artist_name(b, group->refs[0],
                                             b->podcast_meta_line1,
                                             DEN_LIBRARY_META_BYTES);
     }
@@ -1726,31 +1841,59 @@ static void lb_load_podcast(den_library_bridge *b, uint32_t index)
     b->podcast_meta.cover_96 = NULL;
     b->podcast_meta.cover_kind = b->podcasts[index].cover_kind;
 
-    for (i = 0u; i < group->count; ++i)
     {
-        struct den_model_library_track_info info;
-        uint32_t elapsed = 0u;
+        /* One bulk resume scan for the whole show, not one state-log
+         * walk per episode. */
+        uint64_t hashes[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+        uint32_t durations[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+        uint32_t resumed[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+        uint8_t found[DEN_LIBRARY_PODCAST_EPISODES_MAX];
+        uint8_t have_info[DEN_LIBRARY_PODCAST_EPISODES_MAX];
 
-        lb_copy(b->podcast_episode_titles[i], DEN_LIBRARY_TRACK_TITLE_BYTES,
-                "Untitled");
-        (void)den_model_library_title(&b->library, group->refs[i],
-                                      b->podcast_episode_titles[i],
-                                      DEN_LIBRARY_TRACK_TITLE_BYTES);
-        b->podcast_episodes[i].title = b->podcast_episode_titles[i];
-        b->podcast_episodes[i].meta = b->podcast_episode_metas[i];
-        b->podcast_episode_metas[i][0] = '\0';
-        b->podcast_episodes[i].unplayed = 1u;
-        if (den_model_library_track(&b->library, group->refs[i], &info)
-            == DEN_MODEL_LIBRARY_OK)
+        for (i = 0u; i < DEN_LIBRARY_PODCAST_EPISODES_MAX; ++i)
         {
-            lb_duration_text(b->podcast_episode_metas[i],
-                             (uint32_t)sizeof b->podcast_episode_metas[i],
-                             info.duration_ms);
-            if ((b->app != NULL) && (b->app->prefs != NULL)
-                && (den_prefs_load_resume(b->app->prefs, info.content_hash,
-                                          &elapsed)
-                    == DEN_OK)
-                && (elapsed > 0u))
+            hashes[i] = 0u;
+            durations[i] = 0u;
+            resumed[i] = 0u;
+            found[i] = 0u;
+            have_info[i] = 0u;
+        }
+        for (i = 0u; i < group->count; ++i)
+        {
+            struct den_model_library_track_info info;
+
+            if (den_model_library_track(&b->library, group->refs[i], &info)
+                == DEN_MODEL_LIBRARY_OK)
+            {
+                hashes[i] = info.content_hash;
+                durations[i] = info.duration_ms;
+                have_info[i] = 1u;
+            }
+        }
+        if ((b->app != NULL) && (b->app->prefs != NULL) && (group->count > 0u))
+        {
+            (void)den_prefs_load_resumes(b->app->prefs, hashes, group->count,
+                                         resumed, found);
+        }
+        for (i = 0u; i < group->count; ++i)
+        {
+            lb_copy(b->podcast_episode_titles[i],
+                    DEN_LIBRARY_TRACK_TITLE_BYTES, "Untitled");
+            (void)den_library_bridge_display_title(
+                b, group->refs[i], b->podcast_episode_titles[i],
+                DEN_LIBRARY_TRACK_TITLE_BYTES);
+            b->podcast_episodes[i].title = b->podcast_episode_titles[i];
+            b->podcast_episodes[i].meta = b->podcast_episode_metas[i];
+            b->podcast_episode_metas[i][0] = '\0';
+            b->podcast_episodes[i].unplayed = 1u;
+            if (have_info[i] != 0u)
+            {
+                lb_duration_text(b->podcast_episode_metas[i],
+                                 (uint32_t)sizeof
+                                     b->podcast_episode_metas[i],
+                                 durations[i]);
+            }
+            if ((found[i] != 0u) && (resumed[i] > 0u))
             {
                 b->podcast_episodes[i].unplayed = 0u;
             }
@@ -1794,45 +1937,79 @@ static void lb_load_audiobook(den_library_bridge *b, uint32_t index)
     b->audiobook_meta_author[0] = '\0';
     if (group->count > 0u)
     {
-        (void)den_model_library_artist_name(&b->library, group->refs[0],
+        (void)den_library_bridge_display_artist_name(b, group->refs[0],
                                             b->audiobook_meta_author,
                                             DEN_LIBRARY_META_BYTES);
     }
 
-    for (i = 0u; i < group->count; ++i)
     {
-        struct den_model_library_track_info info;
-        uint32_t elapsed = 0u;
-        char number[DEN_LIBRARY_TRACK_NUMBER_BYTES];
+        /* One bulk resume scan for the whole book, not one per chapter. */
+        uint64_t hashes[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
+        uint32_t durations[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
+        uint16_t numbers[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
+        uint32_t resumed[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
+        uint8_t found[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
+        uint8_t have_info[DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX];
 
-        lb_copy(b->audiobook_chapter_titles[i], DEN_LIBRARY_TRACK_TITLE_BYTES,
-                "Untitled");
-        (void)den_model_library_title(&b->library, group->refs[i],
-                                      b->audiobook_chapter_titles[i],
-                                      DEN_LIBRARY_TRACK_TITLE_BYTES);
-        b->audiobook_chapters[i].title = b->audiobook_chapter_titles[i];
-        b->audiobook_chapters[i].meta = b->audiobook_chapter_metas[i];
-        b->audiobook_chapter_metas[i][0] = '\0';
-        number[0] = '\0';
-        if (den_model_library_track(&b->library, group->refs[i], &info)
-            == DEN_MODEL_LIBRARY_OK)
+        for (i = 0u; i < DEN_LIBRARY_AUDIOBOOK_CHAPTERS_MAX; ++i)
         {
-            duration_total += info.duration_ms;
-            lb_count_text(number, (uint32_t)sizeof number, info.number, NULL);
-            lb_duration_text(b->audiobook_chapter_metas[i],
-                             (uint32_t)sizeof b->audiobook_chapter_metas[i],
-                             info.duration_ms);
-            if ((b->app != NULL) && (b->app->prefs != NULL)
-                && (den_prefs_load_resume(b->app->prefs, info.content_hash,
-                                          &elapsed)
-                    == DEN_OK))
+            hashes[i] = 0u;
+            durations[i] = 0u;
+            numbers[i] = 0u;
+            resumed[i] = 0u;
+            found[i] = 0u;
+            have_info[i] = 0u;
+        }
+        for (i = 0u; i < group->count; ++i)
+        {
+            struct den_model_library_track_info info;
+
+            if (den_model_library_track(&b->library, group->refs[i], &info)
+                == DEN_MODEL_LIBRARY_OK)
             {
-                elapsed_total += elapsed;
+                hashes[i] = info.content_hash;
+                durations[i] = info.duration_ms;
+                numbers[i] = info.number;
+                have_info[i] = 1u;
             }
         }
-        lb_copy(b->audiobook_chapter_numbers[i],
-                (uint32_t)sizeof b->audiobook_chapter_numbers[i], number);
-        b->audiobook_chapters[i].number = b->audiobook_chapter_numbers[i];
+        if ((b->app != NULL) && (b->app->prefs != NULL) && (group->count > 0u))
+        {
+            (void)den_prefs_load_resumes(b->app->prefs, hashes, group->count,
+                                         resumed, found);
+        }
+        for (i = 0u; i < group->count; ++i)
+        {
+            char number[DEN_LIBRARY_TRACK_NUMBER_BYTES];
+
+            lb_copy(b->audiobook_chapter_titles[i],
+                    DEN_LIBRARY_TRACK_TITLE_BYTES, "Untitled");
+            (void)den_library_bridge_display_title(
+                b, group->refs[i], b->audiobook_chapter_titles[i],
+                DEN_LIBRARY_TRACK_TITLE_BYTES);
+            b->audiobook_chapters[i].title = b->audiobook_chapter_titles[i];
+            b->audiobook_chapters[i].meta = b->audiobook_chapter_metas[i];
+            b->audiobook_chapter_metas[i][0] = '\0';
+            number[0] = '\0';
+            if (have_info[i] != 0u)
+            {
+                duration_total += durations[i];
+                lb_count_text(number, (uint32_t)sizeof number, numbers[i],
+                              NULL);
+                lb_duration_text(b->audiobook_chapter_metas[i],
+                                 (uint32_t)sizeof
+                                     b->audiobook_chapter_metas[i],
+                                 durations[i]);
+                if (found[i] != 0u)
+                {
+                    elapsed_total += resumed[i];
+                }
+            }
+            lb_copy(b->audiobook_chapter_numbers[i],
+                    (uint32_t)sizeof b->audiobook_chapter_numbers[i], number);
+            b->audiobook_chapters[i].number =
+                b->audiobook_chapter_numbers[i];
+        }
     }
     b->audiobook_chapter_count = group->count;
 
@@ -1998,6 +2175,25 @@ den_err den_library_bridge_open_hfs(den_library_bridge *bridge,
                 "Volume unreadable");
         lb_copy(bridge->error_detail, sizeof bridge->error_detail,
                 "Code E-08 - HFS+ mount failed");
+        bridge->degraded = 1u;
+        return DEN_ERR_STATE;
+    }
+    if (bridge->filesystem.volume.journal_dirty != 0u)
+    {
+        /* §9.12: a dirty journal means the catalog may be mid-replay and
+         * this reader cannot replay it. Tear the mount down cleanly
+         * (nothing of it is kept) and refuse, with the repair the
+         * person can apply: reconnect to a computer. */
+        uint8_t *bytes = (uint8_t *)&bridge->filesystem;
+        uint32_t i;
+
+        for (i = 0u; i < (uint32_t)sizeof bridge->filesystem; ++i)
+            bytes[i] = 0u;
+        lb_copy(bridge->error_code, sizeof bridge->error_code, "E-08");
+        lb_copy(bridge->error_title, sizeof bridge->error_title,
+                "Journal replay needed");
+        lb_copy(bridge->error_detail, sizeof bridge->error_detail,
+                "Code E-08 - Journal replay needed - reconnect to a computer");
         bridge->degraded = 1u;
         return DEN_ERR_STATE;
     }

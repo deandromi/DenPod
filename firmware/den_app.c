@@ -61,6 +61,43 @@ static uint32_t app_wheel_idle(void)
     return 0u;
 }
 
+/* The playback picture as last drawn. `/ 1000u` is the constant divisor the
+ * file already uses for held times, so no divide helper appears. */
+static void app_snapshot_take(den_app *app)
+{
+    app->last_drawn_elapsed_s =
+        (app->playback != NULL)
+            ? (den_playback_bridge_elapsed(app->playback) / 1000u)
+            : 0u;
+    app->last_drawn_progress_255 = app->ui_router.now_playing.progress_255;
+    app->last_drawn_playing = app->ui_router.now_playing.playing;
+    app->last_drawn_track_hash =
+        (app->playback != NULL) ? app->playback->current_hash : 0u;
+}
+
+/* The one draw door for this file. A clean draw refreshes the snapshot
+ * den_app_poll compares against and raises ui_dirty; a refused draw (or a
+ * draw landed while the LCD is still flushing) owes a retry, recorded in
+ * draw_pending and retried by the display participant before its next
+ * flush_begin. The pending flag clears only on a clean draw. */
+static den_err app_draw_router(den_app *app)
+{
+    den_err err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
+
+    if (err == DEN_OK)
+    {
+        app_snapshot_take(app);
+        app->ui_dirty = 1u;
+        app->draw_pending =
+            (app->bringup.fb.flushing != 0u) ? 1u : 0u;
+    }
+    else
+    {
+        app->draw_pending = 1u;
+    }
+    return err;
+}
+
 /* Restore §5.6's accent from §9.5's log, when one is bound. The router's
  * set_accent is the only writer of the palette and the Settings row, so a saved
  * value goes through the same door a button press does. A store that answers
@@ -394,6 +431,13 @@ static void app_persist_volume(den_app *app)
 {
     uint8_t current = app->ui_router.now_playing.volume_255;
 
+    /* The playback bridge debounces wheel volume: while its write is
+     * pending this pass must not append the same change on the detent.
+     * The bridge's flush updates volume_saved itself when it writes. */
+    if ((app->playback != NULL) && (app->playback->volume_dirty != 0u))
+    {
+        return;
+    }
     if (current == app->volume_saved)
     {
         return;
@@ -404,6 +448,46 @@ static void app_persist_volume(den_app *app)
         return;
     }
     if (den_prefs_save_volume(app->prefs, current) != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+}
+
+/* The header battery icon's always-visible choice. The router owns the row;
+ * this file only restores it and appends a change, exactly as for shuffle. */
+static void app_load_battery_icon(den_app *app)
+{
+    uint8_t saved = 0u;
+
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_load_battery_icon(app->prefs, &saved) != DEN_OK)
+    {
+        return;
+    }
+    if (saved > 1u)
+    {
+        return;
+    }
+    (void)den_ui_router_set_battery_always_visible(&app->ui_router, saved);
+}
+
+static void app_persist_battery_icon(den_app *app)
+{
+    uint8_t current = den_ui_router_battery_always_visible(&app->ui_router);
+
+    if (current == app->battery_always_visible_saved)
+    {
+        return;
+    }
+    app->battery_always_visible_saved = current;
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (den_prefs_save_battery_icon(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
     }
@@ -428,7 +512,10 @@ static void app_load_settings(den_app *app)
     app_load_volume_limit(app);
     app_load_eq_preset(app);
     app_load_volume(app);
+    app_load_battery_icon(app);
 
+    app->battery_always_visible_saved =
+        den_ui_router_battery_always_visible(&app->ui_router);
     app->shuffle_saved = den_ui_router_shuffle(&app->ui_router);
     app->repeat_saved = (uint8_t)den_ui_router_repeat(&app->ui_router);
     app->volume_limit_saved = den_ui_router_volume_limit(&app->ui_router);
@@ -571,6 +658,7 @@ static void app_persist_settings(den_app *app)
     app_persist_volume_limit(app);
     app_persist_eq_preset(app);
     app_persist_volume(app);
+    app_persist_battery_icon(app);
     app_persist_extra_settings(app);
 }
 
@@ -655,7 +743,7 @@ static void app_service_timers(den_app *app)
         }
         app->light_off = 1u;
         app->sleep_expired = 1u;
-        (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+        (void)app_draw_router(app);
         app->ui_dirty = 1u;
     }
 
@@ -671,7 +759,7 @@ static void app_service_timers(den_app *app)
         }
         app->light_off = 1u;
         app->sleep_expired = 1u;
-        (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+        (void)app_draw_router(app);
         app->ui_dirty = 1u;
     }
 
@@ -698,7 +786,7 @@ static void app_service_timers(den_app *app)
                                              DEN_UI_SCREEN_ROOT);
                 }
             }
-            (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+            (void)app_draw_router(app);
             app->ui_dirty = 1u;
         }
     }
@@ -763,7 +851,7 @@ static void app_enter_loop(den_app *app)
     app->sleep_deadline_us = 0u;
     app->sleep_mode_seen = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
 
-    (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+    (void)app_draw_router(app);
     app->ui_dirty = 1u;
     app->booted = 1u;
 }
@@ -856,6 +944,16 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
      * release edge, and keeps a dark screen asleep. */
     if ((ev.hold_changed != 0u) && (ev.hold != 0u))
     {
+        /* Hold engaging mid-scrub must not leave Now Playing stuck in
+         * scrub mode: end the scrub in the bridge (and its UI flag)
+         * before the held buttons are forgotten. */
+        if (((app->prev_scrub_active != 0u)
+             || (app->next_scrub_active != 0u))
+            && (app->playback != NULL))
+        {
+            den_playback_bridge_scrub_end(app->playback);
+            (void)app_draw_router(app);
+        }
         app->play_down = 0u;
         app->play_hold_fired = 0u;
         app->centre_down = 0u;
@@ -899,7 +997,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             {
                 (void)den_library_bridge_service(app->library);
             }
-            (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+            (void)app_draw_router(app);
             app->ui_dirty = 1u;
         }
         return;
@@ -1343,7 +1441,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         {
             (void)den_library_bridge_service(app->library);
         }
-        (void)den_ui_router_draw(&app->ui_frame, &app->ui_router);
+        (void)app_draw_router(app);
         app->ui_dirty = 1u;
     }
 }
@@ -1384,6 +1482,16 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
 
     if (fb->flushing == 0u)
     {
+        /* A draw that refused, or landed while the LCD was flushing, is
+         * retried here — before the next flush_begin, on an idle panel —
+         * and the retry clears the flag only when it draws cleanly. */
+        if (app->draw_pending != 0u)
+        {
+            if (app_draw_router(app) != DEN_OK)
+            {
+                return;
+            }
+        }
         if (den_fb_dirty_rows(fb) == 0u)
         {
             app->ui_dirty = 0u; /* the screen on the glass matches the buffer */
@@ -1542,7 +1650,7 @@ den_err den_app_poll(den_app *app)
     if ((app->library != NULL)
         && (den_library_bridge_service(app->library) != 0))
     {
-        if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+        if (app_draw_router(app) == DEN_OK)
         {
             app->ui_dirty = 1u;
         }
@@ -1552,6 +1660,34 @@ den_err den_app_poll(den_app *app)
     if (app->playback != NULL)
     {
         den_playback_bridge_service(app->playback);
+        /* The live clock: the bridge rewrites Now Playing's elapsed,
+         * remaining and progress every pass, but nothing redrew for it.
+         * Redraw when the visible second, progress byte, play state or
+         * track changed since the last clean draw, on the two screens
+         * that show them; elsewhere just resync the snapshot. */
+        {
+            uint32_t elapsed_s =
+                den_playback_bridge_elapsed(app->playback) / 1000u;
+
+            if ((elapsed_s != app->last_drawn_elapsed_s)
+                || (app->ui_router.now_playing.progress_255
+                    != app->last_drawn_progress_255)
+                || (app->ui_router.now_playing.playing
+                    != app->last_drawn_playing)
+                || (app->playback->current_hash
+                    != app->last_drawn_track_hash))
+            {
+                if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                    || (app->ui_router.active == DEN_UI_SCREEN_ROOT))
+                {
+                    (void)app_draw_router(app);
+                }
+                else
+                {
+                    app_snapshot_take(app);
+                }
+            }
+        }
     }
     /* The three things a pass does outside the participants: the settings are
      * written when a press changed them, and the light and sleep timers are
@@ -1579,7 +1715,7 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen)
     {
         return err;
     }
-    err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
+    err = app_draw_router(app);
     if (err != DEN_OK)
     {
         return err;
@@ -1618,7 +1754,7 @@ den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
      * because the store may be a second handle after a cable released the drive,
      * and a setting changed on the other handle is still the live one. */
     app_load_settings(app);
-    if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+    if (app_draw_router(app) == DEN_OK)
     {
         app->ui_dirty = 1u;
     }
@@ -1801,6 +1937,8 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     (void)den_ui_router_set_show_format(&app->ui_router, bin.show_format);
     (void)den_ui_router_set_replaygain(&app->ui_router,
                                        (den_ui_rg_mode)bin.replaygain_mode);
+    (void)den_ui_router_set_battery_always_visible(
+        &app->ui_router, bin.battery_always_visible);
     if (bin.eq_custom_active != 0u)
     {
         (void)den_ui_router_set_eq_custom(&app->ui_router, bin.eq_custom_db);
@@ -1820,6 +1958,13 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     {
         app->prefs_faults++;
     }
+    /* The playback bridge caches the timer so a track start does not
+     * rescan the state log; the import is the change that refreshes it. */
+    if (app->playback != NULL)
+    {
+        den_playback_bridge_set_sleep_timer_minutes(
+            app->playback, bin.sleep_timer_minutes);
+    }
     if (bin.updated_unix_s != 0u)
     {
         app->settings_ts_saved = bin.updated_unix_s;
@@ -1833,7 +1978,7 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
 
     if ((app->booted != 0u) && (app->ui_frame.fb != NULL))
     {
-        if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+        if (app_draw_router(app) == DEN_OK)
         {
             app->ui_dirty = 1u;
         }
@@ -1895,6 +2040,15 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
     }
 
     level = app_battery_level_255(batt->percent);
+    {
+        uint8_t plugged =
+            (uint8_t)(((batt->usb_present != 0u) || (batt->full != 0u))
+                          ? 1u
+                          : 0u);
+
+        (void)den_ui_router_set_battery(&app->ui_router, level,
+                                        batt->charging, plugged);
+    }
     app_battery_percent_text(app->battery_percent_text,
                              (uint32_t)sizeof app->battery_percent_text,
                              batt->percent);
@@ -1913,6 +2067,11 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         if ((app->battery_seen == 0u) || (level != app->battery_percent_255)
             || (batt->charging != app->battery_charging)
             || (batt->full != app->battery_full)
+            || (((batt->usb_present != 0u) || (batt->full != 0u))
+                != (app->battery_usb_present != 0u))
+            || (usb_data_active != app->battery_usb_data_active)
+            || (den_ui_router_battery_always_visible(&app->ui_router)
+                != app->battery_always_visible_saved)
             || (app_str_eq(app->battery_track_title, title) == 0u)
             || (app_str_eq(app->battery_track_artist, artist) == 0u)
             || (charging->playback_state != pb_state))
@@ -1988,12 +2147,15 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
     app->battery_percent_255 = level;
     app->battery_charging = batt->charging;
     app->battery_full = batt->full;
+    app->battery_usb_present =
+        (uint8_t)(((batt->usb_present != 0u) || (batt->full != 0u)) ? 1u : 0u);
+    app->battery_usb_data_active = usb_data_active;
 
     if ((changed != 0u) && (app->ui_frame.fb != NULL))
     {
         /* The active screen, whichever it is: entering and leaving Charging is
          * a picture change, and a reading that moved a number is one too. */
-        if (den_ui_router_draw(&app->ui_frame, &app->ui_router) == DEN_OK)
+        if (app_draw_router(app) == DEN_OK)
         {
             app->ui_dirty = 1u;
         }

@@ -27,6 +27,7 @@
 #include "den_ata_6g.h"
 #include "den_board_6g.h"
 #include "den_fake_i2c.h"
+#include "den_fake_panel.h"
 #include "den_msc.h"
 #include "den_pmu.h"
 #include "den_test.h"
@@ -574,15 +575,20 @@ static void cable_unplug(void)
     now_ms += DEN_USB_BRIDGE_VBUS_MS + 1u;
 }
 
-/* Cable in: the PHY soft-connects before any ATA work (PHY first). */
+/* Cable in: the PHY soft-connects before any ATA work (PHY first). A bare
+ * PHY-up is not a host: `active` stays 0 (no Sync hijack, no playback
+ * stop) and the 100 mA limit stands until a host or the charger timeout
+ * raises it. */
 static int plug_and_connect_phy(void)
 {
     cable_plug();
     den_usb_bridge_poll(&bridge);
-    CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.active, 0u);
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_PHY_UP_NO_HOST);
     CHECK_EQ(cable.inits, 1u);
     CHECK(cable.cb != NULL);
+    /* usb_power(0,0) at PHY-up: last GPIO write is charge-disabled. */
+    CHECK_EQ(fp_get()->gpiocmd, 0xc010fu);
     return 0;
 }
 
@@ -1123,6 +1129,9 @@ static int case_charger_timeout_and_late_host(void)
     CHECK_EQ(bridge.usb_ready, 1u); /* but the PHY stayed connected */
     CHECK_EQ(cable.stops, 0u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0u);
+    /* Entering charger-idle raises the 500 mA limit, which re-enables
+     * battery charge on the LTC4066 pins (last write 0xc010e). */
+    CHECK_EQ(fp_get()->gpiocmd, 0xc010eu);
 
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_CHARGER_IDLE);

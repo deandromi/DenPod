@@ -342,6 +342,66 @@ static int case_brightness_persists_and_writes_pmu(void)
     return 0;
 }
 
+static void build_battery_settings_bin(uint8_t out[DEN_PREFS_SETTINGS_BIN_BYTES],
+                                       uint8_t byte33, uint64_t ts)
+{
+    uint32_t crc;
+    uint32_t i;
+
+    memset(out, 0, DEN_PREFS_SETTINGS_BIN_BYTES);
+    out[0] = (uint8_t)(DEN_PREFS_SETTINGS_BIN_MAGIC & 0xFFu);
+    out[1] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 8) & 0xFFu);
+    out[2] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 16) & 0xFFu);
+    out[3] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 24) & 0xFFu);
+    out[4] = (uint8_t)DEN_PREFS_SETTINGS_BIN_VERSION;
+    out[23] = 1u;
+    out[33] = byte33;
+    for (i = 0u; i < 8u; ++i)
+        out[24u + i] = (uint8_t)((ts >> (i * 8u)) & 0xFFu);
+    crc = test_crc32c(out, 60u);
+    out[60] = (uint8_t)(crc & 0xFFu);
+    out[61] = (uint8_t)((crc >> 8) & 0xFFu);
+    out[62] = (uint8_t)((crc >> 16) & 0xFFu);
+    out[63] = (uint8_t)((crc >> 24) & 0xFFu);
+}
+
+static int case_battery_icon_restores_persists_and_imports(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t bin[DEN_PREFS_SETTINGS_BIN_BYTES];
+    uint8_t value = 99u;
+
+    if (seed_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_save_battery_icon(&store, 1u), DEN_OK);
+    if (boot_with_store(&store) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_battery_always_visible(&app.ui_router), 1u);
+    CHECK_EQ(app.battery_always_visible_saved, 1u);
+
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&app.ui_router, 0u),
+             DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_battery_icon(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 0u);
+
+    if (boot_with_store(&store_again) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_battery_always_visible(&app.ui_router), 0u);
+
+    /* Companion byte 33 = 1 applies live and is written through. */
+    build_battery_settings_bin(bin, 1u, 2001ULL);
+    CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
+    CHECK_EQ(den_ui_router_battery_always_visible(&app.ui_router), 1u);
+    CHECK_EQ(app.battery_always_visible_saved, 1u);
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_battery_icon(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -351,7 +411,9 @@ int main(void)
         { "About row names product, version, hash and licence",
           case_a_bound_library_names_the_count },
         { "brightness restores, persists and writes PMU register 0x28",
-          case_brightness_persists_and_writes_pmu }
+          case_brightness_persists_and_writes_pmu },
+        { "battery icon restores, persists and imports from byte 33",
+          case_battery_icon_restores_persists_and_imports }
     };
 
     return den_test_run("settings", cases,

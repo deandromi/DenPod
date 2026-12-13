@@ -84,7 +84,8 @@ FW_STORAGE_SRC := shared/hal/den_usb.c shared/hal/den_ata_6g.c \
 # room and the router — the image wants all of them, because the router
 # dispatches to every screen §4.3 names. A module added there is added here in
 # the same merge (§3.1: this is this lane's dependency list, readable as one).
-FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_type.c \
+FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_battery.c \
+             shared/ui/den_ui_type.c \
              shared/ui/den_ui_list.c shared/ui/den_ui_room.c \
              shared/ui/den_ui_root.c shared/ui/den_ui_albums.c \
              shared/ui/den_ui_album_info.c shared/ui/den_ui_now_playing.c \

@@ -804,7 +804,10 @@ static den_err bridge_phy_start(den_usb_bridge *b, uint32_t now)
         return err;
     }
     b->usb_ready = 1u;
-    b->active = 1u;
+    /* PHY up is not a host: `active` stays 0 until a bus reset, SETUP or
+     * configuration is seen, so a wall charger never takes the Sync
+     * screen, stops playback or closes the library. */
+    b->active = 0u;
     b->last_err = DEN_OK;
     b->snap_resets = b->usb.resets;
     b->snap_setups = b->usb.setups;
@@ -1055,9 +1058,12 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
             >= DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS)
         {
             /* A wall charger: PHY stays for a late host, rail stays off,
-             * and `active` drops so Charging may show. */
+             * and `active` drops so Charging may show. The 500 mA limit
+             * re-enables battery charge (the 100 mA PHY-up limit disables
+             * it in the LTC4066 pin logic), so a wall charger charges. */
             b->state = DEN_USB_BRIDGE_CHARGER_IDLE;
             b->active = 0u;
+            den_board_6g_usb_power(1u, 0u);
         }
         if (b->msc_ready != 0u)
             (void)den_msc_poll(&b->msc);

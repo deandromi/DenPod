@@ -71,6 +71,7 @@
 #define DEN_PREFS_KEY_SETTINGS_TS 12u
 #define DEN_PREFS_KEY_BRIGHTNESS 13u
 #define DEN_PREFS_KEY_SLEEP_TIMER 14u
+#define DEN_PREFS_KEY_BATTERY_ICON 15u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
@@ -152,6 +153,10 @@ typedef struct den_prefs_settings_bin
      * setting existed, so an old binary decodes to off and the binary
      * version stays 1. */
     uint8_t sleep_timer_minutes;
+    /* settings.bin byte 33: the header battery icon is always visible, 0 or
+     * 1. Byte 33 was reserved zero before the setting existed, so an old
+     * binary decodes to 0 and the binary version stays 1. */
+    uint8_t battery_always_visible;
 } den_prefs_settings_bin;
 
 /* One live record per slot: a setting, a resume record per spoken track, and
@@ -228,6 +233,12 @@ den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index);
  * den_prefs_decode_settings_bin. */
 den_err den_prefs_load_sleep_timer(den_prefs *prefs, uint8_t *minutes);
 den_err den_prefs_save_sleep_timer(den_prefs *prefs, uint8_t minutes);
+
+/* The header battery icon's always-visible choice, one byte: 0 draws the
+ * icon only while plugged or charging, 1 draws it always. Saving a value
+ * above 1 is DEN_ERR_ARGUMENT, mirroring the brightness byte's rule. */
+den_err den_prefs_load_battery_icon(den_prefs *prefs, uint8_t *always_visible);
+den_err den_prefs_save_battery_icon(den_prefs *prefs, uint8_t always_visible);
 
 /* §4.7 row 4's "Smart shuffling", one byte: 1 is on. DEN_ERR_STATE when nothing
  * has been stored or the store is not open. */

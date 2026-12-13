@@ -93,7 +93,9 @@ static int case_the_cable_owns_the_root(void)
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
     CHECK_EQ(app.battery_charging_auto, 1u);
     CHECK_STR(app.ui_router.charging.status_text, "Charging");
-    CHECK(app.ui_frame.fills != 0u);
+    /* The router draws through its frame copy: the caller's fills stay
+     * 0, and the draw is proven by the framebuffer's dirty marks. */
+    CHECK(fb.stat.dirty_marks != 0u);
     CHECK_EQ(app.ui_dirty, 1u);
 
     /* The same reading again is no change, so nothing is drawn a second time. */
@@ -377,6 +379,52 @@ static int case_in_place_track_text_change_repaints(void)
     return 0;
 }
 
+/* The header icon is fed live from every PMU reading: percent maps onto
+ * the bar's 0..255, charging/plugged follow the reading, and any change
+ * — including the laptop-Sync transition (usb_data_active) on a reading
+ * whose numbers did not move — redraws the active screen. */
+static int case_header_icon_follows_every_reading(void)
+{
+    den_battery_status batt;
+    uint32_t marks;
+
+    fresh();
+    batt = reading(84u, 0u, 0u, 0u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.battery_percent_255, 214u);
+    CHECK_EQ(app.ui_router.battery_charging, 0u);
+    CHECK_EQ(app.ui_router.battery_plugged, 0u);
+    CHECK_EQ(app.battery_usb_present, 0u);
+
+    /* Plugged (full still on the adapter) reads as plugged. */
+    batt = reading(84u, 0u, 1u, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 1u), DEN_OK);
+    CHECK_EQ(app.ui_router.battery_plugged, 1u);
+    CHECK_EQ(app.battery_usb_present, 1u);
+    CHECK_EQ(app.battery_usb_data_active, 1u);
+
+    /* Same numbers, Sync screen in front, usb_data_active drops: the
+     * transition alone redraws the active screen. */
+    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_SYNC), DEN_OK);
+    marks = fb.stat.dirty_marks;
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK(fb.stat.dirty_marks > marks);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SYNC);
+
+    /* Identical reading again: no redraw. */
+    marks = fb.stat.dirty_marks;
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(fb.stat.dirty_marks, marks);
+
+    /* Toggling the always-visible setting alone also redraws. */
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&app.ui_router, 1u),
+             DEN_OK);
+    marks = fb.stat.dirty_marks;
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK(fb.stat.dirty_marks > marks);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -397,7 +445,9 @@ int main(void)
         { "present but not charging leaves Charging",
           case_charging_exit_when_present_but_idle },
         { "Menu dismisses Charging without snap-back",
-          case_menu_dismisses_charging }
+          case_menu_dismisses_charging },
+        { "the header icon follows every reading, Sync included",
+          case_header_icon_follows_every_reading }
     };
 
     return den_test_run("battery", cases,

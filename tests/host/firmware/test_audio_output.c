@@ -275,8 +275,10 @@ static int case_the_wheel_reaches_the_analog_stage(void)
              DEN_OK);
 
     /* The Now Playing wheel writes both fields; the bridge mirrors them on the
-     * next pass and appends the setting once (updating volume_saved so app
-     * persistence does not append a duplicate). */
+     * next pass to the codec at once, but the state-log append is
+     * debounced: the detent marks the knob dirty and a quiet second (or
+     * pause/stop) writes it once, updating volume_saved so app
+     * persistence does not append a duplicate. */
     {
         uint32_t writes_before = store.writes;
 
@@ -285,6 +287,12 @@ static int case_the_wheel_reaches_the_analog_stage(void)
         den_playback_bridge_service(&bridge);
         CHECK_EQ(codec.volume, 200u);
         CHECK_EQ(bridge.last_vol_255, 200u);
+        CHECK_EQ(bridge.volume_dirty, 1u);
+        CHECK_EQ(app.volume_saved, 0u);
+        CHECK_EQ(store.writes, writes_before);
+        den_fake_time_advance(1000001u);
+        den_playback_bridge_service(&bridge);
+        CHECK_EQ(bridge.volume_dirty, 0u);
         CHECK_EQ(app.volume_saved, 200u);
         CHECK_EQ(store.writes, writes_before + 1u);
         CHECK_EQ(den_prefs_load_volume(&store, &volume), DEN_OK);
@@ -435,6 +443,35 @@ static int case_a_missing_output_is_not_a_refusal(void)
     return 0;
 }
 
+/* A seek while sounding flushes the transmitter's stale DMA halves
+ * (stop/start) and lands the clock on the target, still unmuted. */
+static int case_seek_restarts_the_transmitter(void)
+{
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(codec.muted, 0u);
+
+    /* Let the decoder parse its header and publish chunks first. */
+    {
+        uint32_t i;
+
+        for (i = 0u; i < 12u; ++i)
+            den_playback_bridge_service(&bridge);
+    }
+    CHECK_EQ(bridge.sample_rate, 44100u);
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 30u), DEN_OK);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 30u);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(bridge.audio_unmuted, 1u);
+    CHECK_EQ(bridge.ms_rem_acc, 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -451,7 +488,9 @@ int main(void)
         { "a spoken track remembers its position",
           case_a_spoken_track_remembers_its_position },
         { "no output is a quiet device, not a refusal",
-          case_a_missing_output_is_not_a_refusal }
+          case_a_missing_output_is_not_a_refusal },
+        { "a seek restarts the transmitter and lands on target",
+          case_seek_restarts_the_transmitter }
     };
 
     if (tsm_init() != 0)

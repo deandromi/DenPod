@@ -39,6 +39,25 @@ static uint32_t pb_udiv64(uint64_t numerator, uint32_t denominator)
     return (quotient > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)quotient;
 }
 
+/* One chunk's milliseconds with the fractional carry kept: pairs * 1000 /
+ * rate truncates, so the remainder (`ms_rem_acc`, always < rate) is added
+ * to the next chunk instead of lost. The division is pb_udiv64, the same
+ * shift/subtract helper the file already uses — a runtime `/` here would
+ * be __aeabi_uidiv in the -nostdlib image (§1.2). */
+static uint32_t pb_chunk_ms(den_playback_bridge *b, uint32_t pairs,
+                            uint32_t rate)
+{
+    uint64_t total;
+    uint32_t ms;
+
+    if (rate == 0u)
+        return 0u;
+    total = (uint64_t)b->ms_rem_acc + ((uint64_t)pairs * 1000u);
+    ms = pb_udiv64(total, rate);
+    b->ms_rem_acc = (uint32_t)(total - ((uint64_t)ms * (uint64_t)rate));
+    return ms;
+}
+
 static void pb_text(char *out, uint32_t capacity, const char *text)
 {
     uint32_t i = 0u;
@@ -496,9 +515,10 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
         b->ui_queue_durs[i][0] = '\0';
         if ((b->library != NULL) && (trk != DEN_MODEL_TRACK_NONE))
         {
-            (void)den_model_library_title(&b->library->library, trk,
-                                          b->ui_queue_titles[i],
-                                          sizeof b->ui_queue_titles[i]);
+            (void)den_library_bridge_display_title(b->library, trk,
+                                                   b->ui_queue_titles[i],
+                                                   (uint32_t)sizeof
+                                                       b->ui_queue_titles[i]);
             if (den_library_bridge_track_info(b->library, trk, &info) == 0)
             {
                 pb_time(b->ui_queue_durs[i],
@@ -798,12 +818,15 @@ static void pb_set_metadata(den_playback_bridge *b)
     b->now_title[0] = '\0';
     b->now_artist[0] = '\0';
     b->now_album[0] = '\0';
-    (void)den_model_library_title(&b->library->library, b->current,
-                                  b->now_title, sizeof b->now_title);
-    (void)den_model_library_artist_name(&b->library->library, b->current,
-                                        b->now_artist, sizeof b->now_artist);
-    (void)den_model_library_album_name(&b->library->library, b->current,
-                                       b->now_album, sizeof b->now_album);
+    (void)den_library_bridge_display_title(b->library, b->current,
+                                           b->now_title,
+                                           (uint32_t)sizeof b->now_title);
+    (void)den_library_bridge_display_artist_name(
+        b->library, b->current, b->now_artist,
+        (uint32_t)sizeof b->now_artist);
+    (void)den_library_bridge_display_album_name(
+        b->library, b->current, b->now_album,
+        (uint32_t)sizeof b->now_album);
     pb_text(b->now_format, sizeof b->now_format, pb_format_name(b->format));
     pb_time(b->now_duration, sizeof b->now_duration, info.duration_ms);
     b->duration_ms = info.duration_ms;
@@ -939,20 +962,58 @@ static uint8_t pb_sleep_effective_volume(const den_playback_bridge *b,
     return (uint8_t)pb_udiv64((uint64_t)vol * (uint64_t)fade, 255u);
 }
 
-/* Arm the countdown from the stored setting, unless one is already running.
- * A store with no record, a refused record, or a zero setting arms nothing,
- * which is the timer-off behaviour: no fade, no stop. */
-static void pb_sleep_timer_arm(den_playback_bridge *b)
+/* Load the cached setting once. A track start or resume must not scan
+ * the whole state log on the audio path, so the value is read here and
+ * kept; den_playback_bridge_set_sleep_timer_minutes (the settings
+ * import) and a library bind refresh it. */
+static void pb_sleep_timer_refresh_cache(den_playback_bridge *b)
 {
     uint8_t minutes = 0u;
+
+    if ((b->app != NULL) && (b->app->prefs != NULL)
+        && (den_prefs_load_sleep_timer(b->app->prefs, &minutes) == DEN_OK))
+    {
+        b->sleep_timer_cached_minutes = minutes;
+    }
+    else
+    {
+        b->sleep_timer_cached_minutes = 0u;
+    }
+    b->sleep_timer_cache_valid = 1u;
+    b->sleep_timer_cache_prefs = (b->app != NULL) ? b->app->prefs : NULL;
+}
+
+void den_playback_bridge_set_sleep_timer_minutes(den_playback_bridge *bridge,
+                                                 uint8_t minutes)
+{
+    if (bridge == NULL)
+        return;
+    bridge->sleep_timer_cached_minutes = minutes;
+    bridge->sleep_timer_cache_valid = 1u;
+    bridge->sleep_timer_cache_prefs =
+        (bridge->app != NULL) ? bridge->app->prefs : NULL;
+}
+
+/* Arm the countdown from the cached setting, unless one is already
+ * running. A zero setting arms nothing, which is the timer-off
+ * behaviour: no fade, no stop. */
+static void pb_sleep_timer_arm(den_playback_bridge *b)
+{
+    uint8_t minutes;
     den_time_t now;
     uint32_t span_us;
 
     if (b->sleep_timer_armed != 0u)
         return;
-    if ((b->app == NULL) || (b->app->prefs == NULL)
-        || (den_prefs_load_sleep_timer(b->app->prefs, &minutes) != DEN_OK)
-        || (minutes == 0u))
+    /* Refresh on first use, and when the bound store changed identity
+     * (a bind after this bridge, or a reclaim's rebind): a pointer
+     * compare, never a log scan on the arm path. */
+    if ((b->sleep_timer_cache_valid == 0u)
+        || (b->sleep_timer_cache_prefs
+            != ((b->app != NULL) ? b->app->prefs : NULL)))
+        pb_sleep_timer_refresh_cache(b);
+    minutes = b->sleep_timer_cached_minutes;
+    if (minutes == 0u)
     {
         return;
     }
@@ -1080,6 +1141,25 @@ static void pb_resume_restore(den_playback_bridge *b)
 
 /* --- §4.4's transient volume bar ----------------------------------------- */
 
+/* Write a debounced volume change to the state log, once. Updating
+ * `volume_saved` here keeps den_app_poll's pass from writing a
+ * duplicate record for the same change. */
+static void pb_volume_flush(den_playback_bridge *b)
+{
+    uint8_t vol;
+
+    if ((b->volume_dirty == 0u) || (b->app == NULL))
+        return;
+    b->volume_dirty = 0u;
+    vol = b->app->ui_router.now_playing.volume_255;
+    if ((b->app->prefs != NULL) && (vol != b->app->volume_saved))
+    {
+        b->app->volume_saved = vol;
+        if (den_prefs_save_volume(b->app->prefs, vol) != DEN_OK)
+            b->app->prefs_faults++;
+    }
+}
+
 static void pb_service_volume(den_playback_bridge *b)
 {
     uint8_t vol;
@@ -1092,6 +1172,15 @@ static void pb_service_volume(den_playback_bridge *b)
     limit = den_ui_router_volume_limit(&b->app->ui_router);
     visible = b->app->ui_router.now_playing.volume_visible;
 
+    /* A quiet second after the last detent writes the knob once, not
+     * once per click (each append is a state-log write on the audio
+     * path). Pause, stop and track change flush sooner, below. */
+    if ((b->volume_dirty != 0u)
+        && (den_time_since(b->volume_dirty_since_us) >= 1000000u))
+    {
+        pb_volume_flush(b);
+    }
+
     if ((vol != b->last_vol_255) || (limit != b->last_vol_limit))
     {
         if (b->audio_unmuted != 0u)
@@ -1101,16 +1190,13 @@ static void pb_service_volume(den_playback_bridge *b)
             b->last_vol_255 = vol;
             b->last_vol_limit = limit;
         }
-        /* A wheel turn is the only thing that moves the knob, and a turn shows
-         * the bar: the change is what a person made, so it is what is stored.
-         * Updating `volume_saved` here keeps den_app_poll's pass from writing a
-         * duplicate record for the same change. */
-        if ((visible != 0u) && (b->app->prefs != NULL)
-            && (vol != b->app->volume_saved))
+        /* A wheel turn is the only thing that moves the knob, and a turn
+         * shows the bar: mark it dirty for the debounced write above.
+         * den_app_poll's own persist stands down while dirty. */
+        if (visible != 0u)
         {
-            b->app->volume_saved = vol;
-            if (den_prefs_save_volume(b->app->prefs, vol) != DEN_OK)
-                b->app->prefs_faults++;
+            b->volume_dirty = 1u;
+            b->volume_dirty_since_us = den_time_now();
         }
         b->vol_overlay_until_us = den_time_add_us(den_time_now(), 2000000u);
     }
@@ -1228,7 +1314,15 @@ static int pb_refill(den_playback_bridge *b)
     room = (size_t)(b->file_length - b->file_offset);
     want = (room < space) ? room : space;
     read_at = b->file_offset;
+    /* A transient ATA read error is not EOF: retry the same range up
+     * to two times (three attempts) before declaring the stream
+     * finished. file_offset has not moved, so each retry re-reads
+     * exactly what failed. */
     got = b->read(b->read_context, read_at, b->window + keep, want);
+    if (got != 0)
+        got = b->read(b->read_context, read_at, b->window + keep, want);
+    if (got != 0)
+        got = b->read(b->read_context, read_at, b->window + keep, want);
     if (got != 0)
     {
         if (b->finished == 0u)
@@ -1539,6 +1633,7 @@ static void pb_on_ring_pop(den_playback_bridge *b)
                     || (new_rate == DEN_AUDIO_EQ_RATE_48000)))
             {
                 b->sample_rate = new_rate;
+                b->ms_rem_acc = 0u;
                 if (den_audio_eq_init(&b->eq, new_rate) == 1)
                 {
                     pb_apply_levels(b);
@@ -1655,6 +1750,7 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     b->window_pos = 0u;
     b->finished = 0u;
     b->refused = 0u;
+    b->ms_rem_acc = 0u;
     b->rg_scanned = 0u;
     den_audio_rg_init(&b->track_rg);
     pb_decoder_init(b);
@@ -1742,7 +1838,7 @@ static void pb_consume(den_playback_bridge *b)
     if (den_audio_ring_next_read(&b->ring, &read_index) != 1)
         return;
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
-    ms = pb_udiv64((uint64_t)b->chunk_pairs[read_index] * 1000u, rate);
+    ms = pb_chunk_ms(b, b->chunk_pairs[read_index], rate);
     den_model_playback_advance(&b->playback, ms);
     pb_maybe_scrobble(b, ms);
     (void)den_audio_ring_consume(&b->ring);
@@ -1786,7 +1882,7 @@ static void pb_drain_i2s(den_playback_bridge *b)
 
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
     {
-        uint32_t ms = pb_udiv64((uint64_t)pairs * 1000u, rate);
+        uint32_t ms = pb_chunk_ms(b, pairs, rate);
 
         den_model_playback_advance(&b->playback, ms);
         pb_maybe_scrobble(b, ms);
@@ -1839,14 +1935,32 @@ static void pb_step(den_playback_bridge *b)
     {
         uint32_t applied;
 
-        b->consecutive_bad_tracks = 0u;
         rate = pb_decoder_rate(b);
+        /* A rate the codec cannot run is a bad track, not a 44.1 kHz
+         * playback at the wrong speed: refuse it through the normal
+         * failure path (skip, or stop when nothing is left). During a
+         * gapless tail the refusal waits for the tail to drain, so the
+         * staged chunk is neither published nor fatal yet. */
+        if ((rate != 0u) && (rate != DEN_AUDIO_EQ_RATE_44100)
+            && (rate != DEN_AUDIO_EQ_RATE_48000))
+        {
+            if (b->gapless_tail_chunks == 0u)
+            {
+                pb_on_track_failure(b, (uint16_t)b->format, 6u,
+                                    b->current_hash);
+            }
+            return;
+        }
+        /* The chunk is publishable audio (the refusal above is the one
+         * pull that must not reset the run), so the bad-track run ends. */
+        b->consecutive_bad_tracks = 0u;
         if ((rate != 0u) && (b->gapless_tail_chunks == 0u)
             && (rate != b->sample_rate)
             && ((rate == DEN_AUDIO_EQ_RATE_44100)
                 || (rate == DEN_AUDIO_EQ_RATE_48000)))
         {
             b->sample_rate = rate;
+            b->ms_rem_acc = 0u;
             if (den_audio_eq_init(&b->eq, rate) == 1)
             {
                 pb_apply_levels(b);
@@ -1875,6 +1989,29 @@ static void pb_step(den_playback_bridge *b)
 
     if (b->finished != 0u)
     {
+        /* The EOF refill can finish with a straddling tail still in the
+         * window (the last frame's bytes, compacted to the front). Feed
+         * that remainder once — feed-after-finish is legal (den_decode.h)
+         * and is how the final frame reaches the decoder — then drop
+         * what it did not take. The DONE path below discards its
+         * remainder instead, so only an EOF tail is ever fed here. */
+        if (b->window_pos < b->window_len)
+        {
+            uint32_t tail_consumed = 0u;
+            int32_t tail_status =
+                pb_decoder_feed(b, &b->window[b->window_pos],
+                                b->window_len - b->window_pos,
+                                &tail_consumed);
+
+            (void)tail_consumed;
+            b->window_pos = b->window_len;
+            if ((tail_status < 0) && (tail_status != DEN_DEC_STAGED))
+            {
+                pb_on_track_failure(b, (uint16_t)b->format, 2u,
+                                    b->current_hash);
+            }
+            return;
+        }
         if (pb_gapless_prepare_next(b) != 0)
             return;
 
@@ -1922,6 +2059,10 @@ static void pb_step(den_playback_bridge *b)
     }
     if (status == DEN_DEC_DONE)
     {
+        /* DONE is the decoder's own end: the rest of the window is past
+         * its declared end and is discarded, never fed again (only the
+         * EOF-refill tail in the finished branch above is fed). */
+        b->window_pos = b->window_len;
         if (b->finished == 0u)
         {
             pb_decoder_finish(b);
@@ -1998,6 +2139,12 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->sleep_last_us = 0u;
     bridge->sleep_timer_armed = 0u;
     bridge->sleep_timer_minutes = 0u;
+    bridge->sleep_timer_cached_minutes = 0u;
+    bridge->sleep_timer_cache_valid = 0u;
+    bridge->sleep_timer_cache_prefs = NULL;
+    bridge->volume_dirty = 0u;
+    bridge->volume_dirty_since_us = 0u;
+    bridge->ms_rem_acc = 0u;
     bridge->sleep_effective_vol_255 = 0u;
     bridge->eq_preset_seen = 0u;
     bridge->current_spoken = 0u;
@@ -2024,7 +2171,16 @@ void den_playback_bridge_bind_library(den_playback_bridge *bridge,
                                       struct den_library_bridge *library)
 {
     if (bridge != NULL)
+    {
         bridge->library = library;
+        if (library != NULL)
+        {
+            /* A bind follows a prefs (re)bind at boot and after USB, so
+             * the cached sleep timer is refreshed with it — once here,
+             * not on every track start. */
+            pb_sleep_timer_refresh_cache(bridge);
+        }
+    }
 }
 
 void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
@@ -2079,6 +2235,7 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
     bridge->window_len = 0u;
     bridge->window_pos = 0u;
     bridge->sample_rate = 0u;
+    bridge->ms_rem_acc = 0u;
     bridge->finished = 0u;
     bridge->refused = 0u;
     bridge->started = 1u;
@@ -2110,6 +2267,9 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
 
 static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
 {
+    /* A stop (including the stop inside a track change) is a flush
+     * point for a debounced volume write. */
+    pb_volume_flush(b);
     if (save_resume != 0u)
         pb_resume_save(b);
     /* A stream that ends for any reason other than a track change (which
@@ -2129,6 +2289,7 @@ static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume)
     b->gapless_tail_chunks = 0u;
     b->gapless_pending = 0u;
     b->pending_seek_ms = 0u;
+    b->ms_rem_acc = 0u;
     b->current_hash = 0u;
     b->scrobble_played_ms = 0u;
     b->scrobble_logged = 0u;
@@ -2297,6 +2458,8 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
                 bridge->running = ui;
             if (ui == 0u)
             {
+                /* Pausing flushes a debounced volume write at once. */
+                pb_volume_flush(bridge);
                 /* §6.8: a spoken track's position is written when the person
                  * pauses it, not only when it ends. Pausing keeps the clock's
                  * elapsed_ms intact so resuming continues mid-track. */
@@ -2553,6 +2716,16 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
     bridge->gapless_pending = 0u;
     (void)den_audio_ring_init(&bridge->ring, DEN_PLAYBACK_RING_CHUNKS);
     (void)den_audio_eq_reset(&bridge->eq);
+    /* The ring is empty but the transmitter may still hold the old
+     * position's DMA halves: stop/start it so stale audio cannot play
+     * into the new position. Only while actually sounding — a paused
+     * seek leaves the (already stopped) transmitter alone. */
+    if ((bridge->audio_unmuted != 0u) && (pb_i2s_ready(bridge) != 0u))
+    {
+        (void)den_i2s_stop(bridge->i2s);
+        (void)den_i2s_start(bridge->i2s);
+    }
+    bridge->ms_rem_acc = 0u;
     (void)den_model_playback_seek(&bridge->playback, target_ms);
     pb_update_clock(bridge);
     return DEN_OK;
@@ -2676,8 +2849,33 @@ int den_playback_bridge_queue_remove(den_playback_bridge *bridge)
         return 0;
     model_row =
         (uint16_t)(bridge->app->ui_router.now_playing.queue_selected + 1u);
-    if (den_model_queue_remove(&bridge->queue, model_row) != 1)
-        return 0;
+    {
+        den_model_track removed = DEN_MODEL_TRACK_NONE;
+
+        (void)den_model_queue_row(&bridge->queue, model_row, &removed);
+        if (den_model_queue_remove(&bridge->queue, model_row) != 1)
+            return 0;
+        /* Repeat All wraps from orig_slots: a removed track must leave
+         * that list too, or the wrap resurrects it. Matched by track,
+         * so a shuffled queue removes the right original entry. */
+        if (removed != DEN_MODEL_TRACK_NONE)
+        {
+            uint32_t i;
+
+            for (i = 0u; i < (uint32_t)bridge->orig_count; ++i)
+            {
+                if (bridge->orig_slots[i] == removed)
+                {
+                    uint32_t j;
+
+                    for (j = i + 1u; j < (uint32_t)bridge->orig_count; ++j)
+                        bridge->orig_slots[j - 1u] = bridge->orig_slots[j];
+                    bridge->orig_count--;
+                    break;
+                }
+            }
+        }
+    }
     pb_sync_queue_ui(bridge);
     den_playback_bridge_save_queue(bridge);
     return 1;

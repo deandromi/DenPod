@@ -214,6 +214,7 @@ struct den_app
     uint8_t              volume_limit_saved; /* §4.7 row 6, 0 or 1 */
     uint8_t              eq_preset_saved;    /* §4.4's preset index */
     uint8_t              volume_saved;       /* §4.4's knob, 0..255 */
+    uint8_t              battery_always_visible_saved; /* header icon, 0 or 1 */
     uint8_t              album_view_saved;
     uint8_t              show_format_saved;
     uint8_t              replaygain_saved;
@@ -245,9 +246,20 @@ struct den_app
     uint8_t              battery_charging_auto; /* the screen was entered by the cable */
     uint8_t              charging_dismissed;    /* dismissed by press; re-shows after 30 s idle */
     uint8_t              battery_seen;          /* a reading has been displayed */
+    uint8_t              battery_usb_present;   /* plugged: usb_present or full */
+    uint8_t              battery_usb_data_active; /* last usb_data_active seen */
     uint8_t              battery_percent_255;   /* the bar, 0..255 */
     uint8_t              battery_charging;      /* the state machine's word */
     uint8_t              battery_full;          /* the state machine's full bit */
+    /* The last playback picture actually drawn, so den_app_poll redraws
+     * only when the visible second, progress byte, play state or track
+     * changed. `draw_pending` is the retry owed when a draw refused or
+     * the LCD was still flushing: cleared only by a clean draw. */
+    uint32_t             last_drawn_elapsed_s;
+    uint64_t             last_drawn_track_hash;
+    uint8_t              last_drawn_progress_255;
+    uint8_t              last_drawn_playing;
+    uint8_t              draw_pending;
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
 

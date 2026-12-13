@@ -762,6 +762,249 @@ static int case_two_segment_m3u_and_resolve_hashes(void)
     return 0;
 }
 
+/* Display text truncates where the strict accessor refuses: a screen
+ * label shows its prefix, while the path stays strict (BUFFER). */
+static int case_display_text_truncates(void)
+{
+    struct index_fixture fixture;
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+    char tiny[8];
+    char one[1];
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+    CHECK_EQ(den_model_library_order_track(&bridge.library,
+                                           DEN_MODEL_LIBRARY_ORDER_PATH, 0u,
+                                           &track),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK(track != DEN_MODEL_TRACK_NONE);
+
+    /* Strict: "Track 00000" does not fit in 8 bytes. */
+    memset(tiny, 'x', sizeof tiny);
+    CHECK_EQ(den_model_library_title(&bridge.library, track, tiny,
+                                     sizeof tiny),
+             DEN_MODEL_LIBRARY_ERR_BUFFER);
+    /* Display: the same buffer gets the fitting prefix. */
+    CHECK_EQ(den_library_bridge_display_title(&bridge, track, tiny,
+                                              (uint32_t)sizeof tiny),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(tiny, "Track 0");
+    CHECK_EQ(den_library_bridge_display_artist_name(&bridge, track, tiny,
+                                                    (uint32_t)sizeof tiny),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(tiny, "Artist ");
+    CHECK_EQ(den_library_bridge_display_album_name(&bridge, track, tiny,
+                                                   (uint32_t)sizeof tiny),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(tiny, "Album 0");
+    /* Capacity 1 is the empty string; capacity 0 is an argument error. */
+    CHECK_EQ(den_library_bridge_display_title(&bridge, track, one, 1u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_STR(one, "");
+    CHECK_EQ(den_library_bridge_display_title(&bridge, track, tiny, 0u),
+             DEN_MODEL_LIBRARY_ERR_ARGUMENT);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* --- a dirty journal, on a synthetic volume through a fake ATA drive ------
+ *
+ * The smallest volume den_hfs_filesystem_mount accepts: a primary header
+ * (block 0 +1024), an empty catalog fork (block 2) and an empty extents
+ * fork (block 3), each one 512-byte header node. The clean control
+ * (UNMOUNTED set) mounts and then fails for the missing index (E-09);
+ * the dirty twin (attributes 0) must be refused at the journal check
+ * (E-08) before the index is even looked for. */
+#define LB_HFS_BLOCKS 32u
+#define LB_HFS_BYTES (LB_HFS_BLOCKS * 4096u)
+
+static uint8_t s_hfs_image[LB_HFS_BYTES];
+
+struct lb_fake_drive
+{
+    uint8_t regs[DEN_ATA_REG_LAST];
+    uint64_t lba;
+    uint32_t count;
+    uint32_t done;
+    uint32_t offset;
+    uint8_t phase; /* 0 idle, 2 read */
+    uint8_t status;
+};
+
+static struct lb_fake_drive s_hfs_drive;
+static den_storage s_hfs_storage;
+static uint32_t s_hfs_clock_ms;
+
+static void lb_put16be(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void lb_put32be(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void lb_put64be(uint8_t *p, uint64_t v)
+{
+    lb_put32be(p, (uint32_t)(v >> 32));
+    lb_put32be(p + 4, (uint32_t)(v & 0xFFFFFFFFu));
+}
+
+static void lb_hfs_fork(uint8_t *header, uint32_t fork_off, uint32_t start,
+                        uint32_t blocks)
+{
+    lb_put64be(header + fork_off, (uint64_t)blocks * 4096u);
+    lb_put32be(header + fork_off + 12u, blocks);
+    lb_put32be(header + fork_off + 16u, start);
+    lb_put32be(header + fork_off + 20u, blocks);
+}
+
+static void lb_hfs_btree_header_node(uint8_t *node)
+{
+    node[8] = 1u; /* BTHeaderNode */
+    node[9] = 0u; /* height */
+    lb_put16be(node + 10, 3u); /* numRecords */
+    lb_put16be(node + 14, 0u); /* treeDepth */
+    lb_put32be(node + 14 + 22, 8u); /* totalNodes */
+    lb_put16be(node + 14 + 18, 512u); /* nodeSize */
+}
+
+static void lb_hfs_build(uint32_t dirty)
+{
+    uint8_t *header = s_hfs_image + 1024u;
+
+    memset(s_hfs_image, 0, sizeof s_hfs_image);
+    lb_put16be(header + 0, 0x482Bu); /* 'H+' */
+    lb_put16be(header + 2, 4u);
+    lb_put32be(header + 4, dirty != 0u ? 0u : (1u << 8)); /* UNMOUNTED */
+    lb_put32be(header + 40, 4096u);
+    lb_put32be(header + 44, LB_HFS_BLOCKS);
+    lb_put32be(header + 48, 8u);
+    lb_hfs_fork(header, 192u, 3u, 1u); /* extents fork, block 3 */
+    lb_hfs_fork(header, 272u, 2u, 1u); /* catalog fork, block 2 */
+    lb_hfs_btree_header_node(s_hfs_image + 2u * 4096u);
+    lb_hfs_btree_header_node(s_hfs_image + 3u * 4096u);
+}
+
+static uint8_t lb_hfs_in8(void *context, enum den_ata_reg reg)
+{
+    struct lb_fake_drive *d = (struct lb_fake_drive *)context;
+
+    if (reg == DEN_ATA_REG_DATA)
+    {
+        uint8_t byte = 0u;
+
+        if (d->phase == 2u)
+        {
+            byte = s_hfs_image[(d->lba + d->done) * 512u + d->offset];
+            d->offset++;
+            if (d->offset == 512u)
+            {
+                d->offset = 0u;
+                d->done++;
+                if (d->done == d->count)
+                {
+                    d->phase = 0u;
+                    d->status = 0x40u;
+                }
+            }
+        }
+        return byte;
+    }
+    if ((reg == DEN_ATA_REG_STATUS) || (reg == DEN_ATA_REG_ALT_STATUS))
+        return d->status;
+    if (reg < DEN_ATA_REG_LAST)
+        return d->regs[reg];
+    return 0xFFu;
+}
+
+static void lb_hfs_out8(void *context, enum den_ata_reg reg, uint8_t value)
+{
+    struct lb_fake_drive *d = (struct lb_fake_drive *)context;
+
+    if (reg == DEN_ATA_REG_STATUS)
+    {
+        if ((value == 0x20u) || (value == 0x24u))
+        {
+            d->lba = (uint64_t)d->regs[DEN_ATA_REG_LBA0]
+                     | ((uint64_t)d->regs[DEN_ATA_REG_LBA1] << 8)
+                     | ((uint64_t)d->regs[DEN_ATA_REG_LBA2] << 16)
+                     | ((uint64_t)(d->regs[DEN_ATA_REG_LBA3] & 0x0Fu) << 24);
+            /* The fixture drive is far below the LBA48 line, so the
+             * protocol chooses READ SECTORS (0x20) with LBA0..3. */
+            d->count = (d->regs[DEN_ATA_REG_COUNT] == 0u)
+                           ? 256u
+                           : (uint32_t)d->regs[DEN_ATA_REG_COUNT];
+            d->done = 0u;
+            d->offset = 0u;
+            d->phase = 2u;
+            d->status = 0x48u; /* DRDY|DRQ */
+        }
+        else
+        {
+            d->phase = 0u;
+            d->status = 0x40u;
+        }
+        return;
+    }
+    if (reg < DEN_ATA_REG_LAST)
+        d->regs[reg] = value;
+}
+
+static uint32_t lb_hfs_clock(void *context)
+{
+    (void)context;
+    return ++s_hfs_clock_ms;
+}
+
+static int case_dirty_journal_is_refused_e08(void)
+{
+    memset(&s_hfs_drive, 0, sizeof s_hfs_drive);
+    memset(&s_hfs_storage, 0, sizeof s_hfs_storage);
+    s_hfs_clock_ms = 0u;
+    s_hfs_drive.status = 0x40u;
+    s_hfs_storage.ata.port.context = &s_hfs_drive;
+    s_hfs_storage.ata.port.in8 = lb_hfs_in8;
+    s_hfs_storage.ata.port.out8 = lb_hfs_out8;
+    s_hfs_storage.ata.port.settle = NULL;
+    s_hfs_storage.ata.clock = lb_hfs_clock;
+    s_hfs_storage.ata.clock_context = NULL;
+    s_hfs_storage.ata.limit_ms = DEN_ATA_ANSWER_MS;
+    s_hfs_storage.ident.sectors = LB_HFS_BYTES / 512u;
+    s_hfs_storage.ident.sector_bytes = 512u;
+    s_hfs_storage.have_music = 1u;
+    s_hfs_storage.music_base = 0u;
+    s_hfs_storage.music_length = LB_HFS_BYTES;
+
+    /* Dirty: refused at the journal check, mount torn down. */
+    lb_hfs_build(1u);
+    fresh();
+    CHECK_EQ(den_library_bridge_open_hfs(&bridge, &s_hfs_storage),
+             DEN_ERR_STATE);
+    CHECK_EQ(bridge.open, 0u);
+    CHECK_EQ(bridge.has_filesystem, 0u);
+    CHECK_EQ(bridge.degraded, 1u);
+    CHECK_STR(bridge.error_code, "E-08");
+    CHECK(strstr(bridge.error_detail, "Journal replay needed") != NULL);
+    CHECK(strstr(bridge.error_detail, "reconnect to a computer") != NULL);
+    CHECK_EQ(bridge.filesystem.catalog.tree.fork.size, 0u);
+
+    /* Clean control: mounts, then fails only for the missing index. */
+    lb_hfs_build(0u);
+    fresh();
+    CHECK_EQ(den_library_bridge_open_hfs(&bridge, &s_hfs_storage),
+             DEN_ERR_STATE);
+    CHECK_EQ(bridge.open, 0u);
+    CHECK_STR(bridge.error_code, "E-09");
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -787,7 +1030,10 @@ int main(void)
         { "large library discovers spoken prefixes with bounded reads",
           case_large_library_spoken_and_bounded_reads },
         { "two-segment ORDER_PATH M3U lookup and batch hash resolution",
-          case_two_segment_m3u_and_resolve_hashes }
+          case_two_segment_m3u_and_resolve_hashes },
+        { "display text truncates where the strict path refuses",
+          case_display_text_truncates },
+        { "a dirty journal is refused with E-08", case_dirty_journal_is_refused_e08 }
     };
 
     return den_test_run("library_bridge", cases,

@@ -187,15 +187,11 @@ extern uint8_t _bss_end[];
  * six bits, saw 0x00, and drove no current, so the panel stayed dark. */
 #define DEN_MAIN_LIGHT_LEVEL 0x20u
 
-/* The cable sample that decides whether the drive belongs to the bridge. The
- * USB bridge already samples VBUS every DEN_USB_BRIDGE_VBUS_MS; this one exists
- * only while the storage window is open, so a cable that appears is seen one
- * pass before the bridge would power the same rail. */
-#define DEN_MAIN_VBUS_MS 20u
-
-static uint32_t s_last_vbus_ms;
-static uint8_t s_vbus_seen;
 static uint8_t s_storage_released; /* the rail was given to the bridge */
+/* A reclaim queued while VBUS stayed high (charger-idle or eject) is
+ * latched for this attach, so the session is not reclaimed twice; the
+ * latch clears only when VBUS falls to 0. */
+static uint8_t s_usb_session_reclaimed;
 /* The drive belongs to USB from the first VBUS sample until a reclaim
  * (or a give-up) completes — set even when storage never opened, so a
  * cable present at boot goes straight to USB without opening the drive
@@ -223,35 +219,23 @@ static void fw_bind_prefs(void)
     }
 }
 
-/* Release the drive before a cable makes the USB bridge power the same
- * rail — and claim the session even when the drive was never opened, so
- * USB mode is entered from any screen and any storage state. The
- * validated music window is captured into the bridge before the rail is
- * given up (and cleared when none was validated, never stale). */
-static void fw_release_for_usb(uint32_t now)
+/* Release the drive to the bridge. Called only once the bridge reports a
+ * host (`active`: a bus reset, SETUP or configuration was seen) — never
+ * on VBUS alone. bridge_phy_start touches only the USB PHY and binds a
+ * media-absent LUN; the ATA rail is powered solely by the enumeration
+ * step that follows host activity, and that step's first slice is the
+ * 300 ms rail settle, so releasing on the pass after `active` rises is
+ * still before any IDENTIFY. A wall charger therefore never stops
+ * playback or closes the library at all. The validated music window is
+ * captured into the bridge before the rail is given up (and cleared
+ * when none was validated, never stale). */
+static void fw_release_for_usb(void)
 {
-    uint8_t vbus = 0u;
     uint64_t base = 0u;
     uint64_t length = 0u;
 
     if (s_usb_session_owned != 0u)
         return;
-    if ((s_vbus_seen != 0u)
-        && ((uint32_t)(now - s_last_vbus_ms) < DEN_MAIN_VBUS_MS))
-        return;
-    s_vbus_seen = 1u;
-    s_last_vbus_ms = now;
-    if (den_board_6g_usb_vbus(&s_pmu, &vbus) != DEN_OK)
-        return;
-    /* The bridge's own last sample counts too: either source seeing the
-     * cable releases the drive before the rail is contested. */
-    if ((vbus == 0u) && (s_usb.vbus != 0u))
-        vbus = 1u;
-    if (vbus == 0u)
-    {
-        den_usb_bridge_set_music_window(&s_usb, 0u, 0u);
-        return;
-    }
 
     if ((s_storage.open != 0u)
         && (den_storage_music_window(&s_storage, &base, &length) != 0))
@@ -276,6 +260,29 @@ static void fw_release_for_usb(uint32_t now)
         den_storage_release(&s_storage);
     s_storage_released = 1u;
     s_usb_session_owned = 1u;
+    s_usb_session_reclaimed = 0u;
+}
+
+/* Whether the bridge may be polled this pass. In its pre-ATA states
+ * (detached, PHY-up awaiting a host, charger-idle, eject-latched) it
+ * touches no ATA register, so it may run beside an open storage window
+ * — that is how a host is ever seen. In ENUMERATING or READY it owns
+ * the rail, so storage must already be released (session owned, or the
+ * drive closed) before another poll advances it. */
+static uint8_t fw_bridge_poll_allowed(void)
+{
+    if ((s_storage.open == 0u) || (s_usb_session_owned != 0u))
+        return 1u;
+    switch (s_usb.state)
+    {
+    case DEN_USB_BRIDGE_DETACHED:
+    case DEN_USB_BRIDGE_PHY_UP_NO_HOST:
+    case DEN_USB_BRIDGE_CHARGER_IDLE:
+    case DEN_USB_BRIDGE_EJECTED_LATCHED:
+        return 1u;
+    default:
+        return 0u;
+    }
 }
 
 static void fw_import_companion_settings(void)
@@ -476,32 +483,24 @@ void den_main(void)
         }
     }
 
-    /* A cable already on the port at boot owns the drive from the first
-     * loop pass: claim the USB session now and skip the storage/library
-     * open entirely, rather than opening the drive only to release it. */
-    {
-        uint8_t vbus = 0u;
-
-        if (den_board_6g_usb_vbus(&s_pmu, &vbus) == DEN_OK) {
-            s_vbus_seen = 1u;
-            s_last_vbus_ms = fw_clock_ms(NULL);
-            s_usb.vbus = vbus;
-            s_usb.vbus_seen = 1u;
-            if (vbus != 0u) {
-                s_usb_session_owned = 1u;
-                s_storage_released = 1u;
-            }
-        }
-    }
-
     /* §9.5: the drive, then the state partition through the window the MBR
-     * named. A drive that answers nothing is not a refusal to boot; the
-     * settings then live for the session (§9.4). The binding happens after the
-     * boot, so den_app_set_prefs restores the accent and the timeout now. */
-    if (s_usb_session_owned == 0u) {
-        if (den_storage_open(&s_storage, &s_pmu, fw_clock_ms, NULL) == DEN_OK) {
-            fw_bind_prefs();
-        }
+     * named. A cable on the port at boot does not skip this open: the
+     * bridge polls beside the open drive in its pre-ATA states and the
+     * session is released only when a host actually speaks (see
+     * fw_release_for_usb), so a wall charger at boot still boots to
+     * music. A drive that answers nothing is an E-04 the person can
+     * retry from the Error screen, not an empty silent Root. The
+     * binding happens after the boot, so den_app_set_prefs restores the
+     * accent and the timeout now. */
+    if (den_storage_open(&s_storage, &s_pmu, fw_clock_ms, NULL) == DEN_OK) {
+        fw_bind_prefs();
+    } else if (s_usb.active == 0u) {
+        s_app.ui_router.error.code_text = "E-04";
+        s_app.ui_router.error.title = "Disk read timeout";
+        s_app.ui_router.error.detail_text =
+            "Code E-04 - Drive did not answer at boot";
+        s_app.ui_router.error.safe_mode_available = 1u;
+        (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ERROR);
     }
 
     /* §10.5's promotion, and only after the program's own self-test: the panel
@@ -577,10 +576,6 @@ void den_main(void)
         for (;;) {
             uint32_t now = fw_clock_ms(NULL);
 
-            /* The drive belongs to one owner at a time: the cable wins, and the
-             * release happens before the bridge powers the rail. */
-            fw_release_for_usb(now);
-
             if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
                 den_power_reset();
             }
@@ -591,7 +586,7 @@ void den_main(void)
             if (den_ui_router_take_error_retry(&s_app.ui_router) != 0u) {
                 uint8_t ok = 0u;
 
-                if ((s_storage.open == 0u) && (s_usb.active == 0u)) {
+                if (s_usb.active == 0u) {
                     ok = fw_reopen_and_bind_library();
                 }
                 if (ok != 0u) {
@@ -621,14 +616,21 @@ void den_main(void)
             }
 
             /* The bridge may not power the ATA rail while storage owns it:
-             * it is polled only once the session is USB's (or the drive is
-             * closed). fw_release_for_usb above ran first this pass, so a
-             * cable seen this pass is handled this pass. */
-            if ((s_storage.open == 0u) || (s_usb_session_owned != 0u)) {
+             * fw_bridge_poll_allowed runs it beside the open drive only
+             * in its pre-ATA states. The pass a host is seen (`active`
+             * rises) releases the drive below, still inside the rail
+             * settle, before any IDENTIFY is attempted. */
+            if (fw_bridge_poll_allowed() != 0u) {
                 den_usb_bridge_poll(&s_usb);
             }
             if (s_usb.should_reset != 0u) {
                 den_power_reset();
+            }
+            if ((s_usb.active != 0u) && (s_usb_session_owned == 0u)) {
+                fw_release_for_usb();
+            }
+            if (s_usb.vbus == 0u) {
+                s_usb_session_reclaimed = 0u;
             }
 
             /* USB mode always takes over: while the bridge is active the
@@ -663,6 +665,20 @@ void den_main(void)
                     }
                 } else {
                     was_charger_idle = 0u;
+                }
+                if ((s_usb_session_owned != 0u)
+                    && (s_usb_session_reclaimed == 0u)
+                    && ((s_usb.state == DEN_USB_BRIDGE_EJECTED_LATCHED)
+                        || (s_usb.state == DEN_USB_BRIDGE_CHARGER_IDLE))) {
+                    /* The host ejected, or the cable settled as a charger,
+                     * while the session was still USB's: take the drive
+                     * back now, VBUS high or not. The latch keeps this
+                     * to once per attach and clears when VBUS falls. */
+                    s_usb_session_reclaimed = 1u;
+                    if (s_reclaim_pending == 0u) {
+                        s_reclaim_pending = 1u;
+                        s_reclaim_ms = now - DEN_USB_BRIDGE_RETRY_MS;
+                    }
                 }
                 if ((s_usb_session_owned != 0u) && (s_usb.vbus == 0u)
                     && (s_reclaim_pending == 0u)) {

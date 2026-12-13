@@ -1185,6 +1185,344 @@ static int case_restore_clears_stale_queue_first(void)
     return 0;
 }
 
+/* The chunk clock keeps its fractional remainder: 3,000 frames at
+ * 44.1 kHz is 68.03 ms, and per-chunk truncation would report 67. */
+static int case_fractional_chunk_clock(void)
+{
+    uint32_t passes = 0u;
+    uint32_t peak_elapsed = 0u;
+
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    while ((bridge.running != 0u) && (passes < 20000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak_elapsed)
+            peak_elapsed = elapsed;
+        ++passes;
+    }
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(peak_elapsed, 68u);
+    return 0;
+}
+
+static void wav_build_rate(struct wav_source *s, uint32_t rate)
+{
+    uint32_t i;
+
+    memset(s, 0, sizeof *s);
+    memcpy(s->bytes, "RIFF", 4u);
+    put32(&s->bytes[4], 36u + TEST_DATA_BYTES);
+    memcpy(&s->bytes[8], "WAVE", 4u);
+    memcpy(&s->bytes[12], "fmt ", 4u);
+    put32(&s->bytes[16], 16u);
+    put16(&s->bytes[20], 1u);
+    put16(&s->bytes[22], 2u);
+    put32(&s->bytes[24], rate);
+    put32(&s->bytes[28], rate * 4u);
+    put16(&s->bytes[32], 4u);
+    put16(&s->bytes[34], 16u);
+    memcpy(&s->bytes[36], "data", 4u);
+    put32(&s->bytes[40], TEST_DATA_BYTES);
+    for (i = 0u; i < TEST_FRAMES; ++i)
+    {
+        put16(&s->bytes[44u + i * 4u], (uint16_t)(i & 0x7FFFu));
+        put16(&s->bytes[46u + i * 4u], (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
+    }
+    s->size = (uint32_t)sizeof s->bytes;
+}
+
+/* A rate the codec cannot run (22050, 96000) refuses the track through
+ * the bad-track path instead of playing it at 44.1 kHz speed. */
+static int case_unsupported_rate_is_refused(void)
+{
+    static struct wav_source rate_source;
+    uint32_t passes;
+    uint32_t peak_elapsed;
+
+    wav_build_rate(&rate_source, 22050u);
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &rate_source, rate_source.size),
+             DEN_OK);
+    passes = 0u;
+    peak_elapsed = 0u;
+    while ((bridge.started != 0u) && (passes < 2000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak_elapsed)
+            peak_elapsed = elapsed;
+        ++passes;
+    }
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(peak_elapsed, 0u);
+
+    wav_build_rate(&rate_source, 96000u);
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &rate_source, rate_source.size),
+             DEN_OK);
+    passes = 0u;
+    peak_elapsed = 0u;
+    while ((bridge.started != 0u) && (passes < 2000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak_elapsed)
+            peak_elapsed = elapsed;
+        ++passes;
+    }
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(peak_elapsed, 0u);
+    return 0;
+}
+
+/* Wheel volume is debounced: the detent marks it dirty with no log
+ * write, and the pause flush writes it once. */
+static int case_volume_write_flushes_on_pause(void)
+{
+    uint32_t writes_before;
+    uint8_t volume = 0u;
+
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+
+    writes_before = prefs.writes;
+    app.ui_router.now_playing.volume_255 = 200u;
+    app.ui_router.now_playing.volume_visible = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.volume_dirty, 1u);
+    CHECK_EQ(prefs.writes, writes_before);
+
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.volume_dirty, 0u);
+    CHECK_EQ(prefs.writes, writes_before + 1u);
+    CHECK_EQ(den_prefs_load_volume(&prefs, &volume), DEN_OK);
+    CHECK_EQ(volume, 200u);
+    return 0;
+}
+
+/* The sleep-timer setting is read once and cached: a direct prefs
+ * change does not rescan on the next start, but the setter (the
+ * settings-import door) refreshes it. */
+static int case_sleep_timer_setting_is_cached(void)
+{
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    den_fake_time_reset();
+    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 15u), DEN_OK);
+    bridge.current = (den_model_track)0x40u;
+
+    app.ui_router.now_playing.playing = 0u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_timer_armed, 1u);
+    CHECK_EQ(bridge.sleep_timer_cached_minutes, 15u);
+    den_playback_bridge_stop(&bridge);
+    CHECK_EQ(bridge.sleep_timer_armed, 0u);
+
+    /* The record changes underneath: the cache still arms 15. */
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 0u), DEN_OK);
+    app.ui_router.now_playing.playing = 0u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_timer_armed, 1u);
+    CHECK_EQ(bridge.sleep_timer_minutes, 15u);
+    den_playback_bridge_stop(&bridge);
+
+    /* The setter is the refresh: off now arms nothing. */
+    den_playback_bridge_set_sleep_timer_minutes(&bridge, 0u);
+    app.ui_router.now_playing.playing = 0u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sleep_timer_armed, 0u);
+    return 0;
+}
+
+struct flaky_source
+{
+    struct wav_source *inner;
+    int fails_left;
+    uint32_t attempts;
+};
+
+static int flaky_read(void *context, uint64_t offset, void *buffer,
+                      size_t length)
+{
+    struct flaky_source *s = (struct flaky_source *)context;
+
+    s->attempts++;
+    if (s->fails_left > 0)
+    {
+        s->fails_left--;
+        return -1;
+    }
+    return wav_read(s->inner, offset, buffer, length);
+}
+
+/* A transient read error retries twice before EOF is declared; a
+ * persistent one still finishes cleanly after three attempts. */
+static int case_refill_retries_transient_read_errors(void)
+{
+    static struct flaky_source flaky;
+    uint32_t passes;
+    uint32_t peak_elapsed;
+
+    fresh();
+    flaky.inner = &source;
+    flaky.fails_left = 2;
+    flaky.attempts = 0u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                      flaky_read, &flaky, source.size),
+             DEN_OK);
+    passes = 0u;
+    peak_elapsed = 0u;
+    while ((bridge.running != 0u) && (passes < 20000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak_elapsed)
+            peak_elapsed = elapsed;
+        ++passes;
+    }
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK(peak_elapsed > 0u);
+    CHECK(flaky.attempts >= 3u);
+
+    fresh();
+    flaky.inner = &source;
+    flaky.fails_left = 100;
+    flaky.attempts = 0u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                      flaky_read, &flaky, source.size),
+             DEN_OK);
+    passes = 0u;
+    while ((bridge.started != 0u) && (passes < 2000u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(flaky.attempts, 3u);
+    return 0;
+}
+
+/* Repeat All wraps from the original run, so a queue removal must take
+ * the track out of that list as well. */
+static int case_queue_remove_updates_repeat_all_list(void)
+{
+    struct index_fixture fx;
+    den_model_track run[4];
+    uint32_t i;
+    int found_removed = 0;
+
+    if (open_run_index(&fx, 10u) != 0)
+        return 1;
+    /* Records 3..6: run[0] carries the WAV format byte and is the good
+     * track, as in the Repeat All wrap case above. */
+    if (fill_run(run, 4u, 3u) != 0)
+        return 1;
+    map_source(run[0], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+    CHECK_EQ(start_run(run, 4u, 0u), 0);
+    CHECK_EQ(bridge.current, run[0]);
+
+    app.ui_router.now_playing.queue_selected = 0u; /* model row 1 = run[1] */
+    CHECK_EQ(den_playback_bridge_queue_remove(&bridge), 1);
+    CHECK_EQ(bridge.orig_count, 3u);
+    for (i = 0u; i < (uint32_t)bridge.orig_count; ++i)
+    {
+        if (bridge.orig_slots[i] == run[1])
+            found_removed = 1;
+    }
+    CHECK_EQ(found_removed, 0);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 3u);
+
+    /* Next walks the bad tail and wraps to run[0], never resurrecting
+     * the removed run[1]. */
+    den_playback_bridge_next(&bridge);
+    CHECK_EQ(bridge.current, run[0]);
+    CHECK_EQ(bridge.started, 1u);
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* The final MP3 frame straddling the EOF refill tail is fed: 77 frames
+ * at 1152 samples is 2011 ms at 44.1 kHz, over the 1985 ms a lost final
+ * frame would report. */
+static int case_mp3_final_frame_from_eof_tail(void)
+{
+    uint32_t i;
+    uint32_t passes;
+    uint32_t peak_elapsed;
+
+    fresh();
+    memset(&s_mp3_large, 0, sizeof s_mp3_large);
+    for (i = 0u; i < 77u; ++i)
+    {
+        uint32_t off = i * 1044u;
+
+        s_mp3_large.bytes[off] = 0xFFu;
+        s_mp3_large.bytes[off + 1u] = 0xFBu;
+        s_mp3_large.bytes[off + 2u] = 0xE0u;
+        s_mp3_large.bytes[off + 3u] = 0x00u;
+    }
+    s_mp3_large.size = 77u * 1044u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_MP3,
+                                      mp3_large_read, &s_mp3_large,
+                                      s_mp3_large.size),
+             DEN_OK);
+    passes = 0u;
+    peak_elapsed = 0u;
+    while ((bridge.started != 0u) && (passes < 40000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak_elapsed)
+            peak_elapsed = elapsed;
+        ++passes;
+    }
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK(peak_elapsed >= 2000u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1224,7 +1562,21 @@ int main(void)
         { "smart shuffle de-clumps the tail",
           case_smart_shuffle_de_clumps_the_tail },
         { "restore clears a stale queue before refusing",
-          case_restore_clears_stale_queue_first }
+          case_restore_clears_stale_queue_first },
+        { "the chunk clock keeps its fractional remainder",
+          case_fractional_chunk_clock },
+        { "an unsupported sample rate refuses the track",
+          case_unsupported_rate_is_refused },
+        { "a debounced volume write flushes on pause",
+          case_volume_write_flushes_on_pause },
+        { "the sleep timer setting is cached, refreshed by setter",
+          case_sleep_timer_setting_is_cached },
+        { "refill retries transient read errors twice",
+          case_refill_retries_transient_read_errors },
+        { "queue removal updates the Repeat All list",
+          case_queue_remove_updates_repeat_all_list },
+        { "the final MP3 frame is fed from the EOF tail",
+          case_mp3_final_frame_from_eof_tail }
     };
 
     if (tsm_init() != 0)

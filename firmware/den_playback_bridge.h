@@ -149,6 +149,22 @@ typedef struct den_playback_bridge
     /* §4.4's transient volume bar: two seconds after the last turn. */
     den_time_t vol_overlay_until_us;
     uint8_t vol_visible_seen;
+    /* Debounced volume persistence: a wheel turn marks the knob dirty
+     * (and writes the codec at once); the state-log append waits for
+     * about a second of quiet, or a pause/stop/track change flush. */
+    uint8_t volume_dirty;
+    den_time_t volume_dirty_since_us;
+    /* The companion sleep-timer setting, cached so a track start or
+     * resume does not rescan the state log. Loaded once, refreshed by
+     * den_playback_bridge_set_sleep_timer_minutes on a settings import. */
+    uint8_t sleep_timer_cached_minutes;
+    uint8_t sleep_timer_cache_valid;
+    struct den_prefs *sleep_timer_cache_prefs; /* store the cache came from */
+    /* Fractional millisecond carry for chunk clocks: pairs * 1000 /
+     * rate truncates per chunk, so the remainder counts toward the
+     * next chunk instead of being lost. Reset on start, seek and
+     * sample-rate change. */
+    uint32_t ms_rem_acc;
     uint8_t audio_unmuted;   /* the codec's mute is released and I2S is running */
     uint8_t last_vol_255;    /* the knob last written to the codec */
     uint8_t last_vol_limit;  /* the ceiling last written */
@@ -325,5 +341,11 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge);
 
 /* Notify that the user manually scrolled the Lyrics view with the wheel. */
 void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge);
+
+/* Refresh the cached companion sleep timer (minutes: 0, 15, 30, 45, 60).
+ * The settings import calls this after writing the new record, so the
+ * next arm uses it without rescanning the log. */
+void den_playback_bridge_set_sleep_timer_minutes(den_playback_bridge *bridge,
+                                                 uint8_t minutes);
 
 #endif /* DEN_PLAYBACK_BRIDGE_H_INCLUDED */

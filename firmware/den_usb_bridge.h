@@ -197,8 +197,9 @@ typedef struct den_usb_bridge
     uint8_t vbus;         /* the last sample the PMU answered */
     uint8_t vbus_seen;    /* one sample has been taken */
     uint8_t rail_on;      /* the ATA rail is powered and must be removed */
-    uint8_t active;       /* the PHY is connecting, or a host is active:
-                           * the loop drives the MSC and shows Sync */
+    uint8_t active;       /* a host is active (bus reset / SETUP / configured):
+                           * the loop drives the MSC and shows Sync. A bare
+                           * PHY-up wall charger keeps this 0. */
     uint8_t usb_ready;    /* den_usb_init succeeded and stop is owed */
     uint8_t unsupported;  /* the OTG core is not there: no retry, ever */
     uint8_t ejected;      /* the host asked for the medium */
@@ -250,8 +251,9 @@ void den_usb_bridge_set_music_window(den_usb_bridge *bridge,
  * One pass of §12.11's loop.
  *
  * On a VBUS rising edge — from any screen, including with the storage
- * window closed — the PHY soft-connects first (`active` rises) with a
+ * window closed — the PHY soft-connects first (`active` stays 0) with a
  * media-absent LUN. Host activity then starts the sliced ATA bring-up
+ * and raises `active`
  * (rail settle, controller power-up, IDENTIFY, window selection) while
  * ops.poll and den_msc_poll keep answering the host every pass; a failed
  * ATA bring-up leaves the enumerated USB device present with

@@ -453,6 +453,20 @@ den_err den_prefs_save_sleep_timer(den_prefs *prefs, uint8_t minutes)
     return prefs_save_byte(prefs, DEN_PREFS_KEY_SLEEP_TIMER, minutes);
 }
 
+den_err den_prefs_load_battery_icon(den_prefs *prefs, uint8_t *always_visible)
+{
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_BATTERY_ICON, always_visible);
+}
+
+den_err den_prefs_save_battery_icon(den_prefs *prefs, uint8_t always_visible)
+{
+    if (always_visible > 1u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_BATTERY_ICON, always_visible);
+}
+
 den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index)
 {
     return prefs_load_byte(prefs, DEN_PREFS_KEY_BRIGHTNESS, index);
@@ -1031,5 +1045,14 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
         return DEN_ERR_ARGUMENT;
     }
     out->sleep_timer_minutes = bytes[32];
+    /* Byte 33 is the header battery icon's always-visible choice. It was
+     * reserved zero before the setting existed, so 0 (icon only while
+     * plugged or charging) is the legacy value as well as a choice, and
+     * the version stays 1. Any other byte is refused. */
+    if (bytes[33] > 1u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    out->battery_always_visible = bytes[33];
     return DEN_OK;
 }

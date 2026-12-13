@@ -225,7 +225,10 @@ static int case_boot(void)
     CHECK_EQ(app.bringup.fb.stat.flushes, 1u);
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
     CHECK_EQ(app.ui_router.depth, 1u);
-    CHECK(app.ui_frame.fills != 0u);
+    /* The router draws through its own frame copy (the battery seam), so
+     * the caller's fills stay 0; the boot draw is proven by the dirty rows
+     * above and the framebuffer's own dirty-mark count. */
+    CHECK(app.bringup.fb.stat.dirty_marks != 0u);
     CHECK(app.ui_dirty != 0u);
 
     /* §10.8's order finished before §12.11's loop began. */
@@ -608,7 +611,10 @@ static int case_boot_lands_in_root(void)
     CHECK_EQ(app.ui_router.stack[0], DEN_UI_SCREEN_ROOT);
     CHECK_EQ(app.ui_router.accent, DEN_UI_ACCENT_TERRACOTTA);
     CHECK_EQ(app.ui_router.root.selected, /* Albums */ 0u);
-    CHECK(app.ui_frame.fills != 0u);
+    /* The router draws through its own frame copy (the battery seam), so
+     * the caller's fills stay 0; the boot draw is proven by the dirty rows
+     * above and the framebuffer's own dirty-mark count. */
+    CHECK(app.bringup.fb.stat.dirty_marks != 0u);
     CHECK_EQ(den_fb_dirty_rows(&app.bringup.fb), DEN_FB_H);
     return 0;
 }
@@ -669,8 +675,19 @@ static int case_accent_row_cycles_to_blue(void)
      * here, and it is the table the frame module owns. */
     CHECK_EQ(den_ui_frame_palette_accent(&expected, DEN_UI_ACCENT_BLUE), DEN_OK);
     CHECK(memcmp(&expected, &app.ui_router.palette, sizeof expected) == 0);
-    CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
-    CHECK(app.ui_frame.palette == &app.ui_router.palette);
+    {
+        uint32_t marks;
+
+        /* A draw while the LCD is flushing is refused by the framebuffer,
+         * so quiesce first; the direct draw then marks rows. */
+        (void)flush_to_idle();
+        marks = app.bringup.fb.stat.dirty_marks;
+        CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
+        /* The router installs its palette on its draw-frame copy, so the
+         * caller's frame pointer is not rewritten; the palette contents
+         * were compared above and the draw marked rows. */
+        CHECK(app.bringup.fb.stat.dirty_marks > marks);
+    }
 
     /* And the change reached the pixels: the selected row's accent bar is drawn
      * in the accent role, so the frame is a different picture. */
@@ -1211,6 +1228,51 @@ static int case_short_menu_after_wake_does_not_hold(void)
     return 0;
 }
 
+/* The live clock: with Now Playing in front and no input at all, a
+ * changed second/progress/track redraws once (and resyncs the drawn
+ * snapshot); an unchanged pass redraws nothing. */
+static int case_poll_redraws_the_live_clock(void)
+{
+    static den_playback_bridge playback;
+    uint32_t marks;
+
+    CHECK_EQ(boot_the_app(), 0);
+    memset(&playback, 0, sizeof playback);
+    den_playback_bridge_init(&playback, &app);
+    app.playback = &playback;
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+
+    /* The playing picture moves: elapsed 3 s, progress, play state, and
+     * a new track hash, none of it through input. */
+    playback.current_hash = 0xABCDEFull;
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 3000u), 1);
+    app.ui_router.now_playing.progress_255 = 200u;
+    app.ui_router.now_playing.playing = 1u;
+    marks = app.bringup.fb.stat.dirty_marks;
+    CHECK(pass_ok());
+    /* The poll's draw may land while the LCD is flushing (the
+     * framebuffer refuses those fills); polling to idle lets the
+     * draw_pending retry draw cleanly on a later pass, which is the
+     * marks increase. */
+    (void)flush_to_idle();
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK(app.bringup.fb.stat.dirty_marks > marks);
+    CHECK_EQ(app.last_drawn_elapsed_s, 3u);
+    CHECK_EQ(app.last_drawn_progress_255, 200u);
+    CHECK_EQ(app.last_drawn_track_hash, 0xABCDEFull);
+
+    /* Nothing moved: no redraw on the next passes. */
+    marks = app.bringup.fb.stat.dirty_marks;
+    CHECK(pass_ok());
+    CHECK(pass_ok());
+    CHECK_EQ(app.bringup.fb.stat.dirty_marks, marks);
+
+    app.playback = NULL;
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -1238,6 +1300,8 @@ static const struct den_test_case cases[] = {
      case_centre_on_a_collection_queues_its_run},
     {"short Menu after wake does not trigger hold",
      case_short_menu_after_wake_does_not_hold},
+    {"a poll redraws the live Now Playing clock",
+     case_poll_redraws_the_live_clock},
 };
 
 int main(void)
