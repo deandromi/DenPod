@@ -279,13 +279,20 @@ static void case_init(void)
     fresh();
     DEN_CHECK_EQ(den_i2s_init(&g_i2s, 48000u), DEN_OK);
     DEN_CHECK_EQ(s_clkdiv, 250u);
+
+    /* 32 kHz uses the 48 kHz-codec / 8 MHz-MCLK path with the same divider
+     * value as 48 kHz (8 MHz / 250 = 32 kHz LRCK, §11.5). */
+    fresh();
+    DEN_CHECK_EQ(den_i2s_init(&g_i2s, 32000u), DEN_OK);
+    DEN_CHECK_EQ(s_clkdiv, 250u);
+    DEN_CHECK_EQ(g_i2s.sample_rate_hz, 32000u);
 }
 
 static void case_init_refuses_other_rates(void)
 {
     fresh();
-    DEN_CHECK_EQ(den_i2s_init(&g_i2s, 32000u), DEN_ERR_UNSUPPORTED);
     DEN_CHECK_EQ(den_i2s_init(&g_i2s, 22050u), DEN_ERR_UNSUPPORTED);
+    DEN_CHECK_EQ(den_i2s_init(&g_i2s, 96000u), DEN_ERR_UNSUPPORTED);
     DEN_CHECK_EQ(den_i2s_init(&g_i2s, 0u), DEN_ERR_UNSUPPORTED);
     DEN_CHECK_EQ(s_writes, 0u); /* nothing reached the chip */
     DEN_CHECK_EQ(g_i2s.initialised, 0u);
@@ -526,6 +533,10 @@ static void case_rate_change(void)
     DEN_CHECK_EQ(den_i2s_set_rate(&g_i2s, 48000u), DEN_OK);
     DEN_CHECK_EQ(s_clkdiv, 250u);
     DEN_CHECK_EQ(g_i2s.sample_rate_hz, 48000u);
+
+    DEN_CHECK_EQ(den_i2s_set_rate(&g_i2s, 32000u), DEN_OK);
+    DEN_CHECK_EQ(s_clkdiv, 250u);
+    DEN_CHECK_EQ(g_i2s.sample_rate_hz, 32000u);
 
     DEN_CHECK_EQ(den_i2s_set_rate(&g_i2s, 96000u), DEN_ERR_UNSUPPORTED);
 

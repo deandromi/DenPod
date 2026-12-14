@@ -75,9 +75,15 @@
 /* 12 MHz / 44100 = 272.108..., 12 MHz / 48000 = 250 exactly. The quotients are
  * written as literals, not as a division: a constant division would fold, but a
  * literal cannot be miscompiled into a runtime one, and the donor's own integer
- * division produces these two values (`I2SCLKDIV = MCLK_FREQ / hw_freq_sampr`). */
+ * division produces these two values (`I2SCLKDIV = MCLK_FREQ / hw_freq_sampr`).
+ *
+ * 32 kHz is §11.5's 48 kHz-codec + 8 MHz-MCLK path (§11.5, Rockbox
+ * `pcm-s5l8702.c` `sink_set_freq()`): the donor replaces HW_FREQ_32 with
+ * HW_FREQ_48 before computing I2SCLKDIV, so it is the same 250 as 48 kHz;
+ * 8 MHz / 250 = 32 kHz LRCK. */
 #define DEN_I2S_DIV_44100 272u
 #define DEN_I2S_DIV_48000 250u
+#define DEN_I2S_DIV_32000 250u
 
 static den_err i2s_divider(uint32_t sample_rate_hz, uint32_t *divider)
 {
@@ -87,6 +93,10 @@ static den_err i2s_divider(uint32_t sample_rate_hz, uint32_t *divider)
     }
     if (sample_rate_hz == 48000u) {
         *divider = DEN_I2S_DIV_48000;
+        return DEN_OK;
+    }
+    if (sample_rate_hz == 32000u) {
+        *divider = DEN_I2S_DIV_32000;
         return DEN_OK;
     }
     return DEN_ERR_UNSUPPORTED;

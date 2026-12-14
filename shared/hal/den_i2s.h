@@ -90,8 +90,9 @@ typedef struct den_i2s
  * the rate, and leave both the transmitter and the channel stopped.
  *
  * 44100 and 48000 are accepted because §11.1 makes them the two native rates;
- * any other rate is DEN_ERR_UNSUPPORTED and nothing is written. Returns
- * DEN_ERR_ARGUMENT for a NULL. */
+ * 32000 is accepted via §11.5's 48 kHz-codec / 8 MHz-MCLK path and uses the
+ * same divider value as 48 kHz (250). Any other rate is DEN_ERR_UNSUPPORTED
+ * and nothing is written. Returns DEN_ERR_ARGUMENT for a NULL. */
 den_err den_i2s_init(den_i2s *i2s, uint32_t sample_rate_hz);
 
 /* Change the divider. Refused with DEN_ERR_STATE while a transfer is running,

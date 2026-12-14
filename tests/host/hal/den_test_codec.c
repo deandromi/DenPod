@@ -33,6 +33,8 @@
 #define FAKE_GPIO_HI 0x3CF00200u
 
 static uint32_t s_clkcon3;
+static uint32_t s_clkcon3_writes;
+static uint8_t s_clkcon3_masked;
 static uint32_t s_pdat3;
 static uint32_t s_waits;
 static uint32_t s_max_wait;
@@ -75,6 +77,10 @@ void den_hw_write32(uint32_t address, uint32_t value)
     }
     if (address == FAKE_CLKCON3) {
         s_clkcon3 = value;
+        s_clkcon3_writes++;
+        if ((value & 0x8000u) != 0u) {
+            s_clkcon3_masked = 1u;
+        }
         return;
     }
     if ((address >= FAKE_GPIO_LO) && (address < FAKE_GPIO_HI)) {
@@ -117,6 +123,8 @@ static void fresh(void)
     memset(&g_pmu, 0, sizeof g_pmu);
     memset(&g_codec, 0, sizeof g_codec);
     s_clkcon3 = CLKCON3_OTHER_BITS;
+    s_clkcon3_writes = 0u;
+    s_clkcon3_masked = 0u;
     s_pdat3 = 0u;
     s_waits = 0u;
     s_max_wait = 0u;
@@ -251,23 +259,110 @@ static void case_rate(void)
     boot();
     DEN_CHECK_EQ(den_codec_init(&g_codec, &g_pmu), DEN_OK);
 
+    /* 44.1 and 48 stay on the 12 MHz MCLK and touch only CLKCTL2. */
+    s_clkcon3_writes = 0u;
+    s_clkcon3_masked = 0u;
     DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 48000u), DEN_OK);
     DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x09u);
     DEN_CHECK_EQ(g_codec.sample_rate_hz, 48000u);
+    DEN_CHECK_EQ(s_clkcon3_writes, 0u);
 
     DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 44100u), DEN_OK);
     DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x0Bu);
     DEN_CHECK_EQ(g_codec.sample_rate_hz, 44100u);
+    DEN_CHECK_EQ(s_clkcon3_writes, 0u);
+
+    /* §11.5's 32 kHz path: the codec runs in its 48 kHz mode (0x09) while
+     * CLKCON3 selects PLL2 / 3 / 9 = 8 MHz (0x3028). The switch masks CLKCON3
+     * bit 15 and waits 100 us, as the donor's sink_set_freq does. */
+    {
+        uint32_t writes = fp_i2c_get()->codec_writes;
+        uint32_t waits_before = s_waits;
+
+        DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 32000u), DEN_OK);
+        DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x09u);
+        DEN_CHECK_EQ(s_clkcon3 & 0xFFFFu, 0x3028u);
+        DEN_CHECK_EQ(s_clkcon3 & 0xFFFF0000u, CLKCON3_OTHER_BITS);
+        DEN_CHECK_EQ(g_codec.sample_rate_hz, 32000u);
+        DEN_CHECK_EQ(g_codec.mclk_8mhz, 1u);
+        DEN_CHECK_EQ(s_clkcon3_writes, 2u);
+        DEN_CHECK_EQ(s_clkcon3_masked, 1u);
+        DEN_CHECK(s_waits - waits_before >= 100u);
+        DEN_CHECK(fp_i2c_get()->codec_writes > writes);
+    }
+
+    /* Leaving 32 kHz restores 12 MHz through the same masked switch. */
+    {
+        uint32_t waits_before = s_waits;
+
+        s_clkcon3_writes = 0u;
+        s_clkcon3_masked = 0u;
+        DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 44100u), DEN_OK);
+        DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x0Bu);
+        DEN_CHECK_EQ(s_clkcon3 & 0xFFFFu, 0u);
+        DEN_CHECK_EQ(s_clkcon3 & 0xFFFF0000u, CLKCON3_OTHER_BITS);
+        DEN_CHECK_EQ(g_codec.sample_rate_hz, 44100u);
+        DEN_CHECK_EQ(g_codec.mclk_8mhz, 0u);
+        DEN_CHECK_EQ(s_clkcon3_writes, 2u);
+        DEN_CHECK_EQ(s_clkcon3_masked, 1u);
+        DEN_CHECK(s_waits - waits_before >= 100u);
+    }
 
     /* A rate the codec is not clocked for is refused and nothing is written. */
     {
         uint32_t writes = fp_i2c_get()->codec_writes;
 
-        DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 32000u), DEN_ERR_UNSUPPORTED);
+        s_clkcon3_writes = 0u;
+        DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 22050u), DEN_ERR_UNSUPPORTED);
         DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 8000u), DEN_ERR_UNSUPPORTED);
         DEN_CHECK_EQ(fp_i2c_get()->codec_writes, writes);
+        DEN_CHECK_EQ(s_clkcon3_writes, 0u);
         DEN_CHECK_EQ(g_codec.sample_rate_hz, 44100u);
     }
+}
+
+/* --- MCLK switch failure rollback ---------------------------------------- */
+
+static void case_rate_mclk_rollback(void)
+{
+    fresh();
+    boot();
+    DEN_CHECK_EQ(den_codec_init(&g_codec, &g_pmu), DEN_OK);
+
+    /* A failed 44.1 -> 32 kHz switch leaves CLKCON3 at 12 MHz and the state
+     * fields on the old rate. */
+    fp_i2c_set_nack(1u);
+    DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 32000u), DEN_ERR_UNSUPPORTED);
+    DEN_CHECK_EQ(s_clkcon3 & 0xFFFFu, 0u);
+    DEN_CHECK_EQ(s_clkcon3 & 0xFFFF0000u, CLKCON3_OTHER_BITS);
+    DEN_CHECK_EQ((s_clkcon3 & 0x8000u), 0u);
+    DEN_CHECK_EQ(g_codec.sample_rate_hz, 44100u);
+    DEN_CHECK_EQ(g_codec.mclk_8mhz, 0u);
+
+    /* With the bus restored, the same switch succeeds. */
+    fp_i2c_set_nack(0u);
+    DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 32000u), DEN_OK);
+    DEN_CHECK_EQ(s_clkcon3 & 0xFFFFu, 0x3028u);
+    DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x09u);
+    DEN_CHECK_EQ(g_codec.sample_rate_hz, 32000u);
+    DEN_CHECK_EQ(g_codec.mclk_8mhz, 1u);
+
+    /* A failed 32 kHz -> 44.1 kHz switch rolls CLKCON3 back to 8 MHz and keeps
+     * the 32 kHz state, so a later retry can still leave cleanly. */
+    fp_i2c_set_nack(1u);
+    DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 44100u), DEN_ERR_UNSUPPORTED);
+    DEN_CHECK_EQ(s_clkcon3 & 0xFFFFu, 0x3028u);
+    DEN_CHECK_EQ(s_clkcon3 & 0xFFFF0000u, CLKCON3_OTHER_BITS);
+    DEN_CHECK_EQ((s_clkcon3 & 0x8000u), 0u);
+    DEN_CHECK_EQ(g_codec.sample_rate_hz, 32000u);
+    DEN_CHECK_EQ(g_codec.mclk_8mhz, 1u);
+
+    fp_i2c_set_nack(0u);
+    DEN_CHECK_EQ(den_codec_set_rate(&g_codec, 44100u), DEN_OK);
+    DEN_CHECK_EQ(s_clkcon3 & 0xFFFFu, 0u);
+    DEN_CHECK_EQ(fp_i2c_codec_register(REG_CLKCTL2), 0x0Bu);
+    DEN_CHECK_EQ(g_codec.sample_rate_hz, 44100u);
+    DEN_CHECK_EQ(g_codec.mclk_8mhz, 0u);
 }
 
 /* --- the volume ladder ---------------------------------------------------- */
@@ -406,6 +501,7 @@ int main(void)
     case_init_refuses_a_silent_bus();
     case_init_guards();
     case_rate();
+    case_rate_mclk_rollback();
     case_volume_mapping();
     case_set_volume();
     case_mute();

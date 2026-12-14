@@ -59,6 +59,7 @@ typedef struct den_codec
     uint8_t  limit_enabled;  /* nonzero: the ceiling above is in force */
     uint8_t  muted;          /* the master mute bit, as last set */
     uint8_t  initialised;
+    uint8_t  mclk_8mhz;      /* nonzero: CLKCON3 is 8 MHz (32 kHz path) */
 } den_codec;
 
 /* Map the 0..255 knob to the value the two headphone registers take.
@@ -90,9 +91,17 @@ uint8_t den_codec_volume_register(uint8_t vol_255, uint8_t limit_enabled);
 den_err den_codec_init(den_codec *codec, den_pmu *pmu);
 
 /* Select the codec's sample rate. 44100 and 48000 are the two §11.1 names as
- * native; anything else is DEN_ERR_UNSUPPORTED, because a rate the codec is not
- * clocked for is not a rate this path can play. The caller mutes first — the
- * donor's own comment says "Disable output before calling this function". */
+ * native; 32000 is §11.5's 8 MHz MCLK path: the codec is programmed in its
+ * 48 kHz mode (CLKCTL2 0x09) while CLKCON3 selects the 8 MHz clock, giving
+ * 32 kHz LRCK with no converter in the firmware. Anything else is
+ * DEN_ERR_UNSUPPORTED, because a rate the codec is not clocked for is not a
+ * rate this path can play. The caller mutes first — the donor's own comment
+ * says "Disable output before calling this function".
+ *
+ * Switching to or from 32000 masks MCLK via CLKCON3 bit 15, writes the new
+ * selection, waits 100 us and releases the mask, as Rockbox's
+ * `pcm-s5l8702.c` `sink_set_freq()` does. `sample_rate_hz` records the stream
+ * rate requested (32000, not the codec's 48 kHz mode). */
 den_err den_codec_set_rate(den_codec *codec, uint32_t sample_rate_hz);
 
 /* Set the analog volume. `vol_255` is the knob, `limit_enabled` the ceiling.

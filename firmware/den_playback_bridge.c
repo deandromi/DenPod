@@ -996,110 +996,25 @@ static uint8_t pb_i2s_ready(const den_playback_bridge *b)
     return ((b->i2s != NULL) && (b->i2s->initialised != 0u)) ? 1u : 0u;
 }
 
-/* --- the companion sleep timer ---------------------------------------------
- *
- * The setting is the prefs record den_prefs_load_sleep_timer reads (0 is
- * off, else 15/30/45/60 minutes). It is armed on a fresh playback start and
- * deliberately not re-armed by a track change, a pause or a resume: one
- * countdown spans the listening session, as a classic sleep timer does.
- * During the last DEN_PLAYBACK_SLEEP_FADE_US the effective codec volume
- * ramps linearly to zero; the person's own knob in the UI router is never
- * touched, so lifting the timer (or starting again) restores the volume by
- * recomputation alone. All of it is fixed-point: the fade factor is the
- * remaining count scaled to 0..255 by pb_udiv64, the file's own divide. */
-
-static void pb_sleep_timer_disarm(den_playback_bridge *b)
+/* §11.5's three playable rates: 44.1 and 48 kHz native, and 32 kHz via the
+ * codec's 48 kHz setting with an 8 MHz MCLK. Every other rate is refused. */
+static uint8_t pb_rate_supported(uint32_t rate)
 {
-    b->sleep_timer_armed = 0u;
-    b->sleep_timer_minutes = 0u;
-    b->sleep_deadline_us = 0u;
-    b->sleep_remaining_us = 0u;
-    b->sleep_last_us = 0u;
-}
-
-/* The volume the codec should carry for a person's knob position `vol`:
- * the knob itself outside the fade window, and the knob scaled by the
- * remaining fraction inside it. Monotonic in the remainder, so successive
- * passes can only hold or lower it. */
-static uint8_t pb_sleep_effective_volume(const den_playback_bridge *b,
-                                         uint8_t vol)
-{
-    uint32_t fade;
-
-    if ((b->sleep_timer_armed == 0u)
-        || (b->sleep_remaining_us >= DEN_PLAYBACK_SLEEP_FADE_US))
-    {
-        return vol;
-    }
-    fade = pb_udiv64((uint64_t)b->sleep_remaining_us * 255u,
-                     DEN_PLAYBACK_SLEEP_FADE_US);
-    if (fade > 255u)
-        fade = 255u;
-    return (uint8_t)pb_udiv64((uint64_t)vol * (uint64_t)fade, 255u);
-}
-
-/* Load the cached setting once. A track start or resume must not scan
- * the whole state log on the audio path, so the value is read here and
- * kept; den_playback_bridge_set_sleep_timer_minutes (the settings
- * import) and a library bind refresh it. */
-static void pb_sleep_timer_refresh_cache(den_playback_bridge *b)
-{
-    uint8_t minutes = 0u;
-
-    if ((b->app != NULL) && (b->app->prefs != NULL)
-        && (den_prefs_load_sleep_timer(b->app->prefs, &minutes) == DEN_OK))
-    {
-        b->sleep_timer_cached_minutes = minutes;
-    }
-    else
-    {
-        b->sleep_timer_cached_minutes = 0u;
-    }
-    b->sleep_timer_cache_valid = 1u;
-    b->sleep_timer_cache_prefs = (b->app != NULL) ? b->app->prefs : NULL;
+    return ((rate == DEN_AUDIO_EQ_RATE_44100)
+            || (rate == DEN_AUDIO_EQ_RATE_48000)
+            || (rate == DEN_AUDIO_EQ_RATE_32000))
+               ? 1u
+               : 0u;
 }
 
 void den_playback_bridge_set_sleep_timer_minutes(den_playback_bridge *bridge,
                                                  uint8_t minutes)
 {
-    if (bridge == NULL)
-        return;
-    bridge->sleep_timer_cached_minutes = minutes;
-    bridge->sleep_timer_cache_valid = 1u;
-    bridge->sleep_timer_cache_prefs =
-        (bridge->app != NULL) ? bridge->app->prefs : NULL;
-}
-
-/* Arm the countdown from the cached setting, unless one is already
- * running. A zero setting arms nothing, which is the timer-off
- * behaviour: no fade, no stop. */
-static void pb_sleep_timer_arm(den_playback_bridge *b)
-{
-    uint8_t minutes;
-    den_time_t now;
-    uint32_t span_us;
-
-    if (b->sleep_timer_armed != 0u)
-        return;
-    /* Refresh on first use, and when the bound store changed identity
-     * (a bind after this bridge, or a reclaim's rebind): a pointer
-     * compare, never a log scan on the arm path. */
-    if ((b->sleep_timer_cache_valid == 0u)
-        || (b->sleep_timer_cache_prefs
-            != ((b->app != NULL) ? b->app->prefs : NULL)))
-        pb_sleep_timer_refresh_cache(b);
-    minutes = b->sleep_timer_cached_minutes;
-    if (minutes == 0u)
-    {
-        return;
-    }
-    now = den_time_now();
-    span_us = (uint32_t)minutes * 60000000u;
-    b->sleep_timer_minutes = minutes;
-    b->sleep_deadline_us = den_time_add_us(now, span_us);
-    b->sleep_remaining_us = span_us;
-    b->sleep_last_us = now;
-    b->sleep_timer_armed = 1u;
+    /* The device root now owns the single sleep timer; the bridge keeps only
+     * the album-end expiry flag. This stays as a source-compatible no-op for
+     * the settings import. */
+    (void)bridge;
+    (void)minutes;
 }
 
 /* Write the person's volume and the ceiling to the codec, or remember them for
@@ -1109,29 +1024,21 @@ static void pb_audio_volume(den_playback_bridge *b, uint8_t force)
 {
     uint8_t vol;
     uint8_t limit;
-    uint8_t effective;
 
     if (b->app == NULL)
         return;
     vol = b->app->ui_router.now_playing.volume_255;
     limit = den_ui_router_volume_limit(&b->app->ui_router);
-    /* The sleep timer owns only this effective value; `last_vol_255` keeps
-     * the person's knob, so pb_service_volume still sees a wheel turn as a
-     * turn (and stores the knob, not the fade) while the timer runs. */
-    effective = pb_sleep_effective_volume(b, vol);
-    b->sleep_effective_vol_255 = effective;
     if ((force == 0u) && (vol == b->last_vol_255)
-        && (limit == b->last_vol_limit)
-        && (effective == b->last_effective_vol_255))
+        && (limit == b->last_vol_limit))
     {
         return;
     }
     b->last_vol_255 = vol;
     b->last_vol_limit = limit;
-    b->last_effective_vol_255 = effective;
     if (pb_codec_ready(b) != 0u)
     {
-        (void)den_codec_set_volume(b->codec, effective, limit);
+        (void)den_codec_set_volume(b->codec, vol, limit);
     }
 }
 
@@ -1158,7 +1065,7 @@ static void pb_audio_begin(den_playback_bridge *b)
     if (b->app == NULL)
         return;
     rate = (b->sample_rate != 0u) ? b->sample_rate : DEN_AUDIO_EQ_RATE_44100;
-    if ((rate != DEN_AUDIO_EQ_RATE_44100) && (rate != DEN_AUDIO_EQ_RATE_48000))
+    if (pb_rate_supported(rate) == 0u)
         rate = DEN_AUDIO_EQ_RATE_44100;
 
     if (pb_codec_ready(b) != 0u)
@@ -1350,47 +1257,20 @@ static void pb_service_volume(den_playback_bridge *b)
 
 static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
 
-/* The sleep timer, once per service pass beside pb_service_volume. The
- * elapsed delta since the last pass is an unsigned subtraction, so it is
- * correct across a den_time_t wrap and for a pass that arrives minutes
- * late; subtracting it from the remainder (rather than comparing absolute
- * timestamps) is what keeps a 45- or 60-minute timer unambiguous. At
- * expiry the stream stops with its resume saved, exactly as a stop does,
- * and the UI's play bit is cleared with it so the next pass does not
- * restart the track the timer just ended. */
-static void pb_sleep_timer_service(den_playback_bridge *b)
-{
-    den_time_t now;
-    uint32_t delta;
-    uint8_t vol;
-
-    if (b->sleep_timer_armed == 0u)
-        return;
-    now = den_time_now();
-    delta = (uint32_t)(now - b->sleep_last_us);
-    b->sleep_last_us = now;
-    if (delta >= b->sleep_remaining_us)
-    {
-        pb_sleep_timer_disarm(b);
-        pb_stop_stream(b, 1u);
-        if (b->app != NULL)
-            b->app->ui_router.now_playing.playing = 0u;
-        return;
-    }
-    b->sleep_remaining_us -= delta;
-    if (b->app != NULL)
-    {
-        vol = b->app->ui_router.now_playing.volume_255;
-        b->sleep_effective_vol_255 = pb_sleep_effective_volume(b, vol);
-        if ((b->sleep_remaining_us < DEN_PLAYBACK_SLEEP_FADE_US)
-            && (b->audio_unmuted != 0u))
-        {
-            pb_audio_volume(b, 0u);
-        }
-    }
-}
-
 /* --- starting and stopping a stream -------------------------------------- */
+
+/* Adapter from the bridge's byte-range reader to den_audio_rg's bounded
+ * metadata scan: the scan reads headers and small tag bodies only, never
+ * through the streaming window or the prefetch bookkeeping. */
+static int pb_rg_read(void *context, uint64_t offset, void *buffer,
+                      uint32_t length)
+{
+    den_playback_bridge *b = (den_playback_bridge *)context;
+
+    if ((b == NULL) || (b->read == NULL))
+        return -1;
+    return b->read(b->read_context, offset, buffer, (size_t)length);
+}
 
 /* Compact unread tail bytes to the start of `window` and fill the remaining
  * room from the reader. Called both when `window_pos >= window_len` and when
@@ -1508,6 +1388,16 @@ static int pb_refill(den_playback_bridge *b)
     if ((seg->base_offset == 0u) && (b->file_offset == 0u) && (keep == 0u))
     {
         den_audio_rg_scan_header(b->window, (uint32_t)want, &b->track_rg);
+        if ((b->read != NULL)
+            && (den_audio_rg_header_needs_more(b->window, (uint32_t)want)
+                != 0))
+        {
+            (void)den_audio_rg_scan_stream(&b->track_rg, pb_rg_read, b,
+                                           b->file_length,
+                                           DEN_AUDIO_RG_SCAN_LIMIT_BYTES,
+                                           b->rg_scratch,
+                                           (uint32_t)sizeof b->rg_scratch);
+        }
         b->rg_scanned = 1u;
         pb_sync_replaygain(b, 1u);
     }
@@ -2106,10 +1996,6 @@ static void pb_play_current(den_playback_bridge *b)
         pb_load_track_lrc(b);
         pb_sync_queue_ui(b);
         pb_resume_restore(b);
-        /* A successful start arms the sleep timer; arming is a no-op while
-         * a countdown is already running, so the track changes that reach
-         * here (Next, gapless boundaries, queue wraps) never restart it. */
-        pb_sleep_timer_arm(b);
         return;
     }
 }
@@ -2146,8 +2032,7 @@ static void pb_on_ring_pop(den_playback_bridge *b)
             pb_resume_restore(b);
             new_rate = pb_decoder_rate(b);
             if ((new_rate != 0u) && (new_rate != b->sample_rate)
-                && ((new_rate == DEN_AUDIO_EQ_RATE_44100)
-                    || (new_rate == DEN_AUDIO_EQ_RATE_48000)))
+                && (pb_rate_supported(new_rate) != 0u))
             {
                 b->sample_rate = new_rate;
                 b->ms_rem_acc = 0u;
@@ -2559,8 +2444,7 @@ static void pb_step(den_playback_bridge *b)
          * pass through the old rate's equaliser or ReplayGain while
          * the tail is still playing. With no I2S to drain the tail,
          * pop it here so the deferral always makes progress. */
-        if (((rate != 0u) && (rate != DEN_AUDIO_EQ_RATE_44100)
-             && (rate != DEN_AUDIO_EQ_RATE_48000))
+        if (((rate != 0u) && (pb_rate_supported(rate) == 0u))
             || ((b->gapless_tail_chunks > 0u) && (rate != 0u)
                 && (rate != b->sample_rate)))
         {
@@ -2580,8 +2464,7 @@ static void pb_step(den_playback_bridge *b)
         b->consecutive_bad_tracks = 0u;
         if ((rate != 0u) && (b->gapless_tail_chunks == 0u)
             && (rate != b->sample_rate)
-            && ((rate == DEN_AUDIO_EQ_RATE_44100)
-                || (rate == DEN_AUDIO_EQ_RATE_48000)))
+            && (pb_rate_supported(rate) != 0u))
         {
             b->sample_rate = rate;
             b->ms_rem_acc = 0u;
@@ -2770,19 +2653,9 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->audio_unmuted = 0u;
     bridge->last_vol_255 = 0u;
     bridge->last_vol_limit = 0u;
-    bridge->last_effective_vol_255 = 0u;
-    bridge->sleep_deadline_us = 0u;
-    bridge->sleep_remaining_us = 0u;
-    bridge->sleep_last_us = 0u;
-    bridge->sleep_timer_armed = 0u;
-    bridge->sleep_timer_minutes = 0u;
-    bridge->sleep_timer_cached_minutes = 0u;
-    bridge->sleep_timer_cache_valid = 0u;
-    bridge->sleep_timer_cache_prefs = NULL;
     bridge->volume_dirty = 0u;
     bridge->volume_dirty_since_us = 0u;
     bridge->ms_rem_acc = 0u;
-    bridge->sleep_effective_vol_255 = 0u;
     bridge->eq_preset_seen = 0u;
     bridge->current_spoken = 0u;
     bridge->scrobble_played_ms = 0u;
@@ -2810,13 +2683,6 @@ void den_playback_bridge_bind_library(den_playback_bridge *bridge,
     if (bridge != NULL)
     {
         bridge->library = library;
-        if (library != NULL)
-        {
-            /* A bind follows a prefs (re)bind at boot and after USB, so
-             * the cached sleep timer is refreshed with it — once here,
-             * not on every track start. */
-            pb_sleep_timer_refresh_cache(bridge);
-        }
     }
 }
 
@@ -2837,7 +2703,6 @@ void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
     bridge->i2s_draining = 0u;
     bridge->last_vol_255 = 0u;
     bridge->last_vol_limit = 0u;
-    bridge->last_effective_vol_255 = 0u;
 }
 
 static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
@@ -2863,23 +2728,7 @@ static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
         have_adopted = 1u;
     }
 
-    /* A new stream replacing the old one is a track change, not a fresh
-     * start: the sleep countdown is carried across the stop inside this
-     * call, so changing tracks mid-countdown never restarts the timer. */
-    {
-        uint8_t armed = bridge->sleep_timer_armed;
-        uint8_t minutes = bridge->sleep_timer_minutes;
-        den_time_t deadline = bridge->sleep_deadline_us;
-        uint32_t remaining = bridge->sleep_remaining_us;
-        den_time_t last = bridge->sleep_last_us;
-
-        pb_stop_stream_ex(bridge, 0u, (have_adopted == 0u) ? 1u : 0u);
-        bridge->sleep_timer_armed = armed;
-        bridge->sleep_timer_minutes = minutes;
-        bridge->sleep_deadline_us = deadline;
-        bridge->sleep_remaining_us = remaining;
-        bridge->sleep_last_us = last;
-    }
+    pb_stop_stream_ex(bridge, 0u, (have_adopted == 0u) ? 1u : 0u);
     if (have_adopted != 0u)
     {
         for (pops = 0u; pops < (uint32_t)adopt_index; ++pops)
@@ -2955,10 +2804,6 @@ static void pb_stop_stream_ex(den_playback_bridge *b, uint8_t save_resume,
     pb_volume_flush(b);
     if (save_resume != 0u)
         pb_resume_save(b);
-    /* A stream that ends for any reason other than a track change (which
-     * den_playback_bridge_play preserves across its own stop) ends the
-     * countdown with it, so the next fresh start arms a fresh timer. */
-    pb_sleep_timer_disarm(b);
     b->started = 0u;
     b->running = 0u;
     b->ui_playing = 0u;
@@ -3233,10 +3078,6 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
             {
                 if (bridge->started != 0u)
                 {
-                    /* Resuming a paused stream is a fresh start for a
-                     * timer that is not already counting (the boot restore
-                     * leaves one disarmed); a running one is untouched. */
-                    pb_sleep_timer_arm(bridge);
                     pb_audio_begin(bridge);
                 }
                 else
@@ -3257,10 +3098,6 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
         }
     }
 
-    /* Beside pb_service_volume's pass above, after the play/pause edge:
-     * an expiry here clears the UI bit it stops, so no stale edge in this
-     * same pass can restart the stream it just ended. */
-    pb_sleep_timer_service(bridge);
     pb_codec_power_service(bridge);
     pb_step(bridge);
     pb_update_clock(bridge);
@@ -3825,10 +3662,6 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     bridge->running = 0u;
     bridge->app->ui_router.now_playing.playing = 0u;
     bridge->ui_playing = 0u;
-    /* pb_play_current armed the sleep timer on its way through; a restored
-     * queue is not a playback start, so the countdown is dropped and arms
-     * again when the person actually presses play. */
-    pb_sleep_timer_disarm(bridge);
     pb_audio_silence(bridge);
     pb_update_clock(bridge);
 }

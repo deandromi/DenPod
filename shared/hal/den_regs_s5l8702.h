@@ -131,10 +131,18 @@
  *
  * The donor (`ipod6g/cscodec-6g.c`) calls the whole low half "the codec clock":
  * clearing it selects OSC0 / 12 MHz with no division, and bit 15 masks the
- * output off. The high half is other owners' and is preserved. */
+ * output off. The high half is other owners' and is preserved.
+ *
+ * 32 kHz uses Rockbox's `pcm-s5l8702.c` `sink_set_freq()` trick, also recorded
+ * in DenPod.md §11.5: the codec is run in its 48 kHz mode with MCLK reduced to
+ * 8 MHz via PLL2 / 3 / 9 (`0x3028`), so LRCK comes out at 32 kHz. The donor's
+ * comment says the S5L8702 I2S controller does not synchronise with the
+ * CS42L55 at 32 kHz otherwise; this is the same chip value it writes. */
 #define DEN_CLKCON3_ADDR 0x3C50000Cu
 #define DEN_CLKCON3_LOW_MASK 0xFFFFu
 #define DEN_CLKCON3_DISABLE_BIT 0x8000u
+#define DEN_CLKCON3_MCLK_12MHZ 0x0000u /* OSC0 */
+#define DEN_CLKCON3_MCLK_8MHZ 0x3028u   /* PLL2 / 3 / 9 -> 8 MHz */
 
 /* Port 3 data, bit 3: the codec's active-low reset. Source: GPIO_BASE
  * 0x3CF00000 with a 0x20-byte port stride (`s5l87xx.h` PDAT(i)), and the
@@ -172,8 +180,11 @@
 #define DEN_I2S_TXCOM_STOP 0x0000000Au
 
 /* MCLK, in hertz: the donor configures the codec for OSC0 / 12 MHz with
- * MCLKDIV2 set, so the I2S divider is 12 MHz / rate. `pcm-s5l8702.c:210`. */
+ * MCLKDIV2 set, so the I2S divider is 12 MHz / rate. `pcm-s5l8702.c:210`.
+ * The 32 kHz path runs the codec at 48 kHz with MCLK at 8 MHz and its I2S
+ * divider at 250, giving 8 MHz / 250 = 32 kHz LRCK (§11.5). */
 #define DEN_I2S_MCLK_HZ 12000000u
+#define DEN_I2S_MCLK_8MHZ_HZ 8000000u
 
 /* --- PL080 DMA controller 0, channel 2 ---------------------------------- */
 

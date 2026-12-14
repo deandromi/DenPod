@@ -24,7 +24,7 @@
  * and no `%` here: the two reciprocals are a 31-step binary search over an
  * integer quotient, which is a shift, a multiply and a compare per step.
  *
- * The cos and alpha tables are compiled constants for the two rates §11.5
+ * The cos and alpha tables are compiled constants for the three rates §11.5
  * permits, in one row per band with the rate as the inner index. The A table is
  * a 25-entry 1 dB grid; the caller's `int8_t` decibels index it directly, so the
  * boundary is the grid rather than an approximation to it.
@@ -35,30 +35,37 @@
 
 /* The one shape table. Each row is the band's fixed corner, its Q in Q16.16
  * (46341 is 0.70710678, 65536 is 1.0) and the compiled cos(w0) and
- * sin(w0)/(2Q) for 44.1 and 48 kHz, in Q30. Computing the trigonometry on the
- * device would need a divide and a sine table, and neither belongs in a booting
- * player. A caller reads this through den_audio_eq_shape_at; the stage does not
- * keep a writable copy. */
+ * sin(w0)/(2Q) for 44.1, 48 and 32 kHz, in Q30. Computing the trigonometry on
+ * the device would need a divide and a sine table, and neither belongs in a
+ * booting player. The 32 kHz column is the same RBJ coefficients at Fs =
+ * 32000, the stream's real sample rate on the §11.5 8 MHz-MCLK path. A caller
+ * reads this through den_audio_eq_shape_at; the stage does not keep a writable
+ * copy. */
 static const den_audio_eq_shape s_shape[DEN_AUDIO_EQ_BANDS] = {
     {
         60u, 46341u,
-        { { 1073702591, 6490410 }, { 1073708707, 5963075 } }
+        { { 1073702591, 6490410 }, { 1073708707, 5963075 },
+          { 1073667312, 8944498 } }
     },
     {
         240u, 65536u,
-        { { 1073114152, 18354297 }, { 1073211997, 16863523 } }
+        { { 1073114152, 18354297 }, { 1073211997, 16863523 },
+          { 1072549836, 25290083 } }
     },
     {
         1000u, 65536u,
-        { { 1062862106, 76232619 }, { 1064555814, 70075716 } }
+        { { 1062862106, 76232619 }, { 1064555814, 70075716 },
+          { 1053110176, 104738319 } }
     },
     {
         3500u, 65536u,
-        { { 942983234, 256760650 }, { 963009773, 237451932 } }
+        { { 942983234, 256760650 }, { 963009773, 237451932 },
+          { 830013654, 340587301 } }
     },
     {
         10000u, 46341u,
-        { { 156250068, 751168232 }, { 277904834, 733379306 } }
+        { { 156250068, 751168232 }, { 277904834, 733379306 },
+          { -410903207, 701455652 } }
     },
 };
 
@@ -203,6 +210,14 @@ static int den_audio_eq_gain_step(int32_t gain_q29, uint32_t *step)
     return 0;
 }
 
+/* The rate table's three keys, §11.5: 44.1, 48 and 32 kHz. */
+static int den_audio_eq_rate_valid(uint32_t sample_rate)
+{
+    return ((sample_rate == DEN_AUDIO_EQ_RATE_44100) ||
+            (sample_rate == DEN_AUDIO_EQ_RATE_48000) ||
+            (sample_rate == DEN_AUDIO_EQ_RATE_32000)) ? 1 : 0;
+}
+
 /* Recomputes `bypass` from the switch and the work to do, and starts a stage
  * that was skipped from zero state rather than from the history it had before
  * the skip. */
@@ -232,8 +247,7 @@ static int den_audio_eq_rebuild(den_audio_eq *eq,
     uint8_t active = 0u;
     uint32_t i;
 
-    if ((eq->rate != DEN_AUDIO_EQ_RATE_44100) &&
-        (eq->rate != DEN_AUDIO_EQ_RATE_48000))
+    if (den_audio_eq_rate_valid(eq->rate) == 0)
     {
         return 0;
     }
@@ -394,17 +408,19 @@ int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate)
         eq->active_band[band] = (uint8_t)0u;
     }
     den_audio_eq_reset(eq);
-    if ((sample_rate != DEN_AUDIO_EQ_RATE_44100) &&
-        (sample_rate != DEN_AUDIO_EQ_RATE_48000))
+    if (den_audio_eq_rate_valid(sample_rate) == 0)
     {
         return 0;
     }
     eq->rate = sample_rate;
     eq->rate_index = (uint8_t)((sample_rate == DEN_AUDIO_EQ_RATE_44100)
-                                   ? 0u : 1u);
+                                   ? 0u
+                                   : ((sample_rate == DEN_AUDIO_EQ_RATE_48000)
+                                          ? 1u
+                                          : 2u));
     /* The flat curve cannot fail: every gain is on the grid, the product is
-     * unity and the rate is one of the two above. If it ever does, the stage is
-     * left unusable rather than half-built. */
+     * unity and the rate is one of the three above. If it ever does, the stage
+     * is left unusable rather than half-built. */
     if (den_audio_eq_rebuild(eq, flat, DEN_AUDIO_EQ_UNITY_Q29, 0u) == 0)
     {
         eq->rate = 0u;
@@ -416,9 +432,7 @@ int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate)
 
 int den_audio_eq_set_enabled(den_audio_eq *eq, uint8_t enabled)
 {
-    if ((eq == 0) ||
-        ((eq->rate != DEN_AUDIO_EQ_RATE_44100) &&
-         (eq->rate != DEN_AUDIO_EQ_RATE_48000)))
+    if ((eq == 0) || (den_audio_eq_rate_valid(eq->rate) == 0))
     {
         return 0;
     }

@@ -38,6 +38,13 @@
 #define CODEC_CLSHCTL_VALUE 0x30u /* ADPTPWR_SIGNAL */
 #define CODEC_CLKCTL2_44100HZ 0x0Bu
 #define CODEC_CLKCTL2_48000HZ 0x09u
+/* 32 kHz runs the codec in its 48 kHz mode with MCLK at 8 MHz (§11.5). */
+#define CODEC_CLKCTL2_32000HZ CODEC_CLKCTL2_48000HZ
+
+/* Mask, selection and release settle time for a CLKCON3 MCLK switch.
+ * Source: Rockbox `pcm-s5l8702.c` `sink_set_freq()` (bit 15 mask, 100 us
+ * delay, then clear the mask), recorded in DenPod.md §11.5. */
+#define CODEC_MCLK_SWITCH_US 100u
 
 /* The PMU's LDO4 register: 0x2E is LDO1's enable byte and each LDO is two
  * bytes apart (LDO3 is 0x32 for the LCD), so LDO4 is 0x2E + (3 << 1) = 0x34.
@@ -80,6 +87,22 @@ static void codec_clock(uint8_t on)
         value |= DEN_CLKCON3_DISABLE_BIT;
     }
     den_hw_write32(DEN_CLKCON3_ADDR, value);
+}
+
+/* Move the codec's MCLK between the 12 MHz oscillator and the 8 MHz PLL2
+ * selection without glitching the clock: mask bit 15, write the low half,
+ * wait 100 us, then release the mask. The upper half belongs to other owners
+ * and is preserved. Source: Rockbox `pcm-s5l8702.c` `sink_set_freq()` and
+ * DenPod.md §11.5. */
+static void codec_set_mclk(uint32_t selection)
+{
+    uint32_t value = den_hw_read32(DEN_CLKCON3_ADDR);
+
+    value = (value & ~DEN_CLKCON3_LOW_MASK) | DEN_CLKCON3_DISABLE_BIT
+            | selection;
+    den_hw_write32(DEN_CLKCON3_ADDR, value);
+    den_hw_wait_us(CODEC_MCLK_SWITCH_US);
+    den_hw_write32(DEN_CLKCON3_ADDR, value & ~DEN_CLKCON3_DISABLE_BIT);
 }
 
 /* Active-low reset on port 3 bit 3. Source: the donor's `cscodec_reset()`. */
@@ -197,6 +220,7 @@ den_err den_codec_init(den_codec *codec, den_pmu *pmu)
     codec->limit_enabled = 0u;
     codec->muted = 1u;
     codec->initialised = 0u;
+    codec->mclk_8mhz = 0u;
 
     /* Supply first, then MCLK, then reset — the donor's order, and the only
      * order in which the chip is not clocked before it is powered. */
@@ -235,6 +259,7 @@ den_err den_codec_init(den_codec *codec, den_pmu *pmu)
         (void)codec_rail_and_clock_off(codec);
         codec->initialised = 0u;
         codec->sample_rate_hz = 0u;
+        codec->mclk_8mhz = 0u;
     }
     return err;
 }
@@ -242,17 +267,39 @@ den_err den_codec_init(den_codec *codec, den_pmu *pmu)
 den_err den_codec_set_rate(den_codec *codec, uint32_t sample_rate_hz)
 {
     den_err err;
+    uint8_t clkctl2;
+    uint8_t want_8mhz = 0u;
 
     if ((codec == NULL) || (codec->initialised == 0u)) {
         return DEN_ERR_STATE;
     }
 
     if (sample_rate_hz == 44100u) {
-        err = codec_write(codec, DEN_CODEC_REG_CLKCTL2, CODEC_CLKCTL2_44100HZ);
+        clkctl2 = CODEC_CLKCTL2_44100HZ;
     } else if (sample_rate_hz == 48000u) {
-        err = codec_write(codec, DEN_CODEC_REG_CLKCTL2, CODEC_CLKCTL2_48000HZ);
+        clkctl2 = CODEC_CLKCTL2_48000HZ;
+    } else if (sample_rate_hz == 32000u) {
+        clkctl2 = CODEC_CLKCTL2_32000HZ;
+        want_8mhz = 1u;
     } else {
         return DEN_ERR_UNSUPPORTED;
+    }
+
+    if (codec->mclk_8mhz != want_8mhz) {
+        uint8_t previous_8mhz = codec->mclk_8mhz;
+
+        codec_set_mclk((want_8mhz != 0u) ? DEN_CLKCON3_MCLK_8MHZ
+                                         : DEN_CLKCON3_MCLK_12MHZ);
+        err = codec_write(codec, DEN_CODEC_REG_CLKCTL2, clkctl2);
+        if (err != DEN_OK) {
+            /* Leave the clock as the failed write found it. */
+            codec_set_mclk((previous_8mhz != 0u) ? DEN_CLKCON3_MCLK_8MHZ
+                                                : DEN_CLKCON3_MCLK_12MHZ);
+            return err;
+        }
+        codec->mclk_8mhz = want_8mhz;
+    } else {
+        err = codec_write(codec, DEN_CODEC_REG_CLKCTL2, clkctl2);
     }
 
     if (err == DEN_OK) {
@@ -350,5 +397,6 @@ den_err den_codec_power_off(den_codec *codec)
 
     codec->muted = 1u;
     codec->initialised = 0u;
+    codec->mclk_8mhz = 0u;
     return err;
 }

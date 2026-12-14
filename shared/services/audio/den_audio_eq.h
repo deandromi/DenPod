@@ -92,11 +92,12 @@
  * preset table and with the curve a caller stores. */
 #define DEN_AUDIO_EQ_BANDS 5u
 
-/* The two rates §11.5 permits the firmware to play. There is no other table:
+/* The three rates §11.5 permits the firmware to play. There is no other table:
  * the coefficients are different, and an unsupported rate is refused rather
  * than silently played with the wrong corners. */
 #define DEN_AUDIO_EQ_RATE_44100 44100u
 #define DEN_AUDIO_EQ_RATE_48000 48000u
+#define DEN_AUDIO_EQ_RATE_32000 32000u
 
 /* The gain grid: 25 steps from -12 to +12 dB, 1 dB apart. The dB is the
  * boundary's unit, so the step count is also the range check. */
@@ -123,7 +124,7 @@
 #define DEN_AUDIO_EQ_REPLAYGAIN_MIN_Q29 33874264
 #define DEN_AUDIO_EQ_REPLAYGAIN_MAX_Q29 2137321597
 
-/* One band's engine shape: the fixed corner and Q, and the two rates' compiled
+/* One band's engine shape: the fixed corner and Q, and the three rates' compiled
  * cosine and alpha. The table of these is the only place the shape lives; the
  * stage's band carries no writable copy of it. */
 typedef struct
@@ -136,7 +137,7 @@ typedef struct
 {
     uint32_t corner_hz;                    /* integer Hz */
     uint32_t q_q16;                        /* Q16.16; the peaking filter's Q */
-    den_audio_eq_shape_coef coef[2];       /* 0 = 44.1 kHz, 1 = 48 kHz */
+    den_audio_eq_shape_coef coef[3];       /* 0 = 44.1, 1 = 48, 2 = 32 kHz */
 } den_audio_eq_shape;
 
 /* One band of the current curve. `gain_q29` is the response at the shape's
@@ -199,8 +200,8 @@ typedef struct
     int32_t  replaygain_q29;   /* Q29; unity when off */
     uint32_t multiplies;       /* samples through the arithmetic, §14.10 */
     uint32_t clipped;          /* samples the final clamp altered */
-    uint32_t rate;             /* 44100 or 48000, or 0 after a failed init */
-    uint8_t  rate_index;       /* 0 = 44.1 kHz, 1 = 48 kHz */
+    uint32_t rate;             /* 44100, 48000 or 32000, or 0 after a failed init */
+    uint8_t  rate_index;       /* 0 = 44.1 kHz, 1 = 48 kHz, 2 = 32 kHz */
     uint8_t  enabled;          /* the caller's switch */
     uint8_t  replaygain_on;    /* off by default */
     uint8_t  bypass;           /* effective: nothing to do, so no multiply */
@@ -211,9 +212,9 @@ typedef struct
 /* A stage at 0 dB on every band, ReplayGain off and bypassed — the state the
  * device boots in. `band[]`, `coef[]` and the state are zeroed before the rate
  * is looked at, so a refused init leaves a stage that is visibly unbuilt and
- * cannot be mistaken for a flat one. Returns 1 for 44100 or 48000 and 0 for
- * NULL or any other rate; a refused init leaves the stage bypassed and unusable
- * until it is initialised again. */
+ * cannot be mistaken for a flat one. Returns 1 for 44100, 48000 or 32000 and 0
+ * for NULL or any other rate; a refused init leaves the stage bypassed and
+ * unusable until it is initialised again. */
 int den_audio_eq_init(den_audio_eq *eq, uint32_t sample_rate);
 
 /* Zeroes the biquad state for both channels and all bands, and nothing else:

@@ -904,116 +904,11 @@ static int case_window_straddle_and_unplayable_flag(void)
     return 0;
 }
 
-/* The companion sleep timer: a 15-minute setting arms on the fresh start,
- * survives a manual track change without restarting, fades the effective
- * volume through the last 30 seconds, and stops the stream (resume saved)
- * at the deadline. The fake clock starts 295 s before a den_time_t wrap, so
- * the deadline itself wraps and only the unsigned-subtraction countdown
- * can be right. Repeat All keeps the 0.07 s WAV looping under the timer. */
-static int case_sleep_timer_fades_expires_and_does_not_restart(void)
-{
-    struct index_fixture fx;
-    den_model_track run[2];
-    const den_time_t start_us = 4000000000u;
-    den_time_t deadline;
-    uint32_t remaining;
-    uint8_t previous_effective;
-    uint64_t expiry_hash;
-    uint32_t saved_elapsed = 0xFFFFFFFFu;
-    uint32_t writes_before;
-    uint32_t i;
-
-    if (open_run_index(&fx, 30u) != 0)
-        return 1;
-    /* Records 3 and 10 both carry the WAV format byte (i % 7 == 3). */
-    run[0] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 3u);
-    run[1] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 10u);
-    CHECK(run[0] != DEN_MODEL_TRACK_NONE);
-    CHECK(run[1] != DEN_MODEL_TRACK_NONE);
-    map_source(run[0], &source);
-    map_source(run[1], &source);
-    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
-             DEN_OK);
-
-    if (open_store() != 0)
-    {
-        index_fixture_free(&fx);
-        return 1;
-    }
-    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 15u), DEN_OK);
-
-    den_fake_time_reset();
-    den_fake_time_set(start_us);
-    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
-    app.ui_router.now_playing.volume_255 = 255u;
-
-    CHECK_EQ(start_run(run, 2u, 0u), 0);
-    CHECK_EQ(bridge.sleep_timer_armed, 1u);
-    CHECK_EQ(bridge.sleep_timer_minutes, 15u);
-    CHECK_EQ(bridge.sleep_deadline_us,
-             (den_time_t)(start_us + 900000000u));
-    CHECK_EQ(bridge.sleep_remaining_us, 900000000u);
-
-    /* Five minutes pass, then a manual track change: classic sleep-timer
-     * semantics are that the countdown belongs to the session, not to the
-     * track, so neither the deadline nor the remainder moves. */
-    den_fake_time_advance(300000000u);
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_remaining_us, 600000000u);
-    deadline = bridge.sleep_deadline_us;
-    remaining = bridge.sleep_remaining_us;
-    den_playback_bridge_next(&bridge);
-    CHECK_EQ(bridge.current, run[1]);
-    CHECK_EQ(bridge.sleep_timer_armed, 1u);
-    CHECK_EQ(bridge.sleep_deadline_us, deadline);
-    CHECK_EQ(bridge.sleep_remaining_us, remaining);
-
-    /* A spoken track, so the expiry stop must save its resume (§6.8). */
-    bridge.current_spoken = 1u;
-    CHECK(bridge.current_hash != 0u);
-
-    /* Into the fade window: exactly 30 s left is still full volume. */
-    den_fake_time_advance(570000000u);
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_remaining_us, DEN_PLAYBACK_SLEEP_FADE_US);
-    CHECK_EQ(bridge.sleep_effective_vol_255, 255u);
-
-    /* Each further second lowers the effective volume, never raises it,
-     * and the person's own knob does not move. */
-    previous_effective = bridge.sleep_effective_vol_255;
-    for (i = 0u; i < 5u; ++i)
-    {
-        den_fake_time_advance(1000000u);
-        den_playback_bridge_service(&bridge);
-        CHECK(bridge.sleep_effective_vol_255 < previous_effective);
-        previous_effective = bridge.sleep_effective_vol_255;
-        CHECK_EQ(bridge.sleep_timer_armed, 1u);
-    }
-    CHECK_EQ(bridge.sleep_remaining_us, 25000000u);
-    CHECK_EQ(app.ui_router.now_playing.volume_255, 255u);
-
-    /* Expiry: the stream stops with its resume saved, the UI play bit is
-     * cleared, and the store gained exactly the resume record. */
-    expiry_hash = bridge.current_hash;
-    CHECK(expiry_hash != 0u);
-    writes_before = prefs.writes;
-    den_fake_time_advance(25000000u);
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_timer_armed, 0u);
-    CHECK_EQ(bridge.started, 0u);
-    CHECK_EQ(bridge.running, 0u);
-    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
-    CHECK_EQ(prefs.writes, writes_before + 1u);
-    CHECK_EQ(den_prefs_load_resume(&prefs, expiry_hash, &saved_elapsed),
-             DEN_OK);
-
-    index_fixture_free(&fx);
-    return 0;
-}
-
-/* Timer off is no behaviour at all: nothing arms, the effective volume is
- * the person's volume an hour later, and playback is still running. */
-static int case_sleep_timer_off_never_fades_or_stops(void)
+/* The device root now owns the single sleep timer. A sleep_timer record in
+ * prefs is no longer scanned or armed by the bridge: the stream does not
+ * fade, does not stop at the old deadline, and the setter is a harmless
+ * no-op kept for source compatibility. */
+static int case_sleep_timer_is_not_bridge_owned(void)
 {
     struct index_fixture fx;
     den_model_track run[1];
@@ -1031,24 +926,29 @@ static int case_sleep_timer_off_never_fades_or_stops(void)
         index_fixture_free(&fx);
         return 1;
     }
-    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 0u), DEN_OK);
-
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 15u), DEN_OK);
     den_fake_time_reset();
-    den_fake_time_set(0u);
+    den_fake_time_set(4000000000u);
     CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
     app.ui_router.now_playing.volume_255 = 200u;
 
     CHECK_EQ(start_run(run, 1u, 0u), 0);
-    CHECK_EQ(bridge.sleep_timer_armed, 0u);
-    CHECK_EQ(bridge.sleep_effective_vol_255, 200u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(bridge.last_vol_255, 200u);
 
-    den_fake_time_advance(3600000000u); /* sixty minutes, in one jump */
+    den_playback_bridge_set_sleep_timer_minutes(&bridge, 30u);
+    den_playback_bridge_set_sleep_timer_minutes(&bridge, 0u);
+    den_playback_bridge_set_sleep_timer_minutes(NULL, 15u);
+
+    /* Past the old 15-minute deadline: no fade, no stop, no resume write. */
+    den_fake_time_advance(960000000u);
     den_playback_bridge_service(&bridge);
     den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_timer_armed, 0u);
-    CHECK_EQ(bridge.sleep_effective_vol_255, 200u);
     CHECK_EQ(bridge.running, 1u);
     CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    CHECK_EQ(app.ui_router.now_playing.volume_255, 200u);
+    CHECK_EQ(bridge.last_vol_255, 200u);
 
     index_fixture_free(&fx);
     return 0;
@@ -1299,7 +1199,7 @@ static int case_unsupported_rate_is_refused(void)
 
 struct flac_source
 {
-    uint8_t bytes[128];
+    uint8_t bytes[4096];
     uint32_t size;
     uint32_t reads;
 };
@@ -1318,14 +1218,14 @@ static int flac_read(void *context, uint64_t offset, void *buffer,
 }
 
 /* A minimal FLAC stream at 22,050 Hz: STREAMINFO (256-sample blocks,
- * 2 channels, 16 bps) and one frame of two constant subframes. The
+ * 2 channels, 16 bps) and `frames` frames of two constant subframes. The
  * CRC-16 footer is unchecked by the decoder; the CRC-8 header byte is
  * computed over the five header bytes before it (poly 0x07). */
-static void flac_build_22050(struct flac_source *s)
+static void flac_build_22050_frames(struct flac_source *s, uint32_t frames)
 {
-    uint32_t frame_at;
-    uint32_t i;
-    uint8_t crc = 0u;
+    const uint32_t frame_at = 8u + 34u;
+    uint32_t total = frames * 256u;
+    uint32_t f;
 
     memset(s, 0, sizeof *s);
     memcpy(s->bytes, "fLaC", 4u);
@@ -1333,44 +1233,58 @@ static void flac_build_22050(struct flac_source *s)
     s->bytes[7] = 0x22u; /* 34 bytes */
     s->bytes[8] = 0x01u; /* min blocksize 256 */
     s->bytes[10] = 0x01u; /* max blocksize 256 */
-    /* 22050 Hz, 2 channels, 16 bps, 256 total samples. */
+    /* 22050 Hz, 2 channels, 16 bps, total samples. */
     s->bytes[8 + 10] = 0x05u;
     s->bytes[8 + 11] = 0x62u;
     s->bytes[8 + 12] = 0x22u;
     s->bytes[8 + 13] = 0xF0u;
-    s->bytes[8 + 16] = 0x01u;
+    s->bytes[8 + 14] = (uint8_t)(total >> 24);
+    s->bytes[8 + 15] = (uint8_t)((total >> 16) & 0xFFu);
+    s->bytes[8 + 16] = (uint8_t)((total >> 8) & 0xFFu);
+    s->bytes[8 + 17] = (uint8_t)(total & 0xFFu);
 
-    frame_at = 8u + 34u;
-    s->bytes[frame_at + 0u] = 0xFFu;
-    s->bytes[frame_at + 1u] = 0xF8u; /* sync, fixed blocksize */
-    s->bytes[frame_at + 2u] = 0x80u; /* blocksize 256, STREAMINFO rate */
-    s->bytes[frame_at + 3u] = 0x10u; /* 2 independent channels, STREAMINFO bps */
-    s->bytes[frame_at + 4u] = 0u;    /* frame number 0 */
-    for (i = 0u; i < 5u; ++i)
+    for (f = 0u; f < frames; ++f)
     {
-        uint32_t bit;
-        uint32_t shifted;
+        uint32_t at = frame_at + (f * 14u);
+        uint32_t i;
+        uint8_t crc = 0u;
 
-        crc ^= s->bytes[frame_at + i];
-        for (bit = 0u; bit < 8u; ++bit)
+        s->bytes[at + 0u] = 0xFFu;
+        s->bytes[at + 1u] = 0xF8u; /* sync, fixed blocksize */
+        s->bytes[at + 2u] = 0x80u; /* blocksize 256, STREAMINFO rate */
+        s->bytes[at + 3u] = 0x10u; /* 2 independent channels, STREAMINFO bps */
+        s->bytes[at + 4u] = (uint8_t)f; /* frame number */
+        for (i = 0u; i < 5u; ++i)
         {
-            shifted = (uint32_t)crc << 1;
-            if ((crc & 0x80u) != 0u)
-                shifted ^= 0x07u;
-            crc = (uint8_t)(shifted & 0xFFu);
+            uint32_t bit;
+            uint32_t shifted;
+
+            crc ^= s->bytes[at + i];
+            for (bit = 0u; bit < 8u; ++bit)
+            {
+                shifted = (uint32_t)crc << 1;
+                if ((crc & 0x80u) != 0u)
+                    shifted ^= 0x07u;
+                crc = (uint8_t)(shifted & 0xFFu);
+            }
         }
+        s->bytes[at + 5u] = crc;
+        /* Constant subframes: header 0x00, then the 16-bit sample 1000. */
+        s->bytes[at + 6u] = 0u;
+        s->bytes[at + 7u] = 0x03u;
+        s->bytes[at + 8u] = 0xE8u;
+        s->bytes[at + 9u] = 0u;
+        s->bytes[at + 10u] = 0x03u;
+        s->bytes[at + 11u] = 0xE8u;
+        s->bytes[at + 12u] = 0u; /* CRC-16 footer (unchecked) */
+        s->bytes[at + 13u] = 0u;
     }
-    s->bytes[frame_at + 5u] = crc;
-    /* Constant subframes: header 0x00, then the 16-bit sample 1000. */
-    s->bytes[frame_at + 6u] = 0u;
-    s->bytes[frame_at + 7u] = 0x03u;
-    s->bytes[frame_at + 8u] = 0xE8u;
-    s->bytes[frame_at + 9u] = 0u;
-    s->bytes[frame_at + 10u] = 0x03u;
-    s->bytes[frame_at + 11u] = 0xE8u;
-    s->bytes[frame_at + 12u] = 0u; /* CRC-16 footer (unchecked) */
-    s->bytes[frame_at + 13u] = 0u;
-    s->size = frame_at + 14u;
+    s->size = frame_at + frames * 14u;
+}
+
+static void flac_build_22050(struct flac_source *s)
+{
+    flac_build_22050_frames(s, 1u);
 }
 
 static uint32_t run_until_stopped(uint32_t limit)
@@ -1385,27 +1299,41 @@ static uint32_t run_until_stopped(uint32_t limit)
     return passes;
 }
 
-/* WAV at 32,000 Hz and FLAC at 22,050 Hz both decode, so both refusals
- * are the bridge rate gate's (failure detail 6), not a decoder refusal. */
-static int case_bridge_rate_gate_refuses(void)
+/* §11.5: WAV at 32,000 Hz is played natively through the 32 kHz path, with
+ * the equaliser rebuilt for 32 kHz and the chunk clock measured at 32 kHz
+ * (3,000 frames is ~93 ms, not the 68 ms 44.1 kHz would give). FLAC at
+ * 22,050 Hz is still refused by the bridge rate gate (failure detail 6). */
+static int case_32k_plays_and_22050_is_refused(void)
 {
     static struct wav_source rate32_source;
     static struct flac_source flac_source;
     den_prefs_failure_record failure;
+    uint32_t passes = 0u;
+    uint32_t peak_elapsed = 0u;
 
     wav_build_rate(&rate32_source, 32000u);
     fresh();
-    if (open_store() != 0)
-        return 1;
     CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
                                       &rate32_source, rate32_source.size),
              DEN_OK);
-    CHECK(run_until_stopped(2000u) < 2000u);
-    CHECK_EQ(bridge.refused, 1u);
+    while ((bridge.started != 0u) && (passes < 20000u))
+    {
+        uint32_t elapsed;
+
+        den_playback_bridge_service(&bridge);
+        elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak_elapsed)
+            peak_elapsed = elapsed;
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.refused, 0u);
     CHECK_EQ(bridge.started, 0u);
-    CHECK_EQ(den_prefs_load_last_failure(&prefs, &failure), DEN_OK);
-    CHECK_EQ(failure.detail, 6u);
-    CHECK_EQ(failure.code, (uint16_t)DEN_INDEX_FORMAT_WAV);
+    CHECK_EQ(bridge.sample_rate, 32000u);
+    CHECK_EQ(bridge.eq.rate, DEN_AUDIO_EQ_RATE_32000);
+    CHECK_EQ(bridge.eq.rate_index, 2u);
+    CHECK(peak_elapsed >= 93u);
+    CHECK(peak_elapsed <= 94u);
 
     flac_build_22050(&flac_source);
     fresh();
@@ -1424,6 +1352,29 @@ static int case_bridge_rate_gate_refuses(void)
     return 0;
 }
 
+/* A 32 kHz stream can be sought after its header names the rate: the target
+ * sample uses the 32 kHz clock and the equaliser stays on its 32 kHz table. */
+static int case_32k_seek_keeps_rate_and_eq(void)
+{
+    static struct wav_source rate32_source;
+    uint32_t i;
+
+    wav_build_rate(&rate32_source, 32000u);
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &rate32_source, rate32_source.size),
+             DEN_OK);
+    for (i = 0u; (i < 20u) && (bridge.sample_rate != 32000u); ++i)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sample_rate, 32000u);
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 20u), DEN_OK);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 20u);
+    CHECK_EQ(bridge.sample_rate, 32000u);
+    CHECK_EQ(bridge.eq.rate, DEN_AUDIO_EQ_RATE_32000);
+    CHECK_EQ(bridge.refused, 0u);
+    return 0;
+}
+
 /* --- gapless into a new rate ---------------------------------------------- */
 
 #define GAP_TEST_FRAMES 20000u
@@ -1436,6 +1387,8 @@ struct big_wav_source
 };
 
 static struct big_wav_source s_gap_second;
+static struct flac_source s_gap_flac;
+static uint8_t s_gap_second_format;
 static den_model_track s_gap_tracks[2];
 
 static int big_wav_read(void *context, uint64_t offset, void *buffer,
@@ -1491,6 +1444,13 @@ static int gap_track_source(void *context, den_model_track track,
     }
     if (track == s_gap_tracks[1])
     {
+        if (s_gap_second_format == DEN_INDEX_FORMAT_FLAC)
+        {
+            *out_read = flac_read;
+            *out_ctx = &s_gap_flac;
+            *out_length = (uint64_t)s_gap_flac.size;
+            return 0;
+        }
         *out_read = big_wav_read;
         *out_ctx = &s_gap_second;
         *out_length = (uint64_t)s_gap_second.size;
@@ -1499,25 +1459,42 @@ static int gap_track_source(void *context, den_model_track track,
     return -1;
 }
 
-/* Records 3 and 10 carry the WAV format byte (i % 7 == 3): the first at
- * 44.1 kHz from `source`, the second long enough at `second_rate` that
- * the chunks discarded while the tail drains cannot exhaust it. */
-static int open_gapless_run(struct index_fixture *fx, den_model_track *run)
+/* Records 3 and 10 are the first track (WAV 44.1 kHz from `source`) and the
+ * second track at `second_format`; its record's format byte is patched before
+ * the index is reopened. The second source is long enough that the chunks
+ * discarded while the tail drains cannot exhaust it. */
+static int open_gapless_run(struct index_fixture *fx, den_model_track *run,
+                            uint8_t second_format)
 {
     if (open_run_index(fx, 30u) != 0)
         return 1;
+    if (second_format != index_fixture_format(10u))
+    {
+        fx->bytes[4096u + 10u * DEN_INDEX_RECORD_BYTES + 38u] = second_format;
+        den_library_bridge_close(&lib);
+        idx_source.bytes = fx->bytes;
+        idx_source.size = (uint64_t)fx->size;
+        if (den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
+                                          idx_source.size)
+            != DEN_OK)
+        {
+            index_fixture_free(fx);
+            return 1;
+        }
+    }
     run[0] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 3u);
     run[1] = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 10u);
     CHECK(run[0] != DEN_MODEL_TRACK_NONE);
     CHECK(run[1] != DEN_MODEL_TRACK_NONE);
     s_gap_tracks[0] = run[0];
     s_gap_tracks[1] = run[1];
+    s_gap_second_format = second_format;
     den_playback_bridge_set_track_source(&bridge, gap_track_source, NULL);
     return 0;
 }
 
 /* No I2S bound: the gapless tail can only drain through the deferral's
- * own pop. Into an unsupported rate (WAV 32,000 Hz, which the decoder
+ * own pop. Into an unsupported rate (FLAC 22,050 Hz, which the decoder
  * accepts) the run must terminate refused (detail 6), never livelock. */
 static int case_gapless_into_unsupported_rate_no_i2s(void)
 {
@@ -1527,9 +1504,9 @@ static int case_gapless_into_unsupported_rate_no_i2s(void)
     uint32_t passes = 0u;
     uint8_t saw_gapless = 0u;
 
-    if (open_gapless_run(&fx, run) != 0)
+    if (open_gapless_run(&fx, run, DEN_INDEX_FORMAT_FLAC) != 0)
         return 1;
-    big_wav_build_rate(&s_gap_second, 32000u);
+    flac_build_22050_frames(&s_gap_flac, 64u);
     if (open_store() != 0)
     {
         index_fixture_free(&fx);
@@ -1556,6 +1533,42 @@ static int case_gapless_into_unsupported_rate_no_i2s(void)
     return 0;
 }
 
+/* Gapless 44.1 kHz into 32 kHz with no I2S bound: the tail drains through
+ * pb_consume, then the new rate is accepted and the equaliser moves to its
+ * 32 kHz table instead of refusing or keeping the old coefficients. */
+static int case_gapless_into_32k_updates_rate_and_eq(void)
+{
+    struct index_fixture fx;
+    den_model_track run[2];
+    uint32_t passes = 0u;
+    den_prefs_failure_record failure;
+
+    if (open_gapless_run(&fx, run, DEN_INDEX_FORMAT_WAV) != 0)
+        return 1;
+    big_wav_build_rate(&s_gap_second, 32000u);
+    if (open_store() != 0)
+    {
+        index_fixture_free(&fx);
+        return 1;
+    }
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    while ((bridge.started != 0u) && (passes < 20000u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.current, run[1]);
+    CHECK_EQ(bridge.sample_rate, 32000u);
+    CHECK_EQ(bridge.eq.rate, DEN_AUDIO_EQ_RATE_32000);
+    CHECK_EQ(den_prefs_load_last_failure(&prefs, &failure), DEN_ERR_STATE);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 /* Gapless 44.1 kHz into 48 kHz with a non-flat curve: chunks pulled for
  * the new rate while the tail plays are deferred (and discarded), the
  * tail pops through pb_consume, and the first chunk published after the
@@ -1576,7 +1589,7 @@ static int case_gapless_rate_change_uses_new_rate_eq(void)
     uint32_t raw_diffs = 0u;
     uint32_t i;
 
-    if (open_gapless_run(&fx, run) != 0)
+    if (open_gapless_run(&fx, run, DEN_INDEX_FORMAT_WAV) != 0)
         return 1;
     big_wav_build_rate(&s_gap_second, 48000u);
     app.ui_router.equalizer.levels_db[2] = 6;
@@ -1674,54 +1687,6 @@ static int case_volume_write_flushes_on_pause(void)
     CHECK_EQ(prefs.writes, writes_before + 1u);
     CHECK_EQ(den_prefs_load_volume(&prefs, &volume), DEN_OK);
     CHECK_EQ(volume, 200u);
-    return 0;
-}
-
-/* The sleep-timer setting is read once and cached: a direct prefs
- * change does not rescan on the next start, but the setter (the
- * settings-import door) refreshes it. */
-static int case_sleep_timer_setting_is_cached(void)
-{
-    fresh();
-    if (open_store() != 0)
-        return 1;
-    den_fake_time_reset();
-    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
-    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 15u), DEN_OK);
-    bridge.current = (den_model_track)0x40u;
-
-    app.ui_router.now_playing.playing = 0u;
-    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
-                                      &source, source.size),
-             DEN_OK);
-    app.ui_router.now_playing.playing = 1u;
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_timer_armed, 1u);
-    CHECK_EQ(bridge.sleep_timer_cached_minutes, 15u);
-    den_playback_bridge_stop(&bridge);
-    CHECK_EQ(bridge.sleep_timer_armed, 0u);
-
-    /* The record changes underneath: the cache still arms 15. */
-    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 0u), DEN_OK);
-    app.ui_router.now_playing.playing = 0u;
-    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
-                                      &source, source.size),
-             DEN_OK);
-    app.ui_router.now_playing.playing = 1u;
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_timer_armed, 1u);
-    CHECK_EQ(bridge.sleep_timer_minutes, 15u);
-    den_playback_bridge_stop(&bridge);
-
-    /* The setter is the refresh: off now arms nothing. */
-    den_playback_bridge_set_sleep_timer_minutes(&bridge, 0u);
-    app.ui_router.now_playing.playing = 0u;
-    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
-                                      &source, source.size),
-             DEN_OK);
-    app.ui_router.now_playing.playing = 1u;
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.sleep_timer_armed, 0u);
     return 0;
 }
 
@@ -1947,7 +1912,7 @@ static int case_gapless_lookahead_reads_ahead_in_the_burst(void)
     uint32_t after_total_reads;
     uint32_t i;
 
-    if (open_gapless_run(&fx, run) != 0)
+    if (open_gapless_run(&fx, run, DEN_INDEX_FORMAT_WAV) != 0)
         return 1;
     big_wav_build_rate(&s_gap_second, 44100u);
 
@@ -1973,12 +1938,23 @@ static int case_gapless_lookahead_reads_ahead_in_the_burst(void)
     transition_total_reads = source.reads + s_gap_second.reads;
     CHECK_EQ(transition_second_reads, 2u);
 
-    /* Track 2 now plays out of the RAM ring: further passes (and its
-     * window refills) read nothing more from storage. */
+    /* Track 2 now plays out of the RAM ring. Its first window refill runs
+     * the bounded ReplayGain metadata scan once (the data chunk extends
+     * past the first window, so header_needs_more asks for it); once that
+     * scan is done, further passes and window refills read no more from
+     * storage. */
+    for (i = 0u; (i < 30u) && (bridge.rg_scanned == 0u); ++i)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.rg_scanned, 1u);
+    after_total_reads = source.reads + s_gap_second.reads;
+    CHECK(after_total_reads >= transition_total_reads);
     for (i = 0u; i < 30u; ++i)
         den_playback_bridge_service(&bridge);
-    after_total_reads = source.reads + s_gap_second.reads;
-    CHECK_EQ(after_total_reads, transition_total_reads);
+    {
+        uint32_t settled_reads = source.reads + s_gap_second.reads;
+
+        CHECK_EQ(settled_reads, after_total_reads);
+    }
 
     index_fixture_free(&fx);
     return 0;
@@ -2190,6 +2166,258 @@ static int case_queue_prefs_roundtrip_at_1024_tracks(void)
     return 0;
 }
 
+/* A WAV whose id3 chunk carries a 70 KB APIC frame before the
+ * REPLAYGAIN_TRACK_GAIN TXXX: the tag sits beyond the first 64 KiB window, so
+ * the bounded extra metadata scan must find it and apply it to the equaliser. */
+struct big_rg_wav_source
+{
+    uint8_t bytes[90000];
+    uint32_t size;
+};
+
+static struct big_rg_wav_source s_big_rg;
+
+static void put_be32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)(value >> 24);
+    p[1] = (uint8_t)((value >> 16) & 0xFFu);
+    p[2] = (uint8_t)((value >> 8) & 0xFFu);
+    p[3] = (uint8_t)(value & 0xFFu);
+}
+
+static int big_rg_wav_read(void *context, uint64_t offset, void *buffer,
+                           size_t length)
+{
+    struct big_rg_wav_source *s = (struct big_rg_wav_source *)context;
+
+    if ((offset > (uint64_t)s->size)
+        || ((uint64_t)length > (uint64_t)s->size - offset))
+        return -1;
+    memcpy(buffer, s->bytes + (size_t)offset, length);
+    return 0;
+}
+
+static int case_rg_tag_beyond_64k_still_applies(void)
+{
+    static const char txxx[] = "\x00REPLAYGAIN_TRACK_GAIN\0-6.00 dB";
+    uint32_t tlen = (uint32_t)(sizeof(txxx) - 1u);
+    uint32_t apic_body = 70000u;
+    uint32_t tag_size = 10u + apic_body + 10u + tlen;
+    uint32_t id3_total = 10u + tag_size;
+    uint32_t id3_padded = (id3_total + 1u) & ~1u;
+    uint32_t pos = 36u;
+    uint32_t frame;
+    uint32_t txxx_at;
+    uint32_t passes = 0u;
+    uint32_t i;
+
+    memset(&s_big_rg, 0, sizeof s_big_rg);
+    memcpy(s_big_rg.bytes, "RIFF", 4u);
+    memcpy(s_big_rg.bytes + 8, "WAVE", 4u);
+    memcpy(s_big_rg.bytes + 12, "fmt ", 4u);
+    put32(s_big_rg.bytes + 16, 16u);
+    put16(s_big_rg.bytes + 20, 1u);
+    put16(s_big_rg.bytes + 22, 2u);
+    put32(s_big_rg.bytes + 24, 44100u);
+    put32(s_big_rg.bytes + 28, 176400u);
+    put16(s_big_rg.bytes + 32, 4u);
+    put16(s_big_rg.bytes + 34, 16u);
+
+    memcpy(s_big_rg.bytes + pos, "id3 ", 4u);
+    put32(s_big_rg.bytes + pos + 4u, id3_total);
+    pos += 8u;
+    memcpy(s_big_rg.bytes + pos, "ID3\x03\x00\x00", 6u);
+    put_be32(s_big_rg.bytes + pos + 6u, tag_size); /* v2.3: plain BE */
+    frame = pos + 10u;
+    memcpy(s_big_rg.bytes + frame, "APIC", 4u);
+    put_be32(s_big_rg.bytes + frame + 4u, apic_body);
+    txxx_at = frame + 10u + apic_body;
+    memcpy(s_big_rg.bytes + txxx_at, "TXXX", 4u);
+    put_be32(s_big_rg.bytes + txxx_at + 4u, tlen);
+    memcpy(s_big_rg.bytes + txxx_at + 10u, txxx, tlen);
+    pos += id3_padded;
+
+    memcpy(s_big_rg.bytes + pos, "data", 4u);
+    put32(s_big_rg.bytes + pos + 4u, TEST_DATA_BYTES);
+    pos += 8u;
+    for (i = 0u; i < TEST_FRAMES; ++i)
+    {
+        put16(s_big_rg.bytes + pos + i * 4u, (uint16_t)(i & 0x7FFFu));
+        put16(s_big_rg.bytes + pos + i * 4u + 2u,
+              (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
+    }
+    s_big_rg.size = pos + TEST_DATA_BYTES;
+    put32(s_big_rg.bytes + 4u, s_big_rg.size - 8u);
+
+    fresh();
+    CHECK_EQ(den_ui_router_set_replaygain(&app.ui_router, DEN_UI_RG_TRACK),
+             DEN_OK);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                      big_rg_wav_read, &s_big_rg,
+                                      s_big_rg.size),
+             DEN_OK);
+    while ((passes < 20000u) && (bridge.running != 0u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.track_rg.has_track, 1u);
+    CHECK_EQ(bridge.track_rg.track_db_x100, -600);
+    CHECK_EQ(bridge.eq.replaygain_on, 1u);
+    return 0;
+}
+
+/* A WAV whose data chunk comes before its id3 chunk, with the data nearly 70
+ * KiB so the tag header starts beyond the first 64 KiB window. The bridge
+ * must ask for the bounded stream scan, skip the data by chunk size, and
+ * apply the REPLAYGAIN_TRACK_GAIN TXXX. */
+static int case_rg_wav_after_data_beyond_64k(void)
+{
+    static const char txxx[] = "\x00REPLAYGAIN_TRACK_GAIN\0-6.00 dB";
+    uint32_t tlen = (uint32_t)(sizeof(txxx) - 1u);
+    uint32_t tag_body = 10u + tlen;
+    uint32_t data_len = 70000u;
+    uint32_t pos = 36u;
+    uint32_t tag_at;
+    uint32_t frame;
+    uint32_t passes = 0u;
+    uint32_t i;
+
+    memset(&s_big_rg, 0, sizeof s_big_rg);
+    memcpy(s_big_rg.bytes, "RIFF", 4u);
+    memcpy(s_big_rg.bytes + 8, "WAVE", 4u);
+    memcpy(s_big_rg.bytes + 12, "fmt ", 4u);
+    put32(s_big_rg.bytes + 16, 16u);
+    put16(s_big_rg.bytes + 20, 1u);
+    put16(s_big_rg.bytes + 22, 2u);
+    put32(s_big_rg.bytes + 24, 44100u);
+    put32(s_big_rg.bytes + 28, 176400u);
+    put16(s_big_rg.bytes + 32, 4u);
+    put16(s_big_rg.bytes + 34, 16u);
+
+    memcpy(s_big_rg.bytes + pos, "data", 4u);
+    put32(s_big_rg.bytes + pos + 4u, data_len);
+    pos += 8u;
+    for (i = 0u; i < (data_len / 4u); ++i)
+    {
+        put16(s_big_rg.bytes + pos + i * 4u, (uint16_t)(i & 0x7FFFu));
+        put16(s_big_rg.bytes + pos + i * 4u + 2u,
+              (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
+    }
+    pos += data_len;
+
+    memcpy(s_big_rg.bytes + pos, "id3 ", 4u);
+    put32(s_big_rg.bytes + pos + 4u, 10u + tag_body);
+    pos += 8u;
+    tag_at = pos;
+    memcpy(s_big_rg.bytes + tag_at, "ID3\x03\x00\x00", 6u);
+    put_be32(s_big_rg.bytes + tag_at + 6u, tag_body);
+    frame = tag_at + 10u;
+    memcpy(s_big_rg.bytes + frame, "TXXX", 4u);
+    put_be32(s_big_rg.bytes + frame + 4u, tlen);
+    memcpy(s_big_rg.bytes + frame + 10u, txxx, tlen);
+    pos = tag_at + 10u + tag_body + ((10u + tag_body) & 1u);
+    s_big_rg.size = pos;
+    put32(s_big_rg.bytes + 4u, s_big_rg.size - 8u);
+
+    fresh();
+    CHECK_EQ(den_ui_router_set_replaygain(&app.ui_router, DEN_UI_RG_TRACK),
+             DEN_OK);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                      big_rg_wav_read, &s_big_rg,
+                                      s_big_rg.size),
+             DEN_OK);
+    while ((passes < 20000u) && (bridge.running != 0u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.rg_scanned, 1u);
+    CHECK_EQ(bridge.track_rg.has_track, 1u);
+    CHECK_EQ(bridge.track_rg.track_db_x100, -600);
+    CHECK_EQ(bridge.eq.replaygain_on, 1u);
+    return 0;
+}
+
+/* A WAV whose data chunk ends exactly at the 64 KiB window boundary, with the
+ * id3 chunk carrying REPLAYGAIN_TRACK_GAIN starting immediately after it. The
+ * first window ends on a chunk boundary, but the declared RIFF size says more
+ * chunks follow, so the bounded stream scan must still run and apply the tag. */
+static int case_rg_wav_data_ends_at_window_boundary(void)
+{
+    static const char txxx[] = "\x00REPLAYGAIN_TRACK_GAIN\0-6.00 dB";
+    uint32_t tlen = (uint32_t)(sizeof(txxx) - 1u);
+    uint32_t tag_body = 10u + tlen;
+    uint32_t data_len = 65536u - 44u; /* data body spans [44, 65536) */
+    uint32_t pos = 36u;
+    uint32_t tag_at;
+    uint32_t frame;
+    uint32_t passes = 0u;
+    uint32_t i;
+
+    memset(&s_big_rg, 0, sizeof s_big_rg);
+    memcpy(s_big_rg.bytes, "RIFF", 4u);
+    memcpy(s_big_rg.bytes + 8, "WAVE", 4u);
+    memcpy(s_big_rg.bytes + 12, "fmt ", 4u);
+    put32(s_big_rg.bytes + 16, 16u);
+    put16(s_big_rg.bytes + 20, 1u);
+    put16(s_big_rg.bytes + 22, 2u);
+    put32(s_big_rg.bytes + 24, 44100u);
+    put32(s_big_rg.bytes + 28, 176400u);
+    put16(s_big_rg.bytes + 32, 4u);
+    put16(s_big_rg.bytes + 34, 16u);
+
+    memcpy(s_big_rg.bytes + pos, "data", 4u);
+    put32(s_big_rg.bytes + pos + 4u, data_len);
+    pos += 8u;
+    for (i = 0u; i < (data_len / 4u); ++i)
+    {
+        put16(s_big_rg.bytes + pos + i * 4u, (uint16_t)(i & 0x7FFFu));
+        put16(s_big_rg.bytes + pos + i * 4u + 2u,
+              (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
+    }
+    pos += data_len;
+    CHECK_EQ(pos, 65536u);
+
+    memcpy(s_big_rg.bytes + pos, "id3 ", 4u);
+    put32(s_big_rg.bytes + pos + 4u, 10u + tag_body);
+    pos += 8u;
+    tag_at = pos;
+    memcpy(s_big_rg.bytes + tag_at, "ID3\x03\x00\x00", 6u);
+    put_be32(s_big_rg.bytes + tag_at + 6u, tag_body);
+    frame = tag_at + 10u;
+    memcpy(s_big_rg.bytes + frame, "TXXX", 4u);
+    put_be32(s_big_rg.bytes + frame + 4u, tlen);
+    memcpy(s_big_rg.bytes + frame + 10u, txxx, tlen);
+    pos = tag_at + 10u + tag_body + ((10u + tag_body) & 1u);
+    s_big_rg.size = pos;
+    put32(s_big_rg.bytes + 4u, s_big_rg.size - 8u);
+
+    fresh();
+    CHECK_EQ(den_ui_router_set_replaygain(&app.ui_router, DEN_UI_RG_TRACK),
+             DEN_OK);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                      big_rg_wav_read, &s_big_rg,
+                                      s_big_rg.size),
+             DEN_OK);
+    while ((passes < 20000u) && (bridge.running != 0u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.rg_scanned, 1u);
+    CHECK_EQ(bridge.track_rg.has_track, 1u);
+    CHECK_EQ(bridge.track_rg.track_db_x100, -600);
+    CHECK_EQ(bridge.eq.replaygain_on, 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -2222,28 +2450,34 @@ int main(void)
           case_mid_decode_refusals_skip_the_queue },
         { "straddling feed window refills cleanly and unplayable tracks skip",
           case_window_straddle_and_unplayable_flag },
-        { "sleep timer fades, expires and survives a track change",
-          case_sleep_timer_fades_expires_and_does_not_restart },
-        { "sleep timer off never fades or stops",
-          case_sleep_timer_off_never_fades_or_stops },
+        { "the bridge no longer owns the sleep timer",
+          case_sleep_timer_is_not_bridge_owned },
         { "smart shuffle de-clumps the tail",
           case_smart_shuffle_de_clumps_the_tail },
         { "restore clears a stale queue before refusing",
           case_restore_clears_stale_queue_first },
         { "the chunk clock keeps its fractional remainder",
           case_fractional_chunk_clock },
+        { "a ReplayGain tag beyond 64 KiB still applies",
+          case_rg_tag_beyond_64k_still_applies },
+        { "a ReplayGain tag after WAV data beyond 64 KiB still applies",
+          case_rg_wav_after_data_beyond_64k },
+        { "a ReplayGain tag after WAV data ending at the 64 KiB boundary applies",
+          case_rg_wav_data_ends_at_window_boundary },
         { "an unsupported sample rate refuses the track",
           case_unsupported_rate_is_refused },
-        { "the bridge rate gate refuses WAV 32k and FLAC 22.05k",
-          case_bridge_rate_gate_refuses },
+        { "WAV 32k plays and the bridge rate gate refuses FLAC 22.05k",
+          case_32k_plays_and_22050_is_refused },
+        { "a 32k stream seeks and keeps its 32k equaliser",
+          case_32k_seek_keeps_rate_and_eq },
+        { "gapless into 32k updates the rate and equaliser",
+          case_gapless_into_32k_updates_rate_and_eq },
         { "gapless into an unsupported rate terminates with no I2S",
           case_gapless_into_unsupported_rate_no_i2s },
         { "gapless 44.1k to 48k uses the new rate's equaliser",
           case_gapless_rate_change_uses_new_rate_eq },
         { "a debounced volume write flushes on pause",
           case_volume_write_flushes_on_pause },
-        { "the sleep timer setting is cached, refreshed by setter",
-          case_sleep_timer_setting_is_cached },
         { "refill retries transient read errors twice",
           case_refill_retries_transient_read_errors },
         { "queue removal updates the Repeat All list",

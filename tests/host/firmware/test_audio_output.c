@@ -60,7 +60,7 @@ static void put32(uint8_t *p, uint32_t value)
     p[3] = (uint8_t)((value >> 24) & 0xFFu);
 }
 
-static void source_build(void)
+static void source_build_rate(uint32_t rate)
 {
     uint32_t i;
 
@@ -72,8 +72,8 @@ static void source_build(void)
     put32(&source.bytes[16], 16u);
     put16(&source.bytes[20], 1u);      /* PCM */
     put16(&source.bytes[22], 2u);      /* stereo */
-    put32(&source.bytes[24], 44100u);  /* rate */
-    put32(&source.bytes[28], 176400u); /* byte rate */
+    put32(&source.bytes[24], rate);    /* rate */
+    put32(&source.bytes[28], rate * 4u); /* byte rate */
     put16(&source.bytes[32], 4u);      /* block align */
     put16(&source.bytes[34], 16u);     /* bits per sample */
     memcpy(&source.bytes[36], "data", 4u);
@@ -85,6 +85,11 @@ static void source_build(void)
         put16(&source.bytes[46u + i * 4u], (uint16_t)(0x7FFFu - (i & 0x7FFFu)));
     }
     source.size = (uint32_t)sizeof source.bytes;
+}
+
+static void source_build(void)
+{
+    source_build_rate(44100u);
 }
 
 static int wav_read(void *context, uint64_t offset, void *buffer, size_t length)
@@ -598,6 +603,37 @@ static int case_codec_powers_off_after_five_seconds_paused(void)
     return 0;
 }
 
+/* A 32 kHz WAV with both the codec and I2S bound: the header's rate drives
+ * den_codec_set_rate(32000) and den_i2s_set_rate(32000), leaving the codec
+ * in its 48 kHz mode (CLKCTL2 0x09) with the 32 kHz MCLK flag and the I2S
+ * divider at 32 kHz. The CLKCON3 MCLK switch itself is owned by the HAL
+ * codec suite's hardware model, so this composition test stages mclk_8mhz
+ * to keep the shared I2C model as the only register model touched here. */
+static int case_32k_drives_codec_and_i2s_rate(void)
+{
+    uint32_t i;
+
+    if (fresh() != 0)
+        return 1;
+    source_build_rate(32000u);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    CHECK_EQ(codec.sample_rate_hz, 44100u);
+    codec.mclk_8mhz = 1u;
+    for (i = 0u; (i < 20u) && (bridge.sample_rate != 32000u); ++i)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sample_rate, 32000u);
+    CHECK_EQ(codec.sample_rate_hz, 32000u);
+    CHECK_EQ(fp_i2c_codec_register(0x05u), 0x09u); /* CLKCTL2 48 kHz mode */
+    CHECK_EQ(i2s.sample_rate_hz, 32000u);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(bridge.audio_unmuted, 1u);
+    CHECK_EQ(bridge.eq.rate, DEN_AUDIO_EQ_RATE_32000);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -622,7 +658,9 @@ int main(void)
         { "one DMA pump hands a full 4096-frame I2S half",
           case_dma_batch_is_a_full_i2s_half },
         { "codec lazy power-off gate waits 5 s and needs the PMU",
-          case_codec_powers_off_after_five_seconds_paused }
+          case_codec_powers_off_after_five_seconds_paused },
+        { "a 32 kHz WAV drives the codec and I2S set_rate(32000)",
+          case_32k_drives_codec_and_i2s_rate }
     };
 
     if (tsm_init() != 0)

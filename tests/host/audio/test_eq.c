@@ -319,6 +319,11 @@ static int test_init_defaults(void)
     CHECK_EQ(den_audio_eq_init(&eq, DEN_AUDIO_EQ_RATE_48000), 1);
     CHECK_EQ(eq.rate, DEN_AUDIO_EQ_RATE_48000);
     CHECK_EQ(eq.rate_index, 1u);
+    CHECK_EQ(den_audio_eq_init(&eq, DEN_AUDIO_EQ_RATE_32000), 1);
+    CHECK_EQ(eq.rate, DEN_AUDIO_EQ_RATE_32000);
+    CHECK_EQ(eq.rate_index, 2u);
+    CHECK_EQ(den_audio_eq_shape_at(0u)->coef[2].cos_q30, 1073667312);
+    CHECK_EQ(den_audio_eq_shape_at(4u)->coef[2].alpha_q30, 701455652);
 
     /* A refused init is not a flat stage: the previous curve and coefficients
      * are zeroed before the rate is looked at, and the stage cannot be enabled
@@ -411,10 +416,11 @@ static int test_presets_are_fixtures(void)
     uint32_t rate;
     uint32_t p;
 
-    for (rate = 0u; rate < 2u; rate++)
+    for (rate = 0u; rate < 3u; rate++)
     {
         const uint32_t hz = (rate == 0u) ? DEN_AUDIO_EQ_RATE_44100
-                                          : DEN_AUDIO_EQ_RATE_48000;
+                             : ((rate == 1u) ? DEN_AUDIO_EQ_RATE_48000
+                                             : DEN_AUDIO_EQ_RATE_32000);
 
         CHECK_EQ(den_audio_eq_init(&eq, hz), 1);
         CHECK_EQ(den_audio_eq_set_enabled(&eq, 1u), 1);
@@ -510,10 +516,11 @@ static int test_headroom_is_the_declared_product(void)
     uint32_t rate;
     uint32_t p;
 
-    for (rate = 0u; rate < 2u; rate++)
+    for (rate = 0u; rate < 3u; rate++)
     {
         const uint32_t hz = (rate == 0u) ? DEN_AUDIO_EQ_RATE_44100
-                                          : DEN_AUDIO_EQ_RATE_48000;
+                             : ((rate == 1u) ? DEN_AUDIO_EQ_RATE_48000
+                                             : DEN_AUDIO_EQ_RATE_32000);
 
         CHECK_EQ(den_audio_eq_init(&eq, hz), 1);
         CHECK_EQ(den_audio_eq_set_enabled(&eq, 1u), 1);
@@ -550,10 +557,11 @@ static int test_full_scale_presets(void)
     uint32_t p;
     uint32_t pattern;
 
-    for (rate = 0u; rate < 2u; rate++)
+    for (rate = 0u; rate < 3u; rate++)
     {
         const uint32_t hz = (rate == 0u) ? DEN_AUDIO_EQ_RATE_44100
-                                          : DEN_AUDIO_EQ_RATE_48000;
+                             : ((rate == 1u) ? DEN_AUDIO_EQ_RATE_48000
+                                             : DEN_AUDIO_EQ_RATE_32000);
 
         CHECK_EQ(den_audio_eq_init(&eq, hz), 1);
         CHECK_EQ(den_audio_eq_set_enabled(&eq, 1u), 1);
@@ -595,10 +603,11 @@ static int test_full_scale_extreme_curve(void)
     uint32_t rate;
     uint32_t pattern;
 
-    for (rate = 0u; rate < 2u; rate++)
+    for (rate = 0u; rate < 3u; rate++)
     {
         const uint32_t hz = (rate == 0u) ? DEN_AUDIO_EQ_RATE_44100
-                                          : DEN_AUDIO_EQ_RATE_48000;
+                             : ((rate == 1u) ? DEN_AUDIO_EQ_RATE_48000
+                                             : DEN_AUDIO_EQ_RATE_32000);
 
         CHECK_EQ(den_audio_eq_init(&eq, hz), 1);
         CHECK_EQ(den_audio_eq_set_enabled(&eq, 1u), 1);
