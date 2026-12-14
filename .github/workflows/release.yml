@@ -495,64 +495,72 @@ jobs:
             *)   flags=(--latest) ;;
           esac
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "DenPod $TAG" "${flags[@]}"
-            gh release upload "$TAG" dist/* --clobber
-          else
-            cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
-          ## DenPod release
+          RELEASE_VER="${TAG#v}"
+          case "$RELEASE_VER" in
+            *.0) RELEASE_TITLE="DenPod ${RELEASE_VER%.0}" ;;
+            *)   RELEASE_TITLE="DenPod ${RELEASE_VER}" ;;
+          esac
 
-          DenPod release assets. The firmware, the bootloader and the update manifest are described below.
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          ## DenPod 0.1
 
-          `DenPod.app` includes the **First Install Wizard** (for brand-new or unconfigured iPods), the **DFU Update Wizard**, and the **Repair Wizard** alongside the manual files below.
+          *Your music, your iPod, your rules, without the hassle.*
 
-          ### Files
+          DenPod 0.1 is the first public release of DenPod, a lightweight operating system for the iPod Classic 6th and 7th generation, built from scratch alongside a clean and minimal companion app for macOS 26 and up.
 
-          - `DenPod-macOS.dmg` — macOS companion app (includes the interactive firmware simulator)
-          - `DenPod-firmware-ipod6g-dev.part` — boot-partition image (DENPBOOT records at sector `0x4000`, ready for Updates & Repair)
-          - `DenPod-firmware-ipod6g-update.denpod` — dual-slot signed update package (DENPUPD1 envelope, slot 0 and slot 1 manifests, then the raw payload)
-          - `DenPod-firmware-ipod6g.bin` — raw firmware payload (`0x08000000`)
-          - `denpod-update-manifest` — the 512-byte update description the companion reads
-          - `SHA256SUMS.txt` — SHA-256 checksums for every asset above
-          - `DenPod-bootloader-ipod6g.ipod` — only when `DenPod.md` §14.6 records a hardware run for exactly this image; otherwise it is deliberately absent
+          This release is meant to be a solid foundation for everything coming next, and a pleasant first introduction to DenPod for the average iPod user. No ads, no cloud, no algorithmic nonsense. Just a fresh, fast interface inspired by Roon, with your artists and albums front and center.
 
-          ### Install instructions
+          ### What is in 0.1
 
-          #### Companion app (macOS 26 Tahoe)
+          - **Guided installation in the Companion app:** `DenPod.app` already includes the latest bootloader and firmware and walks you through setting up your iPod step by step, including an optional full backup before formatting.
+          - **Safe storage without FAT32:** DenPod keeps your iPod on Apple's Journaled HFS+ format to avoid the corruption and glitches that often happen on FAT32, with built-in protection against losing your music files and bricking during updates or repairs.
+          - **Music, podcasts, audiobooks & games:** Play FLAC, ALAC, WAV, AIFF, MP3 and AAC-LC, manage playlists and spoken media, and pass the time with two wheel-friendly games (Sudoku and 2048).
+          - **Updates & quick repair built in:** Update firmware or bootloader directly from the app, or run a quick guided repair if macOS ever leaves the disk dirty.
+          - **Built-in Simulator:** Want to look around before touching your iPod? Open the Simulator right inside `DenPod.app`.
 
-          1. Verify the checksums:
-             ```sh
-             shasum -a 256 -c SHA256SUMS.txt
-             ```
-          2. Open `DenPod-macOS.dmg` and drag `DenPod.app` into `/Applications`.
-          3. Clear the quarantine attribute once on the ad-hoc signed bundle:
+          ### Honest state of things
+
+          DenPod is still young and actively growing. Here is where things stand in 0.1:
+
+          - **Working well:** music safety, anti-brick update protection, wheel games, media kinds, and the core listening experience.
+          - **Still improving:** extreme battery efficiency, wider codec support, UI consistency in a few corners, and making the semi-automatic installer rock-solid every single time.
+          - **Finished in code, still being verified on real hardware:** bit-perfect audio verification, true shuffling, and automatic podcast/audiobook feed watching.
+
+          If the guided installer in `DenPod.app` hiccups on your machine, the manual terminal fallback is in the [README](https://github.com/deandromi/DenPod#installation). Any bugs or feedback are very welcome on the Issues page.
+
+          ---
+
+          ### How to get started (macOS 26 Tahoe and up)
+
+          1. Download **`DenPod-macOS.dmg`** below, open it, and drag **`DenPod.app`** into `/Applications`.
+          2. Because DenPod is free and open-source (without a paid Apple developer certificate), macOS will block the app the first time you try to open it. Run this once in Terminal to allow it:
              ```sh
              xattr -dr com.apple.quarantine /Applications/DenPod.app
              ```
-          4. Launch the app. The built-in **Simulator** window runs the firmware without hardware.
+          3. Open **DenPod**. The First Install wizard will guide you through preparing your iPod Classic 6th or 7th generation and installing DenPod.
 
-          #### iPod Classic (6th/7th generation)
+          *(You are responsible for the installation process. If you have music on your iPod that is not backed up anywhere else, pick the backup option in the wizard first.)*
 
-          1. **Back up first:** take and verify a full raw backup with the companion before touching the device.
-          2. **Flash the bootloader only if this release contains `DenPod-bootloader-ipod6g.ipod`:** put the iPod in DFU mode and load that file.
-          3. **Install the firmware:** in the companion app, open **Updates & Repair**, select `DenPod-firmware-ipod6g-dev.part` (or the dual-slot `DenPod-firmware-ipod6g-update.denpod` package), and write it to the boot partition. `DenPod-firmware-ipod6g.bin` is the raw payload for manual packing or verification.
+          ---
 
-          ### macOS quarantine
+          ### Files in this release
 
-          The companion app is ad-hoc signed, so macOS quarantines it after download. Clear the attribute once:
-
-          ```sh
-          xattr -dr com.apple.quarantine /Applications/DenPod.app
-          ```
-
-          ### Bootloader safety (§14.6)
-
-          A bootloader is the one asset that can brick a device, so it is published only when `DenPod.md` §14.6's device matrix records a hardware run for exactly that image hash. When the matrix has no run, the `.ipod` is omitted rather than offered.
+          - **`DenPod-macOS.dmg`**: The macOS Companion app (everything most people need; already bundles the firmware, bootloader, and Simulator).
+          - **`DenPod-bootloader-ipod6g.ipod`**: Standalone bootloader for manual installs (hardware-tested on iPod Classic 6G).
+          - **`DenPod-firmware-ipod6g-dev.part`** & **`DenPod-firmware-ipod6g-update.denpod`**: Standalone firmware files for manual installs or updates.
+          - **`DenPod-firmware-ipod6g.bin`**, **`denpod-update-manifest`**, **`SHA256SUMS.txt`**: Raw firmware file, app update info, and checksums (`shasum -a 256 -c SHA256SUMS.txt`).
           EOF
 
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "${flags[@]}"
+            gh release upload "$TAG" dist/* --clobber
+          else
             gh release create "$TAG" dist/* \
               --target "$GITHUB_SHA" \
-              --title "DenPod $TAG" \
+              --title "$RELEASE_TITLE" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               "${flags[@]}"
           fi
