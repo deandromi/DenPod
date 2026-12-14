@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 60 · b16df2a · 2026-12-13
+> Revision: 61 · 87739e2 · 2026-12-14
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1672,6 +1672,19 @@ destructive actions deserve:
 If any of those gates cannot be met, the action does not exist. **This is the
 single riskiest thing the product can do to someone's data, and it is the one
 place where being annoying is correct.**
+
+**Owner decision (2026-12-14):** in the companion's animated First Install
+wizard (opened automatically on first launch and reachable afterwards from Updates
+& Repair), the person explicitly chooses either *Create verified raw backup*
+(streaming `.img` + SHA-256 verification before formatting) or *Continue without
+backup* (passing `--no-backup` alongside an explicit data-loss acknowledgement
+toggle). A stock Apple iPod Classic 6G/7G (`0x05AC:0x1261`) is accepted for whole-disk
+preparation only when macOS `diskutil` confirms its whole physical disk layout,
+while DenPod USB Sync Mode (`0x1209:0x0001`) remains unconditionally refused.
+Preparation skips slow journal checks on the freshly partitioned volume,
+writes the bootstrap files and bundled firmware image, safely ejects, and
+transitions automatically into the Apple-Device-Manager-guarded DFU scanner and
+`--bl-inst` (never `--single`) bootloader install.
 
 ### 8.9 Safe mode
 
