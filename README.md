@@ -7,23 +7,43 @@
 
 *Your music, your iPod, your rules, without the hassle.*
 
-A bootloader, firmware, and macOS companion app for the iPod Classic (6th generation), written from scratch. Native HFS+, no FAT32 workarounds, no cloud, a handy companion app and extra features that Apple forgot about. A music player doesn't need advertisements, recaps of your listening history or a tendency to promote you artists through algorithmic nonsense!
+A bootloader, firmware, and macOS companion app for the iPod Classic (6th generation), written from scratch. Native HFS+, no FAT32 workarounds, no cloud, a handy companion app and extra features that Apple and Rockbox forgot about. A music player doesn't need advertisements, recaps of your listening history or a tendency to promote you artists through algorithmic nonsense!
 
-## Status
+## Introduction
 
-DenPod is currently very much in development and I expect to be able to release a V1 for it within a week or 2. It has been tested on multiple iPods as of yet, none of which needed reformatting to an unstable disk format (fat32) and instead kept the safety of the journaling HFS+. The companion app isn't close to finished yet and still lacks most of its practical functionality and use combined with DenPod configured iPods. DenPod currently doesn't include a non-preview releases, a new preview release is however built daily on the latest code from main.
+DenPod is as of the 14th of december 2026 a close to finished operating system for the iPod Classic 6th and 7th generation, with a working sleek and minimal companion app for MacOS 26 and up. The current version as of the 14th of december 2026, DenPod 0.1. This release contains an excellent foundation for all future works that will be done on DenPod, and also is a pleasant introduction to DenPod for the average iPod user. Installation of this version is at the moment pretty easy, the companion app includes the latest version of both the DFU flasher and the firmware package, which are installed with guidance and your supervision.
 
 ### Another firmware/bootloader, why should I choose this one over the one I saw yesterday and the day before that on reddit?
 
-DenPod is (so far) a very stable and lightweight firmware/bootloader for the iPod with a new fresh look compared to refurbished stock os alternatives or radically different firmwares that require more from the user than necessary, who just wants to listen to some music! DenPod also takes great inspiration from Roonserver's perspective on displaying and playing music, with the artist and albums being front and center, the interface sleek and easy to navigate and of course attention to audio quality. DenPod in its current state doesn't live up to the average user their expectations. DenPod is however rapidly improving with the basic functionalities and interfaces for a music player already finished.
+DenPod is (so far) a very stable and lightweight firmware/bootloader for the iPod with a new fresh look compared to refurbished stock os alternatives or radically different firmwares that require more from the user than necessary, who just wants to listen to some music! DenPod also takes great inspiration from Roonserver's perspective on displaying and playing music, with the artists/bands and albums being front and center, the interface sleek and easy to navigate and of course attention to audio quality is present. DenPod in its current state is close to live up to the average user's expectations. Another goal of DenPod is making the iPod as power efficient as possible without losing any functionality whatsoever. Any feedback is much appreciated.
+
+## Current facts and future goals
+
+This header is for a list that continues to grow for facts about DenPod. In the list as seen below are future goals and the things already present that DenPod aims for:
+
+- Complete stable Semi-automatic installation (close to finished)
+- Easy installation (close to finished)
+- Extreme power-efficiency (half-way there)
+- Consistent UI everywhere (half-way there)
+- Wide range of supported audio codecs (half-way there (currently supported: FLAC, ALAC, WAV, AIFF, MP3 & AAC-LC))
+- Complete anti-corruption prevention against loss of **Music** files (finished and tested)
+- Bit-perfect audio (almost technically finished, not tested)
+- Built to sustain a giant library of music (closed to finished)
+- Complete prevention of bricking/destroying the iPod during updates and repairs (finished and tested)
+- No user facing annoyances (finished, always kept measure with during development)
+- True shuffling (technically finished, not tested)
+- Quick repair options (finished, partially tested)
+- Fun games designed for the wheel (finished and tested (current games: sudoku & 2048))
+- More media kinds (finished (current media kinds include: Music, Podcasts, Audiobooks & games))
+- Podcast/audiobooks feed watching (technically finished, not tested)
 
 ## Installation
 
-DenPod currently expects a user to be well experienced with the terminal due to the installation process. The future goal is to have users be able to install the companion app, hook the iPod up in Apple Disk Mode, format the iPod and finally flash the DFU all in the DenPod companion application. Also important to note is that DenPod is currently strictly (Journaled)HFS+ only, FAT32 support won't be added in the future. This choice is to assure stability and actively avoid data corruption and weird glitches that iPods tend to experience when formatted in FAT32. The companion application is also not available for Windows yet, but it may in the future. 
+The whole installation process can be done either manually or semi-automatically via the DenPod application. Semi-automatic installation is however at the moment not the most stable and consistent and can bug out on you randomly during installation. DenPod currently expects a user to be well experienced with the terminal if the semi-automatic installation process fails via the companion application. If that may happen, then fully manual installation is required and can be done as seen here below.
 
 ---
 
-Make sure you have an iPod Classic 6th or 7th generation iPod. Also keep in mind that non-modded HDD iPods have not yet been tested with Denpod, you are responsible for the installation process, any errors that do get caused by the code from DenPod is much appreciated shared on the issues page. The installation goes as follows:
+Make sure you have an iPod Classic 6th or 7th generation iPod. You are responsible for the installation process, any errors that do get caused by the code from DenPod is much appreciated shared on the issues page. The installation goes as follows:
 
 ### Step 1: Preparation (Builds, Apple Device Manager Loop & DFU Detector)
 
