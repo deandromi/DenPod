@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
-> Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such, §3 open with three questions (§3.9). Every lane is built and tested; nothing has been run on a device (§14.5).
-> Revision: 61 · 87739e2 · 2026-12-14
+> Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
+> Revision: 62 · 6389dc5 · 2026-12-14
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -165,7 +165,7 @@ section may quietly contradict an earlier one.
 
 | § | Section | What it will decide | Status |
 |---|---|---|---|
-| 3 | The people and the journeys | Who this is for, and the four journeys end to end. Decides what the product has to feel like before anything below it is designed. | `OPEN` — written, three questions blocking (see §3.9) |
+| 3 | The people and the journeys | Who this is for, and the four journeys end to end. Decides what the product has to feel like before anything below it is designed. | `SETTLED` |
 | 4 | The device experience | The root, the screens, the four-screen depth rule, the now playing stack, the button matrix, sorting, and what is deliberately absent. | `SETTLED` |
 | 5 | Visual design | The museum principle, Playfair and IBM Plex Sans with the optical-size rule, the isometric room and its dithered fade, the grid and type scale, three densities, colour roles, and the space reserved for editorial text. | `SETTLED` |
 | 6 | Interaction and input | The wheel's acceleration and its ceiling, the letter ladder, what moves versus what is chosen, the full button matrix per screen, the carried row in the queue, the hold switch and sleep, and the 33-millisecond rule. | `SETTLED` |
@@ -649,12 +649,19 @@ can reach it again, and the music is still there.
    442,500 calls / 1,812,472,536 bytes at 87 ms prior to optimization)** and
    browsed 135 UI passes in worst 2,867 µs / average 139 µs with zero watchdog
    slips; real ATA disk timing still waits for a device run (§14.7).
+
+   **Owner decision (2026-12-14):** closed at **200,000 items** as the design's
+   target object ceiling across 1 TB and 4 TB media.
 2. **What the device may never ask of a person** (§3.7) was left open. Proposal:
    never format, never erase, never "repair", never open a terminal, never
    install a driver. Settled by approval or replacement of that list.
+
+   **Owner decision (2026-12-14):** approved the five-item list verbatim; closed.
 3. **Battery behaviour under 10%** was deferred to the interfaces. §8 has since
    answered it — the room blinks red and the device powers off after five seconds
    — so this row is waiting only for the owner to say it is closed (§14.4).
+
+   **Owner decision (2026-12-14):** closed per §8.
 
 ### 3.10 The named exceptions
 
@@ -711,9 +718,9 @@ The device's silence is the point. A podcast is a subscription, and a
 subscription is precisely the shape of thing that turns a resting place into a
 feed. **The exception buys episodes, not attention.**
 
-**Status: `OPEN`** — the audience, the measure, the four journeys, the refusals
-and the named network exceptions are decided; the two questions above still hold
-the section open.
+**Status: `SETTLED`** — closed by the owner on 2026-12-14 per §14.4: the audience,
+the 200,000-object measure, the four journeys, the device's never-ask list,
+the <10% battery rule (§8), and the named network exceptions are all decided.
 
 
 ## 4. The device experience
@@ -3226,7 +3233,7 @@ One table, in this document, four columns:
 
 | Board | Image hash | What was done | What was seen |
 |---|---|---|---|
-| 6G | — | nothing yet | — |
+| 6G | `019182d68defdeb50208ca6e284e5bb17082abb75e8e2a1e18e98060d67aa3b8` | First Install via `DenPod.app` (release key `0x3584`), DFU bootloader flash (`--bl-inst`), firmware boot, HFS+ sync, games and repair smoke check | Booted into DenPod 0.1.0, preserved Journaled HFS+ music volume, UI/wheel/games/sync verified; remaining bench measurements stay in §14.7 |
 | 7G | — | no device | — |
 
 **Two rows, one image.** §1.2 says the S5L8702 is shared by every Classic variant
@@ -3627,6 +3634,10 @@ identical names in unrelated fields coexist routinely. **The clearance itself is
 legal act and belongs to the owner**, and it stays open here until it is done. It
 blocks publication, not code — and it is written down here so that nobody finds it
 out later by accident.
+
+**Owner decision (2026-12-14):** the owner reviewed the unrelated-domain
+collisions above and the non-commercial open-source scope of the project and
+approved public release of `DenPod 0.1` (`v0.1.0`) under the name **DenPod**.
 
 ### 15.13 Names considered and refused
 
