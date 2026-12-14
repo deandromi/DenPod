@@ -11,8 +11,9 @@
 // `Unknown//Unsorted`, so the unsorted group is the tail of every list and every
 // cover wall even when its title would sort first.
 //
-// §7.4 is the other half: the only way in is the file picker. There is no drop
-// target, no second library and no automatic change to the device.
+// §7.4 is the other half: every way in — file picker, folder import, or dropped
+// files and folders — still stages through the store's validation, so there is
+// no second library and no automatic change to the device.
 
 import SwiftUI
 import AppKit
@@ -258,6 +259,179 @@ enum LibraryMedia {
     }
 }
 
+// MARK: - Presentation and import helpers
+
+/// Pure presentation decisions shared by the library wall, the detail page and
+/// the menu bar. Keeping them here lets the views agree on wording and import
+/// kinds without duplicating the rules in every body.
+enum DenPodLibraryPresentation {
+    /// The library kind a sidebar section draws, or nil when the section is not
+    /// a track list.
+    static func sectionKind(for section: SidebarSection) -> LibraryKind? {
+        switch section {
+        case .albums, .artists, .tracks: return .music
+        case .podcasts: return .podcasts
+        case .audiobooks: return .audiobooks
+        case .games: return .games
+        case .playlists, .history, .settings, .updatesAndRepair: return nil
+        }
+    }
+
+    /// Where a file or folder dropped on this section is staged.
+    static func importKind(for section: SidebarSection) -> LibraryKind {
+        switch section {
+        case .podcasts: return .podcasts
+        case .audiobooks: return .audiobooks
+        case .games: return .games
+        default: return .music
+        }
+    }
+
+    /// The removal label for a row or detail selection. Device-only items are
+    /// never called staged, because syncing schedules their removal from the
+    /// device rather than forgetting a staged copy.
+    static func removalLabel(
+        for selection: LibrarySelection,
+        isStaged: (Track) -> Bool
+    ) -> String {
+        let base: String
+        switch selection {
+        case .album: base = "Remove Album"
+        case .artist: base = "Remove Artist"
+        case .track: base = "Remove"
+        }
+        let tracks = selection.tracks
+        guard !tracks.isEmpty else { return base }
+        let stagedCount = tracks.filter(isStaged).count
+        if stagedCount == tracks.count { return base + " from Staging" }
+        if stagedCount == 0 { return base + " from Device" }
+        return base
+    }
+
+    /// Whether any path spellings in `pendingPaths` name this track's device
+    /// path under §9.4's case- and Unicode-insensitive folding.
+    static func isRemovalScheduled(_ track: Track,
+                                   pendingPaths: Set<String>) -> Bool {
+        guard !pendingPaths.isEmpty else { return false }
+        let folded = SyncPlanner.foldedDevicePath(track.path)
+        return pendingPaths.contains { SyncPlanner.foldedDevicePath($0) == folded }
+    }
+}
+
+/// Row identity for the library wall.
+///
+/// `Track.contentHash` is the identity of a track's bytes (§7.7), not of a
+/// row: the same bytes can sit at two device paths, and a staged copy can
+/// share a hash with a device file until the merge hides one. SwiftUI's
+/// `ForEach` and the row selection state require unique ids, so a track row is
+/// identified by its folded device path *and* its content hash; the row still
+/// carries the exact `Track` (and therefore the exact path) for opening and
+/// removal.
+enum DenPodLibraryRowIdentity {
+    static func trackID(for track: Track) -> String {
+        "track:\(SyncPlanner.foldedDevicePath(track.path))\u{1F}\(track.contentHash.hex)"
+    }
+
+    /// Whether a store-level content-hash selection names `track`. When the
+    /// view knows the selected path, it disambiguates two paths sharing one
+    /// content hash; without a path the hash match is all there is.
+    static func matches(track: Track, contentHashID: String?,
+                        selectedPath: String?) -> Bool {
+        guard let contentHashID, track.contentHash.hex == contentHashID else {
+            return false
+        }
+        guard let selectedPath else { return true }
+        return SyncPlanner.foldedDevicePath(track.path)
+            == SyncPlanner.foldedDevicePath(selectedPath)
+    }
+
+    /// Whether one row is selected: an explicit row id wins; otherwise a
+    /// store-level track selection matches only the track with the same path
+    /// when the path is known, keeping duplicate-hash rows unambiguous.
+    static func isSelected(rowID: String, rowTracks: [Track],
+                           selectedRowID: String?,
+                           storeSelectedTrackID: String?,
+                           selectedTrackPath: String?) -> Bool {
+        if let selectedRowID { return selectedRowID == rowID }
+        guard let storeSelectedTrackID else { return false }
+        return rowTracks.contains {
+            matches(track: $0, contentHashID: storeSelectedTrackID,
+                    selectedPath: selectedTrackPath)
+        }
+    }
+}
+
+/// Resolves the file URLs a drag-and-drop provider hands over.
+///
+/// Providers may supply a `URL`, an `NSURL`, a path string or the UTF-8 `file:`
+/// URL data AppKit uses. Anything that is not a local file is refused rather
+/// than guessed at; the store then decides whether a folder expands to audio.
+enum DenPodDroppedFileURLs {
+    static func fileURL(from item: Any?) -> URL? {
+        if let url = item as? URL { return url.isFileURL ? url : nil }
+        if let nsurl = item as? NSURL { return nsurl.isFileURL ? nsurl as URL : nil }
+        if let data = item as? Data, let string = String(data: data, encoding: .utf8) {
+            return fileURL(fromString: string)
+        }
+        if let string = item as? String { return fileURL(fromString: string) }
+        return nil
+    }
+
+    static func fileURL(fromString raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), url.isFileURL {
+            return url
+        }
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed)
+        }
+        return nil
+    }
+
+    @MainActor
+    static func loadURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier,
+                              options: nil) { item, _ in
+                continuation.resume(returning: fileURL(from: item))
+            }
+        }
+    }
+}
+
+@MainActor
+enum DenPodDropHandler {
+    /// Accept a set of dragged providers and hand the resolved local URLs to
+    /// `store.addURLs`, which expands folders and stages through the app.
+    static func importDropped(
+        providers: [NSItemProvider],
+        kind: LibraryKind,
+        into store: CompanionStore,
+        onError: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        let matching = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !matching.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in matching {
+                if let url = await DenPodDroppedFileURLs.loadURL(from: provider),
+                   FileManager.default.fileExists(atPath: url.path) {
+                    urls.append(url)
+                }
+            }
+            guard !urls.isEmpty else {
+                onError("Dropped items were not readable files or folders.")
+                return
+            }
+            await store.addURLs(urls, kind: kind)
+        }
+        return true
+    }
+}
+
 // MARK: - Small shared formatting
 
 /// 44100 becomes "44.1 kHz"; 48000 becomes "48 kHz". Never a rounded lie.
@@ -364,7 +538,7 @@ struct LibraryCoverView: View {
         .frame(width: size, height: size)
         .clipped()
         .accessibilityLabel(Text(image == nil ? "No cover art" : "Cover art"))
-        .task(id: "\(track?.contentHash.hex ?? ""):\(fetchedCoverByteCount)") {
+        .task(id: "\(track?.contentHash.hex ?? ""):\(fetchedCoverByteCount):\(store.isFetchingArtwork)") {
             image = nil
             didFinish = false
 
@@ -377,7 +551,8 @@ struct LibraryCoverView: View {
             let embedded = await LibraryMedia.artwork(for: track, deviceRoot: root)
             if let embedded {
                 image = embedded
-            } else if let cached = store.fetchedCovers[track.contentHash] {
+            } else if let cached = store.fetchedCovers[track.contentHash]
+                        ?? store.cachedArtwork(for: track.contentHash) {
                 image = NSImage(data: cached)
             }
             didFinish = true
@@ -400,6 +575,8 @@ private struct LibraryRow: Identifiable {
 }
 
 private struct LibraryRowView: View {
+    @Environment(CompanionStore.self) private var store
+
     let row: LibraryRow
     let density: LibraryDensity
     let accent: Color
@@ -429,14 +606,25 @@ private struct LibraryRowView: View {
             Button("Open Details", action: onOpen)
             Divider()
             Button(removalLabel, role: .destructive, action: onRemove)
+            if isScheduledForRemoval {
+                Button("Cancel Pending Removals") {
+                    store.cancelPendingDeviceRemovals()
+                }
+            }
         }
     }
 
     private var removalLabel: String {
-        switch row.selection {
-        case .album: return "Remove Album from Staging"
-        case .artist: return "Remove Artist from Staging"
-        case .track: return "Remove from Staging"
+        DenPodLibraryPresentation.removalLabel(for: row.selection) {
+            store.isStaged($0)
+        }
+    }
+
+    private var isScheduledForRemoval: Bool {
+        let pending = store.pendingDeviceRemovalPaths
+        guard !pending.isEmpty else { return false }
+        return row.selection.tracks.contains {
+            DenPodLibraryPresentation.isRemovalScheduled($0, pendingPaths: pending)
         }
     }
 
@@ -539,13 +727,21 @@ public struct LibraryBrowserView: View {
     @State private var loadedFacts: [ContentHash: TrackFacts] = [:]
     @State private var isLoadingFacts = false
     @State private var selectedRowID: String?
+    @State private var selectedTrackPath: String?
     @State private var selection: LibrarySelection?
     @State private var isInspectorPresented = false
     @State private var isImporterPresented = false
     @State private var importError: String?
+    @State private var operationNotice: String?
+    @State private var isDropTargeted = false
     @State private var newPlaylistName = ""
+    @State private var selectedPlaylistID: String?
+    @State private var isRenamingPlaylist = false
+    @State private var renamePlaylistText = ""
     @State private var feedURLInput = ""
     @State private var isFetchingFeed = false
+    @State private var episodeSearchText = ""
+    @State private var isDownloadingAllEpisodes = false
     // §7.1: search is a Mac decision tool (§4.6/§4.11 keep it off the device).
     // `searchText` is what is typed; `debouncedSearchText` is what rows are
     // filtered by, 200 ms behind it, so a 200k-track library (§3.9) is not
@@ -554,7 +750,7 @@ public struct LibraryBrowserView: View {
     // itself never auto-syncs anything (§7.4); it only narrows the wall.
     @State private var searchText = ""
     @State private var debouncedSearchText = ""
-    @State private var searchHaystacks: [ContentHash: String] = [:]
+    @State private var searchHaystacks: [String: String] = [:]
 
     public init(section: SidebarSection) {
         self.section = section
@@ -572,26 +768,42 @@ public struct LibraryBrowserView: View {
                     .padding(.top, 8)
             }
 
+            if let notice = headerNotice, notice != importError {
+                Text(notice)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 6)
+            }
+
+            if !store.pendingDeviceRemovalPaths.isEmpty {
+                pendingRemovalBanner
+            }
+
             if section == .playlists {
                 playlistsWorkspace
-            } else {
-                if section == .podcasts {
-                    podcastsBar
-                }
-
-                if sectionTracks.isEmpty && (section != .podcasts || store.podcastFeeds.isEmpty) {
-                    emptyState
-                } else if isLoadingFacts {
-                    loadingState
-                } else if isSearching && displayedRows.isEmpty {
-                    noResultsState
-                } else if !sectionTracks.isEmpty {
-                    list
-                }
+            } else if section == .podcasts {
+                podcastsWorkspace
+            } else if sectionTracks.isEmpty {
+                emptyState
+            } else if isLoadingFacts {
+                loadingState
+            } else if isSearching && displayedRows.isEmpty {
+                noResultsState
+            } else if !sectionTracks.isEmpty {
+                list
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DenPodTheme.canvas)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .overlay {
+            if isDropTargeted {
+                dropOverlay
+            }
+        }
         .task(id: sectionTracks) {
             await loadFacts()
         }
@@ -611,7 +823,8 @@ public struct LibraryBrowserView: View {
             case .success(let urls):
                 guard !urls.isEmpty else { return }
                 importError = nil
-                Task { await store.addFiles(urls: urls, kind: importKind) }
+                operationNotice = nil
+                Task { await store.addURLs(urls, kind: importKind) }
             case .failure(let error):
                 importError = "Could not add files: \(error.localizedDescription)"
             }
@@ -621,20 +834,70 @@ public struct LibraryBrowserView: View {
                 .inspectorColumnWidth(min: 320, ideal: 400, max: 520)
         }
         .onChange(of: section) { _, _ in
+            selectedTrackPath = selection?.primaryTrack?.path
             selectedRowID = nil
             selection = nil
             isInspectorPresented = false
             importError = nil
+            operationNotice = nil
             searchText = ""
             debouncedSearchText = ""
+            episodeSearchText = ""
+            isRenamingPlaylist = false
+            isDropTargeted = false
         }
+    }
+
+    private var headerNotice: String? {
+        operationNotice ?? store.artworkStatusMessage
+    }
+
+    private var pendingRemovalBanner: some View {
+        let count = store.pendingDeviceRemovalPaths.count
+        return HStack(spacing: 10) {
+            Image(systemName: "trash")
+                .foregroundStyle(DenPodTheme.roomEmpty)
+                .accessibilityHidden(true)
+            Text("\(count) device \(count == 1 ? "item" : "items") scheduled for removal on the next sync.")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            Spacer(minLength: 12)
+
+            Button("Cancel Pending Removals") {
+                store.cancelPendingDeviceRemovals()
+                operationNotice = "Pending device removals cancelled."
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 8)
+        .background(DenPodTheme.surface)
+        .denPodBlockHairline()
+    }
+
+    private var dropOverlay: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .stroke(store.accent.color,
+                    style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+            .padding(10)
+            .overlay {
+                Text("Drop audio files or folders to add")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(DenPodTheme.surface, in: Capsule())
+            }
+            .allowsHitTesting(false)
     }
 
     // MARK: Header
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 16) {
+            HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(section.title)
                         .font(DenPodTheme.displayFont)
@@ -647,8 +910,14 @@ public struct LibraryBrowserView: View {
 
                 Spacer(minLength: 16)
 
-                if supportsAudioImport && !sectionTracks.isEmpty {
-                    addFilesButton
+                HStack(spacing: 8) {
+                    if supportsAudioImport {
+                        addMenu
+                    }
+                    if supportsArtworkTools {
+                        artworkControls
+                        lyricsControls
+                    }
                 }
             }
             .padding(.horizontal, 28)
@@ -663,15 +932,159 @@ public struct LibraryBrowserView: View {
         .denPodBlockHairline()
     }
 
-    private var addFilesButton: some View {
-        Button {
-            isImporterPresented = true
+    private var supportsArtworkTools: Bool {
+        switch section {
+        case .albums, .artists, .tracks, .podcasts, .audiobooks:
+            return true
+        case .playlists, .games, .history, .settings, .updatesAndRepair:
+            return false
+        }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button {
+                isImporterPresented = true
+            } label: {
+                Label("Add Audio Files…", systemImage: "doc.badge.plus")
+            }
+
+            Button {
+                presentAddFolderPanel()
+            } label: {
+                Label("Add Folder…", systemImage: "folder.badge.plus")
+            }
+
+            if !store.recentFolders.isEmpty {
+                Section("Recent Folders") {
+                    ForEach(store.recentFolders.prefix(6), id: \.self) { path in
+                        Button(URL(fileURLWithPath: path).lastPathComponent.isEmpty
+                               ? path
+                               : URL(fileURLWithPath: path).lastPathComponent) {
+                            let url = DenPodDroppedFileURLs.fileURL(fromString: path)
+                                ?? URL(fileURLWithPath: path)
+                            Task { @MainActor in
+                                importError = nil
+                                operationNotice = nil
+                                await store.addURLs([url], kind: importKind)
+                            }
+                        }
+                        .help(path)
+                    }
+                }
+            }
         } label: {
-            Label("Add Audio Files…", systemImage: "plus")
+            Label("Add", systemImage: "plus")
                 .font(DenPodTheme.infoFont)
         }
         .buttonStyle(.glass)
-        .help("Add audio files to the library")
+        .help("Add audio files or a folder to the library")
+    }
+
+    @ViewBuilder
+    private var artworkControls: some View {
+        if store.isFetchingArtwork {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                if let progress = store.artworkBatchProgress {
+                    ProgressView(value: min(max(progress.fractionCompleted, 0), 1))
+                        .frame(width: 64)
+                    Text("\(progress.completedAlbums)/\(progress.totalAlbums)")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+                Button("Cancel") {
+                    store.cancelArtworkFetch()
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+                .help("Cancel fetching cover art")
+            }
+            .help("Fetching missing cover art…")
+        } else {
+            Button {
+                operationNotice = nil
+                Task { @MainActor in
+                    await store.fetchMissingArtwork()
+                }
+            } label: {
+                Label("Fetch Missing Artwork", systemImage: "photo.on.rectangle.angled")
+                    .font(DenPodTheme.infoFont)
+            }
+            .buttonStyle(.glass)
+            .disabled(store.isSyncing)
+            .help("Look up cover art for tracks that have none")
+        }
+    }
+
+    private var lyricsTargetTracks: [Track] {
+        if let selection {
+            return selection.tracks.filter { store.isStaged($0) }
+        }
+        return sectionTracks.filter { store.isStaged($0) }
+    }
+
+    @ViewBuilder
+    private var lyricsControls: some View {
+        if store.isFetchingLyrics {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Fetching Lyrics…")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+            }
+            .help("Looking up lyrics…")
+        } else {
+            Button {
+                operationNotice = nil
+                let tracks = lyricsTargetTracks
+                guard !tracks.isEmpty else { return }
+                Task { @MainActor in
+                    let count = await store.fetchLyrics(for: tracks)
+                    if count > 0 {
+                        operationNotice = "Fetched lyrics for \(count) track\(count == 1 ? "" : "s")."
+                    } else {
+                        operationNotice = store.statusMessage ?? "No lyrics were found."
+                    }
+                }
+            } label: {
+                Label("Fetch Lyrics", systemImage: "text.quote")
+                    .font(DenPodTheme.infoFont)
+            }
+            .buttonStyle(.glass)
+            .disabled(lyricsTargetTracks.isEmpty || store.isSyncing)
+            .help("Look up timed lyrics for the selected or staged tracks")
+        }
+    }
+
+    @MainActor
+    private func presentAddFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.prompt = "Add Folder"
+        panel.message = "Choose folders to add audio files from."
+        guard panel.runModal() == .OK else { return }
+        let urls = panel.urls
+        guard !urls.isEmpty else { return }
+        importError = nil
+        operationNotice = nil
+        Task { @MainActor in
+            await store.addURLs(urls, kind: importKind)
+        }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        DenPodDropHandler.importDropped(
+            providers: providers,
+            kind: importKind,
+            into: store
+        ) { message in
+            importError = message
+        }
     }
 
     /// Search is offered in every section whose rows come from tracks.
@@ -782,14 +1195,24 @@ public struct LibraryBrowserView: View {
             }
 
             if supportsAudioImport {
-                Button {
-                    isImporterPresented = true
-                } label: {
-                    Label("Add Audio Files…", systemImage: "plus")
-                        .font(DenPodTheme.infoFont)
+                HStack(spacing: 10) {
+                    Button {
+                        isImporterPresented = true
+                    } label: {
+                        Label("Add Audio Files…", systemImage: "plus")
+                            .font(DenPodTheme.infoFont)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(store.accent.color)
+
+                    Button {
+                        presentAddFolderPanel()
+                    } label: {
+                        Label("Add Folder…", systemImage: "folder.badge.plus")
+                            .font(DenPodTheme.infoFont)
+                    }
+                    .buttonStyle(.glass)
                 }
-                .buttonStyle(.glassProminent)
-                .tint(store.accent.color)
                 .padding(.top, 2)
             }
         }
@@ -799,93 +1222,446 @@ public struct LibraryBrowserView: View {
 
     // MARK: Playlists & Podcasts
 
-    private var playlistsWorkspace: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 10) {
-                    TextField("New playlist name", text: $newPlaylistName)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 280)
+    // MARK: - Playlists
 
-                    Button("Create Playlist") {
-                        let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !name.isEmpty else { return }
-                        store.addPlaylist(name: name)
-                        newPlaylistName = ""
+    private var effectivePlaylist: DenPodPlaylist? {
+        if let selectedPlaylistID,
+           let selected = store.playlists.first(where: { $0.id == selectedPlaylistID }) {
+            return selected
+        }
+        return store.playlists.first
+    }
+
+    private var playlistsWorkspace: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                TextField("New playlist name", text: $newPlaylistName)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 260)
+
+                Button("Create Playlist") {
+                    createPlaylist()
+                }
+                .buttonStyle(.glassProminent)
+                .tint(store.accent.color)
+                .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    presentImportPlaylistPanel()
+                } label: {
+                    Label("Import M3U…", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.glass)
+
+                Spacer()
+
+                if store.settingsAndPlaylistsDirty {
+                    Label("Unsaved changes", systemImage: "exclamationmark.circle")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .help("Settings and playlist edits are written on the next sync.")
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 14)
+
+            if store.playlists.isEmpty {
+                emptyPlaylistsState
+            } else {
+                HStack(spacing: 0) {
+                    playlistSidebar
+                        .frame(width: 220)
+                    Divider()
+                    playlistEditor
+                        .frame(maxWidth: .infinity, maxHeight: .infinity,
+                               alignment: .topLeading)
+                }
+            }
+        }
+        .onAppear {
+            if selectedPlaylistID == nil {
+                selectedPlaylistID = store.playlists.first?.id
+            }
+        }
+        .onChange(of: store.playlists) { _, newPlaylists in
+            if !newPlaylists.contains(where: { $0.id == selectedPlaylistID }) {
+                selectedPlaylistID = newPlaylists.first?.id
+            }
+        }
+    }
+
+    private var emptyPlaylistsState: some View {
+        VStack(spacing: 10) {
+            Text("No playlists yet")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            Text("Create one above or import an .m3u file. Playlists sync to /Playlists/*.m3u on the DenPod.")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
+    }
+
+    private var playlistSidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(store.playlists) { playlist in
+                    let isSelected = effectivePlaylist?.id == playlist.id
+                    Button {
+                        selectedPlaylistID = playlist.id
+                        isRenamingPlaylist = false
+                        operationNotice = nil
+                    } label: {
+                        HStack(spacing: 8) {
+                            Rectangle()
+                                .fill(isSelected ? store.accent.color : Color.clear)
+                                .frame(width: 3)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(playlist.name)
+                                    .font(DenPodTheme.nameFont)
+                                    .foregroundStyle(isSelected
+                                                     ? store.accent.color
+                                                     : DenPodTheme.ink)
+                                    .lineLimit(1)
+                                Text(denPodCountText(playlist.trackPaths.count,
+                                                     singular: "track"))
+                                    .font(DenPodTheme.metaFont)
+                                    .foregroundStyle(DenPodTheme.muted)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var playlistEditor: some View {
+        if let playlist = effectivePlaylist {
+            playlistEditorBody(playlist)
+        } else {
+            Text("Select a playlist")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func playlistEditorBody(_ playlist: DenPodPlaylist) -> some View {
+        let availablePaths = availablePlaylistPaths(for: playlist)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                if isRenamingPlaylist {
+                    TextField("Playlist name", text: $renamePlaylistText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 240)
+                    Button("Save") {
+                        commitPlaylistRename(playlist)
                     }
                     .buttonStyle(.glassProminent)
                     .tint(store.accent.color)
-                    .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                if store.playlists.isEmpty {
-                    Text("No playlists yet. Create one above to sync /Playlists/*.m3u on the DenPod.")
-                        .font(DenPodTheme.infoFont)
-                        .foregroundStyle(DenPodTheme.muted)
-                        .padding(.top, 12)
-                } else {
-                    let availablePaths = Array(
-                        Set(store.stagedTracks.map(\.path) + store.deviceSnapshot.entries.map(\.path))
-                    ).sorted()
-
-                    ForEach(store.playlists) { playlist in
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(playlist.name)
-                                        .font(DenPodTheme.headingFont)
-                                        .foregroundStyle(DenPodTheme.ink)
-                                    Text(denPodCountText(playlist.trackPaths.count, singular: "track"))
-                                        .font(DenPodTheme.metaFont)
-                                        .foregroundStyle(DenPodTheme.muted)
-                                }
-
-                                Spacer()
-
-                                if !availablePaths.isEmpty {
-                                    Menu("Add Track") {
-                                        ForEach(availablePaths, id: \.self) { path in
-                                            Button(path) {
-                                                store.addTrack(path, toPlaylist: playlist.name)
-                                            }
-                                        }
-                                    }
-                                    .buttonStyle(.glass)
-                                }
-
-                                Button("Delete", role: .destructive) {
-                                    store.deletePlaylist(id: playlist.id)
-                                }
-                                .buttonStyle(.glass)
-                            }
-
-                            if playlist.trackPaths.isEmpty {
-                                Text("Empty playlist")
-                                    .font(DenPodTheme.metaFont)
-                                    .foregroundStyle(DenPodTheme.muted)
-                            } else {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(playlist.trackPaths, id: \.self) { path in
-                                        Text(path)
-                                            .font(DenPodTheme.metaFont)
-                                            .foregroundStyle(DenPodTheme.ink)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14)
-                                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-                        }
+                    .disabled(renamePlaylistText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Cancel") {
+                        isRenamingPlaylist = false
                     }
+                    .buttonStyle(.glass)
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(playlist.name)
+                            .font(DenPodTheme.headingFont)
+                            .foregroundStyle(DenPodTheme.ink)
+                        Text(denPodCountText(playlist.trackPaths.count, singular: "track"))
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                    Spacer()
+                    Button("Rename") {
+                        renamePlaylistText = playlist.name
+                        isRenamingPlaylist = true
+                    }
+                    .buttonStyle(.glass)
+
+                    Button {
+                        presentExportPlaylistPanel(playlist)
+                    } label: {
+                        Label("Export M3U…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.glass)
+
+                    Button("Delete", role: .destructive) {
+                        deletePlaylist(playlist)
+                    }
+                    .buttonStyle(.glass)
                 }
             }
-            .padding(28)
+
+            HStack(spacing: 10) {
+                Menu {
+                    if availablePaths.isEmpty {
+                        Text("No tracks available")
+                    } else {
+                        ForEach(availablePaths, id: \.self) { path in
+                            Button(path) {
+                                store.addTrack(path, toPlaylistID: playlist.id)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Add Track", systemImage: "plus")
+                }
+                .buttonStyle(.glass)
+                .disabled(availablePaths.isEmpty)
+
+                Spacer()
+
+                if store.settingsAndPlaylistsDirty {
+                    Text("Unsaved edits — sync to write settings and playlists to the device.")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                }
+            }
+
+            if playlist.trackPaths.isEmpty {
+                Text("Empty playlist. Use Add Track or import an M3U file.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .padding(.top, 8)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(playlist.trackPaths.enumerated()), id: \.offset) { index, path in
+                            playlistTrackRow(playlist: playlist, index: index, path: path)
+                        }
+                    }
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+        .padding(18)
+    }
+
+    private func availablePlaylistPaths(for playlist: DenPodPlaylist) -> [String] {
+        let existing = Set(playlist.trackPaths.map { SyncPlanner.foldedDevicePath($0) })
+        return Array(Set(store.libraryTracks.map(\.path)))
+            .filter { !existing.contains(SyncPlanner.foldedDevicePath($0)) }
+            .sorted()
+    }
+
+    private func playlistTrackRow(playlist: DenPodPlaylist, index: Int,
+                                  path: String) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .lineLimit(1)
+                Text(path)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                store.moveTrack(inPlaylistID: playlist.id, from: index, to: index - 1)
+            } label: {
+                Image(systemName: "arrow.up")
+            }
+            .buttonStyle(.plain)
+            .disabled(index == 0)
+            .help("Move track up")
+
+            Button {
+                store.moveTrack(inPlaylistID: playlist.id, from: index, to: index + 1)
+            } label: {
+                Image(systemName: "arrow.down")
+            }
+            .buttonStyle(.plain)
+            .disabled(index >= playlist.trackPaths.count - 1)
+            .help("Move track down")
+
+            Button {
+                store.removeTrack(at: index, fromPlaylistID: playlist.id)
+            } label: {
+                Image(systemName: "minus.circle")
+            }
+            .buttonStyle(.plain)
+            .help("Remove track from playlist")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func createPlaylist() {
+        let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        importError = nil
+        operationNotice = nil
+        store.addPlaylist(name: name)
+        if let created = store.playlists.first(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }) {
+            selectedPlaylistID = created.id
+            operationNotice = "Created playlist \(created.name)."
+        } else {
+            importError = "A playlist named \(name) already exists or the name is invalid."
+        }
+        newPlaylistName = ""
+    }
+
+    private func commitPlaylistRename(_ playlist: DenPodPlaylist) {
+        let newName = renamePlaylistText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty else {
+            importError = "Enter a playlist name."
+            return
+        }
+        if newName == playlist.name {
+            isRenamingPlaylist = false
+            return
+        }
+        importError = nil
+        operationNotice = nil
+        let before = store.playlists
+        let result = store.renamePlaylist(id: playlist.id, to: newName)
+        let after = store.playlists
+        if after != before {
+            if let renamed = after.first(where: {
+                $0.name.caseInsensitiveCompare(newName) == .orderedSame
+            }) {
+                selectedPlaylistID = renamed.id
+            }
+            isRenamingPlaylist = false
+            operationNotice = "Renamed playlist to \(newName)."
+        } else {
+            importError = result.flatMap { $0.isEmpty ? nil : $0 }
+                ?? "Could not rename playlist to \(newName)."
+        }
+    }
+
+    private func deletePlaylist(_ playlist: DenPodPlaylist) {
+        store.deletePlaylist(id: playlist.id)
+        if selectedPlaylistID == playlist.id {
+            selectedPlaylistID = store.playlists.first?.id
+        }
+        isRenamingPlaylist = false
+        operationNotice = "Deleted playlist \(playlist.name)."
+    }
+
+    @MainActor
+    private func presentImportPlaylistPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        var types: [UTType] = []
+        for ext in ["m3u", "m3u8"] {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
+        if types.isEmpty { types = [.plainText] }
+        panel.allowedContentTypes = types
+        panel.prompt = "Import Playlist"
+        panel.message = "Choose an .m3u or .m3u8 playlist to import."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        importError = nil
+        operationNotice = nil
+        let before = store.playlists
+        let result = store.importPlaylistM3U(from: url)
+        let after = store.playlists
+        let expectedName = url.deletingPathExtension().lastPathComponent
+        if after != before {
+            let imported = after.first(where: {
+                $0.name.caseInsensitiveCompare(expectedName) == .orderedSame
+            }) ?? after.first(where: { !before.contains($0) })
+            if let imported {
+                selectedPlaylistID = imported.id
+                operationNotice = "Imported \(imported.name)."
+            } else {
+                operationNotice = "Imported playlist."
+            }
+        } else if let result, !result.isEmpty {
+            importError = result
+        } else {
+            importError = "No playlists were imported from \(url.lastPathComponent)."
+        }
+    }
+
+    @MainActor
+    private func presentExportPlaylistPanel(_ playlist: DenPodPlaylist) {
+        guard let content = store.exportPlaylistM3U(id: playlist.id) else {
+            importError = "Could not export playlist \(playlist.name)."
+            return
+        }
+        let panel = NSSavePanel()
+        if let type = UTType(filenameExtension: "m3u") {
+            panel.allowedContentTypes = [type]
+        } else {
+            panel.allowedContentTypes = [.plainText]
+        }
+        panel.nameFieldStringValue = "\(playlist.name).m3u"
+        panel.prompt = "Export M3U"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            operationNotice = "Exported \(url.lastPathComponent)."
+        } catch {
+            importError = "Could not export playlist: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Podcasts
+
+    private var podcastsWorkspace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                podcastsBar
+
+                if sectionTracks.isEmpty && store.podcastFeeds.isEmpty {
+                    emptyState
+                        .frame(maxWidth: .infinity, minHeight: 320)
+                } else if isLoadingFacts && !sectionTracks.isEmpty {
+                    loadingState
+                        .frame(minHeight: 120)
+                } else if !sectionTracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Library Podcasts")
+                            .font(DenPodTheme.headingFont)
+                            .foregroundStyle(DenPodTheme.ink)
+
+                        if isSearching && displayedRows.isEmpty {
+                            noResultsState
+                        } else {
+                            ForEach(displayedRows) { row in
+                                LibraryRowView(
+                                    row: row,
+                                    density: .compact,
+                                    accent: store.accent.color,
+                                    showFormat: store.showFormatAndBitrate,
+                                    isSelected: isSelected(row),
+                                    onOpen: { open(row) },
+                                    onRemove: { remove(row) }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                }
+            }
+            .padding(.bottom, 24)
         }
     }
 
@@ -894,90 +1670,315 @@ public struct LibraryBrowserView: View {
             HStack(spacing: 10) {
                 TextField("Podcast RSS feed URL (https://…)", text: $feedURLInput)
                     .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 360)
+                    .frame(maxWidth: 420)
 
                 Button(isFetchingFeed ? "Fetching…" : "Add Feed") {
-                    let raw = feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard let url = URL(string: raw), !isFetchingFeed else {
-                        importError = "Enter a valid podcast RSS URL."
-                        return
-                    }
-                    importError = nil
-                    isFetchingFeed = true
-                    Task { @MainActor in
-                        defer { isFetchingFeed = false }
-                        do {
-                            let feed = try await PodcastFeedClient().fetchFeed(url: url)
-                            if !store.podcastFeeds.contains(where: { $0.feedURL == feed.feedURL }) {
-                                store.podcastFeeds.append(feed)
-                            }
-                            feedURLInput = ""
-                        } catch {
-                            importError = error.localizedDescription
-                        }
-                    }
+                    addFeedFromInput()
                 }
                 .buttonStyle(.glass)
                 .disabled(feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isFetchingFeed)
             }
 
+            HStack(spacing: 8) {
+                Button {
+                    operationNotice = nil
+                    Task { @MainActor in
+                        await store.refreshPodcastFeeds()
+                    }
+                } label: {
+                    if store.isRefreshingPodcasts {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Refreshing…")
+                        }
+                    } else {
+                        Label("Refresh All", systemImage: "arrow.clockwise")
+                    }
+                }
+                .buttonStyle(.glass)
+                .disabled(store.podcastFeeds.isEmpty || store.isRefreshingPodcasts || store.isSyncing)
+
+                Button {
+                    presentImportOPMLPanel()
+                } label: {
+                    Label("Import OPML…", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.glass)
+
+                Button {
+                    presentExportOPMLPanel()
+                } label: {
+                    Label("Export OPML…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.glass)
+                .disabled(store.podcastFeeds.isEmpty)
+
+                Button {
+                    downloadAllNewEpisodes()
+                } label: {
+                    if isDownloadingAllEpisodes {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Downloading…")
+                        }
+                    } else {
+                        Label("Download All New", systemImage: "arrow.down.circle")
+                    }
+                }
+                .buttonStyle(.glass)
+                .disabled(store.podcastFeeds.isEmpty || isDownloadingAllEpisodes
+                          || store.isRefreshingPodcasts || store.isSyncing)
+            }
+
+            if let status = store.statusMessage, !status.isEmpty {
+                Text(status)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if !store.podcastFeeds.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                        .accessibilityHidden(true)
+                    TextField("Search episodes", text: $episodeSearchText)
+                        .textFieldStyle(.plain)
+                        .font(DenPodTheme.infoFont)
+                    if !episodeSearchText.isEmpty {
+                        Button {
+                            episodeSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(DenPodTheme.muted)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear episode search")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: 420, alignment: .leading)
+                .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+                }
+
                 ForEach(store.podcastFeeds) { feed in
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(feed.title)
-                                    .font(DenPodTheme.nameFont)
-                                    .foregroundStyle(DenPodTheme.ink)
-                                Text(denPodCountText(feed.episodes.count, singular: "episode"))
-                                    .font(DenPodTheme.metaFont)
-                                    .foregroundStyle(DenPodTheme.muted)
-                            }
-                            Spacer()
-                        }
-
-                        if !feed.episodes.isEmpty {
-                            Divider().background(DenPodTheme.hairline.opacity(0.6))
-                            ForEach(Array(feed.episodes.prefix(8))) { episode in
-                                let isDownloading = store.downloadingEpisodeIDs.contains(episode.id)
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(episode.title)
-                                            .font(DenPodTheme.infoFont)
-                                            .foregroundStyle(DenPodTheme.ink)
-                                            .lineLimit(1)
-                                        if let duration = episode.durationSeconds {
-                                            Text("\(duration / 60)m \(duration % 60)s")
-                                                .font(.caption2)
-                                                .foregroundStyle(DenPodTheme.muted)
-                                        }
-                                    }
-
-                                    Spacer()
-
-                                    Button(isDownloading ? "Downloading…" : "Download & Stage") {
-                                        Task { @MainActor in
-                                            await store.downloadAndStagePodcastEpisode(episode)
-                                        }
-                                    }
-                                    .buttonStyle(.glass)
-                                    .disabled(isDownloading)
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-                    }
+                    podcastFeedCard(feed)
                 }
             }
         }
         .padding(.horizontal, 28)
         .padding(.top, 14)
+    }
+
+    private func filteredEpisodes(in feed: PodcastFeed) -> [PodcastEpisode] {
+        let query = episodeSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return feed.episodes }
+        if feed.title.localizedCaseInsensitiveContains(query) {
+            return feed.episodes
+        }
+        return feed.episodes.filter { episode in
+            episode.title.localizedCaseInsensitiveContains(query)
+                || (episode.publishedDateText?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    private func podcastFeedCard(_ feed: PodcastFeed) -> some View {
+        let episodes = filteredEpisodes(in: feed)
+        let query = episodeSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(feed.title)
+                        .font(DenPodTheme.nameFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                    HStack(spacing: 6) {
+                        Text(denPodCountText(feed.episodes.count, singular: "episode"))
+                        Text("·")
+                        Text(feed.feedURL.host ?? feed.feedURL.absoluteString)
+                    }
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .lineLimit(1)
+                }
+                Spacer()
+            }
+
+            if !episodes.isEmpty {
+                Divider().background(DenPodTheme.hairline.opacity(0.6))
+                ForEach(episodes) { episode in
+                    podcastEpisodeRow(episode)
+                }
+            } else if feed.episodes.isEmpty {
+                Text("No episodes in this feed.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+            } else if !query.isEmpty {
+                Text("No episodes match \u{201C}\(query)\u{201D}.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+        }
+    }
+
+    private func podcastEpisodeRow(_ episode: PodcastEpisode) -> some View {
+        let isDownloading = store.downloadingEpisodeIDs.contains(episode.id)
+        let isDownloaded = store.isPodcastEpisodeDownloaded(episode)
+
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(episode.title)
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .lineLimit(2)
+                HStack(spacing: 8) {
+                    if let duration = episode.durationSeconds {
+                        Text("\(duration / 60)m \(duration % 60)s")
+                            .font(.caption2)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                    if let date = episode.publishedDateText, !date.isEmpty {
+                        Text(date)
+                            .font(.caption2)
+                            .foregroundStyle(DenPodTheme.muted)
+                            .lineLimit(1)
+                    }
+                    if isDownloaded {
+                        Label("Downloaded", systemImage: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(DenPodTheme.roomSync)
+                    }
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            Button(isDownloaded
+                   ? "Downloaded"
+                   : (isDownloading ? "Downloading…" : "Download & Stage")) {
+                Task { @MainActor in
+                    await store.downloadAndStagePodcastEpisode(episode)
+                }
+            }
+            .buttonStyle(.glass)
+            .disabled(isDownloading || isDownloaded)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func addFeedFromInput() {
+        let raw = feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil,
+              !isFetchingFeed else {
+            importError = "Enter a valid podcast RSS URL."
+            return
+        }
+        importError = nil
+        operationNotice = nil
+        isFetchingFeed = true
+        Task { @MainActor in
+            defer { isFetchingFeed = false }
+            do {
+                let feed = try await PodcastFeedClient().fetchFeed(url: url)
+                if let index = store.podcastFeeds.firstIndex(where: {
+                    $0.feedURL == feed.feedURL
+                }) {
+                    store.podcastFeeds[index] = feed
+                    operationNotice = "Updated \(feed.title)."
+                } else {
+                    store.podcastFeeds.append(feed)
+                    operationNotice = "Added \(feed.title)."
+                }
+                feedURLInput = ""
+            } catch {
+                importError = "Could not add feed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func downloadAllNewEpisodes() {
+        guard !isDownloadingAllEpisodes else { return }
+        importError = nil
+        operationNotice = nil
+        isDownloadingAllEpisodes = true
+        Task { @MainActor in
+            defer { isDownloadingAllEpisodes = false }
+            let count = await store.downloadAllNewPodcastEpisodes()
+            if count > 0 {
+                operationNotice = "Downloaded \(count) new episode\(count == 1 ? "" : "s")."
+            } else {
+                operationNotice = store.statusMessage ?? "No new episodes to download."
+            }
+        }
+    }
+
+    @MainActor
+    private func presentImportOPMLPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        var types: [UTType] = [.xml]
+        if let opml = UTType(filenameExtension: "opml") {
+            types.insert(opml, at: 0)
+        }
+        panel.allowedContentTypes = types
+        panel.prompt = "Import OPML"
+        panel.message = "Choose an OPML file exported from another podcast app."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        importError = nil
+        operationNotice = nil
+        Task { @MainActor in
+            let message = await store.importPodcastOPML(from: url)
+            if !message.isEmpty {
+                if message.localizedCaseInsensitiveContains("could not")
+                    || message.localizedCaseInsensitiveContains("failed")
+                    || message.localizedCaseInsensitiveContains("error") {
+                    importError = message
+                } else {
+                    operationNotice = message
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func presentExportOPMLPanel() {
+        let content = store.exportPodcastOPML()
+        guard !content.isEmpty else {
+            importError = "No podcast feeds to export."
+            return
+        }
+        let panel = NSSavePanel()
+        if let opml = UTType(filenameExtension: "opml") {
+            panel.allowedContentTypes = [opml]
+        } else {
+            panel.allowedContentTypes = [.xml]
+        }
+        panel.nameFieldStringValue = "DenPod Podcasts.opml"
+        panel.prompt = "Export OPML"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            operationNotice = "Exported podcast subscriptions to \(url.lastPathComponent)."
+        } catch {
+            importError = "Could not export OPML: \(error.localizedDescription)"
+        }
     }
 
     /// The library has tracks but the settled query matches none of them.
@@ -989,7 +1990,7 @@ public struct LibraryBrowserView: View {
                 .font(DenPodTheme.headingFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            Text("No track, artist or album in \(section.title.lowercased()) matches. Search covers titles, artists, albums and file names in the staged library.")
+            Text("No track, artist or album in \(section.title.lowercased()) matches. Search covers titles, artists, albums and file names in the library.")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .multilineTextAlignment(.center)
@@ -1030,7 +2031,7 @@ public struct LibraryBrowserView: View {
         case .tracks:
             return "Add audio files and they will be listed here. Files with no metadata go to Unknown//Unsorted, last."
         case .podcasts:
-            return "Add audio files as podcasts and they will be kept together."
+            return "Add a podcast RSS feed above, import an OPML file, or add audio files as podcasts and they will be kept together."
         case .audiobooks:
             return "Add audio files as audiobooks and they will be kept together."
         case .playlists:
@@ -1095,24 +2096,10 @@ public struct LibraryBrowserView: View {
     // MARK: Rows
 
     private var sectionTracks: [Track] {
-        let staged = store.stagedTracks
-
-        switch section {
-        case .podcasts:
-            return staged.filter { $0.kind == .podcasts }
-        case .audiobooks:
-            return staged.filter { $0.kind == .audiobooks }
-        case .games:
-            return staged.filter { $0.kind == .games }
-        case .playlists:
-            // There is no playlist model in this build. The section is honest
-            // about it rather than drawing an album list under a false name.
+        guard let kind = DenPodLibraryPresentation.sectionKind(for: section) else {
             return []
-        case .settings, .updatesAndRepair, .history:
-            return []
-        default:
-            return staged.filter { $0.kind == .music }
         }
+        return store.libraryTracks.filter { $0.kind == kind }
     }
 
     private var rows: [LibraryRow] {
@@ -1151,7 +2138,8 @@ public struct LibraryBrowserView: View {
             return row.selection.tracks.contains { track in
                 LibrarySearch.matches(
                     query: query,
-                    haystack: searchHaystacks[track.contentHash] ?? "")
+                    haystack: searchHaystacks[
+                        DenPodLibraryRowIdentity.trackID(for: track)] ?? "")
             }
         }
     }
@@ -1288,7 +2276,7 @@ public struct LibraryBrowserView: View {
             }
 
             return LibraryRow(
-                id: track.contentHash.hex,
+                id: DenPodLibraryRowIdentity.trackID(for: track),
                 selection: .track(track),
                 title: title,
                 subtitle: subtitle,
@@ -1308,14 +2296,17 @@ public struct LibraryBrowserView: View {
         // §7.5's place is the tail, before any alphabetical comparison.
         if lhs.isUnsorted != rhs.isUnsorted { return !lhs.isUnsorted }
         if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
-        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        let comparison = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+        if comparison != .orderedSame { return comparison == .orderedAscending }
+        return lhs.id < rhs.id
     }
 
     private func trackOrder(_ track: Track) -> String {
         let metadata = facts(for: track).metadata
         let album = (metadata.album ?? "").lowercased()
         let title = (metadata.title ?? denPodDisplayFilename(track)).lowercased()
-        return "\(album)\u{1F}\(title)"
+        let path = SyncPlanner.foldedDevicePath(track.path)
+        return "\(album)\u{1F}\(title)\u{1F}\(path)"
     }
 
     private func facts(for track: Track) -> TrackFacts {
@@ -1333,36 +2324,44 @@ public struct LibraryBrowserView: View {
     // MARK: Actions
 
     private func isSelected(_ row: LibraryRow) -> Bool {
-        if selectedRowID == row.id { return true }
-        guard let selectedTrackID = store.selectedTrackID else { return false }
-        return row.selection.tracks.contains { $0.contentHash.hex == selectedTrackID }
+        DenPodLibraryRowIdentity.isSelected(
+            rowID: row.id,
+            rowTracks: row.selection.tracks,
+            selectedRowID: selectedRowID,
+            storeSelectedTrackID: store.selectedTrackID,
+            selectedTrackPath: selectedTrackPath)
     }
 
     private func open(_ row: LibraryRow) {
         selectedRowID = row.id
+        selectedTrackPath = row.selection.primaryTrack?.path
         selection = row.selection
         store.selectedTrackID = row.selection.primaryTrack?.contentHash.hex
         isInspectorPresented = true
     }
 
     private func remove(_ row: LibraryRow) {
-        for track in row.selection.tracks {
-            store.removeStagedTrack(id: track.contentHash)
-        }
+        importError = nil
+        operationNotice = nil
+        // The row's own selection carries the exact `Track` it was drawn from;
+        // for a track row that is the exact device path, not just its hash.
+        store.removeFromLibrary(row.selection.tracks)
 
         if selectedRowID == row.id {
             selectedRowID = nil
+            selectedTrackPath = nil
             selection = nil
             isInspectorPresented = false
         }
     }
 
-    private func removeSelectionFromStaging(_ selection: LibrarySelection) {
-        for track in selection.tracks {
-            store.removeStagedTrack(id: track.contentHash)
-        }
+    private func removeSelection(_ selection: LibrarySelection) {
+        importError = nil
+        operationNotice = nil
+        store.removeFromLibrary(selection.tracks)
 
         selectedRowID = nil
+        selectedTrackPath = nil
         self.selection = nil
         isInspectorPresented = false
     }
@@ -1371,7 +2370,7 @@ public struct LibraryBrowserView: View {
     private var inspectorContent: some View {
         if let selection {
             EditorialDetailView(selection: selection, onRemove: {
-                removeSelectionFromStaging(selection)
+                removeSelection(selection)
             })
             .id(selection)
             .environment(store)
@@ -1415,15 +2414,16 @@ public struct LibraryBrowserView: View {
     /// facts have not loaded yet contributes its display filename — the
     /// same fallback its row title uses — so it stays findable meanwhile.
     private func rebuildSearchHaystacks() {
-        var rebuilt: [ContentHash: String] = [:]
+        var rebuilt: [String: String] = [:]
         rebuilt.reserveCapacity(sectionTracks.count)
         for track in sectionTracks {
             let metadata = facts(for: track).metadata
-            rebuilt[track.contentHash] = LibrarySearch.haystack(
-                title: metadata.title ?? denPodDisplayFilename(track),
-                artist: metadata.artist,
-                album: metadata.album,
-                filename: denPodDisplayFilename(track))
+            rebuilt[DenPodLibraryRowIdentity.trackID(for: track)] =
+                LibrarySearch.haystack(
+                    title: metadata.title ?? denPodDisplayFilename(track),
+                    artist: metadata.artist,
+                    album: metadata.album,
+                    filename: denPodDisplayFilename(track))
         }
         searchHaystacks = rebuilt
     }
@@ -1440,12 +2440,7 @@ public struct LibraryBrowserView: View {
     }
 
     private var importKind: LibraryKind {
-        switch section {
-        case .podcasts: return .podcasts
-        case .audiobooks: return .audiobooks
-        case .games: return .games
-        default: return .music
-        }
+        DenPodLibraryPresentation.importKind(for: section)
     }
 
     private static let audioContentTypes: [UTType] = {

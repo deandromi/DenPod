@@ -26,6 +26,7 @@ import AVFoundation
 import CoreMedia
 import AudioToolbox
 import DenPodCompanion
+import os
 
 /// The sidebar's destinations (§4.3's sections, with the update flow added).
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
@@ -115,6 +116,21 @@ public final class CompanionStore {
 
     public let monitor: DeviceMonitor
 
+    @ObservationIgnored private let preferencesStore: CompanionPreferencesStore
+    @ObservationIgnored private let podcastStore: PodcastStore
+    @ObservationIgnored private let lyricsLookupTransport: (any HTTPTransport)?
+    @ObservationIgnored private let artworkTransport: (any HTTPTransport)?
+    @ObservationIgnored private let deviceEjector: DeviceEjector
+    @ObservationIgnored private nonisolated let testRootToCleanUp: URL?
+    @ObservationIgnored private nonisolated let testPreferencesSuiteToCleanUp: String?
+    @ObservationIgnored private var preferencesLoaded = false
+    @ObservationIgnored private var podcastFeedsLoaded = false
+    @ObservationIgnored private var lastPodcastPersistFailure: String?
+    @ObservationIgnored private let syncCancellationLock = OSAllocatedUnfairLock(initialState: false)
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var artworkFetchTask: Task<ArtworkBatchResult, Never>?
+    @ObservationIgnored private let artworkCancellationLock = OSAllocatedUnfairLock(initialState: false)
+
     public var isShowingFirstInstall: Bool = false
     public private(set) var hasCompletedFirstInstall: Bool
 
@@ -125,7 +141,9 @@ public final class CompanionStore {
     public var accent: DenPodAccent = .terracotta {
         didSet { noteSettingsFieldEdited(.accent) }
     }
-    public var density: LibraryDensity = .compact
+    public var density: LibraryDensity = .compact {
+        didSet { persistPreferences() }
+    }
 
     // MARK: - settings
 
@@ -154,6 +172,7 @@ public final class CompanionStore {
     public var convertAllToAAC320: Bool = false {
         didSet {
             if oldValue != convertAllToAAC320 { recomputePlan() }
+            persistPreferences()
         }
     }
     public var showFormatAndBitrate: Bool = true {
@@ -162,7 +181,9 @@ public final class CompanionStore {
     public var smartShuffling: Bool = false {
         didSet { noteSettingsFieldEdited(.shuffle) }
     }
-    public var scrobblingEnabled: Bool = false
+    public var scrobblingEnabled: Bool = false {
+        didSet { persistPreferences() }
+    }
     public var backlightTimeoutSeconds: Int = 15 {
         didSet { noteSettingsFieldEdited(.backlightTimeout) }
     }
@@ -202,7 +223,58 @@ public final class CompanionStore {
     public var eqCustomBands: [Int8] = [0, 0, 0, 0, 0] {
         didSet { noteSettingsFieldEdited(.eqCustom) }
     }
-    public var metadataLookupEnabled: Bool = false
+    public var metadataLookupEnabled: Bool = false {
+        didSet { persistPreferences() }
+    }
+    /// Opt-in LRCLIB synced lyrics lookup. Off by default: no lyrics request
+    /// leaves the Mac until the person turns this on and explicitly asks for
+    /// lyrics. Metadata lookup does not enable lyrics network access.
+    public var lyricsLookupEnabled: Bool = false {
+        didSet { persistPreferences() }
+    }
+    /// Folders recently chosen for import, most recent first. Stored with the
+    /// rest of the companion's local preferences, never on the device.
+    public var recentFolders: [String] = [] {
+        didSet { persistPreferences() }
+    }
+
+    /// Write the companion-only preferences whenever one changes after the
+    /// initial load. The initial hydration happens with `preferencesLoaded`
+    /// false so it cannot persist what it just read.
+    private func persistPreferences() {
+        guard preferencesLoaded else { return }
+        let preferences = CompanionPreferences(
+            density: CompanionPreferences.Density(rawValue: density.rawValue)
+                ?? .compact,
+            convertAllToAAC320: convertAllToAAC320,
+            metadataLookupEnabled: metadataLookupEnabled,
+            scrobblingEnabled: scrobblingEnabled,
+            scrobbleProvider: scrobbleProvider.rawValue,
+            updateFeedURL: updateFeedURL,
+            lyricsLookupEnabled: lyricsLookupEnabled,
+            recentFolders: recentFolders)
+        preferencesStore.save(preferences)
+    }
+
+    /// Persist the podcast subscriptions on every mutation after the initial
+    /// load, including a direct `podcastFeeds.append(...)` from a view.
+    /// Returns the readable failure message when the save failed (and records
+    /// it for callers whose own success status would otherwise overwrite it).
+    @discardableResult
+    private func persistPodcastFeeds() -> String? {
+        guard podcastFeedsLoaded else { return nil }
+        do {
+            try podcastStore.save(podcastFeeds)
+            lastPodcastPersistFailure = nil
+            return nil
+        } catch {
+            let message = "Podcast subscriptions could not be saved: "
+                + error.localizedDescription
+            lastPodcastPersistFailure = message
+            statusMessage = message
+            return message
+        }
+    }
 
     /// Fields edited since the last clean hydration/write. Captured by
     /// `reloadDevice()` before its first `await` and consulted again after,
@@ -214,6 +286,28 @@ public final class CompanionStore {
     /// apart from the settings fields because hydration merges local
     /// playlists under the device's instead of replacing them.
     @ObservationIgnored private var playlistsDirty = false
+
+    /// The device whose playlist list `playlistsDirty` belongs to. Nil while
+    /// the dirty edits were made with no device connected. Dirty playlist
+    /// edits are authority only for the device they were made on: switching
+    /// devices or disconnecting clears them so the next device's playlists
+    /// hydrate cleanly instead of a stale list replacing its `.m3u` files.
+    @ObservationIgnored private var playlistDirtyDeviceID: String?
+
+    private func markPlaylistsDirty() {
+        let currentDeviceID = monitor.connectedDevice?.id
+        if !playlistsDirty || playlistDirtyDeviceID == nil {
+            playlistDirtyDeviceID = currentDeviceID
+        }
+        playlistsDirty = true
+        settingsAndPlaylistsDirty = true
+    }
+
+    private func clearPlaylistDirtyState() {
+        playlistsDirty = false
+        playlistDirtyDeviceID = nil
+        settingsAndPlaylistsDirty = !dirtySettingsFields.isEmpty
+    }
 
     /// True while `applyDeviceSettings`/`hydrateDeviceSettings` assigns
     /// fields: those assignments are the device's values arriving, not
@@ -235,8 +329,13 @@ public final class CompanionStore {
     // MARK: - playlists, podcasts and Service Mode
 
     public var playlists: [DenPodPlaylist] = []
-    public var podcastFeeds: [PodcastFeed] = []
-    public var scrobbleProvider: ScrobbleProviderKind = .listenBrainz
+    public var podcastFeeds: [PodcastFeed] = [] {
+        didSet { _ = persistPodcastFeeds() }
+    }
+    public private(set) var isRefreshingPodcasts: Bool = false
+    public var scrobbleProvider: ScrobbleProviderKind = .listenBrainz {
+        didSet { persistPreferences() }
+    }
     public var listenBrainzToken: String = ""
     public var lastFMAPIKey: String = ""
     public var lastFMSessionKey: String = ""
@@ -294,8 +393,16 @@ public final class CompanionStore {
     public private(set) var serviceModeStatusError: String?
     public private(set) var serviceModeAwaitingConfirm: Bool = false
     public private(set) var settingsAndPlaylistsDirty: Bool = false
-    public let editorialCache = EditorialCacheStore()
+    public let editorialCache: EditorialCacheStore
     public private(set) var activeManifest: UpdateManifest?
+
+    // MARK: - batch artwork, lyrics and podcast lookup state
+
+    public private(set) var isFetchingArtwork: Bool = false
+    public private(set) var artworkBatchProgress: ArtworkBatchProgress?
+    public var artworkStatusMessage: String?
+    public private(set) var isFetchingLyrics: Bool = false
+    public private(set) var storageBreakdown: StorageBreakdown?
     /// The release manifest bundled with this app build, loaded from
     /// `BundledReleaseArtifacts.discover()`'s manifest. Kept separately from
     /// `activeManifest` (which an online feed may replace) so bundled-artifact
@@ -310,13 +417,169 @@ public final class CompanionStore {
 
     public var updateFeedURL: String =
         ProcessInfo.processInfo.environment["DENPOD_UPDATE_URL"]
-        ?? CompanionStore.defaultUpdateFeedURL
+        ?? CompanionStore.defaultUpdateFeedURL {
+        didSet { persistPreferences() }
+    }
 
     // MARK: - the staged library and the device
 
     /// Tracks chosen from the Mac this session. §7.3 forbids a shadow database;
     /// this list is the window's memory, not a second library.
     public private(set) var stagedTracks: [Track] = []
+
+    /// Device entries projected as tracks for the library browser and the
+    /// batch actions. The hash is the entry's source identity so the planner
+    /// and the cover cache agree with what the device already holds; the
+    /// format comes from the path's extension and the rate/depth are the
+    /// neutral defaults the device plays natively.
+    public var deviceTracks: [Track] {
+        deviceSnapshot.entries.map { entry in
+            Track(contentHash: entry.sourceHash,
+                  path: entry.path,
+                  bytes: entry.bytes,
+                  format: AudioInspection.format(
+                      forExtension: (entry.path as NSString).pathExtension),
+                  sampleRate: 48_000,
+                  bitDepth: 16,
+                  kind: entry.kind)
+        }
+    }
+
+    /// Staged tracks plus device-only tracks, deduplicated by content hash and
+    /// folded path, with the staged copy winning on either match.
+    public var libraryTracks: [Track] {
+        var result = stagedTracks
+        let stagedHashes = Set(stagedTracks.map(\.contentHash))
+        let stagedPaths = Set(stagedTracks.map { Self.foldedPathKey($0.path) })
+        for track in deviceTracks {
+            if stagedHashes.contains(track.contentHash) { continue }
+            if stagedPaths.contains(Self.foldedPathKey(track.path)) { continue }
+            result.append(track)
+        }
+        return result
+    }
+
+    /// True when this track is represented by a staged copy (by content
+    /// identity or by the same folded path). Device-only entries are false.
+    public func isStaged(_ track: Track) -> Bool {
+        let folded = Self.foldedPathKey(track.path)
+        return stagedTracks.contains { staged in
+            staged.contentHash == track.contentHash
+                || Self.foldedPathKey(staged.path) == folded
+        }
+    }
+
+    /// Device-only tracks selected for deletion on the next sync. Passed to
+    /// `SyncPlanner.plan(removeDevicePaths:)`; staged removals never touch it.
+    public var pendingDeviceRemovalPaths: Set<String> = [] {
+        didSet {
+            if pendingDeviceRemovalPaths.isEmpty {
+                pendingDeviceRemovalIdentities.removeAll()
+                pendingDeviceRemovalDeviceID = nil
+            } else {
+                let remaining = Set(pendingDeviceRemovalPaths.map {
+                    SyncPlanner.foldedDevicePath($0)
+                })
+                pendingDeviceRemovalIdentities = pendingDeviceRemovalIdentities
+                    .filter { remaining.contains($0.key) }
+            }
+        }
+    }
+
+    /// The content each pending removal was chosen against, keyed by folded
+    /// path, and the device it was chosen on. A replacement copied to the same
+    /// path has a different identity and clears the pending removal instead of
+    /// letting the next sync delete it; a different device never inherits it.
+    @ObservationIgnored private var pendingDeviceRemovalIdentities: [String: ContentHash] = [:]
+    @ObservationIgnored private var pendingDeviceRemovalDeviceID: String?
+
+    /// Remove tracks from the library: staged copies leave the staging list,
+    /// device-only entries are scheduled for removal on the next sync.
+    public func removeFromLibrary(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        guard !isSyncing else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+        var scheduledDeviceRemovals = 0
+        for track in tracks {
+            if isStaged(track) {
+                let ids = stagedTracks.filter { staged in
+                    staged.contentHash == track.contentHash
+                        || Self.foldedPathKey(staged.path)
+                            == Self.foldedPathKey(track.path)
+                }.map(\.contentHash)
+                for id in ids {
+                    removeStagedTrack(id: id)
+                }
+            } else {
+                let foldedTrackPath = SyncPlanner.foldedDevicePath(track.path)
+                let matchedEntry = deviceSnapshot.entries.first { entry in
+                    SyncPlanner.foldedDevicePath(entry.path) == foldedTrackPath
+                } ?? deviceSnapshot.entries.first { entry in
+                    entry.sourceHash == track.contentHash
+                }
+                // Only schedule a path that is actually in the snapshot; an
+                // entry already gone must not become a removal of whatever
+                // later takes its name.
+                guard let matchedEntry else { continue }
+                let currentDeviceID = monitor.connectedDevice?.id
+                if pendingDeviceRemovalDeviceID != currentDeviceID {
+                    clearPendingDeviceRemovals()
+                }
+                if pendingDeviceRemovalDeviceID == nil {
+                    pendingDeviceRemovalDeviceID = currentDeviceID
+                }
+                let foldedPath = SyncPlanner.foldedDevicePath(matchedEntry.path)
+                pendingDeviceRemovalIdentities[foldedPath] = matchedEntry.sourceHash
+                if pendingDeviceRemovalPaths.insert(matchedEntry.path).inserted {
+                    scheduledDeviceRemovals += 1
+                }
+                if selectedTrackID == track.contentHash.hex {
+                    selectedTrackID = nil
+                }
+            }
+        }
+        if scheduledDeviceRemovals > 0 {
+            recomputePlan()
+            statusMessage = scheduledDeviceRemovals == 1
+                ? "Removal scheduled for the next sync."
+                : "\(scheduledDeviceRemovals) removals scheduled for the next sync."
+        }
+    }
+
+    /// Withdraw every device removal that has not run yet and recompute the
+    /// plan so nothing on the device is deleted.
+    public func cancelPendingDeviceRemovals() {
+        guard !pendingDeviceRemovalPaths.isEmpty else { return }
+        guard !isSyncing else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+        clearPendingDeviceRemovals()
+        recomputePlan()
+        statusMessage = "Pending device removals cancelled."
+    }
+
+    private func clearPendingDeviceRemovals() {
+        if pendingDeviceRemovalPaths.isEmpty {
+            pendingDeviceRemovalIdentities.removeAll()
+            pendingDeviceRemovalDeviceID = nil
+        } else {
+            pendingDeviceRemovalPaths.removeAll()
+            pendingDeviceRemovalIdentities.removeAll()
+            pendingDeviceRemovalDeviceID = nil
+        }
+    }
+
+    /// Removals that belong to the device connected right now. A stale
+    /// removal from a previous device is ignored even before the next reload
+    /// gets a chance to clear it.
+    private var activePendingDeviceRemovalPaths: Set<String> {
+        guard let deviceID = monitor.connectedDevice?.id,
+              pendingDeviceRemovalDeviceID == deviceID else { return [] }
+        return pendingDeviceRemovalPaths
+    }
 
     /// What the mounted device holds, as of the last read.
     public private(set) var deviceSnapshot: DeviceSnapshot = DeviceSnapshot(
@@ -360,6 +623,7 @@ public final class CompanionStore {
     public private(set) var currentPlan: SyncPlan?
 
     public private(set) var isSyncing: Bool = false
+    public private(set) var isCancellingSync: Bool = false
 
     /// 0…1 over the plan's items, including the one retry §7.7 allows.
     public private(set) var syncProgress: Double = 0.0
@@ -506,23 +770,126 @@ public final class CompanionStore {
         return nil
     }
 
+    /// Test detection: under XCTest the store defaults to isolated preferences
+    /// and a temporary Application Support stand-in unless the test injects
+    /// its own stores, so one suite cannot pollute another or the real app.
+    internal nonisolated static var isRunningUnderXCTest: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
     public init(monitor: DeviceMonitor = DeviceMonitor(),
                 serviceModeTransport: (any ServiceModeTransport)? = nil,
-                secretStore: any SecretStore = KeychainSecretStore(),
-                firstInstallStore: any FirstInstallPreferenceStoring = UserDefaultsFirstInstallPreferenceStore()) {
+                secretStore: (any SecretStore)? = nil,
+                firstInstallStore: (any FirstInstallPreferenceStoring)? = nil,
+                preferencesStore: CompanionPreferencesStore? = nil,
+                podcastStore: PodcastStore? = nil,
+                editorialCache: EditorialCacheStore? = nil,
+                lyricsLookupTransport: (any HTTPTransport)? = nil,
+                artworkTransport: (any HTTPTransport)? = nil,
+                deviceEjector: DeviceEjector = DeviceEjector()) {
+        let runningTests = Self.isRunningUnderXCTest
+        let testRoot: URL? = runningTests
+            ? FileManager.default.temporaryDirectory.appendingPathComponent(
+                "DenPodStore-\(UUID().uuidString)", isDirectory: true)
+            : nil
+        self.testRootToCleanUp = testRoot
+
+        let resolvedSecretStore: any SecretStore
+        if let secretStore {
+            resolvedSecretStore = secretStore
+        } else if runningTests {
+            resolvedSecretStore = InMemorySecretStore()
+        } else {
+            resolvedSecretStore = KeychainSecretStore()
+        }
+        let resolvedFirstInstallStore: any FirstInstallPreferenceStoring
+        if let firstInstallStore {
+            resolvedFirstInstallStore = firstInstallStore
+        } else if runningTests {
+            resolvedFirstInstallStore = InMemoryFirstInstallPreferenceStore()
+        } else {
+            resolvedFirstInstallStore = UserDefaultsFirstInstallPreferenceStore()
+        }
+
+        let resolvedPreferencesStore: CompanionPreferencesStore
+        if let preferencesStore {
+            resolvedPreferencesStore = preferencesStore
+            self.testPreferencesSuiteToCleanUp = nil
+        } else if runningTests {
+            let suite = "DenPodStorePreferencesTests-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite) ?? .standard
+            defaults.removePersistentDomain(forName: suite)
+            self.testPreferencesSuiteToCleanUp = suite
+            resolvedPreferencesStore = CompanionPreferencesStore(
+                defaults: defaults, environment: [:])
+        } else {
+            self.testPreferencesSuiteToCleanUp = nil
+            resolvedPreferencesStore = CompanionPreferencesStore()
+        }
+        self.preferencesStore = resolvedPreferencesStore
+
+        if let podcastStore {
+            self.podcastStore = podcastStore
+        } else if let testRoot {
+            self.podcastStore = PodcastStore(
+                directoryURL: testRoot.appendingPathComponent("Podcasts",
+                                                             isDirectory: true))
+        } else {
+            self.podcastStore = PodcastStore()
+        }
+
+        if let editorialCache {
+            self.editorialCache = editorialCache
+        } else if let testRoot {
+            self.editorialCache = EditorialCacheStore(
+                baseURL: testRoot.appendingPathComponent("EditorialCache",
+                                                         isDirectory: true))
+        } else {
+            self.editorialCache = EditorialCacheStore()
+        }
+
+        self.lyricsLookupTransport = lyricsLookupTransport
+        self.artworkTransport = artworkTransport
+        self.deviceEjector = deviceEjector
+
         self.monitor = monitor
-        self.firstInstallStore = firstInstallStore
-        self.hasCompletedFirstInstall = firstInstallStore.hasCompletedFirstInstall
-        self.secretStore = secretStore
+        self.firstInstallStore = resolvedFirstInstallStore
+        self.hasCompletedFirstInstall = resolvedFirstInstallStore.hasCompletedFirstInstall
+        self.secretStore = resolvedSecretStore
         self.serviceModeTransport = serviceModeTransport ?? HelperServiceModeTransport {
             monitor.connectedDevice?.bsdDisk
                 ?? monitor.attachedDevice?.bsdDisks.first.map(DeviceSignature.rootDisk)
         }
-        self.listenBrainzToken = secretStore.read(account: "listenbrainz.token") ?? ""
-        self.lastFMAPIKey = secretStore.read(account: "lastfm.apiKey") ?? ""
-        self.lastFMSessionKey = secretStore.read(account: "lastfm.sessionKey") ?? ""
-        self.lastFMAPISecret = secretStore.read(account: "lastfm.apiSecret") ?? ""
+        self.listenBrainzToken = resolvedSecretStore.read(account: "listenbrainz.token") ?? ""
+        self.lastFMAPIKey = resolvedSecretStore.read(account: "lastfm.apiKey") ?? ""
+        self.lastFMSessionKey = resolvedSecretStore.read(account: "lastfm.sessionKey") ?? ""
+        self.lastFMAPISecret = resolvedSecretStore.read(account: "lastfm.apiSecret") ?? ""
         self.bundledManifest = Self.loadBundledManifest()
+
+        // Hydrate the companion-only preferences and podcast subscriptions
+        // before letting a mutation persist anything back.
+        let loadedPreferences = resolvedPreferencesStore.load()
+        self.density = LibraryDensity(rawValue: loadedPreferences.density.rawValue)
+            ?? .compact
+        self.convertAllToAAC320 = loadedPreferences.convertAllToAAC320
+        self.metadataLookupEnabled = loadedPreferences.metadataLookupEnabled
+        self.scrobblingEnabled = loadedPreferences.scrobblingEnabled
+        self.scrobbleProvider = ScrobbleProviderKind(
+            rawValue: loadedPreferences.scrobbleProvider) ?? .listenBrainz
+        self.lyricsLookupEnabled = loadedPreferences.lyricsLookupEnabled
+        self.updateFeedURL = loadedPreferences.updateFeedURL
+        self.recentFolders = loadedPreferences.recentFolders
+        do {
+            self.podcastFeeds = try self.podcastStore.load()
+        } catch {
+            self.statusMessage = "Saved podcast subscriptions could not be read: "
+                + error.localizedDescription
+        }
+        self.preferencesLoaded = true
+        self.podcastFeedsLoaded = true
 
         // §7.6: a cable going in has to change the window without a person
         // pressing Refresh. The monitor calls this only when the device that
@@ -532,6 +899,16 @@ public final class CompanionStore {
             Task { @MainActor in
                 await self.refreshFromDevice()
             }
+        }
+    }
+
+    deinit {
+        if let suite = testPreferencesSuiteToCleanUp {
+            UserDefaults(suiteName: suite)?
+                .removePersistentDomain(forName: suite)
+        }
+        if let testRootToCleanUp {
+            try? FileManager.default.removeItem(at: testRootToCleanUp)
         }
     }
 
@@ -647,8 +1024,21 @@ public final class CompanionStore {
                                   cacheKey: String) throws {
         try editorialCache.saveCoverData(data, forKey: cacheKey)
         for track in tracks {
+            // Persist under the per-track convention too so a cover fetched
+            // from the editorial pane is found again after a restart and by
+            // `writeCovers` for staged and device-only entries alike.
+            _ = try? editorialCache.saveCoverData(
+                data, forKey: ArtworkBatchService.trackCacheKey(for: track.contentHash))
             fetchedCovers[track.contentHash] = data
         }
+    }
+
+    /// Cover bytes for a track from the in-memory cache first, then the
+    /// persistent editorial cache (album mapping or `track::<hash>` key).
+    public func cachedArtwork(for hash: ContentHash) -> Data? {
+        if let data = fetchedCovers[hash] { return data }
+        return ArtworkBatchService.loadCachedCover(forTrackHash: hash,
+                                                  from: editorialCache)
     }
 
     public var serviceRefusalCode: UInt16? {
@@ -723,6 +1113,7 @@ public final class CompanionStore {
         settingsUpdatedUnixSeconds = settings.updatedUnixSeconds
         dirtySettingsFields = []
         playlistsDirty = false
+        playlistDirtyDeviceID = nil
         settingsAndPlaylistsDirty = false
     }
 
@@ -810,8 +1201,7 @@ public final class CompanionStore {
         playlists.sort {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
-        playlistsDirty = true
-        settingsAndPlaylistsDirty = true
+        markPlaylistsDirty()
     }
 
     public func addTrack(_ path: String, toPlaylist named: String) {
@@ -821,8 +1211,7 @@ public final class CompanionStore {
         }
         if !playlists[index].trackPaths.contains(normalizedPath) {
             playlists[index].trackPaths.append(normalizedPath)
-            playlistsDirty = true
-            settingsAndPlaylistsDirty = true
+            markPlaylistsDirty()
         }
     }
 
@@ -830,8 +1219,120 @@ public final class CompanionStore {
         let before = playlists.count
         playlists.removeAll { $0.id == id }
         if playlists.count != before {
-            playlistsDirty = true
-            settingsAndPlaylistsDirty = true
+            markPlaylistsDirty()
+        }
+    }
+
+    private static func readablePlaylistError(_ error: Error) -> String {
+        let text = (error as? LocalizedError)?.errorDescription
+            ?? error.localizedDescription
+        guard let first = text.first else { return "Playlist operation failed." }
+        return first.uppercased() + text.dropFirst()
+    }
+
+    /// Rename one playlist; returns a readable error message on failure and
+    /// nil when the rename is written to the local playlist list (which the
+    /// next sync pushes to the device).
+    public func renamePlaylist(id: String, to newName: String) -> String? {
+        guard let index = playlists.firstIndex(where: { $0.id == id }) else {
+            let message = "That playlist no longer exists."
+            statusMessage = message
+            return message
+        }
+        do {
+            let safeName = try PlaylistCodec.sanitizeName(newName)
+            guard !playlists.contains(where: {
+                $0.id != id
+                    && $0.name.caseInsensitiveCompare(safeName) == .orderedSame
+            }) else {
+                throw PlaylistError.duplicatePlaylistName(safeName)
+            }
+            try playlists[index].rename(to: safeName)
+            playlists.sort {
+                $0.name.localizedCaseInsensitiveCompare($1.name)
+                    == .orderedAscending
+            }
+            markPlaylistsDirty()
+            statusMessage = "Renamed playlist to \(safeName)."
+            return nil
+        } catch {
+            let message = Self.readablePlaylistError(error)
+            statusMessage = message
+            return message
+        }
+    }
+
+    public func removeTrack(at index: Int, fromPlaylistID id: String) {
+        guard let playlistIndex = playlists.firstIndex(where: { $0.id == id })
+        else { return }
+        if playlists[playlistIndex].removeTrack(at: index) {
+            markPlaylistsDirty()
+        }
+    }
+
+    public func moveTrack(inPlaylistID id: String, from: Int, to: Int) {
+        guard let playlistIndex = playlists.firstIndex(where: { $0.id == id })
+        else { return }
+        if playlists[playlistIndex].moveTrack(from: from, to: to) {
+            markPlaylistsDirty()
+        }
+    }
+
+    public func addTrack(_ path: String, toPlaylistID id: String) {
+        guard let playlistIndex = playlists.firstIndex(where: { $0.id == id })
+        else { return }
+        do {
+            if try playlists[playlistIndex].addTrack(path) {
+                markPlaylistsDirty()
+            }
+        } catch {
+            statusMessage = Self.readablePlaylistError(error)
+        }
+    }
+
+    /// Import one `.m3u`/`.m3u8` file through `PlaylistTransfer`. Returns a
+    /// readable error message on failure and nil on success.
+    public func importPlaylistM3U(from url: URL) -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        do {
+            let playlist = try PlaylistTransfer.importM3U(from: url)
+            let safeName = try PlaylistCodec.sanitizeName(playlist.name)
+            guard !playlists.contains(where: {
+                $0.name.caseInsensitiveCompare(safeName) == .orderedSame
+            }) else {
+                throw PlaylistError.duplicatePlaylistName(safeName)
+            }
+            playlists.append(DenPodPlaylist(name: safeName,
+                                            trackPaths: playlist.trackPaths))
+            playlists.sort {
+                $0.name.localizedCaseInsensitiveCompare($1.name)
+                    == .orderedAscending
+            }
+            markPlaylistsDirty()
+            statusMessage = "Imported playlist \(safeName)."
+            return nil
+        } catch {
+            let message = Self.readablePlaylistError(error)
+            statusMessage = message
+            return message
+        }
+    }
+
+    /// The `#EXTM3U` text for one playlist, or nil when the playlist is gone
+    /// or cannot be encoded. The caller chooses where to write it.
+    public func exportPlaylistM3U(id: String) -> String? {
+        guard let playlist = playlists.first(where: { $0.id == id }) else {
+            statusMessage = "Playlist not found."
+            return nil
+        }
+        do {
+            return try PlaylistTransfer.exportM3U(playlist)
+        } catch {
+            statusMessage = Self.readablePlaylistError(error)
+            return nil
         }
     }
 
@@ -900,6 +1401,37 @@ public final class CompanionStore {
             statusMessage = "DenPod returned to read-only Service Mode."
         } catch {
             statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Eject the connected device's whole disk through `DeviceEjector`. The
+    /// returned sentence is also stored in `statusMessage`.
+    public func ejectConnectedDevice() async -> String {
+        guard let device = monitor.connectedDevice else {
+            let message = "Connect a DenPod to eject."
+            statusMessage = message
+            return message
+        }
+        guard !isSyncing else {
+            let message = "Wait for the current sync to finish before ejecting."
+            statusMessage = message
+            return message
+        }
+        guard let disk = device.bsdDisk else {
+            let message = "The connected DenPod does not report a disk to eject."
+            statusMessage = message
+            return message
+        }
+        do {
+            let result = try await deviceEjector.eject(bsdDisk: disk)
+            let message = result.displayText
+            statusMessage = message
+            return message
+        } catch {
+            let message = "Could not eject \(device.name): "
+                + error.localizedDescription
+            statusMessage = message
+            return message
         }
     }
 
@@ -1171,32 +1703,224 @@ public final class CompanionStore {
             importedThroughSequence: lastScrobbledSequence)
     }
 
-    public func downloadAndStagePodcastEpisode(
-        _ episode: PodcastEpisode,
-        client: PodcastFeedClient = PodcastFeedClient()
-    ) async {
-        guard !downloadingEpisodeIDs.contains(episode.id) else { return }
-        downloadingEpisodeIDs.insert(episode.id)
-        defer { downloadingEpisodeIDs.remove(episode.id) }
-
+    private static func legacyPodcastEpisodeFileName(for episode: PodcastEpisode) -> String {
         let rawExt = episode.enclosureURL.pathExtension
         let ext = rawExt.isEmpty ? "mp3" : rawExt
         let safeStem = episode.title
             .map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == " " ? $0 : "_" }
             .reduce("") { $0 + String($1) }
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let fileName = (safeStem.isEmpty ? "episode" : safeStem) + ".\(ext)"
+        return (safeStem.isEmpty ? "episode" : safeStem) + ".\(ext)"
+    }
 
+    /// A deterministic, episode-specific file name: the sanitised title plus a
+    /// short hash of the episode identity so same-title episodes (and titles
+    /// that are prefixes of one another) never collide or match each other.
+    internal static func podcastEpisodeFileName(for episode: PodcastEpisode) -> String {
+        let legacy = legacyPodcastEpisodeFileName(for: episode)
+        let stem = (legacy as NSString).deletingPathExtension
+        let ext = (legacy as NSString).pathExtension
+        let identity = [episode.id, episode.guid,
+                        episode.enclosureURL.absoluteString]
+            .joined(separator: "\u{1F}")
+        let short = String(ContentHash.of(data: Data(identity.utf8)).hex.prefix(8))
+        return "\(stem)-\(short).\(ext)"
+    }
+
+    private enum PodcastEpisodeDownloadOutcome {
+        case staged
+        case failed
+        case skipped
+    }
+
+    private func downloadPodcastEpisode(
+        _ episode: PodcastEpisode,
+        client: PodcastFeedClient
+    ) async -> PodcastEpisodeDownloadOutcome {
+        guard !downloadingEpisodeIDs.contains(episode.id) else { return .skipped }
+        downloadingEpisodeIDs.insert(episode.id)
+        defer { downloadingEpisodeIDs.remove(episode.id) }
+
+        let fileName = Self.podcastEpisodeFileName(for: episode)
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("DenPod-Podcasts", isDirectory: true)
         let dest = stagingDir.appendingPathComponent(fileName)
 
         do {
             _ = try await client.downloadEpisode(episode, to: dest)
-            await addFiles(urls: [dest], kind: .podcasts)
+            let added = await addFiles(urls: [dest], kind: .podcasts)
+            guard added > 0 else {
+                statusMessage = "Podcast download skipped: the episode could not be staged."
+                return .skipped
+            }
+            return .staged
         } catch {
             statusMessage = "Podcast download failed: \(error.localizedDescription)"
+            return .failed
         }
+    }
+
+    public func downloadAndStagePodcastEpisode(
+        _ episode: PodcastEpisode,
+        client: PodcastFeedClient = PodcastFeedClient()
+    ) async {
+        _ = await downloadPodcastEpisode(episode, client: client)
+    }
+
+    /// Refresh every subscribed feed through `PodcastFeedRefresher`, keeping
+    /// the old copy of any unreachable feed and persisting the result.
+    public func refreshPodcastFeeds(
+        client: PodcastFeedClient = PodcastFeedClient()
+    ) async {
+        guard !isRefreshingPodcasts else { return }
+        guard !podcastFeeds.isEmpty else {
+            statusMessage = "No podcast feeds to refresh."
+            return
+        }
+        isRefreshingPodcasts = true
+        defer { isRefreshingPodcasts = false }
+        statusMessage = "Refreshing \(podcastFeeds.count) podcast feed"
+            + (podcastFeeds.count == 1 ? "…" : "s…")
+        let result = await PodcastFeedRefresher(client: client).refreshAll(podcastFeeds)
+        podcastFeeds = result.feeds
+        if let saveFailure = lastPodcastPersistFailure {
+            statusMessage = saveFailure
+        } else if Task.isCancelled {
+            statusMessage = "Podcast refresh cancelled."
+        } else if result.failures.isEmpty {
+            statusMessage = "Refreshed \(result.feeds.count) podcast feed"
+                + (result.feeds.count == 1 ? "." : "s.")
+        } else {
+            let first = result.failures.first?.message ?? ""
+            statusMessage = "Refreshed \(result.feeds.count) podcast feed"
+                + (result.feeds.count == 1 ? "" : "s")
+                + "; \(result.failures.count) could not be refreshed"
+                + (first.isEmpty ? "." : ": \(first)")
+        }
+    }
+
+    /// Import OPML subscriptions from `url`, merging by feed URL and keeping
+    /// existing episodes. Returns the readable status or error sentence.
+    public func importPodcastOPML(from url: URL) async -> String {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        do {
+            let imported = try OPMLCodec.read(from: url)
+            var known = Set(podcastFeeds.map { $0.feedURL.absoluteString })
+            var additions: [PodcastFeed] = []
+            for feed in imported
+            where known.insert(feed.feedURL.absoluteString).inserted {
+                additions.append(feed)
+            }
+            if !additions.isEmpty {
+                podcastFeeds.append(contentsOf: additions)
+                if let saveFailure = lastPodcastPersistFailure {
+                    statusMessage = saveFailure
+                    return saveFailure
+                }
+            }
+            let message = additions.isEmpty
+                ? "No new podcast feeds were imported."
+                : "Imported \(additions.count) podcast feed"
+                    + (additions.count == 1 ? "." : "s.")
+            statusMessage = message
+            return message
+        } catch {
+            let message = "Podcast import failed: \(error.localizedDescription)"
+            statusMessage = message
+            return message
+        }
+    }
+
+    /// The OPML 2.0 document for the current subscriptions, or "" when there
+    /// is nothing to export.
+    public func exportPodcastOPML() -> String {
+        guard !podcastFeeds.isEmpty else { return "" }
+        return OPMLCodec.write(podcastFeeds)
+    }
+
+    /// Download and stage every subscribed episode that is not already staged
+    /// or on the device. Returns how many episodes were actually staged.
+    public func downloadAllNewPodcastEpisodes(
+        client: PodcastFeedClient = PodcastFeedClient()
+    ) async -> Int {
+        var seenIDs = Set<String>()
+        var candidates: [PodcastEpisode] = []
+        for feed in podcastFeeds {
+            for episode in feed.episodes {
+                guard seenIDs.insert(episode.id).inserted else { continue }
+                guard !downloadingEpisodeIDs.contains(episode.id),
+                      !isPodcastEpisodeDownloaded(episode) else { continue }
+                candidates.append(episode)
+            }
+        }
+        guard !candidates.isEmpty else {
+            statusMessage = "No new podcast episodes to download."
+            return 0
+        }
+
+        var downloaded = 0
+        var failed = 0
+        var skipped = 0
+        for episode in candidates {
+            if Task.isCancelled { break }
+            if isPodcastEpisodeDownloaded(episode) { continue }
+            switch await downloadPodcastEpisode(episode, client: client) {
+            case .staged:
+                downloaded += 1
+            case .failed:
+                failed += 1
+            case .skipped:
+                skipped += 1
+            }
+        }
+        let message: String
+        if downloaded > 0 {
+            var details: [String] = []
+            if failed > 0 { details.append("\(failed) failed") }
+            if skipped > 0 { details.append("\(skipped) skipped") }
+            message = "Downloaded \(downloaded) new podcast episode"
+                + (downloaded == 1 ? "" : "s")
+                + (details.isEmpty ? "." : "; " + details.joined(separator: ", ") + ".")
+        } else if failed > 0 {
+            message = "Podcast download failed for \(failed) episode"
+                + (failed == 1 ? "" : "s")
+                + (skipped > 0 ? "; \(skipped) skipped." : ".")
+        } else if skipped > 0 {
+            message = "Podcast download skipped for \(skipped) episode"
+                + (skipped == 1 ? "." : "s.")
+        } else if Task.isCancelled {
+            message = "Podcast download cancelled."
+        } else {
+            message = "No new podcast episodes to download."
+        }
+        statusMessage = message
+        return downloaded
+    }
+
+    /// True when the episode's exact generated file name — or its legacy
+    /// title-only exact name — is already among the staged or device podcast
+    /// tracks. Prefix matching is deliberately gone: `Episode 1` must not
+    /// match `Episode 1.5`.
+    public func isPodcastEpisodeDownloaded(_ episode: PodcastEpisode) -> Bool {
+        let generated = Self.foldedPathKey(
+            Self.podcastEpisodeFileName(for: episode))
+        let legacy = Self.foldedPathKey(
+            Self.legacyPodcastEpisodeFileName(for: episode))
+        func pathMatches(_ path: String) -> Bool {
+            let last = Self.foldedPathKey((path as NSString).lastPathComponent)
+            return last == generated || last == legacy
+        }
+        if stagedTracks.contains(where: {
+            $0.kind == .podcasts && pathMatches($0.path)
+        }) {
+            return true
+        }
+        return deviceSnapshot.entries.contains(where: {
+            $0.kind == .podcasts && pathMatches($0.path)
+        })
     }
 
     // MARK: - reading the device
@@ -1277,6 +2001,7 @@ public final class CompanionStore {
         guard let device = monitor.connectedDevice else {
             snapshotLoadedDeviceID = nil
             deviceSnapshot = DeviceSnapshot(entries: [], freeBytes: 0)
+            storageBreakdown = nil
             currentPlan = nil
             // Claim/Unlock unmount the volume while the device stays on the
             // bus in Service Mode: the status and the pending hardware
@@ -1290,7 +2015,34 @@ public final class CompanionStore {
             }
             pendingScrobbleCount = importedScrobbles.count
             rebuildListeningHistory(storedEntries: importedScrobbles)
+            clearPendingDeviceRemovals()
+            // Playlist edits made on a device are not authority once that
+            // device is gone; an unbound edit made offline stays pending for
+            // whichever device arrives next.
+            if playlistDirtyDeviceID != nil {
+                clearPlaylistDirtyState()
+            }
             return false
+        }
+
+        // Pending removals belong to the device they were chosen on. A cable
+        // unplugged and another DenPod mounted must never inherit them.
+        if let pendingDeviceID = pendingDeviceRemovalDeviceID,
+           pendingDeviceID != device.id {
+            clearPendingDeviceRemovals()
+        }
+
+        // Playlist edits belong to the device they were made on too. When a
+        // different device is mounted, discard the previous device's dirty
+        // playlist authority so this device's playlists hydrate cleanly and
+        // are never overwritten by a stale list. Offline edits (no device
+        // binding) adopt the newly connected device instead.
+        if playlistsDirty {
+            if playlistDirtyDeviceID == nil {
+                playlistDirtyDeviceID = device.id
+            } else if playlistDirtyDeviceID != device.id {
+                clearPlaylistDirtyState()
+            }
         }
 
         // A different device than the one last read cleanly: the loaded flag
@@ -1314,6 +2066,7 @@ public final class CompanionStore {
         let snapshot = await monitor.readDeviceSnapshot(from: device)
         guard monitor.connectedDevice?.id == device.id else {
             snapshotLoadedDeviceID = nil
+            storageBreakdown = nil
             return false
         }
         let editedDuringRead = settingsEditGeneration != editGenerationAtReadStart
@@ -1368,6 +2121,17 @@ public final class CompanionStore {
                                          lyricsEntries: snapshot.lyricsEntries,
                                          readWasClean: snapshot.readWasClean)
 
+        let coverSizes = await Task.detached(priority: .utility) {
+            Self.coverFileSizes(at: device.mountURL)
+        }.value
+        guard monitor.connectedDevice?.id == device.id else {
+            snapshotLoadedDeviceID = nil
+            storageBreakdown = nil
+            return false
+        }
+        storageBreakdown = StorageBreakdown.compute(
+            snapshot: deviceSnapshot, coverFileSizes: coverSizes)
+
         // Settings and playlists are read strictly: a corrupt settings
         // file or an unreadable playlist is a failure the person must see,
         // never an empty list. On ANY such error the local playlists stay
@@ -1396,6 +2160,7 @@ public final class CompanionStore {
         }
         guard monitor.connectedDevice?.id == device.id else {
             snapshotLoadedDeviceID = nil
+            storageBreakdown = nil
             return false
         }
 
@@ -1410,23 +2175,13 @@ public final class CompanionStore {
             }
         }
 
-        if playlistsDirty || playlistsDirtyAtReadStart {
-            // Local playlist edits (before or during the read) merge under
-            // the device's list: a settings change made before the first
-            // read finished must not turn into an empty playlist list that
-            // deletes the device's playlists on the next sync.
-            var mergedPlaylists = loadedState.lists
-            for local in playlists
-            where !mergedPlaylists.contains(where: {
-                $0.name.caseInsensitiveCompare(local.name) == .orderedSame
-            }) {
-                mergedPlaylists.append(local)
-            }
-            playlists = mergedPlaylists.sorted {
-                $0.name.localizedCaseInsensitiveCompare($1.name)
-                    == .orderedAscending
-            }
-        } else {
+        if !(playlistsDirty || playlistsDirtyAtReadStart) {
+            // Only hydrate playlists from the device when there are no local
+            // edits. When the user has edited any playlist (add, rename,
+            // delete, reorder or track change), the local list is the
+            // authority: merging device lists by name would resurrect deleted
+            // playlists and overwrite edits to a same-named playlist before
+            // the sync writes the user's list back.
             playlists = loadedState.lists
         }
         loadScrobbleWatermark(from: device.mountURL,
@@ -1442,6 +2197,7 @@ public final class CompanionStore {
         // snapshot and erase the playlists it never read.
         if monitor.connectedDevice?.id == device.id {
             snapshotLoadedDeviceID = device.id
+            prunePendingDeviceRemovals()
         }
         // Service Mode status is NOT polled here: it elevates through
         // `osascript`, so it is queried only on explicit user action in
@@ -1452,19 +2208,146 @@ public final class CompanionStore {
 
     // MARK: - staging files
 
+    /// Audio container extensions recognised while expanding a chosen folder.
+    nonisolated private static let audioFileExtensions: Set<String> = [
+        "flac", "alac", "m4a", "m4b", "mp4", "aac", "wav", "wave",
+        "aif", "aiff", "aifc", "mp3", "ogg", "oga", "opus", "wma",
+        "ape", "dsf", "dff",
+    ]
+
+    /// Expand local files and folders into the files `addFiles` should stage.
+    /// Folders are walked recursively and filtered to audio containers (or
+    /// any regular file for games/settings); hidden entries are skipped.
+    nonisolated private static func expandedImportURLs(_ urls: [URL],
+                                                       kind: LibraryKind) -> [URL] {
+        let fm = FileManager.default
+        var collected: [URL] = []
+        var seen = Set<String>()
+
+        func append(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                collected.append(url)
+            }
+        }
+
+        for input in urls {
+            if Task.isCancelled { break }
+            let url = input.standardizedFileURL
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                continue
+            }
+            if !isDirectory.boolValue {
+                append(url)
+                continue
+            }
+            let keys: [URLResourceKey] = [
+                .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey,
+            ]
+            guard let enumerator = fm.enumerator(
+                at: url,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let item as URL in enumerator {
+                if Task.isCancelled { break }
+                guard let values = try? item.resourceValues(forKeys: Set(keys)),
+                      values.isRegularFile == true,
+                      values.isSymbolicLink != true else {
+                    continue
+                }
+                if kind == .games || kind == .settings
+                    || Self.audioFileExtensions.contains(item.pathExtension.lowercased()) {
+                    append(item)
+                }
+            }
+            if Task.isCancelled { break }
+        }
+        return collected.sorted {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }
+    }
+
+    /// Expand chosen files/folders (with security-scoped access), remember
+    /// recent folders, and hand the resulting files to `addFiles`.
+    public func addURLs(_ urls: [URL], kind: LibraryKind = .music) async {
+        guard !isSyncing else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+        guard !urls.isEmpty else { return }
+        monitor.startMonitoring()
+
+        var scopedURLs: [URL] = []
+        for url in urls where url.startAccessingSecurityScopedResource() {
+            scopedURLs.append(url)
+        }
+        defer {
+            for url in scopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let fm = FileManager.default
+        var folderInputs: [String] = []
+        for url in urls {
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                folderInputs.append(url.standardizedFileURL.path)
+            }
+        }
+        if !folderInputs.isEmpty {
+            var updated = recentFolders.filter { !folderInputs.contains($0) }
+            for path in folderInputs.reversed() where !updated.contains(path) {
+                updated.insert(path, at: 0)
+            }
+            if updated.count > 12 { updated = Array(updated.prefix(12)) }
+            if updated != recentFolders { recentFolders = updated }
+        }
+
+        statusMessage = "Scanning for audio files…"
+        // Directory enumeration is filesystem work: keep it off the main actor
+        // while the security-scoped access started above stays held. The
+        // detached task is cancelled with this call so a huge folder walk can
+        // stop promptly.
+        let expansionTask = Task.detached(priority: .utility) {
+            Self.expandedImportURLs(urls, kind: kind)
+        }
+        let expanded = await withTaskCancellationHandler(operation: {
+            await expansionTask.value
+        }, onCancel: {
+            expansionTask.cancel()
+        })
+        if Task.isCancelled {
+            statusMessage = "Import cancelled."
+            return
+        }
+        guard !expanded.isEmpty else {
+            statusMessage = "No audio files were found."
+            return
+        }
+        statusMessage = "Adding \(expanded.count) file"
+            + (expanded.count == 1 ? "…" : "s…")
+        await addFiles(urls: expanded, kind: kind)
+    }
+
     /// Add Mac files to the staged library and recompute the plan.
     ///
     /// The path is placed under the folder for `kind` because the device infers
     /// its kinds from those prefixes (`Music/`, `Podcasts/`, `Audiobooks/`,
     /// `Games/`). The bytes, format, rate and depth come from the file itself; a
     /// file whose hash cannot be read is left out rather than given an identity
-    /// that would make it compare equal to something else.
-    public func addFiles(urls: [URL], kind: LibraryKind = .music) async {
+    /// that would make it compare equal to something else. Returns how many
+    /// files were actually staged.
+    @discardableResult
+    public func addFiles(urls: [URL], kind: LibraryKind = .music) async -> Int {
         guard !isSyncing else {
             statusMessage = "Wait for the current sync to finish."
-            return
+            return 0
         }
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else { return 0 }
 
         // The panel can be the first thing the app does; idempotently make sure
         // the monitor has looked at /Volumes before the plan is computed.
@@ -1511,6 +2394,326 @@ public final class CompanionStore {
         } else if skipped > 0 {
             statusMessage = "No files were added."
         }
+        return added
+    }
+
+    // MARK: - batch artwork and lyrics lookup
+
+    /// Fetch missing cover art for every staged and device track with no
+    /// local art, grouping by album through `ArtworkBatchService`. Network
+    /// access only happens when `metadataLookupEnabled` is on; cached album
+    /// covers are reused either way.
+    public func fetchMissingArtwork() async {
+        guard !isFetchingArtwork else { return }
+        guard !isSyncing else {
+            artworkStatusMessage = "Wait for the current sync to finish."
+            return
+        }
+        let tracks = libraryTracks
+        guard !tracks.isEmpty else {
+            artworkStatusMessage = "No tracks to look up."
+            return
+        }
+
+        isFetchingArtwork = true
+        artworkStatusMessage = nil
+        artworkBatchProgress = nil
+        artworkCancellationLock.withLock { $0 = false }
+        defer {
+            isFetchingArtwork = false
+            artworkFetchTask = nil
+        }
+
+        let deviceRoot = monitor.connectedDevice?.mountURL
+        var indexByPath: [String: DenPodIndexTrack] = [:]
+        var indexByHash: [ContentHash: DenPodIndexTrack] = [:]
+        if let deviceRoot {
+            let indexURL = deviceRoot.appendingPathComponent(DenPodIndexWriter.fileName)
+            let records = await Task.detached(priority: .utility) {
+                (try? DenPodIndexWriter.readTracks(at: indexURL)) ?? []
+            }.value
+            for record in records {
+                indexByPath[SyncPlanner.foldedDevicePath(record.path)] = record
+                indexByHash[record.contentHash] = record
+            }
+        }
+
+        var artworkTracks: [ArtworkTrack] = []
+        artworkTracks.reserveCapacity(tracks.count)
+        for track in tracks {
+            if Task.isCancelled || artworkCancellationLock.withLock({ $0 }) {
+                artworkStatusMessage = "Cover fetch cancelled."
+                return
+            }
+            let fileURL: URL?
+            if let staged = stagedFiles[track.contentHash] {
+                fileURL = staged
+            } else if let deviceRoot {
+                let candidate = deviceRoot.appendingPathComponent(track.path)
+                fileURL = FileManager.default.fileExists(atPath: candidate.path)
+                    ? candidate : nil
+            } else {
+                fileURL = nil
+            }
+
+            var title = ""
+            var artist = ""
+            var album = ""
+            var hasLocalCover = false
+            if let fileURL {
+                let facts = await AudioInspection.indexFacts(for: fileURL)
+                title = facts.title
+                artist = facts.artist
+                album = facts.album
+                hasLocalCover = await CoverArt.imageData(for: fileURL) != nil
+            }
+            if title.isEmpty && artist.isEmpty && album.isEmpty {
+                let fallback = indexByPath[SyncPlanner.foldedDevicePath(track.path)]
+                    ?? indexByHash[track.contentHash]
+                if let fallback {
+                    title = fallback.title
+                    artist = fallback.artist
+                    album = fallback.album
+                }
+            }
+            artworkTracks.append(ArtworkTrack(
+                contentHash: track.contentHash,
+                artist: artist,
+                album: album,
+                title: title,
+                hasLocalCover: hasLocalCover))
+        }
+
+        if Task.isCancelled || artworkCancellationLock.withLock({ $0 }) {
+            artworkStatusMessage = "Cover fetch cancelled."
+            return
+        }
+
+        let service = ArtworkBatchService(
+            cache: editorialCache,
+            metadataLookupEnabled: metadataLookupEnabled,
+            transport: artworkTransport ?? URLSessionHTTPTransport())
+        let progressHandler: @Sendable (ArtworkBatchProgress) -> Void = { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self, self.isFetchingArtwork else { return }
+                if let current = self.artworkBatchProgress,
+                   progress.completedAlbums < current.completedAlbums {
+                    return
+                }
+                self.artworkBatchProgress = progress
+            }
+        }
+        let task = Task {
+            await service.fetchMissingCovers(for: artworkTracks,
+                                             progress: progressHandler)
+        }
+        artworkFetchTask = task
+        let result = await withTaskCancellationHandler(operation: {
+            await task.value
+        }, onCancel: {
+            task.cancel()
+        })
+
+        for (hash, data) in result.coversByTrack {
+            fetchedCovers[hash] = data
+        }
+        let wasCancelled = result.wasCancelled
+            || artworkCancellationLock.withLock { $0 }
+        // Three distinct facts: albums fetched over the network, albums read
+        // from the cache, and unique tracks that ended up with cover bytes.
+        // Counting coversByTrack as "fetched" claimed cached art was fetched.
+        let resolvedTrackCount = result.coversByTrack.count
+        let fetchedAlbumCount = result.fetchedAlbumCount
+        let cachedAlbumCount = result.cachedAlbumCount
+        if wasCancelled {
+            artworkStatusMessage = resolvedTrackCount > 0
+                ? "Cover fetch cancelled; \(resolvedTrackCount) cover"
+                    + (resolvedTrackCount == 1 ? " found." : "s found.")
+                : "Cover fetch cancelled."
+        } else if resolvedTrackCount == 0 && fetchedAlbumCount == 0
+                    && cachedAlbumCount == 0 && result.failures.isEmpty {
+            artworkStatusMessage = result.skippedTrackCount > 0
+                ? "Every track already has local cover art."
+                : "No cover art was found."
+        } else {
+            var parts: [String] = []
+            if fetchedAlbumCount > 0 {
+                parts.append("Fetched cover art for \(fetchedAlbumCount) album"
+                    + (fetchedAlbumCount == 1 ? "." : "s."))
+            }
+            if cachedAlbumCount > 0 {
+                parts.append("Loaded cached cover art for \(cachedAlbumCount) album"
+                    + (cachedAlbumCount == 1 ? "." : "s."))
+            }
+            if resolvedTrackCount > 0 {
+                parts.append("Cover art available for \(resolvedTrackCount) track"
+                    + (resolvedTrackCount == 1 ? "." : "s."))
+            }
+            if !result.failures.isEmpty {
+                parts.append("\(result.failures.count) album"
+                    + (result.failures.count == 1 ? " could not be looked up." : "s could not be looked up.")
+                    + (result.failures.first.map { " \($0.message)" } ?? ""))
+            }
+            artworkStatusMessage = parts.isEmpty
+                ? "No cover art was found." : parts.joined(separator: " ")
+        }
+    }
+
+    /// Stop a running batch artwork fetch before the next album group. The
+    /// fetch task finishes with a cancelled status and keeps covers already
+    /// resolved.
+    public func cancelArtworkFetch() {
+        artworkCancellationLock.withLock { $0 = true }
+        artworkFetchTask?.cancel()
+    }
+
+    /// Fetch timed lyrics for staged tracks through LRCLIB only when
+    /// `lyricsLookupEnabled` is on and only on this explicit user action.
+    /// Metadata lookup never enables lyrics network access. Returns how many
+    /// tracks gained a timed lyrics supply; device-only tracks are ignored.
+    public func fetchLyrics(for tracks: [Track]) async -> Int {
+        await fetchLyricsInternal(for: tracks, updateStatus: true)
+    }
+
+    private func fetchLyricsInternal(for tracks: [Track],
+                                     updateStatus: Bool) async -> Int {
+        guard !isFetchingLyrics else { return 0 }
+        guard lyricsLookupEnabled else {
+            if updateStatus {
+                statusMessage = LyricsLookupError.disabled.errorDescription
+                    ?? "Online lyrics lookup is turned off."
+            }
+            return 0
+        }
+
+        var targets: [Track] = []
+        var seen = Set<ContentHash>()
+        for track in tracks {
+            let staged = stagedTracks.first(where: {
+                $0.contentHash == track.contentHash
+            }) ?? (isStaged(track)
+                ? stagedTracks.first(where: {
+                    Self.foldedPathKey($0.path) == Self.foldedPathKey(track.path)
+                })
+                : nil)
+            guard let staged, seen.insert(staged.contentHash).inserted else { continue }
+            targets.append(staged)
+        }
+        guard !targets.isEmpty else {
+            if updateStatus { statusMessage = "No staged tracks to fetch lyrics for." }
+            return 0
+        }
+
+        isFetchingLyrics = true
+        defer { isFetchingLyrics = false }
+
+        let client = LyricsLookupClient(
+            isEnabled: true,
+            transport: lyricsLookupTransport ?? URLSessionHTTPTransport())
+        var fetched = 0
+        var failed = 0
+        var noTimed = 0
+        var skippedExisting = 0
+        var cancelled = false
+
+        for track in targets {
+            if Task.isCancelled {
+                cancelled = true
+                break
+            }
+            if stagedLyrics[track.contentHash]?.supply != nil {
+                skippedExisting += 1
+                continue
+            }
+            guard let file = stagedFiles[track.contentHash] else {
+                failed += 1
+                continue
+            }
+            let facts = await AudioInspection.indexFacts(for: file)
+            let title = facts.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawArtist = facts.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? facts.displayArtist : facts.artist
+            let artist = rawArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !artist.isEmpty else {
+                failed += 1
+                continue
+            }
+            let album = facts.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            let durationSeconds: Int? = facts.durationMilliseconds > 0
+                ? Int((facts.durationMilliseconds + 500) / 1000) : nil
+            do {
+                if let record = try await client.fetchLyrics(
+                    title: title, artist: artist,
+                    album: album.isEmpty ? nil : album,
+                    durationSeconds: durationSeconds) {
+                    if let prepared = record.preparedSyncedLyrics {
+                        stagedLyrics[track.contentHash] = prepared
+                        fetched += 1
+                    } else if record.hasLyrics || record.instrumental {
+                        // The device only shows timed lyrics. A plain-only or
+                        // untimed record is "no timed lyrics" — carry the
+                        // warning and never stage a fake or failed supply.
+                        if let existing = stagedLyrics[track.contentHash] {
+                            if !existing.warnings.contains(.noTimedLines) {
+                                stagedLyrics[track.contentHash] =
+                                    LyricsPreparation(
+                                        normalizedData: existing.normalizedData,
+                                        warnings: existing.warnings + [.noTimedLines])
+                            }
+                        } else {
+                            stagedLyrics[track.contentHash] = LyricsPreparation(
+                                normalizedData: nil, warnings: [.noTimedLines])
+                        }
+                        noTimed += 1
+                    } else {
+                        failed += 1
+                    }
+                } else {
+                    failed += 1
+                }
+            } catch is CancellationError {
+                cancelled = true
+                break
+            } catch {
+                if Task.isCancelled {
+                    cancelled = true
+                    break
+                }
+                failed += 1
+            }
+        }
+
+        if fetched > 0 || noTimed > 0 {
+            recomputePlan()
+        }
+        if updateStatus {
+            if cancelled {
+                statusMessage = fetched > 0
+                    ? "Lyrics fetch cancelled after \(fetched) track"
+                        + (fetched == 1 ? "." : "s.")
+                    : "Lyrics fetch cancelled."
+            } else if fetched > 0 {
+                var details: [String] = []
+                if failed > 0 { details.append("\(failed) could not be fetched") }
+                if noTimed > 0 { details.append("\(noTimed) had no timed lyrics") }
+                statusMessage = "Fetched lyrics for \(fetched) track"
+                    + (fetched == 1 ? "" : "s")
+                    + (details.isEmpty ? "." : "; " + details.joined(separator: ", ") + ".")
+            } else if skippedExisting == targets.count {
+                statusMessage = "Lyrics are already prepared for the selected tracks."
+            } else if failed > 0 {
+                statusMessage = "Lyrics lookup failed for \(failed) track"
+                    + (failed == 1 ? "" : "s")
+                    + (noTimed > 0 ? "; \(noTimed) had no timed lyrics." : ".")
+            } else if noTimed > 0 {
+                statusMessage = noTimed == 1
+                    ? "No timed lyrics were found for that track."
+                    : "No timed lyrics were found for those tracks."
+            } else {
+                statusMessage = "No synced lyrics were found."
+            }
+        }
+        return fetched
     }
 
     /// A track's lyrics, prepared for the plan: the person's sidecar beside
@@ -1562,7 +2765,9 @@ public final class CompanionStore {
             device: deviceSnapshot,
             removeUnlistedDeviceEntries: false,
             convertAllToAAC320: convertAllToAAC320,
-            lyricsByTrack: stagedLyrics.compactMapValues(\.supply))
+            lyricsByTrack: stagedLyrics.compactMapValues(\.supply),
+            removeDeviceHashes: [],
+            removeDevicePaths: activePendingDeviceRemovalPaths)
         currentPlan = verified(planned)
         refreshLyricsWarnings(plan: planned)
     }
@@ -1639,8 +2844,55 @@ public final class CompanionStore {
     /// space: §7.7 asks for the number before the transfer, and the executor
     /// would refuse the whole run anyway. A line that fails twice is listed and
     /// the rest of the library still goes (§7.7's patience).
+    /// Ask the running sync to stop after the item in progress. The flag is
+    /// lock-backed so the executor's and transcoder's `@Sendable` predicates
+    /// observe it on any thread; the run finishes with "Sync cancelled.",
+    /// leaves no partial file and does not list cancelled lines as failures.
+    public func cancelSync() {
+        syncCancellationLock.withLock { $0 = true }
+        isCancellingSync = true
+        prefetchTask?.cancel()
+    }
+
+    /// A pending removal is finished when its path is gone, stale when the
+    /// snapshot at that path now holds different content (a replacement was
+    /// copied), and never valid on another device. Keep only removals whose
+    /// path still holds the exact content the person selected.
+    private func prunePendingDeviceRemovals() {
+        guard !pendingDeviceRemovalPaths.isEmpty else { return }
+        guard let connectedID = monitor.connectedDevice?.id,
+              pendingDeviceRemovalDeviceID == connectedID else {
+            clearPendingDeviceRemovals()
+            recomputePlan()
+            return
+        }
+        guard isSnapshotLoaded else { return }
+        var entriesByFoldedPath: [String: DeviceEntry] = [:]
+        for entry in deviceSnapshot.entries {
+            let folded = SyncPlanner.foldedDevicePath(entry.path)
+            if entriesByFoldedPath[folded] == nil {
+                entriesByFoldedPath[folded] = entry
+            }
+        }
+        let stillPending = pendingDeviceRemovalPaths.filter { path in
+            let folded = SyncPlanner.foldedDevicePath(path)
+            guard let entry = entriesByFoldedPath[folded] else { return false }
+            if let expected = pendingDeviceRemovalIdentities[folded] {
+                return entry.sourceHash == expected
+            }
+            return true
+        }
+        if stillPending != pendingDeviceRemovalPaths {
+            pendingDeviceRemovalPaths = stillPending
+            recomputePlan()
+        }
+    }
+
     public func startSync() async {
         guard !isSyncing else { return }
+        syncCancellationLock.withLock { $0 = false }
+        isCancellingSync = false
+        defer { isCancellingSync = false }
         guard let device = monitor.connectedDevice else {
             statusMessage = "Connect a DenPod to sync."
             return
@@ -1670,6 +2922,9 @@ public final class CompanionStore {
         _ = await Task.detached(priority: .utility) {
             SyncExecutor.sweepStaleTemporaries(at: device.mountURL)
         }.value
+        // Make sure the plan reflects the staged library, blanket switch and
+        // pending device removals exactly as they stand at the start.
+        recomputePlan()
         guard let plan = currentPlan else {
             statusMessage = "Nothing is waiting."
             return
@@ -1745,23 +3000,38 @@ public final class CompanionStore {
                     file: lyricsFile, hash: supply.contentHash)
             }
         }
+        let cancelLock = syncCancellationLock
+        let isSyncCancelled: @Sendable () -> Bool = {
+            cancelLock.withLock { $0 }
+        }
         let transcoder = SyncTranscoder(workspace: workspace,
-                                        library: sources)
+                                        library: sources,
+                                        isCancelled: isSyncCancelled)
         defer {
             // §7.4: conversion output is a cache, not a second library.
             transcoder.discard()
             try? FileManager.default.removeItem(at: workspace)
         }
 
+        // Rewriting lines are prepared in a bounded TaskGroup off the main
+        // path; the executor reads their results synchronously through this
+        // source (falling back to the transcoder if a line was never waited
+        // for) and never runs afconvert serially on the executor's thread.
+        let prefetcher = PrefetchedUploads(transcoder: transcoder)
         let uploads = ComposedUploads(
             copies: PreparedUploads(copies),
-            rewrites: transcoder)
+            rewrites: prefetcher)
         let executor = SyncExecutor(volume: device.mountURL,
-                                    uploads: uploads)
+                                    uploads: uploads,
+                                    isCancelled: isSyncCancelled)
 
         var queue = SyncQueue(plan: plan)
         let total = plan.items.count
+        let rewriteItems = plan.items.filter {
+            PrefetchedUploads.needsPreparation($0)
+        }
         var interrupted = false
+        var cancelledByUser = false
 
         isSyncing = true
         syncProgress = 0
@@ -1770,13 +3040,54 @@ public final class CompanionStore {
         interruptedResumeAvailable = false
         statusMessage = "Syncing \(total) item" + (total == 1 ? "…" : "s…")
 
-        while !queue.isFinished {
+        var prefetch: Task<Void, Never>?
+        if !rewriteItems.isEmpty {
+            let prefetchItems = rewriteItems
+            let task = Task.detached(priority: .userInitiated) {
+                await prefetcher.prefetch(prefetchItems)
+            }
+            prefetchTask = task
+            prefetch = task
+        }
+        let activePrefetch = prefetch
+
+        syncLoop: while !queue.isFinished {
+            if cancelLock.withLock({ $0 }) {
+                cancelledByUser = true
+                queue.cancel()
+                break syncLoop
+            }
             if Task.isCancelled || monitor.connectedDevice?.id != device.id
                 || !FileManager.default.fileExists(atPath: device.mountURL.path) {
                 interrupted = true
-                break
+                queue.cancel()
+                break syncLoop
             }
-            guard let item = queue.next() else { break }
+            guard let item = queue.next() else { break syncLoop }
+
+            if PrefetchedUploads.needsPreparation(item) {
+                _ = await withTaskCancellationHandler(operation: {
+                    await prefetcher.awaitPreparation(for: item)
+                }, onCancel: {
+                    activePrefetch?.cancel()
+                })
+                if cancelLock.withLock({ $0 }) {
+                    cancelledByUser = true
+                    queue.cancel()
+                    break syncLoop
+                }
+                if Task.isCancelled {
+                    interrupted = true
+                    queue.cancel()
+                    break syncLoop
+                }
+                if monitor.connectedDevice?.id != device.id
+                    || !FileManager.default.fileExists(atPath: device.mountURL.path) {
+                    interrupted = true
+                    queue.cancel()
+                    break syncLoop
+                }
+            }
 
             // One attempt per line; the queue owns the retry. The executor may
             // run `afconvert` or copy an album-sized file, so it stays off the
@@ -1786,10 +3097,22 @@ public final class CompanionStore {
             }.value
 
             switch result {
+            case .failed(.cancelled):
+                if cancelLock.withLock({ $0 }) {
+                    cancelledByUser = true
+                } else {
+                    interrupted = true
+                }
+                queue.cancel()
+                break syncLoop
+
             case .failed:
                 queue.complete(.failed)
 
             case .copied, .renamed:
+                if let upload = prefetcher.preparedUpload(for: item) {
+                    transcoder.discard(upload)
+                }
                 // The written file's own hash is what a later read will see.
                 // Remember the source identity it stands for, so §7.7's next
                 // comparison does not call a reduction a new transfer.
@@ -1823,6 +3146,14 @@ public final class CompanionStore {
             statusMessage = "Syncing \(finished) of \(total)…"
         }
 
+        // Stop any prefetch still running and wait for its children to finish
+        // before the defer removes the workspace they write into.
+        if let activePrefetch {
+            activePrefetch.cancel()
+            await activePrefetch.value
+            prefetchTask = nil
+        }
+
         lastFailures = queue.failures
         if interrupted {
             interruptedWhileSyncing = true
@@ -1834,17 +3165,19 @@ public final class CompanionStore {
         // leave the window in the same honest state. `isSyncing` stays true until
         // the read is finished, so a second press cannot start on a stale plan.
         await reloadDevice()
+        prunePendingDeviceRemovals()
 
         // §9.9's index describes the same device the read just measured, so it
         // is written after that read and before the run is called finished —
-        // including after an interrupted run, so whatever tracks landed get
-        // a consistent index instead of booting E-09. A failure to write it
-        // fails the run below; it is never folded into a success note.
+        // including after an interrupted or cancelled run, so whatever tracks
+        // landed get a consistent index instead of booting E-09. A failure to
+        // write it fails the run below; it is never folded into a success note.
         let indexResult = await writeDeviceIndexChecked()
         let indexNote = indexResult.note
-        let configNote = interrupted ? "" : await writeSettingsAndPlaylists(to: device.mountURL)
+        let stoppedEarly = interrupted || cancelledByUser
+        let configNote = stoppedEarly ? "" : await writeSettingsAndPlaylists(to: device.mountURL)
         var scrobbleNote = ""
-        if !interrupted && scrobblingEnabled && pendingScrobbleCount > 0 {
+        if !stoppedEarly && scrobblingEnabled && pendingScrobbleCount > 0 {
             let sent = await flushPendingScrobbles()
             if sent > 0 {
                 scrobbleNote = " \(sent) scrobble" + (sent == 1 ? "" : "s") + " sent."
@@ -1856,13 +3189,30 @@ public final class CompanionStore {
         let completionNote = refusalNote.isEmpty ? "Sync complete." : "Sync finished."
 
         isSyncing = false
+        isCancellingSync = false
 
-        if interrupted {
+        if cancelledByUser {
+            // A cancelled run still writes the index; if that write failed,
+            // the failure must be reported beside the cancellation, never
+            // hidden behind a bare "Sync cancelled."
+            if indexResult.ok {
+                statusMessage = "Sync cancelled." + refusalNote
+            } else {
+                statusMessage = "Sync cancelled; sync failed."
+                    + indexResult.note + configNote + scrobbleNote + refusalNote
+            }
+        } else if interrupted {
             interruptedResumeAvailable = monitor.connectedDevice == nil
                 || pendingCount > 0
-            statusMessage = interruptedResumeAvailable
-                ? "Sync interrupted. Reconnect the DenPod to continue." + extraNotes
-                : completionNote + extraNotes
+            if !indexResult.ok {
+                statusMessage = (interruptedResumeAvailable
+                    ? "Sync interrupted; sync failed."
+                    : "Sync failed.") + extraNotes
+            } else {
+                statusMessage = interruptedResumeAvailable
+                    ? "Sync interrupted. Reconnect the DenPod to continue." + extraNotes
+                    : completionNote + extraNotes
+            }
         } else if !indexResult.ok {
             // The tracks landed (or not) but the index did not: the run is a
             // failure, however the transfers went, because the device boots
@@ -2004,26 +3354,48 @@ public final class CompanionStore {
             let stagedHashMatches = stagedTrack.map {
                 effectiveSourceHash == $0.contentHash || entry.sourceHash == $0.contentHash
             } ?? false
+            let record: DenPodIndexTrack
+            var sourceURL: URL? = nil
+            var matchedStagedHash: ContentHash? = nil
             if let track = stagedTrack, stagedHashMatches {
-                let record = await indexTrack(for: track, entry: entry,
-                                              mountURL: device.mountURL)
-                records.append(record)
-                // §9.10's covers are named by the record's own hash, so the
-                // cover written is the one the device will look up from the
-                // record it was just given.
-                let source = stagedFiles[track.contentHash]
-                let fallbackData = fetchedCovers[track.contentHash]
-                if source != nil || fallbackData != nil {
-                    covers.append((record.contentHashLow, source, fallbackData))
-                }
+                record = await indexTrack(for: track, entry: entry,
+                                          mountURL: device.mountURL)
+                sourceURL = stagedFiles[track.contentHash]
+                matchedStagedHash = track.contentHash
             } else if let kept = previousByPath[Self.foldedPathKey(entry.path)],
                       kept.contentHashLow
                           == (deviceFileHashByPath[entry.path] ?? entry.sourceHash)
                               .contentHashLow {
-                records.append(kept)
+                record = kept
             } else {
-                records.append(await unknownIndexTrack(
-                    for: entry, mountURL: device.mountURL))
+                record = await unknownIndexTrack(
+                    for: entry, mountURL: device.mountURL)
+            }
+            records.append(record)
+
+            // §9.10's covers are named by the record's own hash, so the cover
+            // written is the one the device will look up from the record it
+            // was just given. Cache fallbacks cover both staged and
+            // device-only entries, including a cover persisted by a previous
+            // session in the editorial cache.
+            var lookupHashes: [ContentHash] = []
+            if let matchedStagedHash { lookupHashes.append(matchedStagedHash) }
+            lookupHashes.append(effectiveSourceHash)
+            lookupHashes.append(entry.sourceHash)
+            if let deviceFileHash { lookupHashes.append(deviceFileHash) }
+            var fallbackData: Data? = nil
+            for hash in lookupHashes {
+                if let cached = fetchedCovers[hash] {
+                    fallbackData = cached
+                    break
+                }
+                if let cached = cachedArtwork(for: hash) {
+                    fallbackData = cached
+                    break
+                }
+            }
+            if sourceURL != nil || fallbackData != nil {
+                covers.append((record.contentHashLow, sourceURL, fallbackData))
             }
         }
 
@@ -2129,6 +3501,7 @@ public final class CompanionStore {
         }
         dirtySettingsFields = []
         playlistsDirty = false
+        playlistDirtyDeviceID = nil
         settingsAndPlaylistsDirty = false
         return ""
     }
@@ -2492,6 +3865,32 @@ public final class CompanionStore {
     /// on HFS+ (§9.4).
     internal static func foldedPathKey(_ path: String) -> String {
         path.decomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    /// Sizes of the regular files under `<mountURL>/Covers` for
+    /// `StorageBreakdown.compute(snapshot:coverFileSizes:)`. A missing or
+    /// unreadable Covers directory is no cover files, never an error.
+    nonisolated static func coverFileSizes(at mountURL: URL) -> [String: UInt64] {
+        let covers = mountURL.appendingPathComponent("Covers", isDirectory: true)
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+        ]
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: covers, includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]) else {
+            return [:]
+        }
+        var sizes: [String: UInt64] = [:]
+        for url in items {
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true,
+                  values.isSymbolicLink != true,
+                  let size = values.fileSize else {
+                continue
+            }
+            sizes[url.lastPathComponent] = UInt64(max(0, size))
+        }
+        return sizes
     }
 
     private func destinationPath(for url: URL, kind: LibraryKind,

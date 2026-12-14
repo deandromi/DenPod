@@ -7,9 +7,10 @@
 // background or a hand-built title bar here would be a second chrome, and the
 // platform's glass is the one the owner asked for.
 //
-// The two commands are the same two actions the window offers with a mouse:
-// Add Music (§7.4 — there is no way onto the device except through the app) and
-// Refresh Device (§7.6 — the connected state is read, never guessed).
+// The commands are the actions the window offers with a mouse: Add Music
+// (§7.4 — there is no way onto the device except through the app), Refresh
+// Device and Sync Now (§7.6 — the connected state is read, never guessed). The
+// menu bar scene mirrors the same store and actions in a compact window.
 
 import AppKit
 import SwiftUI
@@ -29,7 +30,7 @@ public struct DenPodApp: App {
     }
 
     public var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "main") {
             ContentView()
                 .environment(store)
         }
@@ -51,10 +52,31 @@ public struct DenPodApp: App {
                     }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+
+                Divider()
+
+                Button("Sync Now") {
+                    Task { @MainActor in
+                        await store.startSync()
+                    }
+                }
+                .keyboardShortcut("y", modifiers: [.command, .shift])
+                .disabled(!canStartSync)
+
+                Button("Cancel Sync") {
+                    store.cancelSync()
+                }
+                .disabled(!store.isSyncing || store.isCancellingSync)
             }
 
             SimulatorCommands()
         }
+
+        MenuBarExtra("DenPod", systemImage: "internaldrive") {
+            MenuBarView()
+                .environment(store)
+        }
+        .menuBarExtraStyle(.window)
 
         Window("DenPod Simulator", id: "denpod-simulator") {
             DeviceSimulatorView(
@@ -75,6 +97,16 @@ public struct DenPodApp: App {
         .defaultSize(width: 432, height: 702)
         .windowResizability(.contentSize)
         .windowBackgroundDragBehavior(.enabled)
+    }
+
+    private var canStartSync: Bool {
+        store.monitor.connectedDevice != nil
+            && store.isSnapshotLoaded
+            && !store.isSyncing
+            && store.overflowBytes == nil
+            && !(store.isServiceMode && store.serviceModeReadOnly)
+            && (store.pendingCount > 0 || store.settingsAndPlaylistsDirty
+                || !store.pendingDeviceRemovalPaths.isEmpty)
     }
 
     private struct SimulatorCommands: Commands {

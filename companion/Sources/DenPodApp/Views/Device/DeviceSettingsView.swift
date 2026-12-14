@@ -221,6 +221,13 @@ public struct DeviceSettingsView: View {
 
                     Divider().background(DenPodTheme.hairline)
 
+                    settingRow("Lyrics lookup",
+                               detail: "Disabled by default. Opt-in LRCLIB synced lyrics lookup for staged tracks. No account or credentials are stored; only a track's title, artist, album and duration are sent, and only when you request lyrics.") {
+                        toggle("Lyrics lookup", isOn: $store.lyricsLookupEnabled)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
                     settingRow("Scrobbling",
                                detail: "Off by default. Sends playback history only to your chosen ListenBrainz or Last.fm service.") {
                         toggle("Scrobbling", isOn: $store.scrobblingEnabled)

@@ -69,9 +69,11 @@ final class LyricsSyncTests: XCTestCase {
         await store.refreshFromDevice()
 
         let audio = try writeLibraryFile("Song.flac", "fake-flac-bytes")
-        // Forty timed lines: eight past the device's 32-line cap.
-        let sidecarText = (0..<40).map { index in
-            String(format: "[00:%02d.00]line%d", index, index)
+        // Eight timed lines past the device's line cap.
+        let lineCount = DenPodLyrics.maxLines + 8
+        let sidecarText = (0..<lineCount).map { index in
+            String(format: "[%02d:%02d.00]line%d", index / 60, index % 60,
+                   index)
         }.joined(separator: "\n")
         _ = try writeLibraryFile("Song.lrc", sidecarText)
 
@@ -92,9 +94,12 @@ final class LyricsSyncTests: XCTestCase {
         let text = String(decoding: written, as: UTF8.self)
         let lines = text.split(separator: "\n",
                                omittingEmptySubsequences: true)
-        XCTAssertEqual(lines.count, 32)
+        let last = DenPodLyrics.maxLines - 1
+        XCTAssertEqual(lines.count, DenPodLyrics.maxLines)
         XCTAssertEqual(lines.first, "[00:00.000]line0")
-        XCTAssertEqual(lines.last, "[00:31.000]line31")
+        XCTAssertEqual(String(lines.last ?? ""),
+                       String(format: "[%02d:%02d.000]line%d", last / 60,
+                              last % 60, last))
         XCTAssertLessThanOrEqual(written.count,
                                  DenPodLyrics.maxScratchBytes)
         XCTAssertEqual(store.pendingCount, 0)

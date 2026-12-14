@@ -174,6 +174,24 @@ public struct SyncControlFooter: View {
                 .tint(store.isSyncing ? DenPodTheme.roomSync : store.accent.color)
                 .disabled(!canStartSync)
 
+                if store.isSyncing {
+                    Button {
+                        store.cancelSync()
+                    } label: {
+                        Text(store.isCancellingSync ? "Cancelling…" : "Cancel")
+                            .font(DenPodTheme.infoFont)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(store.isCancellingSync)
+                    .help("Cancel the current sync")
+                    .accessibilityLabel(store.isCancellingSync
+                                        ? "Cancelling sync"
+                                        : "Cancel sync")
+                }
+
                 if !store.lastFailures.isEmpty {
                     Button {
                         showingFailures.toggle()
@@ -270,6 +288,9 @@ public struct SyncControlFooter: View {
             return "This is \(formatBytes(overflow)) too much"
         }
         if store.isSyncing {
+            if store.isCancellingSync {
+                return "Cancelling sync…"
+            }
             let pct = Int((store.syncProgress * 100).rounded())
             return "Syncing · \(pct)%"
         }

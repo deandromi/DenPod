@@ -83,6 +83,7 @@ public struct EditorialDetailView: View {
     @State private var isEditorialExpanded = false
     @State private var isFetchingCover = false
     @State private var coverStatusMessage: String?
+    @State private var lyricsStatusMessage: String?
 
     private let notesProvider: (@Sendable (LibrarySelection) async -> String?)?
     private let onRemove: (@MainActor () -> Void)?
@@ -173,12 +174,26 @@ public struct EditorialDetailView: View {
                         .foregroundStyle(DenPodTheme.muted)
                 }
 
-                Button(removalLabel) {
-                    removeFromStaging()
+                HStack(spacing: 12) {
+                    Button(removalLabel) {
+                        removeSelection()
+                    }
+                    .buttonStyle(.plain)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+
+                    if hasScheduledRemoval {
+                        Text("Removal scheduled for next sync")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.roomEmpty)
+
+                        Button("Cancel Pending Removals") {
+                            store.cancelPendingDeviceRemovals()
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                    }
                 }
-                .buttonStyle(.plain)
-                .font(DenPodTheme.metaFont)
-                .foregroundStyle(DenPodTheme.muted)
                 .padding(.top, 4)
             }
         }
@@ -274,10 +289,16 @@ public struct EditorialDetailView: View {
     }
 
     private var removalLabel: String {
-        switch selection {
-        case .album: return "Remove Album from Staging"
-        case .artist: return "Remove Artist from Staging"
-        case .track: return "Remove from Staging"
+        DenPodLibraryPresentation.removalLabel(for: selection) {
+            store.isStaged($0)
+        }
+    }
+
+    private var hasScheduledRemoval: Bool {
+        let pending = store.pendingDeviceRemovalPaths
+        guard !pending.isEmpty else { return false }
+        return selection.tracks.contains {
+            DenPodLibraryPresentation.isRemovalScheduled($0, pendingPaths: pending)
         }
     }
 
@@ -361,10 +382,33 @@ public struct EditorialDetailView: View {
                 }
                 .buttonStyle(.glass)
                 .disabled(isFetchingCover || selection.isUnsortedPlace)
+
+                Button {
+                    fetchLyrics()
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isFetchingLyrics {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text(store.isFetchingLyrics ? "Fetching Lyrics…" : "Fetch Lyrics")
+                            .font(DenPodTheme.infoFont)
+                    }
+                }
+                .buttonStyle(.glass)
+                .disabled(store.isFetchingLyrics || selection.tracks.isEmpty)
+                .help("Look up timed lyrics for this selection")
             }
 
             if let coverStatusMessage {
                 Text(coverStatusMessage)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let lyricsStatusMessage {
+                Text(lyricsStatusMessage)
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -438,7 +482,13 @@ public struct EditorialDetailView: View {
         isEditorialExpanded = false
         isFetchingCover = false
         coverStatusMessage = nil
+        lyricsStatusMessage = nil
 
+        for track in selection.tracks where store.fetchedCovers[track.contentHash] == nil {
+            if let cached = store.cachedArtwork(for: track.contentHash) {
+                store.fetchedCovers[track.contentHash] = cached
+            }
+        }
         if let cachedCover = store.editorialCache.loadCoverData(forKey: cacheKey) {
             for track in selection.tracks where store.fetchedCovers[track.contentHash] == nil {
                 store.fetchedCovers[track.contentHash] = cachedCover
@@ -562,9 +612,7 @@ public struct EditorialDetailView: View {
                     _ = try await store.editorialCache.fetchAndCacheCover(from: coverURL, forKey: cacheKey)
                     if let cached = store.editorialCache.loadCoverData(forKey: cacheKey) {
                         guard requested == selection else { return }
-                        for track in requested.tracks {
-                            store.fetchedCovers[track.contentHash] = cached
-                        }
+                        try store.cacheFetchedCover(cached, for: requested.tracks, cacheKey: cacheKey)
                         coverStatusMessage = "Cover art fetched and cached for \(release.title)."
                         return
                     }
@@ -581,15 +629,30 @@ public struct EditorialDetailView: View {
         }
     }
 
-    private func removeFromStaging() {
+    private func fetchLyrics() {
+        guard !store.isFetchingLyrics else { return }
+        let requested = selection
+        lyricsStatusMessage = nil
+        Task { @MainActor in
+            let count = await store.fetchLyrics(for: requested.tracks)
+            guard requested == selection else { return }
+            if count > 0 {
+                lyricsStatusMessage = "Fetched lyrics for \(count) track\(count == 1 ? "" : "s")."
+            } else if let status = store.statusMessage, !status.isEmpty {
+                lyricsStatusMessage = status
+            } else {
+                lyricsStatusMessage = "No lyrics were found for this selection."
+            }
+        }
+    }
+
+    private func removeSelection() {
         if let onRemove {
             onRemove()
             return
         }
 
-        for track in selection.tracks {
-            store.removeStagedTrack(id: track.contentHash)
-        }
+        store.removeFromLibrary(selection.tracks)
     }
 }
 

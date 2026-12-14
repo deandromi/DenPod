@@ -11,13 +11,19 @@
 // views the switch below selects are the ones that draw it.
 
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
+import DenPodCompanion
 
 public struct ContentView: View {
     @Environment(CompanionStore.self) private var store
     @Environment(\.openWindow) private var openWindow
 
     @State private var isImporting = false
+    @State private var isShowingStorage = false
+    @State private var isEjecting = false
+    @State private var statusBanner: String?
+    @State private var isDropTargeted = false
 
     public init() {}
 
@@ -36,6 +42,30 @@ public struct ContentView: View {
             detail
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(DenPodTheme.canvas)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let statusBanner {
+                        HStack(spacing: 10) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(DenPodTheme.muted)
+                                .accessibilityHidden(true)
+                            Text(statusBanner)
+                                .font(DenPodTheme.infoFont)
+                                .foregroundStyle(DenPodTheme.ink)
+                                .lineLimit(2)
+                            Spacer(minLength: 12)
+                            Button("Dismiss") {
+                                self.statusBanner = nil
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DenPodTheme.surface)
+                        .denPodBlockHairline()
+                    }
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
@@ -48,16 +78,57 @@ public struct ContentView: View {
         }) {
             FirstInstallWizardView(monitor: store.monitor, store: store)
         }
+        .sheet(isPresented: $isShowingStorage) {
+            StorageBreakdownView()
+                .environment(store)
+        }
         .fileImporter(
             isPresented: $isImporting,
             allowedContentTypes: [.audio],
             allowsMultipleSelection: true
         ) { result in
             guard case let .success(urls) = result else { return }
+            guard !urls.isEmpty else { return }
+            statusBanner = nil
             Task { @MainActor in
-                await store.addFiles(urls: urls)
+                await store.addURLs(urls, kind: .music)
             }
         }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .overlay {
+            if isDropTargeted {
+                dropOverlay
+            }
+        }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        let kind = DenPodLibraryPresentation.importKind(for: store.selectedSection)
+        return DenPodDropHandler.importDropped(
+            providers: providers,
+            kind: kind,
+            into: store
+        ) { message in
+            statusBanner = message
+        }
+    }
+
+    private var dropOverlay: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .stroke(store.accent.color,
+                    style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+            .padding(10)
+            .overlay {
+                Text("Drop audio files or folders to add")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(DenPodTheme.surface, in: Capsule())
+            }
+            .allowsHitTesting(false)
     }
 
     // MARK: - Sidebar
@@ -228,6 +299,31 @@ public struct ContentView: View {
             }
             .disabled(store.monitor.isScanning)
             .help("Refresh the connected device")
+
+            if store.monitor.connectedDevice?.bsdDisk != nil {
+                Button {
+                    Task { @MainActor in
+                        guard !isEjecting else { return }
+                        isEjecting = true
+                        defer { isEjecting = false }
+                        let message = await store.ejectConnectedDevice()
+                        statusBanner = message.isEmpty
+                            ? "Ejected the connected DenPod."
+                            : message
+                    }
+                } label: {
+                    Label(isEjecting ? "Ejecting…" : "Eject", systemImage: "eject")
+                }
+                .disabled(isEjecting || store.isSyncing)
+                .help("Eject the connected DenPod")
+            }
+
+            Button {
+                isShowingStorage = true
+            } label: {
+                Label("Storage", systemImage: "internaldrive")
+            }
+            .help("Show the connected device's storage breakdown")
         }
     }
 }
