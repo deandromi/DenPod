@@ -289,57 +289,93 @@ tools-repro: $(DEN_PIN_STAMP)
 # The first form signs with the development key (--dev). It is a preview, not a
 # release: the bootloader it builds carries that same public key, so the pair is
 # self-consistent and nothing about it is secret. The second signs with the
-# owner's seed and runs bootloader/check_key.py --release first, because a
-# bootloader compiled with the development key cannot verify a release-signed
-# part. That gate checks the bytes, not the id. The tree's den_boot_key.c must
-# still hold the public half of DEN_RELEASE_KEY_DIR's seed; the gate refuses the
-# development key but cannot know which release key you meant.
+# owner's seed: it runs bootloader/check_key.py --root $(TOOLS_RELEASE_KEY_DIR)
+# --release first, then checks release.seed.hex derives the public bytes in
+# that directory's den_boot_key.c and the key id in its den_boot_key.h (the
+# seed itself is never printed), because a bootloader compiled with the
+# development key cannot verify a release-signed part. It then builds into
+# isolated release output dirs (build/release-bootloader,
+# build/release-firmware) with DEN_RELEASE=1 and
+# DEN_KEY_DIR=$(TOOLS_RELEASE_KEY_DIR), so release objects never mix with
+# dev objects and the bootloader carries that same public key.
 #
 # The .part keeps its -dev name in both forms: it is the same preview layout,
 # and only the signature differs.
 #
-# The manifest's key id is the bootloader's own label, read from
-# shared/services/state/den_boot_key.h: the bootloader refuses a manifest that names another id
+# The manifest's key id is the bootloader's own label: in the dev form it is
+# read from shared/services/state/den_boot_key.h, in the release form from
+# $(TOOLS_RELEASE_KEY_DIR)/den_boot_key.h, so --key-id matches the bootloader
+# being built. The bootloader refuses a manifest that names another id
 # before it verifies anything (§10.4), so a release signed with the right key
 # and the wrong label would be refused by the very bootloader it installs.
 # check_key.py stays the authority for the release gate; this only carries the
-# number the manifest has to repeat.
+# number the manifest has to repeat. TOOLS_RELEASE_KEY_ID is a recursive
+# (?=) variable, so its sed re-reads TOOLS_RELEASE_KEY_ID_SOURCE on each
+# expansion; the recipe's empty check below is the runtime refusal.
 #
 # It is deliberately absent from ALL_TARGETS/CHECK_TARGETS/TEST_TARGETS. It
 # writes a bundle and signs it, and `make` must never do that as a side effect.
 # The versions default to 0.0.0 because §15.6's version has no single home in
 # the tree yet; a real release passes the two variables.
-TOOLS_RELEASE_DIR          ?= build/release
-TOOLS_RELEASE_BOOT_BUILD   ?= build/bootloader
-TOOLS_RELEASE_FW_BUILD     ?= build/firmware
+TOOLS_RELEASE_DIR ?= build/release
 TOOLS_RELEASE_BOOT_VERSION ?= 0.0.0
-TOOLS_RELEASE_FW_VERSION   ?= 0.0.0
-TOOLS_RELEASE_KEY_ID       ?= $(shell sed -n \
-  's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' shared/services/state/den_boot_key.h)
-TOOLS_RELEASE_ARTIFACTS    := bootloader-ipod6g.ipod firmware.bin \
-                             firmware-ipod6g-dev.part denpod-firmware-update.denpod \
-                             denpod-update-manifest
+TOOLS_RELEASE_FW_VERSION ?= 0.0.0
 
-ifneq ($(strip $(DEN_RELEASE_KEY_DIR)),)
-TOOLS_RELEASE_SIGN := --privkey-hex "$$(cat $(DEN_RELEASE_KEY_DIR)/release.seed.hex)"
-else
+ifeq ($(strip $(DEN_RELEASE_KEY_DIR)),)
+TOOLS_RELEASE_BOOT_BUILD ?= build/bootloader
+TOOLS_RELEASE_FW_BUILD ?= build/firmware
+TOOLS_RELEASE_KEY_ID_SOURCE := shared/services/state/den_boot_key.h
 TOOLS_RELEASE_SIGN := --dev
+else
+TOOLS_RELEASE_KEY_DIR := $(abspath $(DEN_RELEASE_KEY_DIR))
+TOOLS_RELEASE_BOOT_BUILD ?= build/release-bootloader
+TOOLS_RELEASE_FW_BUILD ?= build/release-firmware
+TOOLS_RELEASE_KEY_ID_SOURCE := $(TOOLS_RELEASE_KEY_DIR)/den_boot_key.h
+TOOLS_RELEASE_SIGN := --privkey-hex "$$(cat $(TOOLS_RELEASE_KEY_DIR)/release.seed.hex)"
 endif
+
+TOOLS_RELEASE_KEY_ID ?= $(shell sed -n \
+  's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' $(TOOLS_RELEASE_KEY_ID_SOURCE))
+TOOLS_RELEASE_ARTIFACTS := bootloader-ipod6g.ipod firmware.bin \
+  firmware-ipod6g-dev.part denpod-firmware-update.denpod \
+  denpod-update-manifest
 
 tools-release-local:
 	@mkdir -p $(TOOLS_RELEASE_DIR)
 	@if [ -n "$(strip $(DEN_RELEASE_KEY_DIR))" ]; then \
-	  $(TOOLS_PYTHON) bootloader/check_key.py --release || exit 1; \
+	  $(TOOLS_PYTHON) bootloader/check_key.py --root $(TOOLS_RELEASE_KEY_DIR) --release || exit 1; \
+	  printf '%s\n' \
+	    'import hashlib, os, sys' \
+	    'sys.path.insert(0, "tools/image")' \
+	    'sys.path.insert(0, "bootloader")' \
+	    'import check_key, den_fw_pack' \
+	    'root = sys.argv[1]' \
+	    'try:' \
+	    '    seed = bytes.fromhex(open(os.path.join(root, "release.seed.hex")).read().strip())' \
+	    '    derived = den_fw_pack.public_key(seed)' \
+	    '    committed = check_key.public_key(open(os.path.join(root, "den_boot_key.c")).read())' \
+	    '    expected_id = int.from_bytes(hashlib.sha256(derived).digest()[:2], "big") or 1' \
+	    '    committed_id = check_key.key_id(open(os.path.join(root, "den_boot_key.h")).read())' \
+	    'except Exception as error:' \
+	    '    print("release: REFUSED - cannot verify release.seed.hex against den_boot_key.c/.h: %s" % error)' \
+	    '    sys.exit(1)' \
+	    'if derived != committed or expected_id != committed_id:' \
+	    '    print("release: REFUSED - release.seed.hex does not derive den_boot_key.c/.h in " + root)' \
+	    '    sys.exit(1)' \
+	    'print("release: seed derives the public key in den_boot_key.c/.h")' \
+	    | $(TOOLS_PYTHON) - $(TOOLS_RELEASE_KEY_DIR) || exit 1; \
 	fi
 	$(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image \
-	  BOOT_BUILD=$(TOOLS_RELEASE_BOOT_BUILD)
+	  BOOT_BUILD=$(TOOLS_RELEASE_BOOT_BUILD) \
+	  $(if $(strip $(DEN_RELEASE_KEY_DIR)),DEN_RELEASE=1 DEN_KEY_DIR=$(TOOLS_RELEASE_KEY_DIR))
 	$(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image \
-	  FW_BUILD=$(TOOLS_RELEASE_FW_BUILD)
+	  FW_BUILD=$(TOOLS_RELEASE_FW_BUILD) \
+	  $(if $(strip $(DEN_RELEASE_KEY_DIR)),DEN_RELEASE=1 DEN_KEY_DIR=$(TOOLS_RELEASE_KEY_DIR))
 	@cp $(TOOLS_RELEASE_BOOT_BUILD)/bootloader-ipod6g.ipod \
 	  $(TOOLS_RELEASE_DIR)/bootloader-ipod6g.ipod
 	@cp $(TOOLS_RELEASE_FW_BUILD)/firmware.bin $(TOOLS_RELEASE_DIR)/firmware.bin
 	@if [ -z "$(TOOLS_RELEASE_KEY_ID)" ]; then \
-	  echo "release: REFUSED — no DEN_BOOT_KEY_ID in shared/services/state/den_boot_key.h"; \
+	  echo "release: REFUSED — no DEN_BOOT_KEY_ID in $(TOOLS_RELEASE_KEY_ID_SOURCE)"; \
 	  exit 1; \
 	fi
 	@$(TOOLS_PYTHON) tools/image/den_fw_pack.py \

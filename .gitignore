@@ -5,3 +5,5 @@ build/
 *.map
 __pycache__/
 *.pyc
+*.seed.hex
+release.seed.hex

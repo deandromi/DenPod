@@ -486,6 +486,26 @@ class ReleaseTarget(unittest.TestCase):
         self.assertIn("shared/services/state/den_boot_key.h", text)
         self.assertIn("shasum -a 256", text)
 
+    def test_the_committed_release_public_key_passes_the_release_gate(self):
+        release_dir = os.path.join(ROOT, "keys", "release")
+        for name in ("den_boot_key.h", "den_boot_key.c"):
+            self.assertTrue(os.path.isfile(os.path.join(release_dir, name)), name)
+        for name in os.listdir(release_dir):
+            self.assertFalse(name.endswith(".seed.hex"), name)
+        self.assertFalse(
+            os.path.exists(os.path.join(release_dir, "release.seed.hex")))
+        allowed, message = den_key_gen.check_key.gate(
+            os.path.join(ROOT, "keys", "release"), release=True)
+        self.assertTrue(allowed, message)
+
+    def test_tools_mk_wires_the_release_key_dir(self):
+        with open(os.path.join(ROOT, "mk", "tools.mk"), "r",
+                  encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("DEN_RELEASE_KEY_DIR", text)
+        self.assertIn("DEN_KEY_DIR", text)
+        self.assertIn("DEN_RELEASE=1", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

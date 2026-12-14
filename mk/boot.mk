@@ -48,7 +48,7 @@ TEST_TARGETS  += boot-test boot-modules-host
 
 BOOT_DIR  := bootloader
 BOOT_MAKE := $(MAKE) -C $(BOOT_DIR)
-BOOT_ARGS := $(if $(BOOT_BUILD),BOOT_BUILD=$(abspath $(BOOT_BUILD)))
+BOOT_ARGS := $(if $(BOOT_BUILD),BOOT_BUILD=$(abspath $(BOOT_BUILD))) $(if $(DEN_KEY_DIR),DEN_KEY_DIR=$(abspath $(DEN_KEY_DIR))) $(if $(DEN_RELEASE),DEN_RELEASE=$(DEN_RELEASE))
 
 .PHONY: boot-all boot-image boot-checks boot-selftest boot-test boot-clean \
         boot-modules-host boot-modules-device boot-modules-check boot-modules-clean

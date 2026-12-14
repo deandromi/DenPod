@@ -127,19 +127,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/release
-          cp "$RUNNER_TEMP/device-assets/ShedPod-firmware-ipod6g-update.denpod" \
+          cp "$RUNNER_TEMP/device-assets/DenPod-firmware-ipod6g-update.denpod" \
             build/release/denpod-firmware-update.denpod
-          cp "$RUNNER_TEMP/device-assets/ShedPod-firmware-ipod6g-dev.part" \
+          cp "$RUNNER_TEMP/device-assets/DenPod-firmware-ipod6g-dev.part" \
             build/release/firmware-ipod6g-dev.part
-          cp "$RUNNER_TEMP/device-assets/ShedPod-firmware-ipod6g.bin" \
+          cp "$RUNNER_TEMP/device-assets/DenPod-firmware-ipod6g.bin" \
             build/release/firmware.bin
           cp "$RUNNER_TEMP/device-assets/denpod-update-manifest" \
             build/release/denpod-update-manifest
           if [ -f "$RUNNER_TEMP/companion-device-assets/bootloader-ipod6g.ipod" ]; then
             cp "$RUNNER_TEMP/companion-device-assets/bootloader-ipod6g.ipod" \
               build/release/bootloader-ipod6g.ipod
-          elif [ -f "$RUNNER_TEMP/device-assets/ShedPod-bootloader-ipod6g.ipod" ]; then
-            cp "$RUNNER_TEMP/device-assets/ShedPod-bootloader-ipod6g.ipod" \
+          elif [ -f "$RUNNER_TEMP/device-assets/DenPod-bootloader-ipod6g.ipod" ]; then
+            cp "$RUNNER_TEMP/device-assets/DenPod-bootloader-ipod6g.ipod" \
               build/release/bootloader-ipod6g.ipod
           fi
           ls -l build/release
@@ -154,7 +154,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-companion"
-          cp build/companion/DenPod.dmg "$RUNNER_TEMP/release-companion/ShedPod-macOS.dmg"
+          cp build/companion/DenPod.dmg "$RUNNER_TEMP/release-companion/DenPod-macOS.dmg"
 
       - name: Upload companion assets
         uses: actions/upload-artifact@v7
@@ -219,19 +219,79 @@ jobs:
             exit 1
           fi
 
-      - name: Build the device images
+      - name: Build the device images (dry run, development key)
+        if: ${{ needs.validate-tag.outputs.is_dry_run == 'true' }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
           make -f mk/boot.mk boot-image
           make -f mk/firmware.mk firmware-image
 
-      - name: Extract the boot key id
+      - name: Validate the release keypair and build the device images (release key)
+        if: ${{ needs.validate-tag.outputs.is_dry_run != 'true' }}
+        env:
+          RELEASE_KEY_SEED: ${{ secrets.DENPOD_RELEASE_KEY_SEED }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+          if [ -z "${RELEASE_KEY_SEED:-}" ]; then
+            echo "REFUSED: DENPOD_RELEASE_KEY_SEED is empty."
+            echo "A non-dry-run official release needs the release seed in the"
+            echo "repository secret DENPOD_RELEASE_KEY_SEED, and the matching"
+            echo "public key in keys/release/den_boot_key.c."
+            echo "Re-run with dry_run=true to build and verify without publishing."
+            exit 1
+          fi
+          python3 bootloader/check_key.py --root keys/release --release
+          python3 - <<'PY'
+          import importlib.util
+          import os
+          import sys
+
+          def load(name, path):
+              spec = importlib.util.spec_from_file_location(name, path)
+              module = importlib.util.module_from_spec(spec)
+              sys.modules[name] = module
+              spec.loader.exec_module(module)
+              return module
+
+          den_fw_pack = load("den_fw_pack", "tools/image/den_fw_pack.py")
+          den_key_gen = load("den_key_gen", "tools/image/den_key_gen.py")
+          check_key = load("check_key", "bootloader/check_key.py")
+
+          seed = os.environ["RELEASE_KEY_SEED"].strip()
+          try:
+              pub = den_fw_pack.public_key(bytes.fromhex(seed))
+          except ValueError:
+              sys.exit("REFUSED: DENPOD_RELEASE_KEY_SEED is not a valid 32-byte hexadecimal ed25519 seed")
+          if pub != check_key.public_key(check_key.read_text("keys/release/den_boot_key.c")):
+              sys.exit("REFUSED: DENPOD_RELEASE_KEY_SEED does not match the public key in keys/release/den_boot_key.c")
+          if den_key_gen.key_id_for(pub) != check_key.key_id(check_key.read_text("keys/release/den_boot_key.h")):
+              sys.exit("REFUSED: the release key id does not match keys/release/den_boot_key.h")
+          print("release keypair: seed matches keys/release/den_boot_key.c and keys/release/den_boot_key.h")
+          PY
+          make -f mk/boot.mk boot-image DEN_RELEASE=1 DEN_KEY_DIR="$(pwd)/keys/release"
+          make -f mk/firmware.mk firmware-image DEN_RELEASE=1 DEN_KEY_DIR="$(pwd)/keys/release"
+
+      - name: Extract the boot key id (dry run, development key)
+        if: ${{ needs.validate-tag.outputs.is_dry_run == 'true' }}
         run: |
           set -euo pipefail
           KEY_ID="$(sed -n 's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' shared/services/state/den_boot_key.h)"
           if [ -z "$KEY_ID" ]; then
             echo "REFUSED: no DEN_BOOT_KEY_ID in shared/services/state/den_boot_key.h"
+            exit 1
+          fi
+          echo "KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
+          echo "boot key id: $KEY_ID"
+
+      - name: Extract the boot key id (release key)
+        if: ${{ needs.validate-tag.outputs.is_dry_run != 'true' }}
+        run: |
+          set -euo pipefail
+          KEY_ID="$(sed -n 's/^.*DEN_BOOT_KEY_ID[[:space:]]*\(0x[0-9A-Fa-f]*\)u.*/\1/p' keys/release/den_boot_key.h)"
+          if [ -z "$KEY_ID" ]; then
+            echo "REFUSED: no DEN_BOOT_KEY_ID in keys/release/den_boot_key.h"
             exit 1
           fi
           echo "KEY_ID=$KEY_ID" >> "$GITHUB_ENV"
@@ -244,8 +304,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release-device"
           python3 tools/image/den_fw_pack.py \
             --bin build/firmware/firmware.bin \
-            --out-part "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g-dev.part" \
-            --out-update "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g-update.denpod" \
+            --out-part "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-dev.part" \
+            --out-update "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-update.denpod" \
             --key-id "$KEY_ID" \
             --dev
 
@@ -260,33 +320,27 @@ jobs:
             echo "REFUSED: DENPOD_RELEASE_KEY_SEED is empty."
             echo "A non-dry-run official release needs the release seed in the"
             echo "repository secret DENPOD_RELEASE_KEY_SEED, and the matching"
-            echo "public key compiled into shared/services/state/den_boot_key.c."
+            echo "public key in keys/release/den_boot_key.c."
             echo "Re-run with dry_run=true to build and verify without publishing."
             exit 1
           fi
-          mkdir -p "$RUNNER_TEMP/release-key"
-          ( umask 077
-            printf '%s' "$RELEASE_KEY_SEED" > "$RUNNER_TEMP/release-key/release.seed.hex"
-            chmod 600 "$RUNNER_TEMP/release-key/release.seed.hex" )
-          trap 'rm -f "$RUNNER_TEMP/release-key/release.seed.hex"' EXIT
-          python3 bootloader/check_key.py --release
           python3 tools/image/den_fw_pack.py \
             --bin build/firmware/firmware.bin \
-            --out-part "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g-dev.part" \
-            --out-update "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g-update.denpod" \
+            --out-part "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-dev.part" \
+            --out-update "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-update.denpod" \
             --privkey-hex "$RELEASE_KEY_SEED" \
             --key-id "$KEY_ID"
-          rm -f "$RUNNER_TEMP/release-key/release.seed.hex"
-          trap - EXIT
 
       - name: Stage the firmware binary
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-device"
           cp build/firmware/firmware.bin \
-            "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g.bin"
+            "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g.bin"
 
       - name: Stage the bootloader only if §14.6 records a hardware run
+        env:
+          SEMVER: ${{ needs.validate-tag.outputs.semver }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-device"
@@ -331,8 +385,8 @@ jobs:
           if verified:
               shutil.copyfile(
                   boot_path,
-                  os.path.join(out_dir, "ShedPod-bootloader-ipod6g.ipod"))
-              boot_version = "0.1.0"
+                  os.path.join(out_dir, "DenPod-bootloader-ipod6g.ipod"))
+              boot_version = os.environ["SEMVER"]
               print("§14.6 records a hardware run for %s; shipping the bootloader"
                     % boot_sha[:12])
           else:
@@ -343,7 +397,7 @@ jobs:
                   summary.write(
                       "> **Bootloader omitted per DenPod.md §14.6 brick-guard:** "
                       "hash `%s` has no recorded hardware run, so "
-                      "`ShedPod-bootloader-ipod6g.ipod` is not in this release. "
+                      "`DenPod-bootloader-ipod6g.ipod` is not in this release. "
                       "The firmware partition image is unaffected.\n"
                       % boot_sha[:12])
 
@@ -357,10 +411,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/image/den_update_manifest.py \
-            --part "$RUNNER_TEMP/release-device/ShedPod-firmware-ipod6g-dev.part" \
+            --part "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-dev.part" \
             --bootloader build/bootloader/bootloader-ipod6g.ipod \
             --firmware build/firmware/firmware.bin \
-            --boot-version "$SEMVER" \
+            --boot-version "$BOOT_VER" \
             --fw-version "$SEMVER" \
             --out "$RUNNER_TEMP/release-device/denpod-update-manifest"
 
@@ -368,7 +422,7 @@ jobs:
       # alongside the firmware, but the public release above keeps §14.6's
       # gate -- `publish` downloads named artifacts only, so this file is
       # never attached to the GitHub release unless §14.6 already put
-      # `ShedPod-bootloader-ipod6g.ipod` in `device-assets`.
+      # `DenPod-bootloader-ipod6g.ipod` in `device-assets`.
       - name: Stage the bootloader for the companion bundle (internal)
         run: |
           set -euo pipefail
@@ -425,7 +479,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          LC_ALL=C sha256sum ShedPod-* denpod-update-manifest > SHA256SUMS.txt
+          LC_ALL=C sha256sum DenPod-* denpod-update-manifest > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -436,9 +490,9 @@ jobs:
           TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
           set -euo pipefail
-          flags=(--latest=false)
           case "$TAG" in
-            *-*) flags+=(--prerelease) ;;
+            *-*) flags=(--prerelease --latest=false) ;;
+            *)   flags=(--latest) ;;
           esac
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -450,15 +504,17 @@ jobs:
 
           DenPod release assets. The firmware, the bootloader and the update manifest are described below.
 
+          `DenPod.app` includes the **First Install Wizard** (for brand-new or unconfigured iPods), the **DFU Update Wizard**, and the **Repair Wizard** alongside the manual files below.
+
           ### Files
 
-          - `ShedPod-macOS.dmg` — macOS companion app (includes the interactive firmware simulator)
-          - `ShedPod-firmware-ipod6g-dev.part` — boot-partition image (DENPBOOT records at sector `0x4000`, ready for Updates & Repair)
-          - `ShedPod-firmware-ipod6g-update.denpod` — dual-slot signed update package (DENPUPD1 envelope, slot 0 and slot 1 manifests, then the raw payload)
-          - `ShedPod-firmware-ipod6g.bin` — raw firmware payload (`0x08000000`)
+          - `DenPod-macOS.dmg` — macOS companion app (includes the interactive firmware simulator)
+          - `DenPod-firmware-ipod6g-dev.part` — boot-partition image (DENPBOOT records at sector `0x4000`, ready for Updates & Repair)
+          - `DenPod-firmware-ipod6g-update.denpod` — dual-slot signed update package (DENPUPD1 envelope, slot 0 and slot 1 manifests, then the raw payload)
+          - `DenPod-firmware-ipod6g.bin` — raw firmware payload (`0x08000000`)
           - `denpod-update-manifest` — the 512-byte update description the companion reads
           - `SHA256SUMS.txt` — SHA-256 checksums for every asset above
-          - `ShedPod-bootloader-ipod6g.ipod` — only when `DenPod.md` §14.6 records a hardware run for exactly this image; otherwise it is deliberately absent
+          - `DenPod-bootloader-ipod6g.ipod` — only when `DenPod.md` §14.6 records a hardware run for exactly this image; otherwise it is deliberately absent
 
           ### Install instructions
 
@@ -468,7 +524,7 @@ jobs:
              ```sh
              shasum -a 256 -c SHA256SUMS.txt
              ```
-          2. Open `ShedPod-macOS.dmg` and drag `DenPod.app` into `/Applications`.
+          2. Open `DenPod-macOS.dmg` and drag `DenPod.app` into `/Applications`.
           3. Clear the quarantine attribute once on the ad-hoc signed bundle:
              ```sh
              xattr -dr com.apple.quarantine /Applications/DenPod.app
@@ -478,8 +534,8 @@ jobs:
           #### iPod Classic (6th/7th generation)
 
           1. **Back up first:** take and verify a full raw backup with the companion before touching the device.
-          2. **Flash the bootloader only if this release contains `ShedPod-bootloader-ipod6g.ipod`:** put the iPod in DFU mode and load that file.
-          3. **Install the firmware:** in the companion app, open **Updates & Repair**, select `ShedPod-firmware-ipod6g-dev.part` (or the dual-slot `ShedPod-firmware-ipod6g-update.denpod` package), and write it to the boot partition. `ShedPod-firmware-ipod6g.bin` is the raw payload for manual packing or verification.
+          2. **Flash the bootloader only if this release contains `DenPod-bootloader-ipod6g.ipod`:** put the iPod in DFU mode and load that file.
+          3. **Install the firmware:** in the companion app, open **Updates & Repair**, select `DenPod-firmware-ipod6g-dev.part` (or the dual-slot `DenPod-firmware-ipod6g-update.denpod` package), and write it to the boot partition. `DenPod-firmware-ipod6g.bin` is the raw payload for manual packing or verification.
 
           ### macOS quarantine
 
@@ -534,7 +590,7 @@ jobs:
             exit 1
           fi
           cd dist
-          LC_ALL=C sha256sum ShedPod-* denpod-update-manifest > SHA256SUMS.txt
+          LC_ALL=C sha256sum DenPod-* denpod-update-manifest > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -568,4 +624,4 @@ jobs:
       contents: write
     with:
       release_tag: ${{ needs.validate-tag.outputs.tag }}
-      asset_name: ShedPod-macOS.dmg
+      asset_name: DenPod-macOS.dmg

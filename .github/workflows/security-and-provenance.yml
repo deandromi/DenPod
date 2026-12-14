@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           missing=0
-          for name in Rockbox FLAC ALAC libmad FAAD2 Playfair "IBM Plex"; do
+          for name in Rockbox FLAC ALAC libmad FAAD2 Playfair "IBM Plex" mks5lboot; do
             if ! grep -qF -- "$name" NOTICE; then
               echo "::error::NOTICE does not mention $name"
               missing=1
@@ -111,3 +111,6 @@ jobs:
 
       - name: Key gate on the development key
         run: python3 bootloader/check_key.py
+
+      - name: Key gate on the committed release public key
+        run: python3 bootloader/check_key.py --root keys/release --release
