@@ -303,10 +303,10 @@ public final class CompanionStore {
     public private(set) var bundledManifest: UpdateManifest?
 
     /// Where §7.8's startup check looks for a release when the environment does
-    /// not point somewhere else: the preview manifest published with the
-    /// project's GitHub releases.
+    /// not point somewhere else: the manifest published with the project's
+    /// latest official GitHub release.
     public static let defaultUpdateFeedURL =
-        "https://github.com/deandromi/DenPod/releases/download/preview/denpod-update-manifest"
+        "https://github.com/deandromi/DenPod/releases/latest/download/denpod-update-manifest"
 
     public var updateFeedURL: String =
         ProcessInfo.processInfo.environment["DENPOD_UPDATE_URL"]

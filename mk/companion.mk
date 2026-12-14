@@ -121,7 +121,7 @@ companion-app:
 	          $(COMPANION_APP)/Contents/Frameworks/libdenpod_sim.dylib; \
 	plutil -lint $(COMPANION_APP)/Contents/Info.plist; \
 	if [ "$(COMPANION_SKIP_DEVICE_BUILD)" != "1" ] && [ -x "$(DEN_CC)" ]; then \
-	  $(MAKE) --no-print-directory -f mk/tools.mk tools-release-local TOOLS_RELEASE_DIR=$(COMPANION_BUNDLE_RELEASE_DIR); \
+	  $(MAKE) --no-print-directory -f mk/tools.mk tools-release-local TOOLS_RELEASE_DIR=$(COMPANION_BUNDLE_RELEASE_DIR) $(if $(DEN_RELEASE_KEY_DIR),DEN_RELEASE_KEY_DIR=$(abspath $(DEN_RELEASE_KEY_DIR))) $(if $(TOOLS_RELEASE_BOOT_VERSION),TOOLS_RELEASE_BOOT_VERSION=$(TOOLS_RELEASE_BOOT_VERSION)) $(if $(TOOLS_RELEASE_FW_VERSION),TOOLS_RELEASE_FW_VERSION=$(TOOLS_RELEASE_FW_VERSION)); \
 	fi; \
 	mkdir -p $(COMPANION_APP)/Contents/Resources/Firmware; \
 	for f in denpod-firmware-update.denpod firmware-ipod6g-dev.part firmware.bin bootloader-ipod6g.ipod; do \

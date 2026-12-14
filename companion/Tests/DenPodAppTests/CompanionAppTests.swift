@@ -1052,14 +1052,14 @@ final class CompanionAppTests: XCTestCase {
         XCTAssertTrue(store.pendingBreakdown.isEmpty)
     }
 
-    func testDefaultUpdateFeedIsTheGitHubPreviewManifest() throws {
+    func testDefaultUpdateFeedIsTheGitHubLatestReleaseManifest() throws {
         let feed = CompanionStore.defaultUpdateFeedURL
         XCTAssertFalse(feed.isEmpty)
         let url = try XCTUnwrap(URL(string: feed))
         XCTAssertEqual(url.scheme, "https")
         XCTAssertEqual(url.host, "github.com")
         XCTAssertEqual(url.path,
-                       "/deandromi/DenPod/releases/download/preview/denpod-update-manifest")
+                       "/deandromi/DenPod/releases/latest/download/denpod-update-manifest")
     }
 
     func testStoreSettingsEQAndPlaylistsSyncToVolumeAndServiceModeGuardsWrites() async throws {
