@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 62 · 6389dc5 · 2026-12-14
+> Revision: 63 · c121851 · 2026-12-14
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -178,7 +178,7 @@ section may quietly contradict an earlier one.
 |---|---|---|---|
 | 9 | Storage | Four things on the disk and the one the device writes, the partition map, why HFS+ stays, the write-once music volume, the append-only state partition, the boot records that remove HFS+ from the boot path, block sizes at 4 TB, and 64-bit sectors. | `SETTLED` |
 | 10 | Boot flow | The three-stage chain, the boot partition's two masters, the verification list, one key, `trying`/`good`/`failed`, the 300 ms and 2 s and 100 ms budgets, what is drawn and never drawn, the ordering rule, and the hard timeouts. | `SETTLED` |
-| 11 | Audio | Six formats and the ones refused, fixed point and the bit-exact claim it buys, 44.1 and 48 native with no converter in the firmware, 16-bit, the buffer sized in seconds, real gapless, the lazy seek table, the codec's three volume stages and which one is the volume knob, the equaliser's headroom, ReplayGain off by default, the sliced decoder that never freezes the interface, and the undocumented registers the codec needs. | `SETTLED` |
+| 11 | Audio | Six formats and the ones refused, fixed point and the bit-exact claim it buys, 32, 44.1 and 48 native with no converter in the firmware, 16-bit, the buffer sized in seconds, real gapless, the lazy seek table, the codec's three volume stages and which one is the volume knob, the equaliser's headroom, ReplayGain off by default, the sliced decoder that never freezes the interface, and the undocumented registers the codec needs. | `SETTLED` |
 | 12 | Architecture | Six layers and a second program, the abstraction line and the include allow-list that enforces it, the MMU as a cacheability table with an uncached aliased DRAM, where reuse stops and the licence consequence of the decoders, the folder layout, why the old seven-region map failed, four regions where every number carries a status, the audio ring, no heap, one thread, I/O as state machines, the page cache and its bypass, what the bootloader may contain, the ABI, one framebuffer redrawn by dirty rows, and the fake HAL that makes it testable. | `SETTLED` |
 | 13 | Language per layer | C99 everywhere on the device with C++ and Rust refused and the reasons stated, assembly on a closed list, no recursion, the banned constructs, fixed-width types at every boundary, the proven warning set with `-Wconversion` and its trap, the five checks the build runs, the measured 8,976-byte ed25519, the pinned compiler, a hand-written build, Python for the host, and one header per module. | `SETTLED` |
 | 14 | Verification | Evidence as a number plus its method plus a command, the three conditions of `SETTLED` and its reversibility, the owner as the only one who closes a section, *tested* versus *run*, the two-row device matrix and the fourth generation that gets no row, the list of what is waiting for a bench, the crash matrix that shrank to two cases, the closed list of fourteen suites, counters behind every performance number, the reproducible build, what is not evidence, and one file instead of five. | `SETTLED` |
@@ -615,9 +615,10 @@ can reach it again, and the music is still there.
   charge. Sequencing and reuse matter more than novelty.
 - **§7, the companion mirrors the device.** The same language, the same
   gestures, the same restraint — and neither ships before the other is finished.
-- **§7, the named network exceptions.** Podcasts, audiobooks and opt-in
-  scrobbling; everything else stays closed. The boundary is in §3.10 and belongs
-  in §7 in full, because a boundary that is only written once will be widened by
+- **§7, the named network exceptions.** Podcasts, audiobooks, cover art and
+  editorial text, update checks, opt-in scrobbling and opt-in lyrics lookup;
+  everything else stays closed. The boundary is in §3.10 and belongs in §7 in
+  full, because a boundary that is only written once will be widened by
   accident.
 - **§9, the limit is not only bytes.** 1 TB on a spinning disk and 4 TB on
   flash, and the spinning disk is the constraint that will be felt, because a
@@ -680,9 +681,13 @@ others:
 3. **Listening history** to a service the person connected (§2.6).
 4. **Cover art and editorial text** for the library (§7.5).
 5. **An update check** at startup (§7.8).
+6. **Lyrics** for a track, from LRCLIB, only when the person has switched lyrics
+   lookup on and asked for that track.
 
 Each one fetches something the person already owns or already asked for. None of
-them reports how the device is used.
+them reports how the device is used. Lyrics lookup is off by default, requires
+no account, never fetches in the background, and sends only the track's title,
+artist, album and duration to answer the request.
 
 **Not granted**, and these are the parts that matter:
 
@@ -746,13 +751,19 @@ journeys in §3.
 
 Two rows' placement deserves its reason in writing. **Sleep timer** lives here
 and not on the playing screen, because it is a decision about time rather than
-about sound — and while it runs, the row itself shows the time remaining, so an
-active timer is never invisible. It keeps its row for that reason: the function
-exists nowhere else, and an active timer must never become invisible.
+about sound — and while it runs, the row shows the chosen option and the preview
+marks it active, so a timer is never invisible. The options are Off, 15, 30, 45
+and 60 minutes, and End of album; the chosen option is persisted, and the
+companion's sleep-timer field (settings.bin byte 32) imports into the same timer.
+It keeps its row for that reason: the function exists nowhere else, the playback
+bridge keeps no second countdown or fade, and an active timer must never become
+invisible.
 
 **Games** are in the list (§4.3): 2048 and sudoku, played with the wheel and
-Centre alone. They took the row **Recently added** held (2026-12-11), rather
-than growing the root past eight rows (§5.4). Recently added yielded because it
+Centre alone. Both save their progress — 2048's board, score and best, sudoku's
+puzzle and entries — in the device's state log, so a power cycle resumes the
+game rather than starting over. They took the row **Recently added** held
+(2026-12-11), rather than growing the root past eight rows (§5.4). Recently added yielded because it
 was the one row that was a shortcut: one row opening a list — itself a sound
 shape, since the root does not grow as the library grows — and everything it
 listed is still reached through Albums and Artists. Sleep timer could not yield
@@ -804,9 +815,12 @@ What it holds: cover art, title, artist, album, track n of m, elapsed or
 remaining time, the progress bar, shuffle and repeat state, and the format and
 bitrate readout — which can be switched off in Settings.
 
-What it does not hold: battery (the charging screen owns it) and a preview of the
-next track. The screen is not allowed to fill up; that constraint came with the
-section and it is what keeps the rest of this list honest.
+What it does not hold: battery and a preview of the next track. The charging
+screen owns the battery, and the header battery icon is suppressed on Now
+Playing (all four views), Error and Sync; list and header screens may show it
+when the Battery icon setting says so. The screen is not allowed to fill up;
+that constraint came with the section and it is what keeps the rest of this list
+honest.
 
 **The queue owns which track is playing and "track n of m" (§4.5); this screen
 owns only the position within it, the elapsed clock and the person's shuffle and
@@ -824,6 +838,13 @@ Four views, which is the limit §4.2 sets. The lyrics and the turning-record
 animation share one view: the record on the left, the words on the right. They
 were two views until the queue needed a place, and merging them was cheaper than
 giving up either.
+
+**Lyrics and their caps.** The words arrive as a timed sidecar beside the track.
+The device keeps at most 96 timed lines, 96 bytes per line including the NUL,
+through an 8 KiB scratch buffer (`den_library_bridge.h`); the companion's
+`DenPodLyrics` normalises to those same numbers and reports what it had to drop.
+An online lookup is opt-in, off by default, and only runs when the person asks
+for it (§3.10).
 
 The wheel is volume here, and the volume indicator appears and fades after about
 a second and a half.
@@ -856,15 +877,24 @@ Settings row that has one.
 
 ### 4.7 Settings
 
-Seven rows, and no more in the first version:
+Twelve rows, and no more in the first version. The first version's seven were
+expanded to these twelve by the owner's settings wave of 2026-12-14; the rows
+beyond the original seven are the accent (§5.6), Repeat, ReplayGain, Brightness
+and the header Battery icon.
 
-1. Covers or list — how the album axis is drawn.
-2. Format and bitrate on now playing — on or off.
+1. Album view — how the album axis is drawn: covers or list.
+2. Format & bitrate — the now-playing readout, on or off.
 3. Equalizer.
 4. Smart shuffling — on or off.
 5. Backlight timeout.
 6. Volume limit.
 7. About and version.
+8. Accent colour — one of the five in §5.6.
+9. Repeat — Off, All or One.
+10. ReplayGain — Off, Track or Album (§11.12).
+11. Brightness.
+12. Battery icon — When charging or Always. It applies to list and header
+    screens; Now Playing, Error and Sync never draw it (§4.4).
 
 **Smart shuffling** (row 4) is an ordering, not a mood. At each position of
 the run, in this order: first, de-clumping — an entry sharing its predecessor's
@@ -1111,7 +1141,7 @@ and the muted line, not in the ground. It also lifts the selected title — acce
 on ground — from 4.25:1 to 4.91:1, which is the first time that 17-pixel line
 clears 4.5:1; the beige was failing it quietly.
 
-**The accent is a set, because it is going to be a setting.** The owner asked on
+**The accent is a set, because it is a setting.** The owner asked on
 2026-11-28 that every accent already drawn stay available and become
 user-configurable. The five values live in one table in `den_ui_frame.c`:
 
@@ -1126,9 +1156,9 @@ user-configurable. The five values live in one table in `den_ui_frame.c`:
 Three of the five are the room's status colours, so choosing one gives the
 selection the same meaning as an error, a sync or an empty library. They stay
 selectable because the owner asked for every accent to stay, and they are
-recorded here as the ones to expect a question about. The setting has no row yet:
-**§4.7 stays at seven rows in the first version**, and the accent becomes the
-eighth when the setting exists.
+recorded here as the ones to expect a question about. The setting has its row:
+**Accent colour, the eighth of §4.7's twelve rows**, after the owner expanded
+the first version's seven-row list on 2026-12-14.
 
 Two rules that are decisions rather than values:
 
@@ -1318,6 +1348,10 @@ The screen goes dark after 30 seconds; after 1.5 minutes of no interaction the
 device sleeps deeply, and that sleep is invisible in both directions — no
 animation, no delay, no logo on the way back (§3.3).
 
+§4.1's sleep timer is a different act: Off, 15, 30, 45 or 60 minutes, or End of
+album. It is one timer in the root, persisted there and imported from the
+companion's settings; the playback bridge keeps no second countdown and no fade.
+
 The charging view is dismissed by any press and returns after 30 seconds of no
 interaction.
 
@@ -1417,6 +1451,15 @@ Which also means the app keeps no hoard: no shadow copy of the library, no
 artwork cache that grows without bound, no log that is kept because logs are
 kept. The rule cuts both ways — §9 holds the device to the same standard.
 
+The companion does keep its own local state: preferences (density, the blanket
+AAC 320 switch, metadata lookup, scrobbling, lyrics lookup, the update feed URL,
+recent folders), podcast subscriptions (exportable and re-importable as OPML),
+and a disposable cache of editorial text and cover art. None of it is a second
+library: losing it costs a preference or a re-fetch, and the device remains the
+truth for what is on it. Podcast subscriptions can refresh together, and an
+unreachable feed leaves its saved subscription untouched; episodes can be
+downloaded in bulk when the person asks, never in the background (§3.10).
+
 ### 7.4 What it refuses
 
 - An account.
@@ -1439,6 +1482,16 @@ cover a person put there.
 and is the material §5.7 reserved room for on the device. It is fetched on
 request, it is text about the music, and it is never a recommendation.
 
+**Missing covers are fetched in batches.** Tracks with local art are skipped;
+the rest are grouped by album so one lookup and one download serve every track
+on it, and the result lands in the persistent cover cache under the same
+deterministic album key the editorial pane uses. Metadata lookup is a companion
+preference, off by default.
+
+**Lyrics lookup follows the same rule.** It is off by default, only runs for a
+track the person asked for after switching it on, and sends nothing beyond that
+track's title, artist, album and duration (§3.10).
+
 **Files with no metadata at all are not rejected.** They go into a single place
 called **`Unknown//Unsorted`**, and that place sorts to the very end of every
 list and every wall of covers on the device. Music with a bad label is still
@@ -1459,6 +1512,15 @@ The count is the point. It answers the only question worth asking before a large
 transfer: *how much is waiting?* — without a wizard, a review screen or a
 five-step confirmation.
 
+Connected, the device's library is browsable and removable: a removal is an
+explicit line in the same hash-verified sync plan (with its `.lrc` sidecar),
+never a separate delete path. A storage breakdown shows what occupies the
+device by kind, and safe eject runs the validated `diskutil eject` once writing
+is finished. Playlists can be edited here — remove, reorder, rename — and
+imported or exported as M3U/M3U8. Files and folders dropped on the companion are
+staged through the same sync path, never copied straight onto the device
+(§7.4); a menu bar extra keeps the connected state one click away.
+
 ### 7.7 The sync
 
 **Incremental by default**, full only on request. What differs is computed from
@@ -1473,10 +1535,10 @@ the disk when a transfer spends it.
 
 **Conversion happens during a sync only for files the device cannot play.**
 Playable files go first; the queue is then topped up as conversions finish.
-Conversion is parallel and fast, and it stays lossless where it claims to be:
-ALAC to ALAC may be downsampled (192 kHz to 44.1 kHz is allowed because it must
-be), but it is never lossy. The app also offers a blanket *"convert everything to
-AAC 320"* switch for people who want the space.
+Conversion runs with bounded parallelism and stays lossless where it claims to
+be: ALAC to ALAC may be downsampled (192 kHz to 44.1 kHz is allowed because it
+must be), but it is never lossy. The app also offers a blanket *"convert
+everything to AAC 320"* switch for people who want the space.
 
 **Failures are patient.** A file that fails goes once to the back of the queue
 and gets one last try. If it fails again the sync **finishes anyway**, and the
@@ -1484,6 +1546,10 @@ failures are listed at the end. One broken file never holds the library hostage.
 
 **Interruption resumes.** The cable comes out mid-sync; reconnecting offers to
 continue, above the sync control, without scolding and without starting over.
+
+**A sync can be stopped.** Cancelling stops handing out work, terminates an
+in-flight conversion, removes its temporary file and leaves an already-published
+destination intact; abandoned lines are not reported as file failures.
 
 **The transport is a mass-storage bridge over the music volume only**, and the Mac
 does the writing with its own HFS+ implementation (§16.8). That is why the device
@@ -2258,6 +2324,11 @@ What it costs is three things, and only one of them is arithmetic:
   headroom it takes and the clamp has to be proven rather than hoped for. §11.11
   and §11.12 are where that becomes visible.
 
+Metadata scanning stays in the same budget: the ReplayGain reader takes a
+caller-owned scratch buffer and walks container headers through a read callback,
+bounded to 1 MiB from the start of the file and 1,024 reads, skipping large
+bodies by offset — no heap, no divide, no float (§11.12).
+
 And what it buys, which outweighs all three: **integers are reproducible.**
 Floating-point results move with compiler version and optimisation level; integers
 do not. So the claim at the end of §11.2 is a test that either passes or fails,
@@ -2266,21 +2337,24 @@ evidence (§14), that is worth more than the speed.
 
 ### 11.5 Rate
 
-**44.1 and 48 kHz play natively. Everything above 48 kHz is converted to 48 kHz
-by the companion.** There is no sample-rate converter in the firmware at all.
+**32, 44.1 and 48 kHz play natively. Everything above 48 kHz, and any rate the
+firmware does not accept, is converted to 48 kHz by the companion.** There is no
+sample-rate converter in the firmware at all.
 
-This was an open question until it was looked up, and the answer was already
-sitting in a working driver. The codec is the I2S clock master and has a distinct
-clock setting for 44.1 and for 48 kHz; the SoC derives its own I2S divider from
-the rate; the master clock is 12 MHz from the oscillator with a divider of two,
-and content at 32 kHz is played by running the codec at 48 kHz with the master
-clock reduced to 8 MHz. So the hardware follows the file rather than the file
-being bent to the hardware.
+The codec is the I2S clock master and has a distinct clock setting for 44.1 and
+48 kHz; the SoC derives its own I2S divider from the rate; the master clock is
+12 MHz from the oscillator with a divider of two. 32 kHz plays natively through
+the codec's 48 kHz mode with the master clock reduced to 8 MHz, and the equaliser
+carries 32 kHz coefficients alongside 44.1 and 48. The companion tracks 32 kHz
+as a native copy rather than normalising it. So the hardware follows the file
+rather than the file being bent to the hardware. The firmware path is
+host-tested; the 8 MHz clock switch and whether it clicks still wait for a
+device run (§14.7).
 
 Two consequences worth stating plainly:
 
-- **A playlist that mixes 44.1 and 48 makes the clock change between tracks.** The
-  change is muted deliberately; it is not hidden, and it is not a gap in the
+- **A playlist that mixes 32, 44.1 and 48 makes the clock change between tracks.**
+  The change is muted deliberately; it is not hidden, and it is not a gap in the
   music.
 - **88.2 → 48 is a real resampling, not a halving.** It costs nothing that
   matters, because it happens on the Mac during a sync, where there is idle time
@@ -2432,6 +2506,15 @@ it promised.
 **Read from the tags, applied as one scalar, off by default.** Per track and per
 album, because the album mode is the whole point of the tag — it preserves the
 relative loudness a mastering engineer chose.
+
+**Tags are looked for past the header window too.** A 64 KiB prefix is scanned
+first; when the container says its metadata continues (large cover art or
+padding before the ReplayGain frame), a bounded stream scan walks the container
+headers — ID3v2, FLAC metadata blocks, WAV chunks, MP4 atoms — skipping big
+bodies by offset and reading only small tag bodies into a caller-owned scratch
+buffer. It reads at most 1 MiB from the start of the file and makes at most
+1,024 read calls, with no heap, no divide and no floating point (§11.4). A tag
+that sits beyond that remains unseen rather than costing an unbounded scan.
 
 Off by default is not timidity. A device that quietly changes the loudness of
 someone's library without being asked has broken §2.3. When it is on, it shares
@@ -3258,7 +3341,7 @@ which items those are.** At this moment:
 |---|---|
 | The buffer's number of seconds | §11.7 |
 | The measured volume ladder | §11.10 |
-| The 48 kHz clock switch, and whether it clicks | §11.5 |
+| The 44.1/48 kHz clock switch and the 32 kHz 8 MHz-MCLK switch, and whether either clicks | §11.5 |
 | The slice deadline, and the 33 ms rule under load | §11.13, §6.7 |
 | 300 ms, 2 s and 100 ms | §10.7 |
 | The codec's undocumented registers | §11.16, §12.5 |
@@ -3270,6 +3353,10 @@ which items those are.** At this moment:
 | 750 ms Menu hold, 4 ms input slice, and the `board/6g` hardware wheel reader | §6.6, §12.3, `firmware/den_app.c` |
 | Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
+| The unified sleep timer at 15, 30, 45 and 60 minutes and End of album, its persisted choice across a power cycle, and its companion byte-32 import | §4.1, §6.6 |
+| The 12-row Settings list, the battery icon rule (list/header only) and saved 2048/Sudoku progress across a power cycle | §4.4, §4.7 |
+| ReplayGain tags past 64 KiB and lyrics at the 96-line / 96-byte / 8 KiB caps from real files on the device | §4.4, §11.12 |
+| The companion's 2026-12-14/15 connected flows — library browse/removal, storage breakdown, safe eject, playlists/M3U, podcast refresh/OPML/bulk download, menu bar extra, drag/drop and folder import, sync cancel and parallel conversion, local preferences and cover cache | §7.3, §7.5, §7.6, §7.7 |
 | The cost of probing both MBR readings on a real 6G — the state log and the HFS+ headers are read at both candidate bases before either is believed | §9.2 |
 | The state window on a 512-byte-unit (diskutil-made) disk, seen on a device: the host suite proves the selection and QEMU's screen proves the music window, but the state partition's absence is silent on screen | §9.2 |
 | Option A on-device A/B firmware staging from `/.denpod/update.denpod` (Slot 0↔1 switch, promotion, and 3-boot rollback) | §9.1, §10.5, `firmware/den_update.c` |

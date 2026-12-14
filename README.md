@@ -33,9 +33,16 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 - No user facing annoyances (finished, always kept measure with during development)
 - True shuffling (technically finished, not tested)
 - Quick repair options (finished, partially tested)
-- Fun games designed for the wheel (finished and tested (current games: sudoku & 2048))
+- Fun games designed for the wheel (finished and tested (current games: sudoku & 2048)); saving and restoring progress across a power cycle is host-tested, not yet device-run
 - More media kinds (finished (current media kinds include: Music, Podcasts, Audiobooks & games))
-- Podcast/audiobooks feed watching (technically finished, not tested)
+- Podcast/audiobooks feed watching (technically finished, not tested; companion podcast persistence, refresh-all, OPML import/export and bulk download are host-tested, not yet device-run)
+
+Added in the 2026-12-14 wave (host-tested; no new device run yet — see `DenPod.md` §14.5–§14.7):
+
+- Device audio: 32 kHz playback through the codec's 48 kHz mode and an 8 MHz master clock; ReplayGain tags beyond the first 64 KiB found by a bounded 1 MiB stream scan.
+- Device settings and playback: one persisted sleep timer (Off, 15, 30, 45 or 60 minutes, End of album) with companion import; twelve Settings rows including accent colour, Repeat, ReplayGain, Brightness and Battery icon (hidden on Now Playing, Error and Sync).
+- Lyrics: 96 timed lines, 96 bytes per line and an 8 KiB scratch buffer, plus an opt-in LRCLIB lookup in the companion — off by default, no account, only on request.
+- Companion: persisted local preferences and recent folders; batched missing-cover lookup with a persistent cover cache; playlist editing (remove, reorder, rename) with M3U import/export; device library browsing and removal through hash-verified sync plans; storage breakdown; safe eject; menu bar extra; drag/drop and folder import; sync cancel and parallel conversion.
 
 ## Installation
 
@@ -47,7 +54,7 @@ Make sure you have an iPod Classic 6th or 7th generation iPod. You are responsib
 
 ### Step 1: Preparation (Builds, Apple Device Manager Loop & DFU Detector)
 
-**What you need:** macOS, a genuine USB 30-pin cable, `mks5lboot` at `/path/to/mks5lboot`, and an iPod Classic 6th/6.5th/7th Gen (`ip6g`). The DenPod Companion app is intended to automate all of these terminal steps in the future, so today they are done by hand once, in order.
+**What you need:** macOS, a genuine USB 30-pin cable, `mks5lboot` at `/path/to/mks5lboot`, and an iPod Classic 6th/6.5th/7th Gen (`ip6g`). The DenPod Companion app includes a guided First Install flow, and these terminal steps remain the manual fallback if it cannot complete.
 
 **Get the DenPod binaries.** Pick whichever option is easier for you.
 
@@ -145,5 +152,5 @@ Copy `DenPod.app` into `/Applications/DenPod.app` (if downloaded, run `xattr -dr
 open /Applications/DenPod.app
 ```
 
-DenPod mounts as Journaled HFS+ and maintains `/denpod-index` on the device, so **always transfer and sync music through the DenPod Companion app** rather than manually dragging tracks in Finder. Companion is intended to replace Steps 2–4 in future releases.
+DenPod mounts as Journaled HFS+ and maintains `/denpod-index` on the device, so **always transfer and sync music through the DenPod Companion app** rather than manually dragging tracks in Finder. The companion's guided First Install covers Steps 2–4; the manual path above remains the fallback when the automatic flow cannot finish.
 
