@@ -539,6 +539,69 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                        "eject detaches and writes nothing; it runs unprivileged")
     }
 
+    // MARK: - prepare-new-device (--no-backup)
+
+    func testPrepareNewDeviceWithoutBackupProducesTheExactSamePartitionDiskVector() throws {
+        let withBackup = try PrivilegedCommand
+            .prepareNewDevice(bsdDisk: "disk7",
+                              volumeName: "DENPOD",
+                              verifiedBackupSHA256: backupDigest,
+                              verifiedBackupPath: backupPath)
+            .arguments()
+        let withoutBackup = try PrivilegedCommand
+            .prepareNewDeviceWithoutBackup(bsdDisk: "disk7",
+                                           volumeName: "DENPOD")
+            .arguments()
+
+        XCTAssertEqual(withoutBackup, withBackup)
+        XCTAssertEqual(withoutBackup, [
+            "/usr/sbin/diskutil", "partitionDisk", "/dev/disk7", "MBR",
+            "Free Space", "DENBOOT", "135M",
+            "Free Space", "DENSTATE", "68M",
+            "JHFS+", "DENPOD", "R",
+        ])
+    }
+
+    func testPrepareNewDeviceWithoutBackupRefusesSystemDiskAndUnsafeVolumeNames() {
+        for disk in ["disk0", "disk00"] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDeviceWithoutBackup(bsdDisk: disk, volumeName: "DENPOD")
+                    .arguments(),
+                disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError, .refusedSystemDisk(disk))
+            }
+        }
+        for disk in ["/dev/disk7", "disk7s1", "", "disk7 "] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDeviceWithoutBackup(bsdDisk: disk, volumeName: "DENPOD")
+                    .arguments(),
+                disk) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError, .invalidBSDDisk(disk))
+            }
+        }
+        for badName in ["", "   ", String(repeating: "A", count: 32), "Den/Pod", "Den:Pod", "Den\nPod"] {
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDeviceWithoutBackup(bsdDisk: "disk7", volumeName: badName)
+                    .arguments(),
+                badName) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError, .invalidVolumeName(badName))
+            }
+        }
+        XCTAssertThrowsError(
+            try PrivilegedCommand
+                .prepareNewDevice(bsdDisk: "disk7",
+                                  volumeName: "DENPOD",
+                                  verifiedBackupSHA256: "not-a-sha256",
+                                  verifiedBackupPath: backupPath)
+                .arguments()) { error in
+            XCTAssertEqual(error as? PrivilegedCommandError,
+                           .invalidBackupDigest("not-a-sha256"))
+        }
+    }
+
     // MARK: - the .ipod bootloader
 
     func testIPodBootloaderUsesMks5lbootBlInstAndNeverSingle() throws {

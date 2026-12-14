@@ -143,11 +143,26 @@ final class Wave2ACompanionTests: XCTestCase {
         XCTAssertNil(RawDiskSafety.refusalMessage(for: facts))
     }
 
-    func testAppleDiskModeIsShroudedAndACardReaderIsWhole() {
-        let apple = RawDiskFacts(usbProductName: "iPod",
-                                 usbVendorID: 0x05AC, usbProductID: 0x1261,
-                                 wholeDiskLayoutKnown: true)
-        XCTAssertEqual(RawDiskSafety.assess(apple), .shroudedSyncLUN)
+    func testAppleDiskModeIsWholeWhenLayoutKnownAndShroudedOtherwise() {
+        let appleWhole = RawDiskFacts(usbProductName: "iPod",
+                                      usbVendorID: 0x05AC, usbProductID: 0x1261,
+                                      wholeDiskLayoutKnown: true)
+        XCTAssertEqual(RawDiskSafety.assess(appleWhole), .unshroudedWholeDisk)
+
+        let appleUnverified = RawDiskFacts(usbProductName: "iPod",
+                                           usbVendorID: 0x05AC, usbProductID: 0x1261,
+                                           wholeDiskLayoutKnown: false)
+        XCTAssertEqual(RawDiskSafety.assess(appleUnverified), .shroudedSyncLUN)
+
+        let appleDFU = RawDiskFacts(usbProductName: "Apple Mobile Device (DFU Mode)",
+                                    usbVendorID: 0x05AC, usbProductID: 0x1223,
+                                    wholeDiskLayoutKnown: true)
+        XCTAssertEqual(RawDiskSafety.assess(appleDFU), .shroudedSyncLUN)
+
+        let appleOther = RawDiskFacts(usbProductName: "iPod",
+                                      usbVendorID: 0x05AC, usbProductID: 0x129E,
+                                      wholeDiskLayoutKnown: true)
+        XCTAssertEqual(RawDiskSafety.assess(appleOther), .shroudedSyncLUN)
 
         let card = RawDiskFacts(wholeDiskLayoutKnown: true)
         XCTAssertEqual(RawDiskSafety.assess(card), .unshroudedWholeDisk)

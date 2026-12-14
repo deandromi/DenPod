@@ -34,11 +34,11 @@ struct FirstInstallCard: View {
                 .disabled(prepareDevice == nil)
                 .help(prepareHelp)
 
-                Button("Guided Install Wizard…") {
+                Button("First Install Wizard…") {
                     onOpenWizard()
                 }
                 .buttonStyle(.glass)
-                .help("One guided pass: detect, journal check, prepare, DFU, flash, verify, eject.")
+                .help("Open the welcome splash, format & partition (with or without backup), safe eject, and animated DFU bootloader wizard.")
             }
 
             UpdatesChrome.helperText(availabilityText)

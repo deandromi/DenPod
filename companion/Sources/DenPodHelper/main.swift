@@ -24,7 +24,7 @@
 //   DenPodHelper raw-image <disk> <destination.img>
 //   DenPodHelper dfu-flash <bootloader.dfu|.bin|.img>
 //   DenPodHelper install-firmware <disk> <part.img|part.part> <seekSectors>
-//   DenPodHelper prepare-new-device <disk> <volumeName> <backupSha256> <backupPath>
+//   DenPodHelper prepare-new-device <disk> <volumeName> (<backupSha256> <backupPath> | --no-backup)
 
 import Darwin
 import Foundation
@@ -205,7 +205,7 @@ usage: DenPodHelper <command> [arguments]
   service-status <disk>                SCSI 0xE0 status query on DenPod disk
   service-unlock <disk>                SCSI 0xE0 write-unlock on DenPod disk
   service-relock <disk>                SCSI 0xE0 relock read-only on DenPod disk
-  prepare-new-device <disk> <volumeName> <backupSha256> <backupPath>
+  prepare-new-device <disk> <volumeName> (<backupSha256> <backupPath> | --no-backup)
                                        diskutil partitionDisk /dev/<disk> MBR
                                        DENBOOT 135M DENSTATE 68M JHFS+ <volumeName>
 """
@@ -321,14 +321,18 @@ case "service-relock":
     command = .serviceRelock(bsdDisk: operands[0])
 
 case "prepare-new-device":
-    guard operands.count == 4 else {
-        fail("usage: DenPodHelper prepare-new-device <disk> <volumeName> <backupSha256> <backupPath>",
+    if operands.count == 4 {
+        command = .prepareNewDevice(bsdDisk: operands[0],
+                                    volumeName: operands[1],
+                                    verifiedBackupSHA256: operands[2],
+                                    verifiedBackupPath: operands[3])
+    } else if operands.count == 3 && operands[2] == "--no-backup" {
+        command = .prepareNewDeviceWithoutBackup(bsdDisk: operands[0],
+                                                 volumeName: operands[1])
+    } else {
+        fail("usage: DenPodHelper prepare-new-device <disk> <volumeName> (<backupSha256> <backupPath> | --no-backup)",
              subcommand: subcommand, code: 64)
     }
-    command = .prepareNewDevice(bsdDisk: operands[0],
-                                volumeName: operands[1],
-                                verifiedBackupSHA256: operands[2],
-                                verifiedBackupPath: operands[3])
 
 default:
     fail("unknown command: \(subcommand)\n\(usage)", subcommand: subcommand, code: 64)
@@ -402,6 +406,7 @@ guard FileManager.default.isExecutableFile(atPath: executable) else {
 // sectors at physical offsets (§9.2): refuse by name before anything runs.
 switch command {
 case .prepareNewDevice(let disk, _, _, _),
+     .prepareNewDeviceWithoutBackup(let disk, _),
      .installFirmwarePartition(let disk, _, _):
     if let refusal = ShroudedLUNGuard.refusal(forBSDDisk: disk) {
         fail(refusal, subcommand: subcommand, code: 64)
@@ -578,7 +583,7 @@ case .journalCheck:
     genericTimeout = 45
 case .verifyVolume:
     genericTimeout = 90
-case .prepareNewDevice:
+case .prepareNewDevice, .prepareNewDeviceWithoutBackup:
     genericTimeout = 180
 default:
     genericTimeout = 180
@@ -595,7 +600,15 @@ let stderrText = genericRun.stderr
 // entry type and the DNB1 bank headers (§9.5), so a successful prepare
 // finishes the layout before it reports success.
 var stateInitError: String?
-if status == 0, case .prepareNewDevice(let disk, _, _, _) = command {
+let prepareDisk: String?
+switch command {
+case .prepareNewDevice(let disk, _, _, _),
+     .prepareNewDeviceWithoutBackup(let disk, _):
+    prepareDisk = disk
+default:
+    prepareDisk = nil
+}
+if status == 0, let disk = prepareDisk {
     stateInitError = initializeStatePartition(bsdDisk: disk)
     if stateInitError == nil {
         stdoutText += "DENSTATE entry typed 0xDF; empty DNB1 bank headers written.\n"

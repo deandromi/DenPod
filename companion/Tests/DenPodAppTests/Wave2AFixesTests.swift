@@ -185,6 +185,21 @@ final class Wave2AFixesTests: XCTestCase {
                                     wholeDiskLayoutKnown: true)
         XCTAssertEqual(ShroudedLUNDecision.assess(sync), .shroudedSyncLUN)
 
+        let stockWhole = ShroudedLUNFacts(usbProductName: "iPod",
+                                          usbVendorID: 0x05AC, usbProductID: 0x1261,
+                                          wholeDiskLayoutKnown: true)
+        XCTAssertEqual(ShroudedLUNDecision.assess(stockWhole), .unshroudedWholeDisk)
+
+        let stockUnverified = ShroudedLUNFacts(usbProductName: "iPod",
+                                               usbVendorID: 0x05AC, usbProductID: 0x1261,
+                                               wholeDiskLayoutKnown: false)
+        XCTAssertEqual(ShroudedLUNDecision.assess(stockUnverified), .shroudedSyncLUN)
+
+        let dfu = ShroudedLUNFacts(usbProductName: "Apple Mobile Device (DFU Mode)",
+                                   usbVendorID: 0x05AC, usbProductID: 0x1223,
+                                   wholeDiskLayoutKnown: true)
+        XCTAssertEqual(ShroudedLUNDecision.assess(dfu), .shroudedSyncLUN)
+
         let service = ShroudedLUNFacts(usbProductName: "DenPod Service",
                                        usbVendorID: 0x1209, usbProductID: 0x0001)
         XCTAssertEqual(ShroudedLUNDecision.assess(service), .unshroudedWholeDisk)

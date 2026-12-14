@@ -40,7 +40,13 @@ public struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
         .task {
+            store.presentFirstInstallIfNeeded()
             await store.refreshFromDevice()
+        }
+        .sheet(isPresented: $store.isShowingFirstInstall, onDismiss: {
+            store.completeFirstInstallOnboarding()
+        }) {
+            FirstInstallWizardView(monitor: store.monitor, store: store)
         }
         .fileImporter(
             isPresented: $isImporting,

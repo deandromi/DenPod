@@ -54,6 +54,7 @@ public enum RawDiskSafety {
     public static let denPodVendorID: UInt16 = 0x1209
     public static let denPodProductID: UInt16 = 0x0001
     public static let appleVendorID: UInt16 = 0x05AC
+    public static let appleDFUProductIDs: Set<UInt16> = [0x1220, 0x1222, 0x1223, 0x1224, 0x1225, 0x1227, 0x1231, 0x1232, 0x1233, 0x1234, 0x1240, 0x1241, 0x1242, 0x1243, 0x1244, 0x1245, 0x1246, 0x1247, 0x1248, 0x1249, 0x124A, 0x1250, 0x1281]
 
     /// The refusal a person sees. It names the way out, because "refused"
     /// alone leaves a cable plugged in and nothing to do.
@@ -66,31 +67,39 @@ public enum RawDiskSafety {
 
     public static func assess(_ facts: RawDiskFacts) -> RawDiskAssessment {
         let product = normalize(facts.usbProductName)
-        let isServiceMode = product.contains("denpodservice")
-        if isServiceMode {
+        if product.contains("denpodservice") {
             return .unshroudedWholeDisk
         }
 
-        let isDenPodUSB = (facts.usbVendorID == denPodVendorID
+        // DenPod USB Sync Mode (0x1209:0x0001) stays unconditionally
+        // blocked: its LUN is shrouded whatever `wholeDiskLayoutKnown` says.
+        if (facts.usbVendorID == denPodVendorID
             && facts.usbProductID == denPodProductID)
-            || product.contains("denpod")
-        if isDenPodUSB {
+            || product.contains("denpod") {
             return .shroudedSyncLUN
         }
 
-        // Apple Disk Mode: the same shrouded LUN under Apple's VID.
+        // DFU/Recovery has no disk at all; a raw write aimed here is never right.
+        if facts.usbVendorID == appleVendorID
+            && (product.contains("dfu")
+                || (facts.usbProductID.map { appleDFUProductIDs.contains($0) } ?? false)) {
+            return .shroudedSyncLUN
+        }
+
+        // Stock Apple iPod Classic 6G/7G Disk Mode: Apple exposes the
+        // physical disk at LBA 0, so with `diskutil` confirming
+        // `WholeDisk == true` it is safe; without that proof, refuse.
+        if facts.usbVendorID == appleVendorID && facts.usbProductID == 0x1261
+            && product.contains("ipod") {
+            return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .shroudedSyncLUN
+        }
+
+        // Any other Apple iPod: the same shrouded LUN under Apple's VID.
         if facts.usbVendorID == appleVendorID && product.contains("ipod") {
             return .shroudedSyncLUN
         }
-        if facts.usbVendorID == appleVendorID && product.contains("dfu") {
-            // DFU has no disk at all; a raw write aimed here is never right.
-            return .shroudedSyncLUN
-        }
 
-        if facts.wholeDiskLayoutKnown {
-            return .unshroudedWholeDisk
-        }
-        return .unknown
+        return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .unknown
     }
 
     /// The sentence for a refusal, or nil when the facts do not refuse.

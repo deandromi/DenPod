@@ -19,7 +19,6 @@ public struct UpdatesAndRepairView: View {
 
     @State private var hasReadDevice = false
     @State private var isReadingDevice = false
-    @State private var showingInstallWizard = false
     @State private var showingDFUWizard = false
     @State private var showingRepairWizard = false
 
@@ -65,7 +64,7 @@ public struct UpdatesAndRepairView: View {
 
                     FirstInstallCard(hasReadDevice: hasReadDevice,
                                      isReadingDevice: isReadingDevice) {
-                        showingInstallWizard = true
+                        store.presentFirstInstall()
                     }
                 }
                 .frame(maxWidth: 860, alignment: .leading)
@@ -84,9 +83,6 @@ public struct UpdatesAndRepairView: View {
             } else {
                 Task { await readDevice() }
             }
-        }
-        .sheet(isPresented: $showingInstallWizard) {
-            InstallWizardView()
         }
         .sheet(isPresented: $showingDFUWizard) {
             DFUUpdateWizardView(monitor: store.monitor)

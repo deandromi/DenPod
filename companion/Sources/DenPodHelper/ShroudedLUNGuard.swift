@@ -39,19 +39,32 @@ public enum ShroudedLUNDecision: Equatable, Sendable {
     case shroudedSyncLUN
     case unknown
 
+    public static let appleDFUProductIDs: Set<UInt16> = [0x1220, 0x1222, 0x1223, 0x1224, 0x1225, 0x1227, 0x1231, 0x1232, 0x1233, 0x1234, 0x1240, 0x1241, 0x1242, 0x1243, 0x1244, 0x1245, 0x1246, 0x1247, 0x1248, 0x1249, 0x124A, 0x1250, 0x1281]
+
     public static func assess(_ facts: ShroudedLUNFacts) -> ShroudedLUNDecision {
         let product = normalize(facts.usbProductName)
         if product.contains("denpodservice") {
             return .unshroudedWholeDisk
         }
-        let isDenPodUSB = (facts.usbVendorID == 0x1209
-            && facts.usbProductID == 0x0001)
-            || product.contains("denpod")
-        if isDenPodUSB {
+        // DenPod USB Sync Mode (0x1209:0x0001) stays unconditionally
+        // blocked: its LUN is shrouded whatever `wholeDiskLayoutKnown` says.
+        if (facts.usbVendorID == 0x1209 && facts.usbProductID == 0x0001)
+            || product.contains("denpod") {
             return .shroudedSyncLUN
         }
         if facts.usbVendorID == 0x05AC
-            && (product.contains("ipod") || product.contains("dfu")) {
+            && (product.contains("dfu")
+                || (facts.usbProductID.map { appleDFUProductIDs.contains($0) } ?? false)) {
+            return .shroudedSyncLUN
+        }
+        // Stock Apple iPod Classic 6G/7G Disk Mode: Apple exposes the
+        // physical disk at LBA 0, so with `diskutil` confirming
+        // `WholeDisk == true` it is safe; without that proof, refuse.
+        if facts.usbVendorID == 0x05AC && facts.usbProductID == 0x1261
+            && product.contains("ipod") {
+            return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .shroudedSyncLUN
+        }
+        if facts.usbVendorID == 0x05AC && product.contains("ipod") {
             return .shroudedSyncLUN
         }
         return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .unknown

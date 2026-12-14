@@ -59,3 +59,58 @@ func bytesText(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes),
                               countStyle: .file)
 }
+
+/// Whether `diskutil info -plist` reports `bsdDisk` as a whole disk.
+///
+/// Only a validated `disk<digits>` identifier (`^disk[0-9]+$`) is ever
+/// probed; anything else (empty, a slice such as `disk7s2`, a path) answers
+/// `false` immediately without running a process. The probe itself runs
+/// off the main actor's caller: stdout is drained on a utility queue
+/// behind a 10-second deadline and stderr goes to the null device, so a
+/// wedged or chatty `diskutil` can neither deadlock on a full pipe nor
+/// hold the caller forever — it is terminated, then `SIGKILL`ed.
+internal func isWholeDiskLayout(for bsdDisk: String) -> Bool {
+    guard !bsdDisk.isEmpty, bsdDisk.hasPrefix("disk") else { return false }
+    let digits = bsdDisk.dropFirst(4)
+    guard !digits.isEmpty,
+          digits.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+    process.arguments = ["info", "-plist", "/dev/\(bsdDisk)"]
+    let stdout = Pipe()
+    process.standardOutput = stdout
+    process.standardError = FileHandle.nullDevice
+
+    do {
+        try process.run()
+    } catch {
+        return false
+    }
+
+    final class DataBox: @unchecked Sendable { var data = Data() }
+    let box = DataBox()
+    let drained = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async {
+        box.data = stdout.fileHandleForReading.readDataToEndOfFile()
+        drained.signal()
+    }
+    if drained.wait(timeout: .now() + 10) == .timedOut {
+        process.terminate()
+        if drained.wait(timeout: .now() + 1) == .timedOut {
+            _ = kill(process.processIdentifier, SIGKILL)
+            _ = drained.wait(timeout: .now() + 2)
+        }
+        return false
+    }
+    process.waitUntilExit()
+    guard process.terminationStatus == 0,
+          let plist = try? PropertyListSerialization.propertyList(
+            from: box.data, options: [], format: nil) as? [String: Any] else {
+        return false
+    }
+    if (plist["WholeDisk"] as? NSNumber)?.boolValue == true {
+        return true
+    }
+    return (plist["DeviceIdentifier"] as? String) == bsdDisk
+}

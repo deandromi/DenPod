@@ -253,6 +253,11 @@ public enum PrivilegedCommand: Equatable, Sendable {
                           verifiedBackupSHA256: String,
                           verifiedBackupPath: String)
 
+    /// §8.8's one layout without a verified raw backup: same `partitionDisk`
+    /// argv as `.prepareNewDevice`, with the backup step explicitly waived
+    /// by the caller (`--no-backup`).
+    case prepareNewDeviceWithoutBackup(bsdDisk: String, volumeName: String)
+
     /// Service Mode SCSI 0xE0 status query against a validated DenPod disk.
     case serviceStatus(bsdDisk: String)
 
@@ -578,19 +583,12 @@ public enum PrivilegedCommand: Equatable, Sendable {
             }
             try Self.verifyBackupFile(at: verifiedBackupPath,
                                       expectedSHA256: verifiedBackupSHA256)
-            // §8.8's one layout, as one argv: MBR, an unformatted 135M boot
-            // partition, an unformatted 68M state partition, and the rest of the
-            // disk as the JHFS+ music volume. `diskutil`'s `M` is decimal
-            // megabytes, so 203 MB ≈ 193.6 MiB still reserves >= 128 MiB +
-            // 64 MiB before the HFS+ volume. `R` means the remaining space, so
-            // the helper never has to know the device's capacity.
-            return [Self.diskutilPath,
-                    "partitionDisk",
-                    "/dev/\(bsdDisk)",
-                    "MBR",
-                    "Free Space", "DENBOOT", "135M",
-                    "Free Space", "DENSTATE", "68M",
-                    "JHFS+", volumeName, "R"]
+            return try Self.partitionDiskArguments(bsdDisk: bsdDisk,
+                                                   volumeName: volumeName)
+
+        case .prepareNewDeviceWithoutBackup(let bsdDisk, let volumeName):
+            return try Self.partitionDiskArguments(bsdDisk: bsdDisk,
+                                                   volumeName: volumeName)
 
         case .serviceStatus(let bsdDisk),
              .serviceUnlock(let bsdDisk),
@@ -626,6 +624,34 @@ public enum PrivilegedCommand: Equatable, Sendable {
             throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
         }
         return bsdDisk
+    }
+
+    /// Shared validation and `partitionDisk` argv for both prepare cases.
+    ///
+    /// §8.8's one layout, as one argv: MBR, an unformatted 135M boot
+    /// partition, an unformatted 68M state partition, and the rest of the
+    /// disk as the JHFS+ music volume. `diskutil`'s `M` is decimal
+    /// megabytes, so 203 MB ≈ 193.6 MiB still reserves >= 128 MiB +
+    /// 64 MiB before the HFS+ volume. `R` means the remaining space, so
+    /// the helper never has to know the device's capacity.
+    private static func partitionDiskArguments(bsdDisk: String,
+                                               volumeName: String) throws -> [String] {
+        guard Self.validateBSDDisk(bsdDisk) else {
+            throw PrivilegedCommandError.invalidBSDDisk(bsdDisk)
+        }
+        guard !Self.isSystemDisk(bsdDisk) else {
+            throw PrivilegedCommandError.refusedSystemDisk(bsdDisk)
+        }
+        guard Self.validateVolumeName(volumeName) else {
+            throw PrivilegedCommandError.invalidVolumeName(volumeName)
+        }
+        return [Self.diskutilPath,
+                "partitionDisk",
+                "/dev/\(bsdDisk)",
+                "MBR",
+                "Free Space", "DENBOOT", "135M",
+                "Free Space", "DENSTATE", "68M",
+                "JHFS+", volumeName, "R"]
     }
 }
 

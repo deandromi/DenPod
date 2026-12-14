@@ -115,6 +115,9 @@ public final class CompanionStore {
 
     public let monitor: DeviceMonitor
 
+    public var isShowingFirstInstall: Bool = false
+    public private(set) var hasCompletedFirstInstall: Bool
+
     // MARK: - navigation and appearance
 
     public var selectedSection: SidebarSection = .albums
@@ -472,6 +475,7 @@ public final class CompanionStore {
     }
     @ObservationIgnored private let serviceModeTransport: any ServiceModeTransport
     @ObservationIgnored private let secretStore: any SecretStore
+    @ObservationIgnored private let firstInstallStore: any FirstInstallPreferenceStoring
     @ObservationIgnored private var settingsUpdatedUnixSeconds: UInt64 = 0
 
     /// The last state-log snapshot imported this session, and the index
@@ -504,8 +508,11 @@ public final class CompanionStore {
 
     public init(monitor: DeviceMonitor = DeviceMonitor(),
                 serviceModeTransport: (any ServiceModeTransport)? = nil,
-                secretStore: any SecretStore = KeychainSecretStore()) {
+                secretStore: any SecretStore = KeychainSecretStore(),
+                firstInstallStore: any FirstInstallPreferenceStoring = UserDefaultsFirstInstallPreferenceStore()) {
         self.monitor = monitor
+        self.firstInstallStore = firstInstallStore
+        self.hasCompletedFirstInstall = firstInstallStore.hasCompletedFirstInstall
         self.secretStore = secretStore
         self.serviceModeTransport = serviceModeTransport ?? HelperServiceModeTransport {
             monitor.connectedDevice?.bsdDisk
@@ -526,6 +533,21 @@ public final class CompanionStore {
                 await self.refreshFromDevice()
             }
         }
+    }
+
+    public func presentFirstInstallIfNeeded() {
+        guard !hasCompletedFirstInstall else { return }
+        isShowingFirstInstall = true
+    }
+
+    public func presentFirstInstall() {
+        isShowingFirstInstall = true
+    }
+
+    public func completeFirstInstallOnboarding() {
+        firstInstallStore.markFirstInstallCompleted()
+        hasCompletedFirstInstall = true
+        isShowingFirstInstall = false
     }
 
     // MARK: - computed state
