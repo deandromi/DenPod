@@ -108,9 +108,23 @@
 #define DEN_LIBRARY_ALBUM_TRACK_META_BYTES 32u
 #define DEN_LIBRARY_META_BYTES 48u
 
-#define DEN_LIBRARY_LYRIC_LINES_MAX 32u
-#define DEN_LIBRARY_LYRIC_LINE_BYTES 64u
-#define DEN_LIBRARY_LRC_SCRATCH_BYTES 2048u
+/* §4.4's lyrics: the parser keeps at most this many timed lines, each cut to
+ * this many bytes including the NUL, after reading the sidecar through an
+ * 8192-byte scratch buffer. These are chosen arena sizes, like the caps above:
+ * a normal song's .lrc is 3-6 KiB across 40-80 lines, so the earlier
+ * 32 x 64 x 2048 set cut the last verses and long lines.
+ *
+ * Memory cost in the one static den_library_bridge (.bss):
+ *   96 x 4 (times) + 96 x 96 (lines) + 96 x 4 (pointers) + 8192 (scratch)
+ *   = 18,176 bytes, up from 4,352 bytes: +13,824 bytes. The image's .bss
+ *   still leaves more than 24 MiB of DRAM below the 64 KiB stack at
+ *   0x0BFF0000 (firmware.ld), so the image and stack checks are unaffected.
+ *
+ * The companion mirrors these three numbers in DenPodLyrics (Lyrics.swift);
+ * change both sides together. */
+#define DEN_LIBRARY_LYRIC_LINES_MAX 96u
+#define DEN_LIBRARY_LYRIC_LINE_BYTES 96u
+#define DEN_LIBRARY_LRC_SCRATCH_BYTES 8192u
 
 typedef int (*den_library_lrc_read_fn)(void *context, const char *path,
                                        void *buffer, size_t capacity,

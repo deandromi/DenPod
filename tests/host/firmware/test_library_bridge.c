@@ -1651,6 +1651,206 @@ static int case_v11_hash_resolution(void)
     return 0;
 }
 
+/* --- §4.4's .lrc caps: a long song stays whole --------------------------- */
+
+struct lb_lrc_fixture
+{
+    const char *text;
+    size_t size;
+    size_t capacity_seen;
+    uint8_t truncate_to_capacity;
+    char path[512];
+};
+
+static struct lb_lrc_fixture lb_lrc;
+static char lb_lrc_text[16384];
+static char lb_lrc_line[160];
+
+static int lb_test_lrc_read(void *context, const char *path, void *buffer,
+                            size_t capacity, size_t *out_size)
+{
+    struct lb_lrc_fixture *state = (struct lb_lrc_fixture *)context;
+    size_t path_len;
+    size_t got;
+
+    if ((state == NULL) || (path == NULL) || (buffer == NULL)
+        || (out_size == NULL))
+        return -1;
+    state->capacity_seen = capacity;
+    if ((state->size == 0u) || (state->size >= capacity))
+    {
+        if ((state->truncate_to_capacity == 0u) || (state->size == 0u))
+            return -1;
+    }
+    got = (state->size > capacity) ? capacity : state->size;
+    if (got == 0u)
+        return -1;
+    memcpy(buffer, state->text, got);
+    *out_size = got;
+    path_len = strlen(path);
+    if (path_len >= sizeof state->path)
+        return -1;
+    memcpy(state->path, path, path_len + 1u);
+    return 0;
+}
+
+static size_t lb_lrc_append(char *out, size_t capacity, size_t at,
+                            uint32_t index, const char *line)
+{
+    int written = snprintf(out + at, capacity - at, "[%02u:%02u.000]%s\n",
+                           (unsigned)(index / 60u),
+                           (unsigned)(index % 60u), line);
+
+    if ((written < 0) || ((size_t)written >= capacity - at))
+        return capacity;
+    return at + (size_t)written;
+}
+
+static size_t lb_build_long_song(void)
+{
+    size_t used = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < 80u; ++i)
+    {
+        (void)snprintf(lb_lrc_line, sizeof lb_lrc_line,
+                       "Verse %02u keeps the whole line through the device",
+                       (unsigned)i);
+        used = lb_lrc_append(lb_lrc_text, sizeof lb_lrc_text, used, i,
+                             lb_lrc_line);
+    }
+    return used;
+}
+
+static int case_lyrics_long_song_and_caps(void)
+{
+    struct index_fixture fixture;
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+    size_t used;
+    uint32_t i;
+
+    CHECK_EQ(DEN_LIBRARY_LYRIC_LINES_MAX, 96u);
+    CHECK_EQ(DEN_LIBRARY_LYRIC_LINE_BYTES, 96u);
+    CHECK_EQ(DEN_LIBRARY_LRC_SCRATCH_BYTES, 8192u);
+    CHECK_EQ(sizeof bridge.lrc_scratch, DEN_LIBRARY_LRC_SCRATCH_BYTES);
+
+    fresh();
+    used = lb_build_long_song();
+    CHECK(used < sizeof lb_lrc_text);
+    CHECK(used > 2048u);
+    CHECK_EQ(den_library_bridge_parse_lrc(&bridge, lb_lrc_text, used),
+             DEN_OK);
+    CHECK_EQ(bridge.lyric_count, 80u);
+    CHECK_EQ(bridge.lyric_times_ms[0], 0u);
+    CHECK_EQ(bridge.lyric_times_ms[79], 79000u);
+    CHECK_STR(bridge.lyric_lines[0],
+              "Verse 00 keeps the whole line through the device");
+    CHECK_STR(bridge.lyric_lines[79],
+              "Verse 79 keeps the whole line through the device");
+    CHECK(bridge.lyric_ptrs[79] == bridge.lyric_lines[79]);
+
+    /* A 90-byte line survives the new 96-byte cap; a 120-byte line is cut to
+     * the 95 usable bytes the buffer holds. */
+    memset(lb_lrc_line, 'b', 120u);
+    lb_lrc_line[120u] = '\0';
+    used = lb_lrc_append(lb_lrc_text, sizeof lb_lrc_text, 0u, 1u,
+                         lb_lrc_line);
+    memset(lb_lrc_line, 'a', 90u);
+    lb_lrc_line[90u] = '\0';
+    used = lb_lrc_append(lb_lrc_text, sizeof lb_lrc_text, used, 2u,
+                         lb_lrc_line);
+    CHECK_EQ(den_library_bridge_parse_lrc(&bridge, lb_lrc_text, used),
+             DEN_OK);
+    CHECK_EQ(bridge.lyric_count, 2u);
+    CHECK_EQ((uint32_t)strlen(bridge.lyric_lines[0]),
+             DEN_LIBRARY_LYRIC_LINE_BYTES - 1u);
+    CHECK_EQ((uint32_t)strlen(bridge.lyric_lines[1]), 90u);
+
+    /* The 97th line past the cap is dropped, not overwritten. */
+    used = 0u;
+    for (i = 0u; i < DEN_LIBRARY_LYRIC_LINES_MAX + 8u; ++i)
+    {
+        (void)snprintf(lb_lrc_line, sizeof lb_lrc_line, "Line %u",
+                       (unsigned)i);
+        used = lb_lrc_append(lb_lrc_text, sizeof lb_lrc_text, used, i,
+                             lb_lrc_line);
+    }
+    CHECK_EQ(den_library_bridge_parse_lrc(&bridge, lb_lrc_text, used),
+             DEN_OK);
+    CHECK_EQ(bridge.lyric_count, DEN_LIBRARY_LYRIC_LINES_MAX);
+    CHECK_EQ(bridge.lyric_times_ms[DEN_LIBRARY_LYRIC_LINES_MAX - 1u],
+             95000u);
+    CHECK_STR(bridge.lyric_lines[DEN_LIBRARY_LYRIC_LINES_MAX - 1u],
+              "Line 95");
+
+    /* The reader path hands the parser the whole 8192-byte scratch, so a
+     * >2 KiB sidecar arrives intact and opens every line. */
+    used = lb_build_long_song();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+    memset(&lb_lrc, 0, sizeof lb_lrc);
+    lb_lrc.text = lb_lrc_text;
+    lb_lrc.size = used;
+    den_library_bridge_set_lrc_reader(&bridge, lb_test_lrc_read, &lb_lrc);
+    track = order_track(0u);
+    CHECK(track != DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(den_library_bridge_load_lrc(&bridge, track), DEN_OK);
+    CHECK_EQ(lb_lrc.capacity_seen, DEN_LIBRARY_LRC_SCRATCH_BYTES);
+    CHECK_EQ(bridge.lyric_count, 80u);
+    CHECK_STR(bridge.lyric_lines[79],
+              "Verse 79 keeps the whole line through the device");
+    CHECK(strlen(lb_lrc.path) >= 4u);
+    CHECK(strcmp(lb_lrc.path + strlen(lb_lrc.path) - 4u, ".lrc") == 0);
+
+    /* A sidecar larger than the 8192-byte scratch is truncated at the
+     * boundary (the HFS reader path caps its read to sizeof lrc_scratch).
+     * Ninety 90-byte lines are 9,180 bytes: exactly 80 full lines and 32
+     * bytes of line 81 fit, so the partial last line is parsed and every
+     * line past the boundary is absent without overrunning the scratch. */
+    used = 0u;
+    for (i = 0u; i < 90u; ++i)
+    {
+        int w = snprintf(lb_lrc_line, sizeof lb_lrc_line, "Line %03u ",
+                         (unsigned)i);
+        size_t k;
+
+        CHECK(w > 0);
+        for (k = (size_t)w; k < 90u; ++k)
+            lb_lrc_line[k] = 'x';
+        lb_lrc_line[90] = '\0';
+        used = lb_lrc_append(lb_lrc_text, sizeof lb_lrc_text, used, i,
+                             lb_lrc_line);
+    }
+    CHECK_EQ(used, 90u * 102u);
+    CHECK(used > DEN_LIBRARY_LRC_SCRATCH_BYTES);
+    CHECK(used < sizeof lb_lrc_text);
+    memset(&lb_lrc, 0, sizeof lb_lrc);
+    lb_lrc.text = lb_lrc_text;
+    lb_lrc.size = used;
+    lb_lrc.truncate_to_capacity = 1u;
+    den_library_bridge_set_lrc_reader(&bridge, lb_test_lrc_read, &lb_lrc);
+    CHECK_EQ(den_library_bridge_load_lrc(&bridge, track), DEN_OK);
+    CHECK_EQ(lb_lrc.capacity_seen, DEN_LIBRARY_LRC_SCRATCH_BYTES);
+    CHECK_EQ(bridge.lyric_count, 81u);
+    CHECK_EQ((uint32_t)strlen(bridge.lyric_lines[0]), 90u);
+    CHECK_EQ((uint32_t)strlen(bridge.lyric_lines[79]), 90u);
+    CHECK_EQ((uint32_t)strlen(bridge.lyric_lines[80]), 21u);
+    CHECK(strncmp(bridge.lyric_lines[79], "Line 079 ", 9u) == 0);
+    CHECK_EQ(bridge.lyric_lines[79][89], 'x');
+    CHECK(strncmp(bridge.lyric_lines[80], "Line 080 ", 9u) == 0);
+    CHECK_EQ(bridge.lyric_lines[80][20], 'x');
+
+    /* An exact boundary-sized file (8192 bytes) parses the same prefix. */
+    lb_lrc.size = DEN_LIBRARY_LRC_SCRATCH_BYTES;
+    CHECK_EQ(den_library_bridge_load_lrc(&bridge, track), DEN_OK);
+    CHECK_EQ(lb_lrc.capacity_seen, DEN_LIBRARY_LRC_SCRATCH_BYTES);
+    CHECK_EQ(bridge.lyric_count, 81u);
+    CHECK_EQ((uint32_t)strlen(bridge.lyric_lines[80]), 21u);
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1695,7 +1895,9 @@ int main(void)
         { "40 shows and books, one with 200 episodes",
           case_many_spoken_groups_and_episodes },
         { "v1.1 hash resolution through the hash index",
-          case_v11_hash_resolution }
+          case_v11_hash_resolution },
+        { "a long song keeps every lyric line within the device caps",
+          case_lyrics_long_song_and_caps }
     };
 
     if (tsm_init() != 0)
