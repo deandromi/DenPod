@@ -421,14 +421,3 @@ jobs:
               --title "$RELEASE_TITLE" \
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-
-  update-homebrew-cask:
-    name: update the Homebrew cask
-    needs:
-      - publish
-    uses: ./.github/workflows/update-homebrew-cask.yml
-    permissions:
-      contents: write
-    with:
-      release_tag: preview
-      asset_name: DenPod-macOS.dmg
