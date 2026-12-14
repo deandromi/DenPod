@@ -40,6 +40,10 @@ struct prefs_scan
     uint16_t queue_chunk_full_mask;
     uint8_t found_failure;
     den_prefs_failure_record failure_out;
+    uint8_t found_game2048;
+    den_prefs_game2048_record game2048_out;
+    uint8_t found_game_sudoku;
+    den_prefs_game_sudoku_record game_sudoku_out;
 };
 
 /* The scrobble ring's one scan: `records` and `occupied` are the caller's
@@ -364,6 +368,40 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
         scan->failure_out.detail = prefs_le32(&bytes[4]);
         scan->failure_out.context = prefs_le64(&bytes[8]);
     }
+    else if ((type == DEN_PREFS_TYPE_GAME)
+             && (key == DEN_PREFS_KEY_GAME_2048)
+             && (length == DEN_PREFS_GAME2048_BYTES))
+    {
+        uint32_t i;
+
+        scan->found_game2048 = 1u;
+        for (i = 0u; i < 16u; ++i)
+        {
+            scan->game2048_out.tiles[i] = bytes[i];
+        }
+        scan->game2048_out.score = prefs_le32(&bytes[16]);
+        scan->game2048_out.best = prefs_le32(&bytes[20]);
+        scan->game2048_out.aim = bytes[24];
+        scan->game2048_out.over = bytes[25];
+        scan->game2048_out.won = bytes[26];
+        scan->game2048_out.keep_going = bytes[27];
+        scan->game2048_out.rng_state = prefs_le32(&bytes[28]);
+    }
+    else if ((type == DEN_PREFS_TYPE_GAME)
+             && (key == DEN_PREFS_KEY_GAME_SUDOKU)
+             && (length == DEN_PREFS_GAME_SUDOKU_BYTES))
+    {
+        uint32_t i;
+
+        scan->found_game_sudoku = 1u;
+        for (i = 0u; i < DEN_PREFS_GAME_SUDOKU_CELLS; ++i)
+        {
+            scan->game_sudoku_out.entries[i] = bytes[i];
+        }
+        scan->game_sudoku_out.cursor = bytes[81];
+        scan->game_sudoku_out.puzzle = bytes[82];
+        scan->game_sudoku_out.solved = bytes[83];
+    }
     return DEN_STATE_OK;
 }
 
@@ -577,6 +615,37 @@ den_err den_prefs_save_sleep_timer(den_prefs *prefs, uint8_t minutes)
         return DEN_ERR_ARGUMENT;
     }
     return prefs_save_byte(prefs, DEN_PREFS_KEY_SLEEP_TIMER, minutes);
+}
+
+den_err den_prefs_load_sleep_album(den_prefs *prefs, uint8_t *active)
+{
+    uint8_t value = 0u;
+    den_err err;
+
+    if (active == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    err = prefs_load_byte(prefs, DEN_PREFS_KEY_SLEEP_ALBUM, &value);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    if (value > 1u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    *active = value;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_sleep_album(den_prefs *prefs, uint8_t active)
+{
+    if (active > 1u)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_SLEEP_ALBUM, active);
 }
 
 den_err den_prefs_load_battery_icon(den_prefs *prefs, uint8_t *always_visible)
@@ -1143,6 +1212,104 @@ den_err den_prefs_load_scrobbles(den_prefs *prefs,
     }
     *out_count = written;
     return DEN_OK;
+}
+
+den_err den_prefs_load_game2048(den_prefs *prefs,
+                                den_prefs_game2048_record *out)
+{
+    struct prefs_scan scan;
+
+    if ((prefs == NULL) || (out == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_GAME, DEN_PREFS_KEY_GAME_2048);
+    if (prefs_scan_log(prefs, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (scan.found_game2048 == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    *out = scan.game2048_out;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_game2048(den_prefs *prefs,
+                                const den_prefs_game2048_record *record)
+{
+    uint8_t payload[DEN_PREFS_GAME2048_BYTES];
+    uint32_t i;
+
+    if ((prefs == NULL) || (record == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    for (i = 0u; i < 16u; ++i)
+    {
+        payload[i] = record->tiles[i];
+    }
+    prefs_put32(&payload[16], record->score);
+    prefs_put32(&payload[20], record->best);
+    payload[24] = record->aim;
+    payload[25] = record->over;
+    payload[26] = record->won;
+    payload[27] = record->keep_going;
+    prefs_put32(&payload[28], record->rng_state);
+    return prefs_append(prefs, DEN_PREFS_TYPE_GAME, DEN_PREFS_KEY_GAME_2048,
+                        payload, DEN_PREFS_GAME2048_BYTES);
+}
+
+den_err den_prefs_load_game_sudoku(den_prefs *prefs,
+                                   den_prefs_game_sudoku_record *out)
+{
+    struct prefs_scan scan;
+
+    if ((prefs == NULL) || (out == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_GAME, DEN_PREFS_KEY_GAME_SUDOKU);
+    if (prefs_scan_log(prefs, &scan) != DEN_OK)
+    {
+        return DEN_ERR_STATE;
+    }
+    if (scan.found_game_sudoku == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    *out = scan.game_sudoku_out;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_game_sudoku(den_prefs *prefs,
+                                   const den_prefs_game_sudoku_record *record)
+{
+    uint8_t payload[DEN_PREFS_GAME_SUDOKU_BYTES];
+    uint32_t i;
+
+    if ((prefs == NULL) || (record == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    for (i = 0u; i < DEN_PREFS_GAME_SUDOKU_CELLS; ++i)
+    {
+        payload[i] = record->entries[i];
+    }
+    payload[81] = record->cursor;
+    payload[82] = record->puzzle;
+    payload[83] = record->solved;
+    return prefs_append(prefs, DEN_PREFS_TYPE_GAME, DEN_PREFS_KEY_GAME_SUDOKU,
+                        payload, DEN_PREFS_GAME_SUDOKU_BYTES);
 }
 
 den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,

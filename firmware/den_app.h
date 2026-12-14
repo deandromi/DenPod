@@ -25,11 +25,11 @@
  *
  * What it deliberately does not do: it does not touch a register (that is the
  * HAL, §12.3) and it does not allocate (one instance is a static, §12.10). The
- * two timers it does own are §4.7's backlight timeout and §4.1's sleep timer:
- * both are the router's settings read back through its getters, and both act
- * only by calling the light's own module. The sleep timer reports its expiry in
- * `sleep_expired`; turning the device off is the program's (main.c), because
- * the PMU's power-off is not a screen's act.
+ * two timers it does own are §4.7's backlight timeout and §4.1's unified sleep
+ * timer: both are the router's settings read back through its getters, and
+ * both act only by calling the light's own module. The sleep timer reports its
+ * expiry in `sleep_expired`; turning the device off is the program's (main.c),
+ * because the PMU's power-off is not a screen's act.
  *
  * **The include order below is a reading order, not a compile requirement.**
  * §12.15's one error vocabulary is shared/core/den_err.h, and every header
@@ -210,7 +210,9 @@ struct den_app
     den_backlight       *light;          /* may be NULL: a build with no PMU */
     den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
     den_time_t           last_activity_us; /* the light's idle timer (§4.7 row 5) */
-    den_time_t           sleep_deadline_us; /* §4.1's sleep timer, 0 when none */
+    den_time_t           sleep_deadline_us; /* §4.1's sleep wake time, 0 when none */
+    uint32_t             sleep_remaining_us; /* wrap-safe countdown, 45/60 min ok */
+    den_time_t           sleep_last_us;   /* previous pass for the countdown */
     uint32_t             display_faults; /* begin/step failures; the suite reads it */
     uint32_t             prefs_faults;   /* accent writes the log refused */
     uint8_t              ui_dirty;       /* a screen was drawn, not yet pushed */
@@ -220,6 +222,7 @@ struct den_app
     uint8_t              menu_hold_fired; /* this press has already held (§4.6) */
     uint8_t              light_off;   /* the backlight timeout put the light out */
     uint8_t              sleep_expired; /* §4.1's timer fired; main.c acts on it */
+    uint8_t              sleep_mode_saved; /* last persisted den_ui_root_sleep */
     uint8_t              panel_asleep; /* light-off also slept the panel (Wave 4) */
     uint8_t              auto_standby_due; /* §6.6 idle power-off; main.c acts on it */
     uint8_t              charging_active; /* plugged/USB/charging; blocks standby */
@@ -247,6 +250,22 @@ struct den_app
     int8_t               eq_custom_saved[5];
     uint8_t              eq_custom_active_saved;
     uint64_t             settings_ts_saved;
+    /* The last game snapshots written to (or read from) the preference log,
+     * so a pass compares bytes and appends only when a move changed a game. */
+    uint8_t              game2048_saved_valid;
+    uint8_t              game2048_tiles_saved[16];
+    uint32_t             game2048_score_saved;
+    uint32_t             game2048_best_saved;
+    uint8_t              game2048_aim_saved;
+    uint8_t              game2048_over_saved;
+    uint8_t              game2048_won_saved;
+    uint8_t              game2048_keep_going_saved;
+    uint32_t             game2048_rng_saved;
+    uint8_t              sudoku_saved_valid;
+    uint8_t              sudoku_entries_saved[81];
+    uint8_t              sudoku_cursor_saved;
+    uint8_t              sudoku_puzzle_saved;
+    uint8_t              sudoku_solved_saved;
     den_time_t           play_down_at;
     den_time_t           centre_down_at;
     den_time_t           prev_down_at;
@@ -411,7 +430,9 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
  * the text the program would write does not fit DEN_UI_ROUTER_ABOUT_MAX. */
 den_err den_app_update_about(den_app *app);
 
-/* Decode and import Companion /.denpod/settings.bin when its timestamp is new. */
+/* Decode and import Companion /.denpod/settings.bin when its timestamp is new.
+ * Byte 32's sleep_timer_minutes selects the unified device sleep timer and is
+ * stored in prefs so the next boot restores the same root selection. */
 den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
                                     size_t length);
 

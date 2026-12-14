@@ -3,9 +3,9 @@
  * Three jobs, none of them drawing:
  *
  *   the rows    §4.7's seven, in §4.7's order, plus §5.6's accent, Repeat,
- *               ReplayGain and Brightness. The values are the first version's,
- *               and the accent row's value is the accent's name rather than a
- *               copy of it.
+ *               ReplayGain, Brightness and the header Battery icon. The
+ *               values are the first version's, and the accent row's value is
+ *               the accent's name rather than a copy of it.
  *   the accent  a setting and not a colour: den_ui_frame's table holds the
  *               values, this module holds the index, and cycling is the same
  *               helper the Settings screen already exposes.
@@ -86,11 +86,12 @@ static const char *const den_ui_router_eq_presets[DEN_UI_ROUTER_EQ_PRESETS] = {
 static const char den_ui_router_about_default[] =
     "DenPod 0.1.0 GPL-2.0-or-later";
 
-/* §4.7 rows 1-6, the accent, Repeat, ReplayGain and Brightness. "Equalizer" is
- * a door and not a value, so its value is NULL; the equaliser screen owns its
- * preset name. The accent row's value is written by set_accent and changes
- * with every press. The About row's value is replaced by router->about_value
- * in init, and the Brightness row's by the brightness table. */
+/* §4.7 rows 1-6, the accent, Repeat, ReplayGain, Brightness and Battery icon.
+ * "Equalizer" is a door and not a value, so its value is NULL; the equaliser
+ * screen owns its preset name. The accent row's value is written by set_accent
+ * and changes with every press. The About row's value is replaced by
+ * router->about_value in init, and the Brightness row's by the brightness
+ * table. */
 static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Album view", "Covers", 0u },
     { "Format & bitrate", "On", 0u },
@@ -1419,6 +1420,10 @@ uint32_t den_ui_router_sleep_minutes(const den_ui_router *router)
         return 15u;
     case DEN_UI_SLEEP_30M:
         return 30u;
+    case DEN_UI_SLEEP_45M:
+        return 45u;
+    case DEN_UI_SLEEP_60M:
+        return 60u;
     case DEN_UI_SLEEP_ALBUM:
         /* Bounded by the album, not by a clock: no minute count. sleep_mode
          * tells this apart from Off. */
@@ -1439,6 +1444,50 @@ den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router)
     return (den_ui_root_sleep)router->root.sleep_active;
 }
 
+den_err den_ui_router_set_sleep_mode(den_ui_router *router,
+                                     den_ui_root_sleep mode)
+{
+    if ((router == NULL) || ((uint32_t)mode >= DEN_UI_ROOT_SLEEP_COUNT))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    den_ui_root_set_sleep(&router->root, mode);
+    return DEN_OK;
+}
+
+den_err den_ui_router_set_sleep_minutes(den_ui_router *router,
+                                        uint8_t minutes)
+{
+    den_ui_root_sleep mode;
+
+    if (router == NULL)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    switch (minutes)
+    {
+    case 0u:
+        mode = DEN_UI_SLEEP_OFF;
+        break;
+    case 15u:
+        mode = DEN_UI_SLEEP_15M;
+        break;
+    case 30u:
+        mode = DEN_UI_SLEEP_30M;
+        break;
+    case 45u:
+        mode = DEN_UI_SLEEP_45M;
+        break;
+    case 60u:
+        mode = DEN_UI_SLEEP_60M;
+        break;
+    default:
+        return DEN_ERR_ARGUMENT;
+    }
+    den_ui_root_set_sleep(&router->root, mode);
+    return DEN_OK;
+}
+
 void den_ui_router_clear_sleep(den_ui_router *router)
 {
     if (router == NULL)
@@ -1447,6 +1496,7 @@ void den_ui_router_clear_sleep(den_ui_router *router)
     }
     router->root.sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
     router->root.sleep_cursor = (uint8_t)DEN_UI_SLEEP_OFF;
+    router->root.sleep_first = 0u;
 }
 
 uint8_t den_ui_router_take_error_retry(den_ui_router *router)
@@ -1569,13 +1619,18 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
      * Installed directly on the caller's frame, so its palette pointer and
      * fill counters update exactly as den_ui_router_draw's contract promises.
      * `plugged` alone (100% on a wall adapter) shows the icon without the
-     * active-charging bolt; only `charging` drives the bolt. */
+     * active-charging bolt; only `charging` drives the bolt. The battery is
+     * owned by Charging and forbidden on Now Playing (§4.4, all views) and on
+     * the Sync and Error system screens; list/header screens may show it. */
     active = router->active;
     frame->battery_visible =
-        (uint8_t)((active != DEN_UI_SCREEN_CHARGING) &&
-                  ((router->battery_always_visible != 0u) ||
-                   (router->battery_plugged != 0u) ||
-                   (router->battery_charging != 0u)));
+        (uint8_t)((active != DEN_UI_SCREEN_CHARGING)
+                  && (active != DEN_UI_SCREEN_NOW_PLAYING)
+                  && (active != DEN_UI_SCREEN_SYNC)
+                  && (active != DEN_UI_SCREEN_ERROR)
+                  && ((router->battery_always_visible != 0u)
+                      || (router->battery_plugged != 0u)
+                      || (router->battery_charging != 0u)));
     frame->battery_percent_255 = router->battery_percent_255;
     frame->battery_charging =
         (router->battery_charging != 0u) ? 1u : 0u;

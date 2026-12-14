@@ -241,7 +241,9 @@ static int router_invariants(const den_ui_router *r)
         return 0;
     }
     if ((r->root.sleep_active >= DEN_UI_ROOT_SLEEP_COUNT) ||
-        (r->root.sleep_cursor >= DEN_UI_ROOT_SLEEP_COUNT))
+        (r->root.sleep_cursor >= DEN_UI_ROOT_SLEEP_COUNT) ||
+        (r->root.sleep_first
+         > (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT - DEN_UI_ROOT_SLEEP_VISIBLE)))
     {
         return 0;
     }

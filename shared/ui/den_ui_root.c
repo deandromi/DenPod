@@ -32,8 +32,51 @@ static const char *const sleep_labels[DEN_UI_ROOT_SLEEP_COUNT] = {
     "Off",
     "15 minutes",
     "30 minutes",
+    "45 minutes",
+    "60 minutes",
     "End of album"
 };
+
+/* Keep the four-row window over the six options from clipping the row the
+ * person is pointing at. */
+static void root_sleep_keep_visible(den_ui_root *root)
+{
+    uint8_t cursor = root->sleep_cursor;
+
+    if (cursor >= (uint8_t)DEN_UI_ROOT_SLEEP_COUNT)
+    {
+        cursor = (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT - 1u);
+    }
+    if (cursor < root->sleep_first)
+    {
+        root->sleep_first = cursor;
+    }
+    else if ((uint32_t)(cursor - root->sleep_first)
+             >= DEN_UI_ROOT_SLEEP_VISIBLE)
+    {
+        root->sleep_first = (uint8_t)(cursor - DEN_UI_ROOT_SLEEP_VISIBLE + 1u);
+    }
+    if (root->sleep_first > (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT
+                                      - DEN_UI_ROOT_SLEEP_VISIBLE))
+    {
+        root->sleep_first = (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT
+                                      - DEN_UI_ROOT_SLEEP_VISIBLE);
+    }
+}
+
+static void root_sleep_focus(den_ui_root *root, uint8_t option)
+{
+    root->sleep_cursor = option;
+    if (option >= (uint8_t)DEN_UI_ROOT_SLEEP_VISIBLE)
+    {
+        root->sleep_first = (uint8_t)(option - DEN_UI_ROOT_SLEEP_VISIBLE + 1u);
+    }
+    else
+    {
+        root->sleep_first = 0u;
+    }
+    root_sleep_keep_visible(root);
+}
 
 static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -114,6 +157,7 @@ void den_ui_root_init(den_ui_root *root)
     root->focus = (uint8_t)DEN_UI_ROOT_FOCUS_NAV;
     root->sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
     root->sleep_cursor = (uint8_t)DEN_UI_SLEEP_OFF;
+    root->sleep_first = 0u;
     root->room_override = DEN_UI_ROOM_QUIET;
 
     for (i = 0u; i < DEN_UI_ROOT_COUNT; i++)
@@ -157,6 +201,7 @@ void den_ui_root_move(den_ui_root *root, int32_t delta)
             next = limit;
         }
         root->sleep_cursor = (uint8_t)next;
+        root_sleep_keep_visible(root);
         return;
     }
 
@@ -188,7 +233,11 @@ den_ui_root_action den_ui_root_press_center(den_ui_root *root,
     }
     if (root->selected == (uint8_t)DEN_UI_ROOT_SLEEP)
     {
-        root->sleep_cursor = root->sleep_active;
+        uint8_t active = (root->sleep_active < (uint8_t)DEN_UI_ROOT_SLEEP_COUNT)
+                             ? root->sleep_active
+                             : (uint8_t)DEN_UI_SLEEP_OFF;
+
+        root_sleep_focus(root, active);
         root->focus = (uint8_t)DEN_UI_ROOT_FOCUS_PREVIEW;
         return DEN_UI_ROOT_ACT_NONE;
     }
@@ -211,6 +260,16 @@ void den_ui_root_press_menu(den_ui_root *root)
     }
 }
 
+void den_ui_root_set_sleep(den_ui_root *root, den_ui_root_sleep opt)
+{
+    if ((root == NULL) || ((uint32_t)opt >= DEN_UI_ROOT_SLEEP_COUNT))
+    {
+        return;
+    }
+    root->sleep_active = (uint8_t)opt;
+    root_sleep_focus(root, (uint8_t)opt);
+}
+
 const char *den_ui_root_item_label(den_ui_root_item item)
 {
     if ((uint32_t)item >= DEN_UI_ROOT_COUNT)
@@ -231,32 +290,69 @@ const char *den_ui_root_sleep_label(den_ui_root_sleep opt)
 
 static void draw_sleep_preview(den_ui_frame *frame, const den_ui_root *root)
 {
-    uint32_t i;
+    uint32_t row;
     const char *sub;
     uint16_t y0 = 92u;
     uint16_t step = 18u;
     uint8_t in_preview = (root->focus == (uint8_t)DEN_UI_ROOT_FOCUS_PREVIEW);
+    uint8_t active = (root->sleep_active < (uint8_t)DEN_UI_ROOT_SLEEP_COUNT)
+                         ? root->sleep_active
+                         : (uint8_t)DEN_UI_SLEEP_OFF;
+    uint8_t first;
 
     (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_RIGHT_X, 56u,
                            "Sleep timer", DEN_UI_INK);
     sub = root->previews[DEN_UI_ROOT_SLEEP].subtitle;
     if (sub == NULL)
     {
-        uint8_t active = (root->sleep_active < (uint8_t)DEN_UI_ROOT_SLEEP_COUNT)
-                             ? root->sleep_active
-                             : (uint8_t)DEN_UI_SLEEP_OFF;
-        sub = (active == (uint8_t)DEN_UI_SLEEP_OFF) ? "Off"
-                                                    : sleep_labels[active];
+        sub = sleep_labels[active];
     }
     (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_RIGHT_X, 71u, sub,
                            DEN_UI_MUTED);
 
-    for (i = 0u; i < DEN_UI_ROOT_SLEEP_COUNT; i++)
+    /* Four rows stay inside the preview band above Now Playing's rule; the
+     * window follows the cursor while choosing and the active row otherwise. */
+    if (in_preview != 0u)
     {
-        uint16_t y = (uint16_t)(y0 + (i * step));
-        uint8_t is_cursor = in_preview && (root->sleep_cursor == (uint8_t)i);
-        uint8_t is_active = (root->sleep_active == (uint8_t)i);
-        den_ui_role role = is_cursor ? DEN_UI_ACCENT : DEN_UI_INK;
+        uint8_t cursor = (root->sleep_cursor < (uint8_t)DEN_UI_ROOT_SLEEP_COUNT)
+                             ? root->sleep_cursor
+                             : active;
+        first = root->sleep_first;
+        if (cursor < first)
+        {
+            first = cursor;
+        }
+        else if ((uint32_t)(cursor - first) >= DEN_UI_ROOT_SLEEP_VISIBLE)
+        {
+            first = (uint8_t)(cursor - DEN_UI_ROOT_SLEEP_VISIBLE + 1u);
+        }
+    }
+    else
+    {
+        first = (active >= (uint8_t)DEN_UI_ROOT_SLEEP_VISIBLE)
+                    ? (uint8_t)(active - DEN_UI_ROOT_SLEEP_VISIBLE + 1u)
+                    : 0u;
+    }
+    if (first > (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT - DEN_UI_ROOT_SLEEP_VISIBLE))
+    {
+        first = (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT - DEN_UI_ROOT_SLEEP_VISIBLE);
+    }
+
+    for (row = 0u; row < DEN_UI_ROOT_SLEEP_VISIBLE; row++)
+    {
+        uint32_t i = (uint32_t)first + row;
+        uint16_t y = (uint16_t)(y0 + (row * step));
+        uint8_t is_cursor;
+        uint8_t is_active;
+        den_ui_role role;
+
+        if (i >= DEN_UI_ROOT_SLEEP_COUNT)
+        {
+            break;
+        }
+        is_cursor = in_preview && (root->sleep_cursor == (uint8_t)i);
+        is_active = (root->sleep_active == (uint8_t)i);
+        role = is_cursor ? DEN_UI_ACCENT : DEN_UI_INK;
 
         if (is_cursor)
         {

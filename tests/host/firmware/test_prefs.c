@@ -755,6 +755,107 @@ static int case_battery_icon_round_trips_and_settings_bin_byte33(void)
     return 0;
 }
 
+/* The unified sleep timer's End-of-album flag is a separate boolean record so
+ * settings.bin byte 32 stays minutes-only. */
+static int case_sleep_album_flag_round_trips(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t active = 0xFFu;
+
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_load_sleep_album(&prefs, &active), DEN_ERR_STATE);
+    CHECK_EQ(active, 0xFFu);
+    CHECK_EQ(den_prefs_save_sleep_album(&prefs, 2u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_sleep_album(&prefs, 1u), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&prefs, &active), DEN_OK);
+    CHECK_EQ(active, 1u);
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&prefs_again, &active), DEN_OK);
+    CHECK_EQ(active, 1u);
+    CHECK_EQ(den_prefs_save_sleep_album(&prefs_again, 0u), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&prefs_again, &active), DEN_OK);
+    CHECK_EQ(active, 0u);
+    CHECK_EQ(den_prefs_load_sleep_album(NULL, &active), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_sleep_album(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_sleep_album(NULL, 1u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+/* The two game snapshots: one fixed-width record each under type 7, keys 1
+ * and 2, independent of the settings.bin layout. */
+static int case_game_snapshots_round_trip(void)
+{
+    struct den_state_media handle = tsm_handle();
+    den_prefs_game2048_record g2048;
+    den_prefs_game_sudoku_record gs;
+    den_prefs_game2048_record out2048;
+    den_prefs_game_sudoku_record outs;
+    uint32_t i;
+
+    if (formatted_store() != 0)
+        return 1;
+    memset(&g2048, 0, sizeof g2048);
+    memset(&gs, 0, sizeof gs);
+    CHECK_EQ(den_prefs_load_game2048(&prefs, &out2048), DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_game_sudoku(&prefs, &outs), DEN_ERR_STATE);
+
+    for (i = 0u; i < 16u; ++i)
+        g2048.tiles[i] = (uint8_t)(i & 15u);
+    g2048.score = 4321u;
+    g2048.best = 9876u;
+    g2048.aim = 2u;
+    g2048.over = 0u;
+    g2048.won = 1u;
+    g2048.keep_going = 1u;
+    g2048.rng_state = 0xCAFEBABEu;
+    for (i = 0u; i < DEN_PREFS_GAME_SUDOKU_CELLS; ++i)
+        gs.entries[i] = (uint8_t)(i % 10u);
+    gs.cursor = 55u;
+    gs.puzzle = 3u;
+    gs.solved = 0u;
+
+    CHECK_EQ(den_prefs_save_game2048(&prefs, &g2048), DEN_OK);
+    CHECK_EQ(den_prefs_save_game_sudoku(&prefs, &gs), DEN_OK);
+
+    /* A second handle on the same medium, as the next boot sees it. */
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_game2048(&prefs_again, &out2048), DEN_OK);
+    CHECK(memcmp(out2048.tiles, g2048.tiles, 16u) == 0);
+    CHECK_EQ(out2048.score, g2048.score);
+    CHECK_EQ(out2048.best, g2048.best);
+    CHECK_EQ(out2048.aim, g2048.aim);
+    CHECK_EQ(out2048.over, g2048.over);
+    CHECK_EQ(out2048.won, g2048.won);
+    CHECK_EQ(out2048.keep_going, g2048.keep_going);
+    CHECK_EQ(out2048.rng_state, g2048.rng_state);
+    CHECK_EQ(den_prefs_load_game_sudoku(&prefs_again, &outs), DEN_OK);
+    CHECK(memcmp(outs.entries, gs.entries, DEN_PREFS_GAME_SUDOKU_CELLS) == 0);
+    CHECK_EQ(outs.cursor, gs.cursor);
+    CHECK_EQ(outs.puzzle, gs.puzzle);
+    CHECK_EQ(outs.solved, gs.solved);
+
+    /* Last record wins per (type, key). */
+    g2048.score = 4444u;
+    gs.solved = 1u;
+    CHECK_EQ(den_prefs_save_game2048(&prefs, &g2048), DEN_OK);
+    CHECK_EQ(den_prefs_save_game_sudoku(&prefs, &gs), DEN_OK);
+    CHECK_EQ(den_prefs_load_game2048(&prefs, &out2048), DEN_OK);
+    CHECK_EQ(out2048.score, 4444u);
+    CHECK_EQ(den_prefs_load_game_sudoku(&prefs, &outs), DEN_OK);
+    CHECK_EQ(outs.solved, 1u);
+
+    CHECK_EQ(den_prefs_load_game2048(NULL, &out2048), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_game2048(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_game2048(NULL, &g2048), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_game2048(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_game_sudoku(NULL, &outs), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_game_sudoku(&prefs, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_game_sudoku(NULL, &gs), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_game_sudoku(&prefs, NULL), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
 /* --- the chunked queue (1024 tracks, 120 per state record) ---------------- */
 
 static den_prefs_queue_record queue_in;
@@ -964,6 +1065,9 @@ int main(void)
           case_sleep_timer_round_trips_and_settings_bin_byte32 },
         { "battery icon round-trips and settings.bin byte 33 refuses >1",
           case_battery_icon_round_trips_and_settings_bin_byte33 },
+        { "sleep album flag round-trips", case_sleep_album_flag_round_trips },
+        { "game snapshots round-trip across a reboot",
+          case_game_snapshots_round_trip },
         { "a resume position is per track, not per key word",
           case_resume_round_trips_and_does_not_collide },
         { "a scrobble round-trips", case_scrobble_round_trips },

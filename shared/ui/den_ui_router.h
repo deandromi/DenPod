@@ -22,10 +22,11 @@
  *                          opens; Menu pops one level; Menu held goes to the
  *                          root. At the root Menu does nothing, which §4.6
  *                          writes out loud.
- *   §4.7, Settings.        The seven rows, plus the ones the product grew:
- *                          the accent (§5.6), Repeat, ReplayGain and
- *                          Brightness. Centre on a value row cycles it;
- *                          Centre on "Equalizer" pushes the equalizer.
+ *   §4.7, Settings.        The original seven rows plus the ones the product
+ *                          grew: the accent (§5.6), Repeat, ReplayGain,
+ *                          Brightness and the header Battery icon. Centre on a
+ *                          value row cycles it; Centre on "Equalizer" pushes
+ *                          the equalizer.
  *
  * The library screens are not owned here. A list of 250,000 albums belongs to
  * whoever loaded it, and the router holds a pointer to the same struct the
@@ -68,7 +69,8 @@
 /* §4.2: root plus three levels, and never a fifth. */
 #define DEN_UI_ROUTER_DEPTH 4u
 
-/* §4.7's seven rows, §5.6's accent, Repeat, ReplayGain and Brightness. */
+/* §4.7's seven rows plus §5.6's accent, Repeat, ReplayGain, Brightness and
+ * the header Battery icon: twelve rows, seven visible at a time. */
 #define DEN_UI_ROUTER_ROWS 12u
 #define DEN_UI_ROUTER_ROW_ALBUM_VIEW 0u
 #define DEN_UI_ROUTER_ROW_FORMAT 1u
@@ -173,7 +175,7 @@ typedef struct den_ui_router
     den_ui_accent accent;                 /* §5.6, a setting (§4.7 row 7) */
     den_ui_palette palette;               /* accent applied; draw installs it */
 
-    den_ui_root root;                     /* the four screens the router owns */
+    den_ui_root root;                     /* owned screens and root state */
     den_ui_settings settings;
     den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
     char about_value[DEN_UI_ROUTER_ABOUT_MAX]; /* §4.7 row 7's own text */
@@ -342,9 +344,11 @@ uint8_t den_ui_router_brightness_level(const den_ui_router *router);
 /* The header battery icon's state. The setter normalises `charging` and
  * `plugged` to 0 or 1; DEN_ERR_ARGUMENT for a NULL router. The
  * always-visible setting is the "Battery icon" Settings row: 0 draws the
- * icon only while plugged or charging, 1 draws it always (except on the
- * Charging screen, which the draw path suppresses). A NULL router reads 0;
- * a value above 1 is DEN_ERR_ARGUMENT and changes nothing. */
+ * icon only while plugged or charging, 1 draws it always on list/header
+ * screens. The draw path suppresses it on Charging (§3.6 owns the battery
+ * there), Now Playing (§4.4: the screen does not hold battery, all four views),
+ * Sync and Error. A NULL router reads 0; a value above 1 is DEN_ERR_ARGUMENT
+ * and changes nothing. */
 den_err den_ui_router_set_battery(den_ui_router *router,
                                   uint8_t percent_255, uint8_t charging,
                                   uint8_t plugged);
@@ -352,18 +356,29 @@ uint8_t den_ui_router_battery_always_visible(const den_ui_router *router);
 den_err den_ui_router_set_battery_always_visible(den_ui_router *router,
                                                  uint8_t always_visible);
 
-/* §4.1's inline sleep timer. sleep_mode is the root's choice: Off, 15 minutes,
- * 30 minutes or End of album. sleep_minutes is that choice in minutes for the
- * two timed modes, and 0 for Off and for End of album, which is bounded by the
- * album rather than by a clock — read sleep_mode to tell the two 0s apart.
- * A NULL router reads as Off. */
+/* §4.1's unified sleep timer. sleep_mode is the root's choice: Off, 15, 30,
+ * 45 or 60 minutes, or End of album. sleep_minutes is that choice in minutes
+ * for the timed modes (15, 30, 45, 60), and 0 for Off and End of album, which
+ * is bounded by the album rather than by a clock — read sleep_mode to tell the
+ * two 0s apart. A NULL router reads as Off / 0. */
 uint32_t den_ui_router_sleep_minutes(const den_ui_router *router);
 den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router);
 
-/* Cancel §4.1's sleep timer: the active option and the preview cursor return
- * to Off, so the next frame shows "Off" and no row is tagged active. The
- * firmware calls this when the timer fires or the album ends. A NULL router is
- * a no-op. */
+/* Select the timer from outside the inline preview (a restored setting or a
+ * companion settings.bin import). The active option and preview cursor move
+ * together; an out-of-range mode is DEN_ERR_ARGUMENT and changes nothing. */
+den_err den_ui_router_set_sleep_mode(den_ui_router *router,
+                                     den_ui_root_sleep mode);
+
+/* The same for the companion's byte-32 minute value: 0 is Off and 15/30/45/60
+ * select the matching timed mode. Any other value is DEN_ERR_ARGUMENT. */
+den_err den_ui_router_set_sleep_minutes(den_ui_router *router,
+                                        uint8_t minutes);
+
+/* Cancel §4.1's sleep timer: the active option, the preview cursor and the
+ * scroll window return to Off, so the next frame shows "Off" and no row is
+ * tagged active. The firmware calls this when the timer fires or the album
+ * ends. A NULL router is a no-op. */
 void den_ui_router_clear_sleep(den_ui_router *router);
 
 /* Centre on the error screen asks whoever put the error there to retry the

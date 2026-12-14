@@ -774,6 +774,43 @@ static int case_sleep_timer_fires(void)
     return 0;
 }
 
+/* The two long timed choices the unified timer added: 45 and 60 minutes, the
+ * second counted by wrap-safe deltas across den_time_t's 32-bit wrap. */
+static int case_sleep_timer_long_options_fire(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "Always on";
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_45M;
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_remaining_us, 45u * 60u * 1000000u);
+    den_fake_time_advance(44u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 60u * 1000000u);
+    den_fake_time_advance(60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 1u);
+    CHECK_EQ(app.light_off, 1u);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+
+    /* 60 minutes starting near the wrap: arm, wrap, fire exactly once. */
+    CHECK_EQ(boot_the_app(), 0);
+    app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "Always on";
+    den_fake_time_set(0xFFFF0000u);
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_60M;
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_remaining_us, 60u * 60u * 1000000u);
+    den_fake_time_advance(59u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 60u * 1000000u);
+    den_fake_time_advance(60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 1u);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+    return 0;
+}
+
 /* Off and End of album both carry no minutes; changing to either cancels an
  * armed deadline rather than letting the old one fire. */
 static int case_sleep_timer_cancels(void)
@@ -795,11 +832,32 @@ static int case_sleep_timer_cancels(void)
 }
 
 /* While the Sync screen owns the cable the sleep timer is disarmed: its
- * deadline does not fire (powering the device off mid-sync), and it does
- * not fire deferred on the first pass after the cable leaves either. */
+ * deadline does not fire (powering the device off mid-sync), it does not fire
+ * deferred on the first pass after the cable leaves either, and the selection
+ * is cleared and persisted Off rather than left stale in Root or on the next
+ * boot. */
 static int case_sleep_timer_disarmed_while_sync(void)
 {
-    CHECK_EQ(boot_the_app(), 0);
+    static den_prefs store;
+    static den_prefs store_again;
+    struct den_state_media handle = tsm_handle();
+    uint8_t value = 99u;
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.booted, 1u);
+    CHECK(pass_ok());
 
     /* Keep the backlight timeout out of this case: its 15 s would fire
      * during the long advance below and muddy the sleep assertion. */
@@ -807,16 +865,170 @@ static int case_sleep_timer_disarmed_while_sync(void)
         "Always on";
     app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
     CHECK(pass_ok());
+    CHECK_EQ(app.sleep_remaining_us, 15u * 60u * 1000000u);
     CHECK(app.sleep_deadline_us != 0u);
+    CHECK_EQ(app.prefs_faults, 0u);
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 15u);
 
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_OK);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_deadline_us, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 0u);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.ui_router.root.sleep_active,
+             (uint8_t)DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.ui_router.root.sleep_cursor,
+             (uint8_t)DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.prefs_faults, 0u);
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 0u);
+    CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 0u);
 
     den_fake_time_advance(15u * 60u * 1000000u);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_expired, 0u);
     CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 0u);
+
+    /* Leaving Sync into Root does not re-arm the cleared timer or restore a
+     * stale selection; a new choice still arms a fresh countdown. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.ui_router.root.sleep_active,
+             (uint8_t)DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.sleep_remaining_us, 0u);
+    CHECK_EQ(app.sleep_deadline_us, 0u);
+    den_fake_time_advance(15u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 0u);
+
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
+    CHECK(pass_ok());
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_15M);
+    CHECK_EQ(app.sleep_remaining_us, 15u * 60u * 1000000u);
+    CHECK(app.sleep_deadline_us != 0u);
+
+    /* End of album is a sleep-timer selection too: Sync clears it and the
+     * persisted album flag alongside the minute space. */
+    CHECK_EQ(den_ui_router_set_sleep_mode(&app.ui_router, DEN_UI_SLEEP_ALBUM),
+             DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_ALBUM);
+    CHECK_EQ(app.sleep_remaining_us, 0u);
+    CHECK_EQ(app.prefs_faults, 0u);
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 1u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.ui_router.root.sleep_active,
+             (uint8_t)DEN_UI_SLEEP_OFF);
+    CHECK_EQ(app.sleep_remaining_us, 0u);
+    CHECK_EQ(app.sleep_deadline_us, 0u);
+    CHECK_EQ(app.prefs_faults, 0u);
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 0u);
+    return 0;
+}
+
+/* Both games persist through the preference log and resume on the next boot,
+ * with the Games list's Best/Continue values pointing at the restored text. */
+static int case_games_persist_across_reboot(void)
+{
+    static den_prefs store;
+    static den_prefs store_again;
+    struct den_state_media handle = tsm_handle();
+    uint8_t tiles[16];
+    uint8_t entries[DEN_UI_SUDOKU_CELLS];
+    uint8_t puzzle;
+    uint8_t blank = 0u;
+    uint32_t expected_rng;
+    uint32_t i;
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+
+    /* A 2048 board and a partially-filled Sudoku, as moves leave them. */
+    for (i = 0u; i < 16u; i++)
+        tiles[i] = 0u;
+    tiles[0] = 1u;
+    tiles[1] = 1u;
+    tiles[4] = 2u;
+    CHECK_EQ(den_ui_game2048_restore(&app.ui_router.game2048, tiles, 77u,
+                                     345u, DEN_UI_2048_RIGHT, 0u, 0u, 0u,
+                                     0x12345678u),
+             1u);
+    puzzle = app.ui_router.sudoku.puzzle;
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        entries[i] = app.ui_router.sudoku.entries[i];
+        if ((app.ui_router.sudoku.givens[i] == 0u) && (blank == 0u))
+            blank = (uint8_t)i;
+    }
+    CHECK(blank != 0u);
+    entries[blank] = 4u;
+    CHECK_EQ(den_ui_sudoku_restore(&app.ui_router.sudoku, puzzle, entries, 7u,
+                                   0u),
+             1u);
+    CHECK_STR(app.ui_router.games.values[DEN_UI_GAME_2048], "Best 345");
+    CHECK_STR(app.ui_router.games.values[DEN_UI_GAME_SUDOKU], "Continue");
+    CHECK_EQ(app.ui_router.sudoku.in_progress, 1u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
+
+    /* A 2048 move after the restore is appended on the next pass. */
+    CHECK_EQ(den_ui_game2048_move(&app.ui_router.game2048, DEN_UI_2048_LEFT),
+             1u);
+    CHECK_EQ(app.ui_router.game2048.score, 81u);
+    CHECK_EQ(app.ui_router.game2048.best, 345u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
+    expected_rng = app.ui_router.game2048.rng.state;
+
+    /* A second handle is the next boot. */
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store_again), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.ui_router.game2048.score, 81u);
+    CHECK_EQ(app.ui_router.game2048.best, 345u);
+    CHECK_EQ(app.ui_router.game2048.aim, DEN_UI_2048_RIGHT);
+    CHECK_EQ(app.ui_router.game2048.rng.state, expected_rng);
+    CHECK_EQ(app.ui_router.sudoku.puzzle, puzzle);
+    CHECK_EQ(app.ui_router.sudoku.entries[blank], 4u);
+    CHECK_EQ(app.ui_router.sudoku.cursor, 7u);
+    CHECK_EQ(app.ui_router.sudoku.editing, 0u);
+    CHECK_EQ(app.ui_router.sudoku.in_progress, 1u);
+    CHECK_STR(app.ui_router.sudoku.value_text, "Continue");
+    CHECK_STR(app.ui_router.games.values[DEN_UI_GAME_2048], "Best 345");
+    CHECK_STR(app.ui_router.games.values[DEN_UI_GAME_SUDOKU], "Continue");
     return 0;
 }
 
@@ -1614,9 +1826,13 @@ static const struct den_test_case cases[] = {
     {"the accent row cycles to Blue", case_accent_row_cycles_to_blue},
     {"the backlight times out and wakes", case_backlight_timeout_and_wake},
     {"the sleep timer fires once", case_sleep_timer_fires},
+    {"the sleep timer handles 45 and 60 minutes",
+     case_sleep_timer_long_options_fire},
     {"the sleep timer cancels", case_sleep_timer_cancels},
     {"the sleep timer is disarmed while syncing",
      case_sleep_timer_disarmed_while_sync},
+    {"both games persist and resume across a boot",
+     case_games_persist_across_reboot},
     {"the accent persists across a boot", case_accent_persists},
     {"the backlight timeout persists", case_backlight_persists},
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},

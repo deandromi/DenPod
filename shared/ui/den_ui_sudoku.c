@@ -55,11 +55,46 @@ static int32_t clamp_steps(int32_t delta, int32_t limit)
     return delta;
 }
 
+/* The one derivation of "in progress": entries differ from the printed
+ * puzzle, or the cursor has moved off cell 0, or the puzzle is solved. Used
+ * by restore and by every live edit/wheel step so the Games "Continue" label
+ * is identical before and after a reboot. */
+static uint8_t sudoku_progress(const den_ui_sudoku *game)
+{
+    const char *puzzle;
+    uint32_t i;
+
+    if (game->puzzle >= DEN_UI_SUDOKU_PUZZLES)
+    {
+        return 1u;
+    }
+    puzzle = sudoku_puzzles[game->puzzle];
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        if ((uint32_t)game->entries[i] != (uint32_t)(puzzle[i] - '0'))
+        {
+            return 1u;
+        }
+    }
+    if ((game->cursor != 0u) || (game->solved != 0u))
+    {
+        return 1u;
+    }
+    return 0u;
+}
+
 static void refresh_value_text(den_ui_sudoku *game)
 {
     char digit[2];
     uint32_t len = 0u;
 
+    if (game->in_progress != 0u)
+    {
+        game->value_text[0] = '\0';
+        den_ui_games_append(game->value_text, sizeof(game->value_text), &len,
+                            "Continue");
+        return;
+    }
     digit[0] = SUDOKU_DIGITS[(uint32_t)game->puzzle + 1u];
     digit[1] = '\0';
     game->value_text[0] = '\0';
@@ -100,7 +135,48 @@ void den_ui_sudoku_new_game(den_ui_sudoku *game, uint32_t seed)
     game->editing = 0u;
     game->edit_value = 0u;
     game->solved = 0u;
+    game->in_progress = 0u;
     refresh_value_text(game);
+}
+
+uint8_t den_ui_sudoku_restore(den_ui_sudoku *game, uint8_t puzzle,
+                              const uint8_t entries[DEN_UI_SUDOKU_CELLS],
+                              uint8_t cursor, uint8_t solved)
+{
+    const char *puzzle_text;
+    uint32_t i;
+
+    if ((game == NULL) || (entries == NULL)
+        || (puzzle >= DEN_UI_SUDOKU_PUZZLES)
+        || (cursor >= DEN_UI_SUDOKU_CELLS) || (solved > 1u))
+    {
+        return 0u;
+    }
+    puzzle_text = sudoku_puzzles[puzzle];
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        uint8_t given = (uint8_t)(puzzle_text[i] - '0');
+
+        if ((entries[i] > 9u) || ((given != 0u) && (entries[i] != given)))
+        {
+            return 0u;
+        }
+    }
+    game->puzzle = puzzle;
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        uint8_t given = (uint8_t)(puzzle_text[i] - '0');
+
+        game->givens[i] = (given != 0u) ? 1u : 0u;
+        game->entries[i] = entries[i];
+    }
+    game->cursor = cursor;
+    game->editing = 0u;
+    game->edit_value = 0u;
+    game->solved = den_ui_sudoku_is_solved(game);
+    game->in_progress = sudoku_progress(game);
+    refresh_value_text(game);
+    return 1u;
 }
 
 void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
@@ -137,7 +213,16 @@ void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
         {
             at += (int32_t)DEN_UI_SUDOKU_CELLS;
         }
-        game->cursor = (uint8_t)at;
+        if ((uint8_t)at != game->cursor)
+        {
+            game->cursor = (uint8_t)at;
+            game->in_progress = sudoku_progress(game);
+            refresh_value_text(game);
+        }
+        else
+        {
+            game->cursor = (uint8_t)at;
+        }
     }
 }
 
@@ -169,6 +254,8 @@ void den_ui_sudoku_press_center(den_ui_sudoku *game)
         }
         game->editing = 0u;
         game->solved = den_ui_sudoku_is_solved(game);
+        game->in_progress = sudoku_progress(game);
+        refresh_value_text(game);
         return;
     }
     if (game->givens[at] == 0u)

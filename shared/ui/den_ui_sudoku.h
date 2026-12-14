@@ -40,12 +40,22 @@ typedef struct den_ui_sudoku
     uint8_t edit_value;                   /* the staged digit, 0..9 */
     uint8_t solved;
     uint8_t puzzle;                       /* index into the embedded table */
-    char value_text[16];                  /* "Puzzle 2", for the Games list */
+    uint8_t in_progress;                  /* entries != givens || cursor || solved */
+    char value_text[16];                  /* "Puzzle 2" or "Continue" */
 } den_ui_sudoku;
 
 /* Start the puzzle `seed` chooses, cursor on the first cell. */
 void den_ui_sudoku_init(den_ui_sudoku *game, uint32_t seed);
 void den_ui_sudoku_new_game(den_ui_sudoku *game, uint32_t seed);
+
+/* Restore a saved puzzle and its entries. `puzzle` must index the embedded
+ * table, `cursor` must be a cell and every entry 0..9 with printed givens
+ * unchanged; an invalid snapshot is refused (0) and leaves the game untouched.
+ * An open edit is always closed on restore, solved is recomputed by the rules,
+ * and the Games list value becomes "Continue" when progress exists. */
+uint8_t den_ui_sudoku_restore(den_ui_sudoku *game, uint8_t puzzle,
+                              const uint8_t entries[DEN_UI_SUDOKU_CELLS],
+                              uint8_t cursor, uint8_t solved);
 
 /* The wheel: in browse mode it moves the cursor (reading order, wrapping);
  * while an entry is open it cycles the staged digit through blank, 1..9.

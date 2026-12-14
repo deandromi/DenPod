@@ -427,6 +427,49 @@ static int case_header_icon_follows_every_reading(void)
     return 0;
 }
 
+/* §4.4: the battery icon is a list/header affordance only. Now Playing (all
+ * views), Error, Sync and Charging never draw it even when the setting is
+ * Always. */
+static int case_battery_icon_hidden_on_system_screens(void)
+{
+    den_battery_status batt;
+    uint32_t view;
+
+    fresh();
+    den_ui_router_set_battery_always_visible(&app.ui_router, 1u);
+    batt = reading(84u, 0u, 0u, 0u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_frame.battery_visible, 1u);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    CHECK_EQ(app.ui_frame.battery_visible, 1u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    CHECK_EQ(app.ui_frame.battery_visible, 1u);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    for (view = 0u; view < (uint32_t)DEN_UI_NP_VIEW_COUNT; view++)
+    {
+        CHECK_EQ(app.ui_router.now_playing.view, view);
+        CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
+        CHECK_EQ(app.ui_frame.battery_visible, 0u);
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router,
+                                            DEN_UI_INPUT_CENTER),
+                 DEN_OK);
+    }
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK_EQ(app.ui_frame.battery_visible, 0u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(app.ui_frame.battery_visible, 0u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_CHARGING), DEN_OK);
+    CHECK_EQ(app.ui_frame.battery_visible, 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -449,7 +492,9 @@ int main(void)
         { "Menu dismisses Charging without snap-back",
           case_menu_dismisses_charging },
         { "the header icon follows every reading, Sync included",
-          case_header_icon_follows_every_reading }
+          case_header_icon_follows_every_reading },
+        { "the header icon is hidden on Now Playing, Error and Sync",
+          case_battery_icon_hidden_on_system_screens }
     };
 
     return den_test_run("battery", cases,

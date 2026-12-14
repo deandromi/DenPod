@@ -142,6 +142,52 @@ void den_ui_game2048_new_game(den_ui_game2048 *game, uint32_t seed)
     /* Two tiles on an empty board can always move, so over stays 0. */
 }
 
+uint8_t den_ui_game2048_restore(den_ui_game2048 *game,
+                                const uint8_t tiles[DEN_UI_2048_CELLS],
+                                uint32_t score, uint32_t best, uint8_t aim,
+                                uint8_t over, uint8_t won, uint8_t keep_going,
+                                uint32_t rng_state)
+{
+    uint32_t i;
+    uint8_t has_tile = 0u;
+
+    if ((game == NULL) || (tiles == NULL) || (aim >= DEN_UI_2048_SIDE)
+        || (over > 1u) || (won > 1u) || (keep_going > 1u))
+    {
+        return 0u;
+    }
+    for (i = 0u; i < DEN_UI_2048_CELLS; i++)
+    {
+        if (tiles[i] > DEN_UI_2048_MAX_EXP)
+        {
+            return 0u;
+        }
+        if (tiles[i] != 0u)
+        {
+            has_tile = 1u;
+        }
+    }
+    if (has_tile == 0u)
+    {
+        return 0u;
+    }
+    for (i = 0u; i < DEN_UI_2048_CELLS; i++)
+    {
+        game->tiles[i] = tiles[i];
+    }
+    game->score = score;
+    game->best = best;
+    game->aim = aim;
+    game->won = won;
+    game->keep_going = keep_going;
+    /* `over` is derived from the restored board, never trusted from the
+     * snapshot: a full locked board with a stale 0 must not be stuck. */
+    game->over = den_ui_game2048_is_over(game);
+    game->rng.state = rng_state;
+    refresh_text(game);
+    return 1u;
+}
+
 void den_ui_game2048_rotate(den_ui_game2048 *game, int32_t delta)
 {
     int32_t steps;

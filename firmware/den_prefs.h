@@ -7,7 +7,7 @@
  * and the banks; this file owns the record's meaning — a type, a key and a
  * payload — and nothing else.
  *
- * Seven settings, one record each, and the records that are not settings:
+ * Settings, one record each, and the records that are not settings:
  *
  *   type 1 (setting)        key 1 accent          one byte, den_ui_accent
  *                           key 2 backlight       one byte, option index 0..4
@@ -16,6 +16,15 @@
  *                           key 5 volume_limit    one byte, 0 or 1
  *                           key 6 eq_preset       one byte, 0..6
  *                           key 7 volume          one byte, the knob 0..255
+ *                           key 8 album_view      one byte, 0 or 1
+ *                           key 9 show_format     one byte, 0 or 1
+ *                           key 10 replaygain     one byte, mode
+ *                           key 11 eq_custom      6 bytes, active + 5 bands
+ *                           key 12 settings_ts   8 bytes, companion timestamp
+ *                           key 13 brightness     one byte, index 0..3
+ *                           key 14 sleep_timer    one byte, minutes 0/15/30/45/60
+ *                           key 15 battery_icon   one byte, 0 or 1
+ *                           key 16 sleep_album    one byte, end-of-album flag
  *   type 2 (resume)         key: the low 32 bits of the track's content_hash,
  *                           payload 12 bytes: the hash's high 32 bits, then the
  *                           elapsed position in milliseconds, little-endian
@@ -23,7 +32,10 @@
  *                           content hash, played ms, duration ms, sequence,
  *                           flags, all little-endian. A 32-slot ring keeps the
  *                           scrobble live set bounded, so compaction's index of
- *                           128 slots has room for the settings beside it.
+ *                           1024 slots has room for the settings beside it.
+ *   type 7 (game)           key 1 = 2048 (32 bytes), key 2 = sudoku (84 bytes);
+ *                           fixed little-endian snapshots of the two games.
+ *                           The companion's settings.bin layout is untouched.
  *
  * The resume record carries the whole 64-bit hash in its payload because the
  * log's key is 32 bits (§9.5's frame, and the companion reads the same frame).
@@ -59,6 +71,7 @@
 /* The queue's continuation chunks (see DEN_PREFS_QUEUE_MAX_TRACKS): one record
  * per chunk after the manifest, keyed by chunk index (0-based). */
 #define DEN_PREFS_TYPE_QUEUE_CHUNK 6u
+#define DEN_PREFS_TYPE_GAME 7u
 
 #define DEN_PREFS_KEY_ACCENT 1u
 #define DEN_PREFS_KEY_BACKLIGHT 2u
@@ -75,9 +88,12 @@
 #define DEN_PREFS_KEY_BRIGHTNESS 13u
 #define DEN_PREFS_KEY_SLEEP_TIMER 14u
 #define DEN_PREFS_KEY_BATTERY_ICON 15u
+#define DEN_PREFS_KEY_SLEEP_ALBUM 16u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
+#define DEN_PREFS_KEY_GAME_2048 1u
+#define DEN_PREFS_KEY_GAME_SUDOKU 2u
 
 /* The saved queue holds up to 1024 tracks. One state-log record holds a
  * 1024-byte payload, so at most 120 hashes (8 header bytes + 120 x 8 = 968)
@@ -105,6 +121,9 @@
 #define DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES 8u
 #define DEN_PREFS_EQ_CUSTOM_BYTES 6u
 #define DEN_PREFS_FAILURE_BYTES 16u
+#define DEN_PREFS_GAME2048_BYTES 32u
+#define DEN_PREFS_GAME_SUDOKU_CELLS 81u
+#define DEN_PREFS_GAME_SUDOKU_BYTES 84u
 
 /* §9.5's scrobble record: the companion's 0xDF copy reads exactly these bytes.
  * The ring is 32 slots because the log is append-only and compaction's live set
@@ -156,6 +175,30 @@ typedef struct den_prefs_scrobble_record
     uint32_t sequence;
     uint32_t flags;
 } den_prefs_scrobble_record;
+
+/* The two game snapshots. The record layout is fixed and little-endian; the
+ * UI modules validate the fields on restore, while the store only keeps the
+ * bytes. 2048: tiles[16], score, best, aim, over, won, keep_going, rng_state.
+ * Sudoku: entries[81], cursor, puzzle, solved (givens come from the puzzle). */
+typedef struct den_prefs_game2048_record
+{
+    uint8_t tiles[16];
+    uint32_t score;
+    uint32_t best;
+    uint8_t aim;
+    uint8_t over;
+    uint8_t won;
+    uint8_t keep_going;
+    uint32_t rng_state;
+} den_prefs_game2048_record;
+
+typedef struct den_prefs_game_sudoku_record
+{
+    uint8_t entries[DEN_PREFS_GAME_SUDOKU_CELLS];
+    uint8_t cursor;
+    uint8_t puzzle;
+    uint8_t solved;
+} den_prefs_game_sudoku_record;
 
 typedef struct den_prefs_settings_bin
 {
@@ -260,6 +303,13 @@ den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index);
 den_err den_prefs_load_sleep_timer(den_prefs *prefs, uint8_t *minutes);
 den_err den_prefs_save_sleep_timer(den_prefs *prefs, uint8_t minutes);
 
+/* The root's End-of-album choice shares the unified timer with the minute
+ * record above. It is a separate boolean because settings.bin byte 32 only
+ * carries minutes, so the companion layout stays unchanged. Loading an absent
+ * record is DEN_ERR_STATE; saving a value above 1 is DEN_ERR_ARGUMENT. */
+den_err den_prefs_load_sleep_album(den_prefs *prefs, uint8_t *active);
+den_err den_prefs_save_sleep_album(den_prefs *prefs, uint8_t active);
+
 /* The header battery icon's always-visible choice, one byte: 0 draws the
  * icon only while plugged or charging, 1 draws it always. Saving a value
  * above 1 is DEN_ERR_ARGUMENT, mirroring the brightness byte's rule. */
@@ -353,5 +403,18 @@ den_err den_prefs_load_scrobbles(den_prefs *prefs,
 
 den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
                                       den_prefs_settings_bin *out);
+
+/* The game snapshots, stored as one fixed-width record per game (type 7,
+ * keys 1 and 2). Loading answers DEN_ERR_STATE when no record exists or the
+ * store is not open; saving appends with the same compaction rule as a
+ * setting. */
+den_err den_prefs_load_game2048(den_prefs *prefs,
+                                den_prefs_game2048_record *out);
+den_err den_prefs_save_game2048(den_prefs *prefs,
+                                const den_prefs_game2048_record *record);
+den_err den_prefs_load_game_sudoku(den_prefs *prefs,
+                                   den_prefs_game_sudoku_record *out);
+den_err den_prefs_save_game_sudoku(den_prefs *prefs,
+                                   const den_prefs_game_sudoku_record *record);
 
 #endif /* DEN_PREFS_H_INCLUDED */

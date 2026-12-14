@@ -402,6 +402,116 @@ static int case_battery_icon_restores_persists_and_imports(void)
     return 0;
 }
 
+static void build_sleep_settings_bin(uint8_t out[DEN_PREFS_SETTINGS_BIN_BYTES],
+                                     uint8_t byte32, uint64_t ts)
+{
+    uint32_t crc;
+    uint32_t i;
+
+    memset(out, 0, DEN_PREFS_SETTINGS_BIN_BYTES);
+    out[0] = (uint8_t)(DEN_PREFS_SETTINGS_BIN_MAGIC & 0xFFu);
+    out[1] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 8) & 0xFFu);
+    out[2] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 16) & 0xFFu);
+    out[3] = (uint8_t)((DEN_PREFS_SETTINGS_BIN_MAGIC >> 24) & 0xFFu);
+    out[4] = (uint8_t)DEN_PREFS_SETTINGS_BIN_VERSION;
+    out[23] = 1u;
+    out[32] = byte32;
+    for (i = 0u; i < 8u; ++i)
+        out[24u + i] = (uint8_t)((ts >> (i * 8u)) & 0xFFu);
+    crc = test_crc32c(out, 60u);
+    out[60] = (uint8_t)(crc & 0xFFu);
+    out[61] = (uint8_t)((crc >> 8) & 0xFFu);
+    out[62] = (uint8_t)((crc >> 16) & 0xFFu);
+    out[63] = (uint8_t)((crc >> 24) & 0xFFu);
+}
+
+/* §4.1's unified sleep timer: one device choice, persisted across boot, and
+ * companion settings.bin byte 32 drives it too (45/60 included). */
+static int case_sleep_timer_restores_persists_and_imports(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t bin[DEN_PREFS_SETTINGS_BIN_BYTES];
+    uint8_t value = 99u;
+
+    if (seed_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_save_sleep_timer(&store, 45u), DEN_OK);
+    if (boot_with_store(&store) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_45M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 45u);
+    CHECK_EQ(app.ui_router.root.sleep_active, (uint8_t)DEN_UI_SLEEP_45M);
+    CHECK(app.sleep_remaining_us != 0u);
+
+    /* Selecting 60 on the device persists; reboot restores it and arms. */
+    CHECK_EQ(den_ui_router_set_sleep_minutes(&app.ui_router, 60u), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 60u);
+    if (boot_with_store(&store_again) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_60M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 60u);
+    CHECK_EQ(app.ui_router.root.sleep_active, (uint8_t)DEN_UI_SLEEP_60M);
+    CHECK(app.sleep_remaining_us != 0u);
+
+    /* Companion byte 32 = 30 applies live, is written through, and re-arms
+     * the countdown to a full 30 minutes from now even after the old 60m
+     * choice has already run for 10 minutes. */
+    app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value =
+        "Always on";
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_remaining_us, 60u * 60u * 1000000u);
+    den_fake_time_advance(10u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 50u * 60u * 1000000u);
+    build_sleep_settings_bin(bin, 30u, 3001ULL);
+    CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_30M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 30u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_remaining_us, 30u * 60u * 1000000u);
+    den_fake_time_advance(10u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.sleep_remaining_us, 20u * 60u * 1000000u);
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 30u);
+    if (boot_with_store(&store_again) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_30M);
+
+    /* End of album persists alongside byte-32's minute space; a later
+     * companion import of 45 clears it and selects 45. */
+    CHECK_EQ(den_ui_router_set_sleep_mode(&app.ui_router, DEN_UI_SLEEP_ALBUM),
+             DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 1u);
+    CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 0u);
+    if (boot_with_store(&store_again) != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_ALBUM);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 0u);
+
+    build_sleep_settings_bin(bin, 45u, 3002ULL);
+    CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_45M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 45u);
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 0u);
+    CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
+    CHECK_EQ(value, 45u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -413,7 +523,9 @@ int main(void)
         { "brightness restores, persists and writes PMU register 0x28",
           case_brightness_persists_and_writes_pmu },
         { "battery icon restores, persists and imports from byte 33",
-          case_battery_icon_restores_persists_and_imports }
+          case_battery_icon_restores_persists_and_imports },
+        { "sleep timer restores, persists and imports byte 32",
+          case_sleep_timer_restores_persists_and_imports }
     };
 
     return den_test_run("settings", cases,

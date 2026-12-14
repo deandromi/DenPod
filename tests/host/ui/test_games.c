@@ -242,6 +242,205 @@ static int test_2048_aim_win_over(void)
     return 0;
 }
 
+static int test_2048_restore_and_validation(void)
+{
+    den_ui_game2048 game;
+    uint8_t saved[DEN_UI_2048_CELLS];
+    uint8_t empty[DEN_UI_2048_CELLS];
+    uint8_t locked[DEN_UI_2048_CELLS];
+    uint8_t playable[DEN_UI_2048_CELLS];
+    uint32_t r;
+    uint32_t c;
+    uint32_t i;
+
+    den_ui_game2048_init(&game, 7u);
+    for (i = 0u; i < DEN_UI_2048_CELLS; i++)
+    {
+        saved[i] = 0u;
+    }
+    saved[0] = 3u;  /* 8 */
+    saved[5] = 11u; /* 2048 */
+    for (i = 0u; i < DEN_UI_2048_CELLS; i++)
+    {
+        game.tiles[i] = saved[i];
+    }
+    CHECK_EQ(den_ui_game2048_restore(&game, game.tiles, 1234u, 9999u,
+                                     DEN_UI_2048_LEFT, 0u, 1u, 0u,
+                                     0x12345678u),
+             1u);
+    CHECK_STR(game.score_text, "Score 1234");
+    CHECK_STR(game.best_text, "Best 9999");
+    CHECK_EQ(game.score, 1234u);
+    CHECK_EQ(game.best, 9999u);
+    CHECK_EQ(game.aim, DEN_UI_2048_LEFT);
+    CHECK_EQ(game.won, 1u);
+    CHECK_EQ(game.rng.state, 0x12345678u);
+    CHECK_EQ(game.tiles[5], 11u);
+
+    /* Invalid snapshots are refused whole and leave the game untouched. */
+    saved[3] = (uint8_t)(DEN_UI_2048_MAX_EXP + 1u);
+    CHECK_EQ(den_ui_game2048_restore(&game, saved, 1u, 2u, DEN_UI_2048_UP,
+                                     0u, 0u, 0u, 1u),
+             0u);
+    CHECK_EQ(game.score, 1234u);
+    CHECK_EQ(game.best, 9999u);
+    saved[3] = 0u;
+    CHECK_EQ(den_ui_game2048_restore(&game, saved, 1u, 2u, 4u, 0u, 0u, 0u, 1u),
+             0u);
+    CHECK_EQ(den_ui_game2048_restore(&game, saved, 1u, 2u, DEN_UI_2048_UP,
+                                     2u, 0u, 0u, 1u),
+             0u);
+    CHECK_EQ(den_ui_game2048_restore(NULL, saved, 1u, 2u, DEN_UI_2048_UP, 0u,
+                                     0u, 0u, 1u),
+             0u);
+
+    /* An empty board snapshot is refused whole and leaves the game alone. */
+    memset(empty, 0, sizeof empty);
+    CHECK_EQ(den_ui_game2048_restore(&game, empty, 0u, 0u, DEN_UI_2048_UP,
+                                     0u, 0u, 0u, 1u),
+             0u);
+    CHECK_EQ(game.score, 1234u);
+    CHECK_EQ(game.best, 9999u);
+    CHECK_EQ(game.tiles[5], 11u);
+
+    /* `over` is recomputed from the board: a full locked board restored with
+     * a stale over=0 is still over, and Centre can deal a new game. */
+    for (r = 0u; r < 4u; r++)
+    {
+        for (c = 0u; c < 4u; c++)
+        {
+            locked[(r * 4u) + c] = (uint8_t)(((r + c) & 1u) ? 2u : 1u);
+        }
+    }
+    CHECK_EQ(den_ui_game2048_restore(&game, locked, 10u, 20u,
+                                     DEN_UI_2048_UP, 0u, 0u, 0u, 0u),
+             1u);
+    CHECK_EQ(game.over, 1u);
+    CHECK_EQ(den_ui_game2048_move(&game, DEN_UI_2048_LEFT), 0u);
+    den_ui_game2048_press_center(&game);
+    CHECK_EQ(game.over, 0u);
+    CHECK_EQ(game.score, 0u);
+    CHECK_EQ(game.best, 20u);
+
+    /* A live board restored with a stale over=1 is playable again. */
+    memset(playable, 0, sizeof playable);
+    playable[0] = 1u;
+    playable[1] = 1u;
+    CHECK_EQ(den_ui_game2048_restore(&game, playable, 0u, 20u,
+                                     DEN_UI_2048_LEFT, 1u, 0u, 0u, 0u),
+             1u);
+    CHECK_EQ(game.over, 0u);
+    CHECK_EQ(den_ui_game2048_move(&game, DEN_UI_2048_LEFT), 1u);
+    CHECK_EQ(game.score, 4u);
+    return 0;
+}
+
+static int test_sudoku_progress_noop_commit(void)
+{
+    den_ui_sudoku game;
+    den_ui_sudoku restored;
+    uint8_t entries[DEN_UI_SUDOKU_CELLS];
+    uint32_t i;
+
+    /* Puzzle 1's first cell is blank, so cursor stays 0 through a no-op
+     * commit: committing the blank over itself must not mark Continue. */
+    den_ui_sudoku_new_game(&game, 1u);
+    CHECK_EQ(game.puzzle, 1u);
+    CHECK_EQ(game.entries[0], 0u);
+    CHECK_EQ(game.givens[0], 0u);
+    CHECK_EQ(game.in_progress, 0u);
+    CHECK_STR(game.value_text, "Puzzle 2");
+
+    den_ui_sudoku_press_center(&game);
+    CHECK_EQ(game.editing, 1u);
+    CHECK_EQ(game.edit_value, 0u);
+    den_ui_sudoku_press_center(&game);
+    CHECK_EQ(game.editing, 0u);
+    CHECK_EQ(game.entries[0], 0u);
+    CHECK_EQ(game.in_progress, 0u);
+    CHECK_STR(game.value_text, "Puzzle 2");
+
+    /* A real write is progress and restores with the same label. */
+    den_ui_sudoku_press_center(&game);
+    den_ui_sudoku_wheel(&game, 4);
+    CHECK_EQ(game.edit_value, 4u);
+    den_ui_sudoku_press_center(&game);
+    CHECK_EQ(game.entries[0], 4u);
+    CHECK_EQ(game.in_progress, 1u);
+    CHECK_STR(game.value_text, "Continue");
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        entries[i] = game.entries[i];
+    }
+    CHECK_EQ(den_ui_sudoku_restore(&restored, 1u, entries, 0u, 0u), 1u);
+    CHECK_EQ(restored.in_progress, 1u);
+    CHECK_STR(restored.value_text, "Continue");
+
+    /* Moving off cell 0 and back restores the derived fresh label. */
+    den_ui_sudoku_new_game(&game, 1u);
+    den_ui_sudoku_wheel(&game, 1);
+    CHECK_EQ(game.cursor, 1u);
+    CHECK_EQ(game.in_progress, 1u);
+    CHECK_STR(game.value_text, "Continue");
+    den_ui_sudoku_wheel(&game, -1);
+    CHECK_EQ(game.cursor, 0u);
+    CHECK_EQ(game.in_progress, 0u);
+    CHECK_STR(game.value_text, "Puzzle 2");
+    return 0;
+}
+
+static int test_sudoku_restore_and_continue_value(void)
+{
+    static const char *const solution0 =
+        "795412638138679542642583917256934871981726453473158269"
+        "519267384827345196364891725";
+    den_ui_sudoku game;
+    den_ui_sudoku fresh;
+    uint8_t entries[DEN_UI_SUDOKU_CELLS];
+    uint8_t solved_entries[DEN_UI_SUDOKU_CELLS];
+    uint32_t i;
+
+    den_ui_sudoku_new_game(&fresh, 0u);
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        entries[i] = fresh.entries[i];
+        solved_entries[i] = (uint8_t)(solution0[i] - '0');
+    }
+    /* Partially filled board: value becomes Continue, cursor restored. */
+    entries[2] = 4u;
+    CHECK_EQ(den_ui_sudoku_restore(&game, 0u, entries, 7u, 0u), 1u);
+    CHECK_EQ(game.puzzle, 0u);
+    CHECK_EQ(game.entries[2], 4u);
+    CHECK_EQ(game.cursor, 7u);
+    CHECK_EQ(game.editing, 0u);
+    CHECK_EQ(game.solved, 0u);
+    CHECK_EQ(game.in_progress, 1u);
+    CHECK_STR(game.value_text, "Continue");
+    CHECK_EQ(game.givens[0], 1u);
+    CHECK_EQ(game.givens[2], 0u);
+
+    /* Full solution is recomputed as solved regardless of the saved flag. */
+    CHECK_EQ(den_ui_sudoku_restore(&game, 0u, solved_entries, 0u, 0u), 1u);
+    CHECK_EQ(game.solved, 1u);
+    CHECK_STR(game.value_text, "Continue");
+
+    /* A fresh snapshot keeps Puzzle N; invalid snapshots leave state alone. */
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
+    {
+        entries[i] = fresh.entries[i];
+    }
+    CHECK_EQ(den_ui_sudoku_restore(&game, 0u, entries, 0u, 0u), 1u);
+    CHECK_EQ(game.in_progress, 0u);
+    CHECK_STR(game.value_text, "Puzzle 1");
+    CHECK_EQ(den_ui_sudoku_restore(&game, 0u, entries, 81u, 0u), 0u);
+    CHECK_EQ(den_ui_sudoku_restore(&game, 4u, entries, 0u, 0u), 0u);
+    entries[0] = 0u; /* a printed given cannot be erased */
+    CHECK_EQ(den_ui_sudoku_restore(&game, 0u, entries, 0u, 0u), 0u);
+    CHECK_STR(game.value_text, "Puzzle 1");
+    CHECK_EQ(den_ui_sudoku_restore(NULL, 0u, entries, 0u, 0u), 0u);
+    return 0;
+}
+
 /* Host-side solver: recounts a puzzle's solutions, capped at two. */
 static int count_solutions(uint8_t grid[81], int cap)
 {
@@ -598,9 +797,13 @@ static const struct den_test_case cases[] = {
     { "g2048_init_and_determinism", test_2048_init_and_determinism },
     { "g2048_moves_merge_and_spawn", test_2048_moves_merge_and_spawn },
     { "g2048_aim_win_over", test_2048_aim_win_over },
+    { "g2048_restore_and_validation", test_2048_restore_and_validation },
     { "sudoku_puzzles_unique", test_sudoku_puzzles_unique },
     { "sudoku_editing_rules", test_sudoku_editing_rules },
     { "sudoku_conflict_and_solved", test_sudoku_conflict_and_solved },
+    { "sudoku_progress_noop_commit", test_sudoku_progress_noop_commit },
+    { "sudoku_restore_and_continue_value",
+      test_sudoku_restore_and_continue_value },
     { "root_gained_games_row", test_root_gained_games_row },
     { "router_games_path", test_router_games_path },
     { "game_draw_guards", test_game_draw_guards }

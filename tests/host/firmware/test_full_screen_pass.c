@@ -532,6 +532,55 @@ static int case_all_twenty_one_screens(void)
     return 0;
 }
 
+/* §4.4 and §3.6: the header battery icon shows on list/header screens when
+ * the setting is Always, and is suppressed on Now Playing (every view),
+ * Charging, Sync and Error. */
+static int case_battery_icon_placement_across_screens(void)
+{
+    static const den_ui_screen shown[4] = {
+        DEN_UI_SCREEN_ROOT, DEN_UI_SCREEN_ALBUMS, DEN_UI_SCREEN_SETTINGS,
+        DEN_UI_SCREEN_GAMES
+    };
+    static const den_ui_screen hidden[3] = {
+        DEN_UI_SCREEN_CHARGING, DEN_UI_SCREEN_SYNC, DEN_UI_SCREEN_ERROR
+    };
+    uint32_t i;
+    uint32_t view;
+
+    CHECK_EQ(boot_the_app(), 0);
+    populate_library();
+    CHECK_EQ(den_ui_router_set_battery(&app.ui_router, 128u, 1u, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&app.ui_router, 1u),
+             DEN_OK);
+
+    for (i = 0u; i < 4u; i++)
+    {
+        CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+        if (shown[i] != DEN_UI_SCREEN_ROOT)
+        {
+            CHECK_EQ(den_app_show_screen(&app, shown[i]), DEN_OK);
+        }
+        CHECK_EQ(app.ui_frame.battery_visible, 1u);
+    }
+    for (i = 0u; i < 3u; i++)
+    {
+        CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+        CHECK_EQ(den_app_show_screen(&app, hidden[i]), DEN_OK);
+        CHECK_EQ(app.ui_frame.battery_visible, 0u);
+    }
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    for (view = 0u; view < (uint32_t)DEN_UI_NP_VIEW_COUNT; view++)
+    {
+        CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
+        CHECK_EQ(app.ui_frame.battery_visible, 0u);
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router,
+                                            DEN_UI_INPUT_CENTER),
+                 DEN_OK);
+    }
+    return 0;
+}
+
 /* §4.4's four views: Centre walks the stack and each view is a frame of its
  * own, drawn and pushed while the loop keeps its slice. */
 static int case_now_playing_four_views(void)
@@ -1021,6 +1070,8 @@ static const struct den_test_case cases[] = {
       case_all_twenty_one_screens },
     { "Now Playing's four views each draw",
       case_now_playing_four_views },
+    { "the battery icon is hidden on Now Playing, Charging, Sync and Error",
+      case_battery_icon_placement_across_screens },
     { "the audio path runs under the screens",
       case_audio_plays_under_the_screens },
     { "a participant that overruns is named",

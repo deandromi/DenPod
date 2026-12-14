@@ -1,5 +1,5 @@
-/* test_router.c — host suite for den_ui_router: the stack, §4.7's eight rows,
- * §5.6's live accent, and §4.6's buttons.
+/* test_router.c — host suite for den_ui_router: the stack, the settings rows,
+ * §5.6's live accent, §4.1's sleep timer, and §4.6's buttons.
  *
  * The checks that matter are the two the design writes down and cannot be
  * reviewed: §4.2's fourth screen is refused rather than stacked, and Centre on
@@ -536,12 +536,30 @@ static int test_sleep_timer_reads_and_clears(void)
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_15M);
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 15u);
 
-    /* The two timed modes, then the two minute-less ones. */
-    router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_30M;
+    /* All timed modes map to their minute count, then the two minute-less
+     * ones. The setters move the active option and preview cursor together. */
+    CHECK_EQ(den_ui_router_set_sleep_mode(&router, DEN_UI_SLEEP_30M), DEN_OK);
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 30u);
-    router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_ALBUM;
+    CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 45u), DEN_OK);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_45M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 45u);
+    CHECK_EQ(router.root.sleep_cursor, (uint8_t)DEN_UI_SLEEP_45M);
+    CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 60u), DEN_OK);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_60M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 60u);
+    CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 0u), DEN_OK);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 20u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
+    CHECK_EQ(den_ui_router_set_sleep_minutes(NULL, 15u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_set_sleep_mode(&router, DEN_UI_SLEEP_ALBUM), DEN_OK);
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_ALBUM);
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 0u);
+    CHECK_EQ(den_ui_router_set_sleep_mode(&router, (den_ui_root_sleep)99),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_ALBUM);
+    CHECK_EQ(den_ui_router_set_sleep_mode(NULL, DEN_UI_SLEEP_15M),
+             DEN_ERR_ARGUMENT);
 
     /* The firmware cancels when the timer fires; nothing stays tagged active. */
     router.root.sleep_cursor = (uint8_t)DEN_UI_SLEEP_30M;
@@ -549,6 +567,7 @@ static int test_sleep_timer_reads_and_clears(void)
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 0u);
     CHECK_EQ(router.root.sleep_cursor, (uint8_t)DEN_UI_SLEEP_OFF);
+    CHECK_EQ(router.root.sleep_first, 0u);
 
     den_ui_router_clear_sleep(NULL);
     CHECK_EQ(den_ui_router_sleep_mode(NULL), DEN_UI_SLEEP_OFF);
@@ -1126,6 +1145,7 @@ static int test_battery_icon_setting_and_draw(void)
 {
     den_ui_router router;
     den_ui_palette ref;
+    uint32_t i;
 
     setup_frame();
     den_ui_router_init(&router);
@@ -1214,10 +1234,47 @@ static int test_battery_icon_setting_and_draw(void)
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(pixel_at(255u, 11u), ref.rgb[DEN_UI_MUTED]);
     CHECK_EQ(pixel_at(260u, 15u), ref.rgb[DEN_UI_INK]);
+    CHECK_EQ(frame.battery_visible, 1u);
+
+    /* List/header screens keep the icon with the setting on. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(frame.battery_visible, 1u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_GAMES), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(frame.battery_visible, 1u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+
+    /* §4.4: Now Playing never holds the battery, in all four views even with
+     * the icon forced always-visible. */
+    CHECK_EQ(den_ui_router_set_battery(&router, 128u, 1u, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_set_battery_always_visible(&router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    for (i = 0u; i < (uint32_t)DEN_UI_NP_VIEW_COUNT; i++)
+    {
+        CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+        CHECK_EQ(frame.battery_visible, 0u);
+        CHECK(pixel_at(255u, 11u) != ref.rgb[DEN_UI_ACCENT]);
+        CHECK(pixel_at(255u, 11u) != ref.rgb[DEN_UI_MUTED]);
+        CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER),
+                 DEN_OK);
+    }
+
+    /* Sync and Error suppress the icon too. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(frame.battery_visible, 0u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(frame.battery_visible, 0u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(frame.battery_visible, 1u);
 
     /* The Charging screen itself suppresses the header icon. */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_CHARGING), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
+    CHECK_EQ(frame.battery_visible, 0u);
     CHECK(pixel_at(255u, 11u) != ref.rgb[DEN_UI_ACCENT]);
     CHECK(pixel_at(255u, 11u) != ref.rgb[DEN_UI_MUTED]);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ROOT), DEN_OK);

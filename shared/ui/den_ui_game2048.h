@@ -44,7 +44,7 @@ typedef struct den_ui_game2048
 {
     uint8_t tiles[DEN_UI_2048_CELLS]; /* exponent per cell, 0 is empty */
     uint32_t score;
-    uint32_t best;                    /* this session's best, kept across games */
+    uint32_t best;                    /* best score, kept across games and boots */
     char score_text[16];              /* "Score 1234", maintained on change */
     char best_text[16];               /* "Best 1234", shown in the Games list */
     uint8_t aim;                      /* den_ui_2048_dir the wheel selects */
@@ -55,10 +55,23 @@ typedef struct den_ui_game2048
 } den_ui_game2048;
 
 /* Start a game from `seed`: empty board, score 0, aim Up, two tiles spawned.
- * The session best survives a restart only if the caller carries it over —
- * init is a fresh session, new_game is a fresh game within one. */
+ * The best score survives a restart only if the caller carries it over or
+ * restores a saved state — init is a fresh session, new_game is a fresh game
+ * within one. */
 void den_ui_game2048_init(den_ui_game2048 *game, uint32_t seed);
 void den_ui_game2048_new_game(den_ui_game2048 *game, uint32_t seed);
+
+/* Restore a saved board and its generator exactly as it was persisted. Every
+ * exponent must be at most DEN_UI_2048_MAX_EXP, the board must hold at least
+ * one tile, and aim/flags must be in range; an invalid snapshot is refused (0)
+ * and leaves the game untouched. `over` is recomputed from the restored board
+ * so a stale flag can never stick a locked board or stop a live one. On
+ * success the score/best text is refreshed and 1 is returned. */
+uint8_t den_ui_game2048_restore(den_ui_game2048 *game,
+                                const uint8_t tiles[DEN_UI_2048_CELLS],
+                                uint32_t score, uint32_t best, uint8_t aim,
+                                uint8_t over, uint8_t won, uint8_t keep_going,
+                                uint32_t rng_state);
 
 /* Rotate the aim: clockwise ticks step Up -> Right -> Down -> Left, the
  * other way round for anticlockwise. The step is clamped to a quarter turn

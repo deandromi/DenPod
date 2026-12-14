@@ -43,9 +43,10 @@
  * it ever exceeds DEN_UI_ROUTER_ABOUT_MAX. */
 #define APP_ABOUT_BYTES DEN_UI_ROUTER_ABOUT_MAX
 
-/* §4.1's timed sleep options, in the unit den_time_t counts. Both fit in 32
- * bits (30 min is 1.8e9 µs) and in den_time.h's 35-minute wrap window, so the
- * deadline is a plain den_time_t and no 64-bit arithmetic is involved. */
+/* §4.1's timed sleep options, in the unit den_time_t counts. 60 minutes is
+ * 3.6e9 µs: it fits in 32 bits but not in den_time.h's 35-minute signed
+ * comparison window, so the timer counts down by wrap-safe unsigned deltas and
+ * keeps the deadline separately for diagnostics. */
 #define APP_US_PER_MINUTE 60000000u
 
 /* §3.6 / §6.6: Charging is dismissed by any press and returns after 30 s of
@@ -596,7 +597,231 @@ static void app_persist_battery_icon(den_app *app)
     }
 }
 
-/* The seven settings, in one place, in the order §4.7 lists them. Called before
+/* §4.1's unified sleep timer: the companion's settings.bin byte 32 (minutes)
+ * and the root's End-of-album flag are one choice in the router. A store with
+ * no record leaves the timer off. */
+static void app_load_sleep_timer(den_app *app)
+{
+    uint8_t minutes = 0u;
+    uint8_t album = 0u;
+
+    if (app->prefs != NULL)
+    {
+        if (den_prefs_load_sleep_timer(app->prefs, &minutes) == DEN_OK)
+        {
+            /* 0, 15, 30, 45 or 60 minutes becomes the root selection. */
+            (void)den_ui_router_set_sleep_minutes(&app->ui_router, minutes);
+        }
+        if ((den_ui_router_sleep_mode(&app->ui_router) == DEN_UI_SLEEP_OFF)
+            && (den_prefs_load_sleep_album(app->prefs, &album) == DEN_OK)
+            && (album != 0u))
+        {
+            (void)den_ui_router_set_sleep_mode(&app->ui_router,
+                                               DEN_UI_SLEEP_ALBUM);
+        }
+    }
+    app->sleep_mode_saved = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
+}
+
+static void app_persist_sleep_timer(den_app *app)
+{
+    uint8_t mode = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
+    uint8_t minutes;
+    uint8_t album;
+
+    if (mode == app->sleep_mode_saved)
+    {
+        return;
+    }
+    app->sleep_mode_saved = mode;
+    if (app->prefs == NULL)
+    {
+        return;
+    }
+    if (mode == (uint8_t)DEN_UI_SLEEP_ALBUM)
+    {
+        minutes = 0u;
+        album = 1u;
+    }
+    else
+    {
+        minutes = (uint8_t)den_ui_router_sleep_minutes(&app->ui_router);
+        album = 0u;
+    }
+    if (den_prefs_save_sleep_album(app->prefs, album) != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+    if (den_prefs_save_sleep_timer(app->prefs, minutes) != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+}
+
+/* The last game snapshots loaded or written, so an unchanged game costs one
+ * compare per pass and only a real move or turn appends a record. */
+static void app_game2048_snapshot(den_app *app, const den_ui_game2048 *game)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_UI_2048_CELLS; ++i)
+    {
+        app->game2048_tiles_saved[i] = game->tiles[i];
+    }
+    app->game2048_score_saved = game->score;
+    app->game2048_best_saved = game->best;
+    app->game2048_aim_saved = game->aim;
+    app->game2048_over_saved = game->over;
+    app->game2048_won_saved = game->won;
+    app->game2048_keep_going_saved = game->keep_going;
+    app->game2048_rng_saved = game->rng.state;
+    app->game2048_saved_valid = 1u;
+}
+
+static uint8_t app_game2048_unchanged(const den_app *app,
+                                      const den_ui_game2048 *game)
+{
+    uint32_t i;
+
+    if (app->game2048_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    for (i = 0u; i < DEN_UI_2048_CELLS; ++i)
+    {
+        if (game->tiles[i] != app->game2048_tiles_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return (uint8_t)((game->score == app->game2048_score_saved)
+                     && (game->best == app->game2048_best_saved)
+                     && (game->aim == app->game2048_aim_saved)
+                     && (game->over == app->game2048_over_saved)
+                     && (game->won == app->game2048_won_saved)
+                     && (game->keep_going == app->game2048_keep_going_saved)
+                     && (game->rng.state == app->game2048_rng_saved));
+}
+
+static void app_sudoku_snapshot(den_app *app, const den_ui_sudoku *game)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; ++i)
+    {
+        app->sudoku_entries_saved[i] = game->entries[i];
+    }
+    app->sudoku_cursor_saved = game->cursor;
+    app->sudoku_puzzle_saved = game->puzzle;
+    app->sudoku_solved_saved = game->solved;
+    app->sudoku_saved_valid = 1u;
+}
+
+static uint8_t app_sudoku_unchanged(const den_app *app,
+                                    const den_ui_sudoku *game)
+{
+    uint32_t i;
+
+    if (app->sudoku_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    for (i = 0u; i < DEN_UI_SUDOKU_CELLS; ++i)
+    {
+        if (game->entries[i] != app->sudoku_entries_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return (uint8_t)((game->cursor == app->sudoku_cursor_saved)
+                     && (game->puzzle == app->sudoku_puzzle_saved)
+                     && (game->solved == app->sudoku_solved_saved));
+}
+
+static void app_load_games(den_app *app)
+{
+    den_ui_game2048 *g2048 = &app->ui_router.game2048;
+    den_ui_sudoku *gsudoku = &app->ui_router.sudoku;
+
+    if (app->prefs != NULL)
+    {
+        den_prefs_game2048_record r2048;
+        den_prefs_game_sudoku_record rsudoku;
+
+        if (den_prefs_load_game2048(app->prefs, &r2048) == DEN_OK)
+        {
+            /* An invalid snapshot is refused and keeps the fresh deal. */
+            (void)den_ui_game2048_restore(g2048, r2048.tiles, r2048.score,
+                                          r2048.best, r2048.aim, r2048.over,
+                                          r2048.won, r2048.keep_going,
+                                          r2048.rng_state);
+        }
+        if (den_prefs_load_game_sudoku(app->prefs, &rsudoku) == DEN_OK)
+        {
+            /* An invalid snapshot keeps the boot's fresh puzzle. */
+            (void)den_ui_sudoku_restore(gsudoku, rsudoku.puzzle,
+                                        rsudoku.entries, rsudoku.cursor,
+                                        rsudoku.solved);
+        }
+    }
+    app_game2048_snapshot(app, g2048);
+    app_sudoku_snapshot(app, gsudoku);
+}
+
+static void app_persist_games(den_app *app)
+{
+    den_ui_game2048 *g2048 = &app->ui_router.game2048;
+    den_ui_sudoku *gsudoku = &app->ui_router.sudoku;
+
+    if (app_game2048_unchanged(app, g2048) == 0u)
+    {
+        den_prefs_game2048_record r;
+        uint32_t i;
+
+        app_game2048_snapshot(app, g2048);
+        for (i = 0u; i < DEN_UI_2048_CELLS; ++i)
+        {
+            r.tiles[i] = g2048->tiles[i];
+        }
+        r.score = g2048->score;
+        r.best = g2048->best;
+        r.aim = g2048->aim;
+        r.over = g2048->over;
+        r.won = g2048->won;
+        r.keep_going = g2048->keep_going;
+        r.rng_state = g2048->rng.state;
+        if (app->prefs != NULL)
+        {
+            if (den_prefs_save_game2048(app->prefs, &r) != DEN_OK)
+            {
+                app->prefs_faults++;
+            }
+        }
+    }
+    if (app_sudoku_unchanged(app, gsudoku) == 0u)
+    {
+        den_prefs_game_sudoku_record r;
+        uint32_t i;
+
+        app_sudoku_snapshot(app, gsudoku);
+        for (i = 0u; i < DEN_UI_SUDOKU_CELLS; ++i)
+        {
+            r.entries[i] = gsudoku->entries[i];
+        }
+        r.cursor = gsudoku->cursor;
+        r.puzzle = gsudoku->puzzle;
+        r.solved = gsudoku->solved;
+        if (app->prefs != NULL)
+        {
+            if (den_prefs_save_game_sudoku(app->prefs, &r) != DEN_OK)
+            {
+                app->prefs_faults++;
+            }
+        }
+    }
+}
+
+/* The settings, in one place, in the order §4.7 lists them. Called before
  * the first frame and again when a store is bound after the boot; a store with
  * no record for a setting leaves that setting's default alone. */
 static void app_load_settings(den_app *app)
@@ -616,6 +841,8 @@ static void app_load_settings(den_app *app)
     app_load_eq_preset(app);
     app_load_volume(app);
     app_load_battery_icon(app);
+    app_load_sleep_timer(app);
+    app_load_games(app);
 
     app->battery_always_visible_saved =
         den_ui_router_battery_always_visible(&app->ui_router);
@@ -762,7 +989,9 @@ static void app_persist_settings(den_app *app)
     app_persist_eq_preset(app);
     app_persist_volume(app);
     app_persist_battery_icon(app);
+    app_persist_sleep_timer(app);
     app_persist_extra_settings(app);
+    app_persist_games(app);
 }
 
 /* 1 when a panel actually booted and can be slept and woken. A degraded
@@ -966,46 +1195,91 @@ static void app_service_timers(den_app *app)
 
     /* Arm on a change of mode, and only then: re-arming every pass would make
      * the timer a timeout on the last input rather than the choice a person
-     * made. Off and End of album both carry no minutes and clear the deadline;
-     * sleep_mode tells the two 0s apart, and this only needs the minutes. */
+     * made. Off and End of album both carry no minutes and clear the countdown;
+     * sleep_mode tells the two 0s apart, and this only needs the minutes. The
+     * countdown is a uint32_t remainder rather than a signed deadline compare
+     * so 45 and 60 minutes are unambiguous across den_time_t's 35-minute
+     * comparison range. */
     mode = den_ui_router_sleep_mode(&app->ui_router);
-    if ((uint8_t)mode != app->sleep_mode_seen)
-    {
-        app->sleep_mode_seen = (uint8_t)mode;
-        minutes = den_ui_router_sleep_minutes(&app->ui_router);
-        app->sleep_deadline_us = (minutes > 0u)
-                                     ? (den_time_now()
-                                        + (minutes * APP_US_PER_MINUTE))
-                                     : 0u;
-    }
 
     /* While the cable owns the screen the sleep timer must not power the
      * device off mid-sync: disarm it outright rather than deferring the
-     * expiry to the first pass after the cable leaves. */
+     * expiry to the first pass after the cable leaves. Clear the router's
+     * selection and persist Off too, so Root and the next boot do not show an
+     * active timer whose countdown is gone; sleep_mode_seen follows the
+     * cleared mode, so leaving Sync cannot re-arm the old choice. */
     if (app->ui_router.active == DEN_UI_SCREEN_SYNC)
     {
+        app->sleep_remaining_us = 0u;
+        app->sleep_last_us = 0u;
         app->sleep_deadline_us = 0u;
+        app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
+        if (app->playback != NULL)
+        {
+            app->playback->album_sleep_expired = 0u;
+        }
+        den_ui_router_clear_sleep(&app->ui_router);
+        app_persist_sleep_timer(app);
+    }
+    else if ((uint8_t)mode != app->sleep_mode_seen)
+    {
+        den_time_t now = den_time_now();
+
+        app->sleep_mode_seen = (uint8_t)mode;
+        minutes = den_ui_router_sleep_minutes(&app->ui_router);
+        if (minutes > 0u)
+        {
+            uint32_t span = minutes * APP_US_PER_MINUTE;
+
+            app->sleep_remaining_us = span;
+            app->sleep_last_us = now;
+            app->sleep_deadline_us = (den_time_t)(now + span);
+        }
+        else
+        {
+            app->sleep_remaining_us = 0u;
+            app->sleep_last_us = 0u;
+            app->sleep_deadline_us = 0u;
+        }
     }
 
     if ((app->ui_router.active != DEN_UI_SCREEN_SYNC)
-        && (app->sleep_deadline_us != 0u)
-        && den_time_reached(den_time_now(), app->sleep_deadline_us))
+        && (app->sleep_remaining_us > 0u))
     {
-        app->sleep_deadline_us = 0u;
-        app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
-        den_ui_router_clear_sleep(&app->ui_router);
-        app_enter_light_off(app);
-        app->sleep_expired = 1u;
-        (void)app_draw_router(app);
-        app->ui_dirty = 1u;
+        den_time_t now = den_time_now();
+        uint32_t delta = (uint32_t)(now - app->sleep_last_us);
+
+        app->sleep_last_us = now;
+        if (delta >= app->sleep_remaining_us)
+        {
+            app->sleep_remaining_us = 0u;
+            app->sleep_last_us = 0u;
+            app->sleep_deadline_us = 0u;
+            app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
+            den_ui_router_clear_sleep(&app->ui_router);
+            app_persist_sleep_timer(app);
+            app_enter_light_off(app);
+            app->sleep_expired = 1u;
+            (void)app_draw_router(app);
+            app->ui_dirty = 1u;
+        }
+        else
+        {
+            app->sleep_remaining_us -= delta;
+            app->sleep_deadline_us =
+                (den_time_t)(now + app->sleep_remaining_us);
+        }
     }
 
     if ((app->playback != NULL) && (app->playback->album_sleep_expired != 0u))
     {
         app->playback->album_sleep_expired = 0u;
+        app->sleep_remaining_us = 0u;
+        app->sleep_last_us = 0u;
         app->sleep_deadline_us = 0u;
         app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
         den_ui_router_clear_sleep(&app->ui_router);
+        app_persist_sleep_timer(app);
         app_enter_light_off(app);
         app->sleep_expired = 1u;
         (void)app_draw_router(app);
@@ -1097,14 +1371,30 @@ static void app_enter_loop(den_app *app)
     (void)den_app_update_about(app);
 
     /* The light is on (den_bringup_boot left it on) and this pass is the first
-     * activity there has ever been, so both timers start from here. */
+     * activity there has ever been, so both timers start from here. A restored
+     * timed sleep choice arms now; Off and End of album carry no countdown. */
     app->last_activity_us = den_time_now();
     app->last_input_ms = app_now_ms();
     app->prev_playing = 0u;
     app->light_off = 0u;
     app->sleep_expired = 0u;
     app->sleep_deadline_us = 0u;
+    app->sleep_remaining_us = 0u;
+    app->sleep_last_us = 0u;
     app->sleep_mode_seen = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
+    {
+        uint32_t minutes = den_ui_router_sleep_minutes(&app->ui_router);
+
+        if (minutes > 0u)
+        {
+            den_time_t now = den_time_now();
+            uint32_t span = minutes * APP_US_PER_MINUTE;
+
+            app->sleep_remaining_us = span;
+            app->sleep_last_us = now;
+            app->sleep_deadline_us = (den_time_t)(now + span);
+        }
+    }
 
     (void)app_draw_router(app);
     app->ui_dirty = 1u;
@@ -1811,6 +2101,7 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->panel_table = panel;
     app->light = light;
     app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
+    app->sleep_mode_saved = (uint8_t)DEN_UI_SLEEP_OFF;
     app->accent_saved = (uint8_t)DEN_UI_ACCENT_TERRACOTTA;
     /* §4.7 row 5's default is 15 s, option index DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX. */
     app->backlight_saved = (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
@@ -2387,23 +2678,26 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
         (void)den_ui_router_set_eq_preset(&app->ui_router, bin.eq_preset);
     }
 
+    /* Byte 32 is the companion's sleep timer and drives the unified device
+     * timer (Off/15/30/45/60/End of album). Store both records so a reboot
+     * restores the same root selection; End of album is cleared because a
+     * companion import always carries minutes. */
+    (void)den_ui_router_set_sleep_minutes(&app->ui_router,
+                                          bin.sleep_timer_minutes);
+    app->sleep_mode_saved = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
+    if (app->prefs != NULL)
+    {
+        if (den_prefs_save_sleep_album(app->prefs, 0u) != DEN_OK)
+        {
+            app->prefs_faults++;
+        }
+        if (den_prefs_save_sleep_timer(app->prefs, bin.sleep_timer_minutes)
+            != DEN_OK)
+        {
+            app->prefs_faults++;
+        }
+    }
     app_persist_settings(app);
-    /* The companion sleep timer has no router row (the router's §4.1 sleep
-     * choice is Off/15/30/End of album), so it is kept only as this prefs
-     * record, which the playback bridge reads when a playback starts. */
-    if ((app->prefs != NULL)
-        && (den_prefs_save_sleep_timer(app->prefs, bin.sleep_timer_minutes)
-            != DEN_OK))
-    {
-        app->prefs_faults++;
-    }
-    /* The playback bridge caches the timer so a track start does not
-     * rescan the state log; the import is the change that refreshes it. */
-    if (app->playback != NULL)
-    {
-        den_playback_bridge_set_sleep_timer_minutes(
-            app->playback, bin.sleep_timer_minutes);
-    }
     if (bin.updated_unix_s != 0u)
     {
         app->settings_ts_saved = bin.updated_unix_s;

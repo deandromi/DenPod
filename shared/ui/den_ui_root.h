@@ -13,7 +13,9 @@
  *
  * Sleep timer is inline: pressing Centre on "Sleep timer" moves focus into
  * the right-hand preview pane rather than pushing a new screen; pressing
- * Centre again sets the timer and returns focus to the list.
+ * Centre again sets the timer and returns focus to the list. The preview shows
+ * a four-row window over the six options (Off, 15, 30, 45, 60, End of album)
+ * and scrolls the window to keep the cursor or the active choice in view.
  */
 #ifndef DEN_UI_ROOT_H_INCLUDED
 #define DEN_UI_ROOT_H_INCLUDED
@@ -26,8 +28,10 @@
 #include "den_ui_type.h"
 
 #define DEN_UI_ROOT_COUNT 8u
+/* Sleep preview scrolls a four-row window over six options. */
 #define DEN_UI_ROOT_PREVIEW_ROWS 3u
-#define DEN_UI_ROOT_SLEEP_COUNT 4u
+#define DEN_UI_ROOT_SLEEP_COUNT 6u
+#define DEN_UI_ROOT_SLEEP_VISIBLE 4u
 #define DEN_UI_ROOT_COVER_SIZE 56u
 
 typedef enum den_ui_root_item
@@ -53,6 +57,8 @@ typedef enum den_ui_root_sleep
     DEN_UI_SLEEP_OFF = 0,
     DEN_UI_SLEEP_15M,
     DEN_UI_SLEEP_30M,
+    DEN_UI_SLEEP_45M,
+    DEN_UI_SLEEP_60M,
     DEN_UI_SLEEP_ALBUM
 } den_ui_root_sleep;
 
@@ -86,8 +92,9 @@ typedef struct den_ui_root
 {
     uint8_t selected;       /* den_ui_root_item (0..COUNT-1) */
     uint8_t focus;          /* den_ui_root_focus */
-    uint8_t sleep_active;   /* den_ui_root_sleep (0..3) */
-    uint8_t sleep_cursor;   /* den_ui_root_sleep (0..3) while in preview */
+    uint8_t sleep_active;   /* den_ui_root_sleep (0..SLEEP_COUNT-1) */
+    uint8_t sleep_cursor;   /* den_ui_root_sleep (0..SLEEP_COUNT-1) in preview */
+    uint8_t sleep_first;    /* first of the four visible sleep rows */
     den_ui_root_preview previews[DEN_UI_ROOT_COUNT];
     den_ui_root_now_playing now_playing;
     den_ui_room_state room_override; /* QUIET/PLAYING derived if QUIET */
@@ -105,6 +112,11 @@ den_ui_root_action den_ui_root_press_center(den_ui_root *root,
 
 /* Handle Menu button: cancels inline preview focus back to nav; at nav, no-op. */
 void den_ui_root_press_menu(den_ui_root *root);
+
+/* Select a sleep option from outside the inline preview (restored setting,
+ * companion import). Updates the active choice and the preview cursor; an
+ * out-of-range option is ignored. */
+void den_ui_root_set_sleep(den_ui_root *root, den_ui_root_sleep opt);
 
 /* Return the label for a root item or sleep option. */
 const char *den_ui_root_item_label(den_ui_root_item item);

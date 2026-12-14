@@ -4,9 +4,10 @@
  * §4.1: "Games join this list when they exist; the first two will be 2048 and
  * sudoku." This screen is the join: root -> Games -> the game, depth three of
  * §4.2's four. The list owns only its selection; the value beside each row
- * (2048's best score, Sudoku's puzzle number) is text the game state itself
- * maintains in a buffer it owns, and this screen points at it — one copy of
- * each number, so the list and the game cannot disagree (§3.1.2).
+ * (2048's "Best N", Sudoku's "Puzzle N" or "Continue" when in progress) is
+ * text the game state itself maintains in a buffer it owns, and this screen
+ * points at it — one copy of each number, so the list and the game cannot
+ * disagree (§3.1.2).
  *
  * The helpers exist because both games need them and neither may divide:
  * the pinned compiler refuses a divide helper in a ui object (mk/ui.mk,
