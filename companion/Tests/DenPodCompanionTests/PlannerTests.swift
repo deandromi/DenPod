@@ -500,18 +500,26 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(t.transformation, .reduce(rate: 48_000, depth: nil))
     }
 
-    /// Below 44.1 kHz the HAL has no native path yet (32 kHz is not
-    /// supported there), so the companion normalises the rate up to
-    /// 48 kHz — which preserves the source's full bandwidth —
-    /// instead of sending the file as it is.
-    func testThirtyTwoIsNormalisedToFortyEight() {
-        let t = track(1, path: "Music/a.flac", format: .flac, rate: 32_000, depth: 16)
-        XCTAssertEqual(t.transformation, .reduce(rate: 48_000, depth: nil))
+    /// §11.5: exactly 32, 44.1 and 48 kHz play natively. A 24-bit 32 kHz file
+    /// still reduces to 16-bit without resampling. Every other rate — below
+    /// 32 kHz, above 48 kHz, or an unsupported rate between the three such as
+    /// 33, 37.8 or 40 kHz — is normalised up to 48 kHz, which preserves the
+    /// source's full bandwidth instead of sending a rate the device cannot play.
+    func testThirtyTwoIsNativeWhileOtherRatesNormaliseToFortyEight() {
+        let native = track(1, path: "Music/a.flac", format: .flac, rate: 32_000, depth: 16)
+        XCTAssertEqual(native.transformation, .none)
         let deep = track(1, path: "Music/a.flac", format: .flac, rate: 32_000, depth: 24)
-        XCTAssertEqual(deep.transformation, .reduce(rate: 48_000, depth: 16))
+        XCTAssertEqual(deep.transformation, .reduce(rate: nil, depth: 16))
         let low = track(1, path: "Music/a.flac", format: .flac, rate: 22_050, depth: 16)
         XCTAssertEqual(low.transformation, .reduce(rate: 48_000, depth: nil))
-        XCTAssertEqual(DeviceLimits.lowestNativeHz, 44_100)
+        let lower = track(1, path: "Music/a.flac", format: .flac, rate: 16_000, depth: 16)
+        XCTAssertEqual(lower.transformation, .reduce(rate: 48_000, depth: nil))
+        for rate in [UInt32(33_000), 37_800, 40_000] {
+            let unsupported = track(1, path: "Music/a.flac", format: .flac,
+                                    rate: rate, depth: 16)
+            XCTAssertEqual(unsupported.transformation,
+                           .reduce(rate: 48_000, depth: nil), "\(rate)")
+        }
     }
 
     /// §11.6: "A 24-bit file is converted to 16-bit at sync."

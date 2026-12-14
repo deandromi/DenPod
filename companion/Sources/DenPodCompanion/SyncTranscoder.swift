@@ -13,11 +13,13 @@
 //     but it is never lossy." So a lossless source becomes a lossless target, and
 //     a lossy source becomes AAC-LC.
 //   * **§11.5, §11.6, §11.16 — the ceiling is 48 kHz and 16-bit**, and it is a
-//     ceiling, not a destination: a 44.1 kHz file stays at 44.1, because
-//     resampling upward would invent samples the source never had. A planner may
-//     ask for a rate below the source's; nothing may ask for one above it —
-//     except a source below 44.1 kHz, which the device cannot play natively
-//     yet and which is normalised to 48 kHz (full bandwidth preserved).
+//     ceiling, not a destination: exactly 32, 44.1 and 48 kHz play natively, so
+//     a file at one of those three rates stays there, because resampling upward
+//     would invent samples the source never had. A planner may ask for a rate
+//     below the source's; nothing may ask for one above it — except any source
+//     at another rate (below 32 kHz, above 48 kHz, or an unsupported rate inside
+//     the band such as 33, 37.8 or 40 kHz), which the device cannot play
+//     natively and which is normalised to 48 kHz (full bandwidth preserved).
 //   * **§14.2 — a number carries its source.** The output format, rate, depth and
 //     (for AAC) bitrate are values the caller can inspect before a byte is
 //     written (`TranscodePolicy`), not something buried in a command line.
@@ -81,6 +83,7 @@
 //     multichannel sources, so the source's layout is passed through rather than
 //     a fold-down being invented. Reported as an open question.
 
+import Darwin
 import Foundation
 
 /// What the Mac file is, for the producer.
@@ -115,11 +118,13 @@ public struct TranscodeSource: Equatable, Sendable {
 
 /// What the producer will write, decided before the engine runs.
 ///
-/// The values are the §11.16 ceiling applied to the source: a 192 kHz file is
-/// named at 48 kHz and a 24-bit file at 16, while a 44.1 kHz/16-bit file keeps the
-/// numbers it already has because they already play. The format is the document's
-/// target, not an engine string; the engine mapping lives in `SyncTranscoder.encode`
-/// so that a test can state the claim without naming a codec four-character code.
+/// The values are the §11.16 ceiling applied to the source: a 192 kHz (or any
+/// unsupported-rate) file is named at 48 kHz and a 24-bit file at 16, while a
+/// 32/44.1/48 kHz 16-bit file keeps the numbers it already has because those
+/// three exact rates already play natively. The format is the document's
+/// target, not an engine string; the engine mapping lives in
+/// `SyncTranscoder.encode` so that a test can state the claim without naming a
+/// codec four-character code.
 ///
 /// Only `TranscodePolicy` builds one. The plan does not carry a target any more, so
 /// there is no second constructor to agree with and no caller that can name a
@@ -241,14 +246,15 @@ public enum TranscodePolicy {
         source.isLossless ? .alac : .aacLC
     }
 
-    /// The rate the artefact is written at. Above the source's own rate is
-    /// never requested for a native-rate source, because resampling upward
-    /// invents samples — with one exception: a source below 44.1 kHz (32 kHz
-    /// and under) has no native path on the device yet, so it is normalised
-    /// to 48 kHz, which preserves its full bandwidth. Everything is capped
-    /// at 48 kHz.
+    /// The rate the artefact is written at. Only the three exact rates
+    /// §11.5 names — 32, 44.1 and 48 kHz — play natively; every other source
+    /// rate, including an unsupported rate between 32 and 48 kHz such as 33,
+    /// 37.8 or 40 kHz, has no native path on the device and is normalised to
+    /// 48 kHz, which preserves its full bandwidth. A native-rate source is
+    /// never resampled upward (32 kHz keeps 32 kHz), because resampling
+    /// upward invents samples. Everything is capped at 48 kHz.
     private static func clamped(rate: UInt32, to sourceRate: UInt32) -> UInt32 {
-        if sourceRate < DeviceLimits.lowestNativeHz {
+        guard DeviceLimits.isNativePlayableRate(sourceRate) else {
             return DeviceLimits.highestPlayableHz
         }
         return min(rate, sourceRate, DeviceLimits.highestPlayableHz)
@@ -267,6 +273,31 @@ public enum TranscodePolicy {
 /// knows which Mac file holds that content. It is keyed by content because two
 /// lines may name the same bytes; the producer is keyed by line, so each line gets
 /// its own artefact and its own answer.
+///
+/// ## Bounded concurrent preparation
+///
+/// This value is immutable and `Sendable`: `preparation(for:)` and `transcode`
+/// may be called concurrently for distinct lines, and each call creates its own
+/// UUID-named directory and artefact inside `workspace`, so two conversions of
+/// even the same content cannot collide. The async APIs `prepare(_:)` and
+/// `transcodeAsync(_:from:)` are the ones to call from a bounded
+/// `withTaskGroup` / `TaskGroup`:
+///
+/// ```swift
+/// await withTaskGroup(of: (PlanItem, SyncPreparation).self) { group in
+///     for item in rewriteItems {
+///         group.addTask { (item, await transcoder.prepare(item)) }
+///     }
+///     for await (item, preparation) in group { ... }
+/// }
+/// ```
+///
+/// Cancelling the task (or the group's parent) terminates the running
+/// `afconvert` child, removes the in-progress directory, and answers
+/// `.refused(TranscodeError.cancelledReason)` (or throws
+/// `TranscodeError.cancelled`). Every failed or cancelled conversion removes its
+/// own directory; `discard()` empties the workspace once all conversions have
+/// finished. Do not call `discard()` while a preparation is in flight.
 public struct SyncTranscoder: SyncUploadSource, Sendable {
 
     /// Where artefacts are written. Each line gets its own directory, so two
@@ -284,12 +315,26 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
     /// refused with a sentence, not skipped.
     private let library: [ContentHash: TranscodeSource]
 
+    /// Optional caller predicate in addition to Swift task cancellation, so a
+    /// sync-level stop flag can terminate a conversion as well.
+    private let cancellationPredicate: (@Sendable () -> Bool)?
+
     public init(workspace: URL,
                 library: [ContentHash: TranscodeSource] = [:],
-                afconvert: String = "/usr/bin/afconvert") {
+                afconvert: String = "/usr/bin/afconvert",
+                isCancelled: (@Sendable () -> Bool)? = nil) {
         self.workspace = workspace.standardizedFileURL
         self.library = library
         self.tool = afconvert
+        self.cancellationPredicate = isCancelled
+    }
+
+    private func cancelledNow() -> Bool {
+        Task.isCancelled || (cancellationPredicate?() ?? false)
+    }
+
+    private func checkCancellation() throws {
+        if cancelledNow() { throw TranscodeError.cancelled }
     }
 
     // MARK: - the source
@@ -312,6 +357,9 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
         case .copy, .rename, .remove:
             return .absent
         case .reduce, .convert, .convertToAAC320:
+            if cancelledNow() {
+                return .refused(TranscodeError.cancelled.reason)
+            }
             guard let source = library[item.sourceHash] else {
                 return .refused("no Mac file was supplied for \(item.path)")
             }
@@ -323,6 +371,47 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
                 return .refused(error.localizedDescription)
             }
         }
+    }
+
+    /// Async preparation for a bounded `TaskGroup`: the transcode runs off the
+    /// cooperative executor and cancellation of the calling task cancels the
+    /// child task, terminating `afconvert` and removing its temporary directory.
+    public func prepare(_ item: PlanItem) async -> SyncPreparation {
+        switch item.action {
+        case .copy, .rename, .remove:
+            return .absent
+        case .reduce, .convert, .convertToAAC320:
+            break
+        }
+        if cancelledNow() {
+            return .refused(TranscodeError.cancelled.reason)
+        }
+        let task = Task.detached(priority: .utility) { [self] in
+            self.preparation(for: item)
+        }
+        return await withTaskCancellationHandler(operation: {
+            await task.value
+        }, onCancel: {
+            task.cancel()
+        })
+    }
+
+    /// Async form of `transcode(_:from:)` for a bounded `TaskGroup`. Throws
+    /// `TranscodeError.cancelled` when the calling task is cancelled and removes
+    /// every temporary file the interrupted attempt created.
+    public func transcodeAsync(_ item: PlanItem,
+                               from source: TranscodeSource) async throws
+        -> SyncUpload
+    {
+        if cancelledNow() { throw TranscodeError.cancelled }
+        let task = Task.detached(priority: .utility) { [self] in
+            try self.transcode(item, from: source)
+        }
+        return try await withTaskCancellationHandler(operation: {
+            try await task.value
+        }, onCancel: {
+            task.cancel()
+        })
     }
 
     // MARK: - one line
@@ -342,6 +431,7 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
     public func transcode(_ item: PlanItem,
                           from source: TranscodeSource) throws -> SyncUpload
     {
+        try checkCancellation()
         guard let target = TranscodePolicy.target(for: item, from: source) else {
             throw TranscodeError(
                 reason: "\(item.path) does not name a file to rewrite")
@@ -351,7 +441,9 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
                 reason: "afconvert cannot encode \(target.format.name)")
         }
 
+        try checkCancellation()
         let actual = try ContentHash.of(fileAt: source.file)
+        try checkCancellation()
         guard actual == item.sourceHash else {
             throw TranscodeError(
                 reason: "\(source.file.lastPathComponent) is not the content the"
@@ -364,6 +456,7 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
         do {
             try FileManager.default.createDirectory(at: directory,
                                                     withIntermediateDirectories: true)
+            try checkCancellation()
 
             // Stage 1: the source, decoded once, to the PCM shape §11.6 names.
             // This is where the ceiling is applied, so neither encoder below has
@@ -371,7 +464,9 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
             let pcm = directory.appendingPathComponent("canonical.wav")
             try run(["-f", "WAVE",
                      "-d", "LEI16@\(target.sampleRate)",
-                     source.file.path, pcm.path])
+                     source.file.path, pcm.path],
+                    in: directory)
+            try checkCancellation()
 
             let stem = "\(item.sourceHash.hex.prefix(12))-\(UUID().uuidString)"
             let artefact = directory
@@ -383,13 +478,15 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
                 // the same settings would only copy it.
                 try FileManager.default.moveItem(at: pcm, to: artefact)
             } else {
-                try encode(pcm, to: artefact, target: target)
+                try encode(pcm, to: artefact, target: target, in: directory)
+                try checkCancellation()
                 // The intermediate is album-sized; keeping it would make a
                 // conversion cost twice the disk it needs to.
                 try? FileManager.default.removeItem(at: pcm)
             }
 
             let hash = try ContentHash.of(fileAt: artefact)
+            try checkCancellation()
             return SyncUpload(file: artefact, hash: hash)
         } catch {
             try? FileManager.default.removeItem(at: directory)
@@ -415,6 +512,19 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
         }
     }
 
+    /// Remove one produced artefact's directory after the executor has finished
+    /// with it, provided it still lies inside this transcoder's workspace. This
+    /// keeps a long concurrent sync's workspace bounded without waiting for the
+    /// final `discard()`.
+    public func discard(_ upload: SyncUpload) {
+        let root = workspace.standardizedFileURL
+        let directory = upload.file.standardizedFileURL
+            .deletingLastPathComponent()
+        guard directory.path != root.path,
+              directory.path.hasPrefix(root.path + "/") else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
+
     // MARK: - the engine
 
     /// Stage 2: encode the canonical PCM into the target container.
@@ -425,22 +535,26 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
     /// ceiling); if a hand-built plan asks, the engine refuses and the failure is
     /// reported rather than a file written with the wrong codec.
     private func encode(_ pcm: URL, to artefact: URL,
-                        target: TranscodeTarget) throws
+                        target: TranscodeTarget, in directory: URL) throws
     {
         switch target.format {
         case .alac:
-            try run(["-f", "m4af", "-d", "alac", pcm.path, artefact.path])
+            try run(["-f", "m4af", "-d", "alac", pcm.path, artefact.path],
+                    in: directory)
         case .aacLC:
             // `-s 0` is CBR: the document names a bitrate, so the artefact has
             // one rather than a VBR average the report cannot state.
             try run(["-f", "m4af", "-d", "aac",
                      "-b", String(target.bitrate ?? TranscodePolicy.aacBitrate),
-                     "-s", "0", pcm.path, artefact.path])
+                     "-s", "0", pcm.path, artefact.path],
+                    in: directory)
         case .flac:
-            try run(["-f", "flac", "-d", "flac", pcm.path, artefact.path])
+            try run(["-f", "flac", "-d", "flac", pcm.path, artefact.path],
+                    in: directory)
         case .aiff:
             try run(["-f", "AIFF", "-d", "BEI16@\(target.sampleRate)",
-                     pcm.path, artefact.path])
+                     pcm.path, artefact.path],
+                    in: directory)
         case .wav:
             // Handled by the move in `transcode`; reaching here is a bug.
             throw TranscodeError(reason: "WAV needs no encoder")
@@ -452,16 +566,35 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
 
     /// Run one engine invocation and turn a refusal into a sentence.
     ///
-    /// stderr is read to EOF before `waitUntilExit()` so a child that writes more
-    /// than a pipe buffer cannot deadlock; stdout goes nowhere because afconvert's
-    /// only interesting output on failure is its error.
-    private func run(_ arguments: [String]) throws {
+    /// stderr goes to a unique file in the conversion's own directory rather
+    /// than a pipe, so a child that writes more than a pipe buffer cannot
+    /// deadlock and the wait loop stays free to observe cancellation. On cancel
+    /// the child is terminated (SIGTERM, then SIGKILL after a short grace), the
+    /// outer `transcode` catch removes the directory, and
+    /// `TranscodeError.cancelled` is thrown.
+    private func run(_ arguments: [String], in directory: URL) throws {
+        try checkCancellation()
+        let errorURL = directory.appendingPathComponent(
+            "stderr-\(UUID().uuidString).log")
+        let fm = FileManager.default
+        guard fm.createFile(atPath: errorURL.path, contents: nil) else {
+            throw TranscodeError(
+                reason: "\(tool) could not be run: error log could not be created")
+        }
+        defer { try? fm.removeItem(at: errorURL) }
+        let errorHandle: FileHandle
+        do {
+            errorHandle = try FileHandle(forWritingTo: errorURL)
+        } catch {
+            throw TranscodeError(reason: "\(tool) could not be run: "
+                + error.localizedDescription)
+        }
+        defer { try? errorHandle.close() }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
-
-        let errors = Pipe()
-        process.standardError = errors
+        process.standardError = errorHandle
         process.standardOutput = FileHandle.nullDevice
 
         do {
@@ -471,9 +604,18 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
                 + error.localizedDescription)
         }
 
-        let data = errors.fileHandleForReading.readDataToEndOfFile()
+        while process.isRunning {
+            if cancelledNow() {
+                terminate(process)
+                throw TranscodeError.cancelled
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
         process.waitUntilExit()
+        try? errorHandle.close()
 
+        let data = (try? Data(contentsOf: errorURL)) ?? Data()
+        try checkCancellation()
         guard process.terminationStatus == 0 else {
             let message = String(decoding: data, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -482,12 +624,37 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
                 : message)
         }
     }
+
+    /// Stop a child that outlived cancellation: SIGTERM, a short grace, then
+    /// SIGKILL, and reap it so no converter survives its cancelled sync.
+    private func terminate(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let deadline = Date().addingTimeInterval(0.5)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if process.isRunning {
+            _ = kill(process.processIdentifier, SIGKILL)
+        }
+        process.waitUntilExit()
+    }
 }
 
 /// Why one line produced no artefact. `reason` is the engine's own sentence,
 /// kept verbatim for §7.7's failure list (§8.5 records the reason, not a recital).
 public struct TranscodeError: Error, Equatable, Sendable {
     public let reason: String
+
+    /// The sentence a cancelled conversion carries, both as a thrown
+    /// `TranscodeError.cancelled` and as `SyncPreparation.refused`'s reason.
+    public static let cancelledReason = "conversion was cancelled"
+
+    /// The cancellation error value.
+    public static let cancelled = TranscodeError(reason: cancelledReason)
+
+    /// Did cancellation end this conversion (rather than the engine failing)?
+    public var isCancellation: Bool { self == .cancelled }
 
     public init(reason: String) {
         self.reason = reason

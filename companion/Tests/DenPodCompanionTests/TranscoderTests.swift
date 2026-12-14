@@ -591,37 +591,71 @@ final class TranscoderTests: XCTestCase {
         XCTAssertNil(target.bitrate)
     }
 
-    /// Below 44.1 kHz there is no native device path yet, so the target
-    /// rate is normalised UP to 48 kHz for both a `.reduce` the planner
-    /// named at 48 kHz and a plain `.convert` — 48 kHz preserves the
-    /// source's full bandwidth instead of dropping the file to a rate
-    /// the HAL cannot play as-is.
-    func testSubFortyFourPointOneSourcesAreNormalisedToFortyEightKilohertz() throws {
+    /// Rates below 32 kHz have no native device path, so the target rate is
+    /// normalised UP to 48 kHz for both a `.reduce` the planner named at
+    /// 48 kHz and a plain `.convert` — 48 kHz preserves the source's full
+    /// bandwidth instead of dropping the file to a rate the device cannot
+    /// play. 32 kHz itself is native (§11.5), so it keeps its rate.
+    func testSubThirtyTwoKilolhertzSourcesAreNormalisedToFortyEightKilohertz() throws {
         let hash = ContentHash(String(repeating: "e", count: 64))!
-        let source = TranscodeSource(
-            file: library.appendingPathComponent("unused"),
-            format: .flac, sampleRate: 32_000, bitDepth: 16)
-
         let reduceItem = PlanItem(action: .reduce(rate: 48_000, depth: nil),
                                   sourceHash: hash, path: "Music/tone.flac",
                                   bytes: nil)
-        let reduced = try XCTUnwrap(
-            TranscodePolicy.target(for: reduceItem, from: source))
-        XCTAssertEqual(reduced.sampleRate, 48_000)
-
         let convertItem = PlanItem(action: .convert, sourceHash: hash,
                                    path: "Music/tone.m4a", bytes: nil)
-        let converted = try XCTUnwrap(
-            TranscodePolicy.target(for: convertItem, from: source))
-        XCTAssertEqual(converted.sampleRate, 48_000)
 
-        // 44.1 kHz itself is untouched: native rates never move.
-        let nativeSource = TranscodeSource(
+        for rate in [UInt32(22_050), 16_000] {
+            let source = TranscodeSource(
+                file: library.appendingPathComponent("unused"),
+                format: .flac, sampleRate: rate, bitDepth: 16)
+            let reduced = try XCTUnwrap(
+                TranscodePolicy.target(for: reduceItem, from: source))
+            XCTAssertEqual(reduced.sampleRate, 48_000, "\(rate) reduce")
+            let converted = try XCTUnwrap(
+                TranscodePolicy.target(for: convertItem, from: source))
+            XCTAssertEqual(converted.sampleRate, 48_000, "\(rate) convert")
+        }
+
+        // 32 kHz plays natively and is never resampled up to 48 kHz; 44.1
+        // and 48 kHz keep their rates as well.
+        for rate in [UInt32(32_000), 44_100, 48_000] {
+            let nativeSource = TranscodeSource(
+                file: library.appendingPathComponent("unused"),
+                format: .flac, sampleRate: rate, bitDepth: 16)
+            let native = try XCTUnwrap(
+                TranscodePolicy.target(for: convertItem, from: nativeSource))
+            XCTAssertEqual(native.sampleRate, rate, "\(rate) convert")
+        }
+        let thirtyTwo = TranscodeSource(
             file: library.appendingPathComponent("unused"),
-            format: .flac, sampleRate: 44_100, bitDepth: 16)
-        let native = try XCTUnwrap(
-            TranscodePolicy.target(for: convertItem, from: nativeSource))
-        XCTAssertEqual(native.sampleRate, 44_100)
+            format: .flac, sampleRate: 32_000, bitDepth: 16)
+        let reduced32 = try XCTUnwrap(
+            TranscodePolicy.target(for: reduceItem, from: thirtyTwo))
+        XCTAssertEqual(reduced32.sampleRate, 32_000)
+    }
+
+    /// Unsupported rates inside the 32–48 kHz band (33, 37.8 and 40 kHz) are
+    /// not native: both a plain `.convert` and a `.reduce` target normalise
+    /// them to 48 kHz, because the firmware only clocks 32, 44.1 and 48 kHz.
+    func testUnsupportedInBandRatesNormaliseToFortyEightKilohertz() throws {
+        let hash = ContentHash(String(repeating: "f", count: 64))!
+        let reduceItem = PlanItem(action: .reduce(rate: 48_000, depth: nil),
+                                  sourceHash: hash, path: "Music/tone.flac",
+                                  bytes: nil)
+        let convertItem = PlanItem(action: .convert, sourceHash: hash,
+                                   path: "Music/tone.m4a", bytes: nil)
+
+        for rate in [UInt32(33_000), 37_800, 40_000] {
+            let source = TranscodeSource(
+                file: library.appendingPathComponent("unused"),
+                format: .flac, sampleRate: rate, bitDepth: 16)
+            let reduced = try XCTUnwrap(
+                TranscodePolicy.target(for: reduceItem, from: source))
+            XCTAssertEqual(reduced.sampleRate, 48_000, "\(rate) reduce")
+            let converted = try XCTUnwrap(
+                TranscodePolicy.target(for: convertItem, from: source))
+            XCTAssertEqual(converted.sampleRate, 48_000, "\(rate) convert")
+        }
     }
 
     // MARK: - the seam

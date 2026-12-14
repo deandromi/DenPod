@@ -43,6 +43,7 @@ public struct SyncQueue: Sendable {
     /// completion, making a whole sync O(N²).
     private var pendingHead = 0
     private var inFlight: Bool
+    private var cancelled = false
     public private(set) var failures: [Failure]
     public private(set) var completed: Int
     public private(set) var attempted: Int
@@ -56,30 +57,56 @@ public struct SyncQueue: Sendable {
         self.attempted = 0
     }
 
+    /// Was this queue cancelled?
+    public var wasCancelled: Bool { cancelled }
+
+    /// Alias for `wasCancelled`, matching `SyncReport.cancelled`.
+    public var isCancelled: Bool { cancelled }
+
     /// How many items are still to be handed out, including retries.
     public var outstanding: Int { pending.count - pendingHead }
 
-    /// Everything has run: nothing is left and nothing is in flight.
-    public var isFinished: Bool { outstanding == 0 && !inFlight }
+    /// Everything has run: nothing is left and nothing is in flight. A
+    /// cancelled queue is finished immediately; its abandoned items are neither
+    /// retried nor reported as file failures.
+    public var isFinished: Bool { cancelled || (outstanding == 0 && !inFlight) }
 
-    /// The next thing to do, or nil when the sync is over.
+    /// Cancel the sync. Nothing else is handed out, an in-flight item's late
+    /// outcome is ignored rather than corrupting the counters or scheduling a
+    /// retry, and everything already completed or failed stays reported.
+    ///
+    /// Cancellation is not a file failure (§7.7's retry is for a broken file,
+    /// not for a person pressing Stop or unplugging the cable), so the item
+    /// abandoned in flight is not appended to `failures` and `completed` only
+    /// counts work that finished before the cancel.
+    public mutating func cancel() {
+        guard !cancelled else { return }
+        cancelled = true
+        pending.removeAll(keepingCapacity: false)
+        pendingHead = 0
+        inFlight = false
+    }
+
+    /// The next thing to do, or nil when the sync is over or cancelled.
     ///
     /// Asking twice without answering is a programming error rather than an
     /// empty queue, so the second call returns nil and changes nothing: the
     /// caller has lost an item, and finishing one item short is worse than
     /// stopping.
     public mutating func next() -> PlanItem? {
-        guard !inFlight, pendingHead < pending.count else { return nil }
+        guard !cancelled, !inFlight, pendingHead < pending.count else {
+            return nil
+        }
         inFlight = true
         attempted += 1
         return pending[pendingHead].item
     }
 
     /// Answer for the item `next()` handed out. Ignored when nothing is in
-    /// flight, so a late callback from a cancelled transfer cannot corrupt the
-    /// order of what is left.
+    /// flight or after `cancel()`, so a late callback from a cancelled transfer
+    /// cannot corrupt the order of what is left.
     public mutating func complete(_ outcome: SyncOutcome) {
-        guard inFlight, pendingHead < pending.count else { return }
+        guard !cancelled, inFlight, pendingHead < pending.count else { return }
         var current = pending[pendingHead]
         pendingHead += 1
         inFlight = false

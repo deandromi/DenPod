@@ -1,7 +1,7 @@
 // DenPod companion — lyrics supply, against the firmware parser's caps.
 //
-// The device side of this contract is `den_library_bridge_parse_lrc`: 32
-// lines, 63 usable bytes a line, the first 2048 bytes of the file. Every case
+// The device side of this contract is `den_library_bridge_parse_lrc`: 96
+// lines, 95 usable bytes a line, the first 8192 bytes of the file. Every case
 // below is one of those numbers or one sentence of §7.7/§4.4: the companion
 // normalises to what the device can show and names what it gave up, the plan
 // carries the `.lrc` beside its track and fits its bytes, and the executor
@@ -234,44 +234,67 @@ final class LyricsTests: XCTestCase {
 
     // MARK: - the caps, each named when it bites
 
-    func testLinesBeyondThirtyTwoAreDroppedEarliestFirstAndCounted() {
-        let text = (0..<40).reversed().map { index in
-            String(format: "[00:%02d.00]line%d", index, index)
+    private func stamped(_ index: Int, _ text: String) -> String {
+        String(format: "[%02d:%02d.00]%@", index / 60, index % 60, text)
+    }
+
+    func testLinesBeyondTheCapAreDroppedEarliestFirstAndCounted() {
+        let count = DenPodLyrics.maxLines + 8
+        let text = (0..<count).reversed().map { index in
+            stamped(index, "line\(index)")
         }.joined(separator: "\n")
 
         let preparation = DenPodLyrics.prepare(text: text)
         let produced = lines(of: preparation)
+        let last = DenPodLyrics.maxLines - 1
+        let lastMinutes = last / 60
+        let lastSeconds = last % 60
 
         XCTAssertEqual(produced.count, DenPodLyrics.maxLines)
         XCTAssertEqual(produced.first, "[00:00.000]line0")
-        XCTAssertEqual(produced.last, "[00:31.000]line31")
+        XCTAssertEqual(produced.last,
+                       String(format: "[%02d:%02d.000]line%d",
+                              lastMinutes, lastSeconds, last))
         XCTAssertEqual(preparation.warnings,
                        [.linesDroppedBeyondCap(dropped: 8)])
     }
 
     func testALongLineIsShortenedBetweenCharactersAndCounted() {
-        // 40 × é at two UTF-8 bytes each: 63 bytes holds 31 whole characters
-        // (62 bytes), never half of the 32nd — the device would cut bytes.
-        let text = "[00:01.00]" + String(repeating: "é", count: 40)
+        // 60 × é at two UTF-8 bytes each: 95 bytes holds 47 whole characters
+        // (94 bytes), never half of the 48th — the device would cut bytes.
+        let text = "[00:01.00]" + String(repeating: "é", count: 60)
 
         let preparation = DenPodLyrics.prepare(text: text)
         let produced = lines(of: preparation)
 
         XCTAssertEqual(produced, ["[00:01.000]"
-                                  + String(repeating: "é", count: 31)])
+                                  + String(repeating: "é", count: 47)])
         XCTAssertLessThanOrEqual(
             produced[0].drop(while: { $0 != "]" }).dropFirst().utf8.count,
             DenPodLyrics.maxTextBytesPerLine)
         XCTAssertEqual(preparation.warnings, [.linesTruncated(count: 1)])
     }
 
+    func testALineBetweenTheOldAndNewCapsIsKeptWhole() {
+        // 90 ASCII bytes passed the old 63-byte cap untouched under the new
+        // 95-byte cap and warns about nothing.
+        let text = "[00:01.00]" + String(repeating: "a", count: 90)
+
+        let preparation = DenPodLyrics.prepare(text: text)
+        let produced = lines(of: preparation)
+
+        XCTAssertEqual(produced, ["[00:01.000]"
+                                  + String(repeating: "a", count: 90)])
+        XCTAssertEqual(preparation.warnings, [])
+    }
+
     func testTheScratchLimitDropsWholeLinesFromTheTail() {
-        // 32 lines of ~76 bytes serialised is past the 2048-byte scratch the
+        // 96 lines of ~105 bytes serialised is past the 8192-byte scratch the
         // device reads; the tail is dropped whole, never cut mid-line, and
         // the count of the lost lines is the warning.
-        let filler = String(repeating: "x", count: 60)
-        let text = (1...32).map { index in
-            String(format: "[00:%02d.00]%d%@", index, index, filler)
+        let filler = String(repeating: "x", count: 90)
+        let text = (1...DenPodLyrics.maxLines).map { index in
+            stamped(index, "\(index)\(filler)")
         }.joined(separator: "\n")
 
         let preparation = DenPodLyrics.prepare(text: text)
@@ -280,15 +303,42 @@ final class LyricsTests: XCTestCase {
 
         XCTAssertLessThanOrEqual(bytes.count, DenPodLyrics.maxScratchBytes)
         XCTAssertEqual(bytes.last, 0x0A)   // ends on a line boundary
-        XCTAssertLessThan(produced.count, 32)
+        XCTAssertLessThan(produced.count, DenPodLyrics.maxLines)
+        XCTAssertGreaterThan(produced.count, 0)
         XCTAssertEqual(preparation.warnings, [
-            .scratchLimitReached(droppedLines: 32 - produced.count),
+            .scratchLimitReached(droppedLines:
+                DenPodLyrics.maxLines - produced.count),
         ])
         // Every surviving line is complete and inside the line cap.
         for line in produced {
             XCTAssertLessThanOrEqual(line.utf8.count,
                                      DenPodLyrics.maxTextBytesPerLine + 13)
         }
+    }
+
+    func testLongSongBeyondOldCapsSuppliesEveryLine() {
+        // 80 lines and more than 2 KiB of normalised text: every line is
+        // supplied, in order, with no cap warning — the shape of a normal
+        // song that the old 32-line / 2 KiB caps cut short.
+        let count = 80
+        let text = (0..<count).map { index in
+            stamped(index, String(format:
+                "Verse %02d keeps every word through the whole song", index))
+        }.joined(separator: "\n")
+
+        let preparation = DenPodLyrics.prepare(text: text)
+        let produced = lines(of: preparation)
+        let bytes = preparation.normalizedData!
+
+        XCTAssertGreaterThan(bytes.count, 2048)
+        XCTAssertLessThanOrEqual(bytes.count, DenPodLyrics.maxScratchBytes)
+        XCTAssertEqual(produced.count, count)
+        XCTAssertEqual(produced.first,
+                       "[00:00.000]Verse 00 keeps every word through the whole song")
+        XCTAssertEqual(produced.last,
+                       "[01:19.000]Verse 79 keeps every word through the whole song")
+        XCTAssertEqual(preparation.warnings, [])
+        XCTAssertEqual(bytes.last, 0x0A)
     }
 
     func testASupplyNamesItsOwnBytes() {
@@ -307,7 +357,7 @@ final class LyricsTests: XCTestCase {
 
         XCTAssertTrue(record.message.contains("Music/a.lrc"))
         XCTAssertTrue(record.message.contains("8"))
-        XCTAssertTrue(record.message.contains("32"))
+        XCTAssertTrue(record.message.contains("96"))
 
         let clamped = LyricsWarningRecord(
             trackHash: hash(1), lyricsPath: "Music/b.lrc",
@@ -599,8 +649,9 @@ final class LyricsTests: XCTestCase {
     }
 
     func testPlanCarriesTheNormalisationWarnings() {
-        let text = (0..<40).map { "[00:\($0 < 10 ? "0" : "")\($0).00]x" }
-            .joined(separator: "\n")
+        let text = (0..<(DenPodLyrics.maxLines + 8)).map { index in
+            stamped(index, "x")
+        }.joined(separator: "\n")
         let prepared = DenPodLyrics.prepare(text: text)
         let plan = SyncPlanner.plan(
             library: [track(1, path: "Music/a.flac")], device: snapshot(),

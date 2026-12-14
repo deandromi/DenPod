@@ -80,15 +80,32 @@ public enum AudioFormat: String, CaseIterable, Sendable {
 
 /// §11.5 and §11.6, as numbers rather than prose.
 public enum DeviceLimits {
-    /// "44.1 and 48 kHz play natively. Everything above 48 kHz is converted to
-    /// 48 kHz by the companion." The HAL does not yet support 32 kHz, so a
-    /// rate below 44.1 kHz is normalised to 48 kHz by the companion instead
-    /// of being sent as it is: 48 kHz preserves the source's full bandwidth.
+    /// "44.1 and 48 kHz play natively, and 32 kHz plays through the 48 kHz
+    /// codec mode with the 8 MHz master clock. Everything above 48 kHz is
+    /// converted to 48 kHz by the companion." Only those three exact rates
+    /// play natively; any other rate — including an unsupported rate between
+    /// 32 and 48 kHz such as 33, 37.8 or 40 kHz — is normalised to
+    /// `highestPlayableHz` at sync (48 kHz preserves the source's full
+    /// bandwidth).
     public static let highestPlayableHz: UInt32 = 48_000
 
-    /// The lowest rate that plays natively. Anything below it (32 kHz and
-    /// under) is normalised up to `highestPlayableHz` at sync.
-    public static let lowestNativeHz: UInt32 = 44_100
+    /// The lowest of §11.5's three native rates. This is not a lower bound of
+    /// a range: use `isNativePlayableRate(_:)` rather than comparing against
+    /// this number, because the firmware has no clock mode for rates between
+    /// 32 and 48 kHz.
+    public static let lowestNativePlayableHz: UInt32 = 32_000
+
+    /// The exact rates the firmware plays without resampling (§11.5).
+    public static let nativePlayableRates: Set<UInt32> = [
+        lowestNativePlayableHz, 44_100, highestPlayableHz,
+    ]
+
+    /// Whether `hertz` is one of §11.5's three native rates. A range check
+    /// over 32–48 kHz would wrongly treat 33, 37.8 and 40 kHz as playable
+    /// when the firmware only has clock modes for exactly these three.
+    public static func isNativePlayableRate(_ hertz: UInt32) -> Bool {
+        nativePlayableRates.contains(hertz)
+    }
 
     /// "16-bit ... A 24-bit file is converted to 16-bit at sync."
     public static let deepestPlayableBits: UInt16 = 16

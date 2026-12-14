@@ -11,18 +11,18 @@
 // The caps are the firmware's, copied from `den_library_bridge.h` and not
 // chosen here:
 //
-//   * 32 lines (`DEN_LIBRARY_LYRIC_LINES_MAX`);
-//   * 64 bytes a line including the NUL, so 63 bytes of text;
-//   * 2048 bytes of scratch (`DEN_LIBRARY_LRC_SCRATCH_BYTES`): the device reads
+//   * 96 lines (`DEN_LIBRARY_LYRIC_LINES_MAX`);
+//   * 96 bytes a line including the NUL, so 95 bytes of text;
+//   * 8192 bytes of scratch (`DEN_LIBRARY_LRC_SCRATCH_BYTES`): the device reads
 //     at most that much of the file, so a longer file's tail is invisible there
 //     even when the parser would have liked it.
 //
 // The firmware parser is lenient in ways a normaliser must not be silent
 // about, because leniency at the far end reads as mangling at this one:
 //
-//   * a line past the 32nd is dropped, in file order, before any sorting;
-//   * a line longer than 63 bytes is cut mid-codepoint if it has to be;
-//   * only the first 2048 bytes are read at all;
+//   * a line past the 96th is dropped in file order;
+//   * a line longer than 95 bytes is cut mid-codepoint if it has to be;
+//   * only the first 8192 bytes are read at all;
 //   * `[offset:…]` is not a tag it recognises, so a file that leans on it
 //     plays its words at the wrong second.
 //
@@ -54,15 +54,15 @@ public struct LyricsLine: Hashable, Sendable {
 /// is never left guessing why the last verse is missing (§7.7's failure list
 /// is honest only if the near-misses are listed too).
 public enum LyricsWarning: Hashable, Sendable {
-    /// Timed lines beyond the device's 32-line cap were dropped — the earliest
-    /// 32 by timestamp are the ones kept. `dropped` counts the lines lost.
+    /// Timed lines beyond the device's 96-line cap were dropped — the earliest
+    /// 96 by timestamp are the ones kept. `dropped` counts the lines lost.
     case linesDroppedBeyondCap(dropped: Int)
 
-    /// Lines longer than the device's 63 usable bytes were shortened, cut
+    /// Lines longer than the device's 95 usable bytes were shortened, cut
     /// between characters rather than inside one. `count` is how many lines.
     case linesTruncated(count: Int)
 
-    /// The normalised text reached the device's 2048-byte scratch cap, so the
+    /// The normalised text reached the device's 8192-byte scratch cap, so the
     /// tail was dropped whole — never a line cut in half. `droppedLines`
     /// counts the lines lost.
     case scratchLimitReached(droppedLines: Int)
@@ -160,14 +160,15 @@ public struct LyricsWarningRecord: Hashable, Sendable {
         case let .linesDroppedBeyondCap(dropped):
             return "\(subject): \(dropped) timed line"
                 + (dropped == 1 ? "" : "s") + " dropped — the device shows"
-                + " at most 32."
+                + " at most \(DenPodLyrics.maxLines)."
         case let .linesTruncated(count):
             return "\(subject): \(count) long line"
                 + (count == 1 ? "" : "s") + " shortened to fit the device."
         case let .scratchLimitReached(droppedLines):
             return "\(subject): the last \(droppedLines) timed line"
                 + (droppedLines == 1 ? "" : "s") + " dropped — the device"
-                + " reads at most 2 KiB of lyrics."
+                + " reads at most \(DenPodLyrics.maxScratchBytes) bytes of"
+                + " lyrics."
         case .noTimedLines:
             return "\(subject): no timed lines to show, so none were sent."
         case let .offsetApplied(milliseconds):
@@ -189,14 +190,14 @@ public struct LyricsWarningRecord: Hashable, Sendable {
 public enum DenPodLyrics {
 
     /// `DEN_LIBRARY_LYRIC_LINES_MAX`.
-    public static let maxLines = 32
+    public static let maxLines = 96
 
-    /// `DEN_LIBRARY_LYRIC_LINE_BYTES`, NUL included: 63 bytes of text survive.
-    public static let maxLineBytes = 64
+    /// `DEN_LIBRARY_LYRIC_LINE_BYTES`, NUL included: 95 bytes of text survive.
+    public static let maxLineBytes = 96
     public static let maxTextBytesPerLine = maxLineBytes - 1
 
     /// `DEN_LIBRARY_LRC_SCRATCH_BYTES`.
-    public static let maxScratchBytes = 2048
+    public static let maxScratchBytes = 8192
 
     // MARK: - paths
 
@@ -394,7 +395,8 @@ public enum DenPodLyrics {
         if droppedByScratch > 0 {
             warnings.append(.scratchLimitReached(droppedLines: droppedByScratch))
             if kept.count - droppedByScratch == 0 {
-                // Unreachable today — a tag plus 63 bytes cannot fill 2 KiB —
+                // Unreachable while one serialised line fits the scratch —
+                // a tag plus 95 bytes is at most 107 bytes against 8 KiB —
                 // but a cap is a promise: if it ever could, the supply is
                 // empty and the warning above is the reason, said out loud.
                 warnings.append(.noTimedLines)

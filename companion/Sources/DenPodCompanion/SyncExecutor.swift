@@ -196,6 +196,12 @@ public enum SyncFailure: Equatable, Sendable {
     /// The disk refused. `reason` is the system's sentence, kept verbatim for the
     /// failure list.
     case io(reason: String)
+
+    /// Cancellation stopped the item before it finished. Any temporary file
+    /// was removed and an already-published destination was left untouched;
+    /// `SyncExecutor.execute(_ plan:)` omits a cancelled line from its entries
+    /// and sets `SyncReport.cancelled` instead of listing it among failures.
+    case cancelled
 }
 
 /// What one line of the plan did.
@@ -264,12 +270,24 @@ public struct SyncReport: Equatable, Sendable {
     /// not it was allowed to start.
     public let planRefusals: [PlanRefusal]
 
+    /// True when cancellation stopped the run before every item was attempted.
+    /// `entries` holds only the lines that fully finished (or genuinely failed)
+    /// before the stop; a line rolled back by cancellation is omitted, and no
+    /// remaining line is attempted. A cancelled run is not complete and its
+    /// abandoned lines are not file failures.
+    public let cancelled: Bool
+
     public init(refusal: SyncRefusal?, entries: [Entry],
-                planRefusals: [PlanRefusal] = []) {
+                planRefusals: [PlanRefusal] = [],
+                cancelled: Bool = false) {
         self.refusal = refusal
         self.entries = entries
         self.planRefusals = planRefusals
+        self.cancelled = cancelled
     }
+
+    /// Alias for `cancelled`, matching `SyncQueue.wasCancelled`.
+    public var wasCancelled: Bool { cancelled }
 
     /// Did the plan run at all?
     public var ran: Bool { refusal == nil }
@@ -288,8 +306,11 @@ public struct SyncReport: Equatable, Sendable {
     /// `planRefusals` for what the plan declined to name. Calling the run
     /// incomplete instead would put a track that is already correct on the device
     /// into §7.7's failure list, which is the misreport the two lists exist to keep
-    /// apart.
-    public var isComplete: Bool { refusal == nil && failures.isEmpty }
+    /// apart. A cancelled run is likewise not complete, with `cancelled` naming
+    /// the reason rather than a fabricated failure.
+    public var isComplete: Bool {
+        refusal == nil && !cancelled && failures.isEmpty
+    }
 
     /// Each file this run put on the device or moved to a new path, with the size
     /// measured from the disk rather than copied from the plan. It is what the next
@@ -411,9 +432,22 @@ public struct SyncExecutor: Sendable {
 
     private let uploads: any SyncUploadSource
 
-    public init(volume: URL, uploads: any SyncUploadSource) {
+    /// Optional cancellation predicate. It is consulted before each item, around
+    /// preparation, and between copy chunks and before a rename/removal commits;
+    /// returning true stops the run cleanly with no temporary or partial file
+    /// left behind. Swift task cancellation (`Task.isCancelled`) is honoured as
+    /// well, so a cancelled task also stops the executor.
+    private let cancellationPredicate: (@Sendable () -> Bool)?
+
+    public init(volume: URL, uploads: any SyncUploadSource,
+                isCancelled: (@Sendable () -> Bool)? = nil) {
         self.volume = volume.standardizedFileURL.resolvingSymlinksInPath()
         self.uploads = uploads
+        self.cancellationPredicate = isCancelled
+    }
+
+    private func isCancelledNow() -> Bool {
+        Task.isCancelled || (cancellationPredicate?() ?? false)
     }
 
     // MARK: - stale temporaries
@@ -506,11 +540,24 @@ public struct SyncExecutor: Sendable {
 
         var entries: [SyncReport.Entry] = []
         entries.reserveCapacity(plan.items.count)
+        var didCancel = false
         for item in plan.items {
-            entries.append(SyncReport.Entry(item: item, result: execute(item)))
+            if isCancelledNow() {
+                didCancel = true
+                break
+            }
+            let result = execute(item)
+            if case .failed(.cancelled) = result {
+                // The line was rolled back and is not a file failure; nothing
+                // after it was attempted.
+                didCancel = true
+                break
+            }
+            entries.append(SyncReport.Entry(item: item, result: result))
         }
         return SyncReport(refusal: nil, entries: entries,
-                          planRefusals: plan.refusals)
+                          planRefusals: plan.refusals,
+                          cancelled: didCancel)
     }
 
     // MARK: - one line
@@ -518,6 +565,7 @@ public struct SyncExecutor: Sendable {
     /// Run one line. This is the entry point a `SyncQueue` loop calls, so that
     /// §7.7's one-retry policy stays in the queue and is not re-implemented here.
     public func execute(_ item: PlanItem) -> SyncItemResult {
+        if isCancelledNow() { return .failed(.cancelled) }
         switch item.action {
         case .copy, .reduce, .convert, .convertToAAC320:
             return write(item)
@@ -531,6 +579,7 @@ public struct SyncExecutor: Sendable {
     // MARK: - writing
 
     private func write(_ item: PlanItem) -> SyncItemResult {
+        if isCancelledNow() { return .failed(.cancelled) }
         let destination: URL
         do {
             destination = try resolve(item.path)
@@ -538,8 +587,10 @@ public struct SyncExecutor: Sendable {
             return .failed(.planRefused(path: item.path))
         }
 
+        let preparation = uploads.preparation(for: item)
+        if isCancelledNow() { return .failed(.cancelled) }
         let upload: SyncUpload
-        switch uploads.preparation(for: item) {
+        switch preparation {
         case let .prepared(prepared):
             upload = prepared
         case .absent:
@@ -548,7 +599,11 @@ public struct SyncExecutor: Sendable {
             return .failed(.notPrepared(reason: nil))
         case let .refused(reason):
             // The producer tried and could not: §7.7's failure list carries its
-            // sentence rather than a bare "not prepared".
+            // sentence rather than a bare "not prepared". A producer stopped by
+            // cancellation is the cancellation, not a broken source.
+            if isCancelledNow() || reason == TranscodeError.cancelledReason {
+                return .failed(.cancelled)
+            }
             return .failed(.notPrepared(reason: reason))
         }
         guard isFile(upload.file) else {
@@ -567,6 +622,8 @@ public struct SyncExecutor: Sendable {
             expected = upload.hash
         }
 
+        if isCancelledNow() { return .failed(.cancelled) }
+
         // Source and destination are the same file (a staged file that lives
         // on the volume itself, or a symlink to it): copying it onto itself
         // would truncate it before the first chunk was read. Verify it
@@ -574,11 +631,13 @@ public struct SyncExecutor: Sendable {
         if isSameCanonicalFile(upload.file, destination) {
             do {
                 let actual = try ContentHash.of(fileAt: upload.file)
+                if isCancelledNow() { return .failed(.cancelled) }
                 guard actual == expected else {
                     return .failed(.hashMismatch(expected: expected, actual: actual))
                 }
                 return .copied(bytes: size(of: destination))
             } catch {
+                if isCancelledNow() { return .failed(.cancelled) }
                 return .failed(.io(reason: error.localizedDescription))
             }
         }
@@ -586,25 +645,30 @@ public struct SyncExecutor: Sendable {
         // Atomic publish: the bytes land in a hidden temporary sibling in the
         // destination folder, are `fsync`ed (`synchronize()` inside
         // `copyBytes`) and hash-verified there, and only then replace the
-        // destination in one rename. A pulled cable mid-copy therefore never
-        // leaves a partial file at `Music/<track>` — the destination keeps
-        // whatever it held (or nothing), and the next plan names the copy
-        // again (§7.7, "interruption resumes").
+        // destination in one rename. A pulled cable mid-copy or a cancelled
+        // sync therefore never leaves a partial file at `Music/<track>` — the
+        // destination keeps whatever it held (or nothing), and the next plan
+        // names the copy again (§7.7, "interruption resumes").
         var temporaryURL: URL?
         do {
             try makeParent(of: destination)
+            if isCancelledNow() { return .failed(.cancelled) }
             let temporary = destination.deletingLastPathComponent()
                 .appendingPathComponent(".denpod-tmp-\(UUID().uuidString)")
             temporaryURL = temporary
-            try copyBytes(from: upload.file, to: temporary)
+            try copyBytes(from: upload.file, to: temporary,
+                          isCancelled: { [self] in self.isCancelledNow() })
+            if isCancelledNow() { throw SyncCancelled() }
 
             let actual = try ContentHash.of(fileAt: temporary)
+            if isCancelledNow() { throw SyncCancelled() }
             guard actual == expected else {
                 try? FileManager.default.removeItem(at: temporary)
                 temporaryURL = nil
                 return .failed(.hashMismatch(expected: expected, actual: actual))
             }
 
+            if isCancelledNow() { throw SyncCancelled() }
             if FileManager.default.fileExists(atPath: destination.path) {
                 _ = try FileManager.default.replaceItemAt(destination,
                                                           withItemAt: temporary)
@@ -613,10 +677,16 @@ public struct SyncExecutor: Sendable {
             }
             temporaryURL = nil
             return .copied(bytes: size(of: destination))
+        } catch is SyncCancelled {
+            if let temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+            return .failed(.cancelled)
         } catch {
             if let temporaryURL {
                 try? FileManager.default.removeItem(at: temporaryURL)
             }
+            if isCancelledNow() { return .failed(.cancelled) }
             return .failed(.io(reason: error.localizedDescription))
         }
     }
@@ -646,6 +716,7 @@ public struct SyncExecutor: Sendable {
     // MARK: - moving
 
     private func move(_ item: PlanItem, from: String) -> SyncItemResult {
+        if isCancelledNow() { return .failed(.cancelled) }
         let source: URL
         do {
             source = try resolve(from)
@@ -672,6 +743,7 @@ public struct SyncExecutor: Sendable {
         guard !pathExists(destination) else {
             return .failed(.destinationOccupied(path: item.path))
         }
+        if isCancelledNow() { return .failed(.cancelled) }
 
         // Verified before it moves, because a file the index mislabels must not
         // be carried to a new name where the mislabel becomes permanent.
@@ -679,16 +751,21 @@ public struct SyncExecutor: Sendable {
         do {
             actual = try ContentHash.of(fileAt: source)
         } catch {
+            if isCancelledNow() { return .failed(.cancelled) }
             return .failed(.io(reason: error.localizedDescription))
         }
+        if isCancelledNow() { return .failed(.cancelled) }
         guard actual == item.sourceHash else {
             return .failed(.hashMismatch(expected: item.sourceHash, actual: actual))
         }
 
         do {
+            if isCancelledNow() { return .failed(.cancelled) }
             try makeParent(of: destination)
+            if isCancelledNow() { return .failed(.cancelled) }
             try FileManager.default.moveItem(at: source, to: destination)
         } catch {
+            if isCancelledNow() { return .failed(.cancelled) }
             return .failed(.io(reason: error.localizedDescription))
         }
         return .renamed(from: from, bytes: size(of: destination))
@@ -697,6 +774,7 @@ public struct SyncExecutor: Sendable {
     // MARK: - deleting
 
     private func erase(_ item: PlanItem) -> SyncItemResult {
+        if isCancelledNow() { return .failed(.cancelled) }
         let target: URL
         do {
             target = try resolve(item.path)
@@ -710,6 +788,7 @@ public struct SyncExecutor: Sendable {
         guard isFile(target) else {
             return .removed(bytes: 0)
         }
+        if isCancelledNow() { return .failed(.cancelled) }
 
         // §7.3 and §9.1: the plan names content. A file at this path that is not
         // this content is something the plan did not name, and it stays.
@@ -717,16 +796,20 @@ public struct SyncExecutor: Sendable {
         do {
             actual = try ContentHash.of(fileAt: target)
         } catch {
+            if isCancelledNow() { return .failed(.cancelled) }
             return .failed(.io(reason: error.localizedDescription))
         }
+        if isCancelledNow() { return .failed(.cancelled) }
         guard actual == item.sourceHash else {
             return .failed(.hashMismatch(expected: item.sourceHash, actual: actual))
         }
 
         let bytes = size(of: target)
+        if isCancelledNow() { return .failed(.cancelled) }
         do {
             try FileManager.default.removeItem(at: target)
         } catch {
+            if isCancelledNow() { return .failed(.cancelled) }
             return .failed(.io(reason: error.localizedDescription))
         }
         // The directory it lived in is left in place: the plan named a file, not
@@ -785,7 +868,9 @@ public struct SyncExecutor: Sendable {
     /// itself, truncating whatever is at the destination. A partial file from an
     /// interrupted sync sits at exactly this path, and §7.7's "interruption
     /// resumes" means writing over it, not after it.
-    private func copyBytes(from source: URL, to destination: URL) throws {
+    private func copyBytes(from source: URL, to destination: URL,
+                           isCancelled: () -> Bool) throws
+    {
         guard FileManager.default.createFile(atPath: destination.path, contents: nil)
         else {
             throw DiskError(reason: "could not create \(destination.path)")
@@ -796,13 +881,19 @@ public struct SyncExecutor: Sendable {
 
         let output = try FileHandle(forWritingTo: destination)
         do {
-            while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            while true {
+                if isCancelled() { throw SyncCancelled() }
+                guard let chunk = try input.read(upToCount: 64 * 1024),
+                      !chunk.isEmpty else { break }
+                if isCancelled() { throw SyncCancelled() }
                 try output.write(contentsOf: chunk)
             }
+            if isCancelled() { throw SyncCancelled() }
             // `fsync` before close: the caller renames this file into place
             // and holds the destination to its hash, so the bytes must be on
             // the disk, not only in a buffer, before the rename is allowed.
             try output.synchronize()
+            if isCancelled() { throw SyncCancelled() }
         } catch {
             try? output.close()
             throw error
@@ -847,6 +938,9 @@ public struct SyncExecutor: Sendable {
 
 /// A path the volume may not have.
 private struct PathRefused: Error {}
+
+/// Cancellation stopped a copy before publish; the temporary is removed.
+private struct SyncCancelled: Error {}
 
 /// An error with a sentence a person can read; `localizedDescription` otherwise
 /// turns a struct into "the operation could not be completed".

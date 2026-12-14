@@ -42,12 +42,33 @@ public enum SyncPlanner {
     ///     holds exactly those bytes there. Keyed apart from `Track` because
     ///     the lyrics are different bytes with their own identity, written
     ///     beside the track rather than inside it.
+    ///   - removeDeviceHashes: explicitly selected device content to remove,
+    ///     matched against `DeviceEntry.sourceHash`. Unlike
+    ///     `removeUnlistedDeviceEntries`, selection is per entry: in additive
+    ///     mode it deletes exactly the chosen device tracks and leaves every
+    ///     other existing track alone. A selected track's derived `.lrc`
+    ///     sidecar is removed with it. Default empty leaves every existing
+    ///     caller's behaviour unchanged.
+    ///   - removeDevicePaths: explicitly selected device paths to remove.
+    ///     Matching uses §9.4's volume fold — case-insensitive and
+    ///     Unicode-canonical (`foldedDevicePath`) — so a selection spelled
+    ///     with another case or NFC/NFD composition names the same file.
+    ///     Like `removeDeviceHashes`, a selected audio entry's matching `.lrc`
+    ///     sidecar is removed too. Default empty.
+    ///
+    /// When a selected device entry is also named by a library track (same
+    /// content and same destination, or explicit hash selection), the
+    /// library line is skipped for this plan rather than deleting the chosen
+    /// file and immediately writing it back. A different library track at
+    /// the same path still runs after the removal, so replacement works.
     public static func plan(library: [Track],
                             device: DeviceSnapshot,
                             transformedBytes: [ContentHash: UInt64] = [:],
                             removeUnlistedDeviceEntries: Bool = true,
                             convertAllToAAC320: Bool = false,
-                            lyricsByTrack: [ContentHash: LyricsSupply] = [:])
+                            lyricsByTrack: [ContentHash: LyricsSupply] = [:],
+                            removeDeviceHashes: Set<ContentHash> = [],
+                            removeDevicePaths: Set<String> = [])
         -> SyncPlan
     {
         // One entry per source hash. A second device file claiming the same
@@ -64,6 +85,53 @@ public enum SyncPlanner {
             }
         }
 
+        // Explicit selective removals: the entries a person chose on the
+        // device browse list. Paths fold exactly as §9.4's volume resolves
+        // them, so a selection under another case or Unicode composition
+        // still names the file the snapshot holds.
+        let selectedFoldedPaths = Set(removeDevicePaths.map(foldedDevicePath))
+        let allSelectedEntries = device.entries.filter { entry in
+            removeDeviceHashes.contains(entry.sourceHash)
+                || selectedFoldedPaths.contains(foldedDevicePath(entry.path))
+        }
+        let selectedPrimaryKeys = bySource.compactMap { hash, entry -> ContentHash? in
+            (removeDeviceHashes.contains(hash)
+                || selectedFoldedPaths.contains(foldedDevicePath(entry.path)))
+                ? hash : nil
+        }
+        var selectedEntries: [DeviceEntry] = []
+        for hash in selectedPrimaryKeys {
+            if let entry = bySource.removeValue(forKey: hash) {
+                selectedEntries.append(entry)
+            }
+        }
+        selectedEntries.sort { $0.path < $1.path }
+        let selectedHashesOnDevice = Set(
+            allSelectedEntries.map(\.sourceHash)
+                .filter { removeDeviceHashes.contains($0) })
+
+        // A library track whose destination is one of the selected removals
+        // would be deleted and written straight back in the same sync. It is
+        // skipped for this plan; a library track with different content at
+        // the same path still runs, after the removal vacates the name.
+        func libraryTrackWasSelectedForRemoval(_ track: Track) -> Bool {
+            if removeDeviceHashes.contains(track.contentHash),
+               selectedHashesOnDevice.contains(track.contentHash) {
+                return true
+            }
+            let destination: String
+            if convertAllToAAC320, track.blanketConversionApplies {
+                destination = blanketAACPath(track.path)
+            } else {
+                destination = track.path
+            }
+            let foldedDestination = foldedDevicePath(destination)
+            return allSelectedEntries.contains { entry in
+                entry.sourceHash == track.contentHash
+                    && foldedDevicePath(entry.path) == foldedDestination
+            }
+        }
+
         var copies: [PlanItem] = []
         var reductions: [PlanItem] = []
         var conversions: [PlanItem] = []
@@ -77,7 +145,7 @@ public enum SyncPlanner {
         // preferred — the same rule the audio duplicates above follow.
         var deviceLyricsByFoldedPath: [String: LyricsDeviceEntry] = [:]
         for entry in device.lyricsEntries.sorted(by: { $0.path < $1.path }) {
-            let folded = entry.path.lowercased()
+            let folded = foldedDevicePath(entry.path)
             if deviceLyricsByFoldedPath[folded] == nil {
                 deviceLyricsByFoldedPath[folded] = entry
             }
@@ -86,6 +154,7 @@ public enum SyncPlanner {
         var lyricsCopies: [PlanItem] = []
         var lyricsRenames: [PlanItem] = []
         var desiredLyricsFolds: Set<String> = []
+        var desiredLyricsHashes: [String: ContentHash] = [:]
         // Folds a lyrics rename moves away from: still on the device when the
         // removals run, and the rename needs the file, so the stale-removal
         // pass below must leave them — as a track's own rename is consumed
@@ -103,8 +172,9 @@ public enum SyncPlanner {
                           audioWillRename: Bool) {
             guard let supply = lyricsByTrack[track.contentHash] else { return }
             let desiredPath = DenPodLyrics.devicePath(forTrackPath: track.path)
-            let desiredFolded = desiredPath.lowercased()
+            let desiredFolded = foldedDevicePath(desiredPath)
             desiredLyricsFolds.insert(desiredFolded)
+            desiredLyricsHashes[desiredFolded] = supply.contentHash
             for warning in supply.warnings {
                 lyricsWarnings.append(LyricsWarningRecord(
                     trackHash: track.contentHash, lyricsPath: desiredPath,
@@ -117,14 +187,15 @@ public enum SyncPlanner {
             }
             if audioWillRename, let held {
                 let oldPath = DenPodLyrics.devicePath(forTrackPath: held.path)
-                if oldPath.lowercased() != desiredFolded,
-                   let stale = deviceLyricsByFoldedPath[oldPath.lowercased()],
+                let oldFolded = foldedDevicePath(oldPath)
+                if oldFolded != desiredFolded,
+                   let stale = deviceLyricsByFoldedPath[oldFolded],
                    stale.sourceHash == supply.contentHash {
                     lyricsRenames.append(PlanItem(
                         action: .rename(from: stale.path),
                         sourceHash: supply.contentHash, path: desiredPath,
                         bytes: nil, kind: track.kind))
-                    renamedAwayLyricsFolds.insert(stale.path.lowercased())
+                    renamedAwayLyricsFolds.insert(oldFolded)
                     return
                 }
             }
@@ -149,8 +220,11 @@ public enum SyncPlanner {
         var heldPathsByFoldedPath: [String: String] = [:]
 
         for track in library {
+            if libraryTrackWasSelectedForRemoval(track) {
+                continue
+            }
             if let held = bySource.removeValue(forKey: track.contentHash) {
-                let folded = held.path.lowercased()
+                let folded = foldedDevicePath(held.path)
                 if heldPathsByFoldedPath[folded] == nil {
                     heldPathsByFoldedPath[folded] = held.path
                 }
@@ -232,7 +306,7 @@ public enum SyncPlanner {
         var occupied = heldPathsByFoldedPath
         if !removeUnlistedDeviceEntries {
             for entry in bySource.values.sorted(by: { $0.path < $1.path }) {
-                let folded = entry.path.lowercased()
+                let folded = foldedDevicePath(entry.path)
                 if occupied[folded] == nil {
                     occupied[folded] = entry.path
                 }
@@ -274,9 +348,19 @@ public enum SyncPlanner {
         // true; leftover duplicates from interrupted syncs are always removed.
         var removals: [PlanItem] = []
         var freed: UInt64 = 0
-        let removalCandidates = removeUnlistedDeviceEntries
-            ? bySource.values.sorted(by: { $0.path < $1.path }) + duplicates
-            : duplicates
+        let removalCandidates: [DeviceEntry]
+        if removeUnlistedDeviceEntries {
+            // Mirror mode keeps its existing order (unlisted sorted, then
+            // duplicates), with any explicitly selected primary entries
+            // folded into the sorted unlisted group.
+            removalCandidates = (bySource.values.sorted(by: { $0.path < $1.path })
+                + selectedEntries).sorted(by: { $0.path < $1.path }) + duplicates
+        } else {
+            // Additive mode removes exactly the explicit selection; pre-existing
+            // unselected tracks stay intact, while leftover duplicates still go
+            // as §7.3's one-library rule requires.
+            removalCandidates = selectedEntries + duplicates
+        }
         for entry in removalCandidates {
             removals.append(PlanItem(action: .remove, sourceHash: entry.sourceHash,
                                       path: entry.path, bytes: 0,
@@ -293,17 +377,49 @@ public enum SyncPlanner {
         // file at that path, and a second record of it is not a second file
         // to keep.
         var lyricsRemovals: [PlanItem] = []
+        var removedLyricsFolds: Set<String> = []
+        let keptLyricsPaths = Set(deviceLyricsByFoldedPath.values.map(\.path))
         if removeUnlistedDeviceEntries {
-            let keptPaths = Set(deviceLyricsByFoldedPath.values.map(\.path))
             for entry in device.lyricsEntries.sorted(by: { $0.path < $1.path })
-            where !renamedAwayLyricsFolds.contains(entry.path.lowercased())
-                && (!desiredLyricsFolds.contains(entry.path.lowercased())
-                    || !keptPaths.contains(entry.path)) {
+            where !renamedAwayLyricsFolds.contains(foldedDevicePath(entry.path))
+                && (!desiredLyricsFolds.contains(foldedDevicePath(entry.path))
+                    || !keptLyricsPaths.contains(entry.path)) {
                 lyricsRemovals.append(PlanItem(
                     action: .remove, sourceHash: entry.sourceHash,
                     path: entry.path, bytes: 0, kind: entry.kind))
+                removedLyricsFolds.insert(foldedDevicePath(entry.path))
                 freed += entry.bytes
             }
+        }
+
+        // Explicitly selected audio takes its matching `.lrc` sidecar with
+        // it, even in additive mode. A directly selected `.lrc` path or hash
+        // is honoured as well. If a library track still wants that exact
+        // sidecar bytes at the same folded path, it stays: removing it would
+        // leave the kept track without the words that were already correct.
+        var selectedLyricsFolds: Set<String> = []
+        for entry in allSelectedEntries {
+            selectedLyricsFolds.insert(foldedDevicePath(
+                DenPodLyrics.devicePath(forTrackPath: entry.path)))
+        }
+        for path in removeDevicePaths {
+            selectedLyricsFolds.insert(foldedDevicePath(path))
+        }
+        for entry in device.lyricsEntries
+        where removeDeviceHashes.contains(entry.sourceHash) {
+            selectedLyricsFolds.insert(foldedDevicePath(entry.path))
+        }
+        for entry in device.lyricsEntries.sorted(by: { $0.path < $1.path }) {
+            let folded = foldedDevicePath(entry.path)
+            guard selectedLyricsFolds.contains(folded),
+                  !removedLyricsFolds.contains(folded),
+                  !renamedAwayLyricsFolds.contains(folded),
+                  desiredLyricsHashes[folded] != entry.sourceHash else { continue }
+            lyricsRemovals.append(PlanItem(
+                action: .remove, sourceHash: entry.sourceHash,
+                path: entry.path, bytes: 0, kind: entry.kind))
+            removedLyricsFolds.insert(folded)
+            freed += entry.bytes
         }
 
         // §7.7: "Playable files go first; the queue is then topped up as
@@ -373,7 +489,7 @@ public enum SyncPlanner {
             // the plan held for it, so this lookup folds exactly as
             // `volumeTreatsAsOnePath` does (`lowercased()` on both sides)
             // while naming the held spelling a refusal has always named.
-            let folded = item.path.lowercased()
+            let folded = foldedDevicePath(item.path)
             if let heldPath = occupied[folded] {
                 refusals.append(makeRefusal(heldPath, item.path))
             } else {
@@ -409,6 +525,16 @@ public enum SyncPlanner {
     private static func volumeTreatsAsOnePath(_ held: String,
                                               _ asked: String) -> Bool
     {
-        held.lowercased() == asked.lowercased()
+        foldedDevicePath(held) == foldedDevicePath(asked)
+    }
+
+    /// The key §9.4's HFS+ music volume resolves two spellings by: Unicode
+    /// canonically decomposed and lowercased. Swift's String comparison also
+    /// folds canonical composition, but spelling the fold explicitly makes
+    /// path selection and collision dictionaries agree with the volume's
+    /// normalization-independent identity even before comparison.
+    public static func foldedDevicePath(_ path: String) -> String {
+        path.decomposedStringWithCanonicalMapping.lowercased()
+            .decomposedStringWithCanonicalMapping
     }
 }

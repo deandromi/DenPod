@@ -138,4 +138,48 @@ final class EndToEndSyncTests: XCTestCase {
                        [.removed(bytes: 3), .copied(bytes: 5)])
         XCTAssertEqual(try inventory(), ["Music/Song.flac": track.contentHash])
     }
+
+    // MARK: - 32 kHz is native, not transcoded
+
+    /// §11.5: 32 kHz plays natively, so a 32 kHz file is planned as `.copy`
+    /// and written byte for byte from the Mac's file. The producer answers
+    /// `.absent` for the copy line, and the composed seam never asks it for a
+    /// transcode.
+    func testThirtyTwoKilolhertzTrackCopiesWithoutTranscoding() throws {
+        let bytes = Data(repeating: 0x32, count: 320)
+        let source = library.appendingPathComponent("ThirtyTwo.flac")
+        try bytes.write(to: source)
+        let hash = try ContentHash.of(fileAt: source)
+        let track = Track(contentHash: hash, path: "Music/ThirtyTwo.flac",
+                          bytes: UInt64(bytes.count), format: .flac,
+                          sampleRate: 32_000, bitDepth: 16)
+        let plan = SyncPlanner.plan(
+            library: [track],
+            device: DeviceSnapshot(entries: [], freeBytes: 1_000))
+
+        XCTAssertEqual(plan.items.map(\.action), [.copy])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/ThirtyTwo.flac"])
+
+        let workspace = sandbox.appendingPathComponent("transcode-workspace",
+                                                       isDirectory: true)
+        let transcoder = SyncTranscoder(
+            workspace: workspace,
+            library: [track.contentHash: TranscodeSource(file: source,
+                                                         track: track)])
+        let copyItem = plan.items[0]
+        XCTAssertEqual(transcoder.preparation(for: copyItem), .absent,
+                       "a 32 kHz copy is the app's file, not a transcode line")
+
+        let uploads = ComposedUploads(
+            copies: PreparedUploads([
+                track.contentHash: SyncUpload(file: source, hash: hash),
+            ]),
+            rewrites: transcoder)
+        let report = SyncExecutor(volume: volume, uploads: uploads).execute(plan)
+
+        XCTAssertTrue(report.isComplete)
+        XCTAssertEqual(report.entries.map(\.result),
+                       [.copied(bytes: UInt64(bytes.count))])
+        XCTAssertEqual(try inventory(), ["Music/ThirtyTwo.flac": track.contentHash])
+    }
 }

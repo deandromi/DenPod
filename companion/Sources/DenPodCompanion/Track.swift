@@ -56,16 +56,14 @@ public struct Track: Hashable, Sendable {
             // so the value here says only "a different container".
             return .convert
         }
-        // Above 48 kHz the rate comes down to 48 kHz; below 44.1 kHz it is
-        // normalised up to 48 kHz (the HAL has no 32 kHz path yet, and 48 kHz
-        // preserves the source's full bandwidth). 44.1/48 kHz copy as they are.
-        let rate: UInt32?
-        if sampleRate > DeviceLimits.highestPlayableHz
-            || sampleRate < DeviceLimits.lowestNativeHz {
-            rate = DeviceLimits.highestPlayableHz
-        } else {
-            rate = nil
-        }
+        // §11.5: only 32, 44.1 and 48 kHz play natively (32 kHz runs the
+        // codec at 48 kHz with an 8 MHz MCLK). Every other rate — above
+        // 48 kHz, below 32 kHz, or an unsupported rate inside that band such
+        // as 33, 37.8 or 40 kHz — is normalised to 48 kHz, which preserves
+        // the source's full bandwidth. Only those three exact rates copy as
+        // they are.
+        let rate: UInt32? = DeviceLimits.isNativePlayableRate(sampleRate)
+            ? nil : DeviceLimits.highestPlayableHz
         let depth: UInt16? = bitDepth > DeviceLimits.deepestPlayableBits
             ? DeviceLimits.deepestPlayableBits : nil
         if rate == nil && depth == nil { return .none }

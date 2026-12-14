@@ -14,10 +14,94 @@ public struct DenPodPlaylist: Codable, Equatable, Identifiable, Hashable, Sendab
         self.name = trimmed
         self.trackPaths = trackPaths
     }
+
+    // MARK: - editing helpers
+
+    /// Append `path` after normalising it to the device's NFD spelling.
+    /// Returns `false` when the path is already present, so a repeated drop
+    /// cannot duplicate a track.
+    @discardableResult
+    public mutating func addTrack(_ path: String) throws -> Bool {
+        let normalized = try PlaylistCodec.normalizeTrackPath(path)
+        guard !trackPaths.contains(normalized) else { return false }
+        trackPaths.append(normalized)
+        return true
+    }
+
+    /// Remove the track at `index`; returns `false` when out of bounds.
+    @discardableResult
+    public mutating func removeTrack(at index: Int) -> Bool {
+        guard trackPaths.indices.contains(index) else { return false }
+        trackPaths.remove(at: index)
+        return true
+    }
+
+    /// Remove every occurrence of `path` after normalising it. Returns whether
+    /// anything was removed.
+    @discardableResult
+    public mutating func removeTrack(path: String) -> Bool {
+        guard let normalized = try? PlaylistCodec.normalizeTrackPath(path) else {
+            return false
+        }
+        let before = trackPaths.count
+        trackPaths.removeAll { $0 == normalized }
+        return trackPaths.count != before
+    }
+
+    /// Move the track at `source` so it ends up at `destination` in the
+    /// resulting order. Both indices must be valid positions in the playlist.
+    @discardableResult
+    public mutating func moveTrack(from source: Int, to destination: Int) -> Bool {
+        guard trackPaths.indices.contains(source),
+              trackPaths.indices.contains(destination),
+              source != destination else {
+            return false
+        }
+        let moved = trackPaths.remove(at: source)
+        trackPaths.insert(moved, at: destination)
+        return true
+    }
+
+    /// Rename the playlist. A derived id (`id == old name` or empty) follows
+    /// the new sanitized name; a caller-supplied id stays stable.
+    public mutating func rename(to newName: String) throws {
+        let oldName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitized = try PlaylistCodec.sanitizeName(newName)
+        name = sanitized
+        if id.isEmpty || id == oldName {
+            id = sanitized
+        }
+    }
+
+    /// Non-mutating rename convenience for callers that keep playlists in an
+    /// array and want the updated value back.
+    public func renamed(to newName: String) throws -> DenPodPlaylist {
+        var copy = self
+        try copy.rename(to: newName)
+        return copy
+    }
+
+    /// Replace every occurrence of one device track path with another, both
+    /// normalised to NFD. Used when a file is renamed and its playlist
+    /// membership should follow it. Returns whether anything changed.
+    @discardableResult
+    public mutating func replaceTrackPath(_ oldPath: String,
+                                          with newPath: String) throws -> Bool {
+        let oldNormalized = try PlaylistCodec.normalizeTrackPath(oldPath)
+        let newNormalized = try PlaylistCodec.normalizeTrackPath(newPath)
+        guard oldNormalized != newNormalized else { return false }
+        var changed = false
+        for index in trackPaths.indices where trackPaths[index] == oldNormalized {
+            trackPaths[index] = newNormalized
+            changed = true
+        }
+        return changed
+    }
 }
 
 public enum PlaylistError: Error, Equatable, LocalizedError {
     case invalidPlaylistName(String)
+    case duplicatePlaylistName(String)
     case unsafeTrackPath(String)
     /// An existing `.m3u`/`.m3u8` file on the volume could not be read or
     /// parsed. Named apart from "no playlists" because silently dropping
@@ -28,6 +112,8 @@ public enum PlaylistError: Error, Equatable, LocalizedError {
         switch self {
         case .invalidPlaylistName(let name):
             return "invalid playlist name: \"\(name)\""
+        case .duplicatePlaylistName(let name):
+            return "a playlist named \"\(name)\" already exists"
         case .unsafeTrackPath(let path):
             return "unsafe playlist track path: \"\(path)\""
         case .readFailed(let path):
@@ -86,7 +172,11 @@ public enum PlaylistCodec {
                                 skipInvalidLines: Bool = false) throws -> DenPodPlaylist {
         let safeName = try sanitizeName(name)
         var paths: [String] = []
-        let lines = text
+        // A UTF-8 BOM belongs to the encoding, not to the first line; left in
+        // place it would become part of a track path or corrupt `#EXTM3U`.
+        let withoutBOM = text.hasPrefix("\u{FEFF}")
+            ? String(text.dropFirst()) : text
+        let lines = withoutBOM
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
