@@ -79,6 +79,19 @@ final class TranscoderTests: XCTestCase {
         return url
     }
 
+    /// A real MP3 at a podcast rate, mono or stereo. libmp3lame is the
+    /// fixture encoder only — nothing in the app encodes MP3 (afconvert
+    /// cannot, which is the fact under test below).
+    private func makeMP3(rate: UInt32, channels: Int, bitrate: String,
+                         named name: String) throws -> URL {
+        let url = library.appendingPathComponent(name)
+        try ffmpeg(["-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=0.5:sample_rate=\(rate)",
+                    "-ac", String(channels), "-c:a", "libmp3lame",
+                    "-b:a", bitrate, url.path])
+        return url
+    }
+
     private func makeVorbis(rate: UInt32 = 44_100) throws -> URL {
         let url = library.appendingPathComponent("tone.ogg")
         try ffmpeg(["-f", "lavfi",
@@ -193,6 +206,7 @@ final class TranscoderTests: XCTestCase {
         let profile: String?
         let sampleRate: UInt32
         let bits: UInt16?
+        let channels: Int
     }
 
     /// What the file is, in a form a test can state. ffprobe reads the headers the
@@ -202,7 +216,7 @@ final class TranscoderTests: XCTestCase {
         let json = try run("/usr/bin/env",
                            ["ffprobe", "-v", "error", "-select_streams", "a:0",
                             "-show_entries",
-                            "stream=codec_name,profile,sample_rate,bits_per_raw_sample,bits_per_sample",
+                            "stream=codec_name,profile,sample_rate,bits_per_raw_sample,bits_per_sample,channels",
                             "-of", "json", url.path])
         let data = Data(json.utf8)
         let object = try JSONSerialization.jsonObject(with: data)
@@ -221,7 +235,9 @@ final class TranscoderTests: XCTestCase {
             codec: stream["codec_name"] as? String ?? "",
             profile: stream["profile"] as? String,
             sampleRate: UInt32(stream["sample_rate"] as? String ?? "") ?? 0,
-            bits: rawBits ?? sampleBits)
+            bits: rawBits ?? sampleBits,
+            channels: (stream["channels"] as? NSNumber)?.intValue
+                ?? Int(stream["channels"] as? String ?? "") ?? 0)
     }
 
     /// Decode a file to the canonical PCM shape, exactly as the producer's first
@@ -333,6 +349,74 @@ final class TranscoderTests: XCTestCase {
         XCTAssertEqual(try ContentHash.of(fileAt: volumeFile("Music/tone.m4a")),
                        upload.hash)
         XCTAssertEqual(report.placed.first?.sourceHash, track.contentHash)
+    }
+
+    /// The low-rate MP3 regression, mono — the podcast speech file. At
+    /// 22.05 kHz the device cannot play it (§11.5) and afconvert cannot
+    /// re-encode MP3, so the plan is a `.convert` to the `.m4a`
+    /// destination even though the track was built with its `.mp3` path,
+    /// and the artefact is AAC-LC at 48 kHz. The bitrate is the mono cap:
+    /// afconvert refuses 320 kbps mono (`!dat`, measured), so routing this
+    /// file through an uncapped AAC 320 target would fail the sync again
+    /// at the encoder instead of at the policy.
+    func testLowRateMonoMP3BecomesAACLCAt48kMono() throws {
+        let source = try makeMP3(rate: 22_050, channels: 1, bitrate: "32k",
+                                 named: "episode-mono.mp3")
+        let track = try track(source, devicePath: "Podcasts/episode.mp3",
+                              format: .mp3, rate: 22_050, depth: 16)
+        let plan = plan([track])
+
+        XCTAssertEqual(plan.items.map(\.action), [.convert])
+        XCTAssertEqual(plan.items.first?.path, "Podcasts/episode.m4a")
+
+        let transcodeSource = TranscodeSource(file: source, track: track,
+                                              channels: 1)
+        let target = try XCTUnwrap(TranscodePolicy.target(
+            for: plan.items[0], from: transcodeSource))
+        XCTAssertEqual(target.format, .aacLC)
+        XCTAssertEqual(target.sampleRate, 48_000)
+        XCTAssertEqual(target.bitrate, 160_000)
+
+        let upload = try upload(from: producer([
+            track.contentHash: transcodeSource,
+        ]), for: plan.items[0])
+        XCTAssertEqual(upload.file.pathExtension, "m4a")
+        let artefact = try probe(upload.file)
+        XCTAssertEqual(artefact.codec, "aac")
+        XCTAssertEqual(artefact.profile, "LC")
+        XCTAssertEqual(artefact.sampleRate, 48_000)
+        XCTAssertEqual(artefact.channels, 1)
+    }
+
+    /// The stereo twin at 24 kHz: same conversion, uncapped bitrate. The
+    /// cap is per channel, not a lower blanket rate for every AAC file.
+    func testLowRateStereoMP3BecomesAACLCAt48kStereo() throws {
+        let source = try makeMP3(rate: 24_000, channels: 2, bitrate: "64k",
+                                 named: "episode-stereo.mp3")
+        let track = try track(source, devicePath: "Podcasts/episode.mp3",
+                              format: .mp3, rate: 24_000, depth: 16)
+        let plan = plan([track])
+
+        XCTAssertEqual(plan.items.map(\.action), [.convert])
+        XCTAssertEqual(plan.items.first?.path, "Podcasts/episode.m4a")
+
+        let transcodeSource = TranscodeSource(file: source, track: track,
+                                              channels: 2)
+        let target = try XCTUnwrap(TranscodePolicy.target(
+            for: plan.items[0], from: transcodeSource))
+        XCTAssertEqual(target.format, .aacLC)
+        XCTAssertEqual(target.sampleRate, 48_000)
+        XCTAssertEqual(target.bitrate, 320_000)
+
+        let upload = try upload(from: producer([
+            track.contentHash: transcodeSource,
+        ]), for: plan.items[0])
+        XCTAssertEqual(upload.file.pathExtension, "m4a")
+        let artefact = try probe(upload.file)
+        XCTAssertEqual(artefact.codec, "aac")
+        XCTAssertEqual(artefact.profile, "LC")
+        XCTAssertEqual(artefact.sampleRate, 48_000)
+        XCTAssertEqual(artefact.channels, 2)
     }
 
     /// §11.5: 44.1 plays natively, so a 44.1 source is not resampled to 48. The

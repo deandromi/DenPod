@@ -119,12 +119,8 @@ public enum SyncPlanner {
                selectedHashesOnDevice.contains(track.contentHash) {
                 return true
             }
-            let destination: String
-            if convertAllToAAC320, track.blanketConversionApplies {
-                destination = blanketAACPath(track.path)
-            } else {
-                destination = track.path
-            }
+            let destination = effectiveDestinationPath(
+                for: track, convertAllToAAC320: convertAllToAAC320)
             let foldedDestination = foldedDevicePath(destination)
             return allSelectedEntries.contains { entry in
                 entry.sourceHash == track.contentHash
@@ -232,20 +228,27 @@ public enum SyncPlanner {
                 // §7.7: the content is what identifies a track, so a different
                 // path is a move and not a transfer.
                 var audioWillRename = false
-                if held.path != track.path {
+                // The destination this library track names: a blanket or
+                // low-rate-MP3 conversion writes `.m4a` even when the track
+                // was built by hand with its source path, so a file a
+                // previous sync converted there is a match, not a rename
+                // back to the source container's name.
+                let desiredPath = effectiveDestinationPath(
+                    for: track, convertAllToAAC320: convertAllToAAC320)
+                if held.path != desiredPath {
                     // …unless the volume cannot tell the two paths apart. §9.4's
                     // music volume is HFS+, which resolves case-insensitively, so
                     // `Music/A.flac` and `Music/a.flac` are one file and the
                     // executor refuses the move as `destinationOccupied`. Refusing
                     // it here is the honest version: no failure is recorded for a
                     // track that is already on the device under the other case.
-                    if volumeTreatsAsOnePath(held.path, track.path) {
+                    if volumeTreatsAsOnePath(held.path, desiredPath) {
                         refusals.append(.caseOnlyRename(heldPath: held.path,
-                                                        path: track.path))
+                                                        path: desiredPath))
                     } else {
                         renames.append(PlanItem(action: .rename(from: held.path),
                                                 sourceHash: track.contentHash,
-                                                path: track.path, bytes: nil,
+                                                path: desiredPath, bytes: nil,
                                                 kind: track.kind))
                         audioWillRename = true
                     }
@@ -265,7 +268,8 @@ public enum SyncPlanner {
                 conversions.append(PlanItem(
                     action: .convertToAAC320,
                     sourceHash: track.contentHash,
-                    path: Self.blanketAACPath(track.path),
+                    path: effectiveDestinationPath(
+                        for: track, convertAllToAAC320: convertAllToAAC320),
                     bytes: transformedBytes[track.contentHash],
                     kind: track.kind))
                 decideLyrics(track: track, held: nil, audioWillRename: false)
@@ -288,7 +292,9 @@ public enum SyncPlanner {
             case .convert:
                 conversions.append(PlanItem(action: .convert,
                                              sourceHash: track.contentHash,
-                                             path: track.path,
+                                             path: effectiveDestinationPath(
+                                                 for: track,
+                                                 convertAllToAAC320: convertAllToAAC320),
                                              bytes: transformedBytes[track.contentHash],
                                              kind: track.kind))
             }
@@ -448,6 +454,28 @@ public enum SyncPlanner {
         return SyncPlan(items: items, requiredBytes: required, freedBytes: freed,
                         unknownSizes: unknown, freeBytes: device.freeBytes,
                         refusals: refusals, lyricsWarnings: lyricsWarnings)
+    }
+
+    /// The path a library track's file will occupy on the device. A blanket
+    /// AAC 320 conversion and a low-rate MP3's automatic conversion both
+    /// write AAC-LC in `.m4a`, whatever path the track carries — staging
+    /// already names the `.m4a` destination, and this makes a directly
+    /// constructed track (a plan built by hand, a test) agree with it:
+    /// plan item, file on the volume and index record name one container.
+    /// Every other track keeps its path, including a refused-format
+    /// conversion, whose staging-time extension already is the target's.
+    static func effectiveDestinationPath(for track: Track,
+                                         convertAllToAAC320: Bool) -> String
+    {
+        if convertAllToAAC320, track.blanketConversionApplies {
+            return blanketAACPath(track.path)
+        }
+        if track.kind != .games, track.kind != .settings,
+           track.format == .mp3,
+           !DeviceLimits.isNativePlayableRate(track.sampleRate) {
+            return blanketAACPath(track.path)
+        }
+        return track.path
     }
 
     /// The destination a blanket AAC 320 conversion writes: the track's path

@@ -101,18 +101,28 @@ public struct TranscodeSource: Equatable, Sendable {
     public let sampleRate: UInt32
     public let bitDepth: UInt16
 
+    /// Channel count, measured where the scan measured the rate. The policy
+    /// needs it for one fact only: CoreAudio's AAC encoder refuses a 320 kbps
+    /// mono stream (`Couldn't set audio converter property ('!dat')`,
+    /// measured with afconvert on a mono 48 kHz PCM), so an automatic
+    /// conversion's bitrate is capped per channel. Defaults to stereo —
+    /// the value every caller that did not measure channels already meant.
+    public let channels: UInt32
+
     public init(file: URL, format: AudioFormat, sampleRate: UInt32,
-                bitDepth: UInt16) {
+                bitDepth: UInt16, channels: UInt32 = 2) {
         self.file = file
         self.format = format
         self.sampleRate = sampleRate
         self.bitDepth = bitDepth
+        self.channels = channels
     }
 
     /// The same facts, taken from the track the scanner already built.
-    public init(file: URL, track: Track) {
+    public init(file: URL, track: Track, channels: UInt32 = 2) {
         self.init(file: file, format: track.format,
-                  sampleRate: track.sampleRate, bitDepth: track.bitDepth)
+                  sampleRate: track.sampleRate, bitDepth: track.bitDepth,
+                  channels: channels)
     }
 }
 
@@ -186,6 +196,20 @@ public enum TranscodePolicy {
     /// here. Reported as an open question.
     public static let aacBitrate = 320_000
 
+    /// The bitrate an *automatic* conversion writes: §7.7's 320 kbps split
+    /// across the channels the source actually has. Measured with afconvert
+    /// on this machine: a mono stream at 320 kbps CBR (and at 288 kbps) is
+    /// refused (`!dat`), 160 kbps mono encodes, and 320 kbps stereo encodes —
+    /// the encoder's ceiling is per channel, at 160 kbps. Without this cap
+    /// every mono lossy source that reaches an automatic conversion (a
+    /// low-rate MP3 podcast above all) fails the sync it was converted by.
+    /// The blanket switch is not automatic: it keeps `aacBitrate` whole,
+    /// at whatever channel count, because the person asked for AAC 320 by
+    /// name and a silent halving would not be that switch.
+    public static func automaticAACBitrate(channels: UInt32) -> Int {
+        channels <= 1 ? 160_000 : aacBitrate
+    }
+
     /// What `item` will produce, or nil when the line does not rewrite the file
     /// (a copy, a rename, a removal).
     public static func target(for item: PlanItem,
@@ -209,7 +233,8 @@ public enum TranscodePolicy {
                                     to: source.sampleRate),
                 bitDepth: clamped(depth: depth ?? source.bitDepth,
                                   to: source.bitDepth),
-                bitrate: format == .aacLC ? aacBitrate : nil)
+                bitrate: format == .aacLC
+                    ? automaticAACBitrate(channels: source.channels) : nil)
 
         case .convert, .convertToAAC320:
             // §7.7: lossless stays lossless; §11.16 names 48 kHz and 16-bit as
@@ -233,7 +258,11 @@ public enum TranscodePolicy {
                 sampleRate: clamped(rate: source.sampleRate,
                                     to: source.sampleRate),
                 bitDepth: DeviceLimits.deepestPlayableBits,
-                bitrate: format == .aacLC ? aacBitrate : nil)
+                bitrate: format == .aacLC
+                    ? (isBlanketAAC320
+                        ? aacBitrate
+                        : automaticAACBitrate(channels: source.channels))
+                    : nil)
         }
     }
 
@@ -530,10 +559,12 @@ public struct SyncTranscoder: SyncUploadSource, Sendable {
     /// Stage 2: encode the canonical PCM into the target container.
     ///
     /// Only containers the device decodes are encodable here. MP3 is listed
-    /// because a `.reduce` always keeps its source's container, and MP3 cannot
-    /// reach this branch through the planner (its format is already at the
-    /// ceiling); if a hand-built plan asks, the engine refuses and the failure is
-    /// reported rather than a file written with the wrong codec.
+    /// because a `.reduce` always keeps its source's container: the planner
+    /// never reduces an MP3 (a non-native-rate MP3 is a `.convert` to AAC-LC,
+    /// because afconvert has no MP3 encoder — it lists MPG3 as readable only),
+    /// but a hand-built `.reduce` line for one would land here, and the engine
+    /// refuses it and the failure is reported rather than a file written with
+    /// the wrong codec.
     private func encode(_ pcm: URL, to artefact: URL,
                         target: TranscodeTarget, in directory: URL) throws
     {

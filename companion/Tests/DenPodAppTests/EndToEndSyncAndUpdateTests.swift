@@ -98,6 +98,31 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
         return url
     }
 
+    /// A real MP3 at a podcast rate, made by ffmpeg (the fixture encoder
+    /// only — no app code encodes MP3). A fake-bytes `.mp3` cannot carry
+    /// the case: staging falls back to a 44.1 kHz default rate for a file
+    /// CoreAudio cannot read, and the low-rate path is the rate's doing.
+    private func makeLowRateMP3(named name: String, rate: UInt32,
+                                channels: Int, bitrate: String) throws -> URL
+    {
+        let url = libraryURL.appendingPathComponent(name)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                             "-y", "-f", "lavfi",
+                             "-i", "sine=frequency=440:duration=0.5:sample_rate=\(rate)",
+                             "-ac", String(channels), "-c:a", "libmp3lame",
+                             "-b:a", bitrate, url.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "EndToEndSyncAndUpdateTests", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                          "ffmpeg could not make the low-rate MP3 fixture"])
+        }
+        return url
+    }
+
     /// Every regular file under `root` as `relative path → size`. The whole set is
     /// the claim, so a file the code wrote but did not name shows up too.
     private func inventory(of root: URL) throws -> [String: Int] {
@@ -178,6 +203,68 @@ final class EndToEndSyncAndUpdateTests: XCTestCase {
                        3)
         XCTAssertFalse(store.settingsAndPlaylistsDirty)
         XCTAssertEqual(store.pendingCount, 0)
+    }
+
+    // MARK: - §7.7: a low-rate MP3 podcast converts, then never transfers again
+
+    /// The podcast path end to end: a mono 22.05 kHz MP3 stages under
+    /// `Podcasts/` as `.m4a` (converted to AAC-LC at sync, because the
+    /// device cannot play the rate and afconvert cannot encode MP3),
+    /// lands on the volume at that path with an AAC-LC index record
+    /// (byte 6, no MP3 seek table), and a repeat sync — in this session
+    /// and in a fresh one, through the persisted sync identities —
+    /// transfers nothing. Before the fix this failed every sync with
+    /// "afconvert cannot encode MP3" and never reached the volume.
+    func testLowRateMonoMP3PodcastSyncsAsAACAndRepeatTransfersNothing() async throws {
+        let store = makeStore()
+        await store.refreshFromDevice()
+
+        let episode = try makeLowRateMP3(named: "Episode.mp3", rate: 22_050,
+                                         channels: 1, bitrate: "32k")
+        await store.addFiles(urls: [episode], kind: .podcasts)
+
+        XCTAssertEqual(store.stagedTracks.map(\.path),
+                       ["Podcasts/Episode.m4a"])
+        XCTAssertEqual(store.stagedTracks.first?.format, .mp3,
+                       "the Mac source is MP3; the device file is not")
+        XCTAssertEqual(store.stagedTracks.first?.sampleRate, 22_050)
+        XCTAssertEqual(store.currentPlan?.items.map(\.action), [.convert])
+
+        await store.startSync()
+
+        XCTAssertTrue(store.lastFailures.isEmpty, "\(store.lastFailures)")
+        XCTAssertEqual(store.pendingCount, 0)
+        let deviceEpisode = deviceURL.appendingPathComponent("Podcasts/Episode.m4a")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: deviceEpisode.path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: deviceURL.appendingPathComponent("Podcasts/Episode.mp3").path))
+
+        let records = try DenPodIndexWriter.readTracks(
+            at: deviceURL.appendingPathComponent(DenPodIndexWriter.fileName))
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.path, "Podcasts/Episode.m4a")
+        XCTAssertEqual(records.first?.format, .aacLC)
+        XCTAssertTrue(records.first?.seekAnchors?.isEmpty ?? true,
+                      "an AAC record carries no MP3 seek table")
+
+        // Repeat sync, same session: the converted file is held by its
+        // source identity, so nothing is written again.
+        let inodeBefore = try inode(of: deviceEpisode)
+        let modifiedBefore = try modified(of: deviceEpisode)
+        await store.startSync()
+        XCTAssertEqual(try inode(of: deviceEpisode), inodeBefore)
+        XCTAssertEqual(try modified(of: deviceEpisode), modifiedBefore)
+
+        // Repeat sync, fresh session: the persisted identity map merges
+        // before the snapshot is corrected, staging dedups against the
+        // device file at `.m4a`, and the plan is already satisfied.
+        let fresh = makeStore()
+        await fresh.refreshFromDevice()
+        await fresh.addFiles(urls: [episode], kind: .podcasts)
+        XCTAssertEqual(fresh.stagedTracks.map(\.path),
+                       ["Podcasts/Episode.m4a"])
+        XCTAssertEqual(fresh.pendingCount, 0)
+        XCTAssertEqual(try inode(of: deviceEpisode), inodeBefore)
     }
 
     // MARK: - §7.7: a rename is not a transfer

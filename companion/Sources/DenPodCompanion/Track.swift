@@ -56,6 +56,18 @@ public struct Track: Hashable, Sendable {
             // so the value here says only "a different container".
             return .convert
         }
+        if format == .mp3,
+           !DeviceLimits.isNativePlayableRate(sampleRate) {
+            // An MP3 below the native rates (MPEG-2/2.5 at 8–24 kHz, the usual
+            // podcast speech file) cannot play as it is (§11.5), and it cannot
+            // be *reduced* either: a reduction keeps the source container
+            // (§7.7), and the companion has no MP3 encoder — `afconvert` lists
+            // MPG3 as a readable format only and refuses the encode. So this
+            // is a conversion, not a reduction: lossy to AAC-LC at 48 kHz,
+            // the transcoder's settled target for a lossy source. Native-rate
+            // MP3 (32, 44.1, 48 kHz) still copies unchanged below.
+            return .convert
+        }
         // §11.5: only 32, 44.1 and 48 kHz play natively (32 kHz runs the
         // codec at 48 kHz with an 8 MHz MCLK). Every other rate — above
         // 48 kHz, below 32 kHz, or an unsupported rate inside that band such

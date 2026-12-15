@@ -891,6 +891,52 @@ final class CompanionAppTests: XCTestCase {
                        ["Music/Tone.m4a", "Music/Tune.m4a"])
     }
 
+    /// A non-native-rate MP3 (MPEG-2/2.5, the podcast file) converts to
+    /// AAC-LC at sync: staging names it `.m4a`, and the index fallback —
+    /// with no inspection of the device file available — must still say
+    /// AAC-LC (byte 6), never the source's MP3. A native-rate MP3 keeps
+    /// its extension and its MP3 record, and games are never rewritten.
+    func testLowRateMP3DestinationExtensionAndIndexFormat() {
+        let hash = ContentHash(String(repeating: "e", count: 64))!
+        for rate in [UInt32(22_050), 24_000, 16_000] {
+            XCTAssertEqual(
+                CompanionStore.plannedDestinationExtension(
+                    for: "mp3", kind: .podcasts, format: .mp3,
+                    sampleRate: rate),
+                "m4a", "\(rate) Hz")
+
+            let track = Track(contentHash: hash, path: "Podcasts/Episode.mp3",
+                              bytes: 1, format: .mp3, sampleRate: rate,
+                              bitDepth: 16, kind: .podcasts)
+            let resolved = CompanionStore.resolvedIndexFormat(
+                for: track, entryPath: "Podcasts/Episode.m4a")
+            XCTAssertEqual(resolved, .aacLC, "\(rate) Hz")
+            XCTAssertEqual(DenPodIndexWriter.formatByte(resolved), 6,
+                           "\(rate) Hz")
+        }
+        for rate in [UInt32(32_000), 44_100, 48_000] {
+            XCTAssertEqual(
+                CompanionStore.plannedDestinationExtension(
+                    for: "mp3", kind: .music, format: .mp3,
+                    sampleRate: rate),
+                "mp3", "\(rate) Hz")
+
+            let track = Track(contentHash: hash, path: "Music/Song.mp3",
+                              bytes: 1, format: .mp3, sampleRate: rate,
+                              bitDepth: 16)
+            let resolved = CompanionStore.resolvedIndexFormat(
+                for: track, entryPath: "Music/Song.mp3")
+            XCTAssertEqual(resolved, .mp3, "\(rate) Hz")
+            XCTAssertEqual(DenPodIndexWriter.formatByte(resolved), 5,
+                           "\(rate) Hz")
+        }
+        XCTAssertEqual(
+            CompanionStore.plannedDestinationExtension(
+                for: "mp3", kind: .games, format: .mp3,
+                sampleRate: 22_050),
+            "mp3")
+    }
+
     // MARK: - refusals surfaced, never a silent "up to date"
 
     func testRefusalNoteIsEmptyWithoutRefusalsAndNamesThemWith() {

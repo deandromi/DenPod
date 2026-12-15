@@ -680,6 +680,13 @@ public final class CompanionStore {
     /// track's bytes can be found; the device path is placed, not a Mac path.
     @ObservationIgnored private var stagedFiles: [ContentHash: URL] = [:]
 
+    /// Each staged track's channel count, measured with its rate at staging.
+    /// `Track` carries no channel count (the planner does not need one), but
+    /// the transcoder's automatic AAC bitrate does (mono caps at 160 kbps —
+    /// see `TranscodePolicy.automaticAACBitrate`), and the sync builds its
+    /// `TranscodeSource`s from the staged files, not from a re-inspection.
+    @ObservationIgnored private var stagedChannels: [ContentHash: UInt32] = [:]
+
     /// Each staged track's normalised lyrics, prepared when the file was
     /// added (sidecar first, then its embedded tag). The planner turns an
     /// entry with a supply into a `.lrc` line beside the track's audio line;
@@ -2397,7 +2404,8 @@ public final class CompanionStore {
 
             let path = destinationPath(for: url, kind: kind,
                                        hash: facts.hash,
-                                       format: facts.format)
+                                       format: facts.format,
+                                       sampleRate: facts.sampleRate)
             let track = Track(contentHash: facts.hash,
                               path: path,
                               bytes: facts.bytes,
@@ -2407,6 +2415,7 @@ public final class CompanionStore {
                               kind: kind)
             stagedTracks.append(track)
             stagedFiles[facts.hash] = url
+            stagedChannels[facts.hash] = facts.channels
             if let preparation = prepareLyrics(for: url) {
                 stagedLyrics[facts.hash] = preparation
             }
@@ -2774,6 +2783,7 @@ public final class CompanionStore {
 
         stagedTracks.removeAll { $0.contentHash == id }
         stagedFiles.removeValue(forKey: id)
+        stagedChannels.removeValue(forKey: id)
         stagedLyrics.removeValue(forKey: id)
         if selectedTrackID == id.hex {
             selectedTrackID = nil
@@ -3049,8 +3059,9 @@ public final class CompanionStore {
             guard let file = stagedFiles[track.contentHash] else { continue }
             copies[track.contentHash] = SyncUpload(file: file,
                                                    hash: track.contentHash)
-            sources[track.contentHash] = TranscodeSource(file: file,
-                                                         track: track)
+            sources[track.contentHash] = TranscodeSource(
+                file: file, track: track,
+                channels: stagedChannels[track.contentHash] ?? 2)
             if let supply = stagedLyrics[track.contentHash]?.supply,
                copies[supply.contentHash] == nil {
                 let lyricsFile = workspace.appendingPathComponent(
@@ -3960,6 +3971,16 @@ public final class CompanionStore {
         if blanketAAC320, ext == "m4a" || ext == "m4b" || ext == "mp4" {
             return .aacLC
         }
+        // The automatic counterpart of the blanket row: a non-native-rate
+        // MP3 is converted to AAC-LC at sync (the planner's `.convert`),
+        // so its `.m4a` device file is AAC-LC even with the switch off.
+        // Without this row the fallback below would label AAC bytes MP3
+        // (format byte 5) whenever the device file could not be inspected.
+        if track.format == .mp3,
+           !DeviceLimits.isNativePlayableRate(track.sampleRate),
+           ext == "m4a" || ext == "m4b" || ext == "mp4" {
+            return .aacLC
+        }
         if track.format.deviceDecodable {
             return track.format
         }
@@ -3974,12 +3995,22 @@ public final class CompanionStore {
         for urlExtension: String,
         kind: LibraryKind,
         format: AudioFormat,
-        blanketAAC320: Bool = false
+        blanketAAC320: Bool = false,
+        sampleRate: UInt32 = 44_100
     ) -> String {
         // The blanket switch is on at staging time: every audio kind it
         // applies to lands as AAC `.m4a`, whatever the source extension was.
         if blanketAAC320, kind != .games, kind != .settings,
            format.deviceDecodable {
+            return "m4a"
+        }
+        // A non-native-rate MP3 is converted to AAC-LC at sync (see
+        // `Track.transformation`): its destination is `.m4a` from staging,
+        // so plan item, file and index record all name the container the
+        // device will actually decode. The default rate is native, so a
+        // caller that did not measure one keeps the source extension.
+        if kind != .games, kind != .settings, format == .mp3,
+           !DeviceLimits.isNativePlayableRate(sampleRate) {
             return "m4a"
         }
         if kind != .games && kind != .settings && !format.deviceDecodable {
@@ -4037,7 +4068,8 @@ public final class CompanionStore {
 
     private func destinationPath(for url: URL, kind: LibraryKind,
                                  hash: ContentHash,
-                                 format: AudioFormat = .unknown) -> String {
+                                 format: AudioFormat = .unknown,
+                                 sampleRate: UInt32 = 44_100) -> String {
         let folder = Self.folder(for: kind)
         let base = url.deletingPathExtension().lastPathComponent
         // The blanket switch is a staging-time fact: a file staged while
@@ -4048,7 +4080,8 @@ public final class CompanionStore {
             for: url.pathExtension,
             kind: kind,
             format: format,
-            blanketAAC320: convertAllToAAC320)
+            blanketAAC320: convertAllToAAC320,
+            sampleRate: sampleRate)
         let safeBase = base.isEmpty ? "track-\(hash.hex.prefix(8))" : base
         let initialName = extensionName.isEmpty
             ? safeBase
@@ -4130,6 +4163,11 @@ private struct InspectedFile: Sendable {
     let format: AudioFormat
     let sampleRate: UInt32
     let bitDepth: UInt16
+    /// Measured beside the rate, for the transcoder's automatic AAC
+    /// bitrate cap (mono 160 kbps, stereo 320 kbps). Two when the file
+    /// carries no readable description — the same neutral default the
+    /// rate and depth fall back to above.
+    let channels: UInt32
 }
 
 /// What §9.9's record takes from a Mac file's own tags and duration.
@@ -4192,7 +4230,8 @@ private enum AudioInspection {
                                  bytes: UInt64(size),
                                  format: technical.format,
                                  sampleRate: technical.sampleRate,
-                                 bitDepth: technical.bitDepth)
+                                 bitDepth: technical.bitDepth,
+                                 channels: technical.channels)
         }.value
     }
 
@@ -4234,11 +4273,13 @@ private enum AudioInspection {
     }
 
     private static func technicalFacts(for url: URL)
-        async -> (format: AudioFormat, sampleRate: UInt32, bitDepth: UInt16)
+        async -> (format: AudioFormat, sampleRate: UInt32, bitDepth: UInt16,
+                  channels: UInt32)
     {
         var format = format(forExtension: url.pathExtension)
         var sampleRate: UInt32 = 44_100
         var bitDepth: UInt16 = 16
+        var channels: UInt32 = 2
 
         let asset = AVURLAsset(url: url)
         if let tracks = try? await asset.loadTracks(withMediaType: .audio),
@@ -4255,6 +4296,9 @@ private enum AudioInspection {
             }
             if asbd.mBitsPerChannel > 0 {
                 bitDepth = UInt16(clamping: asbd.mBitsPerChannel)
+            }
+            if asbd.mChannelsPerFrame > 0 {
+                channels = UInt32(asbd.mChannelsPerFrame)
             }
 
             switch asbd.mFormatID {
@@ -4275,7 +4319,7 @@ private enum AudioInspection {
             }
         }
 
-        return (format, sampleRate, bitDepth)
+        return (format, sampleRate, bitDepth, channels)
     }
 
     /// §9.9's record fields as the file's own tags state them.

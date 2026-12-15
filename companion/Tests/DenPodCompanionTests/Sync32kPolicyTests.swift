@@ -191,4 +191,95 @@ final class Sync32kPolicyTests: XCTestCase {
         let transcoder = SyncTranscoder(workspace: workspace)
         XCTAssertEqual(transcoder.preparation(for: item), .absent)
     }
+
+    // MARK: - low-rate MP3: a conversion, never a reduction
+
+    private func mp3Track(_ value: Int, rate: UInt32) -> Track {
+        Track(contentHash: hash(value), path: "Podcasts/episode.mp3",
+              bytes: 32_000, format: .mp3, sampleRate: rate, bitDepth: 16,
+              kind: .podcasts)
+    }
+
+    /// A sub-32 kHz MP3 (MPEG-2/2.5 — the podcast speech file) cannot play
+    /// as it is (§11.5) and cannot be reduced either: a reduction keeps the
+    /// MP3 container and afconvert has no MP3 encoder. It is a conversion
+    /// to the `.m4a` destination, planned that way even for a track built
+    /// by hand with its source `.mp3` path.
+    func testLowRateMP3IsConvertedNotReduced() {
+        for rate in [UInt32(8_000), 11_025, 16_000, 22_050, 24_000] {
+            let t = mp3Track(1, rate: rate)
+            XCTAssertEqual(t.transformation, .convert, "\(rate) Hz")
+
+            let plan = SyncPlanner.plan(library: [t], device: snapshot())
+            XCTAssertEqual(plan.items.map(\.action), [.convert], "\(rate) Hz")
+            XCTAssertEqual(plan.items.first?.path, "Podcasts/episode.m4a",
+                           "\(rate) Hz")
+        }
+    }
+
+    /// Native-rate MP3 is untouched by the MP3 rule: 32, 44.1 and 48 kHz
+    /// copy exactly as before.
+    func testNativeRateMP3StillCopies() {
+        for rate in [UInt32(32_000), 44_100, 48_000] {
+            let t = mp3Track(1, rate: rate)
+            XCTAssertEqual(t.transformation, .none, "\(rate) Hz")
+
+            let plan = SyncPlanner.plan(library: [t], device: snapshot())
+            XCTAssertEqual(plan.items.map(\.action), [.copy], "\(rate) Hz")
+            XCTAssertEqual(plan.items.first?.path, "Podcasts/episode.mp3",
+                           "\(rate) Hz")
+        }
+    }
+
+    /// Repeat sync at the planner, for a directly constructed track: the
+    /// `.m4a` a previous sync wrote, held under the source hash, is a
+    /// match — no rename back to `.mp3`, no new transfer.
+    func testConvertedLowRateMP3OnDeviceNeedsNothing() {
+        let t = mp3Track(7, rate: 22_050)
+        let device = DeviceSnapshot(
+            entries: [DeviceEntry(sourceHash: t.contentHash,
+                                  path: "Podcasts/episode.m4a", bytes: 160_000,
+                                  kind: .podcasts)],
+            freeBytes: 10_000)
+
+        let plan = SyncPlanner.plan(library: [t], device: device)
+
+        XCTAssertTrue(plan.isEmpty)
+        XCTAssertEqual(plan.pendingCount, 0)
+        XCTAssertTrue(plan.refusals.isEmpty)
+    }
+
+    /// The automatic conversion's bitrate is per channel (afconvert
+    /// refuses 320 kbps mono, measured): mono 160k, stereo 320k. The
+    /// blanket switch is not automatic and keeps 320k at any channel count.
+    func testAutomaticAACBitrateIsPerChannelButBlanketIsNot() throws {
+        let mono = TranscodeSource(file: URL(fileURLWithPath: "/unused"),
+                                   format: .mp3, sampleRate: 22_050,
+                                   bitDepth: 16, channels: 1)
+        let stereo = TranscodeSource(file: URL(fileURLWithPath: "/unused"),
+                                     format: .mp3, sampleRate: 22_050,
+                                     bitDepth: 16, channels: 2)
+        let convertItem = PlanItem(action: .convert,
+                                   sourceHash: hash(1),
+                                   path: "Podcasts/episode.m4a", bytes: nil)
+        let blanketItem = PlanItem(action: .convertToAAC320,
+                                   sourceHash: hash(1),
+                                   path: "Podcasts/episode.m4a", bytes: nil)
+
+        let monoTarget = try XCTUnwrap(
+            TranscodePolicy.target(for: convertItem, from: mono))
+        XCTAssertEqual(monoTarget.format, .aacLC)
+        XCTAssertEqual(monoTarget.sampleRate, 48_000)
+        XCTAssertEqual(monoTarget.bitrate, 160_000)
+        XCTAssertEqual(monoTarget.fileExtension, "m4a")
+
+        let stereoTarget = try XCTUnwrap(
+            TranscodePolicy.target(for: convertItem, from: stereo))
+        XCTAssertEqual(stereoTarget.bitrate, 320_000)
+
+        let blanketMono = try XCTUnwrap(
+            TranscodePolicy.target(for: blanketItem, from: mono))
+        XCTAssertEqual(blanketMono.format, .aacLC)
+        XCTAssertEqual(blanketMono.bitrate, TranscodePolicy.aacBitrate)
+    }
 }
