@@ -121,6 +121,15 @@ public final class CompanionStore {
     @ObservationIgnored private let lyricsLookupTransport: (any HTTPTransport)?
     @ObservationIgnored private let artworkTransport: (any HTTPTransport)?
     @ObservationIgnored private let deviceEjector: DeviceEjector
+
+    /// The stale-temporary sweep `startSync()` awaits before taking its
+    /// plan, or nil for the production detached `SyncExecutor` sweep.
+    /// Injectable so a test can park a sync inside the sweep — the window
+    /// where the single-flight guard and the device recheck must hold —
+    /// and release it deterministically, instead of racing directory
+    /// mutations amid an active deletion.
+    @ObservationIgnored private let staleTemporarySweeper: (@Sendable (URL) async -> Void)?
+
     @ObservationIgnored private nonisolated let testRootToCleanUp: URL?
     @ObservationIgnored private nonisolated let testPreferencesSuiteToCleanUp: String?
     @ObservationIgnored private var preferencesLoaded = false
@@ -623,6 +632,17 @@ public final class CompanionStore {
     public private(set) var currentPlan: SyncPlan?
 
     public private(set) var isSyncing: Bool = false
+
+    /// True from `startSync()`'s first synchronous step until it returns.
+    /// `isSyncing` alone cannot guard a second start: it is only set once
+    /// the reload and temporary sweep have finished, so a second press
+    /// during those awaits passed the guard and ran a concurrent sync on
+    /// the same volume (whose sweep could delete the first sync's live
+    /// temporaries). Set synchronously before any await and held for the
+    /// whole call, including the empty-plan settings/index path, which
+    /// never sets `isSyncing`.
+    public private(set) var isSyncStarting: Bool = false
+
     public private(set) var isCancellingSync: Bool = false
 
     /// 0…1 over the plan's items, including the one retry §7.7 allows.
@@ -789,7 +809,8 @@ public final class CompanionStore {
                 editorialCache: EditorialCacheStore? = nil,
                 lyricsLookupTransport: (any HTTPTransport)? = nil,
                 artworkTransport: (any HTTPTransport)? = nil,
-                deviceEjector: DeviceEjector = DeviceEjector()) {
+                deviceEjector: DeviceEjector = DeviceEjector(),
+                staleTemporarySweeper: (@Sendable (URL) async -> Void)? = nil) {
         let runningTests = Self.isRunningUnderXCTest
         let testRoot: URL? = runningTests
             ? FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -854,6 +875,7 @@ public final class CompanionStore {
         self.lyricsLookupTransport = lyricsLookupTransport
         self.artworkTransport = artworkTransport
         self.deviceEjector = deviceEjector
+        self.staleTemporarySweeper = staleTemporarySweeper
 
         self.monitor = monitor
         self.firstInstallStore = resolvedFirstInstallStore
@@ -1412,7 +1434,10 @@ public final class CompanionStore {
             statusMessage = message
             return message
         }
-        guard !isSyncing else {
+        // `isSyncStarting` as well as `isSyncing`: a settings-only sync
+        // writes while `isSyncing` stays false, and ejecting its volume
+        // mid-write is exactly what this guard exists to prevent.
+        guard !isSyncing, !isSyncStarting else {
             let message = "Wait for the current sync to finish before ejecting."
             statusMessage = message
             return message
@@ -1931,7 +1956,10 @@ public final class CompanionStore {
     /// from the volume, never from a cached list, so a sync interrupted by a
     /// pulled cable resumes from the device's own state (§7.7).
     public func refreshFromDevice() async {
-        guard !isSyncing else { return }
+        // `isSyncStarting` covers the setup window before `isSyncing` is
+        // set (snapshot join, temporary sweep), during which a reconnect
+        // read must not swap the snapshot out from under the starting sync.
+        guard !isSyncing, !isSyncStarting else { return }
 
         // A window may reach Refresh before its scene task has started the
         // monitor. This call is idempotent, so the read never depends on the
@@ -2889,7 +2917,9 @@ public final class CompanionStore {
     }
 
     public func startSync() async {
-        guard !isSyncing else { return }
+        guard !isSyncing, !isSyncStarting else { return }
+        isSyncStarting = true
+        defer { isSyncStarting = false }
         syncCancellationLock.withLock { $0 = false }
         isCancellingSync = false
         defer { isCancellingSync = false }
@@ -2916,12 +2946,31 @@ public final class CompanionStore {
             }
         }
         // Collect the hidden temporaries an interrupted earlier sync left
-        // on the volume (`.denpod-tmp-*` copies and friends). This runs
-        // before `isSyncing` is set and while no writer is active, so no
-        // live temporary can be swept from under its writer.
-        _ = await Task.detached(priority: .utility) {
-            SyncExecutor.sweepStaleTemporaries(at: device.mountURL)
-        }.value
+        // on the volume (`.denpod-tmp-*` copies and friends). `isSyncStarting`
+        // is held across this await, so no second sync can be sweeping or
+        // writing while it runs — a live temporary cannot be swept from
+        // under its writer.
+        if let staleTemporarySweeper {
+            await staleTemporarySweeper(device.mountURL)
+        } else {
+            _ = await Task.detached(priority: .utility) {
+                SyncExecutor.sweepStaleTemporaries(at: device.mountURL)
+            }.value
+        }
+        // The sweep awaited, and paths are reused across unplug/replug: the
+        // reported identity now mounted at the captured URL need not be the
+        // one the plan is about. Recheck before the plan is taken, so a sync
+        // begun under one reported identity never writes (or deletes) under
+        // another. Limitation: the reported identity is the BSD disk name
+        // or mount path (`DeviceMonitor.device(at:)`), both reusable — a
+        // replug that reuses the same ID is not detectable here. Full mount
+        // identity (volume UUID/serial) is a separate task.
+        guard monitor.connectedDevice?.id == device.id,
+              FileManager.default.fileExists(atPath: device.mountURL.path) else {
+            statusMessage = "Sync stopped: the connected DenPod changed "
+                + "before the sync began."
+            return
+        }
         // Make sure the plan reflects the staged library, blanket switch and
         // pending device removals exactly as they stand at the start.
         recomputePlan()
@@ -2948,12 +2997,23 @@ public final class CompanionStore {
                 return
             }
 
+            // Settings go to the captured mount while the index write reads
+            // the currently connected device: recheck and pin both to the
+            // reported identity this sync began for, so a change between
+            // the two writes cannot split one sync across two identities
+            // (same-ID replug limitation as at the sweep recheck).
+            guard monitor.connectedDevice?.id == device.id else {
+                statusMessage = "Sync stopped: the connected DenPod changed "
+                    + "before settings were written." + refusalNote
+                return
+            }
             var failures: [String] = []
             if settingsAndPlaylistsDirty {
                 let note = await writeSettingsAndPlaylists(to: device.mountURL)
                 if !note.isEmpty { failures.append(note) }
             }
-            let indexResult = await writeDeviceIndexChecked()
+            let indexResult = await writeDeviceIndexChecked(
+                expectedDeviceID: device.id)
             if !indexResult.ok { failures.append(indexResult.note) }
 
             if failures.isEmpty {
@@ -3172,10 +3232,24 @@ public final class CompanionStore {
         // including after an interrupted or cancelled run, so whatever tracks
         // landed get a consistent index instead of booting E-09. A failure to
         // write it fails the run below; it is never folded into a success note.
-        let indexResult = await writeDeviceIndexChecked()
+        // Both finishing writes are pinned to the reported identity this
+        // sync began for: the reload above may have measured a different
+        // identity than the captured mount the settings write uses, and
+        // one sync must never split its writes across two identities
+        // (same-ID replug limitation as at the sweep recheck).
+        let indexResult = await writeDeviceIndexChecked(
+            expectedDeviceID: device.id)
         let indexNote = indexResult.note
         let stoppedEarly = interrupted || cancelledByUser
-        let configNote = stoppedEarly ? "" : await writeSettingsAndPlaylists(to: device.mountURL)
+        let configNote: String
+        if stoppedEarly {
+            configNote = ""
+        } else if monitor.connectedDevice?.id == device.id {
+            configNote = await writeSettingsAndPlaylists(to: device.mountURL)
+        } else {
+            configNote = " Settings were not written: the connected "
+                + "DenPod changed during the sync."
+        }
         var scrobbleNote = ""
         if !stoppedEarly && scrobblingEnabled && pendingScrobbleCount > 0 {
             let sent = await flushPendingScrobbles()
@@ -3231,29 +3305,74 @@ public final class CompanionStore {
         }
     }
 
+    /// Test hook: put the store into the reconnected, work-left state
+    /// `resumeInterruptedSync()` acts on, without pulling a cable mid-sync
+    /// (the `DeviceMonitor.setDevicesForTesting` shape).
+    internal func setInterruptedResumeAvailableForTesting(_ value: Bool) {
+        interruptedResumeAvailable = value
+    }
+
     /// Continue a sync whose cable was pulled, from a fresh device read.
     public func resumeInterruptedSync() async {
         guard interruptedResumeAvailable else { return }
-        guard monitor.connectedDevice != nil else {
+        // Share `startSync()`'s single-flight gate on this path too. While a
+        // sync is starting or running, `refreshFromDevice()` below returns
+        // at once — and the index-only branch used to write anyway, racing
+        // the sync that owned the volume. A resume asked during that window
+        // leaves the work to the sync already in flight.
+        guard !isSyncing, !isSyncStarting else { return }
+        // Capture the reported identity before the refresh, so the guards
+        // after it compare against the device this resume set out for —
+        // never a different device the refresh happened to read instead.
+        guard let expectedDeviceID = monitor.connectedDevice?.id else {
             statusMessage = "Reconnect the DenPod to continue."
             return
         }
 
         await refreshFromDevice()
+
+        // The refresh awaited, and a `startSync()` (or a second resume) may
+        // have claimed the gate meanwhile; a claimant that wins owns the
+        // volume, and this resume writes nothing. Then pin both branches
+        // to the captured identity and to the snapshot that read was for:
+        // a failed read, or a device that changed or vanished during the
+        // refresh, must not be written from a stale snapshot, and a pending
+        // plan must not be handed to `startSync()` under a changed identity.
+        guard !isSyncing, !isSyncStarting else { return }
+        guard monitor.connectedDevice?.id == expectedDeviceID,
+              snapshotLoadedDeviceID == expectedDeviceID else {
+            if monitor.connectedDevice == nil {
+                statusMessage = "Reconnect the DenPod to continue."
+            }
+            return
+        }
+
         guard pendingCount > 0 else {
+            // Only this branch writes here, and it never sets `isSyncing`,
+            // so claim the gate for the write. No await intervenes between
+            // the guards above and this flag, so on the main actor no other
+            // sync entry can slip in between them. The claim does not touch
+            // the cancellation lock, so the index-only write keeps its
+            // previous behaviour when cancelled.
+            isSyncStarting = true
+            defer { isSyncStarting = false }
             interruptedWhileSyncing = false
             interruptedResumeAvailable = false
             // Nothing is waiting, but this is the point §9.9's file is allowed
             // to catch up: the device was just read, and a volume that has never
             // had an index (or one written by an older build) gets the current
             // record from the same read.
-            let indexResult = await writeDeviceIndexChecked()
+            let indexResult = await writeDeviceIndexChecked(
+                expectedDeviceID: expectedDeviceID)
             let refusalNote = Self.refusalNote(for: currentPlan?.refusals ?? [])
             statusMessage = indexResult.ok
                 ? "Everything is already on the device." + indexResult.note + refusalNote
                 : "Sync failed." + indexResult.note + refusalNote
             return
         }
+        // Pending transfers go through `startSync()`'s own gate, claimed by
+        // its first synchronous steps before its first await — no window
+        // opens between the guards above and that claim.
         await startSync()
     }
 
@@ -3296,10 +3415,25 @@ public final class CompanionStore {
     /// Write the index and `device.json`, reporting success separately from
     /// the sentence: a failed index write is a failed sync (§9.9), never a
     /// "Sync complete" with a footnote.
-    private func writeDeviceIndexChecked() async -> (note: String, ok: Bool) {
+    /// `expectedDeviceID` pins the write to the reported identity a sync
+    /// began for: with it set, an identity change during the record-building
+    /// awaits below refuses the write instead of landing this sync's index
+    /// (built from the captured device's snapshot and session state) on the
+    /// newly mounted device at the reused mount path. Callers that have just
+    /// read the currently connected device (the resume path) pass nil.
+    /// Limitation: the identity is the BSD disk name or mount path, both
+    /// reusable — a same-ID replug is not detected here; full mount identity
+    /// is a separate task.
+    private func writeDeviceIndexChecked(
+        expectedDeviceID: String? = nil
+    ) async -> (note: String, ok: Bool) {
         guard let device = monitor.connectedDevice else {
             return (" The device index could not be written: the DenPod is "
                 + "not connected.", false)
+        }
+        if let expectedDeviceID, device.id != expectedDeviceID {
+            return (" The device index could not be written: the connected "
+                + "DenPod changed during the sync.", false)
         }
         // The snapshot gate, at the write itself: an index built from the
         // not-yet-loaded empty snapshot would erase every record on the
@@ -3414,6 +3548,14 @@ public final class CompanionStore {
                 || deviceSnapshot.readWasClean else {
             return (" The device index could not be written: the DenPod "
                 + "has not been read yet.", false)
+        }
+
+        // The record loop above awaited per entry; recheck the pinned
+        // device immediately before anything is written.
+        if let expectedDeviceID,
+           monitor.connectedDevice?.id != expectedDeviceID {
+            return (" The device index could not be written: the connected "
+                + "DenPod changed during the sync.", false)
         }
 
         do {
