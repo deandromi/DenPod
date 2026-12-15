@@ -107,9 +107,11 @@ DEN_FORBIDDEN := $(DEN_FORBIDDEN_FLOAT)|$(DEN_FORBIDDEN_DIVIDE)
 #             $(call den-require-pinned,$@)
 #
 # The recipe fails if the compiler is missing or its version is not DEN_PIN,
-# prints the identity, and records it in the stamp. Because the stamp is a
-# prerequisite of every object rule, the refusal happens before the first
-# object, not at link time.
+# prints the identity, and records it in the stamp with the constitution's
+# flag lines (DEN_PIN, DEN_WARN, DEN_CODEGEN, DEN_ARCH). Because the stamp is
+# a prerequisite of every object rule, the refusal happens before the first
+# object, not at link time, and a changed flag set rewrites the stamp — so
+# objects built under the old flags are rebuilt instead of going stale.
 DEN_TOOLCHAIN ?= $(HOME)/.rockbox-toolchain/bin
 DEN_CC        := $(DEN_TOOLCHAIN)/arm-elf-eabi-gcc
 DEN_PIN_STAMP ?= build/toolchain.stamp
@@ -129,19 +131,21 @@ define den-require-pinned
    exit 1; \
  fi; \
  echo "toolchain: $$identity"; \
- if [ -f "$(1)" ] && [ "$$(cat "$(1)")" = "$$identity" ]; then \
+ desired=$$(printf '%s\nDEN_PIN=%s\nDEN_WARN=%s\nDEN_CODEGEN=%s\nDEN_ARCH=%s' \
+   "$$identity" "$(DEN_PIN)" "$(DEN_WARN)" "$(DEN_CODEGEN)" "$(DEN_ARCH)"); \
+ if [ -f "$(1)" ] && [ "$$(cat "$(1)")" = "$$desired" ]; then \
    :; \
  else \
-   echo "$$identity" > $(1); \
+   printf '%s\n' "$$desired" > $(1); \
  fi
 endef
 
 # The Makefile is a prerequisite so that a changed pin rebuilds the stamp and
 # is checked again. FORCE makes the check itself run on every invocation, so
 # a compiler swapped without a pin change is caught too; the stamp file is
-# rewritten only when the identity text differs (see den-require-pinned
-# above), so an unchanged compiler does not invalidate every object that
-# depends on the stamp.
+# rewritten only when the recorded identity or flag lines differ (see
+# den-require-pinned above), so an unchanged compiler and flag set do not
+# invalidate every object that depends on the stamp.
 .PHONY: FORCE
 FORCE:
 

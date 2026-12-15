@@ -376,7 +376,14 @@ class Boot04PinStamp(unittest.TestCase):
         os.chmod(self.cc, 0o755)
         self.toolchain = toolchain
         self.stamp = os.path.join(self.directory, "toolchain.stamp")
-        with open(os.path.join(self.directory, "object.c"), "w") as handle:
+        self.object_path = os.path.join(self.directory, "object.o")
+        self.source_path = os.path.join(self.directory, "object.c")
+        # The fixture includes a copy of the root Makefile, so a test can
+        # change a constitution flag in the copy — never the tracked tree —
+        # and watch the stamp react.
+        self.makefile_copy = os.path.join(self.directory, "Makefile")
+        shutil.copy(ROOT / "Makefile", self.makefile_copy)
+        with open(self.source_path, "w") as handle:
             handle.write("int den_probe(void) { return 0; }\n")
         with open(os.path.join(self.directory, "fixture.mk"), "w") as handle:
             handle.write(
@@ -384,7 +391,7 @@ class Boot04PinStamp(unittest.TestCase):
                 "include %s/Makefile\n\n"
                 "object.o: object.c $(DEN_PIN_STAMP)\n"
                 "\t@echo compiled\n"
-                "\t@touch object.o\n" % ROOT)
+                "\t@touch object.o\n" % self.directory)
 
     def run_make(self, identity):
         env = dict(os.environ)
@@ -397,6 +404,48 @@ class Boot04PinStamp(unittest.TestCase):
              "DEN_PIN_STAMP=" + self.stamp],
             cwd=self.directory, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def stamp_lines(self):
+        with open(self.stamp) as handle:
+            return handle.read().splitlines()
+
+    def flag_line(self, name):
+        for line in self.stamp_lines()[1:]:
+            key, _, value = line.partition("=")
+            if key == name:
+                return value
+        self.fail("%s has no %s line" % (self.stamp, name))
+
+    def set_codegen(self, old, new):
+        with open(self.makefile_copy) as handle:
+            text = handle.read()
+        self.assertIn("-std=c99 " + old, text)
+        with open(self.makefile_copy, "w") as handle:
+            handle.write(text.replace("-std=c99 " + old,
+                                      "-std=c99 " + new, 1))
+
+    def pin_mtimes_in_the_past(self):
+        """Stamp and object at explicit past times, the object newest.
+
+        The source is older than the stamp and the stamp two seconds older
+        than the object — every gap wider than make's one-second timestamp
+        resolution — and all three sit a thousand seconds in the past, so a
+        stamp rewritten with the real clock is unambiguously newer than the
+        object. Payback is the point: with the stamp left untouched the
+        object is up to date, so a rebuild can only mean the stamp was
+        rewritten. (Backdating the object alone, as an earlier version of
+        this fixture did, can leave it older than the stamp and the
+        source, and the test then passes whether or not the stamp was
+        rewritten.)
+        """
+        base = int(time.time()) - 1000
+        source_ns = base * 1_000_000_000
+        stamp_ns = (base + 2) * 1_000_000_000
+        object_ns = (base + 4) * 1_000_000_000
+        os.utime(self.source_path, ns=(source_ns, source_ns))
+        os.utime(self.stamp, ns=(stamp_ns, stamp_ns))
+        os.utime(self.object_path, ns=(object_ns, object_ns))
+        return stamp_ns, object_ns
 
     def test_stamp_depends_on_force_but_rewrites_only_on_change(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
@@ -420,13 +469,10 @@ class Boot04PinStamp(unittest.TestCase):
         self.assertEqual(object_mtime, os.stat(
             os.path.join(self.directory, "object.o")).st_mtime_ns)
 
-        # Backdate the object so the swap is unambiguously later than it
-        # even when all four runs land in one wall-clock second (make
-        # compares whole seconds).
-        object_path = os.path.join(self.directory, "object.o")
-        object_stat = os.stat(object_path)
-        os.utime(object_path, ns=(object_stat.st_atime_ns,
-                                  object_stat.st_mtime_ns - 10_000_000_000))
+        # Pin the mtimes in the past with the object newest: only a
+        # rewritten stamp can now be newer than the object, so the swap
+        # below cannot pass on a stamp that was left untouched.
+        self.pin_mtimes_in_the_past()
 
         third = self.run_make("swapped")
         self.assertEqual(0, third.returncode, third.stdout)
@@ -435,6 +481,51 @@ class Boot04PinStamp(unittest.TestCase):
         self.assertGreater(os.stat(self.stamp).st_mtime_ns, stamp_mtime)
         self.assertIn("compiled", third.stdout,
                       "a swapped compiler identity did not rebuild")
+
+    def test_changed_flags_rebuild_and_switching_back_rebuilds_again(self):
+        first = self.run_make("")
+        self.assertEqual(0, first.returncode, first.stdout)
+        self.assertIn("compiled", first.stdout)
+        # The first line stays the identity, exactly as before; the
+        # constitution's flag lines follow it. (The trailing space is the
+        # fixture's empty FAKE_IDENTITY, expanded after a space.)
+        self.assertEqual("fake arm-elf-eabi-gcc 9.5.0" + " ",
+                         self.stamp_lines()[0])
+        self.assertEqual("9.5.0", self.flag_line("DEN_PIN"))
+        self.assertIn("-O2", self.flag_line("DEN_CODEGEN").split())
+
+        # No-op reuse: with the object pinned newest, an unchanged
+        # compiler and flag set must neither rewrite the stamp nor
+        # recompile the object.
+        stamp_ns, object_ns = self.pin_mtimes_in_the_past()
+        second = self.run_make("")
+        self.assertEqual(0, second.returncode, second.stdout)
+        self.assertIn("toolchain:", second.stdout,
+                      "the FORCE check did not run again")
+        self.assertNotIn("compiled", second.stdout,
+                         "an unchanged stamp rebuilt the object")
+        self.assertEqual(stamp_ns, os.stat(self.stamp).st_mtime_ns)
+        self.assertEqual(object_ns, os.stat(self.object_path).st_mtime_ns)
+
+        # Changed flags: the object is still the newest file, so a rebuild
+        # here can only mean the stamp was rewritten.
+        self.set_codegen("-O2", "-Os")
+        third = self.run_make("")
+        self.assertEqual(0, third.returncode, third.stdout)
+        self.assertIn("compiled", third.stdout,
+                      "a DEN_CODEGEN change did not rebuild the object")
+        self.assertIn("-Os", self.flag_line("DEN_CODEGEN").split())
+        self.assertGreater(os.stat(self.stamp).st_mtime_ns, object_ns)
+
+        # Switching back is a change too, in the other direction.
+        stamp_ns, object_ns = self.pin_mtimes_in_the_past()
+        self.set_codegen("-Os", "-O2")
+        fourth = self.run_make("")
+        self.assertEqual(0, fourth.returncode, fourth.stdout)
+        self.assertIn("compiled", fourth.stdout,
+                      "switching DEN_CODEGEN back did not rebuild")
+        self.assertIn("-O2", self.flag_line("DEN_CODEGEN").split())
+        self.assertGreater(os.stat(self.stamp).st_mtime_ns, object_ns)
 
 
 if __name__ == "__main__":

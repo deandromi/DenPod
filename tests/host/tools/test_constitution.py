@@ -22,7 +22,9 @@ What is proven:
   4. the suite receives the root's values through mk/tools.mk, both arms
      included (skipped when the suite is run without the fragment);
   5. den-require-pinned refuses a compiler whose version is not the pin before
-     the first object is built, and records the identity of one that is.
+     the first object is built, and records the identity of one that is with
+     the DEN_PIN/DEN_WARN/DEN_CODEGEN/DEN_ARCH lines, so a flag change
+     rewrites the stamp and rebuilds objects instead of leaving them stale.
 
 No fragment is read here: they belong to their lanes, and a tools-owned suite
 that goes red on another lane's rename is the cross-lane check §5 refuses. The
@@ -277,8 +279,20 @@ class PinMacro(unittest.TestCase):
         self.assertIn("compiled", result.stdout)
         self.assertTrue(os.path.exists(self.object))
         with open(self.stamp) as handle:
-            self.assertEqual("fake arm-elf-eabi-gcc 9.5.0",
-                             handle.read().strip())
+            lines = handle.read().splitlines()
+        # The first line stays the compiler identity, exactly as recorded
+        # before the flag lines were added: readers that take the identity
+        # (and the bootloader's cmp against its temp stamp) keep working.
+        self.assertEqual("fake arm-elf-eabi-gcc 9.5.0", lines[0])
+        recorded = dict(line.split("=", 1) for line in lines[1:])
+        for name in ("DEN_PIN", "DEN_WARN", "DEN_CODEGEN", "DEN_ARCH"):
+            with self.subTest(variable=name):
+                self.assertIn(name, recorded)
+                # Make keeps a continuation line's indentation in the value;
+                # flags are whitespace-separated, so compare words.
+                self.assertEqual(
+                    " ".join(make_variable("Makefile", name).split()),
+                    " ".join(recorded[name].split()))
 
     def test_a_missing_compiler_names_the_variable_to_set(self):
         self.toolchain = os.path.join(self.directory, "missing")
