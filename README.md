@@ -37,13 +37,6 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 - More media kinds (finished (current media kinds include: Music, Podcasts, Audiobooks & games))
 - Podcast/audiobooks feed watching (technically finished, not tested; companion podcast persistence, refresh-all, OPML import/export and bulk download are host-tested, not yet device-run)
 
-Added in the 2026-12-14 wave (host-tested; no new device run yet — see `DenPod.md` §14.5–§14.7):
-
-- Device audio: 32 kHz playback through the codec's 48 kHz mode and an 8 MHz master clock; ReplayGain tags beyond the first 64 KiB found by a bounded 1 MiB stream scan.
-- Device settings and playback: one persisted sleep timer (Off, 15, 30, 45 or 60 minutes, End of album) with companion import; twelve Settings rows including accent colour, Repeat, ReplayGain, Brightness and Battery icon (hidden on Now Playing, Error and Sync).
-- Lyrics: 96 timed lines, 96 bytes per line and an 8 KiB scratch buffer, plus an opt-in LRCLIB lookup in the companion — off by default, no account, only on request.
-- Companion: persisted local preferences and recent folders; batched missing-cover lookup with a persistent cover cache; playlist editing (remove, reorder, rename) with M3U import/export; device library browsing and removal through hash-verified sync plans; storage breakdown; safe eject; menu bar extra; drag/drop and folder import; sync cancel and parallel conversion.
-
 ## Installation
 
 The whole installation process can be done either manually or semi-automatically via the DenPod application. Semi-automatic installation is however at the moment not the most stable and consistent and can bug out on you randomly during installation. DenPod currently expects a user to be well experienced with the terminal if the semi-automatic installation process fails via the companion application. If that may happen, then fully manual installation is required and can be done as seen here below.
