@@ -392,11 +392,23 @@ den_state_status den_state_log_append(struct den_state_log *log, uint16_t type,
      * the slot after the new record is zero before the record overwrites the
      * old terminator. A bank filled to its last byte needs none — the scan
      * stops at the bank's edge.
+     *
+     * The terminator is then flushed, before a single byte of the frame is
+     * written. Program order alone does not order a write cache: without the
+     * flush it may persist the frame's sectors and lose the separate
+     * terminator sector, and a reused bank's stale frame at this offset would
+     * then replay behind the new record, CRC and all. Once the flush returns,
+     * the terminator is durable ahead of every frame write and no frame byte
+     * overwrites it, so a cut leaves the old prefix or the prefix plus this
+     * record, never a stale frame behind either. The ordering costs one flush
+     * per append; what that costs in device latency is unmeasured here.
      */
     if (DEN_STATE_BANK_BYTES - log->used - need >= DEN_FRAME_TERMINATOR_BYTES) {
         result = den_terminator_write(&log->media, log->bank, log->used + need);
         if (result != DEN_STATE_OK)
             return result;
+        if (log->media.flush(log->media.context) != 0)
+            return DEN_STATE_IO;
     }
 
     for (i = 0; i < sizeof(header); ++i)

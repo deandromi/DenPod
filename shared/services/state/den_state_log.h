@@ -22,6 +22,15 @@
  * compaction still held its previous generation past the new end, and a reopen
  * read those frames back as if they were live.
  *
+ * An append also flushes the terminator before it writes the frame, because a
+ * write cache owes program order nothing. Written first but flushed only with
+ * the frame, the terminator's sector could be lost while the frame's sectors
+ * persisted, and the stale frame at that offset would replay behind the new
+ * record. Flushed first, the terminator is durable ahead of every frame byte
+ * (and no frame byte overwrites it), so the written-before order is also the
+ * durability order. The cost is one flush per append; its device latency is
+ * unmeasured here and is not claimed.
+ *
  * The live set is the last record for each (type, key) pair. This module does
  * not know what a record means — the model does — which is why compaction asks
  * only for memory and never for a schema.
@@ -155,7 +164,10 @@ den_state_status den_state_log_open(struct den_state_log *log,
 
 /*
  * Append one record. A short write leaves the tail invalid and `used` unmoved,
- * so the next append overwrites it; the log never grows a hole.
+ * so the next append overwrites it; the log never grows a hole. The clean end
+ * after the record is flushed before the frame is written (see above); a
+ * failed flush there is DEN_STATE_IO with `used` unmoved and no frame byte
+ * issued.
  */
 den_state_status den_state_log_append(struct den_state_log *log, uint16_t type,
                                       uint32_t key, const void *payload,

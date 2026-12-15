@@ -22,6 +22,11 @@
  *   3. a failed flush. The write reaches the medium but the flush says the
  *      cache did not make it durable; the two possible outcomes (the bytes are
  *      gone, or they landed anyway) must both reopen to a CRC-intact prefix.
+ *      A targeted subset of that model persists an append's frame sectors
+ *      while losing its terminator sector, over a reused bank whose former
+ *      generation holds a CRC-valid frame exactly at the append's end: the
+ *      reopen may show the old prefix or the prefix plus the new record,
+ *      never the stale frame.
  *
  *   4. the boot state's two writes, swept at every byte of both copies, over
  *      three backgrounds (zeroed, erased 0xFF, and an older valid copy). The
@@ -53,6 +58,7 @@
 #define SCRATCH PAYLOAD_MAX
 #define JOURNAL_MAX 128u
 #define ALLOWED_MAX 40u
+#define FLUSH_DROP_NONE 0xffffffffu
 
 /* ------------------------------------------------------------ the medium */
 
@@ -77,7 +83,9 @@ struct test_media {
     uint32_t flushes;
     uint32_t flush_calls;
     uint32_t fail_flush_at; /* 1-based flush call that fails; 0 never */
-    int flush_loses; /* 1: unflushed writes are gone; 0: they landed anyway */
+    int flush_loses; /* 1: unflushed writes are gone; 2: every unflushed write
+                        persists except `flush_drop_entry`; 0: they landed */
+    uint32_t flush_drop_entry; /* journal entry a mode-2 loss drops */
     struct journal_write journal[JOURNAL_MAX];
     uint32_t journal_count;
     uint32_t flush_mark;
@@ -144,6 +152,23 @@ static void media_drop(uint32_t from)
         media.flush_mark = from;
 }
 
+/*
+ * Lose one journal entry and keep the rest: a volatile write cache that
+ * persisted every sector it was handed except one. An entry below
+ * `flush_mark` has already been made durable by a successful flush, so a
+ * power cut cannot lose it and this drop is a no-op for such an entry --
+ * that refusal is the ordering the append now relies on.
+ */
+static void media_drop_entry(uint32_t entry_index)
+{
+    const struct journal_write *entry;
+
+    if (entry_index < media.flush_mark || entry_index >= media.journal_count)
+        return;
+    entry = &media.journal[entry_index];
+    memcpy(media.bytes + entry->offset, entry->old, entry->length);
+}
+
 static int32_t media_flush(void *context)
 {
     struct test_media *m = (struct test_media *)context;
@@ -151,9 +176,11 @@ static int32_t media_flush(void *context)
     ++m->flushes;
     ++m->flush_calls;
     if (m->fail_flush_at != 0u && m->flush_calls == m->fail_flush_at) {
-        if (m->flush_loses != 0) {
+        if (m->flush_loses == 1) {
             media_drop(m->flush_mark);
         } else {
+            if (m->flush_loses == 2)
+                media_drop_entry(m->flush_drop_entry);
             m->flush_mark = m->journal_count;
         }
         return -1;
@@ -184,6 +211,7 @@ static void media_checkpoint(void)
     media.flushes = 0;
     media.flush_calls = 0;
     media.fail_flush_at = 0u;
+    media.flush_drop_entry = FLUSH_DROP_NONE;
 }
 
 /* Undo every write since the checkpoint, newest first. */
@@ -568,6 +596,130 @@ static int case_reused_bank(void)
     return 0;
 }
 
+/* ----------------- 2b. an append whose sectors persist out of order ----- */
+
+#define REORDER_KEYS 11u
+#define REORDER_GEN1_LEN 64u
+#define REORDER_GEN2_LEN 32u
+#define REORDER_NEW_LEN 248u
+
+/*
+ * The geometry is the whole case, so it is stated before the code. Generation
+ * 1 fills bank 0 with eleven 84-byte frames; its eleventh frame starts at
+ * 512 + 10*84 = 1352. Generation 2's live set is eleven 52-byte frames, and
+ * compacting it back into bank 0 leaves its valid prefix ending at
+ * 512 + 11*52 = 1084, with generation 1's frame still intact at 1352.
+ * Appending one 268-byte frame (248 bytes of payload) at 1084 ends exactly
+ * at 1352: the append's clean end is written over the stale frame's magic.
+ *
+ * The byte-budget sweeps above cannot reach this shape, because they model a
+ * cut as a prefix of the writes. A write cache is not a prefix: it may
+ * persist the frame's sectors and lose the separate terminator sector. The
+ * targeted loss below (`flush_loses == 2`, entry 0, the append's first
+ * write) is that cache. Before the terminator was flushed ahead of the
+ * frame, the reopen read the new record and then the stale generation-1
+ * frame behind it, CRC and all. After it, entry 0 is already durable when
+ * the frame's flush fails, the drop is a no-op, and the reopen shows the
+ * prefix or the prefix plus the new record -- never the stale frame.
+ */
+static int case_append_reorder_stale_frame(void)
+{
+    uint8_t gen1[REORDER_KEYS + 2u][PAYLOAD_MAX];
+    uint8_t gen2[REORDER_KEYS + 2u][PAYLOAD_MAX];
+    uint8_t new_value[PAYLOAD_MAX];
+    uint8_t recovery[PAYLOAD_MAX];
+    struct allowed_set allowed;
+    struct watcher watcher;
+    uint32_t key;
+    uint32_t flush_total;
+    uint32_t expected_records;
+    const uint32_t stale_offset = DEN_STATE_HEADER_BYTES +
+                                  (REORDER_KEYS - 1u) *
+                                      (20u + REORDER_GEN1_LEN);
+    const uint32_t reused_used = DEN_STATE_HEADER_BYTES +
+                                 REORDER_KEYS * (20u + REORDER_GEN2_LEN);
+
+    CHECK(formatted_log() == 0);
+    for (key = 1u; key <= REORDER_KEYS; ++key) {
+        make_value(gen1[key], REORDER_GEN1_LEN, 1u, key, 0u);
+        CHECK(append(key, gen1[key], REORDER_GEN1_LEN) == DEN_STATE_OK);
+    }
+    CHECK_U64(log.bank, 0u);
+    CHECK(compact() == DEN_STATE_OK); /* generation 1's live set into bank 1 */
+    media_checkpoint(); /* the journal is undo only; the medium stands */
+    for (key = 1u; key <= REORDER_KEYS; ++key) {
+        make_value(gen2[key], REORDER_GEN2_LEN, 2u, key, 0u);
+        CHECK(append(key, gen2[key], REORDER_GEN2_LEN) == DEN_STATE_OK);
+    }
+    media_checkpoint();
+    CHECK(compact() == DEN_STATE_OK); /* the live set back over generation 1 */
+    CHECK_U64(log.bank, 0u);
+    CHECK_U64(log.used, reused_used);
+    /* The premise: a stale, CRC-valid generation-1 frame sits exactly where
+     * the next append's clean end will be written. */
+    CHECK(memcmp(media.bytes + stale_offset, "DNS1", 4u) == 0);
+    CHECK(memcmp(media.bytes + stale_offset + 20u, gen1[REORDER_KEYS],
+                 REORDER_GEN1_LEN) == 0);
+
+    media_checkpoint();
+    make_value(new_value, REORDER_NEW_LEN, 3u, REORDER_KEYS + 1u, 0u);
+    /* A clean append sizes the sweep and pins the journal's shape: the clean
+     * end first, then the frame header, then the payload. */
+    CHECK(append(REORDER_KEYS + 1u, new_value, REORDER_NEW_LEN) ==
+          DEN_STATE_OK);
+    flush_total = media.flush_calls;
+    CHECK(flush_total >= 1u);
+    CHECK_U64(media.journal_count, 3u);
+    CHECK_U64(media.journal[0].offset, reused_used + 20u + REORDER_NEW_LEN);
+    CHECK_U64(media.journal[0].length, 4u);
+    media_restore();
+    CHECK(reopen() == 0);
+
+    /* The cut lands on the append's last flush: every unflushed write
+     * persists except entry 0, the terminator. */
+    media.fail_flush_at = flush_total;
+    media.flush_loses = 2;
+    media.flush_drop_entry = 0u;
+    CHECK(append(REORDER_KEYS + 1u, new_value, REORDER_NEW_LEN) ==
+          DEN_STATE_IO);
+    media.fail_flush_at = 0u;
+    media.flush_loses = 0;
+    media.flush_drop_entry = FLUSH_DROP_NONE;
+
+    CHECK(reopen() == 0);
+    allowed_clear(&allowed);
+    for (key = 1u; key <= REORDER_KEYS; ++key)
+        allowed_add(&allowed, key, gen2[key], REORDER_GEN2_LEN);
+    allowed_add(&allowed, REORDER_KEYS + 1u, new_value, REORDER_NEW_LEN);
+    /* The watcher refuses any record outside `allowed`, generation 1's
+     * stale frame included: that refusal is the failure this case exists
+     * to produce on the old write order. */
+    CHECK(watch_read(&watcher, &allowed) == 0);
+    for (key = 1u; key <= REORDER_KEYS; ++key)
+        CHECK(check_exact(&watcher.map, key, gen2[key], REORDER_GEN2_LEN) ==
+              0);
+    expected_records = REORDER_KEYS;
+    if (watcher.map.present[REORDER_KEYS + 1u] != 0u) {
+        CHECK(check_exact(&watcher.map, REORDER_KEYS + 1u, new_value,
+                          REORDER_NEW_LEN) == 0);
+        ++expected_records;
+    }
+    CHECK_U64(watcher.map.records, expected_records);
+    CHECK_U64(map_present_count(&watcher.map), expected_records);
+    CHECK_U64(watcher.map.others, 0u);
+
+    /* Still writable: the next append overwrites whatever the cut left. */
+    make_value(recovery, 48u, 4u, REORDER_KEYS + 2u, 0u);
+    CHECK(append(REORDER_KEYS + 2u, recovery, 48u) == DEN_STATE_OK);
+    CHECK(reopen() == 0);
+    allowed_add(&allowed, REORDER_KEYS + 2u, recovery, 48u);
+    CHECK(watch_read(&watcher, &allowed) == 0);
+    CHECK(check_exact(&watcher.map, REORDER_KEYS + 2u, recovery, 48u) == 0);
+    CHECK_U64(watcher.map.records, expected_records + 1u);
+    CHECK_U64(map_present_count(&watcher.map), expected_records + 1u);
+    return 0;
+}
+
 /* ---------------------------------------- 3. a flush that fails mid-write */
 
 static int append_flush_sweep(void)
@@ -579,6 +731,8 @@ static int append_flush_sweep(void)
     struct watcher watcher;
     uint32_t key;
     uint32_t mode;
+    uint32_t fail_at;
+    uint32_t flush_total;
 
     CHECK(formatted_log() == 0);
     for (key = 1u; key <= 3u; ++key) {
@@ -588,34 +742,52 @@ static int append_flush_sweep(void)
     media_checkpoint();
 
     make_value(value, 400u, 2u, 4u, 0u);
-    for (mode = 0u; mode < 2u; ++mode) {
-        media_restore();
-        CHECK(reopen() == 0);
-        media.fail_flush_at = 1u; /* the append's one flush */
-        media.flush_loses = (mode == 0u) ? 1 : 0;
-        CHECK(append(4u, value, 400u) == DEN_STATE_IO);
-        media.fail_flush_at = 0u;
+    /* Count an append's flushes from a clean run, as the compaction sweep
+     * below counts its own. Two is the contract now: the clean end is
+     * flushed before the frame is written, then the frame is flushed. The
+     * second flush is the price of that ordering; its device latency is
+     * not claimed here. */
+    CHECK(append(4u, value, 400u) == DEN_STATE_OK);
+    flush_total = media.flush_calls;
+    CHECK_U64(flush_total, 2u);
+    media_restore();
+    CHECK(reopen() == 0);
 
-        /* No restore: this is the medium the power cut left. */
-        CHECK(reopen() == 0);
-        allowed_clear(&allowed);
-        for (key = 1u; key <= 3u; ++key)
-            allowed_add(&allowed, key, baseline[key], 32u);
-        allowed_add(&allowed, 4u, value, 400u);
-        CHECK(watch_read(&watcher, &allowed) == 0);
-        for (key = 1u; key <= 3u; ++key)
-            CHECK(check_exact(&watcher.map, key, baseline[key], 32u) == 0);
-        if (mode == 0u)
-            CHECK(watcher.map.present[4] == 0u); /* unflushed is gone */
-        else
-            CHECK(check_exact(&watcher.map, 4u, value, 400u) == 0); /* landed */
+    for (fail_at = 1u; fail_at <= flush_total; ++fail_at) {
+        for (mode = 0u; mode < 2u; ++mode) {
+            media_restore();
+            CHECK(reopen() == 0);
+            media.fail_flush_at = fail_at;
+            media.flush_loses = (mode == 0u) ? 1 : 0;
+            CHECK(append(4u, value, 400u) == DEN_STATE_IO);
+            media.fail_flush_at = 0u;
 
-        make_value(recovery, 48u, 3u, 5u, mode);
-        CHECK(append(5u, recovery, 48u) == DEN_STATE_OK);
-        CHECK(reopen() == 0);
-        allowed_add(&allowed, 5u, recovery, 48u);
-        CHECK(watch_read(&watcher, &allowed) == 0);
-        CHECK(check_exact(&watcher.map, 5u, recovery, 48u) == 0);
+            /* No restore: this is the medium the power cut left. */
+            CHECK(reopen() == 0);
+            allowed_clear(&allowed);
+            for (key = 1u; key <= 3u; ++key)
+                allowed_add(&allowed, key, baseline[key], 32u);
+            allowed_add(&allowed, 4u, value, 400u);
+            CHECK(watch_read(&watcher, &allowed) == 0);
+            for (key = 1u; key <= 3u; ++key)
+                CHECK(check_exact(&watcher.map, key, baseline[key], 32u) ==
+                      0);
+            if (fail_at == flush_total && mode == 1u) {
+                /* The frame's flush failed but its writes landed anyway. */
+                CHECK(check_exact(&watcher.map, 4u, value, 400u) == 0);
+            } else {
+                /* The first flush failed, so the frame was never issued,
+                 * or the frame flush lost the unflushed frame: absent. */
+                CHECK(watcher.map.present[4] == 0u);
+            }
+
+            make_value(recovery, 48u, 3u, 5u, mode);
+            CHECK(append(5u, recovery, 48u) == DEN_STATE_OK);
+            CHECK(reopen() == 0);
+            allowed_add(&allowed, 5u, recovery, 48u);
+            CHECK(watch_read(&watcher, &allowed) == 0);
+            CHECK(check_exact(&watcher.map, 5u, recovery, 48u) == 0);
+        }
     }
     return 0;
 }
@@ -1173,6 +1345,8 @@ int main(void)
     static const struct storage_case cases[] = {
         { "multi-sector append cut sweep", case_multisector_append },
         { "reused bank compaction cut sweep", case_reused_bank },
+        { "append cache reorder stale frame",
+          case_append_reorder_stale_frame },
         { "flush failure cut sweep", case_flush_failure },
         { "boot state sector-offset cut sweep", case_bootstate_cuts },
         { "boot state preserves second slot error",
