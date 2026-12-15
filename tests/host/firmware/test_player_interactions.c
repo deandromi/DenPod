@@ -5,7 +5,9 @@
  *   - den_prefs extra settings, Queue (type 3), Failure (type 4), settings.bin
  *   - den_library_bridge hash lookup, seek anchors, ladder letter, .lrc, degraded
  *   - den_playback_bridge shuffle/repeat/sleep-album/prev-3s/history/seek/scrub/
- *     queue carry & persistence/true gapless/custom EQ/ReplayGain/lyrics/bad track
+ *     queue carry & persistence/true gapless/custom EQ/ReplayGain/lyrics/bad track,
+ *     paused Next/Prev staging silently, explicit play-from-here sounding, and a
+ *     carry dropped in place (never a manual Next) at a natural track end
  *   - den_app hold timers (PLAY, CENTRE, PREV/NEXT scrub, MENU cancel, ladder)
  *     and Error screen -> 3 s hold -> 10 s Safe Mode countdown.
  */
@@ -53,6 +55,8 @@ static den_prefs prefs;
 static den_prefs prefs_again;
 static den_library_bridge library;
 static den_playback_bridge playback;
+static den_codec codec;
+static den_i2s i2s;
 static struct index_fixture fx;
 static struct wav_buf wav_a;
 static struct wav_buf wav_b;
@@ -412,6 +416,24 @@ static int boot_full_env(uint8_t with_prefs)
     den_playback_bridge_init(&playback, &app);
     CHECK_EQ(den_app_set_library(&app, &library), DEN_OK);
     CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+    return 0;
+}
+
+/* Bind the fake output the way test_audio_output.c does: the codec model in
+ * the state den_codec_init leaves it (initialised, master mute engaged; the
+ * fake I2C answers its bus writes) and a real I2S object whose halves retire
+ * one per write. Only the transport cases bind it; the rest drive the ring. */
+static int bind_fake_audio(void)
+{
+    memset(&codec, 0, sizeof codec);
+    memset(&i2s, 0, sizeof i2s);
+    codec.pmu = &pmu;
+    codec.sample_rate_hz = 44100u;
+    codec.initialised = 1u;
+    codec.muted = 1u;
+    if (den_i2s_init(&i2s, 44100u) != DEN_OK)
+        return 1;
+    den_playback_bridge_bind_audio(&playback, &codec, &i2s);
     return 0;
 }
 
@@ -1217,6 +1239,245 @@ static int case_wave3b_queue_window_and_dma_only_pump(void)
     return 0;
 }
 
+/* --- Case 10: paused Next/Prev stage silently; explicit play sounds ------ */
+
+static int case_paused_next_prev_and_explicit_play(void)
+{
+    den_model_track w0;
+    den_model_track w1;
+    den_model_track w2;
+    uint32_t passes;
+
+    if (boot_full_env(1u) != 0)
+        return 1;
+    if (open_fixture_library(30u) != 0)
+        return 1;
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 100);
+    build_wav(&wav_b, WAV_SMALL_FRAMES, 500);
+
+    w0 = den_library_bridge_find_by_hash(&library, 0x100001003ULL);
+    w1 = den_library_bridge_find_by_hash(&library, 0x10000100aULL);
+    w2 = den_library_bridge_find_by_hash(&library, 0x100001011ULL);
+    CHECK(w0 != DEN_MODEL_TRACK_NONE);
+    CHECK(w1 != DEN_MODEL_TRACK_NONE);
+    CHECK(w2 != DEN_MODEL_TRACK_NONE);
+    src_map.wav_b_track = w1;
+    if (bind_fake_audio() != 0)
+        return 1;
+
+    /* Explicit selection from a list sounds, as §6.4's "play the selection". */
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w0, 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w1, 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w2, 0u), 1);
+    CHECK_EQ(playback.current, w0);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(playback.audio_unmuted, 1u);
+
+    /* Pause: the output is muted and stopped. */
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&playback);
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(i2s.running, 0u);
+    CHECK_EQ(playback.audio_unmuted, 0u);
+
+    /* Paused Next: the track changes, nothing sounds, the play bit does not
+     * flip (pb_set_metadata mirrors running, so running must never have
+     * been 1, not even momentarily), and service passes decode nothing. */
+    den_playback_bridge_next(&playback);
+    CHECK_EQ(playback.current, w1);
+    CHECK_EQ(playback.started, 1u);
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(playback.ui_playing, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(i2s.running, 0u);
+    CHECK_EQ(playback.audio_unmuted, 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 0u);
+    for (passes = 0u; passes < 8u; ++passes)
+        den_playback_bridge_service(&playback);
+    CHECK_EQ(playback.current, w1);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 0u);
+    CHECK_EQ(codec.muted, 1u);
+
+    /* Paused Prev inside three seconds pops history, still silently. */
+    den_playback_bridge_prev(&playback);
+    CHECK_EQ(playback.current, w0);
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 0u);
+
+    /* The Play edge begins the staged track: unmuted, clock running. */
+    app.ui_router.now_playing.playing = 1u;
+    for (passes = 0u; (passes < 16u)
+                      && (den_playback_bridge_elapsed(&playback) == 0u);
+         ++passes)
+        den_playback_bridge_service(&playback);
+    CHECK(den_playback_bridge_elapsed(&playback) > 0u);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(playback.audio_unmuted, 1u);
+
+    /* Paused Prev past three seconds seeks to zero, still silently. */
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&playback);
+    CHECK_EQ(codec.muted, 1u);
+    playback.duration_ms = 10000u;
+    CHECK_EQ(den_playback_bridge_seek_ms(&playback, 3500u), DEN_OK);
+    CHECK(den_playback_bridge_elapsed(&playback) >= 3000u);
+    den_playback_bridge_prev(&playback);
+    CHECK_EQ(playback.current, w0);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 0u);
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+    CHECK_EQ(codec.muted, 1u);
+
+    /* Centre "play from here" in the queue is explicit intent: it sounds
+     * even from paused (§6.4), and the play bit follows. */
+    app.ui_router.now_playing.queue_selected = 1u; /* Up Next row 2: w2 */
+    CHECK_EQ(den_playback_bridge_queue_play_from(&playback), 1);
+    CHECK_EQ(playback.current, w2);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(playback.ui_playing, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(playback.audio_unmuted, 1u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* --- Case 11: manual Next/Prev ignored mid-carry; natural end drops ------ */
+
+static int case_carry_manual_ignored_and_natural_end_drop(void)
+{
+    den_model_track w0;
+    den_model_track w1;
+    den_model_track w2;
+    den_model_track row_track = DEN_MODEL_TRACK_NONE;
+    den_prefs_queue_record qrec;
+    uint32_t passes;
+    uint32_t i;
+    int32_t w2_at = -1;
+    int32_t w1_at = -1;
+    uint8_t saw_w1 = 0u;
+
+    if (boot_full_env(1u) != 0)
+        return 1;
+    if (open_fixture_library(30u) != 0)
+        return 1;
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 100);
+    build_wav(&wav_b, WAV_SMALL_FRAMES, 500);
+
+    w0 = den_library_bridge_find_by_hash(&library, 0x100001003ULL);
+    w1 = den_library_bridge_find_by_hash(&library, 0x10000100aULL);
+    w2 = den_library_bridge_find_by_hash(&library, 0x100001011ULL);
+    CHECK(w0 != DEN_MODEL_TRACK_NONE);
+    CHECK(w1 != DEN_MODEL_TRACK_NONE);
+    CHECK(w2 != DEN_MODEL_TRACK_NONE);
+    src_map.wav_b_track = w1;
+    if (bind_fake_audio() != 0)
+        return 1;
+
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w0, 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w1, 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, w2, 0u), 1);
+    CHECK_EQ(playback.current, w0);
+    CHECK_EQ(playback.running, 1u);
+
+    /* Pick up w1 and move it below w2: the run is [w0, w2, w1], held. */
+    app.ui_router.now_playing.queue_selected = 0u;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&playback), 1);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 1);
+    CHECK_EQ(den_playback_bridge_queue_move_carry(&playback, 1), 1);
+    CHECK_EQ(playback.slots[1], w2);
+    CHECK_EQ(playback.slots[2], w1);
+
+    /* Manual Next mirrors Prev mid-carry: ignored entirely — same track,
+     * same run, carry intact in model and UI, so Menu can still cancel. */
+    den_playback_bridge_next(&playback);
+    CHECK_EQ(playback.current, w0);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 1);
+    CHECK_EQ(app.ui_router.now_playing.queue_carrying, 1u);
+    CHECK_EQ(playback.slots[1], w2);
+    CHECK_EQ(playback.slots[2], w1);
+    den_playback_bridge_prev(&playback);
+    CHECK_EQ(playback.current, w0);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 1);
+
+    /* Menu cancellation puts the row back where it came from. */
+    CHECK_EQ(den_playback_bridge_queue_cancel(&playback), 1);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 0);
+    CHECK_EQ(app.ui_router.now_playing.queue_carrying, 0u);
+    CHECK_EQ(playback.slots[1], w1);
+    CHECK_EQ(playback.slots[2], w2);
+
+    /* Pick up and move again, then let w0 end naturally while held: the
+     * carry drops where it landed and the landed row (w2) plays next —
+     * playback does not stop, and w1 never becomes current. */
+    app.ui_router.now_playing.queue_selected = 0u;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&playback), 1);
+    CHECK_EQ(den_playback_bridge_queue_move_carry(&playback, 1), 1);
+    for (passes = 0u; (passes < 6000u) && (playback.current == w0); ++passes)
+    {
+        den_playback_bridge_service(&playback);
+        if (playback.current == w1)
+            saw_w1 = 1u;
+    }
+    CHECK_EQ(playback.current, w2);
+    CHECK_EQ(saw_w1, 0u);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 0);
+    CHECK_EQ(app.ui_router.now_playing.queue_carrying, 0u);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    CHECK_EQ(den_model_queue_count(&playback.queue), 2u);
+    CHECK_EQ(den_model_queue_row(&playback.queue, 0u, &row_track), 1);
+    CHECK_EQ(row_track, w2);
+    CHECK_EQ(den_model_queue_row(&playback.queue, 1u, &row_track), 1);
+    CHECK_EQ(row_track, w1);
+    CHECK(playback.history_count >= 1u);
+    CHECK_EQ(playback.history[playback.history_count - 1u], w0);
+
+    /* The persisted queue record keeps the landed order: w2 before w1. */
+    CHECK_EQ(den_prefs_load_queue(&prefs, &qrec), DEN_OK);
+    CHECK(qrec.count >= 2u);
+    for (i = 0u; i < qrec.count; ++i)
+    {
+        if (qrec.hashes[i] == 0x100001011ULL)
+            w2_at = (int32_t)i;
+        if (qrec.hashes[i] == 0x10000100aULL)
+            w1_at = (int32_t)i;
+    }
+    CHECK(w2_at >= 0);
+    CHECK(w1_at > w2_at);
+
+    /* Repeat One at a natural end mid-carry: the carry drops, the same
+     * track loops, and the held row never becomes current. */
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ONE),
+             DEN_OK);
+    app.ui_router.now_playing.queue_selected = 0u; /* Up Next row 1: w1 */
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&playback), 1);
+    saw_w1 = 0u;
+    for (passes = 0u; passes < 6000u; ++passes)
+    {
+        den_playback_bridge_service(&playback);
+        if (playback.current == w1)
+            saw_w1 = 1u;
+    }
+    CHECK_EQ(playback.current, w2);
+    CHECK_EQ(saw_w1, 0u);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 0);
+    CHECK_EQ(app.ui_router.now_playing.queue_carrying, 0u);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1237,7 +1498,11 @@ int main(void)
         { "gapless skips unopenable track without queue/history corruption",
           case_gapless_skips_unopenable_track_without_corruption },
         { "wave 3b queue window and dma-only pump read nothing",
-          case_wave3b_queue_window_and_dma_only_pump }
+          case_wave3b_queue_window_and_dma_only_pump },
+        { "paused Next/Prev stage silently; explicit plays sound",
+          case_paused_next_prev_and_explicit_play },
+        { "carry: manual Next/Prev ignored, natural end drops in place",
+          case_carry_manual_ignored_and_natural_end_drop }
     };
 
     return den_test_run("player_interactions", cases,

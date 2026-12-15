@@ -72,9 +72,13 @@ static void pb_stop_stream(den_playback_bridge *b, uint8_t save_resume);
 static void pb_prefetch_flush(den_playback_bridge *b);
 static void pb_prefetch_maybe_fill(den_playback_bridge *b);
 static void pb_prefetch_step(den_playback_bridge *b);
+/* `start_playing` is the caller's explicit intent (1 = sound now, 0 = stage
+ * silently): a start never derives it from ambient UI state, and a silent
+ * start never touches the output. */
 static den_err pb_start_stream(den_playback_bridge *b, uint8_t format,
                                den_playback_read_fn read, void *context,
-                               uint64_t length, int32_t adopt_index);
+                               uint64_t length, int32_t adopt_index,
+                               uint8_t start_playing);
 static void pb_stop_stream_ex(den_playback_bridge *b, uint8_t save_resume,
                               uint8_t flush_prefetch);
 
@@ -1884,11 +1888,30 @@ static int pb_record_track_failure(den_playback_bridge *b, uint16_t code,
     return 0;
 }
 
+/* An automatic track end cannot advance while a row is carried: the model
+ * refuses the advance and tells the caller to end the carry first. The
+ * firmware ends it by dropping the row where it lands (§6.5's Centre: the
+ * wheel moves already made stand), publishes the cleared UI flag, and
+ * persists the queue, so the advance that follows is the ordinary one.
+ * Manual gestures never reach this helper: Next and Prev are refused
+ * mid-carry at the bridge surface, so Menu cancellation stays available. */
+static void pb_drop_carry_at_track_end(den_playback_bridge *b)
+{
+    if (den_model_queue_carrying(&b->queue) == 0)
+        return;
+    (void)den_model_queue_carry_drop(&b->queue);
+    if (b->app != NULL)
+        b->app->ui_router.now_playing.queue_carrying = 0u;
+    den_playback_bridge_save_queue(b);
+}
+
 /* Advance the queue (or wrap under Repeat All) without starting playback.
  * Returns 1 when a next track is staged at row 0, or 0 when playback stopped. */
 static int pb_advance_queue_step(den_playback_bridge *b)
 {
     den_ui_np_repeat rep = DEN_UI_NP_REPEAT_OFF;
+
+    pb_drop_carry_at_track_end(b);
     den_model_track prev = b->current;
     uint32_t prev_num = b->playing_number;
 
@@ -1971,7 +1994,7 @@ static uint8_t pb_is_spoken_track(den_playback_bridge *b, den_model_track track,
                : 0u;
 }
 
-static void pb_play_current(den_playback_bridge *b)
+static void pb_play_current(den_playback_bridge *b, uint8_t start_playing)
 {
     for (;;)
     {
@@ -2061,7 +2084,8 @@ static void pb_play_current(den_playback_bridge *b)
             b->current_spoken = pb_is_spoken_track(b, track, b->current_spoken);
         b->scrobble_played_ms = 0u;
         b->scrobble_logged = 0u;
-        if (pb_start_stream(b, info.format, read, context, length, adopt_index)
+        if (pb_start_stream(b, info.format, read, context, length, adopt_index,
+                            start_playing)
             != DEN_OK)
         {
             if ((pb_record_track_failure(b, (uint16_t)info.format, 1u,
@@ -2083,8 +2107,13 @@ static void pb_play_current(den_playback_bridge *b)
 
 static void pb_advance_to_next(den_playback_bridge *b)
 {
+    /* The intent is the sounding state at the moment of the advance,
+     * captured explicitly: an automatic advance is sounding, and a
+     * person's Next while paused stages the new track silently. */
+    uint8_t start_playing = b->running;
+
     if (pb_advance_queue_step(b) != 0)
-        pb_play_current(b);
+        pb_play_current(b, start_playing);
 }
 
 static void pb_on_track_failure(den_playback_bridge *b, uint16_t code,
@@ -2141,8 +2170,12 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     uint8_t transition = 0u;
     uint8_t adopt_segment = 0u;
 
-    if ((b->library == NULL) || (den_model_queue_carrying(&b->queue) != 0))
+    if (b->library == NULL)
         return 0;
+    /* Before the gapless decision: a natural end resolves a carry by
+     * dropping it in place, after which Repeat One, Repeat All, the
+     * ordinary next row and End-of-album sleep all decide as usual. */
+    pb_drop_carry_at_track_end(b);
 
     if (b->app != NULL)
     {
@@ -2788,7 +2821,8 @@ void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
 
 static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
                                den_playback_read_fn read, void *context,
-                               uint64_t length, int32_t adopt_index)
+                               uint64_t length, int32_t adopt_index,
+                               uint8_t start_playing)
 {
     uint8_t have_adopted = 0u;
     uint32_t pops;
@@ -2829,11 +2863,10 @@ static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
     bridge->finished = 0u;
     bridge->refused = 0u;
     bridge->started = 1u;
-    bridge->running = 1u;
-    bridge->ui_playing = ((bridge->app != NULL)
-                          && (bridge->app->ui_router.now_playing.playing != 0u))
-                             ? 1u
-                             : 0u;
+    /* Set from the caller's intent before pb_set_metadata mirrors it into
+     * the UI's play bit, so a silent start never flips that bit, not even
+     * momentarily. The mirror itself is re-read after the metadata below. */
+    bridge->running = (start_playing != 0u) ? 1u : 0u;
     bridge->i2s_out_pos = 0u;
     bridge->i2s_draining = 0u;
     bridge->i2s_batch_len = 0u;
@@ -2863,10 +2896,23 @@ static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
     (void)den_model_playback_start(&bridge->playback);
     if (bridge->current != DEN_MODEL_TRACK_NONE)
         pb_set_metadata(bridge);
+    bridge->ui_playing = ((bridge->app != NULL)
+                          && (bridge->app->ui_router.now_playing.playing != 0u))
+                             ? 1u
+                             : 0u;
 
-    /* §11.2's last jump: a track begins at the default rate and is re-clocked
-     * the moment its decoder's header names the real one (pb_step). */
-    pb_audio_begin(bridge);
+    if (start_playing != 0u)
+    {
+        /* §11.2's last jump: a track begins at the default rate and is
+         * re-clocked the moment its decoder's header names the real one
+         * (pb_step). A silent start never reaches the output at all: the
+         * next Play edge in den_playback_bridge_service begins it. */
+        pb_audio_begin(bridge);
+    }
+    else
+    {
+        pb_audio_silence(bridge);
+    }
     return DEN_OK;
 }
 
@@ -2874,7 +2920,8 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
                                  den_playback_read_fn read, void *context,
                                  uint64_t length)
 {
-    return pb_start_stream(bridge, format, read, context, length, -1);
+    /* A direct play is an explicit sounding start, as it always was. */
+    return pb_start_stream(bridge, format, read, context, length, -1, 1u);
 }
 
 static void pb_stop_stream_ex(den_playback_bridge *b, uint8_t save_resume,
@@ -2974,7 +3021,9 @@ static void pb_start_selected_run(den_playback_bridge *bridge,
     if (den_model_queue_playing(&bridge->queue, &track) == 1)
         bridge->current = track;
     pb_sync_queue_ui(bridge);
-    pb_play_current(bridge);
+    /* Choosing from a list is §6.4's "play the selection": explicit intent
+     * to sound, even when the previous track was paused. */
+    pb_play_current(bridge, 1u);
     den_playback_bridge_save_queue(bridge);
     if (bridge->app != NULL)
     {
@@ -3163,7 +3212,8 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
                 }
                 else
                 {
-                    pb_play_current(bridge);
+                    /* The Play edge itself is the intent to sound. */
+                    pb_play_current(bridge, 1u);
                     if (bridge->started != 0u)
                     {
                         bridge->running = 1u;
@@ -3188,6 +3238,12 @@ void den_playback_bridge_next(den_playback_bridge *bridge)
 {
     if ((bridge == NULL) || (den_model_queue_count(&bridge->queue) == 0u))
         return;
+    /* Mid-carry a manual Next is ignored, exactly as Prev is: the carry's
+     * own acts are the only ones happening (§6.5), and Menu must still be
+     * able to put the row back. Only an automatic track end resolves a
+     * carry (pb_drop_carry_at_track_end). */
+    if (den_model_queue_carrying(&bridge->queue) != 0)
+        return;
     /* A person's Next ends the failing run: the count belongs to one attempt
      * at one queue, not to the bridge's life. */
     bridge->consecutive_bad_tracks = 0u;
@@ -3204,6 +3260,11 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
     if (den_model_queue_carrying(&bridge->queue) != 0)
         return;
     bridge->consecutive_bad_tracks = 0u;
+    /* Explicit intent for the restart below: Prev while paused restages
+     * silently, Prev while sounding keeps sounding. (The >= 3 s seek path
+     * needs none: a seek never touches the output state.) */
+    uint8_t was_running = bridge->running;
+
     if (den_model_playback_elapsed(&bridge->playback) >= 3000u)
     {
         if (bridge->started != 0u)
@@ -3251,12 +3312,12 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
             bridge->playing_number = prev_num;
             (void)den_model_playback_start(&bridge->playback);
             pb_sync_queue_ui(bridge);
-            pb_play_current(bridge);
+            pb_play_current(bridge, was_running);
             den_playback_bridge_save_queue(bridge);
             return;
         }
     }
-    pb_play_current(bridge);
+    pb_play_current(bridge, was_running);
 }
 
 uint32_t den_playback_bridge_elapsed(const den_playback_bridge *bridge)
@@ -3615,7 +3676,9 @@ int den_playback_bridge_queue_play_from(den_playback_bridge *bridge)
         bridge->current = trk;
     (void)den_model_playback_start(&bridge->playback);
     pb_sync_queue_ui(bridge);
-    pb_play_current(bridge);
+    /* §6.4's Centre in the queue is "play from here": explicit sounding
+     * intent, even from paused. */
+    pb_play_current(bridge, 1u);
     den_playback_bridge_save_queue(bridge);
     return 1;
 }
@@ -3754,7 +3817,9 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     bridge->current_spoken = pb_is_spoken_track(bridge, resolved[0], 0u);
     bridge->queue_mixed_spoken = 1u;
     pb_sync_queue_ui(bridge);
-    pb_play_current(bridge);
+    /* Restored silent: the start itself carries paused intent, so the
+     * output is never begun and the play bit never flips on the way. */
+    pb_play_current(bridge, 0u);
     /* Restored paused (pause stamp for the codec's lazy power-off). */
     pb_note_pause(bridge);
     if (saved_elapsed > 0u)
