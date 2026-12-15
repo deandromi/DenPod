@@ -922,8 +922,15 @@ void den_main(void)
                     disk_sleeping = s_storage.disk_sleeping;
                 }
 
+                /* The governor's recent-input window subtracts
+                 * last_input_us, so it takes den_time_now's epoch here —
+                 * not `now`, the accumulated fw_clock_ms above, whose
+                 * epoch parted from den_time's at the first wrap. The
+                 * disk-sleep call keeps `now`: both of its arguments are
+                 * fw_clock_ms values. */
                 target = den_app_desired_cpu_perf(
-                    &s_app, usb_active, disk_sleeping, needs_boost, now);
+                    &s_app, usb_active, disk_sleeping, needs_boost,
+                    den_time_now());
                 if (target != s_perf_level) {
                     if (den_board_6g_set_cpu_perf(&s_pmu, target) == DEN_OK) {
                         s_perf_level = target;

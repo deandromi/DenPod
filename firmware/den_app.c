@@ -62,13 +62,11 @@ static uint32_t app_wheel_idle(void)
     return 0u;
 }
 
-/* The idle reference in the unit the standby thresholds are stated in. The
- * divisor is the constant APP_US_PER_MS, folded by the compiler — the same
- * shape the held-time arithmetic below already uses. */
-static uint32_t app_now_ms(void)
-{
-    return (uint32_t)(den_time_now() / APP_US_PER_MS);
-}
+/* The idle reference is kept in den_time_t microseconds, never in divided
+ * milliseconds: subtracting two already-divided timestamps breaks at the
+ * 2^32 µs wrap (a reference just before it and a reading just after it
+ * differ by ~49 days in the millisecond domain), so every idle elapsed
+ * below subtracts in microseconds first and scales the difference. */
 
 /* The playback picture as last drawn. `/ 1000u` is the constant divisor the
  * file already uses for held times, so no divide helper appears. */
@@ -1078,7 +1076,7 @@ static void app_enter_light_off(den_app *app)
 static void app_note_activity(den_app *app)
 {
     app->last_activity_us = den_time_now();
-    app->last_input_ms = app_now_ms();
+    app->last_input_us = app->last_activity_us;
     app->auto_standby_due = 0u;
     if (app->light_off != 0u)
     {
@@ -1145,12 +1143,12 @@ static void app_service_auto_standby(den_app *app)
         (app->playback != NULL)
             ? den_playback_bridge_is_playing(app->playback)
             : 0u;
-    uint32_t now_ms = app_now_ms();
-    uint32_t limit;
+    den_time_t now_us = den_time_now();
+    uint32_t limit_us;
 
     if ((app->prev_playing != 0u) && (playing == 0u))
     {
-        app->last_input_ms = now_ms;
+        app->last_input_us = now_us;
     }
     app->prev_playing = playing;
 
@@ -1159,9 +1157,16 @@ static void app_service_auto_standby(den_app *app)
         app->auto_standby_due = 0u;
         return;
     }
-    limit = (app->hold_active != 0u) ? DEN_APP_HOLD_STANDBY_MS
-                                     : DEN_APP_AUTO_STANDBY_MS;
-    if ((uint32_t)(now_ms - app->last_input_ms) >= limit)
+    limit_us = (app->hold_active != 0u) ? DEN_APP_HOLD_STANDBY_MS
+                                        : DEN_APP_AUTO_STANDBY_MS;
+    /* Subtract in microseconds, then scale: dividing each timestamp to
+     * milliseconds first made an idle span straddling the wrap read as
+     * ~49 days and fired standby at once. The product is 30 s or 90 s in
+     * microseconds, far inside 32 bits, and the idle span itself is far
+     * below den_time's comparison range, so the unsigned difference is
+     * unambiguous either side of a wrap. */
+    if ((uint32_t)(now_us - app->last_input_us)
+        >= limit_us * APP_US_PER_MS)
     {
         app->auto_standby_due = 1u;
     }
@@ -1374,7 +1379,7 @@ static void app_enter_loop(den_app *app)
      * activity there has ever been, so both timers start from here. A restored
      * timed sleep choice arms now; Off and End of album carry no countdown. */
     app->last_activity_us = den_time_now();
-    app->last_input_ms = app_now_ms();
+    app->last_input_us = app->last_activity_us;
     app->prev_playing = 0u;
     app->light_off = 0u;
     app->sleep_expired = 0u;
@@ -1513,7 +1518,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         /* Engaging Hold is an interaction (the 30 s standby counts from
          * here) but it never wakes a dark screen: §6.6's hold blocks the
          * wheel and every button, this switch included as a wake. */
-        app->last_input_ms = app_now_ms();
+        app->last_input_us = den_time_now();
         return;
     }
 
@@ -1529,7 +1534,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             return;
         }
         app->last_activity_us = den_time_now();
-        app->last_input_ms = app_now_ms();
+        app->last_input_us = app->last_activity_us;
     }
 
     /* §3.6 / §6.6: any button edge dismisses the Charging screen back to Root
@@ -2424,7 +2429,7 @@ void den_app_set_lcd_clock(den_app *app, den_app_lcd_clock_fn fn,
  * RAM ring. Everything else — lit idle — is NORMAL. */
 uint8_t den_app_desired_cpu_perf(const den_app *app, uint8_t usb_active,
                                  uint8_t disk_sleeping, uint8_t needs_boost,
-                                 uint32_t now_ms)
+                                 den_time_t now_us)
 {
     uint8_t disk_open;
 
@@ -2445,7 +2450,8 @@ uint8_t den_app_desired_cpu_perf(const den_app *app, uint8_t usb_active,
     if ((app->light_off == 0u)
         && ((app->bringup.fb.flushing != 0u) || (app->ui_dirty != 0u)
             || (app->draw_pending != 0u)
-            || ((uint32_t)(now_ms - app->last_input_ms) < 500u)))
+            || ((uint32_t)(now_us - app->last_input_us)
+                < 500u * APP_US_PER_MS)))
     {
         return (uint8_t)DEN_BOARD_PERF_BOOST;
     }

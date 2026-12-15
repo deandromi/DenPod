@@ -230,7 +230,7 @@ struct den_app
     uint8_t              pb_clock_dirty; /* last draw was the clock band only */
     uint8_t              redraw_needed_on_wake; /* the picture changed while dark */
     uint8_t              prev_playing; /* playing last pass; pause resets idle */
-    uint32_t             last_input_ms; /* last input or pause, ms (idle ref) */
+    den_time_t           last_input_us; /* last input or pause, us (idle ref) */
     uint32_t             draw_clock_only_count; /* clock-band-only redraws */
     den_app_lcd_clock_fn lcd_clock_fn; /* panel clock gate, or NULL */
     void                *lcd_clock_ctx;
@@ -444,10 +444,19 @@ void den_app_set_lcd_clock(den_app *app, den_app_lcd_clock_fn fn,
 /* The power governor's pure policy (Wave 4): no register, no clock read —
  * every input arrives as an argument, so a host suite decides BOOST/NORMAL/
  * CRUISE, the WFI budget and the disk-sleep moment exactly as main.c will.
- * DEN_BOARD_PERF_* are den_board_6g.h's levels. */
+ * DEN_BOARD_PERF_* are den_board_6g.h's levels.
+ *
+ * Clocks here are not interchangeable. `now_us` is in den_time_t's wrapping
+ * microsecond epoch — the same epoch as `last_input_us`, which is what the
+ * 500 ms recent-input window subtracts — and is NOT main.c's fw_clock_ms,
+ * whose accumulated milliseconds have a different epoch after the
+ * microsecond counter wraps. The disk-sleep pair below is the reverse: both
+ * of its arguments are elapsed milliseconds from one accumulated clock
+ * (main.c's fw_clock_ms), so their subtraction is wrap-safe in that domain.
+ * Each pair must stay within its own epoch. */
 uint8_t den_app_desired_cpu_perf(const den_app *app, uint8_t usb_active,
                                  uint8_t disk_sleeping, uint8_t needs_boost,
-                                 uint32_t now_ms);
+                                 den_time_t now_us);
 uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
                                  uint8_t busy_io);
 uint8_t den_app_should_sleep_disk(const den_app *app, uint8_t disk_open,

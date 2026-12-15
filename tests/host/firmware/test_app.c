@@ -590,6 +590,23 @@ static int boot_the_app(void)
     return 0;
 }
 
+/* The same boot, with the fake clock already near the 2^32 µs wrap when the
+ * boot stamps its idle reference. fresh() resets the clock to zero, so the
+ * set lands between it and den_app_init: every stamp the boot makes then
+ * sits just before the wrap, and an advance crosses it. */
+static int boot_the_app_at(uint32_t us)
+{
+    fresh();
+    den_fake_time_set(us);
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.booted, 1u);
+    CHECK(pass_ok());
+    return 0;
+}
+
 /* The boot lands in §4.1's Root screen, drawn, with nothing pushed. */
 static int case_boot_lands_in_root(void)
 {
@@ -1674,6 +1691,61 @@ static int case_auto_standby_30s_under_hold(void)
     return 0;
 }
 
+/* The 90 s grace across the wrap: the boot stamps its idle reference
+ * 65,536 µs before the 2^32 µs counter wraps, so the first advance crosses
+ * it after 1 s. Dividing each timestamp to milliseconds before subtracting
+ * read that span as ~49 days and fired standby at once; subtracted in
+ * microseconds it is 1 s, and the full 90 s still has to elapse. */
+static int case_auto_standby_90s_across_time_wrap(void)
+{
+    CHECK_EQ(boot_the_app_at(0xFFFF0000u), 0);
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(88u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(2000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 1u);
+    return 0;
+}
+
+/* The 30 s Hold grace across the wrap, counted from engaging the switch
+ * just before it: the same divided-timestamp fault fired it 1 s in. */
+static int case_auto_standby_30s_under_hold_across_time_wrap(void)
+{
+    CHECK_EQ(boot_the_app_at(0xFFFF0000u), 0);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 1);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.hold_active, 1u);
+
+    den_fake_time_advance(1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(28u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+
+    den_fake_time_advance(2000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 1u);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 0);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    return 0;
+}
+
 /* Playing never fires standby, pausing restarts the full grace (hours of
  * playback do not carry over), and charging blocks it outright. */
 static int case_auto_standby_pause_reset_and_charging_guard(void)
@@ -1727,7 +1799,11 @@ static int case_power_governor_helpers(void)
 {
     static den_playback_bridge playback;
     static den_library_bridge library;
-    const uint32_t now = 100000u;
+    /* Two epochs on purpose, as in main.c: the governor's recent-input
+     * window is den_time microseconds, the disk-sleep pair is accumulated
+     * milliseconds. Mixing them is the fault these values guard against. */
+    const uint32_t now_ms = 100000u;
+    const uint32_t now_us = 100000000u;
 
     CHECK_EQ(boot_the_app(), 0);
     (void)flush_to_idle();
@@ -1741,31 +1817,39 @@ static int case_power_governor_helpers(void)
     app.ui_dirty = 0u;
     app.draw_pending = 0u;
 
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 1u, 1u, 0u, now),
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 1u, 1u, 0u, now_us),
              DEN_BOARD_PERF_BOOST);
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 1u, now),
-             DEN_BOARD_PERF_BOOST);
-
-    app.last_input_ms = now - 100u;
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 1u, now_us),
              DEN_BOARD_PERF_BOOST);
 
-    app.last_input_ms = now - 5000u;
+    app.last_input_us = now_us - 100000u;
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now_us),
+             DEN_BOARD_PERF_BOOST);
+
+    /* The 500 ms window across the wrap: a touch 4,096 µs before it is
+     * still recent 100 ms after it, and no longer recent 600 ms after. */
+    app.last_input_us = 0xFFFFF000u;
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, 100000u),
+             DEN_BOARD_PERF_BOOST);
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, 600000u),
+             DEN_BOARD_PERF_NORMAL);
+
+    app.last_input_us = now_us - 5000000u;
     app.bringup.fb.flushing = 1u;
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now_us),
              DEN_BOARD_PERF_BOOST);
     app.bringup.fb.flushing = 0u;
 
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now_us),
              DEN_BOARD_PERF_NORMAL);
 
     app.library = &library;
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 0u, 0u, now),
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 0u, 0u, now_us),
              DEN_BOARD_PERF_BOOST);
     app.library = NULL;
 
     app.light_off = 1u;
-    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now),
+    CHECK_EQ(den_app_desired_cpu_perf(&app, 0u, 1u, 0u, now_us),
              DEN_BOARD_PERF_CRUISE);
 
     CHECK_EQ(den_app_desired_idle_us(&app, 1u, 0u), 0u);
@@ -1787,23 +1871,40 @@ static int case_power_governor_helpers(void)
     playback.running = 1u;
     CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 45000u);
 
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now, now), 1u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now_ms, now_ms), 1u);
     app.light_off = 0u;
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now - 1000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now_ms - 1000u,
+                                       now_ms),
              0u);
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now - 2000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 1u, now_ms - 2000u,
+                                       now_ms),
              1u);
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now - 10000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now_ms - 10000u,
+                                       now_ms),
              0u);
 
     playback.running = 0u;
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now - 4000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now_ms - 4000u,
+                                       now_ms),
              1u);
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now - 3000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, now_ms - 3000u,
+                                       now_ms),
              0u);
-    CHECK_EQ(den_app_should_sleep_disk(&app, 0u, 0u, 1u, now - 4000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 0u, 0u, 1u, now_ms - 4000u,
+                                       now_ms),
              0u);
-    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 1u, 1u, now - 4000u, now),
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 1u, 1u, now_ms - 4000u,
+                                       now_ms),
+             0u);
+
+    /* The accumulated-millisecond pair across its own wrap (49 days):
+     * 4,000 ms from just before it to just after it sleeps the disk,
+     * 3,999 ms does not. Both arguments are fw_clock_ms values in main.c. */
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, 0xFFFFFFF0u,
+                                       3984u),
+             1u);
+    CHECK_EQ(den_app_should_sleep_disk(&app, 1u, 0u, 0u, 0xFFFFFFF0u,
+                                       3983u),
              0u);
 
     app.light_off = 0u;
@@ -1849,6 +1950,10 @@ static const struct den_test_case cases[] = {
     {"the clock band redraws alone while lit", case_clock_only_redraw_while_lit},
     {"standby after 90 s paused", case_auto_standby_after_90s_paused},
     {"standby after 30 s under Hold", case_auto_standby_30s_under_hold},
+    {"standby 90 s across the time wrap",
+     case_auto_standby_90s_across_time_wrap},
+    {"standby 30 s under Hold across the time wrap",
+     case_auto_standby_30s_under_hold_across_time_wrap},
     {"standby resets on pause, never while charging",
      case_auto_standby_pause_reset_and_charging_guard},
     {"the power governor's pure answers", case_power_governor_helpers},
