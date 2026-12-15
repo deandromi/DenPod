@@ -643,6 +643,126 @@ def good_corrupt_slot_falls_back(suite):
     engine.close()
 
 
+def damaged_good_fallback_when_demotion_cannot_commit(suite):
+    # The damaged-state exception to §10.5's three boots: an active GOOD slot whose
+    # bytes no longer match its manifest, and a state partition whose write (always
+    # to the alternate copy, den_records.c) does not land. The demotion cannot
+    # commit, so the durable state would name the corrupt slot on every restart --
+    # unless the proven spare is verified and launched instead. GOOD needs no write
+    # to launch; that asymmetry is what makes the exception possible at all.
+
+    def damaged_disk(spare_state=bi.GOOD, spare_board=bi.DEV_BOARD, spare=True):
+        disk = bi.Disk()
+        disk.header()
+        disk.install(0)
+        payload = bytearray(bi.firmware_image(4096))
+        payload[17] ^= 0xFF
+        disk.put_image(0, bytes(payload))        # bytes no longer match the manifest
+        if spare:
+            disk.install(1, board=spare_board)
+        disk.state(0, 10, 0, [bi.GOOD, spare_state], [0, 0])
+        return disk
+
+    def decide_parts(engine):
+        parts = engine.send("decide").split()
+        return int(parts[1]), int(parts[2])
+
+    def fail_alternate_state_write(engine):
+        # Copy 0 holds the only state (generation 10), so den_state_write's target
+        # is copy 1: refuse writes to that one sector and let everything else
+        # answer. A workaround that overwrote copy 0 would succeed here, and the
+        # generation assertions below would catch it.
+        engine.send("writefail %d 1 %d" % (bi.state_sector(1), IO))
+
+    suite.scenario("control: the same damaged GOOD, writable state demotes as before")
+    engine = new_engine(suite, damaged_disk())
+    outcome, _slot = decide_parts(engine)
+    suite.equal(outcome, DIGEST, "a writable demotion is a refusal, not an immediate spare boot")
+    fields = state_of(engine)
+    suite.equal(fields["s0"], bi.TRYING, "and the demotion committed")
+    suite.equal(fields["a0"], 1, "with its first attempt counted")
+    suite.equal(fields["reason"], DIGEST, "and the reason recorded")
+    engine.close()
+
+    suite.scenario("damaged GOOD active, state write fails, GOOD spare boots")
+    engine = new_engine(suite, damaged_disk())
+    suite.equal(state_of(engine)["gen"], 10, "the state is verified before the write failure is armed")
+    fail_alternate_state_write(engine)           # the alternate copy never lands a write
+    outcome, slot = decide_parts(engine)
+    suite.equal(outcome, OK, "the device boots instead of refusing this image forever")
+    suite.equal(slot, 1, "from the proven spare slot")
+
+    block = bytes.fromhex(engine.send("info").split()[1])
+    suite.equal(int.from_bytes(block[16:20], "little"), 1, "the boot-info page names the spare slot")
+    suite.equal(block[30], 1, "and says it was verified")
+    suite.equal(block[32:64], hashlib.sha256(bi.firmware_image(4096)).digest(),
+                "with the spare's checked digest")
+    suite.equal(int.from_bytes(block[64:68], "little"), 10,
+                "and the generation of the state still on the disk (the failed write did not advance it)")
+    suite.equal(engine.send("infocheck " + block.hex()).split()[1], "0",
+                "the firmware's own check accepts the page")
+
+    fields = state_of(engine)
+    suite.equal(fields["loaded"], 1, "a state still reads back")
+    suite.equal(fields["gen"], 10, "at the same generation: the sole newest copy was not overwritten")
+    suite.equal(fields["s0"], bi.GOOD, "the corrupt slot is not demoted in a state nobody wrote")
+    suite.equal(fields["a0"], 0, "and no attempt is invented in memory")
+    suite.equal(fields["active"], 0, "and the active slot on the disk is unchanged")
+
+    engine.send("reload")                        # the next power-on, write still refusing
+    outcome, slot = decide_parts(engine)
+    suite.equal(outcome, OK, "and the next restart recovers the same way")
+    suite.equal(slot, 1, "again from the spare")
+    engine.close()
+
+    suite.scenario("damaged GOOD active, state write fails, TRYING spare is not launched")
+    engine = new_engine(suite, damaged_disk(spare_state=bi.TRYING))
+    fail_alternate_state_write(engine)
+    outcome, _slot = decide_parts(engine)
+    suite.equal(outcome, DIGEST, "an unproven spare keeps the original refusal")
+    fields = state_of(engine)
+    suite.equal(fields["s1"], bi.TRYING, "the spare is still trying")
+    suite.equal(fields["a1"], 0, "with no attempt recorded for it: none may be launched unrecorded")
+    suite.equal(fields["s0"], bi.GOOD, "and the active slot is unchanged on the disk")
+    engine.close()
+
+    suite.scenario("damaged GOOD active, state write fails, bad GOOD spare keeps the original refusal")
+    engine = new_engine(suite, damaged_disk(spare_board=bi.OTHER_BOARD))
+    fail_alternate_state_write(engine)
+    outcome, _slot = decide_parts(engine)
+    suite.equal(outcome, DIGEST, "the active slot's refusal, not the spare's board refusal")
+    fields = state_of(engine)
+    suite.equal(fields["gen"], 10, "and the state on the disk is untouched")
+    engine.close()
+
+    suite.scenario("damaged GOOD active, state write fails, no spare keeps the original refusal")
+    engine = new_engine(suite, damaged_disk(spare_state=bi.EMPTY, spare=False))
+    fail_alternate_state_write(engine)
+    outcome, _slot = decide_parts(engine)
+    suite.equal(outcome, DIGEST, "with nothing proven to spare, the refusal stands")
+    suite.equal(state_of(engine)["s0"], bi.GOOD, "and no phantom demotion is left in memory or on the disk")
+    engine.close()
+
+    suite.scenario("transient IO on a GOOD active slot neither demotes nor falls back")
+    disk = bi.Disk()
+    disk.header()
+    disk.install(0)
+    disk.install(1)
+    disk.state(0, 10, 0, [bi.GOOD, bi.GOOD], [0, 0])
+    engine = new_engine(suite, disk)
+    engine.send("readfail %d 4 %d" % (bi.image_sector(0) + 4, IO))
+    outcome, _slot = decide_parts(engine)
+    suite.equal(outcome, IO, "a read failure inside the image is io, as before")
+    fields = state_of(engine)
+    suite.equal(fields["s0"], bi.GOOD, "the good slot is not demoted for a transient read")
+    suite.equal(fields["reason"], IO, "and the reason is recorded")
+    engine.send("readok")
+    outcome, slot = decide_parts(engine)
+    suite.equal(outcome, OK, "and the same image verifies once the medium answers again")
+    suite.equal(slot, 0, "from the original slot, not the spare")
+    engine.close()
+
+
 def empty_device(suite):
     suite.scenario("§10.10: an empty device has no image, and that is not a guess")
     disk = bi.Disk()
@@ -677,6 +797,7 @@ def main():
         three_starts_then_fallback,
         fallback_survives_a_cut_during_the_count,
         good_corrupt_slot_falls_back,
+        damaged_good_fallback_when_demotion_cannot_commit,
         promotion_by_the_thing_being_tested,
         promotion_from_the_wrong_slot_is_refused,
         promotion_survives_a_failed_write,

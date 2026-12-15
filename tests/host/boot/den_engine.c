@@ -18,6 +18,8 @@
  *   iofail <count> <code>        force `count` write errors, then the transport heals
  *   readfail <first> <count> <code>  refuse reads overlapping that sector range
  *   readok                       the medium answers again
+ *   writefail <first> <count> <code> refuse writes overlapping that sector range
+ *   writeok                      writes answer again
  *   decide                       one boot: select, verify, hand off
  *   verify <slot>                §10.3 over one slot, without selecting
  *   promote <slot>               the firmware's self-test passed
@@ -73,6 +75,28 @@ static den_refusal engine_read(den_sector_io *self, uint64_t sector,
     return g_disk_read(self, sector, count, into);
 }
 
+/* The write twin of the read wrapper above: a range of the medium that will not
+ * take a write, while every other sector still answers. That is how an alternate
+ * state sector that persistently refuses is simulated -- the newest state copy
+ * stays writable, so a bootloader that "worked around" the failure by overwriting
+ * it would succeed here and be caught by the state the suite reads back. */
+static den_refusal (*g_disk_write)(den_sector_io *, uint64_t, uint32_t, const uint8_t *);
+static uint64_t g_write_fail_first;
+static uint32_t g_write_fail_count;
+static den_refusal g_write_fail_code;
+static uint8_t g_write_fail_armed;
+
+static den_refusal engine_write(den_sector_io *self, uint64_t sector,
+                                uint32_t count, const uint8_t *from)
+{
+    if ((g_write_fail_armed != 0u)
+        && (sector < (g_write_fail_first + (uint64_t)g_write_fail_count))
+        && ((sector + (uint64_t)count) > g_write_fail_first)) {
+        return g_write_fail_code;
+    }
+    return g_disk_write(self, sector, count, from);
+}
+
 static void show_state(void)
 {
     printf("state loaded=%u gen=%u active=%u s0=%u a0=%u s1=%u a1=%u reason=%u\n",
@@ -123,6 +147,8 @@ int main(void)
     den_fake_disk_init(&g_disk, g_bytes, MAX_SECTORS);
     g_disk_read = g_disk.io.read;
     g_disk.io.read = engine_read;
+    g_disk_write = g_disk.io.write;
+    g_disk.io.write = engine_write;
     g_context.board_id = 0u;
     g_context.window.load_min = 0u;
     g_context.window.load_max = 0xFFFFFFFFu;
@@ -209,6 +235,20 @@ int main(void)
         } else if (strcmp(word, "readok") == 0) {
             g_read_fail_armed = 0u;
             printf("readok ok\n");
+        } else if (strcmp(word, "writefail") == 0) {
+            unsigned long long first = 0u;
+            unsigned count = 0u;
+            unsigned code = 0u;
+            if (sscanf(line, "%31s %llu %u %u", word, &first, &count, &code) == 4) {
+                g_write_fail_first = (uint64_t)first;
+                g_write_fail_count = (uint32_t)count;
+                g_write_fail_code = (den_refusal)code;
+                g_write_fail_armed = 1u;
+                printf("writefail %llu %u %u\n", first, count, code);
+            }
+        } else if (strcmp(word, "writeok") == 0) {
+            g_write_fail_armed = 0u;
+            printf("writeok ok\n");
         } else if (strcmp(word, "reload") == 0) {
             /* A fresh power-on: nothing is remembered but what is on the disk. */
             memset(&g_state, 0, sizeof g_state);

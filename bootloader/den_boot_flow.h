@@ -29,7 +29,17 @@ typedef struct den_boot_decision {
  * record §12.14 allows the bootloader to write into the state partition: "the reason
  * is recorded, not recited" (§8.5). A failure to write that record is not a reason to
  * boot anyway, and a failure to write it while refusing is not a reason to lose the
- * refusal. */
+ * refusal.
+ *
+ * One exception, for the state partition itself rather than for an image: when a
+ * GOOD slot fails content verification and the demotion to TRYING cannot be
+ * written (the alternate state sector is the one den_state_write can write, and
+ * it does not answer), the durable state would name that same corrupt slot on
+ * every restart. Only then, and only for a spare that is itself GOOD and passes
+ * den_verify_slot in full, is the spare handed over without another state write.
+ * The boot-info generation is the last one confirmed by a state read. A
+ * TRYING spare is never launched this way. If the spare is ineligible or fails
+ * verification, the original refusal is returned unchanged. */
 den_refusal den_boot_decide(const den_sector_io *io,
                         const den_verify_context *context,
                         den_boot_state *state,
