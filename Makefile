@@ -176,6 +176,18 @@ checks:
 	  fi; \
 	  exit $$status
 
+# `make -j checks` must not run the check targets concurrently: several
+# reach the same artifacts through recursive submakes this make cannot see
+# (the boot lane's toolchain stamp tmp+mv; the tools targets building the
+# same boot, firmware and atlas trees), and concurrent submakes race on
+# them. `checks` always re-invokes `checks-run` in a separate make, so
+# scoping .NOTPARALLEL to that invocation serializes only the checks
+# aggregate; `all`/`test-run` and any nested make a check target starts
+# are separate invocations and keep the caller's jobs.
+ifneq ($(filter checks-run,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
+
 checks-run: $(CHECK_TARGETS)
 
 test:
