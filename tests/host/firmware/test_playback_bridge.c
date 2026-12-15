@@ -2000,6 +2000,309 @@ static int case_queue_remove_updates_repeat_all_list(void)
     return 0;
 }
 
+/* Load the first album (records 20..29 in the 30-record fixture, tracks
+ * ascending) through the library bridge's own service, and copy its rows
+ * out in album order. The fixture's WAV rows are records 3 mod 7, so the
+ * album's one good row is record 24. */
+static int load_album_rows(den_model_track *rows, uint32_t max_rows,
+                           uint32_t *out_count)
+{
+    uint32_t count;
+
+    app.ui_router.active = DEN_UI_SCREEN_ALBUM_INFO;
+    if (den_library_bridge_service(&lib) != 1)
+        return 1;
+    count = den_library_bridge_album_track_count(&lib);
+    if ((count == 0u) || (count > max_rows))
+        return 1;
+    if (den_library_bridge_copy_album_tracks(&lib, 0u, rows, count) != count)
+        return 1;
+    *out_count = count;
+    return 0;
+}
+
+static uint32_t first_wav_row(const den_model_track *rows, uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0u; i < count; ++i)
+    {
+        struct den_model_library_track_info info;
+
+        if ((den_library_bridge_track_info(&lib, rows[i], &info) == 0)
+            && (info.format == DEN_INDEX_FORMAT_WAV))
+            return i;
+    }
+    return count;
+}
+
+/* Repeat All after a mid-list public selection wraps to the album's first
+ * track, not to the chosen one: orig_slots is the whole album, so the
+ * failure walk from the chosen (bad) track reaches the one good row
+ * before it. A suffix orig would stop refused after the tail instead. */
+static int case_repeat_all_wraps_to_album_start_from_mid_list_select(void)
+{
+    struct index_fixture fx;
+    den_model_track rows[16];
+    uint32_t count = 0u;
+    uint32_t good;
+    uint32_t at;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (load_album_rows(rows, 16u, &count) != 0)
+        return 1;
+    CHECK_EQ(count, 10u);
+    good = first_wav_row(rows, count);
+    CHECK(good < count);
+    at = good + 1u;
+    CHECK(at < count);
+    map_source(rows[good], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    den_playback_bridge_select(&bridge, at);
+    CHECK_EQ(bridge.orig_count, count);
+    CHECK_EQ(bridge.current, rows[good]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.playing_number, good + 1u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), count - good);
+    CHECK(s_attempts >= count);
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Selecting the album's last track with Repeat All still wraps to the
+ * list start: with a one-track suffix orig this stopped refused (the
+ * Repeat One shape); with the full list it walks the wrap to the good
+ * row. */
+static int case_repeat_all_wraps_to_album_start_from_last_select(void)
+{
+    struct index_fixture fx;
+    den_model_track rows[16];
+    uint32_t count = 0u;
+    uint32_t good;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (load_album_rows(rows, 16u, &count) != 0)
+        return 1;
+    CHECK_EQ(count, 10u);
+    good = first_wav_row(rows, count);
+    CHECK(good < count);
+    CHECK(good + 1u < count);
+    map_source(rows[good], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    den_playback_bridge_select(&bridge, count - 1u);
+    CHECK_EQ(bridge.orig_count, count);
+    CHECK_EQ(bridge.current, rows[good]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.playing_number, good + 1u);
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Repeat Off from a mid-list selection tries the tail only: the good row
+ * before the selection is never reached, and the run stops refused at
+ * the list's end with the last row still queued. Orig still holds the
+ * whole album. */
+static int case_repeat_off_mid_list_select_stops_at_list_end(void)
+{
+    struct index_fixture fx;
+    den_model_track rows[16];
+    uint32_t count = 0u;
+    uint32_t good;
+    uint32_t at;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (load_album_rows(rows, 16u, &count) != 0)
+        return 1;
+    CHECK_EQ(count, 10u);
+    good = first_wav_row(rows, count);
+    CHECK(good < count);
+    at = good + 1u;
+    CHECK(at < count);
+    map_source(rows[good], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_OFF),
+             DEN_OK);
+
+    den_playback_bridge_select(&bridge, at);
+    CHECK_EQ(bridge.orig_count, count);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 1u);
+    CHECK_EQ(s_attempts, count - at);
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Repeat All after a mid-list playlist selection wraps to the playlist's
+ * first track, exactly as for an album. */
+static int case_repeat_all_wraps_to_playlist_start_from_mid_list_select(void)
+{
+    struct index_fixture fx;
+    char data[2048];
+    char path[128];
+    den_model_track good_track;
+    uint32_t len;
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+
+    /* Records 20..29 in file order; record 24 (index 4) is the WAV. */
+    len = (uint32_t)snprintf(data, sizeof data, "#EXTM3U\n");
+    for (i = 20u; i < 30u; ++i)
+    {
+        uint32_t wrote;
+
+        index_fixture_path(i, path, sizeof path);
+        wrote = (uint32_t)snprintf(data + len, sizeof data - len, "%s\n",
+                                   path);
+        CHECK((wrote > 0u) && ((len + wrote) < sizeof data));
+        len += wrote;
+    }
+    CHECK_EQ(den_library_bridge_add_playlist_m3u(&lib, "RepeatWrap", data,
+                                                 len),
+             DEN_OK);
+    lib.playlist_loaded = 0u;
+    app.ui_router.active = DEN_UI_SCREEN_PLAYLIST_DETAIL;
+    app.playlists.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&lib), 1);
+    CHECK_EQ(den_library_bridge_playlist_track_count(&lib), 10u);
+
+    good_track = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 24u);
+    CHECK(good_track != DEN_MODEL_TRACK_NONE);
+    map_source(good_track, &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    den_playback_bridge_select_playlist(&bridge, 5u);
+    CHECK_EQ(bridge.orig_count, 10u);
+    CHECK_EQ(bridge.current, good_track);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.playing_number, 5u);
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* With the full list in orig_slots the Repeat All bad-track budget is the
+ * whole album even when the selection starts mid-list: every row is
+ * tried exactly once (tail, wrap, head) before the run stops refused. */
+static int case_repeat_all_mid_list_select_tries_whole_list_once(void)
+{
+    struct index_fixture fx;
+    den_model_track rows[16];
+    uint32_t count = 0u;
+    uint32_t good;
+    uint32_t at;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (load_album_rows(rows, 16u, &count) != 0)
+        return 1;
+    CHECK_EQ(count, 10u);
+    good = first_wav_row(rows, count);
+    CHECK(good < count);
+    at = good + 1u;
+    CHECK(at < count);
+    /* Nothing is mapped: every source refuses. */
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    den_playback_bridge_select(&bridge, at);
+    CHECK_EQ(bridge.orig_count, count);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.refused, 1u);
+    CHECK_EQ(s_attempts, count);
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* A queue removal from a full-list selection takes the track out of the
+ * whole list, and a shuffle toggle on/off around it restores the
+ * remaining order exactly; the next wrap never resurrects the removed
+ * track. */
+static int case_repeat_all_list_survives_removal_and_shuffle_toggle(void)
+{
+    struct index_fixture fx;
+    den_model_track rows[16];
+    den_model_track got;
+    uint32_t count = 0u;
+    uint32_t good;
+    uint32_t at;
+    uint32_t i;
+    int found_removed = 0;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (load_album_rows(rows, 16u, &count) != 0)
+        return 1;
+    CHECK_EQ(count, 10u);
+    good = first_wav_row(rows, count);
+    CHECK(good < count);
+    at = good + 1u;
+    CHECK(at < count);
+    map_source(rows[good], &source);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL),
+             DEN_OK);
+
+    /* Mid-list selection wraps past the bad tail and plays the good row,
+     * with the queue holding good..end of the album. */
+    den_playback_bridge_select(&bridge, at);
+    CHECK_EQ(bridge.current, rows[good]);
+    CHECK_EQ(bridge.orig_count, count);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), count - good);
+
+    /* Remove the upcoming row three below the playing one. */
+    app.ui_router.now_playing.queue_selected = 2u;
+    CHECK_EQ(den_playback_bridge_queue_remove(&bridge), 1);
+    CHECK_EQ(bridge.orig_count, count - 1u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), count - good - 1u);
+    for (i = 0u; i < bridge.orig_count; ++i)
+    {
+        if (bridge.orig_slots[i] == rows[good + 3u])
+            found_removed = 1;
+    }
+    CHECK_EQ(found_removed, 0);
+
+    /* Shuffle on permutes only the tail; the playing row stays. */
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.shuffle_seen, 1u);
+    CHECK_EQ(den_model_queue_playing(&bridge.queue, &got), 1);
+    CHECK_EQ(got, rows[good]);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), count - good - 1u);
+
+    /* Shuffle off restores the remaining order exactly: good, good+1,
+     * good+2, then good+4 on (good+3 was removed). */
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 0u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.shuffle_seen, 0u);
+    for (i = 0u; i + good < count - 1u; ++i)
+    {
+        uint32_t want_row = good + i + ((i >= 3u) ? 1u : 0u);
+
+        CHECK_EQ(den_model_queue_row(&bridge.queue, i, &got), 1);
+        CHECK_EQ(got, rows[want_row]);
+    }
+
+    /* Next walks the shortened list and wraps to the good row again; the
+     * removed track is not resurrected by the wrap. */
+    den_playback_bridge_next(&bridge);
+    CHECK_EQ(bridge.current, rows[good]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.orig_count, count - 1u);
+    index_fixture_free(&fx);
+    return 0;
+}
+
 /* The final MP3 frame straddling the EOF refill tail is fed: 77 frames
  * at 1152 samples is 2011 ms at 44.1 kHz, over the 1985 ms a lost final
  * frame would report. */
@@ -2205,8 +2508,9 @@ static int case_select_copies_window_from_chosen_track(void)
         CHECK_EQ(bridge.current, chosen);
         CHECK_EQ(bridge.started, 1u);
         CHECK_EQ(bridge.playing_number, at + 1u);
-        /* The window from the chosen track to the album's end. */
-        CHECK_EQ(bridge.orig_count, album_count - at);
+        /* Orig keeps the whole album (Repeat All wraps to its first
+         * track); the queue is the window from the chosen track on. */
+        CHECK_EQ(bridge.orig_count, album_count);
         CHECK_EQ(den_model_queue_count(&bridge.queue), album_count - at);
     }
 
@@ -2857,13 +3161,25 @@ int main(void)
           case_refill_retries_transient_read_errors },
         { "queue removal updates the Repeat All list",
           case_queue_remove_updates_repeat_all_list },
+        { "Repeat All wraps to album start from a mid-list select",
+          case_repeat_all_wraps_to_album_start_from_mid_list_select },
+        { "Repeat All wraps to album start from the last select",
+          case_repeat_all_wraps_to_album_start_from_last_select },
+        { "Repeat Off mid-list select stops at the list end",
+          case_repeat_off_mid_list_select_stops_at_list_end },
+        { "Repeat All wraps to playlist start from a mid-list select",
+          case_repeat_all_wraps_to_playlist_start_from_mid_list_select },
+        { "Repeat All mid-list select tries the whole list once",
+          case_repeat_all_mid_list_select_tries_whole_list_once },
+        { "Repeat All list survives removal and shuffle toggle",
+          case_repeat_all_list_survives_removal_and_shuffle_toggle },
         { "the final MP3 frame is fed from the EOF tail",
           case_mp3_final_frame_from_eof_tail },
         { "prefetch burst completes and the disk may sleep at watermarks",
           case_prefetch_burst_fills_and_disk_sleeps },
         { "gapless lookahead buffers track 2 in the same burst",
           case_gapless_lookahead_reads_ahead_in_the_burst },
-        { "select copies the window from the chosen track",
+        { "select keeps the full list, queue from the chosen track",
           case_select_copies_window_from_chosen_track },
         { "32-row queue UI window and row 499 without clamping",
           case_long_queue_ui_window_and_row_499 },

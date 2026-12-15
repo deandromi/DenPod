@@ -2977,17 +2977,23 @@ void den_playback_bridge_stop(den_playback_bridge *bridge)
         bridge->app->ui_router.now_playing.playing = 0u;
 }
 
-/* Start the run already copied into `orig_slots` (row 0 is the chosen
- * track; `track_index` is its index in the full list, kept only for the
- * "n of m" number). Copying always starts at the chosen track, so a
- * selection past the 8,192-row arena still plays at row 0 with up to
- * 8,192 upcoming tracks behind it — never clamped to row 127. */
+/* Start the run already copied into `orig_slots`. When the selected list
+ * fits the 8,192-row arena `orig_slots` holds the whole list and
+ * `queue_offset` is the chosen track's index in it, so Repeat All wraps to
+ * the list's first track; the queue itself is set from the chosen track on,
+ * which is what keeps a selection past the arena playing at row 0 with up
+ * to 8,192 upcoming tracks behind it — never clamped to row 127. A list
+ * past the arena keeps the windowed copy and an offset of 0. `track_index`
+ * is the chosen track's index in the full list, kept for the "n of m"
+ * number (and the shuffle seed). */
 static void pb_start_selected_run(den_playback_bridge *bridge,
-                                  uint32_t track_index, uint8_t spoken)
+                                  uint32_t track_index, uint32_t queue_offset,
+                                  uint8_t spoken)
 {
     den_model_track track = DEN_MODEL_TRACK_NONE;
 
-    if ((bridge == NULL) || (bridge->orig_count == 0u))
+    if ((bridge == NULL) || (bridge->orig_count == 0u)
+        || (queue_offset >= bridge->orig_count))
         return;
     if (bridge->current != DEN_MODEL_TRACK_NONE)
         pb_resume_save(bridge);
@@ -2995,8 +3001,9 @@ static void pb_start_selected_run(den_playback_bridge *bridge,
     bridge->consecutive_bad_tracks = 0u;
     bridge->album_sleep_expired = 0u;
 
-    if (den_model_queue_set(&bridge->queue, bridge->orig_slots,
-                            bridge->orig_count)
+    if (den_model_queue_set(&bridge->queue,
+                            bridge->orig_slots + queue_offset,
+                            bridge->orig_count - queue_offset)
         != 1)
         return;
     bridge->playing_number = track_index + 1u;
@@ -3037,24 +3044,41 @@ static void pb_select_run(den_playback_bridge *bridge,
                           const den_model_track *refs, uint32_t count,
                           uint32_t track_index, uint8_t spoken)
 {
+    uint32_t copy_start;
     uint32_t cap;
     uint32_t i;
 
     if ((bridge == NULL) || (refs == NULL) || (count == 0u)
         || (track_index >= count))
         return;
-    cap = count - track_index;
-    if (cap > DEN_PLAYBACK_QUEUE_ROWS)
-        cap = DEN_PLAYBACK_QUEUE_ROWS;
+    if (count <= DEN_PLAYBACK_QUEUE_ROWS)
+    {
+        copy_start = 0u;
+        cap = count;
+    }
+    else
+    {
+        copy_start = track_index;
+        cap = count - track_index;
+        if (cap > DEN_PLAYBACK_QUEUE_ROWS)
+            cap = DEN_PLAYBACK_QUEUE_ROWS;
+    }
     for (i = 0u; i < cap; ++i)
-        bridge->orig_slots[i] = refs[track_index + i];
+        bridge->orig_slots[i] = refs[copy_start + i];
     bridge->orig_count = cap;
-    pb_start_selected_run(bridge, track_index, spoken);
+    /* The queue starts at the chosen track: its offset within orig_slots
+     * is track_index past the copy start (the index itself for a full
+     * copy, zero for the windowed one). */
+    pb_start_selected_run(bridge, track_index, track_index - copy_start,
+                          spoken);
 }
 
-/* Contract C (Wave 3A): the loaded list's count and a windowed copy out
- * of it. Copying starts at `track_index`, so the chosen track is row 0
- * however long the list is. */
+/* Contract C (Wave 3A): the loaded list's count and a copy out of it. A
+ * list that fits the arena is copied whole from index 0 (Repeat All then
+ * wraps to its first track, and the queue starts at `track_index` via the
+ * offset pb_start_selected_run applies); a longer list keeps the windowed
+ * copy from `track_index`, so the chosen track is row 0 however long the
+ * list is. */
 #define PB_SELECT_ALBUM 0u
 #define PB_SELECT_PLAYLIST 1u
 #define PB_SELECT_PODCAST 2u
@@ -3064,6 +3088,7 @@ static void pb_select_library_run(den_playback_bridge *bridge, uint32_t kind,
                                   uint32_t track_index, uint8_t spoken)
 {
     uint32_t count = 0u;
+    uint32_t copy_start;
     uint32_t cap;
     uint32_t copied;
 
@@ -3086,31 +3111,40 @@ static void pb_select_library_run(den_playback_bridge *bridge, uint32_t kind,
     }
     if ((count == 0u) || (track_index >= count))
         return;
-    cap = count - track_index;
-    if (cap > DEN_PLAYBACK_QUEUE_ROWS)
-        cap = DEN_PLAYBACK_QUEUE_ROWS;
+    if (count <= DEN_PLAYBACK_QUEUE_ROWS)
+    {
+        copy_start = 0u;
+        cap = count;
+    }
+    else
+    {
+        copy_start = track_index;
+        cap = count - track_index;
+        if (cap > DEN_PLAYBACK_QUEUE_ROWS)
+            cap = DEN_PLAYBACK_QUEUE_ROWS;
+    }
     switch (kind)
     {
     case PB_SELECT_ALBUM:
         copied = den_library_bridge_copy_album_tracks(bridge->library,
-                                                      track_index,
+                                                      copy_start,
                                                       bridge->orig_slots, cap);
         break;
     case PB_SELECT_PLAYLIST:
         copied = den_library_bridge_copy_playlist_tracks(bridge->library,
-                                                         track_index,
+                                                         copy_start,
                                                          bridge->orig_slots,
                                                          cap);
         break;
     case PB_SELECT_PODCAST:
         copied = den_library_bridge_copy_podcast_tracks(bridge->library,
-                                                        track_index,
+                                                        copy_start,
                                                         bridge->orig_slots,
                                                         cap);
         break;
     default:
         copied = den_library_bridge_copy_audiobook_tracks(bridge->library,
-                                                          track_index,
+                                                          copy_start,
                                                           bridge->orig_slots,
                                                           cap);
         break;
@@ -3118,7 +3152,11 @@ static void pb_select_library_run(den_playback_bridge *bridge, uint32_t kind,
     if (copied == 0u)
         return;
     bridge->orig_count = copied;
-    pb_start_selected_run(bridge, track_index, spoken);
+    /* The queue starts at the chosen track: its offset within orig_slots
+     * is track_index past the copy start (the index itself for a full
+     * copy, zero for the windowed one). */
+    pb_start_selected_run(bridge, track_index, track_index - copy_start,
+                          spoken);
 }
 
 void den_playback_bridge_select(den_playback_bridge *bridge,
