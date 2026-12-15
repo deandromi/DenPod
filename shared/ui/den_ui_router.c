@@ -272,33 +272,62 @@ static den_ui_screen den_ui_router_root_target(uint8_t selected)
 }
 
 /* §4.3's "Reached from" column, one level at a time. A detail opens only when
- * its state exists: the screen it draws is the caller's, and a pointer that is
- * NULL has no rows to select. */
+ * its state exists and the list it was reached from has a selection to open:
+ * the screen it draws is the caller's, and a pointer that is NULL has no rows
+ * to select. An empty list, or a selection the list's own Centre check refuses
+ * (its count is 0, or the selection is past the end), has nothing to open
+ * either, and Centre stays where it is rather than pushing a detail whose
+ * rows belong to some earlier selection.
+ *
+ * The check is the source list's public press_center, asked with a NULL out
+ * pointer: it validates the logical selection (count and index) and knows
+ * nothing about which rows are currently loaded. That is deliberate — a valid
+ * logical selection outside the loaded window (§12.8's sliding window) still
+ * opens, because reloading the window for the detail is the bridge's refresh
+ * job, not a reason to refuse the press. */
 static den_ui_screen den_ui_router_open_target(const den_ui_router *router,
                                                den_ui_screen screen)
 {
     switch (screen)
     {
     case DEN_UI_SCREEN_ALBUMS:
-        return (router->library.album_info != NULL) ? DEN_UI_SCREEN_ALBUM_INFO
-                                                    : screen;
+        return ((router->library.album_info != NULL)
+                && (den_ui_albums_press_center(router->library.albums, NULL)
+                    != 0u))
+                   ? DEN_UI_SCREEN_ALBUM_INFO
+                   : screen;
     case DEN_UI_SCREEN_ARTISTS:
-        return (router->library.artist_detail != NULL)
+        return ((router->library.artist_detail != NULL)
+                && (den_ui_artists_press_center(router->library.artists, NULL)
+                    != 0u))
                    ? DEN_UI_SCREEN_ARTIST_DETAIL
                    : screen;
     case DEN_UI_SCREEN_ARTIST_DETAIL:
-        return (router->library.album_info != NULL) ? DEN_UI_SCREEN_ALBUM_INFO
-                                                    : screen;
+        return ((router->library.album_info != NULL)
+                && (den_ui_artist_detail_press_center(
+                        router->library.artist_detail, NULL)
+                    != 0u))
+                   ? DEN_UI_SCREEN_ALBUM_INFO
+                   : screen;
     case DEN_UI_SCREEN_PLAYLISTS:
-        return (router->library.playlist_detail != NULL)
+        return ((router->library.playlist_detail != NULL)
+                && (den_ui_playlists_press_center(router->library.playlists,
+                                                  NULL)
+                    != 0u))
                    ? DEN_UI_SCREEN_PLAYLIST_DETAIL
                    : screen;
     case DEN_UI_SCREEN_PODCASTS:
-        return (router->library.podcast_detail != NULL)
+        return ((router->library.podcast_detail != NULL)
+                && (den_ui_podcasts_press_center(router->library.podcasts,
+                                                 NULL)
+                    != 0u))
                    ? DEN_UI_SCREEN_PODCAST_DETAIL
                    : screen;
     case DEN_UI_SCREEN_AUDIOBOOKS:
-        return (router->library.audiobook_detail != NULL)
+        return ((router->library.audiobook_detail != NULL)
+                && (den_ui_audiobooks_press_center(
+                        router->library.audiobooks, NULL)
+                    != 0u))
                    ? DEN_UI_SCREEN_AUDIOBOOK_DETAIL
                    : screen;
     default:

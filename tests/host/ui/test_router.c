@@ -1412,6 +1412,173 @@ static int test_windowed_detail_to_now_playing(void)
     return 0;
 }
 
+/* One row per §4.3 list -> detail pair open_target guards. Only the logical
+ * count and selection are pointed at: press_center reads nothing else, and
+ * the detail is bound (non-NULL) in every row, so a refusal here can only be
+ * the selection's. Zero-initialised structs are enough — nothing is drawn. */
+struct empty_list_row
+{
+    den_ui_screen list;
+    den_ui_screen detail;
+    void *source;
+    void *detail_state;
+    uint32_t *count;
+    uint32_t *selected;
+};
+
+static void bind_list_pair(den_ui_router *router,
+                           const struct empty_list_row *row)
+{
+    switch (row->list)
+    {
+    case DEN_UI_SCREEN_ALBUMS:
+        router->library.albums = (den_ui_albums *)row->source;
+        router->library.album_info =
+            (den_ui_album_info *)row->detail_state;
+        break;
+    case DEN_UI_SCREEN_ARTISTS:
+        router->library.artists = (den_ui_artists *)row->source;
+        router->library.artist_detail =
+            (den_ui_artist_detail *)row->detail_state;
+        break;
+    case DEN_UI_SCREEN_ARTIST_DETAIL:
+        router->library.artist_detail =
+            (den_ui_artist_detail *)row->source;
+        router->library.album_info =
+            (den_ui_album_info *)row->detail_state;
+        break;
+    case DEN_UI_SCREEN_PLAYLISTS:
+        router->library.playlists = (den_ui_playlists *)row->source;
+        router->library.playlist_detail =
+            (den_ui_playlist_detail *)row->detail_state;
+        break;
+    case DEN_UI_SCREEN_PODCASTS:
+        router->library.podcasts = (den_ui_podcasts *)row->source;
+        router->library.podcast_detail =
+            (den_ui_podcast_detail *)row->detail_state;
+        break;
+    default:
+        router->library.audiobooks = (den_ui_audiobooks *)row->source;
+        router->library.audiobook_detail =
+            (den_ui_audiobook_detail *)row->detail_state;
+        break;
+    }
+}
+
+static int expect_list_centre(den_ui_router *router, den_ui_screen list,
+                              den_ui_screen detail, uint8_t opens)
+{
+    CHECK_EQ(den_ui_router_show(router, list), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router->active, opens ? detail : list);
+    CHECK_EQ(router->depth, opens ? 3u : 2u);
+    return 0;
+}
+
+static int test_empty_list_does_not_open_detail(void)
+{
+    den_ui_albums albums = { 0 };
+    den_ui_artists artists = { 0 };
+    den_ui_artist_detail artist_detail = { 0 };
+    den_ui_playlists playlists = { 0 };
+    den_ui_podcasts podcasts = { 0 };
+    den_ui_audiobooks audiobooks = { 0 };
+    den_ui_album_info album_info = { 0 };
+    den_ui_artist_detail artist_state = { 0 };
+    den_ui_playlist_detail playlist_detail = { 0 };
+    den_ui_podcast_detail podcast_detail = { 0 };
+    den_ui_audiobook_detail audiobook_detail = { 0 };
+    const struct empty_list_row rows[] = {
+        { DEN_UI_SCREEN_ALBUMS, DEN_UI_SCREEN_ALBUM_INFO, &albums,
+          &album_info, &albums.count, &albums.selected },
+        { DEN_UI_SCREEN_ARTISTS, DEN_UI_SCREEN_ARTIST_DETAIL, &artists,
+          &artist_state, &artists.count, &artists.selected },
+        { DEN_UI_SCREEN_ARTIST_DETAIL, DEN_UI_SCREEN_ALBUM_INFO,
+          &artist_detail, &album_info, &artist_detail.album_count,
+          &artist_detail.selected },
+        { DEN_UI_SCREEN_PLAYLISTS, DEN_UI_SCREEN_PLAYLIST_DETAIL,
+          &playlists, &playlist_detail, &playlists.count,
+          &playlists.selected },
+        { DEN_UI_SCREEN_PODCASTS, DEN_UI_SCREEN_PODCAST_DETAIL, &podcasts,
+          &podcast_detail, &podcasts.count, &podcasts.selected },
+        { DEN_UI_SCREEN_AUDIOBOOKS, DEN_UI_SCREEN_AUDIOBOOK_DETAIL,
+          &audiobooks, &audiobook_detail, &audiobooks.count,
+          &audiobooks.selected }
+    };
+    den_ui_router router;
+    uint32_t i;
+
+    /* §4.3 / §6.4: Centre opens the detail only with a selection to open.
+     * Per pair: empty stays, selection past the end stays, valid opens.
+     * (Populated opens are also covered by depth_four_is_refused.) */
+    for (i = 0u; i < (uint32_t)(sizeof(rows) / sizeof(rows[0])); i++)
+    {
+        *rows[i].count = 0u;
+        *rows[i].selected = 0u;
+        den_ui_router_init(&router);
+        bind_list_pair(&router, &rows[i]);
+        if (expect_list_centre(&router, rows[i].list, rows[i].detail, 0u))
+        {
+            return 1;
+        }
+
+        *rows[i].count = 1u;
+        *rows[i].selected = 1u;
+        den_ui_router_init(&router);
+        bind_list_pair(&router, &rows[i]);
+        if (expect_list_centre(&router, rows[i].list, rows[i].detail, 0u))
+        {
+            return 1;
+        }
+
+        *rows[i].selected = 0u;
+        den_ui_router_init(&router);
+        bind_list_pair(&router, &rows[i]);
+        if (expect_list_centre(&router, rows[i].list, rows[i].detail, 1u))
+        {
+            return 1;
+        }
+    }
+
+    /* No source bound at all: still nothing to open. */
+    den_ui_router_init(&router);
+    router.library.album_info = &album_info;
+    if (expect_list_centre(&router, DEN_UI_SCREEN_ALBUMS,
+                           DEN_UI_SCREEN_ALBUM_INFO, 0u))
+    {
+        return 1;
+    }
+
+    /* A valid logical selection outside the loaded window still opens —
+     * reloading the window is the bridge's refresh, not a refusal. */
+    den_ui_router_init(&router);
+    router.library.albums = &albums;
+    router.library.album_info = &album_info;
+    albums.count = 20u;
+    albums.selected = 15u;
+    albums.items_base = 10u;
+    albums.items_window = 2u;
+    if (expect_list_centre(&router, DEN_UI_SCREEN_ALBUMS,
+                           DEN_UI_SCREEN_ALBUM_INFO, 1u))
+    {
+        return 1;
+    }
+
+    den_ui_router_init(&router);
+    router.library.artist_detail = &artist_detail;
+    router.library.album_info = &album_info;
+    artist_detail.album_count = 12u;
+    artist_detail.selected = 9u;
+    artist_detail.albums_base = 4u;
+    artist_detail.albums_window = 2u;
+    if (expect_list_centre(&router, DEN_UI_SCREEN_ARTIST_DETAIL,
+                           DEN_UI_SCREEN_ALBUM_INFO, 1u))
+    {
+        return 1;
+    }
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
@@ -1441,7 +1608,8 @@ static const struct den_test_case cases[] = {
     { "sync_menu_cannot_pop", test_sync_menu_cannot_pop },
     { "error_retry_flag", test_error_retry_flag },
     { "battery_icon_setting_and_draw", test_battery_icon_setting_and_draw },
-    { "windowed_detail_to_now_playing", test_windowed_detail_to_now_playing }
+    { "windowed_detail_to_now_playing", test_windowed_detail_to_now_playing },
+    { "empty_list_does_not_open_detail", test_empty_list_does_not_open_detail }
 };
 
 int main(void)
