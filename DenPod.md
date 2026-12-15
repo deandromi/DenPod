@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 63 · c121851 · 2026-12-14
+> Revision: 64 · b9305c2 · 2026-12-15
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3316,7 +3316,7 @@ One table, in this document, four columns:
 
 | Board | Image hash | What was done | What was seen |
 |---|---|---|---|
-| 6G | `019182d68defdeb50208ca6e284e5bb17082abb75e8e2a1e18e98060d67aa3b8` | First Install via `DenPod.app` (release key `0x3584`), DFU bootloader flash (`--bl-inst`), firmware boot, HFS+ sync, games and repair smoke check | Booted into DenPod 0.1.0, preserved Journaled HFS+ music volume, UI/wheel/games/sync verified; remaining bench measurements stay in §14.7 |
+| 6G | `9568c0edb5e62b72dd804c1312b471854d79495ae3fb0ef8b77c974ece8379ce` (0.1.1); `019182d68defdeb50208ca6e284e5bb17082abb75e8e2a1e18e98060d67aa3b8` (0.1.0) | First Install & 0.1.1 update via `DenPod.app` (release key `0x3584`), DFU bootloader flash (`--bl-inst`), firmware boot, HFS+ sync, games and repair smoke check | Booted into DenPod 0.1.1 (previously 0.1.0), preserved Journaled HFS+ music volume, core UI/wheel/games/sync and roughly half of 0.1.1 features verified; remaining bench measurements stay in §14.7 |
 | 7G | — | no device | — |
 
 **Two rows, one image.** §1.2 says the S5L8702 is shared by every Classic variant
