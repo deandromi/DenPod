@@ -693,6 +693,8 @@ struct boot_disk {
     den_sector_io io;
     uint32_t cut_at;
     uint8_t cut_armed;
+    uint32_t fail_after;  /* writes to let through before fail_writes applies */
+    uint32_t fail_writes; /* upcoming writes refused, landing nothing */
     uint32_t writes;
     uint64_t last_sector;
     uint32_t dirty_lo;
@@ -755,6 +757,12 @@ static den_refusal boot_write(den_sector_io *self, uint64_t sector,
     total = count * DEN_SECTOR_BYTES;
     disk->last_sector = sector;
     ++disk->writes;
+    if (disk->fail_after != 0u) {
+        --disk->fail_after;
+    } else if (disk->fail_writes != 0u) {
+        --disk->fail_writes;
+        return DEN_REFUSE_IO; /* refused write: nothing lands, newest intact */
+    }
     if (disk->cut_armed != 0u) {
         uint32_t budget = disk->cut_at;
         uint32_t landed = (budget < total) ? budget : total;
@@ -775,6 +783,8 @@ static void boot_checkpoint(void)
 {
     boot.cut_at = 0u;
     boot.cut_armed = 0u;
+    boot.fail_after = 0u;
+    boot.fail_writes = 0u;
     boot.writes = 0u;
     boot.last_sector = 0u;
     boot.dirty_lo = WINDOW_BYTES;
@@ -964,6 +974,200 @@ static int case_bootstate_second_slot_error(void)
     return 0;
 }
 
+/* Seeds the boot window with one explicit state and reads it back, so the
+ * GOOD-fallback cases below start from a persisted record, not a hand-built
+ * struct. Leaves boot.fail_* cleared, for the case to arm. */
+static int boot_seed(uint32_t active, uint16_t slot0, uint16_t attempts0,
+                     uint16_t slot1, uint16_t attempts1)
+{
+    den_boot_state state;
+    den_boot_state next;
+    den_boot_state_cache cache;
+
+    memset(boot_bytes, 0, sizeof(boot_bytes));
+    boot_checkpoint();
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    CHECK(den_state_read(&boot.io, &state, &cache) == DEN_REFUSE_NONE);
+    CHECK_U64(cache.loaded, 0u);
+
+    memset(&next, 0, sizeof(next));
+    next.active_slot = active;
+    next.slot_state[0] = slot0;
+    next.attempts[0] = attempts0;
+    next.slot_state[1] = slot1;
+    next.attempts[1] = attempts1;
+    CHECK(den_state_write(&boot.io, &next, &state, &cache) == DEN_REFUSE_NONE);
+    return 0;
+}
+
+static int boot_reread(den_boot_state *state, den_boot_state_cache *cache)
+{
+    memset(state, 0, sizeof(*state));
+    memset(cache, 0, sizeof(*cache));
+    CHECK(den_state_read(&boot.io, state, cache) == DEN_REFUSE_NONE);
+    CHECK_U64(cache->loaded, 1u);
+    CHECK(state_is_coherent(state) == 1);
+    return 0;
+}
+
+/* Absent medium (io == NULL): neither an already-failed active slot nor an
+ * unrecordable TRYING attempt may veto a GOOD spare. The active-slot
+ * takeover cannot land either; the spare is chosen anyway. */
+static int case_bootstate_good_fallback_absent(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_boot_choice choice;
+
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    state.active_slot = 0u;
+    state.slot_state[0] = (uint16_t)DEN_SLOT_FAILED;
+    state.slot_state[1] = (uint16_t)DEN_SLOT_GOOD;
+    cache.loaded = 1u;
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(NULL, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(choice.avoided == DEN_REFUSE_NO_IMAGE);
+    CHECK_U64(state.active_slot, 0u); /* nothing landed, nothing committed */
+
+    /* TRYING active slot whose attempt cannot be recorded (io absent):
+     * still not launched itself, but the GOOD spare is. */
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    state.active_slot = 0u;
+    state.slot_state[0] = (uint16_t)DEN_SLOT_TRYING;
+    state.attempts[0] = 0u;
+    state.slot_state[1] = (uint16_t)DEN_SLOT_GOOD;
+    cache.loaded = 1u;
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(NULL, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(choice.avoided == DEN_REFUSE_STATE);
+    CHECK_U64(state.attempts[0], 0u); /* attempt not invented in memory */
+    return 0;
+}
+
+/* Persistent write failure on a real medium: FAILED active slot, GOOD
+ * spare, every write refused. The spare is chosen, the newest persisted
+ * copy is byte-for-byte the state that was seeded, and once writes work
+ * again the takeover lands on the next choose. */
+static int case_bootstate_good_fallback_persistent(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_boot_choice choice;
+    uint8_t newest_before[DEN_SECTOR_BYTES];
+    uint32_t writes_before;
+
+    CHECK(boot_seed(0u, (uint16_t)DEN_SLOT_FAILED, 0u,
+                    (uint16_t)DEN_SLOT_GOOD, 0u) == 0);
+    CHECK(boot_reread(&state, &cache) == 0);
+    memcpy(newest_before,
+           boot_bytes + ((size_t)DEN_SEC_STATE0 + cache.copy) *
+               DEN_SECTOR_BYTES,
+           DEN_SECTOR_BYTES);
+
+    boot.fail_writes = 8u;
+    writes_before = boot.writes;
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(&boot.io, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(choice.avoided == DEN_REFUSE_NO_IMAGE);
+    CHECK_U64(boot.writes, writes_before + 1u); /* takeover was attempted */
+    CHECK(memcmp(newest_before,
+                 boot_bytes + ((size_t)DEN_SEC_STATE0 + cache.copy) *
+                     DEN_SECTOR_BYTES,
+                 DEN_SECTOR_BYTES) == 0);
+
+    boot.fail_writes = 0u;
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK_U64(state.active_slot, 0u); /* takeover never landed */
+    CHECK(state.slot_state[0] == (uint16_t)DEN_SLOT_FAILED);
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(&boot.io, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK_U64(state.active_slot, 1u); /* now the takeover is recorded */
+    return 0;
+}
+
+/* Transient failure, aimed at the second write: the exhausted TRYING active
+ * slot is marked FAILED (that write lands), then the takeover write to the
+ * GOOD spare fails once. The spare is still chosen; the marking survives,
+ * the switch does not, until writes work again. */
+static int case_bootstate_good_fallback_transient(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_boot_choice choice;
+
+    CHECK(boot_seed(0u, (uint16_t)DEN_SLOT_TRYING,
+                    (uint16_t)DEN_BOOT_ATTEMPTS_MAX,
+                    (uint16_t)DEN_SLOT_GOOD, 0u) == 0);
+    CHECK(boot_reread(&state, &cache) == 0);
+
+    boot.fail_after = 1u;  /* let mark_failed land */
+    boot.fail_writes = 1u; /* refuse the takeover write once */
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(&boot.io, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(choice.avoided == DEN_REFUSE_NO_IMAGE);
+
+    boot.fail_writes = 0u;
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK_U64(state.active_slot, 0u); /* failed takeover left no trace */
+    CHECK(state.slot_state[0] == (uint16_t)DEN_SLOT_FAILED);
+    CHECK_U64(state.attempts[0], DEN_BOOT_ATTEMPTS_MAX);
+    CHECK_U64(state.last_reason, DEN_REFUSE_NO_IMAGE);
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(&boot.io, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK_U64(state.active_slot, 1u);
+    return 0;
+}
+
+/* Persistent failure with an unrecordable TRYING active slot on a real
+ * medium: the attempt stays unrecorded (no unlimited tries are invented),
+ * and the GOOD spare is chosen even though its takeover also refuses. */
+static int case_bootstate_good_fallback_trying_unrecordable(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    den_boot_choice choice;
+
+    CHECK(boot_seed(0u, (uint16_t)DEN_SLOT_TRYING, 0u,
+                    (uint16_t)DEN_SLOT_GOOD, 0u) == 0);
+    CHECK(boot_reread(&state, &cache) == 0);
+
+    boot.fail_writes = 8u;
+    memset(&choice, 0, sizeof(choice));
+    CHECK(den_bootstate_choose(&boot.io, &state, &cache, &choice) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(choice.slot, 1u);
+    CHECK(choice.avoided == DEN_REFUSE_STATE);
+
+    boot.fail_writes = 0u;
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK_U64(state.active_slot, 0u);
+    CHECK(state.slot_state[0] == (uint16_t)DEN_SLOT_TRYING);
+    CHECK_U64(state.attempts[0], 0u); /* refused write committed nothing */
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+    return 0;
+}
+
 int main(void)
 {
     static const struct storage_case cases[] = {
@@ -973,6 +1177,14 @@ int main(void)
         { "boot state sector-offset cut sweep", case_bootstate_cuts },
         { "boot state preserves second slot error",
           case_bootstate_second_slot_error },
+        { "good spare chosen with absent io",
+          case_bootstate_good_fallback_absent },
+        { "good spare chosen under persistent write failure",
+          case_bootstate_good_fallback_persistent },
+        { "good spare chosen when takeover fails transiently",
+          case_bootstate_good_fallback_transient },
+        { "good spare chosen when trying attempt unrecordable",
+          case_bootstate_good_fallback_trying_unrecordable },
     };
     int result;
 

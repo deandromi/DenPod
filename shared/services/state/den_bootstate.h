@@ -13,8 +13,11 @@
  *     ends up in a loop that no power cycle escapes.
  *   - **An image that has proven itself needs no write to be launched.** If the boot
  *     state cannot be written, a `good` image is still launched and a `trying` one
- *     is refused. Without that asymmetry, one failing sector in the state record
- *     turns a working device into a refusal.
+ *     is refused. That includes a `good` spare reached after the active slot
+ *     failed: the takeover of `active_slot` is attempted, but need not land for
+ *     the spare to be chosen (the caller still verifies the image, §10.3).
+ *     Without that asymmetry, one failing sector in the state record turns a
+ *     working device into a refusal.
  *   - **A decision is committed only when its write lands.** Every function here
  *     builds the next persisted value beside the current one and changes the
  *     current one only after den_state_write has written it and read it back. A

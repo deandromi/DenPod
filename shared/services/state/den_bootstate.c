@@ -99,13 +99,20 @@ den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
     err = consider(io, state, cache, second, &usable);
     if (usable != 0) {
         /* Take over: the next boot must not start by trying the slot that just
-         * failed, or the fallback is only as good as the counter. */
+         * failed, or the fallback is only as good as the counter. The write is
+         * still attempted, so a working medium records the takeover. But a
+         * GOOD spare has already proven itself and needs no write to be
+         * launched (den_bootstate.h), so a failed switch must not veto it:
+         * the caller still verifies the image before jumping (§10.3). A
+         * TRYING spare keeps the stricter rule — consider() has already made
+         * its attempt durable, and its takeover still has to land. */
         den_boot_state next = *state;
         den_refusal write_err;
 
         next.active_slot = second;
         write_err = den_state_write(io, &next, state, cache);
-        if (write_err != DEN_REFUSE_NONE) {
+        if ((write_err != DEN_REFUSE_NONE)
+            && (state->slot_state[second] != (uint16_t)DEN_SLOT_GOOD)) {
             return DEN_REFUSE_STATE;
         }
         out->slot = second;
