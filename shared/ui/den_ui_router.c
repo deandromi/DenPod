@@ -84,7 +84,7 @@ static const char *const den_ui_router_eq_presets[DEN_UI_ROUTER_EQ_PRESETS] = {
  * router->about_value, so every later change is a copy and not a borrowed
  * pointer. */
 static const char den_ui_router_about_default[] =
-    "DenPod 0.1.0 GPL-2.0-or-later";
+    "DenPod 0.1.1 GPL-2.0-or-later";
 
 /* §4.7 rows 1-6, the accent, Repeat, ReplayGain, Brightness and Battery icon.
  * "Equalizer" is a door and not a value, so its value is NULL; the equaliser

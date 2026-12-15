@@ -50,7 +50,7 @@ static int test_init_defaults(void)
     CHECK_STR(router.setting_rows[2].label, "Equalizer");
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].label, "About");
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "DenPod 0.1.0 GPL-2.0-or-later");
+              "DenPod 0.1.1 GPL-2.0-or-later");
     CHECK_STR(router.setting_rows[7].label, "Accent colour");
     CHECK_STR(router.setting_rows[7].value, "Terracotta");
     CHECK_EQ(router.setting_rows[7].show_accent_swatch, 1u);
@@ -781,7 +781,7 @@ static int test_about_value_is_copied(void)
     CHECK(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value ==
           router.about_value);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "DenPod 0.1.0 GPL-2.0-or-later");
+              "DenPod 0.1.1 GPL-2.0-or-later");
 
     /* The router owns the text: the caller's buffer can be reused the moment
      * the call returns. */
@@ -835,9 +835,9 @@ static int test_about_row_fits(void)
      * gap at ST_LABEL_X (14). §15.7's About row is the longest text the row
      * ever holds, so it is the one that must not be truncated. */
     static const char *const values[] = {
-        "DenPod 0.1.0 GPL-2.0-or-later",
-        "DenPod 0.1.0 18a8cdd GPL-2.0-or-later",
-        "DenPod 0.1.0 dev GPL-2.0-or-later"
+        "DenPod 0.1.1 GPL-2.0-or-later",
+        "DenPod 0.1.1 18a8cdd GPL-2.0-or-later",
+        "DenPod 0.1.1 dev GPL-2.0-or-later"
     };
     uint32_t label_w = den_ui_type_width(DEN_UI_NAME, "About");
     uint32_t i;

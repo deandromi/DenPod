@@ -20,7 +20,7 @@ on:
         description: "Release tag to build (vMAJOR.MINOR.PATCH)"
         type: string
         required: true
-        default: "v0.1.0-dryrun"
+        default: "v0.1.1-dryrun"
       dry_run:
         description: "Build and verify every asset, then publish nothing"
         type: boolean
@@ -502,50 +502,66 @@ jobs:
           esac
 
           cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
-          ## DenPod 0.1
+          ## DenPod 0.1.1
 
           *Your music, your iPod, your rules, without the hassle.*
 
-          DenPod 0.1 is the first public release of DenPod, a lightweight operating system for the iPod Classic 6th and 7th generation, built from scratch alongside a clean and minimal companion app for macOS 26 and up.
+          DenPod 0.1.1 is a big step forward in day-to-day usability and reliability on top of 0.1. Where 0.1 laid the foundation, 0.1.1 makes both the iPod firmware and the macOS Companion app feel much more complete for actually managing your library, listening to podcasts and albums, and keeping your device safe when things go wrong.
 
-          This release is meant to be a solid foundation for everything coming next, and a pleasant first introduction to DenPod for the average iPod user. No ads, no cloud, no algorithmic nonsense. Just a fresh, fast interface inspired by Roon, with your artists and albums front and center.
+          No accounts, no ads, no cloud, no algorithmic nonsense. Just your library, fast and clean, with everything optional staying off until you turn it on.
 
-          ### What is in 0.1
+          ### What is new in the Companion app
 
-          - **Guided installation in the Companion app:** `DenPod.app` already includes the latest bootloader and firmware and walks you through setting up your iPod step by step, including an optional full backup before formatting.
-          - **Safe storage without FAT32:** DenPod keeps your iPod on Apple's Journaled HFS+ format to avoid the corruption and glitches that often happen on FAT32, with built-in protection against losing your music files and bricking during updates or repairs.
-          - **Music, podcasts, audiobooks & games:** Play FLAC, ALAC, WAV, AIFF, MP3 and AAC-LC, manage playlists and spoken media, and pass the time with two wheel-friendly games (Sudoku and 2048).
-          - **Updates & quick repair built in:** Update firmware or bootloader directly from the app, or run a quick guided repair if macOS ever leaves the disk dirty.
-          - **Built-in Simulator:** Want to look around before touching your iPod? Open the Simulator right inside `DenPod.app`.
+          - **Manage what is on your iPod:** Browse your connected iPod's library directly inside `DenPod.app`, inspect a visual storage breakdown by media kind, and safely remove tracks through the same hash-verified sync plan (never raw file deletes).
+          - **Playlists & M3U:** Create, rename, reorder and edit playlists in the Companion, and import or export standard M3U/M3U8 files.
+          - **Podcasts that stay saved:** Keep your podcast subscriptions locally with one-click Refresh All, OPML import/export, and on-demand bulk episode downloads (never silently downloading in the background).
+          - **Missing artwork & opt-in lyrics:** Batch-fetch missing album covers into a local cover cache, and optionally look up timed lyrics when you ask for them (both off by default, no account required).
+          - **Smoother syncing and daily workflow:** Drag and drop files or folders straight into the app, cancel an in-flight sync cleanly without leaving half-written files behind, enjoy faster parallel conversion (including automatic conversion of unusual MP3 sample rates and mono podcasts), eject safely from the app, and keep tabs on your iPod from the new macOS menu bar extra.
+
+          ### What is new on the iPod
+
+          - **Better audio support:** Added native 32 kHz playback alongside 44.1 and 48 kHz (with matching 32 kHz equalizer curves), deeper ReplayGain tag scanning past large embedded cover art (up to 1 MiB), and cleaner gapless AAC priming and padding trimming.
+          - **Unified Sleep Timer & expanded Settings:** One persistent Sleep Timer (Off, 15, 30, 45, 60 minutes, or End of album) that syncs with the Companion, plus a full 12-row Settings menu including accent color, Repeat, ReplayGain, Brightness, and a Battery icon option (kept hidden on Now Playing, Error and Sync screens to keep playback clutter-free).
+          - **Saved game progress & longer lyrics:** 2048 and Sudoku now save and restore your progress across restarts, and timed lyrics now support up to 96 lines.
+
+          ### Reliability & bug fixes
+
+          - **Even stronger anti-brick protection:** Hardened bootloader slot fallback and state-log writes so the iPod can still verify and boot its known-good spare firmware even if a corrupt slot cannot be demoted or a slot switch cannot be persisted.
+          - **Playback and queue fixes:** Fixed Shuffle and Previous to follow logical queue order, Repeat All now wraps cleanly back to the start of the selected list, skipping tracks while paused stays silent, and MP3 seeking is more accurate across anchor intervals.
+          - **Wheel, navigation and standby fixes:** Discarded partial click-wheel turns when Hold is toggled, made scrolling symmetrical, fixed library pages loading fully before drawing the letter ladder, prevented opening invalid library selections, and fixed standby and input boost timing across clock rollovers.
+          - **Safer sync startup:** Serialized Companion sync setup so writes stay locked to the selected iPod.
 
           ### Honest state of things
 
-          DenPod is still young and actively growing. Here is where things stand in 0.1:
+          Everything added and fixed in 0.1.1 is built cleanly and heavily tested in host suites and CI. The new 0.1.1 bootloader and firmware have been installed and verified on physical iPod Classic 6G hardware, with roughly half of the new 0.1.1 features tested on-device so far. Remaining feature checks on physical hardware, battery efficiency measurements, and full on-device A/B rollback verification are still in progress.
 
-          - **Working well:** music safety, anti-brick update protection, wheel games, media kinds, and the core listening experience.
-          - **Still improving:** extreme battery efficiency, wider codec support, UI consistency in a few corners, and making the semi-automatic installer rock-solid every single time.
-          - **Finished in code, still being verified on real hardware:** bit-perfect audio verification, true shuffling, and automatic podcast/audiobook feed watching.
-
-          If the guided installer in `DenPod.app` hiccups on your machine, the manual terminal fallback is in the [README](https://github.com/deandromi/DenPod#installation). Any bugs or feedback are very welcome on the Issues page.
+          If the guided installer or updater in `DenPod.app` hiccups on your machine, the manual terminal fallback is in the [README](https://github.com/deandromi/DenPod#installation). Bugs and feedback are always welcome on the Issues page.
 
           ---
 
-          ### How to get started (macOS 26 Tahoe and up)
+          ### How to install or update (macOS 26 Tahoe and up)
 
+          **Install via Homebrew (easiest):**
+          ```sh
+          brew install --cask deandromi/denpod/denpod
+          xattr -dr com.apple.quarantine /Applications/DenPod.app
+          ```
+
+          **Or download manually:**
           1. Download **`DenPod-macOS.dmg`** below, open it, and drag **`DenPod.app`** into `/Applications`.
-          2. Because DenPod is free and open-source (without a paid Apple developer certificate), macOS will block the app the first time you try to open it. Run this once in Terminal to allow it:
+          2. Because DenPod is free and open-source (without a paid Apple developer certificate), clear the quarantine flag once in Terminal:
              ```sh
              xattr -dr com.apple.quarantine /Applications/DenPod.app
              ```
-          3. Open **DenPod**. The First Install wizard will guide you through preparing your iPod Classic 6th or 7th generation and installing DenPod.
+          3. Open **DenPod**. For a fresh iPod Classic 6th/7th generation, follow the First Install wizard. Already on DenPod 0.1? Open **Updates & Repair** to update your iPod's firmware.
 
-          *(You are responsible for the installation process. If you have music on your iPod that is not backed up anywhere else, pick the backup option in the wizard first.)*
+          *(You are responsible for the installation process. If you have music on your iPod that is not backed up anywhere else, pick the backup option first.)*
 
           ---
 
           ### Files in this release
 
-          - **`DenPod-macOS.dmg`**: The macOS Companion app (everything most people need; already bundles the firmware, bootloader, and Simulator).
+          - **`DenPod-macOS.dmg`**: The macOS Companion app (everything most people need; bundles the firmware, bootloader, and Simulator).
           - **`DenPod-bootloader-ipod6g.ipod`**: Standalone bootloader for manual installs (hardware-tested on iPod Classic 6G).
           - **`DenPod-firmware-ipod6g-dev.part`** & **`DenPod-firmware-ipod6g-update.denpod`**: Standalone firmware files for manual installs or updates.
           - **`DenPod-firmware-ipod6g.bin`**, **`denpod-update-manifest`**, **`SHA256SUMS.txt`**: Raw firmware file, app update info, and checksums (`shasum -a 256 -c SHA256SUMS.txt`).

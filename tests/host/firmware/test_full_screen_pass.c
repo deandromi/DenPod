@@ -325,7 +325,7 @@ static void populate_library(void)
     (void)den_ui_router_set_show_format(router, 1u);
     (void)den_ui_router_set_replaygain(router, DEN_UI_RG_ALBUM);
     (void)den_ui_router_set_eq_custom(router, eq_bands);
-    (void)den_ui_router_set_about_value(router, "0.1.0 - 5 tracks");
+    (void)den_ui_router_set_about_value(router, "0.1.1 - 5 tracks");
 
     /* §3.7's Error, §3.6's Charging and the companion's Sync, each with the
      * fields its own module reads. */

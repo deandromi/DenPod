@@ -154,7 +154,7 @@ static int case_all_seven_are_restored(void)
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].label,
               "About");
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "DenPod 0.1.0 dev GPL-2.0-or-later");
+              "DenPod 0.1.1 dev GPL-2.0-or-later");
     return 0;
 }
 
@@ -238,12 +238,12 @@ static int case_a_bound_library_names_the_count(void)
 
     CHECK_EQ(den_app_set_library(&app, &library), DEN_OK);
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "DenPod 0.1.0 dev GPL-2.0-or-later");
+              "DenPod 0.1.1 dev GPL-2.0-or-later");
 
     /* Unbinding keeps §15.7's row text unchanged. */
     CHECK_EQ(den_app_set_library(&app, NULL), DEN_OK);
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].value,
-              "DenPod 0.1.0 dev GPL-2.0-or-later");
+              "DenPod 0.1.1 dev GPL-2.0-or-later");
 
     index_fixture_free(&fixture);
     return 0;
