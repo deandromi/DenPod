@@ -2185,6 +2185,15 @@ static void put_be32(uint8_t *p, uint32_t value)
     p[3] = (uint8_t)(value & 0xFFu);
 }
 
+/* ID3v2 tag size: synchsafe (7 bits per byte), unlike v2.3 frame lengths. */
+static void put_synchsafe32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)((value >> 21) & 0x7Fu);
+    p[1] = (uint8_t)((value >> 14) & 0x7Fu);
+    p[2] = (uint8_t)((value >> 7) & 0x7Fu);
+    p[3] = (uint8_t)(value & 0x7Fu);
+}
+
 static int big_rg_wav_read(void *context, uint64_t offset, void *buffer,
                            size_t length)
 {
@@ -2227,7 +2236,7 @@ static int case_rg_tag_beyond_64k_still_applies(void)
     put32(s_big_rg.bytes + pos + 4u, id3_total);
     pos += 8u;
     memcpy(s_big_rg.bytes + pos, "ID3\x03\x00\x00", 6u);
-    put_be32(s_big_rg.bytes + pos + 6u, tag_size); /* v2.3: plain BE */
+    put_synchsafe32(s_big_rg.bytes + pos + 6u, tag_size); /* synchsafe; frames stay BE32 */
     frame = pos + 10u;
     memcpy(s_big_rg.bytes + frame, "APIC", 4u);
     put_be32(s_big_rg.bytes + frame + 4u, apic_body);

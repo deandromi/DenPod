@@ -42,14 +42,9 @@ static uint32_t rg_build_id3(uint8_t *out, uint8_t version,
     memset(out, 0, 10u + tag_body);
     memcpy(out, "ID3", 3u);
     out[3] = version;
-    if (version == 4u)
-    {
-        rg_put_syncsafe(out + 6u, tag_body);
-    }
-    else
-    {
-        rg_put_be32(out + 6u, tag_body);
-    }
+    /* Tag size is synchsafe in v2.3 (§3.1) and v2.4 alike; only the frame
+     * sizes below differ (BE32 for v2.3, synchsafe for v2.4). */
+    rg_put_syncsafe(out + 6u, tag_body);
     memcpy(out + 10u, "APIC", 4u);
     if (version == 4u)
     {
@@ -81,14 +76,7 @@ static uint32_t rg_build_id3_txxx(uint8_t *out, uint8_t version,
     memset(out, 0, 10u + tag_body);
     memcpy(out, "ID3", 3u);
     out[3] = version;
-    if (version == 4u)
-    {
-        rg_put_syncsafe(out + 6u, tag_body);
-    }
-    else
-    {
-        rg_put_be32(out + 6u, tag_body);
-    }
+    rg_put_syncsafe(out + 6u, tag_body);
     memcpy(out + 10u, "TXXX", 4u);
     if (version == 4u)
     {
@@ -201,7 +189,8 @@ static int case_id3v2_scan(void)
     den_audio_eq eq;
 
     memset(buf, 0, sizeof(buf));
-    /* ID3v2.3 header: its tag size is plain big-endian, not syncsafe. */
+    /* ID3v2.3 header: its tag size is synchsafe (§3.1), like v2.4; only the
+     * frame sizes below are plain big-endian in v2.3. */
     memcpy(buf, "ID3\x03\x00\x00", 6u);
     /* TXXX Latin-1: REPLAYGAIN_TRACK_GAIN\0-7.45 dB */
     {
@@ -232,7 +221,7 @@ static int case_id3v2_scan(void)
         memcpy(buf + pos + 10u, key, blen);
         pos += 10u + blen;
     }
-    rg_put_be32(buf + 6u, pos - 10u);
+    rg_put_syncsafe(buf + 6u, pos - 10u);
 
     den_audio_rg_scan_header(buf, pos, &rg);
     CHECK(rg.has_track == 1u);
@@ -305,7 +294,7 @@ static int case_flac_mp4_wav_scan(void)
         memcpy(wav + 12, "id3 ", 4u);
         rg_put_le32(wav + 16u, id3_len);
         memcpy(wav + 20, "ID3\x03\x00\x00", 6u);
-        rg_put_be32(wav + 26u, 10u + tlen);
+        rg_put_syncsafe(wav + 26u, 10u + tlen);
         memcpy(wav + 30, "TXXX", 4u);
         rg_put_be32(wav + 34u, tlen);
         memcpy(wav + 40, txxx, tlen);
@@ -369,7 +358,8 @@ static int case_stream_scan_beyond_64k(void)
     struct rg_mem mem;
 
     /* ID3v2.3 tag: a 70,000-byte APIC body pushes TXXX beyond 64 KiB. The
-     * v2.3 tag size is a plain big-endian 32-bit field, not syncsafe. */
+     * v2.3 tag size is synchsafe (§3.1); the APIC/TXXX frame sizes written by
+     * rg_build_id3 stay plain big-endian for v2.3. */
     total = rg_build_id3(big_id3, 3u, 70000u, txxx, tlen);
     den_audio_rg_scan_header(big_id3, 65536u, &rg);
     CHECK_EQ(rg.has_track, 0u);
@@ -396,7 +386,7 @@ static int case_stream_scan_beyond_64k(void)
         uint32_t pad_body = 70000u + 10u + tlen;
         uint32_t pad_total = 10u + pad_body;
 
-        rg_put_be32(big_id3 + 6u, pad_body);
+        rg_put_syncsafe(big_id3 + 6u, pad_body);
         frame = 10u + 70000u;
         memcpy(big_id3 + frame, "TXXX", 4u);
         rg_put_be32(big_id3 + frame + 4u, tlen);
@@ -463,6 +453,79 @@ static int case_id3v2_4_syncsafe_beyond_64k(void)
              1);
     CHECK_EQ(rg.has_track, 1u);
     CHECK_EQ(rg.track_db_x100, -575);
+    CHECK_EQ(mem.over_limit, 0u);
+    CHECK(mem.max_end <= (uint64_t)total);
+    return 0;
+}
+
+static int case_id3v2_3_syncsafe_tag_boundary(void)
+{
+    static uint8_t big_id3[80000];
+    static const char txxx[] = "\x00REPLAYGAIN_TRACK_GAIN\0-6.50 dB";
+    static const char fake[] = "\x00REPLAYGAIN_TRACK_GAIN\0-1.00 dB";
+    uint32_t tlen = (uint32_t)(sizeof(txxx) - 1u);
+    uint32_t flen = (uint32_t)(sizeof(fake) - 1u);
+    uint32_t total = rg_build_id3(big_id3, 3u, 70000u, txxx, tlen);
+    uint32_t extended;
+    uint8_t scratch[128];
+    den_audio_rg rg;
+    struct rg_mem mem;
+
+    /* Valid v2.3: synchsafe tag size (rg_build_id3), BE32 frame sizes, and a
+     * 70,000-byte APIC before the real TXXX. Decoding the tag size as BE32
+     * overestimates it (BE >= synchsafe), so a prefix holding exactly the
+     * declared tag was falsely reported as needing the stream scan. */
+    CHECK_EQ(den_audio_rg_header_needs_more(big_id3, 65536u), 1);
+    CHECK_EQ(den_audio_rg_header_needs_more(big_id3, total), 0);
+
+    den_audio_rg_scan_header(big_id3, total, &rg);
+    CHECK_EQ(rg.has_track, 1u);
+    CHECK_EQ(rg.track_db_x100, -650);
+
+    /* Bytes just past the declared tag end that merely look like a TXXX
+     * frame must not be walked: the BE32 overestimate extended the scan
+     * end past `total` and overwrote the real gain with the fake one. */
+    memset(big_id3 + total, 0, 10u + flen);
+    memcpy(big_id3 + total, "TXXX", 4u);
+    rg_put_be32(big_id3 + total + 4u, flen); /* v2.3 frame size is BE32 */
+    memcpy(big_id3 + total + 10u, fake, flen);
+    extended = total + 10u + flen;
+
+    den_audio_rg_scan_header(big_id3, extended, &rg);
+    CHECK_EQ(rg.has_track, 1u);
+    CHECK_EQ(rg.track_db_x100, -650);
+    CHECK_EQ(den_audio_rg_header_needs_more(big_id3, extended), 0);
+
+    /* The streaming path enforces the same declared boundary. */
+    den_audio_rg_init(&rg);
+    memset(&mem, 0, sizeof mem);
+    mem.bytes = big_id3;
+    mem.size = extended;
+    mem.limit = extended;
+    CHECK_EQ(den_audio_rg_scan_stream(&rg, rg_mem_read, &mem, extended,
+                                      DEN_AUDIO_RG_SCAN_LIMIT_BYTES, scratch,
+                                      (uint32_t)sizeof scratch),
+             1);
+    CHECK_EQ(rg.has_track, 1u);
+    CHECK_EQ(rg.track_db_x100, -650);
+    CHECK_EQ(mem.over_limit, 0u);
+    CHECK(mem.max_end <= (uint64_t)extended);
+    CHECK(mem.reads <= DEN_AUDIO_RG_SCAN_MAX_READS);
+
+    /* Without the trailing fake, the stream scan still reaches the real
+     * TXXX past the 64 KiB window. */
+    total = rg_build_id3(big_id3, 3u, 70000u, txxx, tlen);
+    den_audio_rg_init(&rg);
+    memset(&mem, 0, sizeof mem);
+    mem.bytes = big_id3;
+    mem.size = total;
+    mem.limit = total;
+    CHECK_EQ(den_audio_rg_scan_stream(&rg, rg_mem_read, &mem, total,
+                                      DEN_AUDIO_RG_SCAN_LIMIT_BYTES, scratch,
+                                      (uint32_t)sizeof scratch),
+             1);
+    CHECK_EQ(rg.has_track, 1u);
+    CHECK_EQ(rg.track_db_x100, -650);
     CHECK_EQ(mem.over_limit, 0u);
     CHECK(mem.max_end <= (uint64_t)total);
     return 0;
@@ -751,6 +814,8 @@ static const struct den_test_case cases[] = {
     { "stream_scan_beyond_64k", case_stream_scan_beyond_64k },
     { "id3v2_4_syncsafe_beyond_64k",
       case_id3v2_4_syncsafe_beyond_64k },
+    { "id3v2_3_syncsafe_tag_boundary",
+      case_id3v2_3_syncsafe_tag_boundary },
     { "stream_scan_respects_max_bytes",
       case_stream_scan_respects_max_bytes },
     { "wav_tag_after_data", case_wav_tag_after_data },

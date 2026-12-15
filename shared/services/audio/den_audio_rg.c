@@ -46,11 +46,15 @@ static uint32_t rg_syncsafe(const uint8_t *p)
            ((uint32_t)(p[3] & 0x7Fu));
 }
 
-/* ID3v2.4 stores the tag size as syncsafe; v2.3 and v2.2 store a plain
- * big-endian 32-bit size. */
-static uint32_t rg_id3_tag_size(uint8_t ver, const uint8_t *p)
+/* The ID3v2 tag size is a synchsafe integer in both v2.3 (ID3v2.3.0 §3.1)
+ * and v2.4, so it does not depend on the version. Frame sizes do: v2.3 frame
+ * sizes are plain big-endian and v2.4 frame sizes are synchsafe; those are
+ * decoded at the frame sites. Callers keep the ver==3||ver==4 check, and the
+ * synchsafe result (< 2^28) is still only ever used behind the existing
+ * length/limit clamps. */
+static uint32_t rg_id3_tag_size(const uint8_t *p)
 {
-    return (ver == 4u) ? rg_syncsafe(p) : rg_be32(p);
+    return rg_syncsafe(p);
 }
 
 static uint8_t rg_upper(uint8_t c)
@@ -436,7 +440,7 @@ static void rg_scan_id3v2(const uint8_t *buf, uint32_t len, den_audio_rg *out)
         return;
     }
     flags = buf[5];
-    tag_size = rg_id3_tag_size(ver, buf + 6u);
+    tag_size = rg_id3_tag_size(buf + 6u);
     end = (tag_size <= (len - 10u)) ? (10u + tag_size) : len;
 
     if ((flags & 0x40u) != 0u)
@@ -763,7 +767,7 @@ static int32_t rg_stream_scan_id3v2(rg_stream_reader *r, uint64_t tag_offset,
         return 1;
     }
     flags = hdr[5];
-    tag_size = rg_id3_tag_size(ver, hdr + 6u);
+    tag_size = rg_id3_tag_size(hdr + 6u);
     end = tag_offset + 10u + (uint64_t)tag_size;
     if (end > limit)
     {
@@ -1337,7 +1341,7 @@ int32_t den_audio_rg_header_needs_more(const uint8_t *buf, uint32_t len)
         {
             return 0;
         }
-        tag_size = rg_id3_tag_size(buf[3], buf + 6u);
+        tag_size = rg_id3_tag_size(buf + 6u);
         return ((uint64_t)10u + (uint64_t)tag_size > (uint64_t)len) ? 1 : 0;
     }
     if ((len >= 4u) && (buf[0] == (uint8_t)'f') &&
