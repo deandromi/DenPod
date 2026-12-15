@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 65 · 1dd7748 · 2026-12-15
+> Revision: 66 · 9b63e1f · 2026-12-15
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -2143,7 +2143,9 @@ has ever needed.
 
 After self-test, a named slot promoted from trying to good and flushed to
 disk earns a six-second confirmation in the root preview with the running
-version. Input dismisses it. Already-good boots, failed promotions and the
+version when the previous slot is good and no refusal is recorded. A first
+installation with an empty spare stays quiet. Input dismisses the notice.
+Already-good boots, failed promotions and the
 unnamed fallback do not announce an update. This confirms firmware startup.
 A bootloader-only flash does not by itself promote a firmware slot.
 
@@ -3360,11 +3362,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 65 from `make -f mk/firmware.mk firmware-image firmware-measure`
+Host evidence for revision 66 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 555,104 bytes. The 200,000-track fixture opened in 177 µs with 537 reads
+was 555,160 bytes. The 200,000-track fixture opened in 214 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 185 µs. Device timing remains unknown.
+132 browse passes took 176 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:

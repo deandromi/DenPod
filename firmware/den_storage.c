@@ -1178,14 +1178,14 @@ static den_err storage_promote_error(den_refusal refusal)
 }
 
 den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot,
-                               uint8_t *changed)
+                               den_promotion *promotion)
 {
     den_boot_state state;
     den_boot_state_cache cache;
     den_refusal refusal;
 
-    if (changed != NULL)
-        *changed = 0u;
+    if (promotion != NULL)
+        *promotion = DEN_PROMOTION_NONE;
     if ((io == NULL) || (io->read == NULL) || (io->write == NULL)
         || (io->sector_bytes != DEN_BLOCK_SECTOR_BYTES) || (slot > 1u))
         return DEN_ERR_ARGUMENT;
@@ -1193,10 +1193,15 @@ den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot,
     refusal = den_state_read(io, &state, &cache);
     if (refusal == DEN_REFUSE_NONE)
     {
-        uint8_t trying = (state.slot_state[slot] == (uint16_t)DEN_SLOT_TRYING) ? 1u : 0u;
+        /* §10.5: staging an update leaves the previous slot good. A
+         * factory image has no spare, and a demotion records a refusal. */
+        int update = (state.slot_state[slot] == (uint16_t)DEN_SLOT_TRYING)
+                     && (state.slot_state[1u - slot] == (uint16_t)DEN_SLOT_GOOD)
+                     && (state.last_reason == 0u);
+        int write = state.slot_state[slot] != (uint16_t)DEN_SLOT_GOOD;
         refusal = den_bootstate_promote(io, &state, &cache, slot);
-        if ((refusal == DEN_REFUSE_NONE) && (changed != NULL))
-            *changed = trying;
+        if ((refusal == DEN_REFUSE_NONE) && write && (promotion != NULL))
+            *promotion = update ? DEN_PROMOTION_UPDATE : DEN_PROMOTION_BOOT;
     }
     return storage_promote_error(refusal);
 }
@@ -1401,7 +1406,7 @@ den_err den_storage_promote_slot(den_storage *storage, uint32_t slot,
     den_storage_record_io records;
     den_err err;
 
-    uint8_t changed = 0u;
+    den_promotion promotion = DEN_PROMOTION_NONE;
 
     if (confirmed != NULL)
         *confirmed = 0u;
@@ -1409,11 +1414,11 @@ den_err den_storage_promote_slot(den_storage *storage, uint32_t slot,
     if (err != DEN_OK)
         return err;
 
-    err = den_storage_promote_io(&records.io, slot, &changed);
-    if ((err == DEN_OK) && (changed != 0u))
+    err = den_storage_promote_io(&records.io, slot, &promotion);
+    if ((err == DEN_OK) && (promotion != DEN_PROMOTION_NONE))
     {
         err = den_storage_flush_media(storage);
-        if ((err == DEN_OK) && (confirmed != NULL))
+        if ((err == DEN_OK) && (promotion == DEN_PROMOTION_UPDATE) && (confirmed != NULL))
             *confirmed = 1u;
     }
     return err;

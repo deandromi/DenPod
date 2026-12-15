@@ -104,7 +104,7 @@ public struct DeviceSettingsView: View {
                     Divider().background(DenPodTheme.hairline)
 
                     settingRow("Sleep timer",
-                               detail: "Fades out and stops playback when the timer runs out.") {
+                               detail: "Stops playback when the timer runs out.") {
                         Picker("Sleep timer", selection: sleepTimerBinding(for: store)) {
                             ForEach(Self.sleepTimerOptions, id: \.self) { minutes in
                                 Text(minutes == 0 ? "Off" : "\(minutes) min").tag(minutes)

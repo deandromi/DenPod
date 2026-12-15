@@ -253,9 +253,15 @@ int den_storage_music_window(const den_storage *storage, uint64_t *base,
 int den_storage_state_window(const den_storage *storage, uint64_t *base,
                              uint64_t *length);
 
+typedef enum {
+    DEN_PROMOTION_NONE,
+    DEN_PROMOTION_BOOT,
+    DEN_PROMOTION_UPDATE
+} den_promotion;
+
 /* §10.5's promotion, on a caller's sector seam: read the boot state, mark
  * `slot` good if it is trying (a no-op when it is already good), and write the
- * new state back. Optional changed reports a successful trying-to-good write.
+ * new state back. Optional promotion classifies a successful write.
  * This is the record layer's own contract reached through
  * den_bootstate_promote; nothing here re-implements it (§3.1.2).
  *
@@ -264,7 +270,7 @@ int den_storage_state_window(const den_storage *storage, uint64_t *base,
  * other refusal — a record that does not validate, a slot with no image — is
  * DEN_ERR_STATE. Errors: DEN_ERR_ARGUMENT, DEN_ERR_TIMEOUT, DEN_ERR_STATE. */
 den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot,
-                               uint8_t *changed);
+                               den_promotion *promotion);
 
 /* §10.5's promotion for a boot whose handoff page names no slot: the state
  * itself says which slot is running, so read it and promote `active_slot`.
@@ -314,7 +320,7 @@ den_err den_storage_flush_media(den_storage *storage);
  * does (base 0, the MBR's partition starts and ends, the known Apple 6G/7G
  * shrouded boundaries, each with its ±8-sector 4 KiB neighbours), promote the
  * slot, and flush the drive's cache so the promotion is on the medium.
- * Optional confirmed reports only a new promotion after a successful flush.
+ * Optional confirmed reports only a new update after a successful flush.
  *
  * This is the firmware's half of §10.5: the image being tested says it works,
  * and only then is the slot it came from marked good. Errors: DEN_ERR_STATE

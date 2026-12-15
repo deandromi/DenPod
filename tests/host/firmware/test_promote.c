@@ -145,12 +145,12 @@ static int case_promote_marks_the_slot_good(void)
     den_boot_state state;
     den_boot_state_cache cache;
 
-    uint8_t changed = 0u;
+    den_promotion changed = DEN_PROMOTION_NONE;
     fresh();
     CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
     CHECK_EQ(den_storage_promote_io(&media.io, 0u, &changed), DEN_OK);
 
-    CHECK_EQ(changed, 1u);
+    CHECK_EQ(changed, DEN_PROMOTION_BOOT);
     memset(&state, 0, sizeof state);
     memset(&cache, 0, sizeof cache);
     CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
@@ -161,7 +161,7 @@ static int case_promote_marks_the_slot_good(void)
     /* A second promotion is a no-op and succeeds: the image may run its
      * self-test on every boot. */
     CHECK_EQ(den_storage_promote_io(&media.io, 0u, &changed), DEN_OK);
-    CHECK_EQ(changed, 0u);
+    CHECK_EQ(changed, DEN_PROMOTION_NONE);
     CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
     CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_GOOD);
 
@@ -172,6 +172,11 @@ static int case_promote_marks_the_slot_good(void)
         CHECK_EQ(den_storage_promote_io(&media.io, 1u, NULL), DEN_ERR_STATE);
         CHECK_EQ(media.writes, writes);
     }
+    CHECK_EQ(write_state(1u, DEN_SLOT_GOOD, DEN_SLOT_TRYING, 0u, 1u), DEN_REFUSE_NONE);
+    CHECK_EQ(den_storage_promote_io(&media.io, 1u, &changed), DEN_OK);
+    CHECK_EQ(changed, DEN_PROMOTION_UPDATE);
+    CHECK_EQ(den_storage_promote_io(&media.io, 1u, &changed), DEN_OK);
+    CHECK_EQ(changed, DEN_PROMOTION_NONE);
     return 0;
 }
 
