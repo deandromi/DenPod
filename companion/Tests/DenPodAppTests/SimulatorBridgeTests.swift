@@ -73,7 +73,7 @@ final class SimulatorBridgeTests: XCTestCase {
     }
 
     func testScreenValuesMatchTheRouterHeader() {
-        XCTAssertEqual(SimScreen.allCases.map(\.rawValue), Array(0...17))
+        XCTAssertEqual(SimScreen.allCases.map(\.rawValue), Array(0...10) + Array(12...17))
         XCTAssertEqual(SimScreen.nowPlaying.rawValue, 14)
         XCTAssertEqual(SimScreen.charging.rawValue, 15)
         XCTAssertEqual(SimScreen.sync.rawValue, 16)

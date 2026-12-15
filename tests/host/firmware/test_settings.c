@@ -438,9 +438,9 @@ static int case_sleep_timer_restores_persists_and_imports(void)
     CHECK_EQ(den_prefs_save_sleep_timer(&store, 45u), DEN_OK);
     if (boot_with_store(&store) != 0)
         return 1;
-    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_45M);
-    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 45u);
-    CHECK_EQ(app.ui_router.root.sleep_active, (uint8_t)DEN_UI_SLEEP_45M);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_40M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 40u);
+    CHECK_EQ(app.ui_router.root.sleep_active, (uint8_t)DEN_UI_SLEEP_40M);
     CHECK(app.sleep_remaining_us != 0u);
 
     /* Selecting 60 on the device persists; reboot restores it and arms. */
@@ -502,8 +502,8 @@ static int case_sleep_timer_restores_persists_and_imports(void)
 
     build_sleep_settings_bin(bin, 45u, 3002ULL);
     CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
-    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_45M);
-    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 45u);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_40M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&app.ui_router), 40u);
     CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
     CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
     CHECK_EQ(value, 0u);

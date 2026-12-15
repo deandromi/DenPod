@@ -151,8 +151,9 @@ static int test_np_draw_all_views(void)
     np.queue_count = 2u;
     np.queue_count_text = "5 tracks";
 
-    /* FULL (NP-B): progress bar inside warm transport deck at y=188 */
+    /* FULL (NP-B): progress bar on the white ground at y=188 */
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(12u, 170u), palette.rgb[DEN_UI_GROUND]);
     CHECK_EQ(pixel_at(32u, 188u), palette.rgb[DEN_UI_ACCENT]);
     CHECK_EQ(pixel_at(280u, 188u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
 

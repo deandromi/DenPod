@@ -159,6 +159,7 @@ public final class RepairWizardController {
 
     @ObservationIgnored private let targetResolver: TargetResolver
     @ObservationIgnored private let helperRunner: HelperRunner
+    @ObservationIgnored private let manualSlice: @Sendable (String) async -> String?
     @ObservationIgnored private let diskSizeProvider: DiskSizeProvider
     @ObservationIgnored private let freeSpaceProvider: FreeSpaceProvider
     @ObservationIgnored private let fileSizeProvider: FileSizeProvider
@@ -180,6 +181,10 @@ public final class RepairWizardController {
             await DenPodHelperRunner.run(args, timeoutSeconds: timeout)
         },
         diskSizeProvider: @escaping DiskSizeProvider = { _ in nil },
+        manualSlice: @escaping @Sendable (String) async -> String? = { disk in
+            let plist = RepairWizardController.safeDiskutilListPlist(wholeDisk: disk)
+            return RepairTargetResolver.findHFSSlice(inPlist: plist, wholeDisk: disk)
+        },
         freeSpaceProvider: @escaping FreeSpaceProvider = { url in
             let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
             return (attrs?[.systemFreeSize] as? NSNumber)?.uint64Value
@@ -201,6 +206,7 @@ public final class RepairWizardController {
     ) {
         self.targetResolver = targetResolver
         self.helperRunner = helperRunner
+        self.manualSlice = manualSlice
         self.diskSizeProvider = diskSizeProvider
         self.freeSpaceProvider = freeSpaceProvider
         self.fileSizeProvider = fileSizeProvider
@@ -223,7 +229,7 @@ public final class RepairWizardController {
     }
 
     public var canStart: Bool {
-        guard phase == .preStart,
+        guard phase == .preStart, !isResolvingTarget,
               target?.bsdDisk != nil,
               target?.bsdSlice != nil else {
             return false
@@ -283,6 +289,7 @@ public final class RepairWizardController {
     /// generation, so a slow earlier resolve can never overwrite a fresher
     /// result. A verified backup survives only while the target's key does.
     public func refreshTarget() async {
+        guard !isActivePipeline else { return }
         resolveGeneration &+= 1
         let generation = resolveGeneration
         isResolvingTarget = true
@@ -299,14 +306,15 @@ public final class RepairWizardController {
                 return
             }
             let newTarget = RepairWizardTarget(resolved: resolved)
-            if target?.key != newTarget.key {
+            if target?.key != newTarget.key || target?.bsdDisk != newTarget.bsdDisk {
                 verifiedBackup = nil
             }
             target = newTarget
             isManualTarget = false
             if let disk = newTarget.bsdDisk {
-                targetDiskBytes = await diskSizeProvider(disk)
+                let size = await diskSizeProvider(disk)
                 guard generation == resolveGeneration else { return }
+                targetDiskBytes = size
             } else {
                 targetDiskBytes = nil
             }
@@ -322,17 +330,23 @@ public final class RepairWizardController {
         }
     }
 
-    /// Names a whole disk directly (superfloppy spelling: disk and slice are
-    /// the same), for a device the resolver could not name.
+    /// Only a confirmed HFS volume can be repaired, including a superfloppy.
     public func selectManualDisk(_ disk: String) async {
+        guard !isActivePipeline, !InstallWizardModel.isSystemDisk(disk),
+              InstallWizardModel.wholeDiskIdentifier(disk) == disk else { return }
         resolveGeneration &+= 1
+        let generation = resolveGeneration
+        isResolvingTarget = true
+        let size = await diskSizeProvider(disk)
+        let slice = await manualSlice(disk)
+        guard generation == resolveGeneration else { return }
         isResolvingTarget = false
         target = RepairWizardTarget(id: disk, name: disk, bsdDisk: disk,
-                                    bsdSlice: disk, isMounted: false,
+                                    bsdSlice: slice, isMounted: false,
                                     failureCode: nil, usbSerial: nil)
         isManualTarget = true
         verifiedBackup = nil
-        targetDiskBytes = await diskSizeProvider(disk)
+        targetDiskBytes = size
     }
 
     /// Chooses the backup destination, which selects the create-backup path.
@@ -347,7 +361,7 @@ public final class RepairWizardController {
     /// Starts the one automatic pipeline. A previous run is cancelled first;
     /// a verified backup already held for this target is reused, not redone.
     public func startRepair(forceRepair: Bool = false) {
-        guard let currentTarget = target,
+        guard !isActivePipeline, !isResolvingTarget, let currentTarget = target,
               let disk = currentTarget.bsdDisk,
               let slice = currentTarget.bsdSlice else {
             return
@@ -360,7 +374,7 @@ public final class RepairWizardController {
         lastForceRepair = forceRepair
         pipelineTask?.cancel()
         transcriptLines = []
-        phase = .preStart
+        phase = .claiming
         pipelineTask = Task {
             await runPipeline(target: currentTarget, disk: disk, slice: slice,
                               forceRepair: forceRepair)
@@ -391,6 +405,7 @@ public final class RepairWizardController {
     }
 
     public func cancel() {
+        guard canDismiss else { return }
         pipelineTask?.cancel()
         resolveTask?.cancel()
         if canDismiss && isActivePipeline {
@@ -418,10 +433,28 @@ public final class RepairWizardController {
                                             detail: transcriptText, backup: backup))
     }
 
+    private func targetStillMatches(_ selected: RepairWizardTarget) async -> Bool {
+        guard let disk = selected.bsdDisk else { return false }
+        if isManualTarget {
+            guard let size = await diskSizeProvider(disk) else { return false }
+            guard size > 0, size == targetDiskBytes else { return false }
+            return await manualSlice(disk) == selected.bsdSlice
+        }
+        guard let resolved = await targetResolver() else { return false }
+        let live = RepairWizardTarget(resolved: resolved)
+        return live.key == selected.key && live.bsdDisk == disk && live.bsdSlice == selected.bsdSlice
+    }
+
     private func runPipeline(target currentTarget: RepairWizardTarget,
                              disk: String, slice: String,
                              forceRepair: Bool) async {
         var didUnlock = false
+        let matches = await targetStillMatches(currentTarget)
+        if Task.isCancelled { return }
+        guard matches else {
+            fail(stage: "Check Device", message: "The selected volume changed. Reopen Repair with the original iPod connected.", backup: verifiedBackup)
+            return
+        }
 
         // 1. Claim: unmount so nothing else writes under the repair.
         phase = .claiming
@@ -513,8 +546,12 @@ public final class RepairWizardController {
                 if Task.isCancelled { return }
                 phase = .awaitingUnlock(attempt: attempt)
                 let unlock = await unlockRequester()
-                if Task.isCancelled { return }
-                if unlock == .unlocked || !serviceModeStateProvider().isReadOnly {
+                let state = serviceModeStateProvider()
+                if Task.isCancelled {
+                    if unlock == .unlocked { await relockRequester() }
+                    return
+                }
+                if unlock == .unlocked || (state.isServiceMode && !state.isReadOnly) {
                     didUnlock = true
                     appendTranscript("Service Mode unlocked on attempt \(attempt).")
                     break
@@ -541,10 +578,21 @@ public final class RepairWizardController {
         }
 
         // 5. Repair the journal on the slice.
+        let sameDevice = await targetStillMatches(currentTarget)
+        guard sameDevice && !Task.isCancelled else {
+            if didUnlock { await relockRequester() }
+            if !Task.isCancelled {
+                fail(stage: "Check Device", message: "The selected volume changed. No repair was started.", backup: verifiedBackup)
+            }
+            return
+        }
         phase = .repairing
         let repair = await helperRunner(["repair", slice], 1260)
         appendTranscript(repair.displayText)
-        if Task.isCancelled { return }
+        if Task.isCancelled {
+            if didUnlock { await relockRequester() }
+            return
+        }
         guard repair.ok else {
             if didUnlock {
                 await relockRequester()
@@ -553,6 +601,20 @@ public final class RepairWizardController {
             return
         }
         let combined = repair.stdout + "\n" + repair.stderr
+        // The helper may be unable to run its final raw check under TCC.
+        // Verify via Disk Utility in that case, then leave the disk unmounted.
+        if combined.contains("Step C: direct raw-device check skipped") {
+            let check = await helperRunner(["verify", slice], 1260)
+            appendTranscript(check.displayText)
+            let unmount = await helperRunner(["unmount", disk], 45)
+            appendTranscript(unmount.displayText)
+            guard check.ok && unmount.ok else {
+                if didUnlock { await relockRequester() }
+                fail(stage: "Verify Repair", message: check.ok ? unmount.displayText : check.displayText,
+                     backup: verifiedBackup)
+                return
+            }
+        }
         let lost = combined
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }

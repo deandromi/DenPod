@@ -533,23 +533,23 @@ static int test_sleep_timer_reads_and_clears(void)
     CHECK_EQ(router.root.focus, (uint8_t)DEN_UI_ROOT_FOCUS_PREVIEW);
     den_ui_root_move(&router.root, 1);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_15M);
-    CHECK_EQ(den_ui_router_sleep_minutes(&router), 15u);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_10M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 10u);
 
     /* All timed modes map to their minute count, then the two minute-less
      * ones. The setters move the active option and preview cursor together. */
     CHECK_EQ(den_ui_router_set_sleep_mode(&router, DEN_UI_SLEEP_30M), DEN_OK);
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 30u);
     CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 45u), DEN_OK);
-    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_45M);
-    CHECK_EQ(den_ui_router_sleep_minutes(&router), 45u);
-    CHECK_EQ(router.root.sleep_cursor, (uint8_t)DEN_UI_SLEEP_45M);
+    CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_40M);
+    CHECK_EQ(den_ui_router_sleep_minutes(&router), 40u);
+    CHECK_EQ(router.root.sleep_cursor, (uint8_t)DEN_UI_SLEEP_40M);
     CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 60u), DEN_OK);
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_60M);
     CHECK_EQ(den_ui_router_sleep_minutes(&router), 60u);
     CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 0u), DEN_OK);
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
-    CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 20u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_ui_router_set_sleep_minutes(&router, 21u), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_OFF);
     CHECK_EQ(den_ui_router_set_sleep_minutes(NULL, 15u), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_ui_router_set_sleep_mode(&router, DEN_UI_SLEEP_ALBUM), DEN_OK);
@@ -558,7 +558,7 @@ static int test_sleep_timer_reads_and_clears(void)
     CHECK_EQ(den_ui_router_set_sleep_mode(&router, (den_ui_root_sleep)99),
              DEN_ERR_ARGUMENT);
     CHECK_EQ(den_ui_router_sleep_mode(&router), DEN_UI_SLEEP_ALBUM);
-    CHECK_EQ(den_ui_router_set_sleep_mode(NULL, DEN_UI_SLEEP_15M),
+    CHECK_EQ(den_ui_router_set_sleep_mode(NULL, DEN_UI_SLEEP_10M),
              DEN_ERR_ARGUMENT);
 
     /* The firmware cancels when the timer fires; nothing stays tagged active. */

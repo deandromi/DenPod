@@ -154,7 +154,7 @@ static void fw_lcd_clock_cb(void *context, uint8_t on)
  * within one wheel poll of the throttle expiring, never later than 20 ms. */
 static uint32_t fw_wheel_read(void)
 {
-    uint32_t raw = den_board_6g_wheel_read();
+    uint32_t raw = 0u;
     uint32_t now = fw_clock_ms(NULL);
 
     if ((s_hold_seen == 0u)
@@ -167,8 +167,10 @@ static uint32_t fw_wheel_read(void)
         if (den_board_6g_hold(&s_pmu, &held) == DEN_OK)
             s_hold_state = held;
     }
-    if (s_hold_state != 0u)
-        raw |= DEN_WHEEL_RAW_HOLD;
+    /* Never poll the peripheral while its clock is gated. */
+    if ((s_hold_state != 0u) || ((s_wheel_power_seen != 0u) && (s_wheel_power_last != 0u)))
+        return DEN_WHEEL_RAW_HOLD;
+    raw = den_board_6g_wheel_read();
     return raw;
 }
 
@@ -484,9 +486,11 @@ static void fw_open_library(void)
 
 /* §10.5's promotion as den_promote asks for it: the drive for the write, the
  * settings store for the record when it does not land. */
+static uint8_t s_update_confirmed;
+
 static den_err fw_promote_slot(void *context, uint32_t slot)
 {
-    return den_storage_promote_slot((den_storage *)context, slot);
+    return den_storage_promote_slot((den_storage *)context, slot, &s_update_confirmed);
 }
 
 static den_err fw_promote_active(void *context)
@@ -671,6 +675,8 @@ void den_main(void)
         uint8_t was_usb_active = 0u;
         uint8_t was_charger_idle = 0u;
 
+        if (s_update_confirmed != 0u)
+            den_app_confirm_update(&s_app);
         fw_poll_battery(fw_clock_ms(NULL));
 
         for (;;) {
@@ -753,29 +759,16 @@ void den_main(void)
             }
             if ((s_wheel_power_seen == 0u)
                 || (s_hold_state != s_wheel_power_last)) {
-                (void)den_board_6g_wheel_power(
-                    &s_pmu, (uint8_t)((s_hold_state != 0u) ? 0u : 1u));
-                s_wheel_power_last = s_hold_state;
-                s_wheel_power_seen = 1u;
-            }
-
-            /* The sliding window, serviced here as well as in den_app_poll:
-             * when it rebuilds, the new rows are drawn and flagged, so
-             * scrolling repaints the fresh window on the next bands. While
-             * dark the rebuild is owed to the wake repaint instead. */
-            if (s_app.library != NULL) {
-                if (den_library_bridge_service(s_app.library) != 0) {
-                    s_last_disk_active_ms = now;
-                    if ((s_app.light_off != 0u)
-                        || (s_app.panel_asleep != 0u)) {
-                        s_app.redraw_needed_on_wake = 1u;
-                    } else if (den_ui_router_draw(&s_app.ui_frame,
-                                                  &s_app.ui_router)
-                               == DEN_OK) {
-                        s_app.ui_dirty = 1u;
-                    }
+                if (den_board_6g_wheel_power(
+                        &s_pmu, (uint8_t)((s_hold_state != 0u) ? 0u : 1u)) == DEN_OK) {
+                    s_wheel_power_last = s_hold_state;
+                    s_wheel_power_seen = 1u;
                 }
             }
+
+            /* den_app_poll owns the sliding window and its repaint. */
+            if (s_app.library_changed != 0u)
+                s_last_disk_active_ms = now;
 
             /* The bridge may not power the ATA rail while storage owns it:
              * fw_bridge_poll_allowed runs it beside the open drive only
@@ -878,8 +871,11 @@ void den_main(void)
                 uint8_t disk_sleeping = s_storage.disk_sleeping;
                 uint8_t disk_can_sleep =
                     den_playback_bridge_disk_can_sleep(&s_playback);
+                /* A paused decoder keeps its partial burst for resume.
+                 * It does no reads, so it must not prevent WFI or standby. */
                 uint8_t busy_io =
-                    (s_playback.prefetch_filling != 0u) ? 1u : 0u;
+                    ((s_playback.prefetch_filling != 0u)
+                     && (den_playback_bridge_is_playing(&s_playback) != 0u)) ? 1u : 0u;
                 uint8_t target;
                 uint32_t idle_us;
 
@@ -889,7 +885,7 @@ void den_main(void)
                     s_last_prefetch_reads = s_playback.prefetch_reads;
                     s_last_disk_active_ms = now;
                 }
-                if (s_playback.prefetch_filling != 0u) {
+                if (busy_io != 0u) {
                     s_last_disk_active_ms = now;
                 }
 
@@ -899,7 +895,7 @@ void den_main(void)
                  * itself never runs at a divided clock. */
                 if ((s_storage.open != 0u) && (disk_sleeping != 0u)
                     && (s_usb_session_owned == 0u)
-                    && ((s_playback.prefetch_filling != 0u)
+                    && ((busy_io != 0u)
                         || (disk_can_sleep == 0u))) {
                     if (den_board_6g_set_cpu_perf(&s_pmu,
                                                   DEN_BOARD_PERF_BOOST)

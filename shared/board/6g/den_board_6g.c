@@ -981,6 +981,9 @@ const den_lcd_panel *den_board_6g_panel(void)
 static uint32_t s_wheel_buttons;
 static uint8_t  s_wheel_touched;
 static uint8_t  s_wheel_virt_pos;
+/* Absolute touch position is not a quadrature phase. A fresh touch can
+ * land anywhere without advancing the phase seen by the input service. */
+static uint8_t  s_wheel_phase;
 static uint8_t  s_wheel_target_pos;
 
 static uint32_t wheel_decode_buttons(uint32_t pkt, uint32_t shift)
@@ -1017,6 +1020,7 @@ den_err den_board_6g_wheel_init(void)
 
     s_wheel_buttons = 0u;
     s_wheel_touched = 0u;
+    s_wheel_phase = 0u;
     s_wheel_virt_pos = 0u;
     s_wheel_target_pos = 0u;
 
@@ -1110,6 +1114,7 @@ uint32_t den_board_6g_wheel_read(void)
         }
         if (diff > 0)
         {
+            s_wheel_phase = (uint8_t)((s_wheel_phase + 1u) & 3u);
             s_wheel_virt_pos = (uint8_t)(s_wheel_virt_pos + 1u);
             if (s_wheel_virt_pos >= DEN_WHEEL_POSITIONS)
             {
@@ -1118,6 +1123,7 @@ uint32_t den_board_6g_wheel_read(void)
         }
         else if (diff < 0)
         {
+            s_wheel_phase = (uint8_t)((s_wheel_phase + 3u) & 3u);
             if (s_wheel_virt_pos == 0u)
             {
                 s_wheel_virt_pos = (uint8_t)(DEN_WHEEL_POSITIONS - 1u);
@@ -1129,7 +1135,7 @@ uint32_t den_board_6g_wheel_read(void)
         }
     }
 
-    return s_wheel_buttons | phase_bits[s_wheel_virt_pos & 3u];
+    return s_wheel_buttons | phase_bits[s_wheel_phase];
 }
 
 /* --- CPU perf levels, WFI idle and peripheral power gates (Wave 1A) -------
@@ -1307,6 +1313,8 @@ den_err den_board_6g_wheel_power(den_pmu *pmu, uint8_t on)
 
     if (on == 0u)
     {
+        s_wheel_buttons = 0u;
+        s_wheel_touched = 0u;
         err = den_clock_disable(DEN_CLOCK_GATE_CWHEEL);
         if (err != DEN_OK)
         {

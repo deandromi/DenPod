@@ -107,7 +107,7 @@ FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_battery.c \
              shared/ui/den_ui_playlists.c shared/ui/den_ui_playlist_detail.c \
              shared/ui/den_ui_podcasts.c shared/ui/den_ui_podcast_detail.c \
              shared/ui/den_ui_audiobooks.c shared/ui/den_ui_audiobook_detail.c \
-             shared/ui/den_ui_recent.c shared/ui/den_ui_settings.c \
+             shared/ui/den_ui_settings.c \
              shared/ui/den_ui_equalizer.c shared/ui/den_ui_charging.c \
              shared/ui/den_ui_sync.c shared/ui/den_ui_error.c \
              shared/ui/den_ui_games.c shared/ui/den_ui_game2048.c \

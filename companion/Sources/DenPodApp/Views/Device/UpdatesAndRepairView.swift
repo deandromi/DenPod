@@ -20,7 +20,6 @@ public struct UpdatesAndRepairView: View {
     @State private var hasReadDevice = false
     @State private var isReadingDevice = false
     @State private var showingDFUWizard = false
-    @State private var showingRepairWizard = false
 
     public init() {}
 
@@ -58,14 +57,16 @@ public struct UpdatesAndRepairView: View {
                     .id("dfu")
 
                     RepairRecoveryCard {
-                        showingRepairWizard = true
+                        store.isShowingRepair = true
                     }
+                    .disabled(store.isSyncing || store.isSyncStarting)
                     .id("repair")
 
                     FirstInstallCard(hasReadDevice: hasReadDevice,
                                      isReadingDevice: isReadingDevice) {
                         store.presentFirstInstall()
                     }
+                    .disabled(store.isSyncing || store.isSyncStarting)
                 }
                 .frame(maxWidth: 860, alignment: .leading)
                 .padding(.horizontal, 32)
@@ -87,7 +88,7 @@ public struct UpdatesAndRepairView: View {
         .sheet(isPresented: $showingDFUWizard) {
             DFUUpdateWizardView(monitor: store.monitor)
         }
-        .sheet(isPresented: $showingRepairWizard) {
+        .sheet(isPresented: Binding(get: { store.isShowingRepair }, set: { store.isShowingRepair = $0 })) {
             RepairWizardView(monitor: store.monitor, store: store)
         }
     }

@@ -136,6 +136,12 @@ final class RepairTargetResolverTests: XCTestCase {
         XCTAssertEqual(resolved?.failureCode, "E-08")
     }
 
+    func testClaimedMountUsesItsOwnHFSSliceAndRefusesAnotherDisk() throws {
+        let data = try plistData([("Apple_HFS", "disk7s3")])
+        XCTAssertEqual(resolve(connected: connected(), plist: data)?.bsdSlice, "disk7s3")
+        XCTAssertNil(resolve(connected: connected(), slice: "disk8s1", plist: data))
+    }
+
     func testMountedSuperfloppyResolvesToTheWholeDiskItself() {
         let resolved = resolve(connected: connected(), slice: nil)
         XCTAssertEqual(resolved?.bsdDisk, "disk7")

@@ -60,7 +60,6 @@
  * album/artist/track wall any more; the counts are the index header's uint32_t
  * truths and the window is only the rows in front of the person. */
 #define DEN_LIBRARY_WINDOW 32u
-#define DEN_LIBRARY_RECENT_MAX 64u
 
 /* §4.3's three drill-downs that are not an album: a playlist is a file
  * (§9.10's `.m3u`), a podcast is a show directory, and an audiobook is a book
@@ -239,7 +238,6 @@ typedef struct den_library_bridge
     den_ui_artist_item artists[DEN_LIBRARY_WINDOW];
     den_ui_album_track album_tracks[DEN_LIBRARY_WINDOW];
     den_ui_artist_album artist_albums[DEN_LIBRARY_WINDOW];
-    den_ui_recent_item recent[DEN_LIBRARY_RECENT_MAX];
 
     char album_titles[DEN_LIBRARY_WINDOW][DEN_LIBRARY_ALBUM_TITLE_BYTES];
     char album_artists[DEN_LIBRARY_WINDOW][DEN_LIBRARY_ALBUM_ARTIST_BYTES];
@@ -252,12 +250,9 @@ typedef struct den_library_bridge
                             [DEN_LIBRARY_ALBUM_TITLE_BYTES];
     char artist_album_metas[DEN_LIBRARY_WINDOW]
                            [DEN_LIBRARY_ALBUM_TRACK_META_BYTES];
-    char recent_titles[DEN_LIBRARY_RECENT_MAX][DEN_LIBRARY_ALBUM_TITLE_BYTES];
-    char recent_metas[DEN_LIBRARY_RECENT_MAX][DEN_LIBRARY_ALBUM_ARTIST_BYTES];
 
     char album_count_text[16];
     char artist_count_text[16];
-    char recent_count_text[16];
     char playlist_count_text[16];
     char podcast_count_text[16];
     char audiobook_count_text[16];
@@ -369,7 +364,6 @@ typedef struct den_library_bridge
      * not its window length. */
     uint32_t album_count;
     uint32_t artist_count;
-    uint32_t recent_count;
     uint32_t album_track_count;
     uint32_t playlist_count;
     uint32_t podcast_count;

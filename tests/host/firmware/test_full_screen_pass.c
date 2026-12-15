@@ -169,11 +169,6 @@ static const den_ui_audiobook_meta audiobook_meta = {
     "The Hobbit", "J. R. R. Tolkien", "11h 18m left", NULL, 0u, 96u
 };
 
-static const den_ui_recent_item recent_items[2] = {
-    { "Kind of Blue", "Miles Davis - Today", NULL, 0u },
-    { "Blue Train", "John Coltrane - Yesterday", NULL, 1u }
-};
-
 static const char *const lyric_lines[3] = {
     "So what",
     "So what",
@@ -276,7 +271,6 @@ static void populate_library(void)
     den_ui_playlists_init(&app.playlists, playlist_items, 3u);
     den_ui_podcasts_init(&app.podcasts, podcast_items, 3u);
     den_ui_audiobooks_init(&app.audiobooks, audiobook_items, 2u);
-    den_ui_recent_init(&app.recent, recent_items, 2u);
 
     den_ui_album_info_init(&app.album_info, &album_meta, album_tracks, 5u);
     den_ui_artist_detail_init(&app.artist_detail, &artist_meta, artist_albums,
@@ -432,9 +426,9 @@ static int visit_screen(den_ui_screen screen)
     return 0;
 }
 
-static int case_all_twenty_one_screens(void)
+static int case_all_twenty_screens(void)
 {
-    static const den_ui_screen screens[21] = {
+    static const den_ui_screen screens[] = {
         DEN_UI_SCREEN_ROOT,
         DEN_UI_SCREEN_ALBUMS,
         DEN_UI_SCREEN_ALBUM_INFO,
@@ -446,7 +440,6 @@ static int case_all_twenty_one_screens(void)
         DEN_UI_SCREEN_PODCAST_DETAIL,
         DEN_UI_SCREEN_AUDIOBOOKS,
         DEN_UI_SCREEN_AUDIOBOOK_DETAIL,
-        DEN_UI_SCREEN_RECENT,
         DEN_UI_SCREEN_SETTINGS,
         DEN_UI_SCREEN_EQUALIZER,
         DEN_UI_SCREEN_NOW_PLAYING,
@@ -467,8 +460,8 @@ static int case_all_twenty_one_screens(void)
 
     /* The count is the table's: a new screen added to den_ui_screen is a case
      * that has not drawn it yet, and this is where that shows up. */
-    CHECK_EQ((uint32_t)DEN_UI_SCREEN_COUNT, 21u);
-    for (i = 0u; i < 21u; i++) {
+    CHECK_EQ((uint32_t)DEN_UI_SCREEN_COUNT, 1u + sizeof screens / sizeof screens[0]);
+    for (i = 0u; i < sizeof screens / sizeof screens[0]; i++) {
         CHECK_EQ(visit_screen(screens[i]), 0);
     }
 
@@ -1067,7 +1060,7 @@ static int case_pass_overrun_past_33ms_is_reported(void)
 
 static const struct den_test_case cases[] = {
     { "all twenty-one screens draw and come back",
-      case_all_twenty_one_screens },
+      case_all_twenty_screens },
     { "Now Playing's four views each draw",
       case_now_playing_four_views },
     { "the battery icon is hidden on Now Playing, Charging, Sync and Error",

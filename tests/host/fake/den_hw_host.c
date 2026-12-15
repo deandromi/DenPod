@@ -21,8 +21,16 @@
 #define FP_I2C_LO 0x3C600000u
 #define FP_I2C_HI 0x3C600100u
 
+/* One latched wheel packet. Acknowledge the interrupt to consume it. */
+static uint32_t wheel_packet;
+static uint32_t wheel_pending;
+
 uint32_t den_hw_read32(uint32_t addr)
 {
+    if (addr == 0x3C200014u)
+        return wheel_pending;
+    if (addr == 0x3C200018u)
+        return wheel_packet;
     if ((addr >= FP_I2C_LO) && (addr < FP_I2C_HI)) {
         return fp_i2c_read(addr);
     }
@@ -31,6 +39,15 @@ uint32_t den_hw_read32(uint32_t addr)
 
 void den_hw_write32(uint32_t addr, uint32_t value)
 {
+    if (addr == 0x3C200018u) {
+        wheel_packet = value;
+        wheel_pending = 1u;
+        return;
+    }
+    if (addr == 0x3C200014u) {
+        wheel_pending &= ~value;
+        return;
+    }
     if ((addr >= FP_I2C_LO) && (addr < FP_I2C_HI)) {
         fp_i2c_write(addr, value);
         return;

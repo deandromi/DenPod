@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 64 · b9305c2 · 2026-12-15
+> Revision: 65 · 1dd7748 · 2026-12-15
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -752,8 +752,9 @@ journeys in §3.
 Two rows' placement deserves its reason in writing. **Sleep timer** lives here
 and not on the playing screen, because it is a decision about time rather than
 about sound — and while it runs, the row shows the chosen option and the preview
-marks it active, so a timer is never invisible. The options are Off, 15, 30, 45
-and 60 minutes, and End of album; the chosen option is persisted, and the
+marks it active, so a timer is never invisible. The options are Off, 10 through
+120 minutes in ten-minute steps, and End of album. Legacy 15 and 45 minute
+settings map to 10 and 40 respectively. In all cases, the chosen option is persisted, and the
 companion's sleep-timer field (settings.bin byte 32) imports into the same timer.
 It keeps its row for that reason: the function exists nowhere else, the playback
 bridge keeps no second countdown or fade, and an active timer must never become
@@ -762,14 +763,9 @@ invisible.
 **Games** are in the list (§4.3): 2048 and sudoku, played with the wheel and
 Centre alone. Both save their progress — 2048's board, score and best, sudoku's
 puzzle and entries — in the device's state log, so a power cycle resumes the
-game rather than starting over. They took the row **Recently added** held
-(2026-12-11), rather than growing the root past eight rows (§5.4). Recently added yielded because it
-was the one row that was a shortcut: one row opening a list — itself a sound
-shape, since the root does not grow as the library grows — and everything it
-listed is still reached through Albums and Artists. Sleep timer could not yield
-(the paragraph above), and neither could Podcasts, Audiobooks or Playlists,
-whose content exists nowhere else. The Recently added screen remains
-implemented; it simply has no row to be reached from.
+game rather than starting over. Games took the eighth-row menu's former Recently
+added shortcut. The index has no reliable addition dates. Its unused view and
+synthetic ordering have been removed. Simulator screen ID 11 stays reserved.
 
 ### 4.2 The depth rule
 
@@ -797,7 +793,6 @@ what pays for the artist level. Nothing may add a fifth.
 | Podcast | Podcasts | its episodes, newest first |
 | Audiobooks | root | the books |
 | Audiobook | Audiobooks | its chapters |
-| Recently added | — | the most recent additions; implemented, but no root row reaches it since Games took its row (§4.1) |
 | Games | root | 2048 and sudoku, the pair §2.6 named |
 | 2048 | Games | sliding tiles: the wheel turns the aim, Centre moves |
 | Sudoku | Games | the number grid: givens fixed, the rest is the person's |
@@ -810,6 +805,11 @@ what pays for the artist level. Nothing may add a fifth.
 | Error | a failure | the room, the code, whether the music is safe (§3.7) |
 
 ### 4.4 Now playing
+
+The full view keeps the cover and text columns. Artist and times use the
+larger information face. The progress line sits on the same white ground as
+the list screens. A clock tick redraws that band with the same drawing routine
+as a full frame.
 
 What it holds: cover art, title, artist, album, track n of m, elapsed or
 remaining time, the progress bar, shuffle and repeat state, and the format and
@@ -1348,7 +1348,7 @@ The screen goes dark after 30 seconds; after 1.5 minutes of no interaction the
 device sleeps deeply, and that sleep is invisible in both directions — no
 animation, no delay, no logo on the way back (§3.3).
 
-§4.1's sleep timer is a different act: Off, 15, 30, 45 or 60 minutes, or End of
+§4.1's sleep timer is a different act: Off, 10 to 120 minutes in tens, or End of
 album. It is one timer in the root, persisted there and imported from the
 companion's settings; the playback bridge keeps no second countdown and no fade.
 
@@ -1403,6 +1403,12 @@ quality, with which cover, which firmware runs. The device is where listening
 happens, and it is deliberately unable to reconfigure itself.
 
 ### 7.2 Platform, stack and signing
+
+On first launch the entire main window welcomes the listener with the vinyl
+room and the choice to set up an iPod or explore. Narrow windows stack the
+room above the introduction. Updates & Repair reopens the same flow.
+The menu bar, keyboard shortcuts and window share sync availability, including
+pending removals. Installation and repair exclude competing sync or eject actions.
 
 **macOS only in the first version.** Windows would be a second project, and it is
 recorded as a later one. The reason is not laziness: §8's repair path is
@@ -1702,6 +1708,10 @@ The cost is in §1.4: this is what pushes the bootloader near the top of its
 
 ### 8.7 The repair
 
+The guided view keeps the selected disk and progress visible. The controller
+rechecks the target before repair. If a direct raw journal check is unavailable,
+the fallback verification must succeed before the wizard can report success.
+
 The app's sequence, in this order and no other:
 
 1. **Claim the disk.** Unmount it, and take it away from anything macOS might do
@@ -1726,6 +1736,13 @@ raw rollback image; repair still never formats or erases.
 Repairing is allowed. Erasing is not — with one exception, below.
 
 ### 8.8 The one format
+
+First Install checks the bundled images against the release manifest before
+claiming the disk. Changing targets resets consent. Bootstrap writes require
+the expected volume to be mounted on the selected disk. Retry in the same
+session retains completed partition, bootstrap and verified firmware steps.
+Returning to setup clears these checkpoints. A failed eject can therefore be
+retried without writing firmware again.
 
 There is exactly one place in the product where the app may format or erase, and
 it is **the first installation, to prepare a device that has never been set up.**
@@ -2124,6 +2141,12 @@ has ever needed.
 
 ### 10.5 Boot state
 
+After self-test, a named slot promoted from trying to good and flushed to
+disk earns a six-second confirmation in the root preview with the running
+version. Input dismisses it. Already-good boots, failed promotions and the
+unnamed fallback do not announce an update. This confirms firmware startup.
+A bootloader-only flash does not by itself promote a firmware slot.
+
 | State | Meaning |
 |---|---|
 | `trying` | an image that has started but has not yet proven itself |
@@ -2154,6 +2177,11 @@ and it is why sleep has to keep the clock and the RAM alive instead of
 re-initialising from scratch.
 
 ### 10.7 What is drawn, and when
+
+On a warm handoff the firmware keeps the inherited light level until saved
+brightness is available. It skips redundant brightness writes. Paused audio
+prefetch can yield to idle and disk standby. The first touch anchors the
+wheel position, and partial detents request the 4 ms input interval.
 
 **Almost nothing, almost always.** §3.3's rule stands: a visible start-up exists
 in exactly three cases — coming out of Apple's Disk Mode, a completely empty
@@ -3317,12 +3345,13 @@ One table, in this document, four columns:
 | Board | Image hash | What was done | What was seen |
 |---|---|---|---|
 | 6G | `9568c0edb5e62b72dd804c1312b471854d79495ae3fb0ef8b77c974ece8379ce` (0.1.1); `019182d68defdeb50208ca6e284e5bb17082abb75e8e2a1e18e98060d67aa3b8` (0.1.0) | First Install & 0.1.1 update via `DenPod.app` (release key `0x3584`), DFU bootloader flash (`--bl-inst`), firmware boot, HFS+ sync, games and repair smoke check | Booted into DenPod 0.1.1 (previously 0.1.0), preserved Journaled HFS+ music volume, core UI/wheel/games/sync and roughly half of 0.1.1 features verified; remaining bench measurements stay in §14.7 |
-| 7G | — | no device | — |
+| 7G | — | Owner feedback, image hash unknown | Overall behaviour close to 6G. Awaiting a recorded run |
 
 **Two rows, one image.** §1.2 says the S5L8702 is shared by every Classic variant
 from 6G to 7G, so a second row is a second device and not a second firmware. The
-7G row stays empty until there is a 7G on the bench, and the table says so rather
-than leaving a blank that reads like an oversight.
+owner also reports successful interrupted-sync recovery, USB and volume tests,
+partial preference testing (about 75%) and a visible flash at handoff.
+These observations predate revision 65 and carry no new image hash.
 
 **A fourth-generation iPod gets no row, ever.** It is a different machine from a
 different vendor's chip; supporting it would be a second project with a second §1,
@@ -3330,6 +3359,12 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+Host evidence for revision 65 from `make -f mk/firmware.mk firmware-image firmware-measure`
+with GCC 9.5.0 for the image and the host compiler for the fixture. The image
+was 555,104 bytes. The 200,000-track fixture opened in 177 µs with 537 reads
+(621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
+132 browse passes took 185 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:
@@ -3339,6 +3374,9 @@ which items those are.** At this moment:
 
 | Waiting for a device | Where it is promised |
 |---|---|
+| First Install from welcome to DFU and boot, retry after a failed eject, and both guided repair backup choices | §7.2, §8.7–8.8 |
+| Warm handoff at different saved brightness levels, confirmation after promotion and silence on the next boot | §10.5, §10.7 |
+| Wheel re-touch and Hold release, paused disk standby, battery draw and the revised playing screen on the panel | §4.4, §6, §10.7 |
 | The buffer's number of seconds | §11.7 |
 | The measured volume ladder | §11.10 |
 | The 44.1/48 kHz clock switch and the 32 kHz 8 MHz-MCLK switch, and whether either clicks | §11.5 |
@@ -3353,7 +3391,7 @@ which items those are.** At this moment:
 | 750 ms Menu hold, 4 ms input slice, and the `board/6g` hardware wheel reader | §6.6, §12.3, `firmware/den_app.c` |
 | Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
-| The unified sleep timer at 15, 30, 45 and 60 minutes and End of album, its persisted choice across a power cycle, and its companion byte-32 import | §4.1, §6.6 |
+| The unified sleep timer from 10 to 120 minutes in tens and End of album, its persisted choice across a power cycle, and its companion byte-32 import | §4.1, §6.6 |
 | The 12-row Settings list, the battery icon rule (list/header only) and saved 2048/Sudoku progress across a power cycle | §4.4, §4.7 |
 | ReplayGain tags past 64 KiB and lyrics at the 96-line / 96-byte / 8 KiB caps from real files on the device | §4.4, §11.12 |
 | The companion's 2026-12-14/15 connected flows — library browse/removal, storage breakdown, safe eject, playlists/M3U, podcast refresh/OPML/bulk download, menu bar extra, drag/drop and folder import, sync cancel and parallel conversion, local preferences and cover cache | §7.3, §7.5, §7.6, §7.7 |

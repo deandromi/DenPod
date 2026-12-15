@@ -196,7 +196,6 @@ struct den_app
     den_ui_playlists     playlists;
     den_ui_podcasts      podcasts;
     den_ui_audiobooks    audiobooks;
-    den_ui_recent        recent;
     den_ui_album_info    album_info;
     den_ui_artist_detail artist_detail;
     den_ui_playlist_detail playlist_detail;
@@ -208,10 +207,11 @@ struct den_app
     struct den_playback_bridge *playback; /* the audio path, or NULL */
     const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
     den_backlight       *light;          /* may be NULL: a build with no PMU */
+    den_time_t           update_shown_at;
     den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
     den_time_t           last_activity_us; /* the light's idle timer (§4.7 row 5) */
     den_time_t           sleep_deadline_us; /* §4.1's sleep wake time, 0 when none */
-    uint32_t             sleep_remaining_us; /* wrap-safe countdown, 45/60 min ok */
+    uint64_t             sleep_remaining_us; /* 120 minutes exceeds a 32-bit tick */
     den_time_t           sleep_last_us;   /* previous pass for the countdown */
     uint32_t             display_faults; /* begin/step failures; the suite reads it */
     uint32_t             prefs_faults;   /* accent writes the log refused */
@@ -234,6 +234,7 @@ struct den_app
     uint32_t             draw_clock_only_count; /* clock-band-only redraws */
     den_app_lcd_clock_fn lcd_clock_fn; /* panel clock gate, or NULL */
     void                *lcd_clock_ctx;
+    uint8_t              library_changed; /* window rebuilt in the current pass */
     uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
     uint8_t              accent_saved; /* the accent last loaded or persisted */
     uint8_t              backlight_saved; /* §4.7 row 5 index last loaded/persisted */
@@ -372,6 +373,7 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
  * refused (§10.9: reaching a limit is a refusal, and it is sticky — the caller
  * decides whether to reset, and this module has no reset path). */
 den_err den_app_poll(den_app *app);
+void den_app_confirm_update(den_app *app);
 
 /* Switch the active screen from outside the input participant (e.g. USB Sync)
  * and mark the framebuffer dirty for the display participant. */

@@ -251,6 +251,26 @@ final class RepairWizardTests: XCTestCase {
 
     // MARK: - the pipeline without a backup
 
+    func testManualRepairRequiresTheSameHFSSliceBeforeWriting() async {
+        let script = HelperScript(queues: ["journal-check": [dirtyJournal()]])
+        let controller = RepairWizardController(
+            helperRunner: { args, timeout in script.next(args, timeout: timeout) },
+            diskSizeProvider: { _ in 1_000_000 },
+            manualSlice: { disk in
+                guard disk == "disk4" else { return nil }
+                return script.calls.isEmpty ? "disk4s2" : "disk4s3"
+            })
+        await controller.selectManualDisk("disk5")
+        XCTAssertFalse(controller.canStart)
+        await controller.selectManualDisk("disk4")
+        XCTAssertEqual(controller.target?.bsdSlice, "disk4s2")
+        controller.startRepair(forceRepair: true)
+        await controller.awaitPipelineForTesting()
+        XCTAssertNotNil(failureValue(controller))
+        XCTAssertEqual(script.count("unmount"), 1)
+        XCTAssertEqual(script.count("repair"), 0)
+    }
+
     func testAutomaticRepairSkipBackupDirtyJournalRunsClaimProbeRepairAndEject() async {
         let script = HelperScript(queues: [
             "unmount": [ok("unmounted /dev/disk4")],
@@ -277,6 +297,21 @@ final class RepairWizardTests: XCTestCase {
         XCTAssertEqual(success?.lostAndFound, ["lost+found (005) adopted"])
         XCTAssertEqual(success?.relockedServiceMode, false)
         XCTAssertEqual(success?.ejected, true)
+    }
+
+    func testBlockedRawCheckRequiresSuccessfulVerificationBeforeEject() async {
+        let script = HelperScript(queues: [
+            "unmount": [ok("claimed"), ok("unmounted")],
+            "journal-check": [dirtyJournal()],
+            "repair": [ok("Step C: direct raw-device check skipped")],
+            "verify": [fail("Volume could not be verified")]])
+        let controller = makeController(script: script)
+        await controller.refreshTarget()
+        controller.startRepair()
+        controller.startRepair()
+        await controller.awaitPipelineForTesting()
+        XCTAssertEqual(script.subcommands, ["unmount", "journal-check", "repair", "verify", "unmount"])
+        guard case .failed = controller.phase else { return XCTFail("Unverified repair") }
     }
 
     func testAutomaticRepairCleanJournalSkipsRepairAndEjectsCleanly() async {

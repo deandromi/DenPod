@@ -28,9 +28,22 @@ public struct ContentView: View {
     public init() {}
 
     public var body: some View {
+        Group {
+            if store.isShowingFirstInstall {
+                FirstInstallWizardView(monitor: store.monitor, store: store)
+            } else {
+                libraryWindow
+            }
+        }
+        .task(id: store.isShowingFirstInstall) {
+            if !store.isShowingFirstInstall { await store.refreshFromDevice() }
+        }
+    }
+
+    private var libraryWindow: some View {
         @Bindable var store = store
 
-        NavigationSplitView {
+        return NavigationSplitView {
             sidebar(selection: $store.selectedSection)
                 .navigationSplitViewColumnWidth(min: 196, ideal: 216, max: 260)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -69,15 +82,6 @@ public struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
-        .task {
-            store.presentFirstInstallIfNeeded()
-            await store.refreshFromDevice()
-        }
-        .sheet(isPresented: $store.isShowingFirstInstall, onDismiss: {
-            store.completeFirstInstallOnboarding()
-        }) {
-            FirstInstallWizardView(monitor: store.monitor, store: store)
-        }
         .sheet(isPresented: $isShowingStorage) {
             StorageBreakdownView()
                 .environment(store)
@@ -314,7 +318,7 @@ public struct ContentView: View {
                 } label: {
                     Label(isEjecting ? "Ejecting…" : "Eject", systemImage: "eject")
                 }
-                .disabled(isEjecting || store.isSyncing)
+                .disabled(isEjecting || store.isSyncing || store.isSyncStarting || store.deviceWizardActive)
                 .help("Eject the connected DenPod")
             }
 

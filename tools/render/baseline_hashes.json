@@ -72,12 +72,6 @@
       "sim_hash": 3494158917,
       "unique_colors": 54
     },
-    "11_recent": {
-      "label": "Recent",
-      "sha256": "6cfc0a37afa6c512da42451282ba5e9b43f09fc9c0d31a0162d6e745cfde3264",
-      "sim_hash": 921371472,
-      "unique_colors": 66
-    },
     "12_settings": {
       "label": "Settings",
       "sha256": "7b9d6e45ba6644c7ead52c42c857758e86d45d0620286659361d47e04a81a6d1",
@@ -110,9 +104,9 @@
     },
     "14_now_playing": {
       "label": "Now Playing",
-      "sha256": "bb3e28697f4d4bd301cb9aac71efcdcc2cfb9a91df4041f02fa5453b1e6a87c7",
-      "sim_hash": 2883790114,
-      "unique_colors": 56
+      "sha256": "183d913c6c81cb0025af7ceda150ccff9a0524d822204aa8aafd15db113211c7",
+      "sim_hash": 3277557437,
+      "unique_colors": 40
     },
     "14b_np_minimal": {
       "label": "Now Playing: Minimal",
@@ -134,9 +128,9 @@
     },
     "14e_np_volume": {
       "label": "Now Playing: Volume",
-      "sha256": "b79e3e16bbce9b516aa27915cd384823b6d6b99fbec00f3e3caaf9e3ebac8585",
-      "sim_hash": 1841359861,
-      "unique_colors": 56
+      "sha256": "3cc365d4adbf5ce6fd1d58f1ed51e3beab27cbb3d053ff58020d3ad128b82708",
+      "sim_hash": 3655870102,
+      "unique_colors": 40
     },
     "15_charging": {
       "label": "Charging",

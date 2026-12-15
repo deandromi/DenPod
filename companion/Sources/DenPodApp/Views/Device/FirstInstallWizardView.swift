@@ -16,7 +16,6 @@ import DenPodCompanion
 
 public struct FirstInstallWizardView: View {
     @Environment(CompanionStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var controller: FirstInstallWizardController
@@ -114,27 +113,23 @@ public struct FirstInstallWizardView: View {
                 accent: store.accent
             )
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if controller.stage != .welcome {
-                        stageStepper
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+            GeometryReader { area in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 26) {
+                        if controller.stage != .welcome { stageStepper }
+                        stageContent
                     }
-
-                    stageContent
-                        .animation(
-                            reduceMotion
-                                ? .linear(duration: 0.01)
-                                : .spring(response: 0.48, dampingFraction: 0.84),
-                            value: controller.stage
-                        )
+                    .frame(maxWidth: controller.stage == .welcome ? 1060 : 780)
+                    .padding(.horizontal, 40)
+                    .padding(.vertical, 32)
+                    .frame(maxWidth: .infinity, minHeight: area.size.height)
                 }
-                .padding(32)
-                .frame(minWidth: 600, idealWidth: 640, maxWidth: 680, alignment: .leading)
-                .frame(minHeight: 540, alignment: .center)
+                .id(controller.stage)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: controller.stage)
             }
         }
-        .frame(minWidth: 600, minHeight: 540)
+        .frame(minWidth: 620, minHeight: 480)
+        .windowDismissBehavior(controller.canDismiss ? .enabled : .disabled)
         .interactiveDismissDisabled(!controller.canDismiss)
         .onAppear {
             monitor.startMonitoring()
@@ -241,118 +236,64 @@ public struct FirstInstallWizardView: View {
     // MARK: - Stage 0: Welcome splash screen
 
     private var welcomeSplash: some View {
-        VStack(alignment: .center, spacing: 22) {
-            ZStack {
-                Circle()
-                    .fill(store.accent.color.opacity(0.10))
-                    .frame(width: 158, height: 158)
-                    .scaleEffect(splashAppeared ? 1.0 : 0.78)
-                    .opacity(splashAppeared ? 1.0 : 0.0)
-
-                VinylRoomView(
-                    state: .connected,
-                    accent: store.accent,
-                    size: 124
-                )
-                .scaleEffect(splashAppeared ? 1.0 : 0.86)
-                .opacity(splashAppeared ? 1.0 : 0.0)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 54) {
+                welcomeRoom(size: 330)
+                introduction.frame(minWidth: 390, maxWidth: 470)
             }
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.58, dampingFraction: 0.76),
-                value: splashAppeared
-            )
-
-            VStack(spacing: 8) {
-                Text("Welcome to DenPod")
-                    .font(DenPodTheme.displayFont)
-                    .foregroundStyle(DenPodTheme.ink)
-                    .multilineTextAlignment(.center)
-
-                Text("A quiet listening room for your iPod Classic. In one guided pass, DenPod prepares your disk, installs the firmware, safely ejects, and flashes the dual-boot bootloader.")
-                    .font(DenPodTheme.infoFont)
-                    .foregroundStyle(DenPodTheme.muted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 24) {
+                welcomeRoom(size: 200)
+                introduction
             }
-            .offset(y: splashAppeared ? 0 : 12)
-            .opacity(splashAppeared ? 1.0 : 0.0)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.54, dampingFraction: 0.82).delay(0.06),
-                value: splashAppeared
-            )
+            .frame(maxWidth: 460)
+        }
+        .frame(maxWidth: .infinity)
+        .opacity(splashAppeared ? 1 : 0)
+    }
 
-            HStack(spacing: 10) {
-                welcomePill("internaldrive", "Format & Partition")
-                welcomePill("eject.circle", "Safe Eject")
-                welcomePill("cpu", "Guided DFU (--bl-inst)")
-            }
-            .offset(y: splashAppeared ? 0 : 14)
-            .opacity(splashAppeared ? 1.0 : 0.0)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.54, dampingFraction: 0.82).delay(0.12),
-                value: splashAppeared
-            )
+    private func welcomeRoom(size: CGFloat) -> some View {
+        VinylRoomView(state: .connected, accent: store.accent, size: size)
+            .scaleEffect(splashAppeared || reduceMotion ? 1 : 0.92)
+            .accessibilityHidden(true)
+    }
 
-            VStack(spacing: 10) {
-                Button("Get Started") {
+    private var introduction: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Text("Welcome to DenPod")
+                .font(DenPodTheme.welcomeFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text("Your music, your iPod, your rules, without the hassle.")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+            Divider()
+            Text("Connect your iPod Classic to your Mac. We’ll help you choose a backup, prepare your iPod and install DenPod.")
+                .font(DenPodTheme.introductionFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Setup erases the selected disk. You’ll review it before anything changes.")
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 16) {
+                Button("Set up my iPod") {
                     Task {
-                        await controller.beginSetup(
-                            bundledManifest: store.bundledManifest,
-                            activeManifest: store.activeManifest)
+                        await controller.beginSetup(bundledManifest: store.bundledManifest,
+                                                    activeManifest: store.activeManifest)
                     }
                 }
                 .buttonStyle(.glassProminent)
                 .tint(store.accent.color)
-                .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
-
-                Button("Skip for Now") {
-                    finishAndDismiss()
-                }
-                .buttonStyle(.glass)
-                .keyboardShortcut(.cancelAction)
-                .help("You can re-open this wizard anytime from Updates & Repair.")
+                Button("Explore first") { finishAndDismiss() }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+                    .help("Return to setup from Updates & Repair.")
             }
-            .padding(.top, 4)
-            .offset(y: splashAppeared ? 0 : 16)
-            .opacity(splashAppeared ? 1.0 : 0.0)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.54, dampingFraction: 0.82).delay(0.18),
-                value: splashAppeared
-            )
-
-            UpdatesChrome.helperText("Always available later at the bottom of Updates & Repair.")
-        }
-        .padding(.vertical, 22)
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity)
-        .background(DenPodTheme.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 20))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+            .controlSize(.large)
         }
     }
-
-    private func welcomePill(_ symbol: String, _ text: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(store.accent.color)
-            Text(text)
-                .font(DenPodTheme.metaFont)
-                .foregroundStyle(DenPodTheme.ink)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .background(DenPodTheme.canvas.opacity(0.9), in: Capsule())
-        .overlay {
-            Capsule().stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
-    }
-
-    // MARK: - Stage 1: Setup & options
 
     private var setupContent: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1160,9 +1101,5 @@ public struct FirstInstallWizardView: View {
         controller.endSession()
         store.completeFirstInstallOnboarding()
         onFinish()
-        Task { @MainActor in
-            await store.refreshFromDevice()
-        }
-        dismiss()
     }
 }

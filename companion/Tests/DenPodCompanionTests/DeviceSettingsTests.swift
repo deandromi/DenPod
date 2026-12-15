@@ -107,7 +107,7 @@ final class DeviceSettingsTests: XCTestCase {
     }
 
     func testSleepTimerRoundTripsEveryOptionThroughBinaryAndJSON() throws {
-        XCTAssertEqual(DeviceSettings.sleepTimerMinutesOptions, [0, 15, 30, 45, 60])
+        XCTAssertEqual(DeviceSettings.sleepTimerMinutesOptions, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
         for minutes in DeviceSettings.sleepTimerMinutesOptions {
             let settings = DeviceSettings(sleepTimerMinutes: minutes)
             XCTAssertEqual(settings.sleepTimerMinutes, minutes)
@@ -123,12 +123,12 @@ final class DeviceSettingsTests: XCTestCase {
 
     func testSleepTimerClampsAndSnapsOnInitAndJSONDecode() throws {
         XCTAssertEqual(DeviceSettings(sleepTimerMinutes: -5).sleepTimerMinutes, 0)
-        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 7).sleepTimerMinutes, 0)
-        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 8).sleepTimerMinutes, 15)
-        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 20).sleepTimerMinutes, 15)
-        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 23).sleepTimerMinutes, 30)
-        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 100).sleepTimerMinutes, 60)
-        XCTAssertEqual(DeviceSettings.clampedSleepTimerMinutes(37), 30)
+        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 7).sleepTimerMinutes, 10)
+        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 8).sleepTimerMinutes, 10)
+        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 20).sleepTimerMinutes, 20)
+        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 23).sleepTimerMinutes, 20)
+        XCTAssertEqual(DeviceSettings(sleepTimerMinutes: 100).sleepTimerMinutes, 100)
+        XCTAssertEqual(DeviceSettings.clampedSleepTimerMinutes(37), 40)
 
         // A hand-edited settings.json goes through the same memberwise init.
         var object = try XCTUnwrap(
@@ -138,7 +138,7 @@ final class DeviceSettingsTests: XCTestCase {
         object["sleepTimerMinutes"] = 20
         let data = try JSONSerialization.data(withJSONObject: object)
         XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: data)
-                           .sleepTimerMinutes, 15)
+                           .sleepTimerMinutes, 20)
     }
 
     func testReservedZeroSleepTimerByteDecodesAsOff() throws {
@@ -501,6 +501,6 @@ final class DeviceSettingsTests: XCTestCase {
         run.waitUntilExit()
 
         XCTAssertEqual(run.terminationStatus, 0, "driver failed: \(runOut)")
-        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600|45|1")
+        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600|40|1")
     }
 }

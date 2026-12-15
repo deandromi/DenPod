@@ -134,7 +134,12 @@ public enum RepairTargetResolver {
             // resolving to nothing: the USB side may still name the disk.
             if let disk, isWholeDiskIdentifier(disk),
                !FirmwareDisks.isSystemDisk(disk) {
-                let resolvedSlice = slice ?? disk
+                // The mount may have disappeared during the claim. A stale
+                // path must never redirect repair to an unrelated volume.
+                if let slice, DeviceSignature.rootDisk(slice) != disk { return nil }
+                let resolvedSlice = slice ?? plistProvider(disk).flatMap {
+                    findHFSSlice(inPlist: $0, wholeDisk: disk)
+                } ?? disk
                 if !FirmwareDisks.isSystemDisk(DeviceSignature.rootDisk(resolvedSlice)) {
                     return ResolvedRepairTarget(
                         id: connected.id,

@@ -22,7 +22,7 @@
  *                           key 11 eq_custom      6 bytes, active + 5 bands
  *                           key 12 settings_ts   8 bytes, companion timestamp
  *                           key 13 brightness     one byte, index 0..3
- *                           key 14 sleep_timer    one byte, minutes 0/15/30/45/60
+ *                           key 14 sleep_timer    one byte, minutes 0 or 10..120 in tens
  *                           key 15 battery_icon   one byte, 0 or 1
  *                           key 16 sleep_album    one byte, end-of-album flag
  *   type 2 (resume)         key: the low 32 bits of the track's content_hash,
@@ -217,7 +217,7 @@ typedef struct den_prefs_settings_bin
     uint8_t brightness_index;
     uint64_t updated_unix_s;
     /* settings.bin byte 32: the companion sleep timer in minutes, one of
-     * 0 (off), 15, 30, 45 or 60. Byte 32 was reserved zero before the
+     * 0 (off), 10 through 120 in tens. Byte 32 was reserved zero before the
      * setting existed, so an old binary decodes to off and the binary
      * version stays 1. */
     uint8_t sleep_timer_minutes;
@@ -295,7 +295,7 @@ den_err den_prefs_save_backlight(den_prefs *prefs, uint8_t index);
 den_err den_prefs_load_brightness(den_prefs *prefs, uint8_t *index);
 den_err den_prefs_save_brightness(den_prefs *prefs, uint8_t index);
 
-/* The companion sleep timer, in minutes: 0 (off), 15, 30, 45 or 60 — the
+/* The companion sleep timer, in minutes: 0 (off), 10 through 120 in tens — the
  * settings.bin byte-32 set. Loading a stored byte outside the set answers
  * DEN_ERR_ARGUMENT and leaves `*minutes` alone, and saving one is refused
  * the same way, mirroring the brightness byte's rule in

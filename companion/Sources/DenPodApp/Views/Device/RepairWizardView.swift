@@ -16,6 +16,8 @@ import DenPodCompanion
 struct RepairWizardView: View {
     @Environment(\.dismiss) private var dismiss
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private let monitor: DeviceMonitor
     private let store: CompanionStore
 
@@ -31,7 +33,7 @@ struct RepairWizardView: View {
         case .backingUp: return .backingUp
         case .awaitingUnlock: return .awaitingUnlock
         case .repairing, .ejecting: return .repairing
-        case .succeeded: return .succeeded
+        case let .succeeded(result): return result.ejected ? .succeeded : .failed
         case .failed: return .failed
         }
     }
@@ -103,16 +105,30 @@ struct RepairWizardView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 24) {
                 header
-                statusRow
-                heroCard
-                footer
+                Spacer(minLength: 0)
+                RepairMorphingStatusIcon(state: morphVisualState, progress: backupProgress,
+                                         accent: store.accent.color, size: 96)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: morphVisualState)
             }
-            .frame(minWidth: 520, idealWidth: 550, maxWidth: 580, alignment: .leading)
-            .padding(28)
+            .padding(.horizontal, 32)
+            .padding(.top, 28)
+            recoverySteps.padding(.horizontal, 32).padding(.vertical, 16)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    statusRow
+                    heroContent
+                }
+                .padding(.horizontal, 32)
+                .padding(.vertical, 20)
+            }
+            Divider()
+            footer.padding(.horizontal, 32).padding(.vertical, 18)
         }
+        .frame(minWidth: 620, idealWidth: 700, minHeight: 500, idealHeight: 630)
         .background(DenPodTheme.canvas)
         .interactiveDismissDisabled(!controller.canDismiss)
         .task {
@@ -140,18 +156,42 @@ struct RepairWizardView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Recovery")
+            Text("DenPod")
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
 
-            Text("Repair & Recovery Wizard")
+            Text("Repair your iPod")
                 .font(DenPodTheme.displayFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            Text("Claim the disk, check the HFS+ journal automatically, optionally create a verified raw backup first, repair the volume, then safely eject.")
+            Text("Check the music volume first. If it needs repair, DenPod follows your backup choice before making changes.")
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var recoverySteps: some View {
+        let step: Int
+        switch controller.phase {
+        case .preStart, .claiming, .probing: step = 0
+        case .backingUp: step = 1
+        case .awaitingUnlock, .repairing: step = 2
+        case .ejecting, .succeeded: step = 3
+        case .failed: step = -1
+        }
+        return HStack(spacing: 8) {
+            ForEach(Array(["Check", "Backup", "Repair", "Eject"].enumerated()), id: \.offset) { index, name in
+                if index > 0 { Rectangle().fill(DenPodTheme.hairline).frame(height: 1) }
+                Text(name)
+                    .font(DenPodTheme.metaFont)
+                    .fontWeight(index == step ? .bold : .regular)
+                    .foregroundStyle(index == step ? DenPodTheme.ink : DenPodTheme.muted)
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .background(index == step ? store.accent.color.opacity(0.14) : Color.clear, in: Capsule())
+                    .accessibilityAddTraits(index == step ? .isSelected : [])
+            }
         }
     }
 
@@ -219,35 +259,15 @@ struct RepairWizardView: View {
             return ("Repairing volume…", DenPodTheme.roomSync)
         case .ejecting:
             return ("Safely ejecting…", DenPodTheme.roomSync)
-        case .succeeded:
-            return ("Repair completed", DenPodTheme.roomSync)
+        case let .succeeded(result):
+            if !result.ejected { return ("Eject required", DenPodTheme.roomEmpty) }
+            return (result.ranRepair ? "Repair completed" : "Check completed", DenPodTheme.roomSync)
         case .failed:
             return ("Repair failed", DenPodTheme.roomEmpty)
         }
     }
 
     // MARK: - hero card
-
-    private var heroCard: some View {
-        VStack(alignment: .center, spacing: 16) {
-            RepairMorphingStatusIcon(
-                state: morphVisualState,
-                progress: backupProgress,
-                accent: store.accent.color,
-                size: 92)
-                .animation(.spring(response: 0.45, dampingFraction: 0.76),
-                           value: morphVisualState)
-
-            heroContent
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity)
-        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
-    }
 
     @ViewBuilder
     private var heroContent: some View {
@@ -277,7 +297,7 @@ struct RepairWizardView: View {
     @ViewBuilder
     private var preStartContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            heroHeadline("Automatic journal repair")
+            heroHeadline("Before you begin")
                 .frame(maxWidth: .infinity)
 
             VStack(alignment: .leading, spacing: 8) {
@@ -310,15 +330,15 @@ struct RepairWizardView: View {
     private var backupChoiceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             backupOption(
-                title: "Skip backup — repair directly (Fast)",
-                detail: "Replays the dirty HFS+ journal and verifies the volume automatically without imaging the whole disk first. Repair never formats or erases your music.",
+                title: "Continue without a backup",
+                detail: "Check the music volume and repair it if necessary. You won’t have a disk image to restore.",
                 isSelected: controller.backupChoice == .skip) {
                 controller.backupChoice = .skip
             }
 
             backupOption(
                 title: "Create verified raw backup first",
-                detail: "Saves a full verified `.img` copy before repairing so you have a byte-for-byte rollback. Requires free space equal to the whole iPod capacity.",
+                detail: "Save a verified copy before repair. Your Mac needs enough free space for the entire iPod.",
                 isSelected: controller.backupChoice == .create) {
                 controller.backupChoice = .create
             }
@@ -490,7 +510,7 @@ struct RepairWizardView: View {
 
     private func succeededContent(_ result: RepairWizardSuccess) -> some View {
         VStack(alignment: .center, spacing: 16) {
-            heroHeadline(result.journalWasClean && !result.ranRepair
+            heroHeadline(!result.ejected ? "Eject the disk before disconnecting" : result.journalWasClean && !result.ranRepair
                          ? "Journal is already clean"
                          : "Repair completed")
             heroCopy(succeededSummary(result))
@@ -503,14 +523,6 @@ struct RepairWizardView: View {
                     UpdatesChrome.infoRow("Verified backup", bytesText(backup.bytes))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if result.journalWasClean && !result.ranRepair {
-                Button("Run Full Repair Anyway") {
-                    controller.runFullRepairAnyway()
-                }
-                .buttonStyle(.glass)
-                .help("Replay and verify the journal even though the read-only check reported it clean.")
             }
 
             UpdatesChrome.technicalDetails("Full repair transcript") {
@@ -528,8 +540,8 @@ struct RepairWizardView: View {
     private func succeededSummary(_ result: RepairWizardSuccess) -> String {
         guard result.journalWasClean && !result.ranRepair else {
             return result.lostAndFound.isEmpty
-                ? "The journal was replayed cleanly and verified. Nothing was moved aside."
-                : "\(result.lostAndFound.count) item(s) were moved to lost+found; the rest of the volume is intact."
+                ? "The music volume passed the repair check."
+                : "The repair log mentions lost+found. Review the details below for recovered files."
         }
         return "No dirty journal was found — nothing needed repairing."
     }
@@ -538,7 +550,7 @@ struct RepairWizardView: View {
         VStack(alignment: .center, spacing: 16) {
             heroHeadline("Repair stopped at \(failure.stage)")
             heroCopy(failure.message, color: DenPodTheme.ink)
-            heroCopy("Nothing was erased.")
+            heroCopy("Keep your iPod connected while you review the result.")
             if failure.backup != nil {
                 heroCopy("Your verified backup from this session is kept and will be reused if you try again.")
             }

@@ -592,8 +592,6 @@ static void lb_bind_screens(den_library_bridge *b)
     app->artists.count_text = b->artist_count_text;
     app->artists.items_base = b->artist_win_base;
     app->artists.items_window = b->artist_win_len;
-    den_ui_recent_init(&app->recent, b->recent, b->recent_count);
-    app->recent.count_text = b->recent_count_text;
 
     /* §4.3's three collection screens, bound the same way: the router's
      * pointers are the program's own structs, set once in app_enter_loop, and
@@ -746,51 +744,6 @@ static void lb_build_artists(den_library_bridge *b)
     lb_count_text(b->artist_count_text,
                   (uint32_t)sizeof b->artist_count_text, b->artist_count,
                   NULL);
-}
-
-/* §9.9's index carries no "added date" — the record has no such field — so a
- * Recently added screen cannot be filled from a fact the index does not hold.
- * This projects the album order, and says so here rather than inventing a
- * recency the file never wrote. */
-static void lb_build_recent(den_library_bridge *b)
-{
-    uint32_t i;
-    uint32_t n = lb_min_u32(b->album_count, DEN_LIBRARY_RECENT_MAX);
-
-    for (i = 0u; i < n; ++i)
-    {
-        struct den_model_library_entry entry;
-
-        lb_copy(b->recent_titles[i], DEN_LIBRARY_ALBUM_TITLE_BYTES, "Untitled");
-        lb_copy(b->recent_metas[i], DEN_LIBRARY_ALBUM_ARTIST_BYTES, "Unknown");
-        if (den_model_library_album_at(&b->library, i, &entry)
-            == DEN_MODEL_LIBRARY_OK)
-        {
-            if (den_library_bridge_display_album_name(
-                    b, entry.track, b->recent_titles[i],
-                    DEN_LIBRARY_ALBUM_TITLE_BYTES)
-                != DEN_MODEL_LIBRARY_OK)
-            {
-                lb_copy(b->recent_titles[i], DEN_LIBRARY_ALBUM_TITLE_BYTES,
-                        "Untitled");
-            }
-            if (den_library_bridge_display_artist_name(
-                    b, entry.track, b->recent_metas[i],
-                    DEN_LIBRARY_ALBUM_ARTIST_BYTES)
-                != DEN_MODEL_LIBRARY_OK)
-            {
-                lb_copy(b->recent_metas[i], DEN_LIBRARY_ALBUM_ARTIST_BYTES,
-                        "Unknown");
-            }
-        }
-        b->recent[i].title = b->recent_titles[i];
-        b->recent[i].meta = b->recent_metas[i];
-        b->recent[i].cover_20 = NULL;
-        b->recent[i].cover_kind = (uint8_t)(i % 6u);
-    }
-    b->recent_count = n;
-    lb_count_text(b->recent_count_text, (uint32_t)sizeof b->recent_count_text,
-                  b->recent_count, NULL);
 }
 
 /* --- podcasts and audiobooks --------------------------------------------- */
@@ -1842,7 +1795,6 @@ static void lb_build(den_library_bridge *b)
 
     lb_build_albums(b);
     lb_build_artists(b);
-    lb_build_recent(b);
     lb_build_spoken(b);
 
     /* The table is capped; the header's meta is not. §9.9 counts the whole
@@ -2580,7 +2532,6 @@ void den_library_bridge_init(den_library_bridge *bridge, den_app *app)
     bridge->audiobook_loaded = 0u;
     bridge->album_count = 0u;
     bridge->artist_count = 0u;
-    bridge->recent_count = 0u;
     bridge->album_track_count = 0u;
     bridge->playlist_count = 0u;
     bridge->podcast_count = 0u;
@@ -2961,10 +2912,6 @@ int den_library_bridge_service(den_library_bridge *bridge)
                 bridge->last_screen = (uint8_t)active;
                 return changed;
             }
-        }
-        else if ((den_ui_screen)bridge->last_screen == DEN_UI_SCREEN_RECENT)
-        {
-            want = bridge->app->recent.selected;
         }
         if (want >= bridge->album_count)
             want = 0u;
@@ -3506,11 +3453,6 @@ uint8_t den_library_bridge_active_ladder_letter(
             return lb_ladder_char(
                 bridge->app->audiobooks.items[bridge->app->audiobooks.selected]
                     .title);
-        break;
-    case DEN_UI_SCREEN_RECENT:
-        if (bridge->app->recent.selected < bridge->app->recent.count)
-            return lb_ladder_char(
-                bridge->app->recent.items[bridge->app->recent.selected].title);
         break;
     default:
         break;

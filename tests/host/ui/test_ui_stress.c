@@ -489,7 +489,7 @@ static int test_stack_depth_burst(void)
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_EQUALIZER), DEN_OK);
     CHECK_EQ(router.depth, DEN_UI_ROUTER_DEPTH);
-    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_RECENT), DEN_ERR_STATE);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ARTISTS), DEN_ERR_STATE);
     CHECK_EQ(router.depth, DEN_UI_ROUTER_DEPTH);
     CHECK_EQ(router.active, DEN_UI_SCREEN_EQUALIZER);
     /* An anywhere screen replaces the top slot at depth 4; Menu then pops. */

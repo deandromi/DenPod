@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""den_screen_gallery.py -- capture DenPod's eighteen screens as RGBA frames.
+"""den_screen_gallery.py -- capture DenPod's seventeen screens as RGBA frames.
 
 Nothing here reimplements the firmware. Every frame is the real 320x240 panel
 output of ``tests/host/firmware/den_host_sim.c`` -- den_app, the router and every
@@ -102,7 +102,6 @@ PODCASTS = 7
 PODCAST_DETAIL = 8
 AUDIOBOOKS = 9
 AUDIOBOOK_DETAIL = 10
-RECENT = 11
 SETTINGS = 12
 EQUALIZER = 13
 NOW_PLAYING = 14
@@ -141,7 +140,6 @@ SCREEN_FRAMES = (
     (PODCAST_DETAIL, "08_podcast_detail", "Podcast Detail"),
     (AUDIOBOOKS, "09_audiobooks", "Audiobooks"),
     (AUDIOBOOK_DETAIL, "10_audiobook_detail", "Audiobook Detail"),
-    (RECENT, "11_recent", "Recent"),
     (SETTINGS, "12_settings", "Settings"),
     (EQUALIZER, "13_equalizer", "Equalizer"),
     (NOW_PLAYING, "14_now_playing", "Now Playing"),
@@ -409,7 +407,7 @@ def capture_gallery(sim: Simulator) -> list:
     if hashlib.sha256(raw).hexdigest() != first_sha:
         raise RuntimeError("the accent cycle did not return to its first frame")
 
-    # --- sub-views and states beyond the eighteen screens -------------------
+    # --- sub-views and states beyond the seventeen screens -------------------
     # Everything below is captured after the frames above, so no existing
     # frame's timing changes. Each state is still reached by wheel detents
     # and button edges, never by a direct write into the router.
@@ -624,7 +622,7 @@ def default_out_dir() -> Path:
 
 def parse_args(argv) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Capture DenPod's eighteen screens as deterministic RGBA frames."
+        description="Capture DenPod's seventeen screens as deterministic RGBA frames."
     )
     parser.add_argument(
         "--dylib",

@@ -118,15 +118,7 @@ struct MenuBarView: View {
         }
     }
 
-    private var canStartSync: Bool {
-        store.monitor.connectedDevice != nil
-            && store.isSnapshotLoaded
-            && !store.isSyncing
-            && store.overflowBytes == nil
-            && !(store.isServiceMode && store.serviceModeReadOnly)
-            && (store.pendingCount > 0 || store.settingsAndPlaylistsDirty
-                || !store.pendingDeviceRemovalPaths.isEmpty)
-    }
+
 
     private var actions: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -139,7 +131,7 @@ struct MenuBarView: View {
                       systemImage: "arrow.down.circle")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(!canStartSync)
+            .disabled(!store.canStartLibrarySync)
             .help("Sync the staged library to the connected DenPod")
 
             Button {
@@ -173,7 +165,7 @@ struct MenuBarView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .disabled(store.monitor.connectedDevice?.bsdDisk == nil
-                      || isEjecting || store.isSyncing)
+                      || isEjecting || store.isSyncing || store.isSyncStarting || store.deviceWizardActive)
             .help("Eject the connected DenPod")
 
             Divider()

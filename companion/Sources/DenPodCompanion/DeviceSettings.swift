@@ -224,7 +224,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public var eqCustomActive: Bool
     public var eqCustomDB: [Int8]
     public var updatedUnixSeconds: UInt64
-    /// Companion sleep timer in minutes: one of 0 (off), 15, 30, 45 or 60.
+    /// Companion sleep timer in minutes: one of 0 (off), 10 through 120 in tens.
     /// Stored in `settings.bin` byte 32, which was reserved zero before the
     /// setting existed, so byte 0 in an old binary decodes to off here and
     /// the firmware's version stays 1. Assignment through the memberwise
@@ -325,13 +325,13 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     }
 
     /// The sleep-timer values the picker offers, in minutes: 0 is off.
-    public static let sleepTimerMinutesOptions = [0, 15, 30, 45, 60]
+    public static let sleepTimerMinutesOptions = Array(stride(from: 0, through: 120, by: 10))
 
-    /// Clamp to 0…60 and snap to the nearest offered value (a tie goes to
+    /// Clamp to 0…120 and snap to the nearest offered value (a tie goes to
     /// the smaller one). This is the programmatic and JSON path; the binary
     /// path refuses a byte outside the set instead of snapping it.
     public static func clampedSleepTimerMinutes(_ minutes: Int) -> Int {
-        let clamped = min(max(minutes, 0), 60)
+        let clamped = min(max(minutes, 0), 120)
         var best = 0
         var bestDistance = Int.max
         for option in sleepTimerMinutesOptions {
@@ -435,7 +435,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         // Byte 32 was reserved zero before the sleep timer existed, so 0 is
         // both the legacy value and Off; any byte outside the offered set is
         // refused, exactly as an unknown brightness byte is.
-        guard Self.sleepTimerMinutesOptions.contains(Int(block[32])) else {
+        guard Self.sleepTimerMinutesOptions.contains(Int(block[32])) || [15, 45].contains(block[32]) else {
             throw CodecError.invalidField("sleepTimer")
         }
         // Byte 33 was reserved zero before this setting existed, so the legacy

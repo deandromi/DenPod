@@ -145,10 +145,12 @@ static int case_promote_marks_the_slot_good(void)
     den_boot_state state;
     den_boot_state_cache cache;
 
+    uint8_t changed = 0u;
     fresh();
     CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
-    CHECK_EQ(den_storage_promote_io(&media.io, 0u), DEN_OK);
+    CHECK_EQ(den_storage_promote_io(&media.io, 0u, &changed), DEN_OK);
 
+    CHECK_EQ(changed, 1u);
     memset(&state, 0, sizeof state);
     memset(&cache, 0, sizeof cache);
     CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
@@ -158,7 +160,8 @@ static int case_promote_marks_the_slot_good(void)
 
     /* A second promotion is a no-op and succeeds: the image may run its
      * self-test on every boot. */
-    CHECK_EQ(den_storage_promote_io(&media.io, 0u), DEN_OK);
+    CHECK_EQ(den_storage_promote_io(&media.io, 0u, &changed), DEN_OK);
+    CHECK_EQ(changed, 0u);
     CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
     CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_GOOD);
 
@@ -166,7 +169,7 @@ static int case_promote_marks_the_slot_good(void)
     {
         uint32_t writes = media.writes;
 
-        CHECK_EQ(den_storage_promote_io(&media.io, 1u), DEN_ERR_STATE);
+        CHECK_EQ(den_storage_promote_io(&media.io, 1u, NULL), DEN_ERR_STATE);
         CHECK_EQ(media.writes, writes);
     }
     return 0;
@@ -178,7 +181,7 @@ static int case_promote_does_not_invent_a_state(void)
     /* Neither copy validates: the record layer answers with the empty state and
      * cache.loaded 0, and den_bootstate_promote refuses rather than writing a
      * state nobody chose. */
-    CHECK_EQ(den_storage_promote_io(&media.io, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_storage_promote_io(&media.io, 0u, NULL), DEN_ERR_STATE);
     CHECK_EQ(media.writes, 0u);
     return 0;
 }
@@ -188,24 +191,24 @@ static int case_promote_maps_refusals(void)
     den_sector_io bad = media.io;
 
     fresh();
-    CHECK_EQ(den_storage_promote_io(NULL, 0u), DEN_ERR_ARGUMENT);
-    CHECK_EQ(den_storage_promote_io(&bad, 2u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_promote_io(NULL, 0u, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_promote_io(&bad, 2u, NULL), DEN_ERR_ARGUMENT);
     bad.sector_bytes = DEN_BLOCK_SECTOR_BYTES * 8u;
-    CHECK_EQ(den_storage_promote_io(&bad, 0u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_promote_io(&bad, 0u, NULL), DEN_ERR_ARGUMENT);
 
     /* A bus that does not answer is the timeout, and it is the drive's
      * vocabulary mapped at this seam. */
     fresh();
     CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
     media.timeout = 1u;
-    CHECK_EQ(den_storage_promote_io(&media.io, 0u), DEN_ERR_TIMEOUT);
+    CHECK_EQ(den_storage_promote_io(&media.io, 0u, NULL), DEN_ERR_TIMEOUT);
 
     /* A header that is not one of ours leaves the state unreadable and the
      * promotion a state refusal. */
     fresh();
     CHECK_EQ(write_trying(0u), DEN_REFUSE_NONE);
     media.garbage = 1u;
-    CHECK_EQ(den_storage_promote_io(&media.io, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_storage_promote_io(&media.io, 0u, NULL), DEN_ERR_STATE);
 
     /* The slot's own reader refuses a sector outside the record area — the
      * bound is the drive's, not the format's. */
@@ -227,14 +230,14 @@ static int case_a_closed_drive_is_not_promoted(void)
     den_storage storage;
 
     memset(&storage, 0, sizeof storage);
-    CHECK_EQ(den_storage_promote_slot(NULL, 0u), DEN_ERR_ARGUMENT);
-    CHECK_EQ(den_storage_promote_slot(&storage, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_storage_promote_slot(NULL, 0u, NULL), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_storage_promote_slot(&storage, 0u, NULL), DEN_ERR_STATE);
 
     storage.open = 1u;
-    CHECK_EQ(den_storage_promote_slot(&storage, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_storage_promote_slot(&storage, 0u, NULL), DEN_ERR_STATE);
     storage.ready = 1u;
     storage.ident.sectors = 0u; /* nowhere for a record to live */
-    CHECK_EQ(den_storage_promote_slot(&storage, 0u), DEN_ERR_STATE);
+    CHECK_EQ(den_storage_promote_slot(&storage, 0u, NULL), DEN_ERR_STATE);
 
     CHECK_EQ(den_storage_promote_active(NULL), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_storage_promote_active(&storage), DEN_ERR_STATE);

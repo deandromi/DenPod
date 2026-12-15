@@ -1170,7 +1170,7 @@ final class CompanionAppTests: XCTestCase {
         let readBack = try DeviceSettingsStore.read(from: dir)
         XCTAssertEqual(readBack?.accentIndex, 1) // blue
         XCTAssertEqual(readBack?.brightness, .high)
-        XCTAssertEqual(readBack?.sleepTimerMinutes, 45)
+        XCTAssertEqual(readBack?.sleepTimerMinutes, 40)
         XCTAssertEqual(readBack?.eqCustomActive, true)
         XCTAssertEqual(readBack?.eqCustomDB, [0, 0, 6, 0, 0])
         let lists = try PlaylistDirectory.readAll(from: dir)

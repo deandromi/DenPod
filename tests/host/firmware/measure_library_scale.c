@@ -525,17 +525,17 @@ static int count_text_valid(const char *text)
     return 1;
 }
 
-/* Albums, Artists and Recent; every A-Z anchor; then Album Info and Artist
+/* Albums and Artists; every A-Z anchor; then Album Info and Artist
  * Detail across their 128-row arenas. Each step drains the display before the
  * next, so a pass's time is one screen's work and not the previous one's. */
 static int browse_walk(void)
 {
-    static const den_ui_screen lists[3] = {
-        DEN_UI_SCREEN_ALBUMS, DEN_UI_SCREEN_ARTISTS, DEN_UI_SCREEN_RECENT
+    static const den_ui_screen lists[2] = {
+        DEN_UI_SCREEN_ALBUMS, DEN_UI_SCREEN_ARTISTS
     };
     uint32_t i;
 
-    for (i = 0u; i < 3u; ++i)
+    for (i = 0u; i < 2u; ++i)
     {
         if (show_screen(lists[i]) != 0)
             return 1;

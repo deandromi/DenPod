@@ -25,7 +25,7 @@ fact matters and is not in there, it is not a fact yet.
    without a stated seam is wrong by construction.
 4. **`DenPod.md` §14.7** — the running list of what is waiting for a device. It is
    the real queue, and it is the closest thing this project has to a task list.
-5. **The code**, if any exists. There is none yet.
+5. **The code and its tests** in the lanes listed in §3.1. Check the actual build targets in the corresponding Makefile fragments.
 
 ## 2. What this repository deliberately does not have
 
@@ -339,121 +339,21 @@ Stop and report; do not try one more write:
   the machine (§3);
 - you are about to mark a section `SETTLED`, push to `main`, or force-push.
 
-## 8. Status today
+## 8. Current baseline
 
-`DenPod.md` revision 56: §0–§16 written and settled, §17 and both appendices
-rejected, §3 open with three questions (§3.9). The owner opened the ui lane on
-2026-11-28 (AGENTS.md §3.2), so `shared/ui/` is a lane and no longer a plan.
+Read the revision and contents table in `DenPod.md` before relying on an old
+test count. §14.6 records 6G hardware results through 0.1.1. The 7G feedback
+lacks an image hash. Changes since those runs still need their own evidence
+under §14.5 and §14.7.
 
-**Code exists.** Every lane is merged, the UI screens (§4.3), L3a-1 Vinyl Corner
-Studio logo (§5.3), §5.6 accent colour setting, bootloader splash/disk/loader,
-firmware `0x08000000` image with UI+input wiring, and `den_fw_pack.py` have
-landed on `main`, and the whole tree runs green. What that means, in the words
-§14.5 uses: **tested**, not *run* — no image here has been on a device (§14.7
-remains waiting on hardware).
+Use the preflight in §3.0 to identify active branches. Run the lane suites and
+root gates from §3.1.4 to establish current results. The historical layer and
+duplicate-module failures were resolved in `c47cf60` and `16d809f`. Keep the
+single CRC and state log in `shared/services/state/`. The layer rules and
+duplicate-basename checks live in `tools/checks/`.
 
-| Lane | Passes (measured 2026-12-08) | Built with |
-|---|---|---|
-| boot — image | 61,536-byte reproducible image (`61,532` linked bytes, `34,724` spare in `MOVE`; `61,528` payload bytes, `67,496` spare under §1.4's ceiling), and the §13.9 checks each shown refusing a fixture | pinned compiler 9.5.0 |
-| boot — modules | 103 boot-chain verification checks + 137 vector cases; 64 cases across 10 host suites (dfu, diag, disk, service, splash, crc32c, mmu, records, state_log, powercut) | clang, host |
-| hal | 7,504 cases/checks across 14 suites; three lane checks; 27,764 bytes of text over 18 objects | clang for the suites, pinned compiler for the sizes |
-| storage — disk | 120 cases: block arithmetic 9, state log 23, powercut state 3, powercut matrix 4, ATA 46, index 12, MSC 23; 18 device objects clean | clang, host, and pinned compiler 9.5.0 |
-| storage — HFS+ | 509 checks across unicode, volume, btree, catalog, file and disk (byte-identical `good.hfs`), plus 473,306 §14.8 crash/fsck checks with 6/6 post-crash `fsck_hfs -n -f` OK | clang, host, and macOS `fsck_hfs` |
-| audio | 12 suites, 96 cases; six corpora exact against their own oracles; the chain 410,130 pairs with zero stalls; twelve objects | clang, host, and the pinned compiler |
-| model | 54 cases: queue 15, playback 11, library 19, lists 9 | clang, host, and pinned compiler 9.5.0 |
-| firmware | 15 binaries, 142 cases (re-measured 2026-12-12 at `19b582e`, including the `storage_mbr` suite's 8 MBR-unit cases (§9.2); 200k-scale guard, 33 ms load check, §15.7 About & brightness PMU); `firmware-measure` at 200,000 tracks (`4 ms`, `12,195` reads / `49.9 MB`); 488,900-byte `firmware.bin` at `0x08000000` (7,899,708 spare) | clang, host, and pinned compiler 9.5.0 |
-| companion | 393 tests (284 `DenPodCompanionTests` + 109 `DenPodAppTests`), 0 warnings in release | swift test |
-| ui | 13 suites, 109 cases (frame, type, list, root, albums, now_playing, artists, playlists, spoken, remaining, router, ui_stress, games; worst frame 32 µs); 26 modules compiled with the pinned compiler | clang, host; pinned compiler for the objects |
-| tools | 143 tests (`tools-test`); `den_gates.py --at HEAD` (`102` device sources, `0` known/new/fixed); `den_stack` (`5,792/16,384` boot, `9,280/65,536` fw); 34-frame gallery baseline; 14-subsystem ARM926EJ-S QEMU (`SCTLR.A=1`); 12-parser ASan+UBSan fuzz suite with dicts (300,000-iteration campaign 60/60 passed); reproducible builds + `tools-release-local` (`den_key_gen.py`, `den_update_manifest.py`) | python, clang ASan+UBSan, QEMU, and pinned compiler 9.5.0 |
-
-**What was red, and how it stopped being red:** `make checks` reported five
-refusals, all from the layer rule of §12.2. Layer 2 was split across
-`shared/hal/` and `shared/board/` and the two included each other in both
-directions; layer 3's state log included layer 3's CRC-32C across two directories.
-The checker allows a same-layer include only inside one directory. Either the layer
-is the unit and the rule loosens, or `shared/board/` folds into `shared/hal/`.
-
-**Decided on 2026-11-27, under the owner's explicit delegation: the layer is the
-unit** — §12.2's table constrains layers, not directories — **and the checker gains
-a duplicate-basename refusal**, because it resolves includes by basename and can
-therefore not tell two implementations of one module apart, which is how the
-duplicate below survived. The four layer-2 refusals clear when the tools lane lands
-the checker change; the fifth clears with the merge below. `shared/board/` stays
-where it is, and §12.3's seam with it.
-
-**Landed in `c47cf60`: the gates report 0 known, 0 new, 0 fixed at the landed
-HEAD — and the same-layer allowance is per root, so the boot chain still stops
-at layer 3 and a planted `bootloader → formats` include is refused.**
-
-**Decided on 2026-11-28 under the integrator's cross-lane authorization: the
-core error vocabulary is `shared/core/den_err.h`, a `typedef int32_t den_err`
-with seven enumerators (§12.15, §13.7).** `den_error.h` and `den_status.h` are
-deleted and every caller returns `den_err` (landed in `41933a8`): duplicate
-names became one — `INVALID`→`ARGUMENT`, `NOT_READY`→`STATE`, `DEN_BUSY`→
-`DEN_ERR_BUSY`, `IO`→`TIMEOUT` — `FULL` was adopted, and `FORMAT`, `CHECKSUM`,
-`END` had no caller and went with their header. The firmware's clock seam
-existed only for the split and is gone. The boot image keeps its 712 bytes with
-new bytes (§14.11 records both hashes). Module vocabularies — `den_refusal`,
-`den_state_status`, `DEN_ATA_*`, `DEN_INDEX_ERR_*`, `DEN_HFS_ERR_*`, the model's
-— are untouched and collide with nothing.
-
-**The duplicate that proves §3.1.2:** `shared/services/state/` and
-`shared/services/storage/` each hold a `den_crc32c` and a `den_state_log`, written
-by two lanes that both needed them. Both pass their own suites. They are one module
-with two APIs and they must become one; until then, do not add a third caller.
-
-**Decided on 2026-11-27, under the owner's explicit delegation: the storage copy's
-behaviour survives** — §9.5 requires compaction and only it has it — **homed in
-`shared/services/state/`**, keeping its `den_state_status` vocabulary, its
-1024-byte payload and its two-bank `DNB1` format as the §9.5 partition contract.
-The merge is the storage lane's; the boot lane's files that call the old API follow
-it. The same decision removes the boot lane's unreferenced `boot-reproducible`, a
-second implementation of §14.11's check: `tools-repro` is the one.
-
-**Landed in `16d809f` on 2026-11-27: the duplicate no longer exists.**
-`shared/services/state/` holds the survivor and `shared/services/storage/` holds
-only the block, ATA and disk modules. The one follow-up is the boot lane's
-rewiring, and the fifth refusal has become the survivor's own `den_block.h`
-include — the exact same-layer cross-directory shape the checker decision
-legalizes.
-
-**The repository you are starting from:** `origin` has exactly one branch, `main`.
-There is one checkout and no worktrees. If you find a second directory named after
-a branch, it predates §3 and belongs to nobody — say so, do not work in it, and do
-not delete what is inside it before checking whether it is merged.
-
-`main` carries six merge commits from the first integration, because those five
-branches were checked out in worktrees that would have had to be rebased under the
-agents using them. From here §3 holds as written: rebase, `--ff-only`, linear. The
-history that exists is published and is not rewound (§3).
-
-**What can start today:** the two decisions above landed on 2026-11-27 under the
-owner's delegation, and the same delegation added the model and firmware lanes plus
-`shared/services/input/` to the hal lane. Every lane may start: audio, companion,
-tools, boot, hal, storage, model, firmware. One writer per lane at a time, and the
-branch list is still the lock.
-
-**The first full root run is green: `make test` exit 0 and `make checks` exit 0
-— gates 0 known, 0 new, 0 fixed, the image reproduced from two builds — at
-`21630d2` on 2026-11-28.** Every lane's suite, every build check and both repo
-gates pass in one run, from one tree. All of it is `tested`, §14.5's word: no
-device has run any of it.
-
-**All six decoders landed by 2026-11-28 (`d87952e`):** FLAC, ALAC, WAV, AIFF,
-MP3 and AAC-LC — each byte-exact against its own pinned upstream or its
-generator's own PCM, each resumable through the one house seam, each gapless
-by its own mechanism, and each free of float, divide and assembly under the
-pinned compiler. The MP4 walk is one module, `den_m4a`, shared by ALAC and AAC
-(§3.1.2). The audio arena's first real sizes — FLAC ~78 KiB, ALAC ~193 KiB,
-MP3 ~43 KiB, AAC ~178 KiB of state plus ~64 KiB of file-scope scratch — are
-the working-set numbers §12.8 has been waiting for, and whether the AAC
-scratch moves into the caller-owned struct is the owner's call.
-
-**The chain suite closed the audio arc in `62adbb1` on 2026-11-28:** the six
-formats through the full chain — decoder, the equaliser off with its multiply
-counter at zero, trim and gain at unity, the ring — byte-exact against each
-decoder's own output; FLAC into MP3 into AAC through one ring with nothing
-inserted at the seams; and the slice measured per feed call, never above each
-decoder's declared unit. The host half of the audio promises is proved; the
-volume ladder, the buffer's seconds and the 33 ms deadline stay on §14.7's
-bench list, where they have always been.
+The UI lane is open under §3.2. Keep simulator screen identifiers stable when
+retiring a screen. Run the gallery checks for changes to device drawing and
+review the affected frames before updating their pixel baselines. For release
+download names, check the asset staging step in `.github/workflows/release.yml`.
+Local build filenames can differ from published filenames.

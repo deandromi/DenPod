@@ -13,6 +13,7 @@
 #include "den_board_6g.h"
 #include "den_bringup.h"
 #include "den_clock.h"
+#include "den_hw.h"
 #include "den_fake_clock.h"
 #include "den_fake_i2c.h"
 #include "den_fake_panel.h"
@@ -701,6 +702,17 @@ static int case_board_preinit(void)
 
     CHECK_EQ(den_board_6g_wheel_init(), DEN_OK);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_CWHEEL), 1);
+    CHECK_EQ(den_board_6g_wheel_read(), 0u);
+    /* Touch at 95, move across zero, lift, land at 42, then reverse. */
+    den_hw_write32(0x3C200018u, 0xC05F001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 0u);
+    den_hw_write32(0x3C200018u, 0xC000001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 2u);
+    den_hw_write32(0x3C200018u, 0x8000001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 2u);
+    den_hw_write32(0x3C200018u, 0xC02A001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 2u);
+    den_hw_write32(0x3C200018u, 0xC029001Au);
     CHECK_EQ(den_board_6g_wheel_read(), 0u);
     return 0;
 }

@@ -141,6 +141,16 @@ public final class CompanionStore {
     @ObservationIgnored private let artworkCancellationLock = OSAllocatedUnfairLock(initialState: false)
 
     public var isShowingFirstInstall: Bool = false
+    public var isShowingRepair: Bool = false
+    public var deviceWizardActive: Bool { isShowingFirstInstall || isShowingRepair }
+
+    /// One rule for the sidebar, application menu and menu bar extra.
+    public var canStartLibrarySync: Bool {
+        monitor.connectedDevice != nil && isSnapshotLoaded
+            && !deviceWizardActive && !isSyncStarting && !isSyncing
+            && overflowBytes == nil && !(isServiceMode && serviceModeReadOnly)
+            && (pendingCount > 0 || settingsAndPlaylistsDirty || !pendingDeviceRemovalPaths.isEmpty)
+    }
     public private(set) var hasCompletedFirstInstall: Bool
 
     // MARK: - navigation and appearance
@@ -947,6 +957,7 @@ public final class CompanionStore {
     }
 
     public func presentFirstInstall() {
+        guard !isSyncStarting, !isSyncing, !isShowingRepair else { return }
         isShowingFirstInstall = true
     }
 
@@ -1436,6 +1447,7 @@ public final class CompanionStore {
     /// Eject the connected device's whole disk through `DeviceEjector`. The
     /// returned sentence is also stored in `statusMessage`.
     public func ejectConnectedDevice() async -> String {
+        guard !deviceWizardActive else { return "Finish setup or repair before ejecting." }
         guard let device = monitor.connectedDevice else {
             let message = "Connect a DenPod to eject."
             statusMessage = message
@@ -2927,7 +2939,7 @@ public final class CompanionStore {
     }
 
     public func startSync() async {
-        guard !isSyncing, !isSyncStarting else { return }
+        guard !deviceWizardActive, !isSyncing, !isSyncStarting else { return }
         isSyncStarting = true
         defer { isSyncStarting = false }
         syncCancellationLock.withLock { $0 = false }
@@ -3325,7 +3337,7 @@ public final class CompanionStore {
 
     /// Continue a sync whose cable was pulled, from a fresh device read.
     public func resumeInterruptedSync() async {
-        guard interruptedResumeAvailable else { return }
+        guard !deviceWizardActive, interruptedResumeAvailable else { return }
         // Share `startSync()`'s single-flight gate on this path too. While a
         // sync is starting or running, `refreshFromDevice()` below returns
         // at once — and the index-only branch used to write anyway, racing

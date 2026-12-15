@@ -245,8 +245,7 @@ static void den_ui_router_hold(den_ui_router *router)
 
 /* §4.1's rows, as §4.3 gives their screens (Games holds Recently added's
  * former row, §4.1 as amended 2026-12-11). Sleep timer does not appear: the
- * root handles it inline and never opens a screen for it. DEN_UI_SCREEN_RECENT
- * stays routable and drawn, but no root row reaches it now. */
+ * root handles it inline and never opens a screen for it. */
 static den_ui_screen den_ui_router_root_target(uint8_t selected)
 {
     switch ((den_ui_root_item)selected)
@@ -370,12 +369,6 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
         if (router->library.audiobooks != NULL)
         {
             den_ui_audiobooks_move(router->library.audiobooks, delta);
-        }
-        break;
-    case DEN_UI_SCREEN_RECENT:
-        if (router->library.recent != NULL)
-        {
-            den_ui_recent_move(router->library.recent, delta);
         }
         break;
     case DEN_UI_SCREEN_ALBUM_INFO:
@@ -915,7 +908,6 @@ void den_ui_router_init(den_ui_router *router)
     router->library.playlists = NULL;
     router->library.podcasts = NULL;
     router->library.audiobooks = NULL;
-    router->library.recent = NULL;
     router->library.album_info = NULL;
     router->library.artist_detail = NULL;
     router->library.playlist_detail = NULL;
@@ -1267,10 +1259,6 @@ void den_ui_router_set_ladder(den_ui_router *router, uint8_t letter)
     {
         router->library.audiobooks->ladder_letter = letter;
     }
-    if (router->library.recent != NULL)
-    {
-        router->library.recent->ladder_letter = letter;
-    }
 }
 
 den_err den_ui_router_set_about_value(den_ui_router *router, const char *text)
@@ -1443,24 +1431,11 @@ uint32_t den_ui_router_sleep_minutes(const den_ui_router *router)
     {
         return 0u;
     }
-    switch ((den_ui_root_sleep)router->root.sleep_active)
+    if (router->root.sleep_active >= (uint8_t)DEN_UI_SLEEP_ALBUM)
     {
-    case DEN_UI_SLEEP_15M:
-        return 15u;
-    case DEN_UI_SLEEP_30M:
-        return 30u;
-    case DEN_UI_SLEEP_45M:
-        return 45u;
-    case DEN_UI_SLEEP_60M:
-        return 60u;
-    case DEN_UI_SLEEP_ALBUM:
-        /* Bounded by the album, not by a clock: no minute count. sleep_mode
-         * tells this apart from Off. */
-        return 0u;
-    case DEN_UI_SLEEP_OFF:
-    default:
         return 0u;
     }
+    return 10u * (uint32_t)router->root.sleep_active;
 }
 
 den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router)
@@ -1493,24 +1468,20 @@ den_err den_ui_router_set_sleep_minutes(den_ui_router *router,
     {
         return DEN_ERR_ARGUMENT;
     }
-    switch (minutes)
+    /* Legacy v0.1.1 presets use the shorter neighbouring option. */
+    if ((minutes == 15u) || (minutes == 45u))
     {
-    case 0u:
-        mode = DEN_UI_SLEEP_OFF;
-        break;
-    case 15u:
-        mode = DEN_UI_SLEEP_15M;
-        break;
-    case 30u:
-        mode = DEN_UI_SLEEP_30M;
-        break;
-    case 45u:
-        mode = DEN_UI_SLEEP_45M;
-        break;
-    case 60u:
-        mode = DEN_UI_SLEEP_60M;
-        break;
-    default:
+        minutes = (uint8_t)(minutes - 5u);
+    }
+    for (mode = DEN_UI_SLEEP_OFF; mode < DEN_UI_SLEEP_ALBUM; mode++)
+    {
+        if (10u * (uint32_t)mode == minutes)
+        {
+            break;
+        }
+    }
+    if (mode == DEN_UI_SLEEP_ALBUM)
+    {
         return DEN_ERR_ARGUMENT;
     }
     den_ui_root_set_sleep(&router->root, mode);
@@ -1547,7 +1518,7 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
     {
         return DEN_ERR_ARGUMENT;
     }
-    if ((uint32_t)screen >= (uint32_t)DEN_UI_SCREEN_COUNT)
+    if (((uint32_t)screen >= (uint32_t)DEN_UI_SCREEN_COUNT) || ((uint32_t)screen == 11u))
     {
         return DEN_ERR_ARGUMENT;
     }
@@ -1704,13 +1675,6 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
             return DEN_ERR_STATE;
         }
         return den_ui_audiobooks_draw(frame, router->library.audiobooks);
-
-    case DEN_UI_SCREEN_RECENT:
-        if (router->library.recent == NULL)
-        {
-            return DEN_ERR_STATE;
-        }
-        return den_ui_recent_draw(frame, router->library.recent);
 
     case DEN_UI_SCREEN_ALBUM_INFO:
         if (router->library.album_info == NULL)

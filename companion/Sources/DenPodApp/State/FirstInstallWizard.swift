@@ -180,10 +180,10 @@ public final class FirstInstallWizardController {
     public typealias ServiceModeStateProvider = @MainActor () -> (isServiceMode: Bool, isReadOnly: Bool)
     public typealias UnlockRequester = @MainActor () async -> ServiceUnlockOutcome
     public typealias RelockRequester = @MainActor () async -> Void
-    public typealias BootstrapWriter = @Sendable (_ volumeName: String, _ boardID: UInt32?, _ version: String?, _ bootloader: String?) async -> Result<Void, Error>
+    public typealias BootstrapWriter = @Sendable (_ disk: String, _ volumeName: String, _ boardID: UInt32?, _ version: String?, _ bootloader: String?) async -> Result<Void, Error>
     public typealias ArtifactsProvider = @Sendable () async -> BundledReleaseArtifacts
     public typealias FirmwareVerifier = @Sendable (_ partURL: URL, _ manifest: UpdateManifest) -> String?
-    public typealias WorkspaceEjectFallback = @MainActor (_ volumeName: String) async -> Bool
+    public typealias WorkspaceEjectFallback = @MainActor (_ disk: String, _ volumeName: String) async -> Bool
 
     /// The Service Mode unlock attempts before the pipeline gives up — the
     /// same bound the repair wizard asks with.
@@ -232,6 +232,12 @@ public final class FirstInstallWizardController {
     @ObservationIgnored private var dfuWatcherTask: Task<Void, Never>?
     @ObservationIgnored private var dfuWatcherGeneration: UInt64 = 0
     @ObservationIgnored private var dfuWatcherIsArmed = false
+    // Checkpoints live only for Retry on the same setup. Going back to the
+    // device picker starts a new session and requires fresh consent.
+    private enum PreparedStep {
+        case none, partitioned, bootstrapped, installed(String)
+    }
+    @ObservationIgnored private var preparedStep: PreparedStep = .none
     /// Set when the current pipeline unlocked Service Mode and has not
     /// relocked it yet, so the relock runs exactly once whether the
     /// pipeline finishes or fails after the unlock.
@@ -266,8 +272,9 @@ public final class FirstInstallWizardController {
             BundledReleaseArtifacts.discover()
         },
         firmwareVerifier: @escaping FirmwareVerifier = FirstInstallWizardController.liveFirmwareVerifier(),
-        workspaceEjectFallback: @escaping WorkspaceEjectFallback = { volumeName in
+        workspaceEjectFallback: @escaping WorkspaceEjectFallback = { disk, volumeName in
             let url = URL(fileURLWithPath: "/Volumes/\(volumeName)", isDirectory: true)
+            guard FirstInstallWizardController.isMountedVolume(url, on: disk) else { return false }
             return (try? NSWorkspace.shared.unmountAndEjectDevice(at: url)) != nil
         },
         unlockRetryDelayNanoseconds: UInt64 = 600_000_000,
@@ -304,7 +311,7 @@ public final class FirstInstallWizardController {
     /// A verified backup wants the whole disk plus 64 MiB of headroom at
     /// the destination.
     public var insufficientFreeSpace: Bool {
-        guard case .verifiedBackup = backupChoice,
+        guard verifiedBackup == nil, case .verifiedBackup = backupChoice,
               let free = destinationFreeBytes,
               let required = targetDiskBytes, required > 0 else {
             return false
@@ -327,7 +334,7 @@ public final class FirstInstallWizardController {
     }
 
     public var canStartPrepare: Bool {
-        guard let target, !target.bsdDisk.isEmpty, !target.isDFU,
+        guard !isResolvingTarget, let target, !target.bsdDisk.isEmpty, !target.isDFU,
               !Self.isTargetShrouded(target),
               !InstallWizardModel.isSystemDisk(target.bsdDisk),
               isVolumeNameValid, understandsLoss,
@@ -358,7 +365,7 @@ public final class FirstInstallWizardController {
     /// no failure yet), in the DFU step, and once complete.
     public func refreshTarget() async {
         if stage == .dfu || stage == .complete { return }
-        if stage == .preparing && failure == nil { return }
+        if stage == .preparing { return }
 
         resolveGeneration &+= 1
         let generation = resolveGeneration
@@ -368,6 +375,7 @@ public final class FirstInstallWizardController {
             let resolved = await targetResolver()
             guard generation == resolveGeneration else { return }
             guard let resolved else {
+                understandsLoss = false
                 target = nil
                 targetDiskBytes = nil
                 verifiedBackup = nil
@@ -375,12 +383,14 @@ public final class FirstInstallWizardController {
                 return
             }
             if let current = target,
-               Self.targetKey(current) != Self.targetKey(resolved) {
+               Self.targetKey(current) != Self.targetKey(resolved) || current.bsdDisk != resolved.bsdDisk {
+                understandsLoss = false
                 verifiedBackup = nil
             }
             target = resolved
-            if let size = await diskSizeProvider(resolved.bsdDisk) {
-                guard generation == resolveGeneration else { return }
+            let size = await diskSizeProvider(resolved.bsdDisk)
+            guard generation == resolveGeneration else { return }
+            if let size {
                 targetDiskBytes = size
             } else if resolved.totalBytes > 0 {
                 targetDiskBytes = resolved.totalBytes
@@ -405,6 +415,7 @@ public final class FirstInstallWizardController {
     /// identity from the device it supersedes, and no verified backup
     /// (that backup was of a different disk).
     public func selectManualDisk(_ bsdDisk: String) async {
+        guard stage == .setup else { return }
         let trimmed = bsdDisk.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let whole = InstallWizardModel.wholeDiskIdentifier(trimmed),
@@ -412,14 +423,18 @@ public final class FirstInstallWizardController {
             return
         }
         resolveGeneration &+= 1
-        isResolvingTarget = false
+        let generation = resolveGeneration
+        isResolvingTarget = true
         let size = await diskSizeProvider(whole)
         // The checker probes the disk synchronously; keep that off the
         // main actor, as the live target resolver does.
         let checker = wholeDiskChecker
         let wholeKnown = await Task.detached { checker(whole) }.value
+        guard generation == resolveGeneration else { return }
+        isResolvingTarget = false
         let assessment = RawDiskSafety.assess(
             RawDiskFacts(wholeDiskLayoutKnown: wholeKnown))
+        understandsLoss = false
         target = FirstInstallTarget(
             bsdDisk: whole,
             deviceName: whole,
@@ -476,6 +491,8 @@ public final class FirstInstallWizardController {
         dfuWatcherGeneration &+= 1
         dfuWatcherIsArmed = false
         failure = nil
+        preparedStep = .none
+        understandsLoss = false
         prepareSubstep = nil
         stage = .setup
     }
@@ -513,7 +530,7 @@ public final class FirstInstallWizardController {
         pipelineNeedsRelock = false
         failure = nil
         prepareSummary = nil
-        transcriptLines = []
+        if stage == .setup { transcriptLines = [] }
         prepareSubstep = nil
         stage = .preparing
         pipelineTask = Task {
@@ -521,22 +538,66 @@ public final class FirstInstallWizardController {
         }
     }
 
+    private func matchesSelection(_ selected: FirstInstallTarget) async -> Bool {
+        if selected.isManualSelection {
+            guard let size = await diskSizeProvider(selected.bsdDisk) else { return false }
+            return size > 0 && size == selected.totalBytes
+        }
+        guard let live = await targetResolver() else { return false }
+        return live.bsdDisk == selected.bsdDisk && Self.targetKey(live) == Self.targetKey(selected)
+            && !live.isDFU && !Self.isTargetShrouded(live)
+    }
+
     private func runPipeline(target currentTarget: FirstInstallTarget,
                              volumeName: String) async {
         let disk = currentTarget.bsdDisk
-        var bootstrapWritten = false
-        var firmwareFlashed = false
-        var firmwareImageName: String?
-        var firmwareReadBackProof: String?
 
-        // 1. Claim: unmount so nothing else writes under the prepare.
-        prepareSubstep = .claiming
-        let claim = await helperRunner(["unmount", disk], false, 45)
-        appendTranscript(claim.displayText)
-        if Task.isCancelled { return }
-        guard claim.ok else {
-            await failPrepare(stepTitle: "Claim Disk", message: claim.displayText)
+        // Verify both release images before even claiming the device.
+        let artifacts: BundledReleaseArtifacts
+        if let discoveredArtifacts {
+            artifacts = discoveredArtifacts
+        } else {
+            artifacts = await artifactsProvider()
+            discoveredArtifacts = artifacts
+        }
+        if Task.isCancelled {
+            await relockServiceModeIfUnlocked()
             return
+        }
+        let preferredManifest = FirmwareVerification.preferredManifest(
+            bundled: storedBundledManifest, active: storedActiveManifest,
+            isBundledFile: true)
+        guard let manifest = preferredManifest, let partURL = artifacts.partURL,
+              let bootURL = artifacts.bootloaderURL,
+              FileManager.default.isReadableFile(atPath: partURL.path),
+              FileManager.default.isReadableFile(atPath: bootURL.path) else {
+            await failPrepare(stepTitle: "Check Installation Files",
+                              message: "Open a complete DenPod release containing its manifest, firmware and bootloader.")
+            return
+        }
+        guard case .verified? = try? manifest.checkDownload(at: bootURL, for: .bootloader) else {
+            await failPrepare(stepTitle: "Verify Bootloader",
+                              message: "The bootloader does not match the release. Download the complete release again.")
+            return
+        }
+        if let refusal = firmwareVerifier(partURL, manifest) {
+            await failPrepare(stepTitle: "Verify Firmware Part", message: refusal)
+            return
+        }
+        guard await matchesSelection(currentTarget), !Task.isCancelled else {
+            await failPrepare(stepTitle: "Check Device", message: "The selected disk changed. Return to setup and select it again.")
+            return
+        }
+
+        if case .none = preparedStep {
+            prepareSubstep = .claiming
+            let claim = await helperRunner(["unmount", disk], false, 45)
+            appendTranscript(claim.displayText)
+            if Task.isCancelled { return }
+            guard claim.ok else {
+                await failPrepare(stepTitle: "Claim Disk", message: claim.displayText)
+                return
+            }
         }
 
         // 2. Verified raw backup, only when asked for one and none is
@@ -602,17 +663,23 @@ public final class FirstInstallWizardController {
                 path: parsed.path, bytes: parsed.bytes, sha256: parsed.sha256)
         }
 
+        let needsWrite: Bool
+        if case .installed = preparedStep { needsWrite = false } else { needsWrite = true }
         // 3. Service Mode held read-only must be unlocked by a Centre hold
         // before anything writes; ask a bounded number of times.
         let serviceState = serviceModeStateProvider()
-        if serviceState.isServiceMode && serviceState.isReadOnly {
+        if needsWrite && serviceState.isServiceMode && serviceState.isReadOnly {
             var didUnlockServiceMode = false
             for attempt in 1...Self.maxUnlockAttempts {
                 if Task.isCancelled { return }
                 prepareSubstep = .awaitingServiceUnlock(attempt: attempt)
                 let unlock = await unlockRequester()
-                if Task.isCancelled { return }
-                if unlock == .unlocked || !serviceModeStateProvider().isReadOnly {
+                let state = serviceModeStateProvider()
+                if Task.isCancelled {
+                    if unlock == .unlocked { await relockRequester() }
+                    return
+                }
+                if unlock == .unlocked || (state.isServiceMode && !state.isReadOnly) {
                     didUnlockServiceMode = true
                     pipelineNeedsRelock = true
                     appendTranscript("Service Mode unlocked on attempt \(attempt).")
@@ -644,65 +711,52 @@ public final class FirstInstallWizardController {
 
         // 4. Partition the new device, handing the helper the verified
         // backup's proof when one exists.
-        prepareSubstep = .partitioning
-        let prepareArguments: [String]
-        if let backup = verifiedBackup {
-            prepareArguments = ["prepare-new-device", disk, volumeName,
-                                backup.sha256, backup.path]
-        } else {
-            prepareArguments = ["prepare-new-device", disk, volumeName, "--no-backup"]
-        }
-        let partition = await helperRunner(prepareArguments, true, 240)
-        appendTranscript(partition.displayText)
-        if Task.isCancelled {
-            await relockServiceModeIfUnlocked()
+        guard await matchesSelection(currentTarget), !Task.isCancelled else {
+            await failPrepare(stepTitle: "Check Device", message: "The disk changed during preparation. Select the device again.")
             return
         }
-        guard partition.ok else {
-            await failPrepare(stepTitle: "Prepare New Device",
-                              message: partition.displayText)
-            return
+        if case .none = preparedStep {
+            prepareSubstep = .partitioning
+            let prepareArguments: [String]
+            if let backup = verifiedBackup {
+                prepareArguments = ["prepare-new-device", disk, volumeName,
+                                    backup.sha256, backup.path]
+            } else {
+                prepareArguments = ["prepare-new-device", disk, volumeName, "--no-backup"]
+            }
+            let partition = await helperRunner(prepareArguments, true, 240)
+            appendTranscript(partition.displayText)
+            if Task.isCancelled {
+                await relockServiceModeIfUnlocked()
+                return
+            }
+            guard partition.ok else {
+                await failPrepare(stepTitle: "Prepare New Device",
+                                  message: partition.displayText)
+                return
+            }
+            preparedStep = .partitioned
         }
 
-        // 5. Bootstrap files on the remounted volume, then the firmware
-        // part at its records sector. A bootstrap failure does not abort
-        // the run: the volume may still be mounting, and the next sync
-        // writes the same files. A firmware verification refusal does
-        // abort, before any sector is written.
         prepareSubstep = .writingBootstrapAndFirmware
-        let artifacts: BundledReleaseArtifacts
-        if let discoveredArtifacts {
-            artifacts = discoveredArtifacts
-        } else {
-            artifacts = await artifactsProvider()
-            discoveredArtifacts = artifacts
+        if case .partitioned = preparedStep {
+            switch await bootstrapWriter(disk, volumeName, manifest.boardID,
+                                         manifest.firmware.version.numberText,
+                                         manifest.bootloader.version.numberText) {
+            case .success:
+                preparedStep = .bootstrapped
+                appendTranscript("Bootstrap files written.")
+            case let .failure(error):
+                await failPrepare(stepTitle: "Write Bootstrap Files", message: error.localizedDescription)
+                return
+            }
         }
-        if Task.isCancelled {
-            await relockServiceModeIfUnlocked()
-            return
-        }
-        let preferredManifest = FirmwareVerification.preferredManifest(
-            bundled: storedBundledManifest, active: storedActiveManifest,
-            isBundledFile: true)
-        switch await bootstrapWriter(volumeName, preferredManifest?.boardID,
-                                     preferredManifest?.firmware.version.numberText,
-                                     preferredManifest?.bootloader.version.numberText) {
-        case .success:
-            bootstrapWritten = true
-            appendTranscript("Bootstrap files written.")
-        case let .failure(error):
-            bootstrapWritten = false
-            appendTranscript(
-                "Bootstrap files could not be written: \(error.localizedDescription)")
-        }
-        if Task.isCancelled {
-            await relockServiceModeIfUnlocked()
-            return
-        }
-        if let partURL = artifacts.partURL {
-            if let manifest = preferredManifest,
-               let refusal = firmwareVerifier(partURL, manifest) {
-                appendTranscript(refusal)
+        if case .bootstrapped = preparedStep {
+            guard !Task.isCancelled, await matchesSelection(currentTarget), !Task.isCancelled else {
+                await failPrepare(stepTitle: "Check Device", message: "Reconnect the same iPod before installing firmware.")
+                return
+            }
+            if let refusal = firmwareVerifier(partURL, manifest) {
                 await failPrepare(stepTitle: "Verify Firmware Part", message: refusal)
                 return
             }
@@ -714,15 +768,16 @@ public final class FirstInstallWizardController {
                 await relockServiceModeIfUnlocked()
                 return
             }
-            guard install.ok else {
-                await failPrepare(stepTitle: "Install Firmware",
-                                  message: install.displayText)
+            guard install.ok, let proof = Self.trimmedProof(install.stdout) else {
+                await failPrepare(stepTitle: "Install Firmware", message: install.ok
+                    ? "The installer returned no firmware read-back result." : install.displayText)
                 return
             }
-            firmwareFlashed = true
-            firmwareImageName = partURL.lastPathComponent
-            firmwareReadBackProof = Self.trimmedProof(install.stdout)
-                ?? Self.trimmedProof(install.displayText)
+            preparedStep = .installed(proof)
+        }
+        guard case let .installed(firmwareReadBackProof) = preparedStep else {
+            await failPrepare(stepTitle: "Install Firmware", message: "Firmware verification is incomplete.")
+            return
         }
 
         // Relock what this run unlocked, before the device leaves.
@@ -737,7 +792,7 @@ public final class FirstInstallWizardController {
         if Task.isCancelled { return }
         var ejected = eject.ok
         if !ejected {
-            ejected = await workspaceEjectFallback(volumeName)
+            ejected = await workspaceEjectFallback(disk, volumeName)
             if ejected {
                 appendTranscript("Ejected through the workspace fallback.")
             }
@@ -752,8 +807,8 @@ public final class FirstInstallWizardController {
         prepareSubstep = .ejected
         prepareSummary = FirstInstallPrepareSummary(
             bsdDisk: disk, volumeName: volumeName, backup: verifiedBackup,
-            bootstrapWritten: bootstrapWritten, firmwareFlashed: firmwareFlashed,
-            firmwareImageName: firmwareImageName,
+            bootstrapWritten: true, firmwareFlashed: true,
+            firmwareImageName: partURL.lastPathComponent,
             firmwareReadBackProof: firmwareReadBackProof,
             ejected: true, transcript: transcriptText)
         do {
@@ -1052,15 +1107,27 @@ public final class FirstInstallWizardController {
             isManualSelection: false)
     }
 
-    /// The live bootstrap writer: wait up to 20 × 250 ms for the new
-    /// volume to remount at `/Volumes/<volumeName>`, then write its
-    /// empty index and `device.json`.
+    /// An existing folder or another disk of the same name is not our mount.
+    public nonisolated static func isMountedVolume(_ url: URL, on disk: String) -> Bool {
+        var info = statfs()
+        guard statfs(url.path, &info) == 0 else { return false }
+        let source = withUnsafeBytes(of: &info.f_mntfromname) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        let mount = withUnsafeBytes(of: &info.f_mntonname) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return mount == url.path && source.hasPrefix("/dev/")
+            && DeviceSignature.rootDisk(String(source.dropFirst(5))) == disk
+    }
+
     public static func liveBootstrapWriter() -> BootstrapWriter {
-        return { volumeName, boardID, version, bootloader in
+        return { disk, volumeName, boardID, version, bootloader in
             let mountURL = URL(fileURLWithPath: "/Volumes/\(volumeName)",
                                isDirectory: true)
-            for _ in 0..<20 {
-                if FileManager.default.fileExists(atPath: mountURL.path) {
+            for _ in 0..<60 {
+                if Task.isCancelled { return .failure(CancellationError()) }
+                if isMountedVolume(mountURL, on: disk) {
                     do {
                         try DeviceBootstrap.writeBootstrapFiles(
                             at: mountURL, deviceName: volumeName,
@@ -1077,7 +1144,7 @@ public final class FirstInstallWizardController {
                 domain: "DenPod.FirstInstallWizard", code: 1,
                 userInfo: [NSLocalizedDescriptionKey:
                     "The volume /Volumes/\(volumeName) did not remount "
-                    + "within five seconds, so its bootstrap files were "
+                    + "on the selected disk within 15 seconds, so its bootstrap files were "
                     + "not written."]))
         }
     }
@@ -1093,7 +1160,11 @@ public final class FirstInstallWizardController {
     /// may not reference it.
     public static func liveFirmwareVerifier() -> FirmwareVerifier {
         return { partURL, manifest in
-            FirmwareVerification.verifyFirmwarePart(at: partURL, against: manifest)
+            guard manifest.imageLength(for: .firmware) > 0,
+                  manifest.imageSHA256(for: .firmware).hex != String(repeating: "0", count: 64) else {
+                return "This release has no firmware checksum. Download a complete release before setup."
+            }
+            return FirmwareVerification.verifyFirmwarePart(at: partURL, against: manifest)
         }
     }
 }

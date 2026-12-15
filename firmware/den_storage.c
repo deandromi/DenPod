@@ -1177,19 +1177,27 @@ static den_err storage_promote_error(den_refusal refusal)
     }
 }
 
-den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot)
+den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot,
+                               uint8_t *changed)
 {
     den_boot_state state;
     den_boot_state_cache cache;
     den_refusal refusal;
 
+    if (changed != NULL)
+        *changed = 0u;
     if ((io == NULL) || (io->read == NULL) || (io->write == NULL)
         || (io->sector_bytes != DEN_BLOCK_SECTOR_BYTES) || (slot > 1u))
         return DEN_ERR_ARGUMENT;
 
     refusal = den_state_read(io, &state, &cache);
     if (refusal == DEN_REFUSE_NONE)
+    {
+        uint8_t trying = (state.slot_state[slot] == (uint16_t)DEN_SLOT_TRYING) ? 1u : 0u;
         refusal = den_bootstate_promote(io, &state, &cache, slot);
+        if ((refusal == DEN_REFUSE_NONE) && (changed != NULL))
+            *changed = trying;
+    }
     return storage_promote_error(refusal);
 }
 
@@ -1214,7 +1222,7 @@ den_err den_storage_promote_active_io(const den_sector_io *io)
     case DEN_SLOT_TRYING:
         /* den_bootstate_promote re-checks the loaded state and that the slot
          * is the active one; this call is the same seam as any promotion. */
-        return den_storage_promote_io(io, state.active_slot);
+        return den_storage_promote_io(io, state.active_slot, NULL);
     case DEN_SLOT_GOOD:
         return DEN_OK;          /* already proven: no write */
     case DEN_SLOT_FAILED:
@@ -1387,18 +1395,27 @@ den_err den_storage_flush_media(den_storage *storage)
     return DEN_OK;
 }
 
-den_err den_storage_promote_slot(den_storage *storage, uint32_t slot)
+den_err den_storage_promote_slot(den_storage *storage, uint32_t slot,
+                                 uint8_t *confirmed)
 {
     den_storage_record_io records;
     den_err err;
 
+    uint8_t changed = 0u;
+
+    if (confirmed != NULL)
+        *confirmed = 0u;
     err = den_storage_open_records(storage, &records, NULL);
     if (err != DEN_OK)
         return err;
 
-    err = den_storage_promote_io(&records.io, slot);
-    if (err == DEN_OK)
-        (void)den_storage_flush_media(storage);
+    err = den_storage_promote_io(&records.io, slot, &changed);
+    if ((err == DEN_OK) && (changed != 0u))
+    {
+        err = den_storage_flush_media(storage);
+        if ((err == DEN_OK) && (confirmed != NULL))
+            *confirmed = 1u;
+    }
     return err;
 }
 

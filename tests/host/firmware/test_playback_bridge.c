@@ -2386,6 +2386,12 @@ static int case_prefetch_burst_fills_and_disk_sleeps(void)
     bridge.prefetch_filling = 1u;
     CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 0u);
     CHECK_EQ(den_playback_bridge_needs_cpu_boost(&bridge), 1u);
+    /* Pausing partway through a burst must not keep the drive awake. */
+    bridge.running = 0u;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 1u);
+    CHECK_EQ(den_playback_bridge_needs_cpu_boost(&bridge), 0u);
+    bridge.running = 1u;
+    CHECK_EQ(den_playback_bridge_disk_can_sleep(&bridge), 0u);
     /* All queued EOF: the disk sleeps even with nothing buffered. */
     bridge.prefetch_filling = 0u;
     bridge.prefetch_segments[0].eof = 1u;

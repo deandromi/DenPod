@@ -64,7 +64,6 @@ public enum SimScreen: UInt32, CaseIterable, Identifiable, Sendable {
     case podcastDetail = 8
     case audiobooks = 9
     case audiobookDetail = 10
-    case recent = 11
     case settings = 12
     case equalizer = 13
     case nowPlaying = 14
@@ -87,7 +86,6 @@ public enum SimScreen: UInt32, CaseIterable, Identifiable, Sendable {
         case .podcastDetail: return "Podcast Detail"
         case .audiobooks: return "Audiobooks"
         case .audiobookDetail: return "Audiobook Detail"
-        case .recent: return "Recently Added"
         case .settings: return "Settings"
         case .equalizer: return "Equalizer"
         case .nowPlaying: return "Now Playing"

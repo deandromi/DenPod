@@ -43,8 +43,8 @@
  * it ever exceeds DEN_UI_ROUTER_ABOUT_MAX. */
 #define APP_ABOUT_BYTES DEN_UI_ROUTER_ABOUT_MAX
 
-/* §4.1's timed sleep options, in the unit den_time_t counts. 60 minutes is
- * 3.6e9 µs: it fits in 32 bits but not in den_time.h's 35-minute signed
+/* §4.1's timed sleep options, in the unit den_time_t counts. 120 minutes is
+ * 7.2e9 µs: it exceeds both a 32-bit tick and den_time.h's signed
  * comparison window, so the timer counts down by wrap-safe unsigned deltas and
  * keeps the deadline separately for diagnostics. */
 #define APP_US_PER_MINUTE 60000000u
@@ -299,8 +299,9 @@ static void app_apply_brightness(den_app *app)
 {
     if (app->light != NULL)
     {
-        (void)den_backlight_level(
-            app->light, den_ui_router_brightness_level(&app->ui_router));
+        uint8_t level = den_ui_router_brightness_level(&app->ui_router);
+        if (app->light->level != level)
+            (void)den_backlight_level(app->light, level);
     }
 }
 
@@ -607,7 +608,7 @@ static void app_load_sleep_timer(den_app *app)
     {
         if (den_prefs_load_sleep_timer(app->prefs, &minutes) == DEN_OK)
         {
-            /* 0, 15, 30, 45 or 60 minutes becomes the root selection. */
+            /* The saved minute count becomes the root selection. */
             (void)den_ui_router_set_sleep_minutes(&app->ui_router, minutes);
         }
         if ((den_ui_router_sleep_mode(&app->ui_router) == DEN_UI_SLEEP_OFF)
@@ -1234,7 +1235,7 @@ static void app_service_timers(den_app *app)
         minutes = den_ui_router_sleep_minutes(&app->ui_router);
         if (minutes > 0u)
         {
-            uint32_t span = minutes * APP_US_PER_MINUTE;
+            uint64_t span = (uint64_t)minutes * APP_US_PER_MINUTE;
 
             app->sleep_remaining_us = span;
             app->sleep_last_us = now;
@@ -1345,7 +1346,6 @@ static void app_enter_loop(den_app *app)
     den_ui_playlists_init(&app->playlists, NULL, 0u);
     den_ui_podcasts_init(&app->podcasts, NULL, 0u);
     den_ui_audiobooks_init(&app->audiobooks, NULL, 0u);
-    den_ui_recent_init(&app->recent, NULL, 0u);
     den_ui_album_info_init(&app->album_info, NULL, NULL, 0u);
     den_ui_artist_detail_init(&app->artist_detail, NULL, NULL, 0u);
     den_ui_playlist_detail_init(&app->playlist_detail, NULL, NULL, 0u);
@@ -1357,7 +1357,6 @@ static void app_enter_loop(den_app *app)
     app->ui_router.library.playlists = &app->playlists;
     app->ui_router.library.podcasts = &app->podcasts;
     app->ui_router.library.audiobooks = &app->audiobooks;
-    app->ui_router.library.recent = &app->recent;
     app->ui_router.library.album_info = &app->album_info;
     app->ui_router.library.artist_detail = &app->artist_detail;
     app->ui_router.library.playlist_detail = &app->playlist_detail;
@@ -1368,11 +1367,10 @@ static void app_enter_loop(den_app *app)
      * before the first frame is drawn so the person sees the settings they
      * chose, not the defaults followed by a repaint. */
     app_load_settings(app);
-    /* Apply the level unconditionally: with no prefs partition the load
-     * above applied nothing, and a warm handoff's light (or a cold boot's
-     * provisional level) would otherwise stand at whatever the light was
-     * initialised with instead of the router's remembered level. */
-    app_apply_brightness(app);
+    /* Keep the lit splash at the inherited level until preferences arrive.
+     * A provisional default between two real levels is a visible flash. */
+    if (app->warm_boot == 0u)
+        app_apply_brightness(app);
     (void)den_app_update_about(app);
 
     /* The light is on (den_bringup_boot left it on) and this pass is the first
@@ -1393,7 +1391,7 @@ static void app_enter_loop(den_app *app)
         if (minutes > 0u)
         {
             den_time_t now = den_time_now();
-            uint32_t span = minutes * APP_US_PER_MINUTE;
+            uint64_t span = (uint64_t)minutes * APP_US_PER_MINUTE;
 
             app->sleep_remaining_us = span;
             app->sleep_last_us = now;
@@ -1533,6 +1531,12 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app_note_activity(app);
             return;
         }
+        if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
+            && (app->ui_router.root.update_notice != NULL))
+        {
+            app->ui_router.root.update_notice = NULL;
+            app->draw_pending = 1u;
+        }
         app->last_activity_us = den_time_now();
         app->last_input_us = app->last_activity_us;
     }
@@ -1551,7 +1555,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app->menu_down = 0u;
             if (app->library != NULL)
             {
-                (void)den_library_bridge_service(app->library);
+                app->library_changed = (den_library_bridge_service(app->library) != 0) ? 1u : 0u;
             }
             (void)app_draw_router(app);
             app->ui_dirty = 1u;
@@ -1985,7 +1989,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     {
         if (app->library != NULL)
         {
-            (void)den_library_bridge_service(app->library);
+            app->library_changed = (den_library_bridge_service(app->library) != 0) ? 1u : 0u;
             /* A wheel step can cross the resident window. Resolve the
              * selected letter after the refill and before the same draw. */
             if (ev.ladder != 0u)
@@ -2182,6 +2186,15 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     return den_sched_add(&app->sched, &app->display.part);
 }
 
+void den_app_confirm_update(den_app *app)
+{
+    if (app == NULL || app->booted == 0u)
+        return;
+    app->ui_router.root.update_notice = "DenPod " APP_VERSION_TEXT;
+    app->update_shown_at = den_time_now();
+    app->draw_pending = 1u;
+}
+
 den_err den_app_poll(den_app *app)
 {
     den_err status;
@@ -2209,15 +2222,27 @@ den_err den_app_poll(den_app *app)
         return DEN_ERR_BUSY;
     }
 
+    if (app->ui_router.root.update_notice != NULL)
+    {
+        if ((app->ui_router.active != DEN_UI_SCREEN_ROOT) || (app->light_off != 0u))
+            app->update_shown_at = den_time_now();
+        else if (den_time_since(app->update_shown_at) >= 6000000u)
+        {
+            app->ui_router.root.update_notice = NULL;
+            app->draw_pending = 1u;
+        }
+    }
+    app->library_changed = 0u;
     den_sched_pass(&app->sched);
     /* The library's drill-down is refreshed before the picture is promised:
      * a Centre press inside the pass has just pushed Album Info or Artist
      * Detail, and the screen must draw the album or artist that was selected,
      * not the previous one. A refresh marks the frame dirty through the same
      * "one redraw per pass" rule the input participant uses. */
-    if ((app->library != NULL)
+    if ((app->library != NULL) && (app->library_changed == 0u)
         && (den_library_bridge_service(app->library) != 0))
     {
+        app->library_changed = 1u;
         /* A rebuilt window while dark is remembered, not drawn: the panel
          * is asleep and the wake repaints the new window whole. */
         if ((app->light_off != 0u) || (app->panel_asleep != 0u))
@@ -2481,6 +2506,11 @@ uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
     {
         return 0u;
     }
+    /* A pending edge needs another sample before a dark idle interval.
+     * Sample a partial detent at the input slice until it expires. */
+    if ((app->input.wheel.raw != app->input.wheel.stable)
+        || (app->input.wheel.quarter != 0))
+        return 4000u;
     if (app->light_off == 0u)
     {
         return 8000u;
@@ -2685,7 +2715,7 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     }
 
     /* Byte 32 is the companion's sleep timer and drives the unified device
-     * timer (Off/15/30/45/60/End of album). Store both records so a reboot
+     * timer (Off, 10..120 in tens, End of album). Store both records so a reboot
      * restores the same root selection; End of album is cleared because a
      * companion import always carries minutes. */
     (void)den_ui_router_set_sleep_minutes(&app->ui_router,
@@ -2846,6 +2876,7 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         if ((usb_data_active == 0u) && (cable_charging != 0u))
         {
             if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
+                && (app->ui_router.root.update_notice == NULL)
                 && ((app->charging_dismissed == 0u)
                     || (den_time_since(app->last_activity_us)
                         >= APP_CHARGING_IDLE_US)))

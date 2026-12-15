@@ -106,6 +106,8 @@ public enum DenPodTheme {
     // MARK: - §5.2 and §7.2: two families, one division of labour
 
     /// The screen's title, in Playfair when available.
+    static var welcomeFont: Font { playfair(54, weight: .bold) }
+    static var introductionFont: Font { plexSans(17, weight: .regular) }
     public static var displayFont: Font { playfair(28, weight: .bold) }
 
     /// A section heading; regular is allowed, semibold gives it a Mac weight.

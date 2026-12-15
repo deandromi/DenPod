@@ -1,4 +1,4 @@
-/* test_remaining.c — host suite for recent (RA2), settings (ST1),
+/* test_remaining.c — host suite for settings (ST1),
  * equalizer (EQ1), charging (CH1), sync (SY1), and error (ER1). */
 #include <stddef.h>
 #include <stdint.h>
@@ -9,7 +9,6 @@
 #include "den_ui_equalizer.h"
 #include "den_ui_error.h"
 #include "den_ui_frame.h"
-#include "den_ui_recent.h"
 #include "den_ui_settings.h"
 #include "den_ui_sync.h"
 
@@ -17,7 +16,6 @@ static den_rgb565 pixels[DEN_FB_PIXELS];
 static den_fb fb;
 static den_ui_frame frame;
 static den_ui_palette palette;
-static den_rgb565 cover_20[20u * 20u];
 
 static void setup_frame(void)
 {
@@ -36,40 +34,6 @@ static void setup_frame(void)
 static den_rgb565 pixel_at(uint16_t x, uint16_t y)
 {
     return pixels[((uint32_t)y * DEN_FB_W) + x];
-}
-
-static int test_recent_list_and_scroll(void)
-{
-    static const den_ui_recent_item items[7] = {
-        { "Blue Train", "John Coltrane - Today", cover_20, 0u },
-        { "Vespertine", "Bjork - Nov 27", NULL, 3u },
-        { "Moon Safari", "Air - Nov 25", NULL, 2u },
-        { "Aja", "Steely Dan - Nov 22", NULL, 4u },
-        { "Dummy", "Portishead - Nov 18", NULL, 1u },
-        { "Selected 85", "Aphex Twin - Nov 12", NULL, 5u },
-        { "Kind of Blue", "Miles Davis - Nov 10", NULL, 0u }
-    };
-    den_ui_recent recent;
-    uint32_t chosen = 0u;
-    uint32_t i;
-
-    for (i = 0u; i < (20u * 20u); i++)
-    {
-        cover_20[i] = 0x3344u;
-    }
-
-    setup_frame();
-    den_ui_recent_init(&recent, items, 7u);
-    recent.count_text = "7 albums";
-    CHECK_EQ(den_ui_recent_draw(&frame, &recent), DEN_OK);
-    CHECK_EQ(pixel_at(14u, 48u), 0x3344u);
-    CHECK_EQ(pixel_at(1u, 48u), palette.rgb[DEN_UI_ACCENT]);
-
-    den_ui_recent_move(&recent, 6);
-    CHECK_EQ(recent.first, 1u);
-    CHECK_EQ(den_ui_recent_press_center(&recent, &chosen), 1u);
-    CHECK_EQ(chosen, 6u);
-    return 0;
 }
 
 static int test_settings_seven_rows(void)
@@ -203,7 +167,6 @@ static int test_error_safe_mode_countdown(void)
 }
 
 static const struct den_test_case cases[] = {
-    { "recent_list_and_scroll", test_recent_list_and_scroll },
     { "settings_seven_rows", test_settings_seven_rows },
     { "equalizer_bands_and_clamp", test_equalizer_bands_and_clamp },
     { "charging_sync_and_error", test_charging_sync_and_error },

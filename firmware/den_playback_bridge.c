@@ -3909,7 +3909,7 @@ uint8_t den_playback_bridge_disk_can_sleep(const den_playback_bridge *bridge)
 {
     if (bridge == NULL)
         return 0u;
-    if (bridge->started == 0u)
+    if (den_playback_bridge_is_playing(bridge) == 0u)
         return 1u;
     if (pb_prefetch_all_eof(bridge) != 0u)
         return 1u;
@@ -3923,7 +3923,7 @@ uint8_t den_playback_bridge_needs_cpu_boost(const den_playback_bridge *bridge)
 {
     if (bridge == NULL)
         return 0u;
-    if (bridge->prefetch_filling != 0u)
+    if ((bridge->prefetch_filling != 0u) && (den_playback_bridge_is_playing(bridge) != 0u))
         return 1u;
     if ((bridge->started != 0u) && (bridge->running != 0u)
         && (bridge->refused == 0u)

@@ -60,7 +60,6 @@
 #include "den_ui_playlists.h"
 #include "den_ui_podcast_detail.h"
 #include "den_ui_podcasts.h"
-#include "den_ui_recent.h"
 #include "den_ui_root.h"
 #include "den_ui_settings.h"
 #include "den_ui_sudoku.h"
@@ -115,8 +114,7 @@ typedef enum den_ui_screen
     DEN_UI_SCREEN_PODCAST_DETAIL,
     DEN_UI_SCREEN_AUDIOBOOKS,
     DEN_UI_SCREEN_AUDIOBOOK_DETAIL,
-    DEN_UI_SCREEN_RECENT,
-    DEN_UI_SCREEN_SETTINGS,
+    DEN_UI_SCREEN_SETTINGS = 12, /* Retired simulator ID 11 stays unused. */
     DEN_UI_SCREEN_EQUALIZER,
     DEN_UI_SCREEN_NOW_PLAYING,
     DEN_UI_SCREEN_CHARGING,
@@ -159,7 +157,6 @@ typedef struct den_ui_router_library
     den_ui_playlists *playlists;
     den_ui_podcasts *podcasts;
     den_ui_audiobooks *audiobooks;
-    den_ui_recent *recent;
     den_ui_album_info *album_info;
     den_ui_artist_detail *artist_detail;
     den_ui_playlist_detail *playlist_detail;
@@ -356,9 +353,9 @@ uint8_t den_ui_router_battery_always_visible(const den_ui_router *router);
 den_err den_ui_router_set_battery_always_visible(den_ui_router *router,
                                                  uint8_t always_visible);
 
-/* §4.1's unified sleep timer. sleep_mode is the root's choice: Off, 15, 30,
- * 45 or 60 minutes, or End of album. sleep_minutes is that choice in minutes
- * for the timed modes (15, 30, 45, 60), and 0 for Off and End of album, which
+/* §4.1's unified sleep timer. sleep_mode is the root's choice: Off, 10 through
+ * 120 minutes in tens, or End of album. sleep_minutes is that choice in minutes
+ * for the timed modes (10..120 in tens), and 0 for Off and End of album, which
  * is bounded by the album rather than by a clock — read sleep_mode to tell the
  * two 0s apart. A NULL router reads as Off / 0. */
 uint32_t den_ui_router_sleep_minutes(const den_ui_router *router);
@@ -370,8 +367,8 @@ den_ui_root_sleep den_ui_router_sleep_mode(const den_ui_router *router);
 den_err den_ui_router_set_sleep_mode(den_ui_router *router,
                                      den_ui_root_sleep mode);
 
-/* The same for the companion's byte-32 minute value: 0 is Off and 15/30/45/60
- * select the matching timed mode. Any other value is DEN_ERR_ARGUMENT. */
+/* The same for the companion's byte-32 minute value: 0 is Off and 10..120 in tens
+ * select the matching timed mode. Legacy 15 and 45 round down. Any other value is DEN_ERR_ARGUMENT. */
 den_err den_ui_router_set_sleep_minutes(den_ui_router *router,
                                         uint8_t minutes);
 

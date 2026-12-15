@@ -288,6 +288,7 @@ final class FirstInstallWizardTests: XCTestCase {
         dfuFlashRunner: DFUUpdateWizardController.FlashRunner? = nil,
         bootstrapResult: Result<Void, Error> = .success(()),
         firmwareVerificationRefusal: String? = nil,
+        fallbackEjects: Bool = true,
         recordedBootstrapVolumes: FirstInstallBox<[String]> = FirstInstallBox([]),
         recordedVerifiedParts: FirstInstallBox<[URL]> = FirstInstallBox([])
     ) -> (controller: FirstInstallWizardController, appleGuard: AppleDeviceManagerGuard) {
@@ -335,7 +336,7 @@ final class FirstInstallWizardTests: XCTestCase {
                 serviceState.set((isServiceMode: current.isServiceMode, isReadOnly: true))
                 onRelock?()
             },
-            bootstrapWriter: { volumeName, _, _, _ in
+            bootstrapWriter: { _, volumeName, _, _, _ in
                 var volumes = recordedBootstrapVolumes.get()
                 volumes.append(volumeName)
                 recordedBootstrapVolumes.set(volumes)
@@ -348,7 +349,7 @@ final class FirstInstallWizardTests: XCTestCase {
                 recordedVerifiedParts.set(urls)
                 return firmwareVerificationRefusal
             },
-            workspaceEjectFallback: { _ in true },
+            workspaceEjectFallback: { _, _ in fallbackEjects },
             unlockRetryDelayNanoseconds: 1_000_000,
             backupPollIntervalNanoseconds: 5_000_000,
             postEjectHoldNanoseconds: 5_000_000,
@@ -456,7 +457,7 @@ final class FirstInstallWizardTests: XCTestCase {
         XCTAssertEqual(installCall, ["install-firmware", "disk7", fixture.partURL.path, "16384"])
 
         XCTAssertEqual(bootstrapVolumes.get(), ["My DenPod"])
-        XCTAssertEqual(verifiedParts.get(), [fixture.partURL])
+        XCTAssertEqual(verifiedParts.get(), [fixture.partURL, fixture.partURL])
 
         XCTAssertEqual(controller.stage, .complete)
         XCTAssertNil(controller.failure)
@@ -684,10 +685,10 @@ final class FirstInstallWizardTests: XCTestCase {
             serviceModeStateProvider: { (false, false) },
             unlockRequester: { .unlocked },
             relockRequester: {},
-            bootstrapWriter: { _, _, _, _ in .success(()) },
+            bootstrapWriter: { _, _, _, _, _ in .success(()) },
             artifactsProvider: { fixture.artifacts },
             firmwareVerifier: { _, _ in nil },
-            workspaceEjectFallback: { _ in true },
+            workspaceEjectFallback: { _, _ in true },
             unlockRetryDelayNanoseconds: 1_000_000,
             backupPollIntervalNanoseconds: 5_000_000,
             postEjectHoldNanoseconds: 5_000_000,
@@ -770,13 +771,93 @@ final class FirstInstallWizardTests: XCTestCase {
         controller.startPrepare(bundledManifest: fixture.manifest)
         await controller.awaitPipelineForTesting()
 
-        XCTAssertEqual(script.subcommands, ["unmount", "prepare-new-device"])
+        XCTAssertEqual(script.subcommands, [])
         XCTAssertEqual(script.count("install-firmware"), 0)
         XCTAssertEqual(script.count("eject"), 0)
         XCTAssertEqual(controller.stage, .preparing)
         XCTAssertEqual(controller.failure?.stage, .preparing)
         XCTAssertEqual(controller.failure?.stepTitle, "Verify Firmware Part")
         XCTAssertEqual(controller.failure?.message, "Refused firmware part digest mismatch")
+    }
+
+    func testFirmwareRetryNeverRepartitionsOrBootstrapsAgain() async throws {
+        let fixture = try makeArtifactFixture()
+        let script = FirstInstallHelperScript(queues: [
+            "unmount": [ok()], "prepare-new-device": [ok()],
+            "install-firmware": [fail("read-back failed"), ok("verified")],
+            "eject": [ok()]])
+        let volumes = FirstInstallBox<[String]>([])
+        let (controller, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+            script: script, recordedBootstrapVolumes: volumes)
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+        controller.startPrepare()
+        await controller.awaitPipelineForTesting()
+        XCTAssertEqual(controller.failure?.stepTitle, "Install Firmware")
+        controller.retry()
+        await controller.awaitPipelineForTesting()
+        await controller.awaitDFUWatcherForTesting()
+        XCTAssertEqual(controller.stage, .complete)
+        XCTAssertEqual(script.subcommands, ["unmount", "prepare-new-device", "install-firmware",
+                                            "install-firmware", "eject"])
+        XCTAssertEqual(volumes.get(), ["DenPod"])
+    }
+
+    func testLiveVerifierRejectsPlaceholderDigest() throws {
+        let fixture = try makeArtifactFixture()
+        XCTAssertNotNil(FirstInstallWizardController.liveFirmwareVerifier()(fixture.partURL, fixture.manifest))
+    }
+
+    func testEjectRetryOnlyRepeatsEject() async throws {
+        let fixture = try makeArtifactFixture()
+        let script = FirstInstallHelperScript(queues: [
+            "unmount": [ok()], "prepare-new-device": [ok()],
+            "install-firmware": [ok("verified")], "eject": [fail("busy"), ok()]])
+        let (controller, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+                                             script: script, fallbackEjects: false)
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+        controller.startPrepare()
+        await controller.awaitPipelineForTesting()
+        XCTAssertEqual(controller.failure?.stepTitle, "Eject Device")
+        controller.retry()
+        await controller.awaitPipelineForTesting()
+        await controller.awaitDFUWatcherForTesting()
+        XCTAssertEqual(controller.stage, .complete)
+        XCTAssertEqual(script.subcommands, ["unmount", "prepare-new-device", "install-firmware",
+                                            "eject", "eject"])
+    }
+
+    func testDifferentBootloaderStopsBeforeClaim() async throws {
+        let fixture = try makeArtifactFixture()
+        try Data("other".utf8).write(to: fixture.bootloaderURL)
+        let script = FirstInstallHelperScript(queues: [:])
+        let (controller, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+                                            script: script)
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+        controller.startPrepare()
+        await controller.awaitPipelineForTesting()
+        XCTAssertEqual(controller.failure?.stepTitle, "Verify Bootloader")
+        XCTAssertTrue(script.subcommands.isEmpty)
+    }
+
+    func testBootstrapFailureStopsBeforeFirmwareAndDFU() async throws {
+        let fixture = try makeArtifactFixture()
+        let script = FirstInstallHelperScript(queues: [
+            "unmount": [ok("unmounted")], "prepare-new-device": [ok("prepared")]])
+        let (controller, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+            script: script, bootstrapResult: .failure(CocoaError(.fileWriteUnknown)))
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+        controller.startPrepare()
+        await controller.awaitPipelineForTesting()
+        XCTAssertEqual(controller.failure?.stepTitle, "Write Bootstrap Files")
+        XCTAssertEqual(script.subcommands, ["unmount", "prepare-new-device"])
     }
 
     // MARK: - view instantiation & morph visual state mapping

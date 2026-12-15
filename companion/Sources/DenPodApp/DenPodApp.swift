@@ -19,7 +19,7 @@ import DenPodCompanion
 
 @main
 public struct DenPodApp: App {
-    @State private var store = CompanionStore()
+    @State private var store: CompanionStore
 
     public init() {
         // §5.2's two families travel in the bundle rather than in the OS, so
@@ -27,10 +27,13 @@ public struct DenPodApp: App {
         // `DenPodTheme` is resolved. Registration is idempotent and quiet when
         // there is no app bundle, which is the `swift test` case.
         FontRegistrar.registerBundledFonts()
+        let store = CompanionStore()
+        store.presentFirstInstallIfNeeded()
+        _store = State(initialValue: store)
     }
 
     public var body: some Scene {
-        WindowGroup(id: "main") {
+        Window("DenPod", id: "main") {
             ContentView()
                 .environment(store)
         }
@@ -52,6 +55,7 @@ public struct DenPodApp: App {
                     }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(store.deviceWizardActive)
 
                 Divider()
 
@@ -61,7 +65,7 @@ public struct DenPodApp: App {
                     }
                 }
                 .keyboardShortcut("y", modifiers: [.command, .shift])
-                .disabled(!canStartSync)
+                .disabled(!store.canStartLibrarySync)
 
                 Button("Cancel Sync") {
                     store.cancelSync()
@@ -99,15 +103,7 @@ public struct DenPodApp: App {
         .windowBackgroundDragBehavior(.enabled)
     }
 
-    private var canStartSync: Bool {
-        store.monitor.connectedDevice != nil
-            && store.isSnapshotLoaded
-            && !store.isSyncing
-            && store.overflowBytes == nil
-            && !(store.isServiceMode && store.serviceModeReadOnly)
-            && (store.pendingCount > 0 || store.settingsAndPlaylistsDirty
-                || !store.pendingDeviceRemovalPaths.isEmpty)
-    }
+
 
     private struct SimulatorCommands: Commands {
         @Environment(\.openWindow) private var openWindow

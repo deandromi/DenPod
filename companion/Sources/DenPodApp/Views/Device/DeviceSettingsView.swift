@@ -681,7 +681,7 @@ public struct DeviceSettingsView: View {
 
     private static let backlightOptions: [Int] = [5, 15, 30, 60, 0]
 
-    private static let sleepTimerOptions: [Int] = [0, 15, 30, 45, 60]
+    private static let sleepTimerOptions: [Int] = DeviceSettings.sleepTimerMinutesOptions
 
     private static let eqBandLabels: [String] = [
         "60 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz"

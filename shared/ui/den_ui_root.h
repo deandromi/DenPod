@@ -3,10 +3,7 @@
  * Left:  the §4.1 navigation list — eight rows at the settled row height,
  *        12 px margin, 3 px edge mark on the active row (§5.4). Games holds
  *        the row Recently added held: the root stays at eight whole rows
- *        (§4.1, as amended 2026-12-11). The Recently added screen itself
- *        (den_ui_recent) remains implemented and routable; it is simply no
- *        longer reached from the root, its albums remaining reachable via
- *        Albums and Artists.
+ *        (§4.1, as amended 2026-12-11).
  * Top:   DenPod wordmark and §5.3's isometric room in the corner (§15.2).
  * Right: top half mirrors the selected row's context; bottom half anchors
  *        Now Playing (56x56 art, title, artist, progress hairline).
@@ -14,7 +11,7 @@
  * Sleep timer is inline: pressing Centre on "Sleep timer" moves focus into
  * the right-hand preview pane rather than pushing a new screen; pressing
  * Centre again sets the timer and returns focus to the list. The preview shows
- * a four-row window over the six options (Off, 15, 30, 45, 60, End of album)
+ * a four-row window over the options (Off, 10 to 120 minutes, End of album)
  * and scrolls the window to keep the cursor or the active choice in view.
  */
 #ifndef DEN_UI_ROOT_H_INCLUDED
@@ -28,9 +25,9 @@
 #include "den_ui_type.h"
 
 #define DEN_UI_ROOT_COUNT 8u
-/* Sleep preview scrolls a four-row window over six options. */
+/* Sleep preview scrolls a four-row window over fourteen options. */
 #define DEN_UI_ROOT_PREVIEW_ROWS 3u
-#define DEN_UI_ROOT_SLEEP_COUNT 6u
+#define DEN_UI_ROOT_SLEEP_COUNT 14u
 #define DEN_UI_ROOT_SLEEP_VISIBLE 4u
 #define DEN_UI_ROOT_COVER_SIZE 56u
 
@@ -55,10 +52,18 @@ typedef enum den_ui_root_focus
 typedef enum den_ui_root_sleep
 {
     DEN_UI_SLEEP_OFF = 0,
-    DEN_UI_SLEEP_15M,
+    DEN_UI_SLEEP_10M,
+    DEN_UI_SLEEP_20M,
     DEN_UI_SLEEP_30M,
-    DEN_UI_SLEEP_45M,
+    DEN_UI_SLEEP_40M,
+    DEN_UI_SLEEP_50M,
     DEN_UI_SLEEP_60M,
+    DEN_UI_SLEEP_70M,
+    DEN_UI_SLEEP_80M,
+    DEN_UI_SLEEP_90M,
+    DEN_UI_SLEEP_100M,
+    DEN_UI_SLEEP_110M,
+    DEN_UI_SLEEP_120M,
     DEN_UI_SLEEP_ALBUM
 } den_ui_root_sleep;
 
@@ -97,6 +102,7 @@ typedef struct den_ui_root
     uint8_t sleep_first;    /* first of the four visible sleep rows */
     den_ui_root_preview previews[DEN_UI_ROOT_COUNT];
     den_ui_root_now_playing now_playing;
+    const char *update_notice; /* successful first boot of a verified image */
     den_ui_room_state room_override; /* QUIET/PLAYING derived if QUIET */
 } den_ui_root;
 

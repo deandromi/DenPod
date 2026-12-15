@@ -248,6 +248,7 @@ static int case_warm_boot_attaches_without_a_flash(void)
     uint32_t transfers;
     uint32_t events;
     uint32_t edges;
+    uint32_t writes;
 
     /* A cold boot first, because that is what leaves the model in the state a
      * real bootloader hands over: display on, rows covered, light on. */
@@ -266,6 +267,7 @@ static int case_warm_boot_attaches_without_a_flash(void)
     events = fp_get()->events;
     edges = light.edges;
 
+    writes = fp_i2c_get()->register_writes;
     /* The second program over the same lit panel. */
     CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
                           den_fake_wheel_read), DEN_OK);
@@ -274,6 +276,7 @@ static int case_warm_boot_attaches_without_a_flash(void)
     CHECK_EQ(app.booted, 1u);
     CHECK_EQ(app.panel_error, DEN_OK);
 
+    CHECK_EQ(fp_i2c_get()->register_writes, writes);
     /* den_bringup_attach wrote nothing to the glass and toggled nothing. */
     CHECK_EQ(fp_get()->pixels_written, pixels);
     CHECK_EQ(fp_get()->windows, windows);
@@ -638,6 +641,23 @@ static int case_boot_lands_in_root(void)
     return 0;
 }
 
+static int case_update_confirmation(void)
+{
+    CHECK_EQ(boot_the_app_at(0xFFFF0000u), 0);
+    CHECK(app.ui_router.root.update_notice == NULL);
+    den_app_confirm_update(&app);
+    CHECK(pass_ok());
+    CHECK(app.ui_router.root.update_notice != NULL);
+    den_fake_time_advance(6000000u);
+    CHECK(pass_ok());
+    CHECK(app.ui_router.root.update_notice == NULL);
+    den_app_confirm_update(&app);
+    CHECK(detent(1));
+    CHECK(app.ui_router.root.update_notice == NULL);
+    CHECK_EQ(app.ui_router.root.selected, 1u);
+    return 0;
+}
+
 /* A wheel turn moves §4.1's selection, and Centre on Settings opens §4.7. */
 static int case_wheel_and_centre_open_settings(void)
 {
@@ -770,11 +790,11 @@ static int case_sleep_timer_fires(void)
 
     /* The Root's inline row writes this field; the case is about the timer, so
      * it writes the field the row writes. */
-    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_10M;
     CHECK(pass_ok());
     CHECK(app.sleep_deadline_us != 0u);
 
-    den_fake_time_advance(15u * 60u * 1000000u);
+    den_fake_time_advance(10u * 60u * 1000000u);
     CHECK(pass_ok());
 
     CHECK_EQ(app.sleep_expired, 1u);
@@ -791,16 +811,16 @@ static int case_sleep_timer_fires(void)
     return 0;
 }
 
-/* The two long timed choices the unified timer added: 45 and 60 minutes, the
+/* The two long timed choices the unified timer added: 40 and 120 minutes, the
  * second counted by wrap-safe deltas across den_time_t's 32-bit wrap. */
 static int case_sleep_timer_long_options_fire(void)
 {
     CHECK_EQ(boot_the_app(), 0);
     app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "Always on";
-    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_45M;
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_40M;
     CHECK(pass_ok());
-    CHECK_EQ(app.sleep_remaining_us, 45u * 60u * 1000000u);
-    den_fake_time_advance(44u * 60u * 1000000u);
+    CHECK_EQ(app.sleep_remaining_us, 40u * 60u * 1000000u);
+    den_fake_time_advance(39u * 60u * 1000000u);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_expired, 0u);
     CHECK_EQ(app.sleep_remaining_us, 60u * 1000000u);
@@ -810,13 +830,17 @@ static int case_sleep_timer_long_options_fire(void)
     CHECK_EQ(app.light_off, 1u);
     CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_OFF);
 
-    /* 60 minutes starting near the wrap: arm, wrap, fire exactly once. */
+    /* 120 minutes starting near the wrap: arm, wrap, fire exactly once. */
     CHECK_EQ(boot_the_app(), 0);
     app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value = "Always on";
     den_fake_time_set(0xFFFF0000u);
-    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_60M;
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_120M;
     CHECK(pass_ok());
-    CHECK_EQ(app.sleep_remaining_us, 60u * 60u * 1000000u);
+    CHECK(app.sleep_remaining_us == 7200000000ULL);
+    den_fake_time_advance(60u * 60u * 1000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK(app.sleep_remaining_us == 3600000000ULL);
     den_fake_time_advance(59u * 60u * 1000000u);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_expired, 0u);
@@ -880,15 +904,15 @@ static int case_sleep_timer_disarmed_while_sync(void)
      * during the long advance below and muddy the sleep assertion. */
     app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value =
         "Always on";
-    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_10M;
     CHECK(pass_ok());
-    CHECK_EQ(app.sleep_remaining_us, 15u * 60u * 1000000u);
+    CHECK_EQ(app.sleep_remaining_us, 10u * 60u * 1000000u);
     CHECK(app.sleep_deadline_us != 0u);
     CHECK_EQ(app.prefs_faults, 0u);
     handle = tsm_handle();
     CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
     CHECK_EQ(den_prefs_load_sleep_timer(&store_again, &value), DEN_OK);
-    CHECK_EQ(value, 15u);
+    CHECK_EQ(value, 10u);
 
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SYNC), DEN_OK);
     CHECK(pass_ok());
@@ -907,7 +931,7 @@ static int case_sleep_timer_disarmed_while_sync(void)
     CHECK_EQ(den_prefs_load_sleep_album(&store_again, &value), DEN_OK);
     CHECK_EQ(value, 0u);
 
-    den_fake_time_advance(15u * 60u * 1000000u);
+    den_fake_time_advance(10u * 60u * 1000000u);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_expired, 0u);
     CHECK_EQ(app.light_off, 0u);
@@ -922,16 +946,16 @@ static int case_sleep_timer_disarmed_while_sync(void)
              (uint8_t)DEN_UI_SLEEP_OFF);
     CHECK_EQ(app.sleep_remaining_us, 0u);
     CHECK_EQ(app.sleep_deadline_us, 0u);
-    den_fake_time_advance(15u * 60u * 1000000u);
+    den_fake_time_advance(10u * 60u * 1000000u);
     CHECK(pass_ok());
     CHECK_EQ(app.sleep_expired, 0u);
     CHECK_EQ(app.light_off, 0u);
     CHECK_EQ(app.sleep_remaining_us, 0u);
 
-    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_15M;
+    app.ui_router.root.sleep_active = (uint8_t)DEN_UI_SLEEP_10M;
     CHECK(pass_ok());
-    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_15M);
-    CHECK_EQ(app.sleep_remaining_us, 15u * 60u * 1000000u);
+    CHECK_EQ(den_ui_router_sleep_mode(&app.ui_router), DEN_UI_SLEEP_10M);
+    CHECK_EQ(app.sleep_remaining_us, 10u * 60u * 1000000u);
     CHECK(app.sleep_deadline_us != 0u);
 
     /* End of album is a sleep-timer selection too: Sync clears it and the
@@ -1865,6 +1889,12 @@ static int case_power_governor_helpers(void)
     CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 8000u);
     app.light_off = 1u;
     CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 100000u);
+    app.input.wheel.quarter = 1;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 4000u);
+    app.input.wheel.quarter = 0;
+    app.input.wheel.raw ^= 4u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 4000u);
+    app.input.wheel.raw ^= 4u;
 
     playback.started = 1u;
     playback.refused = 0u;
@@ -1922,12 +1952,13 @@ static const struct den_test_case cases[] = {
      case_boot_applies_brightness_without_prefs},
     {"one band per pass", case_loop_one_band_per_pass},
     {"an idle pass touches nothing", case_loop_idle_touches_nothing},
+    {"update confirmation expires or yields to input", case_update_confirmation},
     {"the boot lands in the Root screen", case_boot_lands_in_root},
     {"a turn and Centre open Settings", case_wheel_and_centre_open_settings},
     {"the accent row cycles to Blue", case_accent_row_cycles_to_blue},
     {"the backlight times out and wakes", case_backlight_timeout_and_wake},
     {"the sleep timer fires once", case_sleep_timer_fires},
-    {"the sleep timer handles 45 and 60 minutes",
+    {"the sleep timer handles 40 and 120 minutes",
      case_sleep_timer_long_options_fire},
     {"the sleep timer cancels", case_sleep_timer_cancels},
     {"the sleep timer is disarmed while syncing",

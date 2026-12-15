@@ -21,7 +21,7 @@ public struct SyncControlFooter: View {
                     updateBanner
                 }
 
-                if store.interruptedResumeAvailable && !store.isSyncing {
+                if store.interruptedResumeAvailable && !store.isSyncing && !store.isSyncStarting {
                     resumeBanner
                 }
 
@@ -172,7 +172,7 @@ public struct SyncControlFooter: View {
                 }
                 .buttonStyle(.glassProminent)
                 .tint(store.isSyncing ? DenPodTheme.roomSync : store.accent.color)
-                .disabled(!canStartSync)
+                .disabled(!store.canStartLibrarySync)
 
                 if store.isSyncing {
                     Button {
@@ -244,21 +244,15 @@ public struct SyncControlFooter: View {
 
     // MARK: - Helpers
 
-    private var canStartSync: Bool {
-        store.monitor.connectedDevice != nil
-            && store.isSnapshotLoaded
-            && !store.isSyncing
-            && store.overflowBytes == nil
-            && !(store.isServiceMode && store.serviceModeReadOnly)
-            && (store.pendingCount > 0 || store.settingsAndPlaylistsDirty)
-    }
+
 
     /// The sync button's title: while the connected device has not been
     /// read yet there is no snapshot to sync from, so the button says so
-    /// (and `canStartSync` keeps it disabled) instead of offering a sync
+    /// (and `canStartLibrarySync` keeps it disabled) instead of offering a sync
     /// that would write settings and an index from an empty placeholder.
     private var syncButtonTitle: String {
         if store.isSyncing { return "Syncing…" }
+        if store.isSyncStarting { return "Preparing sync…" }
         if store.monitor.connectedDevice != nil && !store.isSnapshotLoaded {
             return "Reading device…"
         }
@@ -296,6 +290,10 @@ public struct SyncControlFooter: View {
         }
         if store.pendingCount > 0 {
             return "\(store.pendingCount) pending"
+        }
+        if !store.pendingDeviceRemovalPaths.isEmpty {
+            let count = store.pendingDeviceRemovalPaths.count
+            return count == 1 ? "1 removal pending" : "\(count) removals pending"
         }
         if store.settingsAndPlaylistsDirty {
             return "Settings or playlists updated"

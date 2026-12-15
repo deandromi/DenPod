@@ -619,7 +619,7 @@ static int case_sleep_timer_round_trips_and_settings_bin_byte32(void)
     CHECK_EQ(minutes, 0xFFu);
 
     /* A value outside the offered set is refused and writes nothing. */
-    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 20u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 21u), DEN_ERR_ARGUMENT);
     CHECK_EQ(prefs.writes, 0u);
 
     CHECK_EQ(den_prefs_save_sleep_timer(&prefs, 45u), DEN_OK);

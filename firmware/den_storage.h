@@ -255,14 +255,16 @@ int den_storage_state_window(const den_storage *storage, uint64_t *base,
 
 /* §10.5's promotion, on a caller's sector seam: read the boot state, mark
  * `slot` good if it is trying (a no-op when it is already good), and write the
- * new state back. This is the record layer's own contract reached through
+ * new state back. Optional changed reports a successful trying-to-good write.
+ * This is the record layer's own contract reached through
  * den_bootstate_promote; nothing here re-implements it (§3.1.2).
  *
  * The refusals are mapped to §12.15's one vocabulary: DEN_REFUSE_NONE is
  * DEN_OK, ARGUMENT is DEN_ERR_ARGUMENT, TIMEOUT is DEN_ERR_TIMEOUT, and every
  * other refusal — a record that does not validate, a slot with no image — is
  * DEN_ERR_STATE. Errors: DEN_ERR_ARGUMENT, DEN_ERR_TIMEOUT, DEN_ERR_STATE. */
-den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot);
+den_err den_storage_promote_io(const den_sector_io *io, uint32_t slot,
+                               uint8_t *changed);
 
 /* §10.5's promotion for a boot whose handoff page names no slot: the state
  * itself says which slot is running, so read it and promote `active_slot`.
@@ -312,12 +314,14 @@ den_err den_storage_flush_media(den_storage *storage);
  * does (base 0, the MBR's partition starts and ends, the known Apple 6G/7G
  * shrouded boundaries, each with its ±8-sector 4 KiB neighbours), promote the
  * slot, and flush the drive's cache so the promotion is on the medium.
+ * Optional confirmed reports only a new promotion after a successful flush.
  *
  * This is the firmware's half of §10.5: the image being tested says it works,
  * and only then is the slot it came from marked good. Errors: DEN_ERR_STATE
  * when the drive is not open or the records are not found, and the mapping
  * above for the promotion itself. */
-den_err den_storage_promote_slot(den_storage *storage, uint32_t slot);
+den_err den_storage_promote_slot(den_storage *storage, uint32_t slot,
+                                 uint8_t *confirmed);
 
 /* The fallback above, on an open drive: locate the records, promote the active
  * slot, and flush on success. The same errors as den_storage_promote_slot. */

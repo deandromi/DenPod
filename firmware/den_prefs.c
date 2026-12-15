@@ -576,10 +576,20 @@ static uint8_t prefs_sleep_timer_valid(uint8_t minutes)
     switch (minutes)
     {
     case 0u:
-    case 15u:
+    case 15u: /* legacy */
+    case 45u: /* legacy */
+    case 10u:
+    case 20u:
     case 30u:
-    case 45u:
+    case 40u:
+    case 50u:
     case 60u:
+    case 70u:
+    case 80u:
+    case 90u:
+    case 100u:
+    case 110u:
+    case 120u:
         return 1u;
     default:
         return 0u;

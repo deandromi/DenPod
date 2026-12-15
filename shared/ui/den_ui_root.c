@@ -30,14 +30,22 @@ static const char *const root_labels[DEN_UI_ROOT_COUNT] = {
 
 static const char *const sleep_labels[DEN_UI_ROOT_SLEEP_COUNT] = {
     "Off",
-    "15 minutes",
+    "10 minutes",
+    "20 minutes",
     "30 minutes",
-    "45 minutes",
+    "40 minutes",
+    "50 minutes",
     "60 minutes",
+    "70 minutes",
+    "80 minutes",
+    "90 minutes",
+    "100 minutes",
+    "110 minutes",
+    "120 minutes",
     "End of album"
 };
 
-/* Keep the four-row window over the six options from clipping the row the
+/* Keep the four-row window over the fourteen options from clipping the row the
  * person is pointing at. */
 static void root_sleep_keep_visible(den_ui_root *root)
 {
@@ -153,6 +161,7 @@ void den_ui_root_init(den_ui_root *root)
     {
         return;
     }
+    root->update_notice = NULL;
     root->selected = 0u;
     root->focus = (uint8_t)DEN_UI_ROOT_FOCUS_NAV;
     root->sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
@@ -557,7 +566,17 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
     (void)den_ui_fill(frame, vline, DEN_UI_HAIRLINE_ROLE);
 
     /* Right column: context + Now Playing */
-    draw_context_preview(frame, root);
+    if (root->update_notice != NULL)
+    {
+        (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_RIGHT_X, 60,
+                               "Update complete", DEN_UI_INK);
+        (void)den_ui_type_draw(frame, DEN_UI_INFO, ROOT_RIGHT_X, 84,
+                               root->update_notice, DEN_UI_MUTED);
+    }
+    else
+    {
+        draw_context_preview(frame, root);
+    }
     draw_now_playing(frame, &root->now_playing);
 
     return DEN_OK;

@@ -94,10 +94,10 @@ static int test_root_sleep_inline_focus(void)
 
     /* Wheel moves inside preview only, clamped to the last option (album). */
     den_ui_root_move(&root, 2);
-    CHECK_EQ(root.sleep_cursor, DEN_UI_SLEEP_30M);
+    CHECK_EQ(root.sleep_cursor, DEN_UI_SLEEP_20M);
     CHECK_EQ(root.selected, DEN_UI_ROOT_SLEEP);
 
-    den_ui_root_move(&root, 10);
+    den_ui_root_move(&root, 20);
     CHECK_EQ(root.sleep_cursor, DEN_UI_SLEEP_ALBUM);
     /* The four-row window scrolled so the cursor row stays visible. */
     CHECK_EQ(root.sleep_first, (uint8_t)(DEN_UI_ROOT_SLEEP_COUNT
@@ -108,27 +108,27 @@ static int test_root_sleep_inline_focus(void)
     CHECK_EQ(root.focus, DEN_UI_ROOT_FOCUS_NAV);
     CHECK_EQ(root.sleep_active, DEN_UI_SLEEP_OFF);
 
-    /* Re-enter preview, pick 15 minutes, confirm with Centre. */
+    /* Re-enter preview, pick 10 minutes, confirm with Centre. */
     CHECK_EQ(den_ui_root_press_center(&root, &target), DEN_UI_ROOT_ACT_NONE);
     den_ui_root_move(&root, 1);
     CHECK_EQ(den_ui_root_press_center(&root, &target),
              DEN_UI_ROOT_ACT_SLEEP_SET);
-    CHECK_EQ(root.sleep_active, DEN_UI_SLEEP_15M);
+    CHECK_EQ(root.sleep_active, DEN_UI_SLEEP_10M);
     CHECK_EQ(root.focus, DEN_UI_ROOT_FOCUS_NAV);
     return 0;
 }
 
-static int test_root_sleep_six_options(void)
+static int test_root_sleep_all_options(void)
 {
     den_ui_root root;
     uint32_t i;
 
     den_ui_root_init(&root);
-    CHECK_EQ(DEN_UI_ROOT_SLEEP_COUNT, 6u);
+    CHECK_EQ(DEN_UI_ROOT_SLEEP_COUNT, 14u);
     CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_OFF), "Off");
-    CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_15M), "15 minutes");
+    CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_10M), "10 minutes");
     CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_30M), "30 minutes");
-    CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_45M), "45 minutes");
+    CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_40M), "40 minutes");
     CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_60M), "60 minutes");
     CHECK_STR(den_ui_root_sleep_label(DEN_UI_SLEEP_ALBUM), "End of album");
     CHECK(den_ui_root_sleep_label((den_ui_root_sleep)DEN_UI_ROOT_SLEEP_COUNT)
@@ -151,9 +151,9 @@ static int test_root_sleep_six_options(void)
 
     /* External selection (import/restore) moves active and cursor together. */
     root.selected = 0u;
-    den_ui_root_set_sleep(&root, DEN_UI_SLEEP_45M);
-    CHECK_EQ(root.sleep_active, DEN_UI_SLEEP_45M);
-    CHECK_EQ(root.sleep_cursor, DEN_UI_SLEEP_45M);
+    den_ui_root_set_sleep(&root, DEN_UI_SLEEP_40M);
+    CHECK_EQ(root.sleep_active, DEN_UI_SLEEP_40M);
+    CHECK_EQ(root.sleep_cursor, DEN_UI_SLEEP_40M);
     CHECK(root.sleep_first <= root.sleep_cursor);
     CHECK((uint32_t)(root.sleep_cursor - root.sleep_first)
           < DEN_UI_ROOT_SLEEP_VISIBLE);
@@ -208,7 +208,7 @@ static const struct den_test_case cases[] = {
     { "room_guards_and_draw", test_room_guards_and_draw },
     { "root_nav_and_clamp", test_root_nav_and_clamp },
     { "root_sleep_inline_focus", test_root_sleep_inline_focus },
-    { "root_sleep_six_options", test_root_sleep_six_options },
+    { "root_sleep_all_options", test_root_sleep_all_options },
     { "root_draw_states", test_root_draw_states }
 };
 

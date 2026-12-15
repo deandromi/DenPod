@@ -40,7 +40,6 @@ SCREEN_IDS = [
     "08_podcast_detail",
     "09_audiobooks",
     "10_audiobook_detail",
-    "11_recent",
     "12_settings",
     "13_equalizer",
     "14_now_playing",
@@ -50,7 +49,7 @@ SCREEN_IDS = [
 ]
 STATE_IDS = ["state_hold", "state_low_battery", "state_backlight_off"]
 ACCENT_IDS = [f"accent_{index}" for index in range(5)]
-# The sub-views and states captured after the eighteen screens, in capture
+# The sub-views and states captured after the seventeen screens, in capture
 # order: the Albums letter ladder, two deeper Settings states, an adjusted
 # equalizer curve, and Now Playing's Minimal/Lyrics/Queue views plus the
 # volume overlay.

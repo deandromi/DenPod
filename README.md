@@ -39,7 +39,9 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 
 ## Installation
 
-The whole installation process can be done either manually or semi-automatically via the DenPod application. Semi-automatic installation is however at the moment not the most stable and consistent and can bug out on you randomly during installation. DenPod currently expects a user to be well experienced with the terminal if the semi-automatic installation process fails via the companion application. If that may happen, then fully manual installation is required and can be done as seen here below.
+Open **DenPod.app** to start First Install. Choose **Set up my iPod** or **Explore first**. You can reopen setup from **Updates & Repair**. First Install erases the selected disk. Check the disk and choose a verified backup before continuing.
+
+Keep the iPod connected while DenPod prepares and ejects it. Follow the prompts on your Mac to enter DFU mode. If preparation stops, check the failed step and use **Retry** in the same session. Returning to setup starts a new preparation. The revised flow still needs a hardware run. The manual steps below are available for experienced users.
 
 ---
 
@@ -51,7 +53,9 @@ Make sure you have an iPod Classic 6th or 7th generation iPod. You are responsib
 
 **Get the DenPod binaries.** Pick whichever option is easier for you.
 
-**Option A — Download a release (easiest):** Download `DenPod.app` (or `.dmg`), `bootloader-ipod6g.ipod`, and `firmware-ipod6g-dev.part` from the GitHub Releases page and place them under `/path/to/...`, for example as `/path/to/DenPod.app`, `/path/to/bootloader-ipod6g.ipod`, and `/path/to/firmware-ipod6g-dev.part`. If macOS Gatekeeper blocks the ad-hoc signed app once it is installed in `/Applications`, run this once:
+**Option A — Download a release (easiest)**
+
+Get `DenPod-macOS.dmg` from GitHub Releases and copy `DenPod.app` to `/Applications`. For manual installation, also download `DenPod-bootloader-ipod6g.ipod` and `DenPod-firmware-ipod6g-dev.part` from the same release. The `.denpod` package is for firmware updates. If macOS Gatekeeper blocks the ad-hoc signed app once it is installed in `/Applications`, run this once:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/DenPod.app
@@ -118,7 +122,7 @@ You do not need to calculate any sectors yourself. The script handles the layout
 Keep the iPod connected in Apple Disk Mode and run:
 
 ```sh
-bash /path/to/DenPod/tools/install/den_install_firmware.sh --disk /dev/diskN --part /path/to/firmware-ipod6g-dev.part
+bash /path/to/DenPod/tools/install/den_install_firmware.sh --disk /dev/diskN --part /path/to/DenPod-firmware-ipod6g-dev.part
 ```
 
 If you built locally, `--part /path/to/DenPod/build/release/firmware-ipod6g-dev.part` can be omitted or specified explicitly. The script auto-detects whether the `.part` file starts at sector `0` or sector `0x4000` (`partition` vs `records`), writes the firmware payload safely at LBA `16384` without overwriting MBR sector `0` or HFS+, verifies the `DENPBOOT` header back from disk, and ejects the iPod cleanly.
@@ -132,8 +136,10 @@ Put the iPod into **DFU mode**: hold **Menu + Select (Center)** for ~12 seconds 
 Watch Terminal 2 until it prints a detected DFU device, then press **Ctrl-C** in Terminal 2 and immediately flash the bootloader (**never pass `--single`** — `--bl-inst` permanently installs the bootloader):
 
 ```sh
-/path/to/mks5lboot --bl-inst /path/to/bootloader-ipod6g.ipod
+/path/to/mks5lboot --bl-inst /path/to/DenPod-bootloader-ipod6g.ipod
 ```
+
+For a local build, pass `/path/to/DenPod/build/release/bootloader-ipod6g.ipod` to `--bl-inst`.
 
 Wait for the iPod to reboot into DenPod. Once DenPod has booted, go back to Terminal 1 and press **Ctrl-C** to stop `den_apple_monitor.py` so macOS resumes normal USB handling.
 
