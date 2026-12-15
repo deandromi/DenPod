@@ -811,8 +811,9 @@ static int case_playback_seek_scrub_and_mp3_anchors(void)
         }
     }
     CHECK_EQ(den_playback_bridge_seek_ms(&playback, 500u), DEN_OK);
-    /* anchor 0 -> seg [0..1000 ms]: a0=5000, a1=5083 => 5000 + 83*500/1000 = 5041 */
-    CHECK_EQ(playback.file_offset, 5041u);
+    /* Twelve anchors span eleven intervals. The first ends at 12000/11
+     * = 1090 ms, so the offset is 5000 + 83*500/1090 = 5038. */
+    CHECK_EQ(playback.file_offset, 5038u);
 
     index_fixture_free(&fx);
     return 0;

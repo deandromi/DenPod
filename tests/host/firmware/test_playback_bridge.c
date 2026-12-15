@@ -2633,6 +2633,160 @@ static int case_rg_wav_data_ends_at_window_boundary(void)
     return 0;
 }
 
+/* --- MP3 seek anchors are DEN_INDEX_SEEK_ANCHORS - 1 intervals ----------
+ *
+ * The writer's table is endpoint-inclusive: anchor k is the frame at
+ * fraction k/11 of the file, anchor 11 the last frame (the companion's
+ * MP3SeekTableBuilder picks slot * lastIndex / (anchorCount - 1)). The
+ * bridge must therefore divide the track into eleven intervals, not
+ * twelve. The fixture's own seek values (record * 1000 + anchor * 83)
+ * are replaced in memory with a known CBR-shaped table a_k = k * 7000
+ * inside a 80388-byte synthetic MP3 (the s_mp3_large shape above), and
+ * record 7's duration is set to 180000 ms. Record 8 has no seek table
+ * (stride 7) and keeps the proportional fallback.
+ *
+ * Halfway between anchors 5 and 6 is 90000 ms: seg 5/11..6/11 starts at
+ * 81818, seg_len is 16363, into is 8182, so the landing is
+ * 35000 + 7000 * 8182 / 16363 = 38500 — not a6 (42000), which is where
+ * twelfths land. At 179000 ms the interval is the last one (anchor 10),
+ * landing at 76572, inside (a10, a11), not on the last frame. */
+
+static uint32_t seek_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t seek_rd64(const uint8_t *p)
+{
+    return (uint64_t)seek_rd32(p) | ((uint64_t)seek_rd32(p + 4) << 32);
+}
+
+static void seek_wr64(uint8_t *p, uint64_t value)
+{
+    put32(p, (uint32_t)value);
+    put32(p + 4, (uint32_t)(value >> 32));
+}
+
+static int case_mp3_seek_anchor_intervals(void)
+{
+    struct index_fixture fx;
+    den_model_track seekable;
+    den_model_track plain;
+    uint64_t anchor_value = 0u;
+    uint64_t seek_index_off;
+    uint64_t seek_data_off;
+    uint32_t seek_entries;
+    uint32_t entry;
+    uint32_t data_off = 0u;
+    int found = 0;
+    uint32_t i;
+
+    fresh();
+    memset(&lib, 0, sizeof lib);
+    memset(&idx_source, 0, sizeof idx_source);
+    den_ui_router_init(&app.ui_router);
+    den_library_bridge_init(&lib, &app);
+    s_map_count = 0u;
+    s_attempts = 0u;
+    CHECK_EQ(index_fixture_build(&fx, 30u, 0u, 7u), 0);
+
+    /* Records 7 (seekable, 7 % 7 == 0) and 8 (plain) claim 180 s. */
+    put32(fx.bytes + 4096u + 7u * DEN_INDEX_RECORD_BYTES + 28u, 180000u);
+    put32(fx.bytes + 4096u + 8u * DEN_INDEX_RECORD_BYTES + 28u, 180000u);
+
+    seek_index_off = seek_rd64(fx.bytes + 56);
+    seek_data_off = seek_rd64(fx.bytes + 64);
+    seek_entries = seek_rd32(fx.bytes + 72);
+    for (entry = 0u; entry < seek_entries; ++entry)
+    {
+        const uint8_t *at = fx.bytes + (size_t)seek_index_off + entry * 12u;
+
+        if (seek_rd32(at) == 7u)
+        {
+            data_off = seek_rd32(at + 4);
+            found = 1;
+            break;
+        }
+    }
+    CHECK(found != 0);
+    for (i = 0u; i < DEN_INDEX_SEEK_ANCHORS; ++i)
+    {
+        seek_wr64(fx.bytes + (size_t)seek_data_off + data_off + i * 8u,
+                  (uint64_t)i * 7000u);
+    }
+
+    idx_source.bytes = fx.bytes;
+    idx_source.size = (uint64_t)fx.size;
+    CHECK_EQ(den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
+                                           idx_source.size),
+             DEN_OK);
+    den_playback_bridge_bind_library(&bridge, &lib);
+
+    memset(&s_mp3_large, 0, sizeof s_mp3_large);
+    for (i = 0u; i < 77u; ++i)
+    {
+        uint32_t off = i * 1044u;
+
+        s_mp3_large.bytes[off] = 0xFFu;
+        s_mp3_large.bytes[off + 1u] = 0xFBu;
+        s_mp3_large.bytes[off + 2u] = 0xE0u;
+        s_mp3_large.bytes[off + 3u] = 0x00u;
+    }
+    s_mp3_large.size = 77u * 1044u;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_MP3,
+                                      mp3_large_read, &s_mp3_large,
+                                      s_mp3_large.size),
+             DEN_OK);
+    for (i = 0u; (i < 100u) && (bridge.decoder.mp3.sample_rate == 0u) &&
+                  (bridge.started != 0u);
+         ++i)
+    {
+        den_playback_bridge_service(&bridge);
+    }
+    CHECK(bridge.decoder.mp3.sample_rate != 0u);
+    CHECK_EQ(bridge.started, 1u);
+
+    seekable = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 7u);
+    plain = den_library_bridge_find_by_hash(&lib, 0x100001000ULL + 8u);
+    CHECK(seekable != DEN_MODEL_TRACK_NONE);
+    CHECK(plain != DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(den_library_bridge_seek_anchor(&lib, seekable, 5u,
+                                            &anchor_value),
+             DEN_INDEX_OK);
+    CHECK_EQ(anchor_value, 35000u);
+    CHECK_EQ(den_library_bridge_seek_anchor(&lib, seekable, 11u,
+                                            &anchor_value),
+             DEN_INDEX_OK);
+    CHECK_EQ(anchor_value, 77000u);
+    CHECK(den_library_bridge_seek_anchor(&lib, plain, 0u, &anchor_value) !=
+          DEN_INDEX_OK);
+
+    bridge.current = seekable;
+    bridge.duration_ms = 180000u;
+
+    /* Start: anchor 0. */
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 0u), DEN_OK);
+    CHECK_EQ(bridge.file_offset, 0u);
+
+    /* Halfway between anchors 5 and 6 lands between them, at 38500. */
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 90000u), DEN_OK);
+    CHECK_EQ(bridge.file_offset, 38500u);
+
+    /* The final interval interpolates toward the last frame without
+     * landing on it. */
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 179000u), DEN_OK);
+    CHECK_EQ(bridge.file_offset, 76572u);
+
+    /* No seek table: the proportional fallback is unchanged. */
+    bridge.current = plain;
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 90000u), DEN_OK);
+    CHECK_EQ(bridge.file_offset, 40194u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -2714,7 +2868,9 @@ int main(void)
         { "32-row queue UI window and row 499 without clamping",
           case_long_queue_ui_window_and_row_499 },
         { "queue prefs round-trip at 1024 tracks",
-          case_queue_prefs_roundtrip_at_1024_tracks }
+          case_queue_prefs_roundtrip_at_1024_tracks },
+        { "MP3 seek anchors span eleven intervals",
+          case_mp3_seek_anchor_intervals }
     };
 
     if (tsm_init() != 0)

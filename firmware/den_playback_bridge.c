@@ -3414,8 +3414,14 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
             && (bridge->current != DEN_MODEL_TRACK_NONE)
             && (bridge->duration_ms != 0u))
         {
-            uint32_t anchor = pb_udiv64((uint64_t)target_ms * 12u,
-                                        bridge->duration_ms);
+            /* The twelve anchors are endpoint-inclusive — the first and
+             * last frame offsets, evenly spaced by the writer over
+             * DEN_INDEX_SEEK_ANCHORS - 1 intervals, not twelve segments
+             * with a thirteenth anchor nobody wrote. Segments are the
+             * intervals between anchors. */
+            uint32_t anchor = pb_udiv64(
+                (uint64_t)target_ms * (DEN_INDEX_SEEK_ANCHORS - 1u),
+                bridge->duration_ms);
             uint64_t a0 = 0u;
             uint64_t a1 = 0u;
 
@@ -3435,10 +3441,12 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
                         == DEN_INDEX_OK)
                     && (a1 > a0) && (a1 <= bridge->file_length))
                 {
-                    uint32_t seg_start =
-                        pb_udiv64((uint64_t)bridge->duration_ms * anchor, 12u);
+                    uint32_t seg_start = pb_udiv64(
+                        (uint64_t)bridge->duration_ms * anchor,
+                        (DEN_INDEX_SEEK_ANCHORS - 1u));
                     uint32_t seg_end = pb_udiv64(
-                        (uint64_t)bridge->duration_ms * (anchor + 1u), 12u);
+                        (uint64_t)bridge->duration_ms * (anchor + 1u),
+                        (DEN_INDEX_SEEK_ANCHORS - 1u));
                     uint32_t seg_len =
                         (seg_end > seg_start) ? (seg_end - seg_start) : 1u;
                     uint32_t into = (target_ms > seg_start)
