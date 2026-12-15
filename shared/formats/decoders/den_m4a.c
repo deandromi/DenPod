@@ -77,6 +77,10 @@
 #define DEN_M4A_UDTA DEN_M4A_CC('u', 'd', 't', 'a')
 #define DEN_M4A_META DEN_M4A_CC('m', 'e', 't', 'a')
 #define DEN_M4A_ILST DEN_M4A_CC('i', 'l', 's', 't')
+#define DEN_M4A_EDTS DEN_M4A_CC('e', 'd', 't', 's')
+#define DEN_M4A_ELST DEN_M4A_CC('e', 'l', 's', 't')
+#define DEN_M4A_MVHD DEN_M4A_CC('m', 'v', 'h', 'd')
+#define DEN_M4A_MDHD DEN_M4A_CC('m', 'd', 'h', 'd')
 #define DEN_M4A_DASHES DEN_M4A_CC('-', '-', '-', '-')
 #define DEN_M4A_NAME DEN_M4A_CC('n', 'a', 'm', 'e')
 #define DEN_M4A_DATA DEN_M4A_CC('d', 'a', 't', 'a')
@@ -349,6 +353,104 @@ static int32_t den_m4a_short(const den_m4a *m)
     return (m->finished != 0u) ? DEN_M4A_BAD_LAYOUT : DEN_M4A_MORE;
 }
 
+/* --- the edit list and the two timescales ------------------------------ */
+
+/* Reads the timescale at its version's offset (16 bytes of dates in v1,
+ * 8 in v0, after the version/flags word). 0 when the body does not hold
+ * one, which the fallback reads as refused rather than as a guess. */
+static uint32_t den_m4a_timescale(const uint8_t *body, uint32_t len)
+{
+    uint32_t off;
+
+    if (len < 4u)
+    {
+        return 0u;
+    }
+    if (body[0] == 1u)
+    {
+        off = 20u;
+    }
+    else if (body[0] == 0u)
+    {
+        off = 12u;
+    }
+    else
+    {
+        return 0u;
+    }
+    if ((off + 4u) > len)
+    {
+        return 0u;
+    }
+    return den_m4a_be32(body + off);
+}
+
+/* One edit list, in the trak being walked. Only the single-entry,
+ * non-empty, normal-rate shape qualifies; anything else is recorded as
+ * seen-and-bad so the fallback stays off instead of guessing which of
+ * several edits, or which fraction of a rate, the file meant. */
+static void den_m4a_parse_elst(den_m4a *m, const uint8_t *body, uint32_t len)
+{
+    uint32_t count;
+    uint32_t entry_bytes;
+    const uint8_t *entry;
+    uint64_t segment;
+    int64_t media;
+    int32_t rate_int;
+    uint32_t rate_frac;
+
+    m->trak_elst_seen = 1u;
+    m->trak_elst_bad = 1u;
+    if (len < 8u)
+    {
+        return;
+    }
+    if (body[0] == 1u)
+    {
+        entry_bytes = 20u;
+    }
+    else if (body[0] == 0u)
+    {
+        entry_bytes = 12u;
+    }
+    else
+    {
+        return;
+    }
+    count = den_m4a_be32(body + 4u);
+    if ((count != 1u) || (len < (8u + entry_bytes)))
+    {
+        return;
+    }
+    entry = body + 8u;
+    if (body[0] == 1u)
+    {
+        segment = ((uint64_t)den_m4a_be32(entry) << 32) |
+                  (uint64_t)den_m4a_be32(entry + 4u);
+        media = (int64_t)(((uint64_t)den_m4a_be32(entry + 8u) << 32) |
+                          (uint64_t)den_m4a_be32(entry + 12u));
+        rate_int = (int32_t)(int16_t)(((uint32_t)entry[16] << 8) |
+                                      (uint32_t)entry[17]);
+        rate_frac = ((uint32_t)entry[18] << 8) | (uint32_t)entry[19];
+    }
+    else
+    {
+        segment = (uint64_t)den_m4a_be32(entry);
+        media = (int64_t)(int32_t)den_m4a_be32(entry + 4u);
+        rate_int = (int32_t)(int16_t)(((uint32_t)entry[8] << 8) |
+                                      (uint32_t)entry[9]);
+        rate_frac = ((uint32_t)entry[10] << 8) | (uint32_t)entry[11];
+    }
+    if ((segment == 0u) || (media < 0) || (rate_int != 1) ||
+        (rate_frac != 0u))
+    {
+        return;
+    }
+    m->trak_elst_seg = segment;
+    m->trak_elst_media = media;
+    m->trak_elst_bad = 0u;
+}
+
 /* --- the public seam --------------------------------------------------- */
 
 void den_m4a_init(den_m4a *m)
@@ -369,6 +471,11 @@ void den_m4a_init(den_m4a *m)
     m->have_stco = 0u;
     m->have_stsz = 0u;
     m->have_smpb = 0u;
+    m->have_elst = 0u;
+    m->trak_has_audio = 0u;
+    m->trak_elst_seen = 0u;
+    m->trak_elst_bad = 0u;
+    m->trak_media_seen = 0u;
     m->want_smpb = 0u;
     m->atom_depth = 0u;
     m->seen_stbl = 0u;
@@ -379,6 +486,12 @@ void den_m4a_init(den_m4a *m)
     m->smpb_priming = 0u;
     m->smpb_padding = 0u;
     m->smpb_valid = 0u;
+    m->elst_priming = 0u;
+    m->elst_valid = 0u;
+    m->movie_timescale = 0u;
+    m->trak_media_ts = 0u;
+    m->trak_elst_seg = 0u;
+    m->trak_elst_media = 0;
     m->packet_count = 0u;
     m->packet_index = 0u;
     m->packet_bytes = 0u;
@@ -639,11 +752,25 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
         if ((type == DEN_M4A_MOOV) || (type == DEN_M4A_TRAK) ||
             (type == DEN_M4A_MDIA) || (type == DEN_M4A_MINF) ||
             (type == DEN_M4A_STBL) || (type == DEN_M4A_UDTA) ||
-            (type == DEN_M4A_ILST) || (type == DEN_M4A_DASHES))
+            (type == DEN_M4A_EDTS) || (type == DEN_M4A_ILST) ||
+            (type == DEN_M4A_DASHES))
         {
             if (m->atom_depth >= DEN_M4A_MAX_DEPTH)
             {
                 DEN_M4A_LEAVE(DEN_M4A_BAD_LAYOUT);
+            }
+            if (type == DEN_M4A_TRAK)
+            {
+                /* A new trak starts with no edit list and no media
+                 * timescale of its own; what an earlier trak recorded
+                 * belongs to that trak and is never carried over. */
+                m->trak_has_audio = 0u;
+                m->trak_elst_seen = 0u;
+                m->trak_elst_bad = 0u;
+                m->trak_elst_seg = 0u;
+                m->trak_elst_media = 0;
+                m->trak_media_ts = 0u;
+                m->trak_media_seen = 0u;
             }
             if (type == DEN_M4A_STBL)
             {
@@ -762,6 +889,7 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 m->channels = (uint8_t)channels;
                 m->sample_rate = rate;
                 m->bps = 16u;
+                m->trak_has_audio = 1u;
             }
             else
             {
@@ -797,6 +925,74 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 {
                     pos += body;
                     DEN_M4A_LEAVE(status);
+                }
+            }
+            pos += body;
+            continue;
+        }
+
+        if ((type == DEN_M4A_ELST) || (type == DEN_M4A_MVHD) ||
+            (type == DEN_M4A_MDHD))
+        {
+            uint64_t body64 = size - (uint64_t)header;
+            uint32_t body;
+
+            if (body64 > 512u)
+            {
+                if (type == DEN_M4A_ELST)
+                {
+                    m->trak_elst_seen = 1u;
+                    m->trak_elst_bad = 1u;
+                }
+                m->skip_left = body64;
+                m->state = (uint8_t)DEN_M4A_S_SKIP;
+                continue;
+            }
+            body = (uint32_t)body64;
+            if ((len - pos) < body)
+            {
+                pos -= header;
+                DEN_M4A_LEAVE((m->finished != 0u) ? DEN_M4A_BAD_LAYOUT
+                                                  : DEN_M4A_MORE);
+            }
+            if (type == DEN_M4A_ELST)
+            {
+                den_m4a_parse_elst(m, bytes + pos, body);
+            }
+            else if (type == DEN_M4A_MVHD)
+            {
+                uint32_t timescale = den_m4a_timescale(bytes + pos, body);
+
+                if (timescale != 0u)
+                {
+                    if ((m->movie_timescale != 0u) &&
+                        (m->movie_timescale != timescale))
+                    {
+                        m->movie_timescale = 0u; /* two movies: no guess */
+                    }
+                    else
+                    {
+                        m->movie_timescale = timescale;
+                    }
+                }
+            }
+            else
+            {
+                uint32_t timescale = den_m4a_timescale(bytes + pos, body);
+
+                if (timescale == 0u)
+                {
+                    m->trak_media_seen = 0u;
+                }
+                else if ((m->trak_media_seen != 0u) &&
+                         (m->trak_media_ts != timescale))
+                {
+                    m->trak_media_seen = 0u; /* two media clocks: no guess */
+                }
+                else
+                {
+                    m->trak_media_ts = timescale;
+                    m->trak_media_seen = 1u;
                 }
             }
             pos += body;
@@ -942,11 +1138,42 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
             {
                 DEN_M4A_LEAVE(DEN_M4A_BAD_CONFIG);
             }
+            /* The edit-list fallback qualifies only whole: the accepted
+             * audio trak's single normal-rate entry, equal and non-zero
+             * movie/media timescales that are also the sample rate (so
+             * the segment is already in samples and no divide is asked
+             * for), and priming plus valid inside the stts window.
+             * Anything else leaves have_elst at 0 and the file plays as
+             * it did: iTunSMPB when present, else stts. */
+            m->have_elst = 0u;
+            m->elst_priming = 0u;
+            m->elst_valid = 0u;
+            if ((m->codec == DEN_M4A_CODEC_AAC) &&
+                (m->trak_has_audio != 0u) &&
+                (m->trak_elst_seen != 0u) && (m->trak_elst_bad == 0u) &&
+                (m->movie_timescale != 0u) &&
+                (m->trak_media_seen != 0u) &&
+                (m->trak_media_ts == m->movie_timescale) &&
+                (m->trak_media_ts == m->sample_rate) &&
+                (m->trak_elst_seg != 0u) &&
+                (m->trak_elst_media >= 0) &&
+                (m->trak_elst_seg <= (uint64_t)m->stts_total) &&
+                ((uint64_t)m->trak_elst_media <=
+                 (uint64_t)m->stts_total - m->trak_elst_seg))
+            {
+                m->have_elst = 1u;
+                m->elst_priming = (uint32_t)m->trak_elst_media;
+                m->elst_valid = (uint32_t)m->trak_elst_seg;
+            }
             m->total_samples = m->stts_total;
             if ((m->have_smpb != 0u) && (m->smpb_valid != 0u) &&
                 (m->smpb_valid <= m->stts_total))
             {
                 m->total_samples = m->smpb_valid;
+            }
+            else if (m->have_elst != 0u)
+            {
+                m->total_samples = m->elst_valid;
             }
             if (m->total_samples == 0u)
             {

@@ -8050,8 +8050,9 @@ static int32_t den_aac_map_m4a(den_aac *a, int32_t status)
 }
 
 /* Places one decoded frame in the output window. `frame_len` is the decoder's
- * own 1,024; a .m4a with iTunSMPB drops the priming and stops at the valid
- * count, while ADTS has no timing record and plays every sample. */
+ * own 1,024; a .m4a with iTunSMPB (or, failing that, a qualifying edit
+ * list) drops the priming and stops at the valid count, while ADTS has no
+ * timing record and plays every sample. */
 static void den_aac_stage(den_aac *a, uint32_t frame_len)
 {
     uint32_t start = a->samples_decoded;
@@ -8082,9 +8083,34 @@ static void den_aac_stage(den_aac *a, uint32_t frame_len)
             a->priming = first;
             a->total_samples = a->m4a.smpb_valid;
         }
+        else if (a->m4a.have_elst != 0u)
+        {
+            /* No iTunSMPB, but the container's edit list qualifies (see
+             * den_m4a.h): its media time is the priming and its segment
+             * is the valid count. iTunSMPB above still wins when both
+             * are present. */
+            uint32_t first = a->m4a.elst_priming;
+            uint32_t last = first + a->m4a.elst_valid;
+
+            if (last < first)
+            {
+                last = 0xffffffffu;
+            }
+            if (lo < first)
+            {
+                lo = first;
+            }
+            if (hi > last)
+            {
+                hi = last;
+            }
+            a->priming = first;
+            a->total_samples = a->m4a.elst_valid;
+        }
         else
         {
-            /* No iTunSMPB: play every decoded sample, as §11.8 says. */
+            /* No iTunSMPB and no qualifying edit list: play every
+             * decoded sample, as §11.8 says. */
             a->total_samples = 0u;
         }
     }
@@ -8414,6 +8440,13 @@ int32_t den_aac_feed(den_aac *a, const uint8_t *bytes, uint32_t len,
             a->state = 4u;
             return DEN_AAC_DONE;
         }
+        if ((a->m4a.have_smpb == 0u) && (a->m4a.have_elst != 0u) &&
+            ((uint64_t)a->samples_decoded >=
+             ((uint64_t)a->m4a.elst_priming + (uint64_t)a->m4a.elst_valid)))
+        {
+            a->state = 4u;
+            return DEN_AAC_DONE;
+        }
         st = den_m4a_feed(&a->m4a, bytes, len, consumed);
         if ((a->m4a.have_config != 0u) && (den_aac_impl_of(a)->core_ready == 0u))
         {
@@ -8565,6 +8598,8 @@ int32_t den_aac_seek(den_aac *a, uint32_t target_sample,
     uint32_t raw_target;
     uint32_t packet;
     uint32_t preroll;
+    uint32_t priming;
+    uint32_t valid_total;
     int32_t st;
 
     if ((a == 0) || (out_file_offset == 0) || (out_actual_sample == 0) ||
@@ -8577,11 +8612,30 @@ int32_t den_aac_seek(den_aac *a, uint32_t target_sample,
     {
         return DEN_AAC_BAD_CONFIG;
     }
-    if ((a->total_samples != 0u) && (target_sample > a->total_samples))
+    /* The window the stage will trim by, read from the container rather
+     * than from whatever the first staged frame happened to set:
+     * iTunSMPB first, then the qualifying edit list. Seeking before the
+     * first frame is staged therefore lands on the same priming the
+     * sequential path drops. */
+    priming = a->priming;
+    valid_total = a->total_samples;
+    if (a->m4a.have_smpb != 0u)
     {
-        target_sample = a->total_samples;
+        priming = a->m4a.smpb_priming;
+        valid_total = a->m4a.smpb_valid;
     }
-    raw_target = target_sample + a->priming;
+    else if (a->m4a.have_elst != 0u)
+    {
+        priming = a->m4a.elst_priming;
+        valid_total = a->m4a.elst_valid;
+    }
+    a->priming = priming;
+    a->total_samples = valid_total;
+    if ((valid_total != 0u) && (target_sample > valid_total))
+    {
+        target_sample = valid_total;
+    }
+    raw_target = target_sample + priming;
     if (raw_target < target_sample)
     {
         raw_target = 0xffffffffu;

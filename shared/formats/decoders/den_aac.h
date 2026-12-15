@@ -42,10 +42,15 @@
  *
  * Gapless (§11.8) is the container's timing, not a fade: .m4a files carry
  * iTunSMPB's encoder delay and valid sample count, so the first `priming`
- * decoded samples are dropped and `pull` stops after the valid window. ADTS
- * has no such record, so a raw stream is played as decoded — the short,
- * honest silence §11.8 prefers to a lie. The decoded samples are upstream's
- * own; the trim only chooses which of them to hand out.
+ * decoded samples are dropped and `pull` stops after the valid window.
+ * When iTunSMPB is absent, one qualifying edit list (den_m4a.h: a single
+ * normal-rate entry in the audio trak, movie/media timescales equal to
+ * the sample rate) supplies the same window from its media time and
+ * segment duration;
+ * iTunSMPB still wins when both are present. ADTS has no such record, so
+ * a raw stream is played as decoded — the short, honest silence §11.8
+ * prefers to a lie. The decoded samples are upstream's own; the trim
+ * only chooses which of them to hand out.
  *
  * Scope, which is §11.3's and §11.5's rather than this module's ambition:
  * AAC-LC (object type 2), mono or stereo, at 32,000, 44,100 or 48,000 Hz.

@@ -903,6 +903,397 @@ static int test_malformed_bitstream_bounds(void)
     return 0;
 }
 
+/* --- edit-list fallback (§11.8): in-memory variants of one corpus file ---
+ *
+ * The corpus rows above all carry iTunSMPB, so the fallback in den_m4a
+ * (a single normal-rate elst entry in the audio trak, at the sample
+ * rate's timescale) would otherwise have no permanent evidence. These
+ * cases build their files in memory from m4a_stereo_44_128 (priming
+ * 2112, valid 26460, 28672 decoded pairs): SMPB is disabled by breaking
+ * its tag match, an edts/elst is spliced in after tkhd with the chunk
+ * offsets and container sizes adjusted, and the decoder is run for
+ * real against the oracle PCM. No new binary fixture and no encoder. */
+
+static uint8_t s_mod[MAX_FILE + 64u];
+
+static uint32_t elst_rd32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void elst_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+/* Offset of an atom type's four bytes, or len when absent. */
+static uint32_t elst_find(const uint8_t *b, uint32_t len, const char *tag)
+{
+    uint32_t n = 0u;
+    uint32_t i;
+
+    while (tag[n] != '\0')
+    {
+        n++;
+    }
+    if (len < n)
+    {
+        return len;
+    }
+    for (i = 0u; (i + n) <= len; i++)
+    {
+        if (memcmp(b + i, tag, n) == 0)
+        {
+            return i;
+        }
+    }
+    return len;
+}
+
+/* Copies s_file into s_mod, optionally breaks the iTunSMPB tag match,
+ * optionally sets both timescales, and optionally splices one edts/elst
+ * (entries/one segment/media/rate as given) in after tkhd. */
+static int elst_build_variant(uint32_t src_len, int kill_smpb,
+                              int insert_elst, uint32_t seg, int32_t media,
+                              uint16_t rate_int, uint16_t rate_frac,
+                              uint32_t entries, uint32_t timescale_override,
+                              uint32_t *mod_len)
+{
+    uint32_t moov_t;
+    uint32_t trak_t;
+    uint32_t tkhd_t;
+    uint32_t at;
+    uint8_t edts[36];
+
+    if (src_len > MAX_FILE)
+    {
+        return 0;
+    }
+    memcpy(s_mod, s_file, src_len);
+    *mod_len = src_len;
+    if (kill_smpb != 0)
+    {
+        uint32_t p = elst_find(s_mod, *mod_len, "iTunSMPB");
+
+        if (p >= *mod_len)
+        {
+            return 0;
+        }
+        s_mod[p] = (uint8_t)'x';
+    }
+    if (timescale_override != 0u)
+    {
+        uint32_t mv = elst_find(s_mod, *mod_len, "mvhd");
+        uint32_t md = elst_find(s_mod, *mod_len, "mdhd");
+
+        if ((mv >= *mod_len) || (md >= *mod_len))
+        {
+            return 0;
+        }
+        elst_wr32(s_mod + mv + 4u + 12u, timescale_override);
+        elst_wr32(s_mod + md + 4u + 12u, timescale_override);
+    }
+    if (insert_elst == 0)
+    {
+        return 1;
+    }
+    moov_t = elst_find(s_mod, *mod_len, "moov");
+    trak_t = elst_find(s_mod, *mod_len, "trak");
+    tkhd_t = elst_find(s_mod, *mod_len, "tkhd");
+    if ((moov_t >= *mod_len) || (trak_t >= *mod_len) ||
+        (tkhd_t >= *mod_len))
+    {
+        return 0;
+    }
+    memset(edts, 0, sizeof(edts));
+    elst_wr32(edts, 36u);
+    memcpy(edts + 4, "edts", 4u);
+    elst_wr32(edts + 8, 28u);
+    memcpy(edts + 12, "elst", 4u);
+    elst_wr32(edts + 20, entries);
+    elst_wr32(edts + 24, seg);
+    elst_wr32(edts + 28, (uint32_t)media);
+    edts[32] = (uint8_t)(rate_int >> 8);
+    edts[33] = (uint8_t)rate_int;
+    edts[34] = (uint8_t)(rate_frac >> 8);
+    edts[35] = (uint8_t)rate_frac;
+    at = (tkhd_t - 4u) + elst_rd32(s_mod + tkhd_t - 4u);
+    if (at > *mod_len)
+    {
+        return 0;
+    }
+    memmove(s_mod + at + 36u, s_mod + at, *mod_len - at);
+    memcpy(s_mod + at, edts, 36u);
+    *mod_len += 36u;
+    elst_wr32(s_mod + moov_t - 4u, elst_rd32(s_mod + moov_t - 4u) + 36u);
+    elst_wr32(s_mod + trak_t - 4u, elst_rd32(s_mod + trak_t - 4u) + 36u);
+    {
+        uint32_t stco_t = elst_find(s_mod, *mod_len, "stco");
+        uint32_t count;
+        uint32_t i;
+
+        if (stco_t >= *mod_len)
+        {
+            return 0;
+        }
+        count = elst_rd32(s_mod + stco_t + 8u);
+        if (count > 64u)
+        {
+            return 0;
+        }
+        for (i = 0u; i < count; i++)
+        {
+            uint8_t *entry = s_mod + stco_t + 12u + (4u * i);
+
+            elst_wr32(entry, elst_rd32(entry) + 36u);
+        }
+    }
+    return 1;
+}
+
+static int elst_load_fixture(uint32_t *flen)
+{
+    uint32_t rlen = 0u;
+
+    if (!read_file("m4a_stereo_44_128.m4a", s_file, MAX_FILE, flen) ||
+        !read_file("m4a_stereo_44_128.ref.pcm", s_ref, MAX_REF, &rlen) ||
+        ((rlen / 4u) < 28672u))
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static int elst_check_variant(const char *what, uint32_t mod_len,
+                              uint32_t want_pairs, uint32_t want_priming,
+                              uint32_t want_total, uint32_t ref_offset,
+                              uint32_t want_smpb, uint32_t want_elst)
+{
+    uint32_t pairs = 0u;
+    uint32_t i;
+    int32_t st = run_decode(&s_decoder, s_mod, mod_len, 4096u, PULL_CHUNK,
+                            s_out, &pairs);
+
+    if ((st != DEN_AAC_DONE) || (pairs != want_pairs) ||
+        (s_decoder.priming != want_priming) ||
+        (s_decoder.total_samples != want_total) ||
+        ((uint32_t)s_decoder.m4a.have_smpb != want_smpb) ||
+        ((uint32_t)s_decoder.m4a.have_elst != want_elst))
+    {
+        fprintf(stderr,
+                "  %s: pairs %lu priming %lu total %lu smpb %u elst %u\n",
+                what, (unsigned long)pairs,
+                (unsigned long)s_decoder.priming,
+                (unsigned long)s_decoder.total_samples,
+                (unsigned)s_decoder.m4a.have_smpb,
+                (unsigned)s_decoder.m4a.have_elst);
+        return 1;
+    }
+    for (i = 0u; i < pairs; i++)
+    {
+        if (s_out[2u * i] != ref_sample(s_ref, ref_offset + i, 0u) ||
+            s_out[2u * i + 1u] != ref_sample(s_ref, ref_offset + i, 1u))
+        {
+            fprintf(stderr, "  %s: sample %lu differs from the oracle\n",
+                    what, (unsigned long)i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int test_elst_fallback(void)
+{
+    uint32_t flen = 0u;
+    uint32_t mod_len = 0u;
+
+    if (elst_load_fixture(&flen) == 0)
+    {
+        fprintf(stderr, "  edit list: fixture missing\n");
+        return 1;
+    }
+
+    /* elst only: SMPB gone, the edit list carries the same window the
+     * tag carried, so the output is the SMPB case's output. */
+    if (!elst_build_variant(flen, 1, 1, 26460u, 2112, 1u, 0u, 1u, 0u,
+                            &mod_len) ||
+        elst_check_variant("elst only", mod_len, 26460u, 2112u, 26460u,
+                           2112u, 0u, 1u))
+    {
+        return 1;
+    }
+
+    /* no metadata at all: every decoded sample, as §11.8 says. */
+    if (!elst_build_variant(flen, 1, 0, 0u, 0, 0u, 0u, 0u, 0u, &mod_len) ||
+        elst_check_variant("no metadata", mod_len, 28672u, 0u, 0u, 0u, 0u,
+                           0u))
+    {
+        return 1;
+    }
+
+    /* unsupported edits refuse the fallback whole: an empty edit (media
+     * time -1) and a doubled rate each play as decoded. */
+    if (!elst_build_variant(flen, 1, 1, 26460u, -1, 1u, 0u, 1u, 0u,
+                            &mod_len) ||
+        elst_check_variant("elst empty edit", mod_len, 28672u, 0u, 0u, 0u,
+                           0u, 0u))
+    {
+        return 1;
+    }
+    if (!elst_build_variant(flen, 1, 1, 26460u, 2112, 2u, 0u, 1u, 0u,
+                            &mod_len) ||
+        elst_check_variant("elst rate two", mod_len, 28672u, 0u, 0u, 0u,
+                           0u, 0u))
+    {
+        return 1;
+    }
+
+    /* movie and media timescales agreeing with each other but not with
+     * the 44100 Hz sample rate still refuse: timing ticks are used
+     * directly as samples, so ticks must be samples. */
+    if (!elst_build_variant(flen, 1, 1, 26460u, 2112, 1u, 0u, 1u, 22050u,
+                            &mod_len) ||
+        elst_check_variant("elst timescale not rate", mod_len, 28672u, 0u,
+                           0u, 0u, 0u, 0u))
+    {
+        return 1;
+    }
+
+    /* SMPB precedence: a wrong edit list next to a live tag changes
+     * nothing. */
+    if (!elst_build_variant(flen, 0, 1, 1000u, 0, 1u, 0u, 1u, 0u, &mod_len) ||
+        elst_check_variant("smpb precedence", mod_len, 26460u, 2112u,
+                           26460u, 2112u, 1u, 1u))
+    {
+        return 1;
+    }
+    return 0;
+}
+
+static int test_elst_seek(void)
+{
+    uint32_t flen = 0u;
+    uint32_t mod_len = 0u;
+    uint32_t pairs = 0u;
+    uint32_t got = 0u;
+    uint32_t pos = 0u;
+    uint32_t guard = 0u;
+    uint64_t off = 0u;
+    uint32_t actual = 0u;
+    int finished = 0;
+    int32_t st;
+
+    if (elst_load_fixture(&flen) == 0 ||
+        !elst_build_variant(flen, 1, 1, 26460u, 2112, 1u, 0u, 1u, 0u,
+                            &mod_len))
+    {
+        fprintf(stderr, "  edit list seek: fixture missing\n");
+        return 1;
+    }
+    st = run_decode(&s_decoder, s_mod, mod_len, 4096u, PULL_CHUNK, s_out,
+                    &pairs);
+    if ((st != DEN_AAC_DONE) || (pairs != 26460u))
+    {
+        fprintf(stderr, "  edit list seek: sequential decode failed\n");
+        return 1;
+    }
+
+    /* a fresh decoder, fed only until its first frame is staged, then
+     * seek: the priming it lands on is the edit list's, read from the
+     * container, and the tail must match the sequential decode. */
+    den_aac_init(&s_decoder);
+    while ((s_decoder.has_frame == 0u) && (guard++ < 100000u))
+    {
+        uint32_t used = 0u;
+
+        st = den_aac_feed(&s_decoder, s_mod + pos, mod_len - pos, &used);
+        pos += used;
+        if (st == DEN_AAC_DONE)
+        {
+            break;
+        }
+        if (st < 0)
+        {
+            fprintf(stderr, "  edit list seek: feed refused %d\n", (int)st);
+            return 1;
+        }
+        if ((used == 0u) && (pos >= mod_len) && (finished == 0))
+        {
+            den_aac_finish(&s_decoder);
+            finished = 1;
+        }
+    }
+    if (s_decoder.has_frame == 0u)
+    {
+        fprintf(stderr, "  edit list seek: nothing staged\n");
+        return 1;
+    }
+    if ((den_aac_seek(&s_decoder, 10000u, &off, &actual) != DEN_AAC_OK) ||
+        (actual != 10000u) || (off > mod_len))
+    {
+        fprintf(stderr, "  edit list seek: seek refused\n");
+        return 1;
+    }
+    pos = (uint32_t)off;
+    finished = 0;
+    guard = 0u;
+    for (;;)
+    {
+        uint32_t used = 0u;
+
+        if (guard++ > 100000u)
+        {
+            fprintf(stderr, "  edit list seek: drain spins\n");
+            return 1;
+        }
+        st = den_aac_feed(&s_decoder, s_mod + pos, mod_len - pos, &used);
+        pos += used;
+        while (s_decoder.has_frame != 0u)
+        {
+            uint32_t pulled = 0u;
+
+            if (den_aac_pull(&s_decoder, s_out2 + 2u * got, PULL_CHUNK,
+                             &pulled) != 1)
+            {
+                fprintf(stderr, "  edit list seek: pull failed\n");
+                return 1;
+            }
+            got += pulled;
+        }
+        if (st == DEN_AAC_DONE)
+        {
+            break;
+        }
+        if (st < 0)
+        {
+            fprintf(stderr, "  edit list seek: drain refused %d\n", (int)st);
+            return 1;
+        }
+        if ((st == DEN_AAC_MORE) && (pos >= mod_len) && (finished == 0))
+        {
+            den_aac_finish(&s_decoder);
+            finished = 1;
+        }
+        else if ((used == 0u) && (pos >= mod_len) && (finished == 0))
+        {
+            den_aac_finish(&s_decoder);
+            finished = 1;
+        }
+    }
+    if ((got != 16460u) ||
+        (memcmp(s_out2, s_out + 2u * 10000u, got * 4u) != 0))
+    {
+        fprintf(stderr, "  edit list seek: %lu pairs, tail differs\n",
+                (unsigned long)got);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -916,6 +1307,8 @@ int main(int argc, char **argv)
         { "adts clean EOF returns DONE after finish", test_adts_clean_eof },
         { "malformed DRC/section/escape stays bounded",
           test_malformed_bitstream_bounds },
+        { "edit list trims when iTunSMPB is absent", test_elst_fallback },
+        { "edit list seek stays sample exact", test_elst_seek },
     };
 
     if (argc > 1)

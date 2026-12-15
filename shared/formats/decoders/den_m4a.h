@@ -45,6 +45,20 @@
  * `total_samples` when it is no larger than stts; a file without the tag
  * falls back to stts, which is exact for ALAC and honest for AAC (a short
  * silence rather than a fade).
+ *
+ * One fallback joins iTunSMPB, for AAC only: a single-entry edit list
+ * (`elst`) in the audio trak, at normal rate, whose segment duration is in
+ * the movie timescale, gives the valid count, and whose media time gives
+ * the priming. It is exposed (`have_elst`, `elst_priming`, `elst_valid`)
+ * only when every part of that reading is unambiguous: exactly one entry,
+ * a non-empty segment, a non-negative media time, rate exactly 1.0, the
+ * trak is the one whose sample entry was accepted, and the movie and
+ * media timescales are equal, non-zero and the track's sample rate.
+ * That equality is what lets the segment duration name samples directly;
+ * a decoder may not divide (§11.4, §13.9), so any other timescale — even
+ * movie and media agreeing with each other — refuses the fallback rather
+ * than converting it. iTunSMPB, when present, still wins, and ALAC never
+ * reads the fallback: its `total_samples` is exactly what it was.
  */
 
 #include <stdint.h>
@@ -113,6 +127,11 @@ typedef struct
     uint8_t have_stco;
     uint8_t have_stsz;
     uint8_t have_smpb;
+    uint8_t have_elst;      /* the qualifying single-entry edit list (AAC) */
+    uint8_t trak_has_audio; /* the accepted sample entry is in this trak */
+    uint8_t trak_elst_seen;
+    uint8_t trak_elst_bad;  /* seen, but ambiguous or unsupported: no guess */
+    uint8_t trak_media_seen;
     uint8_t want_smpb;
     uint8_t atom_depth;
     uint8_t seen_stbl;
@@ -124,6 +143,12 @@ typedef struct
     uint32_t smpb_priming;   /* iTunSMPB's encoder delay, samples */
     uint32_t smpb_padding;   /* iTunSMPB's end padding, samples */
     uint32_t smpb_valid;     /* iTunSMPB's valid sample count */
+    uint32_t elst_priming;   /* edit list media time, when have_elst */
+    uint32_t elst_valid;     /* edit list segment, media samples, when have_elst */
+    uint32_t movie_timescale;/* mvhd timescale; 0 when unread or refused */
+    uint32_t trak_media_ts;  /* current trak's mdhd timescale */
+    uint64_t trak_elst_seg;  /* current trak's edit segment, movie timescale */
+    int64_t trak_elst_media; /* current trak's edit media time, media timescale */
     uint32_t packet_count;   /* entries in stsz */
     uint32_t packet_index;   /* the next packet to hand out */
     uint32_t packet_bytes;   /* size of the packet in packet[] */
