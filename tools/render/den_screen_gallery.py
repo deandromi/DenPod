@@ -421,11 +421,12 @@ def capture_gallery(sim: Simulator) -> list:
     capture_frame(sim, frames, "01b_albums_letter_ladder",
                   "Albums: letter ladder")
 
-    # §4.7's ten Settings rows with seven visible: the last rows need a scroll.
+    # §4.7's twelve Settings rows with seven visible: the last rows need a scroll.
     show(sim, SETTINGS)
     sim.wheel(4)
     capture_frame(sim, frames, "12b_settings_lower", "Settings: lower rows")
-    sim.wheel(-9)
+    # Reach row zero even at one row per detent from the last of 12 rows.
+    sim.wheel(-11)
     # Album view is a persisted preference and the Albums screen draws a cover
     # grid in both values, so the row's own text is the state to capture.
     sim.press(DEN_SIM_BTN_CENTRE)
