@@ -369,6 +369,15 @@ static uint32_t pb_rand_u32(den_playback_bridge *b, uint32_t limit)
 
 static den_model_track s_pb_shuffle_snap[DEN_PLAYBACK_QUEUE_ROWS];
 
+/* Contiguous staging for a whole logical queue run, handed to
+ * den_model_queue_set when the ring's head has moved and the physical
+ * slots no longer spell logical order (shuffle write-back, unshuffle,
+ * Prev's prepend). File-static like the shuffle snapshot beside it,
+ * and never held across a nested use: the toggle, the restore and
+ * Prev each stage and set within one call, on this one thread
+ * (§12.18). */
+static den_model_track s_pb_queue_rebuild[DEN_PLAYBACK_QUEUE_ROWS];
+
 /* --- §4.7 smart shuffling ---------------------------------------------------
  * The toggle's order is no longer a plain Fisher-Yates permutation. The
  * policy lives in the model (den_model_playback_smart_shuffle); this bridge
@@ -424,13 +433,28 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
 
     if ((b == NULL) || (count <= (first + 1u)))
         return;
+    /* `first`/`count` are logical rows (§4.5), never physical slots:
+     * advance/play_from move the ring head. Snapshot the run, permute
+     * the snapshot, set it back whole. A refused row read aborts with
+     * the queue untouched (the accessor leaves its destination
+     * unwritten on refusal, so scratch is never trusted unread). */
+    if (count > den_model_queue_count(&b->queue))
+        count = den_model_queue_count(&b->queue);
+    if (count <= (first + 1u))
+        return;
+    if (count > DEN_PLAYBACK_QUEUE_ROWS)
+        count = DEN_PLAYBACK_QUEUE_ROWS;
     n = count - first;
-    if (n > DEN_PLAYBACK_QUEUE_ROWS)
-        n = DEN_PLAYBACK_QUEUE_ROWS;
+
+    for (i = 0u; i < count; ++i)
+    {
+        if (den_model_queue_row(&b->queue, i, &s_pb_queue_rebuild[i]) != 1)
+            return;
+    }
 
     for (i = 0u; i < n; ++i)
     {
-        den_model_track track = b->slots[first + i];
+        den_model_track track = s_pb_queue_rebuild[first + i];
 
         s_pb_smart_entries[i].track = track;
         pb_track_group_ids(b, track, &s_pb_smart_entries[i].album_id,
@@ -444,7 +468,7 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
      * reshuffled, the last track the history ring recorded. */
     if (first > 0u)
     {
-        pb_track_group_ids(b, b->slots[first - 1u], &prev_album_id,
+        pb_track_group_ids(b, s_pb_queue_rebuild[first - 1u], &prev_album_id,
                            &prev_artist_id);
         has_prev = 1;
     }
@@ -461,7 +485,8 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
         == 1)
     {
         for (i = 0u; i < n; ++i)
-            b->slots[first + i] = s_pb_smart_entries[i].track;
+            s_pb_queue_rebuild[first + i] = s_pb_smart_entries[i].track;
+        (void)den_model_queue_set(&b->queue, s_pb_queue_rebuild, count);
         return;
     }
 
@@ -471,11 +496,12 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
     for (i = count - 1u; i > first; --i)
     {
         uint32_t j = first + pb_rand_u32(b, (i - first) + 1u);
-        den_model_track tmp = b->slots[i];
+        den_model_track tmp = s_pb_queue_rebuild[i];
 
-        b->slots[i] = b->slots[j];
-        b->slots[j] = tmp;
+        s_pb_queue_rebuild[i] = s_pb_queue_rebuild[j];
+        s_pb_queue_rebuild[j] = tmp;
     }
+    (void)den_model_queue_set(&b->queue, s_pb_queue_rebuild, count);
 }
 
 static void pb_queue_two_digits(char *out, uint32_t capacity, uint32_t val)
@@ -515,6 +541,8 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
     uint32_t upcoming;
     uint32_t window;
     uint32_t base;
+    uint32_t first;
+    uint32_t selected;
     uint32_t i;
 
     if (b->app == NULL)
@@ -526,20 +554,49 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
                  ? DEN_PLAYBACK_UI_QUEUE_WINDOW
                  : upcoming;
 
-    /* The window starts at the screen's scroll top (`queue_first`), then
-     * moves only as far as it must so the selected row is inside it and
-     * the window never runs past the end of the run. Only these <=32 rows
-     * are materialised; `queue_count` stays the full upcoming count the
-     * screen's scrolling arithmetic already speaks. */
-    base = b->app->ui_router.now_playing.queue_first;
+    /* Normalise the screen's scroll state before materialising.
+     * `queue_first` is the top row drawn (DEN_UI_NP_QUEUE_ROWS rows a
+     * screen), `queue_selected` the inverted row. When the run shrinks
+     * under a stale scroll position, clamp the selection to the last
+     * upcoming row and the top to the last full screen and within one
+     * screen above the selection, and write both back — otherwise the
+     * screen draws from a first past the end and shows nothing. */
+    selected = b->app->ui_router.now_playing.queue_selected;
+    first = b->app->ui_router.now_playing.queue_first;
+    if (upcoming == 0u)
+    {
+        selected = 0u;
+        first = 0u;
+    }
+    else
+    {
+        uint32_t max_first;
+
+        if (selected >= upcoming)
+            selected = upcoming - 1u;
+        max_first = (upcoming > DEN_UI_NP_QUEUE_ROWS)
+                        ? (upcoming - DEN_UI_NP_QUEUE_ROWS)
+                        : 0u;
+        if (first > max_first)
+            first = max_first;
+        if (first > selected)
+            first = selected;
+        if ((selected - first) >= DEN_UI_NP_QUEUE_ROWS)
+            first = (selected - DEN_UI_NP_QUEUE_ROWS) + 1u;
+    }
+
+    /* Materialised window (<=32 rows): base = min(first,
+     * upcoming - window), so it ends at the run's end without running
+     * past it. The window is at least a screen wide — or holds every
+     * upcoming row — and the selection sits within one screen below
+     * first, so first and selected are always inside it. Only these
+     * rows are materialised; queue_count stays the full upcoming
+     * count the screen's scrolling arithmetic speaks. */
+    base = first;
     if (base > (upcoming - window))
         base = upcoming - window;
-    if (b->app->ui_router.now_playing.queue_selected < base)
-        base = b->app->ui_router.now_playing.queue_selected;
-    else if (b->app->ui_router.now_playing.queue_selected >= (base + window))
-        base = b->app->ui_router.now_playing.queue_selected - window + 1u;
-    if (base > (upcoming - window))
-        base = upcoming - window;
+    b->app->ui_router.now_playing.queue_selected = selected;
+    b->app->ui_router.now_playing.queue_first = first;
 
     for (i = 0u; i < window; ++i)
     {
@@ -608,17 +665,14 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
     b->app->ui_router.now_playing.queue_window = window;
     b->app->ui_router.now_playing.queue_count_text =
         (total > 0u) ? b->ui_queue_count_text : NULL;
+    /* Selection and top were clamped and written back before the
+     * materialisation loop above; an empty run only still has to
+     * publish the cleared carry and window beside them. */
     if (upcoming == 0u)
     {
-        b->app->ui_router.now_playing.queue_selected = 0u;
-        b->app->ui_router.now_playing.queue_first = 0u;
         b->app->ui_router.now_playing.queue_carrying = 0u;
         b->app->ui_router.now_playing.queue_base = 0u;
         b->app->ui_router.now_playing.queue_window = 0u;
-    }
-    else if (b->app->ui_router.now_playing.queue_selected >= upcoming)
-    {
-        b->app->ui_router.now_playing.queue_selected = upcoming - 1u;
     }
 }
 
@@ -802,41 +856,68 @@ static void pb_sync_shuffle(den_playback_bridge *b)
         uint32_t write_pos = 1u;
         uint32_t start = 0u;
         uint32_t i;
+        den_model_track playing = DEN_MODEL_TRACK_NONE;
 
-        for (i = 1u; i < (uint32_t)count; ++i)
-            s_pb_shuffle_snap[i] = b->slots[i];
-
-        for (i = 0u; i < b->orig_count; ++i)
+        /* Logical rows once more: with the head moved, slots[0] is a
+         * consumed row, not the playing one. Snapshot the upcoming
+         * rows (each consumed as the original order claims it), stage
+         * the restored run, set it whole: playing row unmoved, every
+         * upcoming track placed exactly once — original order first,
+         * shuffled leftovers behind it. Any refused row read leaves
+         * the shuffled run in place. */
+        (void)den_model_queue_row(&b->queue, 0u, &playing);
+        if (playing != DEN_MODEL_TRACK_NONE)
         {
-            if (b->orig_slots[i] == b->slots[0])
-            {
-                start = i + 1u;
-                break;
-            }
-        }
-        for (i = start;
-             (i < b->orig_count) && (write_pos < (uint32_t)count); ++i)
-        {
-            uint32_t k;
+            int staged = 1;
 
-            for (k = 1u; k < (uint32_t)count; ++k)
+            for (i = 1u; i < count; ++i)
             {
-                if (s_pb_shuffle_snap[k] == b->orig_slots[i])
+                if (den_model_queue_row(&b->queue, i,
+                                        &s_pb_shuffle_snap[i])
+                    != 1)
                 {
-                    b->slots[write_pos] = b->orig_slots[i];
-                    s_pb_shuffle_snap[k] = DEN_MODEL_TRACK_NONE;
-                    ++write_pos;
+                    staged = 0;
+                }
+            }
+            s_pb_queue_rebuild[0] = playing;
+
+            for (i = 0u; i < b->orig_count; ++i)
+            {
+                if (b->orig_slots[i] == playing)
+                {
+                    start = i + 1u;
                     break;
                 }
             }
-        }
-        for (i = 1u; (i < (uint32_t)count) && (write_pos < (uint32_t)count);
-             ++i)
-        {
-            if (s_pb_shuffle_snap[i] != DEN_MODEL_TRACK_NONE)
+            for (i = start; (i < b->orig_count) && (write_pos < count); ++i)
             {
-                b->slots[write_pos] = s_pb_shuffle_snap[i];
-                ++write_pos;
+                uint32_t k;
+
+                for (k = 1u; k < count; ++k)
+                {
+                    if (s_pb_shuffle_snap[k] == b->orig_slots[i])
+                    {
+                        s_pb_queue_rebuild[write_pos] = b->orig_slots[i];
+                        s_pb_shuffle_snap[k] = DEN_MODEL_TRACK_NONE;
+                        ++write_pos;
+                        break;
+                    }
+                }
+            }
+            for (i = 1u; (i < count) && (write_pos < count); ++i)
+            {
+                if (s_pb_shuffle_snap[i] != DEN_MODEL_TRACK_NONE)
+                {
+                    s_pb_queue_rebuild[write_pos] = s_pb_shuffle_snap[i];
+                    ++write_pos;
+                }
+            }
+            /* Matches plus leftovers always refill the run; only a
+             * full, fully-read staging is set. */
+            if ((staged != 0) && (write_pos == count))
+            {
+                (void)den_model_queue_set(&b->queue, s_pb_queue_rebuild,
+                                          count);
             }
         }
     }
@@ -3137,20 +3218,43 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
         uint32_t prev_num = bridge->history_numbers[bridge->history_count - 1u];
         uint32_t count = den_model_queue_count(&bridge->queue);
         uint32_t i;
+        int staged = 1;
 
-        bridge->history_count--;
         if (count >= DEN_PLAYBACK_QUEUE_ROWS)
             count = DEN_PLAYBACK_QUEUE_ROWS - 1u;
-        for (i = count; i > 0u; --i)
-            bridge->slots[i] = bridge->slots[i - 1u];
-        bridge->slots[0] = prev_trk;
-        bridge->queue.count = count + 1u;
-        bridge->playing_number = prev_num;
-        (void)den_model_playback_start(&bridge->playback);
-        pb_sync_queue_ui(bridge);
-        pb_play_current(bridge);
-        den_playback_bridge_save_queue(bridge);
-        return;
+        /* Prepend through the model, not the physical slots: after a
+         * play-from jump the head sits on the jumped-to row and
+         * slots[0] is a skipped row, so the old shift wrote prev at a
+         * physical end the logical queue never reads. Stage [prev,
+         * ...logical rows] and set whole: active/upcoming order and
+         * multiplicity preserved, skipped rows stay skipped (the
+         * model consumed them; history holds the pre-jump track),
+         * tail row drops only at a full arena. History is consumed
+         * only once the new run is in place; a refused read or set
+         * leaves queue and history untouched. */
+        s_pb_queue_rebuild[0] = prev_trk;
+        for (i = 0u; i < count; ++i)
+        {
+            if (den_model_queue_row(&bridge->queue, i,
+                                    &s_pb_queue_rebuild[i + 1u])
+                != 1)
+            {
+                staged = 0;
+            }
+        }
+        if ((staged != 0)
+            && (den_model_queue_set(&bridge->queue, s_pb_queue_rebuild,
+                                    count + 1u)
+                == 1))
+        {
+            bridge->history_count--;
+            bridge->playing_number = prev_num;
+            (void)den_model_playback_start(&bridge->playback);
+            pb_sync_queue_ui(bridge);
+            pb_play_current(bridge);
+            den_playback_bridge_save_queue(bridge);
+            return;
+        }
     }
     pb_play_current(bridge);
 }

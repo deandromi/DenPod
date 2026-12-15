@@ -1087,6 +1087,205 @@ static int case_restore_clears_stale_queue_first(void)
     return 0;
 }
 
+/* Logical row `row` of the bridge queue, through the model's own
+ * reader — the only spelling of queue order a ring-head-moved run
+ * has. */
+static den_model_track queue_row_at(uint32_t row)
+{
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+
+    (void)den_model_queue_row(&bridge.queue, row, &track);
+    return track;
+}
+
+/* The queue ring after a jump: play_from moves the model's head, so
+ * logical row 0 is no longer physical slot 0. Shuffling the tail and
+ * restoring it must permute the logical upcoming rows — run[2]
+ * playing, run[3..5] upcoming — never the consumed rows the jump
+ * skipped (run[0], run[1]), which physical slot arithmetic shuffled
+ * back into the run while stranding the tail outside its range. */
+static int case_queue_ring_shuffle_unshuffle_after_play_from(void)
+{
+    static const uint32_t wanted[6] = { 0u, 1u, 10u, 11u, 20u, 21u };
+    struct index_fixture fx;
+    den_model_track run[6];
+    uint32_t i;
+    uint32_t j;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    for (i = 0u; i < 6u; ++i)
+    {
+        run[i] = den_library_bridge_find_by_hash(
+            &lib, 0x100001000ULL + (uint64_t)wanted[i]);
+        CHECK(run[i] != DEN_MODEL_TRACK_NONE);
+    }
+    bridge.orig_count = 6u;
+    for (i = 0u; i < 6u; ++i)
+        bridge.orig_slots[i] = run[i];
+    bridge.history_count = 0u;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, run, 6u), 1);
+    CHECK_EQ(den_model_queue_play_from(&bridge.queue, 2u), 1);
+    bridge.current = run[2];
+    bridge.playing_number = 3u;
+    CHECK_EQ(bridge.queue.head, 2u);
+    CHECK_EQ(queue_row_at(0u), run[2]);
+
+    /* A fixed seed keeps the run reproducible; the assertions hold
+     * for every draw. Paused, as in the smart-shuffle case above, so
+     * the toggle sync sees the queue exactly as set up. */
+    bridge.rng_state = 0x13572468u;
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.shuffle_seen, 1u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 4u);
+    CHECK_EQ(queue_row_at(0u), run[2]);
+
+    /* The upcoming multiset is exactly run[3..5]: nothing skipped
+     * returns, nothing upcoming vanishes or duplicates. */
+    for (i = 3u; i < 6u; ++i)
+    {
+        uint32_t hits = 0u;
+
+        for (j = 1u; j < 4u; ++j)
+        {
+            if (queue_row_at(j) == run[i])
+                ++hits;
+        }
+        CHECK_EQ(hits, 1u);
+    }
+    for (j = 0u; j < 4u; ++j)
+    {
+        CHECK(queue_row_at(j) != run[0]);
+        CHECK(queue_row_at(j) != run[1]);
+    }
+
+    /* Off again: the tail returns to the run's own order behind the
+     * playing row. */
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 0u), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.shuffle_seen, 0u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 4u);
+    for (i = 0u; i < 4u; ++i)
+        CHECK_EQ(queue_row_at(i), run[2u + i]);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* Prev after a play-from jump, with real history: the jump consumed
+ * run[1] and run[2] (the head moved) and pushed the playing run[0]
+ * onto history. Prev inside three seconds must return to run[0] —
+ * the track actually playing before the jump — with the jumped-to
+ * track and its tail behind it, in order. Shifting the physical
+ * slots read back a skipped row here. The skipped rows stay
+ * skipped: the model consumed them, and history holds run[0], not
+ * them. Records 3 and 10 carry the fixture's WAV format byte, so
+ * both tracks that play are mapped to the WAV source. */
+static int case_queue_ring_prev_after_play_from_jump(void)
+{
+    static const uint32_t wanted[6] = { 3u, 0u, 1u, 10u, 20u, 21u };
+    struct index_fixture fx;
+    den_model_track run[6];
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    for (i = 0u; i < 6u; ++i)
+    {
+        run[i] = den_library_bridge_find_by_hash(
+            &lib, 0x100001000ULL + (uint64_t)wanted[i]);
+        CHECK(run[i] != DEN_MODEL_TRACK_NONE);
+    }
+    map_source(run[0], &source);
+    map_source(run[3], &source);
+    bridge.orig_count = 6u;
+    for (i = 0u; i < 6u; ++i)
+        bridge.orig_slots[i] = run[i];
+    bridge.history_count = 0u;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, run, 6u), 1);
+    bridge.current = run[0];
+    bridge.playing_number = 1u;
+
+    app.ui_router.now_playing.queue_selected = 2u; /* model row 3 */
+    CHECK_EQ(den_playback_bridge_queue_play_from(&bridge), 1);
+    CHECK_EQ(bridge.current, run[3]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.queue.head, 3u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 3u);
+    CHECK_EQ(bridge.history_count, 1u);
+    CHECK_EQ(bridge.history[0], run[0]);
+    CHECK_EQ(bridge.playing_number, 4u);
+    (void)den_model_playback_seek(&bridge.playback, 0u);
+
+    den_playback_bridge_prev(&bridge);
+    CHECK_EQ(bridge.current, run[0]);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.history_count, 0u);
+    CHECK_EQ(bridge.playing_number, 1u);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 4u);
+    CHECK_EQ(queue_row_at(0u), run[0]);
+    CHECK_EQ(queue_row_at(1u), run[3]);
+    CHECK_EQ(queue_row_at(2u), run[4]);
+    CHECK_EQ(queue_row_at(3u), run[5]);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* The queue screen's scroll top under a shrinking run: scrolled to
+ * the last upcoming row (first 5, selected 8 of 9 upcoming, four
+ * rows a screen), removals at the selection shrink the run beneath
+ * queue_first. Each sync must clamp top and selection to the rows
+ * that exist, before materialising, or the screen draws from a
+ * first past queue_count and shows a blank list. */
+static int case_queue_ui_first_clamps_when_removals_shrink(void)
+{
+    struct index_fixture fx;
+    den_model_track run[10];
+    uint32_t i;
+
+    if (open_run_index(&fx, 30u) != 0)
+        return 1;
+    if (fill_run(run, 10u, 0u) != 0)
+        return 1;
+    bridge.orig_count = 10u;
+    for (i = 0u; i < 10u; ++i)
+        bridge.orig_slots[i] = run[i];
+    CHECK_EQ(den_model_queue_set(&bridge.queue, run, 10u), 1);
+    bridge.current = run[0];
+    bridge.playing_number = 1u;
+    app.ui_router.now_playing.queue_first = 5u;
+    app.ui_router.now_playing.queue_selected = 8u;
+
+    CHECK_EQ(den_playback_bridge_queue_remove(&bridge), 1);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 9u);
+    CHECK_EQ(app.ui_router.now_playing.queue_count, 8u);
+    CHECK_EQ(app.ui_router.now_playing.queue_selected, 7u);
+    CHECK_EQ(app.ui_router.now_playing.queue_first, 4u);
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 0u);
+    CHECK_EQ(app.ui_router.now_playing.queue_window, 8u);
+    CHECK(strcmp(bridge.ui_queue_nums[4], "06") == 0);
+
+    for (i = 0u; i < 6u; ++i)
+        CHECK_EQ(den_playback_bridge_queue_remove(&bridge), 1);
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 3u);
+    CHECK_EQ(app.ui_router.now_playing.queue_count, 2u);
+    CHECK_EQ(app.ui_router.now_playing.queue_selected, 1u);
+    CHECK_EQ(app.ui_router.now_playing.queue_first, 0u);
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 0u);
+    CHECK_EQ(app.ui_router.now_playing.queue_window, 2u);
+    CHECK(strcmp(bridge.ui_queue_nums[0], "02") == 0);
+    CHECK(strcmp(bridge.ui_queue_nums[1], "03") == 0);
+    CHECK(app.ui_router.now_playing.queue_first
+          < app.ui_router.now_playing.queue_count);
+    CHECK(app.ui_router.now_playing.queue_selected
+          < app.ui_router.now_playing.queue_count);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 /* The chunk clock keeps its fractional remainder: 3,000 frames at
  * 44.1 kHz is 68.03 ms, and per-chunk truncation would report 67. */
 static int case_fractional_chunk_clock(void)
@@ -2073,8 +2272,10 @@ static int case_long_queue_ui_window_and_row_499(void)
     CHECK_EQ(den_playback_bridge_queue_pick_up(&bridge), 1);
     CHECK_EQ(den_playback_bridge_queue_drop(&bridge), 1);
     CHECK_EQ(app.ui_router.now_playing.queue_count, 69u);
-    /* first=40 is past the last full-window start (69-32=37): the window
+    /* The sync normalises the top to the selection's screen (first=42
+     * for selected=45), and base = min(first, 69-32) = 37: the window
      * backfills to [37, 69) so it always holds 32 rows to the run's end. */
+    CHECK_EQ(app.ui_router.now_playing.queue_first, 42u);
     CHECK_EQ(app.ui_router.now_playing.queue_base, 37u);
     CHECK_EQ(app.ui_router.now_playing.queue_window,
              DEN_PLAYBACK_UI_QUEUE_WINDOW);
@@ -2093,9 +2294,14 @@ static int case_long_queue_ui_window_and_row_499(void)
     app.ui_router.now_playing.queue_first = 480u;
     CHECK_EQ(den_playback_bridge_queue_pick_up(&bridge), 1);
     CHECK_EQ(den_playback_bridge_queue_drop(&bridge), 1);
-    CHECK_EQ(app.ui_router.now_playing.queue_base, 480u);
+    /* Selected 498 sits 18 rows below the stale top 480 — more than
+     * one 4-row screen — so the sync normalises first to 495 and
+     * base = min(495, 599-32) = 495. */
+    CHECK_EQ(app.ui_router.now_playing.queue_first, 495u);
+    CHECK_EQ(app.ui_router.now_playing.queue_base, 495u);
     CHECK_EQ(app.ui_router.now_playing.queue_window,
              DEN_PLAYBACK_UI_QUEUE_WINDOW);
+    CHECK(strcmp(bridge.ui_queue_nums[0], "497") == 0);
     CHECK_EQ(den_playback_bridge_queue_play_from(&bridge), 1);
     CHECK_EQ(bridge.playing_number, 500u);
     CHECK_EQ(den_model_queue_count(&bridge.queue), 101u);
@@ -2465,6 +2671,12 @@ int main(void)
           case_smart_shuffle_de_clumps_the_tail },
         { "restore clears a stale queue before refusing",
           case_restore_clears_stale_queue_first },
+        { "ring shuffle/unshuffle after a play-from jump",
+          case_queue_ring_shuffle_unshuffle_after_play_from },
+        { "Prev after a play-from jump returns to the prior track",
+          case_queue_ring_prev_after_play_from_jump },
+        { "queue scroll top clamps when removals shrink the run",
+          case_queue_ui_first_clamps_when_removals_shrink },
         { "the chunk clock keeps its fractional remainder",
           case_fractional_chunk_clock },
         { "a ReplayGain tag beyond 64 KiB still applies",
