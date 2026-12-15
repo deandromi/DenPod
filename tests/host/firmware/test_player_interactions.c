@@ -640,6 +640,88 @@ static int case_library_bridge_extensions(void)
     return 0;
 }
 
+/* §6.5's ladder through the real input pass: a sustained fast scroll
+ * (quarters 2 ms apart, so the acceleration curve and the 400 ms
+ * ladder window both stay engaged) carries the Albums selection
+ * across resident-window refills in both directions. Once the ladder
+ * engages it must stay lit and name the selection on every following
+ * poll — resolving it before that poll's refill went dark on the
+ * crossing passes. 200 albums behind DEN_LIBRARY_WINDOW. */
+static int case_ladder_after_window_refill(void)
+{
+    uint32_t q;
+    uint8_t engaged;
+
+    if (boot_full_env(0u) != 0)
+        return 1;
+    if (open_fixture_library(2000u) != 0)
+        return 1;
+    CHECK_EQ(app.albums.count, 200u);
+
+    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_ALBUMS), DEN_OK);
+    pump_app(2u, 20000u);
+    CHECK_EQ(app.albums.items_base, 0u);
+    CHECK_EQ(app.albums.items_window, DEN_LIBRARY_WINDOW);
+
+    /* engaged means the ladder lit for a detent completed in this
+     * direction: ahead of the first such detent a stale lit ladder
+     * from before the scroll (or across the reversal, whose burst
+     * reset legitimately darkens it for a few polls) is not asserted. */
+    engaged = 0u;
+    for (q = 0u; q < 800u; ++q)
+    {
+        uint32_t before = app.albums.selected;
+
+        den_fake_wheel_quarter(1);
+        pump_app(1u, 2000u);
+        if ((app.albums.selected > before) && (app.ladder_active != 0u))
+        {
+            engaged = 1u;
+        }
+        if (engaged != 0u)
+        {
+            CHECK_EQ(app.ladder_active, 1u);
+            CHECK_EQ(app.albums.ladder_letter, (uint8_t)'A');
+        }
+        if (app.albums.selected >= 90u)
+        {
+            break;
+        }
+    }
+    CHECK(app.albums.selected >= 90u);
+    CHECK(engaged != 0u);
+
+    /* Reverse the sustained scroll back down the library: the burst
+     * reset lets the ladder re-engage from zero, then every crossing
+     * of a refilled window's base keeps it lit. */
+    engaged = 0u;
+    for (q = 0u; q < 800u; ++q)
+    {
+        uint32_t before = app.albums.selected;
+
+        den_fake_wheel_quarter(-1);
+        pump_app(1u, 2000u);
+        if ((app.albums.selected < before) && (app.ladder_active != 0u))
+        {
+            engaged = 1u;
+        }
+        if (engaged != 0u)
+        {
+            CHECK_EQ(app.ladder_active, 1u);
+            CHECK_EQ(app.albums.ladder_letter, (uint8_t)'A');
+        }
+        if (app.albums.selected <= 10u)
+        {
+            break;
+        }
+    }
+    CHECK(app.albums.selected <= 10u);
+    CHECK(engaged != 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 /* --- Case 3: Shuffle, Repeat, Prev 3s/History, End-of-Album sleep -------- */
 static int case_playback_shuffle_repeat_prev_and_sleep(void)
 {
@@ -1486,6 +1568,8 @@ int main(void)
           case_prefs_extra_and_import_settings },
         { "library bridge hash, seek anchors, ladder letter and lrc",
           case_library_bridge_extensions },
+        { "ladder letter resolves after the window refill",
+          case_ladder_after_window_refill },
         { "playback shuffle, repeat, prev 3s/history and end-of-album sleep",
           case_playback_shuffle_repeat_prev_and_sleep },
         { "playback WAV seek, accelerating scrub and MP3 VBR seek anchors",

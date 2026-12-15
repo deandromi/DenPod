@@ -1594,18 +1594,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         }
     }
 
-    if ((ev.ladder != 0u) && (app->library != NULL))
-    {
-        uint8_t letter = den_library_bridge_active_ladder_letter(app->library);
-
-        den_ui_router_set_ladder(&app->ui_router, letter);
-        app->ladder_active = (letter != 0u) ? 1u : 0u;
-        if (letter != 0u)
-        {
-            handled = 1u;
-        }
-    }
-    else if (app->ladder_active != 0u)
+    if (((ev.ladder == 0u) || (app->library == NULL))
+        && (app->ladder_active != 0u))
     {
         den_ui_router_set_ladder(&app->ui_router, 0u);
         app->ladder_active = 0u;
@@ -1996,6 +1986,16 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         if (app->library != NULL)
         {
             (void)den_library_bridge_service(app->library);
+            /* A wheel step can cross the resident window. Resolve the
+             * selected letter after the refill and before the same draw. */
+            if (ev.ladder != 0u)
+            {
+                uint8_t letter =
+                    den_library_bridge_active_ladder_letter(app->library);
+
+                den_ui_router_set_ladder(&app->ui_router, letter);
+                app->ladder_active = (letter != 0u) ? 1u : 0u;
+            }
         }
         (void)app_draw_router(app);
         app->ui_dirty = 1u;

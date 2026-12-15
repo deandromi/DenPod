@@ -185,16 +185,21 @@ static uint32_t lb_min_u32(uint32_t a, uint32_t b)
     return (a < b) ? a : b;
 }
 
-/* The window base that keeps `selected` and the first visible row resident:
- * the current base when both already are, else a refill anchored at the first
- * visible row (or at the selection when the first row cannot cover it). One
- * refill fills at most DEN_LIBRARY_WINDOW rows, so a service pass stays inside
- * the frame budget. */
+/* The window base that keeps `selected` and the whole visible page
+ * (`page` rows starting at the first visible index, the last page partial
+ * at the collection's end) resident: the current base when all of them
+ * already are, else a refill anchored at the first visible row (or at the
+ * selection when the first row cannot cover it). Checking the selection
+ * and the first row alone leaves the page's last tile outside when the
+ * window ends inside the page. One refill fills at most
+ * DEN_LIBRARY_WINDOW rows, so a service pass stays inside the frame
+ * budget. `page` 1 keeps a caller's previous first-row-only check. */
 static uint32_t lb_window_anchor(uint32_t selected, uint32_t first,
-                                 uint32_t cur_base, uint32_t cur_len,
-                                 uint32_t total)
+                                 uint32_t page, uint32_t cur_base,
+                                 uint32_t cur_len, uint32_t total)
 {
     uint32_t anchor;
+    uint32_t last;
 
     if (total == 0u)
         return 0u;
@@ -202,9 +207,14 @@ static uint32_t lb_window_anchor(uint32_t selected, uint32_t first,
         selected = total - 1u;
     if (first >= total)
         first = selected;
+    if (page == 0u)
+        page = 1u;
+    last = first + page - 1u;
+    if (last >= total)
+        last = total - 1u;
     if ((cur_len != 0u) && (selected >= cur_base)
         && (selected < cur_base + cur_len) && (first >= cur_base)
-        && (first < cur_base + cur_len))
+        && (last < cur_base + cur_len))
         return cur_base;
     anchor = first;
     if ((selected < anchor) || (selected >= anchor + DEN_LIBRARY_WINDOW))
@@ -2829,7 +2839,8 @@ int den_library_bridge_service(den_library_bridge *bridge)
          * leave it, then only the tiles a person can see cost a cover. */
         uint32_t first = bridge->app->albums.first_row * DEN_UI_ALBUMS_COLS;
         uint32_t anchor = lb_window_anchor(bridge->app->albums.selected,
-                                           first, bridge->album_win_base,
+                                           first, DEN_UI_ALBUMS_PAGE,
+                                           bridge->album_win_base,
                                            bridge->album_win_len,
                                            bridge->album_count);
         uint32_t i;
@@ -2856,10 +2867,11 @@ int den_library_bridge_service(den_library_bridge *bridge)
     else if (active == DEN_UI_SCREEN_ARTISTS)
     {
         uint32_t first = bridge->app->artists.first_row * DEN_UI_ARTISTS_COLS;
-        uint32_t anchor = lb_window_anchor(bridge->app->artists.selected,
-                                           first, bridge->artist_win_base,
-                                           bridge->artist_win_len,
-                                           bridge->artist_count);
+        uint32_t anchor = lb_window_anchor(
+            bridge->app->artists.selected, first,
+            DEN_UI_ARTISTS_COLS * DEN_UI_ARTISTS_ROWS,
+            bridge->artist_win_base, bridge->artist_win_len,
+            bridge->artist_count);
 
         if (anchor != bridge->artist_win_base)
         {
@@ -2966,7 +2978,7 @@ int den_library_bridge_service(den_library_bridge *bridge)
         {
             uint32_t anchor = lb_window_anchor(
                 bridge->app->album_info.selected, bridge->app->album_info.first,
-                bridge->album_tracks_base, bridge->album_tracks_len,
+                1u, bridge->album_tracks_base, bridge->album_tracks_len,
                 bridge->album_track_count);
 
             if (anchor != bridge->album_tracks_base)
@@ -2992,8 +3004,9 @@ int den_library_bridge_service(den_library_bridge *bridge)
         {
             uint32_t anchor = lb_window_anchor(
                 bridge->app->artist_detail.selected,
-                bridge->app->artist_detail.first, bridge->artist_albums_base,
-                bridge->artist_albums_len, bridge->artist_album_total);
+                bridge->app->artist_detail.first, 1u,
+                bridge->artist_albums_base, bridge->artist_albums_len,
+                bridge->artist_album_total);
 
             if (anchor != bridge->artist_albums_base)
             {
@@ -3018,8 +3031,9 @@ int den_library_bridge_service(den_library_bridge *bridge)
         {
             uint32_t anchor = lb_window_anchor(
                 bridge->app->playlist_detail.selected,
-                bridge->app->playlist_detail.first, bridge->playlist_tracks_base,
-                bridge->playlist_tracks_len, bridge->playlist_track_count);
+                bridge->app->playlist_detail.first, 1u,
+                bridge->playlist_tracks_base, bridge->playlist_tracks_len,
+                bridge->playlist_track_count);
 
             if (anchor != bridge->playlist_tracks_base)
             {
@@ -3044,8 +3058,9 @@ int den_library_bridge_service(den_library_bridge *bridge)
         {
             uint32_t anchor = lb_window_anchor(
                 bridge->app->podcast_detail.selected,
-                bridge->app->podcast_detail.first, bridge->podcast_episodes_base,
-                bridge->podcast_episodes_len, bridge->podcast_episode_count);
+                bridge->app->podcast_detail.first, 1u,
+                bridge->podcast_episodes_base, bridge->podcast_episodes_len,
+                bridge->podcast_episode_count);
 
             if (anchor != bridge->podcast_episodes_base)
             {
@@ -3070,7 +3085,7 @@ int den_library_bridge_service(den_library_bridge *bridge)
         {
             uint32_t anchor = lb_window_anchor(
                 bridge->app->audiobook_detail.selected,
-                bridge->app->audiobook_detail.first,
+                bridge->app->audiobook_detail.first, 1u,
                 bridge->audiobook_chapters_base, bridge->audiobook_chapters_len,
                 bridge->audiobook_chapter_count);
 

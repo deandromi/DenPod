@@ -1204,6 +1204,139 @@ static int case_big_album_500_tracks(void)
     return 0;
 }
 
+/* Every tile of the visible 3x2 page resident in the loaded window: the
+ * page is first_row*COLS .. +PAGE, the last page partial at the count. */
+static int albums_page_resident(void)
+{
+    uint32_t first = app.albums.first_row * DEN_UI_ALBUMS_COLS;
+    uint32_t last = first + DEN_UI_ALBUMS_PAGE - 1u;
+
+    if (last >= app.albums.count)
+        last = app.albums.count - 1u;
+    return (first >= app.albums.items_base)
+           && (last < app.albums.items_base + app.albums.items_window)
+           && (app.albums.selected >= app.albums.items_base)
+           && (app.albums.selected
+               < app.albums.items_base + app.albums.items_window);
+}
+
+static int artists_page_resident(void)
+{
+    uint32_t first = app.artists.first_row * DEN_UI_ARTISTS_COLS;
+    uint32_t page = DEN_UI_ARTISTS_COLS * DEN_UI_ARTISTS_ROWS;
+    uint32_t last = first + page - 1u;
+
+    if (last >= app.artists.count)
+        last = app.artists.count - 1u;
+    return (first >= app.artists.items_base)
+           && (last < app.artists.items_base + app.artists.items_window)
+           && (app.artists.selected >= app.artists.items_base)
+           && (app.artists.selected
+               < app.artists.items_base + app.artists.items_window);
+}
+
+/* Ordinary one-row steps in both directions keep the whole visible page
+ * loaded: at selected 30 the page is 27..32, and a window check that
+ * looked only at the selection and first row left tile 32 outside the
+ * first 32-row window. The ladder letter resolves once loaded. */
+static int case_albums_visible_page_stays_in_window(void)
+{
+    struct index_fixture fixture;
+    uint32_t step;
+
+    if (open_records(&fixture, 2000u) != 0)
+        return 1;
+    CHECK_EQ(bridge.album_count, 200u);
+    app.ui_router.active = DEN_UI_SCREEN_ALBUMS;
+    (void)den_library_bridge_service(&bridge);
+    CHECK(albums_page_resident());
+
+    for (step = 0u; step < 30u; ++step)
+    {
+        den_ui_albums_move(&app.albums, 1);
+        (void)den_library_bridge_service(&bridge);
+        CHECK(albums_page_resident());
+    }
+    CHECK_EQ(app.albums.selected, 30u);
+    CHECK_EQ(den_library_bridge_active_ladder_letter(&bridge),
+             (uint8_t)'A');
+
+    for (step = 0u; step < 30u; ++step)
+    {
+        den_ui_albums_move(&app.albums, -1);
+        (void)den_library_bridge_service(&bridge);
+        CHECK(albums_page_resident());
+    }
+    CHECK_EQ(app.albums.selected, 0u);
+    CHECK_EQ(den_library_bridge_active_ladder_letter(&bridge),
+             (uint8_t)'A');
+
+    /* The last page is partial: 195..199, clamped at the count. */
+    den_ui_albums_select(&app.albums, 199u);
+    (void)den_library_bridge_service(&bridge);
+    CHECK(albums_page_resident());
+    CHECK_EQ(den_library_bridge_active_ladder_letter(&bridge),
+             (uint8_t)'A');
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* The same page guarantee on Artists, over 250 artists behind the
+ * window (the many-artists fixture shape), forward and back. */
+static int case_artists_visible_page_stays_in_window(void)
+{
+    struct index_fixture fixture;
+    uint32_t *order;
+    uint32_t step;
+    uint32_t i;
+
+    fresh();
+    if (index_fixture_build(&fixture, 2000u, 0u, 0u) != 0)
+        return 1;
+    for (i = 0u; i < 2000u; ++i)
+        fx_put32(fx_record(fixture.bytes, i) + 48, i / 8u);
+    order = fx_order(fixture.bytes, DEN_INDEX_ORDER_ARTIST, 2000u);
+    for (i = 0u; i < 2000u; ++i)
+        order[i] = i;
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.artist_count, 250u);
+    app.ui_router.active = DEN_UI_SCREEN_ARTISTS;
+    (void)den_library_bridge_service(&bridge);
+    CHECK(artists_page_resident());
+
+    for (step = 0u; step < 30u; ++step)
+    {
+        den_ui_artists_move(&app.artists, 1);
+        (void)den_library_bridge_service(&bridge);
+        CHECK(artists_page_resident());
+    }
+    CHECK_EQ(app.artists.selected, 30u);
+    CHECK(den_library_bridge_active_ladder_letter(&bridge) != 0u);
+
+    for (step = 0u; step < 30u; ++step)
+    {
+        den_ui_artists_move(&app.artists, -1);
+        (void)den_library_bridge_service(&bridge);
+        CHECK(artists_page_resident());
+    }
+    CHECK_EQ(app.artists.selected, 0u);
+    CHECK(den_library_bridge_active_ladder_letter(&bridge) != 0u);
+
+    /* The last page is partial: 246..249, clamped at the count. */
+    den_ui_artists_select(&app.artists, 249u);
+    (void)den_library_bridge_service(&bridge);
+    CHECK(artists_page_resident());
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 /* >128 artists behind the window, and the artist's own album joins exactly. */
 static int case_many_artists_window_and_join(void)
 {
@@ -1884,6 +2017,10 @@ int main(void)
           case_stale_podcast_episode_stays_unplayed },
         { "album 199 of 200 opens behind the window",
           case_many_albums_window_and_drill },
+        { "albums visible page stays in the window",
+          case_albums_visible_page_stays_in_window },
+        { "artists visible page stays in the window",
+          case_artists_visible_page_stays_in_window },
         { "a 500-track album scrolls and copies to track 499",
           case_big_album_500_tracks },
         { "artist 249 of 250 joins its album exactly",
