@@ -127,7 +127,7 @@ typedef struct
     uint8_t        count;
     uint32_t       window_ticks; /* ticks in the last DEN_INPUT_WINDOW_US */
     uint32_t       window_rows;  /* rows ditto; the number behind the ladder */
-    int32_t        carry;        /* 8.8 rows earned but not yet emitted */
+    uint32_t       carry;        /* 8.8 rows earned but not yet emitted (magnitude) */
     int8_t         dir;          /* the burst's sign; 0 when none is alive */
 } den_input;
 

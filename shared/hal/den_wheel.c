@@ -242,3 +242,11 @@ den_err den_wheel_expire(den_wheel *wheel, uint32_t window_us)
     }
     return DEN_OK;
 }
+
+void den_wheel_reset_quarter(den_wheel *wheel)
+{
+    if (wheel != 0)
+    {
+        wheel->quarter = 0;
+    }
+}

@@ -133,4 +133,11 @@ void den_wheel_reset_delta(den_wheel *wheel);
  * DEN_ERR_ARGUMENT for a NULL wheel. */
 den_err den_wheel_expire(den_wheel *wheel, uint32_t window_us);
 
+/* Discards the sub-detent remainder (the quarter count) and nothing else: the
+ * phase, the debounced buttons and the delta all stand. The input service
+ * calls it on a Hold edge, after sampling, so movement decoded while the
+ * switch blocks the wheel — or banked just before it engaged — cannot
+ * complete a detent on the far side of the flip (§6.6). */
+void den_wheel_reset_quarter(den_wheel *wheel);
+
 #endif /* DEN_WHEEL_H */

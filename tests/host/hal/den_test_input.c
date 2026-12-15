@@ -320,6 +320,172 @@ static void test_a_tick_on_the_flipping_pass_is_dropped(void)
     DEN_CHECK_EQ(s_event.rows, 1);
 }
 
+static int32_t rows_magnitude(int32_t rows)
+{
+    return (rows < 0) ? -rows : rows;
+}
+
+/* The fractional-speed curve, in one direction: the expectations are the
+ * hand-computed positive-direction ones, read as magnitudes, so the two
+ * directions are pinned to the same quantization of the same continuous
+ * rate — the extra row surfaces on the ninth tick either way, and the
+ * ladder (more than six rows in the window) fires on that tick either way. */
+static void fractional_case(int direction)
+{
+    int pass_no;
+    int tick = 0;
+
+    setup();
+    for (pass_no = 1; pass_no <= 36; pass_no++)
+    {
+        quarter_pass(direction, 20000u);
+        if ((pass_no % 4) == 0)
+        {
+            tick++;
+            if (direction > 0)
+            {
+                DEN_CHECK(s_event.rows > 0);
+            }
+            else
+            {
+                DEN_CHECK(s_event.rows < 0);
+            }
+            if (tick == 4)
+            {
+                DEN_CHECK_EQ(rows_magnitude(s_event.rows), 1);
+                DEN_CHECK_EQ(s_event.ladder, 0u);
+            }
+            if (tick == 5)
+            {
+                DEN_CHECK_EQ(rows_magnitude(s_event.rows), 1); /* carried, not spent early */
+            }
+            if (tick == 8)
+            {
+                DEN_CHECK_EQ(rows_magnitude(s_event.rows), 1);
+                DEN_CHECK_EQ(den_input_window_rows(&s_input), 6u);
+                DEN_CHECK_EQ(s_event.ladder, 0u);
+            }
+            if (tick == 9)
+            {
+                DEN_CHECK_EQ(rows_magnitude(s_event.rows), 2);
+                DEN_CHECK_EQ(den_input_window_rows(&s_input), 7u);
+                DEN_CHECK_EQ(s_event.ladder, 1u);
+            }
+        }
+    }
+}
+
+static void test_rows_grow_the_same_way_up_the_list(void)
+{
+    fractional_case(+1);
+    fractional_case(-1);
+}
+
+static void test_the_ceiling_in_reverse(void)
+{
+    int pass_no;
+    int tick = 0;
+
+    /* The ceiling mirrored: fifty ticks per second up-list reaches the same
+     * three rows per tick and stops there, negative. */
+    setup();
+    for (pass_no = 1; pass_no <= 200; pass_no++)
+    {
+        quarter_pass(-1, 5000u);
+        if ((pass_no % 4) == 0)
+        {
+            tick++;
+            DEN_CHECK(s_event.rows <= -1);
+            DEN_CHECK(s_event.rows >= -3);
+            if (tick >= 21)
+            {
+                DEN_CHECK_EQ(s_event.rows, -3);
+                DEN_CHECK_EQ(s_event.ladder, 1u);
+            }
+        }
+    }
+}
+
+static void test_a_reversal_after_a_negative_fractional_burst(void)
+{
+    int pass_no;
+
+    /* Eight ticks up-list at fractional speed end with a carried fraction
+     * and the ladder up. One tick back is fine adjustment, exactly one row,
+     * whatever the burst it interrupted had earned. */
+    setup();
+    for (pass_no = 1; pass_no <= 32; pass_no++)
+    {
+        quarter_pass(-1, 20000u);
+    }
+    DEN_CHECK_EQ(s_event.rows, -1);
+
+    turn(+1, 5000u, 1);
+    DEN_CHECK_EQ(s_event.rows, 1);
+    DEN_CHECK_EQ(s_event.ladder, 0u);
+}
+
+static void test_a_partial_detent_banked_under_hold_is_dropped(void)
+{
+    int i;
+
+    /* Three quarters-decoded under Hold are blocked movement, not a banked
+     * start: when Hold comes off on a quiet pass (no quarter on the flip,
+     * so nothing drains the remainder), the next single quarter must not
+     * complete the blocked detent. A full fresh detent is needed. */
+    setup();
+    press(DEN_WHEEL_RAW_HOLD, 1);
+    DEN_CHECK_EQ(s_event.hold, 1u);
+
+    for (i = 0; i < 3; i++)
+    {
+        quarter_pass(+1, 5000u);
+    }
+    DEN_CHECK_EQ(s_event.rows, 0);
+
+    press(DEN_WHEEL_RAW_HOLD, 0);
+    DEN_CHECK_EQ(s_event.hold, 0u);
+    DEN_CHECK_EQ(s_event.hold_changed, 1u);
+    DEN_CHECK_EQ(s_event.rows, 0);
+
+    quarter_pass(+1, 5000u);
+    DEN_CHECK_EQ(s_event.rows, 0); /* not the fourth quarter of a blocked detent */
+
+    for (i = 0; i < 3; i++)
+    {
+        quarter_pass(+1, 5000u);
+    }
+    DEN_CHECK_EQ(s_event.rows, 1); /* a full fresh detent after the flip */
+}
+
+static void test_a_partial_detent_banked_before_hold_is_dropped(void)
+{
+    int i;
+
+    /* The same remainder, banked just before Hold engages and released
+     * again within the noise-floor window: the flips drop it either way. */
+    setup();
+    for (i = 0; i < 3; i++)
+    {
+        quarter_pass(+1, 5000u);
+    }
+    DEN_CHECK_EQ(s_event.rows, 0);
+
+    press(DEN_WHEEL_RAW_HOLD, 1);
+    press(DEN_WHEEL_RAW_HOLD, 0);
+    DEN_CHECK_EQ(s_event.hold, 0u);
+    DEN_CHECK_EQ(s_event.rows, 0);
+
+    quarter_pass(+1, 5000u);
+    DEN_CHECK_EQ(s_event.rows, 0);
+
+    for (i = 0; i < 3; i++)
+    {
+        quarter_pass(+1, 5000u);
+    }
+    DEN_CHECK_EQ(s_event.rows, 1);
+}
+
 static void test_the_five_buttons(void)
 {
     static const struct
@@ -413,6 +579,11 @@ int main(void)
     test_the_noise_floor_is_low();
     test_hold_blocks_everything();
     test_a_tick_on_the_flipping_pass_is_dropped();
+    test_rows_grow_the_same_way_up_the_list();
+    test_the_ceiling_in_reverse();
+    test_a_reversal_after_a_negative_fractional_burst();
+    test_a_partial_detent_banked_under_hold_is_dropped();
+    test_a_partial_detent_banked_before_hold_is_dropped();
     test_the_five_buttons();
     test_the_sign_is_the_list_direction();
     test_a_faster_pass_evicts_the_oldest();

@@ -162,12 +162,16 @@ den_err den_input_poll(den_input *in, den_input_event *out)
      * Blocked is no events: rows zero, edges swallowed, down nothing. The
      * flipping pass reports the flip alone, because a movement decoded on it
      * cannot be attributed to either state of the switch, and a button that
-     * went down under hold must not fire a phantom edge when it lifts. */
+     * went down under hold must not fire a phantom edge when it lifts. A
+     * flip also drops the HAL's partial detent, sampled above, so quarters
+     * decoded under hold (or banked just before it) cannot complete a
+     * detent after release. */
     if (raw.hold != 0u)
     {
         if (raw.hold_changed != 0u)
         {
             burst_reset(in);
+            den_wheel_reset_quarter(&in->wheel);
         }
         out->rows = 0;
         out->pressed = 0u;
@@ -178,6 +182,7 @@ den_err den_input_poll(den_input *in, den_input_event *out)
     if (raw.hold_changed != 0u)
     {
         burst_reset(in);
+        den_wheel_reset_quarter(&in->wheel);
         out->rows = 0;
         out->pressed = 0u;
         out->down = raw.down;
@@ -215,17 +220,18 @@ den_err den_input_poll(den_input *in, den_input_event *out)
 
         /* The 8.8 multiply, and the carry that keeps the curve continuous:
          * what the shift floors away this pass is the first thing the next
-         * pass adds. The right shift of a negative value is arithmetic on
-         * both compilers this tree builds with (§13.8 pins them), and the
-         * remainder stays in [0, 256) by construction, so a burst's total is
-         * exact however it happens to be sliced into passes. The subtraction
-         * is a multiply by 256, not a left shift: shifting a negative value is
-         * undefined behaviour, while the multiply is defined under -fwrapv. */
-        in->carry += (int32_t)raw.turns * (int32_t)scale_for(in->window_ticks);
-        out->rows = in->carry >> 8;
-        in->carry -= out->rows * 256;
+         * pass adds, so a burst's total is exact however it happens to be
+         * sliced into passes. The accumulation is in magnitude domain and
+         * the sign is applied after the rows are extracted: a signed carry
+         * shifted right floors toward minus infinity, which spends the
+         * earned extra row a cycle early in the up-list direction (and
+         * raises the ladder there sooner) for the same thumb speed. The
+         * subtraction is a multiply by 256, not a left shift. */
+        in->carry += (uint32_t)moved * scale_for(in->window_ticks);
+        magnitude = (int32_t)(in->carry >> 8);
+        in->carry -= (uint32_t)magnitude * 256u;
+        out->rows = (turned > 0) ? magnitude : -magnitude;
 
-        magnitude = (out->rows < 0) ? -out->rows : out->rows;
         window_set_rows(in, slot, (uint16_t)magnitude);
         in->dir = (int8_t)turned;
     }
