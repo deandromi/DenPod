@@ -288,6 +288,7 @@ public struct SyncControlFooter: View {
             let pct = Int((store.syncProgress * 100).rounded())
             return "Syncing · \(pct)%"
         }
+        if store.preparingLibrary { return "Preparing library…" }
         if store.pendingCount > 0 {
             return "\(store.pendingCount) pending"
         }

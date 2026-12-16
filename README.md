@@ -41,7 +41,7 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 
 Open **DenPod.app** to start First Install. Choose **Set up my iPod** or **Explore first**. You can reopen setup from **Updates & Repair**. First Install erases the selected disk. Check the disk and choose a verified backup before continuing.
 
-Keep the iPod connected while DenPod prepares and ejects it. Follow the prompts on your Mac to enter DFU mode. If preparation stops, check the failed step and use **Try Again** in the same session. Returning to setup starts a new preparation. The revised flow still needs a hardware run. The manual steps below are available for experienced users.
+Keep the iPod connected while DenPod prepares and ejects it. Follow the prompts on your Mac to enter DFU mode. If preparation stops, check the failed step and use **Try Again** in the same session. If the app closes after partitioning, reconnect the same iPod in Disk Mode and open First Install in the same build. Choose **Resume installation** within 24 hours. This requires a USB serial and a completed saved step. **Start over** discards that step. The revised flow still needs a hardware run. The manual steps below are available for experienced users.
 
 ---
 

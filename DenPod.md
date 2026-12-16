@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 66 · 9b63e1f · 2026-12-15
+> Revision: 67 · 57d1f8c · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1529,6 +1529,10 @@ staged through the same sync path, never copied straight onto the device
 
 ### 7.7 The sync
 
+Library imports, podcast downloads and artwork or lyrics fetches hold off
+sync until their results are ready. The setup phase of sync also blocks new
+imports and removals. Resume includes pending deletions and local edits.
+
 **Incremental by default**, full only on request. What differs is computed from
 a **content hash**, so a renamed file is not a new transfer.
 
@@ -1708,6 +1712,11 @@ The cost is in §1.4: this is what pushes the bootloader near the top of its
 
 ### 8.7 The repair
 
+After eject, reconnecting the same serial allows a read-only audio and lyrics
+scan. File hashes are compared against the last clean on-disk snapshot, when
+one exists. An incomplete scan cannot establish missing files. A clean journal
+alone says nothing about the contents of a track.
+
 The guided view keeps the selected disk and progress visible. The controller
 rechecks the target before repair. If a direct raw journal check is unavailable,
 the fallback verification must succeed before the wizard can report success.
@@ -1741,8 +1750,14 @@ First Install checks the bundled images against the release manifest before
 claiming the disk. Changing targets resets consent. Bootstrap writes require
 the expected volume to be mounted on the selected disk. Retry in the same
 session retains completed partition, bootstrap and verified firmware steps.
-Returning to setup clears these checkpoints. A failed eject can therefore be
-retried without writing firmware again.
+A failed eject can be retried without writing firmware again. For automatic
+targets with a USB serial, the Mac remembers one completed step for up to
+24 hours (a conservative recovery bound). Resume requires an explicit action
+and matching release digests. Disk writes require a matching serial. Resuming
+at firmware also checks the mounted volume, board marker and index. No consent
+to partition is stored. An absent serial or an ambiguous write never triggers
+automatic formatting. Discovery alone may retry six times at half-second
+intervals. These limits are implementation bounds, pending a device run.
 
 There is exactly one place in the product where the app may format or erase, and
 it is **the first installation, to prepare a device that has never been set up.**

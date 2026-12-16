@@ -730,3 +730,29 @@ public final class RepairWizardController {
                                     bytes: bytes, verifiedAt: Date())
     }
 }
+
+/// Results refer only to files the scanner could actually hash.
+struct RepairFileReport: Equatable, Sendable {
+    let readable: Int
+    let unchanged: Int?
+    let changed: [String]
+    let missing: [String]
+    let complete: Bool
+
+    init(before: [String: ContentHash]?, after: DeviceSnapshot) {
+        var current = [String: ContentHash]()
+        for entry in after.entries { current[entry.path] = entry.sourceHash }
+        for entry in after.lyricsEntries { current[entry.path] = entry.sourceHash }
+        readable = current.count
+        complete = after.readWasClean
+        var same = 0, differences = [String](), absent = [String]()
+        for (path, hash) in before ?? [:] {
+            if let actual = current[path] {
+                if hash == actual { same += 1 } else { differences.append(path) }
+            } else if after.readWasClean { absent.append(path) }
+        }
+        unchanged = before == nil ? nil : same
+        changed = differences.sorted()
+        missing = absent.sorted()
+    }
+}

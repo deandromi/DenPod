@@ -232,18 +232,114 @@ public final class FirstInstallWizardController {
     @ObservationIgnored private var dfuWatcherTask: Task<Void, Never>?
     @ObservationIgnored private var dfuWatcherGeneration: UInt64 = 0
     @ObservationIgnored private var dfuWatcherIsArmed = false
-    // Checkpoints live only for Retry on the same setup. Going back to the
-    // device picker starts a new session and requires fresh consent.
-    private enum PreparedStep {
-        case none, partitioned, bootstrapped, installed(String)
+    private enum PreparedStep: Codable {
+        case none, partitioned, bootstrapped, installed(String), ejected
     }
+    private struct Checkpoint: Codable {
+        let serial, volume, firmware, bootloader: String
+        let date: Date
+        let step: PreparedStep
+    }
+    private static let recoveryKey = "denpod.firstInstall.recovery.v1"
+    @ObservationIgnored private let recoveryDefaults: UserDefaults?
+    @ObservationIgnored private let validateResumeVolume: @Sendable (String, String, UInt32) -> Bool
+    @ObservationIgnored private var resumedFromDisk = false
+    private var checkpoint: Checkpoint?
     @ObservationIgnored private var preparedStep: PreparedStep = .none
+
+    private var release: UpdateManifest? {
+        FirmwareVerification.preferredManifest(bundled: storedBundledManifest,
+            active: storedActiveManifest, isBundledFile: true)
+    }
+
+    private func remember(_ step: PreparedStep, for device: FirstInstallTarget,
+                          volume: String, manifest: UpdateManifest) {
+        preparedStep = step
+        guard let recoveryDefaults, let serial = device.usbSerial,
+              !serial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !device.isManualSelection else { return }
+        let record = Checkpoint(serial: serial, volume: volume,
+            firmware: manifest.imageSHA256(for: .firmware).hex,
+            bootloader: manifest.imageSHA256(for: .bootloader).hex,
+            date: Date(), step: step)
+        guard let data = try? JSONEncoder().encode(record) else { return }
+        recoveryDefaults.set(data, forKey: Self.recoveryKey)
+        checkpoint = record
+    }
+
+    public var recoveryBlock: String? {
+        guard let checkpoint, stage == .setup else { return nil }
+        guard (0...86400).contains(Date().timeIntervalSince(checkpoint.date)),
+              VolumeNameValidator.isValid(checkpoint.volume) else {
+            return "This saved step is invalid or older than 24 hours. Review the disk before starting over."
+        }
+        guard let release, checkpoint.firmware == release.imageSHA256(for: .firmware).hex,
+              checkpoint.bootloader == release.imageSHA256(for: .bootloader).hex else {
+            return "Reopen the same DenPod build to continue. The installation files have changed or are unavailable."
+        }
+        return nil
+    }
+
+    public var resumeDescription: String? {
+        guard let checkpoint, stage == .setup else { return nil }
+        if let recoveryBlock { return recoveryBlock }
+        switch checkpoint.step {
+        case .none: return nil
+        case .partitioned: return "Finish preparing “\(checkpoint.volume)” without formatting again."
+        case .bootstrapped: return "Install the firmware on “\(checkpoint.volume)” without formatting again."
+        case .installed: return "Firmware was verified. Resume at safe eject."
+        case .ejected: return "Preparation finished. Connect only the prepared iPod to continue with DFU."
+        }
+    }
+
+    public var canResume: Bool {
+        guard recoveryBlock == nil, resumeDescription != nil, let checkpoint, !isResolvingTarget else { return false }
+        if case .ejected = checkpoint.step {
+            return target == nil || target?.usbSerial == checkpoint.serial
+        }
+        guard let target else { return false }
+        return !target.isManualSelection && !target.isDFU && !target.bsdDisk.isEmpty
+            && target.usbSerial == checkpoint.serial && target.wholeDiskLayoutKnown
+            && !InstallWizardModel.isSystemDisk(target.bsdDisk) && !Self.isTargetShrouded(target)
+    }
+
+    public func discardRecovery() {
+        guard stage == .setup, !isWorking else { return }
+        checkpoint = nil
+        resumedFromDisk = false
+        recoveryDefaults?.removeObject(forKey: Self.recoveryKey)
+        understandsLoss = false
+        preparedStep = .none
+    }
+
+    public func resumePreparation() {
+        guard canResume, let checkpoint else { return }
+        if case .ejected = checkpoint.step {
+            enterDFUStage()
+            return
+        }
+        guard let target else { return }
+        // Never restore permission to format. Only an explicit Resume can
+        // enter this path, after partitioning has already succeeded.
+        volumeName = checkpoint.volume
+        resumedFromDisk = true
+        preparedStep = checkpoint.step
+        launchPreparation(target, volume: checkpoint.volume)
+    }
+
     /// Set when the current pipeline unlocked Service Mode and has not
     /// relocked it yet, so the relock runs exactly once whether the
     /// pipeline finishes or fails after the unlock.
     @ObservationIgnored private var pipelineNeedsRelock = false
 
     public init(
+        recoveryDefaults: UserDefaults? = nil,
+        validateResumeVolume: @escaping @Sendable (String, String, UInt32) -> Bool = { disk, name, board in
+            let root = URL(fileURLWithPath: "/Volumes/\(name)", isDirectory: true)
+            return FirstInstallWizardController.isMountedVolume(root, on: disk)
+                && DeviceBootstrap.readDeviceJSON(at: root)?.effectiveBoardID == board
+                && FileManager.default.isReadableFile(atPath: DeviceBootstrap.indexURL(at: root).path)
+        },
         dfuController: DFUUpdateWizardController = DFUUpdateWizardController(),
         targetResolver: @escaping TargetResolver = { nil },
         diskSizeProvider: @escaping DiskSizeProvider = { _ in nil },
@@ -282,6 +378,11 @@ public final class FirstInstallWizardController {
         postEjectHoldNanoseconds: UInt64 = 950_000_000,
         dfuSuccessHoldNanoseconds: UInt64 = 900_000_000
     ) {
+        self.validateResumeVolume = validateResumeVolume
+        self.recoveryDefaults = recoveryDefaults
+        if let data = recoveryDefaults?.data(forKey: Self.recoveryKey) {
+            checkpoint = try? JSONDecoder().decode(Checkpoint.self, from: data)
+        }
         self.dfuController = dfuController
         self.targetResolver = targetResolver
         self.diskSizeProvider = diskSizeProvider
@@ -334,7 +435,7 @@ public final class FirstInstallWizardController {
     }
 
     public var canStartPrepare: Bool {
-        guard !isResolvingTarget, let target, !target.bsdDisk.isEmpty, !target.isDFU,
+        guard resumeDescription == nil, !isResolvingTarget, let target, !target.bsdDisk.isEmpty, !target.isDFU,
               !Self.isTargetShrouded(target),
               !InstallWizardModel.isSystemDisk(target.bsdDisk),
               isVolumeNameValid, understandsLoss,
@@ -512,7 +613,7 @@ public final class FirstInstallWizardController {
         if let bundledManifest { storedBundledManifest = bundledManifest }
         if let activeManifest { storedActiveManifest = activeManifest }
 
-        guard canStartPrepare, let currentTarget = target else {
+        guard checkpoint == nil, canStartPrepare, let currentTarget = target else {
             if let currentTarget = target,
                currentTarget.isDFU || Self.isTargetShrouded(currentTarget)
                    || InstallWizardModel.isSystemDisk(currentTarget.bsdDisk)
@@ -525,7 +626,10 @@ public final class FirstInstallWizardController {
             return
         }
 
-        let volumeNameAtStart = volumeName
+        launchPreparation(currentTarget, volume: volumeName)
+    }
+
+    private func launchPreparation(_ currentTarget: FirstInstallTarget, volume volumeNameAtStart: String) {
         pipelineTask?.cancel()
         pipelineNeedsRelock = false
         failure = nil
@@ -543,9 +647,18 @@ public final class FirstInstallWizardController {
             guard let size = await diskSizeProvider(selected.bsdDisk) else { return false }
             return size > 0 && size == selected.totalBytes
         }
-        guard let live = await targetResolver() else { return false }
-        return live.bsdDisk == selected.bsdDisk && Self.targetKey(live) == Self.targetKey(selected)
-            && !live.isDFU && !Self.isTargetShrouded(live)
+        for attempt in 0...6 {
+            guard !Task.isCancelled else { return false }
+            if let live = await targetResolver() {
+                return live.bsdDisk == selected.bsdDisk && Self.targetKey(live) == Self.targetKey(selected)
+                    && !live.isDFU && !Self.isTargetShrouded(live)
+            }
+            // Only retry discovery. Never replay a destructive command.
+            guard attempt < 6, selected.usbSerial?.isEmpty == false else { return false }
+            if attempt == 0 { appendTranscript("Waiting for the same iPod to reconnect…") }
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return false }
+        }
+        return false
     }
 
     private func runPipeline(target currentTarget: FirstInstallTarget,
@@ -564,10 +677,7 @@ public final class FirstInstallWizardController {
             await relockServiceModeIfUnlocked()
             return
         }
-        let preferredManifest = FirmwareVerification.preferredManifest(
-            bundled: storedBundledManifest, active: storedActiveManifest,
-            isBundledFile: true)
-        guard let manifest = preferredManifest, let partURL = artifacts.partURL,
+        guard let manifest = release, let partURL = artifacts.partURL,
               let bootURL = artifacts.bootloaderURL,
               FileManager.default.isReadableFile(atPath: partURL.path),
               FileManager.default.isReadableFile(atPath: bootURL.path) else {
@@ -603,7 +713,7 @@ public final class FirstInstallWizardController {
         // 2. Verified raw backup, only when asked for one and none is
         // verified yet — a retry after a later failure reuses the backup
         // this run already proved.
-        if case let .verifiedBackup(choiceURL) = backupChoice,
+        if case .none = preparedStep, case let .verifiedBackup(choiceURL) = backupChoice,
            verifiedBackup == nil {
             guard let destination = choiceURL ?? backupDestinationURL else {
                 let message = "Choose where to save the verified raw backup."
@@ -735,7 +845,7 @@ public final class FirstInstallWizardController {
                                   message: partition.displayText)
                 return
             }
-            preparedStep = .partitioned
+            remember(.partitioned, for: currentTarget, volume: volumeName, manifest: manifest)
         }
 
         prepareSubstep = .writingBootstrapAndFirmware
@@ -744,7 +854,7 @@ public final class FirstInstallWizardController {
                                          manifest.firmware.version.numberText,
                                          manifest.bootloader.version.numberText) {
             case .success:
-                preparedStep = .bootstrapped
+                remember(.bootstrapped, for: currentTarget, volume: volumeName, manifest: manifest)
                 appendTranscript("Bootstrap files written.")
             case let .failure(error):
                 await failPrepare(stepTitle: "Write Bootstrap Files", message: error.localizedDescription)
@@ -752,6 +862,17 @@ public final class FirstInstallWizardController {
             }
         }
         if case .bootstrapped = preparedStep {
+            if resumedFromDisk {
+                let validate = validateResumeVolume
+                let matchesVolume = await Task.detached(priority: .utility) {
+                    validate(disk, volumeName, manifest.boardID)
+                }.value
+                guard matchesVolume else {
+                    await failPrepare(stepTitle: "Check Prepared Volume",
+                        message: "Reconnect the prepared iPod in Disk Mode and wait for its DenPod volume to mount before retrying.")
+                    return
+                }
+            }
             guard !Task.isCancelled, await matchesSelection(currentTarget), !Task.isCancelled else {
                 await failPrepare(stepTitle: "Check Device", message: "Reconnect the same iPod before installing firmware.")
                 return
@@ -773,7 +894,7 @@ public final class FirstInstallWizardController {
                     ? "The installer returned no firmware read-back result." : install.displayText)
                 return
             }
-            preparedStep = .installed(proof)
+            remember(.installed(proof), for: currentTarget, volume: volumeName, manifest: manifest)
         }
         guard case let .installed(firmwareReadBackProof) = preparedStep else {
             await failPrepare(stepTitle: "Install Firmware", message: "Firmware verification is incomplete.")
@@ -804,6 +925,7 @@ public final class FirstInstallWizardController {
 
         // 7. Record the summary, hold a beat with the device ejected,
         // then hand off to the DFU step.
+        remember(.ejected, for: currentTarget, volume: volumeName, manifest: manifest)
         prepareSubstep = .ejected
         prepareSummary = FirstInstallPrepareSummary(
             bsdDisk: disk, volumeName: volumeName, backup: verifiedBackup,
@@ -827,7 +949,9 @@ public final class FirstInstallWizardController {
     public func retry() {
         switch stage {
         case .preparing:
-            startPrepare()
+            guard failure != nil, let target else { return }
+            if case .none = preparedStep { startPrepare() }
+            else { launchPreparation(target, volume: volumeName) }
         case .dfu:
             dfuController.retry()
             if !dfuWatcherIsArmed {
@@ -889,6 +1013,10 @@ public final class FirstInstallWizardController {
                     guard !Task.isCancelled,
                           generation == dfuWatcherGeneration else { return }
                     dfuController.endSession()
+                    if case .ejected = checkpoint?.step {
+                        recoveryDefaults?.removeObject(forKey: Self.recoveryKey)
+                        checkpoint = nil
+                    }
                     stage = .complete
                     if generation == dfuWatcherGeneration {
                         dfuWatcherIsArmed = false

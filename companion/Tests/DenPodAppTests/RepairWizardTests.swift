@@ -251,6 +251,21 @@ final class RepairWizardTests: XCTestCase {
 
     // MARK: - the pipeline without a backup
 
+    func testFileReportOnlyDeclaresMissingFilesAfterACleanScan() {
+        let a = ContentHash.of(data: Data([1]))
+        let b = ContentHash.of(data: Data([2]))
+        let prior = ["same": a, "changed": b, "missing": b]
+        let entries = ["same", "changed"].map { DeviceEntry(sourceHash: a, path: $0, bytes: 1) }
+        for clean in [true, false] {
+            let scan = DeviceSnapshot(entries: entries, freeBytes: 0, readWasClean: clean)
+            let report = RepairFileReport(before: prior, after: scan)
+            XCTAssertEqual(report.unchanged, 1)
+            XCTAssertEqual(report.changed, ["changed"])
+            XCTAssertEqual(report.missing, clean ? ["missing"] : [])
+            XCTAssertNil(RepairFileReport(before: nil, after: scan).unchanged)
+        }
+    }
+
     func testManualRepairRequiresTheSameHFSSliceBeforeWriting() async {
         let script = HelperScript(queues: ["journal-check": [dirtyJournal()]])
         let controller = RepairWizardController(

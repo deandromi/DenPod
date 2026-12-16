@@ -23,6 +23,10 @@ struct RepairWizardView: View {
 
     @State private var controller: RepairWizardController
     @State private var showingDiskPicker = false
+    @State private var baseline: [String: ContentHash]?
+    @State private var repairSerial: String?
+    @State private var fileReport: RepairFileReport?
+    @State private var checkingFiles = false
 
     /// The phase-to-medallion mapping, kept as a pure function so the
     /// suites can pin every case without drawing the view.
@@ -514,6 +518,12 @@ struct RepairWizardView: View {
                          ? "Journal is already clean"
                          : "Repair completed")
             heroCopy(succeededSummary(result))
+            if !result.lostAndFound.isEmpty {
+                Text(result.lostAndFound.joined(separator: "\n")).textSelection(.enabled)
+            }
+            if result.ejected {
+                verificationContent
+            }
             heroCopy(result.ejected
                      ? "The disk was safely ejected — reconnect when ready."
                      : "Repair finished, though safe eject did not complete; eject manually before unplugging.")
@@ -535,6 +545,48 @@ struct RepairWizardView: View {
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private var verificationContent: some View {
+        if let report = fileReport {
+            heroCopy("Read \(report.readable) audio and lyrics files.")
+            if let count = report.unchanged {
+                heroCopy("\(count) unchanged · \(report.changed.count) changed · \(report.missing.count) confirmed missing")
+            } else {
+                heroCopy("No earlier scan was available to compare file contents.")
+            }
+            if !report.complete {
+                heroCopy("Some paths could not be read. Keep your backup and check the volume before syncing.")
+            }
+            if !report.changed.isEmpty || !report.missing.isEmpty {
+                UpdatesChrome.technicalDetails("Files to review") {
+                    ForEach(report.changed, id: \.self) { UpdatesChrome.monoLine("Changed  " + $0) }
+                    ForEach(report.missing, id: \.self) { UpdatesChrome.monoLine("Missing  " + $0) }
+                }
+            }
+        } else if let serial = repairSerial, !serial.isEmpty {
+            if let device = monitor.connectedDevice,
+               attachedDevice(forDisk: device.bsdDisk, in: monitor.attachedDevice)?.serial == serial {
+                Button(checkingFiles ? "Checking files…" : "Verify audio and lyrics") {
+                    checkingFiles = true
+                    Task {
+                        defer { checkingFiles = false }
+                        let snapshot = await monitor.readDeviceSnapshot(from: device)
+                        let prior = baseline
+                        let report = await Task.detached(priority: .utility) {
+                            RepairFileReport(before: prior, after: snapshot)
+                        }.value
+                        guard device.id == monitor.connectedDevice?.id,
+                              attachedDevice(forDisk: device.bsdDisk, in: monitor.attachedDevice)?.serial == serial else { return }
+                        fileReport = report
+                    }
+                }.disabled(checkingFiles)
+            } else {
+                heroCopy("Reconnect the same iPod to check audio and lyrics files.")
+            }
+        } else {
+            heroCopy("File contents are unverified. No USB serial was available to identify this iPod after reconnecting.")
+        }
     }
 
     private func succeededSummary(_ result: RepairWizardSuccess) -> String {
@@ -632,6 +684,11 @@ struct RepairWizardView: View {
                        && controller.verifiedBackup == nil
                        ? "Back Up & Repair"
                        : "Start Automatic Repair") {
+                    if let target = controller.target, let disk = target.bsdDisk {
+                        repairSerial = target.usbSerial
+                        baseline = repairSerial == nil ? nil : store.repairBaseline(for: disk)
+                        fileReport = nil
+                    }
                     controller.startRepair()
                 }
                 .buttonStyle(.glassProminent)

@@ -20,6 +20,7 @@ public struct FirstInstallWizardView: View {
 
     @State private var controller: FirstInstallWizardController
     @State private var showingDiskPicker = false
+    @State private var confirmDiscard = false
     @State private var splashAppeared = false
 
     private let monitor: DeviceMonitor
@@ -31,6 +32,7 @@ public struct FirstInstallWizardView: View {
         self.monitor = monitor
         self.onFinish = onFinish
         _controller = State(initialValue: FirstInstallWizardController(
+            recoveryDefaults: .standard,
             dfuController: DFUUpdateWizardController(
                 monitorScanner: { [weak monitor] in
                     monitor?.scanNow()
@@ -313,40 +315,60 @@ public struct FirstInstallWizardView: View {
             }
 
             deviceCard
-            backupChoiceCard
-            volumeAndLossCard
-
-            if let failure = controller.failure {
-                Text(failure.message)
-                    .font(DenPodTheme.metaFont)
-                    .foregroundStyle(DenPodTheme.roomEmpty)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack(alignment: .center, spacing: 12) {
-                Button("Close") {
-                    finishAndDismiss()
+            if let message = controller.resumeDescription {
+                Text("Continue your installation").font(DenPodTheme.headingFont)
+                Text(message).font(DenPodTheme.infoFont)
+                if controller.recoveryBlock == nil && !controller.canResume {
+                    Text("Reconnect the original iPod in Disk Mode to continue.")
                 }
-                .buttonStyle(.glass)
-                .keyboardShortcut(.cancelAction)
-
-                Button("Already Partitioned? Skip to DFU") {
-                    controller.skipToDFU()
+                HStack {
+                    Button("Close") { finishAndDismiss() }.buttonStyle(.glass)
+                    Button("Start over…") { confirmDiscard = true }
+                        .confirmationDialog("Forget the saved installation step?", isPresented: $confirmDiscard) {
+                            Button("Forget step", role: .destructive) { controller.discardRecovery() }
+                        } message: { Text("This only removes the saved step on your Mac. Starting a new installation will erase the selected disk.") }
+                    Spacer()
+                    Button("Resume installation") { controller.resumePreparation() }
+                        .buttonStyle(.glassProminent)
+                        .tint(store.accent.color)
+                        .disabled(!controller.canResume)
                 }
-                .buttonStyle(.glass)
-                .help("Go straight to the animated DFU bootloader step without formatting.")
+            } else {
+                backupChoiceCard
+                volumeAndLossCard
 
-                Spacer(minLength: 8)
-
-                Button("Format & Partition iPod") {
-                    controller.startPrepare(
-                        bundledManifest: store.bundledManifest,
-                        activeManifest: store.activeManifest)
+                if let failure = controller.failure {
+                    Text(failure.message)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.roomEmpty)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.glassProminent)
-                .tint(store.accent.color)
-                .disabled(!controller.canStartPrepare)
-                .keyboardShortcut(.defaultAction)
+
+                HStack(alignment: .center, spacing: 12) {
+                    Button("Close") {
+                        finishAndDismiss()
+                    }
+                    .buttonStyle(.glass)
+                    .keyboardShortcut(.cancelAction)
+
+                    Button("Already Partitioned? Skip to DFU") {
+                        controller.skipToDFU()
+                    }
+                    .buttonStyle(.glass)
+                    .help("Go straight to the animated DFU bootloader step without formatting.")
+
+                    Spacer(minLength: 8)
+
+                    Button("Format & Partition iPod") {
+                        controller.startPrepare(
+                            bundledManifest: store.bundledManifest,
+                            activeManifest: store.activeManifest)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(store.accent.color)
+                    .disabled(!controller.canStartPrepare)
+                    .keyboardShortcut(.defaultAction)
+                }
             }
         }
     }

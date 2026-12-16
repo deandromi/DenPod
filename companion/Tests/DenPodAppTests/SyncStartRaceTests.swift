@@ -183,6 +183,11 @@ final class SyncStartRaceTests: XCTestCase {
         XCTAssertFalse(store.isSyncing,
                        "the first sync is inside setup, before isSyncing")
         XCTAssertTrue(store.isSyncStarting)
+        let previous = store.stagedTracks
+        store.removeFromLibrary(previous)
+        XCTAssertEqual(store.stagedTracks, previous)
+        XCTAssertNotNil(store.importPlaylistM3U(from: stage.sandbox))
+        XCTAssertEqual(store.statusMessage, "Wait for the current sync to finish.")
 
         // The second start must come back with the gate still latched: a
         // start that passed the guard would park on the same latch. The

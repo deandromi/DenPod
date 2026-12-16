@@ -289,6 +289,9 @@ final class FirstInstallWizardTests: XCTestCase {
         bootstrapResult: Result<Void, Error> = .success(()),
         firmwareVerificationRefusal: String? = nil,
         fallbackEjects: Bool = true,
+        defaults: UserDefaults? = nil,
+        volumeMatches: Bool = true,
+        resolver: FirstInstallWizardController.TargetResolver? = nil,
         recordedBootstrapVolumes: FirstInstallBox<[String]> = FirstInstallBox([]),
         recordedVerifiedParts: FirstInstallBox<[URL]> = FirstInstallBox([])
     ) -> (controller: FirstInstallWizardController, appleGuard: AppleDeviceManagerGuard) {
@@ -311,8 +314,10 @@ final class FirstInstallWizardTests: XCTestCase {
 
         let unlockQueue = FirstInstallBox(unlockOutcomes)
         let controller = FirstInstallWizardController(
+            recoveryDefaults: defaults,
+            validateResumeVolume: { _, _, _ in volumeMatches },
             dfuController: dfuController,
-            targetResolver: { target },
+            targetResolver: resolver ?? { target },
             diskSizeProvider: { _ in target?.totalBytes ?? 0 },
             freeSpaceProvider: { _ in freeBytes },
             fileSizeProvider: { _ in fileBytes },
@@ -807,6 +812,73 @@ final class FirstInstallWizardTests: XCTestCase {
     func testLiveVerifierRejectsPlaceholderDigest() throws {
         let fixture = try makeArtifactFixture()
         XCTAssertNotNil(FirstInstallWizardController.liveFirmwareVerifier()(fixture.partURL, fixture.manifest))
+    }
+
+    func testRelaunchResumesOnSameSerialOnlyWithoutReformatting() async throws {
+        let suite = "denpod.recovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = try makeArtifactFixture()
+        let script = FirstInstallHelperScript(queues: [
+            "unmount": [ok()], "prepare-new-device": [ok()],
+            "install-firmware": [fail("unplugged"), ok("verified")], "eject": [ok()]])
+        let (first, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+                                        script: script, defaults: defaults)
+        await first.beginSetup(bundledManifest: fixture.manifest)
+        first.understandsLoss = true
+        first.startPrepare()
+        await first.awaitPipelineForTesting()
+        first.endSession()
+        var other = stockAppleTarget()
+        other.usbSerial = "OTHER"
+        let (wrong, _) = makeController(target: other, artifacts: fixture.artifacts,
+                                        script: script, defaults: defaults)
+        await wrong.beginSetup(bundledManifest: fixture.manifest)
+        XCTAssertFalse(wrong.canResume)
+        wrong.resumePreparation()
+        XCTAssertEqual(script.calls.count, 3)
+        let (stale, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+            script: script, defaults: defaults, volumeMatches: false)
+        await stale.beginSetup(bundledManifest: fixture.manifest)
+        stale.resumePreparation()
+        await stale.awaitPipelineForTesting()
+        XCTAssertEqual(stale.failure?.stepTitle, "Check Prepared Volume")
+        XCTAssertEqual(script.calls.count, 3)
+        let (next, _) = makeController(target: stockAppleTarget(bsdDisk: "disk9"),
+            artifacts: fixture.artifacts, script: script, defaults: defaults)
+        await next.beginSetup(bundledManifest: fixture.manifest)
+        XCTAssertTrue(next.canResume)
+        XCTAssertFalse(next.understandsLoss)
+        next.resumePreparation()
+        await next.awaitPipelineForTesting()
+        await next.awaitDFUWatcherForTesting()
+        XCTAssertEqual(next.stage, .complete)
+        XCTAssertEqual(script.count("prepare-new-device"), 1)
+        XCTAssertEqual(script.calls.last, ["eject", "disk9"])
+        let (last, _) = makeController(target: stockAppleTarget(), artifacts: fixture.artifacts,
+                                       script: script, defaults: defaults)
+        await last.beginSetup(bundledManifest: fixture.manifest)
+        XCTAssertNil(last.resumeDescription)
+    }
+
+    func testTransientAbsenceRetriesDiscoveryOnly() async throws {
+        let fixture = try makeArtifactFixture()
+        let target = stockAppleTarget()
+        let count = FirstInstallBox(0)
+        let script = FirstInstallHelperScript(queues: ["install-firmware": [ok("verified")]])
+        let (controller, _) = makeController(target: target, artifacts: fixture.artifacts,
+            script: script, resolver: {
+                let call = count.get() + 1
+                count.set(call)
+                return call == 2 ? nil : target
+            })
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.understandsLoss = true
+        controller.startPrepare()
+        await controller.awaitPipelineForTesting()
+        await controller.awaitDFUWatcherForTesting()
+        XCTAssertEqual(controller.stage, .complete)
+        XCTAssertEqual(script.count("prepare-new-device"), 1)
     }
 
     func testEjectRetryOnlyRepeatsEject() async throws {

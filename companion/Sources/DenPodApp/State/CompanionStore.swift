@@ -145,9 +145,14 @@ public final class CompanionStore {
     public var deviceWizardActive: Bool { isShowingFirstInstall || isShowingRepair }
 
     /// One rule for the sidebar, application menu and menu bar extra.
+    private var activeImports = 0
+    public var preparingLibrary: Bool {
+        activeImports > 0 || !downloadingEpisodeIDs.isEmpty || isFetchingArtwork || isFetchingLyrics
+    }
+
     public var canStartLibrarySync: Bool {
         monitor.connectedDevice != nil && isSnapshotLoaded
-            && !deviceWizardActive && !isSyncStarting && !isSyncing
+            && !deviceWizardActive && !preparingLibrary && !isSyncStarting && !isSyncing
             && overflowBytes == nil && !(isServiceMode && serviceModeReadOnly)
             && (pendingCount > 0 || settingsAndPlaylistsDirty || !pendingDeviceRemovalPaths.isEmpty)
     }
@@ -444,6 +449,7 @@ public final class CompanionStore {
 
     /// Tracks chosen from the Mac this session. §7.3 forbids a shadow database;
     /// this list is the window's memory, not a second library.
+    @ObservationIgnored private var stagedContentHashes = Set<ContentHash>()
     public private(set) var stagedTracks: [Track] = []
 
     /// Device entries projected as tracks for the library browser and the
@@ -516,7 +522,7 @@ public final class CompanionStore {
     /// device-only entries are scheduled for removal on the next sync.
     public func removeFromLibrary(_ tracks: [Track]) {
         guard !tracks.isEmpty else { return }
-        guard !isSyncing else {
+        guard !isSyncing, !isSyncStarting else {
             statusMessage = "Wait for the current sync to finish."
             return
         }
@@ -571,7 +577,7 @@ public final class CompanionStore {
     /// plan so nothing on the device is deleted.
     public func cancelPendingDeviceRemovals() {
         guard !pendingDeviceRemovalPaths.isEmpty else { return }
-        guard !isSyncing else {
+        guard !isSyncing, !isSyncStarting else {
             statusMessage = "Wait for the current sync to finish."
             return
         }
@@ -722,6 +728,14 @@ public final class CompanionStore {
     /// The hash of the bytes actually at each device path, before the correction
     /// above is applied. A removal or a rename is verified by the executor against
     /// the bytes on the disk, which for a reduced file is not the source hash.
+    // Retain the on-disk hashes, before any transcoded identities are
+    // mapped back to their Mac source, for post-repair comparison.
+    func repairBaseline(for disk: String) -> [String: ContentHash]? {
+        guard isSnapshotLoaded, deviceSnapshot.readWasClean,
+              monitor.connectedDevice?.bsdDisk == disk else { return nil }
+        return deviceFileHashByPath
+    }
+
     @ObservationIgnored private var deviceFileHashByPath: [String: ContentHash] = [:]
 
     /// `.denpod/sync-identities.json`: the persisted
@@ -1333,6 +1347,10 @@ public final class CompanionStore {
     /// Import one `.m3u`/`.m3u8` file through `PlaylistTransfer`. Returns a
     /// readable error message on failure and nil on success.
     public func importPlaylistM3U(from url: URL) -> String? {
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return statusMessage
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
             if scoped { url.stopAccessingSecurityScopedResource() }
@@ -1781,6 +1799,7 @@ public final class CompanionStore {
         _ episode: PodcastEpisode,
         client: PodcastFeedClient
     ) async -> PodcastEpisodeDownloadOutcome {
+        guard !isSyncing, !isSyncStarting else { return .skipped }
         guard !downloadingEpisodeIDs.contains(episode.id) else { return .skipped }
         downloadingEpisodeIDs.insert(episode.id)
         defer { downloadingEpisodeIDs.remove(episode.id) }
@@ -1890,6 +1909,7 @@ public final class CompanionStore {
     public func downloadAllNewPodcastEpisodes(
         client: PodcastFeedClient = PodcastFeedClient()
     ) async -> Int {
+        guard !isSyncing, !isSyncStarting else { return 0 }
         var seenIDs = Set<String>()
         var candidates: [PodcastEpisode] = []
         for feed in podcastFeeds {
@@ -2319,11 +2339,13 @@ public final class CompanionStore {
     /// Expand chosen files/folders (with security-scoped access), remember
     /// recent folders, and hand the resulting files to `addFiles`.
     public func addURLs(_ urls: [URL], kind: LibraryKind = .music) async {
-        guard !isSyncing else {
+        guard !isSyncing, !isSyncStarting else {
             statusMessage = "Wait for the current sync to finish."
             return
         }
         guard !urls.isEmpty else { return }
+        activeImports += 1
+        defer { activeImports -= 1 }
         monitor.startMonitoring()
 
         var scopedURLs: [URL] = []
@@ -2390,11 +2412,13 @@ public final class CompanionStore {
     /// files were actually staged.
     @discardableResult
     public func addFiles(urls: [URL], kind: LibraryKind = .music) async -> Int {
-        guard !isSyncing else {
+        guard !isSyncing, !isSyncStarting else {
             statusMessage = "Wait for the current sync to finish."
             return 0
         }
         guard !urls.isEmpty else { return 0 }
+        activeImports += 1
+        defer { activeImports -= 1 }
 
         // The panel can be the first thing the app does; idempotently make sure
         // the monitor has looked at /Volumes before the plan is computed.
@@ -2409,7 +2433,9 @@ public final class CompanionStore {
                 skipped += 1
                 continue
             }
-            if stagedTracks.contains(where: { $0.contentHash == facts.hash }) {
+            if Task.isCancelled { break }
+            // A second import can finish while inspection awaits the file.
+            if !stagedContentHashes.insert(facts.hash).inserted {
                 skipped += 1
                 continue
             }
@@ -2436,7 +2462,9 @@ public final class CompanionStore {
 
         recomputePlan()
 
-        if added > 0 && skipped > 0 {
+        if Task.isCancelled {
+            statusMessage = "Import cancelled. Kept \(added) added files."
+        } else if added > 0 && skipped > 0 {
             statusMessage = "Added \(added); skipped \(skipped)."
         } else if added > 0 {
             statusMessage = added == 1 ? "Added 1 file." : "Added \(added) files."
@@ -2454,7 +2482,7 @@ public final class CompanionStore {
     /// covers are reused either way.
     public func fetchMissingArtwork() async {
         guard !isFetchingArtwork else { return }
-        guard !isSyncing else {
+        guard !isSyncing, !isSyncStarting else {
             artworkStatusMessage = "Wait for the current sync to finish."
             return
         }
@@ -2626,7 +2654,7 @@ public final class CompanionStore {
 
     private func fetchLyricsInternal(for tracks: [Track],
                                      updateStatus: Bool) async -> Int {
-        guard !isFetchingLyrics else { return 0 }
+        guard !isFetchingLyrics, !isSyncing, !isSyncStarting else { return 0 }
         guard lyricsLookupEnabled else {
             if updateStatus {
                 statusMessage = LyricsLookupError.disabled.errorDescription
@@ -2788,11 +2816,12 @@ public final class CompanionStore {
 
     /// Remove one staged track by the only identity it has (§7.7).
     public func removeStagedTrack(id: ContentHash) {
-        guard !isSyncing else {
+        guard !isSyncing, !isSyncStarting else {
             statusMessage = "Wait for the current sync to finish."
             return
         }
 
+        stagedContentHashes.remove(id)
         stagedTracks.removeAll { $0.contentHash == id }
         stagedFiles.removeValue(forKey: id)
         stagedChannels.removeValue(forKey: id)
@@ -2940,6 +2969,10 @@ public final class CompanionStore {
 
     public func startSync() async {
         guard !deviceWizardActive, !isSyncing, !isSyncStarting else { return }
+        guard !preparingLibrary else {
+            statusMessage = "Wait for imports and downloads to finish before syncing."
+            return
+        }
         isSyncStarting = true
         defer { isSyncStarting = false }
         syncCancellationLock.withLock { $0 = false }
@@ -3343,7 +3376,7 @@ public final class CompanionStore {
         // at once — and the index-only branch used to write anyway, racing
         // the sync that owned the volume. A resume asked during that window
         // leaves the work to the sync already in flight.
-        guard !isSyncing, !isSyncStarting else { return }
+        guard !isSyncing, !isSyncStarting, !preparingLibrary, !deviceWizardActive else { return }
         // Capture the reported identity before the refresh, so the guards
         // after it compare against the device this resume set out for —
         // never a different device the refresh happened to read instead.
@@ -3361,7 +3394,7 @@ public final class CompanionStore {
         // a failed read, or a device that changed or vanished during the
         // refresh, must not be written from a stale snapshot, and a pending
         // plan must not be handed to `startSync()` under a changed identity.
-        guard !isSyncing, !isSyncStarting else { return }
+        guard !isSyncing, !isSyncStarting, !preparingLibrary, !deviceWizardActive else { return }
         guard monitor.connectedDevice?.id == expectedDeviceID,
               snapshotLoadedDeviceID == expectedDeviceID else {
             if monitor.connectedDevice == nil {
@@ -3370,7 +3403,7 @@ public final class CompanionStore {
             return
         }
 
-        guard pendingCount > 0 else {
+        guard pendingCount > 0 || settingsAndPlaylistsDirty || !pendingDeviceRemovalPaths.isEmpty else {
             // Only this branch writes here, and it never sets `isSyncing`,
             // so claim the gate for the write. No await intervenes between
             // the guards above and this flag, so on the main actor no other
