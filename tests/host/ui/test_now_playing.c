@@ -307,6 +307,38 @@ static int test_np_lyrics_scroll_and_carry_scrub(void)
 static den_rgb565 clock_snapshot[DEN_FB_PIXELS];
 static den_rgb565 cover_pattern[DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE];
 
+static int test_np_art_and_audio(void)
+{
+    den_ui_now_playing np;
+    den_rgb565 red, green;
+    unsigned i;
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.layout = DEN_UI_NP_SLEEVE;
+    np.progress_style = DEN_UI_NP_WAVEFORM;
+    np.progress_255 = 200u;
+    np.waveform[0] = 255u;
+    np.cover_112 = cover_pattern;
+    for (i = 0; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; i++)
+        cover_pattern[i] = i % 5u ? 0xf800u : 0x001fu;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    red = pixel_at(4u, 170u);
+    CHECK((red >> 11) > (red & 31u));
+    CHECK_EQ(pixel_at(170u, 177u), palette.rgb[DEN_UI_ACCENT]);
+    np.waveform[0] = 0u;
+    CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(170u, 177u), palette.rgb[DEN_UI_GROUND]);
+    for (i = 0; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; i++)
+        cover_pattern[i] = 0x07e0u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    green = pixel_at(4u, 170u);
+    CHECK(green != red && ((green >> 6) & 31u) > (green >> 11));
+    np.cover_112 = NULL;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK(pixel_at(4u, 170u) != green && pixel_at(4u, 170u) != red);
+    return 0;
+}
+
 static int test_np_draw_clock_matches_full(void)
 {
     den_ui_frame unbound;
@@ -515,6 +547,7 @@ static const struct den_test_case cases[] = {
     { "np_wheel_volume_and_queue", test_np_wheel_volume_and_queue },
     { "np_draw_all_views", test_np_draw_all_views },
     { "np_lyrics_scroll_and_carry_scrub", test_np_lyrics_scroll_and_carry_scrub },
+    { "np_art_and_audio", test_np_art_and_audio },
     { "np_draw_clock_matches_full", test_np_draw_clock_matches_full },
     { "np_queue_sliding_window_matches_full",
       test_np_queue_sliding_window_matches_full },

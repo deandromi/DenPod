@@ -15,6 +15,7 @@
 #include <stddef.h>
 
 #include "den_hfs_catalog.h"
+#include "den_crc32c.h"
 #include "den_prefs.h"
 
 /* --- small text helpers --------------------------------------------------- */
@@ -521,6 +522,34 @@ static const den_rgb565 *lb_cover68(den_library_bridge *b, uint64_t hash)
         return b->cover68[victim];
     }
     return NULL;
+}
+
+/* The DNS1 sidecar is optional. Refuse stale, truncated or damaged
+ * records before publishing even one bin of the previous track. */
+void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
+                                 den_ui_now_playing *np)
+{
+    uint8_t data[128];
+    unsigned i;
+    uint32_t crc;
+    if (!np)
+        return;
+    np->waveform_complete = 0u;
+    for (i = 0; i < DEN_UI_NP_LEVELS; i++)
+        np->waveform[i] = 0u;
+    if (lb_read_cover(bridge, hash, ".dna", data, sizeof data) != 0 ||
+        data[0] != 'D' || data[1] != 'N' || data[2] != 'S' || data[3] != '1')
+        return;
+    for (i = 0; i < 8; i++)
+        if (data[4+i] != (uint8_t)(hash >> (8*i)))
+            return;
+    crc = den_crc32c(0u, data, 124u);
+    for (i = 0; i < 4; i++)
+        if (data[124+i] != (uint8_t)(crc >> (8*i)))
+            return;
+    for (i = 0; i < DEN_UI_NP_LEVELS; i++)
+        np->waveform[i] = data[12+i];
+    np->waveform_complete = 1u;
 }
 
 const den_rgb565 *den_library_bridge_cover_112(den_library_bridge *bridge,

@@ -116,8 +116,8 @@
     },
     "14_np_beside_waveform": {
       "label": "Now Playing: beside, waveform",
-      "sha256": "c0a9cb7990247fc3dc8898516d8636599e4452c6be5bfa5278e5c5b49903b7a0",
-      "sim_hash": 581608847,
+      "sha256": "dfacfcd3b6fe6fedbcb0d1b358404e478764f5f7931b7f8c562a0fa044c7a0a5",
+      "sim_hash": 1668733515,
       "unique_colors": 55
     },
     "14_np_sleeve_playhead": {
@@ -134,8 +134,8 @@
     },
     "14_np_sleeve_waveform": {
       "label": "Now Playing: sleeve, waveform",
-      "sha256": "91f45b18b0f09d1841d92e9ce1faadbcd28fcc51af4dc0a518a4208bed145e22",
-      "sim_hash": 3913853190,
+      "sha256": "66ff1ed7d6b2cd853be7dd7f3c435569333cef5a7a7a033a0419f9e56b08e870",
+      "sim_hash": 1368118822,
       "unique_colors": 75
     },
     "14b_np_minimal": {

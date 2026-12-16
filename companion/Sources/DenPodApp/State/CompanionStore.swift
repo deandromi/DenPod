@@ -663,8 +663,7 @@ public final class CompanionStore {
     /// during those awaits passed the guard and ran a concurrent sync on
     /// the same volume (whose sweep could delete the first sync's live
     /// temporaries). Set synchronously before any await and held for the
-    /// whole call, including the empty-plan settings/index path, which
-    /// never sets `isSyncing`.
+    /// whole call, including preparation of a settings-only sync.
     public private(set) var isSyncStarting: Bool = false
 
     public private(set) var isCancellingSync: Bool = false
@@ -1485,9 +1484,7 @@ public final class CompanionStore {
             statusMessage = message
             return message
         }
-        // `isSyncStarting` as well as `isSyncing`: a settings-only sync
-        // writes while `isSyncing` stays false, and ejecting its volume
-        // mid-write is exactly what this guard exists to prevent.
+        // Keep eject blocked through both preparation and the final writes.
         guard !isSyncing, !isSyncStarting else {
             let message = "Wait for the current sync to finish before ejecting."
             statusMessage = message
@@ -3066,6 +3063,9 @@ public final class CompanionStore {
                 return
             }
 
+            isSyncing = true
+            syncProgress = 0
+            defer { isSyncing = false }
             // Settings go to the captured mount while the index write reads
             // the currently connected device: recheck and pin both to the
             // reported identity this sync began for, so a change between
@@ -3085,7 +3085,9 @@ public final class CompanionStore {
                 expectedDeviceID: device.id)
             if !indexResult.ok { failures.append(indexResult.note) }
 
-            if failures.isEmpty {
+            if isCancellingSync && failures.isEmpty {
+                statusMessage = "Sonic DNA analysis cancelled." + indexResult.note
+            } else if failures.isEmpty {
                 statusMessage = (settingsAndPlaylistsDirty
                     ? "Settings and playlists synced."
                     : "Device index written.") + indexResult.note + refusalNote
@@ -3308,7 +3310,8 @@ public final class CompanionStore {
         // one sync must never split its writes across two identities
         // (same-ID replug limitation as at the sweep recheck).
         let indexResult = await writeDeviceIndexChecked(
-            expectedDeviceID: device.id)
+            expectedDeviceID: device.id, analyseAudio: !interrupted && !cancelledByUser)
+        cancelledByUser = cancelledByUser || isCancellingSync
         let indexNote = indexResult.note
         let stoppedEarly = interrupted || cancelledByUser
         let configNote: String
@@ -3418,14 +3421,17 @@ public final class CompanionStore {
         }
 
         guard pendingCount > 0 || settingsAndPlaylistsDirty || !pendingDeviceRemovalPaths.isEmpty else {
-            // Only this branch writes here, and it never sets `isSyncing`,
-            // so claim the gate for the write. No await intervenes between
-            // the guards above and this flag, so on the main actor no other
-            // sync entry can slip in between them. The claim does not touch
-            // the cancellation lock, so the index-only write keeps its
-            // previous behaviour when cancelled.
+            // The index-only path can backfill Sonic DNA for existing music.
             isSyncStarting = true
-            defer { isSyncStarting = false }
+            isSyncing = true
+            syncProgress = 0
+            isCancellingSync = false
+            syncCancellationLock.withLock { $0 = false }
+            defer {
+                isSyncStarting = false
+                isSyncing = false
+                isCancellingSync = false
+            }
             interruptedWhileSyncing = false
             interruptedResumeAvailable = false
             // Nothing is waiting, but this is the point §9.9's file is allowed
@@ -3435,8 +3441,10 @@ public final class CompanionStore {
             let indexResult = await writeDeviceIndexChecked(
                 expectedDeviceID: expectedDeviceID)
             let refusalNote = Self.refusalNote(for: currentPlan?.refusals ?? [])
+            let summary = isCancellingSync ? "Sonic DNA analysis cancelled."
+                : "Everything is already on the device."
             statusMessage = indexResult.ok
-                ? "Everything is already on the device." + indexResult.note + refusalNote
+                ? summary + indexResult.note + refusalNote
                 : "Sync failed." + indexResult.note + refusalNote
             return
         }
@@ -3479,7 +3487,7 @@ public final class CompanionStore {
     /// report. Sync paths use `writeDeviceIndexChecked()` so a failure
     /// fails the run instead of riding along as a note.
     private func writeDeviceIndex() async -> String {
-        await writeDeviceIndexChecked().note
+        await writeDeviceIndexChecked(analyseAudio: false).note
     }
 
     /// Write the index and `device.json`, reporting success separately from
@@ -3495,7 +3503,7 @@ public final class CompanionStore {
     /// reusable — a same-ID replug is not detected here; full mount identity
     /// is a separate task.
     private func writeDeviceIndexChecked(
-        expectedDeviceID: String? = nil
+        expectedDeviceID: String? = nil, analyseAudio: Bool = true
     ) async -> (note: String, ok: Bool) {
         guard let device = monitor.connectedDevice else {
             return (" The device index could not be written: the DenPod is "
@@ -3633,6 +3641,11 @@ public final class CompanionStore {
                 try DenPodIndexWriter.write(records, to: indexURL)
             }.value
             let coverNote = await writeCovers(covers, to: device.mountURL)
+            let sonicNote = analyseAudio
+                ? await writeProfiles(records, mount: device.mountURL, deviceID: device.id) : ""
+            guard monitor.connectedDevice?.id == device.id else {
+                return (" The connected DenPod changed during analysis.", false)
+            }
             // `.denpod/device.json` is rewritten from what is known for
             // real — the manifest's board and versions when a release is
             // active, else the connected device's own report — so the
@@ -3641,7 +3654,7 @@ public final class CompanionStore {
             try writeDeviceJSON(for: device)
             return (" Index written: \(summary.records) record"
                 + (summary.records == 1 ? "" : "s")
-                + ", \(summary.bytes) bytes." + coverNote, true)
+                + ", \(summary.bytes) bytes." + coverNote + sonicNote, true)
         } catch {
             return (" The device index could not be written: "
                 + error.localizedDescription, false)
@@ -3716,6 +3729,53 @@ public final class CompanionStore {
         playlistDirtyDeviceID = nil
         settingsAndPlaylistsDirty = false
         return ""
+    }
+
+    /// Reuse a local copy only for identical bytes. A converted file must
+    /// be analysed in its delivered form, even when the tags are unchanged.
+    private func writeProfiles(_ tracks: [DenPodIndexTrack], mount: URL,
+                               deviceID: String) async -> String {
+        var seen = Set<UInt64>()
+        var failed = 0
+        var written = 0
+        let cancelLock = syncCancellationLock
+        let cancelled: @Sendable () -> Bool = { cancelLock.withLock { $0 } }
+        for (index, track) in tracks.enumerated() {
+            if isCancellingSync || Task.isCancelled || monitor.connectedDevice?.id != deviceID { break }
+            let hash = track.contentHashLow
+            guard seen.insert(hash).inserted else { continue }
+            let local = stagedFiles[track.contentHash]
+            syncProgress = Double(index) / Double(tracks.count)
+            statusMessage = "Sonic DNA · " + String(index + 1) + " of " + String(tracks.count)
+            let profile = Task.detached(priority: .utility) { () -> SonicDNA? in
+                guard SonicDNA.cached(hash: hash, mount: mount) == nil else { return nil }
+                let deviceFile = mount.appendingPathComponent(track.path).standardizedFileURL
+                    .resolvingSymlinksInPath()
+                guard deviceFile.path.hasPrefix(mount.resolvingSymlinksInPath().path + "/") else {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                if let local, FileManager.default.isReadableFile(atPath: local.path),
+                   (try? ContentHash.of(fileAt: local)) == track.contentHash {
+                    return try SonicDNA.analyse(local, hash: hash, cancelled: cancelled)
+                }
+                return try SonicDNA.analyse(deviceFile, hash: hash, cancelled: cancelled)
+            }
+            do {
+                guard let result = try await profile.value else { continue }
+                guard monitor.connectedDevice?.id == deviceID, !isCancellingSync else { break }
+                try await Task.detached(priority: .utility) {
+                    try result.write(to: mount)
+                }.value
+                written += 1
+            } catch is CancellationError {
+                break
+            } catch {
+                failed += 1
+            }
+        }
+        var note = written > 0 ? " Sonic DNA analysed " + String(written) + " tracks." : ""
+        if failed > 0 { note += " Sonic DNA unavailable for " + String(failed) + " tracks." }
+        return note
     }
 
     /// §9.10's covers: one `Covers/<hash>.rgb68` and one `.rgb112` per record

@@ -546,6 +546,8 @@ void den_library_bridge_set_cover_reader(den_library_bridge *bridge,
 /* The 112x112 tile for one content hash, or NULL when no cover of that size
  * exists. The pointer is the cache slot's and lives until another hash evicts
  * it; the playback bridge copies nothing and points Now Playing at it. */
+void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
+                                 den_ui_now_playing *np);
 const den_rgb565 *den_library_bridge_cover_112(den_library_bridge *bridge,
                                                uint64_t content_hash);
 

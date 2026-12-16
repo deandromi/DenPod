@@ -249,6 +249,30 @@ static int case_refusals(void)
 /* §9.5's scrobble: a music track of at least 30 s appends one record when half
  * of it has reached the ring, and never a second one, whatever pause and resume
  * do afterwards. */
+static int case_live_waveform(void)
+{
+    den_ui_now_playing *np = &app.ui_router.now_playing;
+    unsigned complete, pass;
+    for (complete = 0u; complete <= 1u; complete++)
+    {
+        fresh();
+        CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                          &source, source.size), DEN_OK);
+        bridge.duration_ms = 240000u;
+        np->progress_style = DEN_UI_NP_WAVEFORM;
+        np->waveform_complete = (uint8_t)complete;
+        np->waveform[0] = 1u;
+        for (pass = 0; pass < 100u; pass++)
+            den_playback_bridge_service(&bridge);
+        if (complete)
+            CHECK_EQ(np->waveform[0], 1u);
+        else
+            CHECK(np->waveform[0] > 1u);
+        CHECK_EQ(np->waveform[73], 0u);
+    }
+    return 0;
+}
+
 static int case_scrobble_logs_once_past_half(void)
 {
     den_prefs_scrobble_record out[DEN_PREFS_SCROBBLE_RING_SLOTS];
@@ -3106,6 +3130,7 @@ int main(void)
         { "the equaliser follows the UI curve",
           case_equaliser_follows_the_ui_curve },
         { "refusals are named", case_refusals },
+        { "live waveform only fills missing profiles", case_live_waveform },
         { "a scrobble is logged once past half",
           case_scrobble_logs_once_past_half },
         { "a spoken track is not scrobbled",

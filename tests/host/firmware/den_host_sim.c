@@ -1006,6 +1006,7 @@ static void sim_reset_playback_state(void)
     np->remaining = NULL;
     np->format = NULL;
     np->cover_112 = NULL;
+    den_library_bridge_waveform(NULL, 0u, np);
     np->lyrics = NULL;
     np->lyric_count = 0u;
     np->lyric_first = 0u;

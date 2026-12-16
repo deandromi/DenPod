@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "den_library_bridge.h"
+#include "den_crc32c.h"
 #include "den_model_library.h"
 #include "den_prefs.h"
 #include "den_test.h"
@@ -501,6 +502,50 @@ static int case_spoken_grouping_and_details(void)
 
     CHECK_EQ(den_library_bridge_track_count(&bridge), 60u);
     index_fixture_free(&fixture);
+    return 0;
+}
+
+static int profile_read(void *context, const char *path, void *buffer,
+                        size_t capacity, size_t *out_size)
+{
+    uint8_t *data = buffer;
+    unsigned mode = *(unsigned *)context;
+    uint32_t crc;
+    unsigned i;
+    if (strcmp(path, "/Covers/0123456789abcdef.dna") || capacity != 128u)
+        return -1;
+    memset(data, 0, capacity);
+    memcpy(data, "DNS1", 4u);
+    for (i = 0; i < 8u; i++)
+        data[4+i] = (uint8_t)(0x0123456789abcdefULL >> (8*i));
+    if (mode == 1u)
+        data[4] ^= 1u;
+    data[12] = 64u;
+    data[85] = 255u;
+    crc = den_crc32c(0u, data, 124u);
+    for (i = 0; i < 4u; i++)
+        data[124+i] = (uint8_t)(crc >> (8*i));
+    if (mode == 2u)
+        data[12] ^= 1u;
+    *out_size = mode == 3u ? 127u : capacity;
+    return 0;
+}
+
+static int case_profile(void)
+{
+    den_ui_now_playing *np = &app.ui_router.now_playing;
+    unsigned mode;
+    fresh();
+    den_library_bridge_set_cover_reader(&bridge, profile_read, &mode);
+    for (mode = 0u; mode <= 3u; mode++)
+    {
+        np->waveform[0] = 1u;
+        np->waveform_complete = 1u;
+        den_library_bridge_waveform(&bridge, 0x0123456789abcdefULL, np);
+        CHECK_EQ(np->waveform_complete, mode == 0u);
+        CHECK_EQ(np->waveform[0], mode == 0u ? 64u : 0u);
+        CHECK_EQ(np->waveform[73], mode == 0u ? 255u : 0u);
+    }
     return 0;
 }
 
@@ -2000,6 +2045,7 @@ int main(void)
           case_playlist_cap_and_refusals },
         { "podcasts and audiobooks group by album",
           case_spoken_grouping_and_details },
+        { "Sonic DNA validates hash, CRC and size", case_profile },
         { "covers are named by the content hash",
           case_covers_are_named_by_the_hash },
         { "empty details and cover LRU eviction stay safe",

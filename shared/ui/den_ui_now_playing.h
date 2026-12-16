@@ -19,6 +19,7 @@
 #include "den_ui_type.h"
 
 #define DEN_UI_NP_COVER_SIZE 112u
+#define DEN_UI_NP_LEVELS 74u
 #define DEN_UI_NP_LYRIC_ROWS 5u
 #define DEN_UI_NP_QUEUE_ROWS 4u
 
@@ -56,6 +57,8 @@ typedef struct den_ui_now_playing
     uint8_t repeat;             /* den_ui_np_repeat */
     uint8_t layout;
     uint8_t progress_style;
+    uint8_t waveform[DEN_UI_NP_LEVELS];
+    uint8_t waveform_complete;
     uint8_t show_format;        /* §4.4: format/bitrate toggleable in Settings */
     uint8_t progress_255;       /* 0..255 track progress */
     uint8_t volume_255;         /* 0..255 volume level */

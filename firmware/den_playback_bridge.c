@@ -1047,6 +1047,7 @@ static void pb_set_metadata(den_playback_bridge *b)
      * palette fallback is the absent-cover state. */
     b->app->ui_router.now_playing.cover_112 =
         den_library_bridge_cover_112(b->library, info.content_hash);
+    den_library_bridge_waveform(b->library, info.content_hash, &b->app->ui_router.now_playing);
     pb_update_clock(b);
 }
 
@@ -2446,6 +2447,34 @@ static void pb_maybe_scrobble(den_playback_bridge *b, uint32_t delta_ms)
     }
 }
 
+/* Older libraries have no profile. Use the PCM being consumed, not the
+ * decoder head (which can already be in the next track). Never sample
+ * a Needle Drop preview or invent data for intervals skipped by seeking. */
+static void pb_waveform(den_playback_bridge *b, const int16_t *pcm, uint32_t pairs)
+{
+    den_ui_now_playing *np;
+    uint32_t slot, peak = 0u, i;
+    if (!b->app || b->preview || !b->duration_ms)
+        return;
+    np = &b->app->ui_router.now_playing;
+    if (np->waveform_complete || np->progress_style != DEN_UI_NP_WAVEFORM)
+        return;
+    slot = pb_udiv64((uint64_t)den_model_playback_elapsed(&b->playback) * DEN_UI_NP_LEVELS,
+                     b->duration_ms);
+    if (slot >= DEN_UI_NP_LEVELS)
+        return;
+    for (i = 0; i < pairs * 2u; i++)
+    {
+        int32_t sample = pcm[i];
+        uint32_t magnitude = (uint32_t)(sample < 0 ? -sample : sample);
+        if (magnitude > peak)
+            peak = magnitude;
+    }
+    peak = peak == 32768u ? 255u : peak >> 7;
+    if (np->waveform[slot] < peak)
+        np->waveform[slot] = (uint8_t)peak;
+}
+
 static void pb_consume(den_playback_bridge *b)
 {
     uint32_t read_index;
@@ -2455,6 +2484,7 @@ static void pb_consume(den_playback_bridge *b)
     if (den_audio_ring_next_read(&b->ring, &read_index) != 1)
         return;
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
+    pb_waveform(b, b->chunks[read_index], b->chunk_pairs[read_index]);
     ms = pb_chunk_ms(b, b->chunk_pairs[read_index], rate);
     den_model_playback_advance(&b->playback, ms);
     pb_maybe_scrobble(b, ms);
@@ -2531,6 +2561,7 @@ static void pb_drain_pcm(den_playback_bridge *b)
         uint32_t ms = pb_chunk_ms(b, pairs, rate);
         uint32_t i;
 
+        pb_waveform(b, &b->i2s_batch[accounted * 2u], pairs);
         b->i2s_batch_accepted -= pairs;
         accounted += pairs;
         den_model_playback_advance(&b->playback, ms);
@@ -2554,6 +2585,7 @@ static void pb_drain_pcm(den_playback_bridge *b)
         uint32_t remain = b->i2s_batch_len - skip;
         uint32_t i;
 
+        pb_waveform(b, &b->i2s_batch[accounted * 2u], b->i2s_batch_accepted);
         for (i = 0u; i < (remain * 2u); ++i)
             b->i2s_batch[i] = b->i2s_batch[skip * 2u + i];
         b->i2s_batch_pairs[0] -= b->i2s_batch_accepted;

@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 73 · 28657a0 · 2026-12-16
+> Revision: 74 · 8ea9aeb · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -847,7 +847,9 @@ what pays for the artist level. Nothing may add a fifth.
 Full has two layouts. Beside cover (01, the default) centres one or two
 title lines beside a 120 px square. Artist and album share the accent line
 above. Sleeve (06) uses a 156 px artwork column with the album and artist
-below on navy. The right column holds the playback state, track number,
+below. The column takes the most frequent RGB333 colour sampled every
+four pixels from the 112 px cover. The renderer darkens bright colours
+for label contrast and uses navy when the cover is missing. The right column holds the playback state, track number,
 title, format and progress. Both scale the existing 112 px source one scan
 line at a time. Missing artwork uses the original 112 px placeholder.
 The optional format line shows the decoder’s sample rate and source bit
@@ -855,8 +857,10 @@ depth when known, or the indexed bitrate for compressed audio.
 
 Either layout takes any of three progress styles. Studio (default) uses a
 white capsule with an accent mark, Playhead a narrow vertical marker and
-Waveform a decorative envelope seeded by the title. Its heights do not
-measure audio levels. All three follow the playback clock. A tick repaints
+Waveform the relative RMS levels from Sonic DNA (§9.10). Beside uses
+74 intervals. Sleeve pools them into 35 columns by maximum. Without a
+valid profile, Waveform accumulates peaks from the PCM consumed during
+playback. Unknown and skipped intervals stay at the baseline. All three follow the playback clock. A tick repaints
 only the progress band. The other views keep their existing layouts.
 
 What it holds: cover art, title, artist, album, track n of m, elapsed or
@@ -2118,6 +2122,21 @@ it last everywhere, rather than a special case in the reader.
 **Covers are files** beside the music, because they are large, because they are
 optional, and because a missing cover should cost one failed open and not a
 corrupt index.
+
+**Sonic DNA** shares the cover naming convention. During sync the Mac
+decodes each uncached track locally, using the delivered audio for conversions.
+It measures levels across all channels, samples the spectrum with windowed
+FFTs and estimates rhythmic pulse from onset correlations. The Companion
+can rank profiles by spectral shape, energy, dynamics, pulse and tempo.
+Instrument and mood classification and the Find similar screen remain open.
+
+`/Covers/<16 lowercase hex digits>.dna` is optional. DNS1 uses 128 bytes.
+Bytes 0–3 are ASCII DNS1, 4–11 the index content hash, 12–85 the waveform
+normalised to its loudest interval, 86–93 eight spectral bands, 94–97 energy,
+dynamics, estimated BPM (zero when uncertain) and pulse strength. Bytes
+98–123 are reserved and written as zero. Bytes 124–127 hold CRC-32C over
+the first 124 bytes. Integers are little-endian. Size, magic, hash or checksum
+failure discards the profile without preventing playback.
 
 **Editorial text lives in the index**, because it is small, it belongs to the
 record, and §5.7 already reserved a place on screen for it.
@@ -3437,11 +3456,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 73 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
+Host evidence for revision 74 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 598,536 bytes. The 200,000-track fixture opened in 191 µs with 537 reads
+was 599,392 bytes. The 200,000-track fixture opened in 175 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 166 µs. Device timing remains unknown.
+132 browse passes took 252 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:
@@ -3453,6 +3472,7 @@ which items those are.** At this moment:
 |---|---|
 | First Install from welcome to DFU and boot, retry after a failed eject, and both guided repair backup choices | §7.2, §8.7–8.8 |
 | Warm handoff at different saved brightness levels, confirmation after promotion and silence on the next boot | §10.5, §10.7 |
+| Sonic DNA sync time, waveform alignment across track changes, live peaks without a profile and Sleeve contrast on the panel | §4.4, §9.10 |
 | Wheel re-touch and Hold release, paused disk standby, battery draw and the revised playing screen on the panel | §4.4, §6, §10.7 |
 | The buffer's number of seconds | §11.7 |
 | The measured volume ladder | §11.10 |

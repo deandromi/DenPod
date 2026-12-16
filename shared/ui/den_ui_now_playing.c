@@ -292,20 +292,23 @@ static void draw_progress(den_ui_frame *frame, const den_ui_now_playing *np,
     if (pos > right - 2) pos = right - 2;
     if (np->progress_style == DEN_UI_NP_WAVEFORM)
     {
-        /* Decorative envelope, stable across ticks. Never read or decode
-         * a second stream just to paint the unplayed part of a track. */
-        const char *p = np->title;
-        uint32_t seed = 2166136261u;
-        int level = 5;
-        while (p && *p)
-            seed = (seed ^ (uint8_t)*p++) * 16777619u;
+        /* Pool the same time intervals into either 74 or 35 columns.
+         * Unknown intervals stay at the baseline until heard. */
+        unsigned start = 0u;
+        unsigned columns = np->layout == DEN_UI_NP_SLEEVE ? 35u : DEN_UI_NP_LEVELS;
+        unsigned boundary = 0u;
         for (x = left; x < right; x += 4)
         {
+            unsigned level = 0u;
             int amplitude;
-            seed = seed * 1664525u + 1013904223u;
-            level = (level + (int)(seed >> 28)) >> 1;
-            amplitude = 2 + ((level * (8 + (int)((seed >> 20) & 7u))) >> 4);
-            if (amplitude > 12) amplitude = 12;
+            boundary += DEN_UI_NP_LEVELS;
+            while (start < DEN_UI_NP_LEVELS && start * columns < boundary)
+            {
+                if (np->waveform[start] > level)
+                    level = np->waveform[start];
+                start++;
+            }
+            amplitude = 1 + (int)((level * 11u + 128u) >> 8);
             if (x + 2 <= pos - 2 || x >= pos + 4)
                 progress_rect(frame, x, y-amplitude, 2, 2*amplitude,
                               x < pos ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE);
@@ -495,12 +498,50 @@ static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np, int 
     }
 }
 
+/* Sample the actual sleeve on a 4 px grid and vote in RGB333. Use
+ * only the winning bucket, so a contrasting logo cannot grey the field. */
+static unsigned sleeve_bucket(den_rgb565 c)
+{
+    return ((c >> 7) & 448u) | ((c >> 5) & 56u) | ((c >> 2) & 7u);
+}
+
+static den_rgb565 sleeve_colour(const den_rgb565 *cover)
+{
+    uint16_t votes[512] = {0};
+    unsigned best = 0u, count = 0u, x, y;
+    unsigned red = 0u, green = 0u, blue = 0u;
+    if (!cover)
+        return rgb888_to_565(22, 36, 53);
+    for (y = 2; y < DEN_UI_NP_COVER_SIZE; y += 4)
+        for (x = 2; x < DEN_UI_NP_COVER_SIZE; x += 4)
+        {
+            unsigned bucket = sleeve_bucket(cover[y * DEN_UI_NP_COVER_SIZE + x]);
+            if (++votes[bucket] > count)
+            {
+                best = bucket;
+                count = votes[bucket];
+            }
+        }
+    /* Use the bucket centre. Bound the luma so both white
+     * type and its secondary label remain legible on a bright cover. */
+    red = (best >> 6) * 32u + 16u;
+    green = ((best >> 3) & 7u) * 32u + 16u;
+    blue = (best & 7u) * 32u + 16u;
+    while (red * 3u + green * 6u + blue > 780u)
+    {
+        red = (red * 7u) >> 3;
+        green = (green * 7u) >> 3;
+        blue = (blue * 7u) >> 3;
+    }
+    return rgb888_to_565((uint8_t)red, (uint8_t)green, (uint8_t)blue);
+}
+
 static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     den_ui_palette dark = *frame->palette;
     den_ui_frame label = *frame;
     int i;
-    dark.rgb[DEN_UI_GROUND] = rgb888_to_565(22, 36, 53);
+    dark.rgb[DEN_UI_GROUND] = sleeve_colour(np->cover_112);
     dark.rgb[DEN_UI_INK] = frame->palette->rgb[DEN_UI_GROUND];
     dark.rgb[DEN_UI_MUTED] = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
     label.palette = &dark;
@@ -855,6 +896,9 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->repeat = (uint8_t)DEN_UI_NP_REPEAT_OFF;
     np->layout = DEN_UI_NP_BESIDE;
     np->progress_style = DEN_UI_NP_STUDIO;
+    np->waveform_complete = 0u;
+    for (unsigned i = 0; i < DEN_UI_NP_LEVELS; i++)
+        np->waveform[i] = 0u;
     np->show_format = 1u;
     np->progress_255 = 0u;
     np->volume_255 = 128u;

@@ -73,7 +73,7 @@ public struct DeviceSettingsView: View {
                     Divider().background(DenPodTheme.hairline)
 
                     settingRow("Progress bar",
-                               detail: "Waveform uses a decorative pattern for each track.") {
+                               detail: "Waveform shows audio levels measured by Sonic DNA during sync.") {
                         Picker("Progress bar", selection: Binding(
                             get: { store.progressStyle },
                             set: { value in
