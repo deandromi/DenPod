@@ -419,6 +419,9 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
         break;
     case DEN_UI_SCREEN_GAME2048:
     case DEN_UI_SCREEN_SUDOKU:
+    case DEN_UI_SCREEN_NEEDLE:
+    case DEN_UI_SCREEN_TIMELINE:
+    case DEN_UI_SCREEN_CHESS:
         /* Routed by game_event before ordinary navigation. */
         break;
     case DEN_UI_SCREEN_CHARGING:
@@ -642,10 +645,8 @@ static void den_ui_router_center(den_ui_router *router)
     {
         router->game_options = 0u;
         router->confirm_restart = 0u;
-        den_ui_screen target =
-            (den_ui_games_selected(&router->games) == DEN_UI_GAME_SUDOKU)
-                ? DEN_UI_SCREEN_SUDOKU
-                : DEN_UI_SCREEN_GAME2048;
+        den_ui_screen target = (den_ui_screen)(DEN_UI_SCREEN_GAME2048 +
+                                               (int)den_ui_games_selected(&router->games));
 
         if (den_ui_router_screen_allowed(router, target) != 0u)
         {
@@ -655,6 +656,9 @@ static void den_ui_router_center(den_ui_router *router)
     }
     case DEN_UI_SCREEN_GAME2048:
     case DEN_UI_SCREEN_SUDOKU:
+    case DEN_UI_SCREEN_NEEDLE:
+    case DEN_UI_SCREEN_TIMELINE:
+    case DEN_UI_SCREEN_CHESS:
         /* Routed by game_event before ordinary navigation. */
         break;
     case DEN_UI_SCREEN_NOW_PLAYING:
@@ -888,6 +892,10 @@ void den_ui_router_init(den_ui_router *router)
     router->game_options = 0u;
     router->confirm_restart = 0u;
     den_ui_games_init(&router->games);
+    den_ui_chess_init(&router->chess);
+    router->quiz[0].rng.state = router->quiz[1].rng.state = 0u;
+    den_ui_music_reset(&router->quiz[0],0,1);
+    den_ui_music_reset(&router->quiz[1],1,1);
     /* The Games rows show each game's own text; the buffers live in the
      * game states and are rewritten whenever the numbers change. */
     router->games.values[DEN_UI_GAME_2048] = router->game2048.best_text;
@@ -1554,58 +1562,114 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
     return DEN_OK;
 }
 
+static int is_game(den_ui_screen screen)
+{
+    return screen >= DEN_UI_SCREEN_GAME2048 && screen <= DEN_UI_SCREEN_TIMELINE;
+}
+
+static void game_reset(den_ui_router *r, int fresh)
+{
+    if (r->active == DEN_UI_SCREEN_GAME2048)
+    {
+        den_ui_game2048 *g = &r->game2048;
+        den_ui_game2048_new_game(g, fresh ? den_ui_game_rng_next(&g->rng) : g->opening_seed);
+    }
+    else if (r->active == DEN_UI_SCREEN_SUDOKU)
+    {
+        den_ui_sudoku_new_game(&r->sudoku, (uint32_t)r->sudoku.puzzle + (fresh ? 1u : 0u));
+    }
+    else if (r->active == DEN_UI_SCREEN_CHESS)
+    {
+        den_ui_chess_reset(&r->chess);
+    }
+    else
+    {
+        int timeline = r->active == DEN_UI_SCREEN_TIMELINE;
+        den_ui_music_reset(&r->quiz[timeline], timeline, fresh);
+    }
+}
+
+static uint8_t option_count(const den_ui_router *r)
+{
+    return (r->active == DEN_UI_SCREEN_NEEDLE || r->active == DEN_UI_SCREEN_TIMELINE) ? 4u
+                                                                                      : 6u;
+}
+
 static void game_event(den_ui_router *r, den_ui_input_event event)
 {
-    uint8_t sudoku = (r->active == DEN_UI_SCREEN_SUDOKU);
-    den_ui_game2048 *g = &r->game2048;
-    den_ui_sudoku *s = &r->sudoku;
+    int sudoku = r->active == DEN_UI_SCREEN_SUDOKU;
+    int chess = r->active == DEN_UI_SCREEN_CHESS;
+    int tiles = r->active == DEN_UI_SCREEN_GAME2048;
+    den_ui_chess *c = &r->chess;
+    den_ui_music_game *q = &r->quiz[r->active == DEN_UI_SCREEN_TIMELINE];
     uint8_t *row = &r->game_options;
+    int delta = (event == DEN_UI_INPUT_DOWN) - (event == DEN_UI_INPUT_UP);
 
     if (event == DEN_UI_INPUT_MENU_HOLD)
     {
-        *row = 0u;
-        r->confirm_restart = 0u;
+        *row = r->confirm_restart = 0u;
         den_ui_router_hold(r);
         return;
     }
-    if (*row != 0u)
+    if (*row)
     {
         if (event != DEN_UI_INPUT_CENTER)
             r->confirm_restart = 0u;
         if (event == DEN_UI_INPUT_MENU)
             *row = 0u;
-        else if ((event == DEN_UI_INPUT_WHEEL_CW) && (*row < 5u))
+        else if (delta > 0 && *row < option_count(r))
             (*row)++;
-        else if ((event == DEN_UI_INPUT_WHEEL_CCW) && (*row > 1u))
+        else if (delta < 0 && *row > 1u)
             (*row)--;
         else if (event == DEN_UI_INPUT_CENTER)
         {
             switch (*row)
             {
-            case 2u:
-                if (sudoku) s->still ^= 1u;
-                else g->still ^= 1u;
-                return;
-            case 3u:
-                if (sudoku) s->hide_conflicts ^= 1u;
-                else g->monochrome ^= 1u;
-                return;
-            case 4u:
-                if (r->confirm_restart == 0u)
+            case 2:
+            case 3:
+                if (!r->confirm_restart)
                 {
                     r->confirm_restart = 1u;
                     return;
                 }
+                game_reset(r, *row == 3u);
                 r->confirm_restart = 0u;
-                if (sudoku)
-                    den_ui_sudoku_new_game(s, (uint32_t)s->puzzle + 1u);
-                else
-                    den_ui_game2048_new_game(g, den_ui_game_rng_next(&g->rng));
                 break;
-            case 5u:
-                if (sudoku) (void)den_ui_sudoku_cancel_edit(s);
+            case 4:
+                if (sudoku)
+                    (void)den_ui_sudoku_cancel_edit(&r->sudoku);
+                if (chess)
+                {
+                    c->from = 64u;
+                    c->promotion = 0u;
+                }
                 den_ui_router_pop(r);
                 break;
+            case 5:
+                if (sudoku)
+                    r->sudoku.still ^= 1u;
+                else if (chess)
+                {
+                    c->pos.mode = c->pos.mode == 2u ? 0u : (uint8_t)(c->pos.mode + 1u);
+                    c->from = 64u;
+                    c->promotion = c->scan = 0u;
+                    c->best = -100000;
+                    c->dirty = 1u;
+                }
+                else
+                    r->game2048.still ^= 1u;
+                return;
+            case 6:
+                if (sudoku)
+                    r->sudoku.hide_conflicts ^= 1u;
+                else if (chess)
+                {
+                    c->hints ^= 1u;
+                    c->dirty = 1u;
+                }
+                else
+                    r->game2048.monochrome ^= 1u;
+                return;
             default:
                 break;
             }
@@ -1613,75 +1677,129 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
         }
         return;
     }
-    if (sudoku)
+    if (event == DEN_UI_INPUT_CENTER_HOLD || (!tiles && event == DEN_UI_INPUT_PLAY_PAUSE) ||
+        (event == DEN_UI_INPUT_CENTER &&
+         ((tiles && (!r->game2048.won || r->game2048.over)) || (sudoku && r->sudoku.solved) ||
+          (chess && c->result) ||
+          (!tiles && !chess && !sudoku && q->save.stage == DEN_QUIZ_COMPLETE))))
     {
-        switch (event)
-        {
-        case DEN_UI_INPUT_PLAY_PAUSE: s->motion = 0u; *row = 1u; break;
-        case DEN_UI_INPUT_MENU: den_ui_router_menu(r); break;
-        case DEN_UI_INPUT_CENTER: den_ui_sudoku_press_center(s); break;
-        case DEN_UI_INPUT_WHEEL_CW: den_ui_sudoku_wheel(s, 1); break;
-        case DEN_UI_INPUT_WHEEL_CCW: den_ui_sudoku_wheel(s, -1); break;
-        default: break;
-        }
+        r->game2048.motion = r->sudoku.motion = 0u;
+        *row = 1u;
         return;
     }
-    if (event == DEN_UI_INPUT_CENTER)
+    if (tiles)
     {
-        g->motion = 0u;
-        if (g->over || g->won)
-            den_ui_game2048_press_center(g);
-        else
-            *row = 1u;
-    }
-    else if (!g->over && !g->won)
-    {
-        den_ui_2048_dir dir;
-        switch (event)
+        if (event == DEN_UI_INPUT_CENTER)
+            den_ui_game2048_press_center(&r->game2048);
+        else if (!r->game2048.won)
         {
-        case DEN_UI_INPUT_MENU: dir = DEN_UI_2048_UP; break;
-        case DEN_UI_INPUT_PLAY_PAUSE: dir = DEN_UI_2048_DOWN; break;
-        case DEN_UI_INPUT_PREV: dir = DEN_UI_2048_LEFT; break;
-        case DEN_UI_INPUT_NEXT: dir = DEN_UI_2048_RIGHT; break;
-        default: return;
+            den_ui_2048_dir dir;
+            switch (event)
+            {
+            case DEN_UI_INPUT_MENU:
+                dir = DEN_UI_2048_UP;
+                break;
+            case DEN_UI_INPUT_PLAY_PAUSE:
+                dir = DEN_UI_2048_DOWN;
+                break;
+            case DEN_UI_INPUT_PREV:
+                dir = DEN_UI_2048_LEFT;
+                break;
+            case DEN_UI_INPUT_NEXT:
+                dir = DEN_UI_2048_RIGHT;
+                break;
+            default:
+                return;
+            }
+            (void)den_ui_game2048_move(&r->game2048, dir);
         }
-        (void)den_ui_game2048_move(g, dir);
+    }
+    else if (event == DEN_UI_INPUT_MENU)
+    {
+        if (chess && c->from != 64u)
+        {
+            c->cursor = c->from;
+            c->from = 64u;
+            c->promotion = 0u;
+        }
+        else
+            den_ui_router_menu(r);
+    }
+    else if (chess)
+    {
+        if (event == DEN_UI_INPUT_CENTER)
+            den_ui_chess_choose(c);
+        else if (delta)
+            den_ui_chess_turn(c, delta);
+        else if (!c->promotion && (event == DEN_UI_INPUT_NEXT || event == DEN_UI_INPUT_PREV))
+            den_ui_chess_turn(c, event == DEN_UI_INPUT_NEXT ? 8 : -8);
+    }
+    else if (sudoku)
+    {
+        if (event == DEN_UI_INPUT_CENTER)
+            den_ui_sudoku_press_center(&r->sudoku);
+        else if (delta)
+            den_ui_sudoku_wheel(&r->sudoku, delta);
+    }
+    else
+    {
+        if (event == DEN_UI_INPUT_CENTER)
+            den_ui_music_choose(q);
+        else if (delta)
+            den_ui_music_turn(q, delta);
+        else if (event == DEN_UI_INPUT_NEXT && !q->save.timeline &&
+                 q->save.stage == DEN_QUIZ_READY)
+            q->request = 1u;
     }
 }
 
 static den_err draw_game_options(den_ui_frame *frame, const den_ui_router *r)
 {
-    uint8_t sudoku = (r->active == DEN_UI_SCREEN_SUDOKU);
-    const char *names[] = { "Resume", "Animations",
-        sudoku ? "Show conflicts" : "Accent tiles",
-        r->confirm_restart ? "Confirm restart" : (sudoku ? "Next puzzle" : "New game"),
-        "Back to Games" };
+    static const char *const titles[] = {"2048", "Sudoku", "Needle Drop", "Chess",
+                                         "Music Timeline"};
+    static const char *const modes[] = {"Two players", "Easy", "Normal"};
+    int sudoku = r->active == DEN_UI_SCREEN_SUDOKU;
+    int chess = r->active == DEN_UI_SCREEN_CHESS;
+    const char *names[] = {"Resume",
+                           "Restart",
+                           "New game",
+                           "Back to Games",
+                           chess ? "Opponent" : "Animations",
+                           chess    ? "Legal moves"
+                           : sudoku ? "Show conflicts"
+                                    : "Accent tiles"};
     uint32_t i;
     (void)den_ui_frame_clear(frame, DEN_UI_GROUND);
-    den_ui_albums_draw_header(frame, sudoku ? "Sudoku" : "2048",
-                              sudoku ? "Options" : r->game2048.best_text, DEN_UI_ROOM_QUIET);
-    for (i = 0u; i < 5u; ++i)
+    den_ui_albums_draw_header(frame, titles[r->active - DEN_UI_SCREEN_GAME2048], "Options",
+                              DEN_UI_ROOM_QUIET);
+    for (i = 0u; i < option_count(r); i++)
     {
-        uint16_t y = (uint16_t)(60u + 30u * i);
-        uint8_t selected = (r->game_options == i + 1u);
+        uint16_t y = (uint16_t)(56u + 27u * i);
+        int selected = r->game_options == i + 1u;
         if (selected)
         {
-            den_ui_rect mark = { 0u, (uint16_t)(y - 14u), 3u, 18u };
+            den_ui_rect mark = {0u, (uint16_t)(y - 14u), 3u, 18u};
             (void)den_ui_fill(frame, mark, DEN_UI_ACCENT);
         }
         (void)den_ui_type_draw(frame, DEN_UI_NAME, 12u, (int16_t)y, names[i],
                                selected ? DEN_UI_ACCENT : DEN_UI_INK);
-        if ((i == 1u) || (i == 2u))
+        if (i >= 4u)
         {
-            uint8_t off = (i == 1u) ? (sudoku ? r->sudoku.still : r->game2048.still)
-                                     : (sudoku ? r->sudoku.hide_conflicts : r->game2048.monochrome);
-            (void)den_ui_type_draw(frame, DEN_UI_INFO, 284u, (int16_t)y,
-                                   off ? "Off" : "On", DEN_UI_MUTED);
+            int off = i == 4u  ? (sudoku ? r->sudoku.still : r->game2048.still)
+                      : chess  ? !r->chess.hints
+                      : sudoku ? r->sudoku.hide_conflicts
+                               : r->game2048.monochrome;
+            const char *value =
+                (chess && i == 4u) ? modes[r->chess.pos.mode] : (off ? "Off" : "On");
+            (void)den_ui_type_draw(frame, DEN_UI_INFO,
+                                   (uint16_t)(308u - den_ui_type_width(DEN_UI_INFO, value)),
+                                   (int16_t)y, value, DEN_UI_MUTED);
         }
     }
-    den_ui_type_draw_centered(frame, DEN_UI_META, 224,
-        r->confirm_restart ? "Centre replaces the current game" : "Wheel chooses   ·   Centre selects",
-        DEN_UI_MUTED);
+    den_ui_type_draw_centered(frame, DEN_UI_META, 228,
+                              r->confirm_restart ? "Centre confirms   ·   Menu cancels"
+                                                 : "Wheel chooses   ·   Centre selects",
+                              DEN_UI_MUTED);
     return DEN_OK;
 }
 
@@ -1693,7 +1811,7 @@ den_err den_ui_router_handle_event(den_ui_router *router,
         return DEN_ERR_ARGUMENT;
     }
 
-    if ((router->active == DEN_UI_SCREEN_GAME2048) || (router->active == DEN_UI_SCREEN_SUDOKU))
+    if (is_game(router->active))
     {
         if ((uint32_t)event >= DEN_UI_INPUT_COUNT)
             return DEN_ERR_ARGUMENT;
@@ -1780,7 +1898,7 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
     den_ui_frame_set_palette(frame, &router->palette);
 
     if ((router->game_options != 0u) &&
-        ((active == DEN_UI_SCREEN_GAME2048) || (active == DEN_UI_SCREEN_SUDOKU)))
+        is_game(active))
         return draw_game_options(frame, router);
 
     switch (router->active)
@@ -1881,8 +1999,29 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
         return den_ui_error_draw(frame, &router->error);
 
     case DEN_UI_SCREEN_GAMES:
-        return den_ui_games_draw(frame, &router->games);
+    {
+        den_ui_games list = router->games;
+        const den_ui_chess *c = &router->chess;
+        uint32_t i;
+        list.values[DEN_UI_GAME_CHESS] = c->result ? "Finished" :
+            (c->pos.side || c->pos.quiet || c->pos.rights != 15u || c->last_to != 64u)
+            ? "Continue" : c->pos.mode ? "vs iPod" : "Two players";
+        for (i = 0u; i < 2u; ++i)
+        {
+            const den_quiz_save *s = &router->quiz[i].save;
+            list.values[i ? DEN_UI_GAME_TIMELINE : DEN_UI_GAME_NEEDLE] =
+                s->stage == DEN_QUIZ_COMPLETE ? "Finished" :
+                (s->stage == DEN_QUIZ_READY || s->stage == DEN_QUIZ_REVEAL)
+                ? "Continue" : i ? "By year" : "5 seconds";
+        }
+        return den_ui_games_draw(frame, &list);
+    }
 
+    case DEN_UI_SCREEN_CHESS:
+        return den_ui_chess_draw(frame,&router->chess);
+    case DEN_UI_SCREEN_NEEDLE:
+    case DEN_UI_SCREEN_TIMELINE:
+        return den_ui_music_draw(frame,&router->quiz[router->active==DEN_UI_SCREEN_TIMELINE]);
     case DEN_UI_SCREEN_GAME2048:
         return den_ui_game2048_draw(frame, &router->game2048);
 

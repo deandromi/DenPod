@@ -1023,6 +1023,22 @@ static int case_direct_game_keys(void)
     CHECK_EQ(app.ui_router.game_options, 1u);
     CHECK(press(DEN_WHEEL_RAW_MENU));
     CHECK_EQ(app.ui_router.game_options, 0u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_CHESS), DEN_OK);
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 1);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_APP_CENTER_QUEUE_HOLD_US);
+    CHECK(pass_ok());
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 0);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.ui_router.game_options, 1u);
+    CHECK_EQ(app.ui_router.chess.from, 64u);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.game_options, 0u);
+    CHECK(press(DEN_WHEEL_RAW_MENU));
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SUDOKU), DEN_OK);
     CHECK(press(DEN_WHEEL_RAW_PLAY));
     CHECK_EQ(app.ui_router.game_options, 1u);
@@ -1030,7 +1046,7 @@ static int case_direct_game_keys(void)
     return 0;
 }
 
-/* Both games persist through the preference log and resume on the next boot,
+/* All five games persist through the preference log and resume on the next boot,
  * with the Games list's Best/Continue values pointing at the restored text. */
 static int case_games_persist_across_reboot(void)
 {
@@ -1095,6 +1111,22 @@ static int case_games_persist_across_reboot(void)
     CHECK(pass_ok());
     CHECK_EQ(app.prefs_faults, 0u);
     expected_rng = app.ui_router.game2048.rng.state;
+    app.ui_router.chess.pos.mode = 0u;
+    app.ui_router.chess.hints = 0u;
+    den_ui_chess_choose(&app.ui_router.chess);
+    den_ui_chess_turn(&app.ui_router.chess, -16);
+    den_ui_chess_choose(&app.ui_router.chess);
+    for (i = 0; i < 2; i++)
+    {
+        den_ui_music_game *q = &app.ui_router.quiz[i];
+        q->save.count = 2u;
+        q->save.hash[0] = 0x1122334455667788ull + i;
+        q->save.hash[1] = 8u;
+        den_ui_music_reset(q, (int)i, 0);
+        den_ui_music_choose(q);
+    }
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
 
     /* A second handle is the next boot. */
     CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
@@ -1112,6 +1144,19 @@ static int case_games_persist_across_reboot(void)
     CHECK_EQ(app.ui_router.sudoku.still, 0u);
     CHECK_EQ(app.ui_router.game2048.aim, DEN_UI_2048_RIGHT);
     CHECK_EQ(app.ui_router.game2048.rng.state, expected_rng);
+    CHECK_EQ(app.ui_router.chess.pos.mode, 0u);
+    CHECK_EQ(app.ui_router.chess.hints, 0u);
+    CHECK_EQ(app.ui_router.chess.pos.board[36], 1u);
+    CHECK_EQ(app.ui_router.chess.pos.ep, 44u);
+    for (i = 0; i < 2; i++)
+    {
+        den_ui_music_game *q = &app.ui_router.quiz[i];
+        CHECK(q->save.hash[0] == 0x1122334455667788ull + i);
+        CHECK_EQ(q->save.stage, DEN_QUIZ_REVEAL);
+        CHECK_EQ(q->save.used, i);
+        CHECK_EQ(q->save.score, 1u);
+        CHECK_EQ(q->restoring, 1u);
+    }
     CHECK_EQ(app.ui_router.sudoku.puzzle, puzzle);
     CHECK_EQ(app.ui_router.sudoku.entries[blank], 4u);
     CHECK_EQ(app.ui_router.sudoku.cursor, 7u);

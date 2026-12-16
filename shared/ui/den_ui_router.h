@@ -54,6 +54,8 @@
 #include "den_ui_error.h"
 #include "den_ui_frame.h"
 #include "den_ui_game2048.h"
+#include "den_ui_music_game.h"
+#include "den_ui_chess.h"
 #include "den_ui_games.h"
 #include "den_ui_now_playing.h"
 #include "den_ui_playlist_detail.h"
@@ -123,6 +125,9 @@ typedef enum den_ui_screen
     DEN_UI_SCREEN_GAMES,
     DEN_UI_SCREEN_GAME2048,
     DEN_UI_SCREEN_SUDOKU,
+    DEN_UI_SCREEN_NEEDLE,
+    DEN_UI_SCREEN_CHESS,
+    DEN_UI_SCREEN_TIMELINE,
     DEN_UI_SCREEN_COUNT
 } den_ui_screen;
 
@@ -182,8 +187,10 @@ typedef struct den_ui_router
     den_ui_sync sync;
     den_ui_error error;
     den_ui_games games;          /* §4.1's pair, owned like settings */
-    uint8_t game_options; /* zero closed, 1..5 selected row */
+    uint8_t game_options; /* zero closed, 1..6 selected row */
     uint8_t confirm_restart;
+    den_ui_chess chess;
+    den_ui_music_game quiz[2];
     den_ui_game2048 game2048;
     den_ui_sudoku sudoku;
 

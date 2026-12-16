@@ -347,7 +347,7 @@ static void draw_status(den_ui_frame *frame, const den_ui_sudoku *game)
 
     if (game->solved != 0u)
     {
-        line = "Solved! Centre: next puzzle";
+        line = "Solved!   ·   Centre options";
     }
     else if (game->editing != 0u)
     {

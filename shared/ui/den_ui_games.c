@@ -1,18 +1,18 @@
-/* den_ui_games.c — the Games list and the helpers both games share. */
+/* den_ui_games.c — the Games list and the helpers the games share. */
 #include "den_ui_games.h"
 
 #include "den_ui_albums.h"
 #include "den_ui_room.h"
 
 #define GAMES_MARGIN 12u
-#define GAMES_ROW_Y0 56u
-#define GAMES_ROW_STEP 40u
+#define GAMES_ROW_Y0 42u
+#define GAMES_ROW_STEP 32u
 #define GAMES_BAR_X 0u
 #define GAMES_FOOTER_Y 224u
 
 static const char *const game_labels[DEN_UI_GAMES_COUNT] = {
     "2048",
-    "Sudoku"
+    "Sudoku", "Needle Drop", "Chess", "Music Timeline"
 };
 
 void den_ui_game_rng_seed(den_ui_game_rng *rng, uint32_t seed)
@@ -167,7 +167,7 @@ den_ui_game_id den_ui_games_selected(const den_ui_games *games)
 {
     if ((games == NULL) || (games->selected >= DEN_UI_GAMES_COUNT))
     {
-        return DEN_UI_GAME_SUDOKU;
+        return DEN_UI_GAME_TIMELINE;
     }
     return (den_ui_game_id)games->selected;
 }
@@ -232,7 +232,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
     }
 
     {
-        const char *hint = "Wheel chooses - Centre plays";
+        const char *hint = "Hold Centre in a game for options";
         uint32_t hw = den_ui_type_width(DEN_UI_META, hint);
         uint16_t hx = (hw < DEN_FB_W) ? (uint16_t)((DEN_FB_W - hw) >> 1)
                                      : GAMES_MARGIN;

@@ -737,6 +737,127 @@ static uint8_t app_sudoku_unchanged(const den_app *app,
                      && (game->solved == app->sudoku_solved_saved));
 }
 
+/* v1 game records. Chess fields are single bytes. Quiz hashes are LE,
+ * followed by the four answer slots and eight single-byte counters. */
+static int app_valid_round(const den_quiz_save *s, unsigned timeline)
+{
+    unsigned i, j, seen = 0u, used = 0u;
+    if (s->count < 2u || s->count > 4u || s->timeline != timeline ||
+        s->selected >= s->count || s->answer >= s->count || s->attempts > s->count ||
+        s->score > s->attempts || s->stage < DEN_QUIZ_READY || s->stage > DEN_QUIZ_COMPLETE ||
+        (s->stage == DEN_QUIZ_READY && s->attempts == s->count) ||
+        (s->stage == DEN_QUIZ_REVEAL && !s->attempts) ||
+        (s->stage == DEN_QUIZ_COMPLETE && s->attempts != s->count) || (s->used >> s->count))
+        return 0;
+    for (i = 0; i < s->count; i++)
+    {
+        if (!s->hash[i] || s->order[i] >= s->count || (seen & (1u << s->order[i])))
+            return 0;
+        for (j = 0; j < i; j++)
+            if (s->hash[i] == s->hash[j])
+                return 0;
+        seen |= 1u << s->order[i];
+        if (s->used & (1u << i))
+            used++;
+    }
+    return used == (timeline ? s->attempts : 0u) &&
+           !(s->stage == DEN_QUIZ_READY && (s->used & (1u << s->selected)));
+}
+
+static void app_extra_games(den_app *app, int load)
+{
+    den_ui_chess *c = &app->ui_router.chess;
+    uint8_t data[74];
+    unsigned i, j, t;
+    if (!app->prefs)
+        return;
+    if (load)
+    {
+        den_chess_position p;
+        if (den_prefs_load_game_data(app->prefs, DEN_PREFS_KEY_CHESS, data, 74u) == DEN_OK &&
+            data[0] == 1u && data[70] <= 1u && data[71] < 64u && data[72] <= 64u &&
+            data[73] <= 64u)
+        {
+            for (i = 0; i < 69; i++)
+                ((uint8_t *)&p)[i] = data[1 + i];
+            if (den_ui_chess_restore(c, &p))
+            {
+                c->hints = data[70];
+                c->cursor = data[71];
+                c->last_from = data[72];
+                c->last_to = data[73];
+            }
+        }
+    }
+    else if (c->dirty)
+    {
+        data[0] = 1u;
+        for (i = 0; i < 69; i++)
+            data[1 + i] = ((const uint8_t *)&c->pos)[i];
+        data[70] = c->hints;
+        data[71] = c->cursor;
+        data[72] = c->last_from;
+        data[73] = c->last_to;
+        if (den_prefs_save_game_data(app->prefs, DEN_PREFS_KEY_CHESS, data, 74u) != DEN_OK)
+            app->prefs_faults++;
+        c->dirty = 0u;
+    }
+    for (t = 0; t < 2; t++)
+    {
+        den_ui_music_game *q = &app->ui_router.quiz[t];
+        uint32_t key = t ? DEN_PREFS_KEY_TIMELINE : DEN_PREFS_KEY_NEEDLE;
+        if (load)
+        {
+            den_quiz_save s = {0};
+            if (den_prefs_load_game_data(app->prefs, key, data, 45u) != DEN_OK ||
+                data[0] != 1u)
+                continue;
+            for (i = 0; i < 4; i++)
+            {
+                for (j = 0; j < 8; j++)
+                    s.hash[i] |= (uint64_t)data[1 + 8 * i + j] << (8 * j);
+                s.order[i] = data[33 + i];
+            }
+            s.count = data[37];
+            s.answer = data[38];
+            s.used = data[39];
+            s.score = data[40];
+            s.selected = data[41];
+            s.stage = data[42];
+            s.attempts = data[43];
+            s.timeline = data[44];
+            if (!app_valid_round(&s, t))
+                continue;
+            q->save = s;
+            q->correct = (uint8_t)(s.answer == s.selected);
+            q->restoring = 1u;
+            q->dirty = 0u;
+        }
+        else if (q->dirty && !q->restoring && app_valid_round(&q->save, t))
+        {
+            const den_quiz_save *s = &q->save;
+            data[0] = 1u;
+            for (i = 0; i < 4; i++)
+            {
+                for (j = 0; j < 8; j++)
+                    data[1 + 8 * i + j] = (uint8_t)(s->hash[i] >> (8 * j));
+                data[33 + i] = s->order[i];
+            }
+            data[37] = s->count;
+            data[38] = s->answer;
+            data[39] = s->used;
+            data[40] = s->score;
+            data[41] = s->selected;
+            data[42] = s->stage;
+            data[43] = s->attempts;
+            data[44] = s->timeline;
+            if (den_prefs_save_game_data(app->prefs, key, data, 45u) != DEN_OK)
+                app->prefs_faults++;
+            q->dirty = 0u;
+        }
+    }
+}
+
 static void app_load_games(den_app *app)
 {
     den_ui_game2048 *g2048 = &app->ui_router.game2048;
@@ -762,10 +883,11 @@ static void app_load_games(den_app *app)
         if (den_prefs_load_game2048(app->prefs, &r2048) == DEN_OK)
         {
             /* An invalid snapshot is refused and keeps the fresh deal. */
-            (void)den_ui_game2048_restore(g2048, r2048.tiles, r2048.score,
+            if (den_ui_game2048_restore(g2048, r2048.tiles, r2048.score,
                                           r2048.best, r2048.aim, r2048.over,
                                           r2048.won, r2048.keep_going,
-                                          r2048.rng_state);
+                                          r2048.rng_state))
+                g2048->opening_seed = r2048.opening_seed ? r2048.opening_seed : r2048.rng_state;
         }
         if (den_prefs_load_game_sudoku(app->prefs, &rsudoku) == DEN_OK)
         {
@@ -775,6 +897,7 @@ static void app_load_games(den_app *app)
                                         rsudoku.solved);
         }
     }
+    app_extra_games(app, 1);
     app_game2048_snapshot(app, g2048);
     app_sudoku_snapshot(app, gsudoku);
 }
@@ -786,6 +909,7 @@ static void app_persist_games(den_app *app)
 
     uint8_t flags = (uint8_t)(g2048->still | (g2048->monochrome << 1)
                               | (gsudoku->still << 2) | (gsudoku->hide_conflicts << 3));
+    app_extra_games(app, 0);
     if (flags != app->game_options_saved)
     {
         app->game_options_saved = flags;
@@ -809,6 +933,7 @@ static void app_persist_games(den_app *app)
         r.won = g2048->won;
         r.keep_going = g2048->keep_going;
         r.rng_state = g2048->rng.state;
+        r.opening_seed = g2048->opening_seed;
         if (app->prefs != NULL)
         {
             if (den_prefs_save_game2048(app->prefs, &r) != DEN_OK)
@@ -1568,16 +1693,29 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
 
     /* Consume button edges here, before any playback hold or release
      * bookkeeping. A held key makes exactly one move. */
-    if ((app->ui_router.active == DEN_UI_SCREEN_GAME2048)
-        || (app->ui_router.active == DEN_UI_SCREEN_SUDOKU))
+    if ((app->ui_router.active >= DEN_UI_SCREEN_GAME2048)
+        && (app->ui_router.active <= DEN_UI_SCREEN_TIMELINE))
     {
         den_ui_router *r = &app->ui_router;
         uint8_t *motion = (r->active == DEN_UI_SCREEN_GAME2048)
                           ? &r->game2048.motion : &r->sudoku.motion;
-        app->menu_down = app->play_down = app->centre_down = 0u;
+        app->menu_down = app->play_down = 0u;
         app->prev_down = app->next_down = 0u;
         if (ev.pressed & DEN_INPUT_BTN_CENTRE)
+        {
+            app->centre_down = 1u;
+            app->centre_down_at = den_time_now();
+        }
+        else if (app->centre_down && den_time_since(app->centre_down_at) >= DEN_APP_CENTER_QUEUE_HOLD_US)
+        {
+            app->centre_down = 0u;
+            app_dispatch(app, DEN_UI_INPUT_CENTER_HOLD, &handled);
+        }
+        else if (app->centre_down && !(ev.down & DEN_INPUT_BTN_CENTRE))
+        {
+            app->centre_down = 0u;
             app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+        }
         else if (ev.pressed & DEN_INPUT_BTN_MENU)
             app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
         else if (ev.pressed & DEN_INPUT_BTN_PLAY)
@@ -1586,7 +1724,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
         else if (ev.pressed & DEN_INPUT_BTN_NEXT)
             app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
-        else if ((r->active == DEN_UI_SCREEN_SUDOKU) || r->game_options)
+        else if ((r->active != DEN_UI_SCREEN_GAME2048) || r->game_options)
         {
             while (ev.rows != 0)
             {
@@ -1594,6 +1732,13 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
                                               : DEN_UI_INPUT_WHEEL_CCW, &handled);
                 ev.rows += (ev.rows > 0) ? -1 : 1;
             }
+        }
+        if (r->active == DEN_UI_SCREEN_CHESS && !r->game_options && den_ui_chess_tick(&r->chess))
+            handled = 1u;
+        if (!app->playback && (r->active == DEN_UI_SCREEN_NEEDLE || r->active == DEN_UI_SCREEN_TIMELINE))
+        {
+            den_ui_music_game *q = &r->quiz[r->active == DEN_UI_SCREEN_TIMELINE];
+            if (q->save.stage == DEN_QUIZ_IDLE) { q->save.stage = DEN_QUIZ_EMPTY; handled = 1u; }
         }
         if (handled)
             app->game_frame_at = den_time_now();

@@ -153,6 +153,61 @@ static int case_wheel_and_centre_play_real_pcm(void)
     return 0;
 }
 
+static void sim_tap(uint32_t key)
+{
+    den_sim_button(key, 1);
+    den_sim_button(key, 0);
+}
+
+static int case_needle_drop(void)
+{
+    den_sim_status before, after;
+    uint32_t rate = 0u, frames;
+    uint8_t volume = 0u, muted = 1u;
+    den_sim_stop();
+    CHECK_EQ(den_sim_start(), 0);
+    den_sim_show_screen(DEN_UI_SCREEN_NEEDLE);
+    den_sim_advance_us(200000u);
+    frames = den_sim_pull_pcm(s_pcm, TEST_PCM_FRAMES, &rate, &volume, &muted);
+    CHECK(frames > 0u);
+    CHECK(pcm_is_audible(s_pcm, frames));
+    CHECK_EQ(muted, 0u);
+    den_sim_advance_us(6000000u);
+    den_sim_get_state(&after);
+    CHECK_EQ(after.playing, 0u);
+    sim_tap(DEN_SIM_BTN_NEXT);
+    den_sim_advance_us(150000u);
+    den_sim_get_state(&after);
+    CHECK_EQ(after.playing, 1u);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    den_sim_get_state(&after);
+    CHECK_EQ(after.playing, 0u);
+    sim_tap(DEN_SIM_BTN_MENU);
+    den_sim_stop();
+    CHECK_EQ(den_sim_start(), 0);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    den_sim_advance_us(600000u);
+    den_sim_get_state(&before);
+    CHECK(before.elapsed_ms > 0u);
+    den_sim_show_screen(DEN_UI_SCREEN_NEEDLE);
+    den_sim_advance_us(200000u);
+    sim_tap(DEN_SIM_BTN_MENU);
+    den_sim_get_state(&after);
+    CHECK_EQ(after.playing, 1u);
+    CHECK(strcmp(before.title, after.title) == 0);
+    CHECK(after.elapsed_ms >= before.elapsed_ms);
+    CHECK(after.elapsed_ms < before.elapsed_ms + 500u);
+    sim_tap(DEN_SIM_BTN_PLAY);
+    den_sim_show_screen(DEN_UI_SCREEN_NEEDLE);
+    den_sim_advance_us(200000u);
+    sim_tap(DEN_SIM_BTN_MENU);
+    den_sim_get_state(&after);
+    CHECK_EQ(after.playing, 0u);
+    return 0;
+}
+
 static int case_battery_and_error_update_telemetry(void)
 {
     den_sim_status status;
@@ -281,6 +336,7 @@ int main(void)
         { "start boots the firmware onto the Root", case_start_boots_the_root },
         { "wheel and Centre reach Now Playing with real PCM",
           case_wheel_and_centre_play_real_pcm },
+        { "needle drop preserves playback", case_needle_drop },
         { "battery and the error screen update telemetry",
           case_battery_and_error_update_telemetry },
         { "the state image is a valid DNB1 partition",

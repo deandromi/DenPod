@@ -95,6 +95,9 @@
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
 #define DEN_PREFS_KEY_GAME_2048 1u
 #define DEN_PREFS_KEY_GAME_SUDOKU 2u
+#define DEN_PREFS_KEY_CHESS 3u
+#define DEN_PREFS_KEY_NEEDLE 4u
+#define DEN_PREFS_KEY_TIMELINE 5u
 
 /* The saved queue holds up to 1024 tracks. One state-log record holds a
  * 1024-byte payload, so at most 120 hashes (8 header bytes + 120 x 8 = 968)
@@ -122,7 +125,8 @@
 #define DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES 8u
 #define DEN_PREFS_EQ_CUSTOM_BYTES 6u
 #define DEN_PREFS_FAILURE_BYTES 16u
-#define DEN_PREFS_GAME2048_BYTES 32u
+#define DEN_PREFS_GAME2048_LEGACY_BYTES 32u
+#define DEN_PREFS_GAME2048_BYTES 36u
 #define DEN_PREFS_GAME_SUDOKU_CELLS 81u
 #define DEN_PREFS_GAME_SUDOKU_BYTES 84u
 
@@ -179,7 +183,7 @@ typedef struct den_prefs_scrobble_record
 
 /* The two game snapshots. The record layout is fixed and little-endian; the
  * UI modules validate the fields on restore, while the store only keeps the
- * bytes. 2048: tiles[16], score, best, aim, over, won, keep_going, rng_state.
+ * bytes. 2048: tiles[16], score, best, aim, over, won, keep_going, rng_state, opening_seed.
  * Sudoku: entries[81], cursor, puzzle, solved (givens come from the puzzle). */
 typedef struct den_prefs_game2048_record
 {
@@ -191,6 +195,7 @@ typedef struct den_prefs_game2048_record
     uint8_t won;
     uint8_t keep_going;
     uint32_t rng_state;
+    uint32_t opening_seed;
 } den_prefs_game2048_record;
 
 typedef struct den_prefs_game_sudoku_record
@@ -410,6 +415,8 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
  * store is not open; saving appends with the same compaction rule as a
  * setting. */
 /* Device-local game options, independent of both saved boards. */
+den_err den_prefs_load_game_data(den_prefs *prefs,uint32_t key,uint8_t *data,uint32_t len);
+den_err den_prefs_save_game_data(den_prefs *prefs,uint32_t key,const uint8_t *data,uint32_t len);
 den_err den_prefs_load_game_options(den_prefs *prefs, uint8_t *flags);
 den_err den_prefs_save_game_options(den_prefs *prefs, uint8_t flags);
 

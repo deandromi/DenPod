@@ -134,6 +134,7 @@ void den_ui_game2048_new_game(den_ui_game2048 *game, uint32_t seed)
     game->won = 0u;
     game->keep_going = 0u;
     den_ui_game_rng_seed(&game->rng, seed);
+    game->opening_seed = game->rng.state;
     spawn_tile(game);
     spawn_tile(game);
     refresh_text(game);
@@ -385,7 +386,7 @@ static void draw_status(den_ui_frame *frame, const den_ui_game2048 *game)
     if (game->over != 0u)
     {
         den_ui_games_append(line, sizeof(line), &len,
-                            "No moves left - Centre: new game");
+                            "No moves left   ·   Centre options");
     }
     else if (game->won != 0u)
     {

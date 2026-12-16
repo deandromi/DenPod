@@ -2,8 +2,8 @@
 /* test_full_screen_pass.c — §14.9's "Screens: a full pass + The watchdog".
  *
  * One program, every screen §4.3 names, one panel model underneath it. The
- * cases walk all twenty-one `den_ui_screen` values (the Root through the
- * Error screen, and the §4.1 Games pair) through the firmware's own
+ * cases walk all active `den_ui_screen` values (the Root through the
+ * Error screen, and the §4.1 Games list and games) through the firmware's own
  * `den_app_poll`, so what is proved is the
  * composition and not a copy of it: the router pushes, the screen draws into
  * den_fb, and the display participant pushes the dirty bands onto the fake
@@ -370,7 +370,7 @@ static int detent(int direction)
     return 1;
 }
 
-/* --- the twenty-one screens ------------------------------------------------ */
+/* --- all active screens ------------------------------------------------ */
 
 /* Push one screen over the Root, let the loop push its pixels, then take it
  * back with Menu and push it once more. The router's own stack is the
@@ -404,12 +404,12 @@ static int visit_screen(den_ui_screen screen)
     if (screen == DEN_UI_SCREEN_GAME2048)
     {
         uint32_t step;
-        /* Menu moved up. Leave through the fifth option instead. */
+        /* Menu moved up. Leave through the fourth option instead. */
         CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_GAME2048);
         CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
-        for (step = 0u; step < 4u; step++)
+        for (step = 0u; step < 3u; step++)
             CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_DOWN), DEN_OK);
-        CHECK_EQ(app.ui_router.game_options, 5u);
+        CHECK_EQ(app.ui_router.game_options, 4u);
         CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
     }
     if (screen == DEN_UI_SCREEN_SYNC)
@@ -437,7 +437,7 @@ static int visit_screen(den_ui_screen screen)
     return 0;
 }
 
-static int case_all_twenty_screens(void)
+static int case_all_screens(void)
 {
     static const den_ui_screen screens[] = {
         DEN_UI_SCREEN_ROOT,
@@ -459,7 +459,10 @@ static int case_all_twenty_screens(void)
         DEN_UI_SCREEN_ERROR,
         DEN_UI_SCREEN_GAMES,
         DEN_UI_SCREEN_GAME2048,
-        DEN_UI_SCREEN_SUDOKU
+        DEN_UI_SCREEN_SUDOKU,
+        DEN_UI_SCREEN_NEEDLE,
+        DEN_UI_SCREEN_CHESS,
+        DEN_UI_SCREEN_TIMELINE
     };
     uint32_t i;
     uint32_t mismatches = 0u;
@@ -1070,8 +1073,8 @@ static int case_pass_overrun_past_33ms_is_reported(void)
 }
 
 static const struct den_test_case cases[] = {
-    { "all twenty-one screens draw and come back",
-      case_all_twenty_screens },
+    { "all active screens draw and come back",
+      case_all_screens },
     { "Now Playing's four views each draw",
       case_now_playing_four_views },
     { "the battery icon is hidden on Now Playing, Charging, Sync and Error",

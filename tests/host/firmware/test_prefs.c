@@ -809,6 +809,7 @@ static int case_game_snapshots_round_trip(void)
     g2048.won = 1u;
     g2048.keep_going = 1u;
     g2048.rng_state = 0xCAFEBABEu;
+    g2048.opening_seed = 0x89ABCDEFu;
     for (i = 0u; i < DEN_PREFS_GAME_SUDOKU_CELLS; ++i)
         gs.entries[i] = (uint8_t)(i % 10u);
     gs.cursor = 55u;
@@ -829,6 +830,7 @@ static int case_game_snapshots_round_trip(void)
     CHECK_EQ(out2048.won, g2048.won);
     CHECK_EQ(out2048.keep_going, g2048.keep_going);
     CHECK_EQ(out2048.rng_state, g2048.rng_state);
+    CHECK_EQ(out2048.opening_seed, g2048.opening_seed);
     CHECK_EQ(den_prefs_load_game_sudoku(&prefs_again, &outs), DEN_OK);
     CHECK(memcmp(outs.entries, gs.entries, DEN_PREFS_GAME_SUDOKU_CELLS) == 0);
     CHECK_EQ(outs.cursor, gs.cursor);

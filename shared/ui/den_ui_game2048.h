@@ -26,6 +26,7 @@ typedef enum den_ui_2048_dir
 typedef struct den_ui_game2048
 {
     uint8_t tiles[DEN_UI_2048_CELLS]; /* exponent per cell, 0 is empty */
+    uint32_t opening_seed;
     uint32_t score;
     uint32_t best;                    /* best score, kept across games and boots */
     char score_text[16];              /* "Score 1234", maintained on change */

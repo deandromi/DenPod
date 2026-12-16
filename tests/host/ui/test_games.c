@@ -737,6 +737,7 @@ static int test_router_games_path(void)
     CHECK_EQ(router.game2048.aim, DEN_UI_2048_UP);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.game_options, 1u);
+    for (unsigned step = 0; step < 4; step++)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.game2048.still, 1u);
@@ -755,6 +756,146 @@ static int test_router_games_path(void)
     return 0;
 }
 
+static void chess_move(den_ui_chess *g, uint8_t a, uint8_t b)
+{
+    g->cursor = a;
+    den_ui_chess_choose(g);
+    g->cursor = b;
+    den_ui_chess_choose(g);
+}
+
+static int test_chess(void)
+{
+    den_ui_chess g;
+    den_chess_position p = {0};
+    int a, b, count = 0;
+    den_ui_chess_init(&g);
+    for (a = 0; a < 64; a++)
+        for (b = 0; b < 64; b++)
+            count += den_ui_chess_legal(&g.pos, a, b);
+    CHECK_EQ(count, 20);
+    den_ui_chess_choose(&g);
+    den_ui_chess_turn(&g, 1);
+    CHECK_EQ(g.cursor, 44);
+    den_ui_chess_turn(&g, 1);
+    CHECK_EQ(g.cursor, 36);
+    den_ui_chess_choose(&g);
+    for (a = 0; a < 63; a++)
+        CHECK_EQ(den_ui_chess_tick(&g), 0);
+    CHECK_EQ(den_ui_chess_tick(&g), 1);
+    CHECK_EQ(g.pos.side, 0);
+    g.pos.mode = 0;
+    den_ui_chess_reset(&g);
+    chess_move(&g, 53, 45);
+    chess_move(&g, 12, 28);
+    chess_move(&g, 54, 38);
+    chess_move(&g, 3, 39);
+    CHECK_EQ(g.result, 1);
+    CHECK_EQ(g.check, 1);
+    den_ui_chess_reset(&g);
+    chess_move(&g, 52, 36);
+    chess_move(&g, 8, 16);
+    chess_move(&g, 36, 28);
+    chess_move(&g, 11, 27);
+    chess_move(&g, 28, 19);
+    CHECK_EQ(g.pos.board[27], 0);
+    CHECK_EQ(g.pos.board[19], 1);
+    CHECK_EQ(den_ui_chess_restore(&g, &p), 0);
+    p.board[60] = 6;
+    p.board[4] = 14;
+    p.board[63] = 4;
+    p.ep = 64;
+    p.rights = 1;
+    p.board[5] = 12;
+    CHECK_EQ(den_ui_chess_legal(&p, 60, 62), 0);
+    p.board[5] = 0;
+    CHECK_EQ(den_ui_chess_restore(&g, &p), 1);
+    chess_move(&g, 60, 62);
+    CHECK_EQ(g.pos.board[61], 4);
+    CHECK_EQ(g.pos.board[62], 6);
+    CHECK_EQ(g.pos.rights, 0);
+    p.board[8] = 1;
+    CHECK_EQ(den_ui_chess_restore(&g, &p), 1);
+    chess_move(&g, 8, 0);
+    CHECK_EQ(g.promotion, 5);
+    den_ui_chess_turn(&g, 1);
+    den_ui_chess_choose(&g);
+    CHECK_EQ(g.pos.board[0], 2);
+    return 0;
+}
+
+static int test_shared_options(void)
+{
+    static den_ui_router r;
+    int i;
+    for (i = DEN_UI_SCREEN_GAME2048; i <= DEN_UI_SCREEN_TIMELINE; i++)
+    {
+        den_ui_router_init(&r);
+        CHECK_EQ(den_ui_router_show(&r, DEN_UI_SCREEN_GAMES), DEN_OK);
+        CHECK_EQ(den_ui_router_show(&r, (den_ui_screen)i), DEN_OK);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER_HOLD), DEN_OK);
+        CHECK_EQ(r.game_options, 1);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(r.game_options, 0);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER_HOLD), DEN_OK);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(r.confirm_restart, 1);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(r.confirm_restart, 0);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(r.confirm_restart, 1);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(r.active, DEN_UI_SCREEN_GAMES);
+    }
+    return 0;
+}
+
+static int test_music_rounds(void)
+{
+    den_ui_music_game g = {0};
+    den_ui_music_reset(&g, 1, 1);
+    g.save.count = 3;
+    g.year[0] = 2001;
+    g.year[1] = g.year[2] = 1990;
+    den_ui_music_reset(&g, 1, 0);
+    den_ui_music_turn(&g, 1);
+    den_ui_music_turn(&g, 1);
+    den_ui_music_choose(&g);
+    CHECK_EQ(g.save.used, 4);
+    CHECK_EQ(g.save.score, 1);
+    den_ui_music_choose(&g);
+    den_ui_music_choose(&g);
+    CHECK_EQ(g.save.answer, 1);
+    CHECK_EQ(g.save.score, 1);
+    den_ui_music_choose(&g);
+    den_ui_music_choose(&g);
+    den_ui_music_choose(&g);
+    CHECK_EQ(g.save.stage, DEN_QUIZ_COMPLETE);
+    CHECK_EQ(g.save.score, 2);
+    den_ui_music_reset(&g, 1, 0);
+    CHECK_EQ(g.save.stage, DEN_QUIZ_READY);
+    CHECK_EQ(g.save.used, 0);
+    CHECK_EQ(g.save.score, 0);
+    den_ui_music_reset(&g, 0, 1);
+    CHECK_EQ(g.save.count, 0);
+    g.save.count = 2;
+    g.save.order[0] = 1;
+    g.save.order[1] = 0;
+    den_ui_music_reset(&g, 0, 0);
+    CHECK_EQ(g.request, 1);
+    den_ui_music_choose(&g);
+    CHECK_EQ(g.save.score, 0);
+    CHECK_EQ(g.request, 0);
+    den_ui_music_choose(&g);
+    CHECK_EQ(g.save.answer, 0);
+    CHECK_EQ(g.request, 1);
+    den_ui_music_choose(&g);
+    CHECK_EQ(g.save.score, 1);
+    return 0;
+}
+
 static int test_game_options(void)
 {
     static den_ui_router r;
@@ -766,11 +907,13 @@ static int test_game_options(void)
     den_ui_sudoku_init(&r.sudoku, 1u);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_PLAY_PAUSE), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
-    for (i = 2u; i <= 4u; i++)
+    for (i = 2u; i <= 6u; i++)
     {
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
-        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        if (i >= 5u) CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     }
+    for (i = 0; i < 3u; i++) CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_UP), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(r.sudoku.still, 1u);
     CHECK_EQ(r.sudoku.hide_conflicts, 1u);
     CHECK_EQ(r.confirm_restart, 1u);
@@ -781,14 +924,14 @@ static int test_game_options(void)
     CHECK_EQ(r.sudoku.cursor, 1u);
     CHECK_EQ(r.sudoku.motion, 0u);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_PLAY_PAUSE), DEN_OK);
-    for (i = 1u; i < 4u; i++)
+    for (i = 1u; i < 3u; i++)
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(r.sudoku.puzzle, 2u);
     CHECK_EQ(r.sudoku.still, 1u);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_PLAY_PAUSE), DEN_OK);
-    for (i = 1u; i < 5u; i++)
+    for (i = 1u; i < 4u; i++)
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(r.active, DEN_UI_SCREEN_GAMES);
@@ -845,6 +988,9 @@ static const struct den_test_case cases[] = {
       test_sudoku_restore_and_continue_value },
     { "root_gained_games_row", test_root_gained_games_row },
     { "router_games_path", test_router_games_path },
+    { "chess", test_chess },
+    { "shared_options", test_shared_options },
+    { "music_rounds", test_music_rounds },
     { "game_options", test_game_options },
     { "game_draw_guards", test_game_draw_guards }
 };

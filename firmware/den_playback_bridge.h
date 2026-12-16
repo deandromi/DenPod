@@ -181,6 +181,10 @@ typedef struct den_playback_bridge
     uint32_t playing_number; /* one-based row for "n of m" */
     uint32_t duration_ms;    /* the current track's length, from the library */
     den_model_track current;
+    /* Needle Drop borrows the decoder while keeping the queue intact. */
+    den_model_track saved_track;
+    uint32_t saved_ms, saved_listened;
+    uint8_t preview, saved_started, saved_running, saved_logged;
     uint64_t current_hash;   /* §9.10's content hash, for a cover and a resume */
 
     /* The DAC and the wire (§11.2, §11.10). Both are borrowed and may be NULL:

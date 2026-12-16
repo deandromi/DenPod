@@ -1,15 +1,8 @@
-/* den_ui_games.h — the Games list (§4.1's named pair: 2048 and sudoku), and
- * the small helpers both games share.
+/* den_ui_games.h — shared Games list and helpers (§4.1).
+ * Root -> Games -> game is depth three. Options are an overlay.
+ * Row values borrow text from the game state or static labels.
  *
- * §4.1: "Games join this list when they exist; the first two will be 2048 and
- * sudoku." This screen is the join: root -> Games -> the game, depth three of
- * §4.2's four. The list owns only its selection; the value beside each row
- * (2048's "Best N", Sudoku's "Puzzle N" or "Continue" when in progress) is
- * text the game state itself maintains in a buffer it owns, and this screen
- * points at it — one copy of each number, so the list and the game cannot
- * disagree (§3.1.2).
- *
- * The helpers exist because both games need them and neither may divide:
+ * The helpers exist because games share them and may not divide:
  * the pinned compiler refuses a divide helper in a ui object (mk/ui.mk,
  * §13.9), so the pseudo-random generator is a xorshift and decimal text is
  * counted out by subtraction. No floating point either, for the same reason.
@@ -24,13 +17,16 @@
 #include "den_ui_frame.h"
 #include "den_ui_type.h"
 
-#define DEN_UI_GAMES_COUNT 2u
+#define DEN_UI_GAMES_COUNT 5u
 
 /* The §4.1 pair, in the order the document names them. */
 typedef enum den_ui_game_id
 {
     DEN_UI_GAME_2048 = 0,
-    DEN_UI_GAME_SUDOKU
+    DEN_UI_GAME_SUDOKU,
+    DEN_UI_GAME_NEEDLE,
+    DEN_UI_GAME_CHESS,
+    DEN_UI_GAME_TIMELINE
 } den_ui_game_id;
 
 typedef struct den_ui_games
