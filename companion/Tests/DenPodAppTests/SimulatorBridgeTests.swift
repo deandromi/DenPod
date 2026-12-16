@@ -330,8 +330,9 @@ final class SimulatorControllerTests: XCTestCase {
         var tones = Set<UInt8>()
         for y in [160, 195, 234] {
             let at = y * image.bytesPerRow + 4 * 4
-            XCTAssertGreaterThan(pixels[at], pixels[at + 2])
-            XCTAssertGreaterThan(pixels[at + 1], pixels[at + 2])
+            XCTAssertGreaterThan(pixels[at], 190)
+            XCTAssertGreaterThan(pixels[at + 1], 165)
+            XCTAssertEqual(pixels[at + 2], 0)
             tones.insert(pixels[at])
         }
         XCTAssertEqual(tones.count, 3)

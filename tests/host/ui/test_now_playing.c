@@ -322,6 +322,9 @@ static int test_np_art_and_audio(void)
     for (i = 0; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; i++)
         cover_pattern[i] = i % 5u ? 0xf800u : 0x001fu;
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(22u, 22u), cover_pattern[0]);
+    CHECK_EQ(pixel_at(133u, 133u), cover_pattern[112u * 112u - 1u]);
+    CHECK(pixel_at(0u, 0u) != cover_pattern[0]);
     red = pixel_at(4u, 170u);
     CHECK((red >> 11) > (red & 31u));
     CHECK_EQ(pixel_at(170u, 177u), palette.rgb[DEN_UI_ACCENT]);

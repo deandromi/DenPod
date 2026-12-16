@@ -475,17 +475,16 @@ static void draw_artist_album(den_ui_frame *frame, const den_ui_now_playing *np,
                                  baseline, np->album, DEN_UI_ACCENT, available - artist);
 }
 
-/* Scale the existing 112 px artwork one scan line at a time. The fixed
- * steps are 112/120 and 112/156 in Q16, sampled at the pixel centre. */
-static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np, int sleeve)
+/* Beside scales 112/120 in Q16. Sleeve uses the native artwork size. */
+static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np)
 {
-    den_rgb565 row[156];
-    uint32_t size = sleeve ? 156u : 120u;
-    uint32_t step = sleeve ? 47052u : 61167u;
+    den_rgb565 row[120];
+    uint32_t size = 120u;
+    uint32_t step = 61167u;
     uint32_t y, x;
     if (!np->cover_112)
     {
-        draw_cover_112(frame, sleeve ? 22u : 16u, sleeve ? 22u : 53u, NULL, np->cover_kind);
+        draw_cover_112(frame, 16u, 53u, NULL, np->cover_kind);
         return;
     }
     for (y = 0; y < size; y++)
@@ -493,43 +492,45 @@ static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np, int 
         uint32_t src = ((y * step + (step >> 1)) >> 16) * DEN_UI_NP_COVER_SIZE;
         for (x = 0; x < size; x++)
             row[x] = np->cover_112[src + ((x * step + (step >> 1)) >> 16)];
-        den_ui_frame_blit_clipped_rgb565(frame, sleeve ? 0 : 12, (int)y + (sleeve ? 0 : 49),
+        den_ui_frame_blit_clipped_rgb565(frame, 12, (int)y + 49,
                                          (uint16_t)size, 1u, row, (uint16_t)size);
     }
 }
 
-/* Six overlapping box averages keep the sleeve's broad patches of colour
- * but lose the lettering and edges. Sample 16 x 16 points per patch. */
+/* Vote in RGB333 but retain an actual RGB565 pixel from the winning
+ * group. Averaging unrelated colours here would muddy the whole field. */
 static void sleeve_patch(const den_rgb565 *cover, unsigned left, unsigned top,
                          unsigned rgb[3])
 {
-    unsigned x, y, c;
-    rgb[0] = rgb[1] = rgb[2] = 0u;
-    for (y = 0; y < 16u; y++)
-        for (x = 0; x < 16u; x++)
+    uint8_t votes[512] = {0};
+    unsigned x, y, best = 0u;
+    den_rgb565 chosen = 0u;
+    for (y = 0; y < 15u; y++)
+        for (x = 0; x < 15u; x++)
         {
             den_rgb565 pixel = cover[(top + y * 4u) * DEN_UI_NP_COVER_SIZE + left + x * 3u];
-            rgb[0] += pixel >> 11;
-            rgb[1] += (pixel >> 5) & 63u;
-            rgb[2] += pixel & 31u;
+            unsigned bucket = ((pixel >> 7) & 448u) | ((pixel >> 5) & 56u) | ((pixel >> 2) & 7u);
+            if (++votes[bucket] > best)
+            {
+                best = votes[bucket];
+                chosen = pixel;
+            }
         }
-    rgb[0] >>= 5;
-    rgb[1] >>= 6;
-    rgb[2] >>= 5;
-    /* Lift black slightly, then limit brightness behind the light labels. */
-    for (c = 0; c < 3u; c++)
-        rgb[c] += 18u;
-    while (3u * rgb[0] + 6u * rgb[1] + rgb[2] > 820u)
-        for (c = 0; c < 3u; c++)
-            rgb[c] = (rgb[c] * 7u) >> 3;
+    rgb[0] = ((unsigned)chosen >> 11) << 3;
+    rgb[1] = (chosen >> 3) & 252u;
+    rgb[2] = (chosen & 31u) << 3;
 }
 
+/* Ease each transition toward its brighter endpoint. This keeps the
+ * overlap luminous without adding a channel absent from both samples. */
 static unsigned sleeve_mix(unsigned a, unsigned b, unsigned weight)
 {
-    return (a * (256u - weight) + b * weight + 128u) >> 8;
+    unsigned lift = (weight * (256u - weight)) >> 8;
+    unsigned t = a > b ? weight - lift : weight + lift;
+    return (a * (256u - t) + b * t + 128u) >> 8;
 }
 
-static void sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
+static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
 {
     /* Distribute fractional RGB565 steps across neighbouring pixels. */
     static const uint8_t threshold[4][4] = {
@@ -541,22 +542,25 @@ static void sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
     if (!cover)
     {
         den_ui_frame_fill_clipped_rgb(frame, 0, 0, 156, 240, rgb888_to_565(22, 36, 53));
-        return;
+        return 0;
     }
     for (j = 0; j < 2u; j++)
         for (i = 0; i < 3u; i++)
-            sleeve_patch(cover, 1u + 32u * i, 1u + 48u * j, patches[j][i]);
+            sleeve_patch(cover, 2u + 32u * i, 3u + 48u * j, patches[j][i]);
 
-    /* The cover occupies the first 156 lines. Fade down gently over the
-     * remaining 84, including when all six samples have the same hue. */
-    for (y = 0; y < 84u; y++)
+    for (y = 0; y < 240u; y++)
     {
+        unsigned vertical = y < 160u ? (y * 205u) >> 7 : 256u;
+        /* Bring the lower centre swatch behind the labels. Keep a small
+         * tonal shift even on flat artwork, without a dark overlay. */
+        unsigned focus = y < 134u ? 0u : y < 178u ? (y - 134u) * 5u : 220u;
+        unsigned shade = y < 134u ? (134u - y) >> 2 : (y - 134u) >> 1;
         for (i = 0; i < 3u; i++)
             for (c = 0; c < 3u; c++)
             {
-                unsigned value = sleeve_mix(patches[1][i][c], patches[0][i][c], y * 3u);
-                value = (value * (288u - y * 2u)) >> 8;
-                stops[i][c] = value > 248u ? 248u : value;
+                unsigned value = sleeve_mix(patches[0][i][c], patches[1][i][c], vertical);
+                value = sleeve_mix(value, patches[1][1][c], focus);
+                stops[i][c] = (value * (256u - shade)) >> 8;
             }
         for (x = 0; x < 156u; x++)
         {
@@ -571,20 +575,25 @@ static void sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
                                    (uint8_t)(rgb[1] + (bias >> 1)),
                                    (uint8_t)(rgb[2] + bias));
         }
-        den_ui_frame_blit_clipped_rgb565(frame, 0, (int)y + 156, 156u, 1u, row, 156u);
+        den_ui_frame_blit_clipped_rgb565(frame, 0, (int)y, 156u, 1u, row, 156u);
     }
+    return 3u * patches[1][1][0] + 6u * patches[1][1][1] + patches[1][1][2] > 1370u;
 }
 
 static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np)
 {
-    den_ui_palette dark = *frame->palette;
+    den_ui_palette text = *frame->palette;
     den_ui_frame label = *frame;
     int i;
-    dark.rgb[DEN_UI_INK] = frame->palette->rgb[DEN_UI_GROUND];
-    dark.rgb[DEN_UI_MUTED] = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
-    label.palette = &dark;
-    sleeve_field(frame, np->cover_112);
-    player_cover(frame, np, 1);
+    if (sleeve_field(frame, np->cover_112))
+        text.rgb[DEN_UI_MUTED] = text.rgb[DEN_UI_INK];
+    else
+    {
+        text.rgb[DEN_UI_INK] = frame->palette->rgb[DEN_UI_GROUND];
+        text.rgb[DEN_UI_MUTED] = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
+    }
+    label.palette = &text;
+    draw_cover_112(frame, 22u, 22u, np->cover_112, np->cover_kind);
     if (np->album)
         (void)den_ui_type_draw_width(&label, DEN_UI_NAME, 12, 187, np->album, DEN_UI_INK, 132);
     if (np->artist)
@@ -613,7 +622,7 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
     else
     {
         den_ui_albums_draw_header(frame, "Now playing", np->track_of, effective_room(np));
-        player_cover(frame, np, 0);
+        player_cover(frame, np);
         wrapped = draw_track_title(frame, np->title, 146, 162, 109);
         draw_artist_album(frame, np, 146, 162, wrapped ? 79 : 89);
     }
