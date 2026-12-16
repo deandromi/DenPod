@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 69 · cef7f35 · 2026-12-16
+> Revision: 70 · c610dea · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -760,8 +760,15 @@ It keeps its row for that reason: the function exists nowhere else, the playback
 bridge keeps no second countdown or fade, and an active timer must never become
 invisible.
 
-**Games** are in the list (§4.3): 2048 and sudoku, played with the wheel and
-Centre alone. Both save their progress — 2048's board, score and best, sudoku's
+**Games** are in the list (§4.3). In 2048, Menu, Next, Play and Previous move
+up, right, down and left on the press edge. Centre opens options during play.
+Sudoku uses the wheel and Centre to move and edit, Menu to cancel or go back,
+and Play for options. The games consume these keys before playback controls.
+Both offer Resume, Back to Games and a confirmed restart or next puzzle.
+Device setting 17 stores separate switches for motion in each game, accent
+tiles in 2048 and conflict marks in Sudoku. The input loop advances four
+28 ms steps for tile travel or cursor feedback, skipping elapsed frames.
+Only settled positions are saved. Both save their progress — 2048's board, score and best, sudoku's
 puzzle and entries — in the device's state log, so a power cycle resumes the
 game rather than starting over. Games took the eighth-row menu's former Recently
 added shortcut. The index has no reliable addition dates. Its unused view and
@@ -794,7 +801,7 @@ what pays for the artist level. Nothing may add a fifth.
 | Audiobooks | root | the books |
 | Audiobook | Audiobooks | its chapters |
 | Games | root | 2048 and sudoku, the pair §2.6 named |
-| 2048 | Games | sliding tiles: the wheel turns the aim, Centre moves |
+| 2048 | Games | four direction buttons move tiles, Centre opens options |
 | Sudoku | Games | the number grid: givens fixed, the rest is the person's |
 | Settings | root | §4.7 |
 | Equalizer | Settings | the bands |
@@ -3386,11 +3393,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 69 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
+Host evidence for revision 70 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 577,072 bytes. The 200,000-track fixture opened in 204 µs with 537 reads
+was 579,816 bytes. The 200,000-track fixture opened in 198 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 166 µs. Device timing remains unknown.
+132 browse passes took 186 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:
@@ -3418,7 +3425,7 @@ which items those are.** At this moment:
 | Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
 | The unified sleep timer from 10 to 120 minutes in tens and End of album, its persisted choice across a power cycle, and its companion byte-32 import | §4.1, §6.6 |
-| The 12-row Settings list, the battery icon rule (list/header only) and saved 2048/Sudoku progress across a power cycle | §4.4, §4.7 |
+| The 12-row Settings list, the battery icon rule (list/header only) and 2048/Sudoku buttons, animation timing and saved progress and options across a power cycle | §4.4, §4.7 |
 | ReplayGain tags past 64 KiB and lyrics at the 96-line / 96-byte / 8 KiB caps from real files on the device | §4.4, §11.12 |
 | The companion's 2026-12-14/15 connected flows — library browse/removal, storage breakdown, safe eject, playlists/M3U, podcast refresh/OPML/bulk download, menu bar extra, drag/drop and folder import, sync cancel and parallel conversion, local preferences and cover cache | §7.3, §7.5, §7.6, §7.7 |
 | The cost of probing both MBR readings on a real 6G — the state log and the HFS+ headers are read at both candidate bases before either is believed | §9.2 |

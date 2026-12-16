@@ -9,17 +9,12 @@
 #define G2048_GRID_W ((DEN_UI_2048_SIDE * G2048_CELL) + \
                       ((DEN_UI_2048_SIDE - 1u) * G2048_GAP))
 #define G2048_X0 ((DEN_FB_W - G2048_GRID_W) >> 1)
-#define G2048_Y0 44u
-#define G2048_AIM_BAR 6u
-#define G2048_FOOTER_Y 228u
+#define G2048_Y0 40u
+#define G2048_FOOTER_Y 232u
 
 static const char *const tile_text[DEN_UI_2048_MAX_EXP] = {
     "2", "4", "8", "16", "32", "64", "128", "256",
     "512", "1024", "2048", "4096", "8192", "16384", "32768"
-};
-
-static const char *const aim_names[4] = {
-    "Up", "Right", "Down", "Left"
 };
 
 static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
@@ -114,6 +109,8 @@ void den_ui_game2048_init(den_ui_game2048 *game, uint32_t seed)
     {
         return;
     }
+    game->still = 0u;
+    game->monochrome = 0u;
     game->best = 0u;
     den_ui_game2048_new_game(game, seed);
 }
@@ -130,6 +127,7 @@ void den_ui_game2048_new_game(den_ui_game2048 *game, uint32_t seed)
     {
         game->tiles[i] = 0u;
     }
+    game->motion = 0u;
     game->score = 0u;
     game->aim = (uint8_t)DEN_UI_2048_UP;
     game->over = 0u;
@@ -175,6 +173,7 @@ uint8_t den_ui_game2048_restore(den_ui_game2048 *game,
     {
         game->tiles[i] = tiles[i];
     }
+    game->motion = 0u;
     game->score = score;
     game->best = best;
     game->aim = aim;
@@ -186,39 +185,6 @@ uint8_t den_ui_game2048_restore(den_ui_game2048 *game,
     game->rng.state = rng_state;
     refresh_text(game);
     return 1u;
-}
-
-void den_ui_game2048_rotate(den_ui_game2048 *game, int32_t delta)
-{
-    int32_t steps;
-
-    if (game == NULL)
-    {
-        return;
-    }
-    if (game->aim >= 4u)
-    {
-        game->aim = (uint8_t)DEN_UI_2048_UP;
-    }
-    steps = delta;
-    if (steps > 3)
-    {
-        steps = 3;
-    }
-    else if (steps < -3)
-    {
-        steps = -3;
-    }
-    while (steps > 0)
-    {
-        game->aim = (uint8_t)((game->aim + 1u) & 3u);
-        steps--;
-    }
-    while (steps < 0)
-    {
-        game->aim = (uint8_t)((game->aim + DEN_UI_2048_SIDE - 1u) & 3u);
-        steps++;
-    }
 }
 
 uint8_t den_ui_game2048_move(den_ui_game2048 *game, den_ui_2048_dir dir)
@@ -235,8 +201,13 @@ uint8_t den_ui_game2048_move(den_ui_game2048 *game, den_ui_2048_dir dir)
         return 0u;
     }
 
+    game->motion = 0u;
+    for (line = 0u; line < DEN_UI_2048_CELLS; ++line)
+        game->before[line] = game->tiles[line];
+
     for (line = 0u; line < DEN_UI_2048_SIDE; line++)
     {
+        uint8_t source[DEN_UI_2048_SIDE];
         uint8_t packed[DEN_UI_2048_SIDE];
         uint32_t base;
         int32_t step;
@@ -271,6 +242,7 @@ uint8_t den_ui_game2048_move(den_ui_game2048 *game, den_ui_2048_dir dir)
 
             if (v != 0u)
             {
+                source[count] = (uint8_t)idx;
                 packed[count] = v;
                 count++;
             }
@@ -285,11 +257,14 @@ uint8_t den_ui_game2048_move(den_ui_game2048 *game, den_ui_2048_dir dir)
 
             while (j < count)
             {
+                uint8_t dest = (uint8_t)((int32_t)base + (int32_t)m * step);
+                game->target[source[j]] = dest;
                 if (((j + 1u) < count) && (packed[j + 1u] == packed[j]) &&
                     (packed[j] < DEN_UI_2048_MAX_EXP))
                 {
                     uint8_t ne = (uint8_t)(packed[j] + 1u);
 
+                    game->target[source[j + 1u]] = dest;
                     merged[m] = ne;
                     m++;
                     game->score += (uint32_t)1u << ne;
@@ -326,6 +301,7 @@ uint8_t den_ui_game2048_move(den_ui_game2048 *game, den_ui_2048_dir dir)
     }
     spawn_tile(game);
     finish_move(game);
+    game->motion = game->still ? 0u : 4u;
     return 1u;
 }
 
@@ -350,11 +326,7 @@ void den_ui_game2048_press_center(den_ui_game2048 *game)
         game->won = 0u;
         return;
     }
-    if (game->aim >= DEN_UI_2048_SIDE)
-    {
-        game->aim = (uint8_t)DEN_UI_2048_UP;
-    }
-    (void)den_ui_game2048_move(game, (den_ui_2048_dir)game->aim);
+
 }
 
 uint8_t den_ui_game2048_is_over(const den_ui_game2048 *game)
@@ -422,13 +394,7 @@ static void draw_status(den_ui_frame *frame, const den_ui_game2048 *game)
     }
     else
     {
-        den_ui_games_append(line, sizeof(line), &len, "Aim ");
-        if (game->aim < 4u)
-        {
-            den_ui_games_append(line, sizeof(line), &len, aim_names[game->aim]);
-        }
-        den_ui_games_append(line, sizeof(line), &len,
-                            " - Centre slides");
+        den_ui_games_append(line, sizeof(line), &len, "Menu up   ·   Play down   ·   Centre options");
     }
     w = den_ui_type_width(DEN_UI_META, line);
     x = (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : DEN_UI_MARGIN;
@@ -462,84 +428,50 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
 
     for (i = 0u; i < DEN_UI_2048_CELLS; i++)
     {
-        uint32_t col = i & 3u;
-        uint32_t row = i >> 2;
-        uint16_t x = (uint16_t)(G2048_X0 + (col * (G2048_CELL + G2048_GAP)));
-        uint16_t y = (uint16_t)(G2048_Y0 + (row * (G2048_CELL + G2048_GAP)));
-        uint8_t exp = game->tiles[i];
+        uint16_t x = (uint16_t)(G2048_X0 + (i & 3u) * (G2048_CELL + G2048_GAP));
+        uint16_t y = (uint16_t)(G2048_Y0 + (i >> 2) * (G2048_CELL + G2048_GAP));
+        den_ui_frame_fill_clipped_rgb(frame, x, y, G2048_CELL, G2048_CELL,
+                                      rgb888_to_565(244u, 241u, 236u));
+    }
+    for (i = 0u; i < DEN_UI_2048_CELLS; i++)
+    {
+        uint8_t e = game->motion ? game->before[i] : game->tiles[i];
+        uint32_t dest;
+        uint32_t t;
+        uint16_t x;
+        uint16_t y;
+        den_ui_style style;
+        const char *text;
+        uint32_t tw;
         den_ui_rect cell;
-
+        if ((e == 0u) || (e > DEN_UI_2048_MAX_EXP))
+            continue;
+        dest = game->motion ? game->target[i] : i;
+        /* Four ease-out frames. Both merged tiles travel to the same cell. */
+        t = (uint32_t)game->motion * game->motion;
+        x = (uint16_t)(G2048_X0 + ((((i & 3u) * t + (dest & 3u) * (16u - t))
+                                  * (G2048_CELL + G2048_GAP)) >> 4));
+        y = (uint16_t)(G2048_Y0 + ((((i >> 2) * t + (dest >> 2) * (16u - t))
+                                  * (G2048_CELL + G2048_GAP)) >> 4));
         cell.x = x;
         cell.y = y;
         cell.w = G2048_CELL;
         cell.h = G2048_CELL;
-        if (exp == 0u)
-        {
-            (void)den_ui_fill(frame, cell, DEN_UI_HAIRLINE_ROLE);
-            continue;
-        }
-        {
-            /* A warm ramp from the ground to ink by exponent: the value is
-             * readable from the shade before the number is. Division-free:
-             * each step is a fixed subtract per channel. */
-            uint8_t e = (exp > DEN_UI_2048_MAX_EXP) ? DEN_UI_2048_MAX_EXP
-                                                    : exp;
-            uint8_t r = (uint8_t)(216u - ((uint32_t)e * 13u));
-            uint8_t g = (uint8_t)(208u - ((uint32_t)e * 13u));
-            uint8_t b = (uint8_t)(192u - ((uint32_t)e * 12u));
-            den_rgb565 fill = rgb888_to_565(r, g, b);
-            const char *text = tile_text[e - 1u];
-            /* Four digits and more (1024 up) take the smaller size: the
-             * name size would run past a 40 px cell. */
-            den_ui_style style = (e >= 10u) ? DEN_UI_BODY : DEN_UI_NAME;
-            uint32_t tw = den_ui_type_width(style, text);
-            uint16_t tx = (tw < G2048_CELL)
-                              ? (uint16_t)(x + ((G2048_CELL - tw) >> 1))
-                              : (uint16_t)(x + 1u);
-
-            den_ui_frame_fill_clipped_rgb(frame, x, y, G2048_CELL,
-                                          G2048_CELL, fill);
-            (void)den_ui_type_draw(frame, style, tx,
-                                   (int16_t)(y + 27u), text,
-                                   (e >= 6u) ? DEN_UI_GROUND : DEN_UI_INK);
-        }
+        if (e <= 2u)
+            den_ui_frame_fill_clipped_rgb(frame, x, y, cell.w, cell.h,
+                (e == 1u) ? rgb888_to_565(235u, 225u, 210u)
+                          : rgb888_to_565(212u, 195u, 169u));
+        else
+            (void)den_ui_fill(frame, cell, ((game->monochrome == 0u) && (e >= 5u))
+                                          ? DEN_UI_ACCENT : (e == 3u ? DEN_UI_MUTED : DEN_UI_INK));
+        text = tile_text[e - 1u];
+        style = (e < 7u) ? DEN_UI_TRACK : (e < 14u ? DEN_UI_INFO : DEN_UI_META);
+        tw = den_ui_type_width(style, text);
+        (void)den_ui_type_draw(frame, style,
+            (uint16_t)(x + ((G2048_CELL - tw) >> 1)),
+            (int16_t)(y + ((G2048_CELL + den_ui_type_font(style)->cap) >> 1)),
+            text, (e <= 2u) ? DEN_UI_INK : DEN_UI_GROUND);
     }
-
-    /* The aim, drawn where it points: one accent bar on the edge the next
-     * Centre press slides toward. */
-    if ((game->over == 0u) && (game->aim < 4u))
-    {
-        den_ui_rect bar;
-
-        bar.w = 3u;
-        bar.h = 3u;
-        switch ((den_ui_2048_dir)game->aim)
-        {
-        case DEN_UI_2048_LEFT:
-            bar.x = (uint16_t)(G2048_X0 - G2048_AIM_BAR);
-            bar.y = G2048_Y0;
-            bar.h = G2048_GRID_W;
-            break;
-        case DEN_UI_2048_RIGHT:
-            bar.x = (uint16_t)(G2048_X0 + G2048_GRID_W + G2048_AIM_BAR - 3u);
-            bar.y = G2048_Y0;
-            bar.h = G2048_GRID_W;
-            break;
-        case DEN_UI_2048_UP:
-            bar.x = G2048_X0;
-            bar.y = (uint16_t)(G2048_Y0 - G2048_AIM_BAR);
-            bar.w = G2048_GRID_W;
-            break;
-        case DEN_UI_2048_DOWN:
-        default:
-            bar.x = G2048_X0;
-            bar.y = (uint16_t)(G2048_Y0 + G2048_GRID_W + G2048_AIM_BAR - 3u);
-            bar.w = G2048_GRID_W;
-            break;
-        }
-        (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
-    }
-
     draw_status(frame, game);
     return DEN_OK;
 }

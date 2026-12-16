@@ -89,6 +89,7 @@
 #define DEN_PREFS_KEY_SLEEP_TIMER 14u
 #define DEN_PREFS_KEY_BATTERY_ICON 15u
 #define DEN_PREFS_KEY_SLEEP_ALBUM 16u
+#define DEN_PREFS_KEY_GAME_OPTIONS 17u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
@@ -408,6 +409,10 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
  * keys 1 and 2). Loading answers DEN_ERR_STATE when no record exists or the
  * store is not open; saving appends with the same compaction rule as a
  * setting. */
+/* Device-local game options, independent of both saved boards. */
+den_err den_prefs_load_game_options(den_prefs *prefs, uint8_t *flags);
+den_err den_prefs_save_game_options(den_prefs *prefs, uint8_t flags);
+
 den_err den_prefs_load_game2048(den_prefs *prefs,
                                 den_prefs_game2048_record *out);
 den_err den_prefs_save_game2048(den_prefs *prefs,

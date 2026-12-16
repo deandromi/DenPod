@@ -418,11 +418,8 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
         den_ui_games_move(&router->games, delta);
         break;
     case DEN_UI_SCREEN_GAME2048:
-        /* The wheel aims; Centre slides. See den_ui_game2048.h. */
-        den_ui_game2048_rotate(&router->game2048, delta);
-        break;
     case DEN_UI_SCREEN_SUDOKU:
-        den_ui_sudoku_wheel(&router->sudoku, delta);
+        /* Routed by game_event before ordinary navigation. */
         break;
     case DEN_UI_SCREEN_CHARGING:
     case DEN_UI_SCREEN_SYNC:
@@ -643,6 +640,8 @@ static void den_ui_router_center(den_ui_router *router)
         break;
     case DEN_UI_SCREEN_GAMES:
     {
+        router->game_options = 0u;
+        router->confirm_restart = 0u;
         den_ui_screen target =
             (den_ui_games_selected(&router->games) == DEN_UI_GAME_SUDOKU)
                 ? DEN_UI_SCREEN_SUDOKU
@@ -655,10 +654,8 @@ static void den_ui_router_center(den_ui_router *router)
         break;
     }
     case DEN_UI_SCREEN_GAME2048:
-        den_ui_game2048_press_center(&router->game2048);
-        break;
     case DEN_UI_SCREEN_SUDOKU:
-        den_ui_sudoku_press_center(&router->sudoku);
+        /* Routed by game_event before ordinary navigation. */
         break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         den_ui_now_playing_press_center(&router->now_playing);
@@ -888,6 +885,8 @@ void den_ui_router_init(den_ui_router *router)
     den_ui_root_init(&router->root);
     den_ui_game2048_init(&router->game2048, 0x9E3779B9u);
     den_ui_sudoku_init(&router->sudoku, 0u);
+    router->game_options = 0u;
+    router->confirm_restart = 0u;
     den_ui_games_init(&router->games);
     /* The Games rows show each game's own text; the buffers live in the
      * game states and are rewritten whenever the numbers change. */
@@ -1522,6 +1521,11 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
     {
         return DEN_ERR_ARGUMENT;
     }
+    if (screen != router->active)
+    {
+        router->game_options = 0u;
+        router->confirm_restart = 0u;
+    }
     if (screen == DEN_UI_SCREEN_ROOT)
     {
         den_ui_router_hold(router);
@@ -1550,12 +1554,151 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen)
     return DEN_OK;
 }
 
+static void game_event(den_ui_router *r, den_ui_input_event event)
+{
+    uint8_t sudoku = (r->active == DEN_UI_SCREEN_SUDOKU);
+    den_ui_game2048 *g = &r->game2048;
+    den_ui_sudoku *s = &r->sudoku;
+    uint8_t *row = &r->game_options;
+
+    if (event == DEN_UI_INPUT_MENU_HOLD)
+    {
+        *row = 0u;
+        r->confirm_restart = 0u;
+        den_ui_router_hold(r);
+        return;
+    }
+    if (*row != 0u)
+    {
+        if (event != DEN_UI_INPUT_CENTER)
+            r->confirm_restart = 0u;
+        if (event == DEN_UI_INPUT_MENU)
+            *row = 0u;
+        else if ((event == DEN_UI_INPUT_WHEEL_CW) && (*row < 5u))
+            (*row)++;
+        else if ((event == DEN_UI_INPUT_WHEEL_CCW) && (*row > 1u))
+            (*row)--;
+        else if (event == DEN_UI_INPUT_CENTER)
+        {
+            switch (*row)
+            {
+            case 2u:
+                if (sudoku) s->still ^= 1u;
+                else g->still ^= 1u;
+                return;
+            case 3u:
+                if (sudoku) s->hide_conflicts ^= 1u;
+                else g->monochrome ^= 1u;
+                return;
+            case 4u:
+                if (r->confirm_restart == 0u)
+                {
+                    r->confirm_restart = 1u;
+                    return;
+                }
+                r->confirm_restart = 0u;
+                if (sudoku)
+                    den_ui_sudoku_new_game(s, (uint32_t)s->puzzle + 1u);
+                else
+                    den_ui_game2048_new_game(g, den_ui_game_rng_next(&g->rng));
+                break;
+            case 5u:
+                if (sudoku) (void)den_ui_sudoku_cancel_edit(s);
+                den_ui_router_pop(r);
+                break;
+            default:
+                break;
+            }
+            *row = 0u;
+        }
+        return;
+    }
+    if (sudoku)
+    {
+        switch (event)
+        {
+        case DEN_UI_INPUT_PLAY_PAUSE: s->motion = 0u; *row = 1u; break;
+        case DEN_UI_INPUT_MENU: den_ui_router_menu(r); break;
+        case DEN_UI_INPUT_CENTER: den_ui_sudoku_press_center(s); break;
+        case DEN_UI_INPUT_WHEEL_CW: den_ui_sudoku_wheel(s, 1); break;
+        case DEN_UI_INPUT_WHEEL_CCW: den_ui_sudoku_wheel(s, -1); break;
+        default: break;
+        }
+        return;
+    }
+    if (event == DEN_UI_INPUT_CENTER)
+    {
+        g->motion = 0u;
+        if (g->over || g->won)
+            den_ui_game2048_press_center(g);
+        else
+            *row = 1u;
+    }
+    else if (!g->over && !g->won)
+    {
+        den_ui_2048_dir dir;
+        switch (event)
+        {
+        case DEN_UI_INPUT_MENU: dir = DEN_UI_2048_UP; break;
+        case DEN_UI_INPUT_PLAY_PAUSE: dir = DEN_UI_2048_DOWN; break;
+        case DEN_UI_INPUT_PREV: dir = DEN_UI_2048_LEFT; break;
+        case DEN_UI_INPUT_NEXT: dir = DEN_UI_2048_RIGHT; break;
+        default: return;
+        }
+        (void)den_ui_game2048_move(g, dir);
+    }
+}
+
+static den_err draw_game_options(den_ui_frame *frame, const den_ui_router *r)
+{
+    uint8_t sudoku = (r->active == DEN_UI_SCREEN_SUDOKU);
+    const char *names[] = { "Resume", "Animations",
+        sudoku ? "Show conflicts" : "Accent tiles",
+        r->confirm_restart ? "Confirm restart" : (sudoku ? "Next puzzle" : "New game"),
+        "Back to Games" };
+    uint32_t i;
+    (void)den_ui_frame_clear(frame, DEN_UI_GROUND);
+    den_ui_albums_draw_header(frame, sudoku ? "Sudoku" : "2048",
+                              sudoku ? "Options" : r->game2048.best_text, DEN_UI_ROOM_QUIET);
+    for (i = 0u; i < 5u; ++i)
+    {
+        uint16_t y = (uint16_t)(60u + 30u * i);
+        uint8_t selected = (r->game_options == i + 1u);
+        if (selected)
+        {
+            den_ui_rect mark = { 0u, (uint16_t)(y - 14u), 3u, 18u };
+            (void)den_ui_fill(frame, mark, DEN_UI_ACCENT);
+        }
+        (void)den_ui_type_draw(frame, DEN_UI_NAME, 12u, (int16_t)y, names[i],
+                               selected ? DEN_UI_ACCENT : DEN_UI_INK);
+        if ((i == 1u) || (i == 2u))
+        {
+            uint8_t off = (i == 1u) ? (sudoku ? r->sudoku.still : r->game2048.still)
+                                     : (sudoku ? r->sudoku.hide_conflicts : r->game2048.monochrome);
+            (void)den_ui_type_draw(frame, DEN_UI_INFO, 284u, (int16_t)y,
+                                   off ? "Off" : "On", DEN_UI_MUTED);
+        }
+    }
+    den_ui_type_draw_centered(frame, DEN_UI_META, 224,
+        r->confirm_restart ? "Centre replaces the current game" : "Wheel chooses   ·   Centre selects",
+        DEN_UI_MUTED);
+    return DEN_OK;
+}
+
 den_err den_ui_router_handle_event(den_ui_router *router,
                                    den_ui_input_event event)
 {
     if (router == NULL)
     {
         return DEN_ERR_ARGUMENT;
+    }
+
+    if ((router->active == DEN_UI_SCREEN_GAME2048) || (router->active == DEN_UI_SCREEN_SUDOKU))
+    {
+        if ((uint32_t)event >= DEN_UI_INPUT_COUNT)
+            return DEN_ERR_ARGUMENT;
+        game_event(router, event);
+        return DEN_OK;
     }
 
     switch (event)
@@ -1635,6 +1778,10 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
     frame->battery_charging =
         (router->battery_charging != 0u) ? 1u : 0u;
     den_ui_frame_set_palette(frame, &router->palette);
+
+    if ((router->game_options != 0u) &&
+        ((active == DEN_UI_SCREEN_GAME2048) || (active == DEN_UI_SCREEN_SUDOKU)))
+        return draw_game_options(frame, router);
 
     switch (router->active)
     {

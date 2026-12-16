@@ -35,6 +35,9 @@ typedef struct den_ui_sudoku
 {
     uint8_t entries[DEN_UI_SUDOKU_CELLS]; /* digit per cell, 0 is blank */
     uint8_t givens[DEN_UI_SUDOKU_CELLS];  /* 1 where the puzzle printed it */
+    uint8_t still;
+    uint8_t hide_conflicts;
+    uint8_t motion;
     uint8_t cursor;                       /* 0..80, reading order */
     uint8_t editing;                      /* Centre has opened an entry */
     uint8_t edit_value;                   /* the staged digit, 0..9 */

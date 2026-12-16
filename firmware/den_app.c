@@ -742,10 +742,22 @@ static void app_load_games(den_app *app)
     den_ui_game2048 *g2048 = &app->ui_router.game2048;
     den_ui_sudoku *gsudoku = &app->ui_router.sudoku;
 
+    app->game_options_saved = 0u;
+    app->game_frame_at = den_time_now();
     if (app->prefs != NULL)
     {
         den_prefs_game2048_record r2048;
         den_prefs_game_sudoku_record rsudoku;
+        uint8_t flags;
+
+        if ((den_prefs_load_game_options(app->prefs, &flags) == DEN_OK) && (flags < 16u))
+        {
+            app->game_options_saved = flags;
+            g2048->still = flags & 1u;
+            g2048->monochrome = (flags >> 1) & 1u;
+            gsudoku->still = (flags >> 2) & 1u;
+            gsudoku->hide_conflicts = (flags >> 3) & 1u;
+        }
 
         if (den_prefs_load_game2048(app->prefs, &r2048) == DEN_OK)
         {
@@ -772,6 +784,14 @@ static void app_persist_games(den_app *app)
     den_ui_game2048 *g2048 = &app->ui_router.game2048;
     den_ui_sudoku *gsudoku = &app->ui_router.sudoku;
 
+    uint8_t flags = (uint8_t)(g2048->still | (g2048->monochrome << 1)
+                              | (gsudoku->still << 2) | (gsudoku->hide_conflicts << 3));
+    if (flags != app->game_options_saved)
+    {
+        app->game_options_saved = flags;
+        if ((app->prefs != NULL) && (den_prefs_save_game_options(app->prefs, flags) != DEN_OK))
+            app->prefs_faults++;
+    }
     if (app_game2048_unchanged(app, g2048) == 0u)
     {
         den_prefs_game2048_record r;
@@ -1543,6 +1563,51 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             (void)app_draw_router(app);
             app->ui_dirty = 1u;
         }
+        return;
+    }
+
+    /* Consume button edges here, before any playback hold or release
+     * bookkeeping. A held key makes exactly one move. */
+    if ((app->ui_router.active == DEN_UI_SCREEN_GAME2048)
+        || (app->ui_router.active == DEN_UI_SCREEN_SUDOKU))
+    {
+        den_ui_router *r = &app->ui_router;
+        uint8_t *motion = (r->active == DEN_UI_SCREEN_GAME2048)
+                          ? &r->game2048.motion : &r->sudoku.motion;
+        app->menu_down = app->play_down = app->centre_down = 0u;
+        app->prev_down = app->next_down = 0u;
+        if (ev.pressed & DEN_INPUT_BTN_CENTRE)
+            app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+        else if (ev.pressed & DEN_INPUT_BTN_MENU)
+            app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
+        else if (ev.pressed & DEN_INPUT_BTN_PLAY)
+            app_dispatch(app, DEN_UI_INPUT_PLAY_PAUSE, &handled);
+        else if (ev.pressed & DEN_INPUT_BTN_PREV)
+            app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
+        else if (ev.pressed & DEN_INPUT_BTN_NEXT)
+            app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
+        else if ((r->active == DEN_UI_SCREEN_SUDOKU) || r->game_options)
+        {
+            while (ev.rows != 0)
+            {
+                app_dispatch(app, ev.rows > 0 ? DEN_UI_INPUT_WHEEL_CW
+                                              : DEN_UI_INPUT_WHEEL_CCW, &handled);
+                ev.rows += (ev.rows > 0) ? -1 : 1;
+            }
+        }
+        if (handled)
+            app->game_frame_at = den_time_now();
+        else if (*motion != 0u)
+        {
+            while ((*motion != 0u) && (den_time_since(app->game_frame_at) >= 28000u))
+            {
+                --*motion;
+                app->game_frame_at += 28000u;
+                handled = 1u;
+            }
+        }
+        if (handled)
+            (void)app_draw_router(app);
         return;
     }
 

@@ -985,6 +985,51 @@ static int case_sleep_timer_disarmed_while_sync(void)
     return 0;
 }
 
+static int case_direct_game_keys(void)
+{
+    static const uint32_t keys[] = { DEN_WHEEL_RAW_MENU, DEN_WHEEL_RAW_NEXT,
+                                     DEN_WHEEL_RAW_PLAY, DEN_WHEEL_RAW_PREV };
+    static const uint8_t target[] = { 1u, 7u, 13u, 4u };
+    uint8_t tiles[16] = { 0u };
+    uint32_t i;
+    den_ui_game2048 *g = &app.ui_router.game2048;
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAME2048), DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+    tiles[5] = 6u;
+    for (i = 0u; i < 4u; i++)
+    {
+        uint32_t rng;
+        CHECK(den_ui_game2048_restore(g, tiles, 0u, 0u, 0u, 0u, 0u, 0u, 123u));
+        den_fake_wheel_press(keys[i], 1);
+        CHECK(pass_ok());
+        den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+        CHECK(pass_ok());
+        CHECK_EQ(g->tiles[target[i]], 6u);
+        CHECK_EQ(g->motion, 4u);
+        rng = g->rng.state;
+        den_fake_time_advance(1200000u);
+        CHECK(pass_ok());
+        CHECK_EQ(g->motion, 0u);
+        den_fake_wheel_press(keys[i], 0);
+        CHECK(pass_ok());
+        den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+        CHECK(pass_ok());
+        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_GAME2048);
+        CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+        CHECK_EQ(g->rng.state, rng);
+    }
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.game_options, 1u);
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK_EQ(app.ui_router.game_options, 0u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SUDOKU), DEN_OK);
+    CHECK(press(DEN_WHEEL_RAW_PLAY));
+    CHECK_EQ(app.ui_router.game_options, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    return 0;
+}
+
 /* Both games persist through the preference log and resume on the next boot,
  * with the Games list's Best/Continue values pointing at the restored text. */
 static int case_games_persist_across_reboot(void)
@@ -1040,6 +1085,8 @@ static int case_games_persist_across_reboot(void)
     CHECK(pass_ok());
     CHECK_EQ(app.prefs_faults, 0u);
 
+    app.ui_router.game2048.still = 1u;
+    app.ui_router.sudoku.hide_conflicts = 1u;
     /* A 2048 move after the restore is appended on the next pass. */
     CHECK_EQ(den_ui_game2048_move(&app.ui_router.game2048, DEN_UI_2048_LEFT),
              1u);
@@ -1060,6 +1107,9 @@ static int case_games_persist_across_reboot(void)
     CHECK_EQ(boot(), DEN_OK);
     CHECK_EQ(app.ui_router.game2048.score, 81u);
     CHECK_EQ(app.ui_router.game2048.best, 345u);
+    CHECK_EQ(app.ui_router.game2048.still, 1u);
+    CHECK_EQ(app.ui_router.sudoku.hide_conflicts, 1u);
+    CHECK_EQ(app.ui_router.sudoku.still, 0u);
     CHECK_EQ(app.ui_router.game2048.aim, DEN_UI_2048_RIGHT);
     CHECK_EQ(app.ui_router.game2048.rng.state, expected_rng);
     CHECK_EQ(app.ui_router.sudoku.puzzle, puzzle);
@@ -1990,6 +2040,7 @@ static const struct den_test_case cases[] = {
     {"the sleep timer cancels", case_sleep_timer_cancels},
     {"the sleep timer is disarmed while syncing",
      case_sleep_timer_disarmed_while_sync},
+    {"game keys move once without playback actions", case_direct_game_keys},
     {"both games persist and resume across a boot",
      case_games_persist_across_reboot},
     {"the accent persists across a boot", case_accent_persists},

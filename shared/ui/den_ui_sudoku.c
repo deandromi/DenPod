@@ -110,6 +110,8 @@ void den_ui_sudoku_init(den_ui_sudoku *game, uint32_t seed)
     {
         return;
     }
+    game->still = 0u;
+    game->hide_conflicts = 0u;
     den_ui_sudoku_new_game(game, seed);
 }
 
@@ -122,6 +124,7 @@ void den_ui_sudoku_new_game(den_ui_sudoku *game, uint32_t seed)
     {
         return;
     }
+    game->motion = 0u;
     game->puzzle = (uint8_t)(seed & (DEN_UI_SUDOKU_PUZZLES - 1u));
     puzzle = sudoku_puzzles[game->puzzle];
     for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
@@ -170,6 +173,7 @@ uint8_t den_ui_sudoku_restore(den_ui_sudoku *game, uint8_t puzzle,
         game->givens[i] = (given != 0u) ? 1u : 0u;
         game->entries[i] = entries[i];
     }
+    game->motion = 0u;
     game->cursor = cursor;
     game->editing = 0u;
     game->edit_value = 0u;
@@ -198,6 +202,7 @@ void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
         {
             v += 10;
         }
+        game->motion = game->still ? 0u : 4u;
         game->edit_value = (uint8_t)v;
         return;
     }
@@ -215,6 +220,7 @@ void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
         }
         if ((uint8_t)at != game->cursor)
         {
+            game->motion = game->still ? 0u : 4u;
             game->cursor = (uint8_t)at;
             game->in_progress = sudoku_progress(game);
             refresh_value_text(game);
@@ -246,6 +252,8 @@ void den_ui_sudoku_press_center(den_ui_sudoku *game)
         game->cursor = 0u;
     }
     at = game->cursor;
+    if (game->givens[at] == 0u)
+        game->motion = game->still ? 0u : 4u;
     if (game->editing != 0u)
     {
         if (game->givens[at] == 0u)
@@ -343,11 +351,11 @@ static void draw_status(den_ui_frame *frame, const den_ui_sudoku *game)
     }
     else if (game->editing != 0u)
     {
-        line = "Wheel picks the digit - Centre writes it";
+        line = "Wheel picks   ·   Centre saves   ·   Menu cancels";
     }
     else
     {
-        line = "Wheel moves - Centre enters a digit";
+        line = "Wheel moves   ·   Centre edits   ·   Play options";
     }
     w = den_ui_type_width(DEN_UI_META, line);
     x = (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : DEN_UI_MARGIN;
@@ -401,11 +409,11 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
         cell.y = (uint16_t)(SUDOKU_Y0 + (row * SUDOKU_CELL));
         cell.w = SUDOKU_CELL;
         cell.h = SUDOKU_CELL;
-        (void)den_ui_fill(frame, cell, DEN_UI_HAIRLINE_ROLE);
+        den_ui_frame_fill_clipped_rgb(frame, cell.x, cell.y, cell.w, cell.h, 0xF79Cu);
     }
 
     /* The grid: one pixel between cells, two at the box edges. */
-    for (k = 1u; k < DEN_UI_SUDOKU_SIDE; k++)
+    for (k = 0u; k <= DEN_UI_SUDOKU_SIDE; k++)
     {
         den_ui_rect vline;
         uint16_t thick = ((k == 3u) || (k == 6u)) ? 2u : 1u;
@@ -415,7 +423,7 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
         vline.y = SUDOKU_Y0;
         vline.w = thick;
         vline.h = SUDOKU_GRID_W;
-        (void)den_ui_fill(frame, vline, DEN_UI_HAIRLINE_ROLE);
+        (void)den_ui_fill(frame, vline, thick == 2u ? DEN_UI_MUTED : DEN_UI_HAIRLINE_ROLE);
 
         {
             den_ui_rect hline;
@@ -425,7 +433,7 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
                                  (thick >> 1));
             hline.w = SUDOKU_GRID_W;
             hline.h = thick;
-            (void)den_ui_fill(frame, hline, DEN_UI_HAIRLINE_ROLE);
+            (void)den_ui_fill(frame, hline, thick == 2u ? DEN_UI_MUTED : DEN_UI_HAIRLINE_ROLE);
         }
     }
 
@@ -457,13 +465,15 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
             digit = game->edit_value;
             role = DEN_UI_GROUND;
         }
-        else if (den_ui_sudoku_conflict(game, i) != 0u)
+        else if ((game->hide_conflicts == 0u) && (den_ui_sudoku_conflict(game, i) != 0u))
         {
+            den_ui_rect mark = { (uint16_t)(x + 5u), (uint16_t)(y + 17u), 10u, 2u };
+            (void)den_ui_fill(frame, mark, DEN_UI_ACCENT);
             role = DEN_UI_ACCENT;
         }
         else
         {
-            role = DEN_UI_INK;
+            role = game->givens[i] ? DEN_UI_INK : DEN_UI_ACCENT;
         }
 
         if (digit != 0u)
@@ -472,31 +482,32 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
 
             text[0] = SUDOKU_DIGITS[digit];
             text[1] = '\0';
-            tw = den_ui_type_width(DEN_UI_NAME, text);
+            tw = den_ui_type_width(DEN_UI_INFO, text);
             (void)den_ui_type_draw(
-                frame, DEN_UI_NAME,
+                frame, DEN_UI_INFO,
                 (uint16_t)(x + ((SUDOKU_CELL - (uint16_t)tw) >> 1)),
-                (int16_t)(y + 15u), text, role);
+                (int16_t)(y + 15u - (is_cursor ? (game->motion >> 1) : 0u)), text, role);
         }
 
         if (is_cursor && (game->editing == 0u))
         {
             den_ui_rect edge;
 
-            edge.x = x;
-            edge.y = y;
-            edge.w = SUDOKU_CELL;
+            uint16_t inset = (uint16_t)((game->motion + 1u) >> 1);
+            uint16_t side = (uint16_t)(SUDOKU_CELL - 2u * inset);
+            edge.x = (uint16_t)(x + inset);
+            edge.y = (uint16_t)(y + inset);
+            edge.w = side;
             edge.h = 2u;
-            (void)den_ui_fill(frame, edge, DEN_UI_INK);
-            edge.y = (uint16_t)(y + SUDOKU_CELL - 2u);
-            (void)den_ui_fill(frame, edge, DEN_UI_INK);
-            edge.x = x;
-            edge.y = y;
+            (void)den_ui_fill(frame, edge, DEN_UI_ACCENT);
+            edge.y = (uint16_t)((uint32_t)y + inset + side - 2u);
+            (void)den_ui_fill(frame, edge, DEN_UI_ACCENT);
+            edge.y = (uint16_t)(y + inset);
             edge.w = 2u;
-            edge.h = SUDOKU_CELL;
-            (void)den_ui_fill(frame, edge, DEN_UI_INK);
-            edge.x = (uint16_t)(x + SUDOKU_CELL - 2u);
-            (void)den_ui_fill(frame, edge, DEN_UI_INK);
+            edge.h = side;
+            (void)den_ui_fill(frame, edge, DEN_UI_ACCENT);
+            edge.x = (uint16_t)((uint32_t)x + inset + side - 2u);
+            (void)den_ui_fill(frame, edge, DEN_UI_ACCENT);
         }
     }
 

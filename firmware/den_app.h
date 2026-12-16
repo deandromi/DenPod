@@ -253,6 +253,8 @@ struct den_app
     uint64_t             settings_ts_saved;
     /* The last game snapshots written to (or read from) the preference log,
      * so a pass compares bytes and appends only when a move changed a game. */
+    uint8_t              game_options_saved;
+    den_time_t           game_frame_at;
     uint8_t              game2048_saved_valid;
     uint8_t              game2048_tiles_saved[16];
     uint32_t             game2048_score_saved;

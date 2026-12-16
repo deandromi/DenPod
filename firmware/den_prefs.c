@@ -1224,6 +1224,16 @@ den_err den_prefs_load_scrobbles(den_prefs *prefs,
     return DEN_OK;
 }
 
+den_err den_prefs_load_game_options(den_prefs *prefs, uint8_t *flags)
+{
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_GAME_OPTIONS, flags);
+}
+
+den_err den_prefs_save_game_options(den_prefs *prefs, uint8_t flags)
+{
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_GAME_OPTIONS, flags);
+}
+
 den_err den_prefs_load_game2048(den_prefs *prefs,
                                 den_prefs_game2048_record *out)
 {

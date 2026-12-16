@@ -182,6 +182,8 @@ typedef struct den_ui_router
     den_ui_sync sync;
     den_ui_error error;
     den_ui_games games;          /* §4.1's pair, owned like settings */
+    uint8_t game_options; /* zero closed, 1..5 selected row */
+    uint8_t confirm_restart;
     den_ui_game2048 game2048;
     den_ui_sudoku sudoku;
 
