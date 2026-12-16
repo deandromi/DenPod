@@ -18,7 +18,8 @@ static const den_ui_font *const ui_fonts[DEN_UI_STYLE_COUNT] = {
     &den_ui_font_name,
     &den_ui_font_info,
     &den_ui_font_body,
-    &den_ui_font_meta
+    &den_ui_font_meta,
+    &den_ui_font_track
 };
 
 /* The replacement character is U+FFFD; an atlas that does not carry it simply

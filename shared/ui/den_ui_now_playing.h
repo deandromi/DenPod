@@ -1,8 +1,8 @@
 /* den_ui_now_playing.h — DenPod Now Playing horizontal stack (§4.4).
  *
  * Four views cycled by Centre (§4.4):
- *   FULL    — 112x112 cover, editorial metadata, and warm linen transport deck
- *             with progress, elapsed/total/remaining, and transient volume bar.
+ *   FULL    — 112x112 cover, two-line title and metadata
+ *             with progress, elapsed and total time, and transient volume bar.
  *   MINIMAL — centered 112x112 cover, title, and artist only.
  *   LYRICS  — turntable plinth with vinyl + tonearm/pickup on the left,
  *             lyrics with accent marker on the right.
@@ -104,7 +104,7 @@ den_err den_ui_now_playing_draw(den_ui_frame *frame,
                                 const den_ui_now_playing *np);
 
 /* Redraw only the FULL view's clock band: the transport deck with its
- * progress bar, playhead, and elapsed/duration/remaining timestamps. The
+ * progress line, playback mode and two timestamps. The
  * cover, metadata, header, and volume bar are left untouched, so a
  * one-second tick marks only the deck's rows dirty. The band is drawn by
  * the same code as the full draw, so the pixels are identical to it.

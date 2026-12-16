@@ -208,7 +208,7 @@ static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255)
     r.h = 2u;
     (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
 
-    if (fill_w > bar_w)
+    if (volume_255 == 255u)
     {
         fill_w = bar_w;
     }
@@ -219,101 +219,82 @@ static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255)
     }
 }
 
-/* The FULL view's clock band: the white transport area, its progress
- * track and playhead, and the elapsed/duration/remaining timestamps. Both
- * the full draw and the clock-only redraw run this one helper, so a tick
- * writes exactly the pixels a full draw would write in these rows. */
-static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
+/* Interpolate two palette colours in sixteenths, keeping the red and
+ * blue fields separate from green during the multiply. */
+static den_rgb565 slider_mix(den_rgb565 a, den_rgb565 b, uint32_t alpha)
 {
-    den_ui_rect bar;
-    uint16_t track_x = 16u;
-    uint16_t track_w = 288u;
-    uint16_t fill_w;
+    uint32_t inv = 16u - alpha;
+    uint32_t rb = (a & 0xF81Fu) * inv + (b & 0xF81Fu) * alpha;
+    uint32_t g = (a & 0x07E0u) * inv + (b & 0x07E0u) * alpha;
+    return (den_rgb565)(((rb >> 4) & 0xF81Fu) | ((g >> 4) & 0x07E0u));
+}
 
-    /* Clear the prior tick, including the moving playhead and old digits. */
-    den_ui_rect band = { NP_MARGIN, 170u, 296u, 54u };
-    (void)den_ui_fill(frame, band, DEN_UI_GROUND);
-
-    bar.x = track_x;
-    bar.y = 188u;
-    bar.w = track_w;
-    bar.h = 2u;
-    (void)den_ui_fill(frame, bar, DEN_UI_HAIRLINE_ROLE);
-
-    fill_w = (uint16_t)(((uint32_t)track_w * (uint32_t)np->progress_255) >> 8);
-    if (np->progress_255 == 255u)
+/* The thumb is a 24 x 16 capsule. Pixel centres in half-pixel units
+ * give a one-pixel transition across each edge without a square root. */
+static void draw_slider_thumb(den_ui_frame *frame, uint16_t centre, uint8_t scrub)
+{
+    den_rgb565 row[24];
+    const den_rgb565 *rgb = frame->palette->rgb;
+    den_rgb565 edge = slider_mix(rgb[DEN_UI_GROUND], rgb[DEN_UI_MUTED], 9u);
+    den_rgb565 face = rgb[(scrub != 0u) ? DEN_UI_ACCENT : DEN_UI_GROUND];
+    int32_t y;
+    for (y = 0; y < 16; y++)
     {
-        fill_w = track_w;
-    }
-    if (fill_w > 0u)
-    {
-        bar.w = fill_w;
-        (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
-    }
-
-    /* 6x6 playhead knob (8x8 while scrubbing) */
-    if (np->scrub_active != 0u)
-    {
-        bar.x = (uint16_t)(((uint32_t)track_x + (uint32_t)fill_w) - 4u);
-        bar.y = 185u;
-        bar.w = 8u;
-        bar.h = 8u;
-    }
-    else
-    {
-        bar.x = (uint16_t)(((uint32_t)track_x + (uint32_t)fill_w) - 3u);
-        bar.y = 186u;
-        bar.w = 6u;
-        bar.h = 6u;
-    }
-    (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
-
-    if (np->elapsed != NULL)
-    {
-        (void)den_ui_type_draw(frame, DEN_UI_INFO, track_x, 214u, np->elapsed,
-                               DEN_UI_INK);
-    }
-    if (np->duration != NULL)
-    {
-        uint32_t dw = den_ui_type_width(DEN_UI_INFO, np->duration);
-        uint16_t dx = (dw < 120u) ? (uint16_t)(160u - (dw >> 1)) : 120u;
-        (void)den_ui_type_draw(frame, DEN_UI_INFO, dx, 214u, np->duration,
-                               DEN_UI_MUTED);
-    }
-    if (np->remaining != NULL)
-    {
-        uint32_t rw = den_ui_type_width(DEN_UI_INFO, np->remaining);
-        uint16_t rx = (rw < 296u) ? (uint16_t)(304u - rw) : track_x;
-        (void)den_ui_type_draw(frame, DEN_UI_INFO, rx, 214u, np->remaining,
-                               DEN_UI_MUTED);
+        int32_t x;
+        int32_t dy = 2 * y - 15;
+        for (x = 0; x < 24; x++)
+        {
+            int32_t dx = (x < 8) ? 15 - 2 * x : ((x > 15) ? 2 * x - 31 : 0);
+            uint32_t d = (uint32_t)(dx * dx + dy * dy);
+            uint32_t outer = (d >= 289u) ? 0u : (d <= 225u) ? 16u : (289u - d) >> 2;
+            uint32_t inner = (d >= 225u) ? 0u : (d <= 169u) ? 16u : (225u - d) >> 2;
+            den_rgb565 bg = rgb[DEN_UI_GROUND];
+            if ((y >= 5) && (y < 11))
+                bg = rgb[(x < 12) ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE];
+            row[x] = slider_mix(slider_mix(bg, edge, outer), face, inner);
+        }
+        den_ui_frame_blit_clipped_rgb565(frame, (int32_t)centre - 12, 180 + y,
+                                          24u, 1u, row, 24u);
     }
 }
 
-static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
+/* Only the slider, mode and times change on a playback tick. */
+static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
 {
-    uint16_t text_x = 140u;
-    uint16_t text_w = (uint16_t)(NP_RIGHT_END - text_x);
     const char *mode_tag = NULL;
+    const char *right = (np->duration != NULL) ? np->duration : np->remaining;
+    uint32_t rw = den_ui_type_width(DEN_UI_INFO, right);
+    uint16_t centre = (uint16_t)(24u + ((272u * np->progress_255 + 128u) >> 8));
+    uint16_t y;
+    den_ui_rect band = { NP_MARGIN, 180u, 296u, 44u };
 
-    den_ui_albums_draw_header(frame, "Now playing", np->track_of,
-                              effective_room(np));
-    draw_cover_112(frame, NP_MARGIN, 44u, np->cover_112, np->cover_kind);
-
-    den_ui_type_draw_clipped(frame, DEN_UI_NAME, text_x, 68, text_w, np->title,
-                             DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_INFO, text_x, 88, text_w, np->artist,
-                             DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 104, text_w, np->album,
-                             DEN_UI_MUTED);
-
-    (void)den_ui_hairline(frame, text_x, 116u, text_w);
-
-    if ((np->show_format != 0u) && (np->format != NULL))
+    if (frame->palette == NULL)
+        return;
+    if (np->progress_255 == 255u)
+        centre = 296u;
+    (void)den_ui_fill(frame, band, DEN_UI_GROUND);
+    for (y = 0u; y < 6u; y++)
     {
-        den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 134, text_w,
-                                 np->format, DEN_UI_MUTED);
+        static const uint8_t inset[6] = { 2u, 1u, 0u, 0u, 1u, 2u };
+        den_ui_rect bar = { (uint16_t)(NP_MARGIN + inset[y]),
+                            (uint16_t)(185u + y), 0u, 1u };
+        bar.w = (uint16_t)(centre - bar.x);
+        (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
+        bar.x = centre;
+        bar.w = (uint16_t)(NP_RIGHT_END - centre - inset[y]);
+        (void)den_ui_fill(frame, bar, DEN_UI_HAIRLINE_ROLE);
     }
+    draw_slider_thumb(frame, centre, np->scrub_active);
 
+    if (np->elapsed != NULL)
+        (void)den_ui_type_draw_width(frame, DEN_UI_INFO, NP_MARGIN, 216,
+                                     np->elapsed, DEN_UI_INK, 92u);
+    if (right != NULL)
+    {
+        uint16_t rx = (uint16_t)(NP_RIGHT_END - ((rw < 92u) ? rw : 92u));
+        (void)den_ui_type_draw_width(frame, DEN_UI_INFO, rx, 216, right,
+                                     DEN_UI_MUTED, 92u);
+    }
     if ((np->shuffle != 0u) && (np->repeat != (uint8_t)DEN_UI_NP_REPEAT_OFF))
     {
         mode_tag = (np->repeat == (uint8_t)DEN_UI_NP_REPEAT_ONE)
@@ -333,19 +314,129 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         mode_tag = "Repeat 1";
     }
 
-    if ((mode_tag != NULL) && (np->scrub_active == 0u))
-    {
-        den_ui_type_draw_clipped(frame, DEN_UI_META, text_x, 151, text_w,
-                                 mode_tag, DEN_UI_INK);
-    }
     if (np->scrub_active != 0u)
+        mode_tag = "Scrub";
+    if (mode_tag != NULL)
     {
-        const char *scrub_tag = "Scrub";
-        uint32_t sw = den_ui_type_width(DEN_UI_META, scrub_tag);
-        uint16_t sx = (sw < text_w) ? (uint16_t)(NP_RIGHT_END - sw) : text_x;
-        (void)den_ui_type_draw(frame, DEN_UI_META, sx, 151u, scrub_tag,
-                               DEN_UI_INK);
+        uint32_t width = den_ui_type_width(DEN_UI_META, mode_tag);
+        (void)den_ui_type_draw(frame, DEN_UI_META,
+                               (uint16_t)(160u - (width >> 1)), 215,
+                               mode_tag, DEN_UI_ACCENT);
     }
+}
+
+/* Break on words first. A long unbroken name can still split at a
+ * complete UTF-8 glyph in the smaller face. */
+static size_t title_break(den_ui_style style, const char *title, uint16_t width)
+{
+    size_t fit = den_ui_type_fit(style, title, width);
+    size_t end = fit;
+
+    if (title[fit] == 0)
+        return fit;
+    while ((end != 0u) && (title[end] != ' '))
+        end--;
+    if (end == 0u)
+        return fit;
+
+    /* For a two-line title, move short trailing words to the second
+     * line while that brings the line widths closer together. */
+    while (end > 1u)
+    {
+        size_t prev = end - 1u;
+        uint32_t first;
+        uint32_t second;
+        while ((prev != 0u) && (title[prev] != ' '))
+            prev--;
+        if (prev == 0u)
+            break;
+        first = den_ui_type_width_n(style, title, prev);
+        second = den_ui_type_width(style, title + end + 1u);
+        if ((first <= second) || (den_ui_type_width(style, title + prev + 1u) > width))
+            break;
+        end = prev;
+    }
+    return end;
+}
+
+static void draw_track_title(den_ui_frame *frame, const char *title,
+                             uint16_t x, uint16_t width)
+{
+    den_ui_style style = DEN_UI_TRACK;
+    size_t end;
+    const char *next;
+    int16_t baseline;
+
+    if ((title == NULL) || (title[0] == 0))
+        return;
+    end = title_break(style, title, width);
+    next = title + end;
+    while (*next == ' ')
+        next++;
+    if (((title[end] != 0) && (title[end] != ' '))
+        || (next[den_ui_type_fit(style, next, width)] != 0))
+    {
+        style = DEN_UI_NAME;
+        end = title_break(style, title, width);
+        next = title + end;
+        while (*next == ' ')
+            next++;
+    }
+    /* The cap-height centre of one line or the pair sits on the cover
+     * centre at y=108. Use the actual face metrics for the fallback. */
+    baseline = (int16_t)(108u + (den_ui_type_font(style)->cap >> 1));
+    if (*next != 0)
+        baseline = (int16_t)(baseline - 11);
+    (void)den_ui_type_draw_width(frame, style, x, baseline, title, DEN_UI_INK,
+                                 den_ui_type_width_n(style, title, end));
+    if (*next != 0)
+        (void)den_ui_type_draw_width(frame, style, x, (int16_t)(baseline + 22),
+                                     next, DEN_UI_INK, width);
+}
+
+static void draw_artist_album(den_ui_frame *frame, const den_ui_now_playing *np,
+                              uint16_t x, uint16_t width)
+{
+    uint32_t artist = den_ui_type_width(DEN_UI_META, np->artist);
+    uint32_t album = den_ui_type_width(DEN_UI_META, np->album);
+    uint32_t available = (uint32_t)width - 13u;
+    if ((artist == 0u) || (album == 0u))
+    {
+        (void)den_ui_type_draw_width(frame, DEN_UI_META, x, 72,
+                                     (artist != 0u) ? np->artist : np->album,
+                                     DEN_UI_ACCENT, width);
+        return;
+    }
+    if (artist + album > available)
+    {
+        uint32_t limit = available - ((album < (available >> 1)) ? album
+                                                               : (available >> 1));
+        size_t end = den_ui_type_fit(DEN_UI_META, np->artist, limit);
+        artist = den_ui_type_width_n(DEN_UI_META, np->artist, end);
+    }
+    (void)den_ui_type_draw_width(frame, DEN_UI_META, x, 72, np->artist,
+                                 DEN_UI_ACCENT, artist);
+    {
+        den_ui_rect dot = { (uint16_t)(x + artist + 5u), 67u, 3u, 3u };
+        (void)den_ui_fill(frame, dot, DEN_UI_ACCENT);
+    }
+    (void)den_ui_type_draw_width(frame, DEN_UI_META, (uint16_t)(x + artist + 13u),
+                                 72, np->album, DEN_UI_ACCENT, available - artist);
+}
+
+static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
+{
+    uint16_t text_x = 140u;
+    uint16_t text_w = (uint16_t)(NP_RIGHT_END - text_x);
+
+    den_ui_albums_draw_header(frame, "Now playing", np->track_of,
+                              effective_room(np));
+    draw_cover_112(frame, NP_MARGIN, 52u, np->cover_112, np->cover_kind);
+    draw_artist_album(frame, np, text_x, text_w);
+    draw_track_title(frame, np->title, text_x, text_w);
+    if ((np->show_format != 0u) && (np->format != NULL))
+        (void)den_ui_type_draw_width(frame, DEN_UI_META, text_x, 152,
+                                     np->format, DEN_UI_MUTED, text_w);
 
     draw_clock_band(frame, np);
 

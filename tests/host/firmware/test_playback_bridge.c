@@ -158,6 +158,7 @@ static int case_wav_decodes_through_the_ring(void)
     CHECK(passes < 20000u);
     CHECK_EQ(bridge.refused, 0u);
     CHECK(bridge.sample_rate == 44100u);
+    CHECK(strcmp(bridge.now_format, "WAV  16-bit  44.1 kHz") == 0);
     /* Every 3,000 frames crossed the ring: 12,000 bytes and 0.068 s of model
      * time, so a zero clock or a stalled ring is a failure here. The model's
      * clock is stopped when the run empties, so the peak is the evidence. */

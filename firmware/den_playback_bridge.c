@@ -322,6 +322,66 @@ static const char *pb_format_name(uint32_t format)
     }
 }
 
+/* Publish the decoder's own signal format once its header has arrived.
+ * During gapless prefetch the decoder may already belong to the next song.
+ * Longest label fits in DEN_PLAYBACK_TEXT_BYTES (64), including the NUL. */
+static void pb_publish_quality(den_playback_bridge *b, uint32_t rate)
+{
+    char *out = b->now_format;
+    uint32_t at = 0u;
+    uint32_t bits = 0u;
+    const char *khz;
+
+    if ((b->quality_ready != 0u) || (b->gapless_pending != 0u))
+        return;
+    switch (rate)
+    {
+    case 32000u: khz = "32 kHz"; break;
+    case 44100u: khz = "44.1 kHz"; break;
+    case 48000u: khz = "48 kHz"; break;
+    default: return;
+    }
+    switch (b->format)
+    {
+    case DEN_INDEX_FORMAT_WAV: bits = b->decoder.wav.bps; break;
+    case DEN_INDEX_FORMAT_AIFF: bits = b->decoder.aiff.bps; break;
+    case DEN_INDEX_FORMAT_FLAC: bits = b->decoder.flac.bps; break;
+    case DEN_INDEX_FORMAT_ALAC: bits = b->decoder.alac.bps; break;
+    default: break;
+    }
+    pb_text(out, sizeof b->now_format, pb_format_name(b->format));
+    while (out[at] != 0)
+        at++;
+    if (bits == 16u)
+    {
+        pb_text(out + at, sizeof b->now_format - at, "  16-bit");
+    }
+    else if ((b->now_bitrate != 0u) && ((b->format == DEN_INDEX_FORMAT_MP3)
+             || (b->format == DEN_INDEX_FORMAT_AAC)))
+    {
+        uint32_t kbps = (uint32_t)b->now_bitrate * 8u;
+        out[at++] = ' ';
+        out[at++] = ' ';
+        if (kbps >= 1000u)
+            out[at++] = (char)('0' + kbps / 1000u);
+        if (kbps >= 100u)
+            out[at++] = (char)('0' + (kbps / 100u) % 10u);
+        if (kbps >= 10u)
+            out[at++] = (char)('0' + (kbps / 10u) % 10u);
+        out[at++] = (char)('0' + kbps % 10u);
+        pb_text(out + at, sizeof b->now_format - at, " kbps");
+    }
+    while (out[at] != 0)
+        at++;
+    out[at++] = ' ';
+    out[at++] = ' ';
+    pb_text(out + at, sizeof b->now_format - at, khz);
+    b->quality_ready = 1u;
+    if ((b->app != NULL)
+        && (b->app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING))
+        b->app->draw_pending = 1u;
+}
+
 /* --- the equaliser's curve ------------------------------------------------ */
 
 /* §4.4's seven presets, as the five gains §11.11's five bands take. Index 0 is
@@ -957,7 +1017,10 @@ static void pb_set_metadata(den_playback_bridge *b)
     (void)den_library_bridge_display_album_name(
         b->library, b->current, b->now_album,
         (uint32_t)sizeof b->now_album);
+    b->now_bitrate = info.bitrate;
+    b->quality_ready = 0u;
     pb_text(b->now_format, sizeof b->now_format, pb_format_name(b->format));
+    pb_publish_quality(b, pb_decoder_rate(b));
     pb_time(b->now_duration, sizeof b->now_duration, info.duration_ms);
     b->duration_ms = info.duration_ms;
     b->last_clock_valid = 0u; /* a new duration repaints the clock band */
@@ -2576,6 +2639,7 @@ static void pb_step(den_playback_bridge *b)
         /* The chunk is publishable audio (the refusal above is the one
          * pull that must not reset the run), so the bad-track run ends. */
         b->consecutive_bad_tracks = 0u;
+        pb_publish_quality(b, rate);
         if ((rate != 0u) && (b->gapless_tail_chunks == 0u)
             && (rate != b->sample_rate)
             && (pb_rate_supported(rate) != 0u))
@@ -2892,6 +2956,8 @@ static den_err pb_start_stream(den_playback_bridge *bridge, uint8_t format,
     bridge->rg_scanned = 0u;
     den_audio_rg_init(&bridge->track_rg);
     (void)den_audio_ring_init(&bridge->ring, DEN_PLAYBACK_RING_CHUNKS);
+    bridge->quality_ready = 0u;
+    bridge->now_bitrate = 0u;
     pb_decoder_init(bridge);
     (void)den_model_playback_start(&bridge->playback);
     if (bridge->current != DEN_MODEL_TRACK_NONE)

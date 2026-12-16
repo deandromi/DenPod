@@ -31,6 +31,67 @@ static den_rgb565 pixel_at(uint16_t x, uint16_t y)
     return pixels[((uint32_t)y * DEN_FB_W) + x];
 }
 
+static int test_np_title_wrap(void)
+{
+    static const char *const titles[] = {
+        "Blue Rondo a la Turk",
+        "A Very Long Track Name That Cannot Fit In Two Display Lines",
+        "ÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉtéÉté"
+    };
+    den_ui_now_playing np;
+    size_t i;
+    uint16_t x;
+    uint16_t y;
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    for (i = 0u; i < sizeof titles / sizeof titles[0]; i++)
+    {
+        uint32_t first = 0u;
+        uint32_t second = 0u;
+        np.title = titles[i];
+        np.format = "WAV";
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        for (y = 80u; y < 138u; y++)
+        {
+            for (x = 140u; x < 320u; x++)
+            {
+                if (pixel_at(x, y) != palette.rgb[DEN_UI_GROUND])
+                {
+                    CHECK(x < 308u);
+                    if (y < 108u)
+                        first++;
+                    else
+                        second++;
+                }
+            }
+        }
+        CHECK(first != 0u);
+        CHECK(second != 0u);
+    }
+    /* A single cap-height line sits halfway down the 112 px sleeve. */
+    np.title = "ON";
+    np.artist = "Dave Brubeck";
+    np.album = "Time Out";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    {
+        uint16_t top = 240u;
+        uint16_t bottom = 0u;
+        for (y = 80u; y < 138u; y++)
+            for (x = 140u; x < 308u; x++)
+                if (pixel_at(x, y) != palette.rgb[DEN_UI_GROUND])
+                {
+                    if (y < top)
+                        top = y;
+                    bottom = y;
+                }
+        CHECK(top < bottom);
+        CHECK(top + bottom >= 212);
+        CHECK(top + bottom <= 218);
+    }
+    return 0;
+}
+
 static int test_np_guards(void)
 {
     den_ui_frame unbound;
@@ -151,11 +212,27 @@ static int test_np_draw_all_views(void)
     np.queue_count = 2u;
     np.queue_count_text = "5 tracks";
 
-    /* FULL (NP-B): progress bar on the white ground at y=188 */
+    /* The slider spans the full column. The thumb stays in bounds at
+     * both extremes and the clock redraw erases its previous position. */
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(12u, 170u), palette.rgb[DEN_UI_GROUND]);
-    CHECK_EQ(pixel_at(32u, 188u), palette.rgb[DEN_UI_ACCENT]);
-    CHECK_EQ(pixel_at(280u, 188u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK_EQ(pixel_at(80u, 188u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(240u, 188u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK(pixel_at(148u, 188u) != palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(160u, 188u), palette.rgb[DEN_UI_GROUND]);
+    np.progress_255 = 0u;
+    np.volume_255 = 255u;
+    np.shuffle = 0u;
+    np.repeat = (uint8_t)DEN_UI_NP_REPEAT_OFF;
+    np.show_format = 0u;
+    np.duration = "4:41";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(24u, 188u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(307u, 231u), palette.rgb[DEN_UI_ACCENT]);
+    np.progress_255 = 255u;
+    CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(60u, 188u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(296u, 188u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(308u, 188u), palette.rgb[DEN_UI_GROUND]);
 
     /* MINIMAL */
     den_ui_now_playing_press_center(&np);
@@ -211,6 +288,8 @@ static int test_np_lyrics_scroll_and_carry_scrub(void)
     np.progress_255 = 128u;
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
 
+    CHECK_EQ(pixel_at(160u, 188u), palette.rgb[DEN_UI_ACCENT]);
+
     /* Queue carrying draw shows wider 5px accent bar and MOVING tint */
     np.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
     np.queue = q;
@@ -244,6 +323,7 @@ static int test_np_draw_clock_matches_full(void)
     setup_frame();
     den_ui_now_playing_init(&np);
     np.playing = 1u;
+    np.shuffle = 1u;
     np.progress_255 = 100u;
     np.title = "So What";
     np.artist = "Miles Davis";
@@ -422,6 +502,7 @@ static int test_np_queue_sliding_window_out_of_window(void)
 }
 
 static const struct den_test_case cases[] = {
+    { "np_title_wrap", test_np_title_wrap },
     { "np_guards", test_np_guards },
     { "np_stack_cycle_and_menu", test_np_stack_cycle_and_menu },
     { "np_wheel_volume_and_queue", test_np_wheel_volume_and_queue },

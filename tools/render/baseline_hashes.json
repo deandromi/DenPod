@@ -104,9 +104,9 @@
     },
     "14_now_playing": {
       "label": "Now Playing",
-      "sha256": "183d913c6c81cb0025af7ceda150ccff9a0524d822204aa8aafd15db113211c7",
-      "sim_hash": 3277557437,
-      "unique_colors": 40
+      "sha256": "9b292f82704aa8f5fb80b1f2478164c0c75a6e77f29f82cf51704f5f0a08af02",
+      "sim_hash": 660977743,
+      "unique_colors": 66
     },
     "14b_np_minimal": {
       "label": "Now Playing: Minimal",
@@ -128,9 +128,9 @@
     },
     "14e_np_volume": {
       "label": "Now Playing: Volume",
-      "sha256": "3cc365d4adbf5ce6fd1d58f1ed51e3beab27cbb3d053ff58020d3ad128b82708",
-      "sim_hash": 3655870102,
-      "unique_colors": 40
+      "sha256": "403493a46914db24aba7ab927c21a6ff4083fdfa4d73618e7642ef2d4ce18576",
+      "sim_hash": 2037224372,
+      "unique_colors": 66
     },
     "15_charging": {
       "label": "Charging",

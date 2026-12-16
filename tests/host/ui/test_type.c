@@ -87,7 +87,7 @@ static ink_box ink(void)
 
 static int test_five_fonts(void)
 {
-    static const uint8_t sizes[DEN_UI_STYLE_COUNT] = {34u, 17u, 14u, 12u, 11u};
+    static const uint8_t sizes[DEN_UI_STYLE_COUNT] = {34u, 17u, 14u, 12u, 11u, 23u};
     uint32_t style;
 
     for (style = 0u; style < (uint32_t)DEN_UI_STYLE_COUNT; style++)

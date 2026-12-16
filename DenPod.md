@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 68 · d1f568d · 2026-12-16
+> Revision: 69 · cef7f35 · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -806,10 +806,12 @@ what pays for the artist level. Nothing may add a fifth.
 
 ### 4.4 Now playing
 
-The full view keeps the cover and text columns. Artist and times use the
-larger information face. The progress line sits on the same white ground as
-the list screens. A clock tick redraws that band with the same drawing routine
-as a full frame.
+The full view aligns the centre of one or two title lines with the centre of
+the 112 px sleeve. Artist and album share an accent line above. Below, the
+format line uses the decoder’s sample rate and source bit depth when known,
+or the indexed bitrate for compressed audio. Settings can hide that line.
+A full-width slider uses the Companion equalizer’s accent and white handle.
+Elapsed and total time sit below it. A clock tick redraws only this band.
 
 What it holds: cover art, title, artist, album, track n of m, elapsed or
 remaining time, the progress bar, shuffle and repeat state, and the format and
@@ -1019,7 +1021,8 @@ Two consequences, both of which will be got wrong by default:
    the renderer on this device will never do variable-font interpolation.
 
 The weights are deliberately few: **one regular instance** for the 12- and
-17-pixel sizes, **one black instance** for the 34-pixel display size.
+17-pixel sizes, **one semibold instance** for the 23-pixel track title,
+and **one black instance** for the 34-pixel display size.
 
 The sans stays **IBM Plex Sans**, which the previous tree already licenses, and
 whose atlas generator already exists.
@@ -1073,7 +1076,7 @@ staircase.
 | Base grid | 4 px |
 | Margin | 12 px, column 296 px |
 | Row | 26 px |
-| Type scale | 34 display · 17 name · 14 information · 11 meta |
+| Type scale | 34 display · 23 track · 17 name · 14 information · 11 meta |
 | Body text | 12 px serif, 16 px leading (reserved, see §5.7) |
 | Selection | the row, marked: accent title and a 3 px accent bar at the screen edge |
 | Hairlines | 1 px, under a list block only — never between rows |
@@ -1193,19 +1196,21 @@ yet — the text it would hold is not written.
   display size, which is why the scale has one.
 - **§7, the companion uses the same two families** and the same scale. Two
   products, one typography.
-- **§14, the font atlas is a build artifact.** Two families, four sizes plus a
+- **§14, the font atlas is a build artifact.** Two families, five sizes plus a
   display cut, 4-bit alpha, generated from licensed sources with hashes recorded.
   Nothing generated is committed.
 
 **The sources, as built.** Playfair `33cfecbc…1db61` (Version 2.203) and IBM Plex
-Sans `3b031aa4…fe2e3` (Version 3.201), both under SIL OFL 1.1. The five instances
-are Playfair `opsz 32 / wght 900` at 34 px, `opsz 16 / wght 400` at 17, `opsz 12 /
+Sans `3b031aa4…fe2e3` (Version 3.201), both under SIL OFL 1.1. The six instances
+are Playfair `opsz 32 / wght 900` at 34 px, `opsz 22 / wght 600` at 23,
+`opsz 16 / wght 400` at 17, `opsz 12 /
 wght 400` at 12, and Plex `wght 400` at 14 and `wght 450` at 11, all at `wdth 100`.
 The character set is 189 code points — ASCII and Latin-1, because §5.2 has to set
 *Björk* and *Guns N' Roses* and §9.9 hands the device UTF-8 — and it costs
-**74,965 bytes**: 63,565 of 4-bit coverage and 11,280 of glyph tables, 76,861 with
-the blitter. The 34-pixel display cut is 38,854 of that, half the atlas for one
-size, which is the price of the letter ladder §4.6 needs.
+**93,754 bytes** in the ARM object. The output of `make -f mk/ui.mk atlas`
+attributes 80,122 bytes to coverage, 13,536 to glyph tables and 96 to the
+six descriptors. The track cut adds 18,813 bytes of glyphs and coverage
+to keep the title readable between the two metadata lines in §4.4.
 
 **The weights are measured, not chosen by eye.** At 11 px Plex 400 leaves only
 46 % of its stems at full ink on the 5-6-5 panel; 450 reaches 85 % for 14 % more
@@ -2821,13 +2826,9 @@ The page cache is the one honest *provisional*: a cache may be any size, and the
 only requirement is that it is faster than the disk. Its cap is a decision that
 does not need a measurement to be defensible, only a label.
 
-**One number in this table has since been measured rather than derived:** the
-atlas of §5.8 and the three modules that read it, 78,995 bytes from the pinned
-compiler, of which 74,925 is the atlas itself.
-It is not a fifth region — it is a constant in the image, which is what the first
-row already covers — but it is the first line of that row with an exact size
-behind it, and it is large enough that the next size added should have to say
-what it is for.
+The atlas of §5.8 is part of the image budget. The pinned compiler’s
+`arm-elf-eabi-size build/firmware/atlas/den_ui_atlas.o` reports 93,754 bytes
+with the Now Playing type size included.
 
 **This section therefore stays partly open on purpose.** §1.3 deferred the map
 rather than invent it; writing a table of six confident numbers now would repeat
@@ -3385,11 +3386,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 68 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
+Host evidence for revision 69 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 555,480 bytes. The 200,000-track fixture opened in 186 µs with 537 reads
+was 577,072 bytes. The 200,000-track fixture opened in 204 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 238 µs. Device timing remains unknown.
+132 browse passes took 166 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:

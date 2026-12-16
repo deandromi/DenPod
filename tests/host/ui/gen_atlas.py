@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""gen_atlas.py — §5.2's two families, instanced and rasterised into §5.4's five
-sizes, emitted as the five `den_ui_font` tables den_ui_type.h declares.
+"""gen_atlas.py — §5.2's two families, instanced and rasterised into §5.4's six
+sizes, emitted as the six `den_ui_font` tables den_ui_type.h declares.
 
 The output is `build/ui/gen/den_ui_atlas.c`, a build artifact and never a
 committed file (§5.8). What is committed is the header it is built against and
@@ -36,7 +36,7 @@ from the baseline, so
 
 and blitting the bitmap at (pen_x + x, baseline - y) reproduces the glyph. That
 is not an assumption: each glyph's mask was compared against PIL's own
-single-glyph render at the same pen, for every code point of all five instances,
+single-glyph render at the same pen, for every code point of all six instances,
 and they agree pixel for pixel.
 
 Deterministic by construction. The charset is a constant, an instance is keyed
@@ -165,7 +165,7 @@ CHARSET = tuple(
     if cp not in CHARSET_EXCLUDED
 )
 
-# --- §5.4's five sizes, in den_ui_style's order ----------------------------
+# --- §5.4's six sizes, in den_ui_style's order ----------------------------
 
 # The axis names are in fvar's own order so the instance file names, the
 # generated comments and the report agree without anyone sorting anything.
@@ -175,14 +175,15 @@ STYLES = (
     Style("info", PLEX, 14, (("wght", 400),)),
     Style("body", PLAYFAIR, 12, (("opsz", 12), ("wdth", 100), ("wght", 400))),
     Style("meta", PLEX, 11, (("wght", 450),)),
+    Style("track", PLAYFAIR, 23, (("opsz", 22), ("wdth", 100), ("wght", 600))),
 )
 
 # sizeof(den_ui_glyph): uint16, four uint8 and int8, one pad byte, uint32 — the
 # same 12 on a 64-bit host and in the 32-bit image. sizeof(den_ui_font) is 24
-# here and 20 in the image, because both of its pointers are four bytes there.
+# here and 16 in the image, because both of its pointers are four bytes there.
 GLYPH_BYTES = 12
 FONT_BYTES_HOST = 24
-FONT_BYTES_DEVICE = 20
+FONT_BYTES_DEVICE = 16
 
 # The name records an instance replaces, so the generated file can print which
 # instance it is: family, subfamily, unique id, full name, PostScript name and
@@ -624,7 +625,7 @@ def bits_rows(atlas):
 def emit(atlas_list, records):
     """The translation unit, as text: no float, no clock, no input but the fonts."""
     out = []
-    out.append("/* den_ui_atlas.c — §5.4's five sizes of §5.2's two families, generated.")
+    out.append("/* den_ui_atlas.c — §5.4's six sizes of §5.2's two families, generated.")
     out.append(" *")
     out.append(" * Written by tests/host/ui/gen_atlas.py. A build artifact and not a source")
     out.append(" * file (§5.8): den_ui_type.h is the contract, this table is one instance of")
@@ -1006,7 +1007,7 @@ def verify(instances):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Emit §5.2's two families as den_ui_type.h's five atlases."
+        description="Emit §5.2's two families as den_ui_type.h's six atlases."
     )
     parser.add_argument(
         "--verify",

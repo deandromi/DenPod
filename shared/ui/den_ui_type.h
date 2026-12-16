@@ -9,7 +9,7 @@
  * string and blend it onto the framebuffer; it does not know how a glyph is
  * drawn, and it never includes the generated file. The atlas is a second
  * translation unit — `den_ui_atlas.c`, produced by tests/host/ui/gen_atlas.py
- * into build/ui/gen — that defines the five `den_ui_font` objects declared
+ * into build/ui/gen — that defines the six `den_ui_font` objects declared
  * here. A device build that has no atlas yet still compiles this module, which
  * is what keeps §13.9's gate honest while the artifact is being regenerated.
  *
@@ -40,6 +40,7 @@ typedef enum den_ui_style
     DEN_UI_INFO,        /* 14 px, Plex, times and counts */
     DEN_UI_BODY,        /* 12 px, Playfair, the reserved editorial body */
     DEN_UI_META,        /* 11 px, Plex, labels and the eyebrow */
+    DEN_UI_TRACK,       /* 23 px, Playfair semibold, current track */
     DEN_UI_STYLE_COUNT
 } den_ui_style;
 
@@ -77,12 +78,13 @@ typedef struct den_ui_font
     const uint8_t *bits; /* 4-bit alpha, two pixels per byte, row-major */
 } den_ui_font;
 
-/* The five atlases. Defined by the generated translation unit, never here. */
+/* The six atlases. Defined by the generated translation unit, never here. */
 extern const den_ui_font den_ui_font_display;
 extern const den_ui_font den_ui_font_name;
 extern const den_ui_font den_ui_font_info;
 extern const den_ui_font den_ui_font_body;
 extern const den_ui_font den_ui_font_meta;
+extern const den_ui_font den_ui_font_track;
 
 /* The font for a style, or NULL for a style outside the table. */
 const den_ui_font *den_ui_type_font(den_ui_style style);

@@ -269,6 +269,8 @@ typedef struct den_playback_bridge
     char now_remaining[DEN_PLAYBACK_TIME_BYTES];
     char now_track_of[DEN_PLAYBACK_TIME_BYTES];
     char now_format[DEN_PLAYBACK_TEXT_BYTES];
+    uint8_t now_bitrate; /* index units of 8 kbit/s */
+    uint8_t quality_ready;
 
     den_playback_track_source_fn track_source;
     void *track_source_context;
