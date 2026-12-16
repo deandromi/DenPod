@@ -374,8 +374,12 @@ static int case_player_styles(void)
     if (seed_store() || boot_with_store(&store))
         return 1;
     CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    app.ui_router.category = 2u;
+    app.ui_router.category_row = 3u;
     den_ui_settings_select(&app.ui_router.settings, DEN_UI_ROUTER_ROW_PLAYER_LAYOUT);
     CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
+    app.ui_router.category = 2u;
+    app.ui_router.category_row = 4u;
     den_ui_settings_select(&app.ui_router.settings, DEN_UI_ROUTER_ROW_PROGRESS);
     CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK(pass_ok());

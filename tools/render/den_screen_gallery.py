@@ -109,8 +109,14 @@ CHARGING = 15
 SYNC = 16
 ERROR = 17
 
-# den_ui_router.h: Settings row 7 is "Accent colour".
-DEN_UI_ROUTER_ROW_ACCENT = 7
+# Customisation contains album style, format, accent, layout and progress.
+def customisation(sim):
+    show(sim, SETTINGS)
+    sim.advance(600_000)
+    sim.wheel(1)
+    sim.press(DEN_SIM_BTN_CENTRE)
+    sim.advance(SETTLE_US)
+
 
 ACCENT_NAMES = ("Terracotta", "Blue", "Green", "Red", "Indigo")
 
@@ -391,8 +397,8 @@ def capture_gallery(sim: Simulator) -> list:
         raise RuntimeError("the backlight did not wake on a contact")
 
     # --- §5.6's five accents ----------------------------------------------
-    show(sim, SETTINGS)
-    sim.wheel(DEN_UI_ROUTER_ROW_ACCENT)
+    customisation(sim)
+    sim.wheel(2)
     first_sha = None
     for index, name in enumerate(ACCENT_NAMES):
         frame = capture_frame(
@@ -419,12 +425,10 @@ def capture_gallery(sim: Simulator) -> list:
     capture_frame(sim, frames, "01b_albums_letter_ladder",
                   "Albums: letter ladder")
 
-    # §4.7's fourteen Settings rows with seven visible: the last rows need a scroll.
-    show(sim, SETTINGS)
+    customisation(sim)
     sim.wheel(4)
-    capture_frame(sim, frames, "12b_settings_lower", "Settings: lower rows")
-    # Reach row zero even at one row per detent from the last of 14 rows.
-    sim.wheel(-13)
+    capture_frame(sim, frames, "12b_settings_lower", "Customisation: Progress bar")
+    sim.wheel(-4)
     # Album view is a persisted preference and the Albums screen draws a cover
     # grid in both values, so the row's own text is the state to capture.
     sim.press(DEN_SIM_BTN_CENTRE)
@@ -465,8 +469,8 @@ def capture_gallery(sim: Simulator) -> list:
         ("beside", "playhead"), ("beside", "waveform"),
         ("sleeve", "waveform"), ("sleeve", "studio"), ("sleeve", "playhead")
     ]:
-        show(sim, SETTINGS)
-        sim.wheel(14)
+        customisation(sim)
+        sim.wheel(4)
         if (layout, style) == ("sleeve", "waveform"):
             sim.advance(400_000)
             sim.wheel(-1)

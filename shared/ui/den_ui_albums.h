@@ -3,7 +3,7 @@
  * Header: "Albums" eyebrow, optional right-aligned count, isometric room, and
  *         1 px hairline at y = 32.
  * Grid:   3 columns x 2 rows of 68x68 covers on the 4 px grid, with a 2 px
- *         accent selection ring around the active cover and title/artist below.
+ *         accent selection ring around the active cover and a centred album title below.
  */
 #ifndef DEN_UI_ALBUMS_H_INCLUDED
 #define DEN_UI_ALBUMS_H_INCLUDED
@@ -33,6 +33,8 @@ typedef struct den_ui_albums
     const den_ui_album_item *items;
     uint32_t count;
     uint32_t selected;
+    uint32_t title_step;        /* zero shows the abbreviated label */
+    uint32_t title_wait_us;
     uint32_t first_row;         /* top visible row index (3 items per row) */
     const char *count_text;     /* optional header meta, e.g. "142" */
     den_ui_room_state room_state;
@@ -63,7 +65,13 @@ void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
                                den_ui_room_state room_state);
 void den_ui_albums_draw_az_rail(den_ui_frame *frame, const char *active_label);
 
+/* Elapsed visible time. Return nonzero only when the label needs repainting. */
+int den_ui_albums_tick(den_ui_albums *albums, uint32_t elapsed_us);
+
 /* Draw the 320x240 Albums grid screen into `frame`. */
 den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums);
 
+/* Shared two-line caption for 68 px artwork. */
+void den_ui_albums_caption(den_ui_frame *frame, uint16_t x, uint16_t y,
+                           const char *name, const char *meta, den_ui_role role);
 #endif /* DEN_UI_ALBUMS_H_INCLUDED */

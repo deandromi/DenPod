@@ -203,9 +203,9 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
     den_ui_artists_draw_tile_68(frame, DETAIL_MARGIN, 42u,
                                 detail->meta.monogram, detail->meta.name, 1u);
 
-    den_ui_type_draw_clipped(frame, DEN_UI_NAME, DETAIL_TEXT_X, 64,
+    den_ui_type_draw_clipped(frame, DEN_UI_TRACK, DETAIL_TEXT_X, 64,
                              DETAIL_TEXT_MAX_W, detail->meta.name, DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, DETAIL_TEXT_X, 82,
+    den_ui_type_draw_clipped(frame, DEN_UI_INFO, DETAIL_TEXT_X, 84,
                              DETAIL_TEXT_MAX_W, detail->meta.line1,
                              DEN_UI_MUTED);
     den_ui_type_draw_clipped(frame, DEN_UI_META, DETAIL_TEXT_X, 98,
@@ -275,7 +275,7 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
             ((uint16_t)(DETAIL_RIGHT_END - DETAIL_ALBUM_TITLE_X) > meta_w)
                 ? (uint16_t)((DETAIL_RIGHT_END - DETAIL_ALBUM_TITLE_X) - meta_w)
                 : 0u;
-        den_ui_type_draw_clipped(frame, DEN_UI_NAME, DETAIL_ALBUM_TITLE_X,
+        den_ui_type_draw_clipped(frame, DEN_UI_INFO, DETAIL_ALBUM_TITLE_X,
                                  (int16_t)baseline, title_max, al->title,
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
     }

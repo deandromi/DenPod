@@ -3,7 +3,7 @@
 #include "den_ui_list.h"
 
 #define PLAYLISTS_GRID_X0 12u
-#define PLAYLISTS_GRID_Y0 42u
+#define PLAYLISTS_GRID_Y0 40u
 #define PLAYLISTS_COL_STEP 102u
 #define PLAYLISTS_ROW_STEP 98u
 #define PLAYLISTS_TEXT_MAX_W 92u
@@ -282,14 +282,8 @@ den_err den_ui_playlists_draw(den_ui_frame *frame,
             {
                 title_role = DEN_UI_INK;
             }
-            den_ui_type_draw_clipped(
-                frame, DEN_UI_BODY, x,
-                (int16_t)(y + DEN_UI_PLAYLISTS_TILE_SIZE + 13u),
-                PLAYLISTS_TEXT_MAX_W, item->title, title_role);
-            den_ui_type_draw_clipped(
-                frame, DEN_UI_META, x,
-                (int16_t)(y + DEN_UI_PLAYLISTS_TILE_SIZE + 25u),
-                PLAYLISTS_TEXT_MAX_W, item->meta, DEN_UI_MUTED);
+            den_ui_albums_caption(frame, x, y, item->title, item->meta,
+                                  title_role);
             idx++;
         }
     }

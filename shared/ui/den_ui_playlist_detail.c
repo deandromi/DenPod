@@ -9,7 +9,7 @@
 #define PD_LIST_Y0 126u
 #define PD_ROW_STEP 27u
 #define PD_NUM_X 12u
-#define PD_TITLE_X 34u
+#define PD_TITLE_X 40u
 
 /* Windowed lookup: tracks[k] holds logical index (tracks_base + k). A
  * logical index outside [tracks_base, tracks_base + tracks_window) has no
@@ -174,9 +174,9 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
     den_ui_playlists_draw_mosaic_68(frame, PD_MARGIN, PD_TILE_Y,
                                     detail->meta.cover_68,
                                     detail->meta.mosaic_kinds);
-    den_ui_type_draw_clipped(frame, DEN_UI_NAME, PD_INFO_X, 62, PD_INFO_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_TRACK, PD_INFO_X, 64, PD_INFO_MAX_W,
                              detail->meta.title, DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, PD_INFO_X, 82, PD_INFO_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_INFO, PD_INFO_X, 84, PD_INFO_MAX_W,
                              detail->meta.line1, DEN_UI_MUTED);
     den_ui_type_draw_clipped(frame, DEN_UI_META, PD_INFO_X, 98, PD_INFO_MAX_W,
                              detail->meta.line2, DEN_UI_MUTED);
@@ -250,7 +250,7 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
                           ? (uint16_t)(DEN_FB_W - PD_MARGIN - meta_w -
                                        PD_TITLE_X - 8u)
                           : (uint16_t)(DEN_FB_W - PD_MARGIN - PD_TITLE_X);
-        den_ui_type_draw_clipped(frame, DEN_UI_NAME, PD_TITLE_X,
+        den_ui_type_draw_clipped(frame, DEN_UI_INFO, PD_TITLE_X,
                                  (int16_t)(y + 16u), title_max_w, tr->title,
                                  title_role);
     }

@@ -232,11 +232,11 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
     den_ui_podcast_detail_draw_cover_96(frame, PE_MARGIN, PE_COVER_Y,
                                         detail->meta.cover_96,
                                         detail->meta.cover_kind);
-    den_ui_type_draw_clipped(frame, DEN_UI_BODY, PE_MARGIN, 158, PE_LEFT_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_INFO, PE_MARGIN, 159, PE_LEFT_MAX_W,
                              detail->meta.title, DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, PE_MARGIN, 174, PE_LEFT_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_META, PE_MARGIN, 177, PE_LEFT_MAX_W,
                              detail->meta.line1, DEN_UI_MUTED);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, PE_MARGIN, 189, PE_LEFT_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_META, PE_MARGIN, 193, PE_LEFT_MAX_W,
                              detail->meta.line2, DEN_UI_MUTED);
 
     split.x = PE_SPLIT_X;
@@ -294,7 +294,7 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
             tx = (uint16_t)(PE_LIST_X + 8u);
         }
 
-        den_ui_type_draw_clipped(frame, DEN_UI_BODY, tx, (int16_t)(y + 15u),
+        den_ui_type_draw_clipped(frame, DEN_UI_INFO, tx, (int16_t)(y + 15u),
                                  (uint16_t)(DEN_FB_W - PE_MARGIN - tx),
                                  ep->title, title_role);
         den_ui_type_draw_clipped(frame, DEN_UI_META, PE_LIST_X,

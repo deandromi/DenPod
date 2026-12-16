@@ -99,6 +99,7 @@
 #define DEN_PREFS_KEY_CHESS 3u
 #define DEN_PREFS_KEY_NEEDLE 4u
 #define DEN_PREFS_KEY_TIMELINE 5u
+#define DEN_PREFS_KEY_ROUNDS 6u
 
 /* The saved queue holds up to 1024 tracks. One state-log record holds a
  * 1024-byte payload, so at most 120 hashes (8 header bytes + 120 x 8 = 968)

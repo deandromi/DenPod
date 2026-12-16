@@ -1,13 +1,5 @@
-/* den_ui_equalizer.c — DenPod Equalizer 5-band vertical faders screen (EQ1). */
+/* Five horizontal bands in the same order as the Companion. */
 #include "den_ui_equalizer.h"
-
-#define EQ_X0 44u
-#define EQ_X_STEP 58u
-#define EQ_TRACK_TOP 73u
-#define EQ_TRACK_H 96u
-#define EQ_ZERO_Y 121u
-#define EQ_PX_PER_DB 4
-#define EQ_LABEL_Y 198u
 #define EQ_FOOTER_Y 224u
 
 static int8_t clamp_db(int32_t v)
@@ -87,7 +79,9 @@ den_err den_ui_equalizer_draw(den_ui_frame *frame, const den_ui_equalizer *eq)
     };
     den_ui_rect full;
     uint32_t i;
-    uint16_t dx;
+    static const char *const gains[] = {
+        "-12 dB", "-11 dB", "-10 dB", "-9 dB", "-8 dB", "-7 dB", "-6 dB", "-5 dB", "-4 dB", "-3 dB", "-2 dB", "-1 dB", "+0 dB", "+1 dB", "+2 dB", "+3 dB", "+4 dB", "+5 dB", "+6 dB", "+7 dB", "+8 dB", "+9 dB", "+10 dB", "+11 dB", "+12 dB"
+    };
 
     if (frame == NULL)
     {
@@ -112,67 +106,29 @@ den_err den_ui_equalizer_draw(den_ui_frame *frame, const den_ui_equalizer *eq)
     den_ui_albums_draw_header(frame, "Equalizer", eq->preset_name,
                               eq->room_state);
 
-    /* Subtle 0 dB dotted reference line across all 5 bands. */
-    for (dx = 24u; dx < 296u; dx = (uint16_t)(dx + 6u))
+    for (i = 0; i < DEN_UI_EQ_BANDS; ++i)
     {
-        den_ui_rect dot;
-
-        dot.x = dx;
-        dot.y = EQ_ZERO_Y;
-        dot.w = 2u;
-        dot.h = 1u;
-        (void)den_ui_fill(frame, dot, DEN_UI_HAIRLINE_ROLE);
-    }
-
-    for (i = 0u; i < DEN_UI_EQ_BANDS; i++)
-    {
-        uint16_t cx = (uint16_t)(EQ_X0 + i * EQ_X_STEP);
-        int8_t db = clamp_db(eq->levels_db[i]);
-        uint16_t ky = (uint16_t)((int32_t)EQ_ZERO_Y -
-                                 ((int32_t)db * EQ_PX_PER_DB));
-        uint16_t bottom = (uint16_t)(EQ_TRACK_TOP + EQ_TRACK_H);
-        den_ui_role role = (i == eq->selected_band) ? DEN_UI_ACCENT
-                                                    : DEN_UI_INK;
-        den_ui_role fill_role = (i == eq->selected_band) ? DEN_UI_ACCENT
-                                                         : DEN_UI_MUTED;
-        den_ui_rect track;
-        den_ui_rect active;
-        den_ui_rect knob;
-        den_ui_rect inner;
-        uint32_t lw;
-        uint16_t lx;
-
-        track.x = (uint16_t)(cx - 1u);
-        track.y = EQ_TRACK_TOP;
-        track.w = 2u;
-        track.h = EQ_TRACK_H;
-        (void)den_ui_fill(frame, track, DEN_UI_HAIRLINE_ROLE);
-
-        if (ky < bottom)
+        unsigned offset = (unsigned)(clamp_db(eq->levels_db[i])+12);
+        uint16_t y = (uint16_t)(58u+i*33u);
+        uint16_t x = (uint16_t)(63u+8u*offset);
+        den_ui_role tone = eq->selected_band == i ? DEN_UI_ACCENT : DEN_UI_MUTED;
+        const char *gain = gains[offset];
+        if (eq->selected_band == i)
+            (void)den_ui_fill(frame,(den_ui_rect){0,(uint16_t)(y-9u),3,18},DEN_UI_ACCENT);
+        (void)den_ui_type_draw(frame,DEN_UI_INFO,12,(int16_t)(y+5u),labels[i],tone);
+        (void)den_ui_fill(frame,(den_ui_rect){63,(uint16_t)(y-1u),192,3},DEN_UI_HAIRLINE_ROLE);
+        if (offset)
+            (void)den_ui_fill(frame,(den_ui_rect){63,(uint16_t)(y-1u),(uint16_t)(offset*8u),3},tone);
+        (void)den_ui_fill(frame,(den_ui_rect){159,(uint16_t)(y-4u),1,9},DEN_UI_MUTED);
+        for (int dy=-6;dy<=6;++dy)
         {
-            active.x = (uint16_t)(cx - 1u);
-            active.y = ky;
-            active.w = 2u;
-            active.h = (uint16_t)(bottom - ky);
-            (void)den_ui_fill(frame, active, fill_role);
+            int d = dy<0 ? -dy : dy;
+            int w = d==6 ? 2 : d==5 ? 4 : d>=3 ? 5 : 6;
+            (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x-w),(uint16_t)(y+dy),(uint16_t)(2*w+1),1},tone);
+            if (w>2 && d<5)
+                (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x-w+2),(uint16_t)(y+dy),(uint16_t)(2*w-3),1},DEN_UI_GROUND);
         }
-
-        knob.x = (uint16_t)(cx - 7u);
-        knob.y = (uint16_t)(ky - 4u);
-        knob.w = 14u;
-        knob.h = 8u;
-        (void)den_ui_fill(frame, knob, role);
-
-        inner.x = (uint16_t)(cx - 5u);
-        inner.y = (uint16_t)(ky - 2u);
-        inner.w = 10u;
-        inner.h = 4u;
-        (void)den_ui_fill(frame, inner, DEN_UI_GROUND);
-
-        lw = den_ui_type_width(DEN_UI_META, labels[i]);
-        lx = (lw < (uint32_t)cx * 2u) ? (uint16_t)(cx - (lw >> 1)) : cx;
-        (void)den_ui_type_draw(frame, DEN_UI_META, lx, EQ_LABEL_Y, labels[i],
-                               role);
+        (void)den_ui_type_draw(frame,DEN_UI_META,(uint16_t)(308u-den_ui_type_width(DEN_UI_META,gain)),(int16_t)(y+4u),gain,tone);
     }
 
     if (eq->footer_text != NULL)

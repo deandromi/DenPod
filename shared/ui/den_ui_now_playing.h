@@ -58,6 +58,7 @@ typedef struct den_ui_now_playing
     uint8_t layout;
     uint8_t progress_style;
     uint8_t waveform[DEN_UI_NP_LEVELS];
+    uint8_t bands[8], bpm;
     uint8_t waveform_complete;
     uint8_t show_format;        /* §4.4: format/bitrate toggleable in Settings */
     uint8_t progress_255;       /* 0..255 track progress */

@@ -12,10 +12,10 @@
 #define ALBUMS_ROOM_X 284u
 #define ALBUMS_ROOM_Y 4u
 #define ALBUMS_GRID_X0 12u
-#define ALBUMS_GRID_Y0 42u
+#define ALBUMS_GRID_Y0 40u
 #define ALBUMS_COL_STEP 90u
 #define ALBUMS_ROW_STEP 98u
-#define ALBUMS_TEXT_MAX_W 82u
+#define TITLE_WIDTH DEN_UI_ALBUMS_COVER_SIZE
 #define ALBUMS_RING_PAD 2u
 #define ALBUMS_AZ_LINE_X 286u
 #define ALBUMS_AZ_TEXT_X 298u
@@ -119,6 +119,23 @@ void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
     bar.w = 20u;
     bar.h = 2u;
     (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
+}
+
+void den_ui_albums_caption(den_ui_frame *frame, uint16_t x, uint16_t y,
+                           const char *name, const char *meta, den_ui_role role)
+{
+    unsigned line;
+    for (line=0; line<2u; ++line)
+    {
+        const char *text = line ? meta : name;
+        den_ui_style font = line ? DEN_UI_META : DEN_UI_BODY;
+        uint32_t width;
+        if (!text || !*text) continue;
+        width = den_ui_type_width(font,text);
+        if (width > 82u) width = 82u;
+        (void)den_ui_type_draw_width(frame,font,(uint16_t)(x+34u-(width>>1)),
+            (int16_t)(y+(line ? 93u : meta ? 80u : 85u)),text,line ? DEN_UI_MUTED : role,82u);
+    }
 }
 
 void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
@@ -263,6 +280,7 @@ void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,
     }
     albums->items = items;
     albums->count = count;
+    albums->title_step = albums->title_wait_us = 0u;
     albums->selected = 0u;
     albums->first_row = 0u;
     albums->count_text = NULL;
@@ -282,6 +300,8 @@ void den_ui_albums_select(den_ui_albums *albums, uint32_t index)
     {
         index = albums->count - 1u;
     }
+    if (albums->selected != index)
+        albums->title_step = albums->title_wait_us = 0u;
     albums->selected = index;
     sync_first_row(albums);
 }
@@ -303,8 +323,7 @@ void den_ui_albums_move(den_ui_albums *albums, int32_t delta)
     {
         next = (int64_t)albums->count - 1;
     }
-    albums->selected = (uint32_t)next;
-    sync_first_row(albums);
+    den_ui_albums_select(albums, (uint32_t)next);
 }
 
 uint8_t den_ui_albums_press_center(const den_ui_albums *albums,
@@ -348,6 +367,87 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 
     r.x = (uint16_t)(x + DEN_UI_ALBUMS_COVER_SIZE);
     (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
+}
+
+int den_ui_albums_tick(den_ui_albums *albums, uint32_t elapsed_us)
+{
+    const den_ui_album_item *item;
+    uint32_t width, delay;
+    if (!albums || albums->selected >= albums->count) return 0;
+    if (albums->ladder_letter)
+    {
+        albums->title_step = albums->title_wait_us = 0u;
+        return 0;
+    }
+    delay = albums->title_step ? 50000u : 1200000u;
+    if (albums->title_wait_us < delay && elapsed_us < delay - albums->title_wait_us)
+    {
+        albums->title_wait_us += elapsed_us;
+        return 0;
+    }
+    item = albums_item_at(albums, albums->selected);
+    width = item ? den_ui_type_ink(DEN_UI_BODY, item->title, NULL) : 0u;
+    if (width <= TITLE_WIDTH)
+    {
+        albums->title_wait_us = 0u;
+        return 0;
+    }
+    if (albums->title_step > width - TITLE_WIDTH)
+    {
+        if (elapsed_us < 1000000u - albums->title_wait_us)
+        {
+            albums->title_wait_us += elapsed_us;
+            return 0;
+        }
+        albums->title_step = 0u;
+    }
+    else
+        ++albums->title_step;
+    albums->title_wait_us = 0u;
+    return 1;
+}
+
+static void album_title(den_ui_frame *frame, uint16_t x, uint16_t y,
+                        const char *title, uint32_t step, den_ui_role role)
+{
+    char short_title[96];
+    den_ui_rect clip = frame->clip;
+    int32_t bearing, pen;
+    uint32_t width;
+    if (!title) return;
+    width = den_ui_type_ink(DEN_UI_BODY, title, &bearing);
+    if (width > TITLE_WIDTH && !step)
+    {
+        size_t n = den_ui_type_fit(DEN_UI_BODY,title,
+                                  TITLE_WIDTH - den_ui_type_width(DEN_UI_BODY,"..."));
+        size_t i;
+        if (n > sizeof short_title - 4u)
+        {
+            n = sizeof short_title - 4u;
+            while (n && ((uint8_t)title[n] & 192u) == 128u) --n;
+        }
+        while (n && title[n-1] == ' ') --n;
+        for (i=0;i<n;++i) short_title[i]=title[i];
+        short_title[n++]='.';
+        short_title[n++]='.';
+        short_title[n++]='.';
+        short_title[n]=0;
+        title=short_title;
+        width = den_ui_type_ink(DEN_UI_BODY,title,&bearing);
+    }
+    pen = (int32_t)x-bearing;
+    if (width <= TITLE_WIDTH) pen += (int32_t)((TITLE_WIDTH-width)>>1);
+    else if (step) pen -= (int32_t)(step-1u);
+    /* Intersect the horizontal title slot with the caller's dirty viewport. */
+    {
+        uint16_t left = x > clip.x ? x : clip.x;
+        uint16_t right = (uint16_t)(x + TITLE_WIDTH);
+        if (right > clip.x + clip.w) right = (uint16_t)(clip.x + clip.w);
+        if (right <= left) return;
+        den_ui_frame_set_clip(frame,left,clip.y,(uint16_t)(right-left),clip.h);
+    }
+    (void)den_ui_type_draw_offset(frame,DEN_UI_BODY,pen,(int16_t)(y+85u),title,role);
+    den_ui_frame_set_clip(frame,clip.x,clip.y,clip.w,clip.h);
 }
 
 den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
@@ -420,13 +520,8 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
             den_ui_albums_draw_cover_68(frame, cx, cy, item->cover_68,
                                         item->cover_kind);
 
-            den_ui_type_draw_clipped(frame, DEN_UI_BODY, cx,
-                                     (int16_t)(cy + 81u), ALBUMS_TEXT_MAX_W,
-                                     item->title,
-                                     is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
-            den_ui_type_draw_clipped(frame, DEN_UI_META, cx,
-                                     (int16_t)(cy + 92u), ALBUMS_TEXT_MAX_W,
-                                     item->artist, DEN_UI_MUTED);
+            album_title(frame, cx, cy, item->title, is_sel ? albums->title_step : 0u,
+                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
             idx++;
         }
     }

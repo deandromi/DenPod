@@ -905,6 +905,9 @@ static void app_load_games(den_app *app)
                                         rsudoku.solved);
         }
     }
+    if (app->prefs)
+        (void)den_prefs_load_game_data(app->prefs, DEN_PREFS_KEY_ROUNDS,
+            (uint8_t *)&app->ui_router.rounds, sizeof app->ui_router.rounds);
     app_extra_games(app, 1);
     app_game2048_snapshot(app, g2048);
     app_sudoku_snapshot(app, gsudoku);
@@ -917,6 +920,13 @@ static void app_persist_games(den_app *app)
 
     uint8_t flags = (uint8_t)(g2048->still | (g2048->monochrome << 1)
                               | (gsudoku->still << 2) | (gsudoku->hide_conflicts << 3));
+    if (app->prefs && app->ui_router.rounds_dirty)
+    {
+        app->ui_router.rounds_dirty = 0u;
+        if (den_prefs_save_game_data(app->prefs, DEN_PREFS_KEY_ROUNDS,
+            (const uint8_t *)&app->ui_router.rounds, sizeof app->ui_router.rounds) != DEN_OK)
+            app->prefs_faults++;
+    }
     app_extra_games(app, 0);
     if (flags != app->game_options_saved)
     {
@@ -1484,6 +1494,7 @@ static void app_enter_loop(den_app *app)
 {
     den_ui_frame_bind(&app->ui_frame, &app->bringup.fb);
     den_ui_router_init(&app->ui_router);
+    app->album_tick_at = app->preview_at = den_time_now();
     /* Deal the §4.1 games from the clock: init's fixed seed only keeps the
      * screens non-empty until the firmware has a clock worth seeding from. */
     (void)den_ui_router_seed_games(&app->ui_router, den_time_now());
@@ -2444,6 +2455,34 @@ den_err den_app_poll(den_app *app)
             app->draw_pending = 1u;
         }
     }
+    if (app->ui_router.active == DEN_UI_SCREEN_ALBUMS && !app->light_off && !app->panel_asleep)
+    {
+        if (den_ui_albums_tick(&app->albums,den_time_since(app->album_tick_at)))
+            app->draw_pending = 1u;
+    }
+    else
+        app->albums.title_step = app->albums.title_wait_us = 0u;
+    app->album_tick_at = den_time_now();
+
+    if (app->ui_router.active == DEN_UI_SCREEN_ROOT && !app->light_off &&
+        !app->panel_asleep && !app->ui_router.root.update_notice &&
+        app->ui_router.root.selected != DEN_UI_ROOT_SLEEP)
+    {
+        den_ui_root *home = &app->ui_router.root;
+        if (den_time_since(app->preview_at) >= (home->slide ? 60000u : 2800000u))
+        {
+            app->preview_at = den_time_now();
+            if (++home->slide == 4u)
+            {
+                ++home->preview_index;
+            }
+            if (home->slide >= 8u)
+                home->slide = 0u;
+            app->draw_pending = 1u;
+        }
+    }
+    else
+        app->preview_at = den_time_now();
     app->library_changed = 0u;
     den_sched_pass(&app->sched);
     /* The library's drill-down is refreshed before the picture is promised:

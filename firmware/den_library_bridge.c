@@ -80,6 +80,7 @@ static uint8_t lb_prefix(const char *text, const char *prefix)
 static void lb_count_text(char *out, uint32_t capacity, uint32_t value,
                           const char *suffix)
 {
+    const int singular = value == 1u;
     char digits[10];
     uint32_t count = 0u;
     uint32_t i;
@@ -103,6 +104,8 @@ static void lb_count_text(char *out, uint32_t capacity, uint32_t value,
     {
         for (i = 0u; (suffix[i] != '\0') && (at + 1u < capacity); ++i)
         {
+            if (singular && suffix[i] == 's' && !suffix[i+1u])
+                break;
             out[at] = suffix[i];
             ++at;
         }
@@ -549,6 +552,9 @@ void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
             return;
     for (i = 0; i < DEN_UI_NP_LEVELS; i++)
         np->waveform[i] = data[12+i];
+    for (i = 0; i < 8; ++i)
+        np->bands[i] = data[86+i];
+    np->bpm = data[96];
     np->waveform_complete = 1u;
 }
 
@@ -1884,7 +1890,8 @@ static void lb_fill_album_tracks_window(den_library_bridge *b, uint32_t base)
                 == DEN_MODEL_LIBRARY_OK))
         {
             lb_count_text(b->track_numbers[i],
-                          (uint32_t)sizeof b->track_numbers[i], info.number,
+                          (uint32_t)sizeof b->track_numbers[i],
+                          info.number ? info.number : base+i+1u,
                           NULL);
             if (den_library_bridge_display_title(
                     b, track, b->track_titles[i], DEN_LIBRARY_TRACK_TITLE_BYTES)
@@ -2465,7 +2472,7 @@ static void lb_fill_audiobook_window(den_library_bridge *b, uint32_t base)
         number[0] = '\0';
         if (have_info[i] != 0u)
         {
-            lb_count_text(number, (uint32_t)sizeof number, numbers[i], NULL);
+            lb_count_text(number, (uint32_t)sizeof number, numbers[i] ? numbers[i] : base+i+1u, NULL);
             lb_duration_text(b->audiobook_chapter_metas[i],
                              (uint32_t)sizeof b->audiobook_chapter_metas[i],
                              durations[i]);
@@ -2813,7 +2820,34 @@ int den_library_bridge_service(den_library_bridge *bridge)
 
     active = bridge->app->ui_router.active;
     screen_changed = ((den_ui_screen)bridge->last_screen != active) ? 1u : 0u;
-    if (active == DEN_UI_SCREEN_ALBUMS)
+    if (active == DEN_UI_SCREEN_ROOT && !bridge->app->light_off && !bridge->app->panel_asleep)
+    {
+        const den_ui_root *home = &bridge->app->ui_router.root;
+        unsigned index = home->preview_index;
+        unsigned row;
+        /* Load just the preview tile. Missing artwork is cached too. */
+        if (home->selected == DEN_UI_ROOT_ALBUMS && bridge->album_win_len)
+        {
+            row = den_ui_router_preview_slot(index,bridge->album_win_len,0,0);
+            changed = lb_fill_one_cover(bridge,&bridge->albums[row].cover_68,bridge->album_cover_hash[row]);
+        }
+        else if (home->selected == DEN_UI_ROOT_PLAYLISTS && bridge->playlist_count)
+        {
+            row = den_ui_router_preview_slot(index,bridge->playlist_count,0,0);
+            changed = lb_fill_one_cover(bridge,&bridge->playlist_items[row].cover_68,bridge->playlist_data[row].cover_hash);
+        }
+        else if (home->selected == DEN_UI_ROOT_PODCASTS && bridge->podcast_count)
+        {
+            row = den_ui_router_preview_slot(index,bridge->podcast_count,0,0);
+            changed = lb_fill_one_cover(bridge,&bridge->podcasts[row].cover_68,bridge->podcast_groups[row].cover_hash);
+        }
+        else if (home->selected == DEN_UI_ROOT_AUDIOBOOKS && bridge->audiobook_count)
+        {
+            row = den_ui_router_preview_slot(index,bridge->audiobook_count,0,0);
+            changed = lb_fill_one_cover(bridge,&bridge->audiobooks[row].cover_68,bridge->audiobook_groups[row].cover_hash);
+        }
+    }
+    else if (active == DEN_UI_SCREEN_ALBUMS)
     {
         /* §4.3's 3x2 window: refill the 32-row window when the visible rows
          * leave it, then only the tiles a person can see cost a cover. */

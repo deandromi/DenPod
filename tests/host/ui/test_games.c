@@ -666,7 +666,7 @@ static int test_root_gained_games_row(void)
      * root is back to eight rows with Settings last. */
     CHECK_EQ(DEN_UI_ROOT_COUNT, 8u);
     CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_SLEEP), "Sleep timer");
-    CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_GAMES), "Games");
+    CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_GAMES), "Extra's");
     CHECK_STR(den_ui_root_item_label(DEN_UI_ROOT_SETTINGS), "Settings");
     CHECK(den_ui_root_item_label((den_ui_root_item)DEN_UI_ROOT_COUNT) == NULL);
 
@@ -854,7 +854,17 @@ static int test_shared_options(void)
         CHECK_EQ(r.confirm_restart, 0);
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
         CHECK_EQ(r.confirm_restart, 1);
-        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(r.rounds[i-DEN_UI_SCREEN_GAME2048][0][0], 1u);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER_HOLD), DEN_OK);
+        for (unsigned j=0;j<7;j++)
+            CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(r.history_open, 1u);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
+        CHECK_EQ(r.history_open, 0u);
+        while (r.game_options > 4u)
+            CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_UP), DEN_OK);
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
         CHECK_EQ(r.active, DEN_UI_SCREEN_GAMES);
     }

@@ -635,6 +635,23 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         draw_volume_bar(frame, np->volume_255, sleeve);
 }
 
+/* Centre cycles views. Show the sequence only after leaving the player. */
+static void view_tabs(den_ui_frame *frame, const den_ui_now_playing *np)
+{
+    static const char *const labels[] = {"Player","Minimal","Vinyl","Queue"};
+    static const uint16_t left[] = {12,70,139,192};
+    unsigned i;
+    den_ui_albums_draw_header(frame,NULL,NULL,effective_room(np));
+    for (i=0;i<4;i++)
+    {
+        int active = i == np->view;
+        if (active)
+            (void)den_ui_fill(frame,(den_ui_rect){left[i],30,(uint16_t)den_ui_type_width(DEN_UI_INFO,labels[i]),2},DEN_UI_ACCENT);
+        (void)den_ui_type_draw(frame,DEN_UI_INFO,left[i],22,
+                               labels[i],active ? DEN_UI_ACCENT : DEN_UI_MUTED);
+    }
+}
+
 static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     uint16_t cover_x = 104u; /* (320 - 112) >> 1 */
@@ -643,7 +660,8 @@ static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
     uint16_t tx;
     uint16_t ax;
 
-    den_ui_albums_draw_header(frame, "Now playing", NULL, effective_room(np));
+    view_tabs(frame,np);
+
     draw_cover_112(frame, cover_x, 48u, np->cover_112, np->cover_kind);
 
     if (np->title != NULL)
@@ -766,7 +784,7 @@ static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
     uint16_t lx = 154u;
     uint16_t lw = (uint16_t)(NP_RIGHT_END - lx);
 
-    den_ui_albums_draw_header(frame, "Lyrics", NULL, effective_room(np));
+    view_tabs(frame,np);
     draw_turntable(frame, np->vinyl_phase);
 
     if ((np->lyric_count == 0u) || (np->lyrics == NULL))
@@ -826,29 +844,29 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     uint32_t row;
 
-    den_ui_albums_draw_header(frame, "Queue", np->queue_count_text,
-                              effective_room(np));
+    view_tabs(frame,np);
 
-    /* Q1: Now Playing mini-card (x=12, y=40, w=296, h=44) */
-    draw_soft_card(frame, NP_MARGIN, 40u, 296u, 44u);
-    draw_cover_32(frame, 18u, 46u, np->cover_kind);
-    den_ui_type_draw_clipped(frame, DEN_UI_BODY, 58u, 59, 184u,
-                             (np->title != NULL) ? np->title : "Quiet",
-                             DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, 58u, 73, 184u, np->artist,
-                             DEN_UI_MUTED);
+    if (np->cover_112)
     {
-        const char *tag = "PLAYING";
-        uint32_t tw = den_ui_type_width(DEN_UI_META, tag);
-        (void)den_ui_type_draw(frame, DEN_UI_META, (uint16_t)(298u - tw), 65u,
-                               tag, DEN_UI_ACCENT);
+        den_rgb565 line[32];
+        unsigned x,y;
+        for (y=0;y<32;y++)
+        {
+            for (x=0;x<32;x++) line[x]=np->cover_112[((y*7u)>>1)*112u+((x*7u)>>1)];
+            den_ui_frame_blit_clipped_rgb565(frame,12,(int32_t)(44u+y),32,1,line,32);
+        }
     }
-
-    (void)den_ui_type_draw(frame, DEN_UI_META, NP_MARGIN, 100u, "UP NEXT",
-                           DEN_UI_MUTED);
-    if (np->queue_carrying != 0u)
+    else draw_cover_32(frame,12,44,np->cover_kind);
+    (void)den_ui_type_draw_width(frame,DEN_UI_NAME,56,57,np->title ? np->title : "Nothing playing",DEN_UI_INK,194);
+    if (np->artist)
+        (void)den_ui_type_draw_width(frame,DEN_UI_META,56,74,np->artist,DEN_UI_MUTED,246);
+    if (np->title)
+        (void)den_ui_type_draw(frame,DEN_UI_META,267,56,np->playing ? "Playing" : "Paused",DEN_UI_ACCENT);
+    (void)den_ui_hairline(frame,12,86,296);
+    (void)den_ui_type_draw(frame,DEN_UI_META,12,103,"Up next",DEN_UI_MUTED);
+    if (np->queue_carrying || np->queue_count_text)
     {
-        const char *mv = "MOVING";
+        const char *mv = np->queue_carrying ? "Moving" : np->queue_count_text;
         uint32_t mw = den_ui_type_width(DEN_UI_META, mv);
         (void)den_ui_type_draw(frame, DEN_UI_META, (uint16_t)(298u - mw), 100u,
                                mv, DEN_UI_ACCENT);
@@ -856,8 +874,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
 
     if ((np->queue_count == 0u) || (np->queue == NULL))
     {
-        (void)den_ui_type_draw(frame, DEN_UI_BODY, NP_MARGIN, 136u,
-                               "Nothing up next", DEN_UI_MUTED);
+        den_ui_type_draw_centered(frame,DEN_UI_INFO,161,"No more tracks",DEN_UI_MUTED);
         return;
     }
 
@@ -911,7 +928,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         if (item->duration != NULL)
         {
             uint32_t dw = den_ui_type_width(DEN_UI_META, item->duration);
-            if (dw < (NP_RIGHT_END - 32u))
+            if (dw < (NP_RIGHT_END - 40u))
             {
                 dur_w = (uint16_t)dw;
                 (void)den_ui_type_draw(frame, DEN_UI_META,
@@ -922,10 +939,10 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
             }
         }
 
-        title_max = ((uint16_t)(NP_RIGHT_END - 32u) > dur_w)
-                        ? (uint16_t)((NP_RIGHT_END - 32u) - dur_w)
+        title_max = ((uint16_t)(NP_RIGHT_END - 40u) > dur_w)
+                        ? (uint16_t)((NP_RIGHT_END - 40u) - dur_w)
                         : 0u;
-        den_ui_type_draw_clipped(frame, DEN_UI_NAME, 32u, (int16_t)baseline,
+        den_ui_type_draw_clipped(frame, DEN_UI_INFO, 40u, (int16_t)baseline,
                                  title_max, item->title,
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
     }
@@ -943,6 +960,8 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->repeat = (uint8_t)DEN_UI_NP_REPEAT_OFF;
     np->layout = DEN_UI_NP_BESIDE;
     np->progress_style = DEN_UI_NP_STUDIO;
+    np->bpm = 0u;
+    for (unsigned i=0;i<8;i++) np->bands[i]=0u;
     np->waveform_complete = 0u;
     for (unsigned i = 0; i < DEN_UI_NP_LEVELS; i++)
         np->waveform[i] = 0u;

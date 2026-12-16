@@ -207,6 +207,8 @@ struct den_app
     struct den_playback_bridge *playback; /* the audio path, or NULL */
     const den_lcd_panel *panel_table;    /* supplied by the board, never chosen here */
     den_backlight       *light;          /* may be NULL: a build with no PMU */
+    den_time_t           album_tick_at;
+    den_time_t           preview_at;
     den_time_t           update_shown_at;
     den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
     den_time_t           last_activity_us; /* the light's idle timer (§4.7 row 5) */

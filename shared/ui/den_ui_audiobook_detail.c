@@ -173,11 +173,11 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
     den_ui_podcast_detail_draw_cover_96(frame, BD_MARGIN, BD_COVER_Y,
                                         detail->meta.cover_96,
                                         detail->meta.cover_kind);
-    den_ui_type_draw_clipped(frame, DEN_UI_BODY, BD_MARGIN, 158, BD_LEFT_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_INFO, BD_MARGIN, 159, BD_LEFT_MAX_W,
                              detail->meta.title, DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, BD_MARGIN, 174, BD_LEFT_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_META, BD_MARGIN, 177, BD_LEFT_MAX_W,
                              detail->meta.author, DEN_UI_MUTED);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, BD_MARGIN, 189, BD_LEFT_MAX_W,
+    den_ui_type_draw_clipped(frame, DEN_UI_META, BD_MARGIN, 193, BD_LEFT_MAX_W,
                              detail->meta.remaining, DEN_UI_MUTED);
 
     bar.x = BD_MARGIN;
@@ -244,7 +244,7 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
                                    (int16_t)(y + 15u), ch->number,
                                    DEN_UI_MUTED);
         }
-        den_ui_type_draw_clipped(frame, DEN_UI_BODY, BD_TITLE_X,
+        den_ui_type_draw_clipped(frame, DEN_UI_INFO, BD_TITLE_X,
                                  (int16_t)(y + 15u), BD_RIGHT_MAX_W, ch->title,
                                  title_role);
         den_ui_type_draw_clipped(frame, DEN_UI_META, BD_TITLE_X,

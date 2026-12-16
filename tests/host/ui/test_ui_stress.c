@@ -383,11 +383,11 @@ static int test_wheel_bursts(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
     CHECK_EQ(fire(&router, DEN_UI_INPUT_WHEEL_CW, 500u), DEN_OK);
-    CHECK_EQ(router.settings.selected, DEN_UI_ROUTER_ROWS - 1u);
+    CHECK_EQ(router.category_row, 3u);
     CHECK((router.settings.selected - router.settings.first)
           < DEN_UI_SETTINGS_ROWS);
     CHECK_EQ(fire(&router, DEN_UI_INPUT_WHEEL_CCW, 500u), DEN_OK);
-    CHECK_EQ(router.settings.selected, 0u);
+    CHECK_EQ(router.category_row, 0u);
     CHECK_EQ(router.settings.first, 0u);
     CHECK(router_invariants(&router));
     return 0;
@@ -629,6 +629,8 @@ static int test_accent_and_equalizer_bursts(void)
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    router.category = 2u;
+    router.category_row = 2u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_ACCENT);
     expected = (uint32_t)router.accent;
     for (i = 0u; i < 25u; i++)
@@ -641,6 +643,8 @@ static int test_accent_and_equalizer_bursts(void)
 
     /* The equalizer: five bands, each swept to both rails and back, with the
      * router's mirror of the levels checked after every sweep. */
+    router.category = 1u;
+    router.category_row = 0u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_EQUALIZER);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_EQUALIZER);

@@ -4,7 +4,7 @@
 
 #define ARTISTS_MARGIN 12u
 #define ARTISTS_GRID_X0 12u
-#define ARTISTS_GRID_Y0 42u
+#define ARTISTS_GRID_Y0 40u
 #define ARTISTS_COL_STEP 90u
 #define ARTISTS_ROW_STEP 98u
 #define ARTISTS_TEXT_MAX_W 82u
@@ -323,13 +323,8 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
             den_ui_artists_draw_tile_68(frame, cx, cy, item->monogram,
                                         item->name, is_sel);
 
-            den_ui_type_draw_clipped(frame, DEN_UI_BODY, cx,
-                                     (int16_t)(cy + 81u), ARTISTS_TEXT_MAX_W,
-                                     item->name,
-                                     is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
-            den_ui_type_draw_clipped(frame, DEN_UI_META, cx,
-                                     (int16_t)(cy + 92u), ARTISTS_TEXT_MAX_W,
-                                     item->meta, DEN_UI_MUTED);
+            den_ui_albums_caption(frame, cx, cy, item->name, item->meta,
+                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
             idx++;
         }
     }

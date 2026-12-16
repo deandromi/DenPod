@@ -90,11 +90,13 @@ typedef struct den_ui_root_now_playing
     const char *artist;
     const char *elapsed;
     const char *duration;
+    const den_rgb565 *cover_112;
     const den_rgb565 *cover_56; /* optional 56x56 RGB565 cover, or NULL */
 } den_ui_root_now_playing;
 
 typedef struct den_ui_root
 {
+    uint8_t preview_index, slide;
     uint8_t selected;       /* den_ui_root_item (0..COUNT-1) */
     uint8_t focus;          /* den_ui_root_focus */
     uint8_t sleep_active;   /* den_ui_root_sleep (0..SLEEP_COUNT-1) */

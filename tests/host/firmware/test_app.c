@@ -696,7 +696,9 @@ static int case_accent_row_cycles_to_blue(void)
     CHECK(press(DEN_WHEEL_RAW_CENTRE));
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
 
-    for (i = 0u; i < 7u; i++) {
+    CHECK(detent(1));
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    for (i = 0u; i < 2u; i++) {
         CHECK(detent(1));
     }
     CHECK_EQ(app.ui_router.settings.selected, DEN_UI_ROUTER_ROW_ACCENT);
@@ -1091,6 +1093,15 @@ static int case_games_persist_across_reboot(void)
     CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
     CHECK_EQ(boot(), DEN_OK);
 
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAME2048), DEN_OK);
+    app.ui_router.game2048.score = 1234u;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK(detent(1));
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.rounds[0][0][0], 2u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+
     /* A 2048 board and a partially-filled Sudoku, as moves leave them. */
     for (i = 0u; i < 16u; i++)
         tiles[i] = 0u;
@@ -1124,6 +1135,9 @@ static int case_games_persist_across_reboot(void)
     /* A 2048 move after the restore is appended on the next pass. */
     CHECK_EQ(den_ui_game2048_move(&app.ui_router.game2048, DEN_UI_2048_LEFT),
              1u);
+    CHECK_EQ(app.ui_router.rounds[0][0][0], 2u);
+    CHECK_EQ(app.ui_router.rounds[0][0][2], 210u);
+    CHECK_EQ(app.ui_router.rounds[0][0][3], 4u);
     CHECK_EQ(app.ui_router.game2048.score, 81u);
     CHECK_EQ(app.ui_router.game2048.best, 345u);
     CHECK(pass_ok());
@@ -1156,6 +1170,9 @@ static int case_games_persist_across_reboot(void)
              DEN_OK);
     CHECK_EQ(den_app_set_prefs(&app, &store_again), DEN_OK);
     CHECK_EQ(boot(), DEN_OK);
+    CHECK_EQ(app.ui_router.rounds[0][0][0], 2u);
+    CHECK_EQ(app.ui_router.rounds[0][0][2], 210u);
+    CHECK_EQ(app.ui_router.rounds[0][0][3], 4u);
     CHECK_EQ(app.ui_router.game2048.score, 81u);
     CHECK_EQ(app.ui_router.game2048.best, 345u);
     CHECK_EQ(app.ui_router.game2048.still, 1u);
@@ -1556,8 +1573,8 @@ static int case_short_menu_after_wake_does_not_hold(void)
     CHECK(to_root_settings_row());
     CHECK(press(DEN_WHEEL_RAW_CENTRE));
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
-    CHECK(detent(1));
-    CHECK(detent(1));
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.category, 1u);
     CHECK(press(DEN_WHEEL_RAW_CENTRE));
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_EQUALIZER);
 

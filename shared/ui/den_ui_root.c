@@ -24,7 +24,7 @@ static const char *const root_labels[DEN_UI_ROOT_COUNT] = {
     "Podcasts",
     "Audiobooks",
     "Sleep timer",
-    "Games",
+    "Extra's",
     "Settings"
 };
 
@@ -162,6 +162,7 @@ void den_ui_root_init(den_ui_root *root)
         return;
     }
     root->update_notice = NULL;
+    root->preview_index = root->slide = 0u;
     root->selected = 0u;
     root->focus = (uint8_t)DEN_UI_ROOT_FOCUS_NAV;
     root->sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
@@ -185,6 +186,7 @@ void den_ui_root_init(den_ui_root *root)
     root->now_playing.artist = NULL;
     root->now_playing.elapsed = NULL;
     root->now_playing.duration = NULL;
+    root->now_playing.cover_112 = NULL;
     root->now_playing.cover_56 = NULL;
 }
 
@@ -224,6 +226,8 @@ void den_ui_root_move(den_ui_root *root, int32_t delta)
     {
         next = limit;
     }
+    if (root->selected != (uint8_t)next)
+        root->preview_index = root->slide = 0u;
     root->selected = (uint8_t)next;
 }
 
@@ -444,30 +448,36 @@ static void draw_now_playing(den_ui_frame *frame,
 
     (void)den_ui_hairline(frame, ROOT_RIGHT_X, ROOT_NP_RULE_Y,
                           (uint16_t)(ROOT_RIGHT_END - ROOT_RIGHT_X));
-    draw_cover_56(frame, ROOT_RIGHT_X, ROOT_COVER_Y, np->cover_56);
-
-    if (np->active == 0u)
+    if (!np->active)
     {
-        (void)den_ui_type_draw(frame, DEN_UI_BODY, ROOT_NP_TEXT_X, 186u,
-                               "Quiet", DEN_UI_INK);
-        (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_NP_TEXT_X, 200u,
-                               "Nothing playing", DEN_UI_MUTED);
+        (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_RIGHT_X, 178, "Now playing", DEN_UI_MUTED);
+        (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_RIGHT_X, 204, "Nothing playing", DEN_UI_INK);
         return;
     }
-
-    den_ui_type_draw_clipped(frame, DEN_UI_BODY, ROOT_NP_TEXT_X, 182, text_w,
-                             (np->title != NULL) ? np->title : "", DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, ROOT_NP_TEXT_X, 196, text_w,
-                             (np->artist != NULL) ? np->artist : "",
-                             DEN_UI_MUTED);
+    if (np->cover_112)
+    {
+        uint16_t x, y;
+        den_rgb565 line[56];
+        for (y=0; y<56; ++y)
+        {
+            for (x=0; x<56; ++x) line[x]=np->cover_112[y*224u+x*2u];
+            den_ui_frame_blit_clipped_rgb565(frame,ROOT_RIGHT_X,(int32_t)(ROOT_COVER_Y+y),56,1,line,56);
+        }
+    }
+    else
+        draw_cover_56(frame, ROOT_RIGHT_X, ROOT_COVER_Y, np->cover_56);
+    (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_NP_TEXT_X, 178,
+                           np->playing ? "Playing" : "Paused", DEN_UI_ACCENT);
+    den_ui_type_draw_clipped(frame, DEN_UI_BODY, ROOT_NP_TEXT_X, 196, text_w, np->title, DEN_UI_INK);
+    den_ui_type_draw_clipped(frame, DEN_UI_META, ROOT_NP_TEXT_X, 211, text_w, np->artist, DEN_UI_MUTED);
 
     bar.x = ROOT_NP_TEXT_X;
-    bar.y = 210u;
+    bar.y = 223u;
     bar.w = ROOT_NP_BAR_W;
     bar.h = 1u;
     (void)den_ui_fill(frame, bar, DEN_UI_HAIRLINE_ROLE);
 
-    fill_w = (uint16_t)(((uint32_t)ROOT_NP_BAR_W * (uint32_t)np->progress_255) >> 8);
+    fill_w = np->progress_255 == 255u ? ROOT_NP_BAR_W : (uint16_t)((ROOT_NP_BAR_W * np->progress_255) >> 8);
     if (fill_w > ROOT_NP_BAR_W)
     {
         fill_w = ROOT_NP_BAR_W;
@@ -478,18 +488,6 @@ static void draw_now_playing(den_ui_frame *frame,
         (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
     }
 
-    if (np->elapsed != NULL)
-    {
-        (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_NP_TEXT_X, 222u,
-                               np->elapsed, DEN_UI_MUTED);
-    }
-    if (np->duration != NULL)
-    {
-        uint32_t dw = den_ui_type_width(DEN_UI_META, np->duration);
-        (void)den_ui_type_draw(frame, DEN_UI_META,
-                               (uint16_t)(ROOT_RIGHT_END - dw), 222u,
-                               np->duration, DEN_UI_MUTED);
-    }
 }
 
 den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)

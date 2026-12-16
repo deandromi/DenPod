@@ -3,7 +3,7 @@
 #include "den_ui_list.h"
 
 #define PC_GRID_X0 12u
-#define PC_GRID_Y0 42u
+#define PC_GRID_Y0 40u
 #define PC_COL_STEP 102u
 #define PC_ROW_STEP 98u
 #define PC_TEXT_MAX_W 92u
@@ -215,14 +215,8 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
             {
                 title_role = DEN_UI_INK;
             }
-            den_ui_type_draw_clipped(
-                frame, DEN_UI_BODY, x,
-                (int16_t)(y + DEN_UI_PODCASTS_TILE_SIZE + 13u), PC_TEXT_MAX_W,
-                item->title, title_role);
-            den_ui_type_draw_clipped(
-                frame, DEN_UI_META, x,
-                (int16_t)(y + DEN_UI_PODCASTS_TILE_SIZE + 25u), PC_TEXT_MAX_W,
-                item->meta, DEN_UI_MUTED);
+            den_ui_albums_caption(frame, x, y, item->title, item->meta,
+                                  title_role);
             idx++;
         }
     }

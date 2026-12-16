@@ -140,6 +140,8 @@ static int test_settings_accent_cycle_is_live(void)
     CHECK_EQ(router.depth, 2u);
 
     /* The eighth row is the last, so the seven-row window scrolls to it. */
+    router.category = 2u;
+    router.category_row = 2u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_ACCENT);
     CHECK_EQ(router.settings.first, 1u);
 
@@ -155,7 +157,7 @@ static int test_settings_accent_cycle_is_live(void)
          * colour on the very next frame, without a redraw call from anyone. */
         CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
         (void)den_ui_frame_palette_accent(&ref, order[i]);
-        CHECK_EQ(pixel_at(300u, 218u), ref.rgb[DEN_UI_ACCENT]);
+        CHECK_EQ(pixel_at(300u, 110u), ref.rgb[DEN_UI_ACCENT]);
     }
     CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
 
@@ -179,6 +181,8 @@ static int test_settings_equalizer_and_hold(void)
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
 
     /* Centre on "Equalizer" is a door, not a value (§4.7 row 3). */
+    router.category = 1u;
+    router.category_row = 0u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_EQUALIZER);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_EQUALIZER);
@@ -398,6 +402,9 @@ static int test_settings_rows_and_track_to_now_playing(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
 
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(router.category, 2u);
     /* Row 0: Album view (Covers <-> List). */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ALBUM_VIEW].value, "List");
@@ -413,8 +420,9 @@ static int test_settings_rows_and_track_to_now_playing(void)
 
     /* Row 3: Smart shuffling starts Off matching now_playing.shuffle == 0 and
      * toggles On <-> Off. */
-    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
-    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    router.category = 1u;
+    router.category_row = 3u;
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_SHUFFLE);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "Off");
     CHECK_EQ(router.now_playing.shuffle, 0u);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
@@ -425,12 +433,16 @@ static int test_settings_rows_and_track_to_now_playing(void)
     CHECK_EQ(router.now_playing.shuffle, 0u);
 
     /* Row 4: Backlight timeout cycles 15 s -> 30 s -> 60 s -> Always on -> 5 s. */
-    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    router.category = 4u;
+    router.category_row = 0u;
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BACKLIGHT);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "30 s");
 
     /* Row 5: Volume limit (Off <-> On). */
-    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_DOWN), DEN_OK);
+    router.category = 1u;
+    router.category_row = 1u;
+    den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "On");
 
@@ -464,6 +476,8 @@ static int test_backlight_timeout_ms(void)
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    router.category = 4u;
+    router.category_row = 0u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BACKLIGHT);
 
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
@@ -629,6 +643,8 @@ static int test_shuffle_get_set(void)
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    router.category = 1u;
+    router.category_row = 3u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_SHUFFLE);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_SHUFFLE].value, "On");
@@ -718,6 +734,8 @@ static int test_volume_limit_get_set(void)
     /* The Settings Centre press toggles the same row the setter writes. */
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    router.category = 1u;
+    router.category_row = 1u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
@@ -898,6 +916,8 @@ static int test_brightness_cycle_and_level(void)
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    router.category = 4u;
+    router.category_row = 1u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BRIGHTNESS);
 
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
@@ -979,6 +999,8 @@ static int test_repeat_replaygain_custom_eq(void)
 
     /* Cycle Repeat and ReplayGain rows in Settings */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    router.category = 1u;
+    router.category_row = 4u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_REPEAT);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_ALL);
@@ -989,6 +1011,8 @@ static int test_repeat_replaygain_custom_eq(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_repeat(&router), DEN_UI_NP_REPEAT_OFF);
 
+    router.category = 1u;
+    router.category_row = 2u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_REPLAYGAIN);
     CHECK_EQ(den_ui_router_replaygain(&router), DEN_UI_RG_OFF);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
@@ -1014,6 +1038,8 @@ static int test_repeat_replaygain_custom_eq(void)
     CHECK_EQ(den_ui_router_is_eq_custom(&router), 0u);
     CHECK_STR(router.equalizer.preset_name, "Warm");
 
+    router.category = 1u;
+    router.category_row = 0u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_EQUALIZER);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_WHEEL_CW),
@@ -1177,6 +1203,8 @@ static int test_battery_icon_setting_and_draw(void)
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    router.category = 4u;
+    router.category_row = 2u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_BATTERY_ICON);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_battery_always_visible(&router), 1u);

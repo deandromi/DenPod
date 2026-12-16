@@ -37,6 +37,7 @@ void den_ui_settings_init(den_ui_settings *settings,
     settings->count = count;
     settings->selected = 0u;
     settings->first = 0u;
+    settings->heading = "Settings";
     settings->count_text = NULL;
     settings->room_state = DEN_UI_ROOM_QUIET;
 }
@@ -154,7 +155,7 @@ den_err den_ui_settings_draw(den_ui_frame *frame,
     den_ui_frame_set_clip(frame, 0u, 0u, DEN_FB_W, DEN_FB_H);
     (void)den_ui_fill(frame, full, DEN_UI_GROUND);
 
-    den_ui_albums_draw_header(frame, "Settings", settings->count_text,
+    den_ui_albums_draw_header(frame, settings->heading, settings->count_text,
                               settings->room_state);
 
     for (row = 0u; row < DEN_UI_SETTINGS_ROWS; row++)

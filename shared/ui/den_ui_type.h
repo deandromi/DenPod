@@ -97,6 +97,12 @@ const den_ui_font *den_ui_type_font(den_ui_style style);
 uint32_t den_ui_type_width(den_ui_style style, const char *text);
 uint32_t den_ui_type_width_n(den_ui_style style, const char *text, size_t len);
 
+/* Width from first to last painted glyph and the left bearing. */
+uint32_t den_ui_type_ink(den_ui_style style, const char *text, int32_t *bearing);
+/* The moving pen may begin left of the panel. The frame clip still applies. */
+den_err den_ui_type_draw_offset(den_ui_frame *frame, den_ui_style style, int32_t x,
+                                int16_t baseline, const char *text, den_ui_role role);
+
 /* Draw a UTF-8 string with its baseline at `baseline`, the pen starting at x,
  * in one role. Clipped by the frame's viewport like every other fill. The
  * blend is 4-bit and per channel: a glyph pixel is fg*a + dst*(15-a), which is

@@ -1249,7 +1249,7 @@ den_err den_prefs_load_scrobbles(den_prefs *prefs,
 den_err den_prefs_load_game_data(den_prefs *prefs, uint32_t key, uint8_t *data, uint32_t len)
 {
     struct prefs_scan scan;
-    if (!prefs || !data || key < DEN_PREFS_KEY_CHESS || key > DEN_PREFS_KEY_TIMELINE ||
+    if (!prefs || !data || key < DEN_PREFS_KEY_CHESS || key > DEN_PREFS_KEY_ROUNDS ||
         !len || len > DEN_STATE_MAX_PAYLOAD)
         return DEN_ERR_ARGUMENT;
     prefs_scan_init(&scan, DEN_PREFS_TYPE_GAME, key);
@@ -1262,7 +1262,7 @@ den_err den_prefs_load_game_data(den_prefs *prefs, uint32_t key, uint8_t *data, 
 den_err den_prefs_save_game_data(den_prefs *prefs, uint32_t key, const uint8_t *data,
                                  uint32_t len)
 {
-    if (!prefs || !data || key < DEN_PREFS_KEY_CHESS || key > DEN_PREFS_KEY_TIMELINE ||
+    if (!prefs || !data || key < DEN_PREFS_KEY_CHESS || key > DEN_PREFS_KEY_ROUNDS ||
         !len || len > DEN_STATE_MAX_PAYLOAD)
         return DEN_ERR_ARGUMENT;
     if (!prefs->open)

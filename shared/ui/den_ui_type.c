@@ -591,7 +591,7 @@ static void ui_mark(den_ui_frame *frame, int32_t x0, int32_t y0, int32_t x1,
     }
 }
 
-static den_err ui_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
+static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
                        int16_t baseline, const char *text, den_ui_role role,
                        uint8_t tracking, uint32_t limit)
 {
@@ -677,6 +677,58 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
 
     ui_mark(frame, bx0, by0, bx1, by1);
     return DEN_OK;
+}
+
+/* FreeType's bounding boxes can include blank columns after quantisation.
+ * Read the atlas nibble, just as ui_blit does, at the two outside edges. */
+static int ink_column(const den_ui_font *font, const den_ui_glyph *g, unsigned col)
+{
+    const uint8_t *bits = font->bits + g->offset;
+    unsigned row, stride = ((unsigned)g->w + 1u) >> 1;
+    for (row = 0; row < g->h; ++row)
+    {
+        unsigned pair = bits[row*stride + (col>>1)];
+        if ((col & 1u) ? (pair & 15u) : (pair >> 4)) return 1;
+    }
+    return 0;
+}
+
+uint32_t den_ui_type_ink(den_ui_style style, const char *text, int32_t *bearing)
+{
+    const den_ui_font *font = den_ui_type_font(style);
+    int32_t pen = 0, left = 0, right = 0;
+    while (text && *text && font)
+    {
+        size_t used = 0u;
+        const den_ui_glyph *g = ui_resolve_glyph(font, text, (size_t)-1, &used);
+        if (g)
+        {
+            if (g->w && g->h)
+            {
+                int32_t x = pen + g->x;
+                unsigned end = g->w;
+                while (end && !ink_column(font,g,end-1u)) --end;
+                if (end && (right == left || x < left))
+                {
+                    unsigned start = 0u;
+                    while (start < end && !ink_column(font,g,start)) ++start;
+                    if (right == left || x+(int32_t)start < left)
+                        left = x+(int32_t)start;
+                }
+                if (end && x+(int32_t)end > right) right = x+(int32_t)end;
+            }
+            pen += g->advance;
+        }
+        text += used;
+    }
+    if (bearing) *bearing = left;
+    return (uint32_t)(right-left);
+}
+
+den_err den_ui_type_draw_offset(den_ui_frame *frame, den_ui_style style, int32_t x,
+                                int16_t baseline, const char *text, den_ui_role role)
+{
+    return ui_draw(frame, style, x, baseline, text, role, 0u, UI_NO_LIMIT);
 }
 
 den_err den_ui_type_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,

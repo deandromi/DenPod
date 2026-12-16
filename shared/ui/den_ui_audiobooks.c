@@ -3,7 +3,7 @@
 #include "den_ui_list.h"
 
 #define AB_GRID_X0 12u
-#define AB_GRID_Y0 42u
+#define AB_GRID_Y0 40u
 #define AB_COL_STEP 102u
 #define AB_ROW_STEP 98u
 #define AB_TEXT_MAX_W 92u
@@ -234,14 +234,8 @@ den_err den_ui_audiobooks_draw(den_ui_frame *frame,
             {
                 title_role = DEN_UI_INK;
             }
-            den_ui_type_draw_clipped(
-                frame, DEN_UI_BODY, x,
-                (int16_t)(y + DEN_UI_AUDIOBOOKS_TILE_SIZE + 13u),
-                AB_TEXT_MAX_W, item->title, title_role);
-            den_ui_type_draw_clipped(
-                frame, DEN_UI_META, x,
-                (int16_t)(y + DEN_UI_AUDIOBOOKS_TILE_SIZE + 25u),
-                AB_TEXT_MAX_W, item->author, DEN_UI_MUTED);
+            den_ui_albums_caption(frame, x, y, item->title, item->author,
+                                  title_role);
             idx++;
         }
     }

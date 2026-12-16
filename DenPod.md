@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 76 · 1e6f764 · 2026-12-16
+> Revision: 77 · 2f0ead8 · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -741,7 +741,7 @@ Playlists
 Podcasts
 Audiobooks
 Sleep timer
-Games
+Extra's
 Settings
 ```
 
@@ -760,14 +760,29 @@ It keeps its row for that reason: the function exists nowhere else, the playback
 bridge keeps no second countdown or fade, and an active timer must never become
 invisible.
 
-**Games** are in the list (§4.3). In 2048, Menu, Next, Play and Previous move
+**Interface proposal for owner review.** The home preview follows the selected
+section. The renderer borrows the current library window, with a monogram
+for artists, a mosaic for playlists and a single cached cover for the other
+collections. Extra's cycles through game and music symbols. Settings previews
+its groups. Sleep timer keeps its interactive choices. The preview waits
+2.8 seconds and uses 60 ms steps while lit (bounds in den_app.c).
+The lower pane shows the current title, artist, playback state and progress.
+No track leaves a quiet text label, without a substitute cover.
+
+**Extra's** keeps the five games one press from its list. Below the rule,
+Sonic DNA reads the eight bands and tempo of the validated DNS1 profile,
+or explains when no profile is available. Musical Journey shows the five
+latest track titles published during this session. It does not import the
+Mac's listening history. Simulator screen ID 18 remains the same.
+
+**Games** are in that list (§4.3). In 2048, Menu, Next, Play and Previous move
 up, right, down and left on the press edge. Centre opens options during play.
 Sudoku uses the wheel and Centre to move and edit, Menu to cancel or go back,
 and Play for options. The games consume these keys before playback controls.
 Holding Centre opens the same options in all five games. Resume returns to
 play. Restart repeats the opening deal, puzzle or music round. New game
 deals again, advances the puzzle or draws a fresh sample. Both actions need
-confirmation. Chess uses the standard opening for both. Back to Games
+confirmation. Chess uses the standard opening for both. Back to Extra's
 leaves the saved position intact. Settings survive either action.
 Device setting 17 stores separate switches for motion in 2048 and Sudoku,
 accent tiles in 2048 and conflict marks in Sudoku. The input loop advances
@@ -780,13 +795,19 @@ normally and use their saved generator state for the first restart.
 Key 3 holds the chess position, last move, cursor, opponent and move hints.
 Keys 4 and 5 keep the two music rounds by content hash, including order,
 score and revealed answers. If a track is gone, the game deals again.
+Game history shows the active round and up to five earlier rounds per game.
+Only confirming Restart or New game archives the outgoing round. Type 7,
+key 6 holds 150 bytes in game order, newest first in each group. Each six-byte
+entry holds the action (0 empty, 1 new game, 2 restart), result and a
+little-endian score or puzzle number. Chess uses the result alone.
+The host reboot case in test_app.c checks both the archive and the active save.
 
 Chess uses Menu, Next, Play and Previous for one square up, right, down
 and left respectively. Movement stops at the board edge. Turning the wheel
 leaves the cursor in place. Centre selects a piece, deselects it on its own
 square or confirms a move. The direction buttons cycle promotion choices.
 Hold Centre for options. Previous and Next browse the choices, including
-Back to Games and the two-player, Easy and Normal opponent modes.
+Back to Extra's and the two-player, Easy and Normal opponent modes.
 The computer examines one origin per pass. Castling, en passant, promotion,
 mate and stalemate are supported. The game draws after 100 quiet half-moves
 or with bare kings and at most one minor piece. Repetition is not tracked.
@@ -798,7 +819,7 @@ Leaving reopens the queued track at its saved position and play state.
 Music Timeline accepts any earliest remaining year, including ties, and
 reveals the year after each answer. Play opens options in either game.
 
-Games took the eighth-row menu's former Recently
+Extra's took the eighth-row menu's former Recently
 added shortcut. The index has no reliable addition dates. Its unused view and
 synthetic ordering have been removed. Simulator screen ID 11 stays reserved.
 
@@ -828,12 +849,12 @@ what pays for the artist level. Nothing may add a fifth.
 | Podcast | Podcasts | its episodes, newest first |
 | Audiobooks | root | the books |
 | Audiobook | Audiobooks | its chapters |
-| Games | root | five games with a common options menu |
-| 2048 | Games | four direction buttons move tiles, Centre opens options |
-| Sudoku | Games | fixed givens and editable cells |
-| Needle Drop | Games | identify a clip from the library |
-| Chess | Games | local play or an iPod opponent |
-| Music Timeline | Games | choose songs in release order |
+| Extra's | root | five games, Sonic DNA and Musical Journey |
+| 2048 | Extra's | four direction buttons move tiles, Centre opens options |
+| Sudoku | Extra's | fixed givens and editable cells |
+| Needle Drop | Extra's | identify a clip from the library |
+| Chess | Extra's | local play or an iPod opponent |
+| Music Timeline | Extra's | choose songs in release order |
 | Settings | root | §4.7 |
 | Equalizer | Settings | the bands |
 | Now playing | anywhere | §4.4 |
@@ -841,6 +862,15 @@ what pays for the artist level. Nothing may add a fifth.
 | Charging | cable in | the room, battery, what plays (§3.6) |
 | Sync | cable in, companion | the room, progress (§3.5) |
 | Error | a failure | the room, the code, whether the music is safe (§3.7) |
+
+Album tiles show just the title. The 68 px slot centres the outside ink
+columns, including the three dots for overflow. After 1.2 s on one selection,
+the full title moves one pixel per 50 ms step and holds its last position for
+one second before returning to the abbreviated label. These are design
+intervals in den_ui_albums_tick. Selection changes, leaving Albums and a
+dark display reset the motion. Artist, playlist and spoken tiles keep two
+centred lines. Album, artist and playlist detail share a larger heading,
+a secondary line and aligned list text.
 
 ### 4.4 Now playing
 
@@ -891,6 +921,12 @@ the centre button, because a wheel has no "one step to the right":
 now playing → cover, title, artist only → lyrics and vinyl → queue → now playing
 ```
 
+The full player keeps the progress area clear. After the first Centre press
+the header names Player, Minimal, Vinyl and Queue, underlining the current
+view. Centre advances through the views. Menu returns to Player. On a
+populated Queue, Centre plays the selected track or drops a carried row.
+The count beside Up next excludes the current track.
+
 Four views, which is the limit §4.2 sets. The lyrics and the turning-record
 animation share one view: the record on the left, the words on the right. They
 were two views until the queue needed a place, and merging them was cheaper than
@@ -934,7 +970,13 @@ Settings row that has one.
 
 ### 4.7 Settings
 
-The two independent player choices follow the original twelve rows.
+The visible groups are Audio (Equalizer, Volume limit, ReplayGain, Smart
+shuffling and Repeat), Customisation (Album view, Format & bitrate, Accent
+colour, Now Playing and Progress bar), System information (About, charge
+percentage and power source) and Other Settings (Backlight timeout,
+Brightness and Battery icon). Menu returns to the selected group. Five
+horizontal equalizer sliders follow the Companion layout, with signed dB
+values at the right. The original preference indices below stay stable.
 
 1. Album view — how the album axis is drawn: covers or list.
 2. Format & bitrate — the now-playing readout, on or off.
@@ -3461,11 +3503,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 76 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
+Host evidence for revision 77 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 600,032 bytes. The 200,000-track fixture opened in 202 µs with 537 reads
+was 608,312 bytes. The 200,000-track fixture opened in 415 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 267 µs. Device timing remains unknown.
+132 browse passes took 474 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:
@@ -3477,6 +3519,7 @@ which items those are.** At this moment:
 |---|---|
 | First Install from welcome to DFU and boot, retry after a failed eject, and both guided repair backup choices | §7.2, §8.7–8.8 |
 | Warm handoff at different saved brightness levels, confirmation after promotion and silence on the next boot | §10.5, §10.7 |
+| Home preview power draw, scrolling titles during playback, Extra's history persistence and grouped settings on the panel | §4.1–4.7 |
 | Sonic DNA sync time, waveform alignment across track changes, live peaks without a profile and Sleeve contrast on the panel | §4.4, §9.10 |
 | Wheel re-touch and Hold release, paused disk standby, battery draw and the revised playing screen on the panel | §4.4, §6, §10.7 |
 | The buffer's number of seconds | §11.7 |

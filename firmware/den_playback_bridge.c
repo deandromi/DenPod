@@ -693,11 +693,11 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
 
     {
         char digits[10];
-        uint32_t n = (uint32_t)total;
+        uint32_t n = upcoming;
         uint32_t count = 0u;
         uint32_t at = 0u;
         uint32_t k;
-        const char *suf = (total == 1u) ? " track" : " tracks";
+        const char *suf = (upcoming == 1u) ? " track" : " tracks";
 
         do
         {
@@ -728,7 +728,7 @@ static void pb_sync_queue_ui(den_playback_bridge *b)
     b->app->ui_router.now_playing.queue_base = base;
     b->app->ui_router.now_playing.queue_window = window;
     b->app->ui_router.now_playing.queue_count_text =
-        (total > 0u) ? b->ui_queue_count_text : NULL;
+        (upcoming > 0u) ? b->ui_queue_count_text : NULL;
     /* Selection and top were clamped and written back before the
      * materialisation loop above; an empty run only still has to
      * publish the cleared carry and window beside them. */
@@ -1031,6 +1031,14 @@ static void pb_set_metadata(den_playback_bridge *b)
     pb_track_of(b->now_track_of, sizeof b->now_track_of, b->playing_number,
                 (count > 0u) ? (b->playing_number + count - 1u) : count);
 
+    {
+        den_ui_router *r = &b->app->ui_router;
+        unsigned i;
+        if (r->journey_count < 5u) ++r->journey_count;
+        for (i=r->journey_count-1u; i>0u; --i)
+            pb_text(r->journey[i], sizeof r->journey[i], r->journey[i-1]);
+        pb_text(r->journey[0], sizeof r->journey[0], b->now_title);
+    }
     b->app->ui_router.now_playing.title = b->now_title;
     b->app->ui_router.now_playing.artist = b->now_artist;
     b->app->ui_router.now_playing.album = b->now_album;

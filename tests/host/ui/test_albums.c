@@ -490,7 +490,48 @@ static int test_album_info_sliding_window_matches_full(void)
     return 0;
 }
 
+static int test_title_motion(void)
+{
+    den_ui_album_item items[] = {
+        {"  The Hobbit  ", "Hidden artist", NULL, 0u},
+        {"A very long album title with accents and spaces", "Artist", NULL, 1u}
+    };
+    den_ui_albums albums;
+    uint16_t x, y, left = 320u, right = 0u;
+    setup_frame();
+    den_ui_albums_init(&albums,items,2u);
+    CHECK_EQ(den_ui_albums_draw(&frame,&albums),DEN_OK);
+    for (y=111u;y<133u;y++)
+        for (x=0u;x<95u;x++)
+            if (pixel_at(x,y) != palette.rgb[DEN_UI_GROUND])
+            {
+                if (x<left) left=x;
+                if (x>right) right=x;
+            }
+    CHECK(left+right == 91u || left+right == 90u);
+    CHECK_EQ(den_ui_albums_tick(&albums,2000000u),0);
+    den_ui_albums_move(&albums,1);
+    CHECK_EQ(den_ui_albums_draw(&frame,&albums),DEN_OK);
+    save_ref_pixels();
+    CHECK_EQ(den_ui_albums_tick(&albums,1199999u),0);
+    CHECK_EQ(den_ui_albums_tick(&albums,1u),1);
+    for (x=0;x<130u;x++) (void)den_ui_albums_tick(&albums,50000u);
+    CHECK_EQ(den_ui_albums_draw(&frame,&albums),DEN_OK);
+    CHECK(frame_mismatches()>0u);
+    for (y=111u;y<133u;y++)
+        for (x=0;x<280u;x++)
+            if (x<102u || x>=170u)
+                CHECK_EQ(pixel_at(x,y),ref_pixels[(unsigned)y*320u+x]);
+    den_ui_albums_move(&albums,-1);
+    CHECK_EQ(albums.title_step,0u);
+    den_ui_albums_move(&albums,1);
+    CHECK_EQ(den_ui_albums_draw(&frame,&albums),DEN_OK);
+    CHECK_EQ(frame_mismatches(),0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    {"title_motion", test_title_motion},
     { "albums_guards_and_empty", test_albums_guards_and_empty },
     { "albums_grid_scroll_and_select", test_albums_grid_scroll_and_select },
     { "albums_draw_ring_and_covers", test_albums_draw_ring_and_covers },

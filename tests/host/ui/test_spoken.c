@@ -129,9 +129,9 @@ static int test_audiobooks_grid_and_progress(void)
     den_ui_audiobooks_init(&ab, books, 4u);
     ab.count_text = "4 books";
     CHECK_EQ(den_ui_audiobooks_draw(&frame, &ab), DEN_OK);
-    /* Progress bar at bottom of cover 0 (y = 42 + 68 - 2 = 108). */
-    CHECK_EQ(pixel_at(12u, 108u), palette.rgb[DEN_UI_ACCENT]);
-    CHECK_EQ(pixel_at(79u, 108u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    /* Progress bar at bottom of cover 0 (y = 40 + 68 - 2 = 106). */
+    CHECK_EQ(pixel_at(12u, 106u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(79u, 106u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
 
     den_ui_audiobooks_select(&ab, 3u);
     CHECK_EQ(den_ui_audiobooks_press_center(&ab, &chosen), 1u);

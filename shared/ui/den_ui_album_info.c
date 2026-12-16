@@ -8,10 +8,10 @@
 #define INFO_TEXT_X 92u
 #define INFO_TEXT_MAX_W (INFO_RIGHT_END - INFO_TEXT_X)
 #define INFO_RULE_Y 120u
-#define INFO_LIST_Y0 128u
-#define INFO_ROW_H 26u
+#define INFO_LIST_Y0 126u
+#define INFO_ROW_H 27u
 #define INFO_TRACK_NUM_X 12u
-#define INFO_TRACK_TITLE_X 28u
+#define INFO_TRACK_TITLE_X 40u
 
 /* Windowed lookup: tracks[k] holds logical index (tracks_base + k). A
  * logical index outside [tracks_base, tracks_base + tracks_window) has no
@@ -158,13 +158,13 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
     den_ui_albums_draw_cover_68(frame, INFO_COVER_X, INFO_COVER_Y,
                                 info->meta.cover_68, info->meta.cover_kind);
 
-    den_ui_type_draw_clipped(frame, DEN_UI_NAME, INFO_TEXT_X, 62,
+    den_ui_type_draw_clipped(frame, DEN_UI_TRACK, INFO_TEXT_X, 64,
                              INFO_TEXT_MAX_W, info->meta.title, DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 80,
+    den_ui_type_draw_clipped(frame, DEN_UI_INFO, INFO_TEXT_X, 84,
                              INFO_TEXT_MAX_W, info->meta.artist, DEN_UI_INK);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 96,
+    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 98,
                              INFO_TEXT_MAX_W, info->meta.line1, DEN_UI_MUTED);
-    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 109,
+    den_ui_type_draw_clipped(frame, DEN_UI_META, INFO_TEXT_X, 111,
                              INFO_TEXT_MAX_W, info->meta.line2, DEN_UI_MUTED);
 
     (void)den_ui_hairline(frame, INFO_MARGIN, INFO_RULE_Y, DEN_UI_COLUMN);
@@ -223,7 +223,7 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
             }
         }
         title_max = (avail > dur_w) ? (uint16_t)(avail - dur_w) : 0u;
-        den_ui_type_draw_clipped(frame, DEN_UI_NAME, INFO_TRACK_TITLE_X,
+        den_ui_type_draw_clipped(frame, DEN_UI_INFO, INFO_TRACK_TITLE_X,
                                  (int16_t)baseline, title_max, tr->title,
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
     }

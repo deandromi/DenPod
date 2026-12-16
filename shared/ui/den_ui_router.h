@@ -179,6 +179,12 @@ typedef struct den_ui_router
     den_ui_accent accent;                 /* §5.6, a setting (§4.7 row 7) */
     den_ui_palette palette;               /* accent applied; draw installs it */
 
+    uint8_t category, category_row, extras_page, history_open;
+    /* Five most recent archived rounds per game, little-endian scores. */
+    uint8_t rounds[5][5][6];
+    uint8_t rounds_dirty;
+    char journey[5][64];
+    uint8_t journey_count;
     den_ui_root root;                     /* owned screens and root state */
     den_ui_settings settings;
     den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
@@ -430,6 +436,8 @@ den_err den_ui_router_handle_event(den_ui_router *router,
 /* Install the router's palette on `frame` and draw the active screen through
  * it. DEN_ERR_ARGUMENT for a NULL frame or router, DEN_ERR_STATE for an unbound
  * frame or a library screen whose state has not been pointed at anything. */
+/* A local resident row, or 256 when the window is empty. */
+unsigned den_ui_router_preview_slot(unsigned index, unsigned count, unsigned base, unsigned window);
 den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router);
 
 #endif /* DEN_UI_ROUTER_H_INCLUDED */

@@ -6,7 +6,7 @@
 
 #define GAMES_MARGIN 12u
 #define GAMES_ROW_Y0 42u
-#define GAMES_ROW_STEP 32u
+#define GAMES_ROW_STEP 25u
 #define GAMES_BAR_X 0u
 #define GAMES_FOOTER_Y 224u
 
@@ -185,7 +185,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
     {
         return DEN_ERR_STATE;
     }
-    if ((uint32_t)games->selected >= DEN_UI_GAMES_COUNT)
+    if ((uint32_t)games->selected >= 7u)
     {
         return DEN_ERR_ARGUMENT;
     }
@@ -197,11 +197,12 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
     den_ui_frame_set_clip(frame, 0u, 0u, DEN_FB_W, DEN_FB_H);
     (void)den_ui_fill(frame, full, DEN_UI_GROUND);
 
-    den_ui_albums_draw_header(frame, "Games", NULL, DEN_UI_ROOM_QUIET);
+    den_ui_albums_draw_header(frame, "Extra's", "Games & music", DEN_UI_ROOM_QUIET);
 
-    for (i = 0u; i < DEN_UI_GAMES_COUNT; i++)
+    (void)den_ui_hairline(frame,12,168,296);
+    for (i = 0u; i < 7u; i++)
     {
-        uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + (i * GAMES_ROW_STEP));
+        uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + (i * GAMES_ROW_STEP) + (i>=5u ? 8u : 0u));
         uint16_t baseline = (uint16_t)(row_y + 18u);
         uint8_t is_selected = (games->selected == (uint8_t)i);
 
@@ -216,9 +217,9 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
         }
         (void)den_ui_type_draw(frame, DEN_UI_NAME, GAMES_MARGIN,
-                               (int16_t)baseline, game_labels[i],
+                               (int16_t)baseline, i<5u ? game_labels[i] : i==5u ? "Sonic DNA" : "Musical Journey",
                                is_selected ? DEN_UI_ACCENT : DEN_UI_INK);
-        if (games->values[i] != NULL)
+        if (i<5u && games->values[i] != NULL)
         {
             uint32_t vw = den_ui_type_width(DEN_UI_META, games->values[i]);
             uint16_t vx = (vw < (uint32_t)(DEN_FB_W - GAMES_MARGIN))
@@ -231,15 +232,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
         }
     }
 
-    {
-        const char *hint = "Hold Centre in a game for options";
-        uint32_t hw = den_ui_type_width(DEN_UI_META, hint);
-        uint16_t hx = (hw < DEN_FB_W) ? (uint16_t)((DEN_FB_W - hw) >> 1)
-                                     : GAMES_MARGIN;
-
-        (void)den_ui_type_draw(frame, DEN_UI_META, hx, GAMES_FOOTER_Y, hint,
-                               DEN_UI_MUTED);
-    }
-
+    (void)den_ui_type_draw(frame,DEN_UI_META,246,193,"Profile",DEN_UI_MUTED);
+    (void)den_ui_type_draw(frame,DEN_UI_META,246,218,"Recent",DEN_UI_MUTED);
     return DEN_OK;
 }
