@@ -1145,3 +1145,11 @@ void den_usb_bridge_shutdown(den_usb_bridge *bridge)
         bridge->identify_tries = 0u;
     }
 }
+
+uint8_t den_usb_bridge_needs_boost(const den_usb_bridge *bridge)
+{
+    return ((bridge->active != 0u)
+            || ((bridge->vbus != 0u)
+                && (bridge->state != DEN_USB_BRIDGE_CHARGER_IDLE)
+                && (bridge->state != DEN_USB_BRIDGE_EJECTED_LATCHED))) ? 1u : 0u;
+}

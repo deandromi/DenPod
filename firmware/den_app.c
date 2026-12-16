@@ -1070,10 +1070,8 @@ static void app_enter_light_off(den_app *app)
  * (§3.6: "wake without moving" is the dark screen's rule), and the idle timer
  * restarts from here. A sleep that already fired is cancelled by the same
  * touch. On a panel wake the order is the panel's own: the LCD clock is
- * restored first, den_bringup_wake repairs the frame and lights the panel
- * last (its contract), and a picture that changed while dark is then
- * redrawn and flushed to completion inside this same pass — no pass ever
- * shows the light on over a stale frame. */
+ * restored first, changes are drawn in memory, then den_bringup_wake
+ * transfers the picture before lighting the panel. */
 static void app_note_activity(den_app *app)
 {
     app->last_activity_us = den_time_now();
@@ -1086,42 +1084,27 @@ static void app_note_activity(den_app *app)
             (app->redraw_needed_on_wake != 0u) || (app->draw_pending != 0u)
                 ? 1u
                 : 0u);
-        uint8_t woke = 0u;
 
         app->light_off = 0u;
-        if (was_asleep != 0u)
+        if ((was_asleep != 0u) && (app_panel_usable(app) != 0u))
         {
             if (app->lcd_clock_fn != NULL)
-            {
                 app->lcd_clock_fn(app->lcd_clock_ctx, 1u);
-            }
-            if (app_panel_usable(app) != 0u)
-            {
-                if (den_bringup_wake(&app->bringup) == DEN_OK)
-                {
-                    woke = 1u;
-                }
-            }
+            /* Compose in RAM. Wake transfers the latest picture before
+             * enabling the light, including when GRAM lost power. */
             app->panel_asleep = 0u;
-            if ((woke != 0u) && (need_redraw != 0u))
+            if (((need_redraw != 0u) && (app_draw_router(app) != DEN_OK))
+                || (den_bringup_wake(&app->bringup) != DEN_OK))
             {
-                if (app_draw_router(app) == DEN_OK)
-                {
-                    app->ui_dirty = 1u;
-                    app_flush_complete(app);
-                    if ((app->bringup.fb.flushing == 0u)
-                        && (den_fb_dirty_rows(&app->bringup.fb) == 0u))
-                    {
-                        app->ui_dirty = 0u;
-                        app->draw_pending = 0u;
-                    }
-                }
+                app->display_faults++;
+                app->panel_asleep = 1u;
+                app->light_off = 1u;
+                app->redraw_needed_on_wake = 1u;
+                return;
             }
+            app->ui_dirty = 0u;
+            app->draw_pending = 0u;
             app->redraw_needed_on_wake = 0u;
-            if ((woke == 0u) && (app->light != NULL))
-            {
-                (void)den_backlight_on(app->light);
-            }
         }
         else if (app->light != NULL)
         {
@@ -2488,12 +2471,12 @@ uint8_t den_app_desired_cpu_perf(const den_app *app, uint8_t usb_active,
     return (uint8_t)DEN_BOARD_PERF_NORMAL;
 }
 
-/* The WFI budget for the next loop pass. Zero — no sleep — while USB is up,
+/* The WFI budget for the next loop pass. Zero — no sleep — during USB negotiation or data,
  * disk IO is busy, or a frame is still being pushed. Lit idle gets 8 ms, so
  * a wheel turn or button still lands well inside the 33 ms pass budget.
  * Dark playback gets 45 ms: the 1 MiB PCM ring holds ~5.9 s and each
  * 4,096-frame I2S half ~93 ms, so a 45 ms park cannot starve either. Dark
- * and paused gets the full 100 ms on the way to auto-standby. */
+ * and paused reserves half the 100 ms wake budget for debounce and drawing. */
 uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
                                  uint8_t busy_io)
 {
@@ -2506,11 +2489,14 @@ uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
     {
         return 0u;
     }
-    /* A pending edge needs another sample before a dark idle interval.
-     * Sample a partial detent at the input slice until it expires. */
+    if ((app->light_off == 0u) && (app->draw_pending != 0u))
+        return 0u;
+    /* Stay responsive across detent boundaries. A finger resting partway
+     * through a detent should not keep the CPU polling at full speed. */
     if ((app->input.wheel.raw != app->input.wheel.stable)
-        || (app->input.wheel.quarter != 0))
-        return 4000u;
+        || ((app->hold_active == 0u) && (app->input.wheel.phase_valid != 0u)
+            && (den_time_since(app->input.wheel.phase_since) < 32000u)))
+        return DEN_APP_INPUT_SLICE_US;
     if (app->light_off == 0u)
     {
         return 8000u;
@@ -2520,7 +2506,7 @@ uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
     {
         return 45000u;
     }
-    return 100000u;
+    return 50000u;
 }
 
 /* The disk-sleep moment. While playing, the burst's end is the moment when

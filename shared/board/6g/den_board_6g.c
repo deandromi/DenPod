@@ -1048,6 +1048,16 @@ den_err den_board_6g_wheel_init(void)
     return DEN_OK;
 }
 
+static int32_t wheel_distance(uint8_t from, uint8_t to)
+{
+    int32_t diff = (int32_t)to - (int32_t)from;
+    if (diff < -((int32_t)DEN_WHEEL_POSITIONS / 2))
+        diff += (int32_t)DEN_WHEEL_POSITIONS;
+    else if (diff > ((int32_t)DEN_WHEEL_POSITIONS / 2))
+        diff -= (int32_t)DEN_WHEEL_POSITIONS;
+    return diff;
+}
+
 uint32_t den_board_6g_wheel_read(void)
 {
     static const uint32_t phase_bits[4] = {
@@ -1084,6 +1094,17 @@ uint32_t den_board_6g_wheel_read(void)
                             s_wheel_touched = 1u;
                             s_wheel_virt_pos = pos;
                         }
+                        else
+                        {
+                            int32_t pending = wheel_distance(s_wheel_virt_pos,
+                                                             s_wheel_target_pos);
+                            int32_t motion = wheel_distance(s_wheel_target_pos, pos);
+                            /* Drop unreported motion on reversal. Keep the
+                             * phase so the decoder sees one legal edge. */
+                            if (((pending > 0) && (motion < 0))
+                                || ((pending < 0) && (motion > 0)))
+                                s_wheel_virt_pos = s_wheel_target_pos;
+                        }
                         s_wheel_target_pos = pos;
                     }
                 }
@@ -1102,16 +1123,7 @@ uint32_t den_board_6g_wheel_read(void)
 
     if ((s_wheel_touched != 0u) && (s_wheel_virt_pos != s_wheel_target_pos))
     {
-        int32_t diff = (int32_t)s_wheel_target_pos - (int32_t)s_wheel_virt_pos;
-
-        if (diff < -((int32_t)DEN_WHEEL_POSITIONS / 2))
-        {
-            diff += (int32_t)DEN_WHEEL_POSITIONS;
-        }
-        else if (diff > ((int32_t)DEN_WHEEL_POSITIONS / 2))
-        {
-            diff -= (int32_t)DEN_WHEEL_POSITIONS;
-        }
+        int32_t diff = wheel_distance(s_wheel_virt_pos, s_wheel_target_pos);
         if (diff > 0)
         {
             s_wheel_phase = (uint8_t)((s_wheel_phase + 1u) & 3u);

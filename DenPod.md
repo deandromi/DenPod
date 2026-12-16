@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 67 · 57d1f8c · 2026-12-16
+> Revision: 68 · d1f568d · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -2198,7 +2198,15 @@ re-initialising from scratch.
 On a warm handoff the firmware keeps the inherited light level until saved
 brightness is available. It skips redundant brightness writes. Paused audio
 prefetch can yield to idle and disk standby. The first touch anchors the
-wheel position, and partial detents request the 4 ms input interval.
+wheel position. A reversal discards unreported motion in the old direction.
+The firmware requests a 4 ms interval for 32 ms after each wheel edge, even
+across a detent boundary. Dark paused idle is capped at 50 ms to leave time
+for debounce and repaint. Charger idle and latched eject allow CPU idle
+between USB polls. These are policy bounds in the firmware governor.
+
+On wake the firmware draws pending changes into RAM before the display
+service transfers dirty rows or restores lost panel memory. A failed wake
+keeps the light off until a successful retry.
 
 **Almost nothing, almost always.** §3.3's rule stands: a visible start-up exists
 in exactly three cases — coming out of Apple's Disk Mode, a completely empty
@@ -3377,11 +3385,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 66 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
+Host evidence for revision 68 from `make -j4 -f mk/firmware.mk firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 555,160 bytes. The 200,000-track fixture opened in 214 µs with 537 reads
+was 555,480 bytes. The 200,000-track fixture opened in 186 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 176 µs. Device timing remains unknown.
+132 browse passes took 238 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:

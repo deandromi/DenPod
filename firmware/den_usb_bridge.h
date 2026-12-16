@@ -277,6 +277,9 @@ void den_usb_bridge_set_music_window(den_usb_bridge *bridge,
  */
 void den_usb_bridge_poll(den_usb_bridge *bridge);
 
+/* Cable power alone does not require the data path's CPU budget. */
+uint8_t den_usb_bridge_needs_boost(const den_usb_bridge *bridge);
+
 /*
  * Take the LUN down without asking the next boot to distrust the volume: the
  * cache is flushed, the controller stopped and the ATA rail removed, exactly as

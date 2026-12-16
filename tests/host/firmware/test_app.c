@@ -1564,6 +1564,7 @@ static int case_panel_sleep_suppresses_clock_and_wakes(void)
 {
     static den_playback_bridge playback;
     struct lcd_clock_rec rec;
+    uint32_t flushes;
     uint32_t marks;
     uint32_t clock_count;
     uint32_t timeout_ms;
@@ -1615,6 +1616,7 @@ static int case_panel_sleep_suppresses_clock_and_wakes(void)
 
     /* The wake press: clock restored, panel woken and repainted, light on,
      * selection untouched (the press is consumed by the wake). */
+    flushes = app.bringup.fb.stat.flushes;
     CHECK(press(DEN_WHEEL_RAW_CENTRE));
     (void)flush_to_idle();
     CHECK_EQ(app.light_off, 0u);
@@ -1626,7 +1628,23 @@ static int case_panel_sleep_suppresses_clock_and_wakes(void)
     CHECK_EQ(fp_get()->display_on, 1u);
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
     CHECK_EQ(app.redraw_needed_on_wake, 0u);
+    CHECK_EQ(app.bringup.fb.stat.flushes, flushes + 1u);
     CHECK_EQ(app.last_drawn_elapsed_s, 8u);
+
+    /* A refused wake leaves the light off until a successful retry. */
+    den_fake_time_advance((timeout_ms * 1000u) + 1u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.panel_asleep, 1u);
+    app.bringup.lcd.initialised = 0u;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(fp_get()->light_on, 0u);
+    CHECK_EQ(app.light_off, 1u);
+    CHECK(app.display_faults != 0u);
+    app.bringup.lcd.initialised = 1u;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(fp_get()->light_on, 1u);
+    CHECK_EQ(app.panel_asleep, 0u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
 
     den_app_set_lcd_clock(&app, NULL, NULL);
     app.playback = NULL;
@@ -1886,11 +1904,20 @@ static int case_power_governor_helpers(void)
     app.ui_dirty = 0u;
 
     app.light_off = 0u;
+    app.draw_pending = 1u;
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 0u);
+    app.draw_pending = 0u;
+    app.input.wheel.phase_valid = 1u;
+    app.input.wheel.phase_since = den_time_now() - 32000u;
     CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 8000u);
     app.light_off = 1u;
-    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 100000u);
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 50000u);
+    app.input.wheel.phase_since = den_time_now();
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 4000u);
     app.input.wheel.quarter = 1;
     CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 4000u);
+    den_fake_time_advance(32000u);
+    CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 50000u);
     app.input.wheel.quarter = 0;
     app.input.wheel.raw ^= 4u;
     CHECK_EQ(den_app_desired_idle_us(&app, 0u, 0u), 4000u);

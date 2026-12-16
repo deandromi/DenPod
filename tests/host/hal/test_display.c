@@ -332,6 +332,15 @@ static int case_wake_keeps_gram(void)
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_LCD), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_DMAC0), 1);
     CHECK_EQ(den_fake_clock_enabled(DEN_CLOCK_GATE_GPIO), 1);
+
+    CHECK_EQ(den_bringup_sleep(&b), DEN_OK);
+    den_fb_fill_rect(&b.fb, 0u, 10u, (uint16_t)DEN_FB_W, 1u,
+                     (den_rgb565)DEN_RGB565_BLUE);
+    CHECK_EQ(den_bringup_wake(&b), DEN_OK);
+    CHECK_EQ(fp_get()->dma_transfers, transfers_before + 1u);
+    CHECK_EQ(fp_pixel(0u, 10u), DEN_RGB565_BLUE);
+    CHECK_EQ(fp_pixel(0u, 11u), DEN_RGB565_RED);
+    CHECK_EQ(fp_get()->faults_gram_while_asleep, 0u);
     return 0;
 }
 
@@ -713,6 +722,12 @@ static int case_board_preinit(void)
     den_hw_write32(0x3C200018u, 0xC02A001Au);
     CHECK_EQ(den_board_6g_wheel_read(), 2u);
     den_hw_write32(0x3C200018u, 0xC029001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 0u);
+    /* Reverse before the eight pending positions have drained. */
+    den_hw_write32(0x3C200018u, 0xC032001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 2u);
+    den_hw_write32(0x3C200018u, 0xC031001Au);
+    CHECK_EQ(den_board_6g_wheel_read(), 0u);
     CHECK_EQ(den_board_6g_wheel_read(), 0u);
     return 0;
 }

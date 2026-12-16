@@ -588,6 +588,7 @@ static int plug_and_connect_phy(void)
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.active, 0u);
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_PHY_UP_NO_HOST);
+    CHECK_EQ(den_usb_bridge_needs_boost(&bridge), 1u);
     CHECK_EQ(cable.inits, 1u);
     CHECK(cable.cb != NULL);
     /* usb_power(0,0) at PHY-up: last GPIO write is charge-disabled. */
@@ -609,6 +610,7 @@ static int host_appears_and_ready(void)
     den_usb_bridge_poll(&bridge); /* settle done: controller power-up */
     den_usb_bridge_poll(&bridge); /* IDENTIFY + window selection */
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_READY);
+    CHECK_EQ(den_usb_bridge_needs_boost(&bridge), 1u);
     return 0;
 }
 
@@ -1031,6 +1033,7 @@ static int case_eject_latches_without_reset(void)
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.active, 0u);
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_EJECTED_LATCHED);
+    CHECK_EQ(den_usb_bridge_needs_boost(&bridge), 0u);
     CHECK_EQ(bridge.require_vbus_cycle, 1u);
     CHECK_EQ(bridge.should_reset, 0u);
     CHECK_EQ(cable.stops, 1u);
@@ -1197,6 +1200,7 @@ static int case_charger_timeout_and_late_host(void)
     now_ms += DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS + 1u;
     den_usb_bridge_poll(&bridge);
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_CHARGER_IDLE);
+    CHECK_EQ(den_usb_bridge_needs_boost(&bridge), 0u);
     CHECK_EQ(bridge.active, 0u); /* the Charging screen may show now */
     CHECK_EQ(bridge.usb_ready, 1u); /* but the PHY stayed connected */
     CHECK_EQ(cable.stops, 0u);

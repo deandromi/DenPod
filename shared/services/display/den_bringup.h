@@ -72,7 +72,7 @@ den_err den_bringup_bar_step(den_bringup *b);
 den_err den_bringup_sleep(den_bringup *b);
 
 /* The other half, and the one rule: the panel is brought back, the frame is
- * repaired *first* if the sleep cut the supply, and only then is the light
+ * updated from dirty rows or rebuilt if the supply was cut, and only then is the light
  * allowed on. There is no path through this function that lights a blank
  * panel. */
 den_err den_bringup_wake(den_bringup *b);

@@ -100,7 +100,7 @@ static uint32_t s_clock_rem_us;
 /* Wave 4's adaptive poll cadence. Lit (or plugged): the battery ADC every
  * 2 s, the hold switch and the USB bridge every 20 ms — the numbers this
  * loop has always run at. Dark and unplugged (pocket playback): the ADC
- * stretches to 30 s and hold/USB to 100 ms, because nothing on a dark,
+ * stretches to 30 s and Hold to 40 ms and USB to 100 ms, because nothing on a dark,
  * cable-less device can arrive faster than a pocket allows. The loop
  * rewrites all three each pass from the same condition. */
 #define DEN_MAIN_BATTERY_DARK_MS 30000u
@@ -150,8 +150,8 @@ static void fw_lcd_clock_cb(void *context, uint8_t on)
 
 /* The wheel word den_app's input service polls: the board's raw word plus
  * the hold switch OR'd in (§6.6). The hold read is I2C, throttled to every
- * 20 ms; between reads the last answer stands, so a switch flip is seen
- * within one wheel poll of the throttle expiring, never later than 20 ms. */
+ * 20 ms when lit and 40 ms on dark battery power. The first wheel poll
+ * after that interval samples the switch again. */
 static uint32_t fw_wheel_read(void)
 {
     uint32_t raw = 0u;
@@ -739,7 +739,7 @@ void den_main(void)
              * cadence this pass chooses: the standby interlock (plugged —
              * VBUS, a USB session, or the charging screen — never powers
              * off), the adaptive poll intervals (dark and unplugged
-             * stretches the ADC to 30 s and hold/USB to 100 ms), and the
+             * stretches the ADC to 30 s and Hold to 40 ms and USB to 100 ms), and the
              * clickwheel rail, which follows Hold so the wheel controller
              * is unpowered exactly while it is blocked. */
             s_app.charging_active =
@@ -750,7 +750,7 @@ void den_main(void)
             if ((s_app.light_off != 0u) && (s_usb.vbus == 0u)
                 && (s_usb.active == 0u)) {
                 s_battery_interval_ms = DEN_MAIN_BATTERY_DARK_MS;
-                s_hold_interval_ms = DEN_MAIN_POLL_DARK_MS;
+                s_hold_interval_ms = 2u * DEN_MAIN_POLL_MS;
                 s_usb_interval_ms = DEN_MAIN_POLL_DARK_MS;
             } else {
                 s_battery_interval_ms = DEN_MAIN_BATTERY_MS;
@@ -864,8 +864,7 @@ void den_main(void)
              * CPU level only when it actually changes, and park in WFI
              * for whatever budget the policy grants. */
             {
-                uint8_t usb_active =
-                    ((s_usb.active != 0u) || (s_usb.vbus != 0u)) ? 1u : 0u;
+                uint8_t usb_active = den_usb_bridge_needs_boost(&s_usb);
                 uint8_t needs_boost =
                     den_playback_bridge_needs_cpu_boost(&s_playback);
                 uint8_t disk_sleeping = s_storage.disk_sleeping;
@@ -935,6 +934,14 @@ void den_main(void)
 
                 idle_us = den_app_desired_idle_us(&s_app, usb_active,
                                                   busy_io);
+                /* A late host must still get the normal cable poll cadence. */
+                if ((idle_us != 0u) && (s_usb.vbus != 0u)) {
+                    uint32_t elapsed = fw_clock_ms(NULL) - s_usb_poll_ms;
+                    uint32_t remaining = (elapsed >= s_usb_interval_ms)
+                        ? 0u : (s_usb_interval_ms - elapsed) * 1000u;
+                    if (idle_us > remaining)
+                        idle_us = remaining;
+                }
                 if (idle_us > 0u) {
                     (void)den_board_6g_idle_us(idle_us);
                 }

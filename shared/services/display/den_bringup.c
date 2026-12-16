@@ -238,18 +238,14 @@ den_err den_bringup_wake(den_bringup *b)
         return err;
     }
 
-    /* If the sleep cut the panel's supply, its GRAM is gone and the picture has
-     * to be rebuilt from the framebuffer before anything is lit. If it did not,
-     * the panel still holds the picture and touching GRAM at all would be the
-     * work this design refuses to do on a wake. The fact is the driver's
-     * has_frame, set and cleared where the panel table meets the controller;
-     * the bring-up does not keep a second copy of it.
-     *
-     * Either way the light comes last: see the order below, which has no branch
-     * that could put it anywhere else. */
+    /* Lost GRAM needs a full image. Retained GRAM only needs the rows
+     * drawn during wake. Complete both paths before enabling the light. */
     if (b->lcd.has_frame == 0u)
     {
         den_fb_mark_all(&b->fb);
+    }
+    if (den_fb_dirty_rows(&b->fb) != 0u)
+    {
         err = den_bringup_flush(b);
         if (err != DEN_OK)
         {
