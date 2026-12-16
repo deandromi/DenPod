@@ -1613,6 +1613,8 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
     }
     if (*row)
     {
+        if (chess && (event == DEN_UI_INPUT_PREV || event == DEN_UI_INPUT_NEXT))
+            delta = event == DEN_UI_INPUT_NEXT ? 1 : -1;
         if (event != DEN_UI_INPUT_CENTER)
             r->confirm_restart = 0u;
         if (event == DEN_UI_INPUT_MENU)
@@ -1677,7 +1679,7 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
         }
         return;
     }
-    if (event == DEN_UI_INPUT_CENTER_HOLD || (!tiles && event == DEN_UI_INPUT_PLAY_PAUSE) ||
+    if (event == DEN_UI_INPUT_CENTER_HOLD || (!tiles && !chess && event == DEN_UI_INPUT_PLAY_PAUSE) ||
         (event == DEN_UI_INPUT_CENTER &&
          ((tiles && (!r->game2048.won || r->game2048.over)) || (sudoku && r->sudoku.solved) ||
           (chess && c->result) ||
@@ -1714,26 +1716,17 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
             (void)den_ui_game2048_move(&r->game2048, dir);
         }
     }
-    else if (event == DEN_UI_INPUT_MENU)
-    {
-        if (chess && c->from != 64u)
-        {
-            c->cursor = c->from;
-            c->from = 64u;
-            c->promotion = 0u;
-        }
-        else
-            den_ui_router_menu(r);
-    }
     else if (chess)
     {
         if (event == DEN_UI_INPUT_CENTER)
             den_ui_chess_choose(c);
-        else if (delta)
-            den_ui_chess_turn(c, delta);
-        else if (!c->promotion && (event == DEN_UI_INPUT_NEXT || event == DEN_UI_INPUT_PREV))
-            den_ui_chess_turn(c, event == DEN_UI_INPUT_NEXT ? 8 : -8);
+        else if (event == DEN_UI_INPUT_MENU || event == DEN_UI_INPUT_PLAY_PAUSE)
+            den_ui_chess_step(c, 0, event == DEN_UI_INPUT_MENU ? -1 : 1);
+        else if (event == DEN_UI_INPUT_PREV || event == DEN_UI_INPUT_NEXT)
+            den_ui_chess_step(c, event == DEN_UI_INPUT_PREV ? -1 : 1, 0);
     }
+    else if (event == DEN_UI_INPUT_MENU)
+        den_ui_router_menu(r);
     else if (sudoku)
     {
         if (event == DEN_UI_INPUT_CENTER)
@@ -1798,7 +1791,8 @@ static den_err draw_game_options(den_ui_frame *frame, const den_ui_router *r)
     }
     den_ui_type_draw_centered(frame, DEN_UI_META, 228,
                               r->confirm_restart ? "Centre confirms   ·   Menu cancels"
-                                                 : "Wheel chooses   ·   Centre selects",
+                              : chess ? "Prev / Next choose   ·   Centre selects"
+                                      : "Wheel chooses   ·   Centre selects",
                               DEN_UI_MUTED);
     return DEN_OK;
 }

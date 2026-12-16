@@ -401,12 +401,12 @@ static int visit_screen(den_ui_screen screen)
      * does nothing (the host owns that screen); Menu held still leaves. */
     CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_MENU),
              DEN_OK);
-    if (screen == DEN_UI_SCREEN_GAME2048)
+    if (screen == DEN_UI_SCREEN_GAME2048 || screen == DEN_UI_SCREEN_CHESS)
     {
         uint32_t step;
         /* Menu moved up. Leave through the fourth option instead. */
-        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_GAME2048);
-        CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
+        CHECK_EQ(app.ui_router.active, screen);
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER_HOLD), DEN_OK);
         for (step = 0u; step < 3u; step++)
             CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_DOWN), DEN_OK);
         CHECK_EQ(app.ui_router.game_options, 4u);

@@ -1036,9 +1036,27 @@ static int case_direct_game_keys(void)
     CHECK(pass_ok());
     CHECK_EQ(app.ui_router.game_options, 1u);
     CHECK_EQ(app.ui_router.chess.from, 64u);
+    CHECK(press(DEN_WHEEL_RAW_NEXT));
+    CHECK_EQ(app.ui_router.game_options, 2u);
+    CHECK(press(DEN_WHEEL_RAW_PREV));
     CHECK(press(DEN_WHEEL_RAW_CENTRE));
     CHECK_EQ(app.ui_router.game_options, 0u);
     CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK_EQ(app.ui_router.chess.cursor, 44u);
+    CHECK(press(DEN_WHEEL_RAW_PREV));
+    CHECK_EQ(app.ui_router.chess.cursor, 43u);
+    CHECK(press(DEN_WHEEL_RAW_NEXT));
+    CHECK(press(DEN_WHEEL_RAW_PLAY));
+    CHECK_EQ(app.ui_router.chess.cursor, 52u);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    CHECK_EQ(app.ui_router.chess.cursor, 52u);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.chess.pos.board[36], 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SUDOKU), DEN_OK);
     CHECK(press(DEN_WHEEL_RAW_PLAY));
     CHECK_EQ(app.ui_router.game_options, 1u);
@@ -1114,7 +1132,8 @@ static int case_games_persist_across_reboot(void)
     app.ui_router.chess.pos.mode = 0u;
     app.ui_router.chess.hints = 0u;
     den_ui_chess_choose(&app.ui_router.chess);
-    den_ui_chess_turn(&app.ui_router.chess, -16);
+    den_ui_chess_step(&app.ui_router.chess, 0, -1);
+    den_ui_chess_step(&app.ui_router.chess, 0, -1);
     den_ui_chess_choose(&app.ui_router.chess);
     for (i = 0; i < 2; i++)
     {

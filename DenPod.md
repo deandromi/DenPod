@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 71 · e9a7d4b · 2026-12-16
+> Revision: 72 · 844f2e7 · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -781,9 +781,12 @@ Key 3 holds the chess position, last move, cursor, opponent and move hints.
 Keys 4 and 5 keep the two music rounds by content hash, including order,
 score and revealed answers. If a track is gone, the game deals again.
 
-Chess uses Centre to pick and move, Menu to cancel and Previous or Next to
-jump ranks. With hints on, turning after selection cycles legal targets.
-Play opens options for two people or an Easy or Normal iPod opponent.
+Chess uses Menu, Next, Play and Previous for one square up, right, down
+and left respectively. Movement stops at the board edge. Turning the wheel
+leaves the cursor in place. Centre selects a piece, deselects it on its own
+square or confirms a move. The direction buttons cycle promotion choices.
+Hold Centre for options. Previous and Next browse the choices, including
+Back to Games and the two-player, Easy and Normal opponent modes.
 The computer examines one origin per pass. Castling, en passant, promotion,
 mate and stalemate are supported. The game draws after 100 quiet half-moves
 or with bare kings and at most one minor piece. Repetition is not tracked.
@@ -3421,11 +3424,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 71 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
+Host evidence for revision 72 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 595,936 bytes. The 200,000-track fixture opened in 208 µs with 537 reads
+was 595,976 bytes. The 200,000-track fixture opened in 238 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 272 µs. Device timing remains unknown.
+132 browse passes took 270 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:
@@ -3454,7 +3457,7 @@ which items those are.** At this moment:
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
 | The unified sleep timer from 10 to 120 minutes in tens and End of album, its persisted choice across a power cycle, and its companion byte-32 import | §4.1, §6.6 |
 | The 12-row Settings list, the battery icon rule (list/header only) and 2048/Sudoku buttons and animation timing | §4.4, §4.7 |
-| All five games across a power cycle, chess readability and wheel control, five-second clips and queue restoration on real files, and Timeline after a library sync | §4.1, §4.3 |
+| All five games across a power cycle, chess readability and directional buttons, five-second clips and queue restoration on real files, and Timeline after a library sync | §4.1, §4.3 |
 | ReplayGain tags past 64 KiB and lyrics at the 96-line / 96-byte / 8 KiB caps from real files on the device | §4.4, §11.12 |
 | The companion's 2026-12-14/15 connected flows — library browse/removal, storage breakdown, safe eject, playlists/M3U, podcast refresh/OPML/bulk download, menu bar extra, drag/drop and folder import, sync cancel and parallel conversion, local preferences and cover cache | §7.3, §7.5, §7.6, §7.7 |
 | The cost of probing both MBR readings on a real 6G — the state log and the HFS+ headers are read at both candidate bases before either is believed | §9.2 |

@@ -249,29 +249,19 @@ static void play(den_ui_chess *g, int a, int b, int promotion)
     assess(g);
 }
 
-void den_ui_chess_turn(den_ui_chess *g, int delta)
+void den_ui_chess_step(den_ui_chess *g, int dx, int dy)
 {
+    int file = (g->cursor & 7) + dx;
+    int rank = (g->cursor >> 3) + dy;
     if (cpu(g) || g->result)
         return;
     if (g->promotion)
-        g->promotion = (uint8_t)(2 + ((g->promotion - 2 + delta) & 3));
-    else if (g->hints && g->from != NONE && mag(delta) == 1)
     {
-        /* Turn to the next legal target, including wraparound. Visit
-         * nearby ranks first when moving towards the opponent. */
-        int i, b = g->cursor;
-        for (i = 0; i < 64; i++)
-        {
-            b = (b + (g->pos.side ? delta : -delta)) & 63;
-            if (den_ui_chess_legal(&g->pos, g->from, b))
-            {
-                g->cursor = (uint8_t)b;
-                break;
-            }
-        }
+        g->promotion = (uint8_t)(2 + ((g->promotion + 2 + dx + dy) & 3));
+        return;
     }
-    else
-        g->cursor = (uint8_t)((g->cursor + delta) & 63);
+    if (file >= 0 && file < 8 && rank >= 0 && rank < 8)
+        g->cursor = (uint8_t)(rank * 8 + file);
 }
 
 void den_ui_chess_choose(den_ui_chess *g)
@@ -597,9 +587,9 @@ den_err den_ui_chess_draw(den_ui_frame *f, const den_ui_chess *g)
                 : g->from != NONE      ? "Move"
                                        : "Pick",
                 DEN_UI_INK);
-    chess_label(f, 288, 133, DEN_UI_META, "Menu", DEN_UI_MUTED);
-    chess_label(f, 288, 150, DEN_UI_INFO, g->from == NONE ? "Back" : "Cancel", DEN_UI_INK);
-    chess_label(f, 288, 174, DEN_UI_META, "Play", DEN_UI_MUTED);
+    chess_label(f, 288, 133, DEN_UI_META, "Buttons", DEN_UI_MUTED);
+    chess_label(f, 288, 150, DEN_UI_INFO, g->promotion ? "Choose" : "Cursor", DEN_UI_INK);
+    chess_label(f, 288, 174, DEN_UI_META, "Hold Ctr", DEN_UI_MUTED);
     chess_label(f, 288, 191, DEN_UI_INFO, "Options", DEN_UI_INK);
     return DEN_OK;
 }

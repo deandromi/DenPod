@@ -774,10 +774,19 @@ static int test_chess(void)
         for (b = 0; b < 64; b++)
             count += den_ui_chess_legal(&g.pos, a, b);
     CHECK_EQ(count, 20);
+    g.cursor = 0u;
+    den_ui_chess_step(&g, -1, 0);
+    den_ui_chess_step(&g, 0, -1);
+    CHECK_EQ(g.cursor, 0);
+    g.cursor = 63u;
+    den_ui_chess_step(&g, 1, 0);
+    den_ui_chess_step(&g, 0, 1);
+    CHECK_EQ(g.cursor, 63);
+    g.cursor = 52u;
     den_ui_chess_choose(&g);
-    den_ui_chess_turn(&g, 1);
+    den_ui_chess_step(&g, 0, -1);
     CHECK_EQ(g.cursor, 44);
-    den_ui_chess_turn(&g, 1);
+    den_ui_chess_step(&g, 0, -1);
     CHECK_EQ(g.cursor, 36);
     den_ui_chess_choose(&g);
     for (a = 0; a < 63; a++)
@@ -818,7 +827,7 @@ static int test_chess(void)
     CHECK_EQ(den_ui_chess_restore(&g, &p), 1);
     chess_move(&g, 8, 0);
     CHECK_EQ(g.promotion, 5);
-    den_ui_chess_turn(&g, 1);
+    den_ui_chess_step(&g, 1, 0);
     den_ui_chess_choose(&g);
     CHECK_EQ(g.pos.board[0], 2);
     return 0;
