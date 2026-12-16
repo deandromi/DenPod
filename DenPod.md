@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 74 · 8ea9aeb · 2026-12-16
+> Revision: 75 · a5415ac · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -847,9 +847,13 @@ what pays for the artist level. Nothing may add a fifth.
 Full has two layouts. Beside cover (01, the default) centres one or two
 title lines beside a 120 px square. Artist and album share the accent line
 above. Sleeve (06) uses a 156 px artwork column with the album and artist
-below. The column takes the most frequent RGB333 colour sampled every
-four pixels from the 112 px cover. The renderer darkens bright colours
-for label contrast and uses navy when the cover is missing. The right column holds the playback state, track number,
+below. The label background blends six overlapping regions of the 112 px
+cover in two rows of three. Each region averages 16 × 16 samples. A gentle
+fade towards the bottom preserves tonal variation on solid covers. Bright
+colours are limited for contrast. A 4 × 4 dither softens RGB565 banding.
+Missing covers retain the navy fallback.
+The staged simulator follows sync’s artwork order from embedded art to
+folder art and finally the Companion cache. The right column holds the playback state, track number,
 title, format and progress. Both scale the existing 112 px source one scan
 line at a time. Missing artwork uses the original 112 px placeholder.
 The optional format line shows the decoder’s sample rate and source bit
@@ -3456,11 +3460,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 74 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
+Host evidence for revision 75 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 599,392 bytes. The 200,000-track fixture opened in 175 µs with 537 reads
+was 599,920 bytes. The 200,000-track fixture opened in 220 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 252 µs. Device timing remains unknown.
+132 browse passes took 191 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:

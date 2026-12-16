@@ -333,6 +333,18 @@ static int test_np_art_and_audio(void)
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
     green = pixel_at(4u, 170u);
     CHECK(green != red && ((green >> 6) & 31u) > (green >> 11));
+    /* Three colour fields must survive the blur without a hard seam. */
+    for (i = 0; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; i++)
+    {
+        unsigned x = i % DEN_UI_NP_COVER_SIZE;
+        cover_pattern[i] = x < 36u ? 0xf800u : x < 76u ? 0x07e0u : 0x001fu;
+    }
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK((pixel_at(4u, 160u) >> 11) > (pixel_at(78u, 160u) >> 11));
+    CHECK((pixel_at(78u, 160u) & 0x7e0u) > (pixel_at(4u, 160u) & 0x7e0u));
+    CHECK((pixel_at(150u, 160u) & 31u) > (pixel_at(78u, 160u) & 31u));
+    CHECK((pixel_at(39u, 160u) >> 11) < (pixel_at(4u, 160u) >> 11));
+    CHECK((pixel_at(39u, 160u) >> 11) > (pixel_at(78u, 160u) >> 11));
     np.cover_112 = NULL;
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
     CHECK(pixel_at(4u, 170u) != green && pixel_at(4u, 170u) != red);

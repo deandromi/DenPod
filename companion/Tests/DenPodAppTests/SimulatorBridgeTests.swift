@@ -307,16 +307,34 @@ final class SimulatorControllerTests: XCTestCase {
         let playlist = DenPodPlaylist(name: "Simulator Mix",
                                       trackPaths: [path])
 
+        // A yellow folder cover, with no embedded metadata in the WAV.
+        let yellow = try XCTUnwrap(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4/5ABAATDAeF8S1P5AAAAAElFTkSuQmCC"))
+        try yellow.write(to: folder.appendingPathComponent("Cover.PNG"))
         let note = await controller.loadStagedLibrary(
             tracks: [track],
             stagedFiles: [hash: wavURL],
             playlists: [playlist],
-            settings: DeviceSettings())
+            settings: DeviceSettings(updatedUnixSeconds: 1800000000, playerLayout: .sleeve))
 
         XCTAssertTrue(note.hasPrefix("Loaded 1 staged track"), note)
         XCTAssertEqual(controller.mountedVolumeLabel, "Staged Library")
         XCTAssertTrue(controller.status.booted)
         XCTAssertEqual(controller.status.screen, SimScreen.root.rawValue)
+        XCTAssertTrue(note.contains("1 cover"), note)
+        for _ in 0..<3 { controller.tapButton(.centre) }
+        XCTAssertEqual(controller.status.screen, SimScreen.nowPlaying.rawValue)
+        let image = try XCTUnwrap(controller.screenImage)
+        let data = try XCTUnwrap(image.dataProvider?.data)
+        let pixels = try XCTUnwrap(CFDataGetBytePtr(data))
+        var tones = Set<UInt8>()
+        for y in [160, 195, 234] {
+            let at = y * image.bytesPerRow + 4 * 4
+            XCTAssertGreaterThan(pixels[at], pixels[at + 2])
+            XCTAssertGreaterThan(pixels[at + 1], pixels[at + 2])
+            tones.insert(pixels[at])
+        }
+        XCTAssertEqual(tones.count, 3)
     }
 
     func testWheelMathMapsQuadrantsAnglesAndScrollDirection() {

@@ -4539,7 +4539,7 @@ private enum AudioInspection {
 /// so this is the first two rungs only: the file's own art, then a cover a person
 /// put beside the album. A file with neither returns nil and §7.5's `lookUp`
 /// stays available to the caller.
-private enum CoverArt {
+enum CoverArt {
 
     static func imageData(for url: URL) async -> Data? {
         if let embedded = await embeddedArtwork(for: url) { return embedded }

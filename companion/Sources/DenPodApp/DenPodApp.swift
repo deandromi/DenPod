@@ -92,7 +92,8 @@ public struct DenPodApp: App {
                         tracks: store.stagedTracks,
                         stagedFiles: store.simulatorStagedFiles,
                         playlists: store.playlists,
-                        settings: store.deviceSettings
+                        settings: store.deviceSettings,
+                        cachedArtwork: store.cachedArtwork(for:)
                     )
                 }
             )

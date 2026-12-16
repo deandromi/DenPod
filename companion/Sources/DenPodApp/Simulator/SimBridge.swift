@@ -796,7 +796,8 @@ public final class DenPodSimulatorController {
     public func loadStagedLibrary(tracks: [Track],
                                   stagedFiles: [ContentHash: URL],
                                   playlists: [DenPodPlaylist],
-                                  settings: DeviceSettings) async -> String {
+                                  settings: DeviceSettings,
+                                  cachedArtwork: (ContentHash) -> Data? = { _ in nil }) async -> String {
         guard let library, isRunning else {
             return "Start the simulator before loading a staged library."
         }
@@ -860,7 +861,7 @@ public final class DenPodSimulatorController {
                 bitrateKilobits: 0)
             records.append(record)
 
-            if let art = await Self.embeddedArtworkData(for: source),
+            if let art = await CoverArt.imageData(for: source) ?? cachedArtwork(track.contentHash),
                let images = DenPodCoverWriter.coverData(from: art),
                (try? DenPodCoverWriter.write(images,
                                              hash64: record.contentHashLow,
@@ -1133,44 +1134,4 @@ public final class DenPodSimulatorController {
         }.value
     }
 
-    private nonisolated static func embeddedArtworkData(for url: URL) async -> Data? {
-        await Task.detached(priority: .utility) {
-            let asset = AVURLAsset(url: url)
-
-            if let items = try? await asset.load(.commonMetadata) {
-                for item in items where item.commonKey == .commonKeyArtwork {
-                    if let data = try? await item.load(.dataValue), !data.isEmpty {
-                        return data
-                    }
-                }
-            }
-
-            let formats: [AVMetadataFormat] = [
-                .id3Metadata, .iTunesMetadata, .quickTimeMetadata,
-            ]
-            for format in formats {
-                guard let items = try? await asset.loadMetadata(for: format) else {
-                    continue
-                }
-                for item in items {
-                    guard let data = try? await item.load(.dataValue),
-                          isImage(data) else { continue }
-                    return data
-                }
-            }
-            return nil
-        }.value
-    }
-
-    private nonisolated static func isImage(_ data: Data) -> Bool {
-        guard data.count >= 4 else { return false }
-        let bytes = [UInt8](data.prefix(4))
-        return (bytes[0] == 0xFF && bytes[1] == 0xD8)
-            || (bytes[0] == 0x89 && bytes[1] == 0x50
-                && bytes[2] == 0x4E && bytes[3] == 0x47)
-            || (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46)
-            || (bytes[0] == 0x42 && bytes[1] == 0x4D)
-            || (bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A)
-            || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00)
-    }
 }
