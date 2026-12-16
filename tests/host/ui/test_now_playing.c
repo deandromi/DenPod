@@ -69,7 +69,7 @@ static int test_np_title_wrap(void)
         CHECK(first != 0u);
         CHECK(second != 0u);
     }
-    /* A single cap-height line sits halfway down the 112 px sleeve. */
+    /* A single cap-height line sits halfway down the 120 px sleeve. */
     np.title = "ON";
     np.artist = "Dave Brubeck";
     np.album = "Time Out";
@@ -215,10 +215,10 @@ static int test_np_draw_all_views(void)
     /* The slider spans the full column. The thumb stays in bounds at
      * both extremes and the clock redraw erases its previous position. */
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(80u, 188u), palette.rgb[DEN_UI_ACCENT]);
-    CHECK_EQ(pixel_at(240u, 188u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
-    CHECK(pixel_at(148u, 188u) != palette.rgb[DEN_UI_GROUND]);
-    CHECK_EQ(pixel_at(160u, 188u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(80u, 192u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(240u, 192u), palette.rgb[DEN_UI_HAIRLINE_ROLE]);
+    CHECK(pixel_at(148u, 192u) != palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(160u, 192u), palette.rgb[DEN_UI_ACCENT]);
     np.progress_255 = 0u;
     np.volume_255 = 255u;
     np.shuffle = 0u;
@@ -226,13 +226,13 @@ static int test_np_draw_all_views(void)
     np.show_format = 0u;
     np.duration = "4:41";
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(24u, 188u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(24u, 192u), palette.rgb[DEN_UI_GROUND]);
     CHECK_EQ(pixel_at(307u, 231u), palette.rgb[DEN_UI_ACCENT]);
     np.progress_255 = 255u;
     CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
-    CHECK_EQ(pixel_at(60u, 188u), palette.rgb[DEN_UI_ACCENT]);
-    CHECK_EQ(pixel_at(296u, 188u), palette.rgb[DEN_UI_GROUND]);
-    CHECK_EQ(pixel_at(308u, 188u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(60u, 192u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(296u, 192u), palette.rgb[DEN_UI_GROUND]);
+    CHECK_EQ(pixel_at(308u, 192u), palette.rgb[DEN_UI_GROUND]);
 
     /* MINIMAL */
     den_ui_now_playing_press_center(&np);
@@ -288,7 +288,7 @@ static int test_np_lyrics_scroll_and_carry_scrub(void)
     np.progress_255 = 128u;
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
 
-    CHECK_EQ(pixel_at(160u, 188u), palette.rgb[DEN_UI_ACCENT]);
+    CHECK_EQ(pixel_at(164u, 192u), palette.rgb[DEN_UI_ACCENT]);
 
     /* Queue carrying draw shows wider 5px accent bar and MOVING tint */
     np.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
@@ -342,35 +342,42 @@ static int test_np_draw_clock_matches_full(void)
     CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_ERR_ARGUMENT);
     np.view = (uint8_t)DEN_UI_NP_VIEW_FULL;
 
-    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-
-    /* Advance one second: timestamps and progress move, nothing else. */
-    np.elapsed = "4:42";
-    np.remaining = "-4:40";
-    np.progress_255 = 200u;
-
-    /* Rebinding clears the dirty rows but not the pixels already drawn. */
-    den_fb_bind(&fb, pixels, NULL);
-    den_ui_frame_bind(&frame, &fb);
-    den_ui_frame_set_palette(&frame, &palette);
-    CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
-    dirty = den_fb_dirty_rows(&fb);
-    CHECK(dirty > 0u);
-    CHECK(dirty < DEN_FB_H);
-    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    for (np.layout = 0u; np.layout < DEN_UI_NP_LAYOUT_COUNT; np.layout++)
+    for (np.progress_style = 0u; np.progress_style < DEN_UI_NP_STYLE_COUNT; np.progress_style++)
     {
-        clock_snapshot[i] = pixels[i];
-    }
+        np.progress_255 = 100u;
+        np.elapsed = "4:41";
+        np.remaining = "-4:41";
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
 
-    den_fb_bind(&fb, pixels, NULL);
-    den_ui_frame_bind(&frame, &fb);
-    den_ui_frame_set_palette(&frame, &palette);
-    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
-    for (i = 0u; i < DEN_FB_PIXELS; i++)
-    {
-        if (pixels[i] != clock_snapshot[i])
+        /* Advance one second: timestamps and progress move, nothing else. */
+        np.elapsed = "4:42";
+        np.remaining = "-4:40";
+        np.progress_255 = 200u;
+
+        /* Rebinding clears the dirty rows but not the pixels already drawn. */
+        den_fb_bind(&fb, pixels, NULL);
+        den_ui_frame_bind(&frame, &fb);
+        den_ui_frame_set_palette(&frame, &palette);
+        CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
+        dirty = den_fb_dirty_rows(&fb);
+        CHECK(dirty > 0u);
+        CHECK(dirty < DEN_FB_H);
+        for (i = 0u; i < DEN_FB_PIXELS; i++)
         {
-            mismatches++;
+            clock_snapshot[i] = pixels[i];
+        }
+
+        den_fb_bind(&fb, pixels, NULL);
+        den_ui_frame_bind(&frame, &fb);
+        den_ui_frame_set_palette(&frame, &palette);
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        for (i = 0u; i < DEN_FB_PIXELS; i++)
+        {
+            if (pixels[i] != clock_snapshot[i])
+            {
+                mismatches++;
+            }
         }
     }
     CHECK_EQ(mismatches, 0u);

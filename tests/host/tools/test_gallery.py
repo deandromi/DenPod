@@ -62,6 +62,11 @@ EXTRA_IDS = [
     "14c_np_lyrics",
     "14d_np_queue",
     "14e_np_volume",
+    "14_np_beside_playhead",
+    "14_np_beside_waveform",
+    "14_np_sleeve_waveform",
+    "14_np_sleeve_studio",
+    "14_np_sleeve_playhead",
 ]
 EXPECTED_IDS = SCREEN_IDS + STATE_IDS + ACCENT_IDS + EXTRA_IDS
 
@@ -164,6 +169,11 @@ class GalleryTest(unittest.TestCase):
             "14c_np_lyrics": "14_now_playing",
             "14d_np_queue": "14_now_playing",
             "14e_np_volume": "14_now_playing",
+            "14_np_beside_playhead": "14_now_playing",
+            "14_np_beside_waveform": "14_now_playing",
+            "14_np_sleeve_waveform": "14_now_playing",
+            "14_np_sleeve_studio": "14_now_playing",
+            "14_np_sleeve_playhead": "14_now_playing",
         }
         self.assertEqual(set(bases), set(EXTRA_IDS))
         for extra, base in bases.items():

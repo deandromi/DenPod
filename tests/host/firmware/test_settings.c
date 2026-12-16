@@ -365,6 +365,49 @@ static void build_battery_settings_bin(uint8_t out[DEN_PREFS_SETTINGS_BIN_BYTES]
     out[63] = (uint8_t)((crc >> 24) & 0xFFu);
 }
 
+static int case_player_styles(void)
+{
+    struct den_state_media handle = tsm_handle();
+    uint8_t bin[DEN_PREFS_SETTINGS_BIN_BYTES];
+    uint32_t crc;
+    unsigned i;
+    if (seed_store() || boot_with_store(&store))
+        return 1;
+    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    den_ui_settings_select(&app.ui_router.settings, DEN_UI_ROUTER_ROW_PLAYER_LAYOUT);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
+    den_ui_settings_select(&app.ui_router.settings, DEN_UI_ROUTER_ROW_PROGRESS);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    if (boot_with_store(&store_again))
+        return 1;
+    CHECK_EQ(app.ui_router.now_playing.layout, DEN_UI_NP_SLEEVE);
+    CHECK_EQ(app.ui_router.now_playing.progress_style, DEN_UI_NP_PLAYHEAD);
+    for (i = 0; i < 8; i++)
+    {
+        unsigned j;
+        build_battery_settings_bin(bin, 0u, 3000u + i);
+        bin[34] = (uint8_t)(i == 6 ? 2 : i & 1u);
+        bin[35] = (uint8_t)(i == 6 ? 0 : i >> 1);
+        crc = test_crc32c(bin, 60u);
+        for (j = 0; j < 4; j++)
+            bin[60+j] = (uint8_t)(crc >> (8*j));
+        if (i < 6)
+        {
+            CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
+            CHECK_EQ(app.ui_router.now_playing.layout, bin[34]);
+            CHECK_EQ(app.ui_router.now_playing.progress_style, bin[35]);
+        }
+        else
+            CHECK(den_app_import_settings_bin(&app, bin, sizeof bin) != DEN_OK);
+    }
+    CHECK_EQ(app.ui_router.now_playing.layout, DEN_UI_NP_SLEEVE);
+    CHECK_EQ(app.ui_router.now_playing.progress_style, DEN_UI_NP_WAVEFORM);
+    CHECK_EQ(app.prefs_faults, 0u);
+    return 0;
+}
+
 static int case_battery_icon_restores_persists_and_imports(void)
 {
     struct den_state_media handle = tsm_handle();
@@ -522,6 +565,7 @@ int main(void)
           case_a_bound_library_names_the_count },
         { "brightness restores, persists and writes PMU register 0x28",
           case_brightness_persists_and_writes_pmu },
+        { "player choices survive reboot and import", case_player_styles },
         { "battery icon restores, persists and imports from byte 33",
           case_battery_icon_restores_persists_and_imports },
         { "sleep timer restores, persists and imports byte 32",

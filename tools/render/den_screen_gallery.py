@@ -419,12 +419,12 @@ def capture_gallery(sim: Simulator) -> list:
     capture_frame(sim, frames, "01b_albums_letter_ladder",
                   "Albums: letter ladder")
 
-    # §4.7's twelve Settings rows with seven visible: the last rows need a scroll.
+    # §4.7's fourteen Settings rows with seven visible: the last rows need a scroll.
     show(sim, SETTINGS)
     sim.wheel(4)
     capture_frame(sim, frames, "12b_settings_lower", "Settings: lower rows")
-    # Reach row zero even at one row per detent from the last of 12 rows.
-    sim.wheel(-11)
+    # Reach row zero even at one row per detent from the last of 14 rows.
+    sim.wheel(-13)
     # Album view is a persisted preference and the Albums screen draws a cover
     # grid in both values, so the row's own text is the state to capture.
     sim.press(DEN_SIM_BTN_CENTRE)
@@ -458,6 +458,22 @@ def capture_gallery(sim: Simulator) -> list:
     sim.wheel(10)  # the transient volume bar, drawn only in Full
     capture_frame(sim, frames, "14e_np_volume", "Now Playing: Volume")
     sim.wheel(-10)
+
+    # Reach every other full-player combination via the actual settings rows.
+    sim.advance(2_100_000)
+    for layout, style in [
+        ("beside", "playhead"), ("beside", "waveform"),
+        ("sleeve", "waveform"), ("sleeve", "studio"), ("sleeve", "playhead")
+    ]:
+        show(sim, SETTINGS)
+        sim.wheel(14)
+        if (layout, style) == ("sleeve", "waveform"):
+            sim.advance(400_000)
+            sim.wheel(-1)
+        sim.press(DEN_SIM_BTN_CENTRE)
+        show(sim, NOW_PLAYING)
+        capture_frame(sim, frames, f"14_np_{layout}_{style}",
+                      f"Now Playing: {layout}, {style}")
 
     return frames
 

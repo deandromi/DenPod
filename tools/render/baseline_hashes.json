@@ -74,20 +74,20 @@
     },
     "12_settings": {
       "label": "Settings",
-      "sha256": "7b9d6e45ba6644c7ead52c42c857758e86d45d0620286659361d47e04a81a6d1",
-      "sim_hash": 504711390,
+      "sha256": "9cd7ff1a2ca8e14322bde62f8d52d46288d46b6ce4e61f020535aa801375509d",
+      "sim_hash": 3777533659,
       "unique_colors": 53
     },
     "12b_settings_lower": {
       "label": "Settings: lower rows",
-      "sha256": "ca9f04b48cb86d4c94035fb1eb49399418f3863d93d5dd5779def112afc12742",
-      "sim_hash": 4016533842,
-      "unique_colors": 50
+      "sha256": "1a6ec02c4c1e6f4434a681f2a748aba909c7f5311126eaea06060fcdc51bbcf6",
+      "sim_hash": 1387449610,
+      "unique_colors": 51
     },
     "12c_settings_album_list": {
       "label": "Settings: Album view List",
-      "sha256": "2ee7f13ed1de9feec3ea883ddadc5740e2bab79f91be0ca9aabe80fdf3bbe75b",
-      "sim_hash": 3795919724,
+      "sha256": "e906cacb56be9f5c2581207e0bf9bbaf5ca68d15b7893f1d391d08c8fb3fde5b",
+      "sim_hash": 3842994657,
       "unique_colors": 53
     },
     "13_equalizer": {
@@ -104,9 +104,39 @@
     },
     "14_now_playing": {
       "label": "Now Playing",
-      "sha256": "9b292f82704aa8f5fb80b1f2478164c0c75a6e77f29f82cf51704f5f0a08af02",
-      "sim_hash": 660977743,
-      "unique_colors": 66
+      "sha256": "f3cc425b7c7e3562928a4ddd908b45136be9b69bb2eb2245517523fd0374f607",
+      "sim_hash": 2287980384,
+      "unique_colors": 67
+    },
+    "14_np_beside_playhead": {
+      "label": "Now Playing: beside, playhead",
+      "sha256": "228f35492a46a138226c7aeaf60b01bc740e9d8870f60cb62abe436d0352be9e",
+      "sim_hash": 2545065675,
+      "unique_colors": 55
+    },
+    "14_np_beside_waveform": {
+      "label": "Now Playing: beside, waveform",
+      "sha256": "c0a9cb7990247fc3dc8898516d8636599e4452c6be5bfa5278e5c5b49903b7a0",
+      "sim_hash": 581608847,
+      "unique_colors": 55
+    },
+    "14_np_sleeve_playhead": {
+      "label": "Now Playing: sleeve, playhead",
+      "sha256": "8dc34584f9aeb624920d54a03a2739d9962abf3bcc4405aaaabf397a2285b148",
+      "sim_hash": 449587530,
+      "unique_colors": 75
+    },
+    "14_np_sleeve_studio": {
+      "label": "Now Playing: sleeve, studio",
+      "sha256": "b93deaff4c077ecdebc755d16312e95a0a82d72343589c5a4f51638ae99a817f",
+      "sim_hash": 35996381,
+      "unique_colors": 87
+    },
+    "14_np_sleeve_waveform": {
+      "label": "Now Playing: sleeve, waveform",
+      "sha256": "91f45b18b0f09d1841d92e9ce1faadbcd28fcc51af4dc0a518a4208bed145e22",
+      "sim_hash": 3913853190,
+      "unique_colors": 75
     },
     "14b_np_minimal": {
       "label": "Now Playing: Minimal",
@@ -128,9 +158,9 @@
     },
     "14e_np_volume": {
       "label": "Now Playing: Volume",
-      "sha256": "403493a46914db24aba7ab927c21a6ff4083fdfa4d73618e7642ef2d4ce18576",
-      "sim_hash": 2037224372,
-      "unique_colors": 66
+      "sha256": "93d0a22eea0505c0c6098e10bebf811bbbaef157b05a8f94f078fde79a299e56",
+      "sim_hash": 253769547,
+      "unique_colors": 67
     },
     "15_charging": {
       "label": "Charging",
@@ -152,32 +182,32 @@
     },
     "accent_0": {
       "label": "Accent: Terracotta",
-      "sha256": "eeec847ae80704f7643fcdd1875109c53c993bf40630e7f2dd72be422ff95f11",
-      "sim_hash": 1956356278,
+      "sha256": "ca372fdf88a7ffd5e087cdad289beb48543d626c2ca8a14375e332642d58ab3d",
+      "sim_hash": 3324743791,
       "unique_colors": 52
     },
     "accent_1": {
       "label": "Accent: Blue",
-      "sha256": "e897473af63d9b64e122455b7319be3d1275fdeb10230a2ce8bd6b758919e41c",
-      "sim_hash": 2608115710,
+      "sha256": "02f667b420c00cbefdf7c72da0576afbc9a3a7559d149d0a89e1a4775060f52e",
+      "sim_hash": 3123285319,
       "unique_colors": 52
     },
     "accent_2": {
       "label": "Accent: Green",
-      "sha256": "245d6f5163811be887b112f11e8d17b862ad035c0e4d407fa7a5644a9f2d5f93",
-      "sim_hash": 4110468197,
+      "sha256": "325ce84e984a04946260e0bba10244d06f23fd17f06c8f2f9345d32abcf2978e",
+      "sim_hash": 2426007204,
       "unique_colors": 51
     },
     "accent_3": {
       "label": "Accent: Red",
-      "sha256": "a51808540c1c75663c1ce8da7eeafd2cb0cdf2be2566e253d04ade740234d0a1",
-      "sim_hash": 1193083115,
+      "sha256": "47a162eb188ce60964b510b82a57d489f2899caec8b3c2d94ef27f7ef3b4f7e9",
+      "sim_hash": 2966909070,
       "unique_colors": 52
     },
     "accent_4": {
       "label": "Accent: Indigo",
-      "sha256": "bc10a560532d02cfdb5221c93395e1486004963239c954cac8b48872639cf8fd",
-      "sim_hash": 2477576049,
+      "sha256": "2dd5319fcf599b59548401618e32909bacd2f34f1e1379185c1f7bf43b1af2a2",
+      "sim_hash": 590959244,
       "unique_colors": 52
     },
     "state_backlight_off": {

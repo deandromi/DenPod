@@ -45,12 +45,17 @@ typedef struct den_ui_np_queue_item
     const char *duration; /* UTF-8, Plex 11, right-aligned; NULL for none */
 } den_ui_np_queue_item;
 
+enum { DEN_UI_NP_BESIDE, DEN_UI_NP_SLEEVE, DEN_UI_NP_LAYOUT_COUNT };
+enum { DEN_UI_NP_STUDIO, DEN_UI_NP_PLAYHEAD, DEN_UI_NP_WAVEFORM, DEN_UI_NP_STYLE_COUNT };
+
 typedef struct den_ui_now_playing
 {
     uint8_t view;               /* den_ui_np_view (0..3) */
     uint8_t playing;            /* non-zero when playing */
     uint8_t shuffle;            /* non-zero when shuffle is on */
     uint8_t repeat;             /* den_ui_np_repeat */
+    uint8_t layout;
+    uint8_t progress_style;
     uint8_t show_format;        /* §4.4: format/bitrate toggleable in Settings */
     uint8_t progress_255;       /* 0..255 track progress */
     uint8_t volume_255;         /* 0..255 volume level */

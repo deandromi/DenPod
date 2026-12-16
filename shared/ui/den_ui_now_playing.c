@@ -193,14 +193,14 @@ static den_ui_room_state effective_room(const den_ui_now_playing *np)
     return (np->playing != 0u) ? DEN_UI_ROOM_PLAYING : DEN_UI_ROOM_QUIET;
 }
 
-static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255)
+static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255, int sleeve)
 {
     den_ui_rect r;
-    uint16_t bar_x = 42u;
-    uint16_t bar_w = 266u;
+    uint16_t bar_x = sleeve ? 200u : 42u;
+    uint16_t bar_w = (uint16_t)(NP_RIGHT_END - bar_x);
     uint16_t fill_w = (uint16_t)(((uint32_t)bar_w * (uint32_t)volume_255) >> 8);
 
-    (void)den_ui_type_draw(frame, DEN_UI_META, NP_MARGIN, 236u, "Vol",
+    (void)den_ui_type_draw(frame, DEN_UI_META, sleeve ? 170u : NP_MARGIN, 236u, "Vol",
                            DEN_UI_MUTED);
     r.x = bar_x;
     r.y = 231u;
@@ -229,71 +229,118 @@ static den_rgb565 slider_mix(den_rgb565 a, den_rgb565 b, uint32_t alpha)
     return (den_rgb565)(((rb >> 4) & 0xF81Fu) | ((g >> 4) & 0x07E0u));
 }
 
-/* The thumb is a 24 x 16 capsule. Pixel centres in half-pixel units
- * give a one-pixel transition across each edge without a square root. */
-static void draw_slider_thumb(den_ui_frame *frame, uint16_t centre, uint8_t scrub)
+/* A 20 by 14 capsule, with half-pixel coverage at the rounded ends. */
+static void draw_slider_thumb(den_ui_frame *frame, uint16_t centre, int y, uint8_t scrub)
 {
-    den_rgb565 row[24];
+    den_rgb565 row[20];
     const den_rgb565 *rgb = frame->palette->rgb;
     den_rgb565 edge = slider_mix(rgb[DEN_UI_GROUND], rgb[DEN_UI_MUTED], 9u);
-    den_rgb565 face = rgb[(scrub != 0u) ? DEN_UI_ACCENT : DEN_UI_GROUND];
-    int32_t y;
-    for (y = 0; y < 16; y++)
+    int dy;
+    for (dy = -7; dy < 7; dy++)
     {
-        int32_t x;
-        int32_t dy = 2 * y - 15;
-        for (x = 0; x < 24; x++)
+        int x;
+        int v = 2 * dy + 1;
+        for (x = 0; x < 20; x++)
         {
-            int32_t dx = (x < 8) ? 15 - 2 * x : ((x > 15) ? 2 * x - 31 : 0);
-            uint32_t d = (uint32_t)(dx * dx + dy * dy);
-            uint32_t outer = (d >= 289u) ? 0u : (d <= 225u) ? 16u : (289u - d) >> 2;
-            uint32_t inner = (d >= 225u) ? 0u : (d <= 169u) ? 16u : (225u - d) >> 2;
+            int dx = x < 7 ? 13 - 2*x : x > 12 ? 2*x - 25 : 0;
+            uint32_t d = (uint32_t)(dx*dx + v*v);
+            uint32_t outer = d >= 225u ? 0u : d <= 169u ? 16u : ((225u-d)*9u)>>5;
+            uint32_t inner = d >= 169u ? 0u : d <= 121u ? 16u : ((169u-d)*21u)>>6;
             den_rgb565 bg = rgb[DEN_UI_GROUND];
-            if ((y >= 5) && (y < 11))
-                bg = rgb[(x < 12) ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE];
+            den_rgb565 face = rgb[scrub ? DEN_UI_ACCENT : DEN_UI_GROUND];
+            if (dy >= -2 && dy <= 2)
+                bg = rgb[x < 10 ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE];
+            if (x >= 9 && x <= 10 && dy >= -3 && dy < 3)
+                face = rgb[scrub ? DEN_UI_GROUND : DEN_UI_ACCENT];
             row[x] = slider_mix(slider_mix(bg, edge, outer), face, inner);
         }
-        den_ui_frame_blit_clipped_rgb565(frame, (int32_t)centre - 12, 180 + y,
-                                          24u, 1u, row, 24u);
+        den_ui_frame_blit_clipped_rgb565(frame, (int)centre - 10, y + dy,
+                                          20u, 1u, row, 20u);
     }
 }
 
-/* Only the slider, mode and times change on a playback tick. */
+static void progress_rect(den_ui_frame *frame, int x, int y, int w, int h, den_ui_role role)
+{
+    den_ui_rect rect = { (uint16_t)x, (uint16_t)y, (uint16_t)w, (uint16_t)h };
+    if (w > 0)
+        (void)den_ui_fill(frame, rect, role);
+}
+
+static void draw_progress(den_ui_frame *frame, const den_ui_now_playing *np,
+                          int left, int y)
+{
+    int right = NP_RIGHT_END;
+    int width = right - left;
+    int pos = left + (np->progress_255 == 255u ? width :
+                      (width * np->progress_255 + 128) >> 8);
+    int x;
+    if (np->progress_style == DEN_UI_NP_STUDIO)
+    {
+        int i;
+        if (pos < left + 10) pos = left + 10;
+        if (pos > right - 10) pos = right - 10;
+        for (i = -2; i <= 2; i++)
+        {
+            int inset = i == -2 || i == 2 ? 1 : 0;
+            progress_rect(frame, left + inset, y+i, pos-left-inset, 1, DEN_UI_ACCENT);
+            progress_rect(frame, pos, y+i, right-pos-inset, 1, DEN_UI_HAIRLINE_ROLE);
+        }
+        draw_slider_thumb(frame, (uint16_t)pos, y, np->scrub_active);
+        return;
+    }
+    if (pos < left + 1) pos = left + 1;
+    if (pos > right - 2) pos = right - 2;
+    if (np->progress_style == DEN_UI_NP_WAVEFORM)
+    {
+        /* Decorative envelope, stable across ticks. Never read or decode
+         * a second stream just to paint the unplayed part of a track. */
+        const char *p = np->title;
+        uint32_t seed = 2166136261u;
+        int level = 5;
+        while (p && *p)
+            seed = (seed ^ (uint8_t)*p++) * 16777619u;
+        for (x = left; x < right; x += 4)
+        {
+            int amplitude;
+            seed = seed * 1664525u + 1013904223u;
+            level = (level + (int)(seed >> 28)) >> 1;
+            amplitude = 2 + ((level * (8 + (int)((seed >> 20) & 7u))) >> 4);
+            if (amplitude > 12) amplitude = 12;
+            if (x + 2 <= pos - 2 || x >= pos + 4)
+                progress_rect(frame, x, y-amplitude, 2, 2*amplitude,
+                              x < pos ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE);
+        }
+        progress_rect(frame, pos-1, y-14, 2, 28, np->scrub_active ? DEN_UI_INK : DEN_UI_ACCENT);
+    }
+    else
+    {
+        progress_rect(frame, left, y-2, pos-left-5, 4, DEN_UI_ACCENT);
+        progress_rect(frame, pos+5, y-2, right-pos-5, 4, DEN_UI_HAIRLINE_ROLE);
+        progress_rect(frame, pos-1, y-8, 3, 16, np->scrub_active ? DEN_UI_ACCENT : DEN_UI_INK);
+    }
+}
+
 static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     const char *mode_tag = NULL;
-    const char *right = (np->duration != NULL) ? np->duration : np->remaining;
+    const char *right = np->duration ? np->duration : np->remaining;
+    int sleeve = np->layout == DEN_UI_NP_SLEEVE;
+    uint16_t left = sleeve ? 170u : NP_MARGIN;
+    uint16_t limit = sleeve ? 66u : 92u;
+    int16_t baseline = sleeve ? 213 : 218;
     uint32_t rw = den_ui_type_width(DEN_UI_INFO, right);
-    uint16_t centre = (uint16_t)(24u + ((272u * np->progress_255 + 128u) >> 8));
-    uint16_t y;
-    den_ui_rect band = { NP_MARGIN, 180u, 296u, 44u };
-
+    den_ui_rect band = { left, 172u, (uint16_t)(NP_RIGHT_END-left), 56u };
     if (frame->palette == NULL)
         return;
-    if (np->progress_255 == 255u)
-        centre = 296u;
     (void)den_ui_fill(frame, band, DEN_UI_GROUND);
-    for (y = 0u; y < 6u; y++)
+    draw_progress(frame, np, left, sleeve ? 187 : 192);
+    if (np->elapsed)
+        (void)den_ui_type_draw_width(frame, DEN_UI_INFO, left, baseline, np->elapsed,
+                                     np->progress_style ? DEN_UI_ACCENT : DEN_UI_INK, limit);
+    if (right)
     {
-        static const uint8_t inset[6] = { 2u, 1u, 0u, 0u, 1u, 2u };
-        den_ui_rect bar = { (uint16_t)(NP_MARGIN + inset[y]),
-                            (uint16_t)(185u + y), 0u, 1u };
-        bar.w = (uint16_t)(centre - bar.x);
-        (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
-        bar.x = centre;
-        bar.w = (uint16_t)(NP_RIGHT_END - centre - inset[y]);
-        (void)den_ui_fill(frame, bar, DEN_UI_HAIRLINE_ROLE);
-    }
-    draw_slider_thumb(frame, centre, np->scrub_active);
-
-    if (np->elapsed != NULL)
-        (void)den_ui_type_draw_width(frame, DEN_UI_INFO, NP_MARGIN, 216,
-                                     np->elapsed, DEN_UI_INK, 92u);
-    if (right != NULL)
-    {
-        uint16_t rx = (uint16_t)(NP_RIGHT_END - ((rw < 92u) ? rw : 92u));
-        (void)den_ui_type_draw_width(frame, DEN_UI_INFO, rx, 216, right,
-                                     DEN_UI_MUTED, 92u);
+        uint16_t rx = (uint16_t)(NP_RIGHT_END - (rw < limit ? rw : limit));
+        (void)den_ui_type_draw_width(frame, DEN_UI_INFO, rx, baseline, right, DEN_UI_MUTED, limit);
     }
     if ((np->shuffle != 0u) && (np->repeat != (uint8_t)DEN_UI_NP_REPEAT_OFF))
     {
@@ -320,7 +367,7 @@ static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
     {
         uint32_t width = den_ui_type_width(DEN_UI_META, mode_tag);
         (void)den_ui_type_draw(frame, DEN_UI_META,
-                               (uint16_t)(160u - (width >> 1)), 215,
+                               (uint16_t)((sleeve ? 239u : 160u) - (width >> 1)), sleeve ? 225 : 215,
                                mode_tag, DEN_UI_ACCENT);
     }
 }
@@ -359,8 +406,8 @@ static size_t title_break(den_ui_style style, const char *title, uint16_t width)
     return end;
 }
 
-static void draw_track_title(den_ui_frame *frame, const char *title,
-                             uint16_t x, uint16_t width)
+static int draw_track_title(den_ui_frame *frame, const char *title,
+                             uint16_t x, uint16_t width, uint16_t centre)
 {
     den_ui_style style = DEN_UI_TRACK;
     size_t end;
@@ -368,7 +415,7 @@ static void draw_track_title(den_ui_frame *frame, const char *title,
     int16_t baseline;
 
     if ((title == NULL) || (title[0] == 0))
-        return;
+        return 0;
     end = title_break(style, title, width);
     next = title + end;
     while (*next == ' ')
@@ -383,8 +430,8 @@ static void draw_track_title(den_ui_frame *frame, const char *title,
             next++;
     }
     /* The cap-height centre of one line or the pair sits on the cover
-     * centre at y=108. Use the actual face metrics for the fallback. */
-    baseline = (int16_t)(108u + (den_ui_type_font(style)->cap >> 1));
+     * centre. Use the actual face metrics for the fallback. */
+    baseline = (int16_t)(centre + (den_ui_type_font(style)->cap >> 1));
     if (*next != 0)
         baseline = (int16_t)(baseline - 11);
     (void)den_ui_type_draw_width(frame, style, x, baseline, title, DEN_UI_INK,
@@ -392,17 +439,18 @@ static void draw_track_title(den_ui_frame *frame, const char *title,
     if (*next != 0)
         (void)den_ui_type_draw_width(frame, style, x, (int16_t)(baseline + 22),
                                      next, DEN_UI_INK, width);
+    return *next != 0;
 }
 
 static void draw_artist_album(den_ui_frame *frame, const den_ui_now_playing *np,
-                              uint16_t x, uint16_t width)
+                              uint16_t x, uint16_t width, int16_t baseline)
 {
-    uint32_t artist = den_ui_type_width(DEN_UI_META, np->artist);
-    uint32_t album = den_ui_type_width(DEN_UI_META, np->album);
+    uint32_t artist = den_ui_type_width(DEN_UI_BODY, np->artist);
+    uint32_t album = den_ui_type_width(DEN_UI_BODY, np->album);
     uint32_t available = (uint32_t)width - 13u;
     if ((artist == 0u) || (album == 0u))
     {
-        (void)den_ui_type_draw_width(frame, DEN_UI_META, x, 72,
+        (void)den_ui_type_draw_width(frame, DEN_UI_BODY, x, baseline,
                                      (artist != 0u) ? np->artist : np->album,
                                      DEN_UI_ACCENT, width);
         return;
@@ -411,39 +459,92 @@ static void draw_artist_album(den_ui_frame *frame, const den_ui_now_playing *np,
     {
         uint32_t limit = available - ((album < (available >> 1)) ? album
                                                                : (available >> 1));
-        size_t end = den_ui_type_fit(DEN_UI_META, np->artist, limit);
-        artist = den_ui_type_width_n(DEN_UI_META, np->artist, end);
+        size_t end = den_ui_type_fit(DEN_UI_BODY, np->artist, limit);
+        artist = den_ui_type_width_n(DEN_UI_BODY, np->artist, end);
     }
-    (void)den_ui_type_draw_width(frame, DEN_UI_META, x, 72, np->artist,
+    (void)den_ui_type_draw_width(frame, DEN_UI_BODY, x, baseline, np->artist,
                                  DEN_UI_ACCENT, artist);
     {
-        den_ui_rect dot = { (uint16_t)(x + artist + 5u), 67u, 3u, 3u };
+        den_ui_rect dot = { (uint16_t)(x + artist + 5u), (uint16_t)(baseline - 5), 3u, 3u };
         (void)den_ui_fill(frame, dot, DEN_UI_ACCENT);
     }
-    (void)den_ui_type_draw_width(frame, DEN_UI_META, (uint16_t)(x + artist + 13u),
-                                 72, np->album, DEN_UI_ACCENT, available - artist);
+    (void)den_ui_type_draw_width(frame, DEN_UI_BODY, (uint16_t)(x + artist + 13u),
+                                 baseline, np->album, DEN_UI_ACCENT, available - artist);
+}
+
+/* Scale the existing 112 px artwork one scan line at a time. The fixed
+ * steps are 112/120 and 112/156 in Q16, sampled at the pixel centre. */
+static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np, int sleeve)
+{
+    den_rgb565 row[156];
+    uint32_t size = sleeve ? 156u : 120u;
+    uint32_t step = sleeve ? 47052u : 61167u;
+    uint32_t y, x;
+    if (!np->cover_112)
+    {
+        draw_cover_112(frame, sleeve ? 22u : 16u, sleeve ? 22u : 53u, NULL, np->cover_kind);
+        return;
+    }
+    for (y = 0; y < size; y++)
+    {
+        uint32_t src = ((y * step + (step >> 1)) >> 16) * DEN_UI_NP_COVER_SIZE;
+        for (x = 0; x < size; x++)
+            row[x] = np->cover_112[src + ((x * step + (step >> 1)) >> 16)];
+        den_ui_frame_blit_clipped_rgb565(frame, sleeve ? 0 : 12, (int)y + (sleeve ? 0 : 49),
+                                         (uint16_t)size, 1u, row, (uint16_t)size);
+    }
+}
+
+static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np)
+{
+    den_ui_palette dark = *frame->palette;
+    den_ui_frame label = *frame;
+    int i;
+    dark.rgb[DEN_UI_GROUND] = rgb888_to_565(22, 36, 53);
+    dark.rgb[DEN_UI_INK] = frame->palette->rgb[DEN_UI_GROUND];
+    dark.rgb[DEN_UI_MUTED] = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
+    label.palette = &dark;
+    den_ui_frame_fill_clipped_rgb(frame, 0, 0, 156, 240, dark.rgb[DEN_UI_GROUND]);
+    player_cover(frame, np, 1);
+    if (np->album)
+        (void)den_ui_type_draw_width(&label, DEN_UI_NAME, 12, 187, np->album, DEN_UI_INK, 132);
+    if (np->artist)
+        (void)den_ui_type_draw_width(&label, DEN_UI_INFO, 12, 212, np->artist, DEN_UI_MUTED, 132);
+    if (np->playing)
+    {
+        for (i = 0; i < 5; i++)
+            progress_rect(frame, 170+i, 18+i, 1, 10-2*i, DEN_UI_ACCENT);
+    }
+    else
+    {
+        progress_rect(frame, 170, 18, 2, 10, DEN_UI_ACCENT);
+        progress_rect(frame, 174, 18, 2, 10, DEN_UI_ACCENT);
+    }
+    if (np->track_of)
+        (void)den_ui_type_draw_width(frame, DEN_UI_META, 182, 27, np->track_of, DEN_UI_ACCENT, 126);
+    draw_track_title(frame, np->title, 170, 138, 91);
 }
 
 static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
 {
-    uint16_t text_x = 140u;
-    uint16_t text_w = (uint16_t)(NP_RIGHT_END - text_x);
-
-    den_ui_albums_draw_header(frame, "Now playing", np->track_of,
-                              effective_room(np));
-    draw_cover_112(frame, NP_MARGIN, 52u, np->cover_112, np->cover_kind);
-    draw_artist_album(frame, np, text_x, text_w);
-    draw_track_title(frame, np->title, text_x, text_w);
-    if ((np->show_format != 0u) && (np->format != NULL))
-        (void)den_ui_type_draw_width(frame, DEN_UI_META, text_x, 152,
-                                     np->format, DEN_UI_MUTED, text_w);
-
-    draw_clock_band(frame, np);
-
-    if (np->volume_visible != 0u)
+    int sleeve = np->layout == DEN_UI_NP_SLEEVE;
+    int wrapped = 0;
+    if (sleeve)
+        draw_sleeve(frame, np);
+    else
     {
-        draw_volume_bar(frame, np->volume_255);
+        den_ui_albums_draw_header(frame, "Now playing", np->track_of, effective_room(np));
+        player_cover(frame, np, 0);
+        wrapped = draw_track_title(frame, np->title, 146, 162, 109);
+        draw_artist_album(frame, np, 146, 162, wrapped ? 79 : 89);
     }
+    if (np->show_format && np->format)
+        (void)den_ui_type_draw_width(frame, DEN_UI_META, sleeve ? 170u : 146u,
+                                     sleeve ? 154 : wrapped ? 146 : 136, np->format, DEN_UI_MUTED,
+                                     sleeve ? 138u : 162u);
+    draw_clock_band(frame, np);
+    if (np->volume_visible)
+        draw_volume_bar(frame, np->volume_255, sleeve);
 }
 
 static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
@@ -752,6 +853,8 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->playing = 0u;
     np->shuffle = 0u;
     np->repeat = (uint8_t)DEN_UI_NP_REPEAT_OFF;
+    np->layout = DEN_UI_NP_BESIDE;
+    np->progress_style = DEN_UI_NP_STUDIO;
     np->show_format = 1u;
     np->progress_255 = 0u;
     np->volume_255 = 128u;
@@ -885,7 +988,7 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
 den_err den_ui_now_playing_draw(den_ui_frame *frame,
                                 const den_ui_now_playing *np)
 {
-    if ((frame == NULL) || (frame->fb == NULL))
+    if ((frame == NULL) || (frame->fb == NULL) || (frame->palette == NULL))
     {
         return DEN_ERR_STATE;
     }
@@ -920,7 +1023,7 @@ den_err den_ui_now_playing_draw(den_ui_frame *frame,
 den_err den_ui_now_playing_draw_clock(den_ui_frame *frame,
                                       const den_ui_now_playing *np)
 {
-    if ((frame == NULL) || (frame->fb == NULL))
+    if ((frame == NULL) || (frame->fb == NULL) || (frame->palette == NULL))
     {
         return DEN_ERR_STATE;
     }

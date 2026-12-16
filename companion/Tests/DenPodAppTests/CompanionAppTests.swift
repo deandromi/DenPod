@@ -297,6 +297,23 @@ final class CompanionAppTests: XCTestCase {
 
     // MARK: - battery icon, preserved volume, monotonic timestamp
 
+    func testPlayerChoicesAreIndependentAndSyncThroughStore() throws {
+        let store = CompanionStore()
+        store.applyDeviceSettings(DeviceSettings(playerLayout: .sleeve, progressStyle: .studio))
+        XCTAssertFalse(store.settingsAndPlaylistsDirty)
+        store.progressStyle = .waveform
+        store.markSettingsChanged()
+        XCTAssertTrue(store.settingsAndPlaylistsDirty)
+        let saved = try DeviceSettings.decodeBinary(store.deviceSettings.encodeBinary())
+        XCTAssertEqual(saved.playerLayout, .sleeve)
+        XCTAssertEqual(saved.progressStyle, .waveform)
+        store.applyDeviceSettings(saved)
+        store.playerLayout = .besideCover
+        store.markSettingsChanged()
+        XCTAssertEqual(store.deviceSettings.playerLayout, .besideCover)
+        XCTAssertEqual(store.deviceSettings.progressStyle, .waveform)
+    }
+
     func testBatteryIconVisibilityRoundTripsThroughStoreAndMarksDirty() {
         let store = CompanionStore()
         XCTAssertEqual(store.batteryIconVisibility, .whenCharging)

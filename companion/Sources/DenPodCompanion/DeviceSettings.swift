@@ -232,6 +232,17 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     /// `clampedSleepTimerMinutes`); the binary decoder instead refuses a
     /// byte outside the set, mirroring the brightness byte at offset 23.
     public var sleepTimerMinutes: Int
+    /// Bytes 34 and 35 default to zero on older devices.
+    public enum PlayerLayout: UInt8, Codable, CaseIterable, Sendable {
+        case besideCover, sleeve
+    }
+
+    public enum ProgressStyle: UInt8, Codable, CaseIterable, Sendable {
+        case studio, playhead, waveform
+    }
+
+    public var playerLayout: PlayerLayout
+    public var progressStyle: ProgressStyle
     /// Battery icon visibility in `settings.bin` byte 33 (after the sleep
     /// timer at byte 32; bytes 24..31 are `updatedUnixSeconds` and are not
     /// touched by this setting).
@@ -253,7 +264,9 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         eqCustomDB: [Int8] = [0, 0, 0, 0, 0],
         updatedUnixSeconds: UInt64 = 0,
         sleepTimerMinutes: Int = 0,
-        batteryIconVisibility: BatteryIconVisibility = .whenCharging
+        batteryIconVisibility: BatteryIconVisibility = .whenCharging,
+        playerLayout: PlayerLayout = .besideCover,
+        progressStyle: ProgressStyle = .studio
     ) {
         self.accentIndex = min(accentIndex, 4)
         self.backlight = backlight
@@ -270,6 +283,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         self.eqCustomDB = Self.clampedEQBands(eqCustomDB)
         self.updatedUnixSeconds = updatedUnixSeconds
         self.sleepTimerMinutes = Self.clampedSleepTimerMinutes(sleepTimerMinutes)
+        self.playerLayout = playerLayout
+        self.progressStyle = progressStyle
         self.batteryIconVisibility = batteryIconVisibility
     }
 
@@ -289,7 +304,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         case eqCustomDB
         case updatedUnixSeconds
         case sleepTimerMinutes
-        case batteryIconVisibility
+        case batteryIconVisibility, playerLayout, progressStyle
     }
 
     /// `settings.json` is read from volumes written by older companions, so a
@@ -320,7 +335,9 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
                                                              forKey: .sleepTimerMinutes) ?? 0,
             batteryIconVisibility: try container.decodeIfPresent(
                 BatteryIconVisibility.self, forKey: .batteryIconVisibility)
-                ?? .whenCharging
+                ?? .whenCharging,
+            playerLayout: try container.decodeIfPresent(PlayerLayout.self, forKey: .playerLayout) ?? .besideCover,
+            progressStyle: try container.decodeIfPresent(ProgressStyle.self, forKey: .progressStyle) ?? .studio
         )
     }
 
@@ -381,6 +398,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         // which simply never reads it.
         block[32] = UInt8(Self.clampedSleepTimerMinutes(sleepTimerMinutes))
         block[33] = batteryIconVisibility.rawValue
+        block[34] = playerLayout.rawValue
+        block[35] = progressStyle.rawValue
 
         let crc = RecordCRC32C.checksum(block[0..<60], seed: 0)
         RecordBytes.put(crc, into: &block, at: 60)
@@ -445,6 +464,12 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             throw CodecError.invalidField("batteryIconVisibility")
         }
 
+        guard let playerLayout = PlayerLayout(rawValue: block[34]) else {
+            throw CodecError.invalidField("playerLayout")
+        }
+        guard let progressStyle = ProgressStyle(rawValue: block[35]) else {
+            throw CodecError.invalidField("progressStyle")
+        }
         let flags = RecordBytes.u16(block, at: 6)
         var bands = [Int8](repeating: 0, count: eqBandCount)
         for index in 0..<eqBandCount {
@@ -468,7 +493,9 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             eqCustomDB: bands,
             updatedUnixSeconds: RecordBytes.u64(block, at: 24),
             sleepTimerMinutes: Int(block[32]),
-            batteryIconVisibility: batteryIconVisibility
+            batteryIconVisibility: batteryIconVisibility,
+            playerLayout: playerLayout,
+            progressStyle: progressStyle
         )
     }
 }

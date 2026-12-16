@@ -865,6 +865,18 @@ den_err den_prefs_save_album_view(den_prefs *prefs, uint8_t is_list)
     return prefs_save_byte(prefs, DEN_PREFS_KEY_ALBUM_VIEW, is_list);
 }
 
+den_err den_prefs_load_player(den_prefs *prefs, uint8_t *value)
+{
+    return prefs_load_byte(prefs, DEN_PREFS_KEY_PLAYER, value);
+}
+
+den_err den_prefs_save_player(den_prefs *prefs, uint8_t value)
+{
+    if (value > 5u)
+        return DEN_ERR_ARGUMENT;
+    return prefs_save_byte(prefs, DEN_PREFS_KEY_PLAYER, value);
+}
+
 den_err den_prefs_load_show_format(den_prefs *prefs, uint8_t *enabled)
 {
     return prefs_load_byte(prefs, DEN_PREFS_KEY_SHOW_FORMAT, enabled);
@@ -1458,5 +1470,9 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
         return DEN_ERR_ARGUMENT;
     }
     out->battery_always_visible = bytes[33];
+    if (bytes[34] > 1u || bytes[35] > 2u)
+        return DEN_ERR_ARGUMENT;
+    out->player_layout = bytes[34];
+    out->progress_style = bytes[35];
     return DEN_OK;
 }

@@ -68,6 +68,12 @@ static uint32_t app_wheel_idle(void)
  * differ by ~49 days in the millisecond domain), so every idle elapsed
  * below subtracts in microseconds first and scales the difference. */
 
+/* State key 18 packs layout in bit zero and progress style in bits 1..2. */
+static uint8_t app_player_style(const den_ui_now_playing *np)
+{
+    return (uint8_t)(np->layout | (np->progress_style << 1));
+}
+
 /* The playback picture as last drawn. `/ 1000u` is the constant divisor the
  * file already uses for held times, so no divide helper appears. */
 static void app_snapshot_take(den_app *app)
@@ -103,6 +109,7 @@ static void app_snapshot_take(den_app *app)
     app->snap_view = app->ui_router.now_playing.view;
     app->snap_shuffle = app->ui_router.now_playing.shuffle;
     app->snap_repeat = app->ui_router.now_playing.repeat;
+    app->snap_player = app_player_style(&app->ui_router.now_playing);
     app->snap_show_format = app->ui_router.now_playing.show_format;
     app->snap_volume_visible = app->ui_router.now_playing.volume_visible;
     app->snap_scrub_active = app->ui_router.now_playing.scrub_active;
@@ -150,6 +157,7 @@ static uint8_t app_np_clock_only_ok(const den_app *app)
         || (np->queue_count_text != app->snap_queue_count_text)
         || (np->view != app->snap_view) || (np->shuffle != app->snap_shuffle)
         || (np->repeat != app->snap_repeat)
+        || (app_player_style(np) != app->snap_player)
         || (np->show_format != app->snap_show_format)
         || (np->volume_visible != app->snap_volume_visible)
         || (np->scrub_active != app->snap_scrub_active)
@@ -998,6 +1006,7 @@ static void app_load_settings(den_app *app)
 
     {
         uint8_t av = den_ui_router_album_view_list(&app->ui_router);
+        uint8_t player = 0u;
         uint8_t sf = den_ui_router_show_format(&app->ui_router);
         uint8_t rg = (uint8_t)den_ui_router_replaygain(&app->ui_router);
         den_prefs_eq_custom eqc;
@@ -1019,6 +1028,9 @@ static void app_load_settings(den_app *app)
             (void)den_ui_router_set_show_format(&app->ui_router, sf);
         }
         app->show_format_saved = den_ui_router_show_format(&app->ui_router);
+        if (app->prefs && den_prefs_load_player(app->prefs, &player) == DEN_OK)
+            (void)den_ui_router_set_player(&app->ui_router, player & 1u, player >> 1);
+        app->player_saved = app_player_style(&app->ui_router.now_playing);
 
         if ((app->prefs != NULL)
             && (den_prefs_load_replaygain(app->prefs, &rg) == DEN_OK)
@@ -1059,6 +1071,13 @@ static void app_persist_extra_settings(den_app *app)
     uint8_t eq_diff = 0u;
     uint32_t i;
 
+    uint8_t player = app_player_style(&app->ui_router.now_playing);
+    if (player != app->player_saved)
+    {
+        app->player_saved = player;
+        if (app->prefs && den_prefs_save_player(app->prefs, player) != DEN_OK)
+            app->prefs_faults++;
+    }
     if (av != app->album_view_saved)
     {
         app->album_view_saved = av;
@@ -2897,6 +2916,7 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     (void)den_ui_router_set_album_view_list(&app->ui_router,
                                             bin.album_view_list);
     (void)den_ui_router_set_show_format(&app->ui_router, bin.show_format);
+    (void)den_ui_router_set_player(&app->ui_router, bin.player_layout, bin.progress_style);
     (void)den_ui_router_set_replaygain(&app->ui_router,
                                        (den_ui_rg_mode)bin.replaygain_mode);
     (void)den_ui_router_set_battery_always_visible(

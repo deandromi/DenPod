@@ -3,6 +3,26 @@ import XCTest
 
 final class DeviceSettingsTests: XCTestCase {
 
+    func testPlayerStylesRoundTripAndLegacyDefaults() throws {
+        for layout in DeviceSettings.PlayerLayout.allCases {
+            for style in DeviceSettings.ProgressStyle.allCases {
+                let value = DeviceSettings(playerLayout: layout, progressStyle: style)
+                let bytes = value.encodeBinary()
+                XCTAssertEqual(bytes[34], layout.rawValue)
+                XCTAssertEqual(bytes[35], style.rawValue)
+                XCTAssertEqual(try DeviceSettings.decodeBinary(bytes), value)
+                let json = try JSONEncoder().encode(value)
+                XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: json), value)
+            }
+        }
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(DeviceSettings())) as? [String: Any])
+        old.removeValue(forKey: "playerLayout")
+        old.removeValue(forKey: "progressStyle")
+        let legacy = try JSONDecoder().decode(DeviceSettings.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(legacy.playerLayout, .besideCover)
+        XCTAssertEqual(legacy.progressStyle, .studio)
+    }
+
     private var repositoryRoot: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

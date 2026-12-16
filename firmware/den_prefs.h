@@ -90,6 +90,7 @@
 #define DEN_PREFS_KEY_BATTERY_ICON 15u
 #define DEN_PREFS_KEY_SLEEP_ALBUM 16u
 #define DEN_PREFS_KEY_GAME_OPTIONS 17u
+#define DEN_PREFS_KEY_PLAYER 18u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
@@ -216,6 +217,8 @@ typedef struct den_prefs_settings_bin
     uint8_t eq_preset;
     uint8_t volume_255;
     uint8_t album_view_list;
+    uint8_t player_layout;
+    uint8_t progress_style;
     uint8_t show_format;
     uint8_t replaygain_mode;
     uint8_t eq_custom_active;
@@ -365,6 +368,8 @@ den_err den_prefs_load_resumes(den_prefs *prefs, const uint64_t *hashes,
 den_err den_prefs_load_album_view(den_prefs *prefs, uint8_t *is_list);
 den_err den_prefs_save_album_view(den_prefs *prefs, uint8_t is_list);
 
+den_err den_prefs_load_player(den_prefs *prefs, uint8_t *value);
+den_err den_prefs_save_player(den_prefs *prefs, uint8_t value);
 den_err den_prefs_load_show_format(den_prefs *prefs, uint8_t *enabled);
 den_err den_prefs_save_show_format(den_prefs *prefs, uint8_t enabled);
 

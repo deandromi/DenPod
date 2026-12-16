@@ -71,8 +71,10 @@
 #define DEN_UI_ROUTER_DEPTH 4u
 
 /* §4.7's seven rows plus §5.6's accent, Repeat, ReplayGain, Brightness and
- * the header Battery icon: twelve rows, seven visible at a time. */
-#define DEN_UI_ROUTER_ROWS 12u
+ * the header Battery icon and two player choices: fourteen rows, seven visible at a time. */
+#define DEN_UI_ROUTER_ROWS 14u
+#define DEN_UI_ROUTER_ROW_PLAYER_LAYOUT 12u
+#define DEN_UI_ROUTER_ROW_PROGRESS 13u
 #define DEN_UI_ROUTER_ROW_ALBUM_VIEW 0u
 #define DEN_UI_ROUTER_ROW_FORMAT 1u
 #define DEN_UI_ROUTER_ROW_EQUALIZER 2u
@@ -205,7 +207,7 @@ typedef struct den_ui_router
     den_ui_router_library library;        /* the caller's, by pointer */
 } den_ui_router;
 
-/* Root, §5.6's terracotta accent, the twelve settings rows with "Accent colour"
+/* Root, §5.6's terracotta accent, the fourteen settings rows with "Accent colour"
  * showing the accent's name, and every owned screen at its own default. The
  * library pointers are NULL: nothing has been loaded into them yet.
  *
@@ -267,6 +269,7 @@ den_err den_ui_router_set_album_view_list(den_ui_router *router,
                                           uint8_t is_list);
 
 uint8_t den_ui_router_show_format(const den_ui_router *router);
+den_err den_ui_router_set_player(den_ui_router *router, uint8_t layout, uint8_t style);
 den_err den_ui_router_set_show_format(den_ui_router *router, uint8_t enabled);
 
 den_ui_rg_mode den_ui_router_replaygain(const den_ui_router *router);

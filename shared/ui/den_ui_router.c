@@ -104,7 +104,9 @@ static const den_ui_setting_row den_ui_router_rows[DEN_UI_ROUTER_ROWS] = {
     { "Repeat", "Off", 0u },
     { "ReplayGain", "Off", 0u },
     { "Brightness", "50%", 0u },
-    { "Battery icon", "When charging", 0u }
+    { "Battery icon", "When charging", 0u },
+    { "Now Playing", "Beside cover", 0u },
+    { "Progress bar", "Studio", 0u }
 };
 
 static const char *den_ui_router_repeat_label(den_ui_np_repeat repeat)
@@ -462,6 +464,17 @@ static void den_ui_router_toggle_setting(den_ui_router *router, uint32_t index)
                 ? "List"
                 : "Covers";
         break;
+    case DEN_UI_ROUTER_ROW_PLAYER_LAYOUT:
+        (void)den_ui_router_set_player(router, router->now_playing.layout ^ 1u,
+                                       router->now_playing.progress_style);
+        break;
+    case DEN_UI_ROUTER_ROW_PROGRESS:
+    {
+        uint8_t next = (uint8_t)(router->now_playing.progress_style + 1u);
+        (void)den_ui_router_set_player(router, router->now_playing.layout,
+                                       next == DEN_UI_NP_STYLE_COUNT ? 0u : next);
+        break;
+    }
     case DEN_UI_ROUTER_ROW_FORMAT:
         if (den_ui_router_str_eq(router->setting_rows[index].value, "On") != 0u)
         {
@@ -877,7 +890,7 @@ void den_ui_router_init(den_ui_router *router)
     (void)den_ui_router_set_battery_always_visible(router, 0u);
     den_ui_settings_init(&router->settings, router->setting_rows,
                          DEN_UI_ROUTER_ROWS);
-    router->settings.count_text = "12 items";
+    router->settings.count_text = "14 items";
 
     /* The accent last among the owned state, because it writes the row's value
      * and the palette that draw will install. */
@@ -1107,6 +1120,19 @@ uint8_t den_ui_router_show_format(const den_ui_router *router)
         return 1u;
     }
     return (router->now_playing.show_format != 0u) ? 1u : 0u;
+}
+
+den_err den_ui_router_set_player(den_ui_router *router, uint8_t layout, uint8_t style)
+{
+    static const char *const layouts[] = { "Beside cover", "Sleeve" };
+    static const char *const styles[] = { "Studio", "Playhead", "Waveform" };
+    if (!router || layout >= DEN_UI_NP_LAYOUT_COUNT || style >= DEN_UI_NP_STYLE_COUNT)
+        return DEN_ERR_ARGUMENT;
+    router->now_playing.layout = layout;
+    router->now_playing.progress_style = style;
+    router->setting_rows[DEN_UI_ROUTER_ROW_PLAYER_LAYOUT].value = layouts[layout];
+    router->setting_rows[DEN_UI_ROUTER_ROW_PROGRESS].value = styles[style];
+    return DEN_OK;
 }
 
 den_err den_ui_router_set_show_format(den_ui_router *router, uint8_t enabled)

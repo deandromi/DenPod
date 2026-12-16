@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 72 · 844f2e7 · 2026-12-16
+> Revision: 73 · 28657a0 · 2026-12-16
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -844,12 +844,20 @@ what pays for the artist level. Nothing may add a fifth.
 
 ### 4.4 Now playing
 
-The full view aligns the centre of one or two title lines with the centre of
-the 112 px sleeve. Artist and album share an accent line above. Below, the
-format line uses the decoder’s sample rate and source bit depth when known,
-or the indexed bitrate for compressed audio. Settings can hide that line.
-A full-width slider uses the Companion equalizer’s accent and white handle.
-Elapsed and total time sit below it. A clock tick redraws only this band.
+Full has two layouts. Beside cover (01, the default) centres one or two
+title lines beside a 120 px square. Artist and album share the accent line
+above. Sleeve (06) uses a 156 px artwork column with the album and artist
+below on navy. The right column holds the playback state, track number,
+title, format and progress. Both scale the existing 112 px source one scan
+line at a time. Missing artwork uses the original 112 px placeholder.
+The optional format line shows the decoder’s sample rate and source bit
+depth when known, or the indexed bitrate for compressed audio.
+
+Either layout takes any of three progress styles. Studio (default) uses a
+white capsule with an accent mark, Playhead a narrow vertical marker and
+Waveform a decorative envelope seeded by the title. Its heights do not
+measure audio levels. All three follow the playback clock. A tick repaints
+only the progress band. The other views keep their existing layouts.
 
 What it holds: cover art, title, artist, album, track n of m, elapsed or
 remaining time, the progress bar, shuffle and repeat state, and the format and
@@ -917,10 +925,7 @@ Settings row that has one.
 
 ### 4.7 Settings
 
-Twelve rows, and no more in the first version. The first version's seven were
-expanded to these twelve by the owner's settings wave of 2026-12-14; the rows
-beyond the original seven are the accent (§5.6), Repeat, ReplayGain, Brightness
-and the header Battery icon.
+The two independent player choices follow the original twelve rows.
 
 1. Album view — how the album axis is drawn: covers or list.
 2. Format & bitrate — the now-playing readout, on or off.
@@ -935,6 +940,14 @@ and the header Battery icon.
 11. Brightness.
 12. Battery icon — When charging or Always. It applies to list and header
     screens; Now Playing, Error and Sync never draw it (§4.4).
+13. Now Playing — Beside cover or Sleeve.
+14. Progress bar — Studio, Playhead or Waveform.
+
+The firmware packs layout in bit 0 and style in bits 1–2 of setting 18.
+The companion writes the same choices separately to settings.bin bytes 34
+and 35 and to the playerLayout and progressStyle JSON fields. Legacy zero
+bytes and missing JSON keys select Beside cover and Studio. The binary
+reader rejects unknown values before applying any field.
 
 **Smart shuffling** (row 4) is an ordering, not a mood. At each position of
 the run, in this order: first, de-clumping — an entry sharing its predecessor's
@@ -1198,7 +1211,7 @@ Three of the five are the room's status colours, so choosing one gives the
 selection the same meaning as an error, a sync or an empty library. They stay
 selectable because the owner asked for every accent to stay, and they are
 recorded here as the ones to expect a question about. The setting has its row:
-**Accent colour, the eighth of §4.7's twelve rows**, after the owner expanded
+**Accent colour, the eighth of §4.7's fourteen rows**, after the owner expanded
 the first version's seven-row list on 2026-12-14.
 
 Two rules that are decisions rather than values:
@@ -3424,11 +3437,11 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
-Host evidence for revision 72 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
+Host evidence for revision 73 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
-was 595,976 bytes. The 200,000-track fixture opened in 238 µs with 537 reads
+was 598,536 bytes. The 200,000-track fixture opened in 191 µs with 537 reads
 (621,544 bytes). The library bridge occupied 4,856,608 bytes. The slowest of
-132 browse passes took 270 µs. Device timing remains unknown.
+132 browse passes took 166 µs. Device timing remains unknown.
 
 A device exists, and it is not always available — which is the ordinary case, not
 the exceptional one. So the rule is not about pessimism:
@@ -3456,7 +3469,7 @@ which items those are.** At this moment:
 | Bootloader ATA PIO timing, board id, and the 300 ms cold-start overlap | §10.3, §10.6, `bootloader/den_boot_disk.c` |
 | Smart shuffling's cost on a device, against the 33 ms rule | §4.7, §11.13 |
 | The unified sleep timer from 10 to 120 minutes in tens and End of album, its persisted choice across a power cycle, and its companion byte-32 import | §4.1, §6.6 |
-| The 12-row Settings list, the battery icon rule (list/header only) and 2048/Sudoku buttons and animation timing | §4.4, §4.7 |
+| The 14-row Settings list, the six player combinations after sync and reboot, the battery icon rule (list/header only) and 2048/Sudoku buttons and animation timing | §4.4, §4.7 |
 | All five games across a power cycle, chess readability and directional buttons, five-second clips and queue restoration on real files, and Timeline after a library sync | §4.1, §4.3 |
 | ReplayGain tags past 64 KiB and lyrics at the 96-line / 96-byte / 8 KiB caps from real files on the device | §4.4, §11.12 |
 | The companion's 2026-12-14/15 connected flows — library browse/removal, storage breakdown, safe eject, playlists/M3U, podcast refresh/OPML/bulk download, menu bar extra, drag/drop and folder import, sync cancel and parallel conversion, local preferences and cover cache | §7.3, §7.5, §7.6, §7.7 |

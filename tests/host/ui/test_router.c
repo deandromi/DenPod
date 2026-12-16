@@ -45,7 +45,7 @@ static int test_init_defaults(void)
     CHECK_EQ(router.stack[0], DEN_UI_SCREEN_ROOT);
     CHECK_EQ(router.accent, DEN_UI_ACCENT_TERRACOTTA);
 
-    CHECK_EQ(router.settings.count, 12u);
+    CHECK_EQ(router.settings.count, 14u);
     CHECK_STR(router.setting_rows[0].label, "Album view");
     CHECK_STR(router.setting_rows[2].label, "Equalizer");
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_ABOUT].label, "About");
@@ -70,7 +70,7 @@ static int test_init_defaults(void)
     CHECK_EQ(router.battery_plugged, 0u);
     CHECK_EQ(router.battery_always_visible, 0u);
     CHECK_EQ(den_ui_router_battery_always_visible(&router), 0u);
-    CHECK_STR(router.settings.count_text, "12 items");
+    CHECK_STR(router.settings.count_text, "14 items");
 
     (void)den_ui_frame_palette_accent(&ref, DEN_UI_ACCENT_TERRACOTTA);
     CHECK_EQ(router.palette.rgb[DEN_UI_ACCENT], ref.rgb[DEN_UI_ACCENT]);

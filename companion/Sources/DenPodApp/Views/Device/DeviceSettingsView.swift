@@ -53,6 +53,45 @@ public struct DeviceSettingsView: View {
 
                     Divider().background(DenPodTheme.hairline)
 
+                    settingRow("Now Playing layout",
+                               detail: "Sleeve groups the album and artist below the artwork.") {
+                        Picker("Now Playing layout", selection: Binding(
+                            get: { store.playerLayout },
+                            set: { value in
+                                store.playerLayout = value
+                                store.markSettingsChanged()
+                            }
+                        )) {
+                            Text("Beside cover").tag(DeviceSettings.PlayerLayout.besideCover)
+                            Text("Sleeve").tag(DeviceSettings.PlayerLayout.sleeve)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
+                    settingRow("Progress bar",
+                               detail: "Waveform uses a decorative pattern for each track.") {
+                        Picker("Progress bar", selection: Binding(
+                            get: { store.progressStyle },
+                            set: { value in
+                                store.progressStyle = value
+                                store.markSettingsChanged()
+                            }
+                        )) {
+                            Text("Studio").tag(DeviceSettings.ProgressStyle.studio)
+                            Text("Playhead").tag(DeviceSettings.ProgressStyle.playhead)
+                            Text("Waveform").tag(DeviceSettings.ProgressStyle.waveform)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 260)
+                    }
+
+                    Divider().background(DenPodTheme.hairline)
+
                     settingRow("Format & bitrate badge",
                                detail: "Displays codec and bitrate details on the Now Playing screen.") {
                         toggle("Format & bitrate", isOn: showFormatBinding(for: store))

@@ -246,6 +246,7 @@ struct den_app
     uint8_t              volume_saved;       /* §4.4's knob, 0..255 */
     uint8_t              battery_always_visible_saved; /* header icon, 0 or 1 */
     uint8_t              album_view_saved;
+    uint8_t              player_saved;
     uint8_t              show_format_saved;
     uint8_t              replaygain_saved;
     int8_t               eq_custom_saved[5];
@@ -329,6 +330,7 @@ struct den_app
     uint8_t              snap_view;
     uint8_t              snap_shuffle;
     uint8_t              snap_repeat;
+    uint8_t              snap_player;
     uint8_t              snap_show_format;
     uint8_t              snap_volume_visible;
     uint8_t              snap_scrub_active;

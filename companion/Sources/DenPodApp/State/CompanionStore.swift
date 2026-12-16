@@ -191,6 +191,8 @@ public final class CompanionStore {
         public static let replayGain = SettingsFields(rawValue: 1 << 11)
         public static let albumViewList = SettingsFields(rawValue: 1 << 12)
         public static let eqCustom = SettingsFields(rawValue: 1 << 13)
+        public static let playerLayout = SettingsFields(rawValue: 1 << 14)
+        public static let progressStyle = SettingsFields(rawValue: 1 << 15)
     }
 
     public var convertAllToAAC320: Bool = false {
@@ -198,6 +200,12 @@ public final class CompanionStore {
             if oldValue != convertAllToAAC320 { recomputePlan() }
             persistPreferences()
         }
+    }
+    public var playerLayout: DeviceSettings.PlayerLayout = .besideCover {
+        didSet { noteSettingsFieldEdited(.playerLayout) }
+    }
+    public var progressStyle: DeviceSettings.ProgressStyle = .studio {
+        didSet { noteSettingsFieldEdited(.progressStyle) }
     }
     public var showFormatAndBitrate: Bool = true {
         didSet { noteSettingsFieldEdited(.showFormat) }
@@ -1118,7 +1126,9 @@ public final class CompanionStore {
             eqCustomDB: eqCustomBands,
             updatedUnixSeconds: settingsUpdatedUnixSeconds,
             sleepTimerMinutes: sleepTimerMinutes,
-            batteryIconVisibility: batteryIconVisibility
+            batteryIconVisibility: batteryIconVisibility,
+            playerLayout: playerLayout,
+            progressStyle: progressStyle
         )
     }
 
@@ -1157,6 +1167,8 @@ public final class CompanionStore {
         volumeLimitEnabled = settings.volumeLimit
         equalizerPreset = settings.eqPreset.displayName
         albumViewList = settings.albumViewList
+        playerLayout = settings.playerLayout
+        progressStyle = settings.progressStyle
         showFormatAndBitrate = settings.showFormat
         replayGainMode = settings.replayGain
         eqCustomActive = settings.eqCustomActive
@@ -1205,6 +1217,8 @@ public final class CompanionStore {
         if !dirty.contains(.albumViewList) {
             albumViewList = settings.albumViewList
         }
+        if !dirty.contains(.playerLayout) { playerLayout = settings.playerLayout }
+        if !dirty.contains(.progressStyle) { progressStyle = settings.progressStyle }
         if !dirty.contains(.showFormat) {
             showFormatAndBitrate = settings.showFormat
         }

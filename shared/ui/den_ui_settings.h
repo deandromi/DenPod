@@ -1,7 +1,7 @@
 /* den_ui_settings.h — DenPod Settings screen (ST1, §4.7's rows plus the
- * settings the product grew; the router owns the twelve-row table).
+ * settings the product grew; the router owns the fourteen-row table).
  *
- * Header: "Settings" eyebrow, optional right-aligned count ("12 items"),
+ * Header: "Settings" eyebrow, optional right-aligned count ("14 items"),
  *         isometric room, and 1 px hairline at y = 32.
  * List:   7 visible rows from y = 40 (28 px step, scrolling when count > 7),
  *         label on the left, current value right-aligned (plus optional 10x10
