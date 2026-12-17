@@ -830,6 +830,7 @@ static int test_chess(void)
     den_ui_chess_step(&g, 1, 0);
     den_ui_chess_choose(&g);
     CHECK_EQ(g.pos.board[0], 2);
+    CHECK_EQ(g.mover, 1);
     return 0;
 }
 
@@ -861,6 +862,30 @@ static int test_shared_options(void)
             CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
         CHECK_EQ(r.history_open, 1u);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(r.history_index, 0u);
+        r.rounds[i-DEN_UI_SCREEN_GAME2048][1][0] = 2u;
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_DOWN), DEN_OK);
+        CHECK_EQ(r.history_index, 1u);
+        setup_frame();
+        den_ui_motion_sample(&frame.motion,&r,100u);
+        CHECK(!den_ui_motion_due(&frame.motion,&r,64000u));
+        uint8_t *saved = r.replay[i-DEN_UI_SCREEN_GAME2048][1][2];
+        saved[0] = 1u;
+        saved[1] = 3u;
+        saved[2] = 1u;
+        CHECK(den_ui_motion_due(&frame.motion,&r,64000u));
+        static den_ui_router snapshot;
+        memcpy(&snapshot,&r,sizeof r);
+        CHECK_EQ(den_ui_router_draw(&frame,&r), DEN_OK);
+        static den_rgb565 initial[DEN_FB_PIXELS];
+        memcpy(initial,pixels,sizeof pixels);
+        den_ui_motion_sample(&frame.motion,&r,400000u);
+        CHECK_EQ(den_ui_router_draw(&frame,&r), DEN_OK);
+        CHECK(memcmp(initial,pixels,sizeof pixels)!=0);
+        CHECK_EQ(memcmp(&snapshot,&r,sizeof r),0);
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_UP), DEN_OK);
+        CHECK_EQ(r.history_index, 0u);
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
         CHECK_EQ(r.history_open, 0u);
         while (r.game_options > 4u)

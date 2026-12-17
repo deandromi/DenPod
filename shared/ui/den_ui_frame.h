@@ -94,7 +94,7 @@ enum { DEN_UI_PRESS = 144000, DEN_UI_SELECT = 120000, DEN_UI_PAGE = 224000,
 typedef struct den_ui_motion
 {
     uint32_t pulse, preview_at;
-    uint16_t sweep, preview, rhythm;
+    uint16_t sweep, preview, rhythm, palette_progress;
     uint8_t prior_home, prior_index, preview_active, last_index;
     uint32_t started, sampled, duration, first, queue, selection;
     uint16_t progress, cover_x, cover_y;
@@ -102,7 +102,7 @@ typedef struct den_ui_motion
     int16_t marker, origin, scroll;
     int8_t levels[5], from[5];
     uint32_t audible, boot_at, reorder_at;
-    uint8_t reorder, pending_order;
+    uint8_t reorder, pending_order, history_slot, entering;
     int8_t delta[4];
     uint8_t boot, edge, toggle, setting, enabled, intro;
     uint32_t wheel_at, best, record_at, palette_at, end_at, append_at;

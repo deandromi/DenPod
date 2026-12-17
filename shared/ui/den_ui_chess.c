@@ -244,6 +244,7 @@ static void play(den_ui_chess *g, int a, int b, int promotion)
 {
     g->capture_square = (uint8_t)(((g->pos.board[a]&7)==PAWN && b==g->pos.ep &&
         !g->pos.board[b]) ? (a&56)|(b&7) : b);
+    g->mover = g->pos.board[a];
     g->captured = g->pos.board[g->capture_square];
     apply(&g->pos, a, b, promotion);
     g->last_from = (uint8_t)a;
@@ -594,7 +595,7 @@ den_err den_ui_chess_draw(den_ui_frame *f, const den_ui_chess *g)
         }
         if (g->pos.board[b]) draw_piece(f,66+den_ui_between(24*(a&7),24*(b&7),f->motion.progress),
                      42+den_ui_between(24*(a>>3),24*(b>>3),f->motion.progress),
-                     g->pos.board[b],0);
+                     f->motion.progress < 240u && g->mover ? g->mover : g->pos.board[b],0);
     }
     chess_label(f, 32, 115, DEN_UI_DISPLAY, square, DEN_UI_ACCENT);
     chess_label(f, 32, 137, DEN_UI_INFO,

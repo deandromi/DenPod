@@ -481,6 +481,44 @@ static den_rgb565 ui_mix(den_rgb565 fg, den_rgb565 bg, uint32_t alpha)
     return (uint16_t)((r << 11) | (g << 5) | bl);
 }
 
+static unsigned ladder_alpha(const den_ui_font *font, const den_ui_glyph *g, int x, int y)
+{
+    if (x<0 || y<0 || x>=g->w || y>=g->h) return 0u;
+    unsigned offset = g->offset + (unsigned)y*((g->w+1u)>>1) + ((unsigned)x>>1);
+    unsigned pair = font->bits[offset];
+    return (x&1) ? pair&15u : pair>>4;
+}
+
+/* Sample the display glyph about its centre. Interpolate coverage rather
+ * than rounding source coordinates, so thin serifs survive the growth. */
+void den_ui_type_ladder(den_ui_frame *frame, uint8_t letter, uint16_t x,
+                        int16_t baseline, unsigned reveal)
+{
+    const den_ui_font *font = den_ui_type_font(DEN_UI_DISPLAY);
+    const den_ui_glyph *g = ui_glyph(font,letter);
+    if (!g || !frame || !frame->palette || !frame->fb) return;
+    int extra = den_ui_between(96,0,reveal);
+    for (int j=0;j<g->h;j++)
+    {
+        int v = j*256 + ((2*j+1-g->h)*extra>>1);
+        int sy = v>>8;
+        unsigned b = (unsigned)v&255u;
+        for (int i=0;i<g->w;i++)
+        {
+            int u = i*256 + ((2*i+1-g->w)*extra>>1);
+            int sx = u>>8;
+            unsigned a = (unsigned)u&255u;
+            unsigned top = ladder_alpha(font,g,sx,sy)*(256u-a)+ladder_alpha(font,g,sx+1,sy)*a;
+            unsigned bottom = ladder_alpha(font,g,sx,sy+1)*(256u-a)+ladder_alpha(font,g,sx+1,sy+1)*a;
+            unsigned alpha = (top*(256u-b)+bottom*b+32768u)>>16;
+            if (alpha)
+                den_ui_frame_fill_clipped_rgb(frame,(uint16_t)(x+g->x+i),
+                    (uint16_t)(baseline-g->y+j),1,1,
+                    ui_mix(frame->palette->rgb[DEN_UI_ACCENT],frame->palette->rgb[DEN_UI_GROUND],alpha));
+        }
+    }
+}
+
 static void ui_blit(den_ui_frame *frame, const den_ui_font *font,
                     const den_ui_glyph *g, int32_t pen, int32_t baseline,
                     den_rgb565 fg)

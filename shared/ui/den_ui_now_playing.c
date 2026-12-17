@@ -560,6 +560,7 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
     unsigned i, j, x, y, c;
     if (!cover)
     {
+        frame->motion.palette_valid = frame->motion.blending = 0;
         den_ui_frame_fill_clipped_rgb(frame, 0, 0, 156, 240, rgb888_to_565(22, 36, 53));
         return 0;
     }
@@ -581,10 +582,14 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
         unsigned t = den_ui_ease(m->sampled-m->palette_at,DEN_UI_TRACK_TIME);
         for (j=0;j<2;j++) for (i=0;i<3;i++) for (c=0;c<3;c++)
         {
-            if (changed) m->prior[j][i][c] = m->colors[j][i][c];
+            /* A second skip inherits the last displayed swatch. */
+            if (changed)
+                m->prior[j][i][c] = (uint8_t)sleeve_mix(m->prior[j][i][c],
+                    m->colors[j][i][c],m->palette_progress);
             m->colors[j][i][c] = (uint8_t)patches[j][i][c];
             if (m->blending) patches[j][i][c] = sleeve_mix(m->prior[j][i][c],patches[j][i][c],t);
         }
+        m->palette_progress = m->blending ? (uint16_t)t : 256u;
     }
 
     for (y = 0; y < 240u; y++)
@@ -940,7 +945,8 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
     for (unsigned pass=0; pass<=DEN_UI_NP_QUEUE_ROWS; ++pass)
     {
         unsigned selected=np->queue_selected-np->queue_first;
-        int carried=np->queue_carrying && selected<DEN_UI_NP_QUEUE_ROWS;
+        int carried=(np->queue_carrying || frame->motion.reorder) &&
+                    selected<DEN_UI_NP_QUEUE_ROWS;
         if (pass==DEN_UI_NP_QUEUE_ROWS && !carried) break;
         if (carried && pass==selected) continue;
         row = pass==DEN_UI_NP_QUEUE_ROWS ? selected : pass;
@@ -961,24 +967,18 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         if (frame->motion.reorder)
         {
             unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.reorder_at,DEN_UI_COVER);
-            if (carried && row==selected)
-                row_y = (uint16_t)(row_y+den_ui_between(30*frame->motion.delta[row],0,t));
-            else if (frame->motion.delta[row])
+            /* Keep the item and its label together. Only tracks from
+             * outside the old window lack a source position. */
+            if (frame->motion.entering & (1u<<row))
             {
-                /* Leave room for the lifted track. Switch the label only
-                 * in the invisible part of the movement. */
-                int direction=frame->motion.delta[row]>0 ? 1 : -1;
-                opacity=t<128u ? 256u-2u*t : 2u*t-256u;
-                row_y=(uint16_t)(row_y+direction*den_ui_between(0,8,256u-opacity));
-                if (t<128u)
-                {
-                    for (int k=0;k<(int)DEN_UI_NP_QUEUE_ROWS;k++)
-                        if (k+frame->motion.delta[k]==(int)row)
-                        {
-                            idx=np->queue_first+(unsigned)k;
-                            break;
-                        }
-                }
+                opacity = t;
+                row_y = (uint16_t)(row_y+den_ui_between(8,0,t));
+            }
+            else
+            {
+                row_y = (uint16_t)(row_y+den_ui_between(30*frame->motion.delta[row],0,t));
+                if (!carried && frame->motion.delta[row] && row!=selected)
+                    opacity = 256u-((t*(256u-t))>>7);
             }
         }
         else if (frame->motion.queue_change)
@@ -992,6 +992,9 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
             continue;
         }
         is_sel = carried ? pass==DEN_UI_NP_QUEUE_ROWS : idx==np->queue_selected;
+        /* Paint crossing labels on separate opaque rows, focus last. */
+        if (frame->motion.reorder)
+            (void)den_ui_fill(frame,(den_ui_rect){0,row_y,320,24},DEN_UI_GROUND);
 
         if (is_sel)
         {

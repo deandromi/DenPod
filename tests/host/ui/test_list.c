@@ -289,6 +289,21 @@ static int test_ladder_overlay(void)
     list.ladder_letter = (uint8_t)'M';
     CHECK_EQ(den_ui_list_draw(&frame, &list), DEN_OK);
     CHECK_EQ(pixel(263u, 110u), palette.rgb[DEN_UI_ACCENT]);
+    unsigned heights[3]={0};
+    frame.motion.wheel=1;
+    for (unsigned n=0;n<3;n++)
+    {
+        frame.motion.sampled=n*(DEN_UI_SELECT/2u);
+        CHECK_EQ(den_ui_list_draw_ladder(&frame,'M'),DEN_OK);
+        for (uint16_t y=95;y<141;y++)
+            for (uint16_t x=266;x<307;x++)
+                if (pixel(x,y)!=palette.rgb[DEN_UI_GROUND])
+                {
+                    heights[n]++;
+                    break;
+                }
+    }
+    CHECK(heights[0]<heights[1] && heights[1]<heights[2]);
     return 0;
 }
 

@@ -103,6 +103,10 @@ uint32_t den_ui_type_ink(den_ui_style style, const char *text, int32_t *bearing)
 den_err den_ui_type_draw_offset(den_ui_frame *frame, den_ui_style style, int32_t x,
                                 int16_t baseline, const char *text, den_ui_role role);
 
+/* Scale one ladder letter about its centre as reveal advances to 256. */
+void den_ui_type_ladder(den_ui_frame *frame, uint8_t letter, uint16_t x,
+                        int16_t baseline, unsigned reveal);
+
 /* Draw a UTF-8 string with its baseline at `baseline`, the pen starting at x,
  * in one role. Clipped by the frame's viewport like every other fill. The
  * blend is 4-bit and per channel: a glyph pixel is fg*a + dst*(15-a), which is

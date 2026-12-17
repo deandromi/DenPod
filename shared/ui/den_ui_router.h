@@ -179,7 +179,7 @@ typedef struct den_ui_router
     den_ui_accent accent;                 /* §5.6, a setting (§4.7 row 7) */
     den_ui_palette palette;               /* accent applied; draw installs it */
 
-    uint8_t category, category_row, extras_page, history_open;
+    uint8_t category, category_row, extras_page, history_open, history_index;
     /* Five most recent archived rounds per game, little-endian scores. */
     uint8_t rounds[5][5][6];
     /* Three recent actions per archived game, oldest first. Zero means

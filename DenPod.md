@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 79 · 44b33e8 · 2026-12-17
+> Revision: 80 · 7bf4432 · 2026-12-17
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -804,7 +804,10 @@ little-endian score or puzzle number. Chess uses the result alone.
 The original 150-byte record remains readable. New records append 225 bytes
 (five games × five archives × three actions × three bytes). Each action holds
 origin plus one, destination and value. Zero origin means unavailable. The
-latest archive shows a small projection of the last available moves. A slide
+selected archive shows its available moves in order. Up and Down select
+a round. Chess also accepts Previous and Next. Opening a different round
+starts its replay at the first saved action. Older records with no actions
+stay still. A slide
 records one travelling tile, a quiz records the selected answer, and a Sudoku
 edit records the cell and digit. In-progress actions are session-local until
 archived. The reboot case in test_app.c checks the archive and active save.
@@ -1201,7 +1204,11 @@ discards temporary state. Only the initial Home wordmark reveals on startup.
 
 The selected cover follows a shallow arc as the grid gives way to the
 album and its rows. Back reverses the path from the last drawn position.
-The Home marker stretches towards the next row. A game symbol opens into
+The Home marker stretches towards the next row. The ladder letter grows
+about its centre using interpolated glyph coverage. A rapid Sleeve change
+starts from the last displayed swatches. Visible queue rows follow their
+own labels on shuffle and cancellation. Rows entering the window fade in.
+A promoting pawn reaches the far rank before the new piece appears. A game symbol opens into
 the board from the centre. The carried Queue item draws over displaced rows.
 Sync sends a miniature sleeve from computer to player. Active transitions
 request another sample after 16 ms. The companion advances the simulator
@@ -3539,6 +3546,12 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+Revision 80 from 7bf4432 with the motion changes produced 632,984 bytes
+with `make firmware-image` and GCC 9.5.0. Host tests check three letter
+heights, interruption of a Sleeve transition, queue cancellation and
+replay on all five games without modifying the router. Physical frame
+pacing, audio headroom and power draw remain unmeasured.
 
 Revision 79 host build from 44b33e8 with the motion changes, using
 `make firmware-image` and GCC 9.5.0, produced 631,616 bytes. The host

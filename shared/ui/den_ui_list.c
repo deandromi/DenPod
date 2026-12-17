@@ -307,8 +307,10 @@ den_err den_ui_list_draw_ladder(den_ui_frame *frame, uint8_t letter)
     }
     baseline =
         (int16_t)((uint32_t)box.y + (((uint32_t)box.h + (uint32_t)cap) >> 1));
-    baseline=(int16_t)(baseline+den_ui_between(5,0,reveal));
-    (void)den_ui_type_draw(frame, style, gx, baseline, glyph,DEN_UI_ACCENT);
+    if (reveal<256u)
+        den_ui_type_ladder(frame,letter,gx,baseline,reveal);
+    else
+        (void)den_ui_type_draw(frame, style, gx, baseline, glyph,DEN_UI_ACCENT);
     den_ui_fade(frame,box,112u+((reveal*144u)>>8));
     return DEN_OK;
 }

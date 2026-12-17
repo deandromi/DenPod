@@ -909,17 +909,21 @@ static void pb_row_motion(den_playback_bridge *b,den_model_track before[4])
     den_ui_motion *m=&b->app->ui_frame.motion;
     pb_visible_rows(b,after);
     m->pending_order=0;
+    m->entering=0;
     for (int i=0;i<4;i++)
     {
         m->delta[i]=0;
         if (after[i]==DEN_MODEL_TRACK_NONE) continue;
+        uint8_t bit = (uint8_t)(1u<<i);
+        m->entering |= bit;
         for (int j=0;j<4;j++) if (after[i]==before[j])
         {
+            m->entering &= (uint8_t)~bit;
             before[j]=DEN_MODEL_TRACK_NONE;
             m->delta[i]=(int8_t)(j-i);
             break;
         }
-        if (m->delta[i]) m->pending_order=1;
+        if (m->delta[i] || (m->entering & bit)) m->pending_order=1;
     }
 }
 
@@ -4050,6 +4054,8 @@ int den_playback_bridge_queue_cancel(den_playback_bridge *bridge)
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
+    den_model_track before[4];
+    pb_visible_rows(bridge,before);
     origin = bridge->queue.origin;
     if (den_model_queue_carry_cancel(&bridge->queue) != 1)
         return 0;
@@ -4057,6 +4063,7 @@ int den_playback_bridge_queue_cancel(den_playback_bridge *bridge)
     if (origin > 0u)
         bridge->app->ui_router.now_playing.queue_selected = origin - 1u;
     pb_sync_queue_ui(bridge);
+    pb_row_motion(bridge,before);
     return 1;
 }
 

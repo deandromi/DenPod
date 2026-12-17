@@ -977,7 +977,7 @@ void den_ui_router_init(den_ui_router *router)
                          DEN_UI_ROUTER_ROWS);
     router->settings.count_text = "14 items";
     router->category = router->category_row = router->extras_page = 0u;
-    router->history_open = router->rounds_dirty = router->journey_count = 0u;
+    router->history_index = router->history_open = router->rounds_dirty = router->journey_count = 0u;
     for (i = 0u; i < 5u; ++i)
     {
         uint32_t j;
@@ -1796,7 +1796,7 @@ static den_err draw_history(den_ui_frame *f, const den_ui_router *r, const char 
         const char *result = row[1] && row[1]<7 ? results[row[1]] :
             !i ? "Current" : row[0]==2 ? "Restarted" : "Replaced";
         if (!row[0]) break;
-        (void)den_ui_type_draw(f,DEN_UI_NAME,12,y,result,i ? DEN_UI_INK : DEN_UI_ACCENT);
+        (void)den_ui_type_draw(f,DEN_UI_NAME,12,y,result,i == r->history_index+1u ? DEN_UI_ACCENT : DEN_UI_INK);
         if (r->active != DEN_UI_SCREEN_CHESS)
         {
             uint32_t score = row[2] | ((uint32_t)row[3]<<8) | ((uint32_t)row[4]<<16) | ((uint32_t)row[5]<<24);
@@ -1807,20 +1807,23 @@ static den_err draw_history(den_ui_frame *f, const den_ui_router *r, const char 
     }
     (void)den_ui_hairline(f,12,68,296);
     if (i==1) den_ui_type_draw_centered(f,DEN_UI_INFO,130,"No previous rounds",DEN_UI_MUTED);
-    const uint8_t (*moves)[3] = r->replay[r->active-DEN_UI_SCREEN_GAME2048][0];
+    const uint8_t (*moves)[3] = r->replay[r->active-DEN_UI_SCREEN_GAME2048][r->history_index];
     if (moves[2][0] && !(r->active == DEN_UI_SCREEN_GAME2048 && r->game2048.still) &&
         !(r->active == DEN_UI_SCREEN_SUDOKU && r->sudoku.still))
     {
-        unsigned position=((f->motion.sampled-f->motion.pulse)%5120000u)/5000u;
-        unsigned step = (position*3u)>>10;
-        while (step<2u && !moves[step][0]) ++step;
+        /* Each recorded action gets one travel and one hold. Empty
+         * leading slots must not repeat the first available action. */
+        unsigned first = moves[0][0] ? 0u : moves[1][0] ? 1u : 2u;
+        unsigned clock = (f->motion.sampled-f->motion.pulse)/1024u;
+        unsigned step = first == 0u ? (clock>>10)%3u : first == 1u ? 1u+((clock>>10)&1u) : 2u;
         unsigned a = moves[step][0]-1u, b = moves[step][1];
-        unsigned t = den_ui_ease((position*3u)&1023u,720);
+        unsigned t = den_ui_ease(clock&1023u,720);
         unsigned cols = r->active==DEN_UI_SCREEN_CHESS ? 8u :
             r->active==DEN_UI_SCREEN_SUDOKU ? 9u : 4u;
-        (void)den_ui_type_draw(f,DEN_UI_META,12,228,"Latest replay",DEN_UI_MUTED);
+        (void)den_ui_type_draw(f,DEN_UI_META,12,228,"Round replay",DEN_UI_MUTED);
         /* Project a saved move onto a small board without touching the game. */
-        if (a<81u && b<81u)
+        unsigned cells = cols==4u && r->active!=DEN_UI_SCREEN_GAME2048 ? 4u : cols*cols;
+        if (a<cells && b<cells)
         {
             int ax=0, bx=0;
             while (a>=cols) { a-=cols; ++ax; }
@@ -1833,10 +1836,17 @@ static den_err draw_history(den_ui_frame *f, const den_ui_router *r, const char 
                 (void)den_ui_fill(f,(den_ui_rect){(uint16_t)(left+(int)k*5),(uint16_t)(top+(int)j*4),
                     4,3},DEN_UI_HAIRLINE_ROLE);
             (void)den_ui_fill(f,(den_ui_rect){(uint16_t)(left+x),(uint16_t)(top+y),4,3},DEN_UI_ACCENT);
+            if (r->active==DEN_UI_SCREEN_NEEDLE || r->active==DEN_UI_SCREEN_TIMELINE)
+            {
+                (void)den_ui_type_draw(f,DEN_UI_META,183,224,
+                                       moves[step][2] ? "Right" : "Miss",DEN_UI_INK);
+                den_ui_fade(f,(den_ui_rect){183,208,46,24},t);
+            }
             if (r->active==DEN_UI_SCREEN_SUDOKU)
             {
                 char digit[2]={(char)('0'+(moves[step][2] <= 9u ? moves[step][2] : 0u)),0};
-                (void)den_ui_type_draw(f,DEN_UI_NAME,190,228,digit,DEN_UI_ACCENT);
+                (void)den_ui_type_draw(f,DEN_UI_NAME,190,228,digit[0]=='0' ? "-" : digit,DEN_UI_ACCENT);
+                den_ui_fade(f,(den_ui_rect){190,210,20,22},t);
             }
         }
         (void)den_ui_type_draw(f,DEN_UI_META,230,228,"Menu returns",DEN_UI_MUTED);
@@ -1869,8 +1879,15 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
     }
     if (*row && r->history_open)
     {
+        if (chess && (event == DEN_UI_INPUT_PREV || event == DEN_UI_INPUT_NEXT))
+            delta = event == DEN_UI_INPUT_NEXT ? 1 : -1;
         if (event == DEN_UI_INPUT_MENU || event == DEN_UI_INPUT_CENTER)
             r->history_open = 0u;
+        else if (delta < 0 && r->history_index)
+            --r->history_index;
+        else if (delta > 0 && r->history_index < 4u &&
+                 r->rounds[r->active-DEN_UI_SCREEN_GAME2048][r->history_index+1u][0])
+            ++r->history_index;
         return;
     }
     if (*row)
@@ -1889,6 +1906,7 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
         {
             if (*row == option_count(r))
             {
+                r->history_index = 0u;
                 r->history_open = 1u;
                 return;
             }
@@ -2294,8 +2312,18 @@ static void home_tile(den_ui_frame *f, const den_ui_router_library *l,
                 unsigned t=f->motion.sweep;
                 int bounce=(int)((t*(256u-t))>>11);
                 int dx = 0, dy = 0;
-                if (slot == DEN_UI_GAME_SUDOKU && y%3 && bit%3 && y*20u > t && t<180u) continue;
-                if (slot == DEN_UI_GAME_NEEDLE) dy = -bounce/2;
+                if (slot == DEN_UI_GAME_SUDOKU && y!=10 && bit!=10 && y%3 && bit%3)
+                {
+                    unsigned phase = f->motion.rhythm;
+                    if (phase < y*16u || phase > 200u+y*5u) continue;
+                }
+                if (slot == DEN_UI_GAME_NEEDLE)
+                {
+                    /* The two note heads rock around the beam. */
+                    unsigned beat=(f->motion.rhythm*2u)&255u;
+                    int lift=(int)((beat*(256u-beat))>>12);
+                    dy = -bounce/2 + (bit<5u ? -lift : lift);
+                }
                 if (slot == DEN_UI_GAME_CHESS)
                 {
                     unsigned hop=(2u*f->motion.rhythm)&255u;
@@ -2303,7 +2331,13 @@ static void home_tile(den_ui_frame *f, const den_ui_router_library *l,
                     dx=den_ui_between(-6,6,den_ui_ease(f->motion.rhythm<128u ?
                         hop : 256u-hop,256u));
                 }
-                if (slot == DEN_UI_GAME_TIMELINE && y == 7 && bit*20u > t) continue;
+                /* Calendar dates appear in order and recede before the loop. */
+                if (slot == DEN_UI_GAME_TIMELINE && (y==5 || y==7) && bit && bit<10u)
+                {
+                    unsigned date = (y==7 ? 4u : 0u) + (bit>>1);
+                    unsigned phase = f->motion.rhythm;
+                    if (phase < date*18u || phase > 207u+date*6u) continue;
+                }
                 if (icons[slot][y] & (1024u>>bit))
                     (void)den_ui_fill(f,(den_ui_rect){(uint16_t)((int)x+12+(int)bit*4+dx),
                         (uint16_t)(58+(int)y*4+dy),4,4},DEN_UI_GROUND);
@@ -2441,7 +2475,7 @@ int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t n
     if (r->history_open && is_game(r->active))
         return !(r->active==DEN_UI_SCREEN_GAME2048 && r->game2048.still) &&
                !(r->active==DEN_UI_SCREEN_SUDOKU && r->sudoku.still) &&
-               r->replay[r->active-DEN_UI_SCREEN_GAME2048][0][2][0] != 0;
+               r->replay[r->active-DEN_UI_SCREEN_GAME2048][r->history_index][2][0] != 0;
     if (r->active == DEN_UI_SCREEN_ROOT)
     {
         if (r->root.selected == DEN_UI_ROOT_GAMES) return 1;
@@ -2572,7 +2606,10 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
     }
     if (now-m->reorder_at >= DEN_UI_COVER || r->active != DEN_UI_SCREEN_NOW_PLAYING ||
         np->view != DEN_UI_NP_VIEW_QUEUE) m->reorder = 0;
-    if (changed || home)
+    uint8_t slot = r->history_open ? (uint8_t)(r->history_index+1u) : 0u;
+    int new_round = slot != m->history_slot;
+    m->history_slot = slot;
+    if (changed || home || new_round)
     {
         m->pulse = now;
         m->phase = 0;

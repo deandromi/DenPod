@@ -947,7 +947,11 @@ static int case_playback_queue_persistence_and_gapless(void)
     app.ui_router.now_playing.queue_selected = 0u;
     CHECK_EQ(den_playback_bridge_queue_pick_up(&playback), 1);
     CHECK_EQ(den_playback_bridge_queue_move_carry(&playback, 1), 1);
+    app.ui_frame.motion.pending_order = 0u;
     CHECK_EQ(den_playback_bridge_queue_cancel(&playback), 1);
+    CHECK_EQ(app.ui_frame.motion.pending_order, 1u);
+    CHECK_EQ(app.ui_frame.motion.delta[0], 1);
+    CHECK_EQ(app.ui_frame.motion.delta[1], -1);
     CHECK_EQ(playback.slots[1], w2);
 
     /* Persist queue, reset bridge in memory, restore from 0xDF. */

@@ -348,8 +348,21 @@ static int test_np_art_and_audio(void)
     CHECK((pixel_at(150u, 160u) & 31u) > (pixel_at(78u, 160u) & 31u));
     CHECK((pixel_at(39u, 160u) >> 11) < (pixel_at(4u, 160u) >> 11));
     CHECK((pixel_at(39u, 160u) >> 11) > (pixel_at(78u, 160u) >> 11));
+    frame.motion.ready = 1u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    for (i=0;i<112u*112u;i++) cover_pattern[i]=0x07e0u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    frame.motion.sampled += DEN_UI_TRACK_TIME/2u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    den_rgb565 midway = pixel_at(4u,170u);
+    CHECK(midway != green);
+    for (i=0;i<112u*112u;i++) cover_pattern[i]=0x001fu;
+    frame.motion.sampled += DEN_UI_FRAME_US;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(4u,170u),midway);
     np.cover_112 = NULL;
     CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(frame.motion.palette_valid,0u);
     CHECK(pixel_at(4u, 170u) != green && pixel_at(4u, 170u) != red);
     return 0;
 }

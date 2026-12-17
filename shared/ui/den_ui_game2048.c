@@ -460,6 +460,8 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
         cell.h = G2048_CELL;
         if (game->motion && game->motion<=2u && game->tiles[dest] > e)
         {
+            /* The two sources have met. Pulse the resulting value. */
+            e = game->tiles[dest];
             uint16_t padding=game->motion;
             den_ui_rect pulse = {(uint16_t)(x-padding),(uint16_t)(y-padding),
                 (uint16_t)(G2048_CELL+2u*padding),(uint16_t)(G2048_CELL+2u*padding)};
