@@ -198,7 +198,7 @@ static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255, int sleeve)
     den_ui_rect r;
     unsigned t = frame->motion.progress;
     unsigned drop = frame->motion.volume_change ?
-        (unsigned)den_ui_between(0,12,frame->motion.volume ? 256u-t : t) : 0u;
+        (unsigned)den_ui_between(0,5,frame->motion.volume ? 256u-t : t) : 0u;
     uint16_t bar_x = sleeve ? 200u : 42u;
     uint16_t bar_w = (uint16_t)(NP_RIGHT_END - bar_x);
     uint16_t fill_w = (uint16_t)(((uint32_t)bar_w * (uint32_t)volume_255) >> 8);
@@ -220,6 +220,8 @@ static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255, int sleeve)
         r.w = fill_w;
         (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
     }
+    if (frame->motion.volume_change)
+        den_ui_fade(frame,(den_ui_rect){sleeve ? 164u : 0u,228,320,12},frame->motion.volume?t:256u-t);
 }
 
 /* Interpolate two palette colours in sixteenths, keeping the red and
@@ -313,7 +315,11 @@ static void draw_progress(den_ui_frame *frame, const den_ui_now_playing *np,
             }
             amplitude = 1 + (int)((level * 11u + 128u) >> 8);
             if (np->playing && x > pos-12 && x < pos+12 && level)
-                amplitude += (int)((level*(frame->motion.phase&3u))>>8);
+            {
+                unsigned wave=(frame->motion.rhythm*2u+(unsigned)x*6u)&255u;
+                unsigned weight=wave*(256u-wave);
+                amplitude += (int)((level*weight*3u)>>22);
+            }
             if (x + 2 <= pos - 2 || x >= pos + 4)
                 progress_rect(frame, x, y-amplitude, 2, 2*amplitude,
                               x < pos ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE);
@@ -931,9 +937,15 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         return;
     }
 
-    for (row = 0u; row < DEN_UI_NP_QUEUE_ROWS; row++)
+    for (unsigned pass=0; pass<=DEN_UI_NP_QUEUE_ROWS; ++pass)
     {
+        unsigned selected=np->queue_selected-np->queue_first;
+        int carried=np->queue_carrying && selected<DEN_UI_NP_QUEUE_ROWS;
+        if (pass==DEN_UI_NP_QUEUE_ROWS && !carried) break;
+        if (carried && pass==selected) continue;
+        row = pass==DEN_UI_NP_QUEUE_ROWS ? selected : pass;
         uint32_t idx = np->queue_first + row;
+        unsigned opacity=256u;
         uint16_t row_y;
         uint16_t baseline;
         const den_ui_np_queue_item *item;
@@ -943,13 +955,31 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
 
         if (idx >= np->queue_count)
         {
-            break;
+            continue;
         }
         row_y = (uint16_t)(108u + (row * 30u));
         if (frame->motion.reorder)
         {
             unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.reorder_at,DEN_UI_COVER);
-            row_y = (uint16_t)(row_y+den_ui_between(30*frame->motion.delta[row],0,t));
+            if (carried && row==selected)
+                row_y = (uint16_t)(row_y+den_ui_between(30*frame->motion.delta[row],0,t));
+            else if (frame->motion.delta[row])
+            {
+                /* Leave room for the lifted track. Switch the label only
+                 * in the invisible part of the movement. */
+                int direction=frame->motion.delta[row]>0 ? 1 : -1;
+                opacity=t<128u ? 256u-2u*t : 2u*t-256u;
+                row_y=(uint16_t)(row_y+direction*den_ui_between(0,8,256u-opacity));
+                if (t<128u)
+                {
+                    for (int k=0;k<(int)DEN_UI_NP_QUEUE_ROWS;k++)
+                        if (k+frame->motion.delta[k]==(int)row)
+                        {
+                            idx=np->queue_first+(unsigned)k;
+                            break;
+                        }
+                }
+            }
         }
         else if (frame->motion.queue_change)
             row_y = (uint16_t)(row_y+den_ui_between(30,0,frame->motion.progress));
@@ -961,7 +991,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         {
             continue;
         }
-        is_sel = (idx == np->queue_selected);
+        is_sel = carried ? pass==DEN_UI_NP_QUEUE_ROWS : idx==np->queue_selected;
 
         if (is_sel)
         {
@@ -969,6 +999,8 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
 
             if (np->queue_carrying != 0u)
             {
+                (void)den_ui_fill(frame,(den_ui_rect){0,row_y,320,26},DEN_UI_GROUND);
+                (void)den_ui_hairline(frame,NP_MARGIN,(uint16_t)(row_y+25),DEN_UI_COLUMN);
                 den_rgb565 carry_bg = rgb888_to_565(0xF3u, 0xECu, 0xE2u);
                 den_ui_frame_fill_clipped_rgb(frame, NP_MARGIN, row_y,
                                               DEN_UI_COLUMN, 24u, carry_bg);
@@ -1007,6 +1039,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         den_ui_type_draw_clipped(frame, DEN_UI_INFO, 40u, (int16_t)baseline,
                                  title_max, item->title,
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
+        if (opacity<256u) den_ui_fade(frame,(den_ui_rect){0,row_y,320,24},opacity);
     }
 }
 

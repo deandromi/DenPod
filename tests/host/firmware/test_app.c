@@ -1008,7 +1008,7 @@ static int case_direct_game_keys(void)
         den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
         CHECK(pass_ok());
         CHECK_EQ(g->tiles[target[i]], 6u);
-        CHECK_EQ(g->motion, 4u);
+        CHECK_EQ(g->motion, DEN_UI_GAME_STEPS);
         rng = g->rng.state;
         den_fake_time_advance(1200000u);
         CHECK(pass_ok());

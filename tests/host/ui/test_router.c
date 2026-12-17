@@ -1627,12 +1627,12 @@ static int test_motion(void)
     CHECK_EQ(m.progress,0u);
     CHECK(den_ui_motion_due(&m,&r,start+60000u));
     den_ui_motion_sample(&m,&r,start+60000u);
-    CHECK_EQ(m.progress,128u);
+    CHECK(m.progress>0 && m.progress<128u);
     CHECK(m.marker == -24);
     r.root.selected = 0;
     den_ui_motion_sample(&m,&r,start+60000u);
     CHECK_EQ(m.marker,24);
-    den_ui_motion_sample(&m,&r,start+180000u);
+    den_ui_motion_sample(&m,&r,start+60000u+DEN_UI_PAGE);
     CHECK_EQ(m.marker,0);
     CHECK_EQ(m.duration,0u);
     r.active = DEN_UI_SCREEN_NOW_PLAYING;
@@ -1644,6 +1644,25 @@ static int test_motion(void)
     den_ui_motion_sample(&m,&r,220000u);
     CHECK(!m.volume_change);
     CHECK_EQ(m.progress,256u);
+
+    den_ui_albums albums = { 0 };
+    albums.selected = 4;
+    albums.hover_us = 1400000u;
+    r.library.albums = &albums;
+    r.active = DEN_UI_SCREEN_ALBUMS;
+    den_ui_motion_sample(&m,&r,240000u);
+    r.active = DEN_UI_SCREEN_ALBUM_INFO;
+    den_ui_motion_sample(&m,&r,250000u);
+    den_ui_motion_sample(&m,&r,340000u);
+    unsigned outbound = m.progress;
+    CHECK(outbound > 0u && outbound < 128u);
+    CHECK_EQ(m.cover_y,134u);
+    r.active = DEN_UI_SCREEN_ALBUMS;
+    den_ui_motion_sample(&m,&r,345000u);
+    CHECK_EQ(m.progress,256u-outbound);
+    CHECK_EQ(m.cover_y,134u);
+    den_ui_motion_sample(&m,&r,435000u);
+    CHECK_EQ(m.duration,0u);
     return 0;
 }
 

@@ -293,9 +293,9 @@ den_err den_ui_list_draw_ladder(den_ui_frame *frame, uint8_t letter)
 
     glyph[0] = (char)letter;
     glyph[1] = '\0';
-    den_ui_style style = frame->motion.wheel &&
-        frame->motion.sampled-frame->motion.wheel_at < DEN_UI_PRESS/2u ?
-        DEN_UI_TRACK : DEN_UI_DISPLAY;
+    den_ui_style style = DEN_UI_DISPLAY;
+    unsigned reveal=frame->motion.wheel ?
+        den_ui_ease(frame->motion.sampled-frame->motion.wheel_at,DEN_UI_SELECT) : 256u;
     gw = den_ui_type_width(style, glyph);
     font = den_ui_type_font(style);
     cap = (font != NULL) ? (uint16_t)font->cap : 24u;
@@ -307,8 +307,9 @@ den_err den_ui_list_draw_ladder(den_ui_frame *frame, uint8_t letter)
     }
     baseline =
         (int16_t)((uint32_t)box.y + (((uint32_t)box.h + (uint32_t)cap) >> 1));
-    (void)den_ui_type_draw(frame, style, gx, baseline, glyph,
-                           DEN_UI_ACCENT);
+    baseline=(int16_t)(baseline+den_ui_between(5,0,reveal));
+    (void)den_ui_type_draw(frame, style, gx, baseline, glyph,DEN_UI_ACCENT);
+    den_ui_fade(frame,box,112u+((reveal*144u)>>8));
     return DEN_OK;
 }
 

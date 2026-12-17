@@ -302,7 +302,7 @@ uint8_t den_ui_game2048_move(den_ui_game2048 *game, den_ui_2048_dir dir)
     }
     spawn_tile(game);
     finish_move(game);
-    game->motion = game->still ? 0u : 4u;
+    game->motion = game->still ? 0u : DEN_UI_GAME_STEPS;
     return 1u;
 }
 
@@ -448,19 +448,21 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
         if ((e == 0u) || (e > DEN_UI_2048_MAX_EXP))
             continue;
         dest = game->motion ? game->target[i] : i;
-        /* Four ease-out frames. Both merged tiles travel to the same cell. */
-        t = den_ui_ease(game->motion,4u)>>4;
-        x = (uint16_t)(G2048_X0 + ((((i & 3u) * t + (dest & 3u) * (16u - t))
-                                  * (G2048_CELL + G2048_GAP)) >> 4));
-        y = (uint16_t)(G2048_Y0 + ((((i >> 2) * t + (dest >> 2) * (16u - t))
-                                  * (G2048_CELL + G2048_GAP)) >> 4));
+        /* Leave the last two samples for the merge to settle. */
+        t=den_ui_ease(game->motion>2u ? game->motion-2u : 0u,DEN_UI_GAME_STEPS-2u);
+        x = (uint16_t)(G2048_X0 + ((((i & 3u) * t + (dest & 3u) * (256u - t))
+                                  * (G2048_CELL + G2048_GAP)+128u) >> 8));
+        y = (uint16_t)(G2048_Y0 + ((((i >> 2) * t + (dest >> 2) * (256u - t))
+                                  * (G2048_CELL + G2048_GAP)+128u) >> 8));
         cell.x = x;
         cell.y = y;
         cell.w = G2048_CELL;
         cell.h = G2048_CELL;
-        if (game->motion == 1u && game->tiles[dest] > e)
+        if (game->motion && game->motion<=2u && game->tiles[dest] > e)
         {
-            den_ui_rect pulse = {(uint16_t)(x-2),(uint16_t)(y-2),G2048_CELL+4,G2048_CELL+4};
+            uint16_t padding=game->motion;
+            den_ui_rect pulse = {(uint16_t)(x-padding),(uint16_t)(y-padding),
+                (uint16_t)(G2048_CELL+2u*padding),(uint16_t)(G2048_CELL+2u*padding)};
             (void)den_ui_fill(frame,pulse,DEN_UI_ACCENT);
         }
         if (e <= 2u)

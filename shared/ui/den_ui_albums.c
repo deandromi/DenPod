@@ -55,7 +55,8 @@ void den_ui_audible(den_ui_frame *frame,uint32_t index,uint16_t x,uint16_t y)
     (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+3),(uint16_t)(y+3),15,14},DEN_UI_GROUND);
     for (unsigned i=0;i<3;i++)
     {
-        uint16_t h = (uint16_t)(3u+((frame->motion.phase*(i+1u)+3u*i)&7u));
+        unsigned beat=(frame->motion.rhythm*(i+2u)+i*91u)&255u;
+        uint16_t h=(uint16_t)(3u+((beat*(256u-beat)*7u)>>14));
         (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+6u+i*4u),(uint16_t)(y+15-h),2,h},DEN_UI_ACCENT);
     }
 }
@@ -507,7 +508,6 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
     }
 
     const den_ui_album_item *moving = NULL;
-    uint16_t target_y = 0;
     idx = albums->first_row * DEN_UI_ALBUMS_COLS;
     for (row = 0u; row < DEN_UI_ALBUMS_ROWS; row++)
     {
@@ -539,15 +539,18 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
                 {
                     unsigned t = den_ui_ease(albums->hover_us-1200000u,DEN_UI_SELECT);
                     int lift = den_ui_between(0,4,t);
-                    if (lift)
-                        (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+1), (uint16_t)(y+66),68,5},DEN_UI_HAIRLINE_ROLE);
+                    if (lift && !frame->motion.cover_x)
+                    {
+                        uint16_t inset=(uint16_t)(lift+1);
+                        (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+inset),
+                            (uint16_t)(y+69),(uint16_t)(68-2*inset),2},DEN_UI_HAIRLINE_ROLE);
+                    }
                     y = (uint16_t)(y-lift);
                 }
                 if (is_sel && frame->motion.cover_x)
                 {
                     /* A travelling cover must paint above every other tile. */
                     moving = item;
-                    target_y = y;
                 }
                 else
                 {
@@ -566,8 +569,13 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
     if (moving)
     {
         uint16_t x = (uint16_t)den_ui_between(12,frame->motion.cover_x,frame->motion.progress);
-        uint16_t y = (uint16_t)den_ui_between(42,target_y,frame->motion.progress);
-        draw_selection_ring(frame,x,y);
+        unsigned t=frame->motion.progress;
+        unsigned arc=(t*(256u-t))>>12;
+        uint16_t y = (uint16_t)(den_ui_between(42,frame->motion.cover_y,t)-(int)arc);
+        den_ui_fade(frame,(den_ui_rect){0,111,270,24},den_ui_ease(t>215u?t-215u:0u,41u));
+        den_ui_fade(frame,(den_ui_rect){0,33,320,207},den_ui_ease(t>128u?t-128u:0u,128u));
+        den_ui_fade(frame,(den_ui_rect){0,0,260,32},den_ui_ease(t>128u?t-128u:0u,48u));
+        if (t>224u) draw_selection_ring(frame,x,y);
         den_ui_albums_draw_cover_68(frame,x,y,moving->cover_68,moving->cover_kind);
         den_ui_audible(frame,albums->selected,x,y);
     }

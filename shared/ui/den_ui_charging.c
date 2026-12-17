@@ -70,9 +70,15 @@ den_err den_ui_charging_draw(den_ui_frame *frame,
                                        8);
         if (frame->battery_charging && frame->motion.ready && fw < CH_BAR_W)
         {
-            unsigned sweep = ((frame->motion.phase & 15u)*(CH_BAR_W-fw))>>4;
-            den_ui_rect pulse = {(uint16_t)(bar.x+fw),bar.y,(uint16_t)sweep,bar.h};
-            if (sweep) (void)den_ui_fill(frame,pulse,DEN_UI_MUTED);
+            unsigned t=frame->motion.sweep;
+            unsigned sweep=((CH_BAR_W-fw)*t)>>8;
+            den_ui_rect pulse={(uint16_t)((unsigned)bar.x+fw+sweep),bar.y,1,bar.h};
+            for (unsigned j=0;j<9 && j<=sweep && sweep<CH_BAR_W-fw;j++)
+            {
+                pulse.x=(uint16_t)((unsigned)bar.x+fw+sweep-j);
+                (void)den_ui_fill(frame,pulse,DEN_UI_ACCENT);
+                den_ui_fade(frame,pulse,(((t*(256u-t))>>6)*(10u-j))>>4);
+            }
         }
         bar.w = (fw > 0u) ? fw : 1u;
         (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

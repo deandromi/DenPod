@@ -432,3 +432,34 @@ uint32_t den_ui_rows_fit(uint16_t top, uint16_t bottom)
     }
     return rows;
 }
+
+void den_ui_fade(den_ui_frame *frame, den_ui_rect area, unsigned opacity)
+{
+    den_fb *fb = frame->fb;
+    unsigned left=area.x, top=area.y, right=left+area.w, bottom=top+area.h;
+    unsigned weight=(opacity+2u)>>2;
+    unsigned ground=frame->palette->rgb[DEN_UI_GROUND];
+    if (weight>=64u || !fb->pixels || fb->flushing) return;
+    if (left<frame->clip.x) left=frame->clip.x;
+    if (top<frame->clip.y) top=frame->clip.y;
+    if (right>frame->clip.x+frame->clip.w) right=(unsigned)frame->clip.x+frame->clip.w;
+    if (bottom>frame->clip.y+frame->clip.h) bottom=(unsigned)frame->clip.y+frame->clip.h;
+    if (right>DEN_FB_W) right=DEN_FB_W;
+    if (bottom>DEN_FB_H) bottom=DEN_FB_H;
+    if (left>=right || top>=bottom) return;
+    unsigned rb=(ground&0xf81fu)*(64u-weight);
+    unsigned green=(ground&0x07e0u)*(64u-weight);
+    for (unsigned y=top;y<bottom;y++)
+    {
+        den_rgb565 *row=fb->pixels+y*DEN_FB_W;
+        for (unsigned x=left;x<right;x++)
+        {
+            unsigned pixel=row[x];
+            if (pixel==ground) continue;
+            unsigned a=((pixel&0xf81fu)*weight+rb+0x10020u)>>6;
+            unsigned b=((pixel&0x07e0u)*weight+green+1024u)>>6;
+            row[x]=(den_rgb565)((a&0xf81fu)|(b&0x07e0u));
+        }
+    }
+    den_fb_mark_rect(fb,(uint16_t)left,(uint16_t)top,(uint16_t)(right-left),(uint16_t)(bottom-top));
+}

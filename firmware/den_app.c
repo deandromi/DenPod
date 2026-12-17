@@ -1840,10 +1840,10 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app->game_frame_at = den_time_now();
         else if (*motion != 0u)
         {
-            while ((*motion != 0u) && (den_time_since(app->game_frame_at) >= (DEN_UI_SELECT/4u)))
+            while ((*motion != 0u) && (den_time_since(app->game_frame_at) >= DEN_UI_FRAME_US))
             {
                 --*motion;
-                app->game_frame_at += (DEN_UI_SELECT/4u);
+                app->game_frame_at += DEN_UI_FRAME_US;
                 handled = 1u;
             }
         }
@@ -2488,6 +2488,11 @@ void den_app_confirm_update(den_app *app)
 
 den_err den_app_poll(den_app *app)
 {
+    return den_app_poll_paced(app,1);
+}
+
+den_err den_app_poll_paced(den_app *app, int audio_ready)
+{
     den_err status;
 
     if (app == NULL)
@@ -2546,16 +2551,19 @@ den_err den_app_poll(den_app *app)
         app->ui_router.root.selected != DEN_UI_ROOT_SLEEP)
     {
         den_ui_root *home = &app->ui_router.root;
-        if (den_time_since(app->preview_at) >= (home->slide ? DEN_UI_PAGE/3u : 2800000u))
+        den_ui_motion *m = &app->ui_frame.motion;
+        if (m->preview_active && den_time_since(m->preview_at)>=DEN_UI_TRACK_TIME)
         {
-            app->preview_at = den_time_now();
-            if (++home->slide == 4u)
-            {
-                ++home->preview_index;
-            }
-            if (home->slide >= 8u)
-                home->slide = 0u;
-            app->draw_pending = 1u;
+            ++home->preview_index;
+            m->preview_active=0;
+            app->preview_at=den_time_now();
+            app->draw_pending=1u;
+        }
+        else if (!m->preview_active && den_time_since(app->preview_at)>=2800000u)
+        {
+            m->preview_active=1;
+            m->preview_at=den_time_now();
+            app->draw_pending=1u;
         }
     }
     else
@@ -2586,7 +2594,7 @@ den_err den_app_poll(den_app *app)
      * step or I2S transfer, and Now Playing's live metadata and volume. */
     if (app->playback != NULL)
     {
-        den_playback_bridge_service(app->playback);
+        if (audio_ready) den_playback_bridge_service(app->playback);
         if (!app->light_off && !app->panel_asleep &&
             (app->ui_router.active == DEN_UI_SCREEN_ALBUMS ||
              app->ui_router.active == DEN_UI_SCREEN_ARTISTS ||

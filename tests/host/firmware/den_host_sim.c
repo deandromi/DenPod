@@ -625,7 +625,8 @@ static void sim_poll_once(void)
 {
     uint32_t previous = s_i2s.frames_submitted;
 
-    (void)den_app_poll(&s_app);
+    (void)den_app_poll_paced(&s_app, !s_audio_pacing || !s_playback.running ||
+                             s_pcm_count < SIM_RING_DECODE_THRESHOLD);
 
     if ((s_i2s.frames_submitted > previous) && (s_i2s.active < 2u)) {
         uint32_t added = s_i2s.frames_submitted - previous;
@@ -1327,14 +1328,7 @@ void den_sim_advance_us(uint64_t delta_us)
             (remaining > 4000u) ? 4000u : (uint32_t)remaining;
 
         den_fake_time_advance(step);
-        if ((s_audio_pacing != 0u) && (s_playback.running != 0u)
-            && (s_pcm_count >= SIM_RING_DECODE_THRESHOLD)) {
-            if ((den_fb_dirty_rows(&s_app.bringup.fb) != 0u)
-                || (s_app.bringup.fb.flushing != 0u))
-                sim_poll_once();
-        } else {
-            sim_poll_once();
-        }
+        sim_poll_once();
         remaining -= step;
     }
 

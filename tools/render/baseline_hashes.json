@@ -164,15 +164,15 @@
     },
     "15_charging": {
       "label": "Charging",
-      "sha256": "1bde0d9c7900c8cfad72c19ab6eae0890c11b41092e4ee43aee57808304117cd",
-      "sim_hash": 2167711249,
+      "sha256": "dc017d8e23380b8fb390dc36821e77c2631ac82e45c0ba7d4578c231015895f9",
+      "sim_hash": 3101893555,
       "unique_colors": 51
     },
     "16_sync": {
       "label": "Sync",
-      "sha256": "3f2ac0dd04198211917e47c9d02fbbce77327651fb28b96486e217546a987617",
-      "sim_hash": 39283510,
-      "unique_colors": 48
+      "sha256": "60f7d5a8afe71450cf38700237c90c6644c2dbb5702f52f8211862b4015d0684",
+      "sim_hash": 3661281002,
+      "unique_colors": 39
     },
     "17_error": {
       "label": "Error",

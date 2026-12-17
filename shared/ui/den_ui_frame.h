@@ -89,11 +89,14 @@ typedef struct den_ui_rect
 } den_ui_rect;
 
 /* Elapsed time in microseconds. A zeroed frame is a still rendering. */
-enum { DEN_UI_PRESS = 80000, DEN_UI_SELECT = 120000, DEN_UI_PAGE = 180000,
-       DEN_UI_COVER = 240000, DEN_UI_TRACK_TIME = 320000 };
+enum { DEN_UI_PRESS = 144000, DEN_UI_SELECT = 120000, DEN_UI_PAGE = 224000,
+       DEN_UI_COVER = 360000, DEN_UI_TRACK_TIME = 384000, DEN_UI_FRAME_US = 16000, DEN_UI_GAME_STEPS = 10 };
 typedef struct den_ui_motion
 {
-    uint32_t started, sampled, duration, ambient, first, queue, selection;
+    uint32_t pulse, preview_at;
+    uint16_t sweep, preview, rhythm;
+    uint8_t prior_home, prior_index, preview_active, last_index;
+    uint32_t started, sampled, duration, first, queue, selection;
     uint16_t progress, cover_x, cover_y;
     uint8_t ready, screen, previous, home, phase, playing, volume, carry;
     int16_t marker, origin, scroll;
@@ -237,6 +240,9 @@ uint16_t den_ui_row_top(uint16_t top, uint32_t index);
  * more in that direction — so the number is the feature and not a by-product. */
 uint16_t den_ui_row_visible(uint16_t top, uint32_t index, uint16_t clip_top,
                             uint16_t clip_bottom);
+
+/* Fade only pixels inside both the requested region and the dirty clip. */
+void den_ui_fade(den_ui_frame *frame, den_ui_rect area, unsigned opacity);
 
 /* How many whole rows fit between two panel coordinates. Counted, not divided:
  * the core has no divide (§1.2) and the loop runs at most eight times. */

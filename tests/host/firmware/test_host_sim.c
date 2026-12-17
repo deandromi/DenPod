@@ -329,9 +329,42 @@ static int case_load_volume_clears_stale_demo_playback(void)
     return 0;
 }
 
+static int case_motion_under_audio_backpressure(void)
+{
+    den_sim_status before,after;
+    den_sim_stop();
+    CHECK_EQ(den_sim_start(),0);
+    den_sim_set_audio_pacing(1);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    sim_tap(DEN_SIM_BTN_CENTRE);
+    den_sim_advance_us(600000);
+    den_sim_get_state(&before);
+    CHECK(before.playing);
+    CHECK(before.pcm_buffered_frames>0u);
+    den_sim_show_screen(DEN_UI_SCREEN_ROOT);
+    den_sim_advance_us(300000);
+    den_sim_wheel_turn(3);
+    uint32_t last=den_sim_copy_rgba(s_rgba,sizeof s_rgba);
+    unsigned changes=0;
+    for (unsigned i=0;i<15;i++)
+    {
+        den_sim_advance_us(16667);
+        uint32_t hash=den_sim_copy_rgba(s_rgba,sizeof s_rgba);
+        if (last!=hash) ++changes;
+        last=hash;
+    }
+    den_sim_get_state(&after);
+    CHECK(changes>=10u);
+    CHECK_EQ(before.pcm_buffered_frames,after.pcm_buffered_frames);
+    den_sim_stop();
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "motion continues with a full audio buffer", case_motion_under_audio_backpressure },
         { "the status struct is the ABI Swift asserts", case_status_size },
         { "start boots the firmware onto the Root", case_start_boots_the_root },
         { "wheel and Centre reach Now Playing with real PCM",

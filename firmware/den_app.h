@@ -379,6 +379,7 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
  * refused (§10.9: reaching a limit is a refusal, and it is sticky — the caller
  * decides whether to reset, and this module has no reset path). */
 den_err den_app_poll(den_app *app);
+den_err den_app_poll_paced(den_app *app, int audio_ready);
 void den_app_confirm_update(den_app *app);
 
 /* Switch the active screen from outside the input participant (e.g. USB Sync)

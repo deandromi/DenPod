@@ -199,7 +199,7 @@ static int test_2048_aim_win_over(void)
     CHECK_EQ(den_ui_game2048_move(&game, DEN_UI_2048_LEFT), 1u);
     CHECK_EQ(game.tiles[0], DEN_UI_2048_WIN_EXP);
     CHECK_EQ(game.score, 2048u);
-    CHECK_EQ(game.motion, 4u);
+    CHECK_EQ(game.motion, DEN_UI_GAME_STEPS);
     CHECK_EQ(game.before[1], 10u);
     CHECK_EQ(game.target[0], 0u);
     CHECK_EQ(game.target[1], 0u);

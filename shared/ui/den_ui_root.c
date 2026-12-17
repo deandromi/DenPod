@@ -162,7 +162,7 @@ void den_ui_root_init(den_ui_root *root)
         return;
     }
     root->update_notice = NULL;
-    root->preview_index = root->slide = 0u;
+    root->preview_index = 0u;
     root->selected = 0u;
     root->focus = (uint8_t)DEN_UI_ROOT_FOCUS_NAV;
     root->sleep_active = (uint8_t)DEN_UI_SLEEP_OFF;
@@ -227,7 +227,7 @@ void den_ui_root_move(den_ui_root *root, int32_t delta)
         next = limit;
     }
     if (root->selected != (uint8_t)next)
-        root->preview_index = root->slide = 0u;
+        root->preview_index = 0u;
     root->selected = (uint8_t)next;
 }
 
@@ -462,15 +462,31 @@ static void draw_now_playing(den_ui_frame *frame,
     {
         (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_RIGHT_X, 178, "Now playing", DEN_UI_MUTED);
         (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_RIGHT_X, 204, "Nothing playing", DEN_UI_INK);
-        if (frame->motion.phase >= 24u)
+        if (frame->motion.phase >= 18u)
         {
-            uint16_t y = (uint16_t)(164 - ((frame->motion.phase-24u)>>1));
-            (void)den_ui_fill(frame,(den_ui_rect){278,163,14,21},DEN_UI_MUTED);
-            (void)den_ui_fill(frame,(den_ui_rect){279,164,12,9},DEN_UI_GROUND);
-            (void)den_ui_fill(frame,(den_ui_rect){281,169,3,1},DEN_UI_INK);
-            (void)den_ui_fill(frame,(den_ui_rect){286,169,3,1},DEN_UI_INK);
-            (void)den_ui_fill(frame,(den_ui_rect){283,176,4,5},DEN_UI_GROUND);
-            (void)den_ui_type_draw(frame,DEN_UI_META,294,(int16_t)y,"z",DEN_UI_MUTED);
+            unsigned age=(frame->motion.sampled-frame->motion.pulse)%5120000u-2880000u;
+            unsigned breath=den_ui_ease(age<1120000u ? age : 2240000u-age,1120000u);
+            uint16_t top=(uint16_t)den_ui_between(167,164,breath);
+            (void)den_ui_fill(frame,(den_ui_rect){275,top,15,22},DEN_UI_MUTED);
+            (void)den_ui_fill(frame,(den_ui_rect){276,(uint16_t)(top+1),13,10},DEN_UI_GROUND);
+            for (unsigned k=0;k<2;k++)
+            {
+                uint16_t x=(uint16_t)(278u+6u*k);
+                (void)den_ui_fill(frame,(den_ui_rect){x,(uint16_t)(top+6),3,1},DEN_UI_INK);
+                if (age<420000u || age>1880000u)
+                    (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+1),(uint16_t)(top+4),1,2},DEN_UI_INK);
+            }
+            (void)den_ui_fill(frame,(den_ui_rect){280,(uint16_t)(top+14),5,5},DEN_UI_GROUND);
+            (void)den_ui_fill(frame,(den_ui_rect){282,(uint16_t)(top+16),1,1},DEN_UI_MUTED);
+            if (age>400000u && age<1880000u)
+            {
+                unsigned drift=den_ui_ease(age-400000u,1480000u);
+                (void)den_ui_type_draw(frame,DEN_UI_META,(uint16_t)den_ui_between(292,301,drift),
+                    (int16_t)den_ui_between(179,165,drift),"z",DEN_UI_MUTED);
+                den_ui_fade(frame,(den_ui_rect){292,156,20,28},(drift*(256u-drift))>>6);
+            }
+            den_ui_fade(frame,(den_ui_rect){273,161,19,30},
+                        den_ui_ease(age<1120000u ? age : 2240000u-age,300000u));
         }
         return;
     }
@@ -576,12 +592,14 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
                 bar.x = 0u;
                 bar.y = (uint16_t)(row_y + 5 + frame->motion.marker);
                 bar.w = 3u;
+                bar.h = ROOT_ROW_H-10u;
                 if (frame->motion.wheel)
                 {
-                    unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.wheel_at,DEN_UI_SELECT);
-                    bar.w = (uint16_t)den_ui_between(3+frame->motion.force,3,t);
+                    unsigned t=den_ui_ease(frame->motion.sampled-frame->motion.wheel_at,DEN_UI_SELECT);
+                    unsigned stretch=(t*(256u-t)*(3u+frame->motion.force))>>14;
+                    bar.h=(uint16_t)(bar.h+stretch);
+                    if (frame->motion.origin>0) bar.y=(uint16_t)(bar.y-stretch);
                 }
-                bar.h = ROOT_ROW_H - 10u;
                 (void)den_ui_fill(frame, bar,
                                   in_nav ? DEN_UI_ACCENT : DEN_UI_MUTED);
                 title_role = in_nav ? DEN_UI_ACCENT : DEN_UI_INK;

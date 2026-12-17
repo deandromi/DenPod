@@ -225,12 +225,18 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
     }
 
-    den_ui_albums_draw_cover_68(frame,
-        (uint16_t)den_ui_between(frame->motion.cover_x ? frame->motion.cover_x : INFO_COVER_X,
-                                 INFO_COVER_X,frame->motion.progress),
-        (uint16_t)den_ui_between(frame->motion.cover_y ? frame->motion.cover_y : INFO_COVER_Y,
-                                 INFO_COVER_Y,frame->motion.progress),
-                                info->meta.cover_68, info->meta.cover_kind);
+    uint16_t x=INFO_COVER_X, y=INFO_COVER_Y;
+    if (frame->motion.cover_x)
+    {
+        unsigned t = frame->motion.progress;
+        unsigned arc = (t*(256u-t))>>12;
+        x = (uint16_t)den_ui_between(frame->motion.cover_x,INFO_COVER_X,t);
+        y = (uint16_t)(den_ui_between(frame->motion.cover_y,INFO_COVER_Y,t)-(int)arc);
+        den_ui_fade(frame,(den_ui_rect){0,0,260,32},den_ui_ease(t>128u?t-128u:0u,48u));
+        den_ui_fade(frame,(den_ui_rect){0,33,320,84},den_ui_ease(t>213u?t-213u:0u,43u));
+        den_ui_fade(frame,(den_ui_rect){0,117,320,123},den_ui_ease(t>134u?t-134u:0u,110u));
+    }
+    den_ui_albums_draw_cover_68(frame,x,y,info->meta.cover_68,info->meta.cover_kind);
 
     return DEN_OK;
 }

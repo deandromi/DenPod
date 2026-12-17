@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 78 · a8694e8 · 2026-12-17
+> Revision: 79 · 44b33e8 · 2026-12-17
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -765,7 +765,8 @@ section. The renderer borrows the current library window, with a monogram
 for artists, a mosaic for playlists and a single cached cover for the other
 collections. Extra's cycles through game and music symbols. Settings previews
 its groups. Sleep timer keeps its interactive choices. The preview waits
-2.8 seconds and uses 60 ms steps while lit (bounds in den_app.c).
+2.8 seconds while lit. The next tile slides in as the previous tile leaves
+over 384 ms (targets in den_app.c and den_ui_frame.h).
 The lower pane shows the current title, artist, playback state and progress.
 No track leaves a quiet text label, without a substitute cover.
 
@@ -786,7 +787,7 @@ confirmation. Chess uses the standard opening for both. Back to Extra's
 leaves the saved position intact. Settings survive either action.
 Device setting 17 stores separate switches for motion in 2048 and Sudoku,
 accent tiles in 2048 and conflict marks in Sudoku. The input loop advances
-four 30 ms steps for tile travel or cursor feedback, skipping elapsed frames.
+ten 16 ms steps for tile travel or cursor feedback, skipping elapsed frames.
 
 The state log stores settled positions under type 7. Keys 1 and 2 hold the
 2048 board, score, best and generator state, and the Sudoku puzzle and entries.
@@ -1191,12 +1192,21 @@ staircase.
 | Motion | Elapsed time and integer smoothstep, with the bounds below |
 
 The owner's motion selection uses one clock sampled before drawing. The
-durations in den_ui_frame.h are design targets. A switch takes 80 ms, selection
-and wheel feedback 120 ms, a game opening, chess move or EQ change 180 ms,
-album travel and Queue reordering 240 ms, and Sleeve colour or track feedback
-320 ms. The album lift starts at 1.2 s, including on short titles. The
+durations in den_ui_frame.h are design targets. A switch takes 144 ms, selection
+and wheel feedback 120 ms, a page, chess move or EQ change 224 ms,
+album travel and Queue reordering 360 ms, and game entry, Home preview or
+track feedback 384 ms. The album lift starts at 1.2 s, including on short titles. The
 selection changes immediately. Animation can skip samples. A dark panel
 discards temporary state. Only the initial Home wordmark reveals on startup.
+
+The selected cover follows a shallow arc as the grid gives way to the
+album and its rows. Back reverses the path from the last drawn position.
+The Home marker stretches towards the next row. A game symbol opens into
+the board from the centre. The carried Queue item draws over displaced rows.
+Sync sends a miniature sleeve from computer to player. Active transitions
+request another sample after 16 ms. The companion advances the simulator
+by measured elapsed time capped at 80 ms per update. A full simulator
+audio buffer pauses audio work while the interface continues to advance.
 
 Home previews and the idle player use the firmware clock. Sounding markers
 belong to Albums, Artists, Podcasts and Audiobooks only. The Sleeve blend
@@ -3529,6 +3539,12 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+Revision 79 host build from 44b33e8 with the motion changes, using
+`make firmware-image` and GCC 9.5.0, produced 631,616 bytes. The host
+simulator test checks that at least ten frames change over fifteen samples
+with audio throttled. The router test reverses album travel after 90 ms.
+Physical frame pacing, audio headroom and power draw remain unmeasured.
 
 Revision 78 host build with `make firmware-image` and GCC 9.5.0 produced
 624,672 bytes. Physical display timing and power draw remain unknown.

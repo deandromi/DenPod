@@ -993,19 +993,27 @@ public final class DenPodSimulatorController {
     private func startDisplayPump() {
         displayTask?.cancel()
         displayTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            let interval = Duration.microseconds(16_667)
+            var previous = clock.now - interval
             var tick = 0
             while !Task.isCancelled {
                 guard let self, let library = self.library, self.isRunning else {
                     break
                 }
-                library.advanceUS(16_667)
+                let start = clock.now
+                // Include decode and presentation time. Bound catch-up after
+                // sleep so a suspended window never replays a long backlog.
+                let elapsed = min(start - previous, .milliseconds(80))
+                previous = start
+                library.advanceUS(UInt64(elapsed.components.attoseconds / 1_000_000_000_000))
                 tick += 1
                 let changed = self.refreshFrame()
                 if changed || tick % 6 == 0 {
                     self.status = library.readStatus()
                 }
                 do {
-                    try await Task.sleep(for: .milliseconds(16))
+                    try await clock.sleep(until: start + interval, tolerance: .microseconds(400))
                 } catch {
                     break
                 }

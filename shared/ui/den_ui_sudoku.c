@@ -202,7 +202,7 @@ void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
         {
             v += 10;
         }
-        game->motion = game->still ? 0u : 4u;
+        game->motion = game->still ? 0u : DEN_UI_GAME_STEPS;
         game->edit_value = (uint8_t)v;
         return;
     }
@@ -220,7 +220,7 @@ void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
         }
         if ((uint8_t)at != game->cursor)
         {
-            game->motion = game->still ? 0u : 4u;
+            game->motion = game->still ? 0u : DEN_UI_GAME_STEPS;
             game->writing = 0;
             game->cursor = (uint8_t)at;
             game->in_progress = sudoku_progress(game);
@@ -254,7 +254,7 @@ void den_ui_sudoku_press_center(den_ui_sudoku *game)
     }
     at = game->cursor;
     if (game->givens[at] == 0u)
-        game->motion = game->still ? 0u : 4u;
+        game->motion = game->still ? 0u : DEN_UI_GAME_STEPS;
     if (game->editing != 0u)
     {
         if (game->givens[at] == 0u)
@@ -489,21 +489,21 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
             den_ui_frame ink = *frame;
             if (is_cursor && game->writing && game->motion)
             {
-                unsigned bottom = y+16u-3u*game->motion;
+                unsigned bottom = y+16u-(14u*game->motion)/DEN_UI_GAME_STEPS;
                 if (bottom <= ink.clip.y) continue;
                 if (bottom < ink.clip.y+ink.clip.h) ink.clip.h = (uint16_t)(bottom-ink.clip.y);
             }
             (void)den_ui_type_draw(
                 &ink, DEN_UI_INFO,
                 (uint16_t)(x + ((SUDOKU_CELL - (uint16_t)tw) >> 1)),
-                (int16_t)(y + 15u - (is_cursor ? (game->motion >> 1) : 0u)), text, role);
+                (int16_t)(y + 15u - (is_cursor && !game->writing ? game->motion/5u : 0u)), text, role);
         }
 
         if (is_cursor && (game->editing == 0u))
         {
             den_ui_rect edge;
 
-            uint16_t inset = (uint16_t)((game->motion + 1u) >> 1);
+            uint16_t inset = (uint16_t)((game->motion+4u)/5u);
             uint16_t side = (uint16_t)(SUDOKU_CELL - 2u * inset);
             edge.x = (uint16_t)(x + inset);
             edge.y = (uint16_t)(y + inset);

@@ -357,7 +357,27 @@ static int test_blit_honours_stride(void)
     return 0;
 }
 
+static int test_motion_fade(void)
+{
+    reset();
+    den_ui_rect r={10,10,20,20};
+    (void)den_ui_fill(&frame,r,DEN_UI_ACCENT);
+    uint16_t color=pixel(10,10);
+    den_ui_frame_set_clip(&frame,12,12,4,4);
+    den_ui_fade(&frame,r,256);
+    CHECK_EQ(pixel(12,12),color);
+    den_ui_fade(&frame,r,128);
+    CHECK(pixel(12,12)!=color);
+    CHECK(pixel(12,12)!=0xffffu);
+    CHECK_EQ(pixel(11,12),color);
+    CHECK_EQ(pixel(16,12),color);
+    den_ui_fade(&frame,r,0);
+    CHECK_EQ(pixel(12,12),0xffffu);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    {"motion fade stays inside the dirty clip",test_motion_fade},
     {"tokens", test_tokens},
     {"palette matches section 5.6", test_palette_matches_section_5_6},
     {"accent set is the five in the document",
