@@ -196,14 +196,17 @@ static den_ui_room_state effective_room(const den_ui_now_playing *np)
 static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255, int sleeve)
 {
     den_ui_rect r;
+    unsigned t = frame->motion.progress;
+    unsigned drop = frame->motion.volume_change ?
+        (unsigned)den_ui_between(0,12,frame->motion.volume ? 256u-t : t) : 0u;
     uint16_t bar_x = sleeve ? 200u : 42u;
     uint16_t bar_w = (uint16_t)(NP_RIGHT_END - bar_x);
     uint16_t fill_w = (uint16_t)(((uint32_t)bar_w * (uint32_t)volume_255) >> 8);
 
-    (void)den_ui_type_draw(frame, DEN_UI_META, sleeve ? 170u : NP_MARGIN, 236u, "Vol",
+    (void)den_ui_type_draw(frame, DEN_UI_META, sleeve ? 170u : NP_MARGIN, (int16_t)(236u+drop), "Vol",
                            DEN_UI_MUTED);
     r.x = bar_x;
-    r.y = 231u;
+    r.y = (uint16_t)(231u+drop);
     r.w = bar_w;
     r.h = 2u;
     (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
@@ -309,6 +312,8 @@ static void draw_progress(den_ui_frame *frame, const den_ui_now_playing *np,
                 start++;
             }
             amplitude = 1 + (int)((level * 11u + 128u) >> 8);
+            if (np->playing && x > pos-12 && x < pos+12 && level)
+                amplitude += (int)((level*(frame->motion.phase&3u))>>8);
             if (x + 2 <= pos - 2 || x >= pos + 4)
                 progress_rect(frame, x, y-amplitude, 2, 2*amplitude,
                               x < pos ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE);
@@ -476,6 +481,14 @@ static void draw_artist_album(den_ui_frame *frame, const den_ui_now_playing *np,
 }
 
 /* Beside scales 112/120 in Q16. Sleeve uses the native artwork size. */
+static int settle(const den_ui_frame *frame)
+{
+    const den_ui_motion *m = &frame->motion;
+    if (!m->ended) return 0;
+    unsigned t = den_ui_ease(m->sampled-m->end_at,DEN_UI_TRACK_TIME);
+    return (int)((t*(256u-t))>>11);
+}
+
 static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     den_rgb565 row[120];
@@ -492,7 +505,7 @@ static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np)
         uint32_t src = ((y * step + (step >> 1)) >> 16) * DEN_UI_NP_COVER_SIZE;
         for (x = 0; x < size; x++)
             row[x] = np->cover_112[src + ((x * step + (step >> 1)) >> 16)];
-        den_ui_frame_blit_clipped_rgb565(frame, 12, (int)y + 49,
+        den_ui_frame_blit_clipped_rgb565(frame, 12, (int)y + 49 + settle(frame),
                                          (uint16_t)size, 1u, row, (uint16_t)size);
     }
 }
@@ -547,6 +560,26 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
     for (j = 0; j < 2u; j++)
         for (i = 0; i < 3u; i++)
             sleeve_patch(cover, 2u + 32u * i, 3u + 48u * j, patches[j][i]);
+    if (frame->motion.ready)
+    {
+        den_ui_motion *m = &frame->motion;
+        int changed = 0;
+        for (j=0;j<2;j++) for (i=0;i<3;i++) for (c=0;c<3;c++)
+            if (m->colors[j][i][c] != patches[j][i][c]) changed = 1;
+        if (changed && m->palette_valid)
+        {
+            m->palette_at = m->sampled;
+            m->blending = 1;
+        }
+        m->palette_valid = 1;
+        unsigned t = den_ui_ease(m->sampled-m->palette_at,DEN_UI_TRACK_TIME);
+        for (j=0;j<2;j++) for (i=0;i<3;i++) for (c=0;c<3;c++)
+        {
+            if (changed) m->prior[j][i][c] = m->colors[j][i][c];
+            m->colors[j][i][c] = (uint8_t)patches[j][i][c];
+            if (m->blending) patches[j][i][c] = sleeve_mix(m->prior[j][i][c],patches[j][i][c],t);
+        }
+    }
 
     for (y = 0; y < 240u; y++)
     {
@@ -593,12 +626,21 @@ static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np)
         text.rgb[DEN_UI_MUTED] = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
     }
     label.palette = &text;
-    draw_cover_112(frame, 22u, 22u, np->cover_112, np->cover_kind);
+    draw_cover_112(frame, 22u, (uint16_t)(22+settle(frame)), np->cover_112, np->cover_kind);
     if (np->album)
         (void)den_ui_type_draw_width(&label, DEN_UI_NAME, 12, 187, np->album, DEN_UI_INK, 132);
     if (np->artist)
         (void)den_ui_type_draw_width(&label, DEN_UI_INFO, 12, 212, np->artist, DEN_UI_MUTED, 132);
-    if (np->playing)
+    if (frame->motion.play_change)
+    {
+        unsigned t = np->playing ? frame->motion.progress : 256u-frame->motion.progress;
+        for (i=0;i<6;i++)
+        {
+            int h = den_ui_between(i==2 || i==3 ? 0 : 10,10-2*i,t);
+            if (h) progress_rect(frame,170+i,23-h/2,1,h,DEN_UI_ACCENT);
+        }
+    }
+    else if (np->playing)
     {
         for (i = 0; i < 5; i++)
             progress_rect(frame, 170+i, 18+i, 1, 10-2*i, DEN_UI_ACCENT);
@@ -631,7 +673,7 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
                                      sleeve ? 154 : wrapped ? 146 : 136, np->format, DEN_UI_MUTED,
                                      sleeve ? 138u : 162u);
     draw_clock_band(frame, np);
-    if (np->volume_visible)
+    if (np->volume_visible || frame->motion.volume_change)
         draw_volume_bar(frame, np->volume_255, sleeve);
 }
 
@@ -816,6 +858,17 @@ static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
         den_ui_type_draw_clipped(frame, DEN_UI_BODY, lx, (int16_t)y, lw,
                                  np->lyrics[idx],
                                  is_act ? DEN_UI_INK : DEN_UI_MUTED);
+        if (is_act && np->lyric_fraction && np->lyrics[idx])
+        {
+            den_ui_frame ink = *frame;
+            uint32_t width = den_ui_type_width(DEN_UI_BODY,np->lyrics[idx]);
+            uint32_t right = lx + (((width < lw ? width : lw)*np->lyric_fraction)>>8);
+            if (right > ink.clip.x)
+            {
+                if (right < ink.clip.x+ink.clip.w) ink.clip.w = (uint16_t)(right-ink.clip.x);
+                den_ui_type_draw_clipped(&ink,DEN_UI_BODY,lx,(int16_t)y,lw,np->lyrics[idx],DEN_UI_ACCENT);
+            }
+        }
     }
 }
 
@@ -893,6 +946,15 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
             break;
         }
         row_y = (uint16_t)(108u + (row * 30u));
+        if (frame->motion.reorder)
+        {
+            unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.reorder_at,DEN_UI_COVER);
+            row_y = (uint16_t)(row_y+den_ui_between(30*frame->motion.delta[row],0,t));
+        }
+        else if (frame->motion.queue_change)
+            row_y = (uint16_t)(row_y+den_ui_between(30,0,frame->motion.progress));
+        if (np->queue_carrying && idx == np->queue_selected)
+            row_y = (uint16_t)(row_y-den_ui_between(0,3,frame->motion.progress));
         baseline = (uint16_t)(row_y + 16u);
         item = now_playing_queue_at(np, idx);
         if (item == NULL)
@@ -987,6 +1049,7 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->lyrics = NULL;
     np->lyric_count = 0u;
     np->lyric_first = 0u;
+    np->lyric_fraction = 0u;
     np->lyric_active = 0u;
 
     np->queue = NULL;

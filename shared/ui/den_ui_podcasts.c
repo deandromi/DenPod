@@ -177,6 +177,7 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
     for (row = 0u; row < DEN_UI_PODCASTS_ROWS; row++)
     {
         uint16_t y = (uint16_t)(PC_GRID_Y0 + row * PC_ROW_STEP);
+        y = (uint16_t)(y+den_ui_row_offset(&frame->motion));
         for (col = 0u; col < DEN_UI_PODCASTS_COLS; col++)
         {
             uint16_t x;
@@ -215,6 +216,7 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
             {
                 title_role = DEN_UI_INK;
             }
+            den_ui_audible(frame,idx,x,y);
             den_ui_albums_caption(frame, x, y, item->title, item->meta,
                                   title_role);
             idx++;

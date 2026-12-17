@@ -15,6 +15,7 @@ typedef struct den_ui_chess
     den_chess_position pos;
     uint8_t cursor, from, promotion, result, check, hints, dirty;
     uint8_t scan, best_from, best_to, last_from, last_to;
+    uint8_t captured, capture_square;
     int32_t best;
     den_ui_game_rng rng;
 } den_ui_chess;

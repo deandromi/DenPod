@@ -174,6 +174,38 @@ static uint8_t app_np_clock_only_ok(const den_app *app)
  * draw landed while the LCD is still flushing) owes a retry, recorded in
  * draw_pending and retried by the display participant before its next
  * flush_begin. The pending flag clears only on a clean draw. */
+/* One-based identity of the sounding tile in this logical grid. No
+ * comparison of truncated labels and no media reads during paint. */
+static uint32_t app_audible_tile(const den_app *app)
+{
+    const den_playback_bridge *p = app->playback;
+    const den_library_bridge *b = app->library;
+    den_ui_screen screen = app->ui_router.active;
+    uint32_t i,j;
+    if (!p || !b || !app->ui_router.now_playing.playing || p->current == DEN_MODEL_TRACK_NONE)
+        return 0;
+    if (!p->current_spoken && screen == DEN_UI_SCREEN_ALBUMS)
+    {
+        for (i=0;i<b->album_win_len;i++)
+            if (b->album_entries[i].id == p->current_album_id) return b->album_win_base+i+1u;
+    }
+    else if (!p->current_spoken && screen == DEN_UI_SCREEN_ARTISTS)
+    {
+        for (i=0;i<b->artist_win_len;i++)
+            if (b->artist_entries[i].id == p->current_artist_id) return b->artist_win_base+i+1u;
+    }
+    else if (p->current_spoken && (screen == DEN_UI_SCREEN_PODCASTS || screen == DEN_UI_SCREEN_AUDIOBOOKS))
+    {
+        int book = screen == DEN_UI_SCREEN_AUDIOBOOKS;
+        const den_library_spoken_group *groups = book ? b->audiobook_groups : b->podcast_groups;
+        uint32_t count = book ? b->audiobook_count : b->podcast_count;
+        for (i=0;i<count;i++)
+            for (j=0;groups[i].refs && j<groups[i].count;j++)
+                if (groups[i].refs[j] == p->current) return i+1u;
+    }
+    return 0;
+}
+
 static den_err app_draw_router(den_app *app)
 {
     den_err err;
@@ -191,6 +223,17 @@ static den_err app_draw_router(den_app *app)
         return DEN_OK;
     }
 
+    if (app->ui_router.active == DEN_UI_SCREEN_ROOT)
+    {
+        uint64_t span = (uint64_t)den_ui_router_sleep_minutes(&app->ui_router)*APP_US_PER_MINUTE;
+        unsigned part = 0;
+        while (part < 16u && span && span*part < app->sleep_remaining_us*16u) ++part;
+        app->ui_frame.motion.moon = (uint8_t)part;
+    }
+    app->ui_frame.motion.audible = app_audible_tile(app);
+    if (app->ui_router.root.selected != app->ui_frame.motion.home)
+        app->preview_at = den_time_now();
+    den_ui_motion_sample(&app->ui_frame.motion,&app->ui_router,den_time_now());
     err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
 
     if (err == DEN_OK)
@@ -906,8 +949,20 @@ static void app_load_games(den_app *app)
         }
     }
     if (app->prefs)
-        (void)den_prefs_load_game_data(app->prefs, DEN_PREFS_KEY_ROUNDS,
-            (uint8_t *)&app->ui_router.rounds, sizeof app->ui_router.rounds);
+    {
+        den_ui_router *r = &app->ui_router;
+        uint8_t data[sizeof r->rounds + sizeof r->replay];
+        if (den_prefs_load_game_data(app->prefs,DEN_PREFS_KEY_ROUNDS,data,sizeof data)==DEN_OK)
+        {
+            for (unsigned i=0;i<sizeof r->rounds;i++)
+                ((uint8_t *)&r->rounds)[i]=data[i];
+            for (unsigned i=0;i<sizeof r->replay;i++)
+                ((uint8_t *)&r->replay)[i]=data[sizeof r->rounds+i];
+        }
+        else
+            (void)den_prefs_load_game_data(app->prefs,DEN_PREFS_KEY_ROUNDS,
+                (uint8_t *)&r->rounds,sizeof r->rounds);
+    }
     app_extra_games(app, 1);
     app_game2048_snapshot(app, g2048);
     app_sudoku_snapshot(app, gsudoku);
@@ -922,9 +977,14 @@ static void app_persist_games(den_app *app)
                               | (gsudoku->still << 2) | (gsudoku->hide_conflicts << 3));
     if (app->prefs && app->ui_router.rounds_dirty)
     {
-        app->ui_router.rounds_dirty = 0u;
-        if (den_prefs_save_game_data(app->prefs, DEN_PREFS_KEY_ROUNDS,
-            (const uint8_t *)&app->ui_router.rounds, sizeof app->ui_router.rounds) != DEN_OK)
+        den_ui_router *r = &app->ui_router;
+        uint8_t data[sizeof r->rounds + sizeof r->replay];
+        for (unsigned i=0;i<sizeof r->rounds;i++)
+            data[i]=((const uint8_t *)&r->rounds)[i];
+        for (unsigned i=0;i<sizeof r->replay;i++)
+            data[sizeof r->rounds+i]=((const uint8_t *)&r->replay)[i];
+        r->rounds_dirty = 0u;
+        if (den_prefs_save_game_data(app->prefs,DEN_PREFS_KEY_ROUNDS,data,sizeof data)!=DEN_OK)
             app->prefs_faults++;
     }
     app_extra_games(app, 0);
@@ -1429,6 +1489,10 @@ static void app_service_timers(den_app *app)
         else
         {
             app->sleep_remaining_us -= delta;
+            if (!app->light_off && app->ui_router.active == DEN_UI_SCREEN_ROOT &&
+                app->ui_router.root.selected == DEN_UI_ROOT_SLEEP &&
+                ((app->sleep_remaining_us+delta)>>22) != (app->sleep_remaining_us>>22))
+                app->draw_pending = 1u;
             app->sleep_deadline_us =
                 (den_time_t)(now + app->sleep_remaining_us);
         }
@@ -1493,6 +1557,8 @@ static void app_service_timers(den_app *app)
 static void app_enter_loop(den_app *app)
 {
     den_ui_frame_bind(&app->ui_frame, &app->bringup.fb);
+    app->ui_frame.motion.boot = 1u;
+    app->ui_frame.motion.boot_at = den_time_now();
     den_ui_router_init(&app->ui_router);
     app->album_tick_at = app->preview_at = den_time_now();
     /* Deal the §4.1 games from the clock: init's fixed seed only keeps the
@@ -1763,7 +1829,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
                 ev.rows += (ev.rows > 0) ? -1 : 1;
             }
         }
-        if (r->active == DEN_UI_SCREEN_CHESS && !r->game_options && den_ui_chess_tick(&r->chess))
+        if (r->active == DEN_UI_SCREEN_CHESS && !r->game_options && den_ui_router_chess_tick(r))
             handled = 1u;
         if (!app->playback && (r->active == DEN_UI_SCREEN_NEEDLE || r->active == DEN_UI_SCREEN_TIMELINE))
         {
@@ -1774,10 +1840,10 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app->game_frame_at = den_time_now();
         else if (*motion != 0u)
         {
-            while ((*motion != 0u) && (den_time_since(app->game_frame_at) >= 28000u))
+            while ((*motion != 0u) && (den_time_since(app->game_frame_at) >= (DEN_UI_SELECT/4u)))
             {
                 --*motion;
-                app->game_frame_at += 28000u;
+                app->game_frame_at += (DEN_UI_SELECT/4u);
                 handled = 1u;
             }
         }
@@ -1788,6 +1854,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
 
     if (ev.rows != 0)
     {
+        den_ui_motion_turn(&app->ui_frame.motion,&app->ui_router,ev.rows,den_time_now());
+        if (app->ui_frame.motion.edge) app->draw_pending = 1u;
         if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
             && (app->ui_router.now_playing.view == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
             && (app->ui_router.now_playing.queue_carrying != 0u)
@@ -2445,6 +2513,15 @@ den_err den_app_poll(den_app *app)
         return DEN_ERR_BUSY;
     }
 
+    if (app->light_off || app->panel_asleep)
+        app->ui_frame.motion = (den_ui_motion){0};
+    else
+    {
+        uint32_t limit = den_ui_router_backlight_timeout_ms(&app->ui_router);
+        if ((!limit || den_time_since(app->last_activity_us) < limit*APP_US_PER_MS) &&
+            den_ui_motion_due(&app->ui_frame.motion,&app->ui_router,den_time_now()))
+            app->draw_pending = 1u;
+    }
     if (app->ui_router.root.update_notice != NULL)
     {
         if ((app->ui_router.active != DEN_UI_SCREEN_ROOT) || (app->light_off != 0u))
@@ -2461,7 +2538,7 @@ den_err den_app_poll(den_app *app)
             app->draw_pending = 1u;
     }
     else
-        app->albums.title_step = app->albums.title_wait_us = 0u;
+        app->albums.hover_us = app->albums.title_step = app->albums.title_wait_us = 0u;
     app->album_tick_at = den_time_now();
 
     if (app->ui_router.active == DEN_UI_SCREEN_ROOT && !app->light_off &&
@@ -2469,7 +2546,7 @@ den_err den_app_poll(den_app *app)
         app->ui_router.root.selected != DEN_UI_ROOT_SLEEP)
     {
         den_ui_root *home = &app->ui_router.root;
-        if (den_time_since(app->preview_at) >= (home->slide ? 60000u : 2800000u))
+        if (den_time_since(app->preview_at) >= (home->slide ? DEN_UI_PAGE/3u : 2800000u))
         {
             app->preview_at = den_time_now();
             if (++home->slide == 4u)
@@ -2510,6 +2587,14 @@ den_err den_app_poll(den_app *app)
     if (app->playback != NULL)
     {
         den_playback_bridge_service(app->playback);
+        if (!app->light_off && !app->panel_asleep &&
+            (app->ui_router.active == DEN_UI_SCREEN_ALBUMS ||
+             app->ui_router.active == DEN_UI_SCREEN_ARTISTS ||
+             app->ui_router.active == DEN_UI_SCREEN_PODCASTS ||
+             app->ui_router.active == DEN_UI_SCREEN_AUDIOBOOKS) &&
+            (app->playback->current_hash != app->last_drawn_track_hash ||
+             app->ui_router.now_playing.playing != app->last_drawn_playing))
+            app->draw_pending = 1u;
         /* The live clock: the bridge rewrites Now Playing's elapsed,
          * remaining and progress every pass, but nothing redrew for it.
          * Redraw when the visible second, progress byte, play state or

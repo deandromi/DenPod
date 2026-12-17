@@ -892,6 +892,37 @@ static void pb_sync_equaliser(den_playback_bridge *b)
     }
 }
 
+/* Match visible occurrences once each. Repeated tracks must not all
+ * travel from the first instance. No references survive the queue edit. */
+static void pb_visible_rows(den_playback_bridge *b,den_model_track rows[4])
+{
+    for (unsigned i=0;i<4;i++)
+    {
+        rows[i]=DEN_MODEL_TRACK_NONE;
+        (void)den_model_queue_row(&b->queue,b->app->ui_router.now_playing.queue_first+i+1u,&rows[i]);
+    }
+}
+
+static void pb_row_motion(den_playback_bridge *b,den_model_track before[4])
+{
+    den_model_track after[4];
+    den_ui_motion *m=&b->app->ui_frame.motion;
+    pb_visible_rows(b,after);
+    m->pending_order=0;
+    for (int i=0;i<4;i++)
+    {
+        m->delta[i]=0;
+        if (after[i]==DEN_MODEL_TRACK_NONE) continue;
+        for (int j=0;j<4;j++) if (after[i]==before[j])
+        {
+            before[j]=DEN_MODEL_TRACK_NONE;
+            m->delta[i]=(int8_t)(j-i);
+            break;
+        }
+        if (m->delta[i]) m->pending_order=1;
+    }
+}
+
 static void pb_sync_shuffle(den_playback_bridge *b)
 {
     uint8_t shuf;
@@ -909,6 +940,8 @@ static void pb_sync_shuffle(den_playback_bridge *b)
     if ((count <= 2u) || (den_model_queue_carrying(&b->queue) != 0))
         return;
 
+    den_model_track before[4];
+    pb_visible_rows(b,before);
     if (shuf != 0u)
     {
         if (b->rng_state == 0u)
@@ -986,6 +1019,7 @@ static void pb_sync_shuffle(den_playback_bridge *b)
         }
     }
     pb_sync_queue_ui(b);
+    pb_row_motion(b,before);
 }
 
 /* --- Now Playing's live text --------------------------------------------- */
@@ -1004,6 +1038,7 @@ static void pb_set_metadata(den_playback_bridge *b)
         return;
 
     b->current_hash = info.content_hash;
+    b->current_artist_id = info.artist_id;
     b->current_album_id = info.album_id;
     b->now_title[0] = '\0';
     b->now_artist[0] = '\0';
@@ -1126,6 +1161,13 @@ static void pb_update_clock(den_playback_bridge *b)
                 break;
         }
         b->app->ui_router.now_playing.lyric_active = act;
+        {
+            uint32_t start = b->library->lyric_times_ms[act];
+            uint32_t end = act+1u < b->library->lyric_count ?
+                b->library->lyric_times_ms[act+1u] : b->duration_ms;
+            b->app->ui_router.now_playing.lyric_fraction = end > start && elapsed > start ?
+                (uint16_t)(elapsed >= end ? 256u : pb_udiv64((uint64_t)(elapsed-start)*256u,end-start)) : 0u;
+        }
         if ((b->lyric_user_scrolled == 0u) && (act != b->lyric_last_active))
         {
             uint32_t first = (act > 1u) ? (act - 1u) : 0u;
@@ -2765,6 +2807,12 @@ static void pb_step(den_playback_bridge *b)
                 b->album_sleep_expired = 1u;
                 return;
             }
+            if (b->app && !b->current_spoken && b->current_album_id &&
+                den_model_queue_count(&b->queue)==1u && den_ui_router_repeat(&b->app->ui_router)==DEN_UI_NP_REPEAT_OFF)
+            {
+                b->app->ui_frame.motion.ended = 1u;
+                b->app->ui_frame.motion.end_at = den_time_now();
+            }
             pb_advance_to_next(b);
         }
         else if (pb_i2s_ready(b) != 0u)
@@ -2860,6 +2908,7 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->preview = 0u;
     bridge->current = DEN_MODEL_TRACK_NONE;
     bridge->current_hash = 0u;
+    bridge->current_artist_id = 0u;
     bridge->current_album_id = 0u;
     bridge->consecutive_bad_tracks = 0u;
     bridge->pending_seek_ms = 0u;
@@ -3961,6 +4010,8 @@ int den_playback_bridge_queue_move_carry(den_playback_bridge *bridge,
 
     if ((bridge == NULL) || (bridge->app == NULL))
         return 0;
+    den_model_track before[4];
+    pb_visible_rows(bridge,before);
     if (den_model_queue_carry_move(&bridge->queue, steps) != 1)
         return 0;
     if (den_model_queue_carry_row(&bridge->queue, &carried) != 1)
@@ -3977,6 +4028,7 @@ int den_playback_bridge_queue_move_carry(den_playback_bridge *bridge,
             (ui_row - DEN_UI_NP_QUEUE_ROWS) + 1u;
     }
     pb_sync_queue_ui(bridge);
+    pb_row_motion(bridge,before);
     return 1;
 }
 
@@ -4096,6 +4148,12 @@ int den_playback_bridge_queue_play_or_append_track(den_playback_bridge *bridge,
     {
         bridge->orig_slots[bridge->orig_count] = track;
         bridge->orig_count++;
+    }
+    if (bridge->app)
+    {
+        bridge->app->ui_frame.motion.append_at = den_time_now();
+        bridge->app->ui_frame.motion.append = 1u;
+        bridge->app->draw_pending = 1u;
     }
     /* A newly appended track is a next segment the burst may now open. */
     bridge->prefetch_no_next = 0u;

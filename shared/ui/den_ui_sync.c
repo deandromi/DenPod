@@ -46,7 +46,21 @@ den_err den_ui_sync_draw(den_ui_frame *frame, const den_ui_sync *sync)
     den_ui_albums_draw_header(frame, "Sync", sync->host_text,
                               DEN_UI_ROOM_SYNCING);
 
-    (void)den_ui_room_draw_scaled(frame, 136u, 56u, 2u, DEN_UI_ROOM_SYNCING);
+    if (frame->motion.ready && sync->progress_255 < 255u)
+    {
+        unsigned t = den_ui_ease(frame->motion.phase & 7u,7);
+        uint16_t x = (uint16_t)den_ui_between(118,196,t);
+        uint16_t y = (uint16_t)(77u-((t*(256u-t))>>10));
+        (void)den_ui_fill(frame,(den_ui_rect){77,67,48,32},DEN_UI_INK);
+        (void)den_ui_fill(frame,(den_ui_rect){79,69,44,28},DEN_UI_GROUND);
+        (void)den_ui_fill(frame,(den_ui_rect){72,101,58,3},DEN_UI_INK);
+        (void)den_ui_fill(frame,(den_ui_rect){198,61,32,49},DEN_UI_INK);
+        (void)den_ui_fill(frame,(den_ui_rect){200,63,28,21},DEN_UI_GROUND);
+        (void)den_ui_type_draw(frame,DEN_UI_NAME,205,101,"O",DEN_UI_GROUND);
+        (void)den_ui_fill(frame,(den_ui_rect){x,y,18,18},DEN_UI_ACCENT);
+        (void)den_ui_type_draw(frame,DEN_UI_META,(uint16_t)(x+5),(int16_t)(y+13),"o",DEN_UI_GROUND);
+    }
+    else (void)den_ui_room_draw_scaled(frame, 136u, 56u, 2u, DEN_UI_ROOM_SYNCING);
     den_ui_type_draw_centered(frame, DEN_UI_NAME, 146, sync->title, DEN_UI_INK);
 
     bar.x = SY_BAR_X;

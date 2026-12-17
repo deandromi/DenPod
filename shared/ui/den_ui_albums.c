@@ -49,6 +49,17 @@ static const den_ui_album_item *albums_item_at(const den_ui_albums *albums,
     return &albums->items[local];
 }
 
+void den_ui_audible(den_ui_frame *frame,uint32_t index,uint16_t x,uint16_t y)
+{
+    if (frame->motion.audible != index+1u) return;
+    (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+3),(uint16_t)(y+3),15,14},DEN_UI_GROUND);
+    for (unsigned i=0;i<3;i++)
+    {
+        uint16_t h = (uint16_t)(3u+((frame->motion.phase*(i+1u)+3u*i)&7u));
+        (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+6u+i*4u),(uint16_t)(y+15-h),2,h},DEN_UI_ACCENT);
+    }
+}
+
 void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  const den_rgb565 *cover_68, uint8_t kind)
 {
@@ -280,7 +291,7 @@ void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,
     }
     albums->items = items;
     albums->count = count;
-    albums->title_step = albums->title_wait_us = 0u;
+    albums->hover_us = albums->title_step = albums->title_wait_us = 0u;
     albums->selected = 0u;
     albums->first_row = 0u;
     albums->count_text = NULL;
@@ -301,7 +312,7 @@ void den_ui_albums_select(den_ui_albums *albums, uint32_t index)
         index = albums->count - 1u;
     }
     if (albums->selected != index)
-        albums->title_step = albums->title_wait_us = 0u;
+        albums->hover_us = albums->title_step = albums->title_wait_us = 0u;
     albums->selected = index;
     sync_first_row(albums);
 }
@@ -373,24 +384,30 @@ int den_ui_albums_tick(den_ui_albums *albums, uint32_t elapsed_us)
 {
     const den_ui_album_item *item;
     uint32_t width, delay;
+    int lifting = albums && albums->hover_us < 1200000u + DEN_UI_SELECT;
     if (!albums || albums->selected >= albums->count) return 0;
     if (albums->ladder_letter)
     {
-        albums->title_step = albums->title_wait_us = 0u;
+        albums->hover_us = albums->title_step = albums->title_wait_us = 0u;
         return 0;
+    }
+    if (albums->hover_us < 1200000u + DEN_UI_SELECT)
+    {
+        uint32_t left = 1200000u + DEN_UI_SELECT - albums->hover_us;
+        albums->hover_us += elapsed_us < left ? elapsed_us : left;
     }
     delay = albums->title_step ? 50000u : 1200000u;
     if (albums->title_wait_us < delay && elapsed_us < delay - albums->title_wait_us)
     {
         albums->title_wait_us += elapsed_us;
-        return 0;
+        return lifting && albums->hover_us > 1200000u;
     }
     item = albums_item_at(albums, albums->selected);
     width = item ? den_ui_type_ink(DEN_UI_BODY, item->title, NULL) : 0u;
     if (width <= TITLE_WIDTH)
     {
         albums->title_wait_us = 0u;
-        return 0;
+        return lifting && albums->hover_us > 1200000u;
     }
     if (albums->title_step > width - TITLE_WIDTH)
     {
@@ -489,10 +506,13 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
             frame, (sel_item != NULL) ? sel_item->title : NULL);
     }
 
+    const den_ui_album_item *moving = NULL;
+    uint16_t target_y = 0;
     idx = albums->first_row * DEN_UI_ALBUMS_COLS;
     for (row = 0u; row < DEN_UI_ALBUMS_ROWS; row++)
     {
         uint16_t cy = (uint16_t)(ALBUMS_GRID_Y0 + (row * ALBUMS_ROW_STEP));
+        cy = (uint16_t)(cy+den_ui_row_offset(&frame->motion));
         for (col = 0u; col < DEN_UI_ALBUMS_COLS; col++)
         {
             uint16_t cx;
@@ -513,12 +533,29 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
             }
             is_sel = (idx == albums->selected);
 
-            if (is_sel)
             {
-                draw_selection_ring(frame, cx, cy);
+                uint16_t x = cx, y = cy;
+                if (is_sel && albums->hover_us > 1200000u)
+                {
+                    unsigned t = den_ui_ease(albums->hover_us-1200000u,DEN_UI_SELECT);
+                    int lift = den_ui_between(0,4,t);
+                    if (lift)
+                        (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+1), (uint16_t)(y+66),68,5},DEN_UI_HAIRLINE_ROLE);
+                    y = (uint16_t)(y-lift);
+                }
+                if (is_sel && frame->motion.cover_x)
+                {
+                    /* A travelling cover must paint above every other tile. */
+                    moving = item;
+                    target_y = y;
+                }
+                else
+                {
+                    if (is_sel) draw_selection_ring(frame,x,y);
+                    den_ui_albums_draw_cover_68(frame,x,y,item->cover_68,item->cover_kind);
+                    den_ui_audible(frame,idx,x,y);
+                }
             }
-            den_ui_albums_draw_cover_68(frame, cx, cy, item->cover_68,
-                                        item->cover_kind);
 
             album_title(frame, cx, cy, item->title, is_sel ? albums->title_step : 0u,
                                   is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
@@ -526,6 +563,14 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
         }
     }
 
+    if (moving)
+    {
+        uint16_t x = (uint16_t)den_ui_between(12,frame->motion.cover_x,frame->motion.progress);
+        uint16_t y = (uint16_t)den_ui_between(42,target_y,frame->motion.progress);
+        draw_selection_ring(frame,x,y);
+        den_ui_albums_draw_cover_68(frame,x,y,moving->cover_68,moving->cover_kind);
+        den_ui_audible(frame,albums->selected,x,y);
+    }
     if (albums->ladder_letter != 0u)
     {
         (void)den_ui_list_draw_ladder(frame, albums->ladder_letter);

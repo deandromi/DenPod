@@ -1607,7 +1607,48 @@ static int test_empty_list_does_not_open_detail(void)
     return 0;
 }
 
+static int test_motion(void)
+{
+    den_ui_router r;
+    den_ui_motion m = {0};
+    uint32_t start = UINT32_MAX-40000u;
+    den_ui_router_init(&r);
+    den_ui_motion_sample(&m,&r,start);
+    CHECK_EQ(m.progress,256u);
+    den_ui_motion_turn(&m,&r,-3,start);
+    CHECK_EQ(m.edge,1u);
+    den_ui_motion_sample(&m,&r,start+60000u);
+    CHECK_EQ(den_ui_row_offset(&m),4);
+    den_ui_motion_turn(&m,&r,2,start+60000u);
+    CHECK_EQ(m.edge,0u);
+    start += 60000u;
+    r.root.selected = 2;
+    den_ui_motion_sample(&m,&r,start);
+    CHECK_EQ(m.progress,0u);
+    CHECK(den_ui_motion_due(&m,&r,start+60000u));
+    den_ui_motion_sample(&m,&r,start+60000u);
+    CHECK_EQ(m.progress,128u);
+    CHECK(m.marker == -24);
+    r.root.selected = 0;
+    den_ui_motion_sample(&m,&r,start+60000u);
+    CHECK_EQ(m.marker,24);
+    den_ui_motion_sample(&m,&r,start+180000u);
+    CHECK_EQ(m.marker,0);
+    CHECK_EQ(m.duration,0u);
+    r.active = DEN_UI_SCREEN_NOW_PLAYING;
+    den_ui_motion_sample(&m,&r,200000u);
+    r.now_playing.volume_visible = 1;
+    den_ui_motion_sample(&m,&r,210000u);
+    CHECK(m.volume_change);
+    r.active = DEN_UI_SCREEN_ROOT;
+    den_ui_motion_sample(&m,&r,220000u);
+    CHECK(!m.volume_change);
+    CHECK_EQ(m.progress,256u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    {"motion_wrap_and_interrupt",test_motion},
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },
     { "settings_accent_cycle_is_live", test_settings_accent_cycle_is_live },

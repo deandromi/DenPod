@@ -124,7 +124,7 @@ void den_ui_sudoku_new_game(den_ui_sudoku *game, uint32_t seed)
     {
         return;
     }
-    game->motion = 0u;
+    game->writing = game->motion = 0u;
     game->puzzle = (uint8_t)(seed & (DEN_UI_SUDOKU_PUZZLES - 1u));
     puzzle = sudoku_puzzles[game->puzzle];
     for (i = 0u; i < DEN_UI_SUDOKU_CELLS; i++)
@@ -173,7 +173,7 @@ uint8_t den_ui_sudoku_restore(den_ui_sudoku *game, uint8_t puzzle,
         game->givens[i] = (given != 0u) ? 1u : 0u;
         game->entries[i] = entries[i];
     }
-    game->motion = 0u;
+    game->writing = game->motion = 0u;
     game->cursor = cursor;
     game->editing = 0u;
     game->edit_value = 0u;
@@ -221,6 +221,7 @@ void den_ui_sudoku_wheel(den_ui_sudoku *game, int32_t delta)
         if ((uint8_t)at != game->cursor)
         {
             game->motion = game->still ? 0u : 4u;
+            game->writing = 0;
             game->cursor = (uint8_t)at;
             game->in_progress = sudoku_progress(game);
             refresh_value_text(game);
@@ -258,6 +259,7 @@ void den_ui_sudoku_press_center(den_ui_sudoku *game)
     {
         if (game->givens[at] == 0u)
         {
+            game->writing = 1u;
             game->entries[at] = game->edit_value;
         }
         game->editing = 0u;
@@ -268,6 +270,7 @@ void den_ui_sudoku_press_center(den_ui_sudoku *game)
     }
     if (game->givens[at] == 0u)
     {
+        game->writing = 0u;
         game->editing = 1u;
         game->edit_value = game->entries[at];
     }
@@ -483,8 +486,15 @@ den_err den_ui_sudoku_draw(den_ui_frame *frame, const den_ui_sudoku *game)
             text[0] = SUDOKU_DIGITS[digit];
             text[1] = '\0';
             tw = den_ui_type_width(DEN_UI_INFO, text);
+            den_ui_frame ink = *frame;
+            if (is_cursor && game->writing && game->motion)
+            {
+                unsigned bottom = y+16u-3u*game->motion;
+                if (bottom <= ink.clip.y) continue;
+                if (bottom < ink.clip.y+ink.clip.h) ink.clip.h = (uint16_t)(bottom-ink.clip.y);
+            }
             (void)den_ui_type_draw(
-                frame, DEN_UI_INFO,
+                &ink, DEN_UI_INFO,
                 (uint16_t)(x + ((SUDOKU_CELL - (uint16_t)tw) >> 1)),
                 (int16_t)(y + 15u - (is_cursor ? (game->motion >> 1) : 0u)), text, role);
         }

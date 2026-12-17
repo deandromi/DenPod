@@ -88,8 +88,61 @@ typedef struct den_ui_rect
     uint16_t h;
 } den_ui_rect;
 
+/* Elapsed time in microseconds. A zeroed frame is a still rendering. */
+enum { DEN_UI_PRESS = 80000, DEN_UI_SELECT = 120000, DEN_UI_PAGE = 180000,
+       DEN_UI_COVER = 240000, DEN_UI_TRACK_TIME = 320000 };
+typedef struct den_ui_motion
+{
+    uint32_t started, sampled, duration, ambient, first, queue, selection;
+    uint16_t progress, cover_x, cover_y;
+    uint8_t ready, screen, previous, home, phase, playing, volume, carry;
+    int16_t marker, origin, scroll;
+    int8_t levels[5], from[5];
+    uint32_t audible, boot_at, reorder_at;
+    uint8_t reorder, pending_order;
+    int8_t delta[4];
+    uint8_t boot, edge, toggle, setting, enabled, intro;
+    uint32_t wheel_at, best, record_at, palette_at, end_at, append_at;
+    uint8_t wheel, force, moon, chess_from, chess_to, moving, record, ended, append;
+    uint8_t colors[2][3][3], prior[2][3][3], palette_valid, blending;
+    uint8_t play_change, volume_change, queue_change, home_change, eq_change;
+} den_ui_motion;
+
+static inline int den_ui_between(int a, int b, unsigned t)
+{
+    return a + (((b-a)*(int)t + 128) >> 8);
+}
+
+static inline unsigned den_ui_ease(uint32_t elapsed, uint32_t duration)
+{
+    unsigned t;
+    if (elapsed >= duration) return 256u;
+    /* Fixed point smoothstep. No runtime division on the player. */
+    t = 0u;
+    for (unsigned bit=0;bit<8u;bit++)
+    {
+        elapsed <<= 1;
+        t <<= 1;
+        if (elapsed >= duration) { elapsed -= duration; ++t; }
+    }
+    return (t*t*(768u-2u*t)+32768u)>>16;
+}
+
+static inline int den_ui_row_offset(const den_ui_motion *m)
+{
+    int dy = m->scroll * den_ui_between(6,0,m->progress);
+    if (m->wheel && m->edge)
+    {
+        unsigned t = den_ui_ease(m->sampled-m->wheel_at,DEN_UI_SELECT);
+        int nudge = (int)((t*(256u-t))>>12);
+        dy = m->edge==1 ? nudge : -nudge;
+    }
+    return dy;
+}
+
 typedef struct den_ui_frame
 {
+    den_ui_motion motion;
     den_fb *fb;                 /* the one buffer; never this module's */
     const den_ui_palette *palette;
     den_ui_rect clip;           /* the viewport, in panel pixels */

@@ -33,6 +33,7 @@ typedef struct den_ui_settings
     uint32_t count;
     uint32_t selected;
     uint32_t first;
+    uint8_t switches; /* bits in the grouped view */
     const char *heading;
     const char *count_text;
     den_ui_room_state room_state;

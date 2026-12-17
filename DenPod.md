@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 77 · 2f0ead8 · 2026-12-16
+> Revision: 78 · a8694e8 · 2026-12-17
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -786,7 +786,7 @@ confirmation. Chess uses the standard opening for both. Back to Extra's
 leaves the saved position intact. Settings survive either action.
 Device setting 17 stores separate switches for motion in 2048 and Sudoku,
 accent tiles in 2048 and conflict marks in Sudoku. The input loop advances
-four 28 ms steps for tile travel or cursor feedback, skipping elapsed frames.
+four 30 ms steps for tile travel or cursor feedback, skipping elapsed frames.
 
 The state log stores settled positions under type 7. Keys 1 and 2 hold the
 2048 board, score, best and generator state, and the Sudoku puzzle and entries.
@@ -797,10 +797,16 @@ Keys 4 and 5 keep the two music rounds by content hash, including order,
 score and revealed answers. If a track is gone, the game deals again.
 Game history shows the active round and up to five earlier rounds per game.
 Only confirming Restart or New game archives the outgoing round. Type 7,
-key 6 holds 150 bytes in game order, newest first in each group. Each six-byte
+key 6 starts with 150 bytes in game order, newest first in each group. Each six-byte
 entry holds the action (0 empty, 1 new game, 2 restart), result and a
 little-endian score or puzzle number. Chess uses the result alone.
-The host reboot case in test_app.c checks both the archive and the active save.
+The original 150-byte record remains readable. New records append 225 bytes
+(five games × five archives × three actions × three bytes). Each action holds
+origin plus one, destination and value. Zero origin means unavailable. The
+latest archive shows a small projection of the last available moves. A slide
+records one travelling tile, a quiz records the selected answer, and a Sudoku
+edit records the cell and digit. In-progress actions are session-local until
+archived. The reboot case in test_app.c checks the archive and active save.
 
 Chess uses Menu, Next, Play and Previous for one square up, right, down
 and left respectively. Movement stops at the board edge. Turning the wheel
@@ -1182,7 +1188,28 @@ staircase.
 | Body text | 12 px serif, 16 px leading (reserved, see §5.7) |
 | Selection | the row, marked: accent title and a 3 px accent bar at the screen edge |
 | Hairlines | 1 px, under a list block only — never between rows |
-| Motion | 120 ms linear, and only for the now playing stack; everything else cuts |
+| Motion | Elapsed time and integer smoothstep, with the bounds below |
+
+The owner's motion selection uses one clock sampled before drawing. The
+durations in den_ui_frame.h are design targets. A switch takes 80 ms, selection
+and wheel feedback 120 ms, a game opening, chess move or EQ change 180 ms,
+album travel and Queue reordering 240 ms, and Sleeve colour or track feedback
+320 ms. The album lift starts at 1.2 s, including on short titles. The
+selection changes immediately. Animation can skip samples. A dark panel
+discards temporary state. Only the initial Home wordmark reveals on startup.
+
+Home previews and the idle player use the firmware clock. Sounding markers
+belong to Albums, Artists, Podcasts and Audiobooks only. The Sleeve blend
+retains six colour samples, never a borrowed previous cover. Waveform pulses
+scale with local track data. Lyrics interpolate between successive line times
+and use the known track end for the final line. This supplies no word timings.
+The cover settles at natural exhaustion of an unrepeated music queue with
+album metadata. Carry and shuffle pair visible queue occurrences one to one.
+The transfer illustration on Sync uses a symbolic cover. The battery sweep
+leaves the numerical charge unchanged. The sleep preview follows the remaining
+timed interval. The router wraparound and reversal test and the album hover
+test exercise synthetic times. Gallery captures wait for finite transitions
+before comparing stable endpoints where possible.
 
 Eight rows at 26 px fill 208 of 240 pixels, which leaves 32 for the margins and
 the eyebrow that replaces the title bar §4 forbade.
@@ -3503,6 +3530,9 @@ it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
 
+Revision 78 host build with `make firmware-image` and GCC 9.5.0 produced
+624,672 bytes. Physical display timing and power draw remain unknown.
+
 Host evidence for revision 77 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
 was 608,312 bytes. The 200,000-track fixture opened in 415 µs with 537 reads
@@ -3517,6 +3547,7 @@ which items those are.** At this moment:
 
 | Waiting for a device | Where it is promised |
 |---|---|
+| Frame pacing, playback continuity, wheel latency and battery cost during repeated transitions, charging and transfer | §5.4, §6, §11 |
 | First Install from welcome to DFU and boot, retry after a failed eject, and both guided repair backup choices | §7.2, §8.7–8.8 |
 | Warm handoff at different saved brightness levels, confirmation after promotion and silence on the next boot | §10.5, §10.7 |
 | Home preview power draw, scrolling titles during playback, Extra's history persistence and grouped settings on the panel | §4.1–4.7 |

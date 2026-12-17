@@ -254,6 +254,7 @@ den_err den_ui_playlists_draw(den_ui_frame *frame,
     for (row = 0u; row < DEN_UI_PLAYLISTS_ROWS; row++)
     {
         uint16_t y = (uint16_t)(PLAYLISTS_GRID_Y0 + row * PLAYLISTS_ROW_STEP);
+        y = (uint16_t)(y+den_ui_row_offset(&frame->motion));
         for (col = 0u; col < DEN_UI_PLAYLISTS_COLS; col++)
         {
             uint16_t x;

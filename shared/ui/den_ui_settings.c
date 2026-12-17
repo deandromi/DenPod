@@ -36,6 +36,7 @@ void den_ui_settings_init(den_ui_settings *settings,
     settings->rows = rows;
     settings->count = count;
     settings->selected = 0u;
+    settings->switches = 0u;
     settings->first = 0u;
     settings->heading = "Settings";
     settings->count_text = NULL;
@@ -162,6 +163,7 @@ den_err den_ui_settings_draw(den_ui_frame *frame,
     {
         uint32_t idx = settings->first + row;
         uint16_t y = (uint16_t)(ST_Y0 + row * ST_STEP);
+        y = (uint16_t)(y+den_ui_row_offset(&frame->motion));
         const den_ui_setting_row *r;
         uint32_t val_w = 0u;
         uint16_t right_edge = (uint16_t)(DEN_FB_W - ST_MARGIN);
@@ -205,6 +207,16 @@ den_err den_ui_settings_draw(den_ui_frame *frame,
             right_edge = (uint16_t)(sw.x - 6u);
         }
 
+        if (idx<8u && (settings->switches & (1u<<idx)) && r->value)
+        {
+            int on = r->value[0]=='O' && r->value[1]=='n';
+            int t = frame->motion.toggle && idx == settings->selected ?
+                den_ui_between(0,12,frame->motion.progress) : 12;
+            uint16_t x = (uint16_t)(right_edge-25);
+            (void)den_ui_fill(frame,(den_ui_rect){x,(uint16_t)(y+10),24,4},DEN_UI_HAIRLINE_ROLE);
+            (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+(on?t:12-t)),(uint16_t)(y+6),12,12},on?DEN_UI_ACCENT:DEN_UI_MUTED);
+            right_edge = (uint16_t)(x-6);
+        }
         if (r->value != NULL)
         {
             val_w = den_ui_type_width(DEN_UI_META, r->value);

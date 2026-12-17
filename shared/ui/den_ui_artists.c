@@ -296,6 +296,7 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
     for (row = 0u; row < DEN_UI_ARTISTS_ROWS; row++)
     {
         uint16_t cy = (uint16_t)(ARTISTS_GRID_Y0 + (row * ARTISTS_ROW_STEP));
+        cy = (uint16_t)(cy+den_ui_row_offset(&frame->motion));
         for (col = 0u; col < DEN_UI_ARTISTS_COLS; col++)
         {
             uint16_t cx;
@@ -323,6 +324,7 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
             den_ui_artists_draw_tile_68(frame, cx, cy, item->monogram,
                                         item->name, is_sel);
 
+            den_ui_audible(frame,idx,cx,cy);
             den_ui_albums_caption(frame, cx, cy, item->name, item->meta,
                                   is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
             idx++;

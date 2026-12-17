@@ -155,9 +155,6 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
     den_ui_albums_draw_header(frame, "Album", NULL, info->room_state);
 
     /* Editorial album block */
-    den_ui_albums_draw_cover_68(frame, INFO_COVER_X, INFO_COVER_Y,
-                                info->meta.cover_68, info->meta.cover_kind);
-
     den_ui_type_draw_clipped(frame, DEN_UI_TRACK, INFO_TEXT_X, 64,
                              INFO_TEXT_MAX_W, info->meta.title, DEN_UI_INK);
     den_ui_type_draw_clipped(frame, DEN_UI_INFO, INFO_TEXT_X, 84,
@@ -227,6 +224,13 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
                                  (int16_t)baseline, title_max, tr->title,
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
     }
+
+    den_ui_albums_draw_cover_68(frame,
+        (uint16_t)den_ui_between(frame->motion.cover_x ? frame->motion.cover_x : INFO_COVER_X,
+                                 INFO_COVER_X,frame->motion.progress),
+        (uint16_t)den_ui_between(frame->motion.cover_y ? frame->motion.cover_y : INFO_COVER_Y,
+                                 INFO_COVER_Y,frame->motion.progress),
+                                info->meta.cover_68, info->meta.cover_kind);
 
     return DEN_OK;
 }

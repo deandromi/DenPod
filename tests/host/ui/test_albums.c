@@ -509,6 +509,10 @@ static int test_title_motion(void)
                 if (x>right) right=x;
             }
     CHECK(left+right == 91u || left+right == 90u);
+    CHECK_EQ(den_ui_albums_tick(&albums,1199999u),0);
+    CHECK_EQ(den_ui_albums_tick(&albums,60001u),1);
+    CHECK_EQ(albums.title_step,0u);
+    CHECK_EQ(den_ui_albums_tick(&albums,60000u),1);
     CHECK_EQ(den_ui_albums_tick(&albums,2000000u),0);
     den_ui_albums_move(&albums,1);
     CHECK_EQ(den_ui_albums_draw(&frame,&albums),DEN_OK);

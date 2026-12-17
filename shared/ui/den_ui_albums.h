@@ -33,6 +33,7 @@ typedef struct den_ui_albums
     const den_ui_album_item *items;
     uint32_t count;
     uint32_t selected;
+    uint32_t hover_us;
     uint32_t title_step;        /* zero shows the abbreviated label */
     uint32_t title_wait_us;
     uint32_t first_row;         /* top visible row index (3 items per row) */
@@ -58,6 +59,7 @@ uint8_t den_ui_albums_press_center(const den_ui_albums *albums,
                                    uint32_t *out_index);
 
 /* Shared helpers for 68x68 cover art, standard screen header, and A-Z rail. */
+void den_ui_audible(den_ui_frame *frame,uint32_t index,uint16_t x,uint16_t y);
 void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  const den_rgb565 *cover_68, uint8_t kind);
 void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,

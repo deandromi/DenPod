@@ -82,6 +82,7 @@ typedef struct den_ui_now_playing
     const char *const *lyrics;
     uint32_t lyric_count;
     uint32_t lyric_first;       /* top visible lyric line */
+    uint16_t lyric_fraction;
     uint32_t lyric_active;      /* highlighted lyric line */
 
     const den_ui_np_queue_item *queue;

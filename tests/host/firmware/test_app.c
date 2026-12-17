@@ -1094,6 +1094,8 @@ static int case_games_persist_across_reboot(void)
     CHECK_EQ(boot(), DEN_OK);
 
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAME2048), DEN_OK);
+    app.ui_router.recent[0][2][0] = 4;
+    app.ui_router.recent[0][2][1] = 1;
     app.ui_router.game2048.score = 1234u;
     CHECK(press(DEN_WHEEL_RAW_CENTRE));
     CHECK(detent(1));
@@ -1138,6 +1140,8 @@ static int case_games_persist_across_reboot(void)
     CHECK_EQ(app.ui_router.rounds[0][0][0], 2u);
     CHECK_EQ(app.ui_router.rounds[0][0][2], 210u);
     CHECK_EQ(app.ui_router.rounds[0][0][3], 4u);
+    CHECK_EQ(app.ui_router.replay[0][0][2][0], 4u);
+    CHECK_EQ(app.ui_router.replay[0][0][2][1], 1u);
     CHECK_EQ(app.ui_router.game2048.score, 81u);
     CHECK_EQ(app.ui_router.game2048.best, 345u);
     CHECK(pass_ok());

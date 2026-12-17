@@ -58,6 +58,8 @@ den_err den_ui_battery_draw(den_ui_frame *frame,
 
     if (charging != 0u)
     {
+        if (frame->motion.ready)
+            fill_w += ((16u-fill_w)*(frame->motion.phase & 15u))>>4;
         outline_role = DEN_UI_ACCENT;
         fill_role = DEN_UI_ACCENT;
     }

@@ -80,6 +80,7 @@ void den_ui_frame_bind(den_ui_frame *frame, den_fb *fb)
     {
         return;
     }
+    frame->motion = (den_ui_motion){0};
     frame->fb = fb;
     frame->palette = &den_ui_palette_proposed;
     frame->clip.x = 0u;

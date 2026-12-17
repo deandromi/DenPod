@@ -242,6 +242,9 @@ static int cpu(const den_ui_chess *g)
 
 static void play(den_ui_chess *g, int a, int b, int promotion)
 {
+    g->capture_square = (uint8_t)(((g->pos.board[a]&7)==PAWN && b==g->pos.ep &&
+        !g->pos.board[b]) ? (a&56)|(b&7) : b);
+    g->captured = g->pos.board[g->capture_square];
     apply(&g->pos, a, b, promotion);
     g->last_from = (uint8_t)a;
     g->last_to = (uint8_t)b;
@@ -462,12 +465,13 @@ static const char *const pieces[6][20]={
 }};
 
 // clang-format on
-static void draw_piece(den_ui_frame *f, int x, int y, int v)
+static void draw_piece(den_ui_frame *f, int x, int y, int v, int tilt)
 {
     int j;
     for (j = 0; j < 20; j++)
     {
         const char *row = pieces[(v & 7) - 1][j];
+        if (j < tilt) continue;
         int i = 0, n = 0;
         while (row[n])
             n++;
@@ -480,7 +484,7 @@ static void draw_piece(den_ui_frame *f, int x, int y, int v)
             if (mark != ' ')
             {
                 int white = (mark == '+' && !(v & BLACK)) || (mark == '.' && (v & BLACK));
-                den_ui_rect line = {(uint16_t)(x + ((20 - n) >> 1) + start),
+                den_ui_rect line = {(uint16_t)(x + ((20 - n) >> 1) + start + ((19-j)*tilt>>5)),
                                     (uint16_t)(y + j), (uint16_t)(i - start), 1u};
                 (void)den_ui_fill(f, line, white ? DEN_UI_GROUND : DEN_UI_INK);
             }
@@ -548,8 +552,18 @@ den_err den_ui_chess_draw(den_ui_frame *f, const den_ui_chess *g)
         if (i == g->from)
             shade = 0xF5AEu;
         den_ui_frame_fill_clipped_rgb(f, x, y, 24, 24, shade);
-        if (g->pos.board[i])
-            draw_piece(f, x + 2, y + 2, g->pos.board[i]);
+        if (g->pos.board[i] && !(f->motion.moving && i == g->last_to))
+        {
+            int a=g->last_from, b=g->last_to;
+            if (f->motion.moving && b<64 && (g->pos.board[b]&7)==KING &&
+                mag(a-b)==2 && i==((a+b)>>1))
+            {
+                int rook = b>a ? a+3 : a-4;
+                draw_piece(f,66+den_ui_between(24*(rook&7),24*(i&7),f->motion.progress),
+                           y+2,g->pos.board[i],0);
+            }
+            else draw_piece(f, x + 2, y + 2, g->pos.board[i],0);
+        }
         if (i == g->cursor)
             chess_focus(f, x, y, 24);
         if (g->hints && g->from != NONE && den_ui_chess_legal(&g->pos, g->from, i))
@@ -568,6 +582,19 @@ den_err den_ui_chess_draw(den_ui_frame *f, const den_ui_chess *g)
                 (void)den_ui_fill(f, dot, DEN_UI_ACCENT);
             }
         }
+    }
+    if (f->motion.moving && g->last_to < 64 && g->last_from < 64)
+    {
+        int a = g->last_from, b = g->last_to;
+        if (g->captured && (g->captured&7) && (g->captured&7)<=6 && g->capture_square<64)
+        {
+            int taken = g->capture_square;
+            draw_piece(f,66+24*(taken&7),42+24*(taken>>3),g->captured,
+                       den_ui_between(0,20,f->motion.progress));
+        }
+        if (g->pos.board[b]) draw_piece(f,66+den_ui_between(24*(a&7),24*(b&7),f->motion.progress),
+                     42+den_ui_between(24*(a>>3),24*(b>>3),f->motion.progress),
+                     g->pos.board[b],0);
     }
     chess_label(f, 32, 115, DEN_UI_DISPLAY, square, DEN_UI_ACCENT);
     chess_label(f, 32, 137, DEN_UI_INFO,

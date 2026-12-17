@@ -333,6 +333,11 @@ def capture(sim: Simulator, frames: list) -> dict:
 def capture_frame(
     sim: Simulator, frames: list, frame_id: str, label: str
 ) -> dict:
+    # Capture settled endpoints. The ladder remains visible for 400 ms.
+    wait_us = {"00_root": 280_000, "01b_albums_letter_ladder": 160_000,
+               "13b_equalizer_custom": 220_000, "14e_np_volume": 160_000}
+    if frame_id in wait_us:
+        sim.advance(wait_us[frame_id])
     frame = capture(sim, frames)
     frame["id"] = frame_id
     frame["label"] = label

@@ -449,7 +449,7 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
             continue;
         dest = game->motion ? game->target[i] : i;
         /* Four ease-out frames. Both merged tiles travel to the same cell. */
-        t = (uint32_t)game->motion * game->motion;
+        t = den_ui_ease(game->motion,4u)>>4;
         x = (uint16_t)(G2048_X0 + ((((i & 3u) * t + (dest & 3u) * (16u - t))
                                   * (G2048_CELL + G2048_GAP)) >> 4));
         y = (uint16_t)(G2048_Y0 + ((((i >> 2) * t + (dest >> 2) * (16u - t))
@@ -458,6 +458,11 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
         cell.y = y;
         cell.w = G2048_CELL;
         cell.h = G2048_CELL;
+        if (game->motion == 1u && game->tiles[dest] > e)
+        {
+            den_ui_rect pulse = {(uint16_t)(x-2),(uint16_t)(y-2),G2048_CELL+4,G2048_CELL+4};
+            (void)den_ui_fill(frame,pulse,DEN_UI_ACCENT);
+        }
         if (e <= 2u)
             den_ui_frame_fill_clipped_rgb(frame, x, y, cell.w, cell.h,
                 (e == 1u) ? rgb888_to_565(235u, 225u, 210u)
@@ -474,5 +479,15 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
             text, (e <= 2u) ? DEN_UI_INK : DEN_UI_GROUND);
     }
     draw_status(frame, game);
+    if (frame->motion.record && !game->still)
+    {
+        unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.record_at,2u*DEN_UI_TRACK_TIME);
+        for (unsigned k=0;k<24;k++)
+        {
+            uint16_t x = (uint16_t)den_ui_between(160,20+(int)((k*83u)%280u),t);
+            uint16_t y = (uint16_t)(117u+((t*t)>>10)-((t*(256u-t)*(3u+(k&3u)))>>10));
+            (void)den_ui_fill(frame,(den_ui_rect){x,y,3,3},k&1u ? DEN_UI_ACCENT : DEN_UI_MUTED);
+        }
+    }
     return DEN_OK;
 }

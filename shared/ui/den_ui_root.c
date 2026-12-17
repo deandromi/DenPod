@@ -315,6 +315,16 @@ static void draw_sleep_preview(den_ui_frame *frame, const den_ui_root *root)
 
     (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_RIGHT_X, 56u,
                            "Sleep timer", DEN_UI_INK);
+    if (frame->motion.moon)
+    {
+        int visible = frame->motion.moon;
+        for (int j=-7;j<=7;++j)
+            for (int i=-7;i<=7;++i)
+                if (i*i+j*j<=49 && (i-4)*(i-4)+(j+3)*(j+3)>36 && j < visible-8)
+                    (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(294+i),(uint16_t)(48+j),1,1},DEN_UI_ACCENT);
+        (void)den_ui_fill(frame,(den_ui_rect){283,56,22,3},DEN_UI_HAIRLINE_ROLE);
+        (void)den_ui_fill(frame,(den_ui_rect){289,53,9,3},DEN_UI_HAIRLINE_ROLE);
+    }
     sub = root->previews[DEN_UI_ROOT_SLEEP].subtitle;
     if (sub == NULL)
     {
@@ -452,6 +462,16 @@ static void draw_now_playing(den_ui_frame *frame,
     {
         (void)den_ui_type_draw(frame, DEN_UI_META, ROOT_RIGHT_X, 178, "Now playing", DEN_UI_MUTED);
         (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_RIGHT_X, 204, "Nothing playing", DEN_UI_INK);
+        if (frame->motion.phase >= 24u)
+        {
+            uint16_t y = (uint16_t)(164 - ((frame->motion.phase-24u)>>1));
+            (void)den_ui_fill(frame,(den_ui_rect){278,163,14,21},DEN_UI_MUTED);
+            (void)den_ui_fill(frame,(den_ui_rect){279,164,12,9},DEN_UI_GROUND);
+            (void)den_ui_fill(frame,(den_ui_rect){281,169,3,1},DEN_UI_INK);
+            (void)den_ui_fill(frame,(den_ui_rect){286,169,3,1},DEN_UI_INK);
+            (void)den_ui_fill(frame,(den_ui_rect){283,176,4,5},DEN_UI_GROUND);
+            (void)den_ui_type_draw(frame,DEN_UI_META,294,(int16_t)y,"z",DEN_UI_MUTED);
+        }
         return;
     }
     if (np->cover_112)
@@ -509,8 +529,18 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
     (void)den_ui_frame_clear(frame, DEN_UI_GROUND);
 
     /* Header: DenPod wordmark + isometric room + hairline at y=32 */
-    (void)den_ui_type_draw(frame, DEN_UI_NAME, ROOT_MARGIN, ROOT_HEADER_Y,
-                           "DenPod", DEN_UI_MUTED);
+    if (frame->motion.boot)
+    {
+        den_ui_frame ink = *frame;
+        unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.boot_at,DEN_UI_COVER);
+        unsigned right = ROOT_MARGIN + ((den_ui_type_width(DEN_UI_NAME,"DenPod")*t)>>8);
+        if (right > ink.clip.x)
+        {
+            if (right < ink.clip.x+ink.clip.w) ink.clip.w = (uint16_t)(right-ink.clip.x);
+            (void)den_ui_type_draw(&ink,DEN_UI_NAME,ROOT_MARGIN,ROOT_HEADER_Y,"DenPod",DEN_UI_MUTED);
+        }
+    }
+    else (void)den_ui_type_draw(frame,DEN_UI_NAME,ROOT_MARGIN,ROOT_HEADER_Y,"DenPod",DEN_UI_MUTED);
     room_state = root->room_override;
     if ((room_state == DEN_UI_ROOM_QUIET) && (root->now_playing.playing != 0u))
     {
@@ -534,6 +564,7 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
         {
             uint16_t row_y =
                 (uint16_t)(ROOT_LIST_Y0 + (i * ROOT_ROW_H));
+            row_y = (uint16_t)(row_y+den_ui_row_offset(&frame->motion));
             uint16_t baseline = (uint16_t)(row_y + 17u);
             uint8_t is_sel = (root->selected == (uint8_t)i);
             den_ui_role title_role = DEN_UI_INK;
@@ -543,8 +574,13 @@ den_err den_ui_root_draw(den_ui_frame *frame, const den_ui_root *root)
                 den_ui_rect bar;
 
                 bar.x = 0u;
-                bar.y = (uint16_t)(row_y + 5u);
+                bar.y = (uint16_t)(row_y + 5 + frame->motion.marker);
                 bar.w = 3u;
+                if (frame->motion.wheel)
+                {
+                    unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.wheel_at,DEN_UI_SELECT);
+                    bar.w = (uint16_t)den_ui_between(3+frame->motion.force,3,t);
+                }
                 bar.h = ROOT_ROW_H - 10u;
                 (void)den_ui_fill(frame, bar,
                                   in_nav ? DEN_UI_ACCENT : DEN_UI_MUTED);

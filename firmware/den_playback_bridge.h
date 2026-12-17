@@ -293,6 +293,7 @@ typedef struct den_playback_bridge
     uint32_t history_numbers[DEN_PLAYBACK_HISTORY_MAX];
     uint32_t history_count;
 
+    uint32_t current_artist_id;
     uint32_t current_album_id;
     uint32_t consecutive_bad_tracks;
     uint32_t pending_seek_ms;

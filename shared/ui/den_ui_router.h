@@ -182,6 +182,9 @@ typedef struct den_ui_router
     uint8_t category, category_row, extras_page, history_open;
     /* Five most recent archived rounds per game, little-endian scores. */
     uint8_t rounds[5][5][6];
+    /* Three recent actions per archived game, oldest first. Zero means
+     * unavailable, including for scores saved before replays existed. */
+    uint8_t replay[5][5][3][3], recent[5][3][3];
     uint8_t rounds_dirty;
     char journey[5][64];
     uint8_t journey_count;
@@ -438,6 +441,10 @@ den_err den_ui_router_handle_event(den_ui_router *router,
  * frame or a library screen whose state has not been pointed at anything. */
 /* A local resident row, or 256 when the window is empty. */
 unsigned den_ui_router_preview_slot(unsigned index, unsigned count, unsigned base, unsigned window);
+int den_ui_router_chess_tick(den_ui_router *r);
+void den_ui_motion_turn(den_ui_motion *m,const den_ui_router *r,int32_t rows,uint32_t now);
+int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t now);
+void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now);
 den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router);
 
 #endif /* DEN_UI_ROUTER_H_INCLUDED */

@@ -37,6 +37,7 @@ typedef struct den_ui_sudoku
     uint8_t givens[DEN_UI_SUDOKU_CELLS];  /* 1 where the puzzle printed it */
     uint8_t still;
     uint8_t hide_conflicts;
+    uint8_t writing;
     uint8_t motion;
     uint8_t cursor;                       /* 0..80, reading order */
     uint8_t editing;                      /* Centre has opened an entry */
