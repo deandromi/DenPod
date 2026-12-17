@@ -33,27 +33,7 @@ static const den_ui_podcast_item *podcasts_item_at(
 
 static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
-    den_ui_rect r;
-    uint16_t outer = (uint16_t)(DEN_UI_PODCASTS_TILE_SIZE + 2u * PC_RING_PAD);
-    uint16_t rx = (uint16_t)(x - PC_RING_PAD);
-    uint16_t ry = (uint16_t)(y - PC_RING_PAD);
-
-    r.x = rx;
-    r.y = ry;
-    r.w = outer;
-    r.h = PC_RING_PAD;
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.y = (uint16_t)(y + DEN_UI_PODCASTS_TILE_SIZE);
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.y = ry;
-    r.w = PC_RING_PAD;
-    r.h = outer;
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.x = (uint16_t)(x + DEN_UI_PODCASTS_TILE_SIZE);
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
+    den_ui_tile_outline(frame,x,y,DEN_UI_PODCASTS_TILE_SIZE);
 }
 
 static void sync_first_row(den_ui_podcasts *podcasts)
@@ -177,7 +157,7 @@ den_err den_ui_podcasts_draw(den_ui_frame *frame,
     for (row = 0u; row < DEN_UI_PODCASTS_ROWS; row++)
     {
         uint16_t y = (uint16_t)(PC_GRID_Y0 + row * PC_ROW_STEP);
-        y = (uint16_t)(y+den_ui_row_offset(&frame->motion));
+        y = (uint16_t)(y+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,row*3u));
         for (col = 0u; col < DEN_UI_PODCASTS_COLS; col++)
         {
             uint16_t x;

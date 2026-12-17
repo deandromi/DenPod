@@ -154,28 +154,7 @@ void den_ui_artists_draw_tile_68(den_ui_frame *frame, uint16_t x, uint16_t y,
 
 static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
-    den_ui_rect r;
-    uint16_t rx = (uint16_t)(x - ARTISTS_RING_PAD);
-    uint16_t ry = (uint16_t)(y - ARTISTS_RING_PAD);
-    uint16_t rw = (uint16_t)(DEN_UI_ARTISTS_TILE_SIZE + (2u * ARTISTS_RING_PAD));
-
-    r.x = rx;
-    r.y = ry;
-    r.w = rw;
-    r.h = ARTISTS_RING_PAD;
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.y = (uint16_t)(y + DEN_UI_ARTISTS_TILE_SIZE);
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.x = rx;
-    r.y = y;
-    r.w = ARTISTS_RING_PAD;
-    r.h = DEN_UI_ARTISTS_TILE_SIZE;
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.x = (uint16_t)(x + DEN_UI_ARTISTS_TILE_SIZE);
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
+    den_ui_tile_outline(frame,x,y,DEN_UI_ARTISTS_TILE_SIZE);
 }
 
 static void sync_first_row(den_ui_artists *artists)
@@ -296,7 +275,7 @@ den_err den_ui_artists_draw(den_ui_frame *frame, const den_ui_artists *artists)
     for (row = 0u; row < DEN_UI_ARTISTS_ROWS; row++)
     {
         uint16_t cy = (uint16_t)(ARTISTS_GRID_Y0 + (row * ARTISTS_ROW_STEP));
-        cy = (uint16_t)(cy+den_ui_row_offset(&frame->motion));
+        cy = (uint16_t)(cy+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,row*3u));
         for (col = 0u; col < DEN_UI_ARTISTS_COLS; col++)
         {
             uint16_t cx;

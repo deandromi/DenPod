@@ -439,6 +439,7 @@ public struct EditorialDetailView: View {
                     .foregroundStyle(DenPodTheme.ink)
                     .lineSpacing(4)
                     .lineLimit(isEditorialExpanded ? nil : 12)
+                    .denPodChange(on: isEditorialExpanded)
 
                 if !isEditorialExpanded {
                     Button("Show More") {

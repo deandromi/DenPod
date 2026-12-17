@@ -214,9 +214,11 @@ public struct DenPodSelectionMarkModifier: ViewModifier {
                     Rectangle()
                         .fill(accent)
                         .frame(width: 3)
+                        .transition(.scale(scale: 0.45).combined(with: .opacity))
                         .accessibilityHidden(true)
                 }
             }
+            .denPodChange(on: isSelected)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -252,5 +254,52 @@ public extension View {
     /// §5.4's block hairline: one pixel, under the block, never per row.
     func denPodBlockHairline() -> some View {
         modifier(DenPodBlockHairlineModifier())
+    }
+}
+
+// Keep navigation effects on the rendered content. Replacing a view's identity
+// would also reset its search field, scroll position and in-flight work.
+private struct DenPodArrival<Key: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let key: Key
+
+    func body(content: Content) -> some View {
+        content.keyframeAnimator(initialValue: 1.0, trigger: key) { view, phase in
+            view.opacity(reduceMotion ? 1 : 0.78 + 0.22 * phase)
+                .offset(y: reduceMotion ? 0 : 7 * (1 - phase))
+        } keyframes: { _ in
+            MoveKeyframe(0.0)
+            CubicKeyframe(1.0, duration: 0.224, endVelocity: 0)
+        }
+    }
+}
+
+private struct DenPodChange<Key: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let key: Key
+    func body(content: Content) -> some View {
+        content.animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: key)
+    }
+}
+
+extension View {
+    func denPodArrival<Key: Equatable>(on key: Key) -> some View {
+        modifier(DenPodArrival(key: key))
+    }
+
+    func denPodChange<Key: Equatable>(on key: Key) -> some View {
+        modifier(DenPodChange(key: key))
+    }
+}
+
+struct DenPodPress: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let cover: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion && cover ? 0.975 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: configuration.isPressed ? 0.08 : 0.16),
+                       value: configuration.isPressed)
     }
 }

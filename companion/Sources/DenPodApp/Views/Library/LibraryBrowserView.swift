@@ -512,6 +512,8 @@ struct LibraryCoverView: View {
     let size: CGFloat
 
     @Environment(CompanionStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var imageKey: ContentHash?
     @State private var image: NSImage?
     @State private var didFinish = false
 
@@ -524,7 +526,7 @@ struct LibraryCoverView: View {
             Rectangle()
                 .fill(DenPodTheme.hairline.opacity(0.12))
 
-            if let image {
+            if let image, imageKey == track?.contentHash {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
@@ -539,7 +541,10 @@ struct LibraryCoverView: View {
         .clipped()
         .accessibilityLabel(Text(image == nil ? "No cover art" : "Cover art"))
         .task(id: "\(track?.contentHash.hex ?? ""):\(fetchedCoverByteCount):\(store.isFetchingArtwork)") {
-            image = nil
+            if imageKey != track?.contentHash {
+                image = nil
+                imageKey = track?.contentHash
+            }
             didFinish = false
 
             guard let track else {
@@ -549,11 +554,11 @@ struct LibraryCoverView: View {
 
             let root = store.monitor.connectedDevice?.mountURL
             let embedded = await LibraryMedia.artwork(for: track, deviceRoot: root)
-            if let embedded {
-                image = embedded
-            } else if let cached = store.fetchedCovers[track.contentHash]
-                        ?? store.cachedArtwork(for: track.contentHash) {
-                image = NSImage(data: cached)
+            guard !Task.isCancelled, imageKey == track.contentHash else { return }
+            let artwork = embedded ?? (store.fetchedCovers[track.contentHash]
+                ?? store.cachedArtwork(for: track.contentHash)).flatMap { NSImage(data: $0) }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                image = artwork
             }
             didFinish = true
         }
@@ -575,6 +580,8 @@ private struct LibraryRow: Identifiable {
 }
 
 private struct LibraryRowView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
     @Environment(CompanionStore.self) private var store
 
     let row: LibraryRow
@@ -601,7 +608,10 @@ private struct LibraryRowView: View {
             content
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DenPodPress(cover: density == .covers))
+        .onHover { inside in
+            if density == .covers { hovering = inside }
+        }
         .contextMenu {
             Button("Open Details", action: onOpen)
             Divider()
@@ -682,6 +692,9 @@ private struct LibraryRowView: View {
         case .covers:
             VStack(alignment: .leading, spacing: 8) {
                 LibraryCoverView(track: row.coverTrack, size: 150)
+                    .shadow(color: .black.opacity(hovering ? 0.15 : 0), radius: 5, y: 3)
+                    .offset(y: hovering && !reduceMotion ? -4 : 0)
+                    .denPodChange(on: hovering)
 
                 VStack(alignment: .leading, spacing: 2) {
                     titleText(lineLimit: 2)
@@ -778,6 +791,7 @@ public struct LibraryBrowserView: View {
 
             if !store.pendingDeviceRemovalPaths.isEmpty {
                 pendingRemovalBanner
+                    .transition(.opacity)
             }
 
             if section == .playlists {
@@ -802,8 +816,11 @@ public struct LibraryBrowserView: View {
         .overlay {
             if isDropTargeted {
                 dropOverlay
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
             }
         }
+        .denPodChange(on: isDropTargeted)
+        .denPodChange(on: store.pendingDeviceRemovalPaths.isEmpty)
         .task(id: sectionTracks) {
             await loadFacts()
         }
@@ -831,6 +848,7 @@ public struct LibraryBrowserView: View {
         }
         .inspector(isPresented: $isInspectorPresented) {
             inspectorContent
+                .denPodArrival(on: selectedRowID)
                 .inspectorColumnWidth(min: 320, ideal: 400, max: 520)
         }
         .onChange(of: section) { _, _ in

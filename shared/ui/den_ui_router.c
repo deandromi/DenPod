@@ -1792,7 +1792,9 @@ static den_err draw_history(den_ui_frame *f, const den_ui_router *r, const char 
     {
         const uint8_t *row = i ? r->rounds[r->active-DEN_UI_SCREEN_GAME2048][i-1] : current;
         char value[12];
-        int16_t y=(int16_t)(57u+i*27u);
+        int16_t y=(int16_t)(57+((int)i*27)+den_ui_arrival_y(&f->motion,i));
+        if (row[0] && i==r->history_index+1u)
+            (void)den_ui_fill(f,(den_ui_rect){0,(uint16_t)(y-14+f->motion.dy),3,18},DEN_UI_ACCENT);
         const char *result = row[1] && row[1]<7 ? results[row[1]] :
             !i ? "Current" : row[0]==2 ? "Restarted" : "Replaced";
         if (!row[0]) break;
@@ -2074,11 +2076,11 @@ static den_err draw_game_options(den_ui_frame *frame, const den_ui_router *r)
                               DEN_UI_ROOM_QUIET);
     for (i = 0u; i < option_count(r); i++)
     {
-        uint16_t y = (uint16_t)(53u + 25u * i);
+        uint16_t y = (uint16_t)(53 + 25*(int)i + den_ui_arrival_y(&frame->motion,i));
         int selected = r->game_options == i + 1u;
         if (selected)
         {
-            den_ui_rect mark = {0u, (uint16_t)(y - 14u), 3u, 18u};
+            den_ui_rect mark = {0u, (uint16_t)(y - 14 + frame->motion.dy), 3u, 18u};
             (void)den_ui_fill(frame, mark, DEN_UI_ACCENT);
         }
         (void)den_ui_type_draw(frame, DEN_UI_NAME, 12u, (int16_t)y, i+1u==option_count(r) ? "Game history" : names[i],
@@ -2176,7 +2178,7 @@ static den_err draw_discovery(den_ui_frame *f, const den_ui_router *r)
             den_ui_type_draw_centered(f, DEN_UI_INFO, 126, "Play a song to begin", DEN_UI_MUTED);
         for (i = 0; i < r->journey_count; ++i)
         {
-            int16_t y = (int16_t)(64u + 34u*i);
+            int16_t y = (int16_t)(64 + 34*(int)i + den_ui_arrival_y(&f->motion,i));
             (void)den_ui_type_draw(f, DEN_UI_META, 12, y, i ? "Earlier" : "Latest", DEN_UI_MUTED);
             (void)den_ui_type_draw_width(f, DEN_UI_NAME, 70, y, r->journey[i],
                                          i ? DEN_UI_INK : DEN_UI_ACCENT, 238);
@@ -2195,6 +2197,7 @@ static den_err draw_discovery(den_ui_frame *f, const den_ui_router *r)
     for (i = 0; i < 8; ++i)
     {
         uint16_t height = (uint16_t)(1u + ((np->bands[i]*96u)>>8));
+        height=(uint16_t)den_ui_between(1,height,den_ui_arrival(&f->motion,i));
         den_ui_rect bar = {(uint16_t)(14u+i*37u),(uint16_t)(178u-height),32u,height};
         (void)den_ui_fill(f, bar, DEN_UI_ACCENT);
     }
@@ -2467,7 +2470,7 @@ int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t n
 {
     if (!m->ready) return 0;
     uint32_t elapsed = now-m->sampled;
-    if (m->preview_active || m->reorder || m->boot || m->duration || m->wheel ||
+    if (m->track_change || m->direction || m->focus_active || m->preview_active || m->reorder || m->boot || m->duration || m->wheel ||
         m->record || m->ended || m->append || m->blending ||
         (r->active == DEN_UI_SCREEN_SYNC && r->sync.progress_255 < 255u))
         return elapsed >= DEN_UI_FRAME_US;
@@ -2480,7 +2483,7 @@ int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t n
     {
         if (r->root.selected == DEN_UI_ROOT_GAMES) return 1;
         if ((!r->now_playing.title || !r->now_playing.title[0]) &&
-            (m->phase>=18u || (now-m->pulse)%5120000u>=2880000u)) return 1;
+            (m->phase>=18u || elapsed >= (18u-m->phase)*160000u)) return 1;
     }
     if (m->audible || (r->active==DEN_UI_SCREEN_CHARGING && r->battery_charging &&
                        r->battery_percent_255<255u)) return 1;
@@ -2488,10 +2491,106 @@ int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t n
     {
         if (r->now_playing.view == DEN_UI_NP_VIEW_FULL &&
             r->now_playing.progress_style == DEN_UI_NP_WAVEFORM) return 1;
-        if (r->now_playing.view == DEN_UI_NP_VIEW_LYRICS && r->now_playing.lyric_count)
-            return elapsed>=64000u;
+        if (r->now_playing.view == DEN_UI_NP_VIEW_LYRICS) return 1;
     }
     return r->battery_charging && r->battery_percent_255<255u && elapsed>=160000u;
+}
+
+/* Coordinates are relative to the first visible item. A long turn can
+ * cross a window, but the marker never flies in from outside the screen. */
+static int focus_position(const den_ui_router *r, int *x, uint32_t *tile)
+{
+    const den_ui_router_library *l=&r->library;
+    const den_ui_now_playing *np=&r->now_playing;
+    *x=0;
+    *tile=0;
+    if (is_game(r->active) && r->game_options)
+        return r->history_open ? 27*r->history_index : 25*(r->game_options-1);
+    switch (r->active)
+    {
+    case DEN_UI_SCREEN_SETTINGS: return 28*r->category_row;
+    case DEN_UI_SCREEN_GAMES: return 25*r->games.selected+(r->games.selected>=5u ? 8 : 0);
+    case DEN_UI_SCREEN_EQUALIZER: return 33*r->equalizer.selected_band;
+    case DEN_UI_SCREEN_CHESS:
+        *x=24*(r->chess.cursor&7);
+        return 24*(r->chess.cursor>>3);
+    case DEN_UI_SCREEN_NEEDLE:
+    case DEN_UI_SCREEN_TIMELINE:
+    {
+        const den_quiz_save *s=&r->quiz[r->active==DEN_UI_SCREEN_TIMELINE].save;
+        return 37*(s->stage==DEN_QUIZ_READY ? s->selected : s->answer);
+    }
+    case DEN_UI_SCREEN_ALBUM_INFO:
+        if (l->album_info) return 27*(int)(l->album_info->selected-l->album_info->first);
+        break;
+    case DEN_UI_SCREEN_ARTIST_DETAIL:
+        if (l->artist_detail) return 27*(int)(l->artist_detail->selected-l->artist_detail->first);
+        break;
+    case DEN_UI_SCREEN_PLAYLIST_DETAIL:
+        if (l->playlist_detail) return 27*(int)(l->playlist_detail->selected-l->playlist_detail->first);
+        break;
+    case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
+        if (l->audiobook_detail) return 37*(int)(l->audiobook_detail->selected-l->audiobook_detail->first);
+        break;
+    case DEN_UI_SCREEN_PODCAST_DETAIL:
+        if (l->podcast_detail) return 37*(int)(l->podcast_detail->selected-l->podcast_detail->first);
+        break;
+    case DEN_UI_SCREEN_NOW_PLAYING:
+        if (np->view==DEN_UI_NP_VIEW_QUEUE) return 30*(int)(np->queue_selected-np->queue_first);
+        if (np->view==DEN_UI_NP_VIEW_LYRICS && np->lyric_active>=np->lyric_first &&
+            np->lyric_active-np->lyric_first<DEN_UI_NP_LYRIC_ROWS)
+            return 28*(int)(np->lyric_active-np->lyric_first);
+        break;
+    case DEN_UI_SCREEN_ALBUMS: if (l->albums) *tile=l->albums->selected; break;
+    case DEN_UI_SCREEN_ARTISTS: if (l->artists) *tile=l->artists->selected; break;
+    case DEN_UI_SCREEN_PLAYLISTS: if (l->playlists) *tile=l->playlists->selected; break;
+    case DEN_UI_SCREEN_PODCASTS: if (l->podcasts) *tile=l->podcasts->selected; break;
+    case DEN_UI_SCREEN_AUDIOBOOKS: if (l->audiobooks) *tile=l->audiobooks->selected; break;
+    default: break;
+    }
+    return 0;
+}
+
+static void sample_navigation(den_ui_motion *m,const den_ui_router *r,uint32_t now,int changed)
+{
+    int x;
+    uint32_t tile;
+    int y=focus_position(r,&x,&tile);
+    unsigned pane = r->active==DEN_UI_SCREEN_SETTINGS ? r->category :
+                    r->active==DEN_UI_SCREEN_GAMES ? r->extras_page :
+                    r->active==DEN_UI_SCREEN_NOW_PLAYING ? r->now_playing.view :
+                    is_game(r->active) && r->game_options ? 1u+r->history_open : 0u;
+    if (changed || pane!=m->pane)
+    {
+        int back=changed ? r->depth<m->depth : pane<m->pane;
+        int system=r->active>=DEN_UI_SCREEN_CHARGING && r->active<=DEN_UI_SCREEN_ERROR;
+        int still=(r->active==DEN_UI_SCREEN_GAME2048 && r->game2048.still) ||
+                  (r->active==DEN_UI_SCREEN_SUDOKU && r->sudoku.still);
+        m->direction=0;
+        if (m->ready && !system && !still && !m->intro && !m->cover_x)
+            m->direction=back ? -1 : 1;
+        m->page_at=now;
+        m->focus_active=0;
+        m->prior_pane=changed ? 0u : m->pane;
+        m->pane=(uint8_t)pane;
+        m->depth=(uint8_t)r->depth;
+    }
+    else if (x!=m->focus_x || y!=m->focus_y || tile!=m->tile)
+    {
+        m->start_x=(int16_t)(m->focus_x+m->dx-x);
+        m->start_y=(int16_t)(m->focus_y+m->dy-y);
+        m->focus_at=now;
+        m->focus_active=1;
+    }
+    m->tile=tile;
+    m->focus_x=(int16_t)x;
+    m->focus_y=(int16_t)y;
+    m->focus_progress=m->focus_active ? (uint16_t)den_ui_ease(now-m->focus_at,DEN_UI_SELECT) : 256u;
+    m->dx=(int16_t)den_ui_between(m->start_x,0,m->focus_progress);
+    m->dy=(int16_t)den_ui_between(m->start_y,0,m->focus_progress);
+    if (m->focus_progress==256u) m->focus_active=0;
+    m->page_progress=m->direction ? (uint16_t)den_ui_ease(now-m->page_at,DEN_UI_PAGE) : 256u;
+    if (m->page_progress==256u) m->direction=0;
 }
 
 void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now)
@@ -2518,7 +2617,7 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
     if (now-m->boot_at >= DEN_UI_COVER || r->active != DEN_UI_SCREEN_ROOT) m->boot = 0;
     if (changed)
     {
-        m->record = m->wheel = m->ended = 0;
+        m->track_change = m->record = m->wheel = m->ended = 0;
         if (r->active != DEN_UI_SCREEN_NOW_PLAYING) m->append = 0;
         m->palette_valid = m->blending = 0;
     }
@@ -2573,15 +2672,37 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
         m->volume_change = player && m->volume != np->volume_visible;
         m->play_change = player && m->playing != np->playing;
         m->queue_change = player && np->queue_count < m->queue && !np->queue_carrying;
-        m->cover_x = m->cover_y = 0;
+        m->cover_x = m->cover_y = m->card = 0;
+        const den_ui_artists *artists=r->library.artists;
+        const den_ui_playlists *lists=r->library.playlists;
+        unsigned cell=6u;
+        if (artists && r->library.artist_detail &&
+            ((m->screen==DEN_UI_SCREEN_ARTISTS && r->active==DEN_UI_SCREEN_ARTIST_DETAIL) ||
+             (m->screen==DEN_UI_SCREEN_ARTIST_DETAIL && r->active==DEN_UI_SCREEN_ARTISTS)))
+        {
+            cell=artists->selected-artists->first_row*3u;
+            if (artists->selected<artists->count && cell<6u) m->card=DEN_UI_SCREEN_ARTISTS;
+        }
+        if (lists && r->library.playlist_detail &&
+            ((m->screen==DEN_UI_SCREEN_PLAYLISTS && r->active==DEN_UI_SCREEN_PLAYLIST_DETAIL) ||
+             (m->screen==DEN_UI_SCREEN_PLAYLIST_DETAIL && r->active==DEN_UI_SCREEN_PLAYLISTS)))
+        {
+            cell=lists->selected-lists->first_row*3u;
+            if (lists->selected<lists->count && cell<6u) m->card=DEN_UI_SCREEN_PLAYLISTS;
+        }
         if (a && a->selected >= a->first_row*3u && a->selected-a->first_row*3u < 6u &&
             ((m->screen == DEN_UI_SCREEN_ALBUMS && r->active == DEN_UI_SCREEN_ALBUM_INFO) ||
              (m->screen == DEN_UI_SCREEN_ALBUM_INFO && r->active == DEN_UI_SCREEN_ALBUMS)))
         {
-            unsigned cell = a->selected-a->first_row*3u;
-            m->cover_x = (uint16_t)(12u+90u*(cell%3u));
+            cell = a->selected-a->first_row*3u;
+            m->card=DEN_UI_SCREEN_ALBUMS;
+        }
+        if (m->card)
+        {
+            unsigned stride=m->card==DEN_UI_SCREEN_PLAYLISTS ? 102u : 90u;
+            m->cover_x = (uint16_t)(12u+stride*(cell%3u));
             m->cover_y = (uint16_t)(40u+98u*(cell/3u));
-            if (r->active == DEN_UI_SCREEN_ALBUM_INFO && a->hover_us>1200000u)
+            if (a && r->active == DEN_UI_SCREEN_ALBUM_INFO && a->hover_us>1200000u)
                 m->cover_y = (uint16_t)(m->cover_y-den_ui_between(0,4,
                     den_ui_ease(a->hover_us-1200000u,DEN_UI_SELECT)));
             /* Reverse from the last presented sample, including the hover lift. */
@@ -2597,6 +2718,16 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
             m->from[i] = changed ? 0 : m->eq_change && m->progress<256u ?
                 (int8_t)den_ui_between(m->from[i],m->levels[i],m->progress) : m->levels[i];
     }
+    /* Integrate only presented, playing time. A pause or a return from
+     * another pane must not move the label through the missed interval. */
+    if (player && m->pane==DEN_UI_NP_VIEW_LYRICS && np->view==DEN_UI_NP_VIEW_LYRICS &&
+        m->playing && np->playing) m->rotation+=now-m->sampled;
+    if (m->track_change)
+    {
+        m->track_progress=(uint16_t)den_ui_ease(now-m->track_at,DEN_UI_PAGE);
+        if (m->track_progress==256u) m->track_change=0;
+    }
+    sample_navigation(m,r,now,changed);
     if (m->pending_order && r->active == DEN_UI_SCREEN_NOW_PLAYING &&
         np->view == DEN_UI_NP_VIEW_QUEUE)
     {
@@ -2640,12 +2771,50 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
     m->marker = (int16_t)den_ui_between(m->origin,0,follow);
     if (m->progress == 256u)
     {
-        m->duration = m->cover_x = m->cover_y = 0;
+        m->duration = m->cover_x = m->cover_y = m->card = 0;
         m->volume_change = m->play_change = m->queue_change = 0;
         m->home_change = m->eq_change = 0;
         m->intro = m->toggle = m->moving = 0;
         m->scroll = 0;
     }
+}
+
+/* The 68 px tile belongs to both screens. Keep just its coordinates
+ * across frames and borrow the populated detail tile on each draw. */
+static den_err draw_card(den_ui_frame *f,const den_ui_router *r)
+{
+    const den_ui_motion *m=&f->motion;
+    const den_ui_router_library *l=&r->library;
+    unsigned t=m->card==r->active ? 256u-m->progress : m->progress;
+    int artist=m->card==DEN_UI_SCREEN_ARTISTS;
+    den_err status;
+    if (t<128u)
+    {
+        status=artist ? den_ui_artists_draw(f,l->artists) : den_ui_playlists_draw(f,l->playlists);
+        if (status!=DEN_OK) return status;
+        (void)den_ui_fill(f,(den_ui_rect){(uint16_t)(m->cover_x-2),(uint16_t)(m->cover_y-2),72,72},DEN_UI_GROUND);
+        den_ui_fade(f,(den_ui_rect){0,33,320,207},den_ui_ease(128u-t,128u));
+        den_ui_fade(f,(den_ui_rect){0,0,260,32},den_ui_ease(128u-t,48u));
+    }
+    else
+    {
+        status=artist ? den_ui_artist_detail_draw(f,l->artist_detail) :
+                        den_ui_playlist_detail_draw(f,l->playlist_detail);
+        if (status!=DEN_OK) return status;
+        (void)den_ui_fill(f,(den_ui_rect){12,42,68,68},DEN_UI_GROUND);
+        den_ui_fade(f,(den_ui_rect){0,0,260,32},den_ui_ease(t-128u,48u));
+        den_ui_fade(f,(den_ui_rect){0,33,320,84},den_ui_ease(t>241u ? t-241u : 0u,15u));
+        den_ui_fade(f,(den_ui_rect){0,117,320,123},den_ui_ease(t-128u,112u));
+    }
+    uint16_t x=(uint16_t)den_ui_between(m->cover_x,12,t);
+    uint16_t y=(uint16_t)(den_ui_between(m->cover_y,42,t)-(int)((t*(256u-t))>>12));
+    if (t<32u) den_ui_tile_outline(f,x,y,68);
+    if (artist)
+        den_ui_artists_draw_tile_68(f,x,y,l->artist_detail->meta.monogram,l->artist_detail->meta.name,1u);
+    else
+        den_ui_playlists_draw_mosaic_68(f,x,y,l->playlist_detail->meta.cover_68,
+                                        l->playlist_detail->meta.mosaic_kinds);
+    return DEN_OK;
 }
 
 static den_err draw_screen(den_ui_frame *frame, const den_ui_router *router)
@@ -2687,7 +2856,11 @@ static den_err draw_screen(den_ui_frame *frame, const den_ui_router *router)
         is_game(active))
         return draw_game_options(frame, router);
 
-    if (frame->motion.cover_x && router->library.albums && router->library.album_info)
+    if ((frame->motion.card==DEN_UI_SCREEN_ARTISTS && router->library.artists && router->library.artist_detail) ||
+        (frame->motion.card==DEN_UI_SCREEN_PLAYLISTS && router->library.playlists && router->library.playlist_detail))
+        return draw_card(frame,router);
+
+    if (frame->motion.card==DEN_UI_SCREEN_ALBUMS && router->library.albums && router->library.album_info)
     {
         unsigned t = frame->motion.progress;
         unsigned to_detail = active == DEN_UI_SCREEN_ALBUM_INFO ? t : 256u-t;
@@ -2891,6 +3064,22 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
                     (uint16_t)(x1-x0),(uint16_t)(y1-y0)},DEN_UI_GROUND);
             }
             den_ui_fade(frame,stamp,den_ui_ease(156u-t,110u));
+        }
+    }
+    /* Leave the header and the A-Z rail steady. Covers arrive first,
+     * with a short diagonal delay rather than a whole-screen flash. */
+    den_ui_screen screen=router->active;
+    if (frame->motion.direction && (screen==DEN_UI_SCREEN_ALBUMS ||
+        screen==DEN_UI_SCREEN_ARTISTS || screen==DEN_UI_SCREEN_PLAYLISTS ||
+        screen==DEN_UI_SCREEN_PODCASTS || screen==DEN_UI_SCREEN_AUDIOBOOKS))
+    {
+        unsigned step=(screen==DEN_UI_SCREEN_ALBUMS || screen==DEN_UI_SCREEN_ARTISTS) ? 90u : 102u;
+        for (unsigned j=0;j<2;j++) for (unsigned i=0;i<3;i++)
+        {
+            unsigned phase=den_ui_arrival(&frame->motion,2u*(i+j));
+            den_ui_rect tile={(uint16_t)(10u+i*step),
+                (uint16_t)(38+98*(int)j+den_ui_arrival_y(&frame->motion,3u*j)),72,72};
+            den_ui_fade(frame,tile,152u+((phase*104u)>>8));
         }
     }
     if (frame->motion.append)

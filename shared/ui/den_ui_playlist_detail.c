@@ -200,6 +200,7 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
     {
         uint32_t idx = detail->first + row;
         uint16_t y = (uint16_t)(PD_LIST_Y0 + row * PD_ROW_STEP);
+        y = (uint16_t)(y+den_ui_arrival_y(&frame->motion,row));
         const den_ui_playlist_track *tr;
         uint32_t meta_w = 0u;
         uint16_t title_max_w;
@@ -221,7 +222,7 @@ den_err den_ui_playlist_detail_draw(den_ui_frame *frame,
             den_ui_rect bar;
 
             bar.x = 0u;
-            bar.y = (uint16_t)(y + 2u);
+            bar.y = (uint16_t)(y + 2 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 20u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

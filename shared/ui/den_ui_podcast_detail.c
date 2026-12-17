@@ -229,7 +229,7 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
     den_ui_albums_draw_header(frame, "Podcast", detail->count_text,
                               detail->room_state);
 
-    den_ui_podcast_detail_draw_cover_96(frame, PE_MARGIN, PE_COVER_Y,
+    den_ui_podcast_detail_draw_cover_96(frame, PE_MARGIN, (uint16_t)((int)PE_COVER_Y+den_ui_arrival_y(&frame->motion,0)),
                                         detail->meta.cover_96,
                                         detail->meta.cover_kind);
     den_ui_type_draw_clipped(frame, DEN_UI_INFO, PE_MARGIN, 159, PE_LEFT_MAX_W,
@@ -256,6 +256,7 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
     {
         uint32_t idx = detail->first + row;
         uint16_t y = (uint16_t)(PE_LIST_Y0 + row * PE_ROW_STEP);
+        y = (uint16_t)(y+den_ui_arrival_y(&frame->motion,row));
         const den_ui_podcast_episode *ep;
         den_ui_role title_role;
         uint16_t tx = PE_LIST_X;
@@ -276,7 +277,7 @@ den_err den_ui_podcast_detail_draw(den_ui_frame *frame,
             den_ui_rect bar;
 
             bar.x = 126u;
-            bar.y = (uint16_t)(y + 3u);
+            bar.y = (uint16_t)(y + 3 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 24u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

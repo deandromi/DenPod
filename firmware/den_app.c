@@ -233,7 +233,17 @@ static den_err app_draw_router(den_app *app)
     app->ui_frame.motion.audible = app_audible_tile(app);
     if (app->ui_router.root.selected != app->ui_frame.motion.home)
         app->preview_at = den_time_now();
-    den_ui_motion_sample(&app->ui_frame.motion,&app->ui_router,den_time_now());
+    den_ui_motion *motion=&app->ui_frame.motion;
+    if (motion->ready && motion->screen==app->ui_router.active &&
+        app->playback && app->last_drawn_track_hash && app->playback->current_hash &&
+        app->last_drawn_track_hash!=app->playback->current_hash &&
+        (app->ui_router.active==DEN_UI_SCREEN_ROOT ||
+         app->ui_router.active==DEN_UI_SCREEN_NOW_PLAYING))
+    {
+        motion->track_at=den_time_now();
+        motion->track_change=1u;
+    }
+    den_ui_motion_sample(motion,&app->ui_router,den_time_now());
     err = den_ui_router_draw(&app->ui_frame, &app->ui_router);
 
     if (err == DEN_OK)

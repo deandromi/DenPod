@@ -15,6 +15,7 @@ import SwiftUI
 import DenPodCompanion
 
 public struct UpdatesAndRepairView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(CompanionStore.self) private var store
 
     @State private var hasReadDevice = false
@@ -43,7 +44,7 @@ public struct UpdatesAndRepairView: View {
                     header
 
                     DeviceConnectionBanner { target in
-                        withAnimation {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
                             proxy.scrollTo(target, anchor: .top)
                         }
                     }

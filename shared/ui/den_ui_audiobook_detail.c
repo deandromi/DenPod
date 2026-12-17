@@ -170,7 +170,7 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
     den_ui_albums_draw_header(frame, "Audiobook", detail->count_text,
                               detail->room_state);
 
-    den_ui_podcast_detail_draw_cover_96(frame, BD_MARGIN, BD_COVER_Y,
+    den_ui_podcast_detail_draw_cover_96(frame, BD_MARGIN, (uint16_t)((int)BD_COVER_Y+den_ui_arrival_y(&frame->motion,0)),
                                         detail->meta.cover_96,
                                         detail->meta.cover_kind);
     den_ui_type_draw_clipped(frame, DEN_UI_INFO, BD_MARGIN, 159, BD_LEFT_MAX_W,
@@ -192,7 +192,7 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
                           : (uint16_t)(((uint32_t)DEN_UI_PODCAST_COVER_96 *
                                         (uint32_t)detail->meta.progress_255) >>
                                        8);
-        bar.w = (fw > 0u) ? fw : 1u;
+        bar.w = (uint16_t)den_ui_between(1,fw ? fw : 1,den_ui_arrival(&frame->motion,4));
         (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
     }
 
@@ -213,6 +213,7 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
     {
         uint32_t idx = detail->first + row;
         uint16_t y = (uint16_t)(BD_LIST_Y0 + row * BD_ROW_STEP);
+        y = (uint16_t)(y+den_ui_arrival_y(&frame->motion,row));
         const den_ui_audiobook_chapter *ch;
         den_ui_role title_role;
 
@@ -232,7 +233,7 @@ den_err den_ui_audiobook_detail_draw(den_ui_frame *frame,
             den_ui_rect sel;
 
             sel.x = 126u;
-            sel.y = (uint16_t)(y + 3u);
+            sel.y = (uint16_t)(y + 3 + frame->motion.dy);
             sel.w = 3u;
             sel.h = 24u;
             (void)den_ui_fill(frame, sel, DEN_UI_ACCENT);

@@ -59,6 +59,7 @@ public struct ListeningHistoryView: View {
             } else {
                 modePicker
                 content
+                    .denPodArrival(on: mode)
                 provenanceNote
             }
         }

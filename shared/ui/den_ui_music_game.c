@@ -138,7 +138,7 @@ den_err den_ui_music_draw(den_ui_frame *f, const den_ui_music_game *g)
         uint16_t y = (uint16_t)(78u + i * 37u);
         if (marked)
         {
-            den_ui_rect bar = {0u, (uint16_t)(y - 12u), 3u, 28u};
+            den_ui_rect bar = {0u, (uint16_t)(y - 12 + f->motion.dy), 3u, 28u};
             (void)den_ui_fill(f, bar, DEN_UI_ACCENT);
         }
         (void)den_ui_type_draw_width(f, DEN_UI_NAME, 12, (int16_t)y, g->title[i],

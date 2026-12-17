@@ -149,6 +149,7 @@ public struct StorageBreakdownView: View {
                             .frame(width: breakdown.totalBytes > 0
                                    ? max(3, proxy.size.width * usedFraction)
                                    : 0)
+                            .denPodChange(on: usedFraction)
                     }
                 }
                 .frame(height: 8)
@@ -261,6 +262,7 @@ public struct StorageBreakdownView: View {
                         .frame(width: bytes > 0
                                ? max(3, proxy.size.width * fraction)
                                : 0)
+                        .denPodChange(on: fraction)
                 }
             }
             .frame(height: 5)

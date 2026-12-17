@@ -125,7 +125,7 @@ public struct VinylRoomView: View {
                     .stroke(DenPodTheme.roomSync, lineWidth: 1.4)
             }
             .mask(RoomSilhouetteShape())
-            .animation(.easeInOut(duration: 0.55), value: shownProgress)
+            .denPodChange(on: shownProgress)
             .allowsHitTesting(false)
         }
     }

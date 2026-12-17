@@ -490,7 +490,8 @@ static void draw_artist_album(den_ui_frame *frame, const den_ui_now_playing *np,
 static int settle(const den_ui_frame *frame)
 {
     const den_ui_motion *m = &frame->motion;
-    if (!m->ended) return 0;
+    if (m->track_change) return den_ui_between(6,0,m->track_progress);
+    if (!m->ended) return den_ui_arrival_y(m,0);
     unsigned t = den_ui_ease(m->sampled-m->end_at,DEN_UI_TRACK_TIME);
     return (int)((t*(256u-t))>>11);
 }
@@ -503,7 +504,7 @@ static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np)
     uint32_t y, x;
     if (!np->cover_112)
     {
-        draw_cover_112(frame, 16u, 53u, NULL, np->cover_kind);
+        draw_cover_112(frame, 16u, (uint16_t)(53+settle(frame)), NULL, np->cover_kind);
         return;
     }
     for (y = 0; y < size; y++)
@@ -683,6 +684,11 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         (void)den_ui_type_draw_width(frame, DEN_UI_META, sleeve ? 170u : 146u,
                                      sleeve ? 154 : wrapped ? 146 : 136, np->format, DEN_UI_MUTED,
                                      sleeve ? 138u : 162u);
+    if (frame->motion.track_change)
+    {
+        den_ui_rect text={sleeve ? 164u : 142u,36,178,126};
+        den_ui_fade(frame,text,80u+((frame->motion.track_progress*176u)>>8));
+    }
     draw_clock_band(frame, np);
     if (np->volume_visible || frame->motion.volume_change)
         draw_volume_bar(frame, np->volume_255, sleeve);
@@ -699,7 +705,14 @@ static void view_tabs(den_ui_frame *frame, const den_ui_now_playing *np)
     {
         int active = i == np->view;
         if (active)
-            (void)den_ui_fill(frame,(den_ui_rect){left[i],30,(uint16_t)den_ui_type_width(DEN_UI_INFO,labels[i]),2},DEN_UI_ACCENT);
+        {
+            unsigned prev=frame->motion.prior_pane&3u;
+            unsigned t=den_ui_arrival(&frame->motion,0);
+            int x=den_ui_between(left[prev],left[i],t);
+            int w=den_ui_between((int)den_ui_type_width(DEN_UI_INFO,labels[prev]),
+                                 (int)den_ui_type_width(DEN_UI_INFO,labels[i]),t);
+            (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)x,30,(uint16_t)w,2},DEN_UI_ACCENT);
+        }
         (void)den_ui_type_draw(frame,DEN_UI_INFO,left[i],22,
                                labels[i],active ? DEN_UI_ACCENT : DEN_UI_MUTED);
     }
@@ -715,6 +728,9 @@ static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
 
     view_tabs(frame,np);
 
+    if (frame->motion.direction && !frame->motion.prior_pane)
+        cover_x=(uint16_t)den_ui_between(np->layout==DEN_UI_NP_SLEEVE ? 22 : 16,
+                                         cover_x,frame->motion.page_progress);
     draw_cover_112(frame, cover_x, 48u, np->cover_112, np->cover_kind);
 
     if (np->title != NULL)
@@ -735,6 +751,19 @@ static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
         den_ui_type_draw_clipped(frame, DEN_UI_META, ax, 206, DEN_UI_COLUMN,
                                  np->artist, DEN_UI_MUTED);
     }
+    if (frame->motion.direction || frame->motion.track_change)
+        den_ui_fade(frame,(den_ui_rect){0,165,320,55},frame->motion.track_change ?
+                    frame->motion.track_progress : den_ui_arrival(&frame->motion,4));
+}
+
+/* Quarter circle of radius 22 px, sampled at 128 positions per turn. */
+static int groove_position(unsigned angle)
+{
+    static const int8_t sine[33]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+                                  16,17,18,18,19,19,20,20,21,21,21,22,22,22,22,22};
+    unsigned k=angle&31u;
+    int v=sine[(angle&32u) ? 32u-k : k];
+    return (angle&64u) ? -v : v;
 }
 
 static void draw_turntable(den_ui_frame *frame, uint8_t phase)
@@ -745,9 +774,7 @@ static void draw_turntable(den_ui_frame *frame, uint8_t phase)
     uint16_t cy = 134u;
     den_rgb565 groove = rgb888_to_565(0x2Du, 0x29u, 0x23u);
     den_ui_rect r;
-    static const int8_t mark_dx[4] = { 0, 22, 0, -22 };
-    static const int8_t mark_dy[4] = { -22, 0, 22, 0 };
-    uint8_t p = (uint8_t)(phase & 3u);
+    unsigned p = (frame->motion.rotation>>14) + ((unsigned)phase<<5);
 
     /* Turntable plinth */
     draw_soft_card(frame, 12u, 54u, 118u, 148u);
@@ -790,8 +817,8 @@ static void draw_turntable(den_ui_frame *frame, uint8_t phase)
     }
 
     /* Rotating groove highlight */
-    r.x = (uint16_t)((int32_t)cx + (int32_t)mark_dx[p] - 1);
-    r.y = (uint16_t)((int32_t)cy + (int32_t)mark_dy[p] - 1);
+    r.x = (uint16_t)((int32_t)cx + groove_position(p) - 1);
+    r.y = (uint16_t)((int32_t)cy - groove_position(p+32u) - 1);
     r.w = 3u;
     r.h = 3u;
     (void)den_ui_fill(frame, r, DEN_UI_GROUND);
@@ -814,11 +841,12 @@ static void draw_turntable(den_ui_frame *frame, uint8_t phase)
     }
 
     /* Tonearm & cartridge resting on the vinyl */
-    draw_line_role(frame, 114, 72, 110, 118, 2u, DEN_UI_INK);
-    draw_line_role(frame, 110, 118, 96, 136, 2u, DEN_UI_INK);
+    int swing=den_ui_between(22,0,den_ui_arrival(&frame->motion,4));
+    draw_line_role(frame, 114, 72, 110+swing*3/4, 118-swing/16, 2u, DEN_UI_INK);
+    draw_line_role(frame, 110+swing*3/4, 118-swing/16, 96+swing, 136+swing/8, 2u, DEN_UI_INK);
 
-    r.x = 91u;
-    r.y = 134u;
+    r.x = (uint16_t)(91+swing);
+    r.y = (uint16_t)(134+swing/8);
     r.w = 6u;
     r.h = 6u;
     (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
@@ -850,7 +878,7 @@ static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
     for (i = 0u; i < DEN_UI_NP_LYRIC_ROWS; i++)
     {
         uint32_t idx = np->lyric_first + i;
-        uint16_t y = (uint16_t)(66u + (i * 28u));
+        uint16_t y = (uint16_t)(66 + (int)i*28 + den_ui_arrival_y(&frame->motion,i));
         uint8_t is_act = (idx == np->lyric_active);
 
         if (idx >= np->lyric_count)
@@ -861,7 +889,7 @@ static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
         {
             den_ui_rect bar;
             bar.x = 144u;
-            bar.y = (uint16_t)(y - 10u);
+            bar.y = (uint16_t)(y - 10 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 13u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
@@ -963,7 +991,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         {
             continue;
         }
-        row_y = (uint16_t)(108u + (row * 30u));
+        row_y = (uint16_t)(108 + (int)row*30 + den_ui_arrival_y(&frame->motion,row));
         if (frame->motion.reorder)
         {
             unsigned t = den_ui_ease(frame->motion.sampled-frame->motion.reorder_at,DEN_UI_COVER);
@@ -1009,7 +1037,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
                                               DEN_UI_COLUMN, 24u, carry_bg);
             }
             bar.x = 0u;
-            bar.y = (uint16_t)(row_y + 3u);
+            bar.y = (uint16_t)(row_y + 3 + (carried ? 0 : frame->motion.dy));
             bar.w = (np->queue_carrying != 0u) ? 5u : 3u;
             bar.h = 20u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

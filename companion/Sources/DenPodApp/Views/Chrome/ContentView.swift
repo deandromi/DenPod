@@ -53,6 +53,7 @@ public struct ContentView: View {
                 }
         } detail: {
             detail
+                .denPodArrival(on: store.selectedSection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(DenPodTheme.canvas)
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -80,6 +81,7 @@ public struct ContentView: View {
                     }
                 }
         }
+        .denPodChange(on: statusBanner != nil)
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
         .sheet(isPresented: $isShowingStorage) {
@@ -104,8 +106,10 @@ public struct ContentView: View {
         .overlay {
             if isDropTargeted {
                 dropOverlay
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
             }
         }
+        .denPodChange(on: isDropTargeted)
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {

@@ -355,30 +355,7 @@ uint8_t den_ui_albums_press_center(const den_ui_albums *albums,
 
 static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
-    den_ui_rect r;
-    uint16_t rx = (uint16_t)(x - ALBUMS_RING_PAD);
-    uint16_t ry = (uint16_t)(y - ALBUMS_RING_PAD);
-    uint16_t rw = (uint16_t)(DEN_UI_ALBUMS_COVER_SIZE + (2u * ALBUMS_RING_PAD));
-
-    /* Top and bottom 2px bars */
-    r.x = rx;
-    r.y = ry;
-    r.w = rw;
-    r.h = ALBUMS_RING_PAD;
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.y = (uint16_t)(y + DEN_UI_ALBUMS_COVER_SIZE);
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    /* Left and right 2px bars */
-    r.x = rx;
-    r.y = y;
-    r.w = ALBUMS_RING_PAD;
-    r.h = DEN_UI_ALBUMS_COVER_SIZE;
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
-
-    r.x = (uint16_t)(x + DEN_UI_ALBUMS_COVER_SIZE);
-    (void)den_ui_fill(frame, r, DEN_UI_ACCENT);
+    den_ui_tile_outline(frame,x,y,DEN_UI_ALBUMS_COVER_SIZE);
 }
 
 int den_ui_albums_tick(den_ui_albums *albums, uint32_t elapsed_us)
@@ -512,7 +489,7 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
     for (row = 0u; row < DEN_UI_ALBUMS_ROWS; row++)
     {
         uint16_t cy = (uint16_t)(ALBUMS_GRID_Y0 + (row * ALBUMS_ROW_STEP));
-        cy = (uint16_t)(cy+den_ui_row_offset(&frame->motion));
+        cy = (uint16_t)(cy+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,row*3u));
         for (col = 0u; col < DEN_UI_ALBUMS_COLS; col++)
         {
             uint16_t cx;

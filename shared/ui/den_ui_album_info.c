@@ -183,6 +183,7 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
             break;
         }
         row_y = (uint16_t)(INFO_LIST_Y0 + (row * INFO_ROW_H));
+        row_y = (uint16_t)(row_y+den_ui_arrival_y(&frame->motion,row));
         baseline = (uint16_t)(row_y + 17u);
         tr = album_info_track_at(info, idx);
         if (tr == NULL)
@@ -195,7 +196,7 @@ den_err den_ui_album_info_draw(den_ui_frame *frame,
         {
             den_ui_rect bar;
             bar.x = 0u;
-            bar.y = (uint16_t)(row_y + 3u);
+            bar.y = (uint16_t)(row_y + 3 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 18u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

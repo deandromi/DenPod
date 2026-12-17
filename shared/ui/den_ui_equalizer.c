@@ -116,7 +116,7 @@ den_err den_ui_equalizer_draw(den_ui_frame *frame, const den_ui_equalizer *eq)
         if (frame->motion.eq_change)
             x = (uint16_t)den_ui_between(159+8*frame->motion.from[i],x,frame->motion.progress);
         if (eq->selected_band == i)
-            (void)den_ui_fill(frame,(den_ui_rect){0,(uint16_t)(y-9u),3,18},DEN_UI_ACCENT);
+            (void)den_ui_fill(frame,(den_ui_rect){0,(uint16_t)(y-9+frame->motion.dy),3,18},DEN_UI_ACCENT);
         (void)den_ui_type_draw(frame,DEN_UI_INFO,12,(int16_t)(y+5u),labels[i],tone);
         (void)den_ui_fill(frame,(den_ui_rect){63,(uint16_t)(y-1u),192,3},DEN_UI_HAIRLINE_ROLE);
         if (x > 63u)

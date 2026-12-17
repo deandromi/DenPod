@@ -565,8 +565,6 @@ den_err den_ui_chess_draw(den_ui_frame *f, const den_ui_chess *g)
             }
             else draw_piece(f, x + 2, y + 2, g->pos.board[i],0);
         }
-        if (i == g->cursor)
-            chess_focus(f, x, y, 24);
         if (g->hints && g->from != NONE && den_ui_chess_legal(&g->pos, g->from, i))
         {
             if (g->pos.board[i])
@@ -584,6 +582,8 @@ den_err den_ui_chess_draw(den_ui_frame *f, const den_ui_chess *g)
             }
         }
     }
+    chess_focus(f,(uint16_t)(64+24*(g->cursor&7)+f->motion.dx),
+                (uint16_t)(40+24*(g->cursor>>3)+f->motion.dy),24);
     if (f->motion.moving && g->last_to < 64 && g->last_from < 64)
     {
         int a = g->last_from, b = g->last_to;

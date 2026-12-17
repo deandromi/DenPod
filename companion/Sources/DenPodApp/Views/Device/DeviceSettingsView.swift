@@ -424,6 +424,8 @@ public struct DeviceSettingsView: View {
                         Circle()
                             .fill(accent.color)
                             .frame(width: 28, height: 28)
+                            .scaleEffect(isSelected ? 1 : 0.92)
+                            .denPodChange(on: isSelected)
                             .overlay {
                                 Circle()
                                     .stroke(isSelected ? DenPodTheme.ink : DenPodTheme.hairline,
@@ -442,7 +444,7 @@ public struct DeviceSettingsView: View {
                     .frame(width: 68)
                     .padding(.vertical, 4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DenPodPress(cover: true))
                 .accessibilityLabel("\(accent.displayName), \(accent.hex)")
             }
         }

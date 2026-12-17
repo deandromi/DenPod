@@ -163,7 +163,7 @@ den_err den_ui_settings_draw(den_ui_frame *frame,
     {
         uint32_t idx = settings->first + row;
         uint16_t y = (uint16_t)(ST_Y0 + row * ST_STEP);
-        y = (uint16_t)(y+den_ui_row_offset(&frame->motion));
+        y = (uint16_t)(y+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,row));
         const den_ui_setting_row *r;
         uint32_t val_w = 0u;
         uint16_t right_edge = (uint16_t)(DEN_FB_W - ST_MARGIN);
@@ -182,7 +182,7 @@ den_err den_ui_settings_draw(den_ui_frame *frame,
             den_ui_rect bar;
 
             bar.x = 0u;
-            bar.y = (uint16_t)(y + 3u);
+            bar.y = (uint16_t)(y + 3 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 19u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

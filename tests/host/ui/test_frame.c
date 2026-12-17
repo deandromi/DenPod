@@ -357,6 +357,20 @@ static int test_blit_honours_stride(void)
     return 0;
 }
 
+static int test_focus_outline(void)
+{
+    reset();
+    frame.motion.focus_active=1u;
+    den_ui_tile_outline(&frame,12,40,68);
+    CHECK_EQ(pixel(10,38),frame.palette->rgb[DEN_UI_ACCENT]);
+    CHECK(pixel(46,38)!=frame.palette->rgb[DEN_UI_ACCENT]);
+    frame.motion.focus_progress=256u;
+    den_ui_tile_outline(&frame,12,40,68);
+    CHECK_EQ(pixel(46,38),frame.palette->rgb[DEN_UI_ACCENT]);
+    CHECK(pixel(46,40)!=frame.palette->rgb[DEN_UI_ACCENT]);
+    return 0;
+}
+
 static int test_motion_fade(void)
 {
     reset();
@@ -377,6 +391,7 @@ static int test_motion_fade(void)
 }
 
 static const struct den_test_case cases[] = {
+    {"focus corners meet without covering the artwork",test_focus_outline},
     {"motion fade stays inside the dirty clip",test_motion_fade},
     {"tokens", test_tokens},
     {"palette matches section 5.6", test_palette_matches_section_5_6},

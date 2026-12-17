@@ -433,6 +433,24 @@ uint32_t den_ui_rows_fit(uint16_t top, uint16_t bottom)
     return rows;
 }
 
+/* Four brackets close into the normal two-pixel selection outline.
+ * Keep the corners visible even while the wheel is spinning. */
+void den_ui_tile_outline(den_ui_frame *frame,uint16_t x,uint16_t y,uint16_t side)
+{
+    unsigned t=frame->motion.focus_active ? frame->motion.focus_progress : 256u;
+    uint16_t span=(uint16_t)den_ui_between(12,(side+5)/2,t);
+    for (int j=0;j<2;j++)
+        for (int i=0;i<2;i++)
+        {
+            uint16_t sx=(uint16_t)(i ? x+side : x-2);
+            uint16_t sy=(uint16_t)(j ? y+side : y-2);
+            uint16_t hx=(uint16_t)(i ? sx+2-span : sx);
+            uint16_t vy=(uint16_t)(j ? sy+2-span : sy);
+            (void)den_ui_fill(frame,(den_ui_rect){hx,sy,span,2},DEN_UI_ACCENT);
+            (void)den_ui_fill(frame,(den_ui_rect){sx,vy,2,span},DEN_UI_ACCENT);
+        }
+}
+
 void den_ui_fade(den_ui_frame *frame, den_ui_rect area, unsigned opacity)
 {
     den_fb *fb = frame->fb;

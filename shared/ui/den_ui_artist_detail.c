@@ -236,6 +236,7 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
             break;
         }
         row_y = (uint16_t)(DETAIL_LIST_Y0 + (row * DETAIL_ROW_H));
+        row_y = (uint16_t)(row_y+den_ui_arrival_y(&frame->motion,row));
         baseline = (uint16_t)(row_y + 16u);
         al = artist_detail_album_at(detail, idx);
         if (al == NULL)
@@ -248,7 +249,7 @@ den_err den_ui_artist_detail_draw(den_ui_frame *frame,
         {
             den_ui_rect bar;
             bar.x = 0u;
-            bar.y = (uint16_t)(row_y + 2u);
+            bar.y = (uint16_t)(row_y + 2 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 20u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

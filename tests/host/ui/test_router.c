@@ -1607,6 +1607,93 @@ static int test_empty_list_does_not_open_detail(void)
     return 0;
 }
 
+static int test_playlist_return(void)
+{
+    static den_rgb565 art[68*68];
+    den_ui_router r;
+    den_ui_playlists lists={0};
+    den_ui_playlist_detail detail={0};
+    den_ui_playlist_item items[6]={0};
+    for (unsigned i=0;i<68u*68u;i++) art[i]=0x1234u;
+    items[5].cover_68=detail.meta.cover_68=art;
+    items[5].title=detail.meta.title="Evening";
+    lists.items=items;
+    lists.count=6;
+    lists.selected=5;
+    setup_frame();
+    den_ui_router_init(&r);
+    r.library.playlists=&lists;
+    r.library.playlist_detail=&detail;
+    r.active=DEN_UI_SCREEN_PLAYLISTS;
+    den_ui_motion_sample(&frame.motion,&r,0u);
+    r.active=DEN_UI_SCREEN_PLAYLIST_DETAIL;
+    den_ui_motion_sample(&frame.motion,&r,100u);
+    CHECK_EQ(frame.motion.cover_x,216u);
+    CHECK_EQ(frame.motion.cover_y,138u);
+    CHECK_EQ(den_ui_router_draw(&frame,&r),DEN_OK);
+    CHECK_EQ(pixel_at(220,142),0x1234u);
+    den_ui_motion_sample(&frame.motion,&r,100u+DEN_UI_COVER/2u);
+    CHECK_EQ(den_ui_router_draw(&frame,&r),DEN_OK);
+    CHECK_EQ(pixel_at(145,120),0x1234u);
+    CHECK(pixel_at(220,142)!=0x1234u);
+    r.active=DEN_UI_SCREEN_PLAYLISTS;
+    den_ui_motion_sample(&frame.motion,&r,101u+DEN_UI_COVER/2u);
+    CHECK_EQ(den_ui_router_draw(&frame,&r),DEN_OK);
+    CHECK_EQ(pixel_at(145,120),0x1234u);
+    den_ui_motion_sample(&frame.motion,&r,101u+DEN_UI_COVER);
+    CHECK_EQ(den_ui_router_draw(&frame,&r),DEN_OK);
+    CHECK_EQ(pixel_at(220,142),0x1234u);
+    return 0;
+}
+
+static int test_navigation_motion(void)
+{
+    den_ui_router r;
+    den_ui_motion m={0};
+    uint32_t t=UINT32_MAX-40000u;
+    den_ui_router_init(&r);
+    den_ui_motion_sample(&m,&r,t);
+    CHECK(!m.direction);
+    CHECK_EQ(den_ui_router_show(&r,DEN_UI_SCREEN_SETTINGS),DEN_OK);
+    den_ui_motion_sample(&m,&r,t);
+    CHECK(m.direction==1);
+    CHECK_EQ(den_ui_arrival_y(&m,0),5);
+    den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
+    CHECK(!m.direction);
+    r.category_row=3;
+    den_ui_motion_sample(&m,&r,t);
+    CHECK(m.dy==-84);
+    t+=DEN_UI_SELECT/2u;
+    den_ui_motion_sample(&m,&r,t);
+    CHECK(m.dy==-42);
+    r.category_row=1;
+    den_ui_motion_sample(&m,&r,t);
+    CHECK_EQ(m.dy,14);
+    den_ui_motion_sample(&m,&r,t+=DEN_UI_SELECT);
+    CHECK_EQ(m.dy,0);
+    r.category=2;
+    den_ui_motion_sample(&m,&r,t);
+    CHECK(m.direction==1);
+    r.category=0;
+    den_ui_motion_sample(&m,&r,t+=1000u);
+    CHECK(m.direction==-1);
+    r.active=DEN_UI_SCREEN_NOW_PLAYING;
+    r.now_playing.view=DEN_UI_NP_VIEW_LYRICS;
+    r.now_playing.playing=1;
+    den_ui_motion_sample(&m,&r,t);
+    den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
+    CHECK_EQ(m.rotation,DEN_UI_PAGE);
+    CHECK(den_ui_motion_due(&m,&r,t+32000u));
+    r.now_playing.playing=0;
+    den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
+    den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
+    CHECK(!den_ui_motion_due(&m,&r,t+64000u));
+    r.now_playing.playing=1;
+    den_ui_motion_sample(&m,&r,t+=5000000u);
+    CHECK_EQ(m.rotation,DEN_UI_PAGE);
+    return 0;
+}
+
 static int test_motion(void)
 {
     den_ui_router r;
@@ -1667,6 +1754,8 @@ static int test_motion(void)
 }
 
 static const struct den_test_case cases[] = {
+    {"playlist_return",test_playlist_return},
+    {"navigation_and_vinyl",test_navigation_motion},
     {"motion_wrap_and_interrupt",test_motion},
     { "init_defaults", test_init_defaults },
     { "root_open_and_menu", test_root_open_and_menu },

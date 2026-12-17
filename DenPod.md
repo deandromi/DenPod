@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 80 · 7bf4432 · 2026-12-17
+> Revision: 81 · 83fb049 · 2026-12-17
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1214,6 +1214,24 @@ Sync sends a miniature sleeve from computer to player. Active transitions
 request another sample after 16 ms. The companion advances the simulator
 by measured elapsed time capped at 80 ms per update. A full simulator
 audio buffer pauses audio work while the interface continues to advance.
+
+Selection and navigation have independent clocks. The list marker and
+chess cursor start each move at the last presented position. A tile gains
+four corners which close into the existing outline. The artist monogram
+and playlist mosaic travel between grid and detail in both directions.
+Spoken media keep their two columns. Their rows settle in sequence, as
+do the settings groups, game options and listening journey. Sonic DNA
+rises to the stored band values. On track changes the player uses the
+content hash already sampled for clock redraws. Vinyl moves the arm on
+entry and advances the highlight only while playing in that view.
+The 128 angular positions at 16,384 µs per position are design values
+in den_ui_now_playing.c. Idle artwork is not a playback clock.
+
+The companion keeps view identity through section and inspector changes.
+Selection, hover, cover loading, storage bars, drag targets and the sync
+controls use short local transitions. The wheel reflection follows the
+pointer without interpolating the angle across its seam. The new SwiftUI
+effects honour Reduce Motion. The simulator panel uses firmware frames.
 
 Home previews and the idle player use the firmware clock. Sounding markers
 belong to Albums, Artists, Podcasts and Audiobooks only. The Sleeve blend
@@ -3546,6 +3564,13 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+Revision 81 from 83fb049 with navigation changes produced 642,048 bytes
+with `make firmware-image` and GCC 9.5.0. The host router suite exercises
+a bottom-right playlist tile reversing at mid-travel, focus interruption
+across timer wrap, and Vinyl pause and resume. The gallery waits for the
+new transitions and compares against the same 38 pixel references. Device
+frame intervals, playback headroom and power draw remain unmeasured.
 
 Revision 80 from 7bf4432 with the motion changes produced 632,984 bytes
 with `make firmware-image` and GCC 9.5.0. Host tests check three letter

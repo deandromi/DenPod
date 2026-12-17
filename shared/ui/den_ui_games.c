@@ -203,7 +203,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
     for (i = 0u; i < 7u; i++)
     {
         uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + (i * GAMES_ROW_STEP) + (i>=5u ? 8u : 0u));
-        row_y = (uint16_t)(row_y+den_ui_row_offset(&frame->motion));
+        row_y = (uint16_t)(row_y+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,i));
         uint16_t baseline = (uint16_t)(row_y + 18u);
         uint8_t is_selected = (games->selected == (uint8_t)i);
 
@@ -212,7 +212,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
             den_ui_rect bar;
 
             bar.x = GAMES_BAR_X;
-            bar.y = (uint16_t)(row_y + 4u);
+            bar.y = (uint16_t)(row_y + 4 + frame->motion.dy);
             bar.w = 3u;
             bar.h = 18u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);

@@ -93,6 +93,14 @@ enum { DEN_UI_PRESS = 144000, DEN_UI_SELECT = 120000, DEN_UI_PAGE = 224000,
        DEN_UI_COVER = 360000, DEN_UI_TRACK_TIME = 384000, DEN_UI_FRAME_US = 16000, DEN_UI_GAME_STEPS = 10 };
 typedef struct den_ui_motion
 {
+    /* Navigation and focus run independently of playback and the wheel. */
+    uint32_t page_at, focus_at, tile, rotation, track_at;
+    uint8_t track_change;
+    uint16_t track_progress;
+    uint16_t page_progress, focus_progress;
+    uint8_t depth, pane, prior_pane, focus_active, card;
+    int8_t direction;
+    int16_t focus_y, focus_x, dy, dx, start_y, start_x;
     uint32_t pulse, preview_at;
     uint16_t sweep, preview, rhythm, palette_progress;
     uint8_t prior_home, prior_index, preview_active, last_index;
@@ -130,6 +138,21 @@ static inline unsigned den_ui_ease(uint32_t elapsed, uint32_t duration)
     }
     return (t*t*(768u-2u*t)+32768u)>>16;
 }
+
+/* The leading edge starts first. Each row has settled by the last sample. */
+static inline unsigned den_ui_arrival(const den_ui_motion *m, unsigned index)
+{
+    if (!m->direction) return 256u;
+    unsigned delay = index<8u ? index*8u : 64u;
+    return den_ui_ease(m->page_progress>delay ? m->page_progress-delay : 0u,192u);
+}
+
+static inline int den_ui_arrival_y(const den_ui_motion *m, unsigned index)
+{
+    return m->direction*den_ui_between(5,0,den_ui_arrival(m,index));
+}
+
+
 
 static inline int den_ui_row_offset(const den_ui_motion *m)
 {
@@ -241,6 +264,7 @@ uint16_t den_ui_row_top(uint16_t top, uint32_t index);
 uint16_t den_ui_row_visible(uint16_t top, uint32_t index, uint16_t clip_top,
                             uint16_t clip_bottom);
 
+void den_ui_tile_outline(den_ui_frame *frame,uint16_t x,uint16_t y,uint16_t side);
 /* Fade only pixels inside both the requested region and the dirty clip. */
 void den_ui_fade(den_ui_frame *frame, den_ui_rect area, unsigned opacity);
 

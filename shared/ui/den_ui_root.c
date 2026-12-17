@@ -507,6 +507,9 @@ static void draw_now_playing(den_ui_frame *frame,
     den_ui_type_draw_clipped(frame, DEN_UI_BODY, ROOT_NP_TEXT_X, 196, text_w, np->title, DEN_UI_INK);
     den_ui_type_draw_clipped(frame, DEN_UI_META, ROOT_NP_TEXT_X, 211, text_w, np->artist, DEN_UI_MUTED);
 
+    if (frame->motion.track_change)
+        den_ui_fade(frame,(den_ui_rect){ROOT_RIGHT_X,163,140,58},
+                    88u+((frame->motion.track_progress*168u)>>8));
     bar.x = ROOT_NP_TEXT_X;
     bar.y = 223u;
     bar.w = ROOT_NP_BAR_W;

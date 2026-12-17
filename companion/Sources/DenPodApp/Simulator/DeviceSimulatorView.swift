@@ -93,6 +93,7 @@ public struct DeviceSimulatorView: View {
 
     @State private var finish: IPodClassicFinish = .silver
     @State private var showingOptions = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
     @FocusState private var keyboardFocused: Bool
@@ -625,13 +626,13 @@ public struct DeviceSimulatorView: View {
 
     private func showToast(_ message: String) {
         toastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.16)) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
             toastMessage = message
         }
         toastTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.4))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.24)) {
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.18)) {
                 toastMessage = nil
             }
         }
@@ -818,7 +819,7 @@ private struct IPodHoldSwitch: View {
                 .offset(x: isLocked ? 6.5 : -6.5)
         }
         .frame(width: 48, height: 18, alignment: .top)
-        .animation(.snappy(duration: 0.16), value: isLocked)
+        .denPodChange(on: isLocked)
         .allowsHitTesting(false)
     }
 }
@@ -829,6 +830,12 @@ private struct IPodHoldSwitch: View {
 /// and the outer ring so scrubbing can start anywhere on the wheel — even right
 /// over MENU or Play/Pause — without accidentally clicking a button.
 private struct IPodClickWheel: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isTurning: Bool {
+        if case .scrubbing = touchMode { return true }
+        return false
+    }
 
     let diameter: CGFloat
     let centreDiameter: CGFloat
@@ -878,6 +885,20 @@ private struct IPodClickWheel: View {
                         .strokeBorder(Color.black.opacity(finish == .silver ? 0.08 : 0.45),
                                       lineWidth: 0.75)
                 }
+
+            // The reflection follows the finger one to one, including
+            // across the angle seam. Only contact and release are eased.
+            if case let .scrubbing(angle, _) = touchMode, !reduceMotion {
+                Circle()
+                    .trim(from: 0, to: 0.10)
+                    .stroke(.white.opacity(finish == .silver ? 0.86 : 0.34),
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .frame(width: diameter - 11, height: diameter - 11)
+                    .rotationEffect(.radians(angle - .pi / 10))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
 
             // Authentic borderless wheel labels & transport glyphs.
             Text("MENU")
@@ -937,6 +958,9 @@ private struct IPodClickWheel: View {
             }
             .allowsHitTesting(false)
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: centreDown ? 0.07 : 0.15), value: centreDown)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressedQuadrant)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isTurning)
         .frame(width: diameter + 4, height: diameter + 4)
         .contentShape(Circle())
         .gesture(wheelGesture)

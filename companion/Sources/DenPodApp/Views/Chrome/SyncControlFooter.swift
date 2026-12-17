@@ -27,6 +27,9 @@ public struct SyncControlFooter: View {
 
                 syncCard
             }
+            .denPodChange(on: store.isSyncing)
+            .denPodChange(on: store.availableUpdate != nil)
+            .denPodChange(on: store.isServiceMode)
         }
     }
 
@@ -222,7 +225,7 @@ public struct SyncControlFooter: View {
             }
         }
         .frame(height: 6)
-        .animation(.linear(duration: 0.12), value: store.syncProgress)
+        .denPodChange(on: store.syncProgress)
     }
 
     private var failuresPopover: some View {
