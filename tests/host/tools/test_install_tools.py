@@ -162,9 +162,9 @@ class CrcAndBuilders(TemporaryDirectoryCase):
         decoded = json.loads(data.decode("utf-8"))
         self.assertEqual({
             "name": "DenPod",
-            "version": "0.1.1",
-            "bootloader": "0.1.1",
-            "bootloaderVersion": "0.1.1",
+            "version": "0.1.2",
+            "bootloader": "0.1.2",
+            "bootloaderVersion": "0.1.2",
             "board": 1,
             "boardID": 1,
         }, decoded)
@@ -601,7 +601,7 @@ class WriteBootstrap(TemporaryDirectoryCase):
         with open(os.path.join(marker, "device.json"), "rb") as handle:
             decoded = json.loads(handle.read().decode("utf-8"))
         self.assertEqual("DenPod", decoded["name"])
-        self.assertEqual("0.1.1", decoded["version"])
+        self.assertEqual("0.1.2", decoded["version"])
         self.assertEqual(1, decoded["boardID"])
 
     def test_an_existing_index_survives_unless_forced(self):

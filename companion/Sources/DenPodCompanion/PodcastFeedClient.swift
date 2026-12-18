@@ -76,7 +76,7 @@ public struct PodcastFeedClient: Sendable {
 
     public func fetchFeed(url: URL) async throws -> PodcastFeed {
         var request = URLRequest(url: url)
-        request.setValue("DenPod/0.1.1",
+        request.setValue("DenPod/0.1.2",
                          forHTTPHeaderField: "User-Agent")
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
@@ -87,7 +87,7 @@ public struct PodcastFeedClient: Sendable {
 
     public func downloadEpisode(_ episode: PodcastEpisode, to destinationURL: URL) async throws -> UInt64 {
         var request = URLRequest(url: episode.enclosureURL)
-        request.setValue("DenPod/0.1.1",
+        request.setValue("DenPod/0.1.2",
                          forHTTPHeaderField: "User-Agent")
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {

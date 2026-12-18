@@ -99,7 +99,7 @@ typedef enum den_ui_rg_mode
 /* §4.7 row 7's text is the router's own, because a version string is formatted
  * somewhere else and the row must still hold it after that caller returns.
  * §15.7 asks for the name, the version, the build hash and the licence, so the
- * buffer holds "DenPod 0.1.1 18a8cdd GPL-2.0-or-later" and a little more; a
+ * buffer holds "DenPod 0.1.2 18a8cdd GPL-2.0-or-later" and a little more; a
  * longer string is refused rather than silently cut. */
 #define DEN_UI_ROUTER_ABOUT_MAX 64u
 
