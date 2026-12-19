@@ -174,7 +174,7 @@ TOOLS_CONSTITUTION_ENV = DEN_WARN='$(DEN_WARN)' DEN_CODEGEN='$(DEN_CODEGEN)' \
                          DEN_FORBIDDEN_DIVIDE='$(DEN_FORBIDDEN_DIVIDE)' \
                          DEN_TOOLCHAIN='$(DEN_TOOLCHAIN)' DEN_CC='$(DEN_CC)'
 
-tools-test: $(TOOLS_IMAGE_TESTS)
+tools-test: $(TOOLS_IMAGE_TESTS) tools-inspect-boot
 	@mkdir -p $(dir $(TOOLS_TEST_LOG))
 	@$(TOOLS_CONSTITUTION_ENV) \
 	  $(TOOLS_PYTHON) -m unittest discover -s $(TOOLS_TESTS) -p 'test_*.py' -v \
@@ -400,3 +400,13 @@ tools-release-local:
 tools-fixed:
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_gates.py --at $(TOOLS_AT) 2>&1 \
 	  | grep '^  FIXED' || echo "no recorded finding is gone: expected.txt is current"
+
+# Read-only SD or backup inspection uses the bootloader's release verifier.
+.PHONY: tools-inspect-boot
+tools-inspect-boot: build/tools/den_inspect_boot
+
+build/tools/den_inspect_boot: tools/image/den_inspect_boot.c bootloader/den_verify.c \
+        keys/release/den_boot_key.c $(addprefix shared/services/state/,den_records.c den_state_log.c den_crc32c.c den_sha256.c den_ed25519.c) \
+        bootloader/den_verify.h keys/release/den_boot_key.h $(wildcard shared/services/state/*.h)
+	@mkdir -p $(@D)
+	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -Ikeys/release -Ishared/services/state -Ibootloader $(filter %.c,$^) -o $@

@@ -129,7 +129,11 @@ den_refusal den_boot_decide(const den_sector_io *io,
 
     err = den_bootstate_choose(io, state, cache, &choice);
     if (err != DEN_REFUSE_NONE) {
-        (void)note_refusal(io, state, cache, 0u, 0, err);
+        /* mark_failed already committed NO_IMAGE. Repeating that write
+         * destroys the other copy's last verification failure. */
+        if ((err != DEN_REFUSE_NO_IMAGE) || (state->last_reason != DEN_REFUSE_NO_IMAGE)) {
+            (void)note_refusal(io, state, cache, 0u, 0, err);
+        }
         return err;
     }
 

@@ -815,6 +815,9 @@ den_err den_boot_service_run(den_boot_service *svc)
 {
     den_err err;
 
+    uint32_t absent_since = 0u;
+    uint8_t absent = 0u;
+
     err = den_boot_service_start(svc);
     if (err != DEN_OK)
         return err;
@@ -824,9 +827,25 @@ den_err den_boot_service_run(den_boot_service *svc)
         (void)den_boot_service_poll(svc);
         if (svc->ejected != 0u)
             break;
+        /* A failed PMU sample also reads as zero. Keep polling USB
+         * through a brief dropout, even across timer wrap. */
         if ((svc->vbus_read != NULL)
             && (svc->vbus_read(svc->vbus_context) == 0u))
-            break;
+        {
+            uint32_t now;
+            if (svc->now_us == NULL)
+                break;
+            now = svc->now_us();
+            if (absent == 0u)
+            {
+                absent_since = now;
+                absent = 1u;
+            }
+            if ((uint32_t)(now - absent_since) >= 100000u)
+                break;
+        }
+        else
+            absent = 0u;
         if ((svc->wheel_read != NULL)
             && ((svc->wheel_read()
                  & (DEN_WHEEL_RAW_MENU | DEN_WHEEL_RAW_CENTRE))

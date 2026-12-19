@@ -303,6 +303,34 @@ def refusal_corrupt_ends(suite):
         engine.close()
 
 
+def refusal_without_spare(suite):
+    suite.scenario("§10.5: verification failure and absent promotion can both end at 04/11/F8")
+    for damaged in (False, True):
+        disk = bi.Disk()
+        disk.header()
+        disk.install(0)
+        if damaged:
+            payload = bytearray(bi.firmware_image(4096))
+            payload[17] ^= 0xff
+            disk.put_image(0, bytes(payload))
+        disk.state(0, 10, 0, [bi.GOOD if damaged else bi.TRYING, bi.EMPTY], [0, 0])
+        engine = new_engine(suite, disk)
+        try:
+            for _ in range(3):
+                suite.equal(engine.number("decide"), DIGEST if damaged else OK,
+                            "verify before handoff, with no subsequent promotion")
+                engine.send("reload")
+            previous = state_of(engine)
+            suite.equal(engine.number("decide"), NO_IMAGE, "no eligible slot remains")
+            state = state_of(engine)
+            suite.equal((state["active"], state["s0"], state["a0"], state["s1"]),
+                        (0, bi.FAILED, 3, bi.EMPTY), "the photographed band 0xF8")
+            suite.equal(state["gen"], previous["gen"] + 1,
+                        "only the failure transition writes, preserving the previous copy")
+        finally:
+            engine.close()
+
+
 def refusal_both_slots_failed(suite):
     suite.scenario("refusal: both slots failed -> no image")
     disk = bi.Disk()
@@ -313,6 +341,9 @@ def refusal_both_slots_failed(suite):
     engine = new_engine(suite, disk)
     suite.equal(engine.number("decide"), NO_IMAGE, "no slot may be tried")
     suite.equal(state_of(engine)["reason"], NO_IMAGE, "and the reason is on the record")
+    generation = state_of(engine)["gen"]
+    suite.equal(engine.number("decide"), NO_IMAGE, "still no slot on reset")
+    suite.equal(state_of(engine)["gen"], generation, "a repeated refusal preserves the older record")
     engine.close()
 
 
@@ -793,6 +824,7 @@ def main():
         refusal_zero_length_image,
         refusal_truncated_on_the_medium,
         refusal_both_slots_failed,
+        refusal_without_spare,
         refusal_unaligned_load_address,
         three_starts_then_fallback,
         fallback_survives_a_cut_during_the_count,

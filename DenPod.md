@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 82 · 27ed978 · 2026-12-19
+> Revision: 83 · 56776a9 · 2026-12-19
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3572,6 +3572,24 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+The host case `refusal_without_spare` in `make boot-modules-host` reproduces
+the same 04/11/F8 result with a confirmed image whose bytes changed and
+with a trying image that never recorded promotion. An attempt can be
+counted before the firmware runs. Once failure is recorded, repeated
+no-image decisions leave the other state copy intact. Service Mode waits
+for 100 ms of absent VBUS before exiting (chosen debounce interval,
+`case_service_vbus` in `make boot-test`). Check unplug and PMU errors on
+hardware, including while the host is enumerating.
+
+`make tools-inspect-boot` builds `build/tools/den_inspect_boot`. Give it a
+whole-card backup or a buffered disk path. It opens read-only, scans the
+first 272 MiB (chosen to cover the known Apple prefixes and record offset),
+checks both state copies and verifies recorded firmware with the release
+key. It reads failure records from the 0xDF partition in either MBR unit.
+The public 0.1.1 and 0.1.2 partition files passed this check after comparison
+with their release SHA256SUMS.txt. Neither result identifies the bytes on
+the owner's card. No firmware is executed and no HFS+ volume is repaired.
 
 The 2026-12-19 photograph reads step 4, refusal 11, band 0xF8.
 Slot zero was failed after three recorded attempts and slot one was empty.

@@ -899,7 +899,35 @@ static int case_service_hold_requested(void)
     return 0;
 }
 
+static uint8_t intermittent_vbus(void *context)
+{
+    uint32_t *samples = context;
+    ++*samples;
+    return (*samples == 3u) ? 1u : 0u;
+}
+
+static int case_service_vbus(void)
+{
+    den_boot_service_usb_ops ops;
+    den_boot_service_media media = {0};
+    uint32_t samples = 0u;
+
+    fill_fake_usb_ops(&ops);
+    media.read_512 = fake_read_512;
+    s_wheel_word = 0u;
+    s_clock_us = 0xffffffffu - 90000u;
+    s_clock_step_us = 25000u;
+    CHECK_EQ(den_boot_service_init(&svc, &media, &ops, fake_wheel, fake_now_us,
+                                   intermittent_vbus, &samples, 0x040bu), DEN_OK);
+    CHECK_EQ(den_boot_service_run(&svc), DEN_OK);
+    CHECK_EQ(samples, 8u);
+    CHECK_EQ(svc.active, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    { "Service Mode survives brief VBUS loss and exits on sustained loss",
+      case_service_vbus },
     { "low battery <10% cutoff and #C63A2E blink",
       case_low_battery_cutoff_and_blink },
     { "0xDF refusal logger never formats",
