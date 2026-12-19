@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 81 · 83fb049 · 2026-12-17
+> Revision: 82 · 27ed978 · 2026-12-19
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -1735,6 +1735,14 @@ does the writing with its own HFS+ implementation (§16.8). That is why the devi
 needs no HFS+ writer at all.
 
 ### 7.8 Updates: three flows, all in the first version
+
+The Mac now withholds DFU for a zero bootloader version, missing proof
+or a mismatched image. Release packaging uses only the public hardware
+gate in §14.6. For separate DFU updates the Mac requires the matching
+firmware to be reported first. The joint order below remains the design
+target pending evidence for the transition from the previous firmware.
+Raw repair refuses to overwrite a confirmed slot in either state copy.
+
 
 All three exist in the first version, because §7.1's promise cuts the other way
 too: if a later release ships a new bootloader, the app that installs it has to
@@ -3564,6 +3572,16 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+The 2026-12-19 photograph reads step 4, refusal 11, band 0xF8.
+Slot zero was failed after three recorded attempts and slot one was empty.
+The owner reports 0.1.1 firmware after a DFU update from the 0.1.2 app.
+The photograph identifies neither the payload nor why promotion failed.
+No device hash has been established. The Mac reported 0xE00002C7 before
+the SCSI unlock command. The new USB control request needs a bootloader
+that implements it. Check physical confirmation, failure and reset,
+macOS write protection after re-probe, and battery shutdown on no image
+on hardware. Verify recovery against a backup before any device write.
 
 Revision 81 from 83fb049 with navigation changes produced 642,048 bytes
 with `make firmware-image` and GCC 9.5.0. The host router suite exercises

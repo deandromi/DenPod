@@ -922,6 +922,29 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                       "trailing neighbour bytes in the last 4 KiB block preserved")
     }
 
+    func testRawRepairPreservesConfirmedSpareInSecondRecord() throws {
+        let partURL = try writerTempFile(recordsPart(payload: writerPayload()), name: "fw.part")
+        var disk = Data(repeating: 0, count: 0x4000 * 512 + 4096)
+        var record = [UInt8](repeating: 0, count: 512)
+        record.replaceSubrange(0..<8, with: "DENPSTAT".utf8)
+        record[8] = 1
+        record[22] = 2
+        let crc = StatePartitionPatch.crc32c(record)
+        for i in 0..<4 { record[508+i] = UInt8(truncatingIfNeeded: crc >> (8*i)) }
+        let start = (0x4000 + 4) * 512
+        disk.replaceSubrange(start..<(start + 512), with: record)
+        let target = try writerTempFile(disk, name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: target.deletingLastPathComponent())
+        }
+        XCTAssertThrowsError(try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: target.path, seekSectors: 0x4000)) {
+            XCTAssertTrue($0.localizedDescription.contains("confirmed firmware slot"))
+        }
+        XCTAssertEqual(try Data(contentsOf: target), disk)
+    }
+
     func testWriteAlignedRefusesADigestMismatchBeforeWriting() throws {
         var bad = recordsPart(payload: writerPayload())
         bad[256 * 512 + 3] ^= 0xFF

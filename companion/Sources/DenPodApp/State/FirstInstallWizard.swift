@@ -685,7 +685,8 @@ public final class FirstInstallWizardController {
                               message: "Open a complete DenPod release containing its manifest, firmware and bootloader.")
             return
         }
-        guard case .verified? = try? manifest.checkDownload(at: bootURL, for: .bootloader) else {
+        guard manifest.offersBootloader,
+              case .verified? = try? manifest.checkDownload(at: bootURL, for: .bootloader) else {
             await failPrepare(stepTitle: "Verify Bootloader",
                               message: "The bootloader does not match the release. Download the complete release again.")
             return

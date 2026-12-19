@@ -127,7 +127,7 @@ companion-app:
 	for f in denpod-firmware-update.denpod firmware-ipod6g-dev.part firmware.bin bootloader-ipod6g.ipod; do \
 	  if [ -f "$(COMPANION_BUNDLE_RELEASE_DIR)/$$f" ]; then \
 	    cp "$(COMPANION_BUNDLE_RELEASE_DIR)/$$f" $(COMPANION_APP)/Contents/Resources/Firmware/$$f; \
-	  elif [ "$$f" = "bootloader-ipod6g.ipod" ] && [ -f "build/bootloader/bootloader-ipod6g.ipod" ]; then \
+	  elif [ "$(COMPANION_SKIP_DEVICE_BUILD)" != "1" ] && [ "$$f" = "bootloader-ipod6g.ipod" ] && [ -f "build/bootloader/bootloader-ipod6g.ipod" ]; then \
 	    cp build/bootloader/bootloader-ipod6g.ipod $(COMPANION_APP)/Contents/Resources/Firmware/$$f; \
 	  fi; \
 	done; \

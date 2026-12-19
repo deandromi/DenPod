@@ -805,6 +805,52 @@ static void msc_start_stop(struct den_msc *msc, const uint8_t *cdb)
     msc_no_data(msc);
 }
 
+static bool msc_service_unlock(struct den_msc *msc)
+{
+    if ((msc->allow_write_unlock == 0u) || (msc->disk.write_512 == NULL))
+        return false;
+    if ((msc->on_write_unlock != NULL)
+        && !msc->on_write_unlock(msc->unlock_context, true))
+        return false;
+    if (msc->disk.read_only)
+        msc->unit_attention_pending = 1u;
+    msc->disk.read_only = false;
+    msc->unlocked_once = 1u;
+    return true;
+}
+
+static void msc_service_relock(struct den_msc *msc)
+{
+    if (msc->on_write_unlock != NULL)
+        (void)msc->on_write_unlock(msc->unlock_context, false);
+    if (!msc->disk.read_only)
+        msc->unit_attention_pending = 1u;
+    msc->disk.read_only = true;
+}
+
+static void msc_service_status(const struct den_msc *msc, uint8_t *out)
+{
+    uint8_t flags = 0u;
+    if (msc->disk.read_only)
+        flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_READ_ONLY);
+    if ((msc->allow_write_unlock != 0u) && (msc->disk.write_512 != NULL))
+        flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_CAN_UNLOCK);
+    if (msc->unlocked_once != 0u)
+        flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_UNLOCKED_ONCE);
+    msc_zero(out, DEN_MSC_VENDOR_STATUS_BYTES);
+    out[0] = (uint8_t)'D';
+    out[1] = (uint8_t)'E';
+    out[2] = (uint8_t)'N';
+    out[3] = (uint8_t)'P';
+    out[4] = 1u;
+    out[5] = flags;
+    msc_put_le16(&out[6], msc->service_refusal_code);
+    msc_put_le32(&out[8],
+                 (uint32_t)(msc->disk.sector_count_512 & 0xFFFFFFFFu));
+    msc_put_le32(&out[12],
+                 (uint32_t)(msc->disk.sector_count_512 >> 32));
+}
+
 static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
                               bool host_out)
 {
@@ -830,21 +876,11 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
                      DEN_MSC_ASC_INVALID_FIELD, 0u);
             return;
         }
-        if ((msc->allow_write_unlock == 0u) || (msc->disk.write_512 == NULL)) {
+        if (!msc_service_unlock(msc)) {
             msc_fail(msc, DEN_MSC_SENSE_DATA_PROTECT,
                      DEN_MSC_ASC_WRITE_PROTECTED, 0u);
             return;
         }
-        if ((msc->on_write_unlock != NULL)
-            && !msc->on_write_unlock(msc->unlock_context, true)) {
-            msc_fail(msc, DEN_MSC_SENSE_DATA_PROTECT,
-                     DEN_MSC_ASC_WRITE_PROTECTED, 0u);
-            return;
-        }
-        if (msc->disk.read_only)
-            msc->unit_attention_pending = 1u;
-        msc->disk.read_only = false;
-        msc->unlocked_once = 1u;
         msc_no_data(msc);
         return;
 
@@ -860,40 +896,18 @@ static void msc_vendor_denpod(struct den_msc *msc, const uint8_t *cdb,
                      DEN_MSC_ASC_INVALID_FIELD, 0u);
             return;
         }
-        if (msc->on_write_unlock != NULL)
-            (void)msc->on_write_unlock(msc->unlock_context, false);
-        if (!msc->disk.read_only)
-            msc->unit_attention_pending = 1u;
-        msc->disk.read_only = true;
+        msc_service_relock(msc);
         msc_no_data(msc);
         return;
 
     case DEN_MSC_VENDOR_STATUS: {
-        uint8_t flags = 0u;
         if ((msc->direction_in == 0u)
             || (msc->data_expected < DEN_MSC_VENDOR_STATUS_BYTES)) {
             msc_fail_cdb(msc, host_out, DEN_MSC_SENSE_ILLEGAL_REQUEST,
                          DEN_MSC_ASC_INVALID_FIELD, 0u);
             return;
         }
-        if (msc->disk.read_only)
-            flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_READ_ONLY);
-        if ((msc->allow_write_unlock != 0u) && (msc->disk.write_512 != NULL))
-            flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_CAN_UNLOCK);
-        if (msc->unlocked_once != 0u)
-            flags = (uint8_t)(flags | DEN_MSC_STATUS_FLAG_UNLOCKED_ONCE);
-        msc_zero(msc->block, DEN_MSC_VENDOR_STATUS_BYTES);
-        msc->block[0] = (uint8_t)'D';
-        msc->block[1] = (uint8_t)'E';
-        msc->block[2] = (uint8_t)'N';
-        msc->block[3] = (uint8_t)'P';
-        msc->block[4] = 1u;
-        msc->block[5] = flags;
-        msc_put_le16(&msc->block[6], msc->service_refusal_code);
-        msc_put_le32(&msc->block[8],
-                     (uint32_t)(msc->disk.sector_count_512 & 0xFFFFFFFFu));
-        msc_put_le32(&msc->block[12],
-                     (uint32_t)(msc->disk.sector_count_512 >> 32));
+        msc_service_status(msc, msc->block);
         msc_data_in(msc, DEN_MSC_VENDOR_STATUS_BYTES);
         return;
     }
@@ -1586,6 +1600,30 @@ den_err den_msc_handle_setup(struct den_msc *msc, const uint8_t setup[8])
     index = msc_get_le16(&setup[4]);
     length = msc_get_le16(&setup[6]);
     recipient = (uint8_t)(type & DEN_MSC_RECIPIENT_MASK);
+
+    /* Device-recipient vendor request for hosts whose disk driver owns
+     * the SCSI task interface. Only Service Mode installs a physical
+     * confirmation callback. Never borrow the bulk transfer buffer. */
+    if ((type == 0xC0u) && (request == DEN_MSC_SCSI_VENDOR_DENPOD)
+        && (index == 0x5044u) && (length == DEN_MSC_VENDOR_STATUS_BYTES)
+        && (msc->configured != 0u) && (msc->phase == DEN_MSC_PHASE_IDLE)
+        && (msc->allow_write_unlock != 0u) && (msc->on_write_unlock != NULL)
+        && ((value == DEN_MSC_VENDOR_STATUS) || (value == DEN_MSC_VENDOR_RELOCK)
+            || (value == DEN_MSC_VENDOR_UNLOCK))) {
+        uint8_t reply[DEN_MSC_VENDOR_STATUS_BYTES];
+        bool was_locked = msc->disk.read_only;
+        if (value == DEN_MSC_VENDOR_UNLOCK)
+            (void)msc_service_unlock(msc);
+        if (value == DEN_MSC_VENDOR_RELOCK)
+            msc_service_relock(msc);
+        msc_service_status(msc, reply);
+        if (!msc_control_in(msc, reply, sizeof(reply), length)) {
+            if (was_locked && !msc->disk.read_only)
+                msc_service_relock(msc);
+            return DEN_ERR_UNSUPPORTED;
+        }
+        return DEN_OK;
+    }
 
     if ((type & DEN_MSC_REQ_TYPE_MASK) == DEN_MSC_REQ_TYPE_STANDARD) {
         if ((type & DEN_MSC_REQ_IN) != 0u) {

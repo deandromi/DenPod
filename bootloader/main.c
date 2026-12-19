@@ -198,7 +198,7 @@ static uint8_t boot_step4_loaded_diag(void)
 }
 
 /* Every refusal ends in the same place: §5.3's error room, the code of this
- * refusal drawn under it, a dwell, and the SoC asked to start again. There is
+ * refusal drawn under it, a dwell, then recovery or shutdown. There is
  * no path from a refusal to a jump, which is what §10.3's "any one failing
  * means no jump" means in code.
  *
@@ -282,6 +282,19 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
             (void)den_boot_service_log_refusal(&media, step, detail, diag);
         }
         boot_dwell(DEN_BOOT_ERROR_DWELL_US);
+        /* Rebooting cannot make a failed or empty slot eligible. Avoid
+         * repeating disk spin-up and refusal-log writes on battery.
+         * A PMU read failure is not proof that the cable is absent. */
+        if ((step == 4u) && (detail == (uint32_t)DEN_REFUSE_NO_IMAGE))
+        {
+            uint8_t connected = 0u;
+
+            if ((den_board_6g_usb_vbus(&s_splash.pmu, &connected) == DEN_OK)
+                && (connected == 0u))
+            {
+                (void)den_board_6g_power_off(&s_splash.pmu);
+            }
+        }
         if (boot_vbus_read(NULL) != 0u)
         {
             if (den_boot_service_init(&s_service, &media, NULL,

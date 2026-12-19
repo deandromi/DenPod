@@ -352,11 +352,15 @@ public final class DFUUpdateWizardController {
         guard let manifest = FirmwareVerification.preferredManifest(
             bundled: bundledManifest,
             active: activeManifest,
-            isBundledFile: isBundledFile) else { return }
+            isBundledFile: isBundledFile) else {
+            manifestRefused = true
+            manifestStatus = "No release manifest is available. No bootloader will be flashed."
+            return
+        }
 
-        let expectedHash = manifest.imageSHA256(for: .bootloader)
-        let expectedLength = manifest.imageLength(for: .bootloader)
-        if expectedHash.hex == String(repeating: "0", count: 64) || expectedLength == 0 {
+        guard manifest.offersBootloader else {
+            manifestRefused = true
+            manifestStatus = "This release does not offer a hardware-tested bootloader. Do not flash it."
             return
         }
 
@@ -478,6 +482,8 @@ public final class DFUUpdateWizardController {
                 device: device))
             return
         }
+        validateBootloaderSelection(bundledManifest: storedBundledManifest,
+                                    activeManifest: storedActiveManifest)
         guard !manifestRefused else {
             let refusal = manifestStatus ?? "Refused bootloader image."
             phase = .failed(DFUFlashFailure(message: refusal, detail: refusal, device: device))

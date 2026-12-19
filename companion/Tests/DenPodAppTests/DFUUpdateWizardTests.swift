@@ -232,6 +232,25 @@ final class DFUUpdateWizardTests: XCTestCase {
                 signature: signature))
     }
 
+    private func matchingManifest(_ image: URL, withheld: Bool = false) throws -> UpdateManifest {
+        let data = try Data(contentsOf: image)
+        let base = try mismatchedBootloaderManifest(imageLength: UInt32(data.count))
+        return UpdateManifest(boardID: base.boardID, bootloader: .init(
+            version: withheld ? DenPodVersion(major: 0, minor: 0, patch: 0) : base.bootloader.version,
+            imageLength: UInt32(data.count), appleChecksum: 0, imageSHA256: .of(data: data)),
+            firmware: base.firmware)
+    }
+
+    func testWithheldBootloaderRefusedEvenWithMatchingDigest() throws {
+        let image = try makeBootloaderImage()
+        let controller = DFUUpdateWizardController()
+        controller.selectImage(image, bundledManifest: nil, activeManifest: nil)
+        XCTAssertTrue(controller.manifestRefused)
+        controller.selectImage(image, bundledManifest: nil,
+                               activeManifest: try matchingManifest(image, withheld: true))
+        XCTAssertTrue(controller.manifestRefused)
+    }
+
     // MARK: - the guard
 
     func testAcquirePauseStopsRunningHelpersAndSkipsAlreadyStopped() {
@@ -334,7 +353,7 @@ final class DFUUpdateWizardTests: XCTestCase {
             scanProbe: { _, _ in scans.next() },
             flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
         XCTAssertTrue(controller.isSessionActive)
 
@@ -376,7 +395,7 @@ final class DFUUpdateWizardTests: XCTestCase {
             scanProbe: { _, _ in scans.next() },
             flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
 
         let reachedSuccess = await waitUntil { self.successValue(controller) != nil }
@@ -406,7 +425,7 @@ final class DFUUpdateWizardTests: XCTestCase {
             scanProbe: { _, _ in scans.next() },
             flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
 
         let reachedFailure = await waitUntil { self.failureValue(controller) != nil }
@@ -437,7 +456,7 @@ final class DFUUpdateWizardTests: XCTestCase {
             flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) },
             monitorScanner: { attached })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
 
         let reachedSuccess = await waitUntil { self.successValue(controller) != nil }
@@ -475,7 +494,7 @@ final class DFUUpdateWizardTests: XCTestCase {
             scanProbe: { _, _ in scans.next() },
             flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
 
         let reachedFailure = await waitUntil { self.failureValue(controller) != nil }
@@ -509,7 +528,7 @@ final class DFUUpdateWizardTests: XCTestCase {
             scanProbe: { _, _ in scans.next() },
             flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
 
         let reachedScanning = await waitUntil { (self.scanningAttempt(controller) ?? 0) >= 2 }
@@ -574,7 +593,7 @@ final class DFUUpdateWizardTests: XCTestCase {
                 return flashes.next(imageURL: url, elevate: elevate)
             })
 
-        await controller.startSession(bundledManifest: nil, activeManifest: nil,
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
                                       prediscoveredArtifacts: artifacts(bootloaderURL: image))
         XCTAssertTrue(controller.canDismiss)
 

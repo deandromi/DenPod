@@ -491,14 +491,19 @@ struct InstallWizardView: View {
         bootloaderManifestRefused = false
         guard let image = bootloaderImage else { return }
         guard let manifest = effectiveManifest else {
+            bootloaderManifestRefused = true
             bootloaderManifestStatus = "No bundled or active release manifest is available to check the bootloader against."
             return
         }
-        let expectedHash = manifest.imageSHA256(for: .bootloader)
-        let expectedLength = manifest.imageLength(for: .bootloader)
-        guard expectedHash.hex != String(repeating: "0", count: 64),
-              expectedLength != 0 else {
-            bootloaderManifestStatus = "The release manifest carries no bootloader digest (placeholder), so the bootloader is checked only by the helper's own refusals."
+        if let device = detectedDevice ?? store.monitor.connectedDevice,
+           device.version != manifest.firmware.version || device.isServiceMode {
+            bootloaderManifestRefused = true
+            bootloaderManifestStatus = "Update and confirm the firmware before changing the bootloader."
+            return
+        }
+        guard manifest.offersBootloader else {
+            bootloaderManifestRefused = true
+            bootloaderManifestStatus = "This release does not offer a hardware-tested bootloader."
             return
         }
         do {

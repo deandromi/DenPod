@@ -342,24 +342,18 @@ default:
 
 switch command {
 case .serviceStatus, .serviceUnlock, .serviceRelock:
-    var unmountWarning = ""
     do {
         let target = try command.validatedServiceTarget()
         // Prove from IORegistry, before touching the disk, that this BSD
         // disk is a DenPod in Service Mode — never a Sync Mode LUN or an
         // arbitrary external drive.
         try SCSIPassthrough.verifyServiceModeTarget(bsdDisk: target.bsdDisk)
-        // A mounted volume holds the exclusive SCSI access the 0xE0 task
-        // needs; claim the disk first, whatever the query. A non-zero
-        // unmount is not ignored: it rides along as a warning (the
-        // exclusive-access retry in `SCSIPassthrough` absorbs teardown
-        // lag, and an already-unmounted disk is a legitimate state).
-        let unmount = runDiskutil(["unmountDisk", "force", "/dev/\(target.bsdDisk)"])
-        if unmount.exitCode != 0 {
-            unmountWarning = "warning: diskutil unmountDisk force "
-                + "/dev/\(target.bsdDisk) exited \(unmount.exitCode): "
-                + unmount.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                + "\n"
+        if target.action != .status {
+            let unmount = runDiskutil(["unmountDisk", "/dev/\(target.bsdDisk)"])
+            guard unmount.exitCode == 0 else {
+                fail("Close files on the iPod before repair. " + unmount.stderr,
+                     subcommand: subcommand, code: 1)
+            }
         }
         let payload = try SCSIPassthrough.execute(bsdDisk: target.bsdDisk,
                                                   action: target.action)
@@ -369,17 +363,17 @@ case .serviceStatus, .serviceUnlock, .serviceRelock:
         let payloadJSON = String(decoding: payloadData, as: UTF8.self)
         emit(HelperResponse(ok: true,
                             subcommand: subcommand,
-                            executable: "IOKit.scsi",
+                            executable: "IOKit.service",
                             arguments: [target.action.rawValue, target.bsdDisk],
                             exitCode: 0,
                             stdout: payloadJSON,
-                            stderr: unmountWarning,
+                            stderr: "",
                             error: nil))
         exit(0)
     } catch let error as PrivilegedCommandError {
         fail(error.localizedDescription, subcommand: subcommand, code: 64)
     } catch {
-        fail(unmountWarning + error.localizedDescription, subcommand: subcommand, code: 1)
+        fail(error.localizedDescription, subcommand: subcommand, code: 1)
     }
 default:
     break
@@ -420,18 +414,15 @@ default:
 switch command {
 case .installFirmwarePartition(let disk, let partPath, let seek):
     // `arguments()` and the shrouded-LUN guard above have already vetted this
-    // write. Force-unmount, then write in-process — aligned, MBR-checked and
+    // write. Unmount, then write in-process — aligned, MBR-checked and
     // read-back verified — instead of a blind `dd` that cannot tell a
     // records-origin image from a partition-origin one. The honest
     // `executable` is therefore this helper's own write, not the `dd`
     // vector `arguments()` documents for the allowlist.
-    let unmount = runDiskutil(["unmountDisk", "force", "/dev/\(disk)"])
-    var unmountWarning = ""
-    if unmount.exitCode != 0 {
-        unmountWarning = "warning: diskutil unmountDisk force /dev/\(disk) "
-            + "exited \(unmount.exitCode): "
-            + unmount.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            + "\n"
+    let unmount = runDiskutil(["unmountDisk", "/dev/\(disk)"])
+    guard unmount.exitCode == 0 else {
+        fail("Could not unmount the iPod. No firmware was written. " + unmount.stderr,
+             subcommand: subcommand, code: 1)
     }
     do {
         let proof = try FirmwareImageWriter.writeAlignedAndVerify(
@@ -444,11 +435,11 @@ case .installFirmwarePartition(let disk, let partPath, let seek):
                             arguments: arguments,
                             exitCode: 0,
                             stdout: proof,
-                            stderr: unmountWarning,
+                            stderr: "",
                             error: nil))
         exit(0)
     } catch {
-        fail(unmountWarning + error.localizedDescription, subcommand: subcommand, code: 1)
+        fail(error.localizedDescription, subcommand: subcommand, code: 1)
     }
 
 case .rawImageDisk(let disk, let destinationPath):

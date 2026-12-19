@@ -485,6 +485,32 @@ public enum FirmwareImageWriter {
         }
         defer { try? targetHandle.close() }
 
+        // A raw repair replaces BOTH boot-state copies. Keep a confirmed
+        // fallback even if only the older copy knows about it. Read the
+        // aligned prefix before the first write, including for 4K media.
+        let prefixSize = Int(alignUp(destinationOffset - firstBlock + 5 * sectorBytes, to: block))
+        try targetHandle.seek(toOffset: firstBlock)
+        let prefix = [UInt8](try targetHandle.read(upToCount: prefixSize) ?? Data())
+        if targetPath.hasPrefix("/dev/") && prefix.count != prefixSize {
+            throw FirmwareImageWriterError.ioFailure("Cannot read both boot records. Repair stopped.")
+        }
+        let base = Int(destinationOffset - firstBlock)
+        for copy in 3...4 {
+            let start = base + copy * Int(sectorBytes)
+            guard prefix.count >= start + 512,
+                  prefix[start..<(start + 8)].elementsEqual("DENPSTAT".utf8) else { continue }
+            var record = Array(prefix[start..<(start + 512)])
+            let stored = u32(record, at: 508)
+            record.replaceSubrange(508..<512, with: [0, 0, 0, 0])
+            guard StatePartitionPatch.crc32c(record) == stored, u16(record, at: 8) == 1 else {
+                throw FirmwareImageWriterError.ioFailure("Ambiguous boot record. Repair stopped.")
+            }
+            if u16(record, at: 20) == 2 || u16(record, at: 22) == 2 {
+                throw FirmwareImageWriterError.ioFailure(
+                    "A confirmed firmware slot would be lost. Use a .denpod update in Sync Mode.")
+            }
+        }
+
         let sourceHandle: FileHandle
         do {
             sourceHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: partPath))

@@ -2,6 +2,7 @@
 // Service Mode vendor SCSI command `0xE0` (`shared/services/storage/den_msc.c`).
 
 import Darwin
+import DenPodUSB
 import Foundation
 import IOKit
 import IOKit.scsi
@@ -117,14 +118,73 @@ public enum SCSIPassthrough {
         let media = try findMedia(bsdDisk: bsdDisk)
         defer { IOObjectRelease(media) }
 
-        guard ancestorHasDenPodUSBIdentity(media) else {
-            throw SCSIPassthroughError.notADenPodDevice(bsdDisk)
+        let usb = try serviceDevice(media, disk: bsdDisk)
+        defer { IOObjectRelease(usb) }
+        do {
+            let service = try findSCSITaskService(belowOrAbove: media)
+            defer { IOObjectRelease(service) }
+            return try sendCommands(to: service, action: action)
+        } catch SCSIPassthroughError.scsiInterfaceUnavailable {
+            // Only interface creation can fall back. Never replay a command
+            // after an ambiguous task completion or an exclusive-access denial.
+            return try controlRequest(action) { code in
+                var bytes = [UInt8](repeating: 0, count: statusBytes)
+                let result = den_service_request(usb, code, &bytes)
+                guard result == kIOReturnSuccess else {
+                    throw SCSIPassthroughError.scsiInterfaceUnavailable(
+                        "macOS did not provide SCSI access and the Service Mode USB request failed (\(result)). Older bootloaders lack this channel. Stop repair and keep your backup.")
+                }
+                return Data(bytes)
+            }
         }
+    }
 
-        let scsiService = try findSCSITaskService(belowOrAbove: media)
-        defer { IOObjectRelease(scsiService) }
+    static func controlRequest(_ action: SCSIServiceAction,
+                               transfer: (UInt8) throws -> Data) throws -> ServiceModeStatusPayload {
+        func request(_ command: SCSIServiceAction) throws -> ServiceModeStatusPayload {
+            let status = try decodeStatusPayload(transfer(cdb(for: command)[5]))
+            guard status.version == 1 else { throw SCSIPassthroughError.malformedStatusResponse }
+            return status
+        }
+        let before = try request(.status)
+        if action == .status { return before }
+        if action == .unlock && !before.canUnlock {
+            throw SCSIPassthroughError.taskFailed("Service Mode is read-only")
+        }
+        let after = try request(action)
+        if action == .unlock && after.isReadOnly {
+            throw SCSIPassthroughError.writeProtectedAwaitingConfirm
+        }
+        if action == .relock && !after.isReadOnly {
+            throw SCSIPassthroughError.taskFailed("Could not verify read-only mode")
+        }
+        return after
+    }
 
-        return try sendCommands(to: scsiService, action: action)
+    private static func serviceDevice(_ media: io_registry_entry_t, disk: String) throws -> io_service_t {
+        var node = media
+        IOObjectRetain(node)
+        for _ in 0..<16 {
+            if IOObjectConformsTo(node, "IOUSBHostDevice") != 0 {
+                guard uint16Property(node, "idVendor") == denPodVendorID,
+                      uint16Property(node, "idProduct") == denPodProductID,
+                      coherentUSBProductName(from: node)?.lowercased()
+                        .filter({ $0.isLetter || $0.isNumber }) == "denpodservice" else {
+                    IOObjectRelease(node)
+                    throw SCSIPassthroughError.notServiceModeDevice(disk)
+                }
+                return node
+            }
+            var parent: io_registry_entry_t = 0
+            let result = IORegistryEntryGetParentEntry(node, kIOServicePlane, &parent)
+            IOObjectRelease(node)
+            guard result == KERN_SUCCESS, parent != 0 else {
+                throw SCSIPassthroughError.notADenPodDevice(disk)
+            }
+            node = parent
+        }
+        IOObjectRelease(node)
+        throw SCSIPassthroughError.notADenPodDevice(disk)
     }
 
     /// Confirm, from IORegistry alone and before anything is unmounted,
@@ -139,15 +199,8 @@ public enum SCSIPassthrough {
         let media = try findMedia(bsdDisk: bsdDisk)
         defer { IOObjectRelease(media) }
 
-        guard let product = coherentUSBProductName(from: media) else {
-            throw SCSIPassthroughError.notServiceModeDevice(bsdDisk)
-        }
-        let lowered = product.lowercased()
-        let normalized = lowered.filter { $0.isLetter || $0.isNumber }
-        guard lowered.contains("denpodservice")
-            || normalized.contains("denpodservice") else {
-            throw SCSIPassthroughError.notServiceModeDevice(bsdDisk)
-        }
+        let usb = try serviceDevice(media, disk: bsdDisk)
+        IOObjectRelease(usb)
     }
 
     /// The USB product name of the first ancestor carrying USB identity
@@ -192,49 +245,6 @@ public enum SCSIPassthrough {
             throw SCSIPassthroughError.diskNotFound(bsdDisk)
         }
         return service
-    }
-
-    // Ownership in both walks below: `current` holds exactly one retained
-    // reference. Advancing releases it once and clears `current` before
-    // the next step is decided, so a failed parent lookup can never
-    // release the same object a second time after the loop.
-    private static func ancestorHasDenPodUSBIdentity(_ entry: io_registry_entry_t) -> Bool {
-        var current: io_registry_entry_t? = entry
-        IOObjectRetain(entry)
-        var depth = 0
-        while let node = current, depth < 16 {
-            let vid = uint16Property(node, "idVendor")
-            let pid = uint16Property(node, "idProduct")
-            if vid == denPodVendorID && pid == denPodProductID {
-                IOObjectRelease(node)
-                current = nil
-                return true
-            }
-            if let product = stringProperty(node, "USB Product Name")?.lowercased(),
-               product.contains("denpod") {
-                IOObjectRelease(node)
-                current = nil
-                return true
-            }
-            if let vendor = stringProperty(node, "USB Vendor Name")?.lowercased(),
-               vendor.contains("denpod") {
-                IOObjectRelease(node)
-                current = nil
-                return true
-            }
-
-            var parent: io_registry_entry_t = 0
-            let kr = IORegistryEntryGetParentEntry(node, kIOServicePlane, &parent)
-            IOObjectRelease(node)
-            current = nil
-            guard kr == KERN_SUCCESS, parent != 0 else { return false }
-            current = parent
-            depth += 1
-        }
-        if let node = current {
-            IOObjectRelease(node)
-        }
-        return false
     }
 
     private static func findSCSITaskService(belowOrAbove entry: io_registry_entry_t) throws -> io_service_t {

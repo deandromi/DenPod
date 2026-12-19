@@ -125,6 +125,14 @@ public struct UpdateManifest: Equatable, Sendable {
     public static let imageCapacity: UInt32 = 0x0080_0000
 
     public let boardID: UInt32
+    /// Release builds use 0.0.0 to withhold an untested bootloader even
+    /// when the manifest still records the build digest and length.
+    public var offersBootloader: Bool {
+        bootloader.version > DenPodVersion(major: 0, minor: 0, patch: 0)
+            && bootloader.imageLength > 0
+            && bootloader.imageSHA256.hex != String(repeating: "0", count: 64)
+    }
+
     public let bootloader: BootloaderRelease
     public let firmware: FirmwareRelease
 

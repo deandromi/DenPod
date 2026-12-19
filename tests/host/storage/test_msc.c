@@ -2647,7 +2647,38 @@ static int case_bot_reset_and_bus_reset(void)
     return 0;
 }
 
+static int case_service_control(void)
+{
+    uint8_t setup[8] = {0xC0u, 0xE0u, 1u, 0u, 0x44u, 0x50u, 16u, 0u};
+    if (msc_setup(true, 512u, 0u) != 0 || configure() != 0)
+        return 1;
+    CHECK(den_msc_handle_setup(&msc, setup) != DEN_OK);
+    CHECK(den_msc_is_read_only(&msc));
+    CHECK(den_msc_set_write_unlock(&msc, true, fake_write_unlock, NULL) == DEN_OK);
+    unlock_hook_allow = false;
+    CHECK(den_msc_handle_setup(&msc, setup) == DEN_OK);
+    CHECK(den_msc_is_read_only(&msc));
+    CHECK(fake_usb.ep0_length == 16u && fake_usb.ep0[5] == 3u);
+    unlock_hook_allow = true;
+    setup[6] = 15u;
+    CHECK(den_msc_handle_setup(&msc, setup) != DEN_OK);
+    CHECK(den_msc_is_read_only(&msc));
+    setup[6] = 16u;
+    CHECK(den_msc_handle_setup(&msc, setup) == DEN_OK);
+    CHECK(!den_msc_is_read_only(&msc));
+    CHECK(fake_usb.ep0[5] == 6u);
+    setup[2] = 3u;
+    CHECK(den_msc_handle_setup(&msc, setup) == DEN_OK);
+    CHECK(fake_usb.ep0[5] == 6u);
+    setup[2] = 2u;
+    CHECK(den_msc_handle_setup(&msc, setup) == DEN_OK);
+    CHECK(den_msc_is_read_only(&msc));
+    CHECK(fake_usb.ep0[5] == 7u);
+    return 0;
+}
+
 static const struct storage_case cases[] = {
+    {"Service Mode control transfer requires confirmation", case_service_control},
     {"endpoint zero descriptors", case_descriptors},
     {"string descriptors", case_strings},
     {"standard requests", case_standard_requests},

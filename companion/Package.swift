@@ -33,7 +33,8 @@ let package = Package(
         .target(name: "DenPodCompanion"),
         .executableTarget(name: "DenPodApp",
                           dependencies: ["DenPodCompanion"]),
-        .executableTarget(name: "DenPodHelper"),
+        .target(name: "DenPodUSB"),
+        .executableTarget(name: "DenPodHelper", dependencies: ["DenPodUSB"]),
         .testTarget(name: "DenPodCompanionTests",
                     dependencies: ["DenPodCompanion"]),
         // The app's tests need all three: the design system and store live in

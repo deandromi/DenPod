@@ -111,22 +111,12 @@ jobs:
           name: device-assets
           path: ${{ runner.temp }}/device-assets
 
-      - name: Download companion bundle device assets (internal)
-        uses: actions/download-artifact@v8
-        with:
-          name: companion-bundle-device-assets
-          path: ${{ runner.temp }}/companion-device-assets
-
-      # Every companion build bundles the newest firmware and bootloader:
-      # stage the prebuilt device assets under the names the companion
-      # bundle expects, then let mk/companion.mk bundle them instead of
-      # rebuilding device images on this runner (no ARM toolchain here).
-      # The bootloader comes from the internal artifact when present and
-      # otherwise from the §14.6-gated public asset.
+      # Only the public, hardware-verified bootloader may enter the DMG.
       - name: Stage the device bundle assets
         run: |
           set -euo pipefail
           mkdir -p build/release
+          rm -f build/release/bootloader-ipod6g.ipod
           cp "$RUNNER_TEMP/device-assets/DenPod-firmware-ipod6g-update.denpod" \
             build/release/denpod-firmware-update.denpod
           cp "$RUNNER_TEMP/device-assets/DenPod-firmware-ipod6g-dev.part" \
@@ -135,10 +125,7 @@ jobs:
             build/release/firmware.bin
           cp "$RUNNER_TEMP/device-assets/denpod-update-manifest" \
             build/release/denpod-update-manifest
-          if [ -f "$RUNNER_TEMP/companion-device-assets/bootloader-ipod6g.ipod" ]; then
-            cp "$RUNNER_TEMP/companion-device-assets/bootloader-ipod6g.ipod" \
-              build/release/bootloader-ipod6g.ipod
-          elif [ -f "$RUNNER_TEMP/device-assets/DenPod-bootloader-ipod6g.ipod" ]; then
+          if [ -f "$RUNNER_TEMP/device-assets/DenPod-bootloader-ipod6g.ipod" ]; then
             cp "$RUNNER_TEMP/device-assets/DenPod-bootloader-ipod6g.ipod" \
               build/release/bootloader-ipod6g.ipod
           fi
@@ -146,6 +133,17 @@ jobs:
 
       - name: Build the release app bundle and DMG
         run: make -f mk/companion.mk companion-app companion-dmg COMPANION_CONFIG=release COMPANION_BUNDLE_RELEASE_DIR=build/release COMPANION_SKIP_DEVICE_BUILD=1
+
+      - name: Verify bootloader inclusion against the public release
+        run: |
+          set -euo pipefail
+          public="$RUNNER_TEMP/device-assets/DenPod-bootloader-ipod6g.ipod"
+          bundled=build/companion/DenPod.app/Contents/Resources/Firmware/bootloader-ipod6g.ipod
+          if [ -f "$public" ]; then
+            cmp "$public" "$bundled"
+          else
+            test ! -e "$bundled"
+          fi
 
       - name: Verify the code signature
         run: codesign --verify --deep --strict build/companion/DenPod.app
@@ -365,7 +363,7 @@ jobs:
               sys.exit("REFUSED: DenPod.md has no ### 14.6 section before ### 14.7")
 
           # A bootloader is hardware-verified only when a 6G/7G row records a hash
-          # that is a prefix of this image's SHA-256 AND says what was done with it.
+          # equal to the complete image SHA-256 with a successful boot result.
           verified = False
           for line in section.group(0).splitlines():
               if re.match(r"^\|\s*(6G|7G)\s*\|", line) is None:
@@ -375,9 +373,9 @@ jobs:
                   continue
               image_hash = cells[2].strip().lower()
               what_was_done = cells[3].strip().lower()
-              for token in re.findall(r"(?<![0-9a-f])[0-9a-f]{12,64}(?![0-9a-f])",
+              for token in re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])",
                                      image_hash):
-                  if boot_sha.startswith(token) and what_was_done not in (
+                  if token == boot_sha and cells[4].strip().startswith("Booted into DenPod ") and what_was_done not in (
                           "nothing yet", "no device", "—", "-"):
                       verified = True
 
@@ -418,26 +416,6 @@ jobs:
             --fw-version "$SEMVER" \
             --out "$RUNNER_TEMP/release-device/denpod-update-manifest"
 
-      # Internal only: the companion bundle carries the newest bootloader
-      # alongside the firmware, but the public release above keeps §14.6's
-      # gate -- `publish` downloads named artifacts only, so this file is
-      # never attached to the GitHub release unless §14.6 already put
-      # `DenPod-bootloader-ipod6g.ipod` in `device-assets`.
-      - name: Stage the bootloader for the companion bundle (internal)
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/companion-device-assets"
-          cp build/bootloader/bootloader-ipod6g.ipod \
-            "$RUNNER_TEMP/companion-device-assets/bootloader-ipod6g.ipod"
-
-      - name: Upload companion bundle device assets (internal)
-        uses: actions/upload-artifact@v7
-        with:
-          name: companion-bundle-device-assets
-          path: ${{ runner.temp }}/companion-device-assets
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Upload device assets
         uses: actions/upload-artifact@v7
         with:
@@ -458,9 +436,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Named downloads only: the internal companion-bundle artifact is
-      # deliberately excluded so an unverified bootloader is never published
-      # (the §14.6 gate above decides the public `.ipod` asset).
+      # Download only the assets intended for publication.
       - name: Download companion assets
         uses: actions/download-artifact@v8
         with:
@@ -537,7 +513,7 @@ jobs:
           ### Download and update · macOS 26 Tahoe and up
 
           - **Homebrew** — Run `brew install --cask deandromi/denpod/denpod` or `brew upgrade --cask deandromi/denpod/denpod`.
-          - **Manual download** — Open [DenPod-macOS.dmg](https://github.com/deandromi/DenPod/releases/download/v0.1.2/DenPod-macOS.dmg) and drag **DenPod.app** into **Applications**. The app includes the firmware, bootloader and simulator.
+          - **Manual download** — Open [DenPod-macOS.dmg](https://github.com/deandromi/DenPod/releases/download/v0.1.2/DenPod-macOS.dmg) and drag **DenPod.app** into **Applications**. The app includes firmware and the simulator. Only hardware-tested bootloaders are included.
           - **Already running DenPod?** Open **Updates & Repair**. For a new installation, verify your backup first. **First Install erases the selected disk.** See the [installation instructions](https://github.com/deandromi/DenPod/blob/v0.1.2/README.md#installation) for the manual steps and help opening the app.
           EOF
 

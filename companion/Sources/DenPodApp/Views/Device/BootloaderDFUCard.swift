@@ -30,6 +30,13 @@ struct BootloaderDFUCard: View {
     @State private var bundledArtifacts: BundledReleaseArtifacts?
     @State private var hasLoadedBundled = false
 
+    private var updateAllowed: Bool {
+        guard let release = store.bundledManifest, release.offersBootloader,
+              let device = store.monitor.connectedDevice, !device.isServiceMode,
+              bundledArtifacts?.bootloaderURL != nil else { return false }
+        return device.version == release.firmware.version && release.bootloader.version > device.bootloaderVersion
+    }
+
     var body: some View {
         UpdatesChrome.settingsGroup("Bootloader DFU") {
             HStack(alignment: .center, spacing: 12) {
@@ -42,13 +49,15 @@ struct BootloaderDFUCard: View {
                 }
                 .buttonStyle(.glassProminent)
                 .tint(store.accent.color)
-                .disabled(store.isSyncing)
+                .disabled(store.isSyncing || !updateAllowed)
                 .help(store.isSyncing
                       ? "Wait for the current sync to finish before starting DFU."
                       : "Open the guided DFU wizard to pause Apple Device Manager, scan for DFU, and flash the bootloader.")
             }
 
-            UpdatesChrome.helperText("Opens a guided DFU wizard that pauses Apple Device Manager in the background, runs a continuous DFU loop scanner while you hold Menu + Select, and flashes the bootloader automatically.")
+            UpdatesChrome.helperText(updateAllowed
+                ? "The verified bootloader flashes automatically when DFU is detected."
+                : "A bootloader update requires a newer hardware-tested image and a connected iPod already running this release’s firmware. For a firmware update, use the firmware card.")
 
             if let url = bundledArtifacts?.bootloaderURL {
                 UpdatesChrome.infoRow("Bundled image", url.lastPathComponent)
