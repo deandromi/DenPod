@@ -1,8 +1,8 @@
 cask "denpod" do
-  version "0.1.2"
-  sha256 "feb0dfb51d6e86691f2c0dab2d5ca6aaf4acd4235c4ffe5d2cc72012159e8296"
+  version "0.1.2.1"
+  sha256 "02205230c9f4a7fe4631057c0b15cb8495d9effe3d1e9dafcca4455914929322"
 
-  url "https://github.com/deandromi/DenPod/releases/download/v0.1.2/DenPod-macOS.dmg"
+  url "https://github.com/deandromi/DenPod/releases/download/v0.1.2-fix.1/DenPod-macOS.dmg"
   name "DenPod"
   desc "Companion app for DenPod custom iPod Classic firmware"
   homepage "https://github.com/deandromi/DenPod"
