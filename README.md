@@ -29,7 +29,7 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 - Complete anti-corruption prevention against loss of **Music** files (finished and tested)
 - Bit-perfect audio (almost technically finished, not tested)
 - Built to sustain a giant library of music (closed to finished)
-- Complete prevention of bricking/destroying the iPod during updates and repairs (finished and tested)
+- Safer updates and repairs (tested on the Mac, recovery still needs device testing)
 - No user facing annoyances (finished, always kept measure with during development)
 - True shuffling (technically finished, not tested)
 - Quick repair options (finished, partially tested)
@@ -38,6 +38,8 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 - Podcast/audiobooks feed watching (technically finished, not tested; companion podcast persistence, refresh-all, OPML import/export and bulk download are host-tested, not yet device-run)
 
 ## Installation
+
+**0.1.2 (Fix-1)** is for existing installations and the Mac simulator. This release has no hardware-tested bootloader. Skip the DFU and First Install steps below. If you built DenPod locally, check which key signed your firmware before changing anything. A release bootloader refuses development firmware even when the version numbers match. If your iPod is already restarting, keep your backup and avoid First Install.
 
 Open **DenPod.app** to start First Install. Choose **Set up my iPod** or **Explore first**. You can reopen setup from **Updates & Repair**. First Install erases the selected disk. Check the disk and choose a verified backup before continuing.
 

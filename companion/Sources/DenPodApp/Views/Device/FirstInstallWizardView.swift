@@ -351,12 +351,6 @@ public struct FirstInstallWizardView: View {
                     .buttonStyle(.glass)
                     .keyboardShortcut(.cancelAction)
 
-                    Button("Already Partitioned? Skip to DFU") {
-                        controller.skipToDFU()
-                    }
-                    .buttonStyle(.glass)
-                    .help("Go straight to the animated DFU bootloader step without formatting.")
-
                     Spacer(minLength: 8)
 
                     Button("Format & Partition iPod") {
@@ -437,7 +431,7 @@ public struct FirstInstallWizardView: View {
                     .foregroundStyle(DenPodTheme.roomEmpty)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let target = controller.target, target.isDFU {
-                Text("This iPod is already in DFU mode. If its disk has already been partitioned, click “Already Partitioned? Skip to DFU” below.")
+                Text("This iPod is already in DFU mode. Reconnect it in Disk Mode and finish the verified preparation; DFU starts only after firmware read-back and a safe eject.")
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.roomError)
                     .fixedSize(horizontal: false, vertical: true)

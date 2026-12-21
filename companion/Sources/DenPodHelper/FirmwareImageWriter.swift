@@ -41,6 +41,9 @@ public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError
     case manifestSlot(found: UInt16)
     case manifestChecksum(stored: UInt32, computed: UInt32)
     case unsignedManifest
+    case manifestKeyID(found: UInt16, expected: UInt16)
+    case invalidManifestSignature
+    case invalidReleasePublicKey
     case imageLength(value: UInt32)
     case truncatedPayload(expectedBytes: UInt64, actualBytes: UInt64)
     case payloadDigestMismatch(expected: String, actual: String)
@@ -70,6 +73,13 @@ public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError
         case .unsignedManifest:
             return "slot 0 manifest signature (bytes 68..<132) is all-zero: "
                 + "unsigned firmware images are refused"
+        case .manifestKeyID(let found, let expected):
+            return "slot 0 manifest key id " + String(format: "0x%04X", found)
+                + ", expected release key " + String(format: "0x%04X", expected)
+        case .invalidManifestSignature:
+            return "slot 0 manifest Ed25519 signature is invalid for the release public key"
+        case .invalidReleasePublicKey:
+            return "the release Ed25519 public key is invalid; firmware installation is refused"
         case .imageLength(let value):
             return "firmware image length \(value) is outside 1…8,388,608 bytes"
         case .truncatedPayload(let expectedBytes, let actualBytes):
@@ -128,6 +138,21 @@ public enum FirmwareImageWriter {
     public static let payloadSectorInRecords: UInt64 = 256
     public static let maximumImageBytes: UInt32 = 0x0080_0000
 
+    // keys/release/den_boot_key.h and den_boot_key.c: the one public key the
+    // release bootloader accepts. The private half never enters this target.
+    static let releaseKeyID: UInt16 = 0x3584
+    static let releasePublicKeyBytes: [UInt8] = [
+        0x8C, 0x78, 0xC7, 0x58, 0x5A, 0x2A, 0x33, 0x22,
+        0x49, 0xAB, 0x71, 0x9B, 0x31, 0xE0, 0x27, 0xEB,
+        0xBA, 0x05, 0xFA, 0xF1, 0x50, 0xF0, 0x07, 0x1B,
+        0xE4, 0x6E, 0xD5, 0xD2, 0xB5, 0x82, 0x52, 0x3C,
+    ]
+
+    private enum InspectionPolicy: Equatable {
+        case structureOnly
+        case release
+    }
+
     // MARK: - inspection
 
     /// Prove a `.part`/`.img` image before anything is written.
@@ -137,7 +162,30 @@ public enum FirmwareImageWriter {
     /// skipped so the MBR and Apple bootloader area are never written).
     /// Validates the slot-0 `DENPMANI` header and its CRC-32C, the image
     /// length bound, and the full payload SHA-256 against the manifest.
+    /// Raw writes add release-key validation automatically; a caller performing
+    /// its own raw install must use `validateReleaseManifest(at:)` as well.
     public static func inspectPartImage(at path: String) throws -> InspectedPart {
+        try inspectPartImage(at: path, policy: .structureOnly)
+    }
+
+    /// Apply every structural check plus the release bootloader's key ID and
+    /// Ed25519 signature checks. This reads only the image, never a target.
+    @discardableResult
+    public static func validateReleaseManifest(at path: String) throws -> InspectedPart {
+        try inspectPartImage(at: path, policy: .release)
+    }
+
+    /// The write path's policy selector is internal so tests can prove the
+    /// `/dev/` gate using a fixture path without opening a real device.
+    static func inspectPartImageForWrite(at path: String,
+                                         targetPath: String) throws -> InspectedPart {
+        try inspectPartImage(
+            at: path,
+            policy: targetPath.hasPrefix("/dev/") ? .release : .structureOnly)
+    }
+
+    private static func inspectPartImage(at path: String,
+                                         policy: InspectionPolicy) throws -> InspectedPart {
         let url = URL(fileURLWithPath: path)
         let handle: FileHandle
         do {
@@ -207,6 +255,14 @@ public enum FirmwareImageWriter {
                                                             computed: computedCRC)
         }
 
+        let keyID = u16(manifest, at: 32)
+        if policy == .release {
+            guard keyID == releaseKeyID else {
+                throw FirmwareImageWriterError.manifestKeyID(
+                    found: keyID, expected: releaseKeyID)
+            }
+        }
+
         let imageLength = u32(manifest, at: 20)
         guard imageLength >= 1, imageLength <= maximumImageBytes else {
             throw FirmwareImageWriterError.imageLength(value: imageLength)
@@ -226,6 +282,13 @@ public enum FirmwareImageWriter {
                                                                  actual: actualHex)
         }
 
+        if policy == .release {
+            try validateManifestSignature(
+                manifest,
+                verificationKey: makeReleaseVerificationKey(),
+                expectedKeyID: releaseKeyID)
+        }
+
         let resident = fileSize - baseOffset
         return InspectedPart(
             origin: origin,
@@ -235,7 +298,7 @@ public enum FirmwareImageWriter {
             loadAddress: u32(manifest, at: 16),
             imageLength: imageLength,
             imageSector: u64(manifest, at: 24),
-            keyID: u16(manifest, at: 32),
+            keyID: keyID,
             imageSHA256: expectedHex,
             payloadFileOffset: payloadOffset,
             residentBytes: resident,
@@ -463,7 +526,11 @@ public enum FirmwareImageWriter {
         guard blockSize > 0 else {
             throw FirmwareImageWriterError.ioFailure("block size must be positive")
         }
-        let inspected = try inspectPartImage(at: partPath)
+        // Refuse an incompatible or wrongly signed image before the target is
+        // opened. Regular files retain structural inspection for synthetic
+        // fixtures; every raw /dev/ target requires the release signature.
+        let inspected = try inspectPartImageForWrite(at: partPath,
+                                                     targetPath: targetPath)
         try checkMBROverlap(in: URL(fileURLWithPath: targetPath),
                             seekSectors: seekSectors,
                             writeSectors: inspected.writeSectors)
@@ -622,6 +689,46 @@ public enum FirmwareImageWriter {
     }
 
     // MARK: - field helpers
+
+    private static func makeReleaseVerificationKey() throws -> Curve25519.Signing.PublicKey {
+        do {
+            return try Curve25519.Signing.PublicKey(
+                rawRepresentation: Data(releasePublicKeyBytes))
+        } catch {
+            throw FirmwareImageWriterError.invalidReleasePublicKey
+        }
+    }
+
+    /// Check the key label and verify Ed25519 over the wire manifest with only
+    /// its signature and CRC fields zeroed, as `den_fw_pack.py` signs it.
+    /// Internal so tests can exercise the primitive with their own keypair;
+    /// the raw-write path always supplies the compiled-in release key above.
+    static func validateManifestSignature(
+        _ manifest: [UInt8],
+        verificationKey: Curve25519.Signing.PublicKey,
+        expectedKeyID: UInt16) throws {
+        guard manifest.count == 512 else {
+            throw FirmwareImageWriterError.tooShort(
+                "slot 0 manifest must be exactly 512 bytes, found \(manifest.count)")
+        }
+        let foundKeyID = u16(manifest, at: 32)
+        guard foundKeyID == expectedKeyID else {
+            throw FirmwareImageWriterError.manifestKeyID(
+                found: foundKeyID, expected: expectedKeyID)
+        }
+        guard manifest[68..<132].contains(where: { $0 != 0 }) else {
+            throw FirmwareImageWriterError.unsignedManifest
+        }
+
+        var signingBytes = manifest
+        signingBytes.replaceSubrange(68..<132,
+                                     with: [UInt8](repeating: 0, count: 64))
+        signingBytes.replaceSubrange(508..<512, with: [0, 0, 0, 0])
+        let signature = Data(manifest[68..<132])
+        guard verificationKey.isValidSignature(signature, for: Data(signingBytes)) else {
+            throw FirmwareImageWriterError.invalidManifestSignature
+        }
+    }
 
     private static func hashPayload(at offset: UInt64, length: UInt64,
                                     in handle: FileHandle) throws -> String {

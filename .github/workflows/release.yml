@@ -20,7 +20,7 @@ on:
         description: "Release tag to build (vMAJOR.MINOR.PATCH)"
         type: string
         required: true
-        default: "v0.1.2-dryrun"
+        default: "v0.1.2-fix.1"
       dry_run:
         description: "Build and verify every asset, then publish nothing"
         type: boolean
@@ -467,54 +467,46 @@ jobs:
         run: |
           set -euo pipefail
           case "$TAG" in
+            v0.1.2-fix.1) flags=(--latest) ;;
             *-*) flags=(--prerelease --latest=false) ;;
             *)   flags=(--latest) ;;
           esac
 
           RELEASE_VER="${TAG#v}"
           case "$RELEASE_VER" in
+            0.1.2-fix.1) RELEASE_TITLE="DenPod 0.1.2 (Fix-1)" ;;
             *.0) RELEASE_TITLE="DenPod ${RELEASE_VER%.0}" ;;
             *)   RELEASE_TITLE="DenPod ${RELEASE_VER}" ;;
           esac
 
           cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
-          ## DenPod 0.1.2
+          ## DenPod 0.1.2 (Fix-1)
 
           *Your music, your iPod, your rules, without the hassle.*
 
-          ### How much time can you possibly spend looking at an album cover on a 320 × 240 screen?
+          ### How many times would you like to see the DenPod logo?
 
-          Quite a bit apparently, considering how much time I’ve spent getting the bloody thing to move from one side of it to the other!
+          Once would’ve been lovely.
 
-          With DenPod 0.1.2 I wanted the iPod to feel a little more alive. Pick an album and the cover follows you into the tracklist. Change your mind halfway through and it goes straight back to where you picked it up. It’s a tiny detail, but it’s also something you’ll see an awful lot if, like me, you spend as much time deciding what to listen to as you do actually listening to it.
+          I updated the bootloader on my own iPod, got the logo, a little room with a couple of rows of squares underneath it and, sure enough, the bloody logo again.
 
-          ### What’s new on the iPod?
+          It took taking the SD card out of the iPod to find out what had happened. The firmware on it was a development build. The bootloader I’d just installed expected a release build. Both copies of the firmware were intact, and neither of them could start with that bootloader.
 
-          - **Now Playing** has two layouts, Beside cover and Sleeve, and three progress bars, Studio, Playhead and Waveform. Sleeve takes its colours from the album cover and Waveform takes its shape from the actual song. You can mix and match all six combinations on the iPod or in the Mac app.
-          - **Home** previews what’s in each section and keeps the song you’re playing in the bottom right corner. Albums, artists, playlists, podcasts and audiobooks have had a tidy-up as well. If an album title is too long, leave the wheel alone for a second or two and it’ll scroll.
-          - **The queue** has a new layout. When you pick up a song, the other songs move out of its way. Press Centre on Now Playing to cycle through Minimal, Vinyl with lyrics, and Queue. Menu takes you back to the player. The record even stops when you pause the music.
-          - **Settings** are split into Audio, Customisation, System information and Other Settings. The equalizer looks a lot more like the one on your Mac, and you can see the format and bitrate of the song you’re listening to.
+          ### What did I change?
 
-          ### Surely you know what’s on your own iPod?
+          - The Mac app checks the signing key and signature before writing a firmware partition. It also refuses to overwrite a confirmed firmware slot during a raw repair.
+          - The DFU wizard checks the versions reported by the iPod. Downloading an update no longer counts as having installed it.
+          - A bootloader now has to pass the same hardware check to get into the Mac app as it does to get onto this page. In 0.1.2 I’d left it out of the downloads and managed to put it in the app anyway.
 
-          Well, there are two new ways to find out! **Needle Drop** gives you five seconds of a song to recognise it and **Music Timeline** tests your knowledge of release years. There’s also **Chess**, controlled with the buttons, and the familiar **2048** and **Sudoku**. All five games have a history with a short replay when moves are available.
+          **There’s no bootloader in this release.** I’ve changed how the bootloader handles repeated failures and added another way for the Mac to talk to Service Mode. Both still need testing on an iPod before I ship them.
 
-          You’ll find them under **Extra’s**, along with **Sonic DNA** and **Musical Journey**. Sonic DNA shows the tempo and eight frequency bands of an analysed song. Musical Journey shows the last five songs you’ve played this session. No need to wait until December for that one.
-
-          ### The Mac app, installation and a few annoying things that are now fixed
-
-          - Choose **Explore first** to try DenPod before setting up an iPod. The library, inspector, sync controls and simulator click wheel have had some attention as well.
-          - The simulator keeps drawing when its audio buffer fills up. Skipping quickly between albums also picks up the colours where you left off, and a late cover download can’t replace the artwork of a different selection.
-          - First Install can resume from a verified step on the same iPod within 24 hours when a saved checkpoint and USB serial are available. Repair checks the copied files against their originals.
-          - The iPod refreshes the screen before turning the backlight on. Update success is shown only after confirmation and a check of the previous firmware slot.
-
-          This version has been tested on the Mac and in the simulator. The new build still needs a run on a physical iPod. Feedback from anyone using a 6th or 7th generation Classic is much appreciated on the [Issues page](https://github.com/deandromi/DenPod/issues).
+          If your iPod is already going round in circles, installing this app alone won’t stop it. Please don’t use First Install. It erases the selected disk. Keep your backup and [open an issue](https://github.com/deandromi/DenPod/issues) with a photo of those squares.
 
           ### Download and update · macOS 26 Tahoe and up
 
           - **Homebrew** — Run `brew install --cask deandromi/denpod/denpod` or `brew upgrade --cask deandromi/denpod/denpod`.
-          - **Manual download** — Open [DenPod-macOS.dmg](https://github.com/deandromi/DenPod/releases/download/v0.1.2/DenPod-macOS.dmg) and drag **DenPod.app** into **Applications**. The app includes firmware and the simulator. Only hardware-tested bootloaders are included.
-          - **Already running DenPod?** Open **Updates & Repair**. For a new installation, verify your backup first. **First Install erases the selected disk.** See the [installation instructions](https://github.com/deandromi/DenPod/blob/v0.1.2/README.md#installation) for the manual steps and help opening the app.
+          - **Manually** — Open [DenPod-macOS.dmg](https://github.com/deandromi/DenPod/releases/download/v0.1.2-fix.1/DenPod-macOS.dmg) and drag **DenPod.app** into **Applications**.
+          - **Already running a release build?** Back up your iPod, connect in Sync Mode and use **Updates & Repair** for the firmware. Skip DFU. For a first installation, wait for a release with a tested bootloader.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

@@ -575,12 +575,6 @@ public final class FirstInstallWizardController {
         destinationFreeBytes = probeFreeSpace(at: url)
     }
 
-    /// Skips prepare entirely and starts the DFU session — for a device
-    /// that needs only its bootloader flashed.
-    public func skipToDFU() {
-        enterDFUStage()
-    }
-
     /// Back to setup, when nothing is working: ends a live DFU session
     /// and clears the failure and prepare substep.
     public func backToSetup() {
@@ -975,11 +969,27 @@ public final class FirstInstallWizardController {
 
     // MARK: - DFU transition and watcher
 
-    /// Enters the DFU step: starts (or restarts) the DFU session with the
-    /// stored manifests and the artifacts discovered so far, and watches
-    /// its phase until a terminal verdict. The DFU controller owns the
-    /// flash itself, through the helper's DFU subcommand only.
-    public func enterDFUStage() {
+    /// The automatic pipeline supplies read-back proof directly. A resume
+    /// may instead stand on its unexpired, manifest-matching `.ejected`
+    /// checkpoint, which is written only after those same steps succeeded.
+    private var hasVerifiedFirstInstallPrepare: Bool {
+        if let proof = prepareSummary?.firmwareReadBackProof,
+           !proof.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        guard stage == .setup, case .ejected = checkpoint?.step else { return false }
+        return recoveryBlock == nil
+    }
+
+    /// Enters DFU only after verified firmware preparation. The DFU
+    /// controller owns the flash itself, through the helper's DFU subcommand.
+    private func enterDFUStage() {
+        guard hasVerifiedFirstInstallPrepare else {
+            let message = "First Install requires verified firmware read-back and a safe eject before DFU. No bootloader flash was started."
+            failure = FirstInstallFailure(stage: stage, stepTitle: "Verify Firmware",
+                                          message: message, detail: message)
+            return
+        }
         stage = .dfu
         failure = nil
         armDFUWatcher(startSession: true)
@@ -996,7 +1006,7 @@ public final class FirstInstallWizardController {
         dfuWatcherTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if shouldStartSession {
-                await dfuController.startSession(
+                await dfuController.startVerifiedFirstInstallSession(
                     bundledManifest: bundled, activeManifest: active,
                     prediscoveredArtifacts: artifacts)
                 if Task.isCancelled || generation != dfuWatcherGeneration {

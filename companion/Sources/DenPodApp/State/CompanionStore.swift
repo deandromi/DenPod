@@ -3646,11 +3646,10 @@ public final class CompanionStore {
             guard monitor.connectedDevice?.id == device.id else {
                 return (" The connected DenPod changed during analysis.", false)
             }
-            // `.denpod/device.json` is rewritten from what is known for
-            // real — the manifest's board and versions when a release is
-            // active, else the connected device's own report — so the
-            // volume stops reporting board 0x00000000. Fields the new
-            // record does not know are preserved by the merge.
+            // `.denpod/device.json` keeps the connected device's own
+            // version report; only an unknown board may fall back to the
+            // active manifest. Fields the new record does not know are
+            // preserved by the merge.
             try writeDeviceJSON(for: device)
             return (" Index written: \(summary.records) record"
                 + (summary.records == 1 ? "" : "s")
@@ -3661,18 +3660,18 @@ public final class CompanionStore {
         }
     }
 
-    /// Write `.denpod/device.json` for the connected device. The board is
-    /// the device's own reported board when it knows one (this file describes
-    /// this device), else the verified manifest's board, else the fallback
-    /// board `1` — never the `0` a missing file used to report. A zero
-    /// (`0.0.0`) manifest version is a placeholder: it never overwrites a
-    /// non-zero version (here, or in the merge `DeviceBootstrap` performs).
+    /// Write `.denpod/device.json` for the connected device. Versions come
+    /// only from the device's own report: a manifest describes what an
+    /// installation could write, not what is running, and must never replace
+    /// a newer report with a stale feed or stamp an update before it lands.
+    /// Verified installation paths write their manifest versions explicitly
+    /// after read-back. The board is the device's own reported board when it
+    /// knows one, else the verified manifest's board, else the fallback board
+    /// `1` — never the `0` a missing file used to report.
     private func writeDeviceJSON(for device: ConnectedDevice) throws {
         let manifest = activeManifest
-        let versionText = manifest.flatMap { nonzeroVersionText($0.firmware.version) }
-            ?? nonzeroVersionText(device.version)
-        let bootloaderText = manifest.flatMap { nonzeroVersionText($0.bootloader.version) }
-            ?? nonzeroVersionText(device.bootloaderVersion)
+        let versionText = nonzeroVersionText(device.version)
+        let bootloaderText = nonzeroVersionText(device.bootloaderVersion)
         let boardID: UInt32? = {
             if device.boardID != 0 {
                 return device.boardID

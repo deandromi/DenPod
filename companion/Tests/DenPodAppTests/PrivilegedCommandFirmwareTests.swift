@@ -14,7 +14,7 @@
 import CryptoKit
 import XCTest
 import DenPodApp
-import DenPodHelper
+@testable import DenPodHelper
 
 final class PrivilegedCommandFirmwareTests: XCTestCase {
 
@@ -710,10 +710,25 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         return block
     }
 
-    private func recordsPart(payload: [UInt8]) -> Data {
+    private func signedSlot0Manifest(
+        payload: [UInt8],
+        keyID: UInt16,
+        signingKey: Curve25519.Signing.PrivateKey) throws -> [UInt8] {
+        var block = slot0Manifest(payload: payload)
+        put16(keyID, into: &block, at: 32)
+        for index in 68..<132 { block[index] = 0 }
+        for index in 508..<512 { block[index] = 0 }
+        let signature = try signingKey.signature(for: Data(block))
+        block.replaceSubrange(68..<132, with: Array(signature))
+        resealSector(&block)
+        return block
+    }
+
+    private func recordsPart(payload: [UInt8], manifest: [UInt8]? = nil) -> Data {
         var data = Data(repeating: 0, count: 256 * 512)
         data.replaceSubrange(0..<512, with: denpbootHeader())
-        data.replaceSubrange(512..<1024, with: slot0Manifest(payload: payload))
+        data.replaceSubrange(512..<1024,
+                             with: manifest ?? slot0Manifest(payload: payload))
         data.append(contentsOf: payload)
         let remainder = payload.count % 512
         if remainder != 0 {
@@ -730,6 +745,23 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
 
     private func writerPayload() -> [UInt8] {
         (0..<704).map { UInt8(($0 * 31 + 7) & 0xFF) }
+    }
+
+    private func developmentSigningKey() throws -> Curve25519.Signing.PrivateKey {
+        let seed = SHA256.hash(
+            data: Data("denpod development signing key - not for release".utf8))
+        return try Curve25519.Signing.PrivateKey(
+            rawRepresentation: Data(seed.map { $0 }))
+    }
+
+    private func keyID(forPublicKeyBytes bytes: [UInt8]) -> UInt16 {
+        let digest = Array(SHA256.hash(data: Data(bytes)))
+        let identifier = (UInt16(digest[0]) << 8) | UInt16(digest[1])
+        return identifier == 0 ? 1 : identifier
+    }
+
+    private func hex(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     func testInspectPartAcceptsRecordsOrigin() throws {
@@ -805,6 +837,100 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         XCTAssertThrowsError(
             try FirmwareImageWriter.inspectPartImage(at: url.path)) { error in
             XCTAssertEqual(error as? FirmwareImageWriterError, .unsignedManifest)
+        }
+    }
+
+    func testReleasePublicKeyMatchesTheExistingReleaseKeyAndID() {
+        let bytes = FirmwareImageWriter.releasePublicKeyBytes
+        XCTAssertEqual(
+            hex(bytes),
+            "8c78c7585a2a332249ab719b31e027ebba05faf150f0071be46ed5d2b582523c")
+        XCTAssertEqual(FirmwareImageWriter.releaseKeyID, 0x3584)
+        XCTAssertEqual(keyID(forPublicKeyBytes: bytes),
+                       FirmwareImageWriter.releaseKeyID)
+    }
+
+    func testManifestSignatureValidationAcceptsValidAndRefusesTamperedManifest() throws {
+        let privateKey = try Curve25519.Signing.PrivateKey(
+            rawRepresentation: Data((0..<32).map { UInt8($0) }))
+        let publicBytes = [UInt8](privateKey.publicKey.rawRepresentation)
+        let keyID = keyID(forPublicKeyBytes: publicBytes)
+        let verificationKey = try Curve25519.Signing.PublicKey(
+            rawRepresentation: Data(publicBytes))
+        let manifest = try signedSlot0Manifest(
+            payload: writerPayload(), keyID: keyID, signingKey: privateKey)
+
+        XCTAssertNoThrow(try FirmwareImageWriter.validateManifestSignature(
+            manifest, verificationKey: verificationKey, expectedKeyID: keyID))
+
+        var tampered = manifest
+        tampered[12] ^= 0x01 // Change a signed field, then reseal only the CRC.
+        resealSector(&tampered)
+        XCTAssertThrowsError(try FirmwareImageWriter.validateManifestSignature(
+            tampered, verificationKey: verificationKey, expectedKeyID: keyID)) { error in
+            XCTAssertEqual(error as? FirmwareImageWriterError, .invalidManifestSignature)
+        }
+    }
+
+    func testReleaseValidationRefusesTheDevelopmentKeyIncident() throws {
+        let payload = writerPayload()
+        let developmentKey = try developmentSigningKey()
+        let developmentPublicBytes = [UInt8](developmentKey.publicKey.rawRepresentation)
+        XCTAssertEqual(
+            hex(developmentPublicBytes),
+            "30a7ff998f82a193901b5e48bf216a91a3f834106db703f6ffe1439edf902a6b")
+        // Use the incident's historical development label, not a newly derived one.
+        let manifest = try signedSlot0Manifest(
+            payload: payload, keyID: 0x64B1, signingKey: developmentKey)
+        let developmentVerificationKey = try Curve25519.Signing.PublicKey(
+            rawRepresentation: Data(developmentPublicBytes))
+        XCTAssertNoThrow(try FirmwareImageWriter.validateManifestSignature(
+            manifest,
+            verificationKey: developmentVerificationKey,
+            expectedKeyID: 0x64B1),
+            "the incident fixture must be genuinely signed by the development key")
+
+        let url = try writerTempFile(
+            recordsPart(payload: payload, manifest: manifest), name: "development.part")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.validateReleaseManifest(at: url.path)) { error in
+            XCTAssertEqual(error as? FirmwareImageWriterError,
+                           .manifestKeyID(found: 0x64B1, expected: 0x3584))
+        }
+
+        // This selector reads only the part fixture. The fake raw target proves
+        // the write policy fails closed without opening /dev or a mounted volume.
+        XCTAssertThrowsError(try FirmwareImageWriter.inspectPartImageForWrite(
+            at: url.path, targetPath: "/dev/rdisk4")) { error in
+            XCTAssertEqual(error as? FirmwareImageWriterError,
+                           .manifestKeyID(found: 0x64B1, expected: 0x3584))
+        }
+        XCTAssertNoThrow(try FirmwareImageWriter.inspectPartImageForWrite(
+            at: url.path, targetPath: "/tmp/denpod-synthetic-target.img"),
+            "existing regular-file synthetic inspection remains structural")
+    }
+
+    func testReleaseValidationRefusesDevelopmentSignatureWithReleaseLabel() throws {
+        let payload = writerPayload()
+        let developmentKey = try developmentSigningKey()
+        let developmentPublicBytes = [UInt8](developmentKey.publicKey.rawRepresentation)
+        let developmentVerificationKey = try Curve25519.Signing.PublicKey(
+            rawRepresentation: Data(developmentPublicBytes))
+        let manifest = try signedSlot0Manifest(
+            payload: payload, keyID: 0x3584, signingKey: developmentKey)
+        XCTAssertNoThrow(try FirmwareImageWriter.validateManifestSignature(
+            manifest,
+            verificationKey: developmentVerificationKey,
+            expectedKeyID: 0x3584),
+            "the development key validly signed this release-labelled manifest")
+
+        let url = try writerTempFile(
+            recordsPart(payload: payload, manifest: manifest), name: "relabelled.part")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        XCTAssertThrowsError(
+            try FirmwareImageWriter.validateReleaseManifest(at: url.path)) { error in
+            XCTAssertEqual(error as? FirmwareImageWriterError, .invalidManifestSignature)
         }
     }
 

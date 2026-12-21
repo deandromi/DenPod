@@ -164,6 +164,7 @@ IMAGE_C := bootloader/main.c \
            bootloader/den_boot_diag.c \
            bootloader/den_boot_dfu.c \
            bootloader/den_boot_flow.c \
+           bootloader/den_boot_refuse.c \
            bootloader/den_boot_service.c \
            shared/services/state/den_bootstate.c \
            shared/services/state/den_boot_info.c \
@@ -194,7 +195,7 @@ IMAGE_S := bootloader/entry.S
 
 UNLINKED_C :=
 
-MODULE_UNITS := den_verify den_boot_flow den_boot_diag den_boot_dfu
+MODULE_UNITS := den_verify den_boot_flow den_boot_diag den_boot_dfu den_boot_refuse
 MODULE_STATE_UNITS := den_crc32c den_records den_bootstate den_boot_info \
                       den_sha256 den_ed25519 den_boot_key
 MODULE_SRC := $(addprefix $(BOOT_DIR)/,$(addsuffix .c,$(MODULE_UNITS)))
@@ -594,6 +595,16 @@ $(BOOT_BUILD)/host/test_boot_dfu: $(ROOT)/tests/host/boot/test_boot_dfu.c \
                                   $(ROOT)/tests/host/den_test.h
 	@mkdir -p $(BOOT_BUILD)/host
 	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(DFU_TEST_SRC)
+
+# The refusal policy is a pure module over injected readers, so its suite
+# links that one body and no HAL, exactly as the DFU suite does.
+REFUSE_TEST_SRC := $(ROOT)/bootloader/den_boot_refuse.c
+
+$(BOOT_BUILD)/host/test_boot_refuse: $(ROOT)/tests/host/boot/test_boot_refuse.c \
+                                     $(REFUSE_TEST_SRC) \
+                                     $(ROOT)/tests/host/den_test.h
+	@mkdir -p $(BOOT_BUILD)/host
+	$(BOOT_HOST_CC) $(HOST_CFLAGS) -o $@ $< $(REFUSE_TEST_SRC)
 
 $(BOOT_BUILD)/host/test_boot_powercut: $(ROOT)/tests/host/boot/test_boot_powercut.c \
                                        $(POWERCUT_TEST_SRC) \

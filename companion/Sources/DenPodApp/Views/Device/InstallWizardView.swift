@@ -495,15 +495,10 @@ struct InstallWizardView: View {
             bootloaderManifestStatus = "No bundled or active release manifest is available to check the bootloader against."
             return
         }
-        if let device = detectedDevice ?? store.monitor.connectedDevice,
-           device.version != manifest.firmware.version || device.isServiceMode {
+        if let refusal = DFUCompatibility.refusal(
+            for: detectedDevice ?? store.monitor.connectedDevice, release: manifest) {
             bootloaderManifestRefused = true
-            bootloaderManifestStatus = "Update and confirm the firmware before changing the bootloader."
-            return
-        }
-        guard manifest.offersBootloader else {
-            bootloaderManifestRefused = true
-            bootloaderManifestStatus = "This release does not offer a hardware-tested bootloader."
+            bootloaderManifestStatus = refusal.message
             return
         }
         do {

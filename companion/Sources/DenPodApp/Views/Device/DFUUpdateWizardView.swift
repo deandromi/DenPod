@@ -40,6 +40,9 @@ struct DFUUpdateWizardView: View {
             monitorScanner: { [weak monitor] in
                 monitor?.scanNow()
                 return monitor?.attachedDevice
+            },
+            connectedDeviceProvider: { [weak monitor] in
+                monitor?.connectedDevice
             }))
     }
 
@@ -176,12 +179,13 @@ struct DFUUpdateWizardView: View {
 
     @ViewBuilder
     private var scanningContent: some View {
-        if controller.bootloaderImage == nil || controller.manifestRefused {
-            heroHeadline("Choose a valid bootloader image")
-            heroCopy(controller.manifestRefused
-                     ? (controller.manifestStatus
-                        ?? "The DFU loop scanner starts automatically once a valid bootloader image is selected.")
-                     : "The DFU loop scanner starts automatically once a valid bootloader image is selected.")
+        if controller.manifestRefused {
+            heroHeadline("DFU update is unavailable")
+            heroCopy(controller.manifestStatus
+                     ?? "The bootloader image and device version evidence could not be verified.")
+        } else if controller.bootloaderImage == nil {
+            heroHeadline("Choose a bootloader image")
+            heroCopy("The DFU loop scanner starts automatically once a valid bootloader image is selected.")
         } else {
             heroHeadline("Put your iPod into DFU mode")
 

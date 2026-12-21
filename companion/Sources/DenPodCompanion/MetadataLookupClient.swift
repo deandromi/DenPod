@@ -61,7 +61,7 @@ public struct MetadataLookupClient: Sendable {
 
     public init(
         isEnabled: Bool = false,
-        userAgent: String = "DenPod/0.1.2 (https://denpod.org)",
+        userAgent: String = "DenPod/0.1.2-fix.1 (https://denpod.org)",
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) {
         self.isEnabled = isEnabled

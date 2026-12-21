@@ -34,7 +34,7 @@
 /* §15.7's About row carries name, version, build hash and licence on one
  * Settings row; device builds supply DEN_BUILD_HASH from git HEAD while host
  * simulations default to "dev" so baseline snapshots stay commit-independent. */
-#define APP_VERSION_TEXT "0.1.2"
+#define APP_VERSION_TEXT "0.1.2 Fix-1"
 #ifndef DEN_BUILD_HASH
 #define DEN_BUILD_HASH "dev"
 #endif

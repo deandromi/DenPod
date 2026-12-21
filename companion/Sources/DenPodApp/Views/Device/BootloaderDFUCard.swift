@@ -31,10 +31,10 @@ struct BootloaderDFUCard: View {
     @State private var hasLoadedBundled = false
 
     private var updateAllowed: Bool {
-        guard let release = store.bundledManifest, release.offersBootloader,
-              let device = store.monitor.connectedDevice, !device.isServiceMode,
+        guard let release = store.bundledManifest,
               bundledArtifacts?.bootloaderURL != nil else { return false }
-        return device.version == release.firmware.version && release.bootloader.version > device.bootloaderVersion
+        return DFUCompatibility.refusal(
+            for: store.monitor.connectedDevice, release: release) == nil
     }
 
     var body: some View {

@@ -735,14 +735,20 @@ final class FirstInstallWizardTests: XCTestCase {
         let processMock = MockFirstInstallProcessController(pidsByName: ["AMPDevicesAgent": [701]])
         let script = FirstInstallHelperScript(queues: [:])
         let (controller, appleGuard) = makeController(
-            target: nil,
+            target: stockAppleTarget(),
             artifacts: fixture.artifacts,
             script: script,
             processController: processMock,
             dfuScanResult: .notFound("no DFU devices"))
 
         await controller.beginSetup(bundledManifest: fixture.manifest)
-        controller.skipToDFU()
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+        controller.startPrepare()
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(controller.stage, .dfu)
+        XCTAssertEqual(script.count("install-firmware"), 1)
         let sessionStarted = await waitUntil {
             controller.dfuController.isSessionActive && appleGuard.snapshot.isActive
         }
@@ -753,6 +759,29 @@ final class FirstInstallWizardTests: XCTestCase {
         await controller.awaitDFUWatcherForTesting()
         XCTAssertEqual(appleGuard.snapshot, .inactive)
         XCTAssertEqual(processMock.signalCount(SIGCONT, to: 701), 1)
+    }
+
+    func testDirectDFUSessionWithoutVerifiedPrepareIsRefused() async throws {
+        let fixture = try makeArtifactFixture()
+        let script = FirstInstallHelperScript(queues: [:])
+        let (controller, _) = makeController(
+            target: nil,
+            artifacts: fixture.artifacts,
+            script: script,
+            dfuScanResult: .detected(detectedDFUDevice()))
+
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        await controller.dfuController.startSession(
+            bundledManifest: fixture.manifest,
+            activeManifest: nil,
+            prediscoveredArtifacts: fixture.artifacts)
+
+        XCTAssertEqual(controller.stage, .setup)
+        XCTAssertTrue(controller.dfuController.manifestRefused)
+        XCTAssertEqual(controller.dfuController.manifestStatus,
+                       DFUCompatibilityRefusal.missingDevice.message)
+        XCTAssertFalse(script.events.contains { $0.hasPrefix("dfu-flash:") })
+        controller.endSession()
     }
 
     func testFirmwarePartVerificationRefusalStopsBeforeWritingFirmwareOrEjecting() async throws {

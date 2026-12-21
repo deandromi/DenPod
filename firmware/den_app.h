@@ -432,7 +432,7 @@ den_err den_app_set_playback(den_app *app, struct den_playback_bridge *playback)
 den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
                                uint8_t usb_data_active);
 
-/* §4.7 row 7's own text. The program sets it once at boot ("0.1.2") and again
+/* §4.7 row 7's own text. The program sets it once at boot ("0.1.2 Fix-1") and again
  * when a library is bound or unbound, because the row's second half is the
  * track count. Exposed for the settings suite, which checks the two forms
  * without a drive. Errors: DEN_ERR_ARGUMENT for a NULL app, DEN_ERR_STATE when

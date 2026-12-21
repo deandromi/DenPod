@@ -658,8 +658,8 @@ struct DeviceUpdateCard: View {
         }
         _ = staged
 
-        // device.json first, while the volume is still mounted and writable,
-        // so the new firmware boots to real board/version facts.
+        // Preserve the device's current report while the update is staged;
+        // the manifest must not claim the new firmware before it runs.
         store.writeDeviceJSONToConnectedDevice()
 
         let ejected = await ejectDevice(device: device)

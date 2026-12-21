@@ -92,6 +92,7 @@ public final class DFUUpdateWizardController {
     public typealias ScanProbe = @Sendable (_ imageURL: URL?, _ mks5lbootURL: URL?) async -> DFUScanProbeResult
     public typealias FlashRunner = @Sendable (_ imageURL: URL, _ elevate: Bool) async -> DenPodHelperRunner.Outcome
     public typealias DeviceMonitorScanner = @MainActor () -> AttachedDevice?
+    public typealias ConnectedDeviceProvider = @MainActor () -> ConnectedDevice?
 
     public private(set) var phase: DFUUpdateWizardPhase = .scanning(attempt: 0)
     public private(set) var bootloaderImage: URL?
@@ -127,7 +128,15 @@ public final class DFUUpdateWizardController {
     @ObservationIgnored private let scanProbe: ScanProbe
     @ObservationIgnored private let flashRunner: FlashRunner
     @ObservationIgnored private let monitorScanner: DeviceMonitorScanner
+    @ObservationIgnored private let connectedDeviceProvider: ConnectedDeviceProvider
 
+    private enum VersionEvidence {
+        case connected(ConnectedDevice?)
+        case verifiedFirstInstall
+    }
+
+    @ObservationIgnored private var versionEvidence: VersionEvidence?
+    @ObservationIgnored private var ownsApplePauseLease = false
     @ObservationIgnored private var storedBundledManifest: UpdateManifest?
     @ObservationIgnored private var storedActiveManifest: UpdateManifest?
     @ObservationIgnored private var scannerTask: Task<Void, Never>?
@@ -140,7 +149,8 @@ public final class DFUUpdateWizardController {
         detectedHoldNanoseconds: UInt64 = 850_000_000,
         scanProbe: @escaping ScanProbe = DFUUpdateWizardController.liveScanOnce,
         flashRunner: @escaping FlashRunner = DFUUpdateWizardController.liveFlash,
-        monitorScanner: @escaping DeviceMonitorScanner = { nil }
+        monitorScanner: @escaping DeviceMonitorScanner = { nil },
+        connectedDeviceProvider: @escaping ConnectedDeviceProvider = { nil }
     ) {
         self.appleGuard = appleGuard
         self.scanIntervalNanoseconds = scanIntervalNanoseconds
@@ -148,6 +158,7 @@ public final class DFUUpdateWizardController {
         self.scanProbe = scanProbe
         self.flashRunner = flashRunner
         self.monitorScanner = monitorScanner
+        self.connectedDeviceProvider = connectedDeviceProvider
     }
 
     // MARK: - production probes
@@ -233,15 +244,39 @@ public final class DFUUpdateWizardController {
 
     // MARK: - session lifecycle
 
-    /// Opens a session: discovers the bundled artifacts if none were handed
-    /// in, pre-selects the bundled bootloader, validates it against the
-    /// preferred manifest, pauses Apple Device Manager off the main actor,
-    /// and starts scanning — unless there is no usable image, in which
-    /// case the wizard simply stays in `.scanning(attempt: 0)`. Idempotent
-    /// while a session is active, so the pause is leased exactly once.
+    /// Opens a standalone session only with a connected device's reported
+    /// board and versions. The evidence is captured before DFU removes the
+    /// mounted volume and is checked again immediately before flashing.
     public func startSession(bundledManifest: UpdateManifest?, activeManifest: UpdateManifest?,
                              prediscoveredArtifacts: BundledReleaseArtifacts? = nil) async {
+        await beginSession(bundledManifest: bundledManifest,
+                           activeManifest: activeManifest,
+                           prediscoveredArtifacts: prediscoveredArtifacts,
+                           versionEvidence: .connected(connectedDeviceProvider()))
+    }
+
+    /// First Install reaches DFU only after its firmware read-back and safe
+    /// eject (or its validated saved checkpoint). This separate entry keeps
+    /// that supported flow without weakening the standalone evidence gate.
+    func startVerifiedFirstInstallSession(bundledManifest: UpdateManifest?,
+                                          activeManifest: UpdateManifest?,
+                                          prediscoveredArtifacts: BundledReleaseArtifacts? = nil) async {
+        await beginSession(bundledManifest: bundledManifest,
+                           activeManifest: activeManifest,
+                           prediscoveredArtifacts: prediscoveredArtifacts,
+                           versionEvidence: .verifiedFirstInstall)
+    }
+
+    /// Discovers the bundled artifacts if none were handed in, pre-selects
+    /// the bundled bootloader, validates image and version evidence, pauses
+    /// Apple Device Manager off the main actor, and starts scanning only
+    /// when both checks pass. Idempotent while a session is active.
+    private func beginSession(bundledManifest: UpdateManifest?,
+                              activeManifest: UpdateManifest?,
+                              prediscoveredArtifacts: BundledReleaseArtifacts?,
+                              versionEvidence: VersionEvidence) async {
         guard !isSessionActive else { return }
+        self.versionEvidence = versionEvidence
 
         storedBundledManifest = bundledManifest
         storedActiveManifest = activeManifest
@@ -260,16 +295,17 @@ public final class DFUUpdateWizardController {
 
         validateBootloaderSelection(bundledManifest: bundledManifest, activeManifest: activeManifest)
 
-        let guardToAcquire = appleGuard
-        applePauseSnapshot = await Task.detached(priority: .userInitiated) {
-            guardToAcquire.acquirePause()
-        }.value
-
-        isSessionActive = true
-
         if bootloaderImage != nil && !manifestRefused {
+            let guardToAcquire = appleGuard
+            applePauseSnapshot = await Task.detached(priority: .userInitiated) {
+                guardToAcquire.acquirePause()
+            }.value
+            ownsApplePauseLease = true
+            isSessionActive = true
             startScanLoop()
         } else {
+            applePauseSnapshot = .inactive
+            isSessionActive = true
             phase = .scanning(attempt: 0)
         }
     }
@@ -308,9 +344,9 @@ public final class DFUUpdateWizardController {
 
         validateBootloaderSelection(bundledManifest: storedBundledManifest,
                                     activeManifest: storedActiveManifest)
-        applePauseSnapshot = appleGuard.sweepAndPauseAdditional()
 
         if bootloaderImage != nil && !manifestRefused {
+            applePauseSnapshot = appleGuard.sweepAndPauseAdditional()
             startScanLoop()
         }
     }
@@ -330,19 +366,51 @@ public final class DFUUpdateWizardController {
 
         if isSessionActive {
             isSessionActive = false
-            applePauseSnapshot = appleGuard.releasePause()
+            if ownsApplePauseLease {
+                applePauseSnapshot = appleGuard.releasePause()
+            }
+            ownsApplePauseLease = false
         }
     }
 
-    // MARK: - manifest validation
+    // MARK: - image and version validation
 
-    /// `BootloaderDFUCard.verifyBootloader`'s rule, held by the wizard so a
-    /// mismatched image is refused before scanning even starts: the bundled
-    /// file checks against the bundled manifest first, a placeholder
-    /// manifest (all-zero digest or zero length) has nothing to check
-    /// against, and any refusal is named in `manifestStatus`.
+    /// Holds both checks at the flashing boundary, not only in the card's
+    /// button: a mismatched image or missing/incompatible version evidence
+    /// is refused before scanning and again before any flash.
     private func validateBootloaderSelection(bundledManifest: UpdateManifest?,
                                              activeManifest: UpdateManifest?) {
+        validateBootloaderImage(bundledManifest: bundledManifest,
+                                activeManifest: activeManifest)
+        guard !manifestRefused, let url = bootloaderImage else { return }
+
+        let isBundledFile = url == bundledArtifacts?.bootloaderURL
+        guard let manifest = FirmwareVerification.preferredManifest(
+            bundled: bundledManifest,
+            active: activeManifest,
+            isBundledFile: isBundledFile) else { return }
+        guard let versionEvidence else {
+            manifestRefused = true
+            manifestStatus = "No device version evidence is available. No bootloader will be flashed."
+            return
+        }
+
+        switch versionEvidence {
+        case .verifiedFirstInstall:
+            break
+        case let .connected(device):
+            if let refusal = DFUCompatibility.refusal(for: device, release: manifest) {
+                manifestRefused = true
+                manifestStatus = refusal.message
+            }
+        }
+    }
+
+    /// The bundled file checks against the bundled manifest first; any
+    /// other file prefers the active manifest. Placeholder proof, a length
+    /// mismatch, or a digest mismatch is named in `manifestStatus`.
+    private func validateBootloaderImage(bundledManifest: UpdateManifest?,
+                                         activeManifest: UpdateManifest?) {
         manifestRefused = false
         manifestStatus = nil
 

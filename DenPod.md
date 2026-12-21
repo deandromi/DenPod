@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 83 · 56776a9 · 2026-12-19
+> Revision: 84 · a988a3b · 2026-12-21
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3572,6 +3572,30 @@ not a port of this one. Writing that down once, here, is cheaper than rediscover
 it every time a cheap device turns up.
 
 ### 14.7 When there is no device on the bench
+
+On 2026-12-21 the SD card settled the 04/11/F8 diagnosis. The 0xDF
+failure log contained three step-4 key refusals (9, bands A8/B0/B8)
+before no-image (11). The read-only inspector found boot headers at
+8 and 9 MiB. Both slot-A payloads verified with the development public
+key 0x64B1 and failed with release key 0x3584. Both contained 0.1.0.
+The app's 0.1.2 bootloader contained the release key. The 0.1.1-sized
+update staged on HFS+ also carried the development key. No evidence
+identifies the exact bootloader bytes in NOR.
+
+The owner authorised a targeted repair. Two reads of the first 194 MiB
+agreed (SHA-256 `988e02dc1aaaa5b04b50491c498e36d62c670f833a3d57249d78761a44277aff`).
+After unmount, `fsck_hfs -q` and `fsck_hfs -fn` reported a clean volume.
+The first slot received the public 0.1.1 payload and signed manifest,
+followed by one trying state at generation 865. The reread matched
+the rehearsed prefix (SHA-256 `0920e3b34c79099dcbf9e36e8e6e8ad3556097e9dd06e79046dcfa1ad4c842d5`).
+The second header, log and music volume were outside the writes.
+A physical boot and promotion are still to be checked.
+
+Fix-1 keeps the three-number protocol version 0.1.2, Mac build 4,
+tag v0.1.2-fix.1 and cask version 0.1.2.1. Service entry after no-image
+requires stable VBUS for 100 ms within 15 s, with a one-second grace
+period after the power-off request (chosen bounds in den_boot_refuse.h
+and bootloader/main.c). This bootloader is pending hardware validation.
 
 The host case `refusal_without_spare` in `make boot-modules-host` reproduces
 the same 04/11/F8 result with a confirmed image whose bytes changed and

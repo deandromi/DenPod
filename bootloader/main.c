@@ -28,6 +28,7 @@
 #include "den_boot_disk.h"
 #include "den_boot_flow.h"
 #include "den_boot_info.h"
+#include "den_boot_refuse.h"
 #include "den_boot_service.h"
 #include "den_boot_splash.h"
 #include "den_board.h"
@@ -222,16 +223,25 @@ static uint8_t boot_step4_loaded_diag(void)
 static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
                         const uint8_t (*grid)[2]) __attribute__((noreturn));
 
-static uint8_t boot_vbus_read(void *context)
+/* Tri-state VBUS sample for den_boot_refuse_vbus_settle(): distinguishes a
+ * failed PMU read from a confirmed-absent cable. boot_vbus_read below keeps
+ * the 0/1 shape den_boot_service_run() and the Service Mode entry wait
+ * expect, mapping both ABSENT and UNKNOWN to 0. */
+static uint8_t boot_vbus_sample(void *context)
 {
     uint8_t connected = 0u;
 
     (void)context;
     if (den_board_6g_usb_vbus(&s_splash.pmu, &connected) != DEN_OK)
     {
-        return 0u;
+        return DEN_BOOT_VBUS_UNKNOWN;
     }
-    return connected;
+    return (connected != 0u) ? DEN_BOOT_VBUS_CONNECTED : DEN_BOOT_VBUS_ABSENT;
+}
+
+static uint8_t boot_vbus_read(void *context)
+{
+    return (boot_vbus_sample(context) == DEN_BOOT_VBUS_CONNECTED) ? 1u : 0u;
 }
 
 /* After a host eject in Service Mode the cable (and therefore VBUS) is
@@ -267,6 +277,7 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
     {
         den_boot_service_media media = den_boot_service_disk_media(&s_disk);
         uint16_t code = (uint16_t)(((step & 0xFFu) << 8) | (detail & 0xFFu));
+        uint8_t terminal = den_boot_refuse_is_terminal(step, detail);
 
         if (s_disk.ready == 0u)
         {
@@ -277,24 +288,55 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
              * diagnostics/recovery rather than being skipped. */
             media.total_sectors_512 = 0u;
         }
-        else
+        else if (den_boot_refuse_should_log(step, detail,
+                                             s_state.last_reason,
+                                             s_cache.loaded)
+                 != 0u)
         {
             (void)den_boot_service_log_refusal(&media, step, detail, diag);
         }
         boot_dwell(DEN_BOOT_ERROR_DWELL_US);
-        /* Rebooting cannot make a failed or empty slot eligible. Avoid
-         * repeating disk spin-up and refusal-log writes on battery.
-         * A PMU read failure is not proof that the cable is absent. */
-        if ((step == 4u) && (detail == (uint32_t)DEN_REFUSE_NO_IMAGE))
-        {
-            uint8_t connected = 0u;
 
-            if ((den_board_6g_usb_vbus(&s_splash.pmu, &connected) == DEN_OK)
-                && (connected == 0u))
+        if (terminal != 0u)
+        {
+            /* NO_IMAGE is terminal: den_bootstate_choose has already marked
+             * every eligible slot failed, so a reset only repeats the disk
+             * spin-up, the refusal-log write and the dwell until the battery
+             * is empty. Settle VBUS with a bounded wait — a PMU read failure
+             * is not proof the cable is absent, and a brief glitch is not a
+             * connection — then either serve a confirmed cable or power off.
+             * Reset is a last resort if power stays on. */
+            uint8_t vbus = den_boot_refuse_vbus_settle(
+                boot_vbus_sample, NULL, den_timer_now_us,
+                DEN_BOOT_REFUSE_VBUS_SETTLE_US,
+                DEN_BOOT_REFUSE_VBUS_TIMEOUT_US);
+
+            if (vbus == DEN_BOOT_VBUS_CONNECTED)
             {
-                (void)den_board_6g_power_off(&s_splash.pmu);
+                if (den_boot_service_init(&s_service, &media, NULL,
+                                          den_board_6g_wheel_read,
+                                          den_timer_now_us, boot_vbus_read,
+                                          NULL, code)
+                    == DEN_OK)
+                {
+                    (void)den_boot_service_run(&s_service);
+                    if (s_service.ejected != 0u)
+                    {
+                        boot_wait_vbus_drop();
+                    }
+                }
+                /* A service init or USB failure on a terminal refusal powers
+                 * off rather than resetting into the same refusal. */
             }
+            (void)den_board_6g_power_off(&s_splash.pmu);
+            /* The PMU write can return before the supply falls. Give it
+             * one second (chosen bound) before the emergency reset. */
+            boot_dwell(1000000u);
+            den_power_reset();
         }
+
+        /* Non-terminal refusal: offer Service Mode on a connected cable,
+         * then reset so a transient failure gets a fresh boot. */
         if (boot_vbus_read(NULL) != 0u)
         {
             if (den_boot_service_init(&s_service, &media, NULL,

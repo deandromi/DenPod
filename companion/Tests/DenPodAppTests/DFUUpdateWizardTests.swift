@@ -122,6 +122,26 @@ private final class FlashRecorder: @unchecked Sendable {
     }
 }
 
+private func compatibleVersionDevice(
+    firmware: DenPodVersion = DenPodVersion(major: 0, minor: 9, patch: 0),
+    bootloader: DenPodVersion = DenPodVersion(major: 0, minor: 8, patch: 0),
+    boardID: UInt32 = 6,
+    isServiceMode: Bool = false
+) -> ConnectedDevice {
+    ConnectedDevice(
+        id: "dfu-version-evidence",
+        name: "DenPod Classic",
+        mountURL: URL(fileURLWithPath: "/tmp", isDirectory: true),
+        bsdDisk: "disk99",
+        totalBytes: 1_000_000,
+        freeBytes: 500_000,
+        version: firmware,
+        bootloaderVersion: bootloader,
+        boardID: boardID,
+        failureCode: nil,
+        isServiceMode: isServiceMode)
+}
+
 @MainActor
 final class DFUUpdateWizardTests: XCTestCase {
 
@@ -174,7 +194,8 @@ final class DFUUpdateWizardTests: XCTestCase {
         appleGuard: AppleDeviceManagerGuard,
         scanProbe: @escaping DFUUpdateWizardController.ScanProbe,
         flashRunner: @escaping DFUUpdateWizardController.FlashRunner,
-        monitorScanner: @escaping DFUUpdateWizardController.DeviceMonitorScanner = { nil }
+        monitorScanner: @escaping DFUUpdateWizardController.DeviceMonitorScanner = { nil },
+        deviceProvider: (@MainActor () -> ConnectedDevice?)? = nil
     ) -> DFUUpdateWizardController {
         DFUUpdateWizardController(
             appleGuard: appleGuard,
@@ -182,7 +203,8 @@ final class DFUUpdateWizardTests: XCTestCase {
             detectedHoldNanoseconds: 10_000_000,
             scanProbe: scanProbe,
             flashRunner: flashRunner,
-            monitorScanner: monitorScanner)
+            monitorScanner: monitorScanner,
+            connectedDeviceProvider: deviceProvider ?? { compatibleVersionDevice() })
     }
 
     private func waitUntil(timeout: TimeInterval = 5,
@@ -575,6 +597,61 @@ final class DFUUpdateWizardTests: XCTestCase {
         XCTAssertEqual(scans.callCount, 0)
         XCTAssertTrue(flashes.calls.isEmpty)
 
+        controller.endSession()
+    }
+
+    func testMissingDeviceVersionEvidenceBlocksScanAndFlash() async throws {
+        let image = try makeBootloaderImage()
+        let process = MockAppleDeviceManagerProcessController(
+            pidsByName: ["AMPDevicesAgent": [509]])
+        let pauseGuard = AppleDeviceManagerGuard(
+            controller: process,
+            registerLifecycleHooks: false)
+        let scans = ScanRecorder(result: .detected(detectedDevice()))
+        let flashes = FlashRecorder(outcomes: [successOutcome()])
+        let controller = makeController(
+            appleGuard: pauseGuard,
+            scanProbe: { _, _ in scans.next() },
+            flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) },
+            deviceProvider: { nil })
+
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
+                                      prediscoveredArtifacts: artifacts(bootloaderURL: image))
+
+        XCTAssertTrue(controller.manifestRefused)
+        XCTAssertEqual(controller.manifestStatus, DFUCompatibilityRefusal.missingDevice.message)
+        XCTAssertFalse(controller.applePauseSnapshot.isActive)
+        XCTAssertEqual(process.signalCount(SIGSTOP, to: 509), 0)
+        await sleep(0.05)
+        XCTAssertEqual(scans.callCount, 0)
+        XCTAssertTrue(flashes.calls.isEmpty)
+        controller.endSession()
+        XCTAssertEqual(process.signalCount(SIGCONT, to: 509), 0)
+    }
+
+    func testStaleFirmwareVersionEvidenceBlocksScanAndFlash() async throws {
+        let image = try makeBootloaderImage()
+        let pauseGuard = AppleDeviceManagerGuard(
+            controller: MockAppleDeviceManagerProcessController(),
+            registerLifecycleHooks: false)
+        let scans = ScanRecorder(result: .detected(detectedDevice()))
+        let flashes = FlashRecorder(outcomes: [successOutcome()])
+        let stale = compatibleVersionDevice(
+            firmware: DenPodVersion(major: 0, minor: 8, patch: 0))
+        let controller = makeController(
+            appleGuard: pauseGuard,
+            scanProbe: { _, _ in scans.next() },
+            flashRunner: { url, elevate in flashes.next(imageURL: url, elevate: elevate) },
+            deviceProvider: { stale })
+
+        await controller.startSession(bundledManifest: try matchingManifest(image), activeManifest: nil,
+                                      prediscoveredArtifacts: artifacts(bootloaderURL: image))
+
+        XCTAssertTrue(controller.manifestRefused)
+        XCTAssertTrue(controller.manifestStatus?.contains("reports firmware 0.8.0") == true)
+        await sleep(0.05)
+        XCTAssertEqual(scans.callCount, 0)
+        XCTAssertTrue(flashes.calls.isEmpty)
         controller.endSession()
     }
 
