@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 84 · a988a3b · 2026-12-21
+> Revision: 85 · 65e9f71 · 2026-12-21
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3591,7 +3591,17 @@ the rehearsed prefix (SHA-256 `0920e3b34c79099dcbf9e36e8e6e8ad3556097e9dd06e7904
 The second header, log and music volume were outside the writes.
 A physical boot and promotion are still to be checked.
 
-Fix-1 keeps the three-number protocol version 0.1.2, Mac build 4,
+On 2026-12-21 the owner requested the Fix-1 bootloader as a separate
+download and in the Mac app. Build 5 (cask 0.1.2.2) supersedes build 4.
+Two separate BOOT_BUILD directories with make -f mk/boot.mk boot-image
+DEN_RELEASE=1 DEN_KEY_DIR=keys/release and boot-checks produced the
+same SHA-256 as bytes 36–67 of the published manifest,
+`db6d3a098a6dd70c959299cd33471d96dbb0fa9a0be15f608c135685c0f194ff`.
+The exception covers only this digest on a live main dispatch for
+v0.1.2-fix.1. A device run remains pending. The signed tag stays at
+4a5b448. The rebuild uses the packaging commit on main.
+
+The initial Fix-1 keeps the three-number protocol version 0.1.2, Mac build 4,
 tag v0.1.2-fix.1 and cask version 0.1.2.1. Service entry after no-image
 requires stable VBUS for 100 ms within 15 s, with a one-second grace
 period after the power-off request (chosen bounds in den_boot_refuse.h

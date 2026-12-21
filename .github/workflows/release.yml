@@ -3,10 +3,8 @@
 # A push of a `v*` tag publishes. A manual dispatch builds the same assets and,
 # with `dry_run` on (the default), verifies them and publishes nothing.
 #
-# The bootloader `.ipod` is shipped only when DenPod.md §14.6's device matrix
-# records a hardware run for exactly that image hash: a bootloader is the one
-# asset that can brick a device, so an unrun image is omitted rather than
-# offered, and the step summary says so.
+# Require a recorded hardware run, except for the exact owner-approved
+# Fix-1 digest below. The DMG and public download carry the same image.
 
 name: Release
 
@@ -111,7 +109,7 @@ jobs:
           name: device-assets
           path: ${{ runner.temp }}/device-assets
 
-      # Only the public, hardware-verified bootloader may enter the DMG.
+      # Only the publicly staged bootloader may enter the DMG.
       - name: Stage the device bundle assets
         run: |
           set -euo pipefail
@@ -336,8 +334,10 @@ jobs:
           cp build/firmware/firmware.bin \
             "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g.bin"
 
-      - name: Stage the bootloader only if §14.6 records a hardware run
+      - name: Check device evidence or the exact Fix-1 exception
         env:
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+          INPUT_DRY_RUN: ${{ needs.validate-tag.outputs.is_dry_run }}
           SEMVER: ${{ needs.validate-tag.outputs.semver }}
         run: |
           set -euo pipefail
@@ -380,13 +380,18 @@ jobs:
                       verified = True
 
           boot_version = "0.0.0"
-          if verified:
+          fix1 = (os.environ["RELEASE_TAG"] == "v0.1.2-fix.1"
+                  and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+                  and os.environ["GITHUB_REF"] == "refs/heads/main"
+                  and os.environ["INPUT_DRY_RUN"] == "false")
+          if fix1 and boot_sha != "db6d3a098a6dd70c959299cd33471d96dbb0fa9a0be15f608c135685c0f194ff":
+              sys.exit("REFUSED: bootloader differs from the approved Fix-1 image")
+          if verified or fix1:
               shutil.copyfile(
                   boot_path,
                   os.path.join(out_dir, "DenPod-bootloader-ipod6g.ipod"))
               boot_version = os.environ["SEMVER"]
-              print("§14.6 records a hardware run for %s; shipping the bootloader"
-                    % boot_sha[:12])
+              print("Shipping", boot_sha, "after hardware run" if verified else "by Fix-1 exception, hardware run pending")
           else:
               print("§14.6 records no hardware run for %s; the bootloader is not "
                     "shipped" % boot_sha[:12])
@@ -496,17 +501,17 @@ jobs:
 
           - The Mac app checks the signing key and signature before writing a firmware partition. It also refuses to overwrite a confirmed firmware slot during a raw repair.
           - The DFU wizard checks the versions reported by the iPod. Downloading an update no longer counts as having installed it.
-          - A bootloader now has to pass the same hardware check to get into the Mac app as it does to get onto this page. In 0.1.2 I’d left it out of the downloads and managed to put it in the app anyway.
+          - In 0.1.2 I’d managed to leave the bootloader out of the downloads and put it in the Mac app anyway. This time you’ll find the [same file](https://github.com/deandromi/DenPod/releases/download/v0.1.2-fix.1/DenPod-bootloader-ipod6g.ipod) in both places.
 
-          **There’s no bootloader in this release.** I’ve changed how the bootloader handles repeated failures and added another way for the Mac to talk to Service Mode. Both still need testing on an iPod before I ship them.
+          **I haven’t tested this bootloader on an iPod yet.** I’ve changed how the bootloader handles repeated failures and added another way for the Mac to talk to Service Mode. If your iPod works, I’d leave the bootloader alone for now.
 
           If your iPod is already going round in circles, installing this app alone won’t stop it. Please don’t use First Install. It erases the selected disk. Keep your backup and [open an issue](https://github.com/deandromi/DenPod/issues) with a photo of those squares.
 
           ### Download and update · macOS 26 Tahoe and up
 
           - **Homebrew** — Run `brew install --cask deandromi/denpod/denpod` or `brew upgrade --cask deandromi/denpod/denpod`.
-          - **Manually** — Open [DenPod-macOS.dmg](https://github.com/deandromi/DenPod/releases/download/v0.1.2-fix.1/DenPod-macOS.dmg) and drag **DenPod.app** into **Applications**.
-          - **Already running a release build?** Back up your iPod, connect in Sync Mode and use **Updates & Repair** for the firmware. Skip DFU. For a first installation, wait for a release with a tested bootloader.
+          - **Manually** — Open [DenPod-macOS.dmg](https://github.com/deandromi/DenPod/releases/download/v0.1.2-fix.1/DenPod-macOS.dmg) (build 5) and drag **DenPod.app** into **Applications**.
+          - For an existing installation, back up your iPod and use **Updates & Repair** in Sync Mode. Confirm the release firmware starts before opening **Bootloader DFU**. A development build can have exactly the same version number and still refuse to start with this bootloader.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

@@ -428,7 +428,7 @@ public final class DFUUpdateWizardController {
 
         guard manifest.offersBootloader else {
             manifestRefused = true
-            manifestStatus = "This release does not offer a hardware-tested bootloader. Do not flash it."
+            manifestStatus = "This release does not include a bootloader."
             return
         }
 

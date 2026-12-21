@@ -57,7 +57,7 @@ struct BootloaderDFUCard: View {
 
             UpdatesChrome.helperText(updateAllowed
                 ? "The verified bootloader flashes automatically when DFU is detected."
-                : "A bootloader update requires a newer hardware-tested image and a connected iPod already running this release’s firmware. For a firmware update, use the firmware card.")
+                : "A bootloader update requires a newer bootloader and a connected iPod already running this release’s firmware. For a firmware update, use the firmware card.")
 
             if let url = bundledArtifacts?.bootloaderURL {
                 UpdatesChrome.infoRow("Bundled image", url.lastPathComponent)

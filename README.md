@@ -39,7 +39,7 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 
 ## Installation
 
-**0.1.2 (Fix-1)** is for existing installations and the Mac simulator. This release has no hardware-tested bootloader. Skip the DFU and First Install steps below. If you built DenPod locally, check which key signed your firmware before changing anything. A release bootloader refuses development firmware even when the version numbers match. If your iPod is already restarting, keep your backup and avoid First Install.
+**0.1.2 (Fix-1)** includes the bootloader in Mac build 5 and as a separate download. If you built DenPod locally, check which key signed your firmware before changing anything. A release bootloader refuses development firmware even when the version numbers match. If your iPod is already restarting, keep your backup and avoid First Install.
 
 Open **DenPod.app** to start First Install. Choose **Set up my iPod** or **Explore first**. You can reopen setup from **Updates & Repair**. First Install erases the selected disk. Check the disk and choose a verified backup before continuing.
 

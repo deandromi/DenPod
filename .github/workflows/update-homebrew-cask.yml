@@ -116,7 +116,7 @@ jobs:
 
           # The preview channel keeps its existing version; a real tag defines it.
           if tag.startswith("v"):
-              version = tag[1:].replace("-fix.", ".")
+              version = "0.1.2.2" if tag == "v0.1.2-fix.1" else tag[1:].replace("-fix.", ".")
               text, count = re.subn(
                   r"^  version .*$", lambda _: f'  version "{version}"', text, count=1, flags=re.M
               )

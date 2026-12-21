@@ -23,7 +23,7 @@ enum DFUCompatibilityRefusal: Equatable, Sendable {
         case .serviceMode:
             return "Bootloader DFU is unavailable in Service Mode. Reconnect in normal mode and confirm the reported versions first."
         case .bootloaderWithheld:
-            return "This release does not offer a hardware-tested bootloader. Do not flash it."
+            return "This release does not include a bootloader."
         case .missingFirmwareVersion:
             return "The device has not reported a firmware version. Reconnect and refresh its device report before using DFU."
         case .missingBootloaderVersion:
