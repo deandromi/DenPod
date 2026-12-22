@@ -25,6 +25,7 @@
 #include "den_sector_io.h"
 #include "den_storage.h"
 #include "den_test.h"
+#include "den_update.h"
 #include "state_media.h"
 
 #define TEST_SECTORS 16u
@@ -504,6 +505,30 @@ static int case_the_failure_record_is_readable(void)
     return 0;
 }
 
+static int case_failure_code_ranges_are_disjoint(void)
+{
+    uint32_t result;
+
+    CHECK(DEN_PROMOTE_FAILURE_CODE >= DEN_PROMOTE_FAILURE_CODE_MIN);
+    CHECK(DEN_PROMOTE_FAILURE_CODE <= DEN_PROMOTE_FAILURE_CODE_MAX);
+    CHECK(DEN_UPDATE_FAILURE_CODE_MIN > DEN_PROMOTE_FAILURE_CODE_MAX);
+    for (result = DEN_UPDATE_REFUSED_FORMAT;
+         result <= DEN_UPDATE_REFUSED_IO; ++result)
+    {
+        uint16_t code = DEN_UPDATE_FAILURE_CODE(result);
+
+        CHECK(code >= DEN_UPDATE_FAILURE_CODE_MIN);
+        CHECK(code <= DEN_UPDATE_FAILURE_CODE_MAX);
+        CHECK(code != DEN_PROMOTE_FAILURE_CODE);
+    }
+    CHECK_EQ(DEN_UPDATE_FAILURE_CODE(DEN_UPDATE_REFUSED_FORMAT),
+             DEN_UPDATE_FAILURE_CODE_MIN);
+    CHECK_EQ(DEN_UPDATE_FAILURE_CODE(DEN_UPDATE_REFUSED_IO),
+             DEN_UPDATE_FAILURE_CODE_MIN
+                 + (DEN_UPDATE_REFUSED_IO - DEN_UPDATE_REFUSED_FORMAT));
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -527,7 +552,9 @@ int main(void)
         { "a failed promotion is logged",
           case_a_failed_promotion_is_logged },
         { "the logged failure is readable from the store",
-          case_the_failure_record_is_readable }
+          case_the_failure_record_is_readable },
+        { "promotion and update failure code ranges are disjoint",
+          case_failure_code_ranges_are_disjoint }
     };
 
     return den_test_run("promote", cases,

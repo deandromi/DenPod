@@ -578,6 +578,14 @@ static int case_no_drawing_during_a_flush(void)
     den_fb_fill_rect(&b.fb, 0u, 10u, 8u, 1u, (den_rgb565)DEN_RGB565_WHITE);
     CHECK_EQ(den_fb_dirty_rows(&b.fb), 0u);
     CHECK_EQ(fp_pixel(0u, 10u), DEN_RGB565_BLACK);
+
+    /* The checker writes pixels directly rather than through fill_rect; it
+     * must honor the same in-flight contract. */
+    den_pattern_checker(&b.fb, (den_rgb565)DEN_RGB565_WHITE,
+                        (den_rgb565)DEN_RGB565_BLACK, 8u);
+    CHECK_EQ(den_fb_dirty_rows(&b.fb), 0u);
+    CHECK_EQ(fp_pixel(0u, 0u), DEN_RGB565_BLACK);
+    CHECK_EQ(fp_pixel(0u, 10u), DEN_RGB565_BLACK);
     return 0;
 }
 
@@ -938,6 +946,7 @@ static int case_wedged_dma_times_out_and_keeps_rows_dirty(void)
 {
     uint32_t step;
     uint8_t done = 0u;
+    uint8_t saw_draining = 0u;
     den_err err = DEN_OK;
 
     fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
@@ -948,18 +957,30 @@ static int case_wedged_dma_times_out_and_keeps_rows_dirty(void)
     CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);
 
     fp_set_dma_polls(0xFFFFFFFFu);
+    fp_set_dma_disable_polls(3u);
     CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
 
     for (step = 0u; step < DEN_BRINGUP_MAX_FLUSH_STEPS; step++)
     {
         err = den_fb_flush_step(&b.fb, &done);
+        if ((b.lcd.push_error != DEN_OK) && (b.lcd.push_pending != 0u))
+        {
+            /* The timeout is known, but ACTIVE has not fallen: the source is
+             * still owned by DMA and a second push must be refused. */
+            saw_draining = 1u;
+            CHECK_EQ(err, DEN_OK);
+            CHECK_EQ(done, 0u);
+            CHECK_EQ(den_lcd_push_start(&b.lcd, b.pixels, 1u), DEN_ERR_BUSY);
+        }
         if (err != DEN_OK)
         {
             break;
         }
     }
 
+    CHECK_EQ(saw_draining, 1u);
     CHECK_EQ(err, DEN_ERR_TIMEOUT);
+    CHECK_EQ(done, 0u); /* den_fb reports a failed flush, not a free buffer */
     CHECK_EQ(b.fb.flushing, 0u);
     CHECK_EQ(b.lcd.push_pending, 0u);
     CHECK_EQ(den_fb_dirty_rows(&b.fb), 4u);

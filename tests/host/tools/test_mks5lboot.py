@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """test_mks5lboot.py — the vendored Rockbox mks5lboot host tool.
 
-`tools/mks5lboot/` is verbatim Rockbox `utils/mks5lboot/` (GPL-2.0-or-later;
-see `tools/mks5lboot/NOTICE` there) built by `mk/tools.mk`'s
-`tools-mks5lboot` target. The IOKit backend is macOS-only, so the whole
-suite is skipped off Darwin.
+`tools/mks5lboot/` is based on Rockbox `utils/mks5lboot/` (GPL-2.0-or-later;
+see `tools/mks5lboot/NOTICE` there) with local DenPod safety fixes, built by
+`mk/tools.mk`'s `tools-mks5lboot` target. The IOKit backend is macOS-only, so
+the whole suite is skipped off Darwin.
 
 What is proven:
 
@@ -17,7 +17,9 @@ What is proven:
   3. `--mkdfu-inst` wraps a synthetic `.ipod` bootloader image (the
      `den_image.py` container: big-endian `(71 + sum(payload))` checksum,
      `ip6g` model name, an ARM branch word, then payload) into a `.dfu`
-     of at most 131072 bytes containing the exact payload bytes.
+     of at most 131072 bytes containing the exact payload bytes;
+  4. raw and installer DFU construction refuse an empty payload, including an
+     `.ipod` containing only its eight-byte Rockbox header, and create no output.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -123,6 +125,94 @@ class TestMks5lBoot(unittest.TestCase):
                 dfu = handle.read()
             self.assertLessEqual(len(dfu), 131072)
             self.assertIn(payload, dfu)
+
+    def test_mkdfu_raw_refuses_an_empty_payload(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            raw_path = os.path.join(scratch, "empty.bin")
+            dfu_path = os.path.join(scratch, "empty.dfu")
+            open(raw_path, "wb").close()
+
+            result = run([BINARY, "--mkdfu-raw", raw_path, dfu_path],
+                         timeout=30)
+            self.assertEqual(result.returncode, 1,
+                             result.stdout + result.stderr)
+            self.assertIn("is empty", result.stdout + result.stderr)
+            self.assertFalse(os.path.exists(dfu_path))
+
+    def test_mkdfu_inst_refuses_a_header_without_a_payload(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            ipod_path = os.path.join(scratch, "header-only.ipod")
+            dfu_path = os.path.join(scratch, "header-only.dfu")
+            with open(ipod_path, "wb") as handle:
+                handle.write(struct.pack(">I", 71) + b"ip6g")
+
+            result = run([BINARY, "--mkdfu-inst", ipod_path, dfu_path],
+                         timeout=30)
+            self.assertEqual(result.returncode, 1,
+                             result.stdout + result.stderr)
+            self.assertIn("contains no payload", result.stdout + result.stderr)
+            self.assertFalse(os.path.exists(dfu_path))
+
+    def test_dfusend_refuses_a_payload_shorter_than_the_im3_ident(self):
+        # ipoddfu_send memcmp'd four bytes of IM3 ident whatever the size:
+        # a payload shorter than four bytes was read past its end. The size
+        # is now refused before the ident is looked at, and before any USB
+        # access, so this runs with no device attached.
+        with tempfile.TemporaryDirectory() as scratch:
+            short_path = os.path.join(scratch, "short.dfu")
+            with open(short_path, "wb") as handle:
+                handle.write(b"IM3")
+
+            result = run([BINARY, "--dfusend", short_path], timeout=30)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertGreaterEqual(result.returncode, 0,
+                                   "killed by a signal: %s" % output)
+            self.assertIn("Bad DFU image size", output)
+
+    def test_dfusend_refuses_an_empty_payload(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            empty_path = os.path.join(scratch, "empty.dfu")
+            open(empty_path, "wb").close()
+
+            result = run([BINARY, "--dfusend", empty_path], timeout=30)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("is empty", output)
+
+    def test_a_huge_sparse_payload_is_refused_without_being_read(self):
+        # A sparse file costs no disk: the size check must refuse it from
+        # stat alone, before any read or allocation is attempted.
+        with tempfile.TemporaryDirectory() as scratch:
+            huge_path = os.path.join(scratch, "huge.bin")
+            dfu_path = os.path.join(scratch, "huge.dfu")
+            with open(huge_path, "wb") as handle:
+                handle.truncate(0x80000000)  # 2 GiB, sparse
+
+            result = run([BINARY, "--mkdfu-raw", huge_path, dfu_path],
+                         timeout=30)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("too large", output)
+            self.assertFalse(os.path.exists(dfu_path))
+
+            result = run([BINARY, "--dfusend", huge_path], timeout=30)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("too large", output)
+
+    def test_short_option_arguments_are_refused_without_crashing(self):
+        # The option match used memcmp against the full pattern, reading past
+        # the terminator of a shorter argument. Each of these must print
+        # usage and exit 1 -- never a signal.
+        for argument in ("--b", "--bl", "--mkdf", "--mkdfu", "-"):
+            result = run([BINARY, argument], timeout=30)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1,
+                             "%s: %s" % (argument, output))
+            self.assertGreaterEqual(result.returncode, 0,
+                                    "%s killed by a signal" % argument)
+            self.assertIn("Usage", output)
 
 
 if __name__ == "__main__":

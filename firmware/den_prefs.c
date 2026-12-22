@@ -979,9 +979,355 @@ den_err den_prefs_save_settings_ts(den_prefs *prefs, uint64_t ts)
                         payload, (uint32_t)sizeof payload);
 }
 
+/* Generationed chunked queues. The manifest is the commit record, so the
+ * first pass only collects committed descriptors; the second pass proves that
+ * every chunk for one descriptor is present before exposing it. Two file-static
+ * workspaces keep the 8 KiB assembly off the device stack. */
+typedef struct
+{
+    uint16_t count;
+    uint16_t cursor;
+    uint32_t elapsed_ms;
+    uint32_t generation;
+    uint32_t epoch;
+    uint8_t parity;
+    uint8_t valid;
+} prefs_queue_v2_manifest;
+
+typedef struct
+{
+    prefs_queue_v2_manifest candidate[2];
+    uint32_t epoch;
+} prefs_queue_v2_scan;
+
+typedef struct
+{
+    const prefs_queue_v2_manifest *want;
+    den_prefs_queue_record *assembly;
+    uint32_t epoch;
+    uint16_t mask;
+    uint16_t full_mask;
+    uint8_t seen_manifest;
+    uint8_t done;
+} prefs_queue_v2_assembly_scan;
+
+static den_prefs_queue_record s_prefs_queue_v2_assembly;
+
+static void prefs_queue_v2_clear(void *memory, uint32_t length)
+{
+    uint8_t *bytes = (uint8_t *)memory;
+    uint32_t i;
+
+    for (i = 0u; i < length; ++i)
+    {
+        bytes[i] = 0u;
+    }
+}
+
+static uint8_t prefs_queue_old_manifest(uint16_t type, uint32_t key,
+                                        const uint8_t *bytes, uint32_t length)
+{
+    uint16_t count;
+
+    if ((type != DEN_PREFS_TYPE_QUEUE)
+        || (key != DEN_PREFS_KEY_QUEUE_STATE)
+        || (length < DEN_PREFS_QUEUE_HEADER_BYTES))
+    {
+        return 0u;
+    }
+    count = prefs_le16(&bytes[0]);
+    if (count <= DEN_PREFS_QUEUE_CHUNK_TRACKS)
+    {
+        return (length == DEN_PREFS_QUEUE_HEADER_BYTES
+                           + ((uint32_t)count * 8u))
+                   ? 1u : 0u;
+    }
+    return ((count <= DEN_PREFS_QUEUE_MAX_TRACKS)
+            && (length == DEN_PREFS_QUEUE_HEADER_BYTES))
+               ? 1u : 0u;
+}
+
+static uint8_t prefs_queue_v2_manifest_at(uint16_t type, uint32_t key,
+                                          const uint8_t *bytes, uint32_t length,
+                                          prefs_queue_v2_manifest *out)
+{
+    uint16_t count;
+    uint32_t generation;
+    uint32_t parity;
+
+    if ((type != DEN_PREFS_TYPE_QUEUE)
+        || (key < DEN_PREFS_QUEUE_V2_KEY_BASE)
+        || (key > (DEN_PREFS_QUEUE_V2_KEY_BASE + 1u))
+        || (length != DEN_PREFS_QUEUE_V2_HEADER_BYTES))
+    {
+        return 0u;
+    }
+    count = prefs_le16(&bytes[0]);
+    generation = prefs_le32(&bytes[8]);
+    parity = key - DEN_PREFS_QUEUE_V2_KEY_BASE;
+    if ((count <= DEN_PREFS_QUEUE_CHUNK_TRACKS)
+        || (count > DEN_PREFS_QUEUE_MAX_TRACKS)
+        || (prefs_le16(&bytes[12]) != DEN_PREFS_QUEUE_V2_VERSION)
+        || (prefs_le16(&bytes[14]) != 0u)
+        || ((generation & 1u) != parity))
+    {
+        return 0u;
+    }
+    out->count = count;
+    out->cursor = prefs_le16(&bytes[2]);
+    out->elapsed_ms = prefs_le32(&bytes[4]);
+    out->generation = generation;
+    out->parity = (uint8_t)parity;
+    out->valid = 1u;
+    return 1u;
+}
+
+static den_state_status prefs_queue_v2_scan_visit(void *context, uint16_t type,
+                                                  uint32_t key,
+                                                  const void *payload,
+                                                  uint32_t length)
+{
+    prefs_queue_v2_scan *scan = (prefs_queue_v2_scan *)context;
+    const uint8_t *bytes = (const uint8_t *)payload;
+    prefs_queue_v2_manifest parsed;
+
+    if ((scan == NULL) || (payload == NULL))
+    {
+        return DEN_STATE_OK;
+    }
+    if (prefs_queue_old_manifest(type, key, bytes, length) != 0u)
+    {
+        /* A legacy save is a complete queue and starts a new generation
+         * epoch. Older generationed candidates must not supersede it. */
+        scan->epoch++;
+        prefs_queue_v2_clear(scan->candidate,
+                             (uint32_t)sizeof scan->candidate);
+        return DEN_STATE_OK;
+    }
+    if (prefs_queue_v2_manifest_at(type, key, bytes, length, &parsed) != 0u)
+    {
+        parsed.epoch = scan->epoch;
+        scan->candidate[parsed.parity] = parsed;
+    }
+    return DEN_STATE_OK;
+}
+
+static uint8_t prefs_queue_generation_newer(uint32_t left, uint32_t right)
+{
+    return ((left != right)
+            && ((uint32_t)(left - right) < 0x80000000u))
+               ? 1u : 0u;
+}
+
+static den_state_status prefs_queue_v2_assembly_visit(void *context,
+                                                      uint16_t type,
+                                                      uint32_t key,
+                                                      const void *payload,
+                                                      uint32_t length)
+{
+    prefs_queue_v2_assembly_scan *scan =
+        (prefs_queue_v2_assembly_scan *)context;
+    const uint8_t *bytes = (const uint8_t *)payload;
+    const prefs_queue_v2_manifest *want;
+    uint16_t chunk_count;
+    uint16_t chunk_index;
+    uint32_t offset;
+    uint32_t i;
+
+    if ((scan == NULL) || (payload == NULL) || (scan->done != 0u))
+    {
+        return DEN_STATE_OK;
+    }
+    want = scan->want;
+    if (prefs_queue_old_manifest(type, key, bytes, length) != 0u)
+    {
+        scan->epoch++;
+        if (scan->epoch > want->epoch)
+        {
+            scan->done = 1u;
+        }
+        else if (scan->epoch == want->epoch)
+        {
+            scan->mask = 0u;
+        }
+        return DEN_STATE_OK;
+    }
+    if ((type == DEN_PREFS_TYPE_QUEUE)
+        && (key == (DEN_PREFS_QUEUE_V2_KEY_BASE + want->parity))
+        && (scan->epoch == want->epoch) && (length == DEN_PREFS_QUEUE_V2_HEADER_BYTES)
+        && (prefs_le32(&bytes[8]) == want->generation))
+    {
+        prefs_queue_v2_manifest parsed;
+
+        if ((prefs_queue_v2_manifest_at(type, key, bytes, length, &parsed) != 0u)
+            && (parsed.count == want->count)
+            && (parsed.cursor == want->cursor)
+            && (parsed.elapsed_ms == want->elapsed_ms))
+        {
+            scan->seen_manifest = 1u;
+            scan->done = 1u; /* commit-last: later chunks are another save */
+        }
+        return DEN_STATE_OK;
+    }
+    if ((type != DEN_PREFS_TYPE_QUEUE_CHUNK)
+        || (scan->epoch != want->epoch)
+        || (length < DEN_PREFS_QUEUE_V2_HEADER_BYTES))
+    {
+        return DEN_STATE_OK;
+    }
+
+    chunk_count = prefs_le16(&bytes[0]);
+    chunk_index = prefs_le16(&bytes[2]);
+    if ((prefs_le16(&bytes[4]) != want->count)
+        || (prefs_le32(&bytes[8]) != want->generation)
+        || (prefs_le16(&bytes[6]) != 0u)
+        || (prefs_le16(&bytes[12]) != DEN_PREFS_QUEUE_V2_VERSION)
+        || (prefs_le16(&bytes[14]) != 0u)
+        || (chunk_index >= prefs_queue_chunks_needed(want->count))
+        || (chunk_count != prefs_queue_chunk_expected(want->count, chunk_index))
+        || (length != DEN_PREFS_QUEUE_V2_HEADER_BYTES
+                         + ((uint32_t)chunk_count * 8u))
+        || (key != (DEN_PREFS_QUEUE_V2_KEY_BASE
+                    + ((uint32_t)want->parity * DEN_PREFS_QUEUE_V2_KEY_STRIDE)
+                    + chunk_index)))
+    {
+        return DEN_STATE_OK;
+    }
+
+    offset = (uint32_t)chunk_index * DEN_PREFS_QUEUE_CHUNK_TRACKS;
+    for (i = 0u; i < (uint32_t)chunk_count; ++i)
+    {
+        scan->assembly->hashes[offset + i] =
+            prefs_le64(&bytes[DEN_PREFS_QUEUE_V2_HEADER_BYTES + (i * 8u)]);
+    }
+    scan->mask = (uint16_t)(scan->mask | (uint16_t)(1u << chunk_index));
+    return DEN_STATE_OK;
+}
+
+static den_err prefs_queue_v2_assemble(den_prefs *prefs,
+                                       const prefs_queue_v2_manifest *want,
+                                       den_prefs_queue_record *out,
+                                       uint8_t *complete)
+{
+    prefs_queue_v2_assembly_scan scan;
+    den_err err;
+    uint16_t bit;
+
+    scan.want = want;
+    scan.assembly = &s_prefs_queue_v2_assembly;
+    scan.epoch = 0u;
+    scan.mask = 0u;
+    scan.full_mask = 0u;
+    scan.seen_manifest = 0u;
+    scan.done = 0u;
+    for (bit = 0u; bit < prefs_queue_chunks_needed(want->count); ++bit)
+    {
+        scan.full_mask = (uint16_t)(scan.full_mask | (uint16_t)(1u << bit));
+    }
+    *complete = 0u;
+    err = prefs_read_log(prefs, prefs_queue_v2_assembly_visit, &scan);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    if ((scan.seen_manifest == 0u) || (scan.mask != scan.full_mask))
+    {
+        return DEN_OK;
+    }
+
+    *complete = 1u;
+    if (out != NULL)
+    {
+        uint32_t i;
+
+        out->count = want->count;
+        out->cursor = want->cursor;
+        out->elapsed_ms = want->elapsed_ms;
+        for (i = 0u; i < (uint32_t)want->count; ++i)
+        {
+            out->hashes[i] = s_prefs_queue_v2_assembly.hashes[i];
+        }
+    }
+    return DEN_OK;
+}
+
+static den_err prefs_load_v2_queue(den_prefs *prefs,
+                                   den_prefs_queue_record *out,
+                                   uint32_t *generation, uint8_t *found)
+{
+    prefs_queue_v2_scan scan;
+    int first = -1;
+    int second = -1;
+    uint32_t i;
+    den_err err;
+
+    if ((prefs == NULL) || (generation == NULL) || (found == NULL))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    prefs_queue_v2_clear(&scan, (uint32_t)sizeof scan);
+    err = prefs_read_log(prefs, prefs_queue_v2_scan_visit, &scan);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    *generation = 0u;
+    *found = 0u;
+
+    for (i = 0u; i < 2u; ++i)
+    {
+        if (scan.candidate[i].valid == 0u)
+        {
+            continue;
+        }
+        if (first < 0)
+        {
+            first = (int)i;
+        }
+        else if (prefs_queue_generation_newer(
+                     scan.candidate[i].generation,
+                     scan.candidate[first].generation) != 0u)
+        {
+            second = first;
+            first = (int)i;
+        }
+        else
+        {
+            second = (int)i;
+        }
+    }
+
+    for (i = 0u; i < 2u; ++i)
+    {
+        int selected = (i == 0u) ? first : second;
+        uint8_t complete = 0u;
+
+        if (selected < 0)
+        {
+            continue;
+        }
+        err = prefs_queue_v2_assemble(prefs, &scan.candidate[selected], out,
+                                      &complete);
+        if (err != DEN_OK)
+        {
+            return err;
+        }
+        if (complete != 0u)
+        {
+            *generation = scan.candidate[selected].generation;
+            *found = 1u;
+            return DEN_OK;
+        }
+    }
+    return DEN_OK;
+}
+
 den_err den_prefs_load_queue(den_prefs *prefs, den_prefs_queue_record *out)
 {
     struct prefs_scan scan;
+    uint32_t generation = 0u;
+    uint8_t found = 0u;
+    den_err err;
 
     if ((prefs == NULL) || (out == NULL))
     {
@@ -990,6 +1336,18 @@ den_err den_prefs_load_queue(den_prefs *prefs, den_prefs_queue_record *out)
     out->count = 0u;
     out->cursor = 0u;
     out->elapsed_ms = 0u;
+    err = prefs_load_v2_queue(prefs, out, &generation, &found);
+    if (err != DEN_OK)
+    {
+        return err;
+    }
+    if (found != 0u)
+    {
+        return DEN_OK;
+    }
+
+    /* No complete generationed queue: read the original legacy/chunked
+     * format exactly as before. */
     prefs_scan_init(&scan, DEN_PREFS_TYPE_QUEUE, DEN_PREFS_KEY_QUEUE_STATE);
     scan.queue_out = out;
     if (prefs_scan_log(prefs, &scan) != DEN_OK)
@@ -1008,9 +1366,13 @@ den_err den_prefs_save_queue(den_prefs *prefs, const den_prefs_queue_record *q)
     /* One chunk's worth of payload at a time — the old single-record buffer
      * grew with the queue, and 1024 hashes are 8 KiB of stack this frame
      * does not have to spend (§12.10's arena is the caller's, not a local's). */
-    uint8_t payload[DEN_PREFS_QUEUE_HEADER_BYTES
+    uint8_t payload[DEN_PREFS_QUEUE_V2_HEADER_BYTES
                     + (DEN_PREFS_QUEUE_CHUNK_TRACKS * 8u)];
     den_err err;
+    uint32_t generation = 1u;
+    uint32_t latest_generation = 0u;
+    uint32_t parity;
+    uint8_t found = 0u;
     uint32_t i;
 
     if ((prefs == NULL) || (q == NULL)
@@ -1042,18 +1404,23 @@ den_err den_prefs_save_queue(den_prefs *prefs, const den_prefs_queue_record *q)
                             DEN_PREFS_KEY_QUEUE_STATE, payload, len);
     }
 
-    /* Manifest first, then the chunks in order — the order the loader's
-     * assembly and compaction's replay both preserve. A chunk the medium
-     * refuses leaves a torn queue the loader answers DEN_ERR_STATE, never a
-     * spliced one: the chunks carry the total they belong to. */
-    prefs_put16(&payload[0], q->count);
-    prefs_put16(&payload[2], q->cursor);
-    prefs_put32(&payload[4], q->elapsed_ms);
-    err = prefs_append(prefs, DEN_PREFS_TYPE_QUEUE, DEN_PREFS_KEY_QUEUE_STATE,
-                       payload, DEN_PREFS_QUEUE_HEADER_BYTES);
+    /* Only a complete generation advances the next save's number. An
+     * interrupted, uncommitted generation is therefore retried in the same
+     * slot instead of overwriting the last complete one. */
+    err = prefs_load_v2_queue(prefs, NULL, &latest_generation, &found);
     if (err != DEN_OK)
+    {
         return err;
+    }
+    if (found != 0u)
+    {
+        generation = latest_generation + 1u;
+    }
+    parity = generation & 1u;
 
+    /* Chunks first, manifest last. Until that final append succeeds there is
+     * no commit record for this generation and readers keep the previous
+     * complete queue. */
     {
         uint32_t offset = 0u;
         uint32_t index = 0u;
@@ -1065,27 +1432,43 @@ den_err den_prefs_save_queue(den_prefs *prefs, const den_prefs_queue_record *q)
                                        ? DEN_PREFS_QUEUE_CHUNK_TRACKS
                                        : remaining;
             uint32_t len;
+            uint32_t key = DEN_PREFS_QUEUE_V2_KEY_BASE
+                           + (parity * DEN_PREFS_QUEUE_V2_KEY_STRIDE) + index;
 
             prefs_put16(&payload[0], (uint16_t)chunk_count);
             prefs_put16(&payload[2], (uint16_t)index);
             prefs_put16(&payload[4], q->count);
             prefs_put16(&payload[6], 0u);
+            prefs_put32(&payload[8], generation);
+            prefs_put16(&payload[12], DEN_PREFS_QUEUE_V2_VERSION);
+            prefs_put16(&payload[14], 0u);
             for (i = 0u; i < chunk_count; ++i)
             {
-                prefs_put64(&payload[DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES
+                prefs_put64(&payload[DEN_PREFS_QUEUE_V2_HEADER_BYTES
                                      + (i * 8u)],
                             q->hashes[offset + i]);
             }
-            len = DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES + (chunk_count * 8u);
-            err = prefs_append(prefs, DEN_PREFS_TYPE_QUEUE_CHUNK, index,
+            len = DEN_PREFS_QUEUE_V2_HEADER_BYTES + (chunk_count * 8u);
+            err = prefs_append(prefs, DEN_PREFS_TYPE_QUEUE_CHUNK, key,
                                payload, len);
             if (err != DEN_OK)
+            {
                 return err;
+            }
             offset += chunk_count;
             ++index;
         }
     }
-    return DEN_OK;
+
+    prefs_put16(&payload[0], q->count);
+    prefs_put16(&payload[2], q->cursor);
+    prefs_put32(&payload[4], q->elapsed_ms);
+    prefs_put32(&payload[8], generation);
+    prefs_put16(&payload[12], DEN_PREFS_QUEUE_V2_VERSION);
+    prefs_put16(&payload[14], 0u);
+    return prefs_append(prefs, DEN_PREFS_TYPE_QUEUE,
+                        DEN_PREFS_QUEUE_V2_KEY_BASE + parity, payload,
+                        DEN_PREFS_QUEUE_V2_HEADER_BYTES);
 }
 
 den_err den_prefs_log_failure(den_prefs *prefs, uint16_t source, uint16_t code,
@@ -1382,6 +1765,7 @@ den_err den_prefs_save_game_sudoku(den_prefs *prefs,
 den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
                                       den_prefs_settings_bin *out)
 {
+    den_prefs_settings_bin decoded;
     uint16_t version;
     uint16_t flags;
     uint32_t stored_crc;
@@ -1412,18 +1796,33 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
         return DEN_ERR_STATE;
     }
 
+    /* Refuse the whole image before the caller applies its first field. These
+     * are the companion's enum and Boolean domains, not values to clamp into
+     * a different setting. Volume is the exception: every uint8_t is valid. */
+    if ((bytes[8] > 4u) || (bytes[9] > 4u) || (bytes[10] > 1u)
+        || (bytes[11] > 2u) || (bytes[12] > 1u) || (bytes[13] > 6u)
+        || (bytes[15] > 1u) || (bytes[16] > 1u) || (bytes[17] > 2u)
+        || (bytes[23] > 4u) || (prefs_sleep_timer_valid(bytes[32]) == 0u)
+        || (bytes[33] > 1u) || (bytes[34] > 1u) || (bytes[35] > 2u))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
     flags = prefs_le16(&bytes[6]);
-    out->accent = bytes[8];
-    out->backlight_index = bytes[9];
-    out->shuffle = bytes[10];
-    out->repeat = bytes[11];
-    out->volume_limit = bytes[12];
-    out->eq_preset = bytes[13];
-    out->volume_255 = bytes[14];
-    out->album_view_list = bytes[15];
-    out->show_format = bytes[16];
-    out->replaygain_mode = bytes[17];
-    out->eq_custom_active =
+    decoded.accent = bytes[8];
+    decoded.backlight_index = bytes[9];
+    decoded.shuffle = bytes[10];
+    decoded.repeat = bytes[11];
+    decoded.volume_limit = bytes[12];
+    decoded.eq_preset = bytes[13];
+    decoded.volume_255 = bytes[14];
+    decoded.album_view_list = bytes[15];
+    decoded.show_format = bytes[16];
+    decoded.replaygain_mode = bytes[17];
+    /* The companion ignores flag bits it does not know and clamps custom EQ
+     * bands to its -12..+12 dB domain. Keep that wire compatibility rather
+     * than inventing a new refusal or preservation policy here. */
+    decoded.eq_custom_active =
         ((flags & DEN_PREFS_SETTINGS_FLAG_EQ_CUSTOM) != 0u) ? 1u : 0u;
     for (i = 0u; i < 5u; ++i)
     {
@@ -1436,43 +1835,18 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
         {
             g = 12;
         }
-        out->eq_custom_db[i] = g;
+        decoded.eq_custom_db[i] = g;
     }
     /* Byte 23 is BacklightBrightness (0 legacy/unset -> 1 = 50%, 1..4 -> 0..3). */
-    if (bytes[23] == 0u)
-    {
-        out->brightness_index = 1u;
-    }
-    else if (bytes[23] <= 4u)
-    {
-        out->brightness_index = (uint8_t)(bytes[23] - 1u);
-    }
-    else
-    {
-        return DEN_ERR_ARGUMENT;
-    }
-    out->updated_unix_s = prefs_le64(&bytes[24]);
-    /* Byte 32 is the companion sleep timer in minutes. It was reserved zero
-     * before the setting existed, so 0 (off) is the legacy value as well as
-     * a choice, and the version stays 1. Any other byte outside the offered
-     * set is refused, exactly as an unknown brightness byte above. */
-    if (prefs_sleep_timer_valid(bytes[32]) == 0u)
-    {
-        return DEN_ERR_ARGUMENT;
-    }
-    out->sleep_timer_minutes = bytes[32];
-    /* Byte 33 is the header battery icon's always-visible choice. It was
-     * reserved zero before the setting existed, so 0 (icon only while
-     * plugged or charging) is the legacy value as well as a choice, and
-     * the version stays 1. Any other byte is refused. */
-    if (bytes[33] > 1u)
-    {
-        return DEN_ERR_ARGUMENT;
-    }
-    out->battery_always_visible = bytes[33];
-    if (bytes[34] > 1u || bytes[35] > 2u)
-        return DEN_ERR_ARGUMENT;
-    out->player_layout = bytes[34];
-    out->progress_style = bytes[35];
+    decoded.brightness_index =
+        (bytes[23] == 0u) ? 1u : (uint8_t)(bytes[23] - 1u);
+    decoded.updated_unix_s = prefs_le64(&bytes[24]);
+    /* Byte 32 was reserved zero before the sleep timer existed. Zero is both
+     * that legacy value and Off; 15 and 45 retain their legacy mappings. */
+    decoded.sleep_timer_minutes = bytes[32];
+    decoded.battery_always_visible = bytes[33];
+    decoded.player_layout = bytes[34];
+    decoded.progress_style = bytes[35];
+    *out = decoded;
     return DEN_OK;
 }

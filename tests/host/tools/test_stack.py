@@ -19,10 +19,10 @@ What is proven:
      tail call still contributes the callee's frame to the depth;
   6. the real bootloader and firmware are measured by the CLI: the bootloader is
      clean and inside 16 KiB; the firmware is inside 64 KiB with zero dynamic
-     frames. The firmware currently carries a real mutual recursion
-     (pb_advance_to_next <-> pb_play_current), so the default run refuses it and
-     `--allow-recursion` is what measures it - this test accepts either, and
-     insists that a refusal is the recursion one;
+     frames and no recursion. The firmware's unresolved indirect calls make its
+     depth a lower bound (proven is false) rather than a refusal -- there is no
+     --allow-indirect flag, and whether one should exist is the owner's policy
+     choice, not this suite's;
   7. a .su path with a colon in it is parsed from the right, and
      `dynamic,bounded` is not refused while bare `dynamic` is.
 
@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -381,6 +382,85 @@ class SuFormat(unittest.TestCase):
         self.assertEqual("den_mp3_feed",
                          den_stack.base_function_name("den_mp3_feed.isra.0.cold"))
         self.assertEqual("plain", den_stack.base_function_name("plain"))
+
+
+class MakeVariablesExitStatus(unittest.TestCase):
+    """A make that failed is not a database of the build's flags (§13.8).
+
+    `make -n -p` used to have its output parsed even when make exited
+    non-zero, so a broken makefile measured an image with flags that were
+    never the build's. The exit status is now checked first.
+    """
+
+    def makefile(self, directory, text):
+        path = os.path.join(directory, "fixture.mk")
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def test_a_broken_makefile_raises_instead_of_parsing_its_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            makefile = self.makefile(
+                directory, "all:\n\t@true\n$(error this makefile is broken)\n")
+            with self.assertRaises(den_stack.StackRefusal) as caught:
+                den_stack.make_variables(directory, "toolchain", makefile, "all")
+            self.assertIn("exited", str(caught.exception))
+
+    def test_a_working_makefile_still_returns_its_variables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            makefile = self.makefile(
+                directory, "DEN_WARN := -Wall\nall:\n\t@true\n")
+            variables = den_stack.make_variables(
+                directory, "toolchain", makefile, "all")
+            self.assertEqual("-Wall", variables.get("DEN_WARN"))
+
+
+class NonNodeAttribution(unittest.TestCase):
+    """A disassembly block whose symbol is not a node owns no edges.
+
+    The scanner used to leave `current` at the previous node when a block's
+    symbol was unknown, so a ghost block's calls were charged to a function
+    that never executed them — inflating the measured depth of the image.
+    """
+
+    def test_a_ghost_block_s_calls_are_not_attributed_to_the_previous_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            su = os.path.join(directory, "fixture.su")
+            with open(su, "w") as handle:
+                handle.write("main.c:1:1:main\t32\tstatic\n"
+                             "helper.c:1:1:helper\t64\tstatic\n")
+            symbols = {"main": (0x1000, 0x20), "helper": (0x2000, 0x10)}
+            # main makes no calls; the only `bl helper` sits in a block whose
+            # symbol the symbol table never described.
+            blocks = [("main", []),
+                      ("ghost", [(0x3000, "bl", "2000 <helper>")])]
+            with mock.patch.object(den_stack, "elf_symbols",
+                                   return_value=symbols), \
+                 mock.patch.object(den_stack, "disassemble",
+                                   return_value=blocks):
+                analysis = den_stack.analyze_elf(
+                    "fixture.elf", [su], ["main"], 16384, "objdump", nm="nm")
+            self.assertEqual(32, analysis.depth)
+            self.assertEqual(["main"],
+                             [step["function"] for step in analysis.chain])
+
+    def test_a_real_node_s_calls_are_still_attributed(self):
+        # Control: the same call inside a block that IS a node must count.
+        with tempfile.TemporaryDirectory() as directory:
+            su = os.path.join(directory, "fixture.su")
+            with open(su, "w") as handle:
+                handle.write("main.c:1:1:main\t32\tstatic\n"
+                             "helper.c:1:1:helper\t64\tstatic\n")
+            symbols = {"main": (0x1000, 0x20), "helper": (0x2000, 0x10)}
+            blocks = [("main", [(0x1000, "bl", "2000 <helper>")]),
+                      ("helper", [])]
+            with mock.patch.object(den_stack, "elf_symbols",
+                                   return_value=symbols), \
+                 mock.patch.object(den_stack, "disassemble",
+                                   return_value=blocks):
+                analysis = den_stack.analyze_elf(
+                    "fixture.elf", [su], ["main"], 16384, "objdump", nm="nm")
+            self.assertEqual(96, analysis.depth)
 
 
 if __name__ == "__main__":

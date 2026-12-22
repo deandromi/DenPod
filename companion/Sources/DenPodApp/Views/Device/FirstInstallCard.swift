@@ -70,7 +70,7 @@ struct FirstInstallCard: View {
             let facts = rawDiskFacts(forDisk: disk,
                                      attached: store.monitor.attachedDevice,
                                      wholeDiskLayoutKnown: device.isServiceMode)
-            if RawDiskSafety.assess(facts) == .shroudedSyncLUN { return nil }
+            if RawDiskSafety.refusalMessage(for: facts) != nil { return nil }
             return device
         }
 
@@ -129,13 +129,11 @@ struct FirstInstallCard: View {
             return "This device reports no library. Preparing erases it and sets it up for a first installation — its own sheet gates the format."
         }
         if let device = store.monitor.connectedDevice {
-            let shrouded = device.bsdDisk.map {
-                RawDiskSafety.assess(rawDiskFacts(
-                    forDisk: $0, attached: store.monitor.attachedDevice,
-                    wholeDiskLayoutKnown: device.isServiceMode)) == .shroudedSyncLUN
-            } == true
-            if shrouded {
-                return RawDiskSafety.shroudedLUNRefusalMessage
+            if let disk = device.bsdDisk,
+               let refusal = RawDiskSafety.refusalMessage(for: rawDiskFacts(
+                   forDisk: disk, attached: store.monitor.attachedDevice,
+                   wholeDiskLayoutKnown: device.isServiceMode)) {
+                return refusal
             }
             if device.bsdDisk == nil {
                 return "Unavailable: the disk identifier could not be read, so no raw backup can be taken."

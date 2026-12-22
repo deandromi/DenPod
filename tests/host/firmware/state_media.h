@@ -27,6 +27,8 @@ struct test_state_media
     uint32_t size;
     uint32_t writes;
     uint32_t flushes;
+    uint32_t fail_after;  /* writes to allow before fail_writes applies */
+    uint32_t fail_writes; /* upcoming writes refused; UINT32_MAX for all */
     int ready;
 };
 
@@ -54,6 +56,18 @@ static int32_t tsm_write(void *context, uint64_t offset, const void *data,
         return -1;
     if ((uint64_t)length > (uint64_t)m->size - offset)
         return -1;
+    if (m->fail_after > 0u)
+    {
+        --m->fail_after;
+    }
+    else if (m->fail_writes > 0u)
+    {
+        if (m->fail_writes != UINT32_MAX)
+        {
+            --m->fail_writes;
+        }
+        return -1;
+    }
     memcpy(m->bytes + offset, data, length);
     ++m->writes;
     return (int32_t)length;
@@ -84,6 +98,8 @@ static void tsm_reset(void)
     memset(tsm.bytes, 0, tsm.size);
     tsm.writes = 0u;
     tsm.flushes = 0u;
+    tsm.fail_after = 0u;
+    tsm.fail_writes = 0u;
 }
 
 static struct den_state_media tsm_handle(void)

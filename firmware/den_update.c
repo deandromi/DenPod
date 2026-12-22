@@ -529,6 +529,17 @@ static den_err upd_storage_flush(void *context)
     return den_storage_flush_media((den_storage *)context);
 }
 
+den_update_result den_update_hfs_open_result(int open_error)
+{
+    if (open_error == DEN_HFS_OK)
+        return DEN_UPDATE_NONE;
+    if (open_error == DEN_HFS_ERR_NOT_FOUND)
+        return DEN_UPDATE_NONE;
+    if (open_error == DEN_HFS_ERR_IO)
+        return DEN_UPDATE_REFUSED_IO;
+    return DEN_UPDATE_REFUSED_FORMAT;
+}
+
 den_update_result den_update_apply_from_hfs(den_storage *storage,
                                             struct den_hfs_filesystem *fs,
                                             const char *path,
@@ -542,6 +553,7 @@ den_update_result den_update_apply_from_hfs(den_storage *storage,
     uint64_t base = 0u;
     uint64_t length = 0u;
     const char *use_path = (path != NULL) ? path : DEN_UPDATE_DEFAULT_PATH;
+    int open_error;
 
     if (fs == NULL)
         return DEN_UPDATE_REFUSED_STATE;
@@ -549,8 +561,9 @@ den_update_result den_update_apply_from_hfs(den_storage *storage,
         return DEN_UPDATE_REFUSED_STATE;
     if ((storage == NULL) || (work == NULL))
         return DEN_UPDATE_REFUSED_STATE;
-    if (den_hfs_filesystem_open_file(fs, use_path, &file) != DEN_HFS_OK)
-        return DEN_UPDATE_NONE;
+    open_error = den_hfs_filesystem_open_file(fs, use_path, &file);
+    if (open_error != DEN_HFS_OK)
+        return den_update_hfs_open_result(open_error);
     if (den_storage_open_records(storage, &records, &records_base) != DEN_OK)
         return DEN_UPDATE_REFUSED_STATE;
 

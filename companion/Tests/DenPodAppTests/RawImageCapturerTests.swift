@@ -141,6 +141,59 @@ final class RawImageCapturerTests: XCTestCase {
                        "no destination file may be created for a missing source")
     }
 
+    func testShortReadPreservesTheOldBackupAndRemovesOnlyTheTemporaryFile() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let fixture = Data(repeating: 0x5A, count: 4096)
+        let sourcePath = directory.appendingPathComponent("source.img").path
+        let destinationPath = directory.appendingPathComponent("capture.img").path
+        let oldBackup = Data("known-good-backup".utf8)
+        try fixture.write(to: URL(fileURLWithPath: sourcePath))
+        try oldBackup.write(to: URL(fileURLWithPath: destinationPath))
+
+        XCTAssertThrowsError(try RawImageCapturer.capture(
+            sourcePath: sourcePath,
+            destinationPath: destinationPath,
+            expectedBytes: UInt64(fixture.count + 1))) { error in
+            guard case RawImageCapturer.CaptureError.ioError(_) = error else {
+                return XCTFail("expected a short-read I/O error, got \(error)")
+            }
+        }
+
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: destinationPath)),
+                       oldBackup)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertFalse(remaining.contains { $0.contains(".tmp.") },
+                       "only the temporary file may be removed: \(remaining)")
+    }
+
+    func testVerifiedCaptureReplacesALinkWithoutTouchingItsTarget() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let fixture = Data((0..<8192).map { UInt8($0 % 251) })
+        let sourcePath = directory.appendingPathComponent("source.img").path
+        let victimPath = directory.appendingPathComponent("victim.img").path
+        let destinationPath = directory.appendingPathComponent("capture.img").path
+        let victim = Data("do-not-touch".utf8)
+        try fixture.write(to: URL(fileURLWithPath: sourcePath))
+        try victim.write(to: URL(fileURLWithPath: victimPath))
+        try FileManager.default.createSymbolicLink(
+            atPath: destinationPath,
+            withDestinationPath: victimPath)
+
+        _ = try RawImageCapturer.capture(sourcePath: sourcePath,
+                                         destinationPath: destinationPath)
+
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: victimPath)), victim)
+        let values = try URL(fileURLWithPath: destinationPath)
+            .resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+        XCTAssertEqual(values.isSymbolicLink, false)
+        XCTAssertEqual(values.isRegularFile, true)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: destinationPath)), fixture)
+    }
+
     // MARK: - fixtures
 
     private func makeTemporaryDirectory() throws -> URL {

@@ -193,7 +193,7 @@ final class Wave2AFixesTests: XCTestCase {
         let stockUnverified = ShroudedLUNFacts(usbProductName: "iPod",
                                                usbVendorID: 0x05AC, usbProductID: 0x1261,
                                                wholeDiskLayoutKnown: false)
-        XCTAssertEqual(ShroudedLUNDecision.assess(stockUnverified), .shroudedSyncLUN)
+        XCTAssertEqual(ShroudedLUNDecision.assess(stockUnverified), .unknown)
 
         let dfu = ShroudedLUNFacts(usbProductName: "Apple Mobile Device (DFU Mode)",
                                    usbVendorID: 0x05AC, usbProductID: 0x1223,
@@ -205,6 +205,33 @@ final class Wave2AFixesTests: XCTestCase {
         XCTAssertEqual(ShroudedLUNDecision.assess(service), .unshroudedWholeDisk)
 
         XCTAssertEqual(ShroudedLUNDecision.assess(ShroudedLUNFacts()), .unknown)
+    }
+
+    func testUnknownLayoutIsRefusedByLibraryHelperAndWizardTarget() {
+        let libraryFacts = RawDiskFacts()
+        XCTAssertEqual(RawDiskSafety.assess(libraryFacts), .unknown)
+        XCTAssertNotNil(RawDiskSafety.refusalMessage(for: libraryFacts))
+
+        let helperFacts = ShroudedLUNFacts()
+        let helperRefusal = ShroudedLUNGuard.refusal(for: helperFacts,
+                                                      bsdDisk: "disk7")
+        XCTAssertNotNil(helperRefusal)
+        XCTAssertTrue(helperRefusal?.contains("could not be confirmed") == true)
+
+        let target = FirstInstallTarget(bsdDisk: "disk7",
+                                        wholeDiskLayoutKnown: false)
+        XCTAssertTrue(target.isRawWriteRefused)
+        XCTAssertNotNil(target.rawWriteRefusalMessage)
+
+        let service = FirstInstallTarget(
+            bsdDisk: "disk8",
+            usbVendorID: 0x1209,
+            usbProductID: 0x0001,
+            usbProductName: "DenPod Service",
+            isServiceMode: true,
+            wholeDiskLayoutKnown: false)
+        XCTAssertFalse(service.isRawWriteRefused)
+        XCTAssertNil(service.rawWriteRefusalMessage)
     }
 
     // MARK: - Service Mode timeout

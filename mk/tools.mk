@@ -11,6 +11,7 @@
 #   make -f mk/tools.mk tools-test     the gates' and the comparison's own tests
 #   make -f mk/tools.mk tools-repro    §14.11: two builds, two images, compared
 #   make -f mk/tools.mk tools-stack    §13.5: static ARM926EJ-S stack depth check
+#   make -f mk/tools.mk tools-image-float  §11.4: no float opcodes in either image
 #   make -f mk/tools.mk tools-gallery  §5: visual gallery & pixel baseline
 #   make -f mk/tools.mk tools-qemu     §14.5: 14-subsystem bare-metal ARM926EJ-S QEMU check
 #   make -f mk/tools.mk tools-fuzz     ASan/UBSan mutational fuzzing (12 parsers)
@@ -58,10 +59,10 @@ TOOLS_MKS5LBOOT := build/tools/mks5lboot
 
 # --- what this fragment contributes to the root build ---------------------
 ALL_TARGETS   += tools-gates
-CHECK_TARGETS += tools-gates tools-repro tools-stack tools-gallery tools-qemu
+CHECK_TARGETS += tools-gates tools-repro tools-stack tools-image-float tools-gallery tools-qemu
 TEST_TARGETS  += tools-test
 
-.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-gallery tools-qemu tools-qemu-ipod tools-fuzz tools-release-local tools-mks5lboot
+.PHONY: tools tools-all tools-gates tools-test tools-fixed tools-repro tools-pin tools-stack tools-image-float tools-gallery tools-qemu tools-qemu-ipod tools-fuzz tools-release-local tools-mks5lboot
 
 tools: tools-gates
 
@@ -84,6 +85,21 @@ tools-gates:
 
 tools-stack: $(DEN_PIN_STAMP)
 	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_stack.py
+
+# --- §11.4: no float opcodes in either linked image -------------------------
+#   make -f mk/tools.mk tools-image-float
+#
+# The float gate judges both images, not only the bootloader: §11.4 binds the
+# firmware too, and a firmware-only float offence was invisible while
+# den_check.py scanned just --elf. Both images are built first so the gate
+# never judges a stale ELF. nm/objdump default to the §13.11 pinned toolchain
+# inside den_check.py, so nothing is passed here.
+tools-image-float: $(DEN_PIN_STAMP)
+	@$(MAKE) --no-print-directory -f $(TOOLS_BOOT_MK) boot-image >/dev/null
+	@$(MAKE) --no-print-directory -f $(TOOLS_FW_MK) firmware-image >/dev/null
+	@$(TOOLS_PYTHON) $(TOOLS_CHECKS)/den_check.py --repo . \
+	  --elf build/bootloader/bootloader.elf \
+	  --firmware-elf build/firmware/firmware.elf float
 
 tools-gallery:
 	@$(MAKE) --no-print-directory -f $(TOOLS_UI_MK) atlas >/dev/null
@@ -115,18 +131,17 @@ tools-fuzz:
 # --- mks5lboot: the vendored Rockbox DFU installer-builder ------------------
 #   make -f mk/tools.mk tools-mks5lboot
 #
-# The C sources in tools/mks5lboot/ are verbatim Rockbox utils/mks5lboot/
+# The C sources in tools/mks5lboot/ are based on Rockbox utils/mks5lboot/
 # (GPL-2.0-or-later; see tools/mks5lboot/NOTICE), including the bin2c-generated
-# dualboot.c/dualboot.h arrays, so a macOS host build needs no ARM
-# cross-compiler and no libusb. The IOKit backend is macOS-only, so this
-# target exists only on Darwin and refuses elsewhere. It is deliberately
+# dualboot.c/dualboot.h arrays and local DenPod safety fixes, so a macOS host
+# build needs no ARM cross-compiler and no libusb. The IOKit backend is
+# macOS-only, so this target exists only on Darwin and refuses elsewhere. It is deliberately
 # absent from ALL_TARGETS/CHECK_TARGETS/TEST_TARGETS: the tools-test suite
 # (tests/host/tools/test_mks5lboot.py, skipped off Darwin) builds it itself,
 # and a root `make test` on a non-macOS host must not fail on a macOS-only
-# framework. The -Wno-* flags suppress warnings in the verbatim upstream
-# sources (unused parameters, sign compares, the intentionally unterminated
-# fixed-size Im3Info string fields, and the deprecated kIOMasterPortDefault)
-# rather than editing those files.
+# framework. The -Wno-* flags suppress the remaining upstream warnings
+# (unused parameters, sign compares, the intentionally unterminated
+# fixed-size Im3Info string fields, and the deprecated kIOMasterPortDefault).
 tools-mks5lboot: $(TOOLS_MKS5LBOOT)
 
 $(TOOLS_MKS5LBOOT): tools/mks5lboot/main.c tools/mks5lboot/mkdfu.c tools/mks5lboot/ipoddfu.c tools/mks5lboot/dualboot.c tools/mks5lboot/dualboot.h tools/mks5lboot/mks5lboot.h
@@ -331,7 +346,11 @@ TOOLS_RELEASE_KEY_DIR := $(abspath $(DEN_RELEASE_KEY_DIR))
 TOOLS_RELEASE_BOOT_BUILD ?= build/release-bootloader
 TOOLS_RELEASE_FW_BUILD ?= build/release-firmware
 TOOLS_RELEASE_KEY_ID_SOURCE := $(TOOLS_RELEASE_KEY_DIR)/den_boot_key.h
-TOOLS_RELEASE_SIGN := --privkey-hex "$$(cat $(TOOLS_RELEASE_KEY_DIR)/release.seed.hex)"
+# The seed travels as a file path, not --privkey-hex "$(cat ...)": the hex used
+# to sit in argv, where every local user can read it from ps. den_fw_pack.py
+# reads the file itself (--privkey-file), and DEN_FW_PACK_SEED_HEX covers the
+# call sites that cannot name a file.
+TOOLS_RELEASE_SIGN := --privkey-file $(TOOLS_RELEASE_KEY_DIR)/release.seed.hex
 endif
 
 TOOLS_RELEASE_KEY_ID ?= $(shell sed -n \

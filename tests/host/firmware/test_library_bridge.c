@@ -505,6 +505,72 @@ static int case_spoken_grouping_and_details(void)
     return 0;
 }
 
+static int case_spoken_interleaved_groups_keep_their_own_refs(void)
+{
+    struct index_fixture fixture;
+    den_library_spoken_source row;
+    const den_model_track *refs;
+    uint32_t count = 0u;
+
+    fresh();
+    if (open_fixture(&fixture) != 0)
+        return 1;
+    memset(&row, 0, sizeof row);
+
+    row.track = order_track(0u);
+    row.path = "Podcasts/A/1.mp3";
+    row.album = "A";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    row.track = order_track(1u);
+    row.path = "Podcasts/B/1.mp3";
+    row.album = "B";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    row.track = order_track(2u);
+    row.path = "Podcasts/A/2.mp3";
+    row.album = "A";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    row.track = order_track(3u);
+    row.path = "Podcasts/B/2.mp3";
+    row.album = "B";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    row.track = order_track(4u);
+    row.path = "Podcasts/A/3.mp3";
+    row.album = "A";
+    CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+
+    CHECK_EQ(bridge.spoken_pool_used, 5u);
+    CHECK_EQ(bridge.podcast_groups[0].pool_offset, 0u);
+    CHECK_EQ(bridge.podcast_groups[0].count, 3u);
+    CHECK_EQ(bridge.podcast_groups[1].pool_offset, 3u);
+    CHECK_EQ(bridge.podcast_groups[1].count, 2u);
+    CHECK_EQ(bridge.spoken_track_pool[0], order_track(0u));
+    CHECK_EQ(bridge.spoken_track_pool[1], order_track(2u));
+    CHECK_EQ(bridge.spoken_track_pool[2], order_track(4u));
+    CHECK_EQ(bridge.spoken_track_pool[3], order_track(1u));
+    CHECK_EQ(bridge.spoken_track_pool[4], order_track(3u));
+
+    app.ui_router.active = DEN_UI_SCREEN_PODCAST_DETAIL;
+    app.podcasts.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    refs = den_library_bridge_podcast_tracks(&bridge, &count);
+    CHECK(refs != NULL);
+    CHECK_EQ(count, 3u);
+    CHECK_EQ(refs[0], order_track(0u));
+    CHECK_EQ(refs[1], order_track(2u));
+    CHECK_EQ(refs[2], order_track(4u));
+
+    app.podcasts.selected = 1u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    refs = den_library_bridge_podcast_tracks(&bridge, &count);
+    CHECK(refs != NULL);
+    CHECK_EQ(count, 2u);
+    CHECK_EQ(refs[0], order_track(1u));
+    CHECK_EQ(refs[1], order_track(3u));
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 static int profile_read(void *context, const char *path, void *buffer,
                         size_t capacity, size_t *out_size)
 {
@@ -1151,6 +1217,163 @@ static int open_records(struct index_fixture *fixture, uint32_t records)
                                          source.size) == DEN_OK
                ? 0
                : 1;
+}
+
+/* Replace one record's path with a string of any test-needed length. The new
+ * text region is appended to the fixture, so a long path does not overwrite
+ * its neighbours or get silently truncated by the patching helper. */
+static int append_fixture_path(struct index_fixture *fixture, uint32_t record,
+                               const char *path)
+{
+    uint64_t old_offset = fx_header64(fixture->bytes, 32u);
+    uint64_t old_bytes = fx_header64(fixture->bytes, 88u);
+    size_t path_bytes = strlen(path) + 1u;
+    size_t new_offset = (fixture->size + 4095u) & ~(size_t)4095u;
+    size_t new_size;
+    uint8_t *bytes;
+
+    if ((old_bytes > (uint64_t)UINT32_MAX)
+        || (path_bytes > (size_t)UINT32_MAX - (size_t)old_bytes))
+        return -1;
+    new_size = new_offset + (size_t)old_bytes + path_bytes;
+    bytes = (uint8_t *)realloc(fixture->bytes, new_size);
+    if (bytes == NULL)
+        return -1;
+    fixture->bytes = bytes;
+    memset(bytes + fixture->size, 0, new_size - fixture->size);
+    memcpy(bytes + new_offset, bytes + (size_t)old_offset, (size_t)old_bytes);
+    memcpy(bytes + new_offset + (size_t)old_bytes, path, path_bytes);
+    fx_put32(fx_record(bytes, record) + 8, (uint32_t)old_bytes);
+    fx_put64(bytes + 32, (uint64_t)new_offset);
+    fx_put64(bytes + 88, old_bytes + (uint64_t)path_bytes);
+    fixture->size = new_size;
+    return 0;
+}
+
+/* An over-long path has no comparison direction. It sits at the first binary
+ * search midpoint, after a valid podcast in path order; treating its refusal
+ * as cmp=-1 walks past that podcast. The documented skip policy must instead
+ * fall back to a walk and still discover the valid row exactly once. */
+static int case_overlong_path_does_not_invent_search_direction(void)
+{
+    struct index_fixture fixture;
+    den_model_track track = DEN_MODEL_TRACK_NONE;
+    uint32_t *order;
+    uint32_t pos = 0u;
+    uint32_t i;
+    char long_path[600];
+    char path[512];
+    char short_path[36];
+
+    fresh();
+    if (index_fixture_build(&fixture, 65u, 0u, 0u) != 0)
+        return 1;
+    patch_fixture_path(fixture.bytes, 0u, "/Podcasts/Show/ep.mp3");
+    for (i = 33u; i < 65u; ++i)
+    {
+        (void)snprintf(short_path, sizeof short_path, "/zz/%05u", i);
+        patch_fixture_path(fixture.bytes, i, short_path);
+    }
+    memcpy(long_path, "/Zebra/", 7u);
+    memset(long_path + 7, 'x', sizeof long_path - 8u);
+    long_path[sizeof long_path - 1u] = '\0';
+    /* Lowercase folding makes /zebra sort between /Podcasts and /zz. */
+    CHECK_EQ(append_fixture_path(&fixture, 1u, long_path), 0);
+
+    order = fx_order(fixture.bytes, DEN_INDEX_ORDER_PATH, 65u);
+    for (i = 2u; i < 33u; ++i)
+        order[pos++] = i;                 /* /Music, before /Podcasts */
+    order[pos++] = 0u;                   /* valid /Podcasts row */
+    order[pos++] = 1u;                   /* over-long /Zebra row at mid 32 */
+    for (i = 33u; i < 65u; ++i)
+        order[pos++] = i;                /* /zz, after /Zebra */
+    CHECK_EQ(pos, 65u);
+
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    source.reads = 0u;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+    CHECK_EQ(den_model_library_order_track(&bridge.library,
+                                           DEN_MODEL_LIBRARY_ORDER_PATH, 32u,
+                                           &track),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_path(&bridge.library, track, path, sizeof path),
+             DEN_MODEL_LIBRARY_ERR_BUFFER);
+    CHECK_EQ(bridge.podcast_count, 1u);
+    CHECK_EQ(bridge.podcast_groups[0].total, 1u);
+    CHECK_EQ(bridge.podcast_groups[0].count, 1u);
+    CHECK_EQ(bridge.spoken_pool_used, 1u);
+    CHECK_EQ(bridge.podcast_groups[0].refs[0], order_track(31u));
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
+/* Exact 2^32 and above-2^32 sums must not wrap either progress or remaining
+ * time. The latter's remaining value is one millisecond above the established
+ * uint32_t text-formatter boundary and therefore saturates there explicitly. */
+static int case_spoken_totals_do_not_wrap_at_32_bits(void)
+{
+    struct index_fixture fixture;
+    struct den_model_library_track_info info;
+    struct den_state_media handle;
+    den_library_spoken_source row;
+    uint32_t i;
+
+    fresh();
+    if (index_fixture_build(&fixture, 60u, 0u, 0u) != 0)
+        return 1;
+    fx_put32(fx_record(fixture.bytes, 0u) + 28, UINT32_MAX);
+    fx_put32(fx_record(fixture.bytes, 1u) + 28, UINT32_MAX);
+    fx_put32(fx_record(fixture.bytes, 2u) + 28, 2u); /* duration = 2^33 */
+    fx_put32(fx_record(fixture.bytes, 3u) + 28, UINT32_MAX);
+    fx_put32(fx_record(fixture.bytes, 4u) + 28, 1u); /* duration = 2^32 */
+    source.bytes = fixture.bytes;
+    source.size = (uint64_t)fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source,
+                                           source.size),
+             DEN_OK);
+
+    CHECK_EQ(tsm_format(), 0);
+    handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&s_resume_prefs, &handle), DEN_OK);
+    app.prefs = &s_resume_prefs;
+    memset(&row, 0, sizeof row);
+    row.path = "Audiobooks/Book/ch.mp3";
+    for (i = 0u; i < 5u; ++i)
+    {
+        row.track = order_track(i);
+        row.content_hash = 0xABC0000000000000ull + i;
+        row.album = (i < 3u) ? "Above" : "Exact";
+        CHECK_EQ(den_library_bridge_add_spoken(&bridge, &row), DEN_OK);
+    }
+    CHECK_EQ(den_library_bridge_track_info(&bridge, order_track(0u), &info), 0);
+    CHECK_EQ(den_prefs_save_resume(&s_resume_prefs, info.content_hash,
+                                   UINT32_MAX),
+             DEN_OK);
+    CHECK_EQ(den_library_bridge_track_info(&bridge, order_track(1u), &info), 0);
+    CHECK_EQ(den_prefs_save_resume(&s_resume_prefs, info.content_hash, 1u),
+             DEN_OK); /* elapsed = 2^32 */
+    CHECK_EQ(den_library_bridge_track_info(&bridge, order_track(3u), &info), 0);
+    CHECK_EQ(den_prefs_save_resume(&s_resume_prefs, info.content_hash,
+                                   UINT32_MAX),
+             DEN_OK);
+
+    app.ui_router.active = DEN_UI_SCREEN_AUDIOBOOK_DETAIL;
+    app.audiobooks.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.audiobook_detail.meta.progress_255, 127u);
+    CHECK_STR(app.audiobook_detail.meta.remaining, "71582:47");
+
+    app.audiobooks.selected = 1u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(app.audiobook_detail.meta.progress_255, 254u);
+    CHECK_STR(app.audiobook_detail.meta.remaining, "0:00"); /* one ms */
+
+    index_fixture_free(&fixture);
+    return 0;
 }
 
 /* >128 albums behind the window: album #199 opens and drills down exactly. */
@@ -2045,6 +2268,8 @@ int main(void)
           case_playlist_cap_and_refusals },
         { "podcasts and audiobooks group by album",
           case_spoken_grouping_and_details },
+        { "interleaved spoken groups keep their own refs",
+          case_spoken_interleaved_groups_keep_their_own_refs },
         { "Sonic DNA validates hash, CRC and size", case_profile },
         { "covers are named by the content hash",
           case_covers_are_named_by_the_hash },
@@ -2054,6 +2279,10 @@ int main(void)
           case_five_thousand_tracks_stay_whole },
         { "large library discovers spoken prefixes with bounded reads",
           case_large_library_spoken_and_bounded_reads },
+        { "an over-long path does not invent a search direction",
+          case_overlong_path_does_not_invent_search_direction },
+        { "spoken totals do not wrap at 32 bits",
+          case_spoken_totals_do_not_wrap_at_32_bits },
         { "two-segment ORDER_PATH M3U lookup and batch hash resolution",
           case_two_segment_m3u_and_resolve_hashes },
         { "display text truncates where the strict path refuses",

@@ -143,7 +143,12 @@ static den_state_status visit(void *ctx, uint16_t type, uint32_t key,
     return DEN_STATE_OK;
 }
 
-static void inspect_log(uint64_t start)
+/* Returns 1 when the log opened under this reading, 0 when it did not.
+ * An open failure is not itself counted here: the MBR is read under both
+ * units and exactly one of them is expected to open (the firmware chooses
+ * the same way), so the caller counts the failure only when no reading of
+ * the entry opens at all. */
+static int inspect_log(uint64_t start)
 {
     struct den_state_media media = {&start, log_read, refuse_write, refuse_flush};
     struct den_state_log log;
@@ -151,9 +156,11 @@ static void inspect_log(uint64_t start)
     den_state_status status = den_state_log_open(&log, &media, NULL, 0);
     printf("state partition candidate byte=%" PRIu64 " %s\n",
            start, den_state_strerror(status));
-    if (status == DEN_STATE_OK &&
-        den_state_log_read(&log, scratch, sizeof scratch, visit, NULL) != DEN_STATE_OK)
+    if (status != DEN_STATE_OK)
+        return 0;
+    if (den_state_log_read(&log, scratch, sizeof scratch, visit, NULL) != DEN_STATE_OK)
         ++failures;
+    return 1;
 }
 
 int main(int argc, char **argv)
@@ -185,10 +192,20 @@ int main(int argc, char **argv)
         mbr[510] == 0x55 && mbr[511] == 0xaa) {
         for (unsigned i = 0; i < 4; ++i) {
             const uint8_t *entry = mbr + 446 + 16*i;
+            int tried = 0, opened = 0;
             if (entry[4] != 0xdf || !le32(entry+8)) continue;
             for (uint64_t unit = 512; unit <= 4096; unit *= 8)
-                if (le32(entry+12)*unit >= DEN_STATE_PARTITION_BYTES)
-                    inspect_log(le32(entry+8)*unit);
+                if (le32(entry+12)*unit >= DEN_STATE_PARTITION_BYTES) {
+                    tried = 1;
+                    opened |= inspect_log(le32(entry+8)*unit);
+                }
+            /* A state partition no reading opens is broken evidence, not a
+             * report: until now the open failure printed and the tool still
+             * exited 0. */
+            if (tried && !opened) {
+                printf("  state partition entry %u: no reading opens the log\n", i);
+                ++failures;
+            }
         }
     }
     close(fd);

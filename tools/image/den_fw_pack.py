@@ -50,10 +50,16 @@ This tool therefore needs to be told which seed to sign with:
                          public on purpose and must never ship;
     --privkey-hex HEX    32 bytes, a seed the release key's owner has generated
                          offline; only a bootloader compiled with that public
-                         half accepts the result.
+                         half accepts the result;
+    --privkey-file PATH  the same seed read from a file, so it never appears
+                         in a process's argument list, where every user on the
+                         machine can read it;
+    DEN_FW_PACK_SEED_HEX the same seed in the environment, for a caller (CI)
+                         that already holds it as a secret.
 
 There is no default, because a default is a key somebody forgets they used.
-The public half is printed with the result, and a warning names the mismatch
+Exactly one source may be named: two keys is a refusal, not a preference. The
+public half is printed with the result, and a warning names the mismatch
 when the seed is not the development one.
 
 Refusals this tool makes rather than reports (§1.4, §10.3, §12.8):
@@ -64,8 +70,9 @@ Refusals this tool makes rather than reports (§1.4, §10.3, §12.8):
   * the payload may not be empty, may not exceed `DEN_IMAGE_MAX_BYTES` (8 MiB,
     the slot capacity `den_verify_slot` enforces), and may not run past the DRAM
     window of §1.4 (0x08000000-0x0C000000);
-  * `--out-part` and `--out-update` need `--dev` or `--privkey-hex`, and both
-    at once is a refusal, not a preference.
+  * `--out-part` and `--out-update` need a key -- `--dev`, `--privkey-hex`,
+    `--privkey-file` or `DEN_FW_PACK_SEED_HEX` -- and two sources at once is
+    a refusal, not a preference.
 
 Standard library only, per §13.13. `--selftest` builds a dummy firmware, packs
 it, decodes every record back with literal offsets and literal sector numbers,
@@ -510,26 +517,62 @@ def validate(payload, load_address):
             % (len(payload), load_address, DRAM_END))
 
 
+SEED_ENV = "DEN_FW_PACK_SEED_HEX"
+
+
+def _parse_seed_hex(text, source):
+    """One 32-byte seed from hex text, refused by name when it is wrong."""
+    try:
+        seed = bytes.fromhex(text.strip())
+    except ValueError:
+        raise SystemExit("REFUSED: %s is not hexadecimal" % source)
+    if len(seed) != 32:
+        raise SystemExit("REFUSED: %s is %d bytes; an ed25519 seed is 32"
+                         % (source, len(seed)))
+    return seed
+
+
 def seed_from(args):
-    if args.dev and args.key_seed_hex:
+    """The one key to sign with, from exactly one named source.
+
+    The file and environment forms exist so the seed never has to appear in
+    a process's argument list, where every user on the machine can read it;
+    the hex form stays for a person typing at a terminal.
+    """
+    env_hex = os.environ.get(SEED_ENV)
+    sources = []
+    if args.dev:
+        sources.append("--dev")
+    if args.key_seed_hex:
+        sources.append("--privkey-hex")
+    if args.key_seed_file:
+        sources.append("--privkey-file")
+    if env_hex is not None:
+        sources.append(SEED_ENV)
+    if len(sources) > 1:
         raise SystemExit(
-            "REFUSED: --dev and --privkey-hex name two keys; §10.4 has one, and "
-            "this tool will not guess which you meant")
+            "REFUSED: %s name two keys; §10.4 has one, and this tool will not "
+            "guess which you meant" % " and ".join(sources))
     if args.dev:
         return DEV_SEED, "development key (den_boot_key.c, not for release)"
     if args.key_seed_hex:
+        return (_parse_seed_hex(args.key_seed_hex, "--privkey-hex"),
+                "caller-supplied seed")
+    if args.key_seed_file:
         try:
-            seed = bytes.fromhex(args.key_seed_hex)
-        except ValueError:
-            raise SystemExit("REFUSED: --privkey-hex is not hexadecimal")
-        if len(seed) != 32:
-            raise SystemExit("REFUSED: --privkey-hex is %d bytes; an ed25519 seed "
-                             "is 32" % len(seed))
-        return seed, "caller-supplied seed"
+            with open(args.key_seed_file, "r") as handle:
+                text = handle.read()
+        except OSError as error:
+            raise SystemExit("REFUSED: cannot read %s: %s"
+                             % (args.key_seed_file, error))
+        return (_parse_seed_hex(text, "--privkey-file %s" % args.key_seed_file),
+                "seed file %s" % args.key_seed_file)
+    if env_hex is not None:
+        return _parse_seed_hex(env_hex, SEED_ENV), "seed from %s" % SEED_ENV
     raise SystemExit(
         "REFUSED: --out-part/--out-update signs the manifest, so it needs a key: "
-        "--dev (the public development seed) or --privkey-hex (32 bytes, from "
-        "the release key's owner)")
+        "--dev (the public development seed), --privkey-hex, --privkey-file, "
+        "or %s (32 bytes, from the release key's owner)" % SEED_ENV)
 
 
 # --- the command ------------------------------------------------------------
@@ -675,6 +718,10 @@ def build_parser():
     parser.add_argument("--privkey-hex", "--key-seed", dest="key_seed_hex",
                         default=None,
                         help="sign with this 32-byte ed25519 seed, as hex")
+    parser.add_argument("--privkey-file", dest="key_seed_file", default=None,
+                        help="sign with the 32-byte ed25519 seed in this file "
+                             "(hex; the seed stays out of the argument list), "
+                             "or set %s in the environment" % SEED_ENV)
     parser.add_argument("--key-id", type=lambda text: int(text, 0), default=KEY_ID,
                         help="the manifest's key label (default 0x%04x)" % KEY_ID)
     parser.add_argument("--slot-state", choices=("trying", "good"), default="trying",

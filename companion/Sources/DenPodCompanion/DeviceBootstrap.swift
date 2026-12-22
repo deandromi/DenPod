@@ -62,7 +62,13 @@ public struct DeviceJSONFile: Codable, Equatable, Sendable {
     /// `"0.0.0"` firmware or bootloader version never erases a real reported
     /// version already on the volume, and a newer zero board never erases a
     /// non-zero one (`effectiveBoardID` already ignores zero).
-    public func merging(newer: DeviceJSONFile) -> DeviceJSONFile {
+    ///
+    /// `failureCode` follows the same keep-the-old rule for a nil newer
+    /// value — an unknown must not erase a recorded failure — so clearing a
+    /// failure is an explicit act (`clearFailureCode`), never a side effect
+    /// of writing a record that does not mention one.
+    public func merging(newer: DeviceJSONFile,
+                        clearFailureCode: Bool = false) -> DeviceJSONFile {
         DeviceJSONFile(
             name: nonEmpty(newer.name) ?? name,
             version: meaningfulVersion(newer.version)
@@ -72,7 +78,7 @@ public struct DeviceJSONFile: Codable, Equatable, Sendable {
                 ?? meaningfulVersion(effectiveBootloaderVersion)
                 ?? newer.effectiveBootloaderVersion ?? effectiveBootloaderVersion,
             board: newer.effectiveBoardID ?? effectiveBoardID,
-            failureCode: newer.failureCode ?? failureCode)
+            failureCode: clearFailureCode ? nil : (newer.failureCode ?? failureCode))
     }
 
     private func nonEmpty(_ value: String?) -> String? {
@@ -161,19 +167,26 @@ public enum DeviceBootstrap {
 
     /// Write `device.json`, preserving fields already on the volume that the
     /// new record does not know (see `DeviceJSONFile.merging`).
+    ///
+    /// `clearFailureCode` is the explicit way to retire a recorded failure:
+    /// a plain write never clears one, because a record that does not mention
+    /// a failure does not know it is gone. Call it only with evidence the
+    /// failure is resolved — a confirmed install or a clean report.
     public static func writeDeviceJSON(at mountURL: URL,
                                        deviceName: String,
                                        version: String?,
                                        bootloader: String?,
                                        boardID: UInt32?,
-                                       failureCode: String? = nil) throws {
+                                       failureCode: String? = nil,
+                                       clearFailureCode: Bool = false) throws {
         let incoming = DeviceJSONFile(
             name: deviceName.isEmpty ? nil : deviceName,
             version: version,
             bootloader: bootloader,
             board: boardID,
             failureCode: failureCode)
-        let merged = (readDeviceJSON(at: mountURL) ?? DeviceJSONFile()).merging(newer: incoming)
+        let merged = (readDeviceJSON(at: mountURL) ?? DeviceJSONFile())
+            .merging(newer: incoming, clearFailureCode: clearFailureCode)
 
         let target = deviceJSONTargetURL(at: mountURL)
         if target.lastPathComponent == deviceJSONFileName {
@@ -185,6 +198,23 @@ public enum DeviceBootstrap {
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         let data = try encoder.encode(merged)
         try data.write(to: target, options: [.atomic])
+    }
+
+    /// Explicitly retire the recorded `failureCode`, preserving every other
+    /// field the volume already holds. Returns true when a code was cleared;
+    /// false when there was nothing to clear (no file, or no code in it).
+    public static func clearFailureCode(at mountURL: URL) throws -> Bool {
+        guard let current = readDeviceJSON(at: mountURL),
+              current.failureCode != nil else {
+            return false
+        }
+        try writeDeviceJSON(at: mountURL,
+                            deviceName: current.name ?? "",
+                            version: current.version,
+                            bootloader: current.effectiveBootloaderVersion,
+                            boardID: current.effectiveBoardID,
+                            clearFailureCode: true)
+        return true
     }
 
     /// Write an empty, valid `/denpod-index` when none is there (or the one
@@ -220,10 +250,12 @@ public enum DeviceBootstrap {
 /// A volume name §8.8's one format may write, as the app validates it before
 /// the helper is asked. Mirrors `PrivilegedCommand.validateVolumeName` in
 /// `DenPodHelper` (the helper target cannot import this library): HFS+'s
-/// 31-character limit, printable ASCII only, no path syntax and no leading or
-/// trailing space. An apostrophe is a name, not syntax — `DEANDRO'S IPOD` —
-/// because every execution path passes the name as one `argv` element, never
-/// through a shell.
+/// 31-character limit, printable ASCII only, no path syntax, no leading or
+/// trailing space, and no leading dash — one `argv` element that begins with
+/// `-` is read by `diskutil`'s option parser as a flag, not as the name. An
+/// apostrophe is a name, not syntax — `DEANDRO'S IPOD` — because every
+/// execution path passes the name as one `argv` element, never through a
+/// shell.
 public enum VolumeNameValidator {
 
     public static func isValid(_ value: String) -> Bool {
@@ -232,6 +264,7 @@ public enum VolumeNameValidator {
             return false
         }
         guard value.first != " ", value.last != " " else { return false }
+        guard value.first != "-" else { return false }
         guard !value.contains("..") else { return false }
         let refused: Set<Character> = ["/", ":", "\"", "\\", "$", "`", ";", "|", "&", "<", ">"]
         return !value.contains(where: { refused.contains($0) })

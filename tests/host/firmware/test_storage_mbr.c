@@ -15,20 +15,21 @@
  *
  * The disambiguation rule under test (den_storage.h): exactly one reading
  * validating exposes its windows; both validating with the same windows
- * exposes them; both validating differently exposes the reading that found
- * music (or nothing, when both found different music); neither exposes
- * nothing. An entry past the drive disqualifies only itself. The nested
+ * exposes them; both validating differently, or neither, exposes nothing.
+ * An entry past the drive disqualifies its whole reading (§9.2). The nested
  * MBR, GPT and raw-HFS+ fallbacks are exercised through their helpers over
- * the same sparse disk.
+ * the same sparse disk. GPT cases name IDENTIFY's logical unit explicitly.
  */
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "den_fake_i2c.h"
+#include "den_bootstate.h"
 #include "den_hw.h"
 #include "den_msc.h"
 #include "den_pmu.h"
+#include "den_records.h"
 #include "den_state_log.h"
 #include "den_storage.h"
 #include "den_test.h"
@@ -213,6 +214,7 @@ static void build_mbr(uint32_t shift)
     memset(&pages, 0, sizeof pages);
     page_count = 0u;
     storage.ident.sectors = DRIVE_SECTORS;
+    storage.ident.sector_bytes = SECTOR_BYTES;
 
     for (i = 0u; i < 3u; ++i) {
         uint8_t *entry = &mbr[446u + (i * 16u)];
@@ -273,11 +275,14 @@ enum {
     FAKE_MODE_NONE = 0,
     FAKE_MODE_READ,
     FAKE_MODE_WRITE,
-    FAKE_MODE_IDENTIFY
+    FAKE_MODE_IDENTIFY,
+    FAKE_MODE_FLUSH_ERROR
 };
 
 static uint8_t fake_disk[SECTOR_BYTES];
 static uint8_t fake_ident[SECTOR_BYTES];
+static uint8_t fake_records[6u][SECTOR_BYTES];
+static uint8_t fake_flush_error;
 static uint32_t fake_now_ms;
 static uint32_t fake_yield_count;
 static uint32_t fake_mmio_writes;
@@ -338,6 +343,18 @@ static uint32_t fake_captured_sector(void)
            | ((fake_lba3 & 0x0Fu) << 24);
 }
 
+static uint8_t *fake_sector_data(uint32_t sector)
+{
+    if (sector == FAKE_SECTOR)
+        return fake_disk;
+    if ((sector >= DEN_RECORDS_SECTOR)
+        && (sector < (DEN_RECORDS_SECTOR + 6u)))
+    {
+        return fake_records[sector - DEN_RECORDS_SECTOR];
+    }
+    return NULL;
+}
+
 static void fake_advance_sector(void)
 {
     fake_pos += 1u;
@@ -363,9 +380,10 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
         }
         else if (fake_mode == FAKE_MODE_READ)
         {
-            if ((fake_cur_sector == FAKE_SECTOR)
-                && (fake_sector_pos < SECTOR_BYTES))
-                byte = fake_disk[fake_sector_pos];
+            uint8_t *data = fake_sector_data(fake_cur_sector);
+
+            if ((data != NULL) && (fake_sector_pos < SECTOR_BYTES))
+                byte = data[fake_sector_pos];
             else
                 byte = 0u;
             fake_advance_sector();
@@ -376,7 +394,10 @@ static uint8_t fake_in8(void *context, enum den_ata_reg reg)
     {
         /* den_ata reads its status byte from ALT_STATUS (the read that does
          * not clear a pending interrupt); RDY alone when idle or done,
-         * RDY|DRQ while data is moving. */
+         * RDY|DRQ while data is moving. ERR with RDY fails only the flush
+         * completion, after the promotion's state write has already landed. */
+        if (fake_mode == FAKE_MODE_FLUSH_ERROR)
+            return 0x41u;
         if ((fake_mode == FAKE_MODE_READ)
             || (fake_mode == FAKE_MODE_WRITE)
             || (fake_mode == FAKE_MODE_IDENTIFY))
@@ -393,14 +414,14 @@ static void fake_out8(void *context, enum den_ata_reg reg, uint8_t value)
     (void)context;
     if (reg == DEN_ATA_REG_DATA)
     {
-        if ((fake_mode == FAKE_MODE_WRITE)
-            && (fake_cur_sector == FAKE_SECTOR)
-            && (fake_sector_pos < SECTOR_BYTES))
-        {
-            fake_disk[fake_sector_pos] = value;
-        }
         if (fake_mode == FAKE_MODE_WRITE)
+        {
+            uint8_t *data = fake_sector_data(fake_cur_sector);
+
+            if ((data != NULL) && (fake_sector_pos < SECTOR_BYTES))
+                data[fake_sector_pos] = value;
             fake_advance_sector();
+        }
         return;
     }
     if (reg == DEN_ATA_REG_COUNT)
@@ -446,7 +467,8 @@ static void fake_out8(void *context, enum den_ata_reg reg, uint8_t value)
         }
         else if ((value == 0xE7u) || (value == 0xEAu)) /* FLUSH CACHE (EXT) */
         {
-            fake_mode = FAKE_MODE_NONE;
+            fake_mode = (fake_flush_error != 0u) ? FAKE_MODE_FLUSH_ERROR
+                                                 : FAKE_MODE_NONE;
             fake_total = 0u;
             fake_flush_cmds += 1u;
         }
@@ -475,6 +497,8 @@ static int setup_sleep_storage(void)
     memset(&sleep_storage, 0, sizeof sleep_storage);
     memset(fake_disk, 0, sizeof fake_disk);
     memset(fake_ident, 0, sizeof fake_ident);
+    memset(fake_records, 0, sizeof fake_records);
+    fake_flush_error = 0u;
     fake_now_ms = 0u;
     fake_yield_count = 0u;
     fake_mmio_writes = 0u;
@@ -543,7 +567,122 @@ static int setup_sleep_storage(void)
     return 0;
 }
 
+static int fake_record_index(uint64_t sector, uint32_t *index)
+{
+    if ((sector < DEN_RECORDS_SECTOR)
+        || (sector >= (DEN_RECORDS_SECTOR + 6u)))
+    {
+        return 0;
+    }
+    *index = (uint32_t)(sector - DEN_RECORDS_SECTOR);
+    return 1;
+}
+
+static den_refusal fake_record_read_io(den_sector_io *self, uint64_t sector,
+                                       uint32_t count, uint8_t *into)
+{
+    uint32_t i;
+
+    (void)self;
+    if ((into == NULL) || (count == 0u))
+        return DEN_REFUSE_ARGUMENT;
+    for (i = 0u; i < count; ++i)
+    {
+        uint64_t at = sector + i;
+        uint32_t index;
+
+        if ((at < sector) || (fake_record_index(at, &index) == 0))
+            return DEN_REFUSE_RANGE;
+        memcpy(into + (i * SECTOR_BYTES), fake_records[index], SECTOR_BYTES);
+    }
+    return DEN_REFUSE_NONE;
+}
+
+static den_refusal fake_record_write_io(den_sector_io *self, uint64_t sector,
+                                        uint32_t count, const uint8_t *from)
+{
+    uint32_t i;
+
+    (void)self;
+    if ((from == NULL) || (count == 0u))
+        return DEN_REFUSE_ARGUMENT;
+    for (i = 0u; i < count; ++i)
+    {
+        uint64_t at = sector + i;
+        uint32_t index;
+
+        if ((at < sector) || (fake_record_index(at, &index) == 0))
+            return DEN_REFUSE_RANGE;
+        memcpy(fake_records[index], from + (i * SECTOR_BYTES), SECTOR_BYTES);
+    }
+    return DEN_REFUSE_NONE;
+}
+
+static void fake_record_io_init(den_sector_io *io)
+{
+    memset(io, 0, sizeof *io);
+    io->read = fake_record_read_io;
+    io->write = fake_record_write_io;
+    io->sector_bytes = SECTOR_BYTES;
+}
+
+static int setup_trying_promotion_storage(void)
+{
+    den_sector_io io;
+    den_boot_header header;
+    den_boot_state state;
+    den_boot_state next;
+    den_boot_state_cache cache;
+
+    if (setup_sleep_storage() != 0)
+        return 1;
+    fake_record_io_init(&io);
+    memset(&header, 0, sizeof header);
+    header.format_version = DEN_RECORD_FORMAT_VERSION;
+    header.board_id = 1u;
+    header.image_capacity = DEN_IMAGE_MAX_BYTES;
+    CHECK_EQ(den_header_write(&io, &header), DEN_REFUSE_NONE);
+
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&io, &state, &cache), DEN_REFUSE_NONE);
+    next = state;
+    next.active_slot = 0u;
+    next.slot_state[0] = (uint16_t)DEN_SLOT_TRYING;
+    next.slot_state[1] = (uint16_t)DEN_SLOT_EMPTY;
+    next.attempts[0] = 1u;
+    next.attempts[1] = 0u;
+    CHECK_EQ(den_state_write(&io, &next, &state, &cache), DEN_REFUSE_NONE);
+    return 0;
+}
+
 /* --- cases ---------------------------------------------------------------- */
+
+/* The fallback promotion writes TRYING -> GOOD before flushing. A flush ERR
+ * must reach the caller rather than being void-cast into a false success. */
+static int case_fallback_promotion_propagates_flush_failure(void)
+{
+    den_sector_io io;
+    den_boot_state state;
+    den_boot_state_cache cache;
+
+    if (setup_trying_promotion_storage() != 0)
+        return 1;
+    fake_flush_error = 1u;
+    CHECK_EQ(den_storage_promote_active(&sleep_storage), DEN_ERR_STATE);
+    CHECK_EQ(fake_flush_cmds, 1u);
+    CHECK(fake_write_cmds > 0u);
+
+    /* The error is specifically the following flush, not a failed state
+     * write: the promoted record is present when read back through the seam. */
+    fake_record_io_init(&io);
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_GOOD);
+    CHECK_EQ(state.attempts[0], 0u);
+    return 0;
+}
 
 /* The diskutil table: words in 512-byte sectors. The block reading of this
  * table also fits the drive (the fixture drive is large on purpose) but its
@@ -588,30 +727,17 @@ static int case_ambiguous_table_is_refused(void)
 }
 
 /* The split table: state validates only under the sector reading, music
- * only under the block reading. Both readings validate differently, but
- * only one found music — exposing that music window beats exposing
- * nothing, so the reading with music is chosen whole (and state, which
- * only the other reading saw, is not assembled in from it). */
-static int case_split_validation_prefers_music(void)
+ * only under the block reading. Different validating readings expose no
+ * windows at all (§9.2); music on one side does not break the tie. */
+static int case_split_validation_is_refused(void)
 {
-    uint64_t base = 0u;
-    uint64_t length = 0u;
-
     build_mbr(0u);
     plant_state_bank(STATE_START_SECTORS);
     plant_music_header(((uint64_t)MUSIC_START_SECTORS
                         << DEN_MSC_BLOCK_SHIFT)
                        + 2u);
-    CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 1);
-    CHECK_EQ(storage.have_music, 1u);
-    CHECK_EQ(storage.have_state, 0u);
-    CHECK_EQ(den_storage_music_window(&storage, &base, &length), 1);
-    CHECK_EQ(base, ((uint64_t)MUSIC_START_SECTORS << DEN_MSC_BLOCK_SHIFT)
-                       * SECTOR_BYTES);
-    CHECK_EQ(length, ((uint64_t)MUSIC_COUNT_SECTORS << DEN_MSC_BLOCK_SHIFT)
-                         * SECTOR_BYTES);
-    CHECK_EQ(den_storage_state_window(&storage, &base, &length), 0);
-    return 0;
+    CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 0);
+    return check_no_windows();
 }
 
 /* One kind validating is enough to choose the reading; the other kind,
@@ -644,30 +770,20 @@ static int case_alternate_music_header_validates(void)
     return check_layout_windows();
 }
 
-/* A recognised entry naming a span past the drive disqualifies only that
- * entry: this table's music entry runs off the end (in sectors), so music
- * is not exposed — but the state entry of the same reading still
- * validates and is exposed, instead of the whole table being refused. */
-static int case_past_the_drive_skips_only_that_entry(void)
+/* A recognised entry naming a span past the drive disqualifies the whole
+ * reading, including the state window that otherwise validates beside it. */
+static int case_past_the_drive_disqualifies_the_reading(void)
 {
-    uint64_t base = 0u;
-    uint64_t length = 0u;
-
     build_mbr(0u);
     plant_at_true_bases();
     /* Music entry (index 2): a count that runs off the drive. */
     put_le32(&mbr[446u + (2u * 16u) + 12u], DRIVE_SECTORS);
-    CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 1);
-    CHECK_EQ(storage.have_music, 0u);
-    CHECK_EQ(storage.have_state, 1u);
-    CHECK_EQ(den_storage_music_window(&storage, &base, &length), 0);
-    CHECK_EQ(den_storage_state_window(&storage, &base, &length), 1);
-    CHECK_EQ(base, (uint64_t)STATE_START_SECTORS * SECTOR_BYTES);
-    return 0;
+    CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 0);
+    return check_no_windows();
 }
 
-/* An extra out-of-bounds 0xAF entry beside a good one must not poison the
- * reading: the good music and state windows are still exposed. */
+/* An extra out-of-bounds 0xAF entry beside good ones poisons the complete
+ * reading too; validators cannot rescue only the entries that fit. */
 static int case_oob_entry_beside_good_ones(void)
 {
     uint8_t *entry = &mbr[446u + (3u * 16u)];
@@ -677,8 +793,30 @@ static int case_oob_entry_beside_good_ones(void)
     entry[4] = DEN_STORAGE_TYPE_HFS;
     put_le32(&entry[8], (uint32_t)DRIVE_SECTORS);
     put_le32(&entry[12], 100u);
+    CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 0);
+    return check_no_windows();
+}
+
+/* Exact-end is different from past-end: a partition whose last byte is the
+ * drive's last byte remains admissible, while one more sector is refused. */
+static int case_exact_drive_end_is_not_past_the_drive(void)
+{
+    uint8_t *entry = &mbr[446u + (2u * 16u)];
+
+    build_mbr(0u);
+    plant_at_true_bases();
+    storage.ident.sectors = MUSIC_START_SECTORS + MUSIC_COUNT_SECTORS;
     CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 1);
-    return check_layout_windows();
+    CHECK_EQ(storage.have_music, 1u);
+    CHECK_EQ(storage.have_state, 1u);
+
+    build_mbr(0u);
+    plant_at_true_bases();
+    storage.ident.sectors = MUSIC_START_SECTORS + MUSIC_COUNT_SECTORS;
+    entry = &mbr[446u + (2u * 16u)];
+    put_le32(&entry[12], (uint32_t)MUSIC_COUNT_SECTORS + 1u);
+    CHECK_EQ(den_storage_probe_mbr(&storage, mbr, &probe), 0);
+    return check_no_windows();
 }
 
 /* Nested MBR: the outer 0xAF entry points at a sector that is itself a
@@ -720,6 +858,40 @@ static int case_nested_mbr_reaches_music(void)
     return 0;
 }
 
+/* A bad inner entry after a good one still disqualifies the nested reading:
+ * the probe may not return the good window before it has checked the table. */
+static int case_nested_oob_disqualifies_the_reading(void)
+{
+    uint8_t *entry;
+    struct test_page *nested;
+
+    build_mbr(0u);
+    memset(mbr, 0, sizeof mbr);
+    entry = &mbr[446u];
+    entry[4] = DEN_STORAGE_TYPE_HFS;
+    put_le32(&entry[8], 1000u);
+    put_le32(&entry[12], 400000u);
+    mbr[510] = 0x55u;
+    mbr[511] = 0xAAu;
+
+    nested = page_at(1000u, 1);
+    memset(nested->bytes, 0, SECTOR_BYTES);
+    nested->bytes[446u + 4u] = DEN_STORAGE_TYPE_HFS;
+    put_le32(&nested->bytes[446u + 8u], 2000u);
+    put_le32(&nested->bytes[446u + 12u], 32768u);
+    nested->bytes[462u + 4u] = DEN_STORAGE_TYPE_HFS;
+    put_le32(&nested->bytes[462u + 8u], (uint32_t)DRIVE_SECTORS);
+    put_le32(&nested->bytes[462u + 12u], 100u);
+    nested->bytes[510] = 0x55u;
+    nested->bytes[511] = 0xAAu;
+    plant_music_header(3002u);
+
+    CHECK_EQ(den_storage_probe_nested_mbr(&storage, mbr, &probe,
+                                          fake_read_sector, NULL),
+             0);
+    return check_no_windows();
+}
+
 /* GPT behind a protective 0xEE entry: header at LBA 1 (512-byte units),
  * an unused zero-GUID slot, then Apple's HFS+ GUID entry. Without the
  * protective entry the same disk is not probed as GPT at all. */
@@ -744,7 +916,8 @@ static int case_gpt_behind_protective_entry(void)
     memset(header->bytes, 0, SECTOR_BYTES);
     memcpy(header->bytes, "EFI PART", 8u);
     put_le32(&header->bytes[12], 92u);   /* header size */
-    put_le64(&header->bytes[16], 1u);    /* MyLBA */
+    put_le32(&header->bytes[16], 0xA5A55A5Au); /* HeaderCRC32, not MyLBA */
+    put_le64(&header->bytes[24], 1u);    /* MyLBA (UEFI offset 24) */
     put_le64(&header->bytes[72], 2u);    /* entries LBA */
     put_le32(&header->bytes[80], 4u);    /* entry count */
     put_le32(&header->bytes[84], 128u);  /* entry size */
@@ -756,6 +929,7 @@ static int case_gpt_behind_protective_entry(void)
     put_le64(&entries->bytes[128 + 32], 50000u);
     put_le64(&entries->bytes[128 + 40], 50000u + 32767u);
     plant_music_header(50002u);
+    storage.ident.sectors = 50000u + 32768u; /* last LBA is exactly in range */
 
     CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
                                    NULL),
@@ -768,6 +942,157 @@ static int case_gpt_behind_protective_entry(void)
     CHECK_EQ(den_storage_music_window(&storage, &base, &length), 1);
     CHECK_EQ(base, 50000u * SECTOR_BYTES);
     CHECK_EQ(length, 32768u * SECTOR_BYTES);
+
+    /* One sector beyond that exact end is refused, as are overflowing LBAs
+     * and an entry array whose logical byte range wraps or leaves the drive. */
+    put_le64(&entries->bytes[128 + 40], storage.ident.sectors);
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+    CHECK_EQ(storage.have_music, 0u);
+    put_le64(&entries->bytes[128 + 40], UINT64_MAX);
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+    put_le64(&entries->bytes[128 + 40], 50000u + 32767u);
+    put_le64(&header->bytes[72], UINT64_MAX);
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+    put_le64(&header->bytes[72], 2u);
+    storage.ident.sectors = UINT64_MAX;
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+    return check_no_windows();
+}
+
+/* Native 4Kn: logical LBA 1 is callback sector 8, but MyLBA still names 1.
+ * Logical partition LBAs and the entry array convert explicitly to the
+ * callback's 512-byte sectors. MyLBA 8 and unknown logical units are refused
+ * rather than treated as an alternate header location or a guessed unit. */
+static int case_gpt_native_4kn_uses_explicit_logical_units(void)
+{
+    static const uint8_t hfs_guid[16] = {
+        0x00u, 0x53u, 0x46u, 0x48u, 0x00u, 0x00u, 0xAAu, 0x11u,
+        0xAAu, 0x11u, 0x00u, 0x30u, 0x65u, 0x43u, 0xECu, 0xACu
+    };
+    uint64_t base = 0u;
+    uint64_t length = 0u;
+    struct test_page *header;
+    struct test_page *entries;
+
+    build_mbr(0u);
+    memset(mbr, 0, sizeof mbr);
+    mbr[446u + 4u] = 0xEEu;
+    mbr[510] = 0x55u;
+    mbr[511] = 0xAAu;
+    storage.ident.sector_bytes = 4096u;
+    storage.ident.sectors = DRIVE_SECTORS / 8u;
+
+    header = page_at(8u, 1);
+    memset(header->bytes, 0, SECTOR_BYTES);
+    memcpy(header->bytes, "EFI PART", 8u);
+    put_le32(&header->bytes[12], 92u);
+    put_le32(&header->bytes[16], 0x5A5AA5A5u);
+    put_le64(&header->bytes[24], 8u); /* wrong: MyLBA is logical, not physical */
+    put_le64(&header->bytes[72], 2u); /* logical entries LBA -> sector 16 */
+    put_le32(&header->bytes[80], 4u);
+    put_le32(&header->bytes[84], 128u);
+
+    entries = page_at(16u, 1);
+    memset(entries->bytes, 0, SECTOR_BYTES);
+    memcpy(&entries->bytes[128], hfs_guid, 16u);
+    put_le64(&entries->bytes[128 + 32], 6250u);
+    put_le64(&entries->bytes[128 + 40], 6250u + 4095u);
+    plant_music_header(50002u); /* logical 6250 * 8 + 2 */
+
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+    storage.ident.sector_bytes = 1024u;
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+    storage.ident.sector_bytes = 0u;
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
+
+    storage.ident.sector_bytes = 4096u;
+    put_le64(&header->bytes[24], 1u);
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             1);
+    CHECK_EQ(storage.have_music, 1u);
+    CHECK_EQ(den_storage_music_window(&storage, &base, &length), 1);
+    CHECK_EQ(base, 50000u * SECTOR_BYTES);
+    CHECK_EQ(length, 32768u * SECTOR_BYTES);
+    return 0;
+}
+
+/* A 248-byte entry is valid UEFI (>=128, multiple of eight), not a power of
+ * two. Slot 2 starts at byte 496, so its 48-byte prefix crosses the 512-byte
+ * callback boundary and must be assembled from sectors 2 and 3. */
+static int case_gpt_entry_prefix_crosses_callback_sector(void)
+{
+    static const uint8_t hfs_guid[16] = {
+        0x00u, 0x53u, 0x46u, 0x48u, 0x00u, 0x00u, 0xAAu, 0x11u,
+        0xAAu, 0x11u, 0x00u, 0x30u, 0x65u, 0x43u, 0xECu, 0xACu
+    };
+    uint8_t entry[48];
+    uint64_t base = 0u;
+    uint64_t length = 0u;
+    struct test_page *header;
+    struct test_page *entries[2];
+    uint32_t i;
+
+    build_mbr(0u);
+    memset(mbr, 0, sizeof mbr);
+    mbr[446u + 4u] = 0xEEu;
+    mbr[510] = 0x55u;
+    mbr[511] = 0xAAu;
+
+    header = page_at(1u, 1);
+    memset(header->bytes, 0, SECTOR_BYTES);
+    memcpy(header->bytes, "EFI PART", 8u);
+    put_le32(&header->bytes[12], 92u);
+    put_le64(&header->bytes[24], 1u);
+    put_le64(&header->bytes[72], 2u);
+    put_le32(&header->bytes[80], 4u);
+    put_le32(&header->bytes[84], 248u);
+    entries[0] = page_at(2u, 1);
+    entries[1] = page_at(3u, 1);
+    memset(entries[0]->bytes, 0, SECTOR_BYTES);
+    memset(entries[1]->bytes, 0, SECTOR_BYTES);
+
+    memset(entry, 0, sizeof entry);
+    memcpy(entry, hfs_guid, 16u);
+    put_le64(&entry[32], 50000u);
+    put_le64(&entry[40], 50000u + 32767u);
+    for (i = 0u; i < (uint32_t)sizeof entry; ++i)
+    {
+        uint32_t at = 496u + i;
+
+        if (at < SECTOR_BYTES)
+            entries[0]->bytes[at] = entry[i];
+        else
+            entries[1]->bytes[at - SECTOR_BYTES] = entry[i];
+    }
+    plant_music_header(50002u);
+
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             1);
+    CHECK_EQ(den_storage_music_window(&storage, &base, &length), 1);
+    CHECK_EQ(base, 50000u * SECTOR_BYTES);
+    CHECK_EQ(length, 32768u * SECTOR_BYTES);
+
+    storage.have_music = 0u;
+    put_le32(&header->bytes[84], 129u); /* not a multiple of eight */
+    CHECK_EQ(den_storage_probe_gpt(&storage, mbr, &probe, fake_read_sector,
+                                   NULL),
+             0);
     return 0;
 }
 
@@ -960,20 +1285,31 @@ int main(void)
           case_invalid_table_is_refused },
         { "a table validating under both readings is refused",
           case_ambiguous_table_is_refused },
-        { "a table validating split prefers the music reading",
-          case_split_validation_prefers_music },
+        { "split validating readings are refused",
+          case_split_validation_is_refused },
         { "music alone chooses the reading, state stays closed",
           case_music_alone_chooses_the_reading },
         { "the alternate HFS+ header validates its reading",
           case_alternate_music_header_validates },
-        { "a span past the drive skips only that entry",
-          case_past_the_drive_skips_only_that_entry },
-        { "an out-of-bounds entry beside good ones",
+        { "a span past the drive disqualifies the whole reading",
+          case_past_the_drive_disqualifies_the_reading },
+        { "an out-of-bounds entry beside good ones poisons the reading",
           case_oob_entry_beside_good_ones },
+        { "exact drive end is accepted but one sector past is refused",
+          case_exact_drive_end_is_not_past_the_drive },
         { "a nested MBR reaches the music volume",
           case_nested_mbr_reaches_music },
-        { "GPT behind a protective entry", case_gpt_behind_protective_entry },
+        { "a nested out-of-bounds entry poisons the whole reading",
+          case_nested_oob_disqualifies_the_reading },
+        { "GPT behind a protective entry and exact/overflow boundaries",
+          case_gpt_behind_protective_entry },
+        { "native-4Kn GPT uses explicit logical units",
+          case_gpt_native_4kn_uses_explicit_logical_units },
+        { "a GPT entry prefix crosses a callback sector",
+          case_gpt_entry_prefix_crosses_callback_sector },
         { "raw HFS+ at sector 0", case_raw_hfs_at_sector_zero },
+        { "fallback promotion returns a flush failure",
+          case_fallback_promotion_propagates_flush_failure },
         { "sleep flushes, stands by, gates the clock and cuts the rail; wake restores",
           case_sleep_cuts_rail_and_wake_restores },
         { "a flush wakes a rail-kept sleep without re-identifying",

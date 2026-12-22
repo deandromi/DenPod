@@ -659,6 +659,66 @@ static int test_adts_resync(void)
     return 0;
 }
 
+static int test_adts_resync_chunk(void)
+{
+    static uint8_t junk[DEN_AAC_RESYNC_CHUNK - 1u];
+    uint32_t len = 0u;
+    uint32_t frame;
+    uint32_t damaged_len;
+    uint32_t used = 0u;
+    uint32_t pairs = 0u;
+    uint32_t clean = 0u;
+
+    if (!read_file("adts_stereo_44_128.aac", s_file, MAX_FILE, &len))
+    {
+        return 1;
+    }
+    frame = adts_frame_length(s_file);
+    CHECK(frame >= 7u && frame < len);
+
+    /* Enter ADTS through one real frame, then offer a no-sync window larger
+     * than the work cap. The first resync call must make bounded progress. */
+    den_aac_init(&s_decoder);
+    CHECK_EQ(den_aac_feed(&s_decoder, s_file, frame, &used), DEN_AAC_OK);
+    CHECK_EQ(used, frame);
+    CHECK(s_decoder.has_frame != 0u);
+    CHECK(den_aac_pull(&s_decoder, s_out2, PULL_CHUNK, &pairs) == 1);
+    CHECK_EQ(pairs, DEN_AAC_MAX_SAMPLES);
+    memset(s_ref, 0x55, DEN_AAC_RESYNC_CHUNK + 32u);
+    used = 0u;
+    CHECK_EQ(den_aac_feed(&s_decoder, s_ref, DEN_AAC_RESYNC_CHUNK + 32u,
+                          &used), DEN_AAC_OK);
+    CHECK(used > 0u && used <= DEN_AAC_RESYNC_CHUNK);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+
+    CHECK(run_decode(&s_decoder, s_file, len, 4096u, PULL_CHUNK, s_out,
+                     &clean) == DEN_AAC_DONE);
+    CHECK(clean > 0u);
+    CHECK_EQ(s_decoder.bad_frames, 0u);
+
+    /* The real second-frame sync starts at byte 2,047: its first byte is the
+     * one held when the first 2,048-byte scan yields, and its second byte is
+     * beyond that window. Recovery must nevertheless be exact and count the
+     * whole junk region once. */
+    memset(junk, 0x55, sizeof(junk));
+    CHECK(len + sizeof(junk) <= MAX_REF);
+    damaged_len = insert_bytes(s_ref, s_file, len, frame, junk, sizeof(junk));
+    CHECK(run_decode(&s_decoder, s_ref, damaged_len, 4096u, PULL_CHUNK,
+                     s_out2, &pairs) == DEN_AAC_DONE);
+    CHECK_EQ(pairs, clean);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
+
+    /* The same region crossed in one-byte slices retains both the split sync
+     * and the single loss count. */
+    CHECK(run_decode(&s_decoder, s_ref, damaged_len, 1u, PULL_CHUNK,
+                     s_out2, &pairs) == DEN_AAC_DONE);
+    CHECK_EQ(pairs, clean);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
+    return 0;
+}
+
 static int test_pull_one_pair(void)
 {
     const manifest_row *row = find_row("m4a_stereo_44_128");
@@ -1301,6 +1361,8 @@ int main(int argc, char **argv)
         { "pull one pair at a time stays exact", test_pull_one_pair },
         { "byte-at-a-time windows stay exact", test_byte_at_a_time },
         { "adts resync holds a split sync", test_adts_resync },
+        { "adts resync is chunk-bounded and resumable",
+          test_adts_resync_chunk },
         { "not an AAC stream", test_not_a_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },

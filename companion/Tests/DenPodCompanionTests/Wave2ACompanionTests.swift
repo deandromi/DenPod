@@ -125,6 +125,55 @@ final class Wave2ACompanionTests: XCTestCase {
         }
     }
 
+    /// One argv element that begins with `-` is read by `diskutil`'s option
+    /// parser as a flag, not as the volume's name — refused in both the app
+    /// validator and the helper's mirror.
+    func testLeadingDashVolumeNamesAreRefused() {
+        for name in ["-f", "--help", "-DENPOD", "-"] {
+            XCTAssertFalse(VolumeNameValidator.isValid(name), name)
+        }
+        // A dash inside the name is a name, not an option.
+        XCTAssertTrue(VolumeNameValidator.isValid("Music-2026"))
+        XCTAssertTrue(VolumeNameValidator.isValid("My - Pod"))
+    }
+
+    // MARK: - failureCode
+
+    /// A recorded failure is retired only by an explicit clear: a write that
+    /// says nothing about the failure keeps it, because a record that does
+    /// not mention a failure does not know it is gone.
+    func testFailureCodeIsRetiredOnlyByAnExplicitClear() throws {
+        try DeviceBootstrap.writeDeviceJSON(at: volumeDir,
+                                            deviceName: "DenPod",
+                                            version: "0.1.0",
+                                            bootloader: "1.2.3",
+                                            boardID: 0x3647_0001,
+                                            failureCode: "E-07")
+        XCTAssertEqual(DeviceBootstrap.readDeviceJSON(at: volumeDir)?.failureCode, "E-07")
+
+        try DeviceBootstrap.writeDeviceJSON(at: volumeDir,
+                                            deviceName: "DenPod",
+                                            version: "0.2.0",
+                                            bootloader: "1.4.0",
+                                            boardID: 0x3647_0001)
+        let afterPlainWrite = try XCTUnwrap(DeviceBootstrap.readDeviceJSON(at: volumeDir))
+        XCTAssertEqual(afterPlainWrite.failureCode, "E-07",
+                       "a plain write must not erase a recorded failure")
+        XCTAssertEqual(afterPlainWrite.version, "0.2.0")
+
+        XCTAssertTrue(try DeviceBootstrap.clearFailureCode(at: volumeDir))
+        let cleared = try XCTUnwrap(DeviceBootstrap.readDeviceJSON(at: volumeDir))
+        XCTAssertNil(cleared.failureCode)
+        XCTAssertEqual(cleared.name, "DenPod")
+        XCTAssertEqual(cleared.version, "0.2.0")
+        XCTAssertEqual(cleared.effectiveBootloaderVersion, "1.4.0")
+        XCTAssertEqual(cleared.effectiveBoardID, 0x3647_0001,
+                       "the clear preserves every other field")
+
+        XCTAssertFalse(try DeviceBootstrap.clearFailureCode(at: volumeDir),
+                       "nothing to clear is not an error")
+    }
+
     // MARK: - the shrouded LUN
 
     func testSyncModeUSBIsShroudedEvenWithAWholeDiskLayout() {
@@ -143,7 +192,7 @@ final class Wave2ACompanionTests: XCTestCase {
         XCTAssertNil(RawDiskSafety.refusalMessage(for: facts))
     }
 
-    func testAppleDiskModeIsWholeWhenLayoutKnownAndShroudedOtherwise() {
+    func testAppleDiskModeIsWholeWhenLayoutKnownAndUnknownOtherwise() {
         let appleWhole = RawDiskFacts(usbProductName: "iPod",
                                       usbVendorID: 0x05AC, usbProductID: 0x1261,
                                       wholeDiskLayoutKnown: true)
@@ -152,7 +201,8 @@ final class Wave2ACompanionTests: XCTestCase {
         let appleUnverified = RawDiskFacts(usbProductName: "iPod",
                                            usbVendorID: 0x05AC, usbProductID: 0x1261,
                                            wholeDiskLayoutKnown: false)
-        XCTAssertEqual(RawDiskSafety.assess(appleUnverified), .shroudedSyncLUN)
+        XCTAssertEqual(RawDiskSafety.assess(appleUnverified), .unknown)
+        XCTAssertNotNil(RawDiskSafety.refusalMessage(for: appleUnverified))
 
         let appleDFU = RawDiskFacts(usbProductName: "Apple Mobile Device (DFU Mode)",
                                     usbVendorID: 0x05AC, usbProductID: 0x1223,

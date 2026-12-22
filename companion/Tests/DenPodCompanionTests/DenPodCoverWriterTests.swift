@@ -249,6 +249,105 @@ final class DenPodCoverWriterTests: XCTestCase {
                                                             count: 4096)))
     }
 
+    // MARK: - the pair write
+
+    /// §9.10's lengths are exact, and the public write boundary refuses any
+    /// other length before a byte is written.
+    func testWriteRefusesACoverOfTheWrongLengthAtTheBoundary() throws {
+        let mount = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: mount) }
+
+        let bad68 = DenPodCoverImages(
+            cover68: Data(repeating: 0, count: 100),
+            cover112: Data(repeating: 0, count: DenPodCoverWriter.bytes112))
+        XCTAssertThrowsError(try DenPodCoverWriter.write(bad68, hash64: 1, to: mount)) { error in
+            guard case DenPodCoverWriter.CoverError.wrongLength = error else {
+                return XCTFail("expected wrongLength, got \(error)")
+            }
+        }
+        let bad112 = DenPodCoverImages(
+            cover68: Data(repeating: 0, count: DenPodCoverWriter.bytes68),
+            cover112: Data(repeating: 0, count: DenPodCoverWriter.bytes112 - 2))
+        XCTAssertThrowsError(try DenPodCoverWriter.write(bad112, hash64: 1, to: mount)) { error in
+            guard case DenPodCoverWriter.CoverError.wrongLength = error else {
+                return XCTFail("expected wrongLength, got \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: DenPodCoverWriter.directory(in: mount).path),
+            "a refused write must not create the Covers directory")
+    }
+
+    /// Fault injection on the second file: the first publish is rolled back
+    /// to the previous generation, so a reader never sees a new 68 beside an
+    /// old 112.
+    func testSecondFileFailureRollsBackThePairToThePreviousGeneration() throws {
+        let mount = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: mount) }
+        let directory = DenPodCoverWriter.directory(in: mount)
+        let url68 = directory.appendingPathComponent(
+            DenPodCoverWriter.fileName(hash64: 1, size: DenPodCoverWriter.size68))
+        let url112 = directory.appendingPathComponent(
+            DenPodCoverWriter.fileName(hash64: 1, size: DenPodCoverWriter.size112))
+
+        let oldImages = DenPodCoverImages(
+            cover68: Data(repeating: 0xAA, count: DenPodCoverWriter.bytes68),
+            cover112: Data(repeating: 0xBB, count: DenPodCoverWriter.bytes112))
+        try DenPodCoverWriter.write(oldImages, hash64: 1, to: mount)
+
+        let newImages = DenPodCoverImages(
+            cover68: Data(repeating: 0x11, count: DenPodCoverWriter.bytes68),
+            cover112: Data(repeating: 0x22, count: DenPodCoverWriter.bytes112))
+        XCTAssertThrowsError(try DenPodCoverWriter.write(
+            newImages, hash64: 1, to: mount,
+            publishGuard: { url in
+                if url.lastPathComponent.hasSuffix(".rgb112") {
+                    throw DenPodCoverWriter.CoverError.writeFailed(
+                        "injected second-file failure")
+                }
+            }))
+
+        XCTAssertEqual(try Data(contentsOf: url68), oldImages.cover68,
+                       "the first file rolls back to the previous generation")
+        XCTAssertEqual(try Data(contentsOf: url112), oldImages.cover112,
+                       "the second file was never replaced")
+        let names = try FileManager.default.contentsOfDirectory(
+            atPath: directory.path).sorted()
+        XCTAssertEqual(names, ["0000000000000001.rgb112", "0000000000000001.rgb68"],
+                       "no temporary file survives the rolled-back write")
+    }
+
+    /// The same injection with no previous generation: the first file was
+    /// newly published by this run, so the rollback removes it rather than
+    /// leaving half a pair behind.
+    func testSecondFileFailureRemovesANewlyPublishedFirstFile() throws {
+        let mount = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: mount) }
+        let directory = DenPodCoverWriter.directory(in: mount)
+        let url68 = directory.appendingPathComponent(
+            DenPodCoverWriter.fileName(hash64: 2, size: DenPodCoverWriter.size68))
+        let url112 = directory.appendingPathComponent(
+            DenPodCoverWriter.fileName(hash64: 2, size: DenPodCoverWriter.size112))
+
+        let images = DenPodCoverImages(
+            cover68: Data(repeating: 0x11, count: DenPodCoverWriter.bytes68),
+            cover112: Data(repeating: 0x22, count: DenPodCoverWriter.bytes112))
+        XCTAssertThrowsError(try DenPodCoverWriter.write(
+            images, hash64: 2, to: mount,
+            publishGuard: { url in
+                if url.lastPathComponent.hasSuffix(".rgb112") {
+                    throw DenPodCoverWriter.CoverError.writeFailed(
+                        "injected second-file failure")
+                }
+            }))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url68.path),
+                       "a first file this run published is rolled back")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url112.path))
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertTrue(names.isEmpty, "no temporary file survives: \(names)")
+    }
+
     // MARK: - fixture
 
     /// A PNG of the image, so the test goes through ImageIO the way a tag's

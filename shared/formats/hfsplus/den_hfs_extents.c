@@ -71,6 +71,11 @@ int den_hfs_extents_open(struct den_hfs_extents *extents,
  * One pass over a fork's extents, in logical order: the eight that the record
  * carries, then each overflow record in turn. The cursor exists so that a read
  * spanning many blocks does not restart the walk per block.
+ *
+ * `overflow` holds the batch the walk is consuming; when a new batch is
+ * fetched it still holds the batch before it, which is what the cross-batch
+ * alias check reads. `fetches` counts the overflow records this walk has
+ * fetched, against DEN_HFS_EXTENTS_FETCH_CAP.
  */
 struct extent_cursor {
     const struct den_hfs_fork *fork;
@@ -82,13 +87,31 @@ struct extent_cursor {
     uint32_t overflow_file_id;
     uint8_t overflow_fork_type;
     uint8_t overflow_loaded;
+    uint32_t fetches;
 };
+
+/* Do two extents name the same physical blocks? */
+static int extents_alias(const struct den_hfs_extent *a,
+                         const struct den_hfs_extent *b)
+{
+    return a->start < (uint64_t)b->start + b->count &&
+           b->start < (uint64_t)a->start + a->count;
+}
 
 static int cursor_fetch_overflow(struct den_hfs_extents *extents,
                                  struct extent_cursor *cursor)
 {
     uint8_t key[10];
     struct den_hfs_btree_record record;
+    struct den_hfs_extent batch[DEN_HFS_EXTENT_COUNT];
+    unsigned int count = 0;
+
+    /* The per-call work cap: a chain that needs more fetches than this in
+     * one read is not a file the companion writes (§9.11), and walking it
+     * would hold the one thread without bound. */
+    if (cursor->fetches >= DEN_HFS_EXTENTS_FETCH_CAP)
+        return DEN_HFS_ERR_FORMAT;
+    ++cursor->fetches;
 
     build_key(key, cursor->overflow_fork_type, cursor->overflow_file_id,
               cursor->overflow_start);
@@ -96,64 +119,74 @@ static int cursor_fetch_overflow(struct den_hfs_extents *extents,
                                 validate_extents_key, compare_extents_key, NULL,
                                 &record);
     /*
-     * An error is the error: a failed read is a cable (DEN_HFS_ERR_IO), a node
-     * that will not parse is an image (DEN_HFS_ERR_FORMAT), and flattening both
-     * to FORMAT told a caller with a loose cable to distrust its file.
+     * The walk fetches only a record the fork claims to continue in: the
+     * inline extents are exhausted and overflow_start is still below
+     * fork->blocks, so the continuation must exist. Its absence — no record
+     * at all, or only the next one up (rc == 0), which is a different link of
+     * the chain — is the catalog and the extents tree disagreeing. That is a
+     * malformed image (DEN_HFS_ERR_FORMAT), not an answer
+     * (DEN_HFS_ERR_NOT_FOUND). A cable stays IO and a node that will not
+     * parse stays FORMAT, as before.
      */
+    if (rc == DEN_HFS_ERR_NOT_FOUND)
+        return DEN_HFS_ERR_FORMAT;
     if (rc < 0)
         return rc;
     if (rc == 0)
-        return DEN_HFS_ERR_NOT_FOUND;
+        return DEN_HFS_ERR_FORMAT;
     if (record.key_length != sizeof(key) ||
         record.data_length < DEN_HFS_EXTENT_COUNT * 8u)
         return DEN_HFS_ERR_FORMAT;
 
-    cursor->overflow_count = 0;
+    /*
+     * Parse into a local batch so the previous batch — still in
+     * cursor->overflow — survives the checks. A new extent may not alias the
+     * fork's inline extents, an earlier extent in its own batch, or any
+     * extent of the batch before it. The window is bounded to the adjacent
+     * batch on purpose: a complete history is unbounded memory (§12.10), and
+     * two batches apart is outside the window.
+     */
     for (unsigned int i = 0; i < DEN_HFS_EXTENT_COUNT; ++i) {
         const uint8_t *at = record.data + i * 8u;
-        cursor->overflow[i].start = be32(at);
-        cursor->overflow[i].count = be32(at + 4);
-        if (cursor->overflow[i].count == 0)
+        batch[i].start = be32(at);
+        batch[i].count = be32(at + 4);
+        if (batch[i].count == 0)
             break;
-        if (cursor->overflow[i].start == 0 ||
-            cursor->overflow[i].start >= extents->volume->blocks ||
-            cursor->overflow[i].count >
-                extents->volume->blocks - cursor->overflow[i].start)
+        if (batch[i].start == 0 ||
+            batch[i].start >= extents->volume->blocks ||
+            batch[i].count > extents->volume->blocks - batch[i].start)
             return DEN_HFS_ERR_FORMAT;
-        /* The volume's own predicate (den_hfs_volume.c), applied here: an
-         * overflow extent may not alias an inline extent or an earlier
-         * extent in the same batch. */
         for (unsigned int j = 0; j < i; ++j) {
-            const struct den_hfs_extent *old = &cursor->overflow[j];
-            if (cursor->overflow[i].start <
-                    (uint64_t)old->start + old->count &&
-                old->start < (uint64_t)cursor->overflow[i].start +
-                                 cursor->overflow[i].count)
+            if (extents_alias(&batch[i], &batch[j]))
                 return DEN_HFS_ERR_FORMAT;
         }
         for (unsigned int j = 0; j < DEN_HFS_EXTENT_COUNT; ++j) {
             const struct den_hfs_extent *old = &cursor->fork->extents[j];
             if (old->count == 0)
                 continue;
-            if (cursor->overflow[i].start <
-                    (uint64_t)old->start + old->count &&
-                old->start < (uint64_t)cursor->overflow[i].start +
-                                 cursor->overflow[i].count)
+            if (extents_alias(&batch[i], old))
                 return DEN_HFS_ERR_FORMAT;
         }
-        cursor->overflow_count = i + 1u;
+        for (unsigned int j = 0; j < cursor->overflow_count; ++j) {
+            if (extents_alias(&batch[i], &cursor->overflow[j]))
+                return DEN_HFS_ERR_FORMAT;
+        }
+        count = i + 1u;
     }
-    if (cursor->overflow_count == 0)
+    if (count == 0)
         return DEN_HFS_ERR_FORMAT;
 
     {
         uint64_t next_start = cursor->overflow_start;
-        for (unsigned int i = 0; i < cursor->overflow_count; ++i)
-            next_start += cursor->overflow[i].count;
+        for (unsigned int i = 0; i < count; ++i)
+            next_start += batch[i].count;
         if (next_start > cursor->fork->blocks)
             return DEN_HFS_ERR_FORMAT;
         cursor->overflow_start = (uint32_t)next_start;
     }
+    for (unsigned int i = 0; i < count; ++i)
+        cursor->overflow[i] = batch[i];
+    cursor->overflow_count = count;
     cursor->overflow_index = 0;
     cursor->overflow_loaded = 1;
     return DEN_HFS_OK;

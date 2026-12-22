@@ -22,6 +22,7 @@
 #include "den_board_6g.h"
 #include "den_clock.h"
 #include "den_hw.h"
+#include "den_time.h"
 
 #define C(n) DEN_LCD_CMD(n)
 #define U(n) DEN_LCD_US(n)
@@ -171,10 +172,12 @@
 #define DEN_PMU_ADC_SUBTR_OFFSET_MV 2250u
 #define DEN_PMU_ADC_10BIT_MAX 1023u
 
-/* How many times the ready bit is read before the ADC is declared dead. A
- * 10-bit conversion at the PMU's ADC clock is well under a millisecond; the
- * limit is two orders of magnitude past that, so reaching it means the chip is
- * not converting, not that it is slow (§10.9). */
+/* A 10-bit conversion at the PMU's ADC clock is well under a millisecond.
+ * The 100 ms time bound is chosen (§14.2), not measured; real conversion and
+ * I2C timing remain a §14.7 device item. The poll count is an independent
+ * backstop for a frozen clock, so neither transactions nor time can hang the
+ * only thread (§10.9). */
+#define DEN_BOARD_6G_ADC_TIMEOUT_US 100000u
 #define DEN_BOARD_6G_ADC_POLLS 20000u
 
 /* The two registers that survived a hibernation, read before the cold-boot
@@ -858,6 +861,7 @@ den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out)
     uint8_t mbcs1 = 0u;
     uint8_t mbcs2 = 0u;
     uint32_t budget;
+    den_time_t adc_started;
     uint16_t raw;
     uint8_t usb_present;
     uint8_t adapter_present;
@@ -891,11 +895,13 @@ den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out)
         return err;
     }
 
-    /* Bounded wait for ADCRDY, one read per poll. Source: the donor's loop,
-     * which has no bound at all (§10.9 is why this one does). */
+    /* Bounded wait for ADCRDY in both time and transactions. Source: the
+     * donor's loop has no bound at all; §10.9 requires both backstops here. */
+    adc_started = den_time_now();
     for (budget = 0u; ; budget++)
     {
-        if (budget >= DEN_BOARD_6G_ADC_POLLS)
+        if ((den_time_since(adc_started) >= DEN_BOARD_6G_ADC_TIMEOUT_US)
+            || (budget >= DEN_BOARD_6G_ADC_POLLS))
         {
             return DEN_ERR_TIMEOUT;
         }

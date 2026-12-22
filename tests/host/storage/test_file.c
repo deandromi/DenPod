@@ -324,6 +324,447 @@ static void test_overlapping_overflow_extents(const char *directory)
     free(memory.bytes);
 }
 
+/* --- a synthetic extents-overflow tree -----------------------------------
+ *
+ * The fixture's fragmented file carries one overflow batch, which cannot
+ * exercise a second batch, a long chain, or the fetch cap. These cases build
+ * the extents tree themselves — a header node, an index root when the chain
+ * needs more than one leaf, and the leaves — so the walk under test is driven
+ * by records the test chose rather than by where macOS happened to fragment a
+ * file. The volume is hand-built too: only the extents fork and the block
+ * count are real, which is all den_hfs_extents_open() and the walk read. Bytes
+ * outside the tree answer with their physical block number, so a read proves
+ * which blocks it landed on.
+ */
+
+#define SYN_NODE 8192u
+#define SYN_BLOCK 4096u
+#define SYN_TREE_BLOCK 40960u
+#define SYN_VOLUME_BLOCKS 65536u
+#define SYN_FILE_ID 120u
+#define SYN_LEAF_RECORD_BYTES 76u /* 2 length + 10 key + 64 data */
+
+/* One overflow record: the logical start block (its key) and its extents. */
+struct chain_record {
+    uint32_t start;
+    struct den_hfs_extent extents[DEN_HFS_EXTENT_COUNT];
+};
+
+struct synthetic_volume {
+    struct den_hfs_volume volume;
+    struct den_hfs_extents extents;
+    uint8_t *tree; /* nodes * SYN_NODE bytes, node 0 first */
+    uint32_t nodes;
+    uint8_t scratch[SYN_NODE];
+    uint64_t reads;
+};
+
+static void write_be16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)(value >> 8);
+    p[1] = (uint8_t)value;
+}
+
+static int synthetic_read(void *context, uint64_t offset, void *into,
+                          size_t length)
+{
+    struct synthetic_volume *syn = context;
+    uint8_t *out = into;
+    uint64_t tree_at = (uint64_t)SYN_TREE_BLOCK * SYN_BLOCK;
+    uint64_t tree_bytes = (uint64_t)syn->nodes * SYN_NODE;
+
+    ++syn->reads;
+    for (size_t i = 0; i < length; ++i) {
+        uint64_t at = offset + (uint64_t)i;
+        if (at >= tree_at && at < tree_at + tree_bytes)
+            out[i] = syn->tree[at - tree_at];
+        else
+            out[i] = (uint8_t)((at / SYN_BLOCK) & 0xFFu);
+    }
+    return 0;
+}
+
+static void syn_descriptor(uint8_t *node, uint32_t flink, uint32_t blink,
+                           int8_t kind, uint8_t height, uint16_t records)
+{
+    write_be32(node + 0, flink);
+    write_be32(node + 4, blink);
+    node[8] = (uint8_t)kind;
+    node[9] = height;
+    write_be16(node + 10, records);
+    write_be16(node + 12, 0u);
+}
+
+/* Record i starts at the offset in entry i; entry `records` is free space. */
+static void syn_offset_entry(uint8_t *node, uint16_t index, uint16_t offset)
+{
+    write_be16(node + SYN_NODE - 2u * (uint32_t)(index + 1u), offset);
+}
+
+static void syn_key(uint8_t *key, uint32_t start)
+{
+    key[0] = DEN_HFS_FORK_DATA;
+    key[1] = 0u;
+    write_be32(key + 2, SYN_FILE_ID);
+    write_be32(key + 6, start);
+}
+
+static void syn_leaf(uint8_t *node, uint32_t flink, uint32_t blink,
+                     const struct chain_record *records, uint32_t first,
+                     uint32_t count)
+{
+    uint16_t at = 14u;
+
+    syn_descriptor(node, flink, blink, DEN_HFS_NODE_LEAF, 1u,
+                   (uint16_t)count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct chain_record *rec = &records[first + i];
+        syn_offset_entry(node, (uint16_t)i, at);
+        write_be16(node + at, 10u);
+        syn_key(node + at + 2u, rec->start);
+        for (uint32_t e = 0; e < DEN_HFS_EXTENT_COUNT; ++e) {
+            write_be32(node + at + 12u + e * 8u, rec->extents[e].start);
+            write_be32(node + at + 16u + e * 8u, rec->extents[e].count);
+        }
+        at = (uint16_t)(at + SYN_LEAF_RECORD_BYTES);
+    }
+    syn_offset_entry(node, (uint16_t)count, at);
+}
+
+static void syn_index(uint8_t *node, const struct chain_record *records,
+                      uint32_t per_leaf, uint32_t leaves, uint32_t first_leaf)
+{
+    uint16_t at = 14u;
+
+    syn_descriptor(node, 0u, 0u, DEN_HFS_NODE_INDEX, 2u, (uint16_t)leaves);
+    for (uint32_t i = 0; i < leaves; ++i) {
+        syn_offset_entry(node, (uint16_t)i, at);
+        write_be16(node + at, 10u);
+        syn_key(node + at + 2u, records[i * per_leaf].start);
+        write_be32(node + at + 12u, first_leaf + i);
+        at = (uint16_t)(at + 16u);
+    }
+    syn_offset_entry(node, (uint16_t)leaves, at);
+}
+
+static void syn_header(uint8_t *node, uint32_t root, uint32_t leaf_records,
+                       uint32_t first_leaf, uint32_t last_leaf,
+                       uint32_t total_nodes, uint16_t depth)
+{
+    syn_descriptor(node, 0u, 0u, DEN_HFS_NODE_HEADER, 0u, 1u);
+    /* One dummy record so the offset table is consistent; no walk parses the
+     * header node's records. */
+    syn_offset_entry(node, 0u, 14u);
+    syn_offset_entry(node, 1u, 30u);
+    write_be16(node + 14, depth);
+    write_be32(node + 16, root);
+    write_be32(node + 20, leaf_records);
+    write_be32(node + 24, first_leaf);
+    write_be32(node + 28, last_leaf);
+    write_be16(node + 32, SYN_NODE);
+    write_be16(node + 34, 10u); /* max key length */
+    write_be32(node + 36, total_nodes);
+    write_be32(node + 40, 0u);  /* free nodes */
+    node[51] = 0u;              /* key compare type */
+    write_be32(node + 52, 0u);  /* attributes */
+}
+
+/*
+ * Build the tree for `records`, sorted by start. Node 0 is the header; a
+ * single leaf is its own root, otherwise node 1 is the index root and the
+ * leaves follow. Returns 0 and fills `syn`, or -1 when the shape does not fit
+ * one index node (the tests size themselves to fit).
+ */
+static int syn_build(struct synthetic_volume *syn,
+                     const struct chain_record *records, uint32_t count)
+{
+    const uint32_t per_leaf =
+        (SYN_NODE - 14u - 2u) / (SYN_LEAF_RECORD_BYTES + 2u);
+    const uint32_t per_index = (SYN_NODE - 14u - 2u) / 18u;
+    uint32_t leaves = count == 0u ? 0u : (count + per_leaf - 1u) / per_leaf;
+    uint32_t root;
+    uint32_t first_leaf;
+
+    if (leaves > per_index)
+        return -1;
+    if (leaves == 0u) {
+        syn->nodes = 1u;
+        root = 0u;
+        first_leaf = 0u;
+    } else if (leaves == 1u) {
+        syn->nodes = 2u;
+        root = 1u;
+        first_leaf = 1u;
+    } else {
+        syn->nodes = 2u + leaves;
+        root = 1u;
+        first_leaf = 2u;
+    }
+
+    syn->tree = calloc(syn->nodes, SYN_NODE);
+    if (syn->tree == NULL)
+        return -1;
+
+    syn_header(syn->tree, root, count, first_leaf,
+               leaves == 0u ? 0u : first_leaf + leaves - 1u, syn->nodes,
+               leaves > 1u ? 2u : 1u);
+    for (uint32_t leaf = 0; leaf < leaves; ++leaf) {
+        uint32_t first = leaf * per_leaf;
+        uint32_t leaf_count = count - first;
+        uint32_t node_number = first_leaf + leaf;
+        if (leaf_count > per_leaf)
+            leaf_count = per_leaf;
+        syn_leaf(syn->tree + (size_t)node_number * SYN_NODE,
+                 leaf + 1u < leaves ? node_number + 1u : 0u,
+                 leaf > 0u ? node_number - 1u : 0u, records, first,
+                 leaf_count);
+    }
+    if (leaves > 1u)
+        syn_index(syn->tree + SYN_NODE, records, per_leaf, leaves,
+                  first_leaf);
+    return 0;
+}
+
+static int syn_open(struct synthetic_volume *syn,
+                    const struct chain_record *records, uint32_t count)
+{
+    memset(syn, 0, sizeof(*syn));
+    if (syn_build(syn, records, count) != 0)
+        return -1;
+
+    syn->volume.read = synthetic_read;
+    syn->volume.context = syn;
+    syn->volume.base = 0u;
+    syn->volume.block_size = SYN_BLOCK;
+    syn->volume.log2_block_size = 12u;
+    syn->volume.blocks = SYN_VOLUME_BLOCKS;
+    syn->volume.length = (uint64_t)SYN_VOLUME_BLOCKS * SYN_BLOCK;
+
+    /* The extents fork: the whole tree, inline, at SYN_TREE_BLOCK. */
+    syn->volume.extents.size = (uint64_t)syn->nodes * SYN_NODE;
+    syn->volume.extents.blocks =
+        (uint32_t)(syn->volume.extents.size / SYN_BLOCK);
+    syn->volume.extents.extents[0].start = SYN_TREE_BLOCK;
+    syn->volume.extents.extents[0].count = syn->volume.extents.blocks;
+
+    if (den_hfs_extents_open(&syn->extents, &syn->volume, syn->scratch,
+                             sizeof(syn->scratch)) != DEN_HFS_OK) {
+        free(syn->tree);
+        syn->tree = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+/* The file under test: eight one-block inline extents at physical 100..107. */
+static void syn_file_fork(struct den_hfs_fork *fork, uint32_t blocks)
+{
+    memset(fork, 0, sizeof(*fork));
+    fork->blocks = blocks;
+    fork->size = (uint64_t)blocks * SYN_BLOCK;
+    for (uint32_t i = 0; i < DEN_HFS_EXTENT_COUNT; ++i) {
+        fork->extents[i].start = 100u + i;
+        fork->extents[i].count = 1u;
+    }
+}
+
+/*
+ * A second overflow batch that aliases the first is a malformed image, not a
+ * second reading of the same blocks: the reader would hand back the first
+ * batch's bytes for the second batch's logical range. The walk keeps the
+ * previous batch in the cursor exactly so this check can exist. The control
+ * pair — the same shape on disjoint blocks — reads through and lands on the
+ * blocks it names.
+ */
+static void test_cross_batch_extent_alias(void)
+{
+    struct synthetic_volume syn;
+    struct chain_record records[2];
+    struct den_hfs_fork fork;
+    static uint8_t block[SYN_BLOCK];
+    int rc;
+
+    memset(records, 0, sizeof(records));
+    records[0].start = 8u;
+    records[0].extents[0].start = 200u;
+    records[0].extents[0].count = 8u;
+    records[1].start = 16u;
+    records[1].extents[0].start = 200u; /* aliases the first batch */
+    records[1].extents[0].count = 8u;
+
+    CHECK_EQ(syn_open(&syn, records, 2u), 0);
+    if (syn.tree == NULL)
+        return;
+    syn_file_fork(&fork, 24u);
+    rc = den_hfs_extents_read(&syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA,
+                              &fork, 16u * SYN_BLOCK, block, SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+    free(syn.tree);
+
+    /* Control: the same two batches on disjoint blocks read through. */
+    records[1].extents[0].start = 300u;
+    CHECK_EQ(syn_open(&syn, records, 2u), 0);
+    if (syn.tree == NULL)
+        return;
+    syn_file_fork(&fork, 24u);
+    memset(block, 0, sizeof(block));
+    rc = den_hfs_extents_read(&syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA,
+                              &fork, 16u * SYN_BLOCK, block, SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_OK);
+    CHECK_EQ(block[0], (uint8_t)(300u & 0xFFu));
+    CHECK_EQ(block[SYN_BLOCK - 1u], (uint8_t)(300u & 0xFFu));
+    free(syn.tree);
+}
+
+/*
+ * A near-end read on a chain of one-block overflow records walks every batch
+ * before it — across a leaf boundary, well under the fetch cap — and still
+ * lands on the last block's own bytes.
+ */
+static void test_near_end_one_block_chain(void)
+{
+    struct synthetic_volume syn;
+    struct chain_record records[150];
+    struct den_hfs_fork fork;
+    static uint8_t block[SYN_BLOCK];
+    int rc;
+
+    memset(records, 0, sizeof(records));
+    for (uint32_t i = 0; i < 150u; ++i) {
+        records[i].start = 8u + i;
+        records[i].extents[0].start = 500u + i;
+        records[i].extents[0].count = 1u;
+    }
+
+    CHECK_EQ(syn_open(&syn, records, 150u), 0);
+    if (syn.tree == NULL)
+        return;
+    syn_file_fork(&fork, 158u);
+
+    /* The last block: logical 157, physical 649. */
+    memset(block, 0, sizeof(block));
+    rc = den_hfs_extents_read(&syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA,
+                              &fork, 157u * SYN_BLOCK, block, SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_OK);
+    CHECK_EQ(block[0], (uint8_t)(649u & 0xFFu));
+    CHECK_EQ(block[SYN_BLOCK - 1u], (uint8_t)(649u & 0xFFu));
+    free(syn.tree);
+}
+
+/*
+ * A chain longer than the fetch cap refuses the read instead of walking it.
+ * The read at logical block 8 + CAP needs CAP + 1 fetches; the walk stops at
+ * the cap (the callback count proves it did not run on), and the read one
+ * block earlier — exactly CAP fetches — still lands.
+ */
+static void test_overflow_fetch_cap(void)
+{
+    struct synthetic_volume syn;
+    struct den_hfs_fork fork;
+    static uint8_t block[SYN_BLOCK];
+    uint32_t count = 2u * DEN_HFS_EXTENTS_FETCH_CAP;
+    struct chain_record *records;
+    int rc;
+
+    records = calloc(count, sizeof(*records));
+    CHECK(records != NULL);
+    if (records == NULL)
+        return;
+    for (uint32_t i = 0; i < count; ++i) {
+        records[i].start = 8u + i;
+        records[i].extents[0].start = 500u + i;
+        records[i].extents[0].count = 1u;
+    }
+
+    CHECK_EQ(syn_open(&syn, records, count), 0);
+    if (syn.tree == NULL) {
+        free(records);
+        return;
+    }
+    syn_file_fork(&fork, 8u + count);
+
+    syn.reads = 0u;
+    rc = den_hfs_extents_read(
+        &syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA, &fork,
+        (uint64_t)(8u + DEN_HFS_EXTENTS_FETCH_CAP) * SYN_BLOCK, block,
+        SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+    /* The counter was reset after open, so this is the read's own work: two
+     * node reads per fetch (index root, then leaf), and the walk stopped at
+     * the cap rather than running on to the chain's end. */
+    CHECK(syn.reads >= 2u * DEN_HFS_EXTENTS_FETCH_CAP);
+    CHECK(syn.reads <= 2u * DEN_HFS_EXTENTS_FETCH_CAP + 16u);
+
+    /* The boundary itself: exactly CAP fetches still lands. */
+    memset(block, 0, sizeof(block));
+    rc = den_hfs_extents_read(
+        &syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA, &fork,
+        (uint64_t)(8u + DEN_HFS_EXTENTS_FETCH_CAP - 1u) * SYN_BLOCK, block,
+        SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_OK);
+    CHECK_EQ(block[0],
+             (uint8_t)((500u + DEN_HFS_EXTENTS_FETCH_CAP - 1u) & 0xFFu));
+
+    free(syn.tree);
+    free(records);
+}
+
+/*
+ * A fork that claims blocks its chain does not provide is a malformed image:
+ * the missing continuation is FORMAT, not NOT_FOUND. Three shapes: the key
+ * past every record, a gap where only a later link exists (find's "next one
+ * up"), and an empty tree under a fork that claims overflow blocks.
+ */
+static void test_missing_overflow_continuation_is_format(void)
+{
+    struct synthetic_volume syn;
+    struct chain_record records[93];
+    struct den_hfs_fork fork;
+    static uint8_t block[SYN_BLOCK];
+    int rc;
+
+    memset(records, 0, sizeof(records));
+    for (uint32_t i = 0; i < 92u; ++i) {
+        records[i].start = 8u + i;
+        records[i].extents[0].start = 500u + i;
+        records[i].extents[0].count = 1u;
+    }
+
+    /* (a) The chain stops at logical 99; the fork claims 200 blocks. */
+    CHECK_EQ(syn_open(&syn, records, 92u), 0);
+    if (syn.tree == NULL)
+        return;
+    syn_file_fork(&fork, 200u);
+    rc = den_hfs_extents_read(&syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA,
+                              &fork, 150u * SYN_BLOCK, block, SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+    free(syn.tree);
+
+    /* (b) A later link exists (start 500) but the exact continuation does
+     * not: find answers the next record up, which is still FORMAT. */
+    records[92].start = 500u;
+    records[92].extents[0].start = 900u;
+    records[92].extents[0].count = 1u;
+    CHECK_EQ(syn_open(&syn, records, 93u), 0);
+    if (syn.tree == NULL)
+        return;
+    syn_file_fork(&fork, 200u);
+    rc = den_hfs_extents_read(&syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA,
+                              &fork, 150u * SYN_BLOCK, block, SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+    free(syn.tree);
+
+    /* (c) An empty tree under a fork that claims overflow blocks. */
+    CHECK_EQ(syn_open(&syn, records, 0u), 0);
+    if (syn.tree == NULL)
+        return;
+    syn_file_fork(&fork, 200u);
+    rc = den_hfs_extents_read(&syn.extents, SYN_FILE_ID, DEN_HFS_FORK_DATA,
+                              &fork, 8u * SYN_BLOCK, block, SYN_BLOCK);
+    CHECK_EQ(rc, DEN_HFS_ERR_FORMAT);
+    free(syn.tree);
+}
+
 static void read_and_check(struct den_hfs_filesystem *filesystem,
                            const char *path, size_t expected_size)
 {
@@ -450,6 +891,10 @@ int main(int argc, char **argv)
     test_a_bound_file_costs_one_catalog_descent(&filesystem, &image);
     test_a_failed_extent_read_is_io(&image);
     test_overlapping_overflow_extents(argv[1]);
+    test_cross_batch_extent_alias();
+    test_near_end_one_block_chain();
+    test_overflow_fetch_cap();
+    test_missing_overflow_continuation_is_format();
 
     test_note("file: %llu reads, %llu bytes through the callback",
               (unsigned long long)image.reads,

@@ -22,6 +22,7 @@
 #include "den_fake_clock.h"
 #include "den_fake_i2c.h"
 #include "den_pmu.h"
+#include "den_time.h"
 
 /* --- the fake HAL --------------------------------------------------------- */
 
@@ -112,12 +113,24 @@ void den_hw_wait_us(uint32_t us)
 #define MBCS1_ADAPTPRES 0x04u
 
 static den_pmu g_pmu;
+static den_time_t s_time_now;
+static uint32_t s_time_step_us;
+
+static den_time_t fake_time_read(void)
+{
+    den_time_t current = s_time_now;
+    s_time_now += s_time_step_us;
+    return current;
+}
 
 static void fresh(void)
 {
     fp_i2c_reset();
     den_fake_clock_reset();
     memset(&g_pmu, 0, sizeof g_pmu);
+    s_time_now = 0u;
+    s_time_step_us = 0u;
+    DEN_CHECK_EQ(den_time_init(fake_time_read), DEN_OK);
     s_gpiocmd = 0u;
     s_gpiocmd_writes = 0u;
     memset(s_gpiocmd_hist, 0, sizeof s_gpiocmd_hist);
@@ -279,11 +292,16 @@ static void case_timeout(void)
 {
     den_battery_status status;
     den_battery_status untouched;
+    uint32_t reads_before;
+    uint32_t reads_after;
 
+    /* A frozen clock cannot use the time bound, so the independent poll
+     * backstop must still refuse. */
     fresh();
     boot();
     fp_i2c_set_adc(800u);
     fp_i2c_set_adc_never_ready(1u);
+    reads_before = fp_i2c_get()->register_reads;
 
     memset(&status, 0, sizeof status);
     status.millivolts = 0x1234u;
@@ -292,7 +310,25 @@ static void case_timeout(void)
     untouched = status;
 
     DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, &status), DEN_ERR_TIMEOUT);
+    reads_after = fp_i2c_get()->register_reads;
+    DEN_CHECK(reads_after - reads_before >= 20000u);
     /* A refusal is not a reading: the caller's struct is untouched. */
+    DEN_CHECK_EQ(status.millivolts, untouched.millivolts);
+    DEN_CHECK_EQ(status.percent, untouched.percent);
+    DEN_CHECK_EQ(status.charging, untouched.charging);
+
+    /* With time advancing by 1 ms per read, the chosen 100 ms bound fires
+     * long before the 20,000-transaction backstop. */
+    fresh();
+    boot();
+    fp_i2c_set_adc(800u);
+    fp_i2c_set_adc_never_ready(1u);
+    s_time_step_us = 1000u;
+    reads_before = fp_i2c_get()->register_reads;
+    DEN_CHECK_EQ(den_board_6g_battery(&g_pmu, &status), DEN_ERR_TIMEOUT);
+    reads_after = fp_i2c_get()->register_reads;
+    DEN_CHECK(reads_after - reads_before < 1000u);
+    DEN_CHECK(s_time_now >= 100000u);
     DEN_CHECK_EQ(status.millivolts, untouched.millivolts);
     DEN_CHECK_EQ(status.percent, untouched.percent);
     DEN_CHECK_EQ(status.charging, untouched.charging);

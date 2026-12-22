@@ -347,6 +347,8 @@ static void shuffle_fill(den_model_playback_shuffle_entry *entries,
         entries[i].track = SHUFFLE_TRACK(i);
         entries[i].album_id = (albums != NULL) ? albums[i] : 0u;
         entries[i].artist_id = (artists != NULL) ? artists[i] : 0u;
+        entries[i].album_id_valid = DEN_MODEL_SHUFFLE_ID_LEGACY;
+        entries[i].artist_id_valid = DEN_MODEL_SHUFFLE_ID_LEGACY;
         entries[i].just_played = (just_played != NULL) ? just_played[i] : 0u;
     }
 }
@@ -569,6 +571,42 @@ static int test_smart_shuffle_unknown_ids_match_nothing(void)
     return 0;
 }
 
+static int test_smart_shuffle_explicit_zero_ids_are_real_groups(void)
+{
+    static const uint32_t albums[4] = { 0u, 0u, 1u, 1u };
+    static const uint32_t artists[4] = { 100u, 101u, 102u, 103u };
+    den_model_playback_shuffle_entry entries[4];
+    den_model_playback_shuffle_entry before[4];
+    struct shuffle_rng rng = { 1u, 0u };
+    uint32_t i;
+
+    shuffle_fill(before, albums, artists, NULL, 4u);
+    shuffle_fill(entries, albums, artists, NULL, 4u);
+    for (i = 0u; i < 4u; ++i)
+    {
+        entries[i].album_id_valid = DEN_MODEL_SHUFFLE_ID_KNOWN;
+        entries[i].artist_id_valid = DEN_MODEL_SHUFFLE_ID_KNOWN;
+        before[i].album_id_valid = DEN_MODEL_SHUFFLE_ID_KNOWN;
+        before[i].artist_id_valid = DEN_MODEL_SHUFFLE_ID_KNOWN;
+    }
+
+    /* The predecessor is album zero too. Tracks 2 and 3 are the only
+     * non-clumping first choices; after that the two album groups must
+     * alternate instead of zero being treated as unknown. */
+    CHECK_EQ(den_model_playback_smart_shuffle_ex(
+                 entries, 4u, 0u, 999u,
+                 DEN_MODEL_SHUFFLE_ID_KNOWN, DEN_MODEL_SHUFFLE_ID_KNOWN, 1,
+                 shuffle_rng_first, &rng),
+             1);
+    CHECK(shuffle_is_permutation(before, entries, 4u));
+    CHECK(entries[0].album_id != 0u);
+    for (i = 1u; i < 4u; ++i)
+    {
+        CHECK(entries[i].album_id != entries[i - 1u].album_id);
+    }
+    return 0;
+}
+
 static int test_smart_shuffle_when_everything_clumps_still_permutates(void)
 {
     static const uint32_t albums[5] = { 1u, 1u, 1u, 1u, 1u };
@@ -683,6 +721,8 @@ static void shuffle_fill_blocked(den_model_playback_shuffle_entry *entries,
         entries[i].track = SHUFFLE_TRACK(i);
         entries[i].album_id = (i % 256u) + 1u;
         entries[i].artist_id = entries[i].album_id + 1000u;
+        entries[i].album_id_valid = DEN_MODEL_SHUFFLE_ID_LEGACY;
+        entries[i].artist_id_valid = DEN_MODEL_SHUFFLE_ID_LEGACY;
         entries[i].just_played = 0u;
     }
 }
@@ -848,6 +888,8 @@ int main(void)
           test_smart_shuffle_respects_the_predecessor },
         { "smart shuffle unknown ids match nothing",
           test_smart_shuffle_unknown_ids_match_nothing },
+        { "smart shuffle explicit zero ids are real groups",
+          test_smart_shuffle_explicit_zero_ids_are_real_groups },
         { "smart shuffle permutates when everything clumps",
           test_smart_shuffle_when_everything_clumps_still_permutates },
         { "smart shuffle refusals and trivial counts",

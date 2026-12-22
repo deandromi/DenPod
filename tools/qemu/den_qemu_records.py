@@ -15,6 +15,7 @@ the assertion at the top refuses instead of writing records the bootloader
 would reject for the wrong reason.
 """
 
+import argparse
 import hashlib
 import os
 import sys
@@ -51,11 +52,16 @@ def carray(name, data):
     return "\n".join(lines)
 
 
-def main():
+def render():
+    """The header's full text, or None when the development seed moved.
+
+    The public half den_boot_key.c compiles in is asserted here: a seed that
+    signs for another key would make every refusal test pass for the wrong
+    reason, so the generator refuses instead of writing records the
+    bootloader would reject for the wrong reason.
+    """
     if ed25519_ref.public_key(bi.DEV_SEED) != BOOT_KEY_PUBLIC:
-        sys.stderr.write("den_qemu_records: the development seed no longer "
-                         "matches den_boot_key.c\n")
-        return 1
+        return None
 
     payload0 = bi.firmware_image(2048, seed=0x11)
     payload1 = bi.firmware_image(2048, seed=0x22)
@@ -100,11 +106,24 @@ def main():
         out.append(carray(name, data))
         out.append("")
     out.append("#endif /* DEN_QEMU_BOOT_RECORDS_H */")
+    return "\n".join(out) + "\n"
 
-    path = os.path.join(HERE, "qemu_boot_records.h")
-    with open(path, "w") as handle:
-        handle.write("\n".join(out) + "\n")
-    print("wrote %s" % path)
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", default=os.path.join(HERE, "qemu_boot_records.h"),
+                        help="where the header is written (default: beside "
+                             "this script)")
+    args = parser.parse_args(argv)
+
+    text = render()
+    if text is None:
+        sys.stderr.write("den_qemu_records: the development seed no longer "
+                         "matches den_boot_key.c\n")
+        return 1
+    with open(args.out, "w") as handle:
+        handle.write(text)
+    print("wrote %s" % args.out)
     return 0
 
 

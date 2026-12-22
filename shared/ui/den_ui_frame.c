@@ -403,19 +403,33 @@ uint16_t den_ui_grid_up(uint16_t v)
                       & (uint16_t)~(DEN_UI_GRID - 1u));
 }
 
+static uint64_t ui_row_top_wide(uint16_t top, uint32_t index)
+{
+    return (uint64_t)top + ((uint64_t)index * (uint64_t)DEN_UI_ROW);
+}
+
 uint16_t den_ui_row_top(uint16_t top, uint32_t index)
 {
-    return (uint16_t)((uint32_t)top + (index * DEN_UI_ROW));
+    const uint64_t row = ui_row_top_wide(top, index);
+
+    /* Keep the public panel-coordinate type without allowing a large logical
+     * row index to wrap back into the visible panel. */
+    if (row > (uint64_t)UINT16_MAX)
+    {
+        return (uint16_t)UINT16_MAX;
+    }
+    return (uint16_t)row;
 }
 
 uint16_t den_ui_row_visible(uint16_t top, uint32_t index, uint16_t clip_top,
                             uint16_t clip_bottom)
 {
-    const uint32_t row0 = (uint32_t)top + (index * DEN_UI_ROW);
-    const uint32_t row1 = row0 + (uint32_t)DEN_UI_ROW;
-    const uint32_t from = (row0 > (uint32_t)clip_top) ? row0 : (uint32_t)clip_top;
-    const uint32_t to = (row1 < (uint32_t)clip_bottom) ? row1
-                                                       : (uint32_t)clip_bottom;
+    const uint64_t row0 = ui_row_top_wide(top, index);
+    const uint64_t row1 = row0 + (uint64_t)DEN_UI_ROW;
+    const uint64_t from = (row0 > (uint64_t)clip_top)
+                              ? row0 : (uint64_t)clip_top;
+    const uint64_t to = (row1 < (uint64_t)clip_bottom)
+                            ? row1 : (uint64_t)clip_bottom;
 
     return (uint16_t)((to > from) ? (to - from) : 0u);
 }

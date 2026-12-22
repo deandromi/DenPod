@@ -110,12 +110,20 @@ public struct DeviceEntry: Hashable, Sendable {
     /// corner under the right heading (§7.6).
     public let kind: LibraryKind
 
+    /// The delivered codec and bitrate from the device index, when known.
+    /// Unknown is not evidence that a requested transformation already happened.
+    public let format: AudioFormat?
+    public let bitrateKilobits: UInt16?
+
     public init(sourceHash: ContentHash, path: String, bytes: UInt64,
-                kind: LibraryKind = .music) {
+                kind: LibraryKind = .music, format: AudioFormat? = nil,
+                bitrateKilobits: UInt16? = nil) {
         self.sourceHash = sourceHash
         self.path = path
         self.bytes = bytes
         self.kind = kind
+        self.format = format
+        self.bitrateKilobits = bitrateKilobits
     }
 }
 

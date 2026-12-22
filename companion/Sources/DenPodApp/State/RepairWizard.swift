@@ -168,6 +168,12 @@ public final class RepairWizardController {
     @ObservationIgnored private let relockRequester: RelockRequester
     @ObservationIgnored private let unlockRetryDelayNanoseconds: UInt64
     @ObservationIgnored private let maxUnlockAttempts: Int
+    /// The existing 10-second confirmation window a Centre hold gets. The
+    /// bootloader's confirm is nonblocking — it samples the physical hold
+    /// and refuses immediately with DATA_PROTECT until Centre has been held
+    /// continuously for its confirm interval — so this window, not a
+    /// device-side wait, is what a retry loop may spend.
+    @ObservationIgnored private let unlockConfirmationWindowNanoseconds: UInt64
     @ObservationIgnored private let backupPollIntervalNanoseconds: UInt64
 
     @ObservationIgnored private var pipelineTask: Task<Void, Never>?
@@ -200,8 +206,9 @@ public final class RepairWizardController {
             ServiceUnlockOutcome.failed("Service Mode unlock is not available.")
         },
         relockRequester: @escaping RelockRequester = {},
-        unlockRetryDelayNanoseconds: UInt64 = 1_000_000_000,
-        maxUnlockAttempts: Int = 6,
+        unlockRetryDelayNanoseconds: UInt64 = 250_000_000,
+        maxUnlockAttempts: Int = 40,
+        unlockConfirmationWindowNanoseconds: UInt64 = 10_000_000_000,
         backupPollIntervalNanoseconds: UInt64 = 500_000_000
     ) {
         self.targetResolver = targetResolver
@@ -215,6 +222,7 @@ public final class RepairWizardController {
         self.relockRequester = relockRequester
         self.unlockRetryDelayNanoseconds = unlockRetryDelayNanoseconds
         self.maxUnlockAttempts = maxUnlockAttempts
+        self.unlockConfirmationWindowNanoseconds = unlockConfirmationWindowNanoseconds
         self.backupPollIntervalNanoseconds = backupPollIntervalNanoseconds
     }
 
@@ -539,10 +547,21 @@ public final class RepairWizardController {
         }
 
         // 4. Service Mode held read-only must be unlocked by a Centre hold
-        // before anything writes; ask a bounded number of times.
+        // before anything writes. The bootloader's confirm is nonblocking: it
+        // samples the physical Centre hold and refuses immediately with
+        // DATA_PROTECT until Centre has been held continuously for its
+        // confirm interval, so the confirmation window lives here. Only a
+        // definitive refusal (`.awaitingHardwareConfirm`) is retried, with a
+        // short delay, inside the existing 10-second window and the attempt
+        // backstop — never forever, and never an ambiguous transport failure,
+        // which the helper has already answered with relock cleanup.
         let serviceState = serviceModeStateProvider()
         if serviceState.isServiceMode && serviceState.isReadOnly {
-            for attempt in 1...max(1, maxUnlockAttempts) {
+            let windowStart = Date()
+            let windowSeconds = Double(unlockConfirmationWindowNanoseconds) / 1_000_000_000
+            var attempt = 0
+            while attempt < max(1, maxUnlockAttempts) {
+                attempt += 1
                 if Task.isCancelled { return }
                 phase = .awaitingUnlock(attempt: attempt)
                 let unlock = await unlockRequester()
@@ -557,21 +576,36 @@ public final class RepairWizardController {
                     break
                 }
                 if case .failed(let message) = unlock {
+                    // A failed request is not a Centre refusal. An ambiguous
+                    // transport failure may have reached the device — the
+                    // helper runs its relock cleanup for exactly those — so
+                    // it fails here instead of being retried as a plain
+                    // refusal. A cancelled authorization fails too.
                     appendTranscript("Service Mode unlock error: \(message)")
-                    if message.localizedCaseInsensitiveContains("cancel") {
-                        fail(stage: "Service Mode Unlock", message: message, backup: verifiedBackup)
-                        return
-                    }
-                } else {
-                    appendTranscript("Waiting for Centre hold on DenPod (attempt \(attempt)/\(maxUnlockAttempts))…")
+                    fail(stage: "Service Mode Unlock", message: message, backup: verifiedBackup)
+                    return
                 }
-                if attempt < maxUnlockAttempts {
-                    try? await Task.sleep(nanoseconds: unlockRetryDelayNanoseconds)
-                }
+                // `.awaitingHardwareConfirm`: a definitive DATA_PROTECT
+                // refusal. Keep holding Centre; retry inside the window.
+                appendTranscript("Waiting for Centre hold on DenPod (attempt \(attempt)/\(maxUnlockAttempts))…")
+                if attempt >= maxUnlockAttempts { break }
+                if Date().timeIntervalSince(windowStart) >= windowSeconds { break }
+                try? await Task.sleep(nanoseconds: unlockRetryDelayNanoseconds)
             }
             guard didUnlock else {
                 fail(stage: "Service Mode Unlock",
                      message: "Still waiting for Centre confirmation on your DenPod. Nothing was repaired — hold Centre and try again.",
+                     backup: verifiedBackup)
+                return
+            }
+            // Verify the status the unlock reported before anything writes:
+            // an unlock claim the device still answers read-only is not an
+            // unlock, and no repair may run against it.
+            let verifiedState = serviceModeStateProvider()
+            if verifiedState.isServiceMode && verifiedState.isReadOnly {
+                await relockRequester()
+                fail(stage: "Service Mode Unlock",
+                     message: "The DenPod still reports read-only after the unlock. Nothing was repaired — hold Centre and try again.",
                      backup: verifiedBackup)
                 return
             }

@@ -255,6 +255,51 @@ final class DenPodIndexWriterTests: XCTestCase {
         XCTAssertGreaterThan(index.data.count, index.seekDataOffset)
     }
 
+    /// Storage-lane handoff: the header's seek-tables bit is its own named
+    /// constant (`DEN_INDEX_HEADER_FLAG_SEEK_TABLES`), not the record flag
+    /// reused as a header bit. The bit value is unchanged, so files already
+    /// emitted read the same; this pins the value, the emission, and the
+    /// clear case.
+    func testHeaderSeekTablesFlagIsNamedAndEmittedWithSeekEntries() throws {
+        XCTAssertEqual(DenPodIndexWriter.headerFlagSeekTables, 0x0000_0004,
+                       "DEN_INDEX_HEADER_FLAG_SEEK_TABLES keeps the emitted bit value")
+        XCTAssertEqual(DenPodIndexWriter.headerFlagSeekTables,
+                       UInt32(DenPodIndexWriter.flagSeekTable),
+                       "same bit value as the record flag, but a distinct named header constant")
+
+        let anchors = (0..<DenPodIndexWriter.seekAnchorCount).map { UInt64($0 * 4096) }
+        let withSeekTable = DenPodIndexTrack(
+            contentHash: hash(7),
+            path: "Music/vbr.mp3",
+            artist: "A", album: "B", title: "C",
+            lengthBytes: 1000,
+            durationMilliseconds: 2000,
+            format: .mp3,
+            bitrateKilobits: 320,
+            seekAnchors: anchors)
+        let index = try parsed([withSeekTable, track("Music/b.flac", hashValue: 2)])
+
+        XCTAssertEqual(index.seekEntries, 1)
+        XCTAssertEqual(index.flags & DenPodIndexWriter.headerFlagSeekTables,
+                       DenPodIndexWriter.headerFlagSeekTables,
+                       "a file with seek tables carries the header bit")
+        XCTAssertEqual(index.flags & DenPodIndexWriter.headerFlagDirs,
+                       DenPodIndexWriter.headerFlagDirs,
+                       "the dirs flag is independent of the seek-tables bit")
+
+        // The record flag and the header flag are different domains that
+        // happen to share a bit value: the record byte marks the track, the
+        // header word marks the file.
+        XCTAssertEqual(index.record(0).flags & DenPodIndexWriter.flagSeekTable,
+                       DenPodIndexWriter.flagSeekTable)
+
+        // Without seek tables the header bit stays clear.
+        let plain = try parsed([track("Music/b.flac", hashValue: 2)])
+        XCTAssertEqual(plain.seekEntries, 0)
+        XCTAssertEqual(plain.flags & DenPodIndexWriter.headerFlagSeekTables, 0,
+                       "no seek entries, no header seek-tables bit")
+    }
+
     // MARK: - Contract A v1.1 regions
 
     /// Five artist groups (one of them `Unknown//Unsorted`) and six album

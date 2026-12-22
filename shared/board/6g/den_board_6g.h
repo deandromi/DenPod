@@ -84,8 +84,9 @@ typedef struct den_battery_status
 
 /* Read the battery. Returns DEN_ERR_ARGUMENT for a missing PMU or output,
  * DEN_ERR_STATE for a PMU that was not initialised, DEN_ERR_TIMEOUT when the
- * ADC's ready bit never rose inside the bounded poll, and the bus's error if a
- * register read failed. `out` is written only on success. */
+ * ADC's ready bit never rose inside the chosen 100 ms / 20,000-poll bounds,
+ * and the bus's error if a register read failed. The time bound is chosen, not
+ * a hardware measurement (§14.2/§14.7). `out` is written only on success. */
 den_err den_board_6g_battery(den_pmu *pmu, den_battery_status *out);
 
 /* The panel this board is fitted with, chosen by the two ID straps on port 6

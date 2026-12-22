@@ -50,7 +50,11 @@ den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
 
 /* Promotion is done by the thing being tested (§10.5), because only it knows whether
  * it works. Called by the firmware after its self-test, with the slot it is running
- * from. */
+ * from. A slot already marked GOOD needs no write, so it is answered
+ * DEN_REFUSE_NONE even when the persisted active_slot names the other slot — the
+ * bootloader's best-effort takeover may not have landed (the asymmetry above) —
+ * while the active_slot guard keeps every slot that does need the write, so a
+ * promotion never records a switch that did not happen. */
 den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state,
                                   den_boot_state_cache *cache, uint32_t slot);
 

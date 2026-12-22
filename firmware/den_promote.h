@@ -27,9 +27,12 @@
 
 #include "den_err.h"
 
-/* The failure record's code for a promotion that did not land. 9 is the
- * library's open refusal (main.c); this is the next firmware code. */
-#define DEN_PROMOTE_FAILURE_CODE 10u
+/* Failure-record codes 10..15 belong to promotion. Code 9 is the library's
+ * open refusal (main.c); update refusals use the disjoint range in
+ * den_update.h, so a record never has to be guessed from its numeric code. */
+#define DEN_PROMOTE_FAILURE_CODE_MIN 10u
+#define DEN_PROMOTE_FAILURE_CODE_MAX 15u
+#define DEN_PROMOTE_FAILURE_CODE DEN_PROMOTE_FAILURE_CODE_MIN
 
 /* What the decision may call. Two contexts because the promotion goes to the
  * drive and the failure record goes to the settings store. */

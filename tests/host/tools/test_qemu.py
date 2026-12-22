@@ -18,28 +18,33 @@ Run: python3 -m unittest tests/host/tools/test_qemu.py -v
      (or `make -f mk/tools.mk tools-test`)
 """
 
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RUNNER = ROOT / "tools" / "qemu" / "den_qemu_run.py"
+IPOD_RUNNER = ROOT / "tools" / "qemu" / "den_ipod_qemu.py"
 
 
-def load_runner():
-    spec = importlib.util.spec_from_file_location("den_qemu_run", RUNNER)
+def load_runner(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["den_qemu_run"] = module
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
 
-den_qemu_run = load_runner()
+den_qemu_run = load_runner("den_qemu_run", RUNNER)
+den_ipod_qemu = load_runner("den_ipod_qemu", IPOD_RUNNER)
 
 try:
     TOOLCHAIN = den_qemu_run.find_toolchain(None)
@@ -119,6 +124,263 @@ class QemuRunner(unittest.TestCase):
             with self.assertRaises(den_qemu_run.QemuCheckError) as caught:
                 den_qemu_run.verify_elf_symbols(nm, Path(directory) / "fake.elf")
         self.assertIn("divide helper", str(caught.exception))
+
+
+def valid_frame(width=320, height=240):
+    header = ("P6\n%d %d\n255\n" % (width, height)).encode("ascii")
+    return header + bytes(width * height * 3)
+
+
+class QemuFailureGates(unittest.TestCase):
+    def run_ipod_main(self, root, script, session):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(den_ipod_qemu, "find_qemu",
+                               return_value="/fake/qemu"), \
+                mock.patch.object(den_ipod_qemu, "qemu_supports_machine",
+                                  return_value=True), \
+                mock.patch.object(den_ipod_qemu, "tool_path",
+                                  side_effect=lambda root, relative:
+                                  Path(root) / relative), \
+                mock.patch.object(den_ipod_qemu, "run_session",
+                                  side_effect=session), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            result = den_ipod_qemu.main([
+                "--root", str(root), "--build-dir", str(root / "out"),
+                "--direct-firmware", "--no-build-images",
+                "--script", script,
+            ])
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_missing_firmware_bin_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            firmware = root / "build" / "firmware"
+            firmware.mkdir(parents=True)
+            (firmware / "firmware.elf").write_bytes(b"elf")
+            with self.assertRaises(den_qemu_run.QemuCheckError) as caught:
+                den_qemu_run.inspect_firmware(root, {})
+        self.assertIn("firmware.bin is missing", str(caught.exception))
+
+    def test_monitor_broken_pipe_is_refused_even_when_qemu_exits_zero(self):
+        process = mock.Mock()
+        process.stdin.write.side_effect = BrokenPipeError("closed")
+        process.poll.return_value = 0
+        process.wait.return_value = 0
+        process.returncode = 0
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(den_ipod_qemu.subprocess, "Popen",
+                                   return_value=process):
+                with self.assertRaises(den_ipod_qemu.IpodQemuError) as caught:
+                    den_ipod_qemu.run_session(
+                        "/fake/qemu", root / "bootloader.elf", None,
+                        [("key", "ret")], root / "qemu.log", timeout=5)
+        self.assertIn("closed the monitor", str(caught.exception))
+
+    def test_nonzero_qemu_exit_cannot_print_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, output, error = self.run_ipod_main(
+                Path(directory), "quit", lambda *args, **kwargs: 1)
+        self.assertEqual(1, result)
+        self.assertNotIn("DenPod on QEMU iPod-Classic: PASS", output)
+        self.assertIn("QEMU exited 1", error)
+
+    def test_stale_dump_cannot_satisfy_a_session_that_wrote_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dump = root / "root.ppm"
+            dump.write_bytes(valid_frame())
+            result, output, error = self.run_ipod_main(
+                root, "dump %s; quit" % dump,
+                lambda *args, **kwargs: 0)
+            self.assertFalse(dump.exists())
+        self.assertEqual(1, result)
+        self.assertNotIn("DenPod on QEMU iPod-Classic: PASS", output)
+        self.assertIn("was not written", error)
+
+    def test_fresh_complete_dump_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dump = root / "root.ppm"
+
+            def session(*args, **kwargs):
+                dump.write_bytes(valid_frame())
+                return 0
+
+            result, output, error = self.run_ipod_main(
+                root, "dump %s; quit" % dump, session)
+        self.assertEqual(0, result, error)
+        self.assertIn("frame:", output)
+        self.assertIn("DenPod on QEMU iPod-Classic: PASS", output)
+
+    def test_truncated_dump_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dump = Path(directory) / "short.ppm"
+            dump.write_bytes(valid_frame()[:-1])
+            with self.assertRaises(den_ipod_qemu.IpodQemuError) as caught:
+                den_ipod_qemu.frame_summary(dump)
+        self.assertIn("expected exactly", str(caught.exception))
+
+
+BOOT_ELF = ROOT / "build" / "bootloader" / "bootloader.elf"
+READELF_TOOLS = None
+if TOOLCHAIN is not None:
+    READELF_TOOLS = {
+        name: os.path.join(TOOLCHAIN, name)
+        for name in ("arm-elf-eabi-readelf", "arm-elf-eabi-nm",
+                     "arm-elf-eabi-objdump")}
+HAVE_BOOT_ELF = (READELF_TOOLS is not None
+                 and all(os.path.exists(tool) for tool in READELF_TOOLS.values())
+                 and BOOT_ELF.is_file())
+
+
+@unittest.skipUnless(HAVE_BOOT_ELF,
+                     "needs the pinned toolchain and a built bootloader.elf")
+class BootloaderIntervals(unittest.TestCase):
+    """The MOVE/TTB/STACK interval rules, each crossing refused by name.
+
+    The real bootloader ELF satisfies the entry, symbol and reset-branch
+    checks; only the segment list is crafted, so each case isolates one
+    interval rule. Every intersection is max/min, never a subtraction, so the
+    huge-memsz case cannot wrap a comparison.
+    """
+
+    def setUp(self):
+        self.real = den_qemu_run._load_segments(
+            READELF_TOOLS["arm-elf-eabi-readelf"], str(BOOT_ELF))
+
+    def seg(self, vaddr, filesz, memsz):
+        return {"offset": 0, "vaddr": vaddr, "paddr": vaddr,
+                "filesz": filesz, "memsz": memsz}
+
+    def inspect_with(self, extra):
+        with mock.patch.object(den_qemu_run, "_load_segments",
+                               return_value=self.real + extra):
+            return den_qemu_run.inspect_bootloader(str(ROOT), READELF_TOOLS)
+
+    def assert_refused(self, extra, phrase):
+        with self.assertRaises(den_qemu_run.QemuCheckError) as caught:
+            self.inspect_with(extra)
+        self.assertIn(phrase, str(caught.exception))
+
+    def test_the_real_layout_passes(self):
+        self.assertIn("PASS", self.inspect_with([]))
+
+    def test_a_file_backed_segment_in_ttb_is_refused(self):
+        self.assert_refused([self.seg(0x22038000, 0x100, 0x100)],
+                            "outside MOVE")
+
+    def test_a_file_backed_segment_below_the_window_is_refused(self):
+        self.assert_refused([self.seg(0x22020000, 0x900, 0x900)],
+                            "outside MOVE")
+
+    def test_a_zero_fill_crossing_the_window_bottom_is_refused(self):
+        self.assert_refused([self.seg(0x22020000, 0, 0x900)],
+                            "crosses the bottom")
+
+    def test_a_zero_fill_straddling_move_and_ttb_is_refused(self):
+        self.assert_refused([self.seg(0x22037F00, 0, 0x200)], "straddles")
+
+    def test_a_zero_fill_straddling_ttb_and_stack_is_refused(self):
+        self.assert_refused([self.seg(0x2203BF00, 0, 0x200)], "straddles")
+
+    def test_a_zero_fill_past_the_window_top_is_refused(self):
+        self.assert_refused([self.seg(0x22040000 - 0x100, 0, 0x200)],
+                            "runs past the top")
+
+    def test_a_huge_memsz_cannot_wrap_past_the_top(self):
+        self.assert_refused([self.seg(0x22020800, 0, 0xFFFFFFFF)],
+                            "runs past the top")
+
+    def test_a_zero_fill_of_exactly_ttb_is_allowed(self):
+        self.assertIn("PASS", self.inspect_with(
+            [self.seg(0x22038000, 0, 0x4000)]))
+
+    def test_a_zero_fill_of_exactly_stack_is_allowed(self):
+        self.assertIn("PASS", self.inspect_with(
+            [self.seg(0x2203C000, 0, 0x4000)]))
+
+    def test_a_zero_fill_in_dram_below_the_window_is_allowed(self):
+        self.assertIn("PASS", self.inspect_with(
+            [self.seg(0x08800000, 0, 0x1000)]))
+
+
+class BuildImagesEnvironment(unittest.TestCase):
+    """The recursive makes get the prepared toolchain, not the ambient one."""
+
+    def capture(self, toolchain):
+        captured = []
+
+        def fake_run(command, **kwargs):
+            captured.append((command, kwargs))
+
+            class Result:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return Result()
+
+        with mock.patch.object(den_ipod_qemu.subprocess, "run", fake_run):
+            den_ipod_qemu.build_images(ROOT, toolchain)
+        return captured
+
+    def test_the_toolchain_reaches_both_recursive_makes(self):
+        captured = self.capture("/pinned/toolchain")
+        self.assertEqual(2, len(captured))
+        for command, kwargs in captured:
+            self.assertEqual("make", command[0])
+            self.assertEqual("/pinned/toolchain",
+                             kwargs["env"].get("DEN_TOOLCHAIN"))
+
+    def test_no_toolchain_injects_nothing(self):
+        captured = self.capture(None)
+        self.assertEqual(2, len(captured))
+        for _command, kwargs in captured:
+            self.assertNotIn("DEN_TOOLCHAIN", kwargs["env"])
+
+
+class BootRecordsFreshness(unittest.TestCase):
+    """qemu_boot_records.h must be what its generator writes today."""
+
+    def fake_root(self, directory, header_bytes):
+        root = Path(directory)
+        (root / "tools" / "qemu").mkdir(parents=True)
+        (root / "tests" / "host" / "boot").mkdir(parents=True)
+        for relative in ("tools/qemu/den_qemu_records.py",
+                         "tests/host/boot/bootimage.py",
+                         "tests/host/boot/ed25519_ref.py"):
+            source = ROOT / relative
+            target = root / relative
+            target.write_bytes(source.read_bytes())
+        (root / "tools" / "qemu" / "qemu_boot_records.h").write_bytes(header_bytes)
+        return root
+
+    def test_the_checked_in_header_is_fresh(self):
+        message = den_qemu_run.check_boot_records_fresh(str(ROOT))
+        self.assertIn("fresh", message)
+
+    def test_a_stale_header_is_refused(self):
+        original = (ROOT / "tools" / "qemu" / "qemu_boot_records.h").read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.fake_root(directory, original + b"\n/* stale */\n")
+            with self.assertRaises(den_qemu_run.QemuCheckError) as caught:
+                den_qemu_run.check_boot_records_fresh(str(root))
+        self.assertIn("stale", str(caught.exception))
+
+    def test_a_missing_header_is_refused_by_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tools" / "qemu").mkdir(parents=True)
+            (root / "tests" / "host" / "boot").mkdir(parents=True)
+            for relative in ("tools/qemu/den_qemu_records.py",
+                             "tests/host/boot/bootimage.py",
+                             "tests/host/boot/ed25519_ref.py"):
+                (root / relative).write_bytes((ROOT / relative).read_bytes())
+            with self.assertRaises(den_qemu_run.QemuCheckError) as caught:
+                den_qemu_run.check_boot_records_fresh(str(root))
+        self.assertIn("qemu_boot_records.h", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -106,7 +106,11 @@ void den_ata_6g_latch_clear(den_ata_6g *dev);
  * Returns DEN_OK once the controller is armed and any DMA left by a previous
  * stage is stopped, DEN_ERR_ARGUMENT for a missing device or clock, DEN_ERR_STATE
  * when the clock gate refused, and DEN_ERR_TIMEOUT when READY never asserted ARM
- * — §10.9's rule: reaching a limit is a refusal, not a longer wait.
+ * or the caller's clock failed to advance through a delay's chosen poll bound
+ * — §10.9's rule: reaching a limit is a refusal, not a longer wait. The poll
+ * bound scales with the requested milliseconds and is not a hardware timing
+ * measurement. Every refusal after the gate opens releases both resets and
+ * disables the gate on a best-effort basis, preserving the original error.
  *
  * This writes the registers through `dev->mmio` when it is bound; on the device
  * that seam is `den_hw_read32`/`den_hw_write32`. What it cannot prove here is

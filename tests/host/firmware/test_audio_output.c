@@ -548,6 +548,384 @@ static int case_dma_batch_is_a_full_i2s_half(void)
     return 0;
 }
 
+static struct
+{
+    uint32_t limits[8];
+    uint32_t requests[8];
+    int16_t first[8];
+    uint32_t limit_count;
+    uint32_t calls;
+    uint32_t overflow;
+} s_partial_write;
+
+static uint32_t partial_i2s_write(den_i2s *output, const int16_t *stereo_frames,
+                                  uint32_t frame_pairs)
+{
+    uint32_t call = s_partial_write.calls;
+    uint32_t accepted;
+
+    if ((output == NULL) || (stereo_frames == NULL) || (frame_pairs == 0u)
+        || (call >= s_partial_write.limit_count)
+        || (call >= (sizeof s_partial_write.requests
+                     / sizeof s_partial_write.requests[0])))
+    {
+        s_partial_write.overflow = 1u;
+        return 0u;
+    }
+    accepted = s_partial_write.limits[call];
+    if (accepted > frame_pairs)
+    {
+        s_partial_write.overflow = 1u;
+        return 0u;
+    }
+    s_partial_write.requests[call] = frame_pairs;
+    s_partial_write.first[call] = stereo_frames[0];
+    s_partial_write.calls++;
+    output->frames_submitted += accepted;
+    return accepted;
+}
+
+static void partial_fake_set(const uint32_t *limits, uint32_t count)
+{
+    memset(&s_partial_write, 0, sizeof s_partial_write);
+    if (count > (sizeof s_partial_write.limits / sizeof s_partial_write.limits[0]))
+    {
+        s_partial_write.overflow = 1u;
+        return;
+    }
+    memcpy(s_partial_write.limits, limits, count * sizeof limits[0]);
+    s_partial_write.limit_count = count;
+}
+
+static int16_t partial_sample(uint32_t frame)
+{
+    if (frame == 1u) return 2000;
+    if (frame == 2u) return 3000;
+    if (frame == 1024u) return 5000;
+    if (frame == 2047u) return 6000;
+    return (int16_t)(1000u + frame);
+}
+
+static int stage_partial_chunks(uint32_t count)
+{
+    uint32_t chunk;
+
+    for (chunk = 0u; chunk < count; ++chunk)
+    {
+        uint32_t index = 0u;
+        uint32_t i;
+
+        if (den_audio_ring_next_write(&bridge.ring, &index) != 1)
+            return 1;
+        for (i = 0u; i < DEN_PLAYBACK_CHUNK_PAIRS; ++i)
+        {
+            int16_t sample = partial_sample(chunk * DEN_PLAYBACK_CHUNK_PAIRS + i);
+            bridge.chunks[index][i * 2u] = sample;
+            bridge.chunks[index][i * 2u + 1u] = (int16_t)-sample;
+        }
+        bridge.chunk_pairs[index] = DEN_PLAYBACK_CHUNK_PAIRS;
+        if (den_audio_ring_publish(&bridge.ring) != 1)
+            return 1;
+    }
+    return 0;
+}
+
+static int case_dma_partial_write_accounts_every_frame(void)
+{
+    static const uint32_t limits[] = { 1u, 1u, 1u, 1024u, 1021u };
+
+    if (fresh() != 0)
+        return 1;
+    den_playback_bridge_bind_audio(&bridge, NULL, &i2s);
+    bridge.i2s_write_fn = partial_i2s_write;
+    partial_fake_set(limits, (uint32_t)(sizeof limits / sizeof limits[0]));
+    bridge.started = 1u;
+    bridge.running = 1u;
+    bridge.refused = 0u;
+    bridge.sample_rate = 32000u;
+    i2s.sample_rate_hz = 32000u;
+    bridge.duration_ms = 60000u;
+    bridge.current_hash = 0u;
+    bridge.current_spoken = 0u;
+    bridge.scrobble_played_ms = 0u;
+    bridge.scrobble_logged = 0u;
+    CHECK_EQ(den_model_playback_start(&bridge.playback), 1);
+    app.ui_router.now_playing.progress_style = DEN_UI_NP_WAVEFORM;
+    app.ui_router.now_playing.waveform_complete = 0u;
+    memset(app.ui_router.now_playing.waveform, 0,
+           sizeof app.ui_router.now_playing.waveform);
+    CHECK_EQ(stage_partial_chunks(2u), 0);
+
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[0], 2048u);
+    CHECK_EQ(s_partial_write.first[0], 1000);
+    CHECK_EQ(bridge.i2s_batch_len, 2047u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 1u);
+    CHECK_EQ(bridge.i2s_batch_pairs[0], 1024u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 2u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 2u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 0u);
+    CHECK_EQ(bridge.ms_rem_acc, 1000u);
+    CHECK_EQ(bridge.scrobble_played_ms, 0u);
+    CHECK_EQ(app.ui_router.now_playing.waveform[0], 7u);
+
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[1], 2047u);
+    CHECK_EQ(s_partial_write.first[1], 2000);
+    CHECK_EQ(bridge.i2s_batch_len, 2046u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 2u);
+    CHECK_EQ(bridge.ms_rem_acc, 2000u);
+    CHECK_EQ(app.ui_router.now_playing.waveform[0], 15u);
+
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[2], 2046u);
+    CHECK_EQ(s_partial_write.first[2], 3000);
+    CHECK_EQ(bridge.i2s_batch_len, 2045u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 3u);
+    CHECK_EQ(bridge.ms_rem_acc, 3000u);
+    CHECK_EQ(app.ui_router.now_playing.waveform[0], 23u);
+
+    /* This write finishes chunk zero and accepts three frames of chunk one.
+     * The original second extent stays 1024 while only 1021 frames remain. */
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[3], 2045u);
+    CHECK_EQ(s_partial_write.first[3], 1003);
+    CHECK_EQ(bridge.i2s_batch_len, 1021u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 3u);
+    CHECK_EQ(bridge.i2s_batch_pairs[0], 1024u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 1u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 1u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 32u);
+    CHECK_EQ(bridge.ms_rem_acc, 3000u);
+    CHECK_EQ(bridge.scrobble_played_ms, 32u);
+    CHECK_EQ(app.ui_router.now_playing.waveform[0], 39u);
+
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[4], 1021u);
+    CHECK_EQ(s_partial_write.first[4], 2027);
+    CHECK_EQ(bridge.i2s_batch_len, 0u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 0u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 0u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 0u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 64u);
+    CHECK_EQ(bridge.ms_rem_acc, 0u);
+    CHECK_EQ(bridge.scrobble_played_ms, 64u);
+    CHECK_EQ(app.ui_router.now_playing.waveform[0], 46u);
+    CHECK_EQ(i2s.frames_submitted, 2048u);
+    CHECK_EQ(s_partial_write.calls, 5u);
+    CHECK_EQ(s_partial_write.overflow, 0u);
+    return 0;
+}
+
+static int case_dma_pause_resume_keeps_partial_suffix(void)
+{
+    static const uint32_t limits[] = { 1u, 1023u, 1024u };
+
+    if (fresh() != 0)
+        return 1;
+    den_playback_bridge_bind_audio(&bridge, NULL, &i2s);
+    bridge.i2s_write_fn = partial_i2s_write;
+    partial_fake_set(limits, (uint32_t)(sizeof limits / sizeof limits[0]));
+    bridge.started = 1u;
+    bridge.running = 1u;
+    bridge.ui_playing = 1u;
+    bridge.refused = 0u;
+    bridge.sample_rate = 32000u;
+    i2s.sample_rate_hz = 32000u;
+    bridge.duration_ms = 60000u;
+    bridge.current_hash = 0u;
+    bridge.current_spoken = 0u;
+    bridge.scrobble_played_ms = 0u;
+    bridge.scrobble_logged = 0u;
+    app.ui_router.now_playing.playing = 1u;
+    CHECK_EQ(den_model_playback_start(&bridge.playback), 1);
+    CHECK_EQ(stage_partial_chunks(2u), 0);
+
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.calls, 1u);
+    CHECK_EQ(bridge.i2s_batch_len, 2047u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 1u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 2u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 0u);
+    CHECK_EQ(bridge.ms_rem_acc, 1000u);
+
+    /* Pause stops the transmitter but does not discard or re-account the
+     * retained suffix. Resume's first write starts at original frame one. */
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(i2s.running, 0u);
+    CHECK_EQ(s_partial_write.calls, 1u);
+    CHECK_EQ(bridge.i2s_batch_len, 2047u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 1u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 2u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 0u);
+    CHECK_EQ(bridge.ms_rem_acc, 1000u);
+
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(i2s.running, 1u);
+    CHECK_EQ(s_partial_write.calls, 2u);
+    CHECK_EQ(s_partial_write.requests[1], 2047u);
+    CHECK_EQ(s_partial_write.first[1], 2000);
+    CHECK_EQ(bridge.i2s_batch_len, 1024u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 0u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 1u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 1u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 32u);
+    CHECK_EQ(bridge.ms_rem_acc, 0u);
+    CHECK_EQ(bridge.scrobble_played_ms, 32u);
+
+    /* The next request is the complete second original chunk, not the old
+     * batch head. All 2,048 frames are now accounted exactly once. */
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.calls, 3u);
+    CHECK_EQ(s_partial_write.requests[2], 1024u);
+    CHECK_EQ(s_partial_write.first[2], 5000);
+    CHECK_EQ(bridge.i2s_batch_len, 0u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 0u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 0u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 64u);
+    CHECK_EQ(bridge.scrobble_played_ms, 64u);
+    CHECK_EQ(i2s.frames_submitted, 2048u);
+    CHECK_EQ(s_partial_write.overflow, 0u);
+    return 0;
+}
+
+static int case_dma_output_unbind_stops_a_partial_batch(void)
+{
+    static const uint32_t limits[] = { 1u };
+
+    if (fresh() != 0)
+        return 1;
+    den_playback_bridge_bind_audio(&bridge, NULL, &i2s);
+    bridge.i2s_write_fn = partial_i2s_write;
+    partial_fake_set(limits, (uint32_t)(sizeof limits / sizeof limits[0]));
+    bridge.started = 1u;
+    bridge.running = 1u;
+    bridge.refused = 0u;
+    bridge.sample_rate = 32000u;
+    i2s.sample_rate_hz = 32000u;
+    bridge.duration_ms = 60000u;
+    bridge.current_hash = 0u;
+    bridge.current_spoken = 0u;
+    CHECK_EQ(den_model_playback_start(&bridge.playback), 1);
+    CHECK_EQ(stage_partial_chunks(2u), 0);
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(bridge.i2s_batch_len, 2047u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 1u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 2u);
+
+    /* The output-lifetime contract is silence until the next start. In
+     * particular, the no-output consumer must not consume the published head
+     * whose first frame was already accepted and accounted. */
+    den_playback_bridge_bind_audio(&bridge, NULL, NULL);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(bridge.i2s_batch_len, 0u);
+    CHECK_EQ(bridge.i2s_batch_accepted, 0u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 0u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 2u);
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 0u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 2u);
+    CHECK_EQ(s_partial_write.calls, 1u);
+
+    /* An explicit next start, not an ambient service pass, clears the old
+     * ring and begins with empty batch/accounting state. */
+    den_playback_bridge_bind_audio(&bridge, &codec, &i2s);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    CHECK_EQ(bridge.started, 1u);
+    CHECK_EQ(bridge.running, 1u);
+    CHECK_EQ(bridge.i2s_batch_len, 0u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 0u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 0u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 0u);
+    CHECK_EQ(bridge.ms_rem_acc, 0u);
+    return 0;
+}
+
+static int case_dma_gapless_reclock_waits_for_batch_accounting(void)
+{
+    static const uint32_t limits[] = { 1024u, 1024u };
+    den_prefs_scrobble_record records[DEN_PREFS_SCROBBLE_RING_SLOTS];
+    uint32_t count = 0u;
+
+    if (fresh() != 0)
+        return 1;
+    den_playback_bridge_bind_audio(&bridge, NULL, &i2s);
+    bridge.i2s_write_fn = partial_i2s_write;
+    partial_fake_set(limits, (uint32_t)(sizeof limits / sizeof limits[0]));
+    bridge.started = 1u;
+    bridge.running = 1u;
+    bridge.refused = 0u;
+    bridge.sample_rate = 44100u;
+    bridge.ms_rem_acc = 1000u;
+    i2s.sample_rate_hz = 44100u;
+    bridge.format = DEN_INDEX_FORMAT_WAV;
+    bridge.decoder.wav.sample_rate = 48000u;
+    bridge.current = DEN_MODEL_TRACK_NONE;
+    bridge.gapless_tail_chunks = 2u;
+    bridge.gapless_pending = 1u;
+    bridge.current_hash = 0x1234ULL;
+    bridge.current_spoken = 0u;
+    bridge.duration_ms = 60000u;
+    bridge.scrobble_played_ms = 29970u;
+    bridge.scrobble_logged = 0u;
+    CHECK_EQ(den_model_playback_start(&bridge.playback), 1);
+    CHECK_EQ(stage_partial_chunks(2u), 0);
+
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[0], 2048u);
+    CHECK_EQ(s_partial_write.first[0], 1000);
+    CHECK_EQ(bridge.i2s_batch_len, 1024u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 1u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 1u);
+    CHECK_EQ(bridge.gapless_tail_chunks, 1u);
+    CHECK_EQ(bridge.gapless_pending, 1u);
+    CHECK_EQ(bridge.sample_rate, 44100u);
+    CHECK_EQ(i2s.sample_rate_hz, 44100u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 23u);
+    CHECK_EQ(bridge.ms_rem_acc, 10700u);
+    CHECK_EQ(bridge.scrobble_played_ms, 29993u);
+    CHECK_EQ(den_prefs_load_scrobbles(&store, records,
+                                     DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, 0u);
+
+    /* The second request starts at the unaccepted second chunk, not the old
+     * batch head. Its old-rate accounting crosses the scrobble threshold
+     * before the transition commits and starts the 48 kHz output. */
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.requests[1], 1024u);
+    CHECK_EQ(s_partial_write.first[1], 5000);
+    CHECK_EQ(bridge.gapless_tail_chunks, 0u);
+    CHECK_EQ(bridge.gapless_pending, 0u);
+    CHECK_EQ(bridge.sample_rate, 48000u);
+    CHECK_EQ(i2s.sample_rate_hz, 48000u);
+    CHECK_EQ(bridge.eq.rate, DEN_AUDIO_EQ_RATE_48000);
+    CHECK_EQ(bridge.i2s_batch_len, 0u);
+    CHECK_EQ(bridge.i2s_batch_chunk_count, 0u);
+    CHECK_EQ(den_audio_ring_filled(&bridge.ring), 0u);
+    CHECK_EQ(den_model_playback_elapsed(&bridge.playback), 0u);
+    CHECK_EQ(bridge.ms_rem_acc, 0u);
+    count = 0u;
+    CHECK_EQ(den_prefs_load_scrobbles(&store, records,
+                                     DEN_PREFS_SCROBBLE_RING_SLOTS, &count),
+             DEN_OK);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(records[0].content_hash, 0x1234ULL);
+    CHECK_EQ(records[0].played_ms, 30016u);
+    CHECK_EQ(records[0].duration_ms, 60000u);
+    CHECK_EQ(i2s.frames_submitted, 2048u);
+    CHECK_EQ(s_partial_write.calls, 2u);
+    CHECK_EQ(s_partial_write.overflow, 0u);
+    return 0;
+}
+
 /* Wave 3B: lazy codec power-off gate. Bound to the PMU, a pause stamps
  * the transition and nothing powers down before 5 s; the gate also needs
  * the PMU bound at the crossing. The den_codec_power_off/den_codec_init
@@ -657,6 +1035,14 @@ int main(void)
           case_service_dma_only_pumps_without_reads },
         { "one DMA pump hands a full 4096-frame I2S half",
           case_dma_batch_is_a_full_i2s_half },
+        { "partial DMA writes account every frame exactly once",
+          case_dma_partial_write_accounts_every_frame },
+        { "pause and resume keep the partial DMA suffix",
+          case_dma_pause_resume_keeps_partial_suffix },
+        { "output unbind stops a retained partial DMA batch",
+          case_dma_output_unbind_stops_a_partial_batch },
+        { "gapless reclock waits for batch accounting",
+          case_dma_gapless_reclock_waits_for_batch_accounting },
         { "codec lazy power-off gate waits 5 s and needs the PMU",
           case_codec_powers_off_after_five_seconds_paused },
         { "a 32 kHz WAV drives the codec and I2S set_rate(32000)",

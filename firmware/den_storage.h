@@ -188,23 +188,19 @@ typedef struct den_storage_probe_io
  *
  *   - Two readings are tried: the words as 512-byte sectors, and the words as
  *     4 KiB blocks (<< DEN_MSC_BLOCK_SHIFT sectors).
- *   - An entry whose span passes the drive disqualifies only that entry:
- *     it is skipped, and the rest of the reading is still judged. (One stale
- *     or padded entry left by a repartition tool must not poison a music
- *     window the disk itself answers for.)
+ *   - An entry whose span passes the drive disqualifies that reading of the
+ *     whole table (§9.2), including windows already validated above it.
  *   - A reading validates when at least one of its windows passes its
  *     validator: the first 0xAF entry whose HFS+ header answers, or the first
  *     0xDF entry whose state log opens. Unvalidated kinds are not exposed.
  *   - Exactly one reading validates: its windows are exposed. Both validate
  *     with identical windows (the readings coincide): they are exposed. Both
- *     validate differently: the reading that found a music window wins —
- *     exposing the music volume beats exposing nothing, and a state-only
- *     reading on one side is not a reason to hide a volume the other side
- *     validated. When both found music at different places, or neither
- *     found any window under a consistent reading, nothing is exposed: an
- *     ambiguous table stays fail-closed, as an absent one is.
+ *     validate differently, or neither validates: no windows are exposed.
+ *     An ambiguous table stays fail-closed, as an absent one is.
  *
- * The drive's sector count is the caller's ident.sectors, already set. Any
+ * The drive's logical sector count and unit are the caller's ident.sectors
+ * and ident.sector_bytes, already set; 512 and 4096 are converted explicitly
+ * to the probe's 512-byte callback units and other units fail closed. Any
  * windows recorded by a previous probe are cleared first, so the result is a
  * function of this table alone. Returns 1 when at least one validated window
  * was exposed, 0 otherwise. The validators are the seam that makes this host
@@ -222,20 +218,24 @@ typedef int (*den_storage_read_sector_fn)(void *context, uint64_t sector,
 /* Nested MBR: a protective-style outer table whose 0xAF entry points at a
  * sector that is itself an MBR (55 AA) rather than an HFS+ header. The
  * nested entries' words are relative to the outer entry's start, in the
- * same unit as each reading being tried; a nested 0xAF entry that fits the
- * drive and passes the music validator exposes the music window (absolute
- * bytes). Returns 1 when a window was exposed. */
+ * same unit as each reading being tried. Past-the-drive outer or inner spans
+ * disqualify that whole reading; differently validating readings expose no
+ * window, exactly as in den_storage_probe_mbr. Returns 1 when a window was
+ * exposed. */
 int den_storage_probe_nested_mbr(den_storage *storage, const uint8_t *outer_mbr,
                                  const den_storage_probe_io *probe,
                                  den_storage_read_sector_fn read_sector,
                                  void *read_context);
 
 /* GPT: when `outer_mbr` is present it must carry a protective 0xEE entry.
- * Probes the GPT header at LBA 1 (512-byte units) or LBA 8 (4 KiB units),
- * walks the partition entries for Apple's HFS+ GUID
- * ({0x48465300-0000-11AA-AA11-00306543ECAC}, mixed-endian on disk), and
- * exposes the first such partition that fits the drive and passes the
- * music validator. Returns 1 when a window was exposed. */
+ * The header is at logical LBA 1 and MyLBA must name 1. IDENTIFY's
+ * sector_bytes supplies the logical unit: 512 maps directly to the callback's
+ * sectors; 4096 is converted explicitly (header sector 8, eight callback
+ * sectors per logical LBA). Any other or unknown unit is refused rather than
+ * guessed. Entry arrays and inclusive first/last partition LBAs are
+ * overflow-checked in logical units before conversion. The production ATA
+ * transport still refuses non-512 transfers; this conversion does not claim
+ * native-4Kn device support. Returns 1 when a validated window was exposed. */
 int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
                           const den_storage_probe_io *probe,
                           den_storage_read_sector_fn read_sector,

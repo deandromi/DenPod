@@ -546,7 +546,6 @@ static int case_asymmetric_corruption(void)
 {
     den_boot_state state;
     den_boot_state_cache cache;
-    den_boot_choice choice;
 
     /* Newest copy (copy 1, generation 2) broken; copy 0 holds generation 1. */
     CHECK_EQ(prepare(2u), 0);
@@ -572,18 +571,17 @@ static int case_asymmetric_corruption(void)
     CHECK_EQ(state.generation, 2u);
     CHECK_EQ(test_state_coherent(&state), 1);
 
-    /* Both copies broken is not a cut and not a repair: it is a device with no
-     * readable state, and §10.10 says the bootloader does not invent one. */
+    /* Both copies broken is not an unprovisioned device: the CRC refusal must
+     * reach the caller instead of being reclassified as NO_IMAGE. */
     CHECK_EQ(prepare(2u), 0);
     restore();
     corrupt_sector(STATE0_SECTOR, 300u);
     corrupt_sector(STATE1_SECTOR, 300u);
     memset(&state, 0, sizeof state);
     memset(&cache, 0, sizeof cache);
-    CHECK_EQ(den_state_read(&g_disk.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(den_state_read(&g_disk.io, &state, &cache),
+             DEN_REFUSE_RECORD_CRC);
     CHECK_EQ(cache.loaded, 0u);
-    CHECK_EQ(den_bootstate_choose(&g_disk.io, &state, &cache, &choice),
-             DEN_REFUSE_NO_IMAGE);
     return 0;
 }
 

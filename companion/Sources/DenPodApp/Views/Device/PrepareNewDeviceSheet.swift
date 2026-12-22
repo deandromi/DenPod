@@ -286,8 +286,8 @@ struct PrepareNewDeviceSheet: View {
             usbVendorID: attachedUSBVendorID,
             usbProductID: attachedUSBProductID,
             wholeDiskLayoutKnown: device.isServiceMode)
-        if RawDiskSafety.assess(facts) == .shroudedSyncLUN {
-            error = RawDiskSafety.shroudedLUNRefusalMessage
+        if let refusal = RawDiskSafety.refusalMessage(for: facts) {
+            error = refusal
             return
         }
 

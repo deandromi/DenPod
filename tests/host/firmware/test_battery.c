@@ -470,6 +470,30 @@ static int case_battery_icon_hidden_on_system_screens(void)
     return 0;
 }
 
+/* Battery and Charging-screen policy do not own the standby interlock. main.c
+ * assigns it after USB and battery polling, so neither a stale "on battery"
+ * answer nor a new charging answer may change the flag in this module. */
+static int case_battery_does_not_own_standby_interlock(void)
+{
+    den_battery_status batt;
+
+    fresh();
+    app.charging_active = 1u;
+    batt = reading(80u, 0u, 0u, 0u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.charging_active, 1u);
+
+    app.charging_active = 0u;
+    batt = reading(80u, 1u, 0u, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &batt, 0u), DEN_OK);
+    CHECK_EQ(app.charging_active, 0u);
+
+    den_app_force_charging(&app);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    CHECK_EQ(app.charging_active, 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -494,7 +518,9 @@ int main(void)
         { "the header icon follows every reading, Sync included",
           case_header_icon_follows_every_reading },
         { "the header icon is hidden on Now Playing, Error and Sync",
-          case_battery_icon_hidden_on_system_screens }
+          case_battery_icon_hidden_on_system_screens },
+        { "battery updates do not own the standby interlock",
+          case_battery_does_not_own_standby_interlock }
     };
 
     return den_test_run("battery", cases,

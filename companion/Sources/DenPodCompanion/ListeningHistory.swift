@@ -17,13 +17,18 @@
 //     ring until an opt-in flush clears them, which is why they are merged
 //     here rather than shown beside the ring plays.
 //
-// The merge's one hard rule: no play is counted twice. A stored entry was
-// imported from a ring record at or below the import watermark
-// (`importedThroughSequence`), so each stored entry consumes at most one
-// unconsumed ring play with the same artist/title at or below that
-// watermark, and inherits its sequence and played/duration milliseconds.
-// Ring plays nobody consumed — never imported, or imported and since
-// flushed — still appear once, from the ring. Nothing here invents a
+// The merge's one hard rule: no play is counted twice. A stored entry that
+// carries a device sequence was imported from exactly one ring record, so it
+// consumes at most the unconsumed ring play with that same sequence and
+// artist/title — never any same-titled play merely at or below the import
+// watermark, which paired a stored sequence 2 with ring sequence 1 and
+// counted the play twice. A stored entry without a sequence keeps the older
+// rule: it consumes one unconsumed ring play with the same artist/title at
+// or below the watermark (`importedThroughSequence`). A matched entry
+// inherits the ring play's sequence, content hash and played/duration
+// milliseconds; an unmatched entry keeps its own identity fields, sequence
+// included. Ring plays nobody consumed — never imported, or imported and
+// since flushed — still appear once, from the ring. Nothing here invents a
 // timestamp: ring plays carry the device sequence and no wall-clock time
 // (the same honesty `StateLogReader.scrobbleEntries` documents), and only
 // stored entries carry the timestamps that were synthesised at import.
@@ -154,7 +159,8 @@ public enum ListeningHistory {
     /// stored entries exist (a mounted device whose state log has not been
     /// imported this session); `importedThroughSequence` is the import
     /// watermark `scrobbleEntries(from:afterSequence:)` last returned, and
-    /// bounds which ring plays a stored entry may consume.
+    /// bounds which ring plays a stored entry *without* a sequence may
+    /// consume (a sequenced entry pairs only with its exact ring sequence).
     public static func build(
         snapshot: StateLogSnapshot?,
         indexTracks: [DenPodIndexTrack] = [],
@@ -186,20 +192,35 @@ public enum ListeningHistory {
         plays.reserveCapacity(ringPlays.count + storedEntries.count)
 
         // A stored entry that carries a device sequence is one play; the same
-        // sequence stored twice is the same play imported twice (the bug a
-        // lost import watermark used to cause), so it is counted once. Old
-        // entries without a sequence cannot be told apart and are kept.
-        var storedSequences = Set<UInt32>()
+        // play stored twice is the same play imported twice (the bug a lost
+        // import watermark used to cause), so it is counted once. The dedup
+        // identity is the stable (sequence, artist, track) key
+        // `ScrobbleEntry.identity` and `ScrobbleHistoryStore.append` use, not
+        // the sequence alone: a wiped device restarts its sequence counter,
+        // and one track's play must not swallow a different track's play that
+        // happens to carry the same sequence. Old entries without a sequence
+        // cannot be told apart and are kept.
+        var storedIdentities = Set<String>()
 
         for entry in storedEntries {
-            if let sequence = entry.sequence,
-               !storedSequences.insert(sequence).inserted {
+            if entry.sequence != nil,
+               !storedIdentities.insert(entry.identity).inserted {
                 continue
             }
             let match = ringPlays.indices.first { index in
                 guard !consumed[index],
-                      let sequence = ringPlays[index].sequence,
-                      sequence <= importedThroughSequence else { return false }
+                      let ringSequence = ringPlays[index].sequence else {
+                    return false
+                }
+                if let sequence = entry.sequence {
+                    // A sequenced stored entry was imported from one ring
+                    // record: only that exact sequence may pair with it.
+                    guard ringSequence == sequence else { return false }
+                } else {
+                    guard ringSequence <= importedThroughSequence else {
+                        return false
+                    }
+                }
                 return ringPlays[index].artist.lowercased() == entry.artist.lowercased()
                     && ringPlays[index].title.lowercased() == entry.track.lowercased()
             }
@@ -216,10 +237,14 @@ public enum ListeningHistory {
                     playedMS: ring.playedMS,
                     durationMS: ring.durationMS))
             } else {
+                // No ring record pairs with this entry (never imported from
+                // this ring, or the ring has wrapped past it): the play keeps
+                // every identity field the entry carries, sequence included.
                 plays.append(ListeningHistoryPlay(
                     artist: entry.artist,
                     title: entry.track,
                     album: entry.album,
+                    sequence: entry.sequence,
                     playedAtUnixSeconds: entry.playedAtUnixSeconds))
             }
         }

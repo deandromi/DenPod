@@ -385,13 +385,13 @@ public struct FirstInstallWizardView: View {
                         let sizeNote = controller.targetDiskBytes.map { " · \(bytesText($0))" } ?? ""
                         let modeNote: String = {
                             if target.isDFU { return "DFU/Recovery mode (no disk)" }
-                            if target.isShroudedSyncLUN { return "Sync Mode LUN (blocked)" }
+                            if target.isRawWriteRefused { return "Raw write blocked" }
                             if target.isServiceMode { return "Service Mode · /dev/\(target.bsdDisk)\(sizeNote)" }
                             return "/dev/\(target.bsdDisk)\(sizeNote)"
                         }()
                         Text(modeNote)
                             .font(DenPodTheme.metaFont)
-                            .foregroundStyle(target.isShroudedSyncLUN || target.isDFU
+                            .foregroundStyle(target.isRawWriteRefused || target.isDFU
                                              ? DenPodTheme.roomEmpty : DenPodTheme.muted)
                     } else {
                         Text(controller.isResolvingTarget
@@ -425,8 +425,9 @@ public struct FirstInstallWizardView: View {
                 }
             }
 
-            if let target = controller.target, target.isShroudedSyncLUN {
-                Text(RawDiskSafety.shroudedLUNRefusalMessage)
+            if let target = controller.target,
+               let refusal = target.rawWriteRefusalMessage {
+                Text(refusal)
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.roomEmpty)
                     .fixedSize(horizontal: false, vertical: true)

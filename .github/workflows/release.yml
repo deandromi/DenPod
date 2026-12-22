@@ -308,11 +308,14 @@ jobs:
       - name: Pack the firmware partition (release key)
         if: ${{ needs.validate-tag.outputs.is_dry_run != 'true' }}
         env:
-          RELEASE_KEY_SEED: ${{ secrets.DENPOD_RELEASE_KEY_SEED }}
+          # The seed reaches den_fw_pack.py through its environment, never
+          # through argv: a --privkey-hex argument is visible in ps to every
+          # local user on the runner for the life of the process.
+          DEN_FW_PACK_SEED_HEX: ${{ secrets.DENPOD_RELEASE_KEY_SEED }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/release-device"
-          if [ -z "${RELEASE_KEY_SEED:-}" ]; then
+          if [ -z "${DEN_FW_PACK_SEED_HEX:-}" ]; then
             echo "REFUSED: DENPOD_RELEASE_KEY_SEED is empty."
             echo "A non-dry-run official release needs the release seed in the"
             echo "repository secret DENPOD_RELEASE_KEY_SEED, and the matching"
@@ -324,7 +327,6 @@ jobs:
             --bin build/firmware/firmware.bin \
             --out-part "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-dev.part" \
             --out-update "$RUNNER_TEMP/release-device/DenPod-firmware-ipod6g-update.denpod" \
-            --privkey-hex "$RELEASE_KEY_SEED" \
             --key-id "$KEY_ID"
 
       - name: Stage the firmware binary

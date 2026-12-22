@@ -73,10 +73,12 @@
 #define DEN_ATA_6G_READY_ARM 0x00000002u
 #define DEN_ATA_6G_READY_DATA 0x00000001u
 
-/* One spin budget per handshake half. The donor yields inside an unbounded loop;
- * a single-threaded boot has nothing to yield to, so the loop is counted and the
- * count reached is evidence (§10.9). The value is the boot chain's, carried so
- * the two ports cannot disagree about what "too long" means. */
+/* One spin budget per handshake half, and per requested millisecond of a
+ * caller-clock wait. The donor yields inside unbounded loops; a single-threaded
+ * boot has nothing to yield to, so each loop is counted and reaching the count
+ * is a refusal (§10.9). This is a chosen poll bound, not a hardware timing
+ * measurement. Scaling the wait bound with `ms` keeps a healthy long delay from
+ * timing out merely because it was asked to wait longer. */
 #define DEN_ATA_6G_SPIN_LIMIT 1000000u
 
 /* The register file in task-file order. The DATA entry is the 16-bit latch the
@@ -108,16 +110,32 @@ static void ata_write32(den_ata_6g *dev, uint32_t address, uint32_t value)
 }
 
 /* Milliseconds of the caller's clock, waited out here. The clock wraps (§1.2),
- * so the difference is unsigned and a wrap costs nothing. The HAL does not own
- * time; the caller does, which is why this is a parameter and not a call into
- * den_timer. */
-static void wait_ms(uint32_t (*clock_ms)(void *), void *context, uint32_t ms)
+ * so the difference is unsigned and a wrap costs nothing. A frozen clock is a
+ * timeout after the chosen per-millisecond poll bound, never an unbounded spin.
+ * The HAL does not own time; the caller supplies the clock. */
+static den_err wait_ms(uint32_t (*clock_ms)(void *), void *context, uint32_t ms)
 {
-    uint32_t start = clock_ms(context);
+    uint64_t scaled;
+    uint32_t limit;
+    uint32_t start;
+    uint32_t spin;
 
-    while ((uint32_t)(clock_ms(context) - start) < ms)
+    if (ms == 0u)
     {
+        return DEN_OK;
     }
+    scaled = (uint64_t)ms * (uint64_t)DEN_ATA_6G_SPIN_LIMIT;
+    limit = (scaled > (uint64_t)0xFFFFFFFFu)
+            ? 0xFFFFFFFFu : (uint32_t)scaled;
+    start = clock_ms(context);
+    for (spin = 0u; spin < limit; spin++)
+    {
+        if ((uint32_t)(clock_ms(context) - start) >= ms)
+        {
+            return DEN_OK;
+        }
+    }
+    return DEN_ERR_TIMEOUT;
 }
 
 den_err den_ata_6g_bind(den_ata_6g *dev, den_ata_6g_mmio mmio)
@@ -142,11 +160,22 @@ void den_ata_6g_latch_clear(den_ata_6g *dev)
     dev->port_timeout = 0u;
 }
 
+static den_err ata_power_up_refused(den_ata_6g *dev, den_err error)
+{
+    /* A failed power-up must not leave the block reset or its gate running.
+     * Cleanup is best-effort and preserves the original refusal. */
+    ata_write32(dev, DEN_ATA_6G_CFG, 0u);
+    ata_write32(dev, DEN_ATA_6G_SWRST, 0u);
+    (void)den_clock_disable(DEN_ATA_6G_CLOCK_GATE);
+    return error;
+}
+
 den_err den_ata_6g_power_up(den_ata_6g *dev, uint32_t (*clock_ms)(void *),
                             void *clock_ctx)
 {
     uint32_t pcon10;
     uint32_t spin;
+    den_err err;
 
     if ((dev == NULL) || (clock_ms == NULL))
     {
@@ -174,17 +203,37 @@ den_err den_ata_6g_power_up(den_ata_6g *dev, uint32_t (*clock_ms)(void *),
      * of the sequence as the writes to one: a reset left asserted is a block
      * that never answers. */
     ata_write32(dev, DEN_ATA_6G_CFG, DEN_ATA_6G_CFG_RESET);
-    wait_ms(clock_ms, clock_ctx, 10u);
+    err = wait_ms(clock_ms, clock_ctx, 10u);
+    if (err != DEN_OK)
+    {
+        return ata_power_up_refused(dev, err);
+    }
     ata_write32(dev, DEN_ATA_6G_CFG, 0u);
-    wait_ms(clock_ms, clock_ctx, 10u);
+    err = wait_ms(clock_ms, clock_ctx, 10u);
+    if (err != DEN_OK)
+    {
+        return ata_power_up_refused(dev, err);
+    }
 
     ata_write32(dev, DEN_ATA_6G_SWRST, DEN_ATA_6G_SWRST_RESET);
-    wait_ms(clock_ms, clock_ctx, 10u);
+    err = wait_ms(clock_ms, clock_ctx, 10u);
+    if (err != DEN_OK)
+    {
+        return ata_power_up_refused(dev, err);
+    }
     ata_write32(dev, DEN_ATA_6G_SWRST, 0u);
-    wait_ms(clock_ms, clock_ctx, 100u);
+    err = wait_ms(clock_ms, clock_ctx, 100u);
+    if (err != DEN_OK)
+    {
+        return ata_power_up_refused(dev, err);
+    }
 
     ata_write32(dev, DEN_ATA_6G_CONTROL, DEN_ATA_6G_CONTROL_ENABLE);
-    wait_ms(clock_ms, clock_ctx, 200u);
+    err = wait_ms(clock_ms, clock_ctx, 200u);
+    if (err != DEN_OK)
+    {
+        return ata_power_up_refused(dev, err);
+    }
 
     ata_write32(dev, DEN_ATA_6G_PIO_TIME, DEN_ATA_6G_PIO_TIME_VALUE);
     ata_write32(dev, DEN_ATA_6G_PIO_LHR, 0u);
@@ -202,7 +251,7 @@ den_err den_ata_6g_power_up(den_ata_6g *dev, uint32_t (*clock_ms)(void *),
             return DEN_OK;
         }
     }
-    return DEN_ERR_TIMEOUT;
+    return ata_power_up_refused(dev, DEN_ERR_TIMEOUT);
 }
 
 void den_ata_6g_shutdown(void)

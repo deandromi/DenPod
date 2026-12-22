@@ -279,18 +279,27 @@ static void test_hold_blocks_everything(void)
     DEN_CHECK_EQ(s_event.pressed, 0u);
     DEN_CHECK_EQ(s_event.down, 0u);
 
-    /* hold comes off while the button is still down: the state is adopted
-     * silently, and the press that happened under hold never fires an edge */
+    /* hold comes off while the button is still down: the flip reports nothing
+     * else, and the blocked button stays suppressed until its real release */
     press(DEN_WHEEL_RAW_HOLD, 0);
     DEN_CHECK_EQ(s_event.hold, 0u);
     DEN_CHECK_EQ(s_event.hold_changed, 1u);
     DEN_CHECK_EQ(s_event.rows, 0);
     DEN_CHECK_EQ(s_event.pressed, 0u);
-    DEN_CHECK_EQ(s_event.down, DEN_INPUT_BTN_CENTRE);
+    DEN_CHECK_EQ(s_event.down, 0u);
 
-    /* and the next press behaves normally again */
+    /* another button behaves normally, but Centre must not be adopted as a
+     * fresh down state on the next pass */
     press(DEN_WHEEL_RAW_PLAY, 1);
     DEN_CHECK_EQ(s_event.pressed, DEN_INPUT_BTN_PLAY);
+    DEN_CHECK_EQ(s_event.down, DEN_INPUT_BTN_PLAY);
+
+    /* once Centre is really released it clears the block; a fresh press then
+     * behaves normally again */
+    press(DEN_WHEEL_RAW_CENTRE, 0);
+    DEN_CHECK_EQ(s_event.down, DEN_INPUT_BTN_PLAY);
+    press(DEN_WHEEL_RAW_CENTRE, 1);
+    DEN_CHECK_EQ(s_event.pressed, DEN_INPUT_BTN_CENTRE);
     DEN_CHECK_EQ(s_event.down, (uint8_t)(DEN_INPUT_BTN_CENTRE | DEN_INPUT_BTN_PLAY));
 }
 

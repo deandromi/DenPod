@@ -20,6 +20,7 @@
 
 #include "den_board_6g.h"
 #include "den_boot_disk.h"
+#include "den_boot_refuse.h"
 #include "den_boot_splash.h"
 #include "den_err.h"
 #include "den_msc.h"
@@ -37,6 +38,8 @@
 #define DEN_BOOT_SERVICE_FAIL_SOURCE_BOOT 1u
 #define DEN_BOOT_SERVICE_FAIL_BYTES 16u
 
+/* Host retry budget for a nonblocking physical confirmation. The device
+ * never waits this long inside a USB callback. */
 #define DEN_BOOT_SERVICE_CONFIRM_US 10000000u
 #define DEN_BOOT_SERVICE_CONFIRM_HOLD_US 500000u
 #define DEN_BOOT_SERVICE_HOLD_RAW (DEN_WHEEL_RAW_PLAY | DEN_WHEEL_RAW_CENTRE)
@@ -85,6 +88,8 @@ typedef struct den_boot_service
 
     uint32_t (*wheel_read)(void);
     uint32_t (*now_us)(void);
+    /* Returns DEN_BOOT_VBUS_ABSENT, CONNECTED or UNKNOWN. UNKNOWN is a
+     * failed PMU read, not a confirmed cable absence. */
     uint8_t (*vbus_read)(void *context);
     void *vbus_context;
 
@@ -99,6 +104,8 @@ typedef struct den_boot_service
     uint8_t configuring;
     uint8_t ejected;
     uint8_t write_unlocked;
+    uint8_t unlock_centre_holding;
+    uint32_t unlock_centre_since;
 } den_boot_service;
 
 /* Poll the Play+Centre hold for up to DEN_BOOT_SERVICE_DETECT_WINDOW_US,
@@ -115,6 +122,11 @@ uint8_t den_boot_service_hold_requested(uint32_t (*wheel_read)(void),
 /* Returns 1 when battery is strictly below 10% and neither USB nor charging
  * is present; returns 0 otherwise. */
 uint8_t den_boot_service_low_battery_check(const den_battery_status *batt);
+
+/* ATA may start only after a successful battery read that is not below the
+ * cutoff. UNKNOWN is not evidence of sufficient charge and fails closed. */
+uint8_t den_boot_service_battery_allows_ata(den_err battery_result,
+                                            const den_battery_status *batt);
 
 /* Blinks the #C63A2E red room 5 times (5 seconds) and cuts power cleanly via
  * den_board_6g_power_off(). */

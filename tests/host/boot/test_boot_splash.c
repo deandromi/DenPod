@@ -445,6 +445,38 @@ static int case_layout_no_overlap(void)
     return 0;
 }
 
+static int case_pending_dma_refuses_buffer_writes(void)
+{
+    static const uint8_t rows[8][2] = {{0u}};
+    uint16_t row0;
+    uint16_t logo0;
+    uint32_t hash;
+
+    clean_panel();
+    CHECK_EQ(den_boot_splash_open(&splash), DEN_OK);
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_OK);
+    row0 = splash.row[0];
+    logo0 = splash.logo[0];
+    hash = fp_hash();
+
+    /* Model the interval after a failed push disable but before ACTIVE falls.
+     * Every drawing entry point must refuse before touching its source buffer. */
+    splash.lcd.push_pending = 1u;
+    CHECK_EQ(den_boot_splash_show(&splash), DEN_ERR_BUSY);
+    CHECK_EQ(den_boot_splash_error(&splash), DEN_ERR_BUSY);
+    CHECK_EQ(den_boot_splash_low_battery(&splash), DEN_ERR_BUSY);
+    CHECK_EQ(den_boot_splash_blank(&splash), DEN_ERR_BUSY);
+    CHECK_EQ(den_boot_splash_grid(&splash, rows), DEN_ERR_BUSY);
+    CHECK_EQ(den_boot_splash_code(&splash, 1u, 0u, 0u, 0u), DEN_ERR_BUSY);
+    CHECK_EQ(splash.row[0], row0);
+    CHECK_EQ(splash.logo[0], logo0);
+    CHECK_EQ(fp_hash(), hash);
+
+    splash.lcd.push_pending = 0u;
+    CHECK_EQ(den_boot_splash_error(&splash), DEN_OK);
+    return 0;
+}
+
 static int case_low_battery_state(void)
 {
     clean_panel();
@@ -468,7 +500,8 @@ static const struct den_test_case cases[] =
     { "step-4 grid", case_grid },
     { "layout has no overlap", case_layout_no_overlap },
     { "all four panels", case_panel_types },
-    { "refusals", case_refusals }
+    { "refusals", case_refusals },
+    { "pending DMA refuses buffer writes", case_pending_dma_refuses_buffer_writes }
 };
 
 int main(void)

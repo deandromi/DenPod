@@ -147,6 +147,110 @@ final class CompanionPreferencesTests: XCTestCase {
                        "https://custom.example/manifest")
     }
 
+    func testExplicitDefaultFeedChoiceSurvivesEnvironmentOnReload() {
+        // The confirmed bug: with DENPOD_UPDATE_URL set, an explicit choice
+        // of the default feed URL was dropped by the fallback heuristic
+        // (the value looks like the default fallback), so the environment
+        // overrode the person's choice on every reload.
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let env = ["DENPOD_UPDATE_URL": "https://env.example/manifest"]
+        let envStore = CompanionPreferencesStore(defaults: defaults,
+                                                 environment: env)
+        var preferences = envStore.load()
+        XCTAssertEqual(preferences.updateFeedURL, "https://env.example/manifest")
+        preferences.updateFeedURL = CompanionPreferences.defaultUpdateFeedURL
+        envStore.save(preferences, explicitUpdateFeedURLChoice: true)
+
+        // Reload with the environment still set: the explicit choice wins.
+        let reloadedWithEnv = CompanionPreferencesStore(defaults: defaults,
+                                                        environment: env)
+        XCTAssertEqual(reloadedWithEnv.load().updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
+        // Reload without it: the choice still wins.
+        let reloadedPlain = CompanionPreferencesStore(defaults: defaults,
+                                                      environment: [:])
+        XCTAssertEqual(reloadedPlain.load().updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
+        // The choice is recorded as provenance, not as a URL string that
+        // could be mistaken for a fallback.
+        XCTAssertEqual(
+            defaults.string(forKey: envStore.fullKey(
+                CompanionPreferencesStore.KeyName.updateFeedURLChoice)),
+            CompanionPreferencesStore.UpdateFeedURLChoice.official.rawValue)
+        XCTAssertNil(defaults.object(forKey: envStore.fullKey(
+            CompanionPreferencesStore.KeyName.updateFeedURL)))
+    }
+
+    func testExplicitCustomFeedChoiceSurvivesEnvironmentOnReload() {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let env = ["DENPOD_UPDATE_URL": "https://env.example/manifest"]
+        let envStore = CompanionPreferencesStore(defaults: defaults,
+                                                 environment: env)
+        var preferences = envStore.load()
+        preferences.updateFeedURL = "https://custom.example/manifest"
+        envStore.save(preferences, explicitUpdateFeedURLChoice: true)
+
+        let reloadedWithEnv = CompanionPreferencesStore(defaults: defaults,
+                                                        environment: env)
+        XCTAssertEqual(reloadedWithEnv.load().updateFeedURL,
+                       "https://custom.example/manifest")
+        let reloadedPlain = CompanionPreferencesStore(defaults: defaults,
+                                                      environment: [:])
+        XCTAssertEqual(reloadedPlain.load().updateFeedURL,
+                       "https://custom.example/manifest")
+    }
+
+    func testUnrelatedSaveAfterExplicitChoiceKeepsTheChoice() {
+        // After an explicit choice, later unrelated edits (which carry the
+        // loaded feed URL along) must neither drop the choice nor let the
+        // environment reclaim it.
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let env = ["DENPOD_UPDATE_URL": "https://env.example/manifest"]
+        let envStore = CompanionPreferencesStore(defaults: defaults,
+                                                 environment: env)
+        var preferences = envStore.load()
+        preferences.updateFeedURL = CompanionPreferences.defaultUpdateFeedURL
+        envStore.save(preferences, explicitUpdateFeedURLChoice: true)
+
+        var edited = envStore.load()
+        XCTAssertEqual(edited.updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
+        edited.density = .covers
+        envStore.save(edited)
+
+        let reloaded = CompanionPreferencesStore(defaults: defaults,
+                                                 environment: env).load()
+        XCTAssertEqual(reloaded.density, .covers)
+        XCTAssertEqual(reloaded.updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
+    }
+
+    func testResetClearsExplicitChoiceSoEnvironmentAppliesAgain() {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let env = ["DENPOD_UPDATE_URL": "https://env.example/manifest"]
+        let envStore = CompanionPreferencesStore(defaults: defaults,
+                                                 environment: env)
+        var preferences = envStore.load()
+        preferences.updateFeedURL = CompanionPreferences.defaultUpdateFeedURL
+        envStore.save(preferences, explicitUpdateFeedURLChoice: true)
+        XCTAssertEqual(envStore.load().updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
+
+        envStore.reset()
+        XCTAssertEqual(envStore.load().updateFeedURL,
+                       "https://env.example/manifest")
+        XCTAssertNil(defaults.object(forKey: envStore.fullKey(
+            CompanionPreferencesStore.KeyName.updateFeedURLChoice)))
+    }
+
     func testCustomKeyPrefixIsolatesDefaultKeys() {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }

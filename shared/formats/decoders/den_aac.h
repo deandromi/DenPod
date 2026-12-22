@@ -93,6 +93,10 @@
  * refuses an AAC packet above this cap by counting it as a bad frame. */
 #define DEN_AAC_MAX_PACKET 2036u
 
+/* How far one raw-ADTS resync scans, including candidate-header reads, before
+ * it yields to the caller (§11.13). */
+#define DEN_AAC_RESYNC_CHUNK 2048u
+
 /* An opaque arena for the carried decoder. den_aac.c refuses to compile if
  * sizeof(den_aac_impl) grows past it. */
 #define DEN_AAC_STATE_BYTES 17408u

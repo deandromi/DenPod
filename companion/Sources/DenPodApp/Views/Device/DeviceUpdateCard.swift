@@ -773,11 +773,14 @@ struct DeviceUpdateCard: View {
             return
         }
 
+        let wholeDiskKnown = await Task.detached(priority: .userInitiated) {
+            isWholeDiskLayout(for: disk)
+        }.value
         let facts = rawDiskFacts(forDisk: disk,
                                  attached: store.monitor.attachedDevice,
-                                 wholeDiskLayoutKnown: true)
-        if RawDiskSafety.assess(facts) == .shroudedSyncLUN {
-            setResult(RawDiskSafety.shroudedLUNRefusalMessage, isError: true)
+                                 wholeDiskLayoutKnown: wholeDiskKnown)
+        if let refusal = RawDiskSafety.refusalMessage(for: facts) {
+            setResult(refusal, isError: true)
             return
         }
 

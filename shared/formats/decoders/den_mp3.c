@@ -113,6 +113,7 @@
 /* The feed state machine. */
 #define DEN_MP3_S_SCAN 0u
 #define DEN_MP3_S_FRAME 1u
+#define DEN_MP3_S_ID3 2u
 
 typedef int32_t den_mad_fixed_t;
 typedef int32_t den_mad_fixed64hi_t;
@@ -236,6 +237,7 @@ typedef struct
     /* --- the LAME padding holdback and the interleaved output staging --- */
     int16_t hold[2u * DEN_MP3_HOLD_SLOTS];
     int16_t out[2u * DEN_MP3_MAX_SAMPLES];
+    uint32_t id3_left; /* declared leading-tag body bytes still to skip */
 } den_mp3_impl;
 
 /* The arena is a bound, and a bound that no assertion checks is a comment. */
@@ -16982,6 +16984,65 @@ static int32_t den_mp3_header_parse(const uint8_t *p, den_mp3_header *h)
     return DEN_MP3_OK;
 }
 
+/* Return nonzero while the available prefix can still be an ID3v2 header.
+ * A short window is held by the caller until the fixed ten-byte header is
+ * complete; no header byte is consumed piecemeal. */
+static int den_mp3_id3_prefix(const uint8_t *p, uint32_t len)
+{
+    if (len == 0u || p[0] != (uint8_t)'I')
+    {
+        return 0;
+    }
+    if (len == 1u)
+    {
+        return 1;
+    }
+    if (p[1] != (uint8_t)'D')
+    {
+        return 0;
+    }
+    if (len == 2u)
+    {
+        return 1;
+    }
+    return p[2] == (uint8_t)'3';
+}
+
+/* Parse the fixed ID3v2 header and return the complete header-plus-body
+ * skip length. The repository's ReplayGain reader accepts v2.3 and v2.4;
+ * both use the same four syncsafe size bytes. High bits are rejected rather
+ * than masked so a malformed size cannot turn into a different boundary. */
+static int32_t den_mp3_id3_header(const uint8_t *p, uint32_t len,
+                                  uint32_t *skip_bytes)
+{
+    uint64_t size;
+    uint64_t total;
+
+    if (len < 10u)
+    {
+        return DEN_MP3_MORE;
+    }
+    if (p[0] != (uint8_t)'I' || p[1] != (uint8_t)'D' ||
+        p[2] != (uint8_t)'3' || (p[3] != 3u && p[3] != 4u) ||
+        (p[6] & 0x80u) != 0u || (p[7] & 0x80u) != 0u ||
+        (p[8] & 0x80u) != 0u || (p[9] & 0x80u) != 0u)
+    {
+        return DEN_MP3_BAD_HEADER;
+    }
+
+    size = ((uint64_t)(p[6] & 0x7fu) << 21) |
+           ((uint64_t)(p[7] & 0x7fu) << 14) |
+           ((uint64_t)(p[8] & 0x7fu) << 7) |
+           (uint64_t)(p[9] & 0x7fu);
+    total = size + 10u;
+    if (total > 0xFFFFFFFFull)
+    {
+        return DEN_MP3_BAD_HEADER;
+    }
+    *skip_bytes = (uint32_t)total;
+    return DEN_MP3_OK;
+}
+
 /* The Xing/Info header and the LAME tag, from mp3data.c's get_xing_info():
  * the flags' fields are skipped by their sizes, then the encoder delay and
  * padding are the three bytes at LAME-tag offset 21. The 529-sample decoder
@@ -17276,12 +17337,32 @@ void den_mp3_init(den_mp3 *m)
     den_mad_synth_init(&im->synth);
 }
 
+static void den_mp3_resync_start(den_mp3 *m)
+{
+    if (m->resyncing == 0u)
+    {
+        /* Count the damaged region only if a later frame proves recovery;
+         * trailing metadata is not a lost audio frame. */
+        m->pending_bad = 1u;
+        m->resyncing = 1u;
+    }
+    m->state = (uint8_t)DEN_MP3_S_SCAN;
+}
+
+static int den_mp3_resync_at_eof(const den_mp3 *m)
+{
+    return (m->finished != 0u && m->resyncing != 0u &&
+            (m->frames != 0u || m->has_xing != 0u)) ? 1 : 0;
+}
+
 static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
                                   uint32_t len, uint32_t *consumed)
 {
     den_mp3_header h;
+    den_mp3_impl *im;
     uint32_t limit;
     uint32_t off;
+    uint32_t skip_bytes;
     int32_t status;
 
     if (consumed == 0)
@@ -17293,6 +17374,7 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
     {
         return DEN_MP3_BAD_HEADER;
     }
+    im = den_mp3_impl_of(m);
     if (bytes == 0 && len != 0u)
     {
         return DEN_MP3_BAD_HEADER;
@@ -17314,6 +17396,10 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
         {
             return DEN_MP3_MORE;
         }
+        if (m->state == (uint8_t)DEN_MP3_S_ID3 && im->id3_left != 0u)
+        {
+            return DEN_MP3_BAD_TRUNCATED;
+        }
         if (m->frames == 0u && m->has_xing == 0u)
         {
             return DEN_MP3_BAD_HEADER;
@@ -17322,12 +17408,65 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
         return DEN_MP3_DONE;
     }
 
-    /* --- finding the first frame: leading tags and junk are not damage --- */
+    if (m->state == (uint8_t)DEN_MP3_S_ID3)
+    {
+        if (im->id3_left == 0u)
+        {
+            m->state = (uint8_t)DEN_MP3_S_SCAN;
+        }
+        else
+        {
+            /* Metadata between units is skippable, but the walk still yields
+             * at the same bound as a resync scan. */
+            limit = (len < DEN_MP3_RESYNC_CHUNK) ? len : DEN_MP3_RESYNC_CHUNK;
+            if (limit > im->id3_left)
+            {
+                limit = im->id3_left;
+            }
+            *consumed = limit;
+            im->id3_left -= limit;
+            if (im->id3_left == 0u)
+            {
+                m->state = (uint8_t)DEN_MP3_S_SCAN;
+            }
+            return DEN_MP3_OK;
+        }
+    }
+
+    /* --- finding a frame: leading tags and junk are not damage --- */
     if (m->state == (uint8_t)DEN_MP3_S_SCAN)
     {
+        /* Only a tag at the absolute stream start is recognized here. The
+         * policy for consecutive or mid-stream tags is a separate contract
+         * decision; do not turn an arbitrary payload "ID3" into a skip. */
+        if (m->file_pos == 0u && den_mp3_id3_prefix(bytes, len) != 0)
+        {
+            if (len < 10u)
+            {
+                return (m->finished != 0u) ? DEN_MP3_BAD_TRUNCATED
+                                           : DEN_MP3_MORE;
+            }
+            status = den_mp3_id3_header(bytes, len, &skip_bytes);
+            if (status != DEN_MP3_OK)
+            {
+                return status;
+            }
+            *consumed = 10u; /* the fixed header is one atomic unit */
+            im->id3_left = skip_bytes - 10u;
+            m->state = (im->id3_left != 0u) ? (uint8_t)DEN_MP3_S_ID3
+                                            : (uint8_t)DEN_MP3_S_SCAN;
+            return DEN_MP3_OK;
+        }
+
         limit = (len < DEN_MP3_RESYNC_CHUNK) ? len : DEN_MP3_RESYNC_CHUNK;
         if (limit < 2u)
         {
+            if (den_mp3_resync_at_eof(m) != 0)
+            {
+                *consumed = len;
+                den_mp3_eof(m);
+                return DEN_MP3_DONE;
+            }
             if (m->finished != 0u)
             {
                 return DEN_MP3_BAD_HEADER;
@@ -17338,6 +17477,12 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
 
         if (off == limit)
         {
+            if (limit == len && den_mp3_resync_at_eof(m) != 0)
+            {
+                *consumed = len;
+                den_mp3_eof(m);
+                return DEN_MP3_DONE;
+            }
             /* keep the last byte: a sync word may straddle the boundary */
             *consumed = limit - 1u;
             return DEN_MP3_OK;
@@ -17349,6 +17494,12 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
         }
         if (len < 4u)
         {
+            if (den_mp3_resync_at_eof(m) != 0)
+            {
+                *consumed = len;
+                den_mp3_eof(m);
+                return DEN_MP3_DONE;
+            }
             if (m->finished != 0u)
             {
                 return DEN_MP3_BAD_TRUNCATED;
@@ -17359,7 +17510,7 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
         status = den_mp3_header_parse(bytes, &h);
         if (status < 0)
         {
-            if ((status != DEN_MP3_BAD_HEADER) && (m->sample_rate == 0u))
+            if ((status != DEN_MP3_BAD_HEADER) && (m->resyncing == 0u))
             {
                 return status; /* a real header this decoder refuses */
             }
@@ -17419,17 +17570,14 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
     status = den_mp3_header_parse(bytes, &h);
     if (status < 0)
     {
-        if (status != DEN_MP3_BAD_HEADER)
+        if (status != DEN_MP3_BAD_HEADER && m->resyncing == 0u)
         {
             return status; /* the stream changed into something refused */
         }
-        if (m->resyncing == 0u)
-        {
-            /* Count it when a later frame proves the stream resumed: a
-             * trailing ID3v1/APE tag is junk, not a lost frame. */
-            m->pending_bad = 1u;
-            m->resyncing = 1u;
-        }
+        /* Once recovery has begun, a named header is another false sync, not
+         * a new stream-scope refusal. Generic damage also enters SCAN so the
+         * same per-call bound and split-sync handling apply. */
+        den_mp3_resync_start(m);
         *consumed = 1u;
         if (m->finished != 0u && len == 1u)
         {
@@ -17445,6 +17593,7 @@ static int32_t den_mp3_feed_inner(den_mp3 *m, const uint8_t *bytes,
         {
             return DEN_MP3_BAD_HEADER; /* a stream cannot change mid-track */
         }
+        den_mp3_resync_start(m);
         *consumed = 1u;
         if (m->finished != 0u && len == 1u)
         {
@@ -17552,6 +17701,7 @@ int32_t den_mp3_seek_reset(den_mp3 *m, uint32_t target_sample)
     im->synth.phase = 0u;
     im->stream.md_len = 0u;
     im->stream.sync = 0;
+    im->id3_left = 0u;
 
     m->hold_head = 0u;
     m->hold_len = 0u;

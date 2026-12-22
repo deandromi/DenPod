@@ -8,7 +8,7 @@
  *   bits 1:0   0b10      section, not a coarse or fine page table
  *   bit  4     1         implementation defined, set to 1 in every example
  *                        on this core including the donor's map_section()
- *   bits 11:10 0b11      access permission: supervisor read/write, no user
+ *   bits 11:10 0b01      access permission: supervisor read/write, no user
  *                        access. There is no user mode in this firmware.
  *   bit  3     B         write buffer
  *   bit  2     C         cacheable

@@ -79,9 +79,11 @@ static void complete_decision(const den_verify_context *context,
  * launched, exactly as a chosen GOOD slot does — and it is verified in full by
  * den_verify_slot before anything is handed over. A TRYING spare is refused here
  * however valid its image: launching one needs its attempt recorded first, and
- * recording anything is what has just failed. No state write is attempted on this
- * path either: writing around the alternate copy to the newest copy would put
- * the one readable state record at risk to save a boot the spare already saves.
+ * recording anything is what has just failed. A best-effort active_slot takeover
+ * is attempted only after the spare verifies, using the normal den_state_write
+ * path that targets the non-newest copy. Its failure never vetoes an already-GOOD
+ * spare: the handoff remains truthful, and firmware promotion of an already-GOOD
+ * slot needs no further state write. A later boot can retry the takeover.
  *
  * The spare is verified into a local first. den_verify_slot writes its output
  * only once every check has passed, but a local keeps a failed spare from leaving
@@ -89,12 +91,14 @@ static void complete_decision(const den_verify_context *context,
  * caller returns the original refusal, not this one's. */
 static den_refusal try_good_spare(const den_sector_io *io,
                                   const den_verify_context *context,
-                                  const den_boot_state *state,
+                                  den_boot_state *state,
+                                  den_boot_state_cache *cache,
                                   uint32_t failed_slot,
                                   den_boot_decision *out)
 {
     uint32_t spare = (failed_slot == 0u) ? 1u : 0u;
     den_verified verified;
+    den_boot_state next;
     den_refusal err;
 
     if (state->slot_state[spare] != (uint16_t)DEN_SLOT_GOOD) {
@@ -107,6 +111,13 @@ static den_refusal try_good_spare(const den_sector_io *io,
     if (verified.slot != spare) {
         return DEN_REFUSE_STATE;
     }
+
+    next = *state;
+    next.active_slot = spare;
+    /* A GOOD spare needs no write to be launched. Keep the verified handoff
+     * when this takeover cannot be confirmed; den_state_write leaves the
+     * caller's state and generation unchanged on failure. */
+    (void)den_state_write(io, &next, state, cache);
     out->verified = verified;
     complete_decision(context, state, out);
     return DEN_REFUSE_NONE;
@@ -154,13 +165,13 @@ den_refusal den_boot_decide(const den_sector_io *io,
          * timeout refusals never demote, so they never reach the spare either),
          * on a slot that was GOOD, whose one demotion write did not commit. If
          * the write landed, the normal three-boot policy above owns what happens
-         * next and this boot is a refusal, exactly as before. A transient write
-         * failure that reaches the spare costs only this boot: the spare is GOOD
-         * and fully verified. The cached state is unchanged, and the next boot
-         * reads the durable state again. */
+         * next and this boot is a refusal, exactly as before. The spare is GOOD
+         * and fully verified. Its best-effort takeover may commit a new active
+         * slot and generation; if that write fails, the cached state remains
+         * unchanged and a later boot can retry. */
         if ((active_was_good != 0) && (is_slot_content_refusal(reason) != 0)
             && (write_err != DEN_REFUSE_NONE)
-            && (try_good_spare(io, context, state, choice.slot, out)
+            && (try_good_spare(io, context, state, cache, choice.slot, out)
                 == DEN_REFUSE_NONE)) {
             return DEN_REFUSE_NONE;
         }

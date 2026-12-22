@@ -285,7 +285,19 @@ public struct LyricsLookupClient: Sendable {
         if let durationSeconds {
             if let itemDuration = item.durationSeconds {
                 exact = itemDuration == durationSeconds ? 0 : 1
-                difference = abs(Int64(itemDuration) - Int64(durationSeconds))
+                // Both durations are untrusted numbers (the item's comes
+                // straight from JSON) and can sit at Int's extremes, where
+                // the subtraction or the absolute value would trap. The
+                // distance is computed with overflow reported; a distance
+                // too large to represent saturates, which only ever ranks
+                // "farther" and never crashes.
+                let (raw, overflow) = Int64(itemDuration)
+                    .subtractingReportingOverflow(Int64(durationSeconds))
+                if overflow || raw == Int64.min {
+                    difference = Int64.max
+                } else {
+                    difference = abs(raw)
+                }
             } else {
                 exact = 1
                 difference = Int64.max

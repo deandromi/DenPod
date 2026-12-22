@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 import plistlib
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -77,6 +79,13 @@ DEVICE_JSON_VERSION = "0.1.2"
 DEVICE_JSON_BOARD_ID = 1
 
 _DISK_RE = re.compile(r"^disk[0-9]+$")
+_DISK_SERIAL_KEYS = (
+    "DeviceSerial", "SerialNumber", "USBSerialNumber", "Serial",
+)
+_DISK_IDENTITY_KEYS = (
+    "DeviceLocation", "BusProtocol", "MediaType", "RemovableMedia",
+    "SolidState", "VirtualOrPhysical", "Internal",
+)
 
 
 # --- CRC-32C ----------------------------------------------------------------
@@ -126,6 +135,7 @@ def validate_external_whole_disk(
     *,
     allow_disk_image: bool = False,
     info_plist: bytes | None = None,
+    require_stable_identity: bool = False,
 ) -> dict:
     """Refuse every disk a raw write must never be aimed at.
 
@@ -204,9 +214,84 @@ def validate_external_whole_disk(
     result["disk_id"] = disk_id
     result["raw_device"] = "/dev/r%s" % disk_id
     result["block_device"] = "/dev/%s" % disk_id
-    result["size_bytes"] = _first_int(("Size", "TotalSize", "size_bytes"))
-    result["block_size"] = _first_int(("BlockSize", "block_size"))
+    result["size_bytes"] = _first_int(
+        ("Size", "TotalSize", "size_bytes", "DeviceSize"))
+    result["block_size"] = _first_int(
+        ("BlockSize", "DeviceBlockSize", "block_size"))
+    serial = next((str(info[key]).strip() for key in _DISK_SERIAL_KEYS
+                   if info.get(key) is not None and str(info[key]).strip()), "")
+    identity = {
+        "disk_id": disk_id,
+        "size_bytes": result["size_bytes"],
+        "block_size": result["block_size"],
+        "serial": serial,
+    }
+    for key in _DISK_IDENTITY_KEYS:
+        if key in info:
+            identity[key] = info[key]
+    if require_stable_identity:
+        if not result["size_bytes"] or result["size_bytes"] <= 0:
+            raise ValueError(
+                "%s: diskutil reports no positive disk size; refusing a "
+                "destructive write without a stable identity" % disk_id)
+        if not result["block_size"] or result["block_size"] <= 0:
+            raise ValueError(
+                "%s: diskutil reports no positive block size; refusing a "
+                "destructive write without a stable identity" % disk_id)
+        if not serial and not (allow_disk_image and is_virtual):
+            raise ValueError(
+                "%s: diskutil reports no USB/device serial; refusing a "
+                "destructive write whose identity cannot be revalidated"
+                % disk_id)
+    result["identity"] = identity
     return result
+
+
+def assert_same_disk_identity(before: dict, after: dict) -> None:
+    """Refuse a target swap between validation and a destructive write."""
+    if before.get("identity") != after.get("identity"):
+        raise ValueError(
+            "disk identity changed before the write (expected %r, now %r); "
+            "nothing was written" % (before.get("identity"),
+                                     after.get("identity")))
+
+
+def validate_disk_image_file(path) -> dict:
+    """Explicit host-test allowance for a regular, non-symlink image file."""
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise ValueError("cannot inspect disk image %s: %s" % (path, error))
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("%s is not a regular, non-symlink disk image" % path)
+    if info.st_size <= 0:
+        raise ValueError("%s is empty; refusing a destructive write" % path)
+    identity = {
+        "kind": "disk-image",
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size_bytes": info.st_size,
+    }
+    return {"path": os.fspath(path), "size_bytes": info.st_size,
+            "identity": identity}
+
+
+def assert_same_open_disk_image(path, handle, before: dict) -> None:
+    """Bind the path and the already-open descriptor to the validated image."""
+    opened = os.fstat(handle.fileno())
+    current = os.lstat(path)
+    expected = before["identity"]
+    actual = {
+        "kind": "disk-image",
+        "device": opened.st_dev,
+        "inode": opened.st_ino,
+        "size_bytes": opened.st_size,
+    }
+    if (stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode)
+            or current.st_dev != opened.st_dev
+            or current.st_ino != opened.st_ino or actual != expected):
+        raise ValueError(
+            "disk image identity changed before the write; nothing was written")
 
 
 # --- the MBR and the state partition ---------------------------------------
@@ -552,7 +637,10 @@ def _read_exact_at(handle, offset, length, *, raw):
                 break
             block += chunk
         if len(block) < 4096:
-            block += b"\x00" * (4096 - len(block))
+            raise OSError(
+                "short read at offset %d (%d of 4096 bytes); refusing a "
+                "read-modify-write that would zero-fill the tail"
+                % (block_start, len(block)))
         start = at - block_start
         out += block[start:start + (length - len(out))]
     return bytes(out)
@@ -581,7 +669,10 @@ def _write_at(handle, offset, data, *, raw):
                 break
             block += chunk
         if len(block) < 4096:
-            block += b"\x00" * (4096 - len(block))
+            raise OSError(
+                "short read at offset %d (%d of 4096 bytes); refusing a "
+                "read-modify-write that would zero-fill the tail"
+                % (block_start, len(block)))
         start = at - block_start
         take = min(4096 - start, len(data) - done)
         block[start:start + take] = data[done:done + take]
@@ -596,19 +687,54 @@ def _write_at(handle, offset, data, *, raw):
         done += take
 
 
-def _fsync_quiet(handle):
+def _fsync_required(handle):
+    """Flush and fsync, or refuse to call the write durable."""
     try:
         handle.flush()
-    except (OSError, ValueError):
-        pass
-    try:
         os.fsync(handle.fileno())
-    except (OSError, ValueError, AttributeError):
-        pass
+    except (OSError, ValueError, AttributeError) as error:
+        raise OSError(
+            "flush/fsync failed; the write is not verified as durable: %s"
+            % error) from error
 
 
 def _open_target(path):
     return open(path, "r+b", buffering=0)
+
+
+def _validate_destructive_target(target, disk, allow_disk_image):
+    """Validate inside every destructive subcommand, not only its wrapper."""
+    raw = _is_raw_device(target)
+    if raw:
+        if not disk:
+            raise ValueError(
+                "a raw target requires --disk so its identity can be "
+                "validated and revalidated before writing")
+        info = validate_external_whole_disk(
+            disk, allow_disk_image=allow_disk_image,
+            require_stable_identity=True)
+        if normalize_disk_id(target) != info["disk_id"]:
+            raise ValueError(
+                "target %s and --disk %s name different disks"
+                % (target, disk))
+        return raw, info
+    if not allow_disk_image:
+        raise ValueError(
+            "a regular-file target requires the explicit --allow-disk-image "
+            "test allowance; raw devices require --disk")
+    return raw, validate_disk_image_file(target)
+
+
+def _revalidate_destructive_target(target, disk, allow_disk_image, before,
+                                   handle):
+    raw = _is_raw_device(target)
+    if raw:
+        after = validate_external_whole_disk(
+            disk, allow_disk_image=allow_disk_image,
+            require_stable_identity=True)
+        assert_same_disk_identity(before, after)
+        return
+    assert_same_open_disk_image(target, handle, before)
 
 
 # --- the bootstrap pair -------------------------------------------------------
@@ -649,12 +775,189 @@ def write_bootstrap(mount, name, *, force=False, version=DEVICE_JSON_VERSION,
             "device_json": str(json_path)}
 
 
+# --- verified backups ---------------------------------------------------------
+
+
+def _read_stream_exact(handle, length):
+    chunks = []
+    remaining = length
+    while remaining:
+        chunk = handle.read(remaining)
+        if not chunk:
+            raise ValueError("read ended %d bytes early" % remaining)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _hash_stream_exact(handle, length):
+    digest = hashlib.sha256()
+    remaining = length
+    while remaining:
+        chunk = handle.read(min(1024 * 1024, remaining))
+        if not chunk:
+            raise ValueError("read ended %d bytes early" % remaining)
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def verify_raw_backup(source_path, backup_path, expected_size=None):
+    """Require equal size and full source/backup SHA-256 read-back."""
+    backup = validate_disk_image_file(backup_path)
+    with open(source_path, "rb", buffering=0) as source:
+        source_stat = os.fstat(source.fileno())
+        source_size = (source_stat.st_size
+                       if stat.S_ISREG(source_stat.st_mode) else None)
+        size = expected_size or source_size
+        if not size or size <= 0:
+            raise ValueError("raw backup requires a positive source disk size")
+        if source_size is not None and source_size != size:
+            raise ValueError(
+                "source size changed (expected %d, found %d)"
+                % (size, source_size))
+        if backup["size_bytes"] != size:
+            raise ValueError(
+                "raw backup size is %d, expected %d"
+                % (backup["size_bytes"], size))
+        source_hash = _hash_stream_exact(source, size)
+    with open(backup_path, "rb", buffering=0) as backup_handle:
+        backup_hash = _hash_stream_exact(backup_handle, size)
+    if source_hash != backup_hash:
+        raise ValueError(
+            "raw backup SHA-256 differs (source %s, backup %s)"
+            % (source_hash, backup_hash))
+    return {"size_bytes": size, "sha256": source_hash}
+
+
+def verify_mbr_backup(source_path, backup_path, *, raw=False):
+    backup = validate_disk_image_file(backup_path)
+    if backup["size_bytes"] != SECTOR:
+        raise ValueError("MBR backup must be exactly 512 bytes")
+    with open(source_path, "rb", buffering=0) as source:
+        if raw:
+            source_mbr = _read_exact_at(source, 0, SECTOR, raw=True)
+        else:
+            source_mbr = _read_stream_exact(source, SECTOR)
+    with open(backup_path, "rb") as backup_handle:
+        backup_mbr = _read_stream_exact(backup_handle, SECTOR)
+    if source_mbr != backup_mbr:
+        raise ValueError("MBR backup differs from the source sector")
+    return hashlib.sha256(source_mbr).hexdigest()
+
+
+def _disk_partitions(disk, layout_plist=None):
+    disk_id = normalize_disk_id(disk)
+    if layout_plist is None:
+        try:
+            layout_plist = subprocess.check_output(
+                ["diskutil", "list", "-plist", "/dev/%s" % disk_id],
+                stderr=subprocess.STDOUT)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError("diskutil list -plist failed: %s" % error)
+    if isinstance(layout_plist, dict):
+        layout = layout_plist
+    else:
+        try:
+            layout = plistlib.loads(bytes(layout_plist))
+        except Exception as error:
+            raise ValueError("cannot parse diskutil layout: %s" % error)
+    disks = layout.get("WholeDisks") if isinstance(layout, dict) else None
+    if not isinstance(disks, list):
+        raise ValueError("diskutil layout has no WholeDisks array")
+    for whole in disks:
+        if not isinstance(whole, dict):
+            continue
+        if whole.get("DeviceIdentifier") != disk_id:
+            continue
+        partitions = whole.get("Partitions", whole.get("Slices"))
+        if not isinstance(partitions, list):
+            raise ValueError("diskutil layout has no partition array for %s"
+                             % disk_id)
+        return partitions
+    raise ValueError("diskutil layout does not describe %s" % disk_id)
+
+
+def _path_within(child, parent):
+    try:
+        return os.path.commonpath((child, parent)) == parent
+    except ValueError:
+        return False
+
+
+def _tree_hashes(root):
+    root = os.path.realpath(root)
+    root_stat = os.lstat(root)
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise ValueError("%s is not a real directory" % root)
+    files = {}
+    directories = set()
+
+    def walk(directory, prefix):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relative = prefix + entry.name
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    raise ValueError("symbolic link in backup tree: %s" % relative)
+                path = os.path.join(directory, entry.name)
+                if stat.S_ISDIR(info.st_mode):
+                    directories.add(relative)
+                    walk(path, relative + "/")
+                elif stat.S_ISREG(info.st_mode):
+                    with open(path, "rb") as handle:
+                        digest = _hash_stream_exact(handle, info.st_size)
+                    files[relative] = (info.st_size, digest)
+                else:
+                    raise ValueError("special file in backup tree: %s" % relative)
+
+    walk(root, "")
+    return files, directories
+
+
+def verify_file_backup(mount, backup, partitions):
+    """Verify a single-slice file backup, every file and both directions."""
+    if len(partitions) != 1:
+        raise ValueError(
+            "file backup covers only one slice but the disk has %d partitions; "
+            "use a verified raw backup" % len(partitions))
+    partition = partitions[0]
+    if not isinstance(partition, dict):
+        raise ValueError("diskutil returned a malformed partition entry")
+    mount_real = os.path.realpath(mount)
+    backup_real = os.path.realpath(backup)
+    if _path_within(backup_real, mount_real) or _path_within(mount_real, backup_real):
+        raise ValueError("source and backup directories must not contain each other")
+    reported_mount = partition.get("MountPoint")
+    if reported_mount and os.path.realpath(reported_mount) != mount_real:
+        raise ValueError(
+            "mounted slice is %s, not the backed-up %s"
+            % (reported_mount, mount))
+    files_root = os.path.join(backup_real, "files")
+    source_files, source_dirs = _tree_hashes(mount_real)
+    backup_files, backup_dirs = _tree_hashes(files_root)
+    if source_files != backup_files or source_dirs != backup_dirs:
+        raise ValueError(
+            "file backup file/directory sets or SHA-256 hashes differ")
+    info_path = os.path.join(backup_real, "diskutil-info.txt")
+    info_stat = os.lstat(info_path)
+    if not stat.S_ISREG(info_stat.st_mode) or info_stat.st_size == 0:
+        raise ValueError("diskutil-info.txt is missing or empty")
+    return {"files": len(source_files), "directories": len(source_dirs),
+            "bytes": sum(item[0] for item in source_files.values())}
+
+
 # --- CLI subcommands ----------------------------------------------------------
 
 
 def _cmd_check_disk(args):
     info = validate_external_whole_disk(
-        args.disk, allow_disk_image=args.allow_disk_image)
+        args.disk, allow_disk_image=args.allow_disk_image,
+        require_stable_identity=True)
+    if args.json:
+        print(json.dumps(info["identity"], sort_keys=True,
+                         separators=(",", ":")))
+        return 0
     print("disk:         %s" % info["disk_id"])
     print("block device: %s" % info["block_device"])
     print("raw device:   %s" % info["raw_device"])
@@ -666,29 +969,79 @@ def _cmd_check_disk(args):
     return 0
 
 
+def _cmd_verify_raw_backup(args):
+    info = validate_external_whole_disk(
+        args.disk, allow_disk_image=args.allow_disk_image,
+        require_stable_identity=True)
+    source = args.source or info["raw_device"]
+    if args.source and not args.allow_disk_image:
+        raise ValueError("--source is only for an explicit disk-image test")
+    result = verify_raw_backup(source, args.image, info["size_bytes"])
+    after = validate_external_whole_disk(
+        args.disk, allow_disk_image=args.allow_disk_image,
+        require_stable_identity=True)
+    assert_same_disk_identity(info, after)
+    print("verified raw backup: %d bytes, SHA-256 %s"
+          % (result["size_bytes"], result["sha256"]))
+    return 0
+
+
+def _cmd_verify_file_backup(args):
+    info = validate_external_whole_disk(
+        args.disk, allow_disk_image=args.allow_disk_image,
+        require_stable_identity=True)
+    partitions = _disk_partitions(info["disk_id"])
+    result = verify_file_backup(args.mount, args.backup, partitions)
+    verify_mbr_backup(info["raw_device"],
+                      os.path.join(args.backup, "mbr-sector0.bin"), raw=True)
+    after = validate_external_whole_disk(
+        args.disk, allow_disk_image=args.allow_disk_image,
+        require_stable_identity=True)
+    assert_same_disk_identity(info, after)
+    print("verified file backup: %(files)d files, %(directories)d directories, "
+          "%(bytes)d bytes, plus exact MBR" % result)
+    return 0
+
+
 def _cmd_patch_state(args):
-    raw = _is_raw_device(args.target)
+    raw, identity = _validate_destructive_target(
+        args.target, args.disk, args.allow_disk_image)
     with _open_target(args.target) as handle:
         mbr = _read_exact_at(handle, 0, SECTOR, raw=raw)
         if len(mbr) != SECTOR:
             raise ValueError("%s is shorter than one 512-byte MBR sector"
                              % args.target)
+        unit = _choose_mbr_unit_bytes(
+            handle, mbr, raw=raw, disk_size_bytes=identity["size_bytes"])
+        if unit != SECTOR:
+            raise ValueError(
+                "patch-state writes 512-byte sector words; the validated "
+                "table uses %d-byte units, so no write was attempted" % unit)
         patched, state_start, state_count = patch_mbr_add_state(mbr)
         print("state partition: sectors %d..%d (%d sectors)"
               % (state_start, state_start + state_count, state_count))
         if args.dry_run:
             print("dry run: nothing written")
             return 0
-        _write_at(handle, 0, patched, raw=raw)
+        _revalidate_destructive_target(
+            args.target, args.disk, args.allow_disk_image, identity, handle)
+        bank0 = make_state_bank_sector(sequence=1)
+        bank1 = make_state_bank_sector(sequence=0)
         bank0_offset = state_start * SECTOR
         bank1_offset = (state_start + STATE_BANK_SECTORS) * SECTOR
-        _write_at(handle, bank0_offset, make_state_bank_sector(sequence=1),
-                  raw=raw)
-        _write_at(handle, bank1_offset, make_state_bank_sector(sequence=0),
-                  raw=raw)
-        _fsync_quiet(handle)
-    print("MBR patched: 0xDF state entry written at sector %d" % state_start)
-    print("DNB1 bank headers written at banks 0 and 1")
+        _write_at(handle, 0, patched, raw=raw)
+        _write_at(handle, bank0_offset, bank0, raw=raw)
+        _write_at(handle, bank1_offset, bank1, raw=raw)
+        _fsync_required(handle)
+        if _read_exact_at(handle, 0, SECTOR, raw=raw) != patched:
+            raise ValueError("MBR read-back differs; the state patch is not verified")
+        if _read_exact_at(handle, bank0_offset, SECTOR, raw=raw) != bank0:
+            raise ValueError("state bank 0 read-back differs")
+        if _read_exact_at(handle, bank1_offset, SECTOR, raw=raw) != bank1:
+            raise ValueError("state bank 1 read-back differs")
+    print("MBR patched and read back: 0xDF state entry at sector %d"
+          % state_start)
+    print("DNB1 bank headers written and read back at banks 0 and 1")
     return 0
 
 
@@ -715,40 +1068,33 @@ def _cmd_inspect_part(args):
     return 0
 
 
-def _first_partition_start(mbr_bytes):
-    """The first partition's start in raw MBR words.
-
-    The words are in one unit per table -- 512-byte sectors (diskutil) or
-    4 KiB blocks (Apple's own tables, §9.2) -- so this number alone is not a
-    byte offset. `_choose_mbr_unit_bytes` picks the unit for a real target;
-    this stays the raw-word answer for callers that only need the words.
-    """
-    entries = mbr_entries(mbr_bytes)
-    hfs = _find_hfs_entry(entries)
-    first = hfs["lba_start"]
-    state = _find_state_entry(entries)
-    if state is not None and state["lba_start"]:
-        first = min(first, state["lba_start"])
-    return first
-
-
 def _mbr_first_candidates(mbr_bytes):
-    """Every HFS+/state entry with a start, HFS+ required as before."""
+    """Every non-empty MBR entry participates in placement and fit checks."""
     entries = mbr_entries(mbr_bytes)
     _find_hfs_entry(entries)
-    return [entry for entry in entries
-            if entry["type"] in (MBR_TYPE_HFS, MBR_TYPE_STATE)
-            and entry["lba_start"]]
+    candidates = []
+    for entry in entries:
+        if entry["raw"] == b"\x00" * MBR_PART_BYTES:
+            continue
+        if (entry["type"] == 0 or entry["lba_start"] == 0
+                or entry["lba_count"] == 0):
+            raise ValueError(
+                "malformed non-empty MBR entry %d (type 0x%02x, start %d, "
+                "count %d); refusing to guess its span"
+                % (entry["index"], entry["type"], entry["lba_start"],
+                   entry["lba_count"]))
+        candidates.append(entry)
+    return candidates
+
+
+def _first_partition_start(mbr_bytes):
+    """The lowest start word across every partition type, not only AF/DF."""
+    return min(entry["lba_start"]
+               for entry in _mbr_first_candidates(mbr_bytes))
 
 
 def _candidate_validates(handle, entry, unit_bytes, raw):
-    """Does the disk itself answer at this entry under this unit reading?
-
-    The firmware's `den_storage_probe_mbr` chooses an MBR unit exactly this
-    way: an HFS+ volume header (signature at +1024) or a `DNB1` state bank
-    header at the candidate base. A zero-filled synthetic disk validates
-    under neither reading, which the caller falls back from.
-    """
+    """Does an HFS+ or state header answer at this candidate base?"""
     base = entry["lba_start"] * unit_bytes
     try:
         if entry["type"] == MBR_TYPE_HFS:
@@ -761,10 +1107,9 @@ def _candidate_validates(handle, entry, unit_bytes, raw):
     return False
 
 
-def _disk_size_bytes(handle, raw):
-    """A regular target's size in bytes; None for a raw device or unknown."""
-    if raw:
-        return None
+def _disk_size_bytes(handle, raw, supplied=None):
+    if supplied is not None:
+        return int(supplied) if int(supplied) > 0 else None
     try:
         size = os.fstat(handle.fileno()).st_size
     except (OSError, ValueError, AttributeError):
@@ -772,66 +1117,67 @@ def _disk_size_bytes(handle, raw):
     return size if size > 0 else None
 
 
-def _choose_mbr_unit_bytes(handle, mbr_bytes, raw=False):
-    """512 or 4096: the unit this table's start/count words are written in.
+def _mbr_reading_fits(candidates, unit_bytes, size):
+    return all((entry["lba_start"] + entry["lba_count"]) * unit_bytes <= size
+               for entry in candidates)
 
-    Mirrors `den_storage_probe_mbr` / `den_msc_detect_shrouded_base`: try
-    both readings and let the disk validate one -- an HFS+ signature or a
-    state bank at the candidate base. Both readings validating at different
-    places is an ambiguous table and is refused. When neither validates
-    (a synthetic or freshly partitioned disk), an entry span that runs past
-    the end of a regular target file disqualifies that reading, as a span
-    past the drive disqualifies an entry in the firmware probe; if the size
-    decides nothing, the Apple 4 KiB reading is used, so a table whose
-    `start * 4096` clears the payload is not refused for looking small in
-    512-byte sectors.
+
+def _choose_mbr_unit_bytes(handle, mbr_bytes, raw=False, disk_size_bytes=None):
+    """Choose exactly one validated 512-byte or 4 KiB reading, or refuse.
+
+    A span past the drive disqualifies the whole reading (§9.2). Positive
+    HFS+/DNB1 evidence wins when it identifies one reading. Without such
+    evidence, disk size may choose only when exactly one reading fits; the
+    old unconditional 4096 fallback was not evidence and is removed.
     """
     candidates = _mbr_first_candidates(mbr_bytes)
     if handle is None:
-        return MBR_BLOCK_BYTES
-    valid_512 = any(_candidate_validates(handle, entry, SECTOR, raw)
-                    for entry in candidates)
-    valid_4096 = any(_candidate_validates(handle, entry, MBR_BLOCK_BYTES, raw)
-                     for entry in candidates)
+        raise ValueError("cannot validate MBR units without a target")
+    size = _disk_size_bytes(handle, raw, disk_size_bytes)
+
+    def positively_valid(unit):
+        if size is not None and not _mbr_reading_fits(candidates, unit, size):
+            return False
+        return any(_candidate_validates(handle, entry, unit, raw)
+                   for entry in candidates)
+
+    valid_512 = positively_valid(SECTOR)
+    valid_4096 = positively_valid(MBR_BLOCK_BYTES)
     if valid_512 and valid_4096:
         raise ValueError(
-            "ambiguous MBR: both the 512-byte and the 4 KiB readings "
-            "validate at different partition starts, so either reading "
-            "could be the window a payload would overlap; refusing to guess")
+            "ambiguous MBR: both unit readings validate; refusing to guess")
     if valid_512:
         return SECTOR
     if valid_4096:
         return MBR_BLOCK_BYTES
-    size = _disk_size_bytes(handle, raw)
-    if size is not None:
-        fits_512 = all((entry["lba_start"] + entry["lba_count"]) * SECTOR <= size
-                       for entry in candidates)
-        fits_4096 = all(
-            (entry["lba_start"] + entry["lba_count"]) * MBR_BLOCK_BYTES <= size
-            for entry in candidates)
-        if fits_512 and not fits_4096:
-            return SECTOR
-    return MBR_BLOCK_BYTES
+    if size is None:
+        raise ValueError(
+            "MBR units are unknown and the disk size is unavailable; "
+            "refusing to guess between 512-byte and 4 KiB units")
+    fits_512 = _mbr_reading_fits(candidates, SECTOR, size)
+    fits_4096 = _mbr_reading_fits(candidates, MBR_BLOCK_BYTES, size)
+    if fits_512 == fits_4096:
+        raise ValueError(
+            "MBR units are ambiguous or invalid: %s; refusing to guess"
+            % ("both readings fit" if fits_512 else
+               "neither reading fits the drive"))
+    return SECTOR if fits_512 else MBR_BLOCK_BYTES
 
 
-def _first_partition_limit_bytes(handle, mbr_bytes, raw=False):
+def _first_partition_limit_bytes(handle, mbr_bytes, raw=False,
+                                 disk_size_bytes=None):
     """`(byte limit, unit bytes, first start word)` for the fit check."""
     first = _first_partition_start(mbr_bytes)
-    unit = _choose_mbr_unit_bytes(handle, mbr_bytes, raw=raw)
+    unit = _choose_mbr_unit_bytes(
+        handle, mbr_bytes, raw=raw, disk_size_bytes=disk_size_bytes)
     return first * unit, unit, first
 
 
 def _check_part_fits_before_first_partition(handle, mbr_bytes, end_offset,
-                                            raw=False):
-    """Refuse a payload ending at `end_offset` that reaches the first partition.
-
-    The limit is the first partition's first byte under the unit this table
-    actually uses (see `_choose_mbr_unit_bytes`): a genuine overlap under
-    that reading is refused, and a payload that fits in 4 KiB units is not
-    refused merely because `start * 512` looks small. Returns
-    `(first_start_word, limit_bytes, unit_bytes)`.
-    """
-    limit, unit, first = _first_partition_limit_bytes(handle, mbr_bytes, raw=raw)
+                                            raw=False, disk_size_bytes=None):
+    """Refuse a payload reaching the first span of any partition type."""
+    limit, unit, first = _first_partition_limit_bytes(
+        handle, mbr_bytes, raw=raw, disk_size_bytes=disk_size_bytes)
     if end_offset > limit:
         raise ValueError(
             "the payload ending at byte %d would overlap the first "
@@ -859,7 +1205,8 @@ def _os_error_message(error):
 
 def _cmd_write_part(args):
     origin, payload_offset, payload_size = detect_part_origin(args.part)
-    raw = _is_raw_device(args.target)
+    raw, identity = _validate_destructive_target(
+        args.target, args.disk, args.allow_disk_image)
 
     with _open_target(args.target) as target:
         mbr = _read_exact_at(target, 0, SECTOR, raw=raw)
@@ -868,7 +1215,8 @@ def _cmd_write_part(args):
                              % args.target)
         end_offset = RECORDS_OFFSET + payload_size
         first_start, limit, _unit = _check_part_fits_before_first_partition(
-            target, mbr, end_offset, raw=raw)
+            target, mbr, end_offset, raw=raw,
+            disk_size_bytes=identity["size_bytes"])
         padded_size = payload_size
         if raw:
             padded_size = ((payload_size + 4095) // 4096) * 4096
@@ -878,6 +1226,9 @@ def _cmd_write_part(args):
                     "the first partition at sector %d; refusing to write "
                     "it" % (padded_size, first_start))
 
+        _revalidate_destructive_target(
+            args.target, args.disk, args.allow_disk_image, identity, target)
+        expected_hash = hashlib.sha256()
         with open(args.part, "rb") as part:
             part.seek(payload_offset)
             remaining = payload_size
@@ -893,23 +1244,39 @@ def _cmd_write_part(args):
                             "payload" % (args.part, remaining))
                     chunk += piece
                 remaining -= len(chunk)
+                expected_hash.update(chunk)
                 if raw and remaining == 0 and len(chunk) < 4096:
-                    # zero-pad the final partial block to a full 4 KiB
-                    # transfer; the fit check above has already proved the
-                    # padded block ends before the first partition
+                    # Only the intentional final transfer may be padded; the
+                    # fit check above proves that this block is on the disk.
                     chunk += b"\x00" * (4096 - len(chunk))
                 _write_at(target, at, bytes(chunk), raw=raw)
                 at += len(chunk)
-        _fsync_quiet(target)
-        magic = _read_exact_at(target, RECORDS_OFFSET, 8, raw=raw)
-        if magic != DENPBOOT_MAGIC:
+        _fsync_required(target)
+        _revalidate_destructive_target(
+            args.target, args.disk, args.allow_disk_image, identity, target)
+
+        actual_hash = hashlib.sha256()
+        remaining = payload_size
+        at = RECORDS_OFFSET
+        while remaining:
+            want = min(4096, remaining)
+            chunk = _read_exact_at(target, at, want, raw=raw)
+            if len(chunk) != want:
+                raise ValueError(
+                    "payload read-back ended %d bytes early at offset %d"
+                    % (want - len(chunk), at))
+            actual_hash.update(chunk)
+            remaining -= want
+            at += want
+        if actual_hash.digest() != expected_hash.digest():
             raise ValueError(
-                "read-back at sector %d is %r, not DENPBOOT: the write did "
-                "not land where the bootloader reads it" % (RECORDS_SECTOR, magic))
+                "full payload read-back SHA-256 differs (expected %s, got %s)"
+                % (expected_hash.hexdigest(), actual_hash.hexdigest()))
 
     print("wrote %s payload (%d bytes, origin %s) to %s at sector %d"
           % (args.part, payload_size, origin, args.target, RECORDS_SECTOR))
-    print("verified DENPBOOT at sector %d" % RECORDS_SECTOR)
+    print("verified full payload read-back SHA-256 %s"
+          % expected_hash.hexdigest())
     return 0
 
 
@@ -926,13 +1293,35 @@ def build_parser():
                    help="whole disk: diskN, /dev/diskN or /dev/rdiskN")
     p.add_argument("--allow-disk-image", action="store_true",
                    help="admit a virtual disk image (testing without root)")
+    p.add_argument("--json", action="store_true",
+                   help="print the stable identity as canonical JSON")
     p.set_defaults(func=_cmd_check_disk)
+
+    p = sub.add_parser("verify-raw-backup",
+                       help="compare a full raw backup with its source disk")
+    p.add_argument("--disk", required=True)
+    p.add_argument("--image", required=True)
+    p.add_argument("--source", help=argparse.SUPPRESS)
+    p.add_argument("--allow-disk-image", action="store_true")
+    p.set_defaults(func=_cmd_verify_raw_backup)
+
+    p = sub.add_parser("verify-file-backup",
+                       help="verify a single-slice file backup and its MBR")
+    p.add_argument("--disk", required=True)
+    p.add_argument("--mount", required=True)
+    p.add_argument("--backup", required=True)
+    p.add_argument("--allow-disk-image", action="store_true")
+    p.set_defaults(func=_cmd_verify_file_backup)
 
     p = sub.add_parser("patch-state",
                        help="type the 0xDF state partition and write its "
                             "empty DNB1 banks")
     p.add_argument("--target", required=True,
                    help="disk image file or raw device, e.g. /dev/rdiskN")
+    p.add_argument("--disk",
+                   help="whole disk identity to validate before writing")
+    p.add_argument("--allow-disk-image", action="store_true",
+                   help="explicitly allow a regular-file host-test image")
     p.add_argument("--dry-run", action="store_true",
                    help="report the state partition, write nothing")
     p.set_defaults(func=_cmd_patch_state)
@@ -962,6 +1351,10 @@ def build_parser():
                             "disk (the MBR is never touched)")
     p.add_argument("--target", required=True,
                    help="disk image file or raw device, e.g. /dev/rdiskN")
+    p.add_argument("--disk",
+                   help="whole disk identity to validate before writing")
+    p.add_argument("--allow-disk-image", action="store_true",
+                   help="explicitly allow a regular-file host-test image")
     p.add_argument("--part", required=True, help=".part file to write")
     p.set_defaults(func=_cmd_write_part)
     return parser

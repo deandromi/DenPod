@@ -141,13 +141,25 @@ den_refusal den_bootstate_promote(const den_sector_io *io, den_boot_state *state
     if (cache->loaded == 0u) {
         return DEN_REFUSE_STATE;
     }
+    if (state->slot_state[slot] == (uint16_t)DEN_SLOT_GOOD) {
+        /* Already proven, so there is nothing to write and nothing to
+         * refuse. This answer comes before the active_slot guard on
+         * purpose, and it is the promote side of the asymmetry
+         * den_bootstate.h names for choose(): the bootloader may have
+         * handed off to a verified GOOD spare whose best-effort takeover
+         * of active_slot did not land, and the firmware now running from
+         * that spare is describing reality — the state simply has not
+         * recorded the switch yet. Refusing here would turn a working
+         * handoff into a false promotion failure. */
+        return DEN_REFUSE_NONE;
+    }
     if (state->active_slot != slot) {
         /* A firmware promoting a slot it is not running from is not describing
-         * reality, and the state is the only record of which slot booted. */
+         * reality, and the state is the only record of which slot booted. The
+         * guard keeps every slot that actually needs the write: the promotion
+         * about to be recorded must not claim a switch that did not happen.
+         * Only a slot that needs no write (above) is answered without it. */
         return DEN_REFUSE_STATE;
-    }
-    if (state->slot_state[slot] == (uint16_t)DEN_SLOT_GOOD) {
-        return DEN_REFUSE_NONE;              /* already proven; nothing to write */
     }
 
     next = *state;

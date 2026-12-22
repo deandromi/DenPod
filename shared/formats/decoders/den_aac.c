@@ -8223,15 +8223,17 @@ static int32_t den_aac_adts_resync(den_aac *a, const uint8_t *bytes,
                                    uint32_t len, uint32_t *consumed)
 {
     uint32_t i = 1u;
+    uint32_t limit = (len < DEN_AAC_RESYNC_CHUNK) ? len
+                                                  : DEN_AAC_RESYNC_CHUNK;
 
-    while ((i + 1u) < len)
+    while ((i + 1u) < limit)
     {
         if ((bytes[i] == 0xffu) && ((bytes[i + 1u] & 0xf6u) == 0xf0u))
         {
-            if ((len - i) < 7u)
+            if ((limit - i) < 7u)
             {
-                /* the header is not all here: stop before the candidate and
-                 * let the next feed offer it whole */
+                /* Stop before a candidate whose header crosses this bounded
+                 * window. The next call starts at the candidate itself. */
                 *consumed = i;
                 return DEN_AAC_OK;
             }
@@ -8241,7 +8243,7 @@ static int32_t den_aac_adts_resync(den_aac *a, const uint8_t *bytes,
                 uint32_t sf = 0u;
                 uint32_t ch = 0u;
 
-                if (den_aac_adts_header(bytes + i, len - i, &header, &frame,
+                if (den_aac_adts_header(bytes + i, limit - i, &header, &frame,
                                         &sf, &ch) == DEN_AAC_OK)
                 {
                     *consumed = i;
@@ -8251,6 +8253,15 @@ static int32_t den_aac_adts_resync(den_aac *a, const uint8_t *bytes,
             /* a refused candidate is not a frame boundary; keep scanning */
         }
         i += 1u;
+    }
+
+    if (limit < len)
+    {
+        /* The work cap is not a stream boundary. Keep the last byte so a sync
+         * straddling it survives, but report progress instead of rescanning
+         * the same window or returning MORE with no way to advance. */
+        *consumed = limit - 1u;
+        return DEN_AAC_OK;
     }
 
     /* Hold the trailing byte: a sync word is two bytes and may straddle the

@@ -631,7 +631,8 @@ static void map_source(den_model_track track, struct wav_source *src)
     }
 }
 
-static int open_run_index(struct index_fixture *fx, uint32_t records)
+static int open_run_index_shape(struct index_fixture *fx, uint32_t records,
+                                uint32_t spoken_record)
 {
     fresh();
     memset(&lib, 0, sizeof lib);
@@ -643,6 +644,22 @@ static int open_run_index(struct index_fixture *fx, uint32_t records)
 
     if (index_fixture_build(fx, records, 0u, 0u) != 0)
         return 1;
+    if (spoken_record < records)
+    {
+        uint64_t text_offset = 0u;
+        uint32_t path_offset;
+        uint8_t *record = fx->bytes + 4096u
+                          + (size_t)spoken_record * DEN_INDEX_RECORD_BYTES;
+        uint32_t i;
+
+        for (i = 0u; i < 8u; ++i)
+            text_offset |= (uint64_t)fx->bytes[32u + i] << (i * 8u);
+        path_offset = (uint32_t)record[8] | ((uint32_t)record[9] << 8)
+                      | ((uint32_t)record[10] << 16)
+                      | ((uint32_t)record[11] << 24);
+        (void)snprintf((char *)fx->bytes + (size_t)text_offset + path_offset,
+                       36u, "/Audiobooks/Book/ch.mp3");
+    }
     idx_source.bytes = fx->bytes;
     idx_source.size = (uint64_t)fx->size;
     CHECK_EQ(den_library_bridge_open_index(&lib, idx_read_cb, &idx_source,
@@ -651,6 +668,11 @@ static int open_run_index(struct index_fixture *fx, uint32_t records)
     den_playback_bridge_bind_library(&bridge, &lib);
     den_playback_bridge_set_track_source(&bridge, mapped_track_source, NULL);
     return 0;
+}
+
+static int open_run_index(struct index_fixture *fx, uint32_t records)
+{
+    return open_run_index_shape(fx, records, UINT32_MAX);
 }
 
 /* Put `run` in the queue with `at` playing, through the model's own set and
@@ -1610,8 +1632,11 @@ struct big_wav_source
     uint32_t reads;
 };
 
+static struct big_wav_source s_gap_first;
 static struct big_wav_source s_gap_second;
 static struct flac_source s_gap_flac;
+static den_i2s s_gap_i2s;
+static uint8_t s_gap_big_first;
 static uint8_t s_gap_second_format;
 static den_model_track s_gap_tracks[2];
 
@@ -1661,9 +1686,18 @@ static int gap_track_source(void *context, den_model_track track,
     (void)context;
     if (track == s_gap_tracks[0])
     {
-        *out_read = wav_read;
-        *out_ctx = &source;
-        *out_length = (uint64_t)source.size;
+        if (s_gap_big_first != 0u)
+        {
+            *out_read = big_wav_read;
+            *out_ctx = &s_gap_first;
+            *out_length = (uint64_t)s_gap_first.size;
+        }
+        else
+        {
+            *out_read = wav_read;
+            *out_ctx = &source;
+            *out_length = (uint64_t)source.size;
+        }
         return 0;
     }
     if (track == s_gap_tracks[1])
@@ -1712,6 +1746,7 @@ static int open_gapless_run(struct index_fixture *fx, den_model_track *run,
     CHECK(run[1] != DEN_MODEL_TRACK_NONE);
     s_gap_tracks[0] = run[0];
     s_gap_tracks[1] = run[1];
+    s_gap_big_first = 0u;
     s_gap_second_format = second_format;
     den_playback_bridge_set_track_source(&bridge, gap_track_source, NULL);
     return 0;
@@ -1793,11 +1828,11 @@ static int case_gapless_into_32k_updates_rate_and_eq(void)
     return 0;
 }
 
-/* Gapless 44.1 kHz into 48 kHz with a non-flat curve: chunks pulled for
- * the new rate while the tail plays are deferred (and discarded), the
- * tail pops through pb_consume, and the first chunk published after the
- * tail is the 48 kHz equaliser's output on its source samples — equal
- * to a 48 kHz oracle, and different from the raw samples. */
+/* Gapless 44.1 kHz into 48 kHz with a non-flat curve: the rate is judged
+ * before pulling, the old tail pops through pb_consume without consuming
+ * the new track, and the first chunk published after the tail starts at
+ * source sample zero. It is the 48 kHz equaliser's output — equal to a
+ * 48 kHz oracle, and different from the raw samples. */
 static int case_gapless_rate_change_uses_new_rate_eq(void)
 {
     static den_audio_eq oracle;
@@ -1848,11 +1883,11 @@ static int case_gapless_rate_change_uses_new_rate_eq(void)
     CHECK(captured_pairs > 0u);
     CHECK_EQ(bridge.sample_rate, DEN_AUDIO_EQ_RATE_48000);
 
-    /* One deferred pull per tail chunk, each discarding a full chunk:
-     * the first published chunk starts tail_chunks chunks in. */
+    /* No new-track pull occurs while the old tail drains: the first
+     * published chunk starts at source frame zero, not tail_chunks later. */
     for (i = 0u; i < captured_pairs; ++i)
     {
-        uint32_t frame = (tail_chunks * DEN_PLAYBACK_CHUNK_PAIRS) + i;
+        uint32_t frame = i;
 
         raw[i * 2u] = (int16_t)(frame & 0x7FFFu);
         raw[i * 2u + 1u] = (int16_t)(0x7FFFu - (frame & 0x7FFFu));
@@ -1877,6 +1912,87 @@ static int case_gapless_rate_change_uses_new_rate_eq(void)
     }
     CHECK_EQ(mismatches, 0u);
     CHECK(raw_diffs > 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* A bound transmitter must be pumped during a rate deferral. Busy halves
+ * suppress pb_step's idle-DMA fast path, so only the deferral itself can
+ * retire the old tail; returning without pb_drain_pcm livelocks here. */
+static int case_gapless_rate_change_drains_bound_i2s(void)
+{
+    struct index_fixture fx;
+    den_model_track run[2];
+    uint32_t passes = 0u;
+    uint32_t submitted_before;
+    uint32_t last_tail = 0u;
+    uint32_t stationary = 0u;
+
+    if (open_gapless_run(&fx, run, DEN_INDEX_FORMAT_WAV) != 0)
+        return 1;
+    big_wav_build_rate(&s_gap_first, 44100u);
+    s_gap_big_first = 1u; /* more old-track chunks than one 4096-frame batch */
+    big_wav_build_rate(&s_gap_second, 48000u);
+
+    /* Build the old-track tail without an output bound first. */
+    CHECK_EQ(start_run(run, 2u, 0u), 0);
+    while ((passes < 20000u) && (bridge.gapless_pending == 0u)
+           && (bridge.started != 0u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.gapless_pending, 1u);
+    CHECK(bridge.gapless_tail_chunks > 0u);
+
+    memset(&s_gap_i2s, 0, sizeof s_gap_i2s);
+    CHECK_EQ(den_i2s_init(&s_gap_i2s, 44100u), DEN_OK);
+    den_playback_bridge_bind_audio(&bridge, NULL, &s_gap_i2s);
+    CHECK_EQ(den_i2s_start(&s_gap_i2s), DEN_OK);
+
+    /* One active half and one queued half: no idle-DMA branch can drain
+     * the ring behind the deferral's back. Host registers read as retired,
+     * so each real den_i2s_write recycles and accepts the next batch. */
+    s_gap_i2s.active = 0u;
+    s_gap_i2s.ready[0] = 1u;
+    s_gap_i2s.ready[1] = 0u;
+    submitted_before = s_gap_i2s.frames_submitted;
+    last_tail = bridge.gapless_tail_chunks;
+    while ((passes < 20000u) && (bridge.gapless_pending != 0u)
+           && (stationary <= 16u))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+        if (bridge.gapless_tail_chunks == last_tail)
+        {
+            ++stationary;
+        }
+        else
+        {
+            last_tail = bridge.gapless_tail_chunks;
+            stationary = 0u;
+        }
+    }
+    CHECK(passes < 20000u);
+    CHECK(stationary <= 16u); /* no stalled deferral, even for one batch */
+    CHECK_EQ(bridge.gapless_pending, 0u);
+    CHECK_EQ(bridge.gapless_tail_chunks, 0u);
+
+    /* The tail can retire while the next decoder still reports rate zero.
+     * The commit intentionally allows that state; the following passes parse
+     * the new header and perform the reclock. Do not mistake the exact pass
+     * that emptied the tail for the pass that parsed the new rate. */
+    while ((passes < 20000u) && (bridge.started != 0u)
+           && (bridge.sample_rate != DEN_AUDIO_EQ_RATE_48000))
+    {
+        den_playback_bridge_service(&bridge);
+        ++passes;
+    }
+    CHECK(passes < 20000u);
+    CHECK_EQ(bridge.sample_rate, DEN_AUDIO_EQ_RATE_48000);
+    CHECK(s_gap_i2s.frames_submitted > submitted_before);
 
     index_fixture_free(&fx);
     return 0;
@@ -1909,6 +2025,48 @@ static int case_volume_write_flushes_on_pause(void)
     den_playback_bridge_service(&bridge);
     CHECK_EQ(bridge.volume_dirty, 0u);
     CHECK_EQ(prefs.writes, writes_before + 1u);
+    CHECK_EQ(den_prefs_load_volume(&prefs, &volume), DEN_OK);
+    CHECK_EQ(volume, 200u);
+    return 0;
+}
+
+static int case_volume_write_failure_remains_dirty_for_retry(void)
+{
+    uint8_t old_saved;
+    uint8_t volume = 0u;
+    uint32_t faults;
+
+    den_fake_time_reset();
+    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
+    fresh();
+    if (open_store() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size),
+             DEN_OK);
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+
+    old_saved = app.volume_saved;
+    app.ui_router.now_playing.volume_255 = 200u;
+    app.ui_router.now_playing.volume_visible = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.volume_dirty, 1u);
+
+    tsm.fail_writes = UINT32_MAX;
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.volume_dirty, 1u);
+    CHECK_EQ(app.volume_saved, old_saved);
+    faults = app.prefs_faults;
+    CHECK(faults != 0u);
+
+    tsm.fail_writes = 0u;
+    den_fake_time_advance(1000001u);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.volume_dirty, 0u);
+    CHECK_EQ(app.volume_saved, 200u);
+    CHECK_EQ(app.prefs_faults, faults);
     CHECK_EQ(den_prefs_load_volume(&prefs, &volume), DEN_OK);
     CHECK_EQ(volume, 200u);
     return 0;
@@ -2707,6 +2865,62 @@ static int case_queue_prefs_roundtrip_at_1024_tracks(void)
     return 0;
 }
 
+/* USB saves the queue before stop appends a newer spoken resume. Restore must
+ * treat the queue elapsed as a fallback, not overwrite that newer record —
+ * including a newer zero, which also has to clear the pending queue seek. */
+static int case_restore_spoken_resume_is_newer_than_queue_elapsed(void)
+{
+    struct index_fixture fx;
+    struct den_model_library_track_info info;
+    den_model_track track;
+    den_model_track row[1];
+    den_prefs_queue_record saved;
+
+    if (open_run_index_shape(&fx, 30u, 3u) != 0)
+        return 1;
+    if (open_store() != 0)
+    {
+        index_fixture_free(&fx);
+        return 1;
+    }
+    track = den_library_bridge_find_by_hash(&lib, 0x100001003ULL);
+    CHECK(track != DEN_MODEL_TRACK_NONE);
+    map_source(track, &source);
+    CHECK_EQ(den_library_bridge_track_info(&lib, track, &info), 0);
+    row[0] = track;
+    CHECK_EQ(den_model_queue_set(&bridge.queue, row, 1u), 1);
+    bridge.current = track;
+    bridge.current_spoken = 1u;
+    bridge.current_hash = info.content_hash;
+    bridge.duration_ms = info.duration_ms;
+
+    (void)den_model_playback_seek(&bridge.playback, 100u);
+    den_playback_bridge_save_queue(&bridge);
+    CHECK_EQ(den_prefs_load_queue(&prefs, &saved), DEN_OK);
+    CHECK_EQ(saved.elapsed_ms, 100u);
+    (void)den_model_playback_seek(&bridge.playback, 500u);
+    den_playback_bridge_stop(&bridge); /* appends the newer 500 ms resume */
+
+    den_playback_bridge_restore_queue(&bridge);
+    CHECK_EQ(bridge.current_spoken, 1u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 500u);
+    CHECK_EQ(bridge.pending_seek_ms, 500u);
+
+    /* A zero resume is a real newer position, not an absent record. */
+    (void)den_model_playback_seek(&bridge.playback, 700u);
+    den_playback_bridge_save_queue(&bridge);
+    CHECK_EQ(den_prefs_load_queue(&prefs, &saved), DEN_OK);
+    CHECK_EQ(saved.elapsed_ms, 700u);
+    (void)den_model_playback_seek(&bridge.playback, 0u);
+    den_playback_bridge_stop(&bridge); /* appends the newer zero resume */
+    den_playback_bridge_restore_queue(&bridge);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 0u);
+    CHECK_EQ(bridge.pending_seek_ms, 0u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 /* A WAV whose id3 chunk carries a 70 KB APIC frame before the
  * REPLAYGAIN_TRACK_GAIN TXXX: the tag sits beyond the first 64 KiB window, so
  * the bounded extra metadata scan must find it and apply it to the equaliser. */
@@ -3187,8 +3401,12 @@ int main(void)
           case_gapless_into_unsupported_rate_no_i2s },
         { "gapless 44.1k to 48k uses the new rate's equaliser",
           case_gapless_rate_change_uses_new_rate_eq },
+        { "gapless rate deferral drains a bound I2S",
+          case_gapless_rate_change_drains_bound_i2s },
         { "a debounced volume write flushes on pause",
           case_volume_write_flushes_on_pause },
+        { "a failed volume write remains dirty for retry",
+          case_volume_write_failure_remains_dirty_for_retry },
         { "refill retries transient read errors twice",
           case_refill_retries_transient_read_errors },
         { "queue removal updates the Repeat All list",
@@ -3217,6 +3435,8 @@ int main(void)
           case_long_queue_ui_window_and_row_499 },
         { "queue prefs round-trip at 1024 tracks",
           case_queue_prefs_roundtrip_at_1024_tracks },
+        { "a newer spoken resume beats the queue elapsed",
+          case_restore_spoken_resume_is_newer_than_queue_elapsed },
         { "MP3 seek anchors span eleven intervals",
           case_mp3_seek_anchor_intervals }
     };

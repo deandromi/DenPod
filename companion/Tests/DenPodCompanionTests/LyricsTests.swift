@@ -259,6 +259,28 @@ final class LyricsTests: XCTestCase {
                        [.linesDroppedBeyondCap(dropped: 8)])
     }
 
+    func testEqualTimestampsKeepTheirOriginalOrderPastTheCap() {
+        // More lines than the 96-line cap, all at one timestamp. Swift's
+        // sorted(by:) is not stable, so the order among equals is pinned by
+        // the original offset: the cap keeps the earliest 96, which among
+        // equal stamps means the first 96 in file order — exactly, not
+        // whichever order the sort happened to leave them in.
+        let count = DenPodLyrics.maxLines + 4
+        let text = (0..<count).map { index in
+            String(format: "[00:01.00]line%03d", index)
+        }.joined(separator: "\n")
+
+        let preparation = DenPodLyrics.prepare(text: text)
+        let produced = lines(of: preparation)
+
+        XCTAssertEqual(produced.count, DenPodLyrics.maxLines)
+        XCTAssertEqual(produced, (0..<DenPodLyrics.maxLines).map { index in
+            String(format: "[00:01.000]line%03d", index)
+        })
+        XCTAssertEqual(preparation.warnings,
+                       [.linesDroppedBeyondCap(dropped: count - DenPodLyrics.maxLines)])
+    }
+
     func testALongLineIsShortenedBetweenCharactersAndCounted() {
         // 60 × é at two UTF-8 bytes each: 95 bytes holds 47 whole characters
         // (94 bytes), never half of the 48th — the device would cut bytes.
@@ -414,11 +436,13 @@ final class LyricsTests: XCTestCase {
         // ID3v2.3: UTF-8 text encoding (3), language "eng", empty descriptor.
         var body: [UInt8] = [3] + Array("eng".utf8) + [0]
         body += Array("[00:01.00]embedded".utf8)
+        // v2.3 frame sizes are plain big-endian…
         let frame: [UInt8] = Array("USLT".utf8) + be32(UInt32(body.count))
             + [0, 0] + body
-        // v2.3 stores the tag size as a plain 32-bit integer.
+        // …while the v2.3 tag-header size is syncsafe (ID3v2.3.0 §3.1), the
+        // same layout the firmware's reader and test_rg.c use.
         let data: [UInt8] = Array("ID3".utf8) + [3, 0, 0]
-            + be32(UInt32(frame.count)) + frame
+            + syncsafe(frame.count) + frame
 
         let text = DenPodLyrics.embeddedLyrics(in: Data(data))
 
@@ -442,10 +466,11 @@ final class LyricsTests: XCTestCase {
     }
 
     func testID3v23FramesPast128BytesAreFound() {
-        // A v2.3 tag is a plain 32-bit size, not syncsafe. Read as syncsafe,
-        // the 150-byte TIT2 before the USLT makes `end` fall short of the
-        // lyrics frame, and they are silently missed. This is the common real
-        // tag: any v2.3 tag over 127 bytes, which is nearly every tag with art.
+        // A compliant v2.3 tag over 127 bytes: the tag-header size is
+        // syncsafe (so 193 encodes as 00 00 01 41) and the frame sizes stay
+        // plain big-endian. The 150-byte TIT2 before the USLT puts the
+        // lyrics frame past the first syncsafe byte, which is where a wrong
+        // header reading used to cut `end` short or push it past the tag.
         let title = Array(repeating: UInt8(0x54), count: 150)
         let tit2: [UInt8] = Array("TIT2".utf8) + be32(UInt32(title.count))
             + [0, 0] + title
@@ -455,10 +480,48 @@ final class LyricsTests: XCTestCase {
             + [0, 0] + body
         let frames = tit2 + uslt
         let data: [UInt8] = Array("ID3".utf8) + [3, 0, 0]
-            + be32(UInt32(frames.count)) + frames
+            + syncsafe(frames.count) + frames
 
         XCTAssertEqual(DenPodLyrics.embeddedLyrics(in: Data(data)),
                        "[00:01.00]embedded")
+    }
+
+    func testID3v23TagBoundaryRejectsATrailingFakeUSLT() {
+        // Bytes past the declared tag end that merely look like a USLT frame
+        // belong to the audio, not the tag, and must not be walked — the
+        // same boundary tests/host/audio/test_rg.c enforces for the
+        // firmware's TXXX walk. Reading the v2.3 header size as plain
+        // big-endian overestimates it (BE32 of syncsafe bytes is never
+        // smaller) and used to extend the walk into the trailing fake.
+        let title = Array(repeating: UInt8(0x54), count: 150)
+        let tit2: [UInt8] = Array("TIT2".utf8) + be32(UInt32(title.count))
+            + [0, 0] + title
+
+        var realBody: [UInt8] = [3] + Array("eng".utf8) + [0]
+        realBody += Array("[00:01.00]real".utf8)
+        let realUSLT: [UInt8] = Array("USLT".utf8) + be32(UInt32(realBody.count))
+            + [0, 0] + realBody
+
+        var fakeBody: [UInt8] = [3] + Array("eng".utf8) + [0]
+        fakeBody += Array("[00:09.00]fake".utf8)
+        let fakeUSLT: [UInt8] = Array("USLT".utf8) + be32(UInt32(fakeBody.count))
+            + [0, 0] + fakeBody
+
+        // A real USLT inside the declared tag wins; the trailing fake is
+        // never reached.
+        let realFrames = tit2 + realUSLT
+        var withReal: [UInt8] = Array("ID3".utf8) + [3, 0, 0]
+            + syncsafe(realFrames.count) + realFrames
+        withReal += fakeUSLT
+        XCTAssertEqual(DenPodLyrics.embeddedLyrics(in: Data(withReal)),
+                       "[00:01.00]real")
+
+        // With no USLT inside the declared tag, the trailing fake is not
+        // lyrics either: the walk stops at the declared boundary.
+        var withoutReal: [UInt8] = Array("ID3".utf8) + [3, 0, 0]
+            + syncsafe(tit2.count) + tit2
+        withoutReal += fakeUSLT
+        XCTAssertNil(DenPodLyrics.embeddedLyrics(in: Data(withoutReal)))
     }
 
     func testEmbeddedFLACVorbisLyricsAreRead() {

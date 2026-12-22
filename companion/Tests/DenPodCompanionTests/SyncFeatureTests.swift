@@ -503,7 +503,9 @@ final class SyncFeatureTests: XCTestCase {
         let opus = Track(contentHash: hash(1), path: "Music/tone.m4a",
                          bytes: 10, format: .opus, sampleRate: 48_000,
                          bitDepth: 16)
-        let plan = SyncPlanner.plan(library: [opus], device: emptyDevice())
+        let plan = SyncPlanner.plan(
+            library: [opus], device: emptyDevice(),
+            transformedBytes: [opus.contentHash: 10])
         XCTAssertEqual(plan.items.map(\.action), [.convert])
 
         let report = SyncExecutor(

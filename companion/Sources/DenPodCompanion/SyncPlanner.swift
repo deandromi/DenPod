@@ -132,6 +132,8 @@ public enum SyncPlanner {
         var reductions: [PlanItem] = []
         var conversions: [PlanItem] = []
         var renames: [PlanItem] = []
+        var replacementRemovals: [PlanItem] = []
+        var replacementFreedBytes: UInt64 = 0
         var refusals: [PlanRefusal] = []
 
         // The device's lyric sidecars by the path the volume resolves them to
@@ -219,43 +221,55 @@ public enum SyncPlanner {
             if libraryTrackWasSelectedForRemoval(track) {
                 continue
             }
-            if let held = bySource.removeValue(forKey: track.contentHash) {
-                let folded = foldedDevicePath(held.path)
-                if heldPathsByFoldedPath[folded] == nil {
-                    heldPathsByFoldedPath[folded] = held.path
-                }
-
-                // §7.7: the content is what identifies a track, so a different
-                // path is a move and not a transfer.
-                var audioWillRename = false
-                // The destination this library track names: a blanket or
-                // low-rate-MP3 conversion writes `.m4a` even when the track
-                // was built by hand with its source path, so a file a
-                // previous sync converted there is a match, not a rename
-                // back to the source container's name.
-                let desiredPath = effectiveDestinationPath(
-                    for: track, convertAllToAAC320: convertAllToAAC320)
-                if held.path != desiredPath {
-                    // …unless the volume cannot tell the two paths apart. §9.4's
-                    // music volume is HFS+, which resolves case-insensitively, so
-                    // `Music/A.flac` and `Music/a.flac` are one file and the
-                    // executor refuses the move as `destinationOccupied`. Refusing
-                    // it here is the honest version: no failure is recorded for a
-                    // track that is already on the device under the other case.
-                    if volumeTreatsAsOnePath(held.path, desiredPath) {
-                        refusals.append(.caseOnlyRename(heldPath: held.path,
-                                                        path: desiredPath))
-                    } else {
-                        renames.append(PlanItem(action: .rename(from: held.path),
-                                                sourceHash: track.contentHash,
-                                                path: desiredPath, bytes: nil,
-                                                kind: track.kind))
-                        audioWillRename = true
+            let desiredPath = effectiveDestinationPath(
+                for: track, convertAllToAAC320: convertAllToAAC320)
+            if let held = bySource[track.contentHash] {
+                let blanketRequired = convertAllToAAC320
+                    && track.blanketConversionApplies
+                let deliveredAAC320 = held.path == desiredPath
+                    && held.format == .aacLC
+                    && (held.bitrateKilobits ?? 0) >= 320
+                if blanketRequired && !deliveredAAC320 {
+                    // Source identity alone does not prove the delivered format.
+                    // Vacate the old file first; the conversion below may then
+                    // publish without overwriting bytes a failed removal left.
+                    _ = bySource.removeValue(forKey: track.contentHash)
+                    replacementRemovals.append(PlanItem(
+                        action: .remove, sourceHash: held.sourceHash,
+                        path: held.path, bytes: 0, kind: held.kind))
+                    replacementFreedBytes += held.bytes
+                } else {
+                    _ = bySource.removeValue(forKey: track.contentHash)
+                    let folded = foldedDevicePath(held.path)
+                    if heldPathsByFoldedPath[folded] == nil {
+                        heldPathsByFoldedPath[folded] = held.path
                     }
+
+                    // §7.7: the content is what identifies a track, so a different
+                    // path is a move and not a transfer.
+                    var audioWillRename = false
+                    if held.path != desiredPath {
+                        // …unless the volume cannot tell the two paths apart. §9.4's
+                        // music volume is HFS+, which resolves case-insensitively, so
+                        // `Music/A.flac` and `Music/a.flac` are one file and the
+                        // executor refuses the move as `destinationOccupied`. Refusing
+                        // it here is the honest version: no failure is recorded for a
+                        // track that is already on the device under the other case.
+                        if volumeTreatsAsOnePath(held.path, desiredPath) {
+                            refusals.append(.caseOnlyRename(heldPath: held.path,
+                                                            path: desiredPath))
+                        } else {
+                            renames.append(PlanItem(action: .rename(from: held.path),
+                                                    sourceHash: track.contentHash,
+                                                    path: desiredPath, bytes: nil,
+                                                    kind: track.kind))
+                            audioWillRename = true
+                        }
+                    }
+                    decideLyrics(track: track, held: held,
+                                 audioWillRename: audioWillRename)
+                    continue
                 }
-                decideLyrics(track: track, held: held,
-                             audioWillRename: audioWillRename)
-                continue
             }
 
             // §7.7's blanket switch: a file the device already plays is
@@ -353,7 +367,7 @@ public enum SyncPlanner {
         // remove unlisted entries only when `removeUnlistedDeviceEntries` is
         // true; leftover duplicates from interrupted syncs are always removed.
         var removals: [PlanItem] = []
-        var freed: UInt64 = 0
+        var freed: UInt64 = replacementFreedBytes
         let removalCandidates: [DeviceEntry]
         if removeUnlistedDeviceEntries {
             // Mirror mode keeps its existing order (unlisted sorted, then
@@ -438,8 +452,8 @@ public enum SyncPlanner {
         // library no longer has (§7.3's one library), so moving them earlier never
         // deletes something the sync is about to write. Renames move no data and
         // stay at the end with the other action that does not transfer.
-        let items = removals + lyricsRemovals + copies + reductions
-            + conversions + lyricsCopies + renames + lyricsRenames
+        let items = replacementRemovals + removals + lyricsRemovals + copies
+            + reductions + conversions + lyricsCopies + renames + lyricsRenames
 
         var required: UInt64 = 0
         var unknown = 0

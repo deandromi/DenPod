@@ -325,6 +325,45 @@ static int case_state_transport_error(void)
     return 0;
 }
 
+static int case_state_validation_errors_are_not_absence(void)
+{
+    den_boot_state state;
+    den_boot_state next;
+    den_boot_state out;
+    den_boot_state_cache cache;
+    uint8_t *copy0;
+    uint8_t *copy1;
+
+    disk_reset();
+    memset(&state, 0, sizeof state);
+    memset(&next, 0, sizeof next);
+    memset(&out, 0, sizeof out);
+    memset(&cache, 0, sizeof cache);
+    next.slot_state[0] = (uint16_t)DEN_SLOT_TRYING;
+    CHECK_EQ(den_state_write(&g_disk.io, &next, &state, &cache),
+             DEN_REFUSE_NONE);
+    next = state;
+    CHECK_EQ(den_state_write(&g_disk.io, &next, &state, &cache),
+             DEN_REFUSE_NONE);
+    copy0 = &g_bytes[(DEN_RECORDS_SECTOR + DEN_SEC_STATE0) * DEN_SECTOR_BYTES];
+    copy1 = &g_bytes[(DEN_RECORDS_SECTOR + DEN_SEC_STATE1) * DEN_SECTOR_BYTES];
+
+    copy0[DEN_RECORD_VERSION_AT] = 2u;
+    copy0[DEN_RECORD_VERSION_AT + 1u] = 0u;
+    copy1[DEN_RECORD_VERSION_AT] = 2u;
+    copy1[DEN_RECORD_VERSION_AT + 1u] = 0u;
+    CHECK_EQ(den_state_read(&g_disk.io, &out, &cache), DEN_REFUSE_VERSION);
+    CHECK_EQ(cache.loaded, 0u);
+
+    copy0[DEN_RECORD_VERSION_AT] = 1u;
+    copy1[DEN_RECORD_VERSION_AT] = 1u;
+    copy0[100] ^= 0xffu;
+    copy1[100] ^= 0xffu;
+    CHECK_EQ(den_state_read(&g_disk.io, &out, &cache), DEN_REFUSE_RECORD_CRC);
+    CHECK_EQ(cache.loaded, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"wire table", case_wire_table},
     {"signing bytes", case_signing_bytes},
@@ -332,6 +371,7 @@ static const struct den_test_case cases[] = {
     {"state two copies", case_state_two_copies},
     {"failed state write commits nothing", case_state_failed_write_commits_nothing},
     {"state transport error", case_state_transport_error},
+    {"state validation errors are not absence", case_state_validation_errors_are_not_absence},
 };
 
 int main(void)

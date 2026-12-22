@@ -601,6 +601,12 @@ static void msc_mode_sense_10(struct den_msc *msc, const uint8_t *cdb)
     msc->block[5] = 0u;
     msc_put_be16(&msc->block[6], (uint16_t)(dbd ? 0u : 8u));
     if (!dbd) {
+        /* The block descriptor's count is 24 bits and the byte above it
+         * (block[8]) is the density code, so a LUN past 2^24-1 blocks is
+         * clamped here exactly as MODE SENSE(6) clamps it: an unclamped
+         * be32 would land the count's top byte in the density code. */
+        if (blocks > 0xFFFFFFu)
+            blocks = 0xFFFFFFu;
         msc_put_be32(&msc->block[8], blocks);
         msc->block[12] = 0u; /* reserved */
         msc_put_be24(&msc->block[13], msc_block_bytes(msc));

@@ -8,9 +8,9 @@
 // (`ioreg`) and `diskutil info -plist` — and refuses, by name, when the
 // disk is a sync LUN. The pure decision below mirrors `RawDiskSafety` in
 // `DenPodCompanion` (the app's UI copy); this target imports no library, so
-// the mirror is held to the same fixtures by the suite. Only positive
-// shrouded evidence refuses here: a card reader with no USB identity above
-// it proceeds.
+// the mirror is held to the same fixtures by the suite. Every raw write
+// requires positive evidence of a whole, unshrouded disk; unknown layout
+// refuses too.
 
 import Darwin
 import Foundation
@@ -62,7 +62,7 @@ public enum ShroudedLUNDecision: Equatable, Sendable {
         // `WholeDisk == true` it is safe; without that proof, refuse.
         if facts.usbVendorID == 0x05AC && facts.usbProductID == 0x1261
             && product.contains("ipod") {
-            return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .shroudedSyncLUN
+            return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .unknown
         }
         if facts.usbVendorID == 0x05AC && product.contains("ipod") {
             return .shroudedSyncLUN
@@ -85,13 +85,32 @@ public enum ShroudedLUNGuard {
         + "to enter Service Mode (“DenPod Service”), or remove the card and use "
         + "a direct SD-card reader, then try again."
 
-    /// The refusal sentence for `bsdDisk`, or nil when the disk may be
-    /// written. Only positive sync-LUN evidence refuses.
-    public static func refusal(forBSDDisk bsdDisk: String) -> String? {
-        let facts = facts(forBSDDisk: bsdDisk)
-        guard ShroudedLUNDecision.assess(facts) == .shroudedSyncLUN else { return nil }
-        return refusalMessage.replacingOccurrences(
+    public static let unknownRefusalMessage =
+        "refusing raw write: /dev/disk's layout could not be confirmed as a "
+        + "whole, unshrouded physical disk. Hold Play+Centre while booting "
+        + "the DenPod to enter Service Mode (“DenPod Service”), or use a "
+        + "direct SD-card reader, then try again."
+
+    /// The pure fail-closed decision, injectable without registry or diskutil.
+    /// Only `.unshroudedWholeDisk` returns nil.
+    public static func refusal(for facts: ShroudedLUNFacts,
+                               bsdDisk: String) -> String? {
+        let message: String
+        switch ShroudedLUNDecision.assess(facts) {
+        case .unshroudedWholeDisk:
+            return nil
+        case .shroudedSyncLUN:
+            message = refusalMessage
+        case .unknown:
+            message = unknownRefusalMessage
+        }
+        return message.replacingOccurrences(
             of: "/dev/disk", with: "/dev/\(bsdDisk)")
+    }
+
+    /// The production backstop, using live registry and diskutil facts.
+    public static func refusal(forBSDDisk bsdDisk: String) -> String? {
+        refusal(for: facts(forBSDDisk: bsdDisk), bsdDisk: bsdDisk)
     }
 
     /// USB identity from the registry ancestors of the BSD media, plus the

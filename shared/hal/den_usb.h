@@ -18,12 +18,12 @@
  *   firmware/export/usb-designware.h             offsets and bit meanings
  *
  * The arrival path is already in the donor and is kept: DMA writes a receive
- * buffer, and the CPU reads it through the +0x40000000 uncached alias so no
- * invalidate is needed (the S5L8702 maps the aliased DRAM uncached; §12.4).
- * Transmit buffers are the caller's cached memory and are cleaned before the
- * DMA is armed. If a caller reads a receive buffer through its cached pointer,
- * it is reading whatever the cache remembers — the callback therefore hands out
- * the alias, and that pointer is what a caller must use.
+ * buffer, and on the device the CPU reads it through the +0x40000000 uncached
+ * alias so no invalidate is needed (the S5L8702 maps the aliased DRAM uncached;
+ * §12.4). Transmit buffers are the caller's cached memory and are cleaned before
+ * the DMA is armed. Device receive callbacks hand out that alias. Host builds
+ * hand out the direct address instead, because the alias is not mapped on a
+ * Mac; a caller dereferences the supplied pointer directly in both builds.
  *
  * The endpoint map is fixed and small: EP0 control, and bulk IN/OUT on EP1 and
  * EP2, 64-byte maximum packets. That is the whole of what a mass-storage
@@ -91,8 +91,9 @@ typedef struct den_usb_setup
 } den_usb_setup;
 
 /* The caller's five notifications. None of them may call den_usb_poll(); they
- * run inside it, on the same stack (§12.11). `data` is always the uncached
- * alias of a DMA receive buffer, valid only for the duration of the call.
+ * run inside it, on the same stack (§12.11). `data` is the uncached alias of a
+ * DMA receive buffer on the device and the direct buffer address in a host
+ * build, valid only for the duration of the call.
  *
  *   setup_request      a control request that is not SET_ADDRESS or
  *                      SET_CONFIGURATION, with the OUT data stage if it had one.
@@ -115,7 +116,7 @@ typedef struct den_usb_callbacks
 } den_usb_callbacks;
 
 /* One bulk endpoint, one direction. `address` is what the DMA was pointed at,
- * kept so the completion can report the alias the CPU must read. */
+ * kept so the completion can report the pointer for the current build. */
 typedef struct den_usb_ep
 {
     uint32_t length;
@@ -141,6 +142,7 @@ typedef struct den_usb
 
     uint32_t ep0_length;
     uint32_t address;
+    uint32_t pending_address;
     uint32_t configuration;
 
     /* Counters, for the suite and for §14.7's bench list. */
@@ -156,7 +158,8 @@ typedef struct den_usb
     uint8_t high_speed;      /* the last ENUMDNE said high speed */
     uint8_t configured;
     uint8_t ep0_state;
-    uint8_t _reserved[3];
+    uint8_t address_pending;
+    uint8_t _reserved[2];
 } den_usb;
 
 /* Power the PHY and the core, reset the core, split the FIFOs and soft-connect.
@@ -194,9 +197,10 @@ den_err den_usb_ep0_send(den_usb *usb, const void *data, uint32_t len);
 den_err den_usb_ep0_stall(den_usb *usb);
 den_err den_usb_ep0_ack(den_usb *usb);
 
-/* Write the device address into DCFG. The driver already handles SET_ADDRESS;
- * this is exposed for a caller that re-addresses deliberately and for the
- * suite. Addresses above 127 are DEN_ERR_ARGUMENT. */
+/* Write the device address into DCFG. The driver handles SET_ADDRESS by saving
+ * the requested address at SETUP and calling this only after the status stage
+ * completes. This function is exposed for a caller that re-addresses
+ * deliberately and for the suite. Addresses above 127 are DEN_ERR_ARGUMENT. */
 den_err den_usb_set_address(den_usb *usb, uint8_t address);
 
 /* The bulk maximum packet size for the speed the core negotiated: 512 bytes
@@ -209,10 +213,10 @@ uint32_t den_usb_bulk_max_packet(const den_usb *usb);
  * data toggle is reset to DATA0 so a fresh configuration starts clean. */
 den_err den_usb_ep_enable_bulk(den_usb *usb, uint8_t ep, uint8_t dir);
 
-/* Arm one bulk transfer. The buffer contract is the header's: TX is cached and
- * cleaned here; RX is DMA'd into `data` and reported through its uncached
- * alias. Len is 1..DEN_USB_BULK_MAX_XFER, the buffer is word-aligned, and one
- * transfer per endpoint may be in flight. */
+/* Arm one bulk transfer. TX is cached and cleaned here; RX is DMA'd into
+ * `data` and reported through the callback pointer for the current build. Len
+ * is 1..DEN_USB_BULK_MAX_XFER, the buffer is word-aligned, and one transfer per
+ * endpoint may be in flight. */
 den_err den_usb_bulk_tx(den_usb *usb, uint8_t ep, const void *data,
                         uint32_t len);
 den_err den_usb_bulk_rx(den_usb *usb, uint8_t ep, void *data, uint32_t len);

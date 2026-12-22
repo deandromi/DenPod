@@ -12,6 +12,7 @@ Run: make -f mk/tools.mk tools-test
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -287,6 +289,21 @@ class ValidateExternalWholeDisk(TemporaryDirectoryCase):
         self.assertEqual(123456789012, info["size_bytes"])
         self.assertEqual(512, info["block_size"])
 
+    def test_destructive_identity_requires_a_serial_and_detects_a_swap(self):
+        with self.assertRaises(ValueError):
+            lib.validate_external_whole_disk(
+                "disk4", info_plist=self.external(),
+                require_stable_identity=True)
+        before = lib.validate_external_whole_disk(
+            "disk4", info_plist=self.external(DeviceSerial="SERIAL-A"),
+            require_stable_identity=True)
+        after = lib.validate_external_whole_disk(
+            "disk4", info_plist=self.external(DeviceSerial="SERIAL-B"),
+            require_stable_identity=True)
+        with self.assertRaises(ValueError):
+            lib.assert_same_disk_identity(before, after)
+        lib.assert_same_disk_identity(before, before)
+
     def test_accepts_the_whole_spelling_alone(self):
         info = lib.validate_external_whole_disk(
             "disk5", info_plist=plist_bytes(Whole=True, Internal=False,
@@ -426,7 +443,8 @@ class WritePart(TemporaryDirectoryCase):
         part = self.write("fw.part", self.records_part())
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = lib.main(["write-part", "--target", disk, "--part", part])
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                      "--allow-disk-image"])
         self.assertEqual(0, code, out.getvalue())
         self.assertEqual(mbr, self.read_at(disk, 0, SECTOR),
                          "sector 0 (the MBR) is never modified")
@@ -442,7 +460,8 @@ class WritePart(TemporaryDirectoryCase):
         whole = self.partition_part()
         part = self.write("fw.part", whole)
         with contextlib.redirect_stdout(io.StringIO()):
-            code = lib.main(["write-part", "--target", disk, "--part", part])
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                      "--allow-disk-image"])
         self.assertEqual(0, code)
         self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
         self.assertEqual(whole[RECORDS_OFFSET:],
@@ -454,6 +473,8 @@ class WritePart(TemporaryDirectoryCase):
         layouts = [
             {0: (0xAF, 16400, 5000)},                              # HFS+ at 16400
             {0: (0xAF, 50000, 5000), 1: (0xDF, 16400, 5000)},      # 0xDF at 16400
+            {0: (0xAF, 50000, 5000), 1: (0x0B, 16400, 5000)},      # other type
+            {0: (0xAF, 50000, 5000), 1: (0xAF, 16400, 5000)},      # second AF
         ]
         for number, entries in enumerate(layouts):
             disk, mbr = self.disk("disk%d.img" % number, entries)
@@ -461,7 +482,7 @@ class WritePart(TemporaryDirectoryCase):
             with contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(err):
                 code = lib.main(["write-part", "--target", disk,
-                                 "--part", part])
+                                 "--part", part, "--allow-disk-image"])
             self.assertEqual(1, code)
             self.assertIn("overlap", err.getvalue())
             self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
@@ -489,23 +510,28 @@ class WritePart(TemporaryDirectoryCase):
         part = self.write("fw.part", self.records_part())
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = lib.main(["write-part", "--target", disk, "--part", part])
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                      "--allow-disk-image"])
         self.assertEqual(0, code, err.getvalue())
         self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
         self.assertEqual(b"DENPBOOT", self.read_at(disk, RECORDS_OFFSET, 8))
         self.assertEqual(self.records_part(),
                          self.read_at(disk, RECORDS_OFFSET, 8192))
 
-    def test_4kib_units_fit_without_a_signature_on_a_large_disk(self):
-        # No header answers at either candidate base, but the disk is large
-        # enough for the 4 KiB span: the size decides nothing, so the Apple
-        # reading is used and the payload fits.
-        disk, _ = self.apple_disk("apple.img", 2064, 1000, 30000)
+    def test_ambiguous_units_without_a_signature_are_refused(self):
+        # Both readings fit and no header validates either one. Size alone
+        # cannot choose the Apple reading; the old 4096 fallback is forbidden.
+        disk, mbr = self.apple_disk("apple.img", 2064, 1000, 30000)
         part = self.write("fw.part", self.records_part())
-        with contextlib.redirect_stdout(io.StringIO()):
-            code = lib.main(["write-part", "--target", disk, "--part", part])
-        self.assertEqual(0, code)
-        self.assertEqual(b"DENPBOOT", self.read_at(disk, RECORDS_OFFSET, 8))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                             "--allow-disk-image"])
+        self.assertEqual(1, code)
+        self.assertIn("ambiguous", err.getvalue())
+        self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
+        self.assertEqual(bytes(8), self.read_at(disk, RECORDS_OFFSET, 8))
 
     def test_genuine_overlap_under_both_units_still_refused(self):
         # 1024 * 4096 is still below the payload's end, and this disk's size
@@ -516,7 +542,8 @@ class WritePart(TemporaryDirectoryCase):
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(err):
-            code = lib.main(["write-part", "--target", disk, "--part", part])
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                      "--allow-disk-image"])
         self.assertEqual(1, code)
         self.assertIn("overlap", err.getvalue())
         self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
@@ -531,7 +558,8 @@ class WritePart(TemporaryDirectoryCase):
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(err):
-            code = lib.main(["write-part", "--target", disk, "--part", part])
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                      "--allow-disk-image"])
         self.assertEqual(1, code)
         text = err.getvalue()
         self.assertIn("Service Mode unlock", text)
@@ -545,8 +573,129 @@ class WritePart(TemporaryDirectoryCase):
         part = self.write("fw.part", self.records_part())
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                      "--allow-disk-image"])
+        self.assertEqual(1, code)
+
+    def test_direct_write_requires_explicit_disk_image_allowance(self):
+        disk, mbr = self.disk("disk.img", {0: (0xAF, 50000, 20000)})
+        part = self.write("fw.part", self.records_part())
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
             code = lib.main(["write-part", "--target", disk, "--part", part])
         self.assertEqual(1, code)
+        self.assertIn("--allow-disk-image", err.getvalue())
+        self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
+        self.assertEqual(bytes(8), self.read_at(disk, RECORDS_OFFSET, 8))
+
+    def test_a_past_drive_entry_disqualifies_the_whole_reading(self):
+        mbr = make_mbr({0: (0xAF, 1000, 100),
+                        1: (0x0B, 19000, 100000)})
+        disk = self.make_disk_image("past.img", mbr, 20000)
+        with open(disk, "r+b") as handle:
+            handle.seek(1000 * SECTOR + 1024)
+            handle.write(b"H+")
+        part = self.write("fw.part", self.records_part())
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                             "--allow-disk-image"])
+        self.assertEqual(1, code)
+        self.assertIn("neither reading fits", err.getvalue())
+        self.assertEqual(bytes(8), self.read_at(disk, RECORDS_OFFSET, 8))
+
+    def test_full_readback_rejects_mid_payload_corruption(self):
+        disk, _ = self.disk("disk.img", {0: (0xAF, 50000, 20000)})
+        part = self.write("fw.part", self.records_part())
+        real_read = lib._read_exact_at
+
+        def corrupt_payload(handle, offset, length, *, raw):
+            data = real_read(handle, offset, length, raw=raw)
+            if offset == RECORDS_OFFSET and length == 4096:
+                changed = bytearray(data)
+                changed[100] ^= 0xFF       # DENPBOOT itself remains intact
+                return bytes(changed)
+            return data
+
+        err = io.StringIO()
+        with mock.patch.object(lib, "_read_exact_at", side_effect=corrupt_payload), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                             "--allow-disk-image"])
+        self.assertEqual(1, code)
+        self.assertIn("SHA-256", err.getvalue())
+
+    def test_fsync_failure_is_not_reported_as_a_durable_write(self):
+        disk, _ = self.disk("disk.img", {0: (0xAF, 50000, 20000)})
+        part = self.write("fw.part", self.records_part())
+        err = io.StringIO()
+        with mock.patch.object(lib.os, "fsync",
+                               side_effect=OSError("injected fsync failure")), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                             "--allow-disk-image"])
+        self.assertEqual(1, code)
+        self.assertIn("not verified as durable", err.getvalue())
+        self.assertIn("injected fsync failure", err.getvalue())
+
+    def test_identity_swap_after_validation_is_refused_before_writing(self):
+        entries = {0: (0xAF, 50000, 20000)}
+        disk, _ = self.disk("first.img", entries)
+        other, _ = self.disk("other.img", entries)
+        with open(other, "r+b") as handle:
+            handle.seek(100 * SECTOR)
+            handle.write(b"OTHER-DISK" * 8)
+        part = self.write("fw.part", self.records_part())
+        real_check = lib._check_part_fits_before_first_partition
+
+        def swap_after_check(*args, **kwargs):
+            result = real_check(*args, **kwargs)
+            os.replace(other, disk)
+            return result
+
+        err = io.StringIO()
+        with open(disk, "rb") as original, \
+                mock.patch.object(lib, "_check_part_fits_before_first_partition",
+                                  side_effect=swap_after_check), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = lib.main(["write-part", "--target", disk, "--part", part,
+                             "--allow-disk-image"])
+            self.assertEqual(1, code)
+            self.assertIn("identity changed", err.getvalue())
+            original.seek(RECORDS_OFFSET)
+            self.assertEqual(bytes(8), original.read(8))
+
+    def test_raw_short_read_never_zero_fills_a_write_block(self):
+        class ShortHandle:
+            def __init__(self):
+                self.data = bytes(128)
+                self.position = 0
+                self.writes = []
+
+            def seek(self, offset):
+                self.position = offset
+
+            def read(self, length):
+                end = min(len(self.data), self.position + min(length, 8))
+                chunk = self.data[self.position:end]
+                self.position = end
+                return chunk
+
+            def write(self, data):
+                self.writes.append(bytes(data))
+                return len(data)
+
+        with self.assertRaises(OSError):
+            lib._read_exact_at(ShortHandle(), 0, 512, raw=True)
+        handle = ShortHandle()
+        with self.assertRaises(OSError):
+            lib._write_at(handle, 0, bytes(512), raw=True)
+        self.assertEqual([], handle.writes)
 
 
 class PatchStateCli(TemporaryDirectoryCase):
@@ -565,14 +714,15 @@ class PatchStateCli(TemporaryDirectoryCase):
         disk, mbr, _ = self.free_space_disk()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = lib.main(["patch-state", "--target", disk, "--dry-run"])
+            code = lib.main(["patch-state", "--target", disk, "--dry-run",
+                      "--allow-disk-image"])
         self.assertEqual(0, code, out.getvalue())
         self.assertEqual(mbr, self.read_at(disk, 0, SECTOR))
 
     def test_patch_state_types_df_and_writes_both_banks(self):
         disk, _, hfs_start = self.free_space_disk()
         with contextlib.redirect_stdout(io.StringIO()):
-            code = lib.main(["patch-state", "--target", disk])
+            code = lib.main(["patch-state", "--target", disk, "--allow-disk-image"])
         self.assertEqual(0, code)
         mbr = self.read_at(disk, 0, SECTOR)
         state = entry_of(mbr, 1)
@@ -621,6 +771,101 @@ class WriteBootstrap(TemporaryDirectoryCase):
             self.assertEqual(lib.make_empty_index_bytes(), handle.read())
 
 
+class VerifiedBackups(TemporaryDirectoryCase):
+    def test_disk_layout_requires_the_exact_whole_disk_identifier(self):
+        partitions = [{"DeviceIdentifier": "disk4s1"}]
+        exact = {"WholeDisks": [
+            {"DeviceIdentifier": "disk4", "Partitions": partitions}]}
+        self.assertEqual(partitions, lib._disk_partitions("disk4", exact))
+        for malformed in (
+                {"WholeDisks": [{"Partitions": partitions}]},
+                {"WholeDisks": [
+                    {"DeviceIdentifier": "disk5", "Partitions": partitions}]}):
+            with self.assertRaises(ValueError):
+                lib._disk_partitions("disk4", malformed)
+
+    def test_raw_backup_requires_exact_size_and_sha256(self):
+        payload = bytes(range(256)) * 8193 + b"tail"
+        source = self.write("source.img", payload)
+        backup = self.write("backup.img", payload)
+        result = lib.verify_raw_backup(source, backup, len(payload))
+        self.assertEqual(len(payload), result["size_bytes"])
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), result["sha256"])
+
+        wrong_size = self.write("wrong-size.img", payload[:-1])
+        with self.assertRaises(ValueError):
+            lib.verify_raw_backup(source, wrong_size, len(payload))
+        corrupted = self.write("corrupted.img",
+                               payload[:100] + b"X" + payload[101:])
+        with self.assertRaises(ValueError):
+            lib.verify_raw_backup(source, corrupted, len(payload))
+
+    def file_pair(self):
+        mount = self.path("mount")
+        backup = self.path("backup")
+        os.makedirs(os.path.join(mount, "Albums"))
+        with open(os.path.join(mount, "root.txt"), "wb") as handle:
+            handle.write(b"root")
+        with open(os.path.join(mount, "Albums", "track.flac"), "wb") as handle:
+            handle.write(b"FLAC" * 1000)
+        os.makedirs(os.path.join(backup, "files"))
+        shutil.copytree(mount, os.path.join(backup, "files"),
+                        dirs_exist_ok=True)
+        with open(os.path.join(backup, "diskutil-info.txt"), "wb") as handle:
+            handle.write(b"diskutil facts")
+        mbr = bytes((index % 251 for index in range(SECTOR)))
+        source_mbr = self.write("source-mbr.bin", mbr)
+        with open(os.path.join(backup, "mbr-sector0.bin"), "wb") as handle:
+            handle.write(mbr)
+        return mount, backup, source_mbr
+
+    def test_single_slice_file_backup_and_mbr_verify(self):
+        mount, backup, source_mbr = self.file_pair()
+        partitions = [{"DeviceIdentifier": "disk4s1", "MountPoint": mount}]
+        result = lib.verify_file_backup(mount, backup, partitions)
+        self.assertEqual(2, result["files"])
+        self.assertEqual(1, result["directories"])
+        digest = lib.verify_mbr_backup(
+            source_mbr, os.path.join(backup, "mbr-sector0.bin"))
+        self.assertEqual(hashlib.sha256(self.read_bytes(source_mbr)).hexdigest(),
+                         digest)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_multi_slice_missing_extra_and_changed_files_are_refused(self):
+        mount, backup, _ = self.file_pair()
+        partitions = [{"DeviceIdentifier": "disk4s1", "MountPoint": mount}]
+        with self.assertRaises(ValueError):
+            lib.verify_file_backup(mount, backup, partitions * 2)
+
+        target = os.path.join(backup, "files", "root.txt")
+        with open(target, "wb") as handle:
+            handle.write(b"changed")
+        with self.assertRaises(ValueError):
+            lib.verify_file_backup(mount, backup, partitions)
+        with open(target, "wb") as handle:
+            handle.write(b"root")
+        with open(os.path.join(backup, "files", "extra"), "wb") as handle:
+            handle.write(b"extra")
+        with self.assertRaises(ValueError):
+            lib.verify_file_backup(mount, backup, partitions)
+
+    def test_symlink_and_mbr_mismatch_are_refused(self):
+        mount, backup, source_mbr = self.file_pair()
+        partitions = [{"DeviceIdentifier": "disk4s1", "MountPoint": mount}]
+        os.symlink("root.txt", os.path.join(mount, "link"))
+        with self.assertRaises(ValueError):
+            lib.verify_file_backup(mount, backup, partitions)
+        with open(os.path.join(backup, "mbr-sector0.bin"), "r+b") as handle:
+            handle.seek(20)
+            handle.write(b"X")
+        with self.assertRaises(ValueError):
+            lib.verify_mbr_backup(
+                source_mbr, os.path.join(backup, "mbr-sector0.bin"))
+
+
 class ScriptsAndMonitor(TemporaryDirectoryCase):
     def read_install(self, name):
         with open(os.path.join(INSTALL, name), "r", encoding="utf-8") as handle:
@@ -666,8 +911,11 @@ class ScriptsAndMonitor(TemporaryDirectoryCase):
         self.assertIn('diskutil unmountDisk force "/dev/$DISK"', partition)
         self.assertIn('dd if="/dev/$DISK" of="$BACKUP_DIR/mbr-sector0.bin" '
                       'bs=512 count=1', partition)
-        self.assertIn('sudo dd if="/dev/r$DISK" of="$RAW_BACKUP" bs=4m',
+        self.assertIn('sudo dd if="/dev/r$DISK" of="$RAW_BACKUP_TMP" bs=4m',
                       partition)
+        self.assertIn('verify-raw-backup --image "$RAW_BACKUP_TMP"', partition)
+        self.assertIn('verify-file-backup --mount "$MOUNT_POINT"', partition)
+        self.assertIn('revalidate_disk\ndiskutil partitionDisk', partition)
         self.assertIn('patch-state --target "/dev/r$DISK"', partition)
         self.assertIn('diskutil mount "${DISK}s1"', partition)
         self.assertIn('write-bootstrap --mount "$MOUNT_POINT" '
@@ -679,6 +927,7 @@ class ScriptsAndMonitor(TemporaryDirectoryCase):
         self.assertIn('check-disk --disk "$DISK"', firmware)
         self.assertIn('inspect-part --part "$PART_FILE"', firmware)
         self.assertIn('diskutil unmountDisk force "/dev/$DISK"', firmware)
+        self.assertIn('revalidate_disk\ndiskutil unmountDisk', firmware)
         self.assertIn('write-part --target "/dev/r$DISK" --part "$PART_FILE"',
                       firmware)
         self.assertIn('diskutil eject "/dev/$DISK"', firmware)

@@ -35,6 +35,7 @@
 // the digest of a verified raw backup the caller must already have taken.
 
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Why a `PrivilegedCommand` cannot be turned into an argument vector.
@@ -140,17 +141,13 @@ public enum PrivilegedCommand: Equatable, Sendable {
         fileManager: FileManager = .default,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
+        // Keep the injection seams for callers, but never let them choose root
+        // code. Only a fixed candidate that passes the ownership walk runs.
+        _ = fileManager
+        _ = environment
         for candidate in dfuUtilCandidatePaths
-        where fileManager.isExecutableFile(atPath: candidate) {
+        where isTrustedRootExecutable(atPath: candidate) {
             return candidate
-        }
-        if let path = environment["PATH"] {
-            for directory in path.split(separator: ":", omittingEmptySubsequences: true) {
-                let candidate = "\(directory)/dfu-util"
-                if fileManager.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
-            }
         }
         return dfuUtilCandidatePaths[0]
     }
@@ -177,6 +174,8 @@ public enum PrivilegedCommand: Equatable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundleURL: URL = Bundle.main.bundleURL
     ) -> String {
+        _ = fileManager
+        _ = environment
         var candidates: [String] = []
         candidates.append(bundleURL
             .appendingPathComponent("Contents/Helpers/mks5lboot").path)
@@ -184,28 +183,47 @@ public enum PrivilegedCommand: Equatable, Sendable {
             candidates.append(executable.deletingLastPathComponent()
                 .appendingPathComponent("mks5lboot").path)
         }
-        if let override = environment["DENPOD_MKS5LBOOT"], !override.isEmpty {
-            candidates.append(override)
-        }
         candidates.append(contentsOf: mks5lbootCandidatePaths)
 
         for candidate in candidates
-        where fileManager.isExecutableFile(atPath: candidate) {
+        where isTrustedRootExecutable(atPath: candidate) {
             return candidate
-        }
-        if let path = environment["PATH"] {
-            for directory in path.split(separator: ":", omittingEmptySubsequences: true) {
-                let candidate = "\(directory)/mks5lboot"
-                if fileManager.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
-            }
         }
         return candidates[0]
     }
 
     /// Backwards-compatible spelling: the resolved bootloader flasher path.
     public static var mks5lbootPath: String { resolveMks5lbootPath() }
+
+    /// Root code may come only from a regular root-owned executable that is
+    /// not group/other writable, beneath root-owned and similarly non-writable
+    /// directories. lstat at every component refuses symlink substitution.
+    public static func isTrustedRootExecutable(atPath path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        var info = stat()
+        guard lstat(path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == 0,
+              (info.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+              (info.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0 else {
+            return false
+        }
+
+        var directory = (path as NSString).deletingLastPathComponent
+        while true {
+            var parent = stat()
+            guard lstat(directory, &parent) == 0,
+                  (parent.st_mode & S_IFMT) == S_IFDIR,
+                  parent.st_uid == 0,
+                  (parent.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
+                return false
+            }
+            if directory == "/" { return true }
+            let next = (directory as NSString).deletingLastPathComponent
+            if next == directory { return false }
+            directory = next
+        }
+    }
 
     /// §8.7 step 1: claim the disk by unmounting the whole device, not one slice.
     case unmountDisk(bsdDisk: String)
@@ -386,6 +404,9 @@ public enum PrivilegedCommand: Equatable, Sendable {
             return false
         }
         guard value.first != " ", value.last != " " else { return false }
+        // A leading dash would reach `diskutil` as one argv element that its
+        // option parser reads as a flag, not as the volume's name.
+        guard value.first != "-" else { return false }
         guard !value.contains("..") else { return false }
         let refused: Set<Character> = ["/", ":", "\"", "\\", "$", "`", ";", "|", "&", "<", ">"]
         return !value.contains(where: { refused.contains($0) })

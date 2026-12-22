@@ -70,10 +70,14 @@ public enum SCSIPassthrough {
     public static let signature: [UInt8] = [0x44, 0x45, 0x4E, 0x50] // "DENP"
     public static let statusBytes = 16
 
-    /// Per-task SCSI timeout in milliseconds. The write-unlock task waits on
-    /// a person holding Centre on the device (a >10 s confirmation window),
-    /// so 5 s timed the unlock out before the confirm could arrive; 25 s
-    /// covers the window with margin.
+    /// Per-task SCSI timeout in milliseconds. Current bootloaders answer the
+    /// write-unlock immediately — success once Centre has been held
+    /// continuously for the confirm interval, otherwise an immediate
+    /// DATA_PROTECT refusal — so the confirmation window lives in the app's
+    /// bounded retry, not in this task. Older bootloaders still blocked
+    /// inside the unlock task for their >10 s confirm window, and 25 s keeps
+    /// those answering during the transition; 5 s timed that wait out
+    /// before the confirm could arrive.
     public static let taskTimeoutMilliseconds: UInt32 = 25000
 
     private static let denPodVendorID: UInt16 = 0x1209
@@ -114,29 +118,112 @@ public enum SCSIPassthrough {
         )
     }
 
+    /// A definitive unlock refusal: the device answered the unlock request
+    /// and its own status answer confirms it is still read-only. This is a
+    /// plain DATA_PROTECT refusal — the bootloader's confirm samples the
+    /// physical Centre hold and refuses immediately until Centre has been
+    /// held continuously for its confirm interval — so the app may retry it
+    /// inside its confirmation window. It is deliberately distinct from an
+    /// ambiguous transport failure, where the command may have reached the
+    /// device and relock cleanup is required instead of a retry.
+    public static func isDefinitiveUnlockRefusal(_ error: Error) -> Bool {
+        error as? SCSIPassthroughError == .writeProtectedAwaitingConfirm
+    }
+
+    /// Whether an unlock error needs the ambiguous-unlock relock cleanup.
+    /// Only an ambiguous outcome does: a definitive refusal provably left
+    /// the device read-only, so there is no possibly-unlocked state to
+    /// clean, and wrapping the refusal in cleanup text would mislabel it.
+    static func unlockErrorNeedsRelockCleanup(_ error: Error) -> Bool {
+        !isDefinitiveUnlockRefusal(error)
+    }
+
     public static func execute(bsdDisk: String, action: SCSIServiceAction) throws -> ServiceModeStatusPayload {
+        do {
+            return try executeTransport(bsdDisk: bsdDisk, action: action)
+        } catch let originalError {
+            guard action == .unlock else { throw originalError }
+            guard unlockErrorNeedsRelockCleanup(originalError) else {
+                // A definitive DATA_PROTECT refusal: the device answered and
+                // confirmed it is still read-only. Throw it as the refusal
+                // it is, unwrapped, so the app retries the refusal and never
+                // mistakes it for an ambiguous transport failure.
+                throw originalError
+            }
+            // The command may have reached the device even when its reply or
+            // follow-up status was lost. Always try both independent relock
+            // transports, and never hide a cleanup failure behind the original
+            // unlock error.
+            throw relockAfterAmbiguousUnlock(original: originalError, scsiRelock: {
+                _ = try executeTransport(bsdDisk: bsdDisk, action: .relock)
+            }, controlRelock: {
+                _ = try executeControl(bsdDisk: bsdDisk, action: .relock)
+            })
+        }
+    }
+
+    private static func executeTransport(bsdDisk: String, action: SCSIServiceAction) throws -> ServiceModeStatusPayload {
         let media = try findMedia(bsdDisk: bsdDisk)
         defer { IOObjectRelease(media) }
 
         let usb = try serviceDevice(media, disk: bsdDisk)
         defer { IOObjectRelease(usb) }
+        let service: io_service_t
         do {
-            let service = try findSCSITaskService(belowOrAbove: media)
-            defer { IOObjectRelease(service) }
-            return try sendCommands(to: service, action: action)
+            service = try findSCSITaskService(belowOrAbove: media)
         } catch SCSIPassthroughError.scsiInterfaceUnavailable {
-            // Only interface creation can fall back. Never replay a command
-            // after an ambiguous task completion or an exclusive-access denial.
-            return try controlRequest(action) { code in
-                var bytes = [UInt8](repeating: 0, count: statusBytes)
-                let result = den_service_request(usb, code, &bytes)
-                guard result == kIOReturnSuccess else {
-                    throw SCSIPassthroughError.scsiInterfaceUnavailable(
-                        "macOS did not provide SCSI access and the Service Mode USB request failed (\(result)). Older bootloaders lack this channel. Stop repair and keep your backup.")
-                }
-                return Data(bytes)
-            }
+            // Only failure before a command was created may change transport.
+            // Once sendCommands starts, its outcome is ambiguous and the outer
+            // unlock path performs relock cleanup instead of replaying it.
+            return try controlRequest(on: usb, action: action)
         }
+        defer { IOObjectRelease(service) }
+        return try sendCommands(to: service, action: action)
+    }
+
+    private static func executeControl(bsdDisk: String, action: SCSIServiceAction) throws -> ServiceModeStatusPayload {
+        let media = try findMedia(bsdDisk: bsdDisk)
+        defer { IOObjectRelease(media) }
+        let usb = try serviceDevice(media, disk: bsdDisk)
+        defer { IOObjectRelease(usb) }
+        return try controlRequest(on: usb, action: action)
+    }
+
+    private static func controlRequest(on usb: io_service_t, action: SCSIServiceAction) throws -> ServiceModeStatusPayload {
+        try controlRequest(action) { code in
+            var bytes = [UInt8](repeating: 0, count: statusBytes)
+            let result = den_service_request(usb, code, &bytes)
+            guard result == kIOReturnSuccess else {
+                throw SCSIPassthroughError.scsiInterfaceUnavailable(
+                    "macOS did not provide SCSI access and the Service Mode USB request failed (\(result)). Older bootloaders lack this channel. Stop repair and keep your backup.")
+            }
+            return Data(bytes)
+        }
+    }
+
+    /// Try both relock transports even when the first one fails. The returned
+    /// error is the one the caller must throw; cleanup failure is explicit.
+    static func relockAfterAmbiguousUnlock(
+        original: Error,
+        scsiRelock: () throws -> Void,
+        controlRelock: () throws -> Void
+    ) -> Error {
+        var failures: [String] = []
+        do {
+            try scsiRelock()
+        } catch {
+            failures.append("SCSI relock failed: \(error.localizedDescription)")
+        }
+        do {
+            try controlRelock()
+        } catch {
+            failures.append("USB relock failed: \(error.localizedDescription)")
+        }
+        if failures.isEmpty { return original }
+        return SCSIPassthroughError.taskFailed(
+            "\(original.localizedDescription); ambiguous unlock cleanup also failed ("
+                + failures.joined(separator: "; ")
+                + "). Keep the device disconnected and verify read-only mode before repair.")
     }
 
     static func controlRequest(_ action: SCSIServiceAction,

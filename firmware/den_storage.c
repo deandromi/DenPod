@@ -243,6 +243,29 @@ static uint64_t get_le64(const uint8_t *p)
     return (uint64_t)get_le32(p) | ((uint64_t)get_le32(p + 4) << 32);
 }
 
+/* IDENTIFY counts logical sectors and names their size. Every probe callback
+ * below reads 512-byte sectors, so make the only two conversions explicit
+ * rather than treating a logical LBA as a physical one. Unknown sizes fail
+ * closed; the production ATA transport separately refuses non-512 transfers. */
+static int storage_drive_sectors_512(const den_storage *s, uint64_t *out)
+{
+    uint64_t factor;
+
+    if ((s == NULL) || (out == NULL))
+        return 0;
+    if (s->ident.sector_bytes == DEN_BLOCK_SECTOR_BYTES)
+        factor = 1u;
+    else if (s->ident.sector_bytes
+             == (DEN_BLOCK_SECTOR_BYTES << DEN_MSC_BLOCK_SHIFT))
+        factor = 1u << DEN_MSC_BLOCK_SHIFT;
+    else
+        return 0;
+    if ((uint64_t)s->ident.sectors > (UINT64_MAX / factor))
+        return 0;
+    *out = (uint64_t)s->ident.sectors * factor;
+    return 1;
+}
+
 static bool storage_read_512(void *context, uint64_t sector, uint32_t count,
                              void *buffer)
 {
@@ -460,25 +483,33 @@ static int storage_candidate_windows_equal(
     return 1;
 }
 
-/* Evaluate one reading (`shift` sectors per word) of the table. Returns 1
- * when the reading is admissible and validates — the contract in
- * den_storage.h states both halves. The first entry of each kind that fits
- * and validates wins its window, in table order, as the blind parser's first
- * fitting entry did; a kind whose entries all fail validation exposes
- * nothing. */
-static int storage_evaluate_candidate(den_storage *s, const uint8_t *mbr,
-                                      uint32_t shift,
-                                      const den_storage_probe_io *probe,
-                                      storage_mbr_candidate *out)
+static void storage_candidate_clear(storage_mbr_candidate *out)
 {
-    uint32_t i;
-
     out->music_base = 0u;
     out->music_length = 0u;
     out->state_base = 0u;
     out->state_length = 0u;
     out->have_music = 0u;
     out->have_state = 0u;
+}
+
+/* Evaluate one reading (`shift` sectors per word) of the table. Returns 1
+ * when the reading is admissible and validates — the contract in
+ * den_storage.h states both halves. The first entry of each kind that fits
+ * and validates wins its window, in table order, as the blind parser's first
+ * fitting entry did; a kind whose entries all fail validation exposes
+ * nothing. Any span past the drive disqualifies the whole reading (§9.2). */
+static int storage_evaluate_candidate(den_storage *s, const uint8_t *mbr,
+                                      uint32_t shift,
+                                      const den_storage_probe_io *probe,
+                                      storage_mbr_candidate *out)
+{
+    uint64_t drive_sectors;
+    uint32_t i;
+
+    storage_candidate_clear(out);
+    if (storage_drive_sectors_512(s, &drive_sectors) == 0)
+        return 0;
 
     for (i = 0u; i < DEN_STORAGE_MBR_ENTRIES; ++i)
     {
@@ -491,13 +522,13 @@ static int storage_evaluate_candidate(den_storage *s, const uint8_t *mbr,
 
         if ((type == 0x00u) || (count == 0u))
             continue;
-        /* A span past the drive disqualifies only this entry. The other
-         * entries of the reading may still validate — one leftover entry
-         * from a repartition is not evidence about the units of the rest
-         * of the table, and the validators, not the fit check, are what
-         * choose the reading. */
-        if ((end < start) || (end > s->ident.sectors))
-            continue;
+        /* §9.2: one past-the-drive entry disqualifies this reading of the
+         * whole table, including windows already validated above. */
+        if ((end < start) || (end > drive_sectors))
+        {
+            storage_candidate_clear(out);
+            return 0;
+        }
 
         if ((type == DEN_STORAGE_TYPE_HFS) && (out->have_music == 0u)
             && (probe->music_valid != NULL))
@@ -568,19 +599,8 @@ int den_storage_probe_mbr(den_storage *storage, const uint8_t *mbr,
                                                  &sector_reading)
                  != 0))
         chosen = &block_reading;
-    else if ((block_valid != 0) && (sector_valid != 0)
-             && (block_reading.have_music == 0u)
-             && (sector_reading.have_music != 0u))
-        /* Both validate differently, but only one found music: preferring
-         * it cannot hide a volume — the other reading exposed no music
-         * window to contradict. State-only differences lose. */
-        chosen = &sector_reading;
-    else if ((block_valid != 0) && (sector_valid != 0)
-             && (sector_reading.have_music == 0u)
-             && (block_reading.have_music != 0u))
-        chosen = &block_reading;
     else
-        return 0; /* neither validates, or both found different music */
+        return 0; /* neither validates, or both validate differently */
 
     storage->music_base = chosen->music_base;
     storage->music_length = chosen->music_length;
@@ -613,6 +633,34 @@ static int storage_read_sector_ctx(void *context, uint64_t sector,
     return (storage_read_512(context, sector, 1u, out512) != 0) ? 1 : 0;
 }
 
+/* Validate a music window from absolute 512-byte sector numbers without
+ * publishing it. The inclusive GPT bounds and both MBR readings come here so
+ * they all use the same identity conversion, overflow checks and validator. */
+static int storage_music_candidate(den_storage *storage,
+                                   const den_storage_probe_io *probe,
+                                   uint64_t base_sector, uint64_t count_sector,
+                                   uint64_t *base_out, uint64_t *length_out)
+{
+    uint64_t drive_sectors;
+    uint64_t base;
+    uint64_t length;
+
+    if ((probe->music_valid == NULL) || (count_sector == 0u)
+        || (storage_drive_sectors_512(storage, &drive_sectors) == 0)
+        || (base_sector > drive_sectors)
+        || (count_sector > (drive_sectors - base_sector))
+        || (base_sector > (UINT64_MAX >> DEN_BLOCK_SECTOR_LOG2))
+        || (count_sector > (UINT64_MAX >> DEN_BLOCK_SECTOR_LOG2)))
+        return 0;
+    base = base_sector << DEN_BLOCK_SECTOR_LOG2;
+    length = count_sector << DEN_BLOCK_SECTOR_LOG2;
+    if (probe->music_valid(probe->context, base, length) == 0)
+        return 0;
+    *base_out = base;
+    *length_out = length;
+    return 1;
+}
+
 /* Expose a music window from absolute sector numbers, in the storage
  * struct's bytes. Returns 1 when the validator accepted it. */
 static int storage_expose_music(den_storage *storage,
@@ -622,13 +670,8 @@ static int storage_expose_music(den_storage *storage,
     uint64_t base;
     uint64_t length;
 
-    if ((probe->music_valid == NULL) || (count_sector == 0u)
-        || (base_sector > storage->ident.sectors)
-        || (count_sector > (storage->ident.sectors - base_sector)))
-        return 0;
-    base = base_sector << DEN_BLOCK_SECTOR_LOG2;
-    length = count_sector << DEN_BLOCK_SECTOR_LOG2;
-    if (probe->music_valid(probe->context, base, length) == 0)
+    if (storage_music_candidate(storage, probe, base_sector, count_sector,
+                                &base, &length) == 0)
         return 0;
     storage->music_base = base;
     storage->music_length = length;
@@ -636,66 +679,133 @@ static int storage_expose_music(den_storage *storage,
     return 1;
 }
 
+static int storage_evaluate_nested_candidate(
+    den_storage *storage, const uint8_t *outer_mbr, uint32_t shift,
+    const den_storage_probe_io *probe,
+    den_storage_read_sector_fn read_sector, void *read_context,
+    storage_mbr_candidate *out)
+{
+    uint64_t drive_sectors;
+    uint32_t i;
+
+    storage_candidate_clear(out);
+    if (storage_drive_sectors_512(storage, &drive_sectors) == 0)
+        return 0;
+
+    for (i = 0u; i < DEN_STORAGE_MBR_ENTRIES; ++i)
+    {
+        const uint8_t *entry = &outer_mbr[DEN_STORAGE_MBR_BASE
+                                          + (i * DEN_STORAGE_MBR_STRIDE)];
+        uint64_t start;
+        uint64_t count;
+        uint64_t base;
+        uint64_t length;
+        uint8_t nested[DEN_BLOCK_SECTOR_BYTES];
+        uint32_t j;
+
+        if (entry[4] != DEN_STORAGE_TYPE_HFS)
+            continue;
+        start = storage_partition_start(entry, shift);
+        count = storage_partition_count(entry, shift);
+        if (count == 0u)
+            continue;
+        if ((start > drive_sectors) || (count > (drive_sectors - start)))
+            goto disqualified;
+
+        /* A direct outer volume wins over interpreting its first sector as a
+         * nested table. Every later entry is still bounds-checked below. */
+        if (storage_music_candidate(storage, probe, start, count,
+                                    &base, &length) != 0)
+        {
+            if (out->have_music == 0u)
+            {
+                out->music_base = base;
+                out->music_length = length;
+                out->have_music = 1u;
+            }
+            continue;
+        }
+        if (read_sector(read_context, start, nested) == 0)
+            continue;
+        if ((nested[510] != 0x55u) || (nested[511] != 0xAAu))
+            continue;
+        for (j = 0u; j < DEN_STORAGE_MBR_ENTRIES; ++j)
+        {
+            const uint8_t *inner = &nested[DEN_STORAGE_MBR_BASE
+                                           + (j * DEN_STORAGE_MBR_STRIDE)];
+            uint64_t relative;
+            uint64_t inner_start;
+            uint64_t inner_count;
+
+            if (inner[4] != DEN_STORAGE_TYPE_HFS)
+                continue;
+            relative = storage_partition_start(inner, shift);
+            inner_count = storage_partition_count(inner, shift);
+            if (inner_count == 0u)
+                continue;
+            if (relative > (UINT64_MAX - start))
+                goto disqualified;
+            inner_start = start + relative;
+            if ((inner_start > drive_sectors)
+                || (inner_count > (drive_sectors - inner_start)))
+                goto disqualified;
+            if ((out->have_music == 0u)
+                && (storage_music_candidate(storage, probe, inner_start,
+                                            inner_count, &base, &length) != 0))
+            {
+                out->music_base = base;
+                out->music_length = length;
+                out->have_music = 1u;
+            }
+        }
+    }
+    return out->have_music;
+
+disqualified:
+    storage_candidate_clear(out);
+    return 0;
+}
+
 int den_storage_probe_nested_mbr(den_storage *storage, const uint8_t *outer_mbr,
                                  const den_storage_probe_io *probe,
                                  den_storage_read_sector_fn read_sector,
                                  void *read_context)
 {
-    static const uint32_t shifts[2] = { DEN_MSC_BLOCK_SHIFT, 0u };
-    uint32_t si;
+    storage_mbr_candidate block_reading;
+    storage_mbr_candidate sector_reading;
+    const storage_mbr_candidate *chosen;
+    int block_valid;
+    int sector_valid;
 
     if ((storage == NULL) || (outer_mbr == NULL) || (probe == NULL)
         || (probe->music_valid == NULL) || (read_sector == NULL))
         return 0;
 
-    for (si = 0u; si < 2u; ++si)
-    {
-        uint32_t i;
+    storage->music_base = 0u;
+    storage->music_length = 0u;
+    storage->have_music = 0u;
+    block_valid = storage_evaluate_nested_candidate(
+        storage, outer_mbr, DEN_MSC_BLOCK_SHIFT, probe, read_sector,
+        read_context, &block_reading);
+    sector_valid = storage_evaluate_nested_candidate(
+        storage, outer_mbr, 0u, probe, read_sector, read_context,
+        &sector_reading);
 
-        for (i = 0u; i < DEN_STORAGE_MBR_ENTRIES; ++i)
-        {
-            const uint8_t *entry = &outer_mbr[DEN_STORAGE_MBR_BASE
-                                              + (i * DEN_STORAGE_MBR_STRIDE)];
-            uint64_t start;
-            uint64_t count;
-            uint8_t nested[DEN_BLOCK_SECTOR_BYTES];
-            uint32_t j;
+    if ((block_valid != 0) && (sector_valid == 0))
+        chosen = &block_reading;
+    else if ((sector_valid != 0) && (block_valid == 0))
+        chosen = &sector_reading;
+    else if ((block_valid != 0) && (sector_valid != 0)
+             && (storage_candidate_windows_equal(&block_reading,
+                                                 &sector_reading) != 0))
+        chosen = &block_reading;
+    else
+        return 0;
 
-            if (entry[4] != DEN_STORAGE_TYPE_HFS)
-                continue;
-            start = storage_partition_start(entry, shifts[si]);
-            count = storage_partition_count(entry, shifts[si]);
-            if ((count == 0u) || (start > storage->ident.sectors)
-                || (count > (storage->ident.sectors - start)))
-                continue;
-            /* The direct window first: an outer entry that already is the
-             * music volume is not a nested table's concern. */
-            if (storage_expose_music(storage, probe, start, count) != 0)
-                return 1;
-            if (read_sector(read_context, start, nested) == 0)
-                continue;
-            if ((nested[510] != 0x55u) || (nested[511] != 0xAAu))
-                continue;
-            for (j = 0u; j < DEN_STORAGE_MBR_ENTRIES; ++j)
-            {
-                const uint8_t *inner = &nested[DEN_STORAGE_MBR_BASE
-                                               + (j * DEN_STORAGE_MBR_STRIDE)];
-                uint64_t inner_start;
-                uint64_t inner_count;
-
-                if (inner[4] != DEN_STORAGE_TYPE_HFS)
-                    continue;
-                inner_start = start
-                              + storage_partition_start(inner, shifts[si]);
-                inner_count = storage_partition_count(inner, shifts[si]);
-                if (storage_expose_music(storage, probe, inner_start,
-                                         inner_count)
-                    != 0)
-                    return 1;
-            }
-        }
-    }
-    return 0;
+    storage->music_base = chosen->music_base;
+    storage->music_length = chosen->music_length;
+    storage->have_music = chosen->have_music;
+    return 1;
 }
 
 /* Apple's HFS+ partition GUID {0x48465300-0000-11AA-AA11-00306543ECAC} as
@@ -707,6 +817,39 @@ static const uint8_t storage_gpt_hfs_guid[16] = {
 
 #define DEN_STORAGE_GPT_HEADER_BYTES 92u
 #define DEN_STORAGE_GPT_MAX_ENTRIES 1024u
+#define DEN_STORAGE_GPT_ENTRY_PREFIX_BYTES 48u
+
+/* Read an entry's fixed prefix through the 512-byte callback, including when
+ * the prefix crosses a callback-sector boundary. GPT entry sizes are logical
+ * bytes, not a power-of-two straitjacket invented by this probe. */
+static int storage_gpt_read_prefix(den_storage_read_sector_fn read_sector,
+                                   void *read_context, uint64_t byte_pos,
+                                   uint8_t *out, uint32_t length)
+{
+    uint8_t sector[DEN_BLOCK_SECTOR_BYTES];
+
+    while (length > 0u)
+    {
+        uint64_t sector_no = byte_pos >> DEN_BLOCK_SECTOR_LOG2;
+        uint32_t offset = (uint32_t)(byte_pos
+                                     & (DEN_BLOCK_SECTOR_BYTES - 1u));
+        uint32_t chunk = DEN_BLOCK_SECTOR_BYTES - offset;
+        uint32_t i;
+
+        if (chunk > length)
+            chunk = length;
+        if (read_sector(read_context, sector_no, sector) == 0)
+            return 0;
+        for (i = 0u; i < chunk; ++i)
+            out[i] = sector[offset + i];
+        if ((uint64_t)chunk > (UINT64_MAX - byte_pos))
+            return 0;
+        byte_pos += chunk;
+        out += chunk;
+        length -= chunk;
+    }
+    return 1;
+}
 
 int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
                           const den_storage_probe_io *probe,
@@ -714,17 +857,25 @@ int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
                           void *read_context)
 {
     uint8_t header[DEN_BLOCK_SECTOR_BYTES];
-    uint8_t sector[DEN_BLOCK_SECTOR_BYTES];
-    uint64_t header_sector;
+    uint64_t drive_sectors;
+    uint64_t drive_bytes;
+    uint64_t logical_unit;
+    uint64_t sector_factor;
     uint64_t entries_lba;
-    uint64_t current_sector = 0u;
+    uint64_t entries_start;
+    uint64_t entries_bytes;
     uint32_t entry_count;
     uint32_t entry_size;
     uint32_t i;
-    int have_sector = 0;
 
     if ((storage == NULL) || (probe == NULL) || (probe->music_valid == NULL)
         || (read_sector == NULL))
+        return 0;
+    storage->music_base = 0u;
+    storage->music_length = 0u;
+    storage->have_music = 0u;
+    if ((storage_drive_sectors_512(storage, &drive_sectors) == 0)
+        || (drive_sectors > (UINT64_MAX >> DEN_BLOCK_SECTOR_LOG2)))
         return 0;
 
     if (outer_mbr != NULL)
@@ -742,52 +893,46 @@ int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
             return 0; /* no protective entry: this is not a GPT disk */
     }
 
-    /* LBA 1 in 512-byte units, LBA 8 in 4 KiB units. The header's own
-     * MyLBA field must agree with where it was found. */
-    if ((read_sector(read_context, 1u, header) != 0)
-        && (storage_bytes_equal(header, (const uint8_t *)"EFI PART", 8u) != 0))
-        header_sector = 1u;
-    else if ((read_sector(read_context, 8u, header) != 0)
-             && (storage_bytes_equal(header, (const uint8_t *)"EFI PART", 8u)
-                 != 0))
-        header_sector = 8u;
-    else
+    logical_unit = storage->ident.sector_bytes;
+    sector_factor = logical_unit >> DEN_BLOCK_SECTOR_LOG2;
+    drive_bytes = drive_sectors << DEN_BLOCK_SECTOR_LOG2;
+
+    /* UEFI places the header at logical LBA 1. On a native-4Kn disk that is
+     * byte 4096, hence callback sector 8; MyLBA still names logical LBA 1. */
+    if ((read_sector(read_context, sector_factor, header) == 0)
+        || (storage_bytes_equal(header, (const uint8_t *)"EFI PART", 8u) == 0)
+        || (get_le32(&header[12]) < DEN_STORAGE_GPT_HEADER_BYTES)
+        || (get_le64(&header[24]) != 1u))
         return 0;
 
-    if (get_le32(&header[12]) < DEN_STORAGE_GPT_HEADER_BYTES)
-        return 0;
-    if (get_le64(&header[16]) != header_sector)
-        return 0;
     entries_lba = get_le64(&header[72]);
     entry_count = get_le32(&header[80]);
     entry_size = get_le32(&header[84]);
-    if ((entry_count == 0u) || (entry_count > DEN_STORAGE_GPT_MAX_ENTRIES))
+    if ((entry_count == 0u) || (entry_count > DEN_STORAGE_GPT_MAX_ENTRIES)
+        || (entry_size < 128u) || ((entry_size & 7u) != 0u)
+        || (entries_lba > (UINT64_MAX / logical_unit)))
         return 0;
-    /* Entries are a power-of-two size no larger than one sector, so an
-     * entry never straddles the sector reads below. */
-    if ((entry_size < 128u) || (entry_size > DEN_BLOCK_SECTOR_BYTES)
-        || ((entry_size & (entry_size - 1u)) != 0u))
+    entries_start = entries_lba * logical_unit;
+    entries_bytes = (uint64_t)entry_count * (uint64_t)entry_size;
+    if ((entries_start > drive_bytes)
+        || (entries_bytes > (drive_bytes - entries_start)))
         return 0;
 
     for (i = 0u; i < entry_count; ++i)
     {
+        uint8_t entry[DEN_STORAGE_GPT_ENTRY_PREFIX_BYTES];
         uint64_t byte_pos = (uint64_t)i * (uint64_t)entry_size;
-        uint64_t sector_no = entries_lba + (byte_pos >> DEN_BLOCK_SECTOR_LOG2);
-        uint32_t offset = (uint32_t)(byte_pos & (DEN_BLOCK_SECTOR_BYTES - 1u));
-        const uint8_t *entry;
         uint64_t first;
         uint64_t last;
+        uint64_t span;
         uint32_t k;
         int zero_guid = 1;
 
-        if ((have_sector == 0) || (sector_no != current_sector))
-        {
-            if (read_sector(read_context, sector_no, sector) == 0)
-                return 0;
-            current_sector = sector_no;
-            have_sector = 1;
-        }
-        entry = &sector[offset];
+        if ((byte_pos > (UINT64_MAX - entries_start))
+            || (storage_gpt_read_prefix(read_sector, read_context,
+                                        entries_start + byte_pos, entry,
+                                        (uint32_t)sizeof entry) == 0))
+            return 0;
         for (k = 0u; k < 16u; ++k)
         {
             if (entry[k] != 0u)
@@ -799,10 +944,19 @@ int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
             continue;
         first = get_le64(&entry[32]);
         last = get_le64(&entry[40]);
-        if ((first == 0u) || (last < first))
+        if ((first == 0u) || (last < first)
+            || (first >= (uint64_t)storage->ident.sectors)
+            || (last >= (uint64_t)storage->ident.sectors))
             continue;
-        if (storage_expose_music(storage, probe, first, last - first + 1u)
-            != 0)
+        span = last - first;
+        if ((span == UINT64_MAX) || (span > (UINT64_MAX / sector_factor)))
+            return 0;
+        ++span;
+        if ((first > (UINT64_MAX / sector_factor))
+            || (span > (UINT64_MAX / sector_factor)))
+            return 0;
+        if (storage_expose_music(storage, probe, first * sector_factor,
+                                 span * sector_factor) != 0)
             return 1;
     }
     return 0;
@@ -811,10 +965,13 @@ int den_storage_probe_gpt(den_storage *storage, const uint8_t *outer_mbr,
 int den_storage_probe_raw_hfs(den_storage *storage,
                               const den_storage_probe_io *probe)
 {
+    uint64_t drive_sectors;
+
     if ((storage == NULL) || (probe == NULL) || (probe->music_valid == NULL)
-        || (storage->ident.sectors == 0u))
+        || (storage_drive_sectors_512(storage, &drive_sectors) == 0)
+        || (drive_sectors == 0u))
         return 0;
-    return storage_expose_music(storage, probe, 0u, storage->ident.sectors);
+    return storage_expose_music(storage, probe, 0u, drive_sectors);
 }
 
 den_err den_storage_open(den_storage *storage, den_pmu *pmu,
@@ -1435,6 +1592,6 @@ den_err den_storage_promote_active(den_storage *storage)
 
     err = den_storage_promote_active_io(&records.io);
     if (err == DEN_OK)
-        (void)den_storage_flush_media(storage);
+        err = den_storage_flush_media(storage);
     return err;
 }

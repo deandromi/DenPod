@@ -193,10 +193,11 @@ void den_manifest_signing_bytes(const den_manifest *manifest, uint8_t out[DEN_SE
 
 /* --- boot state copies -------------------------------------------------- */
 
-/* Reads the newest valid copy into `out` and names it in `cache`. When neither copy
- * is readable, `out` is the empty state and `cache->loaded` is 0; that is not an
- * error, because §10.10 refuses an invented image later rather than inventing one
- * here. An incoherent copy is DEN_REFUSE_STATE, with `cache->loaded` 0. */
+/* Reads the newest valid copy into `out` and names it in `cache`. Two copies
+ * that both fail MAGIC validation describe an unprovisioned device: `out` is
+ * empty, `cache->loaded` is 0 and the return is NONE. Transport, VERSION and
+ * RECORD_CRC failures remain refusals with `cache->loaded` 0; an incoherent
+ * copy is DEN_REFUSE_STATE. */
 den_refusal den_state_read(const struct den_sector_io *io, den_boot_state *out,
                            den_boot_state_cache *cache);
 

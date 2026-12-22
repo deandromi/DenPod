@@ -874,7 +874,6 @@ static void bridge_detach(den_usb_bridge *b)
     b->state = DEN_USB_BRIDGE_DETACHED;
     b->ata_step = DEN_USB_BRIDGE_ATA_NONE;
     b->host_seen = 0u;
-    b->require_vbus_cycle = 0u;
     b->unsupported = 0u;
     b->ata_powered_up = 0u;
     b->ident_ready = 0u;
@@ -900,7 +899,6 @@ static void bridge_eject_latch(den_usb_bridge *b)
     b->state = DEN_USB_BRIDGE_EJECTED_LATCHED;
     b->ata_step = DEN_USB_BRIDGE_ATA_NONE;
     b->host_seen = 0u;
-    b->require_vbus_cycle = 1u;
     b->ata_powered_up = 0u;
     b->ident_ready = 0u;
     b->identify_tries = 0u;
@@ -1028,7 +1026,6 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
     }
     if (b->state == DEN_USB_BRIDGE_EJECTED_LATCHED)
     {
-        b->require_vbus_cycle = 1u;
         return; /* PHY stopped: nothing answers until the cycle completes */
     }
 

@@ -96,6 +96,7 @@ static uint32_t s_pcm_count;
 static uint8_t s_started;
 static uint8_t s_audio_pacing = 0u;
 static uint8_t s_battery_percent = 100u;
+static uint8_t s_battery_usb_present;
 
 static uint8_t *s_demo_index;
 static uint32_t s_demo_index_len;
@@ -618,6 +619,15 @@ static void sim_pcm_push(const int16_t pair[2])
     ++s_pcm_count;
 }
 
+/* The simulator has no USB bridge poll: its battery entry supplies VBUS.
+ * Like main.c, assign the interlock only after the app/battery update. */
+static void sim_sync_standby_interlock(void)
+{
+    s_app.charging_active =
+        ((s_battery_usb_present != 0u)
+         || (s_app.ui_router.active == DEN_UI_SCREEN_CHARGING)) ? 1u : 0u;
+}
+
 /* One firmware pass, and the half the DMA has just been handed is copied out
  * before the next write can recycle it. The host model retires the channel on
  * every read, so `active` names the half that holds `added` fresh frames. */
@@ -639,6 +649,7 @@ static void sim_poll_once(void)
         for (i = 0u; i < added; ++i)
             sim_pcm_push(&source[(size_t)i * 2u]);
     }
+    sim_sync_standby_interlock();
 }
 
 static void sim_flush_display(void)
@@ -1098,6 +1109,7 @@ int den_sim_start(void)
     s_pcm_read = 0u;
     s_pcm_count = 0u;
     s_battery_percent = 100u;
+    s_battery_usb_present = 0u;
     s_audio_pacing = 0u;
 
     fp_configure(0u, (uint16_t)DEN_LCD_CMD_8, (uint16_t)FP_W, (uint16_t)FP_H,
@@ -1406,7 +1418,9 @@ void den_sim_set_battery(uint8_t percent, uint8_t usb_present,
     battery.usb_present = (usb_present != 0u) ? 1u : 0u;
 
     s_battery_percent = percent;
+    s_battery_usb_present = (usb_present != 0u) ? 1u : 0u;
     (void)den_app_update_battery(&s_app, &battery, 0u);
+    sim_sync_standby_interlock();
     sim_flush_display();
     (void)pthread_mutex_unlock(&s_lock);
 }
@@ -1426,6 +1440,7 @@ void den_sim_show_screen(uint32_t screen_id)
     if (screen_id != (uint32_t)DEN_UI_SCREEN_ROOT)
         (void)den_app_show_screen(&s_app, DEN_UI_SCREEN_ROOT);
     (void)den_app_show_screen(&s_app, (den_ui_screen)screen_id);
+    sim_sync_standby_interlock();
     sim_flush_display();
     (void)pthread_mutex_unlock(&s_lock);
 }

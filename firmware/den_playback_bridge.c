@@ -447,8 +447,9 @@ static den_model_track s_pb_queue_rebuild[DEN_PLAYBACK_QUEUE_ROWS];
  * policy lives in the model (den_model_playback_smart_shuffle); this bridge
  * only supplies its facts: each queued track's album and artist ids from
  * the library, whether the track is in the just-played history ring
- * (§2.7), and a random draw. A track the library cannot describe carries
- * id zero, which the policy treats as unknown: it clumps with nothing. */
+ * (§2.7), and a random draw. Validity travels separately from the id: a
+ * successfully read id zero is a real group; a track the library cannot
+ * describe is explicitly unknown and clumps with nothing. */
 
 static uint32_t pb_random_for_smart_shuffle(void *context, uint32_t limit)
 {
@@ -456,18 +457,23 @@ static uint32_t pb_random_for_smart_shuffle(void *context, uint32_t limit)
 }
 
 static void pb_track_group_ids(den_playback_bridge *b, den_model_track track,
-                               uint32_t *album_id, uint32_t *artist_id)
+                               uint32_t *album_id, uint32_t *artist_id,
+                               uint8_t *album_valid, uint8_t *artist_valid)
 {
     struct den_model_library_track_info info;
 
     *album_id = 0u;
     *artist_id = 0u;
+    *album_valid = DEN_MODEL_SHUFFLE_ID_UNKNOWN;
+    *artist_valid = DEN_MODEL_SHUFFLE_ID_UNKNOWN;
     if ((b->library == NULL) || (track == DEN_MODEL_TRACK_NONE))
         return;
     if (den_library_bridge_track_info(b->library, track, &info) != 0)
         return;
     *album_id = info.album_id;
     *artist_id = info.artist_id;
+    *album_valid = DEN_MODEL_SHUFFLE_ID_KNOWN;
+    *artist_valid = DEN_MODEL_SHUFFLE_ID_KNOWN;
 }
 
 static uint8_t pb_track_just_played(den_playback_bridge *b,
@@ -493,6 +499,8 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
     uint32_t i;
     uint32_t prev_album_id = 0u;
     uint32_t prev_artist_id = 0u;
+    uint8_t prev_album_valid = DEN_MODEL_SHUFFLE_ID_UNKNOWN;
+    uint8_t prev_artist_valid = DEN_MODEL_SHUFFLE_ID_UNKNOWN;
     int has_prev = 0;
 
     if ((b == NULL) || (count <= (first + 1u)))
@@ -522,7 +530,9 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
 
         s_pb_smart_entries[i].track = track;
         pb_track_group_ids(b, track, &s_pb_smart_entries[i].album_id,
-                           &s_pb_smart_entries[i].artist_id);
+                           &s_pb_smart_entries[i].artist_id,
+                           &s_pb_smart_entries[i].album_id_valid,
+                           &s_pb_smart_entries[i].artist_id_valid);
         s_pb_smart_entries[i].just_played = pb_track_just_played(b, track);
     }
 
@@ -533,19 +543,22 @@ static void pb_shuffle_slots(den_playback_bridge *b, uint32_t first,
     if (first > 0u)
     {
         pb_track_group_ids(b, s_pb_queue_rebuild[first - 1u], &prev_album_id,
-                           &prev_artist_id);
+                           &prev_artist_id, &prev_album_valid,
+                           &prev_artist_valid);
         has_prev = 1;
     }
     else if (b->history_count > 0u)
     {
         pb_track_group_ids(b, b->history[b->history_count - 1u],
-                           &prev_album_id, &prev_artist_id);
+                           &prev_album_id, &prev_artist_id, &prev_album_valid,
+                           &prev_artist_valid);
         has_prev = 1;
     }
 
-    if (den_model_playback_smart_shuffle(s_pb_smart_entries, n, prev_album_id,
-                                         prev_artist_id, has_prev,
-                                         pb_random_for_smart_shuffle, b)
+    if (den_model_playback_smart_shuffle_ex(
+            s_pb_smart_entries, n, prev_album_id, prev_artist_id,
+            prev_album_valid, prev_artist_valid, has_prev,
+            pb_random_for_smart_shuffle, b)
         == 1)
     {
         for (i = 0u; i < n; ++i)
@@ -1373,20 +1386,36 @@ static void pb_resume_restore(den_playback_bridge *b)
 
 /* Write a debounced volume change to the state log, once. Updating
  * `volume_saved` here keeps den_app_poll's pass from writing a
- * duplicate record for the same change. */
+ * duplicate record for the same change. A refused append leaves the change
+ * dirty and moves the retry window forward, so neither the marker nor the
+ * dirty bit can hide a volume that never reached the log. */
 static void pb_volume_flush(den_playback_bridge *b)
 {
     uint8_t vol;
 
     if ((b->volume_dirty == 0u) || (b->app == NULL))
         return;
-    b->volume_dirty = 0u;
     vol = b->app->ui_router.now_playing.volume_255;
-    if ((b->app->prefs != NULL) && (vol != b->app->volume_saved))
+    if (vol == b->app->volume_saved)
+    {
+        b->volume_dirty = 0u;
+        return;
+    }
+    if (b->app->prefs == NULL)
     {
         b->app->volume_saved = vol;
-        if (den_prefs_save_volume(b->app->prefs, vol) != DEN_OK)
-            b->app->prefs_faults++;
+        b->volume_dirty = 0u;
+        return;
+    }
+    if (den_prefs_save_volume(b->app->prefs, vol) == DEN_OK)
+    {
+        b->app->volume_saved = vol;
+        b->volume_dirty = 0u;
+    }
+    else
+    {
+        b->app->prefs_faults++;
+        b->volume_dirty_since_us = den_time_now();
     }
 }
 
@@ -2248,36 +2277,52 @@ static void pb_on_track_failure(den_playback_bridge *b, uint16_t code,
         pb_advance_to_next(b);
 }
 
+/* Commit a gapless transition only after every old-rate frame has left both
+ * the assembled batch and the ring. In particular, pb_on_ring_pop can run in
+ * the middle of a write's accounting; reclocking there would time the rest of
+ * that write with the new rate and reset the model before its last old chunk. */
+static void pb_gapless_commit(den_playback_bridge *b)
+{
+    uint32_t new_rate;
+
+    if ((b->gapless_tail_chunks != 0u) || (b->gapless_pending == 0u))
+        return;
+    if ((b->i2s_batch_len != 0u) || (b->i2s_batch_accepted != 0u)
+        || (b->i2s_batch_chunk_count != 0u)
+        || (den_audio_ring_filled(&b->ring) != 0u))
+        return;
+
+    b->gapless_pending = 0u;
+    b->ms_rem_acc = 0u;
+    b->scrobble_played_ms = 0u;
+    b->scrobble_logged = 0u;
+    (void)den_model_playback_start(&b->playback);
+    pb_set_metadata(b);
+    pb_load_track_lrc(b);
+    pb_sync_queue_ui(b);
+    pb_resume_restore(b);
+    new_rate = pb_decoder_rate(b);
+    if ((new_rate != 0u) && (new_rate != b->sample_rate)
+        && (pb_rate_supported(new_rate) != 0u))
+    {
+        b->sample_rate = new_rate;
+        if (den_audio_eq_init(&b->eq, new_rate) == 1)
+        {
+            pb_apply_levels(b);
+            pb_sync_replaygain(b, 1u);
+        }
+        pb_audio_begin(b);
+    }
+}
+
 static void pb_on_ring_pop(den_playback_bridge *b)
 {
     if (b->gapless_tail_chunks > 0u)
     {
         b->gapless_tail_chunks--;
-        if ((b->gapless_tail_chunks == 0u) && (b->gapless_pending != 0u))
+        if (b->gapless_tail_chunks == 0u)
         {
-            uint32_t new_rate;
-
-            b->gapless_pending = 0u;
-            b->scrobble_played_ms = 0u;
-            b->scrobble_logged = 0u;
-            (void)den_model_playback_start(&b->playback);
-            pb_set_metadata(b);
-            pb_load_track_lrc(b);
-            pb_sync_queue_ui(b);
-            pb_resume_restore(b);
-            new_rate = pb_decoder_rate(b);
-            if ((new_rate != 0u) && (new_rate != b->sample_rate)
-                && (pb_rate_supported(new_rate) != 0u))
-            {
-                b->sample_rate = new_rate;
-                b->ms_rem_acc = 0u;
-                if (den_audio_eq_init(&b->eq, new_rate) == 1)
-                {
-                    pb_apply_levels(b);
-                    pb_sync_replaygain(b, 1u);
-                }
-                pb_audio_begin(b);
-            }
+            pb_gapless_commit(b);
         }
     }
 }
@@ -2408,7 +2453,8 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     b->window_pos = 0u;
     b->finished = 0u;
     b->refused = 0u;
-    b->ms_rem_acc = 0u;
+    /* The old tail still owns ms_rem_acc until its last frame is accounted.
+     * The zero-tail branch and pb_gapless_commit reset it for the new track. */
     b->rg_scanned = 0u;
     den_audio_rg_init(&b->track_rg);
     pb_decoder_init(b);
@@ -2431,6 +2477,7 @@ static int pb_gapless_prepare_next(den_playback_bridge *b)
     {
         b->gapless_tail_chunks = 0u;
         b->gapless_pending = 0u;
+        b->ms_rem_acc = 0u;
         b->scrobble_played_ms = 0u;
         b->scrobble_logged = 0u;
         (void)den_model_playback_start(&b->playback);
@@ -2535,6 +2582,7 @@ static void pb_consume(den_playback_bridge *b)
     uint32_t rate;
     uint32_t ms;
 
+    pb_gapless_commit(b);
     if (den_audio_ring_next_read(&b->ring, &read_index) != 1)
         return;
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
@@ -2547,42 +2595,51 @@ static void pb_consume(den_playback_bridge *b)
 }
 
 /* The same consumption, through the DMA. Up to DEN_I2S_HALF_FRAMES
- * (4,096 frames = four consecutive 1,024-pair chunks) are assembled into
- * one batch and handed to den_i2s_write in a single call, filling a DMA
- * half exactly. Chunks are copied out of the ring as the batch assembles;
- * a chunk's clock and scrobble accounting lands only when its frames have
- * been accepted, in ring order, so a batch that straddles a gapless tail
- * still pops the tail chunk by chunk. A write that accepts fewer frames
- * than the batch (back-pressure, §12.12) keeps the unaccepted remainder
- * compacted at the batch head for the next pass; nothing is re-read and
- * no frame is handed over twice. */
+ * (4,096 frames = four consecutive 1,024-pair chunks) are peeked into one
+ * batch and handed to den_i2s_write in a single call, filling a DMA half
+ * exactly. Every accepted segment advances the clock, fractional carry,
+ * waveform and scrobbling once, in ring order. The original ring chunk is
+ * released only after its whole extent is accepted. A short write keeps
+ * only the unaccepted suffix at the batch head; nothing is re-read and no
+ * frame is handed over or accounted twice. */
 static void pb_drain_pcm(den_playback_bridge *b)
 {
     uint32_t rate;
     uint32_t accepted;
-    uint32_t accounted;
+    uint32_t requested;
+    uint32_t offset;
+    uint32_t remaining;
+    uint32_t i;
 
     if (pb_i2s_ready(b) == 0u)
         return;
+    /* Also covers dma-only callers when the tail became empty on an earlier
+     * pass. The commit itself refuses while any batch or ring audio remains. */
+    pb_gapless_commit(b);
 
     if (b->i2s_batch_len == 0u)
     {
         uint32_t total = 0u;
 
+        /* Peek consecutive ring chunks without releasing them. The producer
+         * must not overwrite a copied chunk while a partial write still owes
+         * its frames, and gapless tail counts must include this batch. */
+        b->i2s_batch_chunk_count = 0u;
+        b->i2s_batch_accepted = 0u;
         while (total < DEN_I2S_HALF_FRAMES)
         {
-            uint32_t index = 0u;
+            uint32_t index;
             uint32_t pairs;
-            uint32_t i;
 
-            if (b->i2s_batch_chunk_count >=
-                (uint32_t)(sizeof b->i2s_batch_pairs
-                           / sizeof b->i2s_batch_pairs[0]))
+            if ((b->i2s_batch_chunk_count >=
+                 (uint32_t)(sizeof b->i2s_batch_pairs
+                            / sizeof b->i2s_batch_pairs[0]))
+                || (b->i2s_batch_chunk_count
+                    >= den_audio_ring_filled(&b->ring)))
             {
                 break;
             }
-            if (den_audio_ring_next_read(&b->ring, &index) != 1)
-                break;
+            index = (b->ring.read + b->i2s_batch_chunk_count) & b->ring.mask;
             pairs = b->chunk_pairs[index];
             if ((pairs == 0u) || ((total + pairs) > DEN_I2S_HALF_FRAMES))
                 break;
@@ -2590,62 +2647,74 @@ static void pb_drain_pcm(den_playback_bridge *b)
                 b->i2s_batch[total * 2u + i] = b->chunks[index][i];
             b->i2s_batch_pairs[b->i2s_batch_chunk_count] = pairs;
             b->i2s_batch_chunk_count++;
-            (void)den_audio_ring_consume(&b->ring);
             total += pairs;
         }
         b->i2s_batch_len = total;
-        b->i2s_batch_accepted = 0u;
         if (total == 0u)
             return;
     }
 
-    accepted = den_i2s_write(b->i2s,
-                             &b->i2s_batch[b->i2s_batch_accepted * 2u],
-                             b->i2s_batch_len - b->i2s_batch_accepted);
+    /* The retained batch always starts with the unaccepted suffix. */
+    requested = b->i2s_batch_len;
+    if (b->i2s_write_fn != NULL)
+    {
+        accepted = b->i2s_write_fn(b->i2s, b->i2s_batch, requested);
+    }
+    else
+    {
+        accepted = den_i2s_write(b->i2s, b->i2s_batch, requested);
+    }
     if (accepted == 0u)
         return; /* back-pressure: the batch goes on the next pass */
-    b->i2s_batch_accepted += accepted;
-    accounted = 0u;
+    if (accepted > requested)
+        accepted = requested; /* defensive bound; the HAL never does this */
 
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
-    while ((b->i2s_batch_chunk_count > 0u)
-           && (b->i2s_batch_accepted >= b->i2s_batch_pairs[0]))
+    offset = 0u;
+    while ((offset < accepted) && (b->i2s_batch_chunk_count > 0u))
     {
-        uint32_t pairs = b->i2s_batch_pairs[0];
-        uint32_t ms = pb_chunk_ms(b, pairs, rate);
-        uint32_t i;
+        uint32_t take = b->i2s_batch_pairs[0] - b->i2s_batch_accepted;
+        uint32_t ms;
 
-        pb_waveform(b, &b->i2s_batch[accounted * 2u], pairs);
-        b->i2s_batch_accepted -= pairs;
-        accounted += pairs;
+        if (take > (accepted - offset))
+            take = accepted - offset;
+        if (take == 0u)
+            break; /* only possible if a caller corrupted the public batch state */
+
+        /* Every accepted segment reaches every accounting consumer once. The
+         * fractional carry spans segments and original chunk boundaries. */
+        pb_waveform(b, &b->i2s_batch[offset * 2u], take);
+        ms = pb_chunk_ms(b, take, rate);
         den_model_playback_advance(&b->playback, ms);
         pb_maybe_scrobble(b, ms);
-        for (i = 1u; i < b->i2s_batch_chunk_count; ++i)
-            b->i2s_batch_pairs[i - 1u] = b->i2s_batch_pairs[i];
-        b->i2s_batch_chunk_count--;
-        pb_on_ring_pop(b);
+        b->i2s_batch_accepted += take;
+        offset += take;
+
+        if (b->i2s_batch_accepted == b->i2s_batch_pairs[0])
+        {
+            /* Release and pop only after the whole original chunk—not merely
+             * its currently retained suffix—has been accepted and accounted. */
+            (void)den_audio_ring_consume(&b->ring);
+            for (i = 1u; i < b->i2s_batch_chunk_count; ++i)
+                b->i2s_batch_pairs[i - 1u] = b->i2s_batch_pairs[i];
+            b->i2s_batch_chunk_count--;
+            b->i2s_batch_accepted = 0u;
+            pb_on_ring_pop(b);
+        }
     }
+
+    /* accepted == offset for every valid batch. Keep only the suffix that the
+     * transmitter has not accepted, including after an exact chunk boundary. */
+    remaining = b->i2s_batch_len - offset;
+    for (i = 0u; i < (remaining * 2u); ++i)
+        b->i2s_batch[i] = b->i2s_batch[offset * 2u + i];
+    b->i2s_batch_len = remaining;
     if (b->i2s_batch_chunk_count == 0u)
     {
         b->i2s_batch_len = 0u;
         b->i2s_batch_accepted = 0u;
-        return;
     }
-    if (b->i2s_batch_accepted > 0u)
-    {
-        /* Partial acceptance inside the head chunk: compact the frames
-         * still owed to the head of the batch. */
-        uint32_t skip = accounted + b->i2s_batch_accepted;
-        uint32_t remain = b->i2s_batch_len - skip;
-        uint32_t i;
-
-        pb_waveform(b, &b->i2s_batch[accounted * 2u], b->i2s_batch_accepted);
-        for (i = 0u; i < (remain * 2u); ++i)
-            b->i2s_batch[i] = b->i2s_batch[skip * 2u + i];
-        b->i2s_batch_pairs[0] -= b->i2s_batch_accepted;
-        b->i2s_batch_len = remain;
-        b->i2s_batch_accepted = 0u;
-    }
+    pb_gapless_commit(b);
 }
 
 /* The pre-256-chunk name, kept as the drain's internal caller spelling in
@@ -2695,6 +2764,59 @@ static void pb_step(den_playback_bridge *b)
         return;
     }
 
+    /* Every decoder names its rate while feed parses the header, before any
+     * pull. Judge that rate before touching the write chunk: a deferred pull
+     * would otherwise be overwritten by the next pass and silently drop the
+     * beginning of the new track. */
+    rate = pb_decoder_rate(b);
+    if ((b->gapless_tail_chunks == 0u) && (b->gapless_pending != 0u))
+    {
+        /* A zero rate is allowed: committing here lets the next pass parse the
+         * header instead of waiting forever for a rate that is not known yet. */
+        pb_gapless_commit(b);
+    }
+    if ((b->gapless_tail_chunks > 0u) || (b->gapless_pending != 0u))
+    {
+        /* Old-rate audio finishes before a new-rate pull or reclock. A bound
+         * transmitter must be pumped explicitly to make that progress. */
+        if (pb_i2s_ready(b) != 0u)
+            pb_drain_pcm(b);
+        else
+            pb_consume(b);
+        return;
+    }
+    if ((rate != 0u) && (pb_rate_supported(rate) == 0u))
+    {
+        /* An unsupported rate is a bad track, not playback at the wrong speed. */
+        pb_on_track_failure(b, (uint16_t)b->format, 6u, b->current_hash);
+        return;
+    }
+    if ((rate != 0u) && (rate != b->sample_rate))
+    {
+        if ((b->i2s_batch_len != 0u) || (b->i2s_batch_chunk_count != 0u)
+            || (den_audio_ring_filled(&b->ring) != 0u))
+        {
+            /* Do not reclock in the middle of old-rate accounting. With no
+             * transmitter, an assembled batch must wait for its output rather
+             * than being consumed a second time through the ring. */
+            if (pb_i2s_ready(b) != 0u)
+                pb_drain_pcm(b);
+            else if (b->i2s_batch_len == 0u)
+                pb_consume(b);
+            return;
+        }
+        b->sample_rate = rate;
+        b->ms_rem_acc = 0u;
+        if (den_audio_eq_init(&b->eq, rate) == 1)
+        {
+            pb_apply_levels(b);
+            pb_sync_replaygain(b, 1u);
+        }
+        /* Re-clock while the transmitter is stopped, before the first chunk
+         * at the new rate reaches its equaliser. */
+        pb_audio_begin(b);
+    }
+
     /* Pull before feeding: a staged unit must be drained, and a feed while it
      * is staged is DEN_DEC_STAGED by the decoder's own contract. */
     status = pb_decoder_pull(b, b->chunks[index], DEN_PLAYBACK_CHUNK_PAIRS,
@@ -2704,52 +2826,8 @@ static void pb_step(den_playback_bridge *b)
         uint32_t applied;
 
         rate = pb_decoder_rate(b);
-        /* A rate the codec cannot run is a bad track, not a 44.1 kHz
-         * playback at the wrong speed: refuse it through the normal
-         * failure path (skip, or stop when nothing is left). During a
-         * gapless tail the refusal waits for the tail to drain, so the
-         * staged chunk is neither published nor fatal yet. The same
-         * deferral covers a supported rate that differs from the
-         * playing rate: a chunk decoded for the new rate must never
-         * pass through the old rate's equaliser or ReplayGain while
-         * the tail is still playing. With no I2S to drain the tail,
-         * pop it here so the deferral always makes progress. */
-        if (((rate != 0u) && (pb_rate_supported(rate) == 0u))
-            || ((b->gapless_tail_chunks > 0u) && (rate != 0u)
-                && (rate != b->sample_rate)))
-        {
-            if (b->gapless_tail_chunks == 0u)
-            {
-                pb_on_track_failure(b, (uint16_t)b->format, 6u,
-                                    b->current_hash);
-            }
-            else if (pb_i2s_ready(b) == 0u)
-            {
-                pb_consume(b);
-            }
-            return;
-        }
-        /* The chunk is publishable audio (the refusal above is the one
-         * pull that must not reset the run), so the bad-track run ends. */
         b->consecutive_bad_tracks = 0u;
         if (!b->preview) pb_publish_quality(b, rate);
-        if ((rate != 0u) && (b->gapless_tail_chunks == 0u)
-            && (rate != b->sample_rate)
-            && (pb_rate_supported(rate) != 0u))
-        {
-            b->sample_rate = rate;
-            b->ms_rem_acc = 0u;
-            if (den_audio_eq_init(&b->eq, rate) == 1)
-            {
-                pb_apply_levels(b);
-                pb_sync_replaygain(b, 1u);
-            }
-            /* The decoder's header has named its rate: the codec and the
-             * transmitter are re-clocked while the transmitter is stopped, and
-             * the equaliser's coefficients are already the new rate's. */
-            pb_audio_begin(b);
-        }
-
         if ((b->pending_seek_ms != 0u) && (b->sample_rate != 0u))
         {
             uint32_t resume_ms = b->pending_seek_ms;
@@ -2886,6 +2964,7 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->library = NULL;
     bridge->codec = NULL;
     bridge->i2s = NULL;
+    bridge->i2s_write_fn = NULL;
     bridge->pmu = NULL;
     bridge->codec_powered_down = 0u;
     bridge->pause_since_valid = 0u;
@@ -2975,12 +3054,31 @@ void den_playback_bridge_bind_library(den_playback_bridge *bridge,
 void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
                                     den_codec *codec, den_i2s *i2s)
 {
+    uint8_t output_changed;
+    uint8_t batch_active;
+
     if (bridge == NULL)
         return;
+    output_changed = ((bridge->codec != codec)
+                      || (bridge->i2s != i2s)) ? 1u : 0u;
+    batch_active = ((bridge->i2s_batch_len != 0u)
+                    || (bridge->i2s_batch_accepted != 0u)
+                    || (bridge->i2s_batch_chunk_count != 0u)) ? 1u : 0u;
     /* A different output is silence until the next start: the old one may be
      * mid-chunk, and a chunk's position belongs to the ring that was feeding
-     * it. */
-    pb_audio_silence(bridge);
+     * it. With a retained partial batch, continuing through the no-output ring
+     * consumer would account the published head a second time and later release
+     * the wrong chunk. Stop at this existing contract boundary instead; the
+     * queue and settings survive, and the next start clears ring and batch. */
+    if ((output_changed != 0u) && (bridge->started != 0u)
+        && (batch_active != 0u))
+    {
+        pb_stop_stream(bridge, 1u);
+    }
+    else
+    {
+        pb_audio_silence(bridge);
+    }
     bridge->codec = codec;
     bridge->i2s = i2s;
     bridge->codec_powered_down = 0u;
@@ -4283,6 +4381,14 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     {
         (void)den_model_playback_seek(&bridge->playback, saved_elapsed);
         bridge->pending_seek_ms = saved_elapsed;
+        /* pb_play_current already tried the dedicated spoken resume. The
+         * queue position is only its fallback: USB stop can append a newer
+         * resume after the queue was saved, so apply that record last. Read
+         * the model back as well so a newer zero position clears the pending
+         * queue seek instead of leaving it armed for the next service pass. */
+        pb_resume_restore(bridge);
+        bridge->pending_seek_ms =
+            den_model_playback_elapsed(&bridge->playback);
     }
     /* Restored paused so rebooting never blasts audio unexpectedly. */
     bridge->running = 0u;

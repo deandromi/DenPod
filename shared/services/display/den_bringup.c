@@ -7,6 +7,13 @@ den_err den_bringup_flush(den_bringup *b)
     uint8_t done = 0u;
     den_err err = den_fb_flush_begin(&b->fb);
 
+    /* A previous call may have exhausted its budget while a failed DMA push
+     * was still draining. Resume that state machine; never start a new band
+     * over a source the controller can still read. */
+    if ((err == DEN_ERR_BUSY) && (b->fb.flushing != 0u))
+    {
+        err = DEN_OK;
+    }
     if (err != DEN_OK)
     {
         return err;
@@ -24,18 +31,23 @@ den_err den_bringup_flush(den_bringup *b)
     }
     if (done == 0u)
     {
-        /* Out of steps with a band still in flight. The error is the answer,
-         * but leaving `flushing` set would also refuse every later draw and
-         * every later flush, turning one slow frame into a framebuffer that
-         * never draws again (§12.16). Drain any in-flight LCD DMA push first,
-         * before re-marking the band dirty: each poll increments push_polls
-         * up to DEN_LCD_POLL_LIMIT, which clears push_pending and disables
-         * the channel cleanly, so this loop is bounded. */
+        /* Out of steps with a band still in flight. Drain any failed LCD push
+         * with a second finite budget. If ACTIVE never falls, leave the flush
+         * and band intact: the framebuffer is still DMA-owned and a later call
+         * resumes this same state rather than drawing over it. */
         uint8_t lcd_done = 0u;
 
-        while ((den_lcd_push_poll(b->fb.lcd, &lcd_done) == DEN_OK)
-               && (lcd_done == 0u))
+        for (step = 0u; step < DEN_BRINGUP_MAX_FLUSH_STEPS; step++)
         {
+            err = den_lcd_push_poll(b->fb.lcd, &lcd_done);
+            if ((err != DEN_OK) || (lcd_done != 0u))
+            {
+                break;
+            }
+        }
+        if (b->fb.lcd->push_pending != 0u)
+        {
+            return DEN_ERR_TIMEOUT;
         }
         if (b->fb.band_active != 0u)
         {

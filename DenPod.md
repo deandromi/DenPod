@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 85 · 65e9f71 · 2026-12-21
+> Revision: 86 · 154b45f · 2026-12-22
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -262,8 +262,16 @@ map was a chosen budget that had been written down as if it were a measurement.
 The one genuinely measured limit in the project:
 
 ```text
-MOVE_AREA   0x22020800 - 0x22040000     129,024 bytes  (~126 KiB, on-chip SRAM)
+SRAM window 0x22020800 - 0x22040000     129,024 bytes  (~126 KiB, on-chip SRAM)
+MOVE        0x22020800 - 0x22038000      96,256 bytes  (loaded image)
+TTB         0x22038000 - 0x2203c000      16,384 bytes
+STACK       0x2203c000 - 0x22040000      16,384 bytes
 ```
+
+The 129,024-byte window is the whole allocation, not the payload ceiling. The
+loaded `.text`, `.rodata` and `.data` must fit in MOVE's 96,256 bytes; `.bss`
+also lives in MOVE and is checked separately by the linker. TTB and stack occupy
+the remaining 32,768 bytes and are not part of the `.ipod` payload.
 
 Measured images already built against it (`bootloader/artifacts/README.md`):
 
@@ -1878,7 +1886,13 @@ disk** to the host as a mass-storage device, so a repair can look at the
 partition map and the first stage as well as the data.
 
 **It is read-only until the app asks for write access and the person confirms.**
-A writable LUN that appears the moment a cable goes in is a loaded weapon.
+A writable LUN that appears the moment a cable goes in is a loaded weapon. The
+unlock sampler is nonblocking: it refuses `DATA_PROTECT` immediately until Centre
+has been held continuously for a chosen 500 ms, then permits the existing unlock
+request to be retried. The companion retries only that definitive refusal, with
+short delays inside its existing 10-second confirmation window; ambiguous
+transport failures are not retried as plain refusals. The 500 ms and the physical
+hold/release behaviour are chosen bounds awaiting a device run, not measurements.
 
 **Service mode exists only in the failure state.** It is not a daily disk mode,
 it is not a way to copy music, and it never appears while the device is healthy
@@ -2365,6 +2379,14 @@ A bootloader-only flash does not by itself promote a firmware slot.
 The bootloader sets `trying` when it launches a new image. The firmware promotes
 it to `good` after its self-test — *promotion is done by the thing being tested*,
 because only it knows whether it works.
+
+A fully verified `good` spare may also take over after the active slot's demotion
+write fails. The bootloader attempts the `active_slot` takeover through the normal
+state write, but a failed takeover does not veto the verified handoff. Firmware
+promotion of an already-`good` slot therefore needs no write and does not fail just
+because the persisted `active_slot` still names the other slot. This path never
+promotes a `trying` slot, never skips image verification, and leaves a later boot
+free to retry the takeover.
 
 **Three starts without a promotion** mark the image `failed`, and the previous
 slot takes over. With two slots and this rule, a bad firmware costs three boots
@@ -2875,7 +2897,7 @@ repository (§16).
 
 Six layers and a second program. **The arrow only points one way**, and the boot
 chain is not a seventh layer but a smaller program built from the same tree — the
-mechanism §12.14 uses to keep it inside 129,024 bytes.
+mechanism §12.14 uses to keep its loaded payload inside MOVE's 96,256 bytes.
 
 **No layer is skipped.** A screen does not read the disk; it asks the model, which
 asks a format, which asks storage. That costs a call and it is the price of a
@@ -2987,7 +3009,8 @@ Three faults, and the new map exists to avoid all three:
    overspend is a hard failure, and neither is visible until something breaks.
 3. **It divided by subsystem rather than by need.** An 8 MiB "image" region
    assumed the firmware is one linear blob — while what actually has to fit is a
-   bootloader under 129,024 bytes in an entirely different partition (§1.4, §10).
+   bootloader payload under 96,256 bytes in an entirely different partition
+   (§1.4, §10), beside the separately bounded TTB and stack.
 
 ### 12.8 Four regions and a status column
 
@@ -3094,8 +3117,13 @@ Two paths into one file is a real cost, paid deliberately: the alternative is
 either a slow start or a cache primed before it can be used, and both are worse
 than one function that is documented as the exception.
 
-Sort orders and anchors are read through the cache like everything else; only the
-first few hundred bytes take the bypass.
+Sort orders and anchors are read through the cache after the boot header. The
+v1.1 artist/album directory entries, hash entries and every binary-search step
+that reads them are a second, explicit direct path through the file callback.
+Those reads are included in `reads`/`bytes`, but not in `bypass_reads`/
+`bypass_bytes`; the counters therefore do not present all non-cache reads as
+boot-header bypasses. Routing those directory reads through the cache instead
+would be a separate measured decision, not a documentation edit.
 
 ### 12.14 What the bootloader contains
 
@@ -3107,10 +3135,10 @@ first few hundred bytes take the bypass.
 | Panel, clock, power bring-up | anything that knows what a track is |
 
 **The list is enforced by the build, not by agreement.** The bootloader links only
-the core, the HAL and the services it names, and the link fails if the image
-crosses 129,024 bytes — §1.4's measured ceiling. A size limit that is checked on
-every build is a design constraint; one that is checked before a release is a
-discovery.
+the core, the HAL and the services it names, and the link fails if the loaded
+image crosses MOVE's 96,256 bytes or `.bss` outgrows the rest of MOVE (§1.4).
+A size limit that is checked on every build is a design constraint; one that is
+checked before a release is a discovery.
 
 Everything shared is compiled twice from one source. Two copies of a source tree
 is how a bootloader and a firmware drift apart until the bootloader verifies
@@ -3258,8 +3286,8 @@ That is a later revision's decision, not this one's.
   not the design that most needs them — but it is also not the design that can use
   them at all.
 - **Rust images are generally larger than C's**, with `core::fmt` and the moves of
-  large structures as the two well-known traps. A bootloader with a 129,024-byte
-  ceiling is the worst possible place to discover the real number.
+  large structures as the two well-known traps. A bootloader with a 96,256-byte
+  MOVE payload ceiling is the worst possible place to discover the real number.
 
 **Efficiency is not the deciding argument either way**, and saying so is the
 honest part. On this machine the cycles are in the fixed-point inner loops — where
@@ -3370,7 +3398,7 @@ confirm.
 | Include allow-list | a layer reaching past the one below it (§12.2) |
 | No soft-float helpers in the map | floating point in any image (§11.4) |
 | Which objects call a divide helper | a divide inside a decoder (§11.4) |
-| The bootloader's size | an image over 129,024 bytes (§1.4) |
+| The bootloader's size | a loaded payload over MOVE's 96,256 bytes (§1.4) |
 | A header for every `.c`, and one only | a module without a public contract (§13.14) |
 | Two headers with one name under `shared/` | a second implementation of one module (§3.1.2) |
 
@@ -3388,9 +3416,9 @@ toolchain and this core, that costs:
 | `.rodata` — the tables | 1,408 |
 | **Total** | **8,976** |
 
-From 555 lines of C, which is **7% of §1.4's 129,024-byte ceiling**. So the
-cryptography is affordable, and it is affordable without a clever trick: it is a
-small, unoptimised, well-understood implementation.
+From 555 lines of C, which is **9% of MOVE's 96,256-byte payload ceiling**. So
+the cryptography is affordable, and it is affordable without a clever trick: it
+is a small, unoptimised, well-understood implementation.
 
 **It is not constant-time, and that is a decision rather than a property.** The
 signature being checked is our own firmware's, presented by a device the attacker
@@ -3404,9 +3432,10 @@ omission somebody finds look identical in source code.
 **One compiler: `arm-elf-eabi-gcc 9.5.0`,** the Rockbox build, with
 `-mcpu=arm926ej-s -marm -mno-thumb-interwork -mfloat-abi=soft`.
 
-It is pinned because every size in this document — the 129,024-byte ceiling, the
-reference image sizes of §1.4, the 8,976 bytes above — was measured with it, and a
-different compiler makes all of those numbers comparisons with nothing.
+It is pinned because every size in this document — MOVE's 96,256-byte payload
+ceiling, the 129,024-byte whole window, the reference image sizes of §1.4, the
+8,976 bytes above — was measured with it, and a different compiler makes all of
+those numbers comparisons with nothing.
 
 **The build records the compiler's identity and refuses a different one.** Moving
 is allowed and is an event: a new pin, a fresh set of sizes, and a note in this
@@ -3705,6 +3734,9 @@ which items those are.** At this moment:
 | S5L8702 3-tier CPU/voltage scaling (216/108/54 MHz at 1.1V/1.0V), Timer F/VIC0 WFI idle, panel sleep, and PMU `GOSTDBY` current draw across a 7-day (14 h playback + 154 h standby) battery run | §6.9, §11.7, `shared/board/6g/den_board_6g.c`, `firmware/den_app.c` |
 | 32 MiB DRAM prefetch ring (4 MiB low / 28 MiB high), 16-segment gapless lookahead, 4,096-frame I2S DMA, and ATA `STANDBY IMMEDIATE` (`0xE0`) spin-up latency without audio underrun on spinning HDD and flash-modded 6G/7G | §11.7, §11.11, `firmware/den_playback_bridge.c`, `firmware/den_storage.c` |
 | Index v1.1 (`DEN_INDEX_HEADER_FLAG_DIRS`) 200,000-track open latency, 4 MiB 4-way cache hit rate, and sliding-window scrolling throughput on physical hardware | §9.1, §10.9, `shared/formats/index/den_index.c`, `firmware/den_library_bridge.c` |
+| The chosen 500 ms Service Mode Centre hold, 100 ms ADC deadline and independent 20,000-poll backstop, including real PMU error and release behaviour; none is a hardware measurement | §8.6, §10.9, `bootloader/den_boot_service.c`, `shared/board/6g/den_board_6g.c` |
+| SM1 gate 4's identity and the MMU table's residency before any gate-off, the I2C read STOP-versus-repeated-start requirement, and `den_hw_wait_us` calibration with the pinned compiler on device | §10.6, §12.3, `shared/hal/den_clock.h`, `shared/hal/den_i2c.c`, `shared/hal/den_hw_device.c` |
+| Deferred SET_ADDRESS enumeration, LCD DMA ACTIVE draining after timeout/bus error without source-buffer reuse, and ATA power-delay behaviour with a slow or frozen clock | §10.9, §12.12, `shared/hal/den_usb.c`, `shared/hal/den_lcd.c`, `shared/hal/den_ata_6g.c` |
 
 That table is the honest state of the project, and it is more useful than a
 scorecard. **It shrinks by measurement and grows by ambition**, and a row leaves it
@@ -3793,7 +3825,8 @@ both images twice from clean directories with `arm-elf-eabi-gcc 9.5.0` and
 compares each pair byte for byte — `bootloader-ipod6g.ipod` is **61,536 bytes**,
 sha256 `1c9249cb2f1c2769d56248f33c53da48898df3690eb86ffe18630236a6a1a39d`
 (61,532 linked bytes with 34,724 spare in `MOVE`; 61,528 payload bytes with
-67,496 spare under §1.4's ceiling), and `firmware.bin` at `0x08000000` is
+67,496 spare against the whole 129,024-byte window, not the MOVE payload
+ceiling), and `firmware.bin` at `0x08000000` is
 **487,604 bytes**, sha256
 `f8e666ae2bdde09de38065f6aab9e543dce5b9e4a1a7a3d6f792dad81a8f3cf7` (7,901,004
 spare under `DEN_IMAGE_MAX_BYTES`).

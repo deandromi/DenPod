@@ -148,11 +148,11 @@ static void lb_duration_text(char *out, uint32_t capacity, uint32_t ms)
 }
 
 /* The divide the image does not have: a progress byte is elapsed * 255 /
- * duration and the divisor is a track's length, so `/` would be
+ * duration and the divisor is a spoken group's total length, so `/` would be
  * __aeabi_uidiv or __aeabi_uldivmod under -nostdlib (§1.2). A 64-bit
- * shift-by-one loop handles multi-hour audiobooks without overflowing
- * elapsed * 255 and emits no libgcc shift or divide helper. */
-static uint32_t lb_udiv64(uint64_t numerator, uint32_t denominator)
+ * shift-by-one loop handles multi-hour audiobooks and emits no libgcc shift
+ * or divide helper; lb_spoken_total_add's cap keeps both operands safe. */
+static uint32_t lb_udiv64(uint64_t numerator, uint64_t denominator)
 {
     uint64_t quotient = 0u;
     uint64_t remainder = 0u;
@@ -174,14 +174,28 @@ static uint32_t lb_udiv64(uint64_t numerator, uint32_t denominator)
     return (quotient > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)quotient;
 }
 
-static uint8_t lb_progress_255(uint32_t elapsed_ms, uint32_t duration_ms)
+static uint8_t lb_progress_255(uint64_t elapsed_ms, uint64_t duration_ms)
 {
     uint32_t progress;
 
     if (duration_ms == 0u)
         return 0u;
-    progress = lb_udiv64((uint64_t)elapsed_ms * 255u, duration_ms);
+    if (elapsed_ms >= duration_ms)
+        return 255u;
+    progress = lb_udiv64(elapsed_ms * 255u, duration_ms);
     return (progress > 255u) ? 255u : (uint8_t)progress;
+}
+
+/* Spoken totals are accumulated in 64 bits. Cap them at UINT64_MAX / 255 so
+ * the progress numerator cannot overflow and lb_udiv64's remainder can always
+ * shift left safely; real groups are many orders of magnitude below this cap. */
+static uint64_t lb_spoken_total_add(uint64_t total, uint32_t value)
+{
+    const uint64_t cap = UINT64_MAX / 255u;
+
+    if (total >= cap || (uint64_t)value > cap - total)
+        return cap;
+    return total + (uint64_t)value;
 }
 
 static uint32_t lb_min_u32(uint32_t a, uint32_t b)
@@ -848,12 +862,42 @@ static uint8_t lb_spoken_key_matches(const den_library_spoken_group *group,
     return (i == len) ? ((group->key[i] == '\0') ? 1u : 0u) : 1u;
 }
 
+/* Keep every group's refs contiguous when a track is inserted before another
+ * group's run. The pool is shared by podcasts and audiobooks, so both kinds
+ * must have their offsets and pointers moved together. */
+static void lb_spoken_refs_after_insert(den_library_bridge *b,
+                                        den_library_spoken_group *inserted,
+                                        uint32_t insert_at)
+{
+    uint8_t kind;
+
+    for (kind = 1u; kind <= 2u; ++kind)
+    {
+        uint32_t *count = lb_group_count_ptr(b, kind);
+        uint32_t i;
+
+        for (i = 0u; i < *count; ++i)
+        {
+            den_library_spoken_group *other = lb_group_at(b, kind, i);
+
+            if ((other != inserted) && (other->count != 0u)
+                && (other->pool_offset >= insert_at))
+            {
+                other->pool_offset++;
+                other->refs = &b->spoken_track_pool[other->pool_offset];
+            }
+        }
+    }
+}
+
 static den_err lb_add_spoken_group(den_library_bridge *b, uint8_t kind,
                                    const den_library_spoken_source *source)
 {
     den_library_spoken_group *group;
     uint32_t *count;
     uint32_t i;
+    uint32_t insert_at;
+    uint32_t move;
     uint32_t key_len = 0u;
     uint32_t key_hash = 0u;
     uint32_t limit = (kind == 1u) ? DEN_LIBRARY_PODCASTS_MAX
@@ -917,11 +961,17 @@ static den_err lb_add_spoken_group(den_library_bridge *b, uint8_t kind,
         if (group->count == 0u)
         {
             group->pool_offset = b->spoken_pool_used;
-            group->refs = &b->spoken_track_pool[b->spoken_pool_used];
         }
-        b->spoken_track_pool[b->spoken_pool_used] = source->track;
+        insert_at = group->pool_offset + group->count;
+        for (move = b->spoken_pool_used; move > insert_at; --move)
+        {
+            b->spoken_track_pool[move] = b->spoken_track_pool[move - 1u];
+        }
+        b->spoken_track_pool[insert_at] = source->track;
         b->spoken_pool_used++;
         group->count++;
+        group->refs = &b->spoken_track_pool[group->pool_offset];
+        lb_spoken_refs_after_insert(b, group, insert_at);
     }
     return DEN_OK;
 }
@@ -1032,25 +1082,26 @@ static int lb_find_unsorted_start(den_library_bridge *b, uint32_t total,
 }
 
 /* Compare the path at `position` in ORDER_PATH against lowercase `prefix`.
- * Returns 0 on success with the comparison in `*out_cmp`, or -1 on error. */
+ * Returns 0 with a real comparison in `*out_cmp`, 1 when an over-long path
+ * must be skipped, or -1 on any other read refusal. A skipped comparison has
+ * no ordering information and must never be turned into a binary-search
+ * direction. */
 static int lb_path_cmp_prefix_at(den_library_bridge *b, uint32_t position,
                                  const char *prefix, int *out_cmp)
 {
     den_model_track track = DEN_MODEL_TRACK_NONE;
     char path[512];
+    int rc;
 
     if (den_model_library_order_track(&b->library, DEN_MODEL_LIBRARY_ORDER_PATH,
                                       position, &track)
         != DEN_MODEL_LIBRARY_OK)
         return -1;
-    if (den_model_library_path(&b->library, track, path, sizeof path)
-        != DEN_MODEL_LIBRARY_OK)
-    {
-        /* A track whose path exceeds 512 bytes is skipped rather than
-         * aborting the spoken prefix discovery walk. */
-        *out_cmp = -1;
-        return 0;
-    }
+    rc = den_model_library_path(&b->library, track, path, sizeof path);
+    if (rc == DEN_MODEL_LIBRARY_ERR_BUFFER)
+        return 1;
+    if (rc != DEN_MODEL_LIBRARY_OK)
+        return -1;
     *out_cmp = lb_raw_lower_cmp_prefix(path, prefix);
     return 0;
 }
@@ -1115,14 +1166,25 @@ static void lb_scan_spoken_prefix(den_library_bridge *b, uint32_t seg_lo,
     uint32_t lo = seg_lo;
     uint32_t hi = seg_hi;
     uint32_t pos;
+    uint8_t linear = 0u;
 
     while (lo < hi)
     {
         uint32_t mid = lo + ((hi - lo) >> 1);
         int cmp = 0;
+        int rc = lb_path_cmp_prefix_at(b, mid, prefix, &cmp);
 
-        if (lb_path_cmp_prefix_at(b, mid, prefix, &cmp) != 0)
+        if (rc < 0)
             return;
+        if (rc > 0)
+        {
+            /* The documented policy skips an over-long path, but its ordering
+             * is unknown. Walk the segment instead of guessing a direction;
+             * lb_try_add_spoken_at applies the same strict-path refusal. */
+            linear = 1u;
+            lo = seg_lo;
+            break;
+        }
         if (cmp < 0)
             lo = mid + 1u;
         else
@@ -1132,9 +1194,17 @@ static void lb_scan_spoken_prefix(den_library_bridge *b, uint32_t seg_lo,
     for (pos = lo; pos < seg_hi; ++pos)
     {
         uint8_t matches = 0u;
+        int rc = lb_try_add_spoken_at(b, pos, prefix, &matches);
 
-        if ((lb_try_add_spoken_at(b, pos, prefix, &matches) == 0)
-            || (matches == 0u))
+        if (rc == 0)
+        {
+            /* In the fallback a non-match is not the end of the run: matches
+             * can occur anywhere in the segment. A read stop still ends it. */
+            if ((linear != 0u) && (matches == 0u))
+                continue;
+            break;
+        }
+        if ((linear == 0u) && (matches == 0u))
             break;
     }
 }
@@ -1193,16 +1263,17 @@ static void lb_build_spoken(den_library_bridge *b)
  * sum of the positions the store remembers for them. Both are milliseconds, so
  * the bar is the one divide the image has (lb_udiv). A store that is absent or
  * has no record for a chapter counts as position 0, which is "unplayed". */
-/* One chunked scan of a group's stored tracks: durations, resumed positions
- * (one bulk resume load per DEN_LIBRARY_WINDOW chunk), and the unplayed count
- * over the stored rows. A store absence or a stale track counts as position
- * 0, which is "unplayed" — the have_info gate is FW-03's, kept. */
+/* One chunked scan of a group's stored tracks: 64-bit duration and resumed-
+ * position totals (one bulk resume load per DEN_LIBRARY_WINDOW chunk), and
+ * the unplayed count over the stored rows. A store absence or a stale track
+ * counts as position 0, which is "unplayed" — the have_info gate is FW-03's,
+ * kept. */
 static void lb_spoken_scan(den_library_bridge *b, uint8_t kind, uint32_t index,
-                           uint32_t *out_duration, uint32_t *out_elapsed)
+                           uint64_t *out_duration, uint64_t *out_elapsed)
 {
     den_library_spoken_group *group = lb_group_at(b, kind, index);
-    uint32_t duration_total = 0u;
-    uint32_t elapsed_total = 0u;
+    uint64_t duration_total = 0u;
+    uint64_t elapsed_total = 0u;
     uint32_t base = 0u;
 
     group->unplayed = 0u;
@@ -1226,7 +1297,8 @@ static void lb_spoken_scan(den_library_bridge *b, uint8_t kind, uint32_t index,
             if (den_library_bridge_track_info(b, group->refs[base + i], &info)
                 != 0)
                 continue;
-            duration_total += info.duration_ms;
+            duration_total = lb_spoken_total_add(duration_total,
+                                                 info.duration_ms);
             hashes[i] = info.content_hash;
             have_info[i] = 1u;
         }
@@ -1240,7 +1312,7 @@ static void lb_spoken_scan(den_library_bridge *b, uint8_t kind, uint32_t index,
             uint32_t elapsed =
                 ((have_info[i] != 0u) && (found[i] != 0u)) ? resumed[i] : 0u;
 
-            elapsed_total += elapsed;
+            elapsed_total = lb_spoken_total_add(elapsed_total, elapsed);
             if (elapsed == 0u)
                 ++group->unplayed;
         }
@@ -1254,8 +1326,8 @@ static void lb_spoken_progress(den_library_bridge *b, uint8_t kind,
                                uint32_t index)
 {
     den_library_spoken_group *group = lb_group_at(b, kind, index);
-    uint32_t duration_total = 0u;
-    uint32_t elapsed_total = 0u;
+    uint64_t duration_total = 0u;
+    uint64_t elapsed_total = 0u;
 
     lb_spoken_scan(b, kind, index, &duration_total, &elapsed_total);
     if (kind == 1u)
@@ -2495,9 +2567,9 @@ static void lb_fill_audiobook_window(den_library_bridge *b, uint32_t base)
 static void lb_load_audiobook(den_library_bridge *b, uint32_t index)
 {
     den_library_spoken_group *group;
-    uint32_t duration_total = 0u;
-    uint32_t elapsed_total = 0u;
-    uint32_t remaining;
+    uint64_t duration_total = 0u;
+    uint64_t elapsed_total = 0u;
+    uint64_t remaining;
 
     if (b->audiobook_count == 0u)
     {
@@ -2528,8 +2600,13 @@ static void lb_load_audiobook(den_library_bridge *b, uint32_t index)
     remaining = (duration_total > elapsed_total)
                     ? (duration_total - elapsed_total)
                     : 0u;
+    /* The established text formatter takes uint32_t milliseconds. Saturation
+     * at that display boundary is explicit; the 64-bit subtraction above can
+     * no longer wrap a long book's remaining time to zero. */
     lb_duration_text(b->audiobook_meta_remaining, DEN_LIBRARY_META_BYTES,
-                     remaining);
+                     (remaining > (uint64_t)UINT32_MAX)
+                         ? UINT32_MAX
+                         : (uint32_t)remaining);
     b->audiobook_meta.title = b->audiobook_meta_title;
     b->audiobook_meta.author = b->audiobook_meta_author;
     b->audiobook_meta.remaining = b->audiobook_meta_remaining;

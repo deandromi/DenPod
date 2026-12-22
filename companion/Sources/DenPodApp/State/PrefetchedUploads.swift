@@ -20,13 +20,11 @@ final class PrefetchedUploads: SyncUploadSource, @unchecked Sendable {
         let sourceHash: ContentHash
         let path: String
         let action: String
-        let bytes: UInt64?
         let kind: LibraryKind
 
         init(_ item: PlanItem) {
             self.sourceHash = item.sourceHash
             self.path = item.path
-            self.bytes = item.bytes
             self.kind = item.kind
             switch item.action {
             case .copy:

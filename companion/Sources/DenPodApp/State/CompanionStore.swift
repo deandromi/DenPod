@@ -272,8 +272,11 @@ public final class CompanionStore {
 
     /// Write the companion-only preferences whenever one changes after the
     /// initial load. The initial hydration happens with `preferencesLoaded`
-    /// false so it cannot persist what it just read.
-    private func persistPreferences() {
+    /// false so it cannot persist what it just read. An edit of
+    /// `updateFeedURL` itself is the person's explicit feed choice and
+    /// persists with that provenance; every other edit carries the URL along
+    /// without claiming a choice.
+    private func persistPreferences(explicitUpdateFeedURLChoice: Bool = false) {
         guard preferencesLoaded else { return }
         let preferences = CompanionPreferences(
             density: CompanionPreferences.Density(rawValue: density.rawValue)
@@ -285,7 +288,9 @@ public final class CompanionStore {
             updateFeedURL: updateFeedURL,
             lyricsLookupEnabled: lyricsLookupEnabled,
             recentFolders: recentFolders)
-        preferencesStore.save(preferences)
+        preferencesStore.save(
+            preferences,
+            explicitUpdateFeedURLChoice: explicitUpdateFeedURLChoice)
     }
 
     /// Persist the podcast subscriptions on every mutation after the initial
@@ -362,8 +367,17 @@ public final class CompanionStore {
 
     public var playlists: [DenPodPlaylist] = []
     public var podcastFeeds: [PodcastFeed] = [] {
-        didSet { _ = persistPodcastFeeds() }
+        didSet {
+            podcastFeedsGeneration &+= 1
+            _ = persistPodcastFeeds()
+        }
     }
+    /// Bumped on every `podcastFeeds` mutation. `refreshPodcastFeeds()`
+    /// captures it before its await and compares after, so a feed added or
+    /// removed while the refresh was on the wire (Add Feed, an OPML import)
+    /// is merged instead of overwritten by a result computed from the old
+    /// array.
+    @ObservationIgnored private var podcastFeedsGeneration: UInt64 = 0
     public private(set) var isRefreshingPodcasts: Bool = false
     public var scrobbleProvider: ScrobbleProviderKind = .listenBrainz {
         didSet { persistPreferences() }
@@ -375,6 +389,16 @@ public final class CompanionStore {
     public private(set) var pendingScrobbleCount: Int = 0
     public private(set) var lastScrobbledSequence: UInt32 = 0
     public private(set) var importedScrobbles: [ScrobbleEntry] = []
+    /// True while a scrobble flush is on the wire. A second flush asked for
+    /// mid-flight would read the same outbox and send the same plays again,
+    /// so it is refused rather than queued.
+    public private(set) var isFlushingScrobbles: Bool = false
+    /// Identities the service accepted this session whose local cleanup is
+    /// unconfirmed, for the case no volume is mounted to hold
+    /// `ScrobbleHistoryStore`'s tombstone file. Session memory only: a
+    /// relaunch with no volume is the documented at-least-once window, not
+    /// an exactly-once claim.
+    @ObservationIgnored private var sessionSentIdentities: Set<String> = []
     /// The aggregated listening history the History section shows (§2.7):
     /// ring plays, imported plays and last positions, merged without
     /// double-counting by `ListeningHistory.build`. Rebuilt whenever the
@@ -450,7 +474,7 @@ public final class CompanionStore {
     public var updateFeedURL: String =
         ProcessInfo.processInfo.environment["DENPOD_UPDATE_URL"]
         ?? CompanionStore.defaultUpdateFeedURL {
-        didSet { persistPreferences() }
+        didSet { persistPreferences(explicitUpdateFeedURLChoice: true) }
     }
 
     // MARK: - the staged library and the device
@@ -944,12 +968,16 @@ public final class CompanionStore {
         self.recentFolders = loadedPreferences.recentFolders
         do {
             self.podcastFeeds = try self.podcastStore.load()
+            self.podcastFeedsLoaded = true
         } catch {
+            // Keep persistence locked: the in-memory empty placeholder must
+            // never replace a corrupt but recoverable subscriptions file.
+            self.podcastFeedsLoaded = false
             self.statusMessage = "Saved podcast subscriptions could not be read: "
                 + error.localizedDescription
+                + " Changes are not saved until the file is repaired."
         }
         self.preferencesLoaded = true
-        self.podcastFeedsLoaded = true
 
         // §7.6: a cable going in has to change the window without a person
         // pressing Refresh. The monitor calls this only when the device that
@@ -1536,67 +1564,196 @@ public final class CompanionStore {
         }
     }
 
+    /// Flush the pending plays to the connected service, at-least-once.
+    ///
+    /// The outbox is `.denpod/scrobbles.json` on the mounted volume plus this
+    /// session's `importedScrobbles`. Three rules keep a retry honest:
+    ///
+    ///   * **Accepted plays are never re-sent.** The identities the service
+    ///     accepted are recorded as tombstones (`scrobble-sent.json`) before
+    ///     any local cleanup runs, so a cleanup that fails afterwards — a
+    ///     pulled cable, a full volume — leaves a record a later flush reads
+    ///     to skip the wire and retry only the removal. This is best-effort
+    ///     deduplication, not exactly-once delivery: the window between the
+    ///     service's acceptance and the tombstone write can still lose the
+    ///     record, and no service-side idempotency key is claimed.
+    ///   * **A corrupt store fails closed.** An unreadable outbox or
+    ///     tombstone file stops the flush before anything is sent; reading
+    ///     either as empty would re-send plays already accepted.
+    ///   * **One flush at a time.** A second flush mid-flight would read the
+    ///     same outbox and duplicate the send, so it is refused.
     @discardableResult
     public func flushPendingScrobbles(
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) async -> Int {
         guard scrobblingEnabled else { return 0 }
+        guard !isFlushingScrobbles else {
+            statusMessage = "A scrobble flush is already running."
+            return 0
+        }
+        isFlushingScrobbles = true
+        defer { isFlushingScrobbles = false }
+
         let mountURL = monitor.connectedDevice?.mountURL
 
         var mountedEntries: [ScrobbleEntry] = []
+        var sentIdentities: Set<String> = sessionSentIdentities
         if let mountURL {
             do {
                 mountedEntries = try await Task.detached(priority: .utility) {
                     try ScrobbleHistoryStore.read(from: mountURL)
                 }.value
+                sentIdentities.formUnion(try await Task.detached(priority: .utility) {
+                    try ScrobbleHistoryStore.readSentIdentities(from: mountURL)
+                }.value)
             } catch {
                 statusMessage = "Could not read device scrobble history: \(error.localizedDescription)"
                 return 0
             }
         }
 
-        let entries = mountedEntries + importedScrobbles
+        let sessionEntries = importedScrobbles
+        let entries = mountedEntries + sessionEntries
         pendingScrobbleCount = entries.count
         guard !entries.isEmpty else { return 0 }
 
-        let service: ScrobbleService
-        switch scrobbleProvider {
-        case .listenBrainz:
-            guard !listenBrainzToken.isEmpty else {
-                statusMessage = "Enter a ListenBrainz user token to flush scrobbles."
-                return 0
-            }
-            service = .listenBrainz(token: listenBrainzToken)
-        case .lastFM:
-            guard !lastFMAPIKey.isEmpty, !lastFMSessionKey.isEmpty, !lastFMAPISecret.isEmpty else {
-                statusMessage = "Enter Last.fm credentials to flush scrobbles."
-                return 0
-            }
-            service = .lastFM(apiKey: lastFMAPIKey,
-                              sessionKey: lastFMSessionKey,
-                              apiSecret: lastFMAPISecret)
-        }
-
-        let client = ScrobbleClient(isEnabled: true, service: service, transport: transport)
-        for entry in entries {
-            client.enqueue(entry)
-        }
-
-        do {
-            let sent = try await client.flushPending()
+        // Tombstones whose plays are no longer in the outbox belong to a
+        // cleanup that already succeeded (or a play that is gone); retiring
+        // them keeps the record bounded and stops an old identity from
+        // suppressing a future, genuinely new play with the same key.
+        let staleIdentities = sentIdentities.subtracting(
+            Set(entries.map(\.identity)))
+        if !staleIdentities.isEmpty {
+            sentIdentities.subtract(staleIdentities)
+            sessionSentIdentities.subtract(staleIdentities)
             if let mountURL {
-                try await Task.detached(priority: .utility) {
-                    try ScrobbleHistoryStore.clear(at: mountURL)
+                try? await Task.detached(priority: .utility) {
+                    try ScrobbleHistoryStore.retireSent(staleIdentities, from: mountURL)
                 }.value
             }
-            importedScrobbles.removeAll()
-            pendingScrobbleCount = 0
-            // The stored plays are gone (sent, by the person's own opt-in);
-            // the ring plays this session imported remain the record.
-            rebuildListeningHistory(storedEntries: [])
-            statusMessage = "Scrobbled \(sent) play" + (sent == 1 ? "." : "s.")
-            return sent
+        }
+
+        // Plays the service already accepted are never put on the wire
+        // again; only their local cleanup is retried below.
+        let toSend = entries.filter { !sentIdentities.contains($0.identity) }
+
+        var sentCount = 0
+        do {
+            if !toSend.isEmpty {
+                let service: ScrobbleService
+                switch scrobbleProvider {
+                case .listenBrainz:
+                    guard !listenBrainzToken.isEmpty else {
+                        statusMessage = "Enter a ListenBrainz user token to flush scrobbles."
+                        return 0
+                    }
+                    service = .listenBrainz(token: listenBrainzToken)
+                case .lastFM:
+                    guard !lastFMAPIKey.isEmpty, !lastFMSessionKey.isEmpty, !lastFMAPISecret.isEmpty else {
+                        statusMessage = "Enter Last.fm credentials to flush scrobbles."
+                        return 0
+                    }
+                    service = .lastFM(apiKey: lastFMAPIKey,
+                                      sessionKey: lastFMSessionKey,
+                                      apiSecret: lastFMAPISecret)
+                }
+
+                let client = ScrobbleClient(isEnabled: true, service: service,
+                                            transport: transport)
+                for entry in toSend {
+                    client.enqueue(entry)
+                }
+                sentCount = try await client.flushPending()
+
+                // Record what the service accepted BEFORE any cleanup, so a
+                // cleanup failure afterwards cannot put these plays back on
+                // the wire. Verified by read-back, like the watermark; a
+                // record that cannot be written or verified leaves every
+                // play in place and says so, rather than claiming a dedup
+                // that was never persisted.
+                let acceptedIdentities = Set(toSend.map(\.identity))
+                if let mountURL {
+                    try await Task.detached(priority: .utility) {
+                        try ScrobbleHistoryStore.recordSent(toSend, to: mountURL)
+                    }.value
+                    let persisted = try await Task.detached(priority: .utility) {
+                        try ScrobbleHistoryStore.readSentIdentities(from: mountURL)
+                    }.value
+                    guard acceptedIdentities.isSubset(of: persisted) else {
+                        throw ScrobbleError.apiError(
+                            "the scrobble sent record could not be verified; sent plays were kept and may be sent again")
+                    }
+                }
+                sentIdentities.formUnion(acceptedIdentities)
+                sessionSentIdentities.formUnion(acceptedIdentities)
+
+                if let mountURL {
+                    let recorded = ScrobbleHistoryStore.readWatermark(
+                        from: mountURL, storedEntries: mountedEntries)
+                    let highest = max(
+                        max(recorded, lastScrobbledSequence),
+                        entries.compactMap(\.sequence).max() ?? 0)
+                    if highest > 0 {
+                        try ScrobbleHistoryStore.writeWatermark(highest, to: mountURL)
+                        let persisted = ScrobbleHistoryStore.readWatermark(from: mountURL)
+                        guard persisted >= highest else {
+                            throw ScrobbleError.apiError(
+                                "the scrobble watermark could not be verified; sent plays were kept")
+                        }
+                    }
+                }
+            }
+
+            // Local cleanup of everything accepted — this run's sends and any
+            // earlier run whose cleanup failed. Entries appended while the
+            // request was in flight are not touched: removeSent removes one
+            // stored copy of each named entry and no other.
+            let accepted = entries.filter { sentIdentities.contains($0.identity) }
+            var remainingMounted: [ScrobbleEntry] = mountedEntries
+            if let mountURL, !accepted.isEmpty {
+                remainingMounted = try await Task.detached(priority: .utility) {
+                    try ScrobbleHistoryStore.removeSent(accepted, from: mountURL)
+                }.value
+            }
+            for entry in accepted {
+                if let index = importedScrobbles.firstIndex(of: entry) {
+                    importedScrobbles.remove(at: index)
+                }
+            }
+
+            // Retire the tombstones only once the removal has run, so a
+            // cleanup failure leaves them in place for the next flush.
+            let retired = Set(accepted.map(\.identity))
+            if !retired.isEmpty {
+                sentIdentities.subtract(retired)
+                sessionSentIdentities.subtract(retired)
+                if let mountURL {
+                    try await Task.detached(priority: .utility) {
+                        try ScrobbleHistoryStore.retireSent(retired, from: mountURL)
+                    }.value
+                }
+            }
+
+            pendingScrobbleCount = remainingMounted.count + importedScrobbles.count
+            rebuildListeningHistory(
+                storedEntries: remainingMounted + importedScrobbles)
+            if sentCount > 0 {
+                statusMessage = "Scrobbled \(sentCount) play" + (sentCount == 1 ? "." : "s.")
+                    + (pendingScrobbleCount > 0 ? " Newer plays remain pending." : "")
+            } else {
+                statusMessage = "Cleared \(accepted.count) already-sent play"
+                    + (accepted.count == 1 ? "" : "s")
+                    + " without re-sending."
+                    + (pendingScrobbleCount > 0 ? " Newer plays remain pending." : "")
+            }
+            return sentCount
         } catch {
+            if sentCount > 0 {
+                statusMessage = "Scrobbled \(sentCount) play" + (sentCount == 1 ? "" : "s")
+                    + ", but the local sent record or cleanup failed: \(error.localizedDescription)"
+                    + " Pending plays were kept and may be sent again; delivery is at-least-once."
+                return sentCount
+            }
             statusMessage = "Scrobble failed: \(error.localizedDescription)"
             return 0
         }
@@ -1620,10 +1777,16 @@ public final class CompanionStore {
         var tracks: [DenPodIndexTrack] = []
         if let mountURL = monitor.connectedDevice?.mountURL {
             let indexURL = mountURL.appendingPathComponent(DenPodIndexWriter.fileName)
-            let mountedTracks = await Task.detached(priority: .utility) {
-                (try? DenPodIndexWriter.readTracks(at: indexURL)) ?? []
-            }.value
-            tracks.append(contentsOf: mountedTracks)
+            do {
+                let mountedTracks = try await Task.detached(priority: .utility) {
+                    try DenPodIndexWriter.readTracks(at: indexURL)
+                }.value
+                tracks.append(contentsOf: mountedTracks)
+            } catch {
+                let message = "Could not read the device index; scrobble import stopped before its watermark changed: \(error.localizedDescription)"
+                statusMessage = message
+                return message
+            }
         }
 
         var seenLowHashes = Set(tracks.map(\.contentHashLow))
@@ -1656,8 +1819,16 @@ public final class CompanionStore {
         // volume already records, or the same ring is imported all over
         // again (Oscar bug 3).
         if let mountURL = monitor.connectedDevice?.mountURL {
-            let stored = (try? ScrobbleHistoryStore.read(from: mountURL)) ?? []
-            loadScrobbleWatermark(from: mountURL, storedEntries: stored)
+            do {
+                let stored = try await Task.detached(priority: .utility) {
+                    try ScrobbleHistoryStore.read(from: mountURL)
+                }.value
+                loadScrobbleWatermark(from: mountURL, storedEntries: stored)
+            } catch {
+                let message = "Could not read stored scrobbles; import stopped before its watermark changed: \(error.localizedDescription)"
+                statusMessage = message
+                return message
+            }
         }
 
         let imported = StateLogReader.scrobbleEntries(
@@ -1665,10 +1836,6 @@ public final class CompanionStore {
             indexTracks: tracks,
             afterSequence: lastScrobbledSequence
         )
-        if imported.maxSequence > lastScrobbledSequence {
-            lastScrobbledSequence = imported.maxSequence
-        }
-
         if !imported.entries.isEmpty {
             var storedEverywhere = true
             if let mountURL = monitor.connectedDevice?.mountURL {
@@ -1682,20 +1849,41 @@ public final class CompanionStore {
                     pendingScrobbleCount = mountedCount + importedScrobbles.count
                 } catch {
                     storedEverywhere = false
-                    importedScrobbles.append(contentsOf: imported.entries)
+                    appendSessionScrobbles(imported.entries)
                     pendingScrobbleCount += imported.entries.count
                 }
             } else {
                 storedEverywhere = false
-                importedScrobbles.append(contentsOf: imported.entries)
+                appendSessionScrobbles(imported.entries)
                 pendingScrobbleCount = importedScrobbles.count
             }
 
-            // Only persist once every new play is stored: a failed append
-            // must be retried next launch, and the sequence each stored
-            // entry carries keeps the retry from appending what did land.
+            // The watermark advances only over plays that are durably
+            // stored (or skipped by rule). A failed append must be retried
+            // from the old watermark — advancing past plays that never
+            // landed would lose them on the next launch — and the sequence
+            // each stored entry carries keeps the retry from appending what
+            // did land.
             if storedEverywhere {
+                if imported.maxSequence > lastScrobbledSequence {
+                    lastScrobbledSequence = imported.maxSequence
+                }
                 persistScrobbleWatermarkIfMounted()
+                // Plays this session held only because the volume refused
+                // them are durably stored now; drop the session copies so
+                // the pending count and the next flush do not see the same
+                // play twice (the flush also dedups by identity on the
+                // wire, but the count must be honest before that).
+                let storedIdentities = Set(imported.entries.map(\.identity))
+                importedScrobbles.removeAll {
+                    storedIdentities.contains($0.identity)
+                }
+                if let mountURL = monitor.connectedDevice?.mountURL {
+                    let mountedCount = (try? ScrobbleHistoryStore.read(from: mountURL).count) ?? 0
+                    pendingScrobbleCount = mountedCount + importedScrobbles.count
+                } else {
+                    pendingScrobbleCount = importedScrobbles.count
+                }
             }
 
             rebuildListeningHistory(
@@ -1713,7 +1901,22 @@ public final class CompanionStore {
         // stored entries, or a state image is re-imported). The watermark
         // may still have advanced past records that were skipped (spoken,
         // or no index match); persisting it stops them being replayed.
+        // Nothing was left unstored on this path, so advancing cannot lose
+        // a play.
+        if imported.maxSequence > lastScrobbledSequence {
+            lastScrobbledSequence = imported.maxSequence
+        }
         persistScrobbleWatermarkIfMounted()
+        // The pending count is refreshed from the store even when nothing
+        // new was imported: after a relaunch the stored plays are still
+        // pending, and a count left at its session value would under-report
+        // them.
+        if let mountURL = monitor.connectedDevice?.mountURL {
+            let mountedCount = (try? ScrobbleHistoryStore.read(from: mountURL).count) ?? 0
+            pendingScrobbleCount = mountedCount + importedScrobbles.count
+        } else {
+            pendingScrobbleCount = importedScrobbles.count
+        }
         rebuildListeningHistory(
             storedEntries: await storedScrobbleEntriesForHistory())
 
@@ -1727,6 +1930,21 @@ public final class CompanionStore {
         }
         statusMessage = message
         return message
+    }
+
+    /// Append imported plays to the session list, skipping any whose stable
+    /// identity is already there. A store failure leaves the watermark where
+    /// it was, so the next import re-reads the same ring records; without
+    /// this dedup the session list would hold the same play twice (the
+    /// history merge dedups by sequence for display, but the flush count and
+    /// the outbox must not double either).
+    private func appendSessionScrobbles(_ entries: [ScrobbleEntry]) {
+        for entry in entries {
+            guard !importedScrobbles.contains(where: {
+                $0.identity == entry.identity
+            }) else { continue }
+            importedScrobbles.append(entry)
+        }
     }
 
     /// Stored plays as the history merge sees them: the mounted
@@ -1843,6 +2061,14 @@ public final class CompanionStore {
 
     /// Refresh every subscribed feed through `PodcastFeedRefresher`, keeping
     /// the old copy of any unreachable feed and persisting the result.
+    ///
+    /// The refreshed list is computed from the subscriptions as they were
+    /// when the refresh started. When a feed was added, removed or reordered
+    /// while the network was in flight, the result is merged into the current
+    /// list by feed URL instead of replacing it, so the concurrent edit
+    /// survives: a refreshed copy takes its own feed's place, a feed added
+    /// mid-refresh keeps its place, and a feed removed mid-refresh stays
+    /// removed.
     public func refreshPodcastFeeds(
         client: PodcastFeedClient = PodcastFeedClient()
     ) async {
@@ -1855,8 +2081,18 @@ public final class CompanionStore {
         defer { isRefreshingPodcasts = false }
         statusMessage = "Refreshing \(podcastFeeds.count) podcast feed"
             + (podcastFeeds.count == 1 ? "…" : "s…")
+        let generationAtStart = podcastFeedsGeneration
         let result = await PodcastFeedRefresher(client: client).refreshAll(podcastFeeds)
-        podcastFeeds = result.feeds
+        if podcastFeedsGeneration == generationAtStart {
+            podcastFeeds = result.feeds
+        } else {
+            let refreshedByURL = Dictionary(
+                result.feeds.map { ($0.feedURL.absoluteString, $0) },
+                uniquingKeysWith: { _, latest in latest })
+            podcastFeeds = podcastFeeds.map {
+                refreshedByURL[$0.feedURL.absoluteString] ?? $0
+            }
+        }
         if let saveFailure = lastPodcastPersistFailure {
             statusMessage = saveFailure
         } else if Task.isCancelled {
@@ -2191,7 +2427,9 @@ public final class CompanionStore {
             return DeviceEntry(sourceHash: source,
                                path: entry.path,
                                bytes: entry.bytes,
-                               kind: entry.kind)
+                               kind: entry.kind,
+                               format: entry.format,
+                               bitrateKilobits: entry.bitrateKilobits)
         }
 
         deviceSnapshot = DeviceSnapshot(entries: entries,
@@ -2224,8 +2462,8 @@ public final class CompanionStore {
                     from: device.mountURL)
                 let lists = try PlaylistDirectory.readAll(
                     from: device.mountURL)
-                let scrobbles = (try? ScrobbleHistoryStore.read(
-                    from: device.mountURL)) ?? []
+                let scrobbles = try ScrobbleHistoryStore.read(
+                    from: device.mountURL)
                 return (settings, lists, scrobbles)
             }.value
         } catch {
@@ -3040,7 +3278,7 @@ public final class CompanionStore {
         // Make sure the plan reflects the staged library, blanket switch and
         // pending device removals exactly as they stand at the start.
         recomputePlan()
-        guard let plan = currentPlan else {
+        guard var plan = currentPlan else {
             statusMessage = "Nothing is waiting."
             return
         }
@@ -3145,10 +3383,9 @@ public final class CompanionStore {
             try? FileManager.default.removeItem(at: workspace)
         }
 
-        // Rewriting lines are prepared in a bounded TaskGroup off the main
-        // path; the executor reads their results synchronously through this
-        // source (falling back to the transcoder if a line was never waited
-        // for) and never runs afconvert serially on the executor's thread.
+        // Prepare every rewrite before the queue's first removal. The measured
+        // artefact sizes turn the initial unknown-fit plan into a proven one;
+        // the executor reuses these exact uploads rather than converting again.
         let prefetcher = PrefetchedUploads(transcoder: transcoder)
         let uploads = ComposedUploads(
             copies: PreparedUploads(copies),
@@ -3156,14 +3393,92 @@ public final class CompanionStore {
         let executor = SyncExecutor(volume: device.mountURL,
                                     uploads: uploads,
                                     isCancelled: isSyncCancelled)
-
-        var queue = SyncQueue(plan: plan)
-        let total = plan.items.count
         let rewriteItems = plan.items.filter {
             PrefetchedUploads.needsPreparation($0)
         }
+        var preflightFailures: [String] = []
+        var prefetch: Task<Void, Never>?
+        if !rewriteItems.isEmpty {
+            statusMessage = "Measuring conversion sizes before syncing…"
+            let prefetchItems = rewriteItems
+            let task = Task.detached(priority: .userInitiated) {
+                await prefetcher.prefetch(prefetchItems)
+            }
+            prefetchTask = task
+            prefetch = task
+            await task.value
+            prefetchTask = nil
+            if cancelLock.withLock({ $0 }) || Task.isCancelled {
+                statusMessage = "Sync cancelled before any removal."
+                return
+            }
+
+            var measured: [PrefetchedUploads.UploadKey: UInt64] = [:]
+            for item in rewriteItems {
+                let key = PrefetchedUploads.UploadKey(item)
+                switch prefetcher.cachedPreparation(for: item) {
+                case let .prepared(upload)?:
+                    let attributes = try? FileManager.default.attributesOfItem(
+                        atPath: upload.file.path)
+                    if let bytes = (attributes?[.size] as? NSNumber)?.uint64Value {
+                        measured[key] = bytes
+                    } else {
+                        preflightFailures.append(
+                            "\(item.path): the converted file's size could not be read")
+                    }
+                case let .refused(reason)?:
+                    preflightFailures.append("\(item.path): \(reason)")
+                case .absent?:
+                    preflightFailures.append("\(item.path): no converted file was produced")
+                case nil:
+                    preflightFailures.append("\(item.path): conversion did not finish")
+                }
+            }
+
+            let measuredItems = plan.items.map { item -> PlanItem in
+                guard PrefetchedUploads.needsPreparation(item) else { return item }
+                return PlanItem(
+                    action: item.action, sourceHash: item.sourceHash,
+                    path: item.path,
+                    bytes: measured[PrefetchedUploads.UploadKey(item)],
+                    kind: item.kind)
+            }
+            var requiredBytes: UInt64 = 0
+            var unknownSizes = 0
+            for item in measuredItems where item.transfers {
+                if let bytes = item.bytes {
+                    requiredBytes += bytes
+                } else {
+                    unknownSizes += 1
+                }
+            }
+            plan = verified(SyncPlan(
+                items: measuredItems, requiredBytes: requiredBytes,
+                freedBytes: plan.freedBytes, unknownSizes: unknownSizes,
+                freeBytes: plan.freeBytes, refusals: plan.refusals,
+                lyricsWarnings: plan.lyricsWarnings))
+            currentPlan = plan
+        }
+
+        switch plan.fit {
+        case .fits:
+            break
+        case let .exceeds(bytes):
+            statusMessage = "This is \(Self.byteText(bytes)) too much for the device. No files were removed."
+            return
+        case let .unknown(_, unknownSizes):
+            let detail = preflightFailures.prefix(3).joined(separator: "; ")
+            statusMessage = "Sync stopped before any removal: \(unknownSizes) conversion output size"
+                + (unknownSizes == 1 ? " is" : "s are") + " still unknown."
+                + (detail.isEmpty ? "" : " " + detail)
+            return
+        }
+
+        var queue = SyncQueue(plan: plan)
+        let total = plan.items.count
         var interrupted = false
         var cancelledByUser = false
+        var failedRemovalPaths: Set<String> = []
 
         isSyncing = true
         syncProgress = 0
@@ -3171,16 +3486,6 @@ public final class CompanionStore {
         interruptedWhileSyncing = false
         interruptedResumeAvailable = false
         statusMessage = "Syncing \(total) item" + (total == 1 ? "…" : "s…")
-
-        var prefetch: Task<Void, Never>?
-        if !rewriteItems.isEmpty {
-            let prefetchItems = rewriteItems
-            let task = Task.detached(priority: .userInitiated) {
-                await prefetcher.prefetch(prefetchItems)
-            }
-            prefetchTask = task
-            prefetch = task
-        }
         let activePrefetch = prefetch
 
         syncLoop: while !queue.isFinished {
@@ -3223,10 +3528,18 @@ public final class CompanionStore {
 
             // One attempt per line; the queue owns the retry. The executor may
             // run `afconvert` or copy an album-sized file, so it stays off the
-            // actor that draws the window.
+            // actor that draws the window. Replacement is allowed for resume,
+            // except where an earlier removal of this path failed.
+            let foldedPath = SyncPlanner.foldedDevicePath(item.path)
+            let allowReplacement = !item.transfers
+                || !failedRemovalPaths.contains(foldedPath)
             let result = await Task.detached(priority: .userInitiated) {
-                executor.execute(item)
+                executor.execute(item,
+                                 allowingDestinationReplacement: allowReplacement)
             }.value
+            if case .failed = result, case .remove = item.action {
+                failedRemovalPaths.insert(foldedPath)
+            }
 
             switch result {
             case .failed(.cancelled):
@@ -3976,9 +4289,13 @@ public final class CompanionStore {
 
         var fetchedManifest: UpdateManifest? = nil
         let trimmedFeedURL = updateFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        // HTTPS only: the feed names code that runs on the device, so a
+        // plaintext URL is refused here and in `UpdateFeedClient` rather
+        // than fetched. A refused feed falls back to the bundled manifest
+        // below, exactly like an unreachable one.
         if !trimmedFeedURL.isEmpty,
            let feedURL = URL(string: trimmedFeedURL),
-           feedURL.scheme == "https" || feedURL.scheme == "http" {
+           feedURL.scheme?.lowercased() == "https" {
             fetchedManifest = try? await UpdateFeedClient().fetchManifest(from: feedURL)
         }
 

@@ -28,9 +28,10 @@
  *     reports nothing. The pass that flips the switch reports the flip and
  *     nothing else — in particular a button that went down under hold
  *     produces no press edge when hold comes off, because that press was
- *     blocked while it happened. What a dark screen does with a turn (§3.6:
- *     wake without moving) and the 30 s / 1.5 min timers of §6.6 are the
- *     consumer's: they are screen policy, not input.
+ *     blocked while it happened, and its down state stays suppressed until
+ *     that button is really released. What a dark screen does with a turn
+ *     (§3.6: wake without moving) and the 30 s / 1.5 min timers of §6.6 are
+ *     the consumer's: they are screen policy, not input.
  *
  *   ladder — §6.2's own threshold, computed here because both of its numbers
  *     are wheel arithmetic and §6.8 wants them able to fail a build: 1 when
@@ -97,7 +98,7 @@ typedef struct
 {
     int32_t rows;         /* §6.2: rows this pass; + is later in the list */
     uint8_t pressed;      /* DEN_INPUT_BTN_* edges this pass */
-    uint8_t down;        /* DEN_INPUT_BTN_* held now; 0 while hold is on */
+    uint8_t down;        /* held now; 0 under Hold and until blocked release */
     uint8_t hold;        /* §6.6: the hold switch */
     uint8_t hold_changed;
     uint8_t ladder;      /* §6.2: 1 when the window covered > 6 rows */
@@ -129,6 +130,7 @@ typedef struct
     uint32_t       window_rows;  /* rows ditto; the number behind the ladder */
     uint32_t       carry;        /* 8.8 rows earned but not yet emitted (magnitude) */
     int8_t         dir;          /* the burst's sign; 0 when none is alive */
+    uint8_t        blocked_down; /* pressed under Hold; clears on real release */
 } den_input;
 
 /* Installs the wheel's raw reader and zeroes the policy state. The clock must

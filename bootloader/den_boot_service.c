@@ -69,6 +69,14 @@ uint8_t den_boot_service_low_battery_check(const den_battery_status *batt)
     return 0u;
 }
 
+uint8_t den_boot_service_battery_allows_ata(den_err battery_result,
+                                            const den_battery_status *batt)
+{
+    if ((battery_result != DEN_OK) || (batt == NULL))
+        return 0u;
+    return (den_boot_service_low_battery_check(batt) == 0u) ? 1u : 0u;
+}
+
 void den_boot_service_low_battery_shutdown(den_boot_splash *splash,
                                            den_pmu *pmu,
                                            void (*dwell_us)(uint32_t))
@@ -392,54 +400,62 @@ den_boot_service_usb_ops den_boot_service_device_usb_ops(void)
 
 /* --- Service Mode MSC/USB + physical button unlock confirmation ---------- */
 
+static void svc_sample_unlock_centre(den_boot_service *svc)
+{
+    uint32_t raw;
+
+    if ((svc->wheel_read == NULL) || (svc->now_us == NULL))
+        return;
+    raw = svc->wheel_read();
+    if ((raw & DEN_WHEEL_RAW_MENU) != 0u)
+    {
+        svc->unlock_centre_holding = 0u;
+        return;
+    }
+    if ((raw & DEN_WHEEL_RAW_CENTRE) != 0u)
+    {
+        if (svc->unlock_centre_holding == 0u)
+        {
+            svc->unlock_centre_holding = 1u;
+            svc->unlock_centre_since = svc->now_us();
+        }
+    }
+    else
+    {
+        svc->unlock_centre_holding = 0u;
+    }
+}
+
 static bool svc_write_unlock_confirm(void *context, bool unlock)
 {
     den_boot_service *svc = (den_boot_service *)context;
-    uint32_t start;
-    uint32_t hold_start = 0u;
-    uint8_t holding = 0u;
+    uint32_t now;
 
     if (svc == NULL)
         return false;
     if (!unlock)
     {
         svc->write_unlocked = 0u;
+        svc->unlock_centre_holding = 0u;
         return true;
     }
     if ((svc->wheel_read == NULL) || (svc->now_us == NULL))
         return false;
 
-    start = svc->now_us();
-    for (;;)
-    {
-        uint32_t raw = svc->wheel_read();
-        uint32_t now = svc->now_us();
-
-        if ((raw & DEN_WHEEL_RAW_MENU) != 0u)
-            return false;
-
-        if ((raw & DEN_WHEEL_RAW_CENTRE) != 0u)
-        {
-            if (holding == 0u)
-            {
-                holding = 1u;
-                hold_start = now;
-            }
-            if ((uint32_t)(now - hold_start)
-                >= DEN_BOOT_SERVICE_CONFIRM_HOLD_US)
-            {
-                svc->write_unlocked = 1u;
-                return true;
-            }
-        }
-        else
-        {
-            holding = 0u;
-        }
-
-        if ((uint32_t)(now - start) >= DEN_BOOT_SERVICE_CONFIRM_US)
-            return false;
-    }
+    /* Never wait inside den_usb_poll or an MSC callback. The host retries
+     * DATA_PROTECT while the person keeps Centre held; only a continuous
+     * 500 ms hold observed by the normal service poll can succeed. */
+    svc_sample_unlock_centre(svc);
+    if ((svc->wheel_read() & DEN_WHEEL_RAW_MENU) != 0u)
+        return false;
+    if (svc->unlock_centre_holding == 0u)
+        return false;
+    now = svc->now_us();
+    if ((uint32_t)(now - svc->unlock_centre_since)
+        < DEN_BOOT_SERVICE_CONFIRM_HOLD_US)
+        return false;
+    svc->write_unlocked = 1u;
+    return true;
 }
 
 static bool svc_disk_read(void *ctx, uint64_t sector, uint32_t count,
@@ -656,6 +672,7 @@ static void svc_configure_msc(den_boot_service *svc, uint8_t cfg)
      * read-only when write unlock was enabled. Keep the mirror in step on
      * this path too (the configured callback, not just bus reset). */
     svc->write_unlocked = 0u;
+    svc->unlock_centre_holding = 0u;
 }
 
 static void svc_usb_bus_reset(void *ctx)
@@ -671,6 +688,7 @@ static void svc_usb_bus_reset(void *ctx)
      * this layer's write_unlocked mirror in step either way. */
     den_msc_set_read_only(&svc->msc, true);
     svc->write_unlocked = 0u;
+    svc->unlock_centre_holding = 0u;
     svc_configure_msc(svc, 0u);
 }
 
@@ -778,6 +796,7 @@ den_err den_boot_service_start(den_boot_service *svc)
     svc->active = 1u;
     svc->ejected = 0u;
     svc->write_unlocked = 0u;
+    svc->unlock_centre_holding = 0u;
     return DEN_OK;
 }
 
@@ -787,6 +806,7 @@ den_err den_boot_service_poll(den_boot_service *svc)
         return DEN_ERR_ARGUMENT;
     if (svc->active == 0u)
         return DEN_ERR_STATE;
+    svc_sample_unlock_centre(svc);
     if (svc->ops.poll != NULL)
         svc->ops.poll(&svc->usb);
     return den_msc_poll(&svc->msc);
@@ -806,6 +826,7 @@ den_err den_boot_service_stop(den_boot_service *svc)
             err = svc->ops.stop(&svc->usb);
         den_msc_set_read_only(&svc->msc, true);
         svc->write_unlocked = 0u;
+        svc->unlock_centre_holding = 0u;
         svc->active = 0u;
     }
     return err;
@@ -827,10 +848,11 @@ den_err den_boot_service_run(den_boot_service *svc)
         (void)den_boot_service_poll(svc);
         if (svc->ejected != 0u)
             break;
-        /* A failed PMU sample also reads as zero. Keep polling USB
-         * through a brief dropout, even across timer wrap. */
+        /* Only a successful ABSENT sample counts toward exit. UNKNOWN and
+         * CONNECTED both break the continuous-absence window; a PMU glitch
+         * therefore cannot masquerade as an unplugged cable. */
         if ((svc->vbus_read != NULL)
-            && (svc->vbus_read(svc->vbus_context) == 0u))
+            && (svc->vbus_read(svc->vbus_context) == DEN_BOOT_VBUS_ABSENT))
         {
             uint32_t now;
             if (svc->now_us == NULL)

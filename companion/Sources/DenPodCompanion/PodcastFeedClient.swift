@@ -56,6 +56,9 @@ public struct PodcastFeed: Codable, Equatable, Identifiable, Hashable, Sendable 
 public enum PodcastFeedError: Error, Equatable, LocalizedError {
     case httpStatus(Int)
     case invalidFeedXML
+    /// The enclosure declared a length and the body that arrived does not
+    /// match it exactly: a truncated (or padded) episode, refused by name.
+    case truncatedDownload(expected: UInt64, received: UInt64)
 
     public var errorDescription: String? {
         switch self {
@@ -63,6 +66,9 @@ public enum PodcastFeedError: Error, Equatable, LocalizedError {
             return "podcast server returned HTTP \(code)"
         case .invalidFeedXML:
             return "the podcast feed XML could not be parsed"
+        case .truncatedDownload(let expected, let received):
+            return "the podcast episode download was truncated: the feed"
+                + " declared \(expected) bytes but \(received) arrived"
         }
     }
 }
@@ -92,6 +98,19 @@ public struct PodcastFeedClient: Sendable {
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
             throw PodcastFeedError.httpStatus(response.statusCode)
+        }
+        // The enclosure's declared length is the feed's promise about the
+        // bytes behind the URL. When it is known (byteLength > 0), the
+        // received count must match it exactly BEFORE the destination is
+        // published: a short body is a truncated episode, and writing it
+        // would replace a good earlier download with a broken one. The check
+        // runs before the destination is touched at all, so any prior file
+        // there stays untouched on a mismatch. A feed that declares no
+        // length (byteLength == 0) makes no promise, and what arrived is
+        // kept as before.
+        if episode.byteLength > 0, UInt64(data.count) != episode.byteLength {
+            throw PodcastFeedError.truncatedDownload(
+                expected: episode.byteLength, received: UInt64(data.count))
         }
         try FileManager.default.createDirectory(
             at: destinationURL.deletingLastPathComponent(),
@@ -130,8 +149,14 @@ private final class RSSParserDelegate: NSObject, XMLParserDelegate {
     private var insideChannel = false
     private var insideItem = false
     private var insideChannelImage = false
-    private var currentElement = ""
-    private var currentText = ""
+
+    // One text buffer per open element. Character data appends to the
+    // innermost open element; when an element closes, its text folds into
+    // the element that contained it. Markup nested inside a title or
+    // description therefore keeps the outer text exact instead of resetting
+    // it, and a CDATA section — which XMLParser delivers only through
+    // foundCDATA, never through foundCharacters — is kept as written.
+    private var textStack: [String] = []
 
     private var itemTitle = ""
     private var itemGUID = ""
@@ -152,8 +177,7 @@ private final class RSSParserDelegate: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         let name = elementName.lowercased()
-        currentElement = name
-        currentText = ""
+        textStack.append("")
 
         if name == "channel" {
             insideChannel = true
@@ -182,7 +206,18 @@ private final class RSSParserDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        currentText.append(string)
+        guard !textStack.isEmpty else { return }
+        textStack[textStack.count - 1].append(string)
+    }
+
+    /// CDATA arrives here and never through `foundCharacters`; without this
+    /// callback the text of a CDATA title, description or GUID was silently
+    /// dropped, and an episode lost the identity its GUID carried.
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        guard !textStack.isEmpty else { return }
+        let string = String(data: CDATABlock, encoding: .utf8)
+            ?? String(decoding: CDATABlock, as: UTF8.self)
+        textStack[textStack.count - 1].append(string)
     }
 
     func parser(
@@ -192,7 +227,13 @@ private final class RSSParserDelegate: NSObject, XMLParserDelegate {
         qualifiedName qName: String?
     ) {
         let name = elementName.lowercased()
-        let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = textStack.popLast() ?? ""
+        // The closed element's exact text folds into its parent, so nested
+        // markup preserves the outer element's text whole.
+        if !textStack.isEmpty {
+            textStack[textStack.count - 1].append(rawText)
+        }
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if insideItem {
             switch name {
@@ -239,20 +280,37 @@ private final class RSSParserDelegate: NSObject, XMLParserDelegate {
                 }
             }
         }
-        currentElement = ""
-        currentText = ""
     }
 
+    /// An `itunes:duration` as whole seconds, `mm:ss` or `hh:mm:ss`. The
+    /// fields are untrusted feed text: every field must be a plain integer
+    /// (a non-numeric field invalidates the whole value rather than being
+    /// silently dropped, which used to turn `1:xx:3` into 63 seconds), and
+    /// the arithmetic is checked — an extreme component that would overflow
+    /// Int is refused with nil instead of trapping the process.
     private func parseDuration(_ raw: String) -> Int? {
         if let seconds = Int(raw) {
             return seconds
         }
-        let parts = raw.split(separator: ":").compactMap { Int($0) }
+        let fields = raw.split(separator: ":")
+        let parts = fields.compactMap { Int($0) }
+        guard parts.count == fields.count else { return nil }
         switch parts.count {
         case 2:
-            return parts[0] * 60 + parts[1]
+            let (minutes, overflowMinutes) =
+                parts[0].multipliedReportingOverflow(by: 60)
+            let (total, overflowTotal) =
+                minutes.addingReportingOverflow(parts[1])
+            return (overflowMinutes || overflowTotal) ? nil : total
         case 3:
-            return parts[0] * 3600 + parts[1] * 60 + parts[2]
+            let (hours, overflowHours) =
+                parts[0].multipliedReportingOverflow(by: 3600)
+            let (minutes, overflowMinutes) =
+                parts[1].multipliedReportingOverflow(by: 60)
+            let (sum, overflowSum) = hours.addingReportingOverflow(minutes)
+            let (total, overflowTotal) = sum.addingReportingOverflow(parts[2])
+            return (overflowHours || overflowMinutes || overflowSum
+                    || overflowTotal) ? nil : total
         default:
             return nil
         }

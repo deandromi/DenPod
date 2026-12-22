@@ -41,6 +41,83 @@ private func reviewResponse(_ request: URLRequest,
                     httpVersion: nil, headerFields: nil)!
 }
 
+/// A transport that parks the first request until the test releases it:
+/// `waitUntilStarted()` suspends until the request arrives and `release()`
+/// answers it. Steps are ordered by continuations and observable flags, not
+/// sleeps, so the refresh race the test exercises cannot be won by the
+/// scheduler. Thread-safe: the request runs off the test's actor.
+private final class PausedFeedTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    private var released = false
+    private var startedWaiter: CheckedContinuation<Void, Never>?
+    private var responseWaiter: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var parkedRequest: URLRequest?
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await withCheckedThrowingContinuation { continuation in
+            var startedWaiterToResume: CheckedContinuation<Void, Never>?
+            var respondNow = false
+            lock.withLock {
+                started = true
+                startedWaiterToResume = startedWaiter
+                startedWaiter = nil
+                if released {
+                    respondNow = true
+                } else {
+                    responseWaiter = continuation
+                    parkedRequest = request
+                }
+            }
+            startedWaiterToResume?.resume()
+            if respondNow {
+                continuation.resume(returning: Self.response(for: request))
+            }
+        }
+    }
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation {
+            (continuation: CheckedContinuation<Void, Never>) in
+            var resumeNow = false
+            lock.withLock {
+                if started {
+                    resumeNow = true
+                } else {
+                    startedWaiter = continuation
+                }
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func release() {
+        var waiterToResume: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var request: URLRequest?
+        lock.withLock {
+            released = true
+            waiterToResume = responseWaiter
+            responseWaiter = nil
+            request = parkedRequest
+            parkedRequest = nil
+        }
+        if let waiterToResume, let request {
+            waiterToResume.resume(returning: Self.response(for: request))
+        }
+    }
+
+    private static func response(for request: URLRequest)
+        -> (Data, HTTPURLResponse) {
+        let xml = """
+        <?xml version="1.0"?>
+        <rss version="2.0"><channel><title>First Refreshed</title>
+        <description>d</description></channel></rss>
+        """
+        return (Data(xml.utf8), HTTPURLResponse(url: request.url!, statusCode: 200,
+                                                httpVersion: nil, headerFields: nil)!)
+    }
+}
+
 @MainActor
 final class ReviewFixTests: XCTestCase {
 
@@ -678,6 +755,60 @@ final class ReviewFixTests: XCTestCase {
                        refreshStatus)
     }
 
+    func testCorruptPodcastStoreIsNotOverwrittenByTheNextMutation() throws {
+        let sandbox = try temporaryDirectory("podcast-corrupt")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let podcastStore = PodcastStore(
+            directoryURL: sandbox.appendingPathComponent("Podcasts"))
+        let corrupt = Data("not a podcast list".utf8)
+        try write(corrupt, to: podcastStore.fileURL)
+        let store = makeStore(podcastStore: podcastStore)
+
+        store.podcastFeeds.append(PodcastFeed(
+            feedURL: URL(string: "https://example.test/new.xml")!,
+            title: "New"))
+
+        XCTAssertEqual(try Data(contentsOf: podcastStore.fileURL), corrupt)
+        XCTAssertTrue(store.statusMessage?.contains("not saved until the file is repaired")
+            == true, store.statusMessage ?? "nil")
+    }
+
+    func testRefreshKeepsAFeedAddedWhileTheRefreshIsInFlight() async throws {
+        // The refresh result is computed from the subscription array as it
+        // was when the refresh started; assigning it whole after the await
+        // used to lose a feed added mid-refresh (Add Feed, OPML import). The
+        // transport parks the refresh on the wire until the test has added
+        // the second feed, so the race is deterministic, not scheduled.
+        let sandbox = try temporaryDirectory("podcast-refresh-race")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let podcastStore = PodcastStore(
+            directoryURL: sandbox.appendingPathComponent("Podcasts"))
+        let store = makeStore(podcastStore: podcastStore)
+        store.podcastFeeds.append(PodcastFeed(
+            feedURL: URL(string: "https://example.test/first.xml")!,
+            title: "First"))
+
+        let transport = PausedFeedTransport()
+        let refreshTask = Task { @MainActor in
+            await store.refreshPodcastFeeds(
+                client: PodcastFeedClient(transport: transport))
+        }
+        await transport.waitUntilStarted()
+
+        // Add Feed lands while the refresh is suspended on the wire.
+        store.podcastFeeds.append(PodcastFeed(
+            feedURL: URL(string: "https://example.test/second.xml")!,
+            title: "Second"))
+        transport.release()
+        await refreshTask.value
+
+        XCTAssertEqual(store.podcastFeeds.map(\.title),
+                       ["First Refreshed", "Second"])
+        XCTAssertEqual(try podcastStore.load().map(\.title),
+                       ["First Refreshed", "Second"],
+                       "the merged list is what persists")
+    }
+
     // MARK: - 10. environment update feed is not persisted by preference edits
 
     func testEnvironmentUpdateFeedIsNotPersistedByStorePreferenceEdits() throws {
@@ -712,6 +843,39 @@ final class ReviewFixTests: XCTestCase {
             defaults: defaults, environment: [:]).load()
         XCTAssertEqual(customLoaded.updateFeedURL,
                        "https://custom.example/manifest")
+    }
+
+    func testExplicitDefaultFeedChoiceInStoreSurvivesEnvironmentOnReload() throws {
+        // Editing the feed setting itself is an explicit choice: choosing
+        // the default URL must persist even while DENPOD_UPDATE_URL exists,
+        // and the environment must not override the choice on reload.
+        let (preferencesStore, defaults, suite) = isolatedPreferences(
+            environment: ["DENPOD_UPDATE_URL": "https://env.example/manifest"])
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sandbox = try temporaryDirectory("env-feed-explicit")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let store = CompanionStore(
+            monitor: DeviceMonitor(),
+            secretStore: InMemorySecretStore(),
+            firstInstallStore: InMemoryFirstInstallPreferenceStore(),
+            preferencesStore: preferencesStore,
+            podcastStore: PodcastStore(
+                directoryURL: sandbox.appendingPathComponent("Podcasts")),
+            editorialCache: EditorialCacheStore(
+                baseURL: sandbox.appendingPathComponent("Cache")))
+        XCTAssertEqual(store.updateFeedURL, "https://env.example/manifest")
+
+        store.updateFeedURL = CompanionPreferences.defaultUpdateFeedURL
+
+        let reloadedWithEnv = CompanionPreferencesStore(
+            defaults: defaults,
+            environment: ["DENPOD_UPDATE_URL": "https://env.example/manifest"])
+        XCTAssertEqual(reloadedWithEnv.load().updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
+        let reloadedPlain = CompanionPreferencesStore(
+            defaults: defaults, environment: [:])
+        XCTAssertEqual(reloadedPlain.load().updateFeedURL,
+                       CompanionPreferences.defaultUpdateFeedURL)
     }
 
     // MARK: - 12. folder import expands off the main actor

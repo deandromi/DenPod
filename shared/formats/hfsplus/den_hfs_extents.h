@@ -25,6 +25,19 @@
 #define DEN_HFS_FORK_DATA 0u
 #define DEN_HFS_FORK_RESOURCE 0xffu
 
+/*
+ * The most extents-overflow records one read may fetch. The largest file this
+ * reader walks is §9.9's index — "a few thousand extents past the eighth" in
+ * this header's opening comment — and the companion writes albums contiguously
+ * (§9.11), so a walk that needs more fetches than this in a single call is not
+ * a file the writer produces: it is an image that would keep the one thread
+ * (§12.11) busy all the way to fork->blocks. The cap is per call (the walk's
+ * cursor is rebuilt for every read) and exceeding it is DEN_HFS_ERR_FORMAT. It
+ * is a policy bound, not a measured limit: a legitimately fragmented file that
+ * needs more is refused, and raising the constant is a one-line owner decision.
+ */
+#define DEN_HFS_EXTENTS_FETCH_CAP 4096u
+
 struct den_hfs_extents {
     struct den_hfs_btree tree;
     const struct den_hfs_volume *volume;

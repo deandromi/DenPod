@@ -107,6 +107,10 @@
 typedef int (*den_playback_read_fn)(void *context, uint64_t offset,
                                     void *buffer, size_t length);
 
+typedef uint32_t (*den_playback_i2s_write_fn)(den_i2s *i2s,
+                                              const int16_t *stereo_frames,
+                                              uint32_t frame_pairs);
+
 typedef int (*den_playback_track_source_fn)(void *context,
                                             den_model_track track,
                                             den_playback_read_fn *out_read,
@@ -191,6 +195,9 @@ typedef struct den_playback_bridge
      * a host suite drives the composed path to the ring and stops there. */
     den_codec *codec;
     den_i2s *i2s;
+    /* NULL selects den_i2s_write. A host suite can supply a bounded partial-
+     * write fake without replacing the HAL or manufacturing batch state. */
+    den_playback_i2s_write_fn i2s_write_fn;
     den_pmu *pmu; /* borrowed by bind_pmu; the codec's lazy power-off door */
 
     /* Lazy codec power-off: 5 s after playback stops being `running` the
@@ -221,10 +228,11 @@ typedef struct den_playback_bridge
     uint32_t prefetch_reads;   /* bounded disk reads performed for the ring */
 
     /* One assembled DMA batch: up to DEN_I2S_HALF_FRAMES (4,096 frames =
-     * four 1,024-pair chunks) copied out of consecutive ring chunks and
-     * handed to den_i2s_write in one call. `i2s_batch_pairs` counts the
-     * frames each contributing chunk supplied, in ring order, so a chunk's
-     * clock/scrobbling is accounted exactly when its frames are accepted. */
+     * four 1,024-pair chunks) copied from consecutive ring chunks. Ring
+     * chunks stay published until their whole original extent is accepted.
+     * `i2s_batch_len` is the unaccepted suffix retained at the batch head;
+     * `i2s_batch_accepted` is the cumulative acceptance toward the head
+     * original chunk; `i2s_batch_pairs` keeps those original extents. */
     int16_t i2s_batch[DEN_I2S_HALF_FRAMES * 2u];
     uint32_t i2s_batch_len;
     uint32_t i2s_batch_accepted;
@@ -334,7 +342,9 @@ void den_playback_bridge_bind_library(den_playback_bridge *bridge,
  * the composed path ending at the ring, which is what the host suite drives and
  * what this image did before the codec landed. A bound pair is started, muted,
  * stopped and re-rated by the bridge: the codec's master mute is the pause
- * (§11.10), and the I2S is started only when a track begins. */
+ * (§11.10), and the I2S is started only when a track begins. Changing either
+ * output while a partial DMA batch is retained stops the current stream so its
+ * accepted frames cannot be accounted again; the next explicit start is clean. */
 void den_playback_bridge_bind_audio(den_playback_bridge *bridge,
                                     den_codec *codec, den_i2s *i2s);
 

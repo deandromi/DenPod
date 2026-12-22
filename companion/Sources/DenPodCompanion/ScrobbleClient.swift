@@ -35,6 +35,24 @@ public struct ScrobbleEntry: Codable, Equatable, Hashable, Sendable {
         self.playedAtUnixSeconds = playedAtUnixSeconds
         self.sequence = sequence
     }
+
+    /// The play's stable identity, the key deduplication and sent-entry
+    /// tombstones use.
+    ///
+    /// A play imported from the device ring is identified by the same
+    /// `(sequence, artist, track)` key `ScrobbleHistoryStore.append` dedups
+    /// on, so a re-import that synthesises a fresh timestamp is still the
+    /// same play. A play with no device record behind it is identified by
+    /// its own fields; two such plays are distinct only when every field
+    /// differs. The identity never includes a session-local counter, so it
+    /// survives a relaunch and matches the entry a later flush reads back
+    /// from the store.
+    public var identity: String {
+        if let sequence {
+            return "seq:\(sequence)|\(artist)|\(track)"
+        }
+        return "local|\(artist)|\(track)|\(album ?? "")|\(playedAtUnixSeconds)"
+    }
 }
 
 public enum ScrobbleError: Error, Equatable, LocalizedError {
@@ -87,9 +105,20 @@ public final class ScrobbleClient: @unchecked Sendable {
         self.transport = transport
     }
 
+    /// Add one play to the outbox, unless the same play is already pending.
+    ///
+    /// The dedup key is the entry's stable `identity`, not the session-local
+    /// id: enqueuing the same play twice (a re-import, a repeated flush
+    /// setup) must not put it on the wire twice. Delivery stays
+    /// at-least-once across a relaunch — the durable dedup against a service
+    /// that already accepted a play lives in `ScrobbleHistoryStore`'s sent
+    /// tombstones, not in this in-memory outbox.
     public func enqueue(_ entry: ScrobbleEntry) {
         lock.withLock {
             guard _isEnabled else { return }
+            guard !pendingStorage.contains(where: {
+                $0.entry.identity == entry.identity
+            }) else { return }
             let id = nextEntryID
             nextEntryID += 1
             pendingStorage.append((id: id, entry: entry))
@@ -122,12 +151,8 @@ public final class ScrobbleClient: @unchecked Sendable {
         guard (200..<300).contains(response.statusCode) else {
             throw ScrobbleError.httpStatus(response.statusCode)
         }
-        if case .lastFM = snapshot.service, !data.isEmpty,
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let errorCode = json["error"] {
-            let message = (json["message"] as? String) ?? "error \(errorCode)"
-            throw ScrobbleError.apiError(message)
-        }
+        try validateSuccess(data: data, service: snapshot.service,
+                            expectedCount: entries.count)
 
         lock.withLock {
             let sent = Set(batchIDs)
@@ -135,6 +160,43 @@ public final class ScrobbleClient: @unchecked Sendable {
             inFlightIDs.subtract(sent)
         }
         return entries.count
+    }
+
+    private func validateSuccess(data: Data, service: ScrobbleService,
+                                 expectedCount: Int) throws {
+        func integer(_ value: Any?) -> Int? {
+            if let number = value as? NSNumber { return number.intValue }
+            if let text = value as? String { return Int(text) }
+            return nil
+        }
+        guard !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data),
+              let object = json as? [String: Any] else {
+            throw ScrobbleError.apiError("malformed success response; pending plays were kept")
+        }
+        if let errorCode = object["error"] {
+            let message = (object["message"] as? String) ?? "error \(errorCode)"
+            throw ScrobbleError.apiError(message)
+        }
+        switch service {
+        case .listenBrainz:
+            guard object["status"] as? String == "ok" else {
+                throw ScrobbleError.apiError(
+                    "ListenBrainz returned no explicit ok status; pending plays were kept")
+            }
+        case .lastFM:
+            guard let scrobbles = object["scrobbles"] as? [String: Any],
+                  let attributes = scrobbles["@attr"] as? [String: Any],
+                  let accepted = integer(attributes["accepted"]),
+                  let ignored = integer(attributes["ignored"]) else {
+                throw ScrobbleError.apiError(
+                    "Last.fm returned no scrobble acceptance counts; pending plays were kept")
+            }
+            guard accepted == expectedCount, ignored == 0 else {
+                throw ScrobbleError.apiError(
+                    "Last.fm accepted \(accepted) of \(expectedCount) plays and ignored \(ignored); pending plays were kept")
+            }
+        }
     }
 
     func buildRequest(for entries: [ScrobbleEntry]) throws -> URLRequest {

@@ -173,16 +173,47 @@ public enum DenPodCoverWriter {
         mountURL.appendingPathComponent(directoryName, isDirectory: true)
     }
 
-    /// Write both sizes for one record, atomically.
+    /// Write both sizes for one record, as one pair.
     ///
     /// A file already present with the same bytes is left alone: a sync that
     /// transfers nothing new must not rewrite a library's covers. A file with
     /// the right name and the wrong bytes is replaced, because the record's
     /// hash is what the device looks the cover up by.
+    ///
+    /// The two lengths are validated exactly at this boundary before anything
+    /// is written — §9.10's files are exactly 68×68×2 and 112×112×2 bytes,
+    /// and a file of any other length is not a cover of that size — and the
+    /// pair is published as one act: both temporaries are written first, then
+    /// each destination is replaced, and if the second publish fails the
+    /// first is rolled back to the bytes it held before. A reader never sees
+    /// a new 68 beside an old 112 because a write failed halfway. A hard
+    /// power cut between the two renames remains a window; closing it would
+    /// need a generation marker the device reads, which is a format decision
+    /// and not this writer's to make.
     @discardableResult
     public static func write(_ images: DenPodCoverImages,
                              hash64: UInt64,
                              to mountURL: URL) throws -> [URL] {
+        try write(images, hash64: hash64, to: mountURL, publishGuard: nil)
+    }
+
+    /// The pair write with an injectable guard consulted before each publish,
+    /// so the suite can fail the second file deterministically and prove the
+    /// rollback. Nil in the app.
+    @discardableResult
+    static func write(_ images: DenPodCoverImages,
+                      hash64: UInt64,
+                      to mountURL: URL,
+                      publishGuard: ((URL) throws -> Void)?) throws -> [URL] {
+        guard images.cover68.count == bytes68 else {
+            throw CoverError.wrongLength(
+                "cover68 is \(images.cover68.count) bytes, not \(bytes68)")
+        }
+        guard images.cover112.count == bytes112 else {
+            throw CoverError.wrongLength(
+                "cover112 is \(images.cover112.count) bytes, not \(bytes112)")
+        }
+
         let directory = Self.directory(in: mountURL)
         do {
             try FileManager.default.createDirectory(at: directory,
@@ -191,18 +222,56 @@ public enum DenPodCoverWriter {
             throw CoverError.writeFailed(error.localizedDescription)
         }
 
-        var written: [URL] = []
-        for (data, size) in [(images.cover68, size68), (images.cover112, size112)] {
-            let url = directory.appendingPathComponent(
-                fileName(hash64: hash64, size: size))
-            if isAlreadyWritten(data, at: url) {
-                written.append(url)
-                continue
+        let files = [
+            (data: images.cover68,
+             url: directory.appendingPathComponent(fileName(hash64: hash64, size: size68))),
+            (data: images.cover112,
+             url: directory.appendingPathComponent(fileName(hash64: hash64, size: size112))),
+        ]
+
+        // What each destination held before this run, for the rollback.
+        var rollbackStack: [(url: URL, prior: Data?, existed: Bool)] = []
+        do {
+            for file in files {
+                if isAlreadyWritten(file.data, at: file.url) {
+                    continue
+                }
+                let prior = try? Data(contentsOf: file.url)
+                let existed = FileManager.default.fileExists(atPath: file.url.path)
+                let temporary = try writeTemporary(file.data, for: file.url,
+                                                   in: directory)
+                do {
+                    try publishGuard?(file.url)
+                    try publish(temporary, to: file.url)
+                    // The published file must read back at the exact length.
+                    guard let attributes = try? FileManager.default.attributesOfItem(
+                              atPath: file.url.path),
+                          let size = attributes[.size] as? NSNumber,
+                          size.intValue == file.data.count else {
+                        throw CoverError.wrongLength(
+                            "\(file.url.lastPathComponent) is not \(file.data.count) bytes")
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: temporary)
+                    throw error
+                }
+                rollbackStack.append((file.url, prior, existed))
             }
-            try writeAtomically(data, to: url, in: directory)
-            written.append(url)
+        } catch {
+            // Roll back every publish this run made, newest first, so the
+            // pair returns to the generation it held before the failure.
+            for entry in rollbackStack.reversed() {
+                if !entry.existed {
+                    try? FileManager.default.removeItem(at: entry.url)
+                } else if let prior = entry.prior {
+                    try? prior.write(to: entry.url, options: .atomic)
+                }
+                // Existed but unreadable before: leave the new bytes rather
+                // than delete a file this run did not create.
+            }
+            throw error
         }
-        return written
+        return files.map(\.url)
     }
 
     private static func isAlreadyWritten(_ data: Data, at url: URL) -> Bool {
@@ -219,8 +288,8 @@ public enum DenPodCoverWriter {
     /// replace is atomic; a reader sees the old cover or the new one and never a
     /// half-written tile, which is §9.10's "one failed open and not a corrupt
     /// index" applied to the cover's own file.
-    private static func writeAtomically(_ data: Data, to url: URL,
-                                        in directory: URL) throws {
+    private static func writeTemporary(_ data: Data, for url: URL,
+                                       in directory: URL) throws -> URL {
         let temporary = directory.appendingPathComponent(
             ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         do {
@@ -228,7 +297,10 @@ public enum DenPodCoverWriter {
         } catch {
             throw CoverError.writeFailed(error.localizedDescription)
         }
+        return temporary
+    }
 
+    private static func publish(_ temporary: URL, to url: URL) throws {
         do {
             if FileManager.default.fileExists(atPath: url.path) {
                 _ = try FileManager.default.replaceItemAt(url,
@@ -239,14 +311,6 @@ public enum DenPodCoverWriter {
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             throw CoverError.writeFailed(error.localizedDescription)
-        }
-
-        guard let attributes = try? FileManager.default.attributesOfItem(
-                  atPath: url.path),
-              let size = attributes[.size] as? NSNumber,
-              size.intValue == data.count else {
-            throw CoverError.wrongLength(
-                "\(url.lastPathComponent) is not \(data.count) bytes")
         }
     }
 }

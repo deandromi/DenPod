@@ -448,6 +448,40 @@ final class PlannerTests: XCTestCase {
         }
     }
 
+    func testBlanketAAC320ReplacesAHeldTrackWhoseDeliveredFormatIsNotProven() {
+        let source = track(1, path: "Music/a.flac", format: .flac)
+        let held = DeviceEntry(sourceHash: hash(1), path: "Music/a.flac",
+                               bytes: 1_000, format: .flac)
+        let plan = SyncPlanner.plan(
+            library: [source], device: snapshot([held]),
+            transformedBytes: [hash(1): 500], convertAllToAAC320: true)
+
+        XCTAssertEqual(plan.items.map(\.action), [.remove, .convertToAAC320])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/a.flac", "Music/a.m4a"])
+        XCTAssertEqual(plan.freedBytes, 1_000)
+        XCTAssertEqual(plan.requiredBytes, 500)
+    }
+
+    func testBlanketAAC320SkipsOnlyAHeldTrackWithProvenAAC320Delivery() {
+        let source = track(1, path: "Music/a.flac", format: .flac)
+        let held = DeviceEntry(sourceHash: hash(1), path: "Music/a.m4a",
+                               bytes: 500, format: .aacLC,
+                               bitrateKilobits: 320)
+        let plan = SyncPlanner.plan(library: [source], device: snapshot([held]),
+                                    convertAllToAAC320: true)
+        XCTAssertTrue(plan.isEmpty)
+    }
+
+    func testBlanketAAC320DoesNotAssumeAnUnknownBitrateIsAlready320() {
+        let source = track(1, path: "Music/a.flac", format: .flac)
+        let held = DeviceEntry(sourceHash: hash(1), path: "Music/a.m4a",
+                               bytes: 500, format: .aacLC)
+        let plan = SyncPlanner.plan(library: [source], device: snapshot([held]),
+                                    convertAllToAAC320: true)
+        XCTAssertEqual(plan.items.map(\.action), [.remove, .convertToAAC320])
+        XCTAssertEqual(plan.items.map(\.path), ["Music/a.m4a", "Music/a.m4a"])
+    }
+
     /// Without the switch the same files plan exactly as before: a playable
     /// file is a copy, a 24-bit one a reduction, a refused container a
     /// plain `.convert` that keeps the plan's path.

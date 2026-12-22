@@ -125,6 +125,7 @@ den_err den_input_init(den_input *in, den_wheel_read_fn read)
         return DEN_ERR_ARGUMENT;
     }
     burst_reset(in);
+    in->blocked_down = 0u;
     return DEN_OK;
 }
 
@@ -168,6 +169,7 @@ den_err den_input_poll(den_input *in, den_input_event *out)
      * detent after release. */
     if (raw.hold != 0u)
     {
+        in->blocked_down |= raw.down;
         if (raw.hold_changed != 0u)
         {
             burst_reset(in);
@@ -181,14 +183,20 @@ den_err den_input_poll(den_input *in, den_input_event *out)
     }
     if (raw.hold_changed != 0u)
     {
+        in->blocked_down |= raw.down;
         burst_reset(in);
         den_wheel_reset_quarter(&in->wheel);
         out->rows = 0;
         out->pressed = 0u;
-        out->down = raw.down;
+        out->down = 0u;
         out->ladder = 0u;
         return DEN_OK;
     }
+
+    /* A button first pressed under Hold stays blocked until its real release.
+     * Otherwise the first ordinary pass after the flip would adopt it as a
+     * fresh down state and could start a Menu hold that §6.6 forbids. */
+    in->blocked_down &= raw.down;
 
     window_expire(in);
 
@@ -237,8 +245,8 @@ den_err den_input_poll(den_input *in, den_input_event *out)
     }
 
     /* --- §6.4's five buttons: edges through, state through ---------------- */
-    out->pressed = raw.pressed;
-    out->down = raw.down;
+    out->pressed = (uint8_t)(raw.pressed & (uint8_t)~in->blocked_down);
+    out->down = (uint8_t)(raw.down & (uint8_t)~in->blocked_down);
 
     /* --- §6.2's ladder: "more than six rows in under 400 milliseconds" --- */
     out->ladder = (in->window_rows > DEN_INPUT_LADDER_ROWS) ? 1u : 0u;

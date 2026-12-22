@@ -664,6 +664,45 @@ final class ExecutorTests: XCTestCase {
         XCTAssertTrue(try inventory().isEmpty)
     }
 
+    func testUnknownConversionSizeRefusesTheWholePlanBeforeAnyRemoval() throws {
+        let item = PlanItem(action: .convert,
+                            sourceHash: ContentHash(String(repeating: "a", count: 64))!,
+                            path: "Music/unknown.m4a", bytes: nil)
+        let plan = SyncPlan(items: [item], requiredBytes: 0, freedBytes: 0,
+                            unknownSizes: 1, freeBytes: 1_000_000)
+        let report = SyncExecutor(volume: volume,
+                                  uploads: PreparedUploads([:])).execute(plan)
+        XCTAssertEqual(report.refusal, .unknownSizes(1))
+        XCTAssertTrue(report.entries.isEmpty)
+        XCTAssertTrue(try inventory().isEmpty)
+    }
+
+    func testFailedRemovalCannotBeFollowedByAnOverwriteOfTheSamePath() throws {
+        let oldBytes = Data("old bytes must survive".utf8)
+        let destination = try write(oldBytes, to: "Music/shared.flac")
+        let oldHash = try ContentHash.of(fileAt: destination)
+        let wrongHash = ContentHash(String(repeating: "f", count: 64))!
+        XCTAssertNotEqual(oldHash, wrongHash)
+        let new = try addTrack("new.flac", bytes: Data("new bytes".utf8),
+                               devicePath: "Music/shared.flac")
+        let plan = manualPlan([
+            PlanItem(action: .remove, sourceHash: wrongHash,
+                     path: "Music/shared.flac", bytes: 0),
+            PlanItem(action: .copy, sourceHash: new.track.contentHash,
+                     path: "Music/shared.flac", bytes: new.track.bytes),
+        ])
+
+        let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
+            new.track.contentHash: new.upload,
+        ])).execute(plan)
+
+        XCTAssertEqual(report.entries.count, 2)
+        XCTAssertFalse(report.entries[0].succeeded)
+        XCTAssertEqual(report.entries[1].result,
+                       .failed(.destinationOccupied(path: "Music/shared.flac")))
+        XCTAssertEqual(try bytes(at: "Music/shared.flac"), oldBytes)
+    }
+
     // MARK: - removals
 
     func testARemovalDoesNotDeleteAFileThatIsNotTheNamedContent() throws {
@@ -846,7 +885,7 @@ final class ExecutorTests: XCTestCase {
         XCTAssertEqual(plan.items.map(\.action), [.convert])
 
         let report = SyncExecutor(volume: volume, uploads: PreparedUploads([:]))
-            .execute(plan)
+            .execute(manualPlan(plan.items))
 
         XCTAssertEqual(report.entries.map(\.result), [.failed(.notPrepared(reason: nil))])
         XCTAssertTrue(try inventory().isEmpty)
@@ -865,10 +904,13 @@ final class ExecutorTests: XCTestCase {
         let alac = Data(repeating: 9, count: 64)
         try alac.write(to: artefact)
         let alacHash = try ContentHash.of(fileAt: artefact)
+        let measuredPlan = SyncPlanner.plan(
+            library: [source.track], device: emptyDevice(),
+            transformedBytes: [source.track.contentHash: UInt64(alac.count)])
 
         let report = SyncExecutor(volume: volume, uploads: PreparedUploads([
             source.track.contentHash: SyncUpload(file: artefact, hash: alacHash),
-        ])).execute(plan)
+        ])).execute(measuredPlan)
 
         XCTAssertEqual(report.entries.map(\.result), [.copied(bytes: 64)])
         XCTAssertEqual(try bytes(at: "Music/odd.flac"), alac)
@@ -908,19 +950,23 @@ final class ExecutorTests: XCTestCase {
             return url
         }
 
+        let id = UUID().uuidString
         let stale = [
-            try plant(".denpod-tmp-1111"),
-            try plant("Music/.denpod-tmp-2222"),
-            try plant(".denpod-index-3333.tmp"),
-            try plant(".denpod/.settings.bin-tmp-4444"),
-            try plant(".denpod/.sync-identities.json-tmp-5555"),
-            try plant("Covers/.abcd1234.rgb68.6666.tmp"),
+            try plant(".denpod-tmp-\(id)"),
+            try plant("Music/.denpod-tmp-\(id)"),
+            try plant(".denpod-index-\(id).tmp"),
+            try plant(".denpod/.settings.bin-tmp-\(id)"),
+            try plant(".denpod/.sync-identities.json-tmp-\(id)"),
+            try plant("Covers/.abcd1234abcd1234.rgb68.\(id).tmp"),
         ]
         let kept = [
             try plant("Music/Song.flac"),
             try plant(".hidden-notes"),
             try plant("Music/.normal-hidden"),
             try plant("Covers/abcd1234.rgb68"),
+            try plant(".notes-tmp-\(id)"),
+            try plant(".denpod-tmp-not-a-uuid"),
+            try plant("Covers/.not-a-cover.\(id).tmp"),
         ]
         let tempDir = volume.appendingPathComponent(".denpod-tmp-dir")
         try FileManager.default.createDirectory(at: tempDir,
@@ -943,10 +989,13 @@ final class ExecutorTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: link.path))
 
-        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".denpod-tmp-x"))
-        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".denpod-index-x.tmp"))
-        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".settings.json-tmp-x"))
-        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".hash.rgb112.x.tmp"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".denpod-tmp-\(id)"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".denpod-index-\(id).tmp"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(".settings.json-tmp-\(id)"))
+        XCTAssertTrue(SyncExecutor.isStaleTemporaryName(
+            ".abcd1234abcd1234.rgb112.\(id).tmp"))
+        XCTAssertFalse(SyncExecutor.isStaleTemporaryName(".notes-tmp-\(id)"))
+        XCTAssertFalse(SyncExecutor.isStaleTemporaryName(".denpod-tmp-x"))
         XCTAssertFalse(SyncExecutor.isStaleTemporaryName("Song.flac"))
         XCTAssertFalse(SyncExecutor.isStaleTemporaryName(".denpod"))
         XCTAssertFalse(SyncExecutor.isStaleTemporaryName("denpod-index"))

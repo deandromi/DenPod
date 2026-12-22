@@ -195,14 +195,24 @@ jobs:
       # Twelve parsers, three seeds by default, under ASan+UBSan with
       # -fno-sanitize-recover=all: a crash, a leak-shaped timeout or an
       # undefined behaviour report fails the job. The budget is an input so a
-      # hand-run can be longer than the nightly one.
+      # hand-run can be longer than the nightly one. The inputs arrive through
+      # env, never string-interpolated into this script (a dispatch value could
+      # otherwise rewrite the shell), and their shape is checked before the
+      # fuzzer sees them.
       - name: Multi-seed ASan+UBSan 12-parser fuzz campaign
         id: fuzz
+        env:
+          FUZZ_ITERS: ${{ inputs.fuzz_iters || '2000' }}
+          FUZZ_SEEDS: ${{ inputs.fuzz_seeds || '42,1337,9001' }}
         run: |
           set -euo pipefail
+          echo "$FUZZ_ITERS" | grep -Eq '^[0-9]+$' || {
+            echo "fuzz: REFUSED --iters '$FUZZ_ITERS' (digits only)" >&2; exit 2; }
+          echo "$FUZZ_SEEDS" | grep -Eq '^[0-9]+(,[0-9]+)*$' || {
+            echo "fuzz: REFUSED --seeds '$FUZZ_SEEDS' (comma-separated digits)" >&2; exit 2; }
           python3 tools/fuzz/run_fuzz.py \
-            --iters "${{ inputs.fuzz_iters || '2000' }}" \
-            --seeds "${{ inputs.fuzz_seeds || '42,1337,9001' }}" \
+            --iters "$FUZZ_ITERS" \
+            --seeds "$FUZZ_SEEDS" \
             --jobs 4 \
             --json build/tools/fuzz-summary.json
 

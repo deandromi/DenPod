@@ -320,6 +320,183 @@ static int check_exact(den_flac *f, const char *name, uint32_t chunk,
     return 0;
 }
 
+/* --- synthetic frames for bounds and escaped Rice partitions ------------- */
+
+typedef struct
+{
+    uint8_t *bytes;
+    uint32_t capacity;
+    uint32_t bit;
+    int overflow;
+} flac_bit_writer;
+
+static void flac_put_bit(flac_bit_writer *w, uint32_t bit)
+{
+    uint32_t byte = w->bit >> 3;
+    uint32_t offset = w->bit & 7u;
+
+    if (byte >= w->capacity)
+    {
+        w->overflow = 1;
+        return;
+    }
+    if (offset == 0u)
+    {
+        w->bytes[byte] = 0u;
+    }
+    if (bit != 0u)
+    {
+        w->bytes[byte] |= (uint8_t)(0x80u >> offset);
+    }
+    w->bit += 1u;
+}
+
+static void flac_put_bits(flac_bit_writer *w, uint32_t value, uint32_t count)
+{
+    uint32_t i;
+
+    for (i = count; i > 0u; i--)
+    {
+        flac_put_bit(w, (value >> (i - 1u)) & 1u);
+    }
+}
+
+static void flac_align_writer(flac_bit_writer *w)
+{
+    while ((w->bit & 7u) != 0u)
+    {
+        flac_put_bit(w, 0u);
+    }
+}
+
+static uint8_t flac_header_crc8(const uint8_t *bytes, uint32_t len)
+{
+    uint8_t crc = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < len; i++)
+    {
+        uint32_t bit;
+
+        crc ^= bytes[i];
+        for (bit = 0u; bit < 8u; bit++)
+        {
+            crc = ((crc & 0x80u) != 0u)
+                      ? (uint8_t)((uint8_t)(crc << 1) ^ 0x07u)
+                      : (uint8_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static uint32_t flac_stream_prefix(uint8_t *out, uint32_t capacity,
+                                   uint32_t blocksize, uint32_t total_samples)
+{
+    flac_bit_writer w;
+
+    if (capacity < 42u)
+    {
+        return 0u;
+    }
+    memset(out, 0, 42u);
+    memcpy(out, "fLaC", 4u);
+    out[4] = 0x80u; /* last metadata block, STREAMINFO */
+    out[7] = 34u;
+    out[8] = (uint8_t)(blocksize >> 8);
+    out[9] = (uint8_t)blocksize;
+    out[10] = (uint8_t)(blocksize >> 8);
+    out[11] = (uint8_t)blocksize;
+
+    w.bytes = out;
+    w.capacity = capacity;
+    w.bit = 18u * 8u; /* STREAMINFO's packed rate/channels/bps/samples */
+    w.overflow = 0;
+    flac_put_bits(&w, 44100u, 20u);
+    flac_put_bits(&w, 0u, 3u);  /* mono */
+    flac_put_bits(&w, 15u, 5u); /* 16 bits per sample */
+    flac_put_bits(&w, 0u, 4u);  /* high half of the 36-bit sample count */
+    flac_put_bits(&w, total_samples, 32u);
+    return (w.overflow != 0) ? 0u : 42u;
+}
+
+static void flac_frame_header(flac_bit_writer *w, uint32_t frame_offset,
+                              uint32_t blocksize)
+{
+    uint8_t crc;
+
+    flac_put_bits(w, 0xfff8u, 16u); /* sync, fixed blocking strategy */
+    flac_put_bits(w, 6u, 4u);       /* 8-bit blocksize-1 follows */
+    flac_put_bits(w, 9u, 4u);       /* 44100 Hz */
+    flac_put_bits(w, 0u, 4u);       /* independent mono */
+    flac_put_bits(w, 4u, 3u);       /* 16 bits per sample */
+    flac_put_bit(w, 0u);            /* reserved */
+    flac_put_bits(w, 0u, 8u);       /* frame number zero */
+    flac_put_bits(w, blocksize - 1u, 8u);
+    crc = flac_header_crc8(w->bytes + frame_offset, 6u);
+    flac_put_bits(w, crc, 8u);
+}
+
+static const int16_t s_escaped_samples[16] = {
+    0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -8, 0
+};
+
+static uint32_t flac_escaped_stream(uint8_t *out, uint32_t capacity,
+                                    uint32_t method_type)
+{
+    uint32_t prefix = flac_stream_prefix(out, capacity, 16u, 16u);
+    uint32_t rice_bits = 4u + method_type;
+    flac_bit_writer w;
+    uint32_t i;
+
+    if (prefix == 0u)
+    {
+        return 0u;
+    }
+    w.bytes = out;
+    w.capacity = capacity;
+    w.bit = prefix * 8u;
+    w.overflow = 0;
+    flac_frame_header(&w, prefix, 16u);
+
+    flac_put_bit(&w, 0u);       /* subframe padding */
+    flac_put_bits(&w, 8u, 6u);  /* FIXED, predictor order zero */
+    flac_put_bit(&w, 0u);       /* no wasted bits */
+    flac_put_bits(&w, method_type, 2u);
+    flac_put_bits(&w, 0u, 4u);  /* one partition */
+    flac_put_bits(&w, (1u << rice_bits) - 1u, rice_bits); /* escape */
+    flac_put_bits(&w, 4u, 5u);  /* signed four-bit raw residuals */
+    for (i = 0u; i < 16u; i++)
+    {
+        flac_put_bits(&w, (uint32_t)(int32_t)s_escaped_samples[i] & 0x0fu, 4u);
+    }
+    flac_align_writer(&w);
+    flac_put_bits(&w, 0u, 16u); /* the decoder intentionally skips CRC-16 */
+    return (w.overflow != 0) ? 0u : ((w.bit + 7u) >> 3);
+}
+
+static uint32_t flac_truncated_lpc_stream(uint8_t *out, uint32_t capacity)
+{
+    uint32_t prefix = flac_stream_prefix(out, capacity, 32u, 32u);
+    flac_bit_writer w;
+
+    if (prefix == 0u)
+    {
+        return 0u;
+    }
+    w.bytes = out;
+    w.capacity = capacity;
+    w.bit = prefix * 8u;
+    w.overflow = 0;
+    flac_frame_header(&w, prefix, 32u);
+
+    flac_put_bit(&w, 0u);
+    flac_put_bits(&w, 63u, 6u); /* LPC order 32: 32 warm-up samples follow */
+    flac_put_bit(&w, 0u);
+    flac_align_writer(&w);
+    flac_put_bits(&w, 0u, 32u); /* no warm-up/coefficient bits; exceed MIN_FRAME */
+    return (w.overflow != 0) ? 0u : ((w.bit + 7u) >> 3);
+}
+
 /* --- the cases ---------------------------------------------------------- */
 
 static int test_corpus_exact_and_refused(void)
@@ -553,6 +730,56 @@ static int test_damaged_frame_is_skipped(void)
     return 0;
 }
 
+static int test_escaped_rice_partitions(void)
+{
+    static den_flac decoder;
+    uint8_t stream[512];
+    uint32_t method_type;
+
+    for (method_type = 0u; method_type <= 1u; method_type++)
+    {
+        uint32_t len = flac_escaped_stream(stream, sizeof(stream), method_type);
+        uint32_t pairs = 0u;
+        uint32_t frames = 0u;
+        uint32_t i;
+        int32_t st;
+
+        CHECK(len != 0u);
+        st = run_decode(&decoder, stream, len, 4096u, PULL_CHUNK, s_out,
+                        &pairs, s_frames, &frames);
+        CHECK_EQ(st, (int32_t)DEN_FLAC_DONE);
+        CHECK_EQ(decoder.bad_frames, 0u);
+        CHECK_EQ(frames, 1u);
+        CHECK_EQ(pairs, 16u);
+        for (i = 0u; i < 16u; i++)
+        {
+            CHECK_EQ(s_out[2u * i], s_escaped_samples[i]);
+            CHECK_EQ(s_out[(2u * i) + 1u], s_escaped_samples[i]);
+        }
+    }
+    return 0;
+}
+
+static int test_truncated_lpc_is_not_decoded_from_padding(void)
+{
+    static den_flac decoder;
+    uint8_t stream[512];
+    uint32_t len = flac_truncated_lpc_stream(stream, sizeof(stream));
+    uint32_t pairs = 0u;
+    uint32_t frames = 0u;
+    int32_t st;
+
+    CHECK(len != 0u);
+    st = run_decode(&decoder, stream, len, 4096u, PULL_CHUNK, s_out,
+                    &pairs, s_frames, &frames);
+    CHECK_EQ(st, (int32_t)DEN_FLAC_DONE);
+    CHECK_EQ(decoder.bad_frames, 1u);
+    CHECK_EQ(frames, 0u);
+    CHECK_EQ(pairs, 0u);
+    CHECK_EQ(decoder.has_frame, 0u);
+    return 0;
+}
+
 static int test_not_a_flac_stream(void)
 {
     static den_flac decoder;
@@ -740,6 +967,9 @@ int main(int argc, char **argv)
         { "one frame per feed call", test_one_frame_per_call },
         { "one metadata unit per feed call", test_one_metadata_unit_per_call },
         { "a damaged frame is skipped and counted", test_damaged_frame_is_skipped },
+        { "4-bit and 5-bit escaped Rice partitions", test_escaped_rice_partitions },
+        { "truncated LPC is not decoded from padding",
+          test_truncated_lpc_is_not_decoded_from_padding },
         { "not a flac stream", test_not_a_flac_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },

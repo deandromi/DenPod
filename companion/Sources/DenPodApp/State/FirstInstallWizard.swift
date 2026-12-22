@@ -77,6 +77,21 @@ public struct FirstInstallTarget: Equatable, Sendable {
         self.wholeDiskLayoutKnown = wholeDiskLayoutKnown
         self.isManualSelection = isManualSelection
     }
+
+    /// The single app-side raw-write decision for this target. Unknown layout
+    /// is a refusal, not permission to aim physical offsets at a disk.
+    public var rawWriteRefusalMessage: String? {
+        if isShroudedSyncLUN { return RawDiskSafety.shroudedLUNRefusalMessage }
+        return RawDiskSafety.refusalMessage(for: RawDiskFacts(
+            usbProductName: usbProductName,
+            usbVendorID: usbVendorID,
+            usbProductID: usbProductID,
+            wholeDiskLayoutKnown: wholeDiskLayoutKnown))
+    }
+
+    public var isRawWriteRefused: Bool {
+        rawWriteRefusalMessage != nil
+    }
 }
 
 /// One step of the prepare pipeline, in the only order it runs.
@@ -185,9 +200,11 @@ public final class FirstInstallWizardController {
     public typealias FirmwareVerifier = @Sendable (_ partURL: URL, _ manifest: UpdateManifest) -> String?
     public typealias WorkspaceEjectFallback = @MainActor (_ disk: String, _ volumeName: String) async -> Bool
 
-    /// The Service Mode unlock attempts before the pipeline gives up — the
-    /// same bound the repair wizard asks with.
-    private static let maxUnlockAttempts = 6
+    /// The Service Mode unlock attempt backstop before the pipeline gives
+    /// up — the same bound the repair wizard asks with. The 10-second
+    /// confirmation window governs first at the retry delay; this cap only
+    /// stops a misconfigured zero delay from spinning.
+    private static let maxUnlockAttempts = 40
 
     public private(set) var stage: FirstInstallStage = .welcome
     public private(set) var target: FirstInstallTarget?
@@ -220,6 +237,12 @@ public final class FirstInstallWizardController {
     @ObservationIgnored private let firmwareVerifier: FirmwareVerifier
     @ObservationIgnored private let workspaceEjectFallback: WorkspaceEjectFallback
     @ObservationIgnored private let unlockRetryDelayNanoseconds: UInt64
+    /// The existing 10-second confirmation window a Centre hold gets. The
+    /// bootloader's confirm is nonblocking — it samples the physical hold
+    /// and refuses immediately with DATA_PROTECT until Centre has been held
+    /// continuously for its confirm interval — so this window, not a
+    /// device-side wait, is what the retry loop may spend.
+    @ObservationIgnored private let unlockConfirmationWindowNanoseconds: UInt64
     @ObservationIgnored private let backupPollIntervalNanoseconds: UInt64
     @ObservationIgnored private let postEjectHoldNanoseconds: UInt64
     @ObservationIgnored private let dfuSuccessHoldNanoseconds: UInt64
@@ -300,7 +323,7 @@ public final class FirstInstallWizardController {
         guard let target else { return false }
         return !target.isManualSelection && !target.isDFU && !target.bsdDisk.isEmpty
             && target.usbSerial == checkpoint.serial && target.wholeDiskLayoutKnown
-            && !InstallWizardModel.isSystemDisk(target.bsdDisk) && !Self.isTargetShrouded(target)
+            && !InstallWizardModel.isSystemDisk(target.bsdDisk) && !Self.isTargetRawWriteRefused(target)
     }
 
     public func discardRecovery() {
@@ -373,7 +396,8 @@ public final class FirstInstallWizardController {
             guard FirstInstallWizardController.isMountedVolume(url, on: disk) else { return false }
             return (try? NSWorkspace.shared.unmountAndEjectDevice(at: url)) != nil
         },
-        unlockRetryDelayNanoseconds: UInt64 = 600_000_000,
+        unlockRetryDelayNanoseconds: UInt64 = 250_000_000,
+        unlockConfirmationWindowNanoseconds: UInt64 = 10_000_000_000,
         backupPollIntervalNanoseconds: UInt64 = 400_000_000,
         postEjectHoldNanoseconds: UInt64 = 950_000_000,
         dfuSuccessHoldNanoseconds: UInt64 = 900_000_000
@@ -398,6 +422,7 @@ public final class FirstInstallWizardController {
         self.firmwareVerifier = firmwareVerifier
         self.workspaceEjectFallback = workspaceEjectFallback
         self.unlockRetryDelayNanoseconds = unlockRetryDelayNanoseconds
+        self.unlockConfirmationWindowNanoseconds = unlockConfirmationWindowNanoseconds
         self.backupPollIntervalNanoseconds = backupPollIntervalNanoseconds
         self.postEjectHoldNanoseconds = postEjectHoldNanoseconds
         self.dfuSuccessHoldNanoseconds = dfuSuccessHoldNanoseconds
@@ -436,7 +461,7 @@ public final class FirstInstallWizardController {
 
     public var canStartPrepare: Bool {
         guard resumeDescription == nil, !isResolvingTarget, let target, !target.bsdDisk.isEmpty, !target.isDFU,
-              !Self.isTargetShrouded(target),
+              !Self.isTargetRawWriteRefused(target),
               !InstallWizardModel.isSystemDisk(target.bsdDisk),
               isVolumeNameValid, understandsLoss,
               !backupDestinationMissing, !insufficientFreeSpace else {
@@ -609,7 +634,7 @@ public final class FirstInstallWizardController {
 
         guard checkpoint == nil, canStartPrepare, let currentTarget = target else {
             if let currentTarget = target,
-               currentTarget.isDFU || Self.isTargetShrouded(currentTarget)
+               currentTarget.isDFU || Self.isTargetRawWriteRefused(currentTarget)
                    || InstallWizardModel.isSystemDisk(currentTarget.bsdDisk)
                    || currentTarget.bsdDisk.isEmpty {
                 let message = Self.illegalTargetMessage(currentTarget)
@@ -645,7 +670,7 @@ public final class FirstInstallWizardController {
             guard !Task.isCancelled else { return false }
             if let live = await targetResolver() {
                 return live.bsdDisk == selected.bsdDisk && Self.targetKey(live) == Self.targetKey(selected)
-                    && !live.isDFU && !Self.isTargetShrouded(live)
+                    && !live.isDFU && !Self.isTargetRawWriteRefused(live)
             }
             // Only retry discovery. Never replay a destructive command.
             guard attempt < 6, selected.usbSerial?.isEmpty == false else { return false }
@@ -771,11 +796,22 @@ public final class FirstInstallWizardController {
         let needsWrite: Bool
         if case .installed = preparedStep { needsWrite = false } else { needsWrite = true }
         // 3. Service Mode held read-only must be unlocked by a Centre hold
-        // before anything writes; ask a bounded number of times.
+        // before anything writes. The bootloader's confirm is nonblocking: it
+        // samples the physical Centre hold and refuses immediately with
+        // DATA_PROTECT until Centre has been held continuously for its
+        // confirm interval, so the confirmation window lives here. Only a
+        // definitive refusal (`.awaitingHardwareConfirm`) is retried, with a
+        // short delay, inside the existing 10-second window and the attempt
+        // backstop — never forever, and never an ambiguous transport failure,
+        // which the helper has already answered with relock cleanup.
         let serviceState = serviceModeStateProvider()
         if needsWrite && serviceState.isServiceMode && serviceState.isReadOnly {
             var didUnlockServiceMode = false
-            for attempt in 1...Self.maxUnlockAttempts {
+            let windowStart = Date()
+            let windowSeconds = Double(unlockConfirmationWindowNanoseconds) / 1_000_000_000
+            var attempt = 0
+            while attempt < Self.maxUnlockAttempts {
+                attempt += 1
                 if Task.isCancelled { return }
                 prepareSubstep = .awaitingServiceUnlock(attempt: attempt)
                 let unlock = await unlockRequester()
@@ -791,23 +827,39 @@ public final class FirstInstallWizardController {
                     break
                 }
                 if case let .failed(message) = unlock {
+                    // A failed request is not a Centre refusal. An ambiguous
+                    // transport failure may have reached the device — the
+                    // helper runs its relock cleanup for exactly those — so
+                    // it fails here instead of being retried as a plain
+                    // refusal. A cancelled authorization fails too.
                     appendTranscript("Service Mode unlock error: \(message)")
-                    if message.localizedCaseInsensitiveContains("cancel") {
-                        await failPrepare(stepTitle: "Service Mode Unlock",
-                                          message: message)
-                        return
-                    }
-                } else {
-                    appendTranscript(
-                        "Waiting for Centre hold on DenPod (attempt \(attempt)/\(Self.maxUnlockAttempts))…")
+                    await failPrepare(stepTitle: "Service Mode Unlock",
+                                      message: message)
+                    return
                 }
-                if attempt < Self.maxUnlockAttempts {
-                    try? await Task.sleep(nanoseconds: unlockRetryDelayNanoseconds)
-                }
+                // `.awaitingHardwareConfirm`: a definitive DATA_PROTECT
+                // refusal. Keep holding Centre; retry inside the window.
+                appendTranscript(
+                    "Waiting for Centre hold on DenPod (attempt \(attempt)/\(Self.maxUnlockAttempts))…")
+                if attempt >= Self.maxUnlockAttempts { break }
+                if Date().timeIntervalSince(windowStart) >= windowSeconds { break }
+                try? await Task.sleep(nanoseconds: unlockRetryDelayNanoseconds)
             }
             guard didUnlockServiceMode else {
                 let message = "Still waiting for Centre confirmation on your "
                     + "DenPod. Nothing was prepared — hold Centre and try again."
+                appendTranscript(message)
+                await failPrepare(stepTitle: "Service Mode Unlock", message: message)
+                return
+            }
+            // Verify the status the unlock reported before anything writes:
+            // an unlock claim the device still answers read-only is not an
+            // unlock, and no format may run against it. `failPrepare` runs
+            // the pipeline's own exactly-once relock cleanup.
+            let verifiedState = serviceModeStateProvider()
+            if verifiedState.isServiceMode && verifiedState.isReadOnly {
+                let message = "The DenPod still reports read-only after the unlock. "
+                    + "Nothing was prepared — hold Centre and try again."
                 appendTranscript(message)
                 await failPrepare(stepTitle: "Service Mode Unlock", message: message)
                 return
@@ -1147,20 +1199,15 @@ public final class FirstInstallWizardController {
             return "Refusing /dev/\(target.bsdDisk): that is the macOS "
                 + "startup disk, never an installation target."
         }
-        if Self.isTargetShrouded(target) {
-            return RawDiskSafety.shroudedLUNRefusalMessage
+        if let refusal = target.rawWriteRefusalMessage {
+            return refusal
         }
         return "The device's disk identifier could not be read, so no "
             + "step that writes can run."
     }
 
-    private static func isTargetShrouded(_ target: FirstInstallTarget) -> Bool {
-        if target.isShroudedSyncLUN { return true }
-        return RawDiskSafety.assess(RawDiskFacts(
-            usbProductName: target.usbProductName,
-            usbVendorID: target.usbVendorID,
-            usbProductID: target.usbProductID,
-            wholeDiskLayoutKnown: target.wholeDiskLayoutKnown)) == .shroudedSyncLUN
+    private static func isTargetRawWriteRefused(_ target: FirstInstallTarget) -> Bool {
+        target.isRawWriteRefused
     }
 
     // MARK: - production wiring

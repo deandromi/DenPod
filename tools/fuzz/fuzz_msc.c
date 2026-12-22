@@ -34,6 +34,22 @@
 static uint8_t s_disk[FUZZ_DISK_SECTORS * DEN_MSC_SECTOR_BYTES];
 static struct den_msc s_msc;
 
+/* The geometry the harness declares to den_msc, and the whole-disk geometry
+ * the shroud probe uses. The fake disk refuses anything outside the geometry
+ * it is given, so a den_msc that reaches past its declared window is refused
+ * instead of being silently served from the backing store -- the backing
+ * store is larger than the window on purpose, and that difference is what
+ * the refusal has to catch. A count of zero means the whole disk, which is
+ * the geometry the firmware builds for its shroud probe. */
+struct fake_disk
+{
+    uint64_t base;
+    uint64_t count;
+};
+
+static struct fake_disk s_window;
+static struct fake_disk s_whole_disk = { 0u, 0u };
+
 struct fake_usb
 {
     struct den_msc *msc;
@@ -65,19 +81,40 @@ static struct fake_usb s_usb;
 static bool disk_read(void *context, uint64_t sector, uint32_t count,
                       void *buffer)
 {
+    const struct fake_disk *disk = (const struct fake_disk *)context;
     uint8_t *out = (uint8_t *)buffer;
-    uint32_t i;
+    uint64_t rel;
+    size_t bytes;
+    size_t i;
 
-    (void)context;
-    if (sector > (uint64_t)FUZZ_DISK_SECTORS)
+    /* The backing store, overflow-safe: sector + count may not pass its end. */
+    if (sector >= (uint64_t)FUZZ_DISK_SECTORS)
     {
         return false;
     }
-    if (count > (uint32_t)FUZZ_DISK_SECTORS - (uint32_t)sector)
+    if ((uint64_t)count > (uint64_t)FUZZ_DISK_SECTORS - sector)
     {
         return false;
     }
-    for (i = 0u; i < count * DEN_MSC_SECTOR_BYTES; ++i)
+    /* The window declared to den_msc: [base, base + count). */
+    if (disk->count != 0u)
+    {
+        if (sector < disk->base)
+        {
+            return false;
+        }
+        rel = sector - disk->base;
+        if (rel >= disk->count)
+        {
+            return false;
+        }
+        if ((uint64_t)count > disk->count - rel)
+        {
+            return false;
+        }
+    }
+    bytes = (size_t)count * DEN_MSC_SECTOR_BYTES;
+    for (i = 0u; i < bytes; ++i)
     {
         out[i] = s_disk[(size_t)(sector * DEN_MSC_SECTOR_BYTES) + i];
     }
@@ -87,19 +124,38 @@ static bool disk_read(void *context, uint64_t sector, uint32_t count,
 static bool disk_write(void *context, uint64_t sector, uint32_t count,
                        const void *buffer)
 {
+    const struct fake_disk *disk = (const struct fake_disk *)context;
     const uint8_t *in = (const uint8_t *)buffer;
-    uint32_t i;
+    uint64_t rel;
+    size_t bytes;
+    size_t i;
 
-    (void)context;
-    if (sector > (uint64_t)FUZZ_DISK_SECTORS)
+    if (sector >= (uint64_t)FUZZ_DISK_SECTORS)
     {
         return false;
     }
-    if (count > (uint32_t)FUZZ_DISK_SECTORS - (uint32_t)sector)
+    if ((uint64_t)count > (uint64_t)FUZZ_DISK_SECTORS - sector)
     {
         return false;
     }
-    for (i = 0u; i < count * DEN_MSC_SECTOR_BYTES; ++i)
+    if (disk->count != 0u)
+    {
+        if (sector < disk->base)
+        {
+            return false;
+        }
+        rel = sector - disk->base;
+        if (rel >= disk->count)
+        {
+            return false;
+        }
+        if ((uint64_t)count > disk->count - rel)
+        {
+            return false;
+        }
+    }
+    bytes = (size_t)count * DEN_MSC_SECTOR_BYTES;
+    for (i = 0u; i < bytes; ++i)
     {
         s_disk[(size_t)(sector * DEN_MSC_SECTOR_BYTES) + i] = in[i];
     }
@@ -420,14 +476,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     usb.bulk_rx = usb_bulk_rx;
     usb.bulk_stall = usb_bulk_stall;
 
-    disk.sector_count_512 = 64u;
-    disk.base_sector_512 = (size >= 8u) ? den_fuzz_le32(data + 4u) % 64u : 0u;
+    s_window.base = (size >= 8u) ? (uint64_t)(den_fuzz_le32(data + 4u) % 64u)
+                                 : 0u;
+    s_window.count = 64u;
+    disk.sector_count_512 = s_window.count;
+    disk.base_sector_512 = s_window.base;
     disk.read_only = (data[0] & 0x04u) != 0u;
     disk.read_512 = disk_read;
     disk.write_512 = disk_write;
     disk.flush = disk_flush;
     disk.on_eject = disk_eject;
-    disk.context = NULL;
+    disk.context = &s_window;
 
     if (den_msc_init(&s_msc, &usb, &disk) != DEN_OK)
     {
@@ -457,7 +516,43 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
     geometry(data, size);
+
+    /* The shroud probe reads physical sector 0, so it gets the whole-disk
+     * geometry the firmware builds for it (base 0, count 0, read-only) --
+     * not the windowed LUN, which could not answer sector 0 at all. */
     probe = disk;
+    probe.sector_count_512 = 0u;
+    probe.base_sector_512 = 0u;
+    probe.read_only = true;
+    probe.write_512 = NULL;
+    probe.flush = NULL;
+    probe.on_eject = NULL;
+    probe.context = &s_whole_disk;
     (void)den_msc_detect_shrouded_base(&probe);
+
+    /* The fake disk must refuse exactly what the declared window excludes:
+     * one sector past its end and one below its base. A fake that answered
+     * outside the window would hide a den_msc that reaches past it, so the
+     * fidelity is checked on every input rather than assumed. */
+    {
+        uint8_t sector_buf[DEN_MSC_SECTOR_BYTES];
+
+        if (!disk_read(&s_window, s_window.base, 1u, sector_buf))
+        {
+            den_fuzz_violation("fuzz_msc", "an in-window read was refused");
+        }
+        if (disk_read(&s_window, s_window.base + s_window.count, 1u,
+                      sector_buf))
+        {
+            den_fuzz_violation("fuzz_msc",
+                               "a read past the declared window was answered");
+        }
+        if (s_window.base != 0u
+            && disk_read(&s_window, s_window.base - 1u, 1u, sector_buf))
+        {
+            den_fuzz_violation("fuzz_msc",
+                               "a read below the declared window was answered");
+        }
+    }
     return 0;
 }

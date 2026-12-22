@@ -342,6 +342,37 @@ static uint32_t frame_mismatches(void)
     return mismatches;
 }
 
+static int test_albums_az_rail_uses_unsigned_initial_bytes(void)
+{
+    /* UTF-8 for "Édith": the first byte is 0xC3, not a negative char. */
+    static const char non_ascii[] = {
+        (char)0xC3, (char)0x89, 'd', 'i', 't', 'h', '\0'
+    };
+
+    setup_frame();
+    den_ui_albums_draw_az_rail(&frame, non_ascii);
+    save_ref_pixels();
+
+    /* Unsigned comparison puts a high-bit leading byte above 'Z', just as
+     * it does on the device; signed-char hosts used to select 'A' instead. */
+    setup_frame();
+    den_ui_albums_draw_az_rail(&frame, "Z");
+    CHECK_EQ(frame_mismatches(), 0u);
+
+    setup_frame();
+    den_ui_albums_draw_az_rail(&frame, "A");
+    CHECK(frame_mismatches() > 0u);
+
+    /* ASCII case folding is unchanged by the byte-width fix. */
+    setup_frame();
+    den_ui_albums_draw_az_rail(&frame, "a");
+    save_ref_pixels();
+    setup_frame();
+    den_ui_albums_draw_az_rail(&frame, "A");
+    CHECK_EQ(frame_mismatches(), 0u);
+    return 0;
+}
+
 static int test_albums_sliding_window_matches_full(void)
 {
     static const char *const titles[4] = {
@@ -544,6 +575,8 @@ static const struct den_test_case cases[] = {
       test_album_info_draw_editorial_and_tracks },
     { "albums_header_long_meta_clipped",
       test_albums_header_long_meta_clipped },
+    { "albums_az_rail_uses_unsigned_initial_bytes",
+      test_albums_az_rail_uses_unsigned_initial_bytes },
     { "albums_sliding_window_matches_full",
       test_albums_sliding_window_matches_full },
     { "albums_sliding_window_out_of_window",

@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <limits.h>
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -139,13 +140,21 @@ static unsigned char *load_file(char *filename, int *bufsize,
 
     if (fstat(fd, &s) < 0)
         _ERR("Checking filesize of input file %s", filename);
-    *bufsize = s.st_size;
+    if (s.st_size <= 0)
+        _ERR("Input file %s is empty", filename);
+    /* The size is carried in an int and later padded with +0xf: refuse what
+     * would truncate the off_t or overflow the signed addition. */
+    if (s.st_size > (off_t)(INT_MAX - 0x10))
+        _ERR("Input file %s is too large", filename);
+    *bufsize = (int)s.st_size;
 
     if (is_rbbl) {
         /* Read Rockbox header */
         if (read(fd, header, sizeof(header)) != sizeof(header))
             _ERR("Could not read file %s", filename);
         *bufsize -= sizeof(header);
+        if (*bufsize <= 0)
+            _ERR("Input file %s contains no payload", filename);
 
         for (i = 0; i < NUM_MODELS; i++)
             if (memcmp(ipod_identity[i].rb_model_name, header + 4, 4) == 0)
@@ -192,9 +201,10 @@ unsigned char *mkdfu(int dfu_type, char *dfu_arg, int* dfu_size,
 {
     const struct ipod_models *model = NULL;
     unsigned char *dfu_buf = NULL;
-    unsigned char *f_buf;
-    int f_size;
-    uint32_t padded_bl_size;
+    unsigned char *f_buf = NULL;
+    int f_size = 0;
+    uint32_t padded_bl_size = 0;
+    int64_t total_size = 0;
     uint32_t cert_off, cert_sz;
     off_t cur_off;
     char *dfu_desc;
@@ -208,9 +218,11 @@ unsigned char *mkdfu(int dfu_type, char *dfu_arg, int* dfu_size,
             if (f_buf == NULL)
                 goto error;
             /* IM3 data size should be padded to 16 */
-            padded_bl_size = ((f_size + 0xf) & ~0xf);
-            *dfu_size = BIN_OFFSET + (model->dualboot_install_size +
-                         (IM3HDR_SZ - (int)IM3INFO_SZ) + (int)padded_bl_size);
+            padded_bl_size = ((uint32_t)f_size + 0xfu) & ~0xfu;
+            /* Widened on purpose: the sum is checked against DFU_MAXSIZE
+             * below, and an int sum could overflow before that check. */
+            total_size = (int64_t)BIN_OFFSET + model->dualboot_install_size
+                       + (IM3HDR_SZ - (int)IM3INFO_SZ) + (int64_t)padded_bl_size;
             dfu_desc = (dfu_type == DFU_INST_SINGLE) ? "BL installer (single)"
                                                      : "BL installer";
             break;
@@ -225,7 +237,7 @@ unsigned char *mkdfu(int dfu_type, char *dfu_arg, int* dfu_size,
             if (!model)
                 _ERR("Platform name \"%s\" unknown", dfu_arg);
 
-            *dfu_size = BIN_OFFSET + model->dualboot_uninstall_size;
+            total_size = (int64_t)BIN_OFFSET + model->dualboot_uninstall_size;
             dfu_desc = "BL uninstaller";
             break;
 
@@ -235,10 +247,15 @@ unsigned char *mkdfu(int dfu_type, char *dfu_arg, int* dfu_size,
             if (f_buf == NULL)
                 goto error;
             /* IM3 data size should be padded to 16 */
-            *dfu_size = BIN_OFFSET + ((f_size + 0xf) & ~0xf);
+            total_size = (int64_t)BIN_OFFSET + (((int64_t)f_size + 0xf) & ~0xf);
             dfu_desc = "raw binary";
             break;
     }
+
+    /* Refuse before the size is narrowed to int or a buffer is allocated. */
+    if (total_size > DFU_MAXSIZE)
+        _ERR("DFU image (%ld bytes) too big", (long)total_size);
+    *dfu_size = (int)total_size;
 
     printf("[INFO] Building DFU:\n");
     printf("[INFO]  type:         %s\n", dfu_desc);
@@ -253,9 +270,6 @@ unsigned char *mkdfu(int dfu_type, char *dfu_arg, int* dfu_size,
         printf("[INFO]  RB name:      %s\n", model->rb_model_name);
         printf("[INFO]  RB num:       %d\n", model->rb_model_num);
     }
-
-    if (*dfu_size > DFU_MAXSIZE)
-        _ERR("DFU image (%d bytes) too big", *dfu_size);
 
     dfu_buf = calloc(*dfu_size, 1);
     if (!dfu_buf)
@@ -309,10 +323,13 @@ unsigned char *mkdfu(int dfu_type, char *dfu_arg, int* dfu_size,
             break;
     }
 
+    free(f_buf);
     return dfu_buf;
 
 error:
     if (dfu_buf)
         free(dfu_buf);
+    if (f_buf)
+        free(f_buf);
     return NULL;
 }

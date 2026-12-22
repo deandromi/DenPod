@@ -897,6 +897,26 @@ static int check_queue(const den_prefs_queue_record *q, uint16_t count,
     return 0;
 }
 
+static int queue_matches(const den_prefs_queue_record *q, uint16_t count,
+                         uint16_t cursor, uint32_t elapsed_ms, uint64_t base)
+{
+    uint32_t i;
+
+    if ((q->count != count) || (q->cursor != cursor)
+        || (q->elapsed_ms != elapsed_ms))
+    {
+        return 0;
+    }
+    for (i = 0u; i < (uint32_t)count; ++i)
+    {
+        if (q->hashes[i] != queue_hash(base, i))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void put_le16(uint8_t *at, uint16_t value)
 {
     at[0] = (uint8_t)(value & 0xFFu);
@@ -1052,6 +1072,56 @@ static int case_queue_chunked_overwrite_and_compaction(void)
     return 0;
 }
 
+static int case_queue_interrupted_save_preserves_complete_generation(void)
+{
+    uint32_t cut;
+
+    for (cut = 0u; cut < 32u; ++cut)
+    {
+        struct den_state_media handle = tsm_handle();
+        den_err err;
+        int old_ok;
+        int new_ok;
+
+        if (formatted_store() != 0)
+            return 1;
+        fill_queue(&queue_in, 500u, 250u, 2000u, 0x6000u);
+        CHECK_EQ(den_prefs_save_queue(&prefs, &queue_in), DEN_OK);
+        fill_queue(&queue_in, 500u, 251u, 3000u, 0x7000u);
+
+        /* Same total, different hashes: a splice cannot hide behind the
+         * old format's total-only chunk identity. */
+        tsm.fail_after = cut;
+        tsm.fail_writes = UINT32_MAX;
+        err = den_prefs_save_queue(&prefs, &queue_in);
+        tsm.fail_after = 0u;
+        tsm.fail_writes = 0u;
+
+        CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+        CHECK_EQ(den_prefs_load_queue(&prefs_again, &queue_out), DEN_OK);
+        old_ok = queue_matches(&queue_out, 500u, 250u, 2000u, 0x6000u);
+        new_ok = queue_matches(&queue_out, 500u, 251u, 3000u, 0x7000u);
+        CHECK(old_ok || new_ok);
+        if (err == DEN_OK)
+        {
+            CHECK(new_ok);
+            CHECK(!old_ok);
+        }
+        else
+        {
+            CHECK(old_ok);
+            CHECK(!new_ok);
+        }
+
+        /* The next save reuses any uncommitted generation and commits the
+         * complete new queue, without a manual repair of the log. */
+        CHECK_EQ(den_prefs_save_queue(&prefs_again, &queue_in), DEN_OK);
+        CHECK_EQ(den_prefs_load_queue(&prefs_again, &queue_out), DEN_OK);
+        CHECK(queue_matches(&queue_out, 500u, 251u, 3000u, 0x7000u));
+    }
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1087,6 +1157,8 @@ int main(void)
           case_queue_legacy_record_loads },
         { "a chunked queue overwrites and survives compaction",
           case_queue_chunked_overwrite_and_compaction },
+        { "an interrupted queue save preserves a complete generation",
+          case_queue_interrupted_save_preserves_complete_generation },
         { "null arguments are refused", case_null_arguments }
     };
 

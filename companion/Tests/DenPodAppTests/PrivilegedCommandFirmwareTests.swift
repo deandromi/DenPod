@@ -399,6 +399,25 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         }
     }
 
+    /// One argv element that begins with `-` reaches `diskutil` as an option,
+    /// not as the volume's name — refused before any command is built.
+    func testLeadingDashVolumeNamesAreRefusedAsOptions() throws {
+        for name in ["-f", "--help", "-DENPOD", "-"] {
+            XCTAssertFalse(PrivilegedCommand.validateVolumeName(name), name)
+            XCTAssertThrowsError(
+                try PrivilegedCommand
+                    .prepareNewDeviceWithoutBackup(bsdDisk: "disk7",
+                                                   volumeName: name)
+                    .arguments(),
+                name) { error in
+                XCTAssertEqual(error as? PrivilegedCommandError,
+                               .invalidVolumeName(name))
+            }
+        }
+        // A dash inside the name is a name, not an option.
+        XCTAssertTrue(PrivilegedCommand.validateVolumeName("Music-2026"))
+    }
+
     func testPrepareNewDeviceAcceptsAHFSPlusLengthPrintableName() throws {
         let longest = String(repeating: "A", count: 31)
         XCTAssertTrue(PrivilegedCommand.validateVolumeName(longest))
@@ -624,37 +643,43 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         }
     }
 
-    func testResolveMks5lbootPrefersTheBundleThenTheEnvironmentOverride() throws {
+    func testResolveMks5lbootIgnoresEnvironmentOverrideAndPATH() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("DenPodMks-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        func executableFile(_ name: String, in parent: URL) throws -> URL {
-            try FileManager.default.createDirectory(
-                at: parent, withIntermediateDirectories: true)
-            let url = parent.appendingPathComponent(name)
-            try Data("#!/bin/sh\n".utf8).write(to: url)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o755], ofItemAtPath: url.path)
-            return url
-        }
+        let override = dir.appendingPathComponent("custom-mks5lboot")
+        try Data("#!/bin/sh\n".utf8).write(to: override)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: override.path)
+        let emptyBundle = dir.appendingPathComponent("Empty.app", isDirectory: true)
+        let resolved = PrivilegedCommand.resolveMks5lbootPath(
+            fileManager: .default,
+            environment: ["DENPOD_MKS5LBOOT": override.path, "PATH": dir.path],
+            bundleURL: emptyBundle)
 
-        let bundle = dir.appendingPathComponent("DenPod.app", isDirectory: true)
-        let bundled = try executableFile(
-            "mks5lboot", in: bundle.appendingPathComponent("Contents/Helpers", isDirectory: true))
-        XCTAssertEqual(
-            PrivilegedCommand.resolveMks5lbootPath(
-                fileManager: .default, environment: [:], bundleURL: bundle),
-            bundled.path)
+        XCTAssertNotEqual(resolved, override.path)
+        XCTAssertTrue(resolved.hasSuffix("Contents/Helpers/mks5lboot"), resolved)
+        XCTAssertFalse(PrivilegedCommand.isTrustedRootExecutable(atPath: override.path))
+        let dfu = PrivilegedCommand.resolveDFUUtilPath(
+            environment: ["PATH": dir.path])
+        XCTAssertTrue(PrivilegedCommand.dfuUtilCandidatePaths.contains(dfu), dfu)
+    }
 
-        let override = try executableFile("custom-mks5lboot", in: dir)
-        XCTAssertEqual(
-            PrivilegedCommand.resolveMks5lbootPath(
-                fileManager: .default,
-                environment: ["DENPOD_MKS5LBOOT": override.path],
-                bundleURL: dir.appendingPathComponent("Empty.app", isDirectory: true)),
-            override.path)
+    func testTrustedExecutableWalkAcceptsSystemToolAndRefusesUserTemporaryFile() throws {
+        XCTAssertTrue(PrivilegedCommand.isTrustedRootExecutable(
+            atPath: PrivilegedCommand.diskutilPath))
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DenPodTrust-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tool = dir.appendingPathComponent("tool")
+        try Data("#!/bin/sh\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        XCTAssertFalse(PrivilegedCommand.isTrustedRootExecutable(atPath: tool.path))
     }
 
     // MARK: - the firmware image writer
@@ -985,7 +1010,7 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
 
         let proof = try FirmwareImageWriter.writeAlignedAndVerify(
             partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)
-        XCTAssertTrue(proof.contains("verified DENPBOOT"), proof)
+        XCTAssertTrue(proof.contains("verified the full resident read-back"), proof)
 
         let written = try Data(contentsOf: targetURL)
         XCTAssertEqual(Array(written[dest..<(dest + 8)]), Array("DENPBOOT".utf8))
@@ -1089,6 +1114,29 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
                       "a refused image writes nothing at all")
     }
 
+    func testWriteAlignedRefusesUnauthenticatedTrailingBytesBeforeWriting() throws {
+        let clean = recordsPart(payload: writerPayload())
+        var withTail = clean
+        withTail.append(contentsOf: [0xDE, 0xAD, 0xBE, 0xEF])
+        let partURL = try writerTempFile(withTail, name: "tail.part")
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: 0x4000 * 512 + 8192), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: 0x4000)) { error in
+            guard case .invalidPartLength = error as? FirmwareImageWriterError else {
+                return XCTFail("expected invalidPartLength, got \(error)")
+            }
+        }
+        let untouched = try Data(contentsOf: targetURL)
+        XCTAssertTrue(untouched.allSatisfy { $0 == 0xAB },
+                      "unauthenticated trailing bytes must not reach the target")
+    }
+
     func testVerifyWrittenImageDetectsReadBackCorruption() throws {
         let payload = writerPayload()
         let partURL = try writerTempFile(recordsPart(payload: payload), name: "fw.part")
@@ -1110,6 +1158,31 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
             partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)) { error in
             guard case .readBackMismatch = error as? FirmwareImageWriterError else {
                 return XCTFail("expected readBackMismatch, got \(error)")
+            }
+        }
+    }
+
+    func testVerifyWrittenImageDetectsStateRecordCorruption() throws {
+        let partURL = try writerTempFile(
+            recordsPart(payload: writerPayload()), name: "fw.part")
+        let seek: UInt64 = 0x4000
+        let dest = Int(seek) * 512
+        let targetURL = try writerTempFile(
+            Data(repeating: 0xAB, count: dest + 256 * 512 + 4096), name: "target.img")
+        defer {
+            try? FileManager.default.removeItem(at: partURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: targetURL.deletingLastPathComponent())
+        }
+        _ = try FirmwareImageWriter.writeAlignedAndVerify(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)
+
+        var corrupted = try Data(contentsOf: targetURL)
+        corrupted[dest + 3 * 512 + 12] ^= 0xFF // DENPSTAT generation, not magic/payload
+        try corrupted.write(to: targetURL)
+        XCTAssertThrowsError(try FirmwareImageWriter.verifyWrittenImage(
+            partPath: partURL.path, targetPath: targetURL.path, seekSectors: seek)) { error in
+            guard case .readBackMismatch = error as? FirmwareImageWriterError else {
+                return XCTFail("expected full read-back mismatch, got \(error)")
             }
         }
     }
@@ -1193,6 +1266,38 @@ final class PrivilegedCommandFirmwareTests: XCTestCase {
         }
         XCTAssertNoThrow(try FirmwareImageWriter.checkMBROverlap(
             in: url, seekSectors: 0x3FF0, writeSectors: 8))
+    }
+
+    func testCheckMBROverlapIncludesNonAFDFPartitionTypes() throws {
+        let url = try mbrTarget(
+            entries: [(0x83, 0x80, 0x40)], signatures: [], size: 0x40000)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        XCTAssertThrowsError(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x90, writeSectors: 0x10)) { error in
+            guard case .mbrOverlap = error as? FirmwareImageWriterError else {
+                return XCTFail("expected mbrOverlap for a Linux-type entry, got \(error)")
+            }
+        }
+        XCTAssertNoThrow(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x4000, writeSectors: 8))
+    }
+
+    func testCheckMBROverlapChecksBothUnitsWhenNoSignatureValidates() throws {
+        let url = try mbrTarget(
+            entries: [(0xAF, 0x100, 0x100)], signatures: [], size: 0x200000)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        // This overlaps only the 512-byte reading. Defaulting to 4 KiB would
+        // move the partition to 0x800 and incorrectly allow the write.
+        XCTAssertThrowsError(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x180, writeSectors: 0x10)) { error in
+            guard case .mbrOverlap = error as? FirmwareImageWriterError else {
+                return XCTFail("expected the 512-byte overlap to be refused, got \(error)")
+            }
+        }
+        XCTAssertNoThrow(try FirmwareImageWriter.checkMBROverlap(
+            in: url, seekSectors: 0x4000, writeSectors: 8))
     }
 
     func testCheckMBROverlapRefusesAnAmbiguousMBR() throws {

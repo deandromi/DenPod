@@ -299,14 +299,18 @@ static void app_persist_accent(den_app *app)
     {
         return;
     }
-    app->accent_saved = current;
     if (app->prefs == NULL)
     {
+        app->accent_saved = current;
         return;
     }
     if (den_prefs_save_accent(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->accent_saved = current;
     }
 }
 
@@ -345,14 +349,18 @@ static void app_persist_backlight(den_app *app)
     {
         return;
     }
-    app->backlight_saved = current;
     if (app->prefs == NULL)
     {
+        app->backlight_saved = current;
         return;
     }
     if (den_prefs_save_backlight(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->backlight_saved = current;
     }
 }
 
@@ -397,15 +405,19 @@ static void app_persist_brightness(den_app *app)
     {
         return;
     }
-    app->brightness_saved = current;
     app_apply_brightness(app);
     if (app->prefs == NULL)
     {
+        app->brightness_saved = current;
         return;
     }
     if (den_prefs_save_brightness(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->brightness_saved = current;
     }
 }
 
@@ -446,14 +458,18 @@ static void app_persist_shuffle(den_app *app)
     {
         return;
     }
-    app->shuffle_saved = current;
     if (app->prefs == NULL)
     {
+        app->shuffle_saved = current;
         return;
     }
     if (den_prefs_save_shuffle(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->shuffle_saved = current;
     }
 }
 
@@ -486,14 +502,18 @@ static void app_persist_repeat(den_app *app)
     {
         return;
     }
-    app->repeat_saved = current;
     if (app->prefs == NULL)
     {
+        app->repeat_saved = current;
         return;
     }
     if (den_prefs_save_repeat(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->repeat_saved = current;
     }
 }
 
@@ -525,14 +545,18 @@ static void app_persist_volume_limit(den_app *app)
     {
         return;
     }
-    app->volume_limit_saved = current;
     if (app->prefs == NULL)
     {
+        app->volume_limit_saved = current;
         return;
     }
     if (den_prefs_save_volume_limit(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->volume_limit_saved = current;
     }
 }
 
@@ -564,14 +588,18 @@ static void app_persist_eq_preset(den_app *app)
     {
         return;
     }
-    app->eq_preset_saved = current;
     if (app->prefs == NULL)
     {
+        app->eq_preset_saved = current;
         return;
     }
     if (den_prefs_save_eq_preset(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->eq_preset_saved = current;
     }
 }
 
@@ -606,14 +634,18 @@ static void app_persist_volume(den_app *app)
     {
         return;
     }
-    app->volume_saved = current;
     if (app->prefs == NULL)
     {
+        app->volume_saved = current;
         return;
     }
     if (den_prefs_save_volume(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->volume_saved = current;
     }
 }
 
@@ -646,14 +678,18 @@ static void app_persist_battery_icon(den_app *app)
     {
         return;
     }
-    app->battery_always_visible_saved = current;
     if (app->prefs == NULL)
     {
+        app->battery_always_visible_saved = current;
         return;
     }
     if (den_prefs_save_battery_icon(app->prefs, current) != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    else
+    {
+        app->battery_always_visible_saved = current;
     }
 }
 
@@ -688,13 +724,10 @@ static void app_persist_sleep_timer(den_app *app)
     uint8_t mode = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
     uint8_t minutes;
     uint8_t album;
+    den_err album_err;
+    den_err timer_err;
 
     if (mode == app->sleep_mode_saved)
-    {
-        return;
-    }
-    app->sleep_mode_saved = mode;
-    if (app->prefs == NULL)
     {
         return;
     }
@@ -708,13 +741,28 @@ static void app_persist_sleep_timer(den_app *app)
         minutes = (uint8_t)den_ui_router_sleep_minutes(&app->ui_router);
         album = 0u;
     }
-    if (den_prefs_save_sleep_album(app->prefs, album) != DEN_OK)
+    if (app->prefs == NULL)
+    {
+        app->sleep_mode_saved = mode;
+        return;
+    }
+
+    /* The mode is one logical choice carried by two records. Attempt both,
+     * but advance its only saved marker after both appends succeed; otherwise
+     * the next pass retries the pair instead of stranding a half-new timer. */
+    album_err = den_prefs_save_sleep_album(app->prefs, album);
+    timer_err = den_prefs_save_sleep_timer(app->prefs, minutes);
+    if (album_err != DEN_OK)
     {
         app->prefs_faults++;
     }
-    if (den_prefs_save_sleep_timer(app->prefs, minutes) != DEN_OK)
+    if (timer_err != DEN_OK)
     {
         app->prefs_faults++;
+    }
+    if ((album_err == DEN_OK) && (timer_err == DEN_OK))
+    {
+        app->sleep_mode_saved = mode;
     }
 }
 
@@ -860,8 +908,13 @@ static void app_extra_games(den_app *app, int load)
         data[72] = c->last_from;
         data[73] = c->last_to;
         if (den_prefs_save_game_data(app->prefs, DEN_PREFS_KEY_CHESS, data, 74u) != DEN_OK)
+        {
             app->prefs_faults++;
-        c->dirty = 0u;
+        }
+        else
+        {
+            c->dirty = 0u;
+        }
     }
     for (t = 0; t < 2; t++)
     {
@@ -913,8 +966,13 @@ static void app_extra_games(den_app *app, int load)
             data[43] = s->attempts;
             data[44] = s->timeline;
             if (den_prefs_save_game_data(app->prefs, key, data, 45u) != DEN_OK)
+            {
                 app->prefs_faults++;
-            q->dirty = 0u;
+            }
+            else
+            {
+                q->dirty = 0u;
+            }
         }
     }
 }
@@ -978,6 +1036,9 @@ static void app_load_games(den_app *app)
     app_sudoku_snapshot(app, gsudoku);
 }
 
+/* Game dirty bits and snapshot markers advance only after a successful append;
+ * a refusal leaves the next pass free to retry. NULL stores keep their existing
+ * session-only marker behavior. */
 static void app_persist_games(den_app *app)
 {
     den_ui_game2048 *g2048 = &app->ui_router.game2048;
@@ -993,23 +1054,36 @@ static void app_persist_games(den_app *app)
             data[i]=((const uint8_t *)&r->rounds)[i];
         for (unsigned i=0;i<sizeof r->replay;i++)
             data[sizeof r->rounds+i]=((const uint8_t *)&r->replay)[i];
-        r->rounds_dirty = 0u;
         if (den_prefs_save_game_data(app->prefs,DEN_PREFS_KEY_ROUNDS,data,sizeof data)!=DEN_OK)
+        {
             app->prefs_faults++;
+        }
+        else
+        {
+            r->rounds_dirty = 0u;
+        }
     }
     app_extra_games(app, 0);
     if (flags != app->game_options_saved)
     {
-        app->game_options_saved = flags;
-        if ((app->prefs != NULL) && (den_prefs_save_game_options(app->prefs, flags) != DEN_OK))
+        if (app->prefs == NULL)
+        {
+            app->game_options_saved = flags;
+        }
+        else if (den_prefs_save_game_options(app->prefs, flags) != DEN_OK)
+        {
             app->prefs_faults++;
+        }
+        else
+        {
+            app->game_options_saved = flags;
+        }
     }
     if (app_game2048_unchanged(app, g2048) == 0u)
     {
         den_prefs_game2048_record r;
         uint32_t i;
 
-        app_game2048_snapshot(app, g2048);
         for (i = 0u; i < DEN_UI_2048_CELLS; ++i)
         {
             r.tiles[i] = g2048->tiles[i];
@@ -1022,12 +1096,16 @@ static void app_persist_games(den_app *app)
         r.keep_going = g2048->keep_going;
         r.rng_state = g2048->rng.state;
         r.opening_seed = g2048->opening_seed;
-        if (app->prefs != NULL)
+        if ((app->prefs != NULL)
+            && (den_prefs_save_game2048(app->prefs, &r) != DEN_OK))
         {
-            if (den_prefs_save_game2048(app->prefs, &r) != DEN_OK)
-            {
-                app->prefs_faults++;
-            }
+            app->prefs_faults++;
+        }
+        else
+        {
+            /* NULL stores keep the old session-only marker behavior; a real
+             * store advances the snapshot only after its append succeeds. */
+            app_game2048_snapshot(app, g2048);
         }
     }
     if (app_sudoku_unchanged(app, gsudoku) == 0u)
@@ -1035,7 +1113,6 @@ static void app_persist_games(den_app *app)
         den_prefs_game_sudoku_record r;
         uint32_t i;
 
-        app_sudoku_snapshot(app, gsudoku);
         for (i = 0u; i < DEN_UI_SUDOKU_CELLS; ++i)
         {
             r.entries[i] = gsudoku->entries[i];
@@ -1043,12 +1120,14 @@ static void app_persist_games(den_app *app)
         r.cursor = gsudoku->cursor;
         r.puzzle = gsudoku->puzzle;
         r.solved = gsudoku->solved;
-        if (app->prefs != NULL)
+        if ((app->prefs != NULL)
+            && (den_prefs_save_game_sudoku(app->prefs, &r) != DEN_OK))
         {
-            if (den_prefs_save_game_sudoku(app->prefs, &r) != DEN_OK)
-            {
-                app->prefs_faults++;
-            }
+            app->prefs_faults++;
+        }
+        else
+        {
+            app_sudoku_snapshot(app, gsudoku);
         }
     }
 }
@@ -1154,35 +1233,62 @@ static void app_persist_extra_settings(den_app *app)
     uint8_t player = app_player_style(&app->ui_router.now_playing);
     if (player != app->player_saved)
     {
-        app->player_saved = player;
-        if (app->prefs && den_prefs_save_player(app->prefs, player) != DEN_OK)
+        if (app->prefs == NULL)
+        {
+            app->player_saved = player;
+        }
+        else if (den_prefs_save_player(app->prefs, player) != DEN_OK)
+        {
             app->prefs_faults++;
+        }
+        else
+        {
+            app->player_saved = player;
+        }
     }
     if (av != app->album_view_saved)
     {
-        app->album_view_saved = av;
-        if ((app->prefs != NULL)
-            && (den_prefs_save_album_view(app->prefs, av) != DEN_OK))
+        if (app->prefs == NULL)
+        {
+            app->album_view_saved = av;
+        }
+        else if (den_prefs_save_album_view(app->prefs, av) != DEN_OK)
         {
             app->prefs_faults++;
+        }
+        else
+        {
+            app->album_view_saved = av;
         }
     }
     if (sf != app->show_format_saved)
     {
-        app->show_format_saved = sf;
-        if ((app->prefs != NULL)
-            && (den_prefs_save_show_format(app->prefs, sf) != DEN_OK))
+        if (app->prefs == NULL)
+        {
+            app->show_format_saved = sf;
+        }
+        else if (den_prefs_save_show_format(app->prefs, sf) != DEN_OK)
         {
             app->prefs_faults++;
+        }
+        else
+        {
+            app->show_format_saved = sf;
         }
     }
     if (rg != app->replaygain_saved)
     {
-        app->replaygain_saved = rg;
-        if ((app->prefs != NULL)
-            && (den_prefs_save_replaygain(app->prefs, rg) != DEN_OK))
+        if (app->prefs == NULL)
+        {
+            app->replaygain_saved = rg;
+        }
+        else if (den_prefs_save_replaygain(app->prefs, rg) != DEN_OK)
         {
             app->prefs_faults++;
+        }
+        else
+        {
+            app->replaygain_saved = rg;
         }
     }
     (void)den_ui_router_eq_bands(&app->ui_router, bands);
@@ -1204,18 +1310,28 @@ static void app_persist_extra_settings(den_app *app)
     if (eq_diff != 0u)
     {
         den_prefs_eq_custom eqc;
+        den_err err = DEN_OK;
 
-        app->eq_custom_active_saved = eq_act;
         eqc.active = eq_act;
         for (i = 0u; i < 5u; ++i)
         {
-            app->eq_custom_saved[i] = bands[i];
             eqc.bands[i] = bands[i];
         }
-        if ((app->prefs != NULL)
-            && (den_prefs_save_eq_custom(app->prefs, &eqc) != DEN_OK))
+        if (app->prefs != NULL)
         {
-            app->prefs_faults++;
+            err = den_prefs_save_eq_custom(app->prefs, &eqc);
+            if (err != DEN_OK)
+            {
+                app->prefs_faults++;
+            }
+        }
+        if (err == DEN_OK)
+        {
+            app->eq_custom_active_saved = eq_act;
+            for (i = 0u; i < 5u; ++i)
+            {
+                app->eq_custom_saved[i] = bands[i];
+            }
         }
     }
 }
@@ -1400,6 +1516,85 @@ static void app_service_auto_standby(den_app *app)
     }
 }
 
+/* §8.9's firmware-side interaction allowlist. Root is deliberately not a
+ * safe-mode destination: its Artists, Playlists, Sleep and Settings rows are
+ * outside the limited album-list/playback interface. Charging, Sync and Error
+ * remain reachable because cable recovery must not be locked out. */
+static uint8_t app_safe_mode_screen_allowed(den_ui_screen screen)
+{
+    switch (screen)
+    {
+    case DEN_UI_SCREEN_ALBUMS:
+    case DEN_UI_SCREEN_ALBUM_INFO:
+    case DEN_UI_SCREEN_NOW_PLAYING:
+    case DEN_UI_SCREEN_CHARGING:
+    case DEN_UI_SCREEN_SYNC:
+    case DEN_UI_SCREEN_ERROR:
+        return 1u;
+    default:
+        return 0u;
+    }
+}
+
+/* Close the shared router's bypasses at the firmware composition seam. The
+ * shared screen filter still owns ordinary navigation; this pass also covers
+ * direct show calls, Menu-hold's Root reset, and Now Playing's subviews. */
+static uint8_t app_safe_mode_enforce(den_app *app)
+{
+    den_ui_screen old_screen;
+    uint8_t old_view;
+    uint8_t old_carrying;
+
+    if (den_ui_router_safe_mode(&app->ui_router) == 0u)
+    {
+        return 0u;
+    }
+    old_screen = app->ui_router.active;
+    old_view = app->ui_router.now_playing.view;
+    old_carrying = app->ui_router.now_playing.queue_carrying;
+
+    if (app_safe_mode_screen_allowed(old_screen) == 0u)
+    {
+        /* Root's show operation resets the stack, so Albums can be opened even
+         * when a forbidden direct call left the router at full depth. */
+        (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ROOT);
+        (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ALBUMS);
+    }
+    if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+        && ((app->ui_router.now_playing.view >= (uint8_t)DEN_UI_NP_VIEW_COUNT)
+            || (app->ui_router.now_playing.view
+                == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
+            || (app->ui_router.now_playing.view
+                == (uint8_t)DEN_UI_NP_VIEW_QUEUE)))
+    {
+        app->ui_router.now_playing.view = (uint8_t)DEN_UI_NP_VIEW_FULL;
+    }
+    if (app->ui_router.now_playing.queue_carrying != 0u)
+    {
+        if (app->playback != NULL)
+        {
+            (void)den_playback_bridge_queue_cancel(app->playback);
+        }
+        app->ui_router.now_playing.queue_carrying = 0u;
+    }
+    return (uint8_t)((old_screen != app->ui_router.active)
+                     || (old_view != app->ui_router.now_playing.view)
+                     || (old_carrying
+                         != app->ui_router.now_playing.queue_carrying));
+}
+
+static uint8_t app_safe_mode_countdown_cancel(den_app *app)
+{
+    uint8_t changed = (uint8_t)((app->safe_mode_counting != 0u)
+                                || (app->ui_router.error.safe_mode_countdown
+                                    != 0u));
+
+    app->safe_mode_counting = 0u;
+    app->safe_mode_tick_at = 0u;
+    app->ui_router.error.safe_mode_countdown = 0u;
+    return changed;
+}
+
 /* §4.7 row 5's backlight timeout and §4.1's sleep timer, once per loop pass.
  * Both are settings the router owns; this function reads them through the
  * router's getters and acts only through the light's module and the timer's
@@ -1409,10 +1604,27 @@ static void app_service_timers(den_app *app)
     den_ui_root_sleep mode;
     uint32_t timeout_ms;
     uint32_t minutes;
+    uint8_t safe_redraw;
 
     if (app->booted == 0u)
     {
         return;
+    }
+
+    safe_redraw = app_safe_mode_enforce(app);
+    if ((app->safe_mode_counting != 0u)
+        && ((app->ui_router.active != DEN_UI_SCREEN_ERROR)
+            || (app->ui_router.error.safe_mode_available == 0u)
+            || (app->centre_down == 0u)
+            || (den_ui_router_safe_mode(&app->ui_router) != 0u)))
+    {
+        safe_redraw = (uint8_t)(safe_redraw
+                                | app_safe_mode_countdown_cancel(app));
+    }
+    if (safe_redraw != 0u)
+    {
+        (void)app_draw_router(app);
+        app->ui_dirty = 1u;
     }
 
     /* The user's own timeout, at exactly its length: app_enter_light_off
@@ -1539,16 +1751,16 @@ static void app_service_timers(den_app *app)
             else
             {
                 app->safe_mode_counting = 0u;
+                app->safe_mode_tick_at = 0u;
                 app->ui_router.error.safe_mode_countdown = 0u;
                 den_ui_router_set_safe_mode(&app->ui_router, 1u);
-                /* Only the error screen is left by a completed countdown:
-                 * a person who navigated away during it (or a cable that
-                 * took the screen) is not yanked back to the Root. */
-                if (app->ui_router.active == DEN_UI_SCREEN_ERROR)
-                {
-                    (void)den_ui_router_show(&app->ui_router,
-                                             DEN_UI_SCREEN_ROOT);
-                }
+                /* Release or invalidation cancels before this point, so a
+                 * completed hold always opens the §8.9 album list itself,
+                 * never the unrestricted Root menu. Reset the stack first so
+                 * an Error screen at full depth cannot refuse the transition. */
+                (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ROOT);
+                (void)den_ui_router_show(&app->ui_router, DEN_UI_SCREEN_ALBUMS);
+                (void)app_safe_mode_enforce(app);
             }
             (void)app_draw_router(app);
             app->ui_dirty = 1u;
@@ -1683,7 +1895,27 @@ static den_err panel_step(den_startup_step *self, den_time_t deadline)
  * redraw below is once per pass rather than once per event. */
 static void app_dispatch(den_app *app, den_ui_input_event event, uint8_t *handled)
 {
+    if (den_ui_router_safe_mode(&app->ui_router) != 0u)
+    {
+        if (app_safe_mode_enforce(app) != 0u)
+        {
+            *handled = 1u;
+        }
+        /* Centre's ordinary Now Playing meaning is "next view". Safe mode has
+         * no lyrics or queue view, so it must not cycle into either one. */
+        if ((event == DEN_UI_INPUT_CENTER_HOLD)
+            || ((event == DEN_UI_INPUT_CENTER)
+                && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)))
+        {
+            return;
+        }
+    }
     if (den_ui_router_handle_event(&app->ui_router, event) == DEN_OK)
+    {
+        *handled = 1u;
+    }
+    if ((den_ui_router_safe_mode(&app->ui_router) != 0u)
+        && (app_safe_mode_enforce(app) != 0u))
     {
         *handled = 1u;
     }
@@ -1747,11 +1979,34 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         app->next_scrub_active = 0u;
         app->menu_down = 0u;
         app->menu_hold_fired = 0u;
+        if (app_safe_mode_countdown_cancel(app) != 0u)
+        {
+            (void)app_draw_router(app);
+            app->ui_dirty = 1u;
+        }
         /* Engaging Hold is an interaction (the 30 s standby counts from
          * here) but it never wakes a dark screen: §6.6's hold blocks the
          * wheel and every button, this switch included as a wake. */
         app->last_input_us = den_time_now();
         return;
+    }
+
+    /* A Safe Mode hold is one continuous Centre press. Release, a screen
+     * change, or loss of availability cancels before the wake early-return;
+     * otherwise a release consumed by waking could leave the countdown alive. */
+    if ((app->safe_mode_counting != 0u)
+        && (((ev.down & DEN_INPUT_BTN_CENTRE) == 0u)
+            || (app->ui_router.active != DEN_UI_SCREEN_ERROR)
+            || (app->ui_router.error.safe_mode_available == 0u)))
+    {
+        if (app_safe_mode_countdown_cancel(app) != 0u)
+        {
+            handled = 1u;
+            if (app->light_off != 0u)
+            {
+                app->redraw_needed_on_wake = 1u;
+            }
+        }
     }
 
     /* Any contact or turn is activity, including the hold switch's flip. A
@@ -1787,6 +2042,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app->prev_down = 0u;
             app->next_down = 0u;
             app->menu_down = 0u;
+            (void)app_safe_mode_enforce(app);
             if (app->library != NULL)
             {
                 app->library_changed = (den_library_bridge_service(app->library) != 0) ? 1u : 0u;
@@ -1795,6 +2051,13 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             app->ui_dirty = 1u;
         }
         return;
+    }
+
+    /* Enforce before any wheel, game, queue or hold bookkeeping, not only
+     * when an event reaches the shared router. */
+    if (app_safe_mode_enforce(app) != 0u)
+    {
+        handled = 1u;
     }
 
     /* Consume button edges here, before any playback hold or release
@@ -1977,6 +2240,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
 
             if ((app->centre_hold_fired == 0u)
                 && (app->ui_router.active == DEN_UI_SCREEN_ERROR)
+                && (app->ui_router.error.safe_mode_available != 0u)
+                && (den_ui_router_safe_mode(&app->ui_router) == 0u)
                 && (held >= DEN_APP_SAFE_MODE_HOLD_US))
             {
                 app->centre_hold_fired = 1u;
@@ -2232,10 +2497,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         app->menu_down = 1u;
         app->menu_down_at = den_time_now();
         app->menu_hold_fired = 0u;
-        if (app->safe_mode_counting != 0u)
+        if (app_safe_mode_countdown_cancel(app) != 0u)
         {
-            app->safe_mode_counting = 0u;
-            app->ui_router.error.safe_mode_countdown = 0u;
             handled = 1u;
         }
         else if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
@@ -2698,11 +2961,27 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen)
     {
         return DEN_ERR_STATE;
     }
+    if (den_ui_router_safe_mode(&app->ui_router) != 0u)
+    {
+        (void)app_safe_mode_enforce(app);
+        /* Root is accepted only as a request to reset the stack; the enforce
+         * pass below turns it into the safe Album destination. */
+        if ((screen != DEN_UI_SCREEN_ROOT)
+            && (app_safe_mode_screen_allowed(screen) == 0u))
+        {
+            return DEN_ERR_STATE;
+        }
+    }
     err = den_ui_router_show(&app->ui_router, screen);
     if (err != DEN_OK)
     {
         return err;
     }
+    if (app->ui_router.active != DEN_UI_SCREEN_ERROR)
+    {
+        (void)app_safe_mode_countdown_cancel(app);
+    }
+    (void)app_safe_mode_enforce(app);
     err = app_draw_router(app);
     if (err != DEN_OK)
     {
@@ -2718,7 +2997,6 @@ void den_app_force_charging(den_app *app)
     {
         return;
     }
-    app->charging_active = 1u;
     app->battery_charging_auto = 1u;
     app->charging_dismissed = 0u;
     (void)den_app_show_screen(app, DEN_UI_SCREEN_CHARGING);
@@ -2736,6 +3014,13 @@ den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
     {
         /* Before the boot the restore happens in app_enter_loop, where the
          * router is initialised; unbinding has nothing to apply. */
+        return DEN_OK;
+    }
+
+    /* Binding still lets playback and failure records use the store, but Safe
+     * Mode must not restore a new settings generation behind the limited UI. */
+    if (den_ui_router_safe_mode(&app->ui_router) != 0u)
+    {
         return DEN_OK;
     }
 
@@ -3021,6 +3306,356 @@ den_err den_app_update_about(den_app *app)
     return den_ui_router_set_about_value(&app->ui_router, text);
 }
 
+struct app_import_snapshot
+{
+    den_prefs_settings_bin bin;
+    uint8_t volume_visible;
+    uint8_t sleep_mode;
+};
+
+static void app_import_take_snapshot(den_app *app,
+                                     struct app_import_snapshot *snapshot)
+{
+    den_prefs_settings_bin *old = &snapshot->bin;
+
+    old->accent = (uint8_t)den_ui_router_accent(&app->ui_router);
+    old->backlight_index = den_ui_router_backlight_index(&app->ui_router);
+    old->shuffle = den_ui_router_shuffle(&app->ui_router);
+    old->repeat = (uint8_t)den_ui_router_repeat(&app->ui_router);
+    old->volume_limit = den_ui_router_volume_limit(&app->ui_router);
+    old->eq_preset = den_ui_router_eq_preset(&app->ui_router);
+    old->volume_255 = app->ui_router.now_playing.volume_255;
+    old->album_view_list = den_ui_router_album_view_list(&app->ui_router);
+    old->player_layout = app->ui_router.now_playing.layout;
+    old->progress_style = app->ui_router.now_playing.progress_style;
+    old->show_format = den_ui_router_show_format(&app->ui_router);
+    old->replaygain_mode = (uint8_t)den_ui_router_replaygain(&app->ui_router);
+    old->eq_custom_active = den_ui_router_is_eq_custom(&app->ui_router);
+    (void)den_ui_router_eq_bands(&app->ui_router, old->eq_custom_db);
+    old->brightness_index = den_ui_router_brightness_index(&app->ui_router);
+    old->updated_unix_s = 0u;
+    old->sleep_timer_minutes =
+        (uint8_t)den_ui_router_sleep_minutes(&app->ui_router);
+    old->battery_always_visible =
+        den_ui_router_battery_always_visible(&app->ui_router);
+    snapshot->volume_visible = app->ui_router.now_playing.volume_visible;
+    snapshot->sleep_mode = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
+}
+
+static void app_import_restore_router(den_app *app,
+                                      const struct app_import_snapshot *snapshot)
+{
+    const den_prefs_settings_bin *old = &snapshot->bin;
+    uint32_t i;
+
+    (void)den_ui_router_set_accent(&app->ui_router, (den_ui_accent)old->accent);
+    (void)den_ui_router_set_backlight_index(&app->ui_router,
+                                            old->backlight_index);
+    (void)den_ui_router_set_brightness_index(&app->ui_router,
+                                             old->brightness_index);
+    app_apply_brightness(app);
+    (void)den_ui_router_set_shuffle(&app->ui_router, old->shuffle);
+    (void)den_ui_router_set_repeat(&app->ui_router,
+                                   (den_ui_np_repeat)old->repeat);
+    (void)den_ui_router_set_volume_limit(&app->ui_router, old->volume_limit);
+    den_ui_router_set_volume(&app->ui_router, old->volume_255,
+                             snapshot->volume_visible);
+    (void)den_ui_router_set_album_view_list(&app->ui_router,
+                                            old->album_view_list);
+    (void)den_ui_router_set_show_format(&app->ui_router, old->show_format);
+    (void)den_ui_router_set_player(&app->ui_router, old->player_layout,
+                                   old->progress_style);
+    (void)den_ui_router_set_replaygain(&app->ui_router,
+                                       (den_ui_rg_mode)old->replaygain_mode);
+    (void)den_ui_router_set_battery_always_visible(
+        &app->ui_router, old->battery_always_visible);
+
+    /* Restore the bands as well as the preset/custom word. In particular, a
+     * nonzero preset does not itself rewrite the router's mirrored bands. */
+    (void)den_ui_router_set_eq_custom(&app->ui_router, old->eq_custom_db);
+    if (old->eq_custom_active == 0u)
+    {
+        (void)den_ui_router_set_eq_preset(&app->ui_router, old->eq_preset);
+    }
+    for (i = 0u; i < DEN_UI_EQ_BANDS; ++i)
+    {
+        app->ui_router.equalizer.levels_db[i] = old->eq_custom_db[i];
+    }
+    (void)den_ui_router_set_sleep_mode(&app->ui_router,
+                                       (den_ui_root_sleep)snapshot->sleep_mode);
+}
+
+/* Apply the already validated image as one live-router transaction. No store
+ * write has happened yet, so an unexpected setter refusal can restore the old
+ * router without leaving a partially imported generation behind. */
+static den_err app_import_apply_router(den_app *app,
+                                       const den_prefs_settings_bin *bin)
+{
+    struct app_import_snapshot snapshot;
+    den_err err;
+
+    app_import_take_snapshot(app, &snapshot);
+    err = den_ui_router_set_accent(&app->ui_router, (den_ui_accent)bin->accent);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_backlight_index(&app->ui_router,
+                                            bin->backlight_index);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_brightness_index(&app->ui_router,
+                                             bin->brightness_index);
+    if (err != DEN_OK) goto fail;
+    app_apply_brightness(app);
+    err = den_ui_router_set_shuffle(&app->ui_router, bin->shuffle);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_repeat(&app->ui_router,
+                                   (den_ui_np_repeat)bin->repeat);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_volume_limit(&app->ui_router, bin->volume_limit);
+    if (err != DEN_OK) goto fail;
+    den_ui_router_set_volume(&app->ui_router, bin->volume_255, 0u);
+    err = den_ui_router_set_album_view_list(&app->ui_router,
+                                            bin->album_view_list);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_show_format(&app->ui_router, bin->show_format);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_player(&app->ui_router, bin->player_layout,
+                                   bin->progress_style);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_replaygain(&app->ui_router,
+                                       (den_ui_rg_mode)bin->replaygain_mode);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_battery_always_visible(
+        &app->ui_router, bin->battery_always_visible);
+    if (err != DEN_OK) goto fail;
+    if (bin->eq_custom_active != 0u)
+    {
+        err = den_ui_router_set_eq_custom(&app->ui_router, bin->eq_custom_db);
+    }
+    else
+    {
+        err = den_ui_router_set_eq_preset(&app->ui_router, bin->eq_preset);
+    }
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_sleep_minutes(&app->ui_router,
+                                          bin->sleep_timer_minutes);
+    if (err != DEN_OK) goto fail;
+    return DEN_OK;
+
+fail:
+    app_import_restore_router(app, &snapshot);
+    return err;
+}
+
+typedef den_err (*app_import_save_byte_fn)(den_prefs *prefs, uint8_t value);
+
+static den_err app_import_save_byte(den_app *app,
+                                    app_import_save_byte_fn save,
+                                    uint8_t value, uint8_t *saved)
+{
+    den_err err;
+
+    if (value == *saved)
+    {
+        return DEN_OK;
+    }
+    if (app->prefs == NULL)
+    {
+        *saved = value;
+        return DEN_OK;
+    }
+    err = save(app->prefs, value);
+    if (err != DEN_OK)
+    {
+        app->prefs_faults++;
+        return err;
+    }
+    *saved = value;
+    return DEN_OK;
+}
+
+static void app_import_first_error(den_err err, den_err *first)
+{
+    if ((*first == DEN_OK) && (err != DEN_OK))
+    {
+        *first = err;
+    }
+}
+
+static den_err app_import_save_sleep(den_app *app,
+                                     const den_prefs_settings_bin *bin)
+{
+    uint8_t mode = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
+    den_err album_err;
+    den_err timer_err;
+
+    if (mode == app->sleep_mode_saved)
+    {
+        return DEN_OK;
+    }
+    if (app->prefs == NULL)
+    {
+        app->sleep_mode_saved = mode;
+        return DEN_OK;
+    }
+
+    /* Companion import always selects minutes, never End of album. Preserve
+     * the raw byte (including legacy 45) while the router exposes its mapped
+     * 40-minute choice. Both records are attempted; the marker waits for both. */
+    album_err = den_prefs_save_sleep_album(app->prefs, 0u);
+    timer_err = den_prefs_save_sleep_timer(app->prefs, bin->sleep_timer_minutes);
+    if (album_err != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+    if (timer_err != DEN_OK)
+    {
+        app->prefs_faults++;
+    }
+    if ((album_err == DEN_OK) && (timer_err == DEN_OK))
+    {
+        app->sleep_mode_saved = mode;
+        return DEN_OK;
+    }
+    return (album_err != DEN_OK) ? album_err : timer_err;
+}
+
+static den_err app_import_save_eq_custom(den_app *app)
+{
+    uint8_t active = den_ui_router_is_eq_custom(&app->ui_router);
+    int8_t bands[DEN_UI_EQ_BANDS];
+    den_prefs_eq_custom eqc;
+    uint8_t different = (uint8_t)(active != app->eq_custom_active_saved);
+    uint32_t i;
+    den_err err;
+
+    (void)den_ui_router_eq_bands(&app->ui_router, bands);
+    if ((different == 0u) && (active != 0u))
+    {
+        for (i = 0u; i < DEN_UI_EQ_BANDS; ++i)
+        {
+            if (bands[i] != app->eq_custom_saved[i])
+            {
+                different = 1u;
+                break;
+            }
+        }
+    }
+    if (different == 0u)
+    {
+        return DEN_OK;
+    }
+
+    eqc.active = active;
+    for (i = 0u; i < DEN_UI_EQ_BANDS; ++i)
+    {
+        eqc.bands[i] = bands[i];
+    }
+    if (app->prefs == NULL)
+    {
+        err = DEN_OK;
+    }
+    else
+    {
+        err = den_prefs_save_eq_custom(app->prefs, &eqc);
+        if (err != DEN_OK)
+        {
+            app->prefs_faults++;
+            return err;
+        }
+    }
+    app->eq_custom_active_saved = active;
+    for (i = 0u; i < DEN_UI_EQ_BANDS; ++i)
+    {
+        app->eq_custom_saved[i] = bands[i];
+    }
+    return DEN_OK;
+}
+
+static den_err app_import_persist_router(den_app *app,
+                                         const den_prefs_settings_bin *bin)
+{
+    den_err status = DEN_OK;
+    den_err err;
+
+    /* This is deliberately not app_persist_settings: an import must not flush
+     * unrelated game state, and its volume write supersedes any older wheel
+     * debounce. Each successful marker still lets the next ordinary poll avoid
+     * a duplicate append; a failed marker remains dirty for retry. */
+    err = app_import_save_byte(app, den_prefs_save_accent, bin->accent,
+                               &app->accent_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_backlight,
+                               bin->backlight_index, &app->backlight_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_brightness,
+                               bin->brightness_index, &app->brightness_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_shuffle, bin->shuffle,
+                               &app->shuffle_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_repeat, bin->repeat,
+                               &app->repeat_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_volume_limit,
+                               bin->volume_limit, &app->volume_limit_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_eq_preset,
+                               den_ui_router_eq_preset(&app->ui_router),
+                               &app->eq_preset_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_volume, bin->volume_255,
+                               &app->volume_saved);
+    app_import_first_error(err, &status);
+    if ((err == DEN_OK) && (app->playback != NULL))
+    {
+        app->playback->volume_dirty = 0u;
+    }
+    err = app_import_save_byte(app, den_prefs_save_battery_icon,
+                               bin->battery_always_visible,
+                               &app->battery_always_visible_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_sleep(app, bin);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_player,
+                               app_player_style(&app->ui_router.now_playing),
+                               &app->player_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_album_view,
+                               bin->album_view_list, &app->album_view_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_show_format, bin->show_format,
+                               &app->show_format_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_replaygain,
+                               bin->replaygain_mode, &app->replaygain_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_eq_custom(app);
+    app_import_first_error(err, &status);
+
+    /* The timestamp is the import's commit marker for dedupe and retry. It is
+     * written last and remembered only after that append succeeds. */
+    if (status == DEN_OK)
+    {
+        if (app->prefs == NULL)
+        {
+            app->settings_ts_saved = bin->updated_unix_s;
+        }
+        else
+        {
+            err = den_prefs_save_settings_ts(app->prefs, bin->updated_unix_s);
+            if (err != DEN_OK)
+            {
+                app->prefs_faults++;
+                status = err;
+            }
+            else
+            {
+                app->settings_ts_saved = bin->updated_unix_s;
+            }
+        }
+    }
+    return status;
+}
+
 den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
                                     size_t length)
 {
@@ -3031,78 +3666,31 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
     {
         return DEN_ERR_ARGUMENT;
     }
+    if (den_ui_router_safe_mode(&app->ui_router) != 0u)
+    {
+        return DEN_ERR_STATE;
+    }
 
     err = den_prefs_decode_settings_bin(bytes, length, &bin);
     if (err != DEN_OK)
     {
         return err;
     }
-
     if ((bin.updated_unix_s == 0u)
         || (bin.updated_unix_s <= app->settings_ts_saved))
     {
         return DEN_OK;
     }
 
-    (void)den_ui_router_set_accent(&app->ui_router, (den_ui_accent)bin.accent);
-    (void)den_ui_router_set_backlight_index(&app->ui_router,
-                                            bin.backlight_index);
-    (void)den_ui_router_set_brightness_index(&app->ui_router,
-                                             bin.brightness_index);
-    app_apply_brightness(app);
-    (void)den_ui_router_set_shuffle(&app->ui_router, bin.shuffle);
-    (void)den_ui_router_set_repeat(&app->ui_router,
-                                   (den_ui_np_repeat)bin.repeat);
-    (void)den_ui_router_set_volume_limit(&app->ui_router, bin.volume_limit);
-    den_ui_router_set_volume(&app->ui_router, bin.volume_255, 0u);
-    (void)den_ui_router_set_album_view_list(&app->ui_router,
-                                            bin.album_view_list);
-    (void)den_ui_router_set_show_format(&app->ui_router, bin.show_format);
-    (void)den_ui_router_set_player(&app->ui_router, bin.player_layout, bin.progress_style);
-    (void)den_ui_router_set_replaygain(&app->ui_router,
-                                       (den_ui_rg_mode)bin.replaygain_mode);
-    (void)den_ui_router_set_battery_always_visible(
-        &app->ui_router, bin.battery_always_visible);
-    if (bin.eq_custom_active != 0u)
+    err = app_import_apply_router(app, &bin);
+    if (err != DEN_OK)
     {
-        (void)den_ui_router_set_eq_custom(&app->ui_router, bin.eq_custom_db);
+        return err;
     }
-    else
-    {
-        (void)den_ui_router_set_eq_preset(&app->ui_router, bin.eq_preset);
-    }
+    err = app_import_persist_router(app, &bin);
 
-    /* Byte 32 is the companion's sleep timer and drives the unified device
-     * timer (Off, 10..120 in tens, End of album). Store both records so a reboot
-     * restores the same root selection; End of album is cleared because a
-     * companion import always carries minutes. */
-    (void)den_ui_router_set_sleep_minutes(&app->ui_router,
-                                          bin.sleep_timer_minutes);
-    app->sleep_mode_saved = (uint8_t)den_ui_router_sleep_mode(&app->ui_router);
-    if (app->prefs != NULL)
-    {
-        if (den_prefs_save_sleep_album(app->prefs, 0u) != DEN_OK)
-        {
-            app->prefs_faults++;
-        }
-        if (den_prefs_save_sleep_timer(app->prefs, bin.sleep_timer_minutes)
-            != DEN_OK)
-        {
-            app->prefs_faults++;
-        }
-    }
-    app_persist_settings(app);
-    if (bin.updated_unix_s != 0u)
-    {
-        app->settings_ts_saved = bin.updated_unix_s;
-        if ((app->prefs != NULL)
-            && (den_prefs_save_settings_ts(app->prefs, bin.updated_unix_s)
-                != DEN_OK))
-        {
-            app->prefs_faults++;
-        }
-    }
-
+    /* A store refusal is returned to the caller, but the validated live choice
+     * still needs to be drawn; its unsaved markers retry on the next pass. */
     if ((app->booted != 0u) && (app->ui_frame.fb != NULL))
     {
         if (app_draw_router(app) == DEN_OK)
@@ -3110,7 +3698,7 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
             app->ui_dirty = 1u;
         }
     }
-    return DEN_OK;
+    return err;
 }
 
 static uint8_t app_str_eq(const char *a, const char *b)
@@ -3228,9 +3816,9 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
                           ? 1u
                           : 0u);
 
-        /* The standby interlock reads the same fact the screen does. */
-        app->charging_active = cable_charging;
-
+        /* Screen policy only: main.c owns the standby interlock after its
+         * USB and battery polls, so this battery answer cannot overwrite a
+         * newer VBUS sample. */
         if ((usb_data_active == 0u) && (cable_charging != 0u))
         {
             if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
@@ -3281,10 +3869,14 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
     app->battery_usb_present =
         (uint8_t)(((batt->usb_present != 0u) || (batt->full != 0u)) ? 1u : 0u);
     app->battery_usb_data_active = usb_data_active;
-
-    if (usb_data_active != 0u)
+    if ((app->ui_router.active != DEN_UI_SCREEN_ERROR)
+        && (app_safe_mode_countdown_cancel(app) != 0u))
     {
-        app->charging_active = 1u;
+        changed = 1u;
+    }
+    if (app_safe_mode_enforce(app) != 0u)
+    {
+        changed = 1u;
     }
 
     if ((changed != 0u) && (app->ui_frame.fb != NULL))

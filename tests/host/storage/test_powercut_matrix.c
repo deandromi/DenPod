@@ -1340,6 +1340,227 @@ static int case_bootstate_good_fallback_trying_unrecordable(void)
     return 0;
 }
 
+/* The handoff case on the promote side of den_bootstate.h's asymmetry: the
+ * bootloader chose a verified GOOD spare, its best-effort takeover of
+ * active_slot did not land, and the firmware now running from that spare
+ * promotes it. The slot needs no write, so the active_slot guard — which
+ * protects the write a promotion would make — must not answer STATE for it.
+ * Every slot that does need the write keeps the guard. */
+static int case_bootstate_promote_good_spare(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    uint32_t writes_before;
+
+    /* active_slot still names slot 0; the GOOD spare is slot 1. */
+    CHECK(boot_seed(0u, (uint16_t)DEN_SLOT_FAILED, 0u,
+                    (uint16_t)DEN_SLOT_GOOD, 0u) == 0);
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK_U64(state.active_slot, 0u);
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+
+    writes_before = boot.writes;
+    CHECK(den_bootstate_promote(&boot.io, &state, &cache, 1u) ==
+          DEN_REFUSE_NONE);
+    CHECK_U64(boot.writes, writes_before); /* no write, so nothing to fail */
+    CHECK_U64(state.active_slot, 0u);      /* nothing committed in memory */
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+
+    /* The same answer with no medium at all: the path performs no I/O. */
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    state.active_slot = 0u;
+    state.slot_state[0] = (uint16_t)DEN_SLOT_FAILED;
+    state.slot_state[1] = (uint16_t)DEN_SLOT_GOOD;
+    cache.loaded = 1u;
+    CHECK(den_bootstate_promote(NULL, &state, &cache, 1u) == DEN_REFUSE_NONE);
+
+    /* The guard keeps a slot that needs the write: a TRYING spare the state
+     * does not name as active is still refused… */
+    CHECK(boot_seed(0u, (uint16_t)DEN_SLOT_FAILED, 0u,
+                    (uint16_t)DEN_SLOT_TRYING, 0u) == 0);
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK(den_bootstate_promote(&boot.io, &state, &cache, 1u) ==
+          DEN_REFUSE_STATE);
+
+    /* …and the active TRYING slot still promotes through the write. */
+    CHECK(boot_seed(1u, (uint16_t)DEN_SLOT_FAILED, 0u,
+                    (uint16_t)DEN_SLOT_TRYING, 0u) == 0);
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK(den_bootstate_promote(&boot.io, &state, &cache, 1u) ==
+          DEN_REFUSE_NONE);
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+    CHECK(boot_reread(&state, &cache) == 0);
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_GOOD);
+    CHECK_U64(state.active_slot, 1u);
+    return 0;
+}
+
+/* den_state_read's refusal precedence, §10.10: only two absent magics prove
+ * an unprovisioned device. A readable record with another format version or
+ * a torn payload is not absence — the specific VERSION / RECORD_CRC refusal
+ * must survive, because the empty state it would otherwise collapse into is
+ * what den_bootstate_choose() answers NO_IMAGE for. Transport failures keep
+ * their own policy: they are returned before any record-level refusal. */
+
+struct fail_one_sector {
+    den_sector_io io;
+    uint64_t fail_sector;
+    int armed;
+};
+
+static den_refusal fail_one_read(den_sector_io *self, uint64_t sector,
+                                 uint32_t count, uint8_t *into)
+{
+    struct fail_one_sector *failing = (struct fail_one_sector *)self;
+    if (failing->armed != 0 && sector == failing->fail_sector)
+        return DEN_REFUSE_IO;
+    return boot_read(self, sector, count, into);
+}
+
+static den_refusal fail_one_write(den_sector_io *self, uint64_t sector,
+                                  uint32_t count, const uint8_t *from)
+{
+    (void)self;
+    (void)sector;
+    (void)count;
+    (void)from;
+    return DEN_REFUSE_IO;
+}
+
+/* Both state copies valid: copy 0 at generation 1, copy 1 at generation 2. */
+static int state_seed_pair(void)
+{
+    den_boot_state state;
+    den_boot_state next;
+    den_boot_state_cache cache;
+
+    memset(boot_bytes, 0, sizeof(boot_bytes));
+    boot_checkpoint();
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    CHECK(den_state_read(&boot.io, &state, &cache) == DEN_REFUSE_NONE);
+    CHECK_U64(cache.loaded, 0u);
+
+    memset(&next, 0, sizeof(next));
+    next.slot_state[0] = (uint16_t)DEN_SLOT_GOOD;
+    next.slot_state[1] = (uint16_t)DEN_SLOT_TRYING;
+    CHECK(den_state_write(&boot.io, &next, &state, &cache) == DEN_REFUSE_NONE);
+    next.slot_state[1] = (uint16_t)DEN_SLOT_GOOD;
+    CHECK(den_state_write(&boot.io, &next, &state, &cache) == DEN_REFUSE_NONE);
+    return 0;
+}
+
+static uint8_t *state_copy_at(uint32_t copy)
+{
+    return boot_bytes + (size_t)(DEN_SEC_STATE0 + copy) * DEN_SECTOR_BYTES;
+}
+
+/* Break a copy's validation at a chosen layer: 0 magic, 1 version, 2 CRC.
+ * The version check runs before the CRC, and a one-byte burst always changes
+ * the CRC-32C, so each layer fails for its own reason and no other. */
+static void state_copy_break(uint32_t copy, int layer)
+{
+    uint8_t *sector = state_copy_at(copy);
+
+    if (layer == 0)
+        memset(sector, 0, DEN_SECTOR_BYTES);
+    else if (layer == 1)
+        sector[DEN_RECORD_VERSION_AT] ^= 0xFFu;
+    else
+        sector[DEN_STATE_GENERATION_AT] ^= 0xFFu;
+}
+
+static int case_state_read_refusal_precedence(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache;
+    struct fail_one_sector failing;
+    den_refusal err;
+
+    /* Both copies unreadable at the same layer: the specific refusal. */
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(0u, 1);
+    state_copy_break(1u, 1);
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_VERSION);
+    CHECK_U64(cache.loaded, 0u);
+
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(0u, 2);
+    state_copy_break(1u, 2);
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_RECORD_CRC);
+    CHECK_U64(cache.loaded, 0u);
+
+    /* One absent magic does not mask the other copy's specific refusal. */
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(0u, 0);
+    state_copy_break(1u, 1);
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_VERSION);
+
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(0u, 0);
+    state_copy_break(1u, 2);
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_RECORD_CRC);
+
+    /* Two specific refusals: the version answer is the one returned. */
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(0u, 1);
+    state_copy_break(1u, 2);
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_VERSION);
+
+    /* Two absent magics are the one unprovisioned answer: empty, not an
+     * error. */
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(0u, 0);
+    state_copy_break(1u, 0);
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_NONE);
+    CHECK_U64(cache.loaded, 0u);
+    CHECK_U64(state.generation, 0u);
+    CHECK(state.slot_state[0] == (uint16_t)DEN_SLOT_EMPTY);
+    CHECK(state.slot_state[1] == (uint16_t)DEN_SLOT_EMPTY);
+
+    /* Transport keeps its policy: an IO failure is returned before any
+     * record-level refusal, whichever copy it came from. */
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(1u, 1); /* copy 1 answers VERSION */
+    memset(&failing, 0, sizeof(failing));
+    failing.io.read = fail_one_read;
+    failing.io.write = fail_one_write;
+    failing.io.sector_bytes = DEN_SECTOR_BYTES;
+    failing.fail_sector = (uint64_t)DEN_RECORDS_SECTOR + DEN_SEC_STATE0;
+    failing.armed = 1;
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&failing.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_IO);
+    CHECK_U64(cache.loaded, 0u);
+
+    /* One valid copy is enough: the redundancy answers NONE, and the broken
+     * copy's refusal does not veto it. */
+    CHECK(state_seed_pair() == 0);
+    state_copy_break(1u, 1);
+    memset(&state, 0, sizeof(state));
+    memset(&cache, 0, sizeof(cache));
+    err = den_state_read(&boot.io, &state, &cache);
+    CHECK(err == DEN_REFUSE_NONE);
+    CHECK_U64(cache.loaded, 1u);
+    CHECK_U64(cache.copy, 0u); /* copy 0, generation 1, is the valid one */
+    CHECK_U64(state.generation, 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct storage_case cases[] = {
@@ -1359,6 +1580,10 @@ int main(void)
           case_bootstate_good_fallback_transient },
         { "good spare chosen when trying attempt unrecordable",
           case_bootstate_good_fallback_trying_unrecordable },
+        { "good spare promoted after unlanded takeover",
+          case_bootstate_promote_good_spare },
+        { "state read keeps specific refusals ahead of empty",
+          case_state_read_refusal_precedence },
     };
     int result;
 

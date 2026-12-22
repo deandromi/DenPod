@@ -1034,7 +1034,6 @@ static int case_eject_latches_without_reset(void)
     CHECK_EQ(bridge.active, 0u);
     CHECK_EQ(bridge.state, DEN_USB_BRIDGE_EJECTED_LATCHED);
     CHECK_EQ(den_usb_bridge_needs_boost(&bridge), 0u);
-    CHECK_EQ(bridge.require_vbus_cycle, 1u);
     CHECK_EQ(bridge.should_reset, 0u);
     CHECK_EQ(cable.stops, 1u);
     CHECK_EQ(fp_i2c_register(0x1Bu), 0u);

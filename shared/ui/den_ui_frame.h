@@ -254,7 +254,9 @@ uint16_t den_ui_grid_up(uint16_t v);
 
 /* Row arithmetic, with the top of the list given rather than assumed. The
  * result is a panel coordinate and may fall outside the panel: a row past the
- * bottom is a row that is not visible, and the caller asks row_visible. */
+ * bottom is a row that is not visible, and the caller asks row_visible. The
+ * calculation is wide and saturates at UINT16_MAX rather than wrapping a large
+ * logical row index back into the panel. */
 uint16_t den_ui_row_top(uint16_t top, uint32_t index);
 
 /* How much of row `index` falls inside [clip_top, clip_bottom): 0 when the row

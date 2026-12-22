@@ -30,6 +30,7 @@ typedef struct test_disk
     uint8_t sectors[TEST_SLOTS][DEN_SECTOR_BYTES];
     uint8_t reads_of[TEST_SLOTS];
     uint8_t count;
+    uint64_t base;              /* translated io adds this to every address */
     uint8_t fail;               /* every read refuses */
     uint8_t differ_second;      /* the second read of a sector differs by a byte */
 } test_disk;
@@ -84,6 +85,7 @@ static den_refusal test_read(den_sector_io *self, uint64_t sector,
     {
         into[i] = 0u;
     }
+    sector += disk->base;
     for (k = 0u; k < disk->count; k++)
     {
         if (disk->at[k] == sector)
@@ -98,6 +100,14 @@ static den_refusal test_read(den_sector_io *self, uint64_t sector,
         }
     }
     return DEN_REFUSE_NONE;
+}
+
+static den_refusal test_raw_read(void *context, uint64_t sector,
+                                 uint32_t count, uint8_t *into)
+{
+    test_disk *disk = (test_disk *)context;
+
+    return test_read(&disk->io, sector, count, into);
 }
 
 static void test_reset(test_disk *disk)
@@ -220,6 +230,7 @@ static int case_healthy(void)
     CHECK_EQ(report.rows[6][1], 0x34u);
     CHECK_EQ(report.rows[7][0], 0x56u);
     CHECK_EQ(report.rows[7][1], 0x78u);
+    CHECK_EQ(report.sectors_clamped, 0u);
     return 0;
 }
 
@@ -353,6 +364,40 @@ static int case_refused(void)
     return 0;
 }
 
+static int case_raw_lba0_and_large_capacity(void)
+{
+    test_disk translated;
+    test_disk physical;
+    den_boot_diag_report report;
+
+    test_reset(&translated);
+    test_reset(&physical);
+    translated.base = 0x2000u;
+    test_byte(&translated, 0x2000u, 0u, 0x11u);
+    test_byte(&translated, 0x2000u, 1u, 0x22u);
+    test_byte(&physical, 0u, 0u, 0x33u);
+    test_byte(&physical, 0u, 1u, 0x44u);
+    test_byte(&physical, 0u, DEN_SECTOR_BYTES - 2u, 0x55u);
+    test_byte(&physical, 0u, DEN_SECTOR_BYTES - 1u, 0xaau);
+
+    den_boot_diag_probe_raw(&translated.io, test_raw_read, &physical,
+                            600u, &report);
+    CHECK_EQ(report.lba0[0], 0x33u);
+    CHECK_EQ(report.lba0[1], 0x44u);
+    CHECK_EQ(report.lba0[2], 0x55u);
+    CHECK_EQ(report.lba0[3], 0xaau);
+    CHECK_EQ(report.mbr_sig, 1u);
+
+    den_boot_diag_probe(&physical.io, ((den_lba_t)1u << 32) + 0x78u,
+                        &report);
+    CHECK_EQ(report.sectors_clamped, 1u);
+    CHECK_EQ(report.rows[6][0], 0xffu);
+    CHECK_EQ(report.rows[6][1], 0xffu);
+    CHECK_EQ(report.rows[7][0], 0xffu);
+    CHECK_EQ(report.rows[7][1], 0xffu);
+    return 0;
+}
+
 /* A NULL report and a NULL disk are ignored rather than dereferenced: this runs
  * on the way to a refusal, where a crash is the one result that would hide the
  * evidence. */
@@ -383,6 +428,7 @@ static const struct den_test_case cases[] =
     { "byte-swapped state magic", case_swapped },
     { "unstable second read", case_unstable },
     { "refused reads", case_refused },
+    { "raw LBA0 and large capacity", case_raw_lba0_and_large_capacity },
     { "NULL arguments", case_nulls }
 };
 

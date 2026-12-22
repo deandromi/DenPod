@@ -332,6 +332,12 @@ den_refusal den_boot_disk_raw_read(den_boot_disk *disk, uint64_t lba,
     return disk_read_sectors(disk, 0u, lba, count, into);
 }
 
+den_refusal den_boot_disk_raw_read_context(void *context, uint64_t lba,
+                                           uint32_t count, uint8_t *into)
+{
+    return den_boot_disk_raw_read((den_boot_disk *)context, lba, count, into);
+}
+
 den_refusal den_boot_disk_raw_write(den_boot_disk *disk, uint64_t lba,
                                     uint32_t count, const uint8_t *from)
 {

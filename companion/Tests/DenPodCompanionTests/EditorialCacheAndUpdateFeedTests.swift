@@ -102,7 +102,9 @@ final class EditorialCacheAndUpdateFeedTests: XCTestCase {
         XCTAssertNil(store.loadEditorial(key: "album::another"))
 
         // The key is hashed, so no caller string becomes a path component.
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        // The directory also holds the LRU index sidecar, which is metadata,
+        // not a cache entry, so only entry files are counted here.
+        let names = try entryFileNames(in: directory)
         XCTAssertEqual(names.count, 1)
         XCTAssertTrue(names[0].hasPrefix("editorial-"))
         XCTAssertTrue(names[0].hasSuffix(".txt"))
@@ -212,6 +214,95 @@ final class EditorialCacheAndUpdateFeedTests: XCTestCase {
             XCTAssertEqual(error, .notAnImage)
         }
         XCTAssertNil(store.loadCoverData(forKey: "a"))
+    }
+
+    // MARK: - the persistent bound (§7.3: no unbounded cache)
+
+    /// Entry files only: the index sidecar and the artwork track map are
+    /// metadata and never count toward the bound.
+    private func entryFileNames(in directory: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter {
+                ($0.hasPrefix("editorial-") && $0.hasSuffix(".txt"))
+                    || ($0.hasPrefix("cover-") && $0.hasSuffix(".img"))
+            }
+    }
+
+    func testPersistentBoundEvictsOldestPast64UniqueKeys() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = EditorialCacheStore(baseURL: directory)
+
+        // 70 unique keys against the 64-entry bound.
+        for index in 0..<70 {
+            try store.saveEditorial("text \(index)",
+                                    forKey: "album::Artist::Album \(index)")
+        }
+
+        XCTAssertEqual(try entryFileNames(in: directory).count,
+                       EditorialCacheStore.maxPersistentEntries)
+        // Deterministic LRU over the write order: the six oldest writes were
+        // evicted, everything written after them survives.
+        for index in 0..<6 {
+            XCTAssertNil(store.loadEditorial(
+                key: "album::Artist::Album \(index)"), "key \(index)")
+        }
+        for index in 6..<70 {
+            XCTAssertEqual(store.loadEditorial(
+                key: "album::Artist::Album \(index)"), "text \(index)")
+        }
+    }
+
+    func testPersistentBoundSurvivesReloadAndReadsRefreshRecency() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = EditorialCacheStore(baseURL: directory)
+        for index in 0..<EditorialCacheStore.maxPersistentEntries {
+            try store.saveEditorial("text \(index)", forKey: "key-\(index)")
+        }
+
+        // A relaunch: a fresh store over the same directory, driven by the
+        // persisted index rather than any in-memory state.
+        let reloaded = EditorialCacheStore(baseURL: directory)
+        XCTAssertEqual(reloaded.loadEditorial(key: "key-0"), "text 0")
+        try reloaded.saveEditorial("text 64", forKey: "key-64")
+
+        // key-0 was read after all the writes, so the least-recently-used
+        // entry is now key-1 — and the bound still holds after the reload.
+        XCTAssertEqual(reloaded.loadEditorial(key: "key-0"), "text 0")
+        XCTAssertNil(reloaded.loadEditorial(key: "key-1"))
+        XCTAssertEqual(reloaded.loadEditorial(key: "key-2"), "text 2")
+        XCTAssertEqual(reloaded.loadEditorial(key: "key-64"), "text 64")
+        XCTAssertEqual(try entryFileNames(in: directory).count,
+                       EditorialCacheStore.maxPersistentEntries)
+    }
+
+    func testEditorialAndCoverFilesShareOnePersistentBound() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = EditorialCacheStore(baseURL: directory)
+        let png = try solidPNG(width: 68, height: 68, red: 0, green: 1, blue: 0)
+
+        // 40 editorial + 30 cover files = 70 entries against ONE shared
+        // bound, not one bound per kind.
+        for index in 0..<40 {
+            try store.saveEditorial("text \(index)", forKey: "editorial-\(index)")
+        }
+        for index in 0..<30 {
+            try store.saveCoverData(png, forKey: "cover-\(index)")
+        }
+
+        XCTAssertEqual(try entryFileNames(in: directory).count,
+                       EditorialCacheStore.maxPersistentEntries)
+        // The six oldest writes overall (editorial 0…5) were evicted;
+        // everything written after them survives, whichever kind it is.
+        for index in 0..<6 {
+            XCTAssertNil(store.loadEditorial(key: "editorial-\(index)"))
+        }
+        XCTAssertEqual(store.loadEditorial(key: "editorial-6"), "text 6")
+        XCTAssertEqual(store.loadEditorial(key: "editorial-39"), "text 39")
+        XCTAssertNotNil(store.loadCoverData(forKey: "cover-0"))
+        XCTAssertNotNil(store.loadCoverData(forKey: "cover-29"))
     }
 
     // MARK: - the update feed
@@ -380,5 +471,130 @@ final class EditorialCacheAndUpdateFeedTests: XCTestCase {
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
             atPath: directory.path), [])
+    }
+
+    // MARK: - transport authentication and download bounds
+
+    /// The feed names code that runs on the device, so a plaintext URL is
+    /// refused before the transport is ever asked.
+    func testPlaintextFeedURLsAreRefusedBeforeAnyRequest() async throws {
+        let counter = RequestCounter()
+        let transport = FeedMockTransport { request in
+            counter.note()
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 200,
+                                            httpVersion: nil, headerFields: nil)!)
+        }
+        let client = UpdateFeedClient(transport: transport)
+        let httpURL = URL(string: "http://updates.example/manifest.bin")!
+
+        do {
+            _ = try await client.fetchManifest(from: httpURL)
+            XCTFail("expected an insecure-transport refusal")
+        } catch let error as UpdateFeedError {
+            XCTAssertEqual(error, .insecureTransport(httpURL.absoluteString))
+        }
+
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            _ = try await client.downloadAndVerify(
+                from: httpURL, manifest: UpdateFixtures.manifest(),
+                role: .firmware, destinationDirectory: directory)
+            XCTFail("expected an insecure-transport refusal")
+        } catch let error as UpdateFeedError {
+            XCTAssertEqual(error, .insecureTransport(httpURL.absoluteString))
+        }
+        XCTAssertEqual(counter.value, 0,
+                       "a refused URL must not reach the transport at all")
+    }
+
+    /// The download is bounded by the release's declared length: a body that
+    /// delivers more is refused before a byte is written to disk.
+    func testOversizedDownloadIsRefusedBeforeAnythingIsWritten() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let declared = [UInt8]("the release's firmware bytes".utf8)
+        let oversized = declared + [UInt8]("plus attacker-controlled tail".utf8)
+        let manifest = UpdateFixtures.manifest(
+            firmwareLength: UInt32(declared.count),
+            firmwareHash: UpdateFixtures.contentHash(of: declared))
+        let url = URL(string: "https://updates.example/firmware.bin")!
+        let transport = FeedMockTransport { request in
+            (Data(oversized), HTTPURLResponse(url: request.url!, statusCode: 200,
+                                              httpVersion: nil, headerFields: nil)!)
+        }
+
+        do {
+            _ = try await UpdateFeedClient(transport: transport)
+                .downloadAndVerify(from: url, manifest: manifest,
+                                   role: .firmware,
+                                   destinationDirectory: directory)
+            XCTFail("expected a length refusal")
+        } catch let error as UpdateFeedError {
+            guard case .verificationRefused(.length(let role, let wanted,
+                                                    let measured)) = error else {
+                XCTFail("expected a length refusal, got \(error)")
+                return
+            }
+            XCTAssertEqual(role, .firmware)
+            XCTAssertEqual(wanted, UInt32(declared.count))
+            XCTAssertEqual(measured, UInt64(oversized.count))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(
+            atPath: directory.path), [],
+            "an oversized body is refused before it is written")
+    }
+
+    /// The same bound applied to the response's own promise, before the body
+    /// is even considered.
+    func testOversizedContentLengthPromiseIsRefused() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let declared = [UInt8]("firmware".utf8)
+        let manifest = UpdateFixtures.manifest(
+            firmwareLength: UInt32(declared.count),
+            firmwareHash: UpdateFixtures.contentHash(of: declared))
+        let url = URL(string: "https://updates.example/firmware.bin")!
+        let transport = FeedMockTransport { request in
+            (Data(declared),
+             HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                             headerFields: ["Content-Length": "999999"])!)
+        }
+
+        do {
+            _ = try await UpdateFeedClient(transport: transport)
+                .downloadAndVerify(from: url, manifest: manifest,
+                                   role: .firmware,
+                                   destinationDirectory: directory)
+            XCTFail("expected a length refusal")
+        } catch let error as UpdateFeedError {
+            guard case .verificationRefused(.length) = error else {
+                XCTFail("expected a length refusal, got \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(
+            atPath: directory.path), [])
+    }
+}
+
+/// A sendable request counter for transports that must prove they were
+/// never asked.
+private final class RequestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func note() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
     }
 }

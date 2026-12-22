@@ -102,11 +102,30 @@ typedef struct fake_mmio
  * happened at, which is how the donor's delays are asserted as delays rather
  * than as a total the sequence could have spent anywhere. */
 static uint32_t s_fake_ms;
+static uint32_t s_slow_clock_countdown;
 
 static uint32_t fake_clock(void *context)
 {
     (void)context;
     s_fake_ms++;
+    return s_fake_ms;
+}
+
+static uint32_t frozen_clock(void *context)
+{
+    (void)context;
+    return 0u;
+}
+
+static uint32_t slow_clock(void *context)
+{
+    (void)context;
+    if (s_slow_clock_countdown == 0u)
+    {
+        s_fake_ms++;
+        s_slow_clock_countdown = 120000u;
+    }
+    s_slow_clock_countdown--;
     return s_fake_ms;
 }
 
@@ -229,6 +248,7 @@ static void fake_reset(fake_mmio *fake, uint32_t pcon10)
     fake->ready = FAKE_READY_ARM;
     fake->pcon10 = pcon10;
     s_fake_ms = 0u;
+    s_slow_clock_countdown = 0u;
 }
 
 static void fake_bind(den_ata_6g *dev, fake_mmio *fake)
@@ -540,8 +560,10 @@ static int case_power_refusal(void)
 
     DEN_CHECK_EQ(den_ata_6g_power_up(&dev, fake_clock, NULL), DEN_ERR_TIMEOUT);
     DEN_CHECK_EQ(fake.command_writes, 0u);
-    DEN_CHECK_EQ(fake.last_write, FAKE_PIO_CFG);
-    DEN_CHECK_EQ(fake.write_log_count, 12u);
+    DEN_CHECK_EQ(fake.last_write, FAKE_PIO_SWRST);
+    DEN_CHECK_EQ(fake.last_value, 0u);
+    DEN_CHECK_EQ(fake.write_log_count, 14u);
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_ATA_6G_CLOCK_GATE), 0);
 
     /* Nothing to power, and nothing to tell the time with: an argument, before
      * a register is touched. */
@@ -550,6 +572,47 @@ static int case_power_refusal(void)
     DEN_CHECK_EQ(den_ata_6g_power_up(NULL, fake_clock, NULL), DEN_ERR_ARGUMENT);
     DEN_CHECK_EQ(den_ata_6g_power_up(&dev, NULL, NULL), DEN_ERR_ARGUMENT);
     DEN_CHECK_EQ(fake.write_log_count, 0u);
+    return 0;
+}
+
+static int case_delay_bound_scales_with_milliseconds(void)
+{
+    den_ata_6g dev;
+    fake_mmio fake;
+
+    memset(&dev, 0, sizeof dev);
+    fake_reset(&fake, 0x12340000u);
+    fake_bind(&dev, &fake);
+    hw_reset();
+
+    /* One ms takes 120,000 clock reads: the first 10 ms needs 1.2 million,
+     * beyond the old fixed million-poll cap. The per-ms bound lets the healthy
+     * sequence finish instead of reporting a spurious timeout. */
+    DEN_CHECK_EQ(den_ata_6g_power_up(&dev, slow_clock, NULL), DEN_OK);
+    DEN_CHECK(s_fake_ms >= 330u);
+    DEN_CHECK_EQ(fake.command_writes, 1u);
+    return 0;
+}
+
+static int case_frozen_clock_refusal(void)
+{
+    den_ata_6g dev;
+    fake_mmio fake;
+
+    memset(&dev, 0, sizeof dev);
+    fake_reset(&fake, 0x12340000u);
+    fake_bind(&dev, &fake);
+    hw_reset();
+
+    DEN_CHECK_EQ(den_ata_6g_power_up(&dev, frozen_clock, NULL),
+                 DEN_ERR_TIMEOUT);
+    /* A clock that never advances refuses the first delay. The failure path
+     * releases both resets and closes the gate before returning. */
+    DEN_CHECK_EQ(fake.write_log_count, 7u);
+    DEN_CHECK_EQ(fake.last_write, FAKE_PIO_SWRST);
+    DEN_CHECK_EQ(fake.last_value, 0u);
+    DEN_CHECK_EQ(fake.command_writes, 0u);
+    DEN_CHECK_EQ(den_fake_clock_enabled(DEN_ATA_6G_CLOCK_GATE), 0);
     return 0;
 }
 
@@ -596,6 +659,8 @@ int main(void)
     (void)case_port_timeouts();
     (void)case_power_up();
     (void)case_power_refusal();
+    (void)case_delay_bound_scales_with_milliseconds();
+    (void)case_frozen_clock_refusal();
     (void)case_den_hw_fallback();
     return den_check_report("test_ata_6g");
 }

@@ -193,11 +193,13 @@ final class RepairWizardTests: XCTestCase {
         freeBytes: UInt64 = 10_000_000,
         serviceState: ServiceStateBox? = nil,
         unlockOutcomes: [ServiceUnlockOutcome] = [],
+        unlockScript: UnlockScript? = nil,
         maxUnlockAttempts: Int = 6,
+        unlockConfirmationWindowNanoseconds: UInt64 = 10_000_000_000,
         onRelock: (@Sendable () -> Void)? = nil
     ) -> RepairWizardController {
         let targetBytes = diskBytes ?? self.diskBytes
-        let unlockScript = UnlockScript(outcomes: unlockOutcomes)
+        let unlockScript = unlockScript ?? UnlockScript(outcomes: unlockOutcomes)
         let state = serviceState ?? ServiceStateBox(serviceMode: false, readOnly: false)
         return RepairWizardController(
             targetResolver: { [target = resolvedTarget()] in target },
@@ -219,6 +221,7 @@ final class RepairWizardTests: XCTestCase {
             },
             unlockRetryDelayNanoseconds: 1_000_000,
             maxUnlockAttempts: maxUnlockAttempts,
+            unlockConfirmationWindowNanoseconds: unlockConfirmationWindowNanoseconds,
             backupPollIntervalNanoseconds: 5_000_000
         )
     }
@@ -494,6 +497,101 @@ final class RepairWizardTests: XCTestCase {
         XCTAssertTrue(failure?.message.contains("Centre") ?? false)
         XCTAssertNotNil(controller.verifiedBackup)
         XCTAssertEqual(failure?.backup, controller.verifiedBackup)
+    }
+
+    /// The nonblocking confirm refuses immediately, so the retry loop must
+    /// spend the existing 10-second confirmation window and then stop — a
+    /// zero window still asks exactly once and never retries forever.
+    func testServiceModeUnlockRefusalStopsAtTheConfirmationWindow() async {
+        let state = ServiceStateBox(serviceMode: true, readOnly: true)
+        let script = HelperScript(queues: [
+            "unmount": [ok("unmounted /dev/disk4")],
+            "journal-check": [dirtyJournal()],
+            "repair": [ok("must not run")],
+            "eject": [ok("must not run")],
+        ])
+        let unlocks = UnlockScript(outcomes: []) // always refuses
+        let controller = makeController(
+            script: script, serviceState: state,
+            unlockScript: unlocks,
+            maxUnlockAttempts: 100,
+            unlockConfirmationWindowNanoseconds: 0)
+        await controller.refreshTarget()
+
+        controller.startRepair()
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(unlocks.attempts, 1,
+                       "a spent confirmation window must stop the retry loop")
+        XCTAssertEqual(script.count("repair"), 0)
+        XCTAssertEqual(script.count("eject"), 0)
+        XCTAssertEqual(failureValue(controller)?.stage, "Service Mode Unlock")
+    }
+
+    /// An ambiguous transport failure is not a plain refusal: it fails the
+    /// pipeline on the first attempt instead of being retried, because the
+    /// command may have reached the device and the helper has already run
+    /// its relock cleanup.
+    func testServiceModeUnlockAmbiguousFailureIsNotRetriedAsAPlainRefusal() async {
+        let state = ServiceStateBox(serviceMode: true, readOnly: true)
+        let script = HelperScript(queues: [
+            "unmount": [ok("unmounted /dev/disk4")],
+            "journal-check": [dirtyJournal()],
+            "repair": [ok("must not run")],
+            "eject": [ok("must not run")],
+        ])
+        let unlocks = UnlockScript(outcomes: [.failed("transport lost")])
+        let controller = makeController(
+            script: script, serviceState: state,
+            unlockScript: unlocks,
+            maxUnlockAttempts: 40)
+        await controller.refreshTarget()
+
+        controller.startRepair()
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(unlocks.attempts, 1,
+                       "an ambiguous failure must not be retried as a refusal")
+        XCTAssertEqual(script.count("repair"), 0)
+        XCTAssertEqual(script.count("eject"), 0)
+        XCTAssertEqual(failureValue(controller)?.stage, "Service Mode Unlock")
+    }
+
+    /// "Then verifies status": an unlock claim the device still answers
+    /// read-only is not an unlock, and no repair may run against it. The
+    /// claimed unlock is cleaned up with a relock.
+    func testServiceModeUnlockClaimThatStillReadsReadOnlyFailsBeforeRepair() async {
+        let state = ServiceStateBox(serviceMode: true, readOnly: true)
+        let script = HelperScript(queues: [
+            "unmount": [ok("unmounted /dev/disk4")],
+            "journal-check": [dirtyJournal()],
+            "repair": [ok("must not run")],
+            "eject": [ok("must not run")],
+        ])
+        let diskBytes = self.diskBytes
+        let controller = RepairWizardController(
+            targetResolver: { [target = resolvedTarget()] in target },
+            helperRunner: { args, timeout in script.next(args, timeout: timeout) },
+            diskSizeProvider: { _ in diskBytes },
+            freeSpaceProvider: { _ in 10_000_000 },
+            fileSizeProvider: { _ in 0 },
+            serviceModeStateProvider: { state.snapshot() },
+            // Claims success but never flips the reported state: the
+            // post-unlock status verification must catch the lie.
+            unlockRequester: { .unlocked },
+            relockRequester: { script.note("relock") },
+            unlockRetryDelayNanoseconds: 1_000_000,
+            maxUnlockAttempts: 3)
+        await controller.refreshTarget()
+
+        controller.startRepair()
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(script.count("repair"), 0)
+        XCTAssertEqual(script.count("eject"), 0)
+        XCTAssertEqual(failureValue(controller)?.stage, "Service Mode Unlock")
+        XCTAssertEqual(script.events.filter { $0 == "relock" }.count, 1,
+                       "the claimed unlock is cleaned up with a relock")
     }
 
     // MARK: - helper-level refusals and dismissal

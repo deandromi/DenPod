@@ -507,5 +507,89 @@ class ReleaseTarget(unittest.TestCase):
         self.assertIn("DEN_RELEASE=1", text)
 
 
+class SeedSources(unittest.TestCase):
+    """The signing seed reaches den_fw_pack by file or environment, not only argv.
+
+    A seed on the command line is visible in `ps` to every local user for the
+    life of the process; the file and env forms exist so a release never has
+    to put it there. Exactly one source may name a key (§10.4).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.mkdtemp()
+        cls.elf = write(cls.path("probe.elf"), fake_elf())
+        cls.objcopy = cls.path("objcopy")
+        with open(cls.objcopy, "w") as handle:
+            handle.write('#!/bin/sh\ncp "$3" "$4"\n')
+        os.chmod(cls.objcopy, 0o755)
+        cls.seed_file = write(cls.path("release.seed.hex"),
+                              FIRMWARE_SEED.hex().encode("ascii") + b"\n")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.directory)
+
+    @classmethod
+    def path(cls, name):
+        return os.path.join(cls.directory, name)
+
+    def setUp(self):
+        # The env form counts as a source whenever the variable is present,
+        # so every test starts from a clean environment.
+        self.saved = os.environ.pop(den_fw_pack.SEED_ENV, None)
+        self.addCleanup(self.restore_env)
+
+    def restore_env(self):
+        os.environ.pop(den_fw_pack.SEED_ENV, None)
+        if self.saved is not None:
+            os.environ[den_fw_pack.SEED_ENV] = self.saved
+
+    def sign(self, destination, *extra):
+        code = den_fw_pack.main(
+            ["--elf", self.elf, "--objcopy", self.objcopy,
+             "--out-part", self.path(destination), "--quiet"] + list(extra))
+        self.assertEqual(0, code)
+        with open(self.path(destination), "rb") as handle:
+            return handle.read()
+
+    def test_the_file_and_the_hex_sign_identically(self):
+        hexed = self.sign("hex.part", "--privkey-hex", FIRMWARE_SEED.hex())
+        filed = self.sign("file.part", "--privkey-file", self.seed_file)
+        self.assertEqual(hexed, filed)
+
+    def test_the_environment_signs_identically(self):
+        hexed = self.sign("hex2.part", "--privkey-hex", FIRMWARE_SEED.hex())
+        os.environ[den_fw_pack.SEED_ENV] = FIRMWARE_SEED.hex()
+        envved = self.sign("env.part")
+        self.assertEqual(hexed, envved)
+
+    def test_two_sources_are_refused(self):
+        os.environ[den_fw_pack.SEED_ENV] = FIRMWARE_SEED.hex()
+        for extra in (("--dev",), ("--privkey-hex", FIRMWARE_SEED.hex()),
+                      ("--privkey-file", self.seed_file)):
+            with self.assertRaises(SystemExit) as caught:
+                self.sign("conflict.part", *extra)
+            self.assertIn("name two keys", str(caught.exception))
+
+    def test_a_bad_seed_file_is_refused_by_name(self):
+        bad = write(self.path("bad.seed.hex"), b"not hex\n")
+        with self.assertRaises(SystemExit) as caught:
+            self.sign("bad.part", "--privkey-file", bad)
+        self.assertIn("--privkey-file", str(caught.exception))
+
+    def test_a_missing_seed_file_is_refused_by_name(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.sign("missing.part", "--privkey-file",
+                      self.path("no-such.seed.hex"))
+        self.assertIn("cannot read", str(caught.exception))
+
+    def test_a_wrong_length_env_seed_is_refused_by_name(self):
+        os.environ[den_fw_pack.SEED_ENV] = "ab" * 31
+        with self.assertRaises(SystemExit) as caught:
+            self.sign("short.part")
+        self.assertIn(den_fw_pack.SEED_ENV, str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

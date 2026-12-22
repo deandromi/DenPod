@@ -342,9 +342,12 @@ public enum DenPodLyrics {
             return LyricsPreparation(normalizedData: nil, warnings: warnings)
         }
 
-        // Earliest first, stable for equal stamps — the device keeps the
-        // file's order among equals, and repeating a line at one stamp is a
-        // chorus written twice, not a mistake to deduplicate.
+        // Earliest first, and equal stamps keep their original file order —
+        // the device keeps the file's order among equals, and repeating a
+        // line at one stamp is a chorus written twice, not a mistake to
+        // deduplicate. Swift's `sorted(by:)` is not stable, so the tie is
+        // broken by the original offset explicitly: which lines survive the
+        // 96-line cap must not depend on the sort implementation's mood.
         //
         // The offset sum is computed with overflow reported, never trapping:
         // a huge `[offset:…]` saturates instead of crashing, and the result is
@@ -360,7 +363,12 @@ public enum DenPodLyrics {
             if Int64(clamped) != saturated { clampedTimestamps += 1 }
             return LyricsLine(timeMilliseconds: clamped, text: line.text)
         }
-        let sorted = shifted.sorted { $0.timeMilliseconds < $1.timeMilliseconds }
+        let sorted = shifted.enumerated().sorted { lhs, rhs in
+            if lhs.element.timeMilliseconds != rhs.element.timeMilliseconds {
+                return lhs.element.timeMilliseconds < rhs.element.timeMilliseconds
+            }
+            return lhs.offset < rhs.offset
+        }.map { $0.element }
         if clampedTimestamps > 0 {
             warnings.append(.timestampsClamped(count: clampedTimestamps))
         }
@@ -595,12 +603,23 @@ public enum DenPodLyrics {
         let base = data.startIndex
         let major = Int(data[base + 3])
         let flags = data[base + 5]
-        // Syncsafe sizes arrived with ID3v2.4. v2.2 and v2.3 store the tag
-        // size as a plain 32-bit integer; reading a v2.3 tag as syncsafe
-        // drops the high bit of every byte, cutting `end` short and hiding
-        // every frame past it (most real v2.3 tags, which carry cover art).
-        let declared = major == 4 ? syncsafe(data, at: base + 6)
-                                  : Int(be32(data, at: base + 6))
+        // The tag-header size is syncsafe in v2.3 (ID3v2.3.0 §3.1) and v2.4
+        // alike — the repository's firmware reader states this in
+        // `den_audio_rg.c` (`rg_id3_tag_size`) and `den_mp3.c`, and
+        // `tests/host/audio/test_rg.c` builds its v2.3 fixtures that way.
+        // Only the FRAME sizes depend on the version (plain big-endian in
+        // v2.3, syncsafe in v2.4; decoded at the frame sites below). Reading
+        // a v2.3 header as plain big-endian overestimates the size (the
+        // big-endian reading of syncsafe bytes is never smaller), pushing
+        // `end` past the declared tag so the frame walk can accept a fake
+        // frame in the bytes that follow the tag.
+        // v2.2 is audited separately against repository evidence: the only
+        // other reader here that walks v2.2 frames, `DenPodIndexWriter`,
+        // reads its tag size as a plain 32-bit big-endian number, and the
+        // firmware refuses v2.2 outright — so v2.2 keeps that reading
+        // rather than this file guessing at a different one.
+        let declared = major == 2 ? Int(be32(data, at: base + 6))
+                                  : syncsafe(data, at: base + 6)
         let end = min(data.endIndex, base + 10 + declared)
         var cursor = base + 10
 

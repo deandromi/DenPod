@@ -41,6 +41,7 @@ static uint8_t s_ref[MAX_FILE];
 static uint8_t s_ref2[MAX_FILE];
 static int16_t s_out[2u * MAX_OUT_PAIRS];
 static int16_t s_out2[2u * MAX_OUT_PAIRS];
+static den_mp3 s_mp3;
 
 /* A pair of a 16-bit little-endian reference PCM, read without punning. */
 static int16_t ref_sample(const uint8_t *buf, uint32_t pair, uint32_t channel)
@@ -272,6 +273,58 @@ static uint32_t load_ref_into(const char *name, const char *suffix,
 static uint32_t load_ref(const char *name, const char *suffix)
 {
     return load_ref_into(name, suffix, s_ref);
+}
+
+static int load_corpus_file(const char *name, uint8_t *buf, uint32_t *len)
+{
+    char path[512];
+
+    if (snprintf(path, sizeof(path), "%s/%s.mp3", s_dir, name) >=
+        (int)sizeof(path))
+    {
+        return -1;
+    }
+    return read_file(path, buf, MAX_FILE, len);
+}
+
+/* Ask the wrapper for the first unit boundary rather than duplicating the
+ * header's frame-length arithmetic in the test. The next decode reinitializes
+ * this static decoder, so the staged frame needs no special drain here. */
+static uint32_t first_frame_bytes(const uint8_t *file, uint32_t len)
+{
+    uint32_t used = 0u;
+
+    den_mp3_init(&s_mp3);
+    if (den_mp3_feed(&s_mp3, file, len, &used) != DEN_MP3_OK ||
+        s_mp3.has_frame == 0u)
+    {
+        return 0u;
+    }
+    return used;
+}
+
+static uint32_t insert_bytes(uint8_t *out, const uint8_t *in, uint32_t len,
+                             uint32_t at, const uint8_t *insert,
+                             uint32_t insert_len)
+{
+    memcpy(out, in, at);
+    memcpy(out + at, insert, insert_len);
+    memcpy(out + at + insert_len, in + at, len - at);
+    return len + insert_len;
+}
+
+static uint32_t make_id3v2(uint8_t *out, uint32_t body_bytes, uint8_t version)
+{
+    memcpy(out, "ID3", 3u);
+    out[3] = version;
+    out[4] = 0u;
+    out[5] = 0u;
+    out[6] = (uint8_t)((body_bytes >> 21) & 0x7fu);
+    out[7] = (uint8_t)((body_bytes >> 14) & 0x7fu);
+    out[8] = (uint8_t)((body_bytes >> 7) & 0x7fu);
+    out[9] = (uint8_t)(body_bytes & 0x7fu);
+    memset(out + 10u, 0x55, body_bytes);
+    return body_bytes + 10u;
 }
 
 /* --- the corpus --------------------------------------------------------- */
@@ -618,6 +671,223 @@ static int case_refusals(void)
     return 0;
 }
 
+/* --- crafted resync and ID3v2 boundaries -------------------------------- */
+
+static int case_resync_named_refusal(void)
+{
+    static const uint8_t layer2[4] = { 0xffu, 0xfdu, 0x90u, 0x00u };
+    uint8_t damage[5];
+    uint32_t len;
+    uint32_t frame;
+    uint32_t damaged_len;
+    uint32_t pairs;
+    uint32_t clean_pairs;
+    uint32_t used = 99u;
+
+    /* The same header is a stream-scope refusal before recovery starts. */
+    den_mp3_init(&s_mp3);
+    CHECK_EQ(den_mp3_feed(&s_mp3, layer2, sizeof(layer2), &used),
+             DEN_MP3_BAD_LAYER);
+    CHECK_EQ(used, 0u);
+
+    CHECK(load_corpus_file("notiming_cbr", s_file, &len) == 0);
+    frame = first_frame_bytes(s_file, len);
+    CHECK(frame >= 4u && frame < len);
+    CHECK_EQ(decode(s_file, len, &s_mp3, s_out, MAX_OUT_PAIRS, &pairs,
+                    0, 0u), DEN_MP3_DONE);
+    clean_pairs = pairs;
+    CHECK(clean_pairs > 0u);
+    CHECK_EQ(s_mp3.bad_frames, 0u);
+
+    /* Generic damage puts the wrapper in recovery. The following sync is a
+     * named Layer-II refusal, not a reason to kill the otherwise intact
+     * stream. The reservoir may make the frame after the damage differ, so
+     * the contract is continuation and reconvergence, not a clean-file PCM
+     * comparison (den_mp3.h §11.14). */
+    damage[0] = 0u;
+    memcpy(damage + 1u, layer2, sizeof(layer2));
+    CHECK(len + sizeof(damage) <= MAX_FILE);
+    damaged_len = insert_bytes(s_ref, s_file, len, frame, damage,
+                               sizeof(damage));
+    CHECK_EQ(decode(s_ref, damaged_len, &s_mp3, s_out2, MAX_OUT_PAIRS,
+                    &pairs, 0, 0u), DEN_MP3_DONE);
+    CHECK(pairs > 0u && pairs <= clean_pairs);
+    CHECK(s_mp3.bad_frames >= 1u);
+    CHECK(memcmp(s_out, s_out2, 1152u * 4u) == 0);
+    {
+        const uint32_t tail = 8u * 1152u;
+        CHECK(pairs >= tail && clean_pairs >= tail);
+        CHECK(memcmp(s_out2 + 2u * (pairs - tail),
+                     s_out + 2u * (clean_pairs - tail), tail * 4u) == 0);
+    }
+
+    /* The false header and the real sync both straddle one-byte windows. */
+    CHECK_EQ(decode(s_ref, damaged_len, &s_mp3, s_out2, MAX_OUT_PAIRS,
+                    &pairs, 1, 0u), DEN_MP3_DONE);
+    CHECK(pairs > 0u && pairs <= clean_pairs);
+    CHECK(s_mp3.bad_frames >= 1u);
+    CHECK(memcmp(s_out, s_out2, 1152u * 4u) == 0);
+    {
+        const uint32_t tail = 8u * 1152u;
+        CHECK(pairs >= tail && clean_pairs >= tail);
+        CHECK(memcmp(s_out2 + 2u * (pairs - tail),
+                     s_out + 2u * (clean_pairs - tail), tail * 4u) == 0);
+    }
+
+    /* With no later frame to prove recovery, the same trailing false sync is
+     * skipped metadata/damage rather than a new stream-scope refusal. */
+    damaged_len = insert_bytes(s_ref, s_file, frame, frame, damage,
+                               sizeof(damage));
+    CHECK_EQ(decode(s_ref, damaged_len, &s_mp3, s_out2, MAX_OUT_PAIRS,
+                    &pairs, 0, 0u), DEN_MP3_DONE);
+    CHECK_EQ(s_mp3.bad_frames, 0u);
+    return 0;
+}
+
+static int check_id3_roundtrip(uint32_t file_len, uint32_t frame_bytes,
+                               uint32_t clean_pairs, uint32_t body_bytes,
+                               uint8_t version, int grow, int crafted)
+{
+    static const uint8_t layer2[4] = { 0xffu, 0xfdu, 0x90u, 0x00u };
+    uint32_t tag_bytes;
+    uint32_t pairs;
+
+    CHECK(body_bytes <= MAX_FILE - 10u);
+    CHECK(file_len <= MAX_FILE - body_bytes - 10u);
+    tag_bytes = make_id3v2(s_ref, body_bytes, version);
+    if (crafted != 0)
+    {
+        CHECK(body_bytes > 2500u + frame_bytes);
+        /* A named refusal, a sync straddling the 2,048-byte skip boundary,
+         * and a complete valid frame are all metadata, not audio. */
+        memcpy(s_ref + 10u, layer2, sizeof(layer2));
+        memcpy(s_ref + 10u + 2046u, layer2, sizeof(layer2));
+        memcpy(s_ref + 10u + 2500u, s_file, frame_bytes);
+    }
+    memcpy(s_ref + tag_bytes, s_file, file_len);
+
+    CHECK_EQ(decode(s_ref, tag_bytes + file_len, &s_mp3, s_out2,
+                    MAX_OUT_PAIRS, &pairs, grow, 0u), DEN_MP3_DONE);
+    CHECK_EQ(pairs, clean_pairs);
+    CHECK_EQ(s_mp3.bad_frames, 0u);
+    CHECK_EQ(s_mp3.audio_start_offset, tag_bytes);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean_pairs * 4u) == 0);
+    return 0;
+}
+
+static int case_id3v2_boundaries(void)
+{
+    uint32_t len;
+    uint32_t frame;
+    uint32_t pairs;
+    uint32_t clean_pairs;
+    uint32_t tag_bytes;
+    uint32_t used;
+    uint32_t pos;
+    uint32_t i;
+
+    CHECK(load_corpus_file("notiming_cbr", s_file, &len) == 0);
+    frame = first_frame_bytes(s_file, len);
+    CHECK(frame >= 4u && frame < len);
+    CHECK_EQ(decode(s_file, len, &s_mp3, s_out, MAX_OUT_PAIRS, &pairs,
+                    0, 0u), DEN_MP3_DONE);
+    clean_pairs = pairs;
+    CHECK(clean_pairs > 0u);
+
+    /* Zero length, both sides of the skip chunk, both syncsafe versions,
+     * and a body containing false and valid-looking audio headers. */
+    CHECK(check_id3_roundtrip(len, frame, clean_pairs, 0u, 3u, 0, 0) == 0);
+    CHECK(check_id3_roundtrip(len, frame, clean_pairs, 0u, 4u, 1, 0) == 0);
+    CHECK(check_id3_roundtrip(len, frame, clean_pairs,
+                              DEN_MP3_RESYNC_CHUNK, 3u, 0, 0) == 0);
+    CHECK(check_id3_roundtrip(len, frame, clean_pairs,
+                              DEN_MP3_RESYNC_CHUNK + 1u, 4u, 0, 0) == 0);
+    CHECK(check_id3_roundtrip(len, frame, clean_pairs, 5000u, 4u, 0, 1) == 0);
+    CHECK(check_id3_roundtrip(len, frame, clean_pairs, 5000u, 3u, 1, 1) == 0);
+
+    /* The body walk itself yields at DEN_MP3_RESYNC_CHUNK. */
+    tag_bytes = make_id3v2(s_ref, 5000u, 4u);
+    memcpy(s_ref + tag_bytes, s_file, len);
+    den_mp3_init(&s_mp3);
+    used = 0u;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, tag_bytes + len, &used),
+             DEN_MP3_OK);
+    CHECK_EQ(used, 10u);
+    pos = used;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + pos, tag_bytes + len - pos,
+                          &used), DEN_MP3_OK);
+    CHECK_EQ(used, DEN_MP3_RESYNC_CHUNK);
+    pos += used;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + pos, tag_bytes + len - pos,
+                          &used), DEN_MP3_OK);
+    CHECK_EQ(used, DEN_MP3_RESYNC_CHUNK);
+    pos += used;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + pos, tag_bytes + len - pos,
+                          &used), DEN_MP3_OK);
+    CHECK_EQ(used, 5000u - 2u * DEN_MP3_RESYNC_CHUNK);
+    pos += used;
+    CHECK_EQ(pos, tag_bytes);
+
+    /* A fixed header split at every byte is held whole, not consumed as
+     * leading junk one byte at a time. */
+    tag_bytes = make_id3v2(s_ref, 0u, 4u);
+    CHECK_EQ(tag_bytes, 10u);
+    den_mp3_init(&s_mp3);
+    for (i = 1u; i < 10u; ++i)
+    {
+        used = 99u;
+        CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, i, &used), DEN_MP3_MORE);
+        CHECK_EQ(used, 0u);
+    }
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, 10u, &used), DEN_MP3_OK);
+    CHECK_EQ(used, 10u);
+
+    /* Invalid syncsafe high bits are not masked into a different boundary. */
+    make_id3v2(s_ref, 0u, 4u);
+    s_ref[9] = 0x80u;
+    den_mp3_init(&s_mp3);
+    used = 99u;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, 10u, &used), DEN_MP3_BAD_HEADER);
+    CHECK_EQ(used, 0u);
+
+    /* A declared body that ends early is truncation; bytes already skipped
+     * remain consumed under the shared feeding contract. */
+    make_id3v2(s_ref, 4u, 4u);
+    den_mp3_init(&s_mp3);
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, 12u, &used), DEN_MP3_OK);
+    CHECK_EQ(used, 10u);
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + 10u, 2u, &used), DEN_MP3_OK);
+    CHECK_EQ(used, 2u);
+    den_mp3_finish(&s_mp3);
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + 12u, 0u, &used),
+             DEN_MP3_BAD_TRUNCATED);
+    CHECK_EQ(used, 0u);
+
+    den_mp3_init(&s_mp3);
+    den_mp3_finish(&s_mp3);
+    used = 99u;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, 9u, &used), DEN_MP3_BAD_TRUNCATED);
+    CHECK_EQ(used, 0u);
+
+    /* The largest four-byte syncsafe value needs no wrapped addition and no
+     * allocation proportional to the declared body. */
+    make_id3v2(s_ref, 0u, 4u);
+    s_ref[6] = 0x7fu;
+    s_ref[7] = 0x7fu;
+    s_ref[8] = 0x7fu;
+    s_ref[9] = 0x7fu;
+    den_mp3_init(&s_mp3);
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref, 10u, &used), DEN_MP3_OK);
+    CHECK_EQ(used, 10u);
+    s_ref[10] = 0x55u;
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + 10u, 1u, &used), DEN_MP3_OK);
+    CHECK_EQ(used, 1u);
+    den_mp3_finish(&s_mp3);
+    CHECK_EQ(den_mp3_feed(&s_mp3, s_ref + 11u, 0u, &used),
+             DEN_MP3_BAD_TRUNCATED);
+    return 0;
+}
+
 static int case_timing_absent(void)
 {
     /* notiming_cbr carries no Xing frame: the decoder must hand out every
@@ -668,6 +938,8 @@ int main(void)
         { "corpus", case_corpus },
         { "growing window and one-pair pull", case_growing_window },
         { "refusals and the contract", case_refusals },
+        { "named refusal during resync", case_resync_named_refusal },
+        { "ID3v2 syncsafe boundaries", case_id3v2_boundaries },
         { "timing absent", case_timing_absent },
     };
 

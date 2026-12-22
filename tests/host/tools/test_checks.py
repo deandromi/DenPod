@@ -25,7 +25,13 @@ What is proven:
   8. §13.9's divide row is a decoder's and only a decoder's: an object that
      divides inside formats/decoders is refused, and the storage lane's
      dividing objects are reported in the same answer and not refused;
-  9. the selftest runs one fixture set per registered check and exits 0.
+  9. the selftest runs one fixture set per registered check and exits 0;
+ 10. an include inside a comment or a proven-dead `#if 0` block is not an
+     include, while an undetermined `#ifdef` keeps both branches active;
+ 11. §13.4's inline-assembly refusal sees the `__asm` and `__asm__ volatile`
+     spellings outside the HAL and allows the same construct inside it;
+ 12. §11.4's float gate scans the firmware ELF too: a VFP opcode that exists
+     only in the firmware image is refused, and the bootloader alone is clean.
 
 Run: make -f mk/tools.mk tools-test
 """
@@ -170,6 +176,26 @@ class Resolve(Fixture):
         self.write("firmware/main.c", '#include "den_shared.h"\n')
         self.assertEqual([], den_check.check_layers(self.tree))
 
+    def test_a_root_header_cannot_launder_a_higher_layer_include(self):
+        self.write("shared/ui/den_ui.h")
+        self.write("shared/den_common.h", '#include "ui/den_ui.h"\n')
+        self.write("shared/core/den_core.c", '#include "den_common.h"\n')
+        offences = den_check.check_layers(self.tree)
+        self.assertEqual(1, len(offences))
+        self.assertEqual("shared/den_common.h",
+                         os.path.relpath(offences[0].where, self.tree))
+        self.assertIn("layer 1 includes layer 6", offences[0].message)
+
+    def test_a_root_header_cannot_launder_formats_into_the_bootloader(self):
+        self.write("shared/formats/index/den_index.h")
+        self.write("shared/den_common.h", '#include "formats/index/den_index.h"\n')
+        self.write("bootloader/den_boot_client.c", '#include "den_common.h"\n')
+        offences = den_check.check_layers(self.tree)
+        self.assertEqual(1, len(offences))
+        self.assertEqual("shared/den_common.h",
+                         os.path.relpath(offences[0].where, self.tree))
+        self.assertIn("layer 1 includes layer 4", offences[0].message)
+
     def test_the_same_layer_allowance_across_directories_is_kept(self):
         self.write("shared/hal/den_hw.h")
         self.write("shared/board/6g/den_board.c", '#include "den_hw.h"\n')
@@ -189,6 +215,23 @@ class Duplicates(Fixture):
         self.assertEqual(sorted([first, second]),
                          sorted(item.where for item in offences))
         self.assertEqual(2, len(offences))
+
+
+class Size(unittest.TestCase):
+    """§13.9: the standalone gate uses MOVE, not the whole SRAM window."""
+
+    def test_the_move_ceiling_is_enforced_independently_of_the_linker(self):
+        with tempfile.NamedTemporaryFile(suffix=".ipod") as image:
+            image.write(b"\0" * (den_check.HEADER_BYTES + 96256))
+            image.flush()
+            self.assertEqual([], den_check.check_size(image.name))
+
+        with tempfile.NamedTemporaryFile(suffix=".ipod") as image:
+            image.write(b"\0" * (den_check.HEADER_BYTES + 96257))
+            image.flush()
+            offences = den_check.check_size(image.name)
+            self.assertEqual(1, len(offences))
+            self.assertIn("the ceiling is 96256", offences[0].message)
 
 
 class DivideNm(unittest.TestCase):
@@ -273,6 +316,133 @@ class Selftest(unittest.TestCase):
         for check in den_check.CHECKS:
             self.assertIn("selftest %s/" % check.name, output)
         self.assertIn("selftest: 0 failure(s)", output)
+
+
+class IncludeScan(Fixture):
+    """An include the compiler never sees is not an include.
+
+    The bare regex used to read `#include "x.h"` out of comments and out of
+    `#if 0` blocks, refusing files over headers nobody included. Only what the
+    scanner can prove dead is dropped; everything undetermined stays active.
+    """
+
+    def includes_of(self, name, text):
+        path = self.write(name, text)
+        return den_check.quoted_includes(path)
+
+    def test_an_include_inside_a_line_comment_is_not_an_include(self):
+        self.assertEqual(
+            ["real.h"], self.includes_of(
+                "firmware/a.c",
+                '// #include "ghost.h"\n#include "real.h"\n'))
+
+    def test_an_include_inside_a_block_comment_is_not_an_include(self):
+        self.assertEqual(
+            ["real.h"], self.includes_of(
+                "firmware/a.c",
+                '/* #include "ghost.h"\n   still comment */\n'
+                '#include "real.h"\n'))
+
+    def test_an_include_inside_if_0_is_not_an_include(self):
+        self.assertEqual(
+            ["real.h"], self.includes_of(
+                "firmware/a.c",
+                '#if 0\n#include "ghost.h"\n#endif\n#include "real.h"\n'))
+
+    def test_a_nested_if_0_inside_if_0_stays_dead(self):
+        self.assertEqual(
+            [], self.includes_of(
+                "firmware/a.c",
+                '#if 0\n#if 1\n#include "ghost.h"\n#endif\n#endif\n'))
+
+    def test_the_else_of_a_dead_if_0_is_still_read(self):
+        self.assertEqual(
+            ["live.h"], self.includes_of(
+                "firmware/a.c",
+                '#if 0\n#include "ghost.h"\n#else\n#include "live.h"\n#endif\n'))
+
+    def test_an_undetermined_ifdef_keeps_both_branches_active(self):
+        # The scanner cannot prove an #ifdef dead, so both branches stay: the
+        # old scan-everything behaviour where death is not provable.
+        self.assertEqual(
+            ["a.h", "b.h"], self.includes_of(
+                "firmware/a.c",
+                '#ifdef FLAG\n#include "a.h"\n#else\n#include "b.h"\n#endif\n'))
+
+    def test_a_comment_opener_inside_a_string_does_not_blank_the_file(self):
+        self.assertEqual(
+            ["real.h"], self.includes_of(
+                "firmware/a.c",
+                'const char *s = "/* not a comment";\n#include "real.h"\n'))
+
+
+class AsmSpellings(Fixture):
+    """§13.4's closed list does not depend on the keyword's spelling."""
+
+    def offences_in(self, name, text):
+        self.write(name, text)
+        return den_check.check_asm(self.tree)
+
+    def test_the_short_underscore_spelling_is_refused_outside_the_hal(self):
+        offences = self.offences_in("firmware/a.c", '__asm ("nop");\n')
+        self.assertEqual(1, len(offences))
+        self.assertIn("inline assembly", str(offences[0]))
+
+    def test_the_dunder_spelling_with_volatile_is_refused(self):
+        offences = self.offences_in("firmware/a.c",
+                                    '__asm__ volatile ("nop");\n')
+        self.assertEqual(1, len(offences))
+
+    def test_the_same_construct_inside_the_hal_is_allowed(self):
+        self.assertEqual(
+            [], self.offences_in("shared/hal/a.c", '__asm ("nop");\n'))
+
+
+class FirmwareFloat(Fixture):
+    """§11.4 binds both images: a firmware-only float opcode is a finding.
+
+    The fake nm lists no symbols and the fake objdump prints one VFP
+    instruction, but only for the path that names the firmware image — the
+    fixture for an offence that exists in exactly one of the two ELFs.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.directory, "bin")
+        os.makedirs(self.bin)
+        self.nm = self._tool("nm", "#!/bin/sh\nexit 0\n")
+        self.objdump = self._tool(
+            "objdump",
+            "#!/bin/sh\n"
+            "case \"$2\" in\n"
+            "  *firmware*) printf '   1234:\\tee000a10\\tvmov.f32\\ts0, s0\\n' ;;\n"
+            "esac\n"
+            "exit 0\n")
+        self.boot = self.write("bootloader.elf", "")
+        self.firmware = self.write("firmware.elf", "")
+
+    def _tool(self, name, text):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        os.chmod(path, 0o755)
+        return path
+
+    def context(self, firmware_elf):
+        return den_check.Context(
+            repo=self.tree, elf=self.boot, firmware_elf=firmware_elf,
+            nm=self.nm, objdump=self.objdump)
+
+    def test_a_firmware_only_float_opcode_is_refused(self):
+        offences = den_check.run_float(self.context(self.firmware))
+        self.assertEqual(1, len(offences))
+        self.assertIn("firmware.elf", str(offences[0]))
+        self.assertIn("vmov.f32", str(offences[0]))
+
+    def test_the_same_bootloader_alone_is_clean(self):
+        # Without --firmware-elf the firmware image is never disassembled,
+        # which is exactly the hole this fixture guards.
+        self.assertEqual([], den_check.run_float(self.context(None)))
 
 
 if __name__ == "__main__":

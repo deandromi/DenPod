@@ -73,6 +73,15 @@
  * v1 file clears it and opens with zeroed directory fields. */
 #define DEN_INDEX_HEADER_FLAG_DIRS 0x00000001u
 
+/* Header bit 2 of `flags`: at least one track carries a sparse seek table
+ * (§11.9). This is a header flag, distinct from the record flag
+ * DEN_INDEX_FLAG_SEEK_TABLE above even though it carries the same bit value:
+ * the companion already emits 0x04 here when seek_entries > 0, and this
+ * constant names that bit so both ends spell it the same way. The reader does
+ * not validate the flag's membership yet; that remains an owner contract
+ * decision. */
+#define DEN_INDEX_HEADER_FLAG_SEEK_TABLES 0x00000004u
+
 #define DEN_INDEX_ARTIST_DIR_BYTES 16u
 #define DEN_INDEX_ALBUM_DIR_BYTES 24u
 #define DEN_INDEX_ARTIST_ALBUM_BYTES 8u
@@ -254,7 +263,10 @@ int den_index_text(struct den_index *index, struct den_index_cache *cache,
  * The lazy seek table of §11.9. den_index_open never reads the region; the
  * first call to den_index_seek_anchor does, and the same call returns the
  * anchor asked for. A track without a table is refused with
- * DEN_INDEX_ERR_NO_SEEK_TABLE, which is an answer, not a failure.
+ * DEN_INDEX_ERR_NO_SEEK_TABLE, which is an answer, not a failure. An entry
+ * that is malformed — an anchor count outside 1...DEN_INDEX_SEEK_ANCHORS, a
+ * table that does not fit inside the seek-data region, or a record that does
+ * not carry DEN_INDEX_FLAG_SEEK_TABLE — is refused with DEN_INDEX_ERR_HEADER.
  */
 int den_index_seek_anchor(struct den_index *index,
                           struct den_index_cache *cache, uint32_t record,

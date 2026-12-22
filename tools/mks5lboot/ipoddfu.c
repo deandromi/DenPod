@@ -361,6 +361,10 @@ static dfuAPIResult dfu_winapi_open(struct dfuDev *dfuh, int *pid_list)
 
         if (details) free(details);
         details = (SP_DEVICE_INTERFACE_DETAIL_DATA_A*) malloc(size);
+        if (details == NULL) {
+            dfuapi_set_err(dfuh, "Out of memory");
+            goto error;
+        }
         details->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
         rc = SetupDiGetDeviceInterfaceDetailA(devinfo, &iface, details, size, NULL, NULL);
         if (!dfu_winapi_chkrc(dfuh, "SetupDiGetDeviceInterfaceDetailA()", rc))
@@ -374,6 +378,10 @@ static dfuAPIResult dfu_winapi_open(struct dfuDev *dfuh, int *pid_list)
 
         if (path) free(path);
         path = malloc(size - sizeof(DWORD) + 16);
+        if (path == NULL) {
+            dfuapi_set_err(dfuh, "Out of memory");
+            goto error;
+        }
         memcpy(path, details->DevicePath, size - sizeof(DWORD));
 
         dfuh->fh = CreateFileA(path, GENERIC_READ|GENERIC_WRITE,
@@ -832,7 +840,9 @@ error:
 static void dfuapi_set_err(struct dfuDev *dfuh, char *str)
 {
     dfuh->res = DFUAPIFail;
-    strncpy(dfuh->err, str, sizeof(dfuh->err));
+    /* snprintf, not strncpy: a source at least as long as err would leave
+     * the buffer unterminated and every later reader would run past it. */
+    snprintf(dfuh->err, sizeof(dfuh->err), "%s", str);
 }
 
 static dfuAPIResult dfuapi_open(struct dfuDev *dfuh, int pid)
@@ -901,7 +911,8 @@ static struct dfuDev *dfuapi_create(void)
 static int ipoddfu_download_file(struct dfuDev* dfuh,
                             unsigned char *data, unsigned long size)
 {
-    unsigned int blknum, len, remaining;
+    unsigned int blknum, len;
+    unsigned long remaining;
     int poll_tmo;
     DFUStatus status;
     DFUState state;
@@ -918,9 +929,16 @@ static int ipoddfu_download_file(struct dfuDev* dfuh,
     remaining = size;
     while (remaining)
     {
-        len = (remaining < DFU_PKT_SZ) ? remaining : DFU_PKT_SZ;
+        len = (remaining < DFU_PKT_SZ) ? (unsigned int)remaining : DFU_PKT_SZ;
 
-        if (dfuapi_send_packet(dfuh, blknum, len, data + blknum*DFU_PKT_SZ,
+        /* wValue carries the block number in 16 bits; refuse rather than
+         * wrap and overwrite block 0 with a late chunk. */
+        if (blknum > 0xFFFFu) {
+            dfuapi_set_err(dfuh, "DFU download failed: image too large");
+            goto error;
+        }
+
+        if (dfuapi_send_packet(dfuh, blknum, len, data + (size_t)blknum*DFU_PKT_SZ,
                     &status, &poll_tmo, &state, NULL) != DFUAPISuccess)
             goto error;
 
@@ -935,6 +953,10 @@ static int ipoddfu_download_file(struct dfuDev* dfuh,
 
     /* send ZLP */
     DFUState pre_state = appIDLE; /* dummy state */
+    if (blknum > 0xFFFFu) {
+        dfuapi_set_err(dfuh, "DFU download failed: image too large");
+        goto error;
+    }
     if (dfuapi_send_packet(dfuh, blknum, 0, NULL,
                 &status, &poll_tmo, &state, &pre_state) != DFUAPISuccess) {
         if (pre_state == dfuMANIFEST_SYNC)
@@ -985,9 +1007,23 @@ int ipoddfu_send(int pid, unsigned char *data, int size,
     uint32_t checksum;
     int ret = 1; /* ok */
 
-    dfuh = dfuapi_create();
+    /* The 4-byte IM3 ident is memcmp'd below and 4 bytes of CRC are
+     * appended, and the block number travels in a 16-bit wValue, so the
+     * payload must be at least 4 bytes and at most 65535 DFU blocks. */
+    if (size < 4 || (unsigned long)size + 4 > 65535ul*DFU_PKT_SZ) {
+        if (errstr)
+            snprintf(errstr, errstrsize, "[ERR] Bad DFU image size %d", size);
+        return 0;
+    }
 
-    buf = malloc(size+4);
+    dfuh = dfuapi_create();
+    if (dfuh == NULL) {
+        if (errstr)
+            snprintf(errstr, errstrsize, "[ERR] Out of memory");
+        return 0;
+    }
+
+    buf = malloc((size_t)size+4);
     if (!buf) {
         dfuapi_set_err(dfuh, "Could not allocate memory for DFU buffer");
         goto error;
@@ -1006,7 +1042,7 @@ int ipoddfu_send(int pid, unsigned char *data, int size,
     if (dfuapi_open(dfuh, pid) != DFUAPISuccess)
         goto error;
 
-    if (!ipoddfu_download_file(dfuh, buf, size+4))
+    if (!ipoddfu_download_file(dfuh, buf, (unsigned long)size+4))
         goto error;
 
 bye:
@@ -1029,6 +1065,11 @@ int ipoddfu_scan(int pid, int *state, int reset,
     int ret = 1; /* ok */
 
     dfuh = dfuapi_create();
+    if (dfuh == NULL) {
+        if (errstr)
+            snprintf(errstr, errstrsize, "[ERR] Out of memory");
+        return 0;
+    }
 
     if (dfuapi_open(dfuh, pid) != DFUAPISuccess)
         goto error;

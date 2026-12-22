@@ -8,7 +8,7 @@ has not read it, so each of these refuses a build:
     duplicates §3.1.2  two headers with one name under shared/
     float      §13.8   floating point in any image (§11.4)
     divide     §13.9   a divide helper, and which objects ask for one
-    size       §1.4    an image over 129,024 bytes
+    size       §1.4    a loaded payload over MOVE's 96,256 bytes
     headers    §13.14  a module without a public contract
     asm        §13.4   assembly outside the closed list
 
@@ -92,8 +92,10 @@ SECOND_BODY = (
     "shared/formats/hfsplus/den_hfs_unicode_data.c"  # den_hfs_unicode.h: tables
 )
 
-# §1.4, measured.
-IMAGE_MAX = 129024
+# §1.4: the loaded payload occupies MOVE, not the TTB and stack in the rest
+# of the 129,024-byte SRAM window. bootloader.ld and den_image.py enforce the
+# same ceiling.
+IMAGE_MAX = 96256
 HEADER_BYTES = 8
 
 # §13.11's pin, in the one place a check reads it. A toolchain elsewhere is
@@ -167,13 +169,126 @@ def read_text(path):
 QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
 ANGLE_INCLUDE = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.MULTILINE)
 
+# A preprocessor line, and the one conditional this scanner can decide: the
+# literal zero of `#if 0`, the tree's canonical disabled block (with the
+# integer suffix spellings GCC accepts). Every other expression stays
+# active, because a scanner that guessed at macros would drop includes the
+# compiler actually reads -- and a dropped include is a hidden layer
+# violation, which is worse than a reported dead one.
+_DIRECTIVE = re.compile(r"^#\s*([A-Za-z]+)\b(.*)$")
+_ZERO_EXPRESSION = re.compile(r"^0+[UuLl]*$")
+
+
+def _is_zero(expression):
+    return _ZERO_EXPRESSION.match(expression.strip()) is not None
+
+
+def _without_comments(text):
+    """The text with // and /* */ comments blanked, newlines preserved.
+
+    An include inside a comment is not an include: the bare regex read
+    `#include "x.h"` out of a block comment and refused a file for a header
+    the compiler never saw. Quote state is tracked so a `/*` inside a
+    string literal cannot blank the rest of the file, and it resets at each
+    newline because a C string never spans one.
+    """
+    out = []
+    i = 0
+    n = len(text)
+    in_block = False
+    quote = None
+    while i < n:
+        c = text[i]
+        if in_block:
+            if c == "*" and i + 1 < n and text[i + 1] == "/":
+                in_block = False
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if c == "\n" else " ")
+            i += 1
+            continue
+        if c == "\n":
+            quote = None
+            out.append(c)
+            i += 1
+            continue
+        if quote is not None:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c == '"' or c == "'":
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            in_block = True
+            out.append("  ")
+            i += 2
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _active_lines(text):
+    """The lines the compiler would read, with comments already blanked.
+
+    Only what the scanner *knows* is dead is dropped: a literal `#if 0`
+    block (nested deadness included) and its comments. `#else` revives a
+    level this scanner itself killed; `#elif` re-decides it. An
+    undetermined conditional (`#ifdef`, a real expression) and its `#else`
+    stay active, which keeps the old scan-everything behaviour everywhere
+    the scanner cannot prove death.
+    """
+    dead = [False]
+    lines = []
+    for line in _without_comments(text).splitlines():
+        directive = _DIRECTIVE.match(line.strip())
+        if directive:
+            name = directive.group(1)
+            rest = directive.group(2).strip()
+            if name in ("if", "ifdef", "ifndef"):
+                dead.append(dead[-1] or (name == "if" and _is_zero(rest)))
+                continue
+            if name == "elif" and len(dead) > 1:
+                if dead[-1] and not dead[-2]:
+                    dead[-1] = _is_zero(rest)
+                continue
+            if name == "else" and len(dead) > 1:
+                if dead[-1] and not dead[-2]:
+                    dead[-1] = False
+                continue
+            if name == "endif":
+                if len(dead) > 1:
+                    dead.pop()
+                continue
+        if not dead[-1]:
+            lines.append(line)
+    return lines
+
+
+def _includes(path, pattern):
+    return pattern.findall("\n".join(_active_lines(read_text(path))))
+
 
 def quoted_includes(path):
-    return QUOTED_INCLUDE.findall(read_text(path))
+    return _includes(path, QUOTED_INCLUDE)
 
 
 def angle_includes(path):
-    return ANGLE_INCLUDE.findall(read_text(path))
+    return _includes(path, ANGLE_INCLUDE)
 
 
 def layer_of(path, root):
@@ -266,10 +381,13 @@ def check_layers(root, index=None):
         # A header at the root of shared/ or a program belongs to the root, not
         # to a layer: it is allowed as a file and as a target (§12.6), and the
         # root ordering below still applies to it. A .c or .S has no such
-        # excuse.
+        # excuse. For include comparison the shared root header gets the floor
+        # layer, so it cannot launder an include from a higher layer.
         if layer is None and not path.endswith(".h"):
             offences.append(Offence(path, "is not inside a layer of §12.2"))
             continue
+        if layer is None:
+            layer = 1
         includer_root = root_of(path, root)
         own_header = os.path.normpath(os.path.splitext(path)[0] + ".h")
         includes = [(include, False) for include in quoted_includes(path)]
@@ -313,6 +431,8 @@ def check_layers(root, index=None):
                                       "another program (§12.2)" % relative))
                     continue
             target_layer = layer_of(target, root)
+            if target_layer is None and target.endswith(".h"):
+                target_layer = 1
             if target_layer is None or layer is None:
                 continue
             same_layer = target_layer == layer
@@ -540,9 +660,11 @@ def check_asm(root, allowed=ALLOWED_ASM, inline_dir=INLINE_ASM_DIR):
         # §13.4's list does not depend on a qualifier: `asm volatile (` is the
         # same construct as `asm (`, and so are the inline and goto spellings
         # GCC allows. Four such blocks in the MP3 landing carried exactly the
-        # volatile spelling past the narrower pattern.
+        # volatile spelling past the narrower pattern. The keyword itself has
+        # three spellings -- `asm`, `__asm__` and `__asm` -- and the short
+        # underscore form is the one the pattern used to miss.
         if re.search(
-            r"\b(__asm__|asm)\b"
+            r"\b(__asm__|__asm|asm)\b"
             r"(?:\s*\b(?:__volatile__|volatile|__inline__|inline"
             r"|__goto__|goto)\b)*\s*\(", text):
             if not relative.startswith(inline_dir):
@@ -558,9 +680,10 @@ def check_asm(root, allowed=ALLOWED_ASM, inline_dir=INLINE_ASM_DIR):
 class Probe(object):
     """The temporary trees and compiled fixtures one selftest run owns."""
 
-    def __init__(self, cc_command, nm):
+    def __init__(self, cc_command, nm, objdump=None):
         self.cc = cc_command
         self.nm = nm
+        self.objdump = objdump
         self.failures = 0
         self.directories = []
 
@@ -683,6 +806,35 @@ def selftest_layers(probe):
     probe.expect("layers", "angle-system", check_layers(tree),
                  should_refuse=False)
 
+    # An include the compiler never reads is not an include: inside a block
+    # comment, inside a line comment, and inside a literal `#if 0` block.
+    tree = probe.tree()
+    write_tree(tree, "shared/ui/den_ui.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c",
+               '/* #include "den_ui.h" */\n'
+               '// #include "den_ui.h"\n'
+               '#if 0\n#include "den_ui.h"\n#endif\n'
+               '#include <stdint.h>\n')
+    probe.expect("layers", "commented-out", check_layers(tree),
+                 should_refuse=False)
+
+    # ...but the #else of a killed #if 0 is live, and an up-layer include
+    # there must still refuse.
+    tree = probe.tree()
+    write_tree(tree, "shared/ui/den_ui.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/core/den_core.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c",
+               '#if 0\n#include "den_core.h"\n#else\n#include "den_ui.h"\n#endif\n')
+    probe.expect("layers", "if0-else-live", check_layers(tree))
+
+    # A /* inside a string literal must not blank the rest of the file.
+    tree = probe.tree()
+    write_tree(tree, "shared/ui/den_ui.h", FIXTURE_HEADER)
+    write_tree(tree, "shared/services/den_client.c",
+               'const char *den_fixture_pattern = "/*";\n'
+               '#include "den_ui.h"\n')
+    probe.expect("layers", "string-not-comment", check_layers(tree))
+
 
 def selftest_duplicates(probe):
     tree = probe.tree()
@@ -722,6 +874,33 @@ def selftest_float(probe):
     else:
         probe.expect("float", "clean", check_float_symbols(names),
                      should_refuse=False)
+
+    # The opcode half reads the disassembly, and a host-compiled fixture
+    # cannot carry an ARM mnemonic, so this fixture is a fake objdump whose
+    # output names one VFP instruction for the firmware image only. That is
+    # the firmware-only case: the bootloader ELF is clean and the scan must
+    # still refuse, because §11.4 binds the firmware image too.
+    if probe.objdump is None:
+        print("  selftest float/opcode SKIPPED (no objdump given)")
+        return
+    tree = probe.tree()
+    source = "unsigned den_fixture_int(unsigned value) { return value + 1u; }\n"
+    boot_elf = os.path.join(tree, "bootloader.elf")
+    fw_elf = os.path.join(tree, "firmware.elf")
+    os.rename(compile_fixture(probe.cc, source, tree), boot_elf)
+    os.rename(compile_fixture(probe.cc, source, tree), fw_elf)
+    fake = os.path.join(tree, "objdump")
+    with open(fake, "w") as handle:
+        handle.write("#!/bin/sh\n"
+                     "case \"$*\" in\n"
+                     "  *firmware*) printf '  8000:\\te3a00000\\tvadd.f32 s0, s0, s0\\n' ;;\n"
+                     "  *) printf '  8000:\\te3a00000\\tmov r0, r0\\n' ;;\n"
+                     "esac\n")
+    os.chmod(fake, 0o755)
+    probe.expect("float", "opcode-clean",
+                 check_float(boot_elf, probe.nm, fake), should_refuse=False)
+    probe.expect("float", "opcode-firmware-only",
+                 check_float(fw_elf, probe.nm, fake))
 
 
 def selftest_divide(probe):
@@ -821,6 +1000,7 @@ def selftest_asm(probe):
             ("bare", 'asm ("nop")'),
             ("volatile", 'asm volatile ("nop")'),
             ("underscore", '__asm__ volatile ("nop")'),
+            ("underscore-short", '__asm volatile ("nop")'),
             ("inline", 'asm inline ("nop")'),
             ("goto", 'asm volatile goto ("nop")')):
         write_tree(tree, probe_file,
@@ -828,7 +1008,7 @@ def selftest_asm(probe):
         probe.expect("asm", case, check_asm(tree))
 
 
-def selftest(cc_command, nm):
+def selftest(cc_command, nm, objdump=None):
     """Every check against something it must refuse, and a pass it must allow."""
     for command, label in ((cc_command, "compiler"), (nm, "nm")):
         program = shlex.split(command)[0]
@@ -837,9 +1017,19 @@ def selftest(cc_command, nm):
         if missing:
             print("selftest: no %s at %s" % (label, command))
             return 2
+    if objdump is not None:
+        program = shlex.split(objdump)[0]
+        missing = (not os.path.exists(program) if os.path.sep in program
+                   else shutil.which(program) is None)
+        if missing:
+            # The opcode fixtures need an objdump; without one they are
+            # skipped with a note rather than failing the whole selftest.
+            print("selftest: no objdump at %s (opcode fixtures skipped)"
+                  % objdump)
+            objdump = None
 
     print("== selftest: fixtures built with %s" % cc_command)
-    probe = Probe(cc_command, nm)
+    probe = Probe(cc_command, nm, objdump)
     try:
         for check in CHECKS:
             check.selftest(probe)
@@ -856,7 +1046,8 @@ class Context(object):
     """What a check may read: the tree, plus the build output it was given."""
 
     def __init__(self, repo=".", elf=None, ipod=None, objects=None,
-                 nm="arm-elf-eabi-nm", objdump="arm-elf-eabi-objdump", cc="cc"):
+                 nm="arm-elf-eabi-nm", objdump="arm-elf-eabi-objdump", cc="cc",
+                 firmware_elf=None):
         self.repo = repo
         self.elf = elf
         self.ipod = ipod
@@ -864,6 +1055,10 @@ class Context(object):
         self.nm = nm
         self.objdump = objdump
         self.cc = cc
+        # The firmware image, when the caller scans it too: §11.4 binds both
+        # images, and until --firmware-elf existed only the boot lane's ELF
+        # was ever disassembled.
+        self.firmware_elf = firmware_elf
 
 
 class Check(object):
@@ -892,7 +1087,11 @@ def run_duplicates(context):
 
 
 def run_float(context):
-    return check_float(context.elf, context.nm, context.objdump)
+    offences = check_float(context.elf, context.nm, context.objdump)
+    if context.firmware_elf:
+        offences += check_float(context.firmware_elf, context.nm,
+                                context.objdump)
+    return offences
 
 
 def run_divide(context):
@@ -909,7 +1108,7 @@ def run_size(context):
     offences = check_size(context.ipod)
     if not offences:
         size = os.path.getsize(context.ipod) - HEADER_BYTES
-        print("  size: payload %d bytes, %d spare against §1.4"
+        print("  size: payload %d bytes, %d spare against MOVE"
               % (size, IMAGE_MAX - size))
     return offences
 
@@ -945,6 +1144,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".")
     parser.add_argument("--elf")
+    parser.add_argument("--firmware-elf", default=None,
+                        help="the firmware image, scanned by the float check "
+                             "besides --elf (§11.4 binds both images)")
     parser.add_argument("--ipod")
     parser.add_argument("--objects")
     parser.add_argument("--nm", default=_tool_or("arm-elf-eabi-nm",
@@ -958,7 +1160,7 @@ def main():
     args = parser.parse_args()
 
     if args.check == "selftest":
-        return selftest(args.cc, args.nm)
+        return selftest(args.cc, args.nm, args.objdump)
 
     if args.check == "all":
         wanted = list(CHECKS)
@@ -974,7 +1176,7 @@ def main():
 
     context = Context(repo=args.repo, elf=args.elf, ipod=args.ipod,
                       objects=args.objects, nm=args.nm, objdump=args.objdump,
-                      cc=args.cc)
+                      cc=args.cc, firmware_elf=args.firmware_elf)
 
     offences = []
     for check in wanted:

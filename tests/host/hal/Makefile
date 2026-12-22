@@ -153,6 +153,7 @@ INPUT_TESTS  = $(addprefix $(BUILD)/den_test_,$(INPUT_SUITES))
 # panel model is linked only because den_fake_i2c.c reports a backlight write to
 # it, which is the I2C fake's one cross-model hook.
 USB_SHARED = ../../../shared/hal/den_usb.c \
+             ../../../shared/core/den_time.c \
              ../../../shared/hal/den_clock.c \
              ../../../shared/hal/den_i2c.c \
              ../../../shared/hal/den_pmu.c \
@@ -176,6 +177,7 @@ I2S_FAKES  = ../fake/den_fake_clock.c
 # The battery: the board module, the bus and the PMU. The ADC is modelled in the
 # PMU model, so the driver's arm/poll/split-read sequence is what runs.
 BATTERY_SHARED = ../../../shared/board/6g/den_board_6g.c \
+                 ../../../shared/core/den_time.c \
                  ../../../shared/hal/den_i2c.c \
                  ../../../shared/hal/den_pmu.c \
                  ../../../shared/hal/den_clock.c
@@ -187,6 +189,7 @@ BATTERY_FAKES  = ../fake/den_fake_i2c.c ../fake/den_fake_panel.c \
 # they move; the suite's own file is the den_hw body for the clock/timer/VIC
 # registers, and den_fake_hw.c is its den_hw_wfi.
 POWER_SHARED = ../../../shared/board/6g/den_board_6g.c \
+               ../../../shared/core/den_time.c \
                ../../../shared/hal/den_i2c.c \
                ../../../shared/hal/den_pmu.c \
                ../../../shared/hal/den_clock.c \
@@ -203,7 +206,8 @@ ARM_OBJS = $(ARMBUILD)/den_lcd.o $(ARMBUILD)/den_board_6g.o \
            $(ARMBUILD)/den_backlight.o $(ARMBUILD)/den_input.o \
            $(ARMBUILD)/den_timer.o $(ARMBUILD)/den_usb.o \
            $(ARMBUILD)/den_ata_6g.o $(ARMBUILD)/den_codec.o \
-           $(ARMBUILD)/den_i2s.o
+           $(ARMBUILD)/den_i2s.o $(ARMBUILD)/den_power.o \
+           $(ARMBUILD)/den_mmu.o
 
 HEADERS = $(wildcard ../../../shared/*/*.h ../../../shared/*/*/*.h)
 
@@ -389,11 +393,18 @@ LANE_SRC = ../../../shared/hal/den_lcd.c \
            ../../../shared/hal/den_ata_6g.c \
            ../../../shared/hal/den_codec.c \
            ../../../shared/hal/den_i2s.c \
+           ../../../shared/hal/den_power.c \
+           ../../../shared/hal/den_mmu.c \
            ../../../shared/board/6g/den_board_6g.c \
            ../../../shared/services/display/den_fb.c \
            ../../../shared/services/display/den_pattern.c \
            ../../../shared/services/display/den_bringup.c \
            ../../../shared/services/input/den_input.c
+
+# Derive the lvalue-macro names from the header instead of carrying a second
+# list that silently drifts when a register is added. An empty result is a
+# check failure below, not permission to skip the scan.
+REG_LVALUE_MACROS := $(shell awk '/^\#define DEN_[A-Z0-9_]+ / && /DEN_REG/ {print $$2}' ../../../shared/hal/den_regs_s5l8702.h | paste -sd'|' -)
 
 # The helpers that must not appear in a firmware object: floating point of any
 # width and its conversions (§11.4), a divide and its modulo pairs (§1.2: this
@@ -421,10 +432,13 @@ checks: $(ARM_OBJS)
 	  esac; \
 	  test -f $${c%.c}.h || { echo "  FAIL: $$c has no header"; exit 1; }; \
 	done
-	@echo "check  a register address becomes a pointer in exactly one file"
-	@bad=$$(grep -lnF '*(volatile' $(LANE_SRC) \
-	         | grep -v 'den_hw_device.c' || true); \
-	 test -z "$$bad" || { echo "  FAIL: a register outside the HAL seam: $$bad"; exit 1; }
+	@echo "check  raw register dereferences stay in named device bodies"
+	@if [ -z "$(REG_LVALUE_MACROS)" ]; then echo "  FAIL: no register lvalue macros derived from den_regs_s5l8702.h"; exit 1; fi
+	@bad=$$(grep -lnE '\*[(]volatile|DEN_REG(16|32)[ (]|($(REG_LVALUE_MACROS))([^A-Za-z0-9_]|$$)' $(LANE_SRC)); \
+	 status=$$?; \
+	 if [ $$status -gt 1 ]; then exit $$status; fi; \
+	 bad=$$(printf '%s\n' "$$bad" | grep -vE 'den_(hw_device|clock|timer|power)\.c' || true); \
+	 test -z "$$bad" || { echo "  FAIL: a raw register dereference outside the named device bodies: $$bad"; exit 1; }
 	@echo "checks: all passed"
 
 clean:

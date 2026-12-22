@@ -226,6 +226,10 @@ public enum SyncRefusal: Equatable, Sendable {
     /// unknown sizes it is the excess the known bytes already prove, and therefore
     /// a lower bound.
     case doesNotFit(bytes: UInt64)
+
+    /// Conversion output has not been measured, so no removal or transfer may
+    /// start on the assumption that it will fit.
+    case unknownSizes(Int)
 }
 
 /// What the volume looks like after a run, in the plan's own order.
@@ -327,11 +331,14 @@ public struct SyncReport: Equatable, Sendable {
     /// the artefact's real size.
     public var placed: [DeviceEntry] {
         entries.compactMap { entry in
+            let isAAC320 = entry.item.action.isBlanketAAC320
             switch entry.result {
             case let .copied(bytes):
                 return DeviceEntry(sourceHash: entry.item.sourceHash,
                                    path: entry.item.path, bytes: bytes,
-                                   kind: entry.item.kind)
+                                   kind: entry.item.kind,
+                                   format: isAAC320 ? .aacLC : nil,
+                                   bitrateKilobits: isAAC320 ? 320 : nil)
             case let .renamed(_, bytes):
                 return DeviceEntry(sourceHash: entry.item.sourceHash,
                                    path: entry.item.path, bytes: bytes,
@@ -462,19 +469,33 @@ public struct SyncExecutor: Sendable {
     /// exact shapes — never on a user file's name — is what makes the sweep
     /// below safe to run over a whole volume.
     public static func isStaleTemporaryName(_ name: String) -> Bool {
-        if name.hasPrefix(".denpod-tmp-") { return true }
-        if name.hasPrefix(".denpod-index-"), name.hasSuffix(".tmp") {
-            return true
+        func canonicalUUID(_ text: Substring) -> Bool {
+            guard text.count == 36, let uuid = UUID(uuidString: String(text)) else {
+                return false
+            }
+            return uuid.uuidString == String(text)
         }
-        // `DeviceSettingsStore.writeAtomically`: ".settings.bin-tmp-<uuid>".
-        if name.hasPrefix("."), name.contains("-tmp-") { return true }
-        // `DenPodCoverWriter`: ".<hash>.rgb68.<uuid>.tmp" — a dotted middle
-        // segment (the cover's own name) before the ".tmp" suffix.
-        if name.hasPrefix("."), name.hasSuffix(".tmp") {
-            let stem = name.dropFirst().dropLast(4)
-            if stem.contains(".") { return true }
+        func suffixedUUID(_ prefix: String, _ suffix: String = "") -> Bool {
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix),
+                  name.count >= prefix.count + suffix.count else { return false }
+            return canonicalUUID(name.dropFirst(prefix.count).dropLast(suffix.count))
         }
-        return false
+
+        if suffixedUUID(".denpod-tmp-") { return true }
+        if suffixedUUID(".denpod-index-", ".tmp") { return true }
+        // The only DeviceSettingsStore destinations on a music volume.
+        for prefix in [".settings.bin-tmp-", ".settings.json-tmp-",
+                       ".sync-identities.json-tmp-"] {
+            if suffixedUUID(prefix) { return true }
+        }
+        // DenPodCoverWriter: ".<16 lowercase hex>.rgb68|rgb112.<uuid>.tmp".
+        guard name.hasPrefix("."), name.hasSuffix(".tmp") else { return false }
+        let parts = name.dropFirst().dropLast(4).split(
+            separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 16,
+              parts[0].allSatisfy({ $0.isHexDigit && !$0.isUppercase }),
+              parts[1] == "rgb68" || parts[1] == "rgb112" else { return false }
+        return canonicalUUID(parts[2])
     }
 
     /// Remove orphaned temporary files under `root`, recursively, hidden
@@ -533,20 +554,34 @@ public struct SyncExecutor: Sendable {
     /// decided the line was not work — so the rest of the plan runs as usual and
     /// the refusal is reported beside the failures rather than as one.
     public func execute(_ plan: SyncPlan) -> SyncReport {
-        if case let .exceeds(bytes) = plan.fit {
+        switch plan.fit {
+        case .fits:
+            break
+        case let .exceeds(bytes):
             return SyncReport(refusal: .doesNotFit(bytes: bytes), entries: [],
+                              planRefusals: plan.refusals)
+        case let .unknown(_, unknownSizes):
+            return SyncReport(refusal: .unknownSizes(unknownSizes), entries: [],
                               planRefusals: plan.refusals)
         }
 
         var entries: [SyncReport.Entry] = []
         entries.reserveCapacity(plan.items.count)
         var didCancel = false
+        var failedRemovalPaths: Set<String> = []
         for item in plan.items {
             if isCancelledNow() {
                 didCancel = true
                 break
             }
-            let result = execute(item)
+            let foldedPath = SyncPlanner.foldedDevicePath(item.path)
+            let blocked = item.transfers && failedRemovalPaths.contains(foldedPath)
+            let result: SyncItemResult = blocked
+                ? .failed(.destinationOccupied(path: item.path))
+                : execute(item, allowingDestinationReplacement: true)
+            if case .failed = result, case .remove = item.action {
+                failedRemovalPaths.insert(foldedPath)
+            }
             if case .failed(.cancelled) = result {
                 // The line was rolled back and is not a file failure; nothing
                 // after it was attempted.
@@ -562,13 +597,22 @@ public struct SyncExecutor: Sendable {
 
     // MARK: - one line
 
+    /// Run one line without permission to replace different existing bytes.
+    /// A queue that has established resume/replacement dependencies uses the
+    /// explicit overload below.
+    public func execute(_ item: PlanItem) -> SyncItemResult {
+        execute(item, allowingDestinationReplacement: false)
+    }
+
     /// Run one line. This is the entry point a `SyncQueue` loop calls, so that
     /// §7.7's one-retry policy stays in the queue and is not re-implemented here.
-    public func execute(_ item: PlanItem) -> SyncItemResult {
+    public func execute(_ item: PlanItem,
+                        allowingDestinationReplacement: Bool) -> SyncItemResult {
         if isCancelledNow() { return .failed(.cancelled) }
         switch item.action {
         case .copy, .reduce, .convert, .convertToAAC320:
-            return write(item)
+            return write(item,
+                         allowingDestinationReplacement: allowingDestinationReplacement)
         case let .rename(from):
             return move(item, from: from)
         case .remove:
@@ -578,7 +622,8 @@ public struct SyncExecutor: Sendable {
 
     // MARK: - writing
 
-    private func write(_ item: PlanItem) -> SyncItemResult {
+    private func write(_ item: PlanItem,
+                       allowingDestinationReplacement: Bool) -> SyncItemResult {
         if isCancelledNow() { return .failed(.cancelled) }
         let destination: URL
         do {
@@ -670,6 +715,15 @@ public struct SyncExecutor: Sendable {
 
             if isCancelledNow() { throw SyncCancelled() }
             if FileManager.default.fileExists(atPath: destination.path) {
+                // Without an established resume/replacement dependency, the
+                // destination must already hold the expected bytes. A queue
+                // grants replacement only after its own removal dependency ran.
+                let existing = try ContentHash.of(fileAt: destination)
+                if existing != expected && !allowingDestinationReplacement {
+                    try? FileManager.default.removeItem(at: temporary)
+                    temporaryURL = nil
+                    return .failed(.destinationOccupied(path: item.path))
+                }
                 _ = try FileManager.default.replaceItemAt(destination,
                                                           withItemAt: temporary)
             } else {

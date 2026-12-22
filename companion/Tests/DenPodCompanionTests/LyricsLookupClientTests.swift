@@ -350,4 +350,95 @@ final class LyricsLookupClientTests: XCTestCase {
         }
         XCTAssertTrue(idleTransport.recordedRequests.isEmpty)
     }
+
+    func testExtremeJSONDurationsRankWithoutTrapping() throws {
+        // Durations are untrusted JSON numbers and can sit at Int's
+        // extremes; ranking subtracts them, which used to trap on overflow.
+        let json = """
+        [
+          {
+            "id": 1,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "duration": 9223372036854775807,
+            "instrumental": false,
+            "plainLyrics": "max",
+            "syncedLyrics": null
+          },
+          {
+            "id": 2,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "duration": -9223372036854775808,
+            "instrumental": false,
+            "plainLyrics": "min",
+            "syncedLyrics": null
+          },
+          {
+            "id": 3,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "duration": 200,
+            "instrumental": false,
+            "plainLyrics": "normal",
+            "syncedLyrics": null
+          }
+        ]
+        """
+        let records = try LyricsLookupClient.decodeSearchResults(Data(json.utf8))
+        XCTAssertEqual(records.count, 3)
+        XCTAssertEqual(records[0].durationSeconds, Int.max)
+        XCTAssertEqual(records[1].durationSeconds, Int.min)
+
+        // An ordinary query duration picks the closest record.
+        XCTAssertEqual(
+            LyricsLookupClient.selectBest(from: records, durationSeconds: 200)?.id,
+            3)
+        // Extreme query durations rank exactly and never trap.
+        XCTAssertEqual(
+            LyricsLookupClient.selectBest(from: records,
+                                          durationSeconds: Int.max)?.id,
+            1)
+        XCTAssertEqual(
+            LyricsLookupClient.selectBest(from: records,
+                                          durationSeconds: Int.min)?.id,
+            2)
+    }
+
+    func testFetchLyricsWithAnExtremeJSONDurationDoesNotTrap() async throws {
+        // The public path: a search record whose JSON duration is Int.min,
+        // ranked against an ordinary requested duration. The subtraction
+        // Int64.min - 200 overflowed and trapped before the fix.
+        let json = """
+        [
+          {
+            "id": 1,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "duration": -9223372036854775808,
+            "instrumental": false,
+            "plainLyrics": "extreme",
+            "syncedLyrics": null
+          },
+          {
+            "id": 2,
+            "trackName": "Song",
+            "artistName": "Artist",
+            "duration": 200,
+            "instrumental": false,
+            "plainLyrics": "normal",
+            "syncedLyrics": null
+          }
+        ]
+        """
+        let transport = LyricsMockHTTPTransport { request in
+            (Data(json.utf8), lyricsResponse(request, status: 200))
+        }
+        let client = LyricsLookupClient(isEnabled: true, transport: transport)
+
+        let fetched = try await client.fetchLyrics(
+            title: "Song", artist: "Artist", durationSeconds: 200)
+
+        XCTAssertEqual(fetched?.id, 2)
+    }
 }

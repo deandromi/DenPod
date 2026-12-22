@@ -265,6 +265,26 @@ static int test_row_visible_is_the_scroll_cue(void)
     return 0;
 }
 
+static int test_row_top_saturates_at_boundaries(void)
+{
+    /* 2520 rows end at 65520; the next row crosses the uint16_t edge. */
+    CHECK_EQ(den_ui_row_top(0u, 2520u), 65520u);
+    CHECK_EQ(den_ui_row_top(0u, 2521u), UINT16_MAX);
+    CHECK_EQ(den_ui_row_top(UINT16_MAX, 1u), UINT16_MAX);
+
+    /* This index wraps the old 32-bit product to four, which used to look
+     * like a visible row near the top of the panel. */
+    CHECK_EQ(den_ui_row_top(0u, 165191050u), UINT16_MAX);
+    CHECK_EQ(den_ui_row_visible(0u, 165191050u, 0u, DEN_FB_H), 0u);
+    CHECK_EQ(den_ui_row_top(0u, UINT32_MAX), UINT16_MAX);
+    CHECK_EQ(den_ui_row_visible(0u, UINT32_MAX, 0u, DEN_FB_H), 0u);
+
+    /* The clip edges remain exact when the row itself crosses uint16_t. */
+    CHECK_EQ(den_ui_row_visible(0u, 2520u, 0u, UINT16_MAX), 15u);
+    CHECK_EQ(den_ui_row_visible(UINT16_MAX, 0u, 0u, UINT16_MAX), 0u);
+    return 0;
+}
+
 /* §12.16: a highlight moving one row does not redraw a screen. The frame's job
  * is to not defeat that, and the count is the evidence. */
 static int test_fill_marks_only_the_rows_it_wrote(void)
@@ -409,6 +429,7 @@ static const struct den_test_case cases[] = {
     {"grid snaps both ways", test_grid_snaps_both_ways},
     {"rows fit counts without dividing", test_rows_fit_counts_without_dividing},
     {"row visible is the scroll cue", test_row_visible_is_the_scroll_cue},
+    {"row top saturates at boundaries", test_row_top_saturates_at_boundaries},
     {"fill marks only the rows it wrote",
      test_fill_marks_only_the_rows_it_wrote},
     {"blit writes span and marks once", test_blit_writes_span_and_marks_once},

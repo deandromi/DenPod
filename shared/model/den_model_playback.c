@@ -113,20 +113,37 @@ den_model_repeat den_model_playback_repeat(const den_model_playback *playback)
     return (playback == 0) ? DEN_MODEL_REPEAT_OFF : playback->repeat;
 }
 
-/* Zero is "unknown" and matches nothing, including another zero: two
- * entries whose album the caller could not read are not thereby the same
- * album, and treating them as one would clump everything it failed to
- * read. */
-static int shuffle_same_id(uint32_t a, uint32_t b)
+/* Legacy entries infer validity from a nonzero id. Explicit KNOWN makes zero
+ * a real grouping key; explicit UNKNOWN matches nothing, including another
+ * unknown, so entries whose metadata could not be read never clump together. */
+static int shuffle_id_known(uint32_t id, uint8_t valid)
 {
-    return (a != 0u) && (a == b);
+    if (valid == DEN_MODEL_SHUFFLE_ID_KNOWN)
+    {
+        return 1;
+    }
+    if (valid == DEN_MODEL_SHUFFLE_ID_UNKNOWN)
+    {
+        return 0;
+    }
+    return (id != 0u) ? 1 : 0;
+}
+
+static int shuffle_same_id(uint32_t a, uint8_t a_valid,
+                           uint32_t b, uint8_t b_valid)
+{
+    return (shuffle_id_known(a, a_valid) != 0)
+        && (shuffle_id_known(b, b_valid) != 0) && (a == b);
 }
 
 static int shuffle_clumps(const den_model_playback_shuffle_entry *entry,
-                          uint32_t prev_album_id, uint32_t prev_artist_id)
+                          uint32_t prev_album_id, uint8_t prev_album_valid,
+                          uint32_t prev_artist_id, uint8_t prev_artist_valid)
 {
-    return shuffle_same_id(entry->album_id, prev_album_id)
-        || shuffle_same_id(entry->artist_id, prev_artist_id);
+    return shuffle_same_id(entry->album_id, entry->album_id_valid,
+                           prev_album_id, prev_album_valid)
+        || shuffle_same_id(entry->artist_id, entry->artist_id_valid,
+                           prev_artist_id, prev_artist_valid);
 }
 
 /* The still-remaining group sizes, counted once into the entries' own
@@ -147,13 +164,17 @@ static void shuffle_count_groups(den_model_playback_shuffle_entry *entries,
 
         for (j = 0u; j < count; ++j)
         {
-            if ((entries[i].album_id != 0u)
-                && (entries[j].album_id == entries[i].album_id))
+            if (shuffle_same_id(entries[i].album_id,
+                                entries[i].album_id_valid,
+                                entries[j].album_id,
+                                entries[j].album_id_valid) != 0)
             {
                 ++album_group;
             }
-            if ((entries[i].artist_id != 0u)
-                && (entries[j].artist_id == entries[i].artist_id))
+            if (shuffle_same_id(entries[i].artist_id,
+                                entries[i].artist_id_valid,
+                                entries[j].artist_id,
+                                entries[j].artist_id_valid) != 0)
             {
                 ++artist_group;
             }
@@ -173,14 +194,14 @@ static void shuffle_spend_group(den_model_playback_shuffle_entry *entries,
 
     for (i = from; i < count; ++i)
     {
-        if ((placed->album_id != 0u)
-            && (entries[i].album_id == placed->album_id)
+        if ((shuffle_same_id(placed->album_id, placed->album_id_valid,
+                             entries[i].album_id, entries[i].album_id_valid) != 0)
             && (entries[i].album_group > 0u))
         {
             entries[i].album_group -= 1u;
         }
-        if ((placed->artist_id != 0u)
-            && (entries[i].artist_id == placed->artist_id)
+        if ((shuffle_same_id(placed->artist_id, placed->artist_id_valid,
+                             entries[i].artist_id, entries[i].artist_id_valid) != 0)
             && (entries[i].artist_group > 0u))
         {
             entries[i].artist_group -= 1u;
@@ -200,7 +221,8 @@ static void shuffle_spend_group(den_model_playback_shuffle_entry *entries,
  */
 static int den_model_playback_shuffle_block(
     den_model_playback_shuffle_entry *entries, uint32_t count,
-    uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    uint32_t prev_album_id, uint8_t prev_album_valid,
+    uint32_t prev_artist_id, uint8_t prev_artist_valid, int has_prev,
     den_model_playback_random_fn random_fn, void *random_context)
 {
     uint32_t out;
@@ -221,6 +243,12 @@ static int den_model_playback_shuffle_block(
                                          : prev_album_id;
         uint32_t pred_artist = (out > 0u) ? entries[out - 1u].artist_id
                                           : prev_artist_id;
+        uint8_t pred_album_valid = (out > 0u)
+                                       ? entries[out - 1u].album_id_valid
+                                       : prev_album_valid;
+        uint8_t pred_artist_valid = (out > 0u)
+                                        ? entries[out - 1u].artist_id_valid
+                                        : prev_artist_valid;
         uint32_t best_tier = 4u;
         uint32_t best_album_group = 0u;
         uint32_t best_artist_group = 0u;
@@ -236,8 +264,8 @@ static int den_model_playback_shuffle_block(
             uint32_t album_group;
             uint32_t artist_group;
 
-            if (have_prev && shuffle_clumps(&entries[i], pred_album,
-                                            pred_artist))
+            if (have_prev && shuffle_clumps(&entries[i], pred_album, pred_album_valid,
+                                            pred_artist, pred_artist_valid))
             {
                 tier = 2u;
             }
@@ -290,8 +318,8 @@ static int den_model_playback_shuffle_block(
         {
             uint32_t tier;
 
-            if (have_prev && shuffle_clumps(&entries[i], pred_album,
-                                            pred_artist))
+            if (have_prev && shuffle_clumps(&entries[i], pred_album, pred_album_valid,
+                                            pred_artist, pred_artist_valid))
             {
                 tier = 2u;
             }
@@ -333,14 +361,17 @@ static int den_model_playback_shuffle_block(
     return 1;
 }
 
-int den_model_playback_smart_shuffle(
+int den_model_playback_smart_shuffle_ex(
     den_model_playback_shuffle_entry *entries, uint32_t count,
-    uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    uint32_t prev_album_id, uint32_t prev_artist_id,
+    uint8_t prev_album_valid, uint8_t prev_artist_valid, int has_prev,
     den_model_playback_random_fn random_fn, void *random_context)
 {
     uint32_t offset;
     uint32_t seam_album_id;
     uint32_t seam_artist_id;
+    uint8_t seam_album_valid;
+    uint8_t seam_artist_valid;
     int seam_has_prev;
 
     if (entries == 0)
@@ -358,10 +389,10 @@ int den_model_playback_smart_shuffle(
     if (count <= DEN_MODEL_SHUFFLE_BLOCK_MAX)
     {
         /* The whole run is one block: the order above, exactly. */
-        return den_model_playback_shuffle_block(entries, count,
-                                                prev_album_id, prev_artist_id,
-                                                has_prev, random_fn,
-                                                random_context);
+        return den_model_playback_shuffle_block(
+            entries, count, prev_album_id, prev_album_valid,
+            prev_artist_id, prev_artist_valid, has_prev, random_fn,
+            random_context);
     }
 
     /* Larger runs shuffle in blocks of up to DEN_MODEL_SHUFFLE_BLOCK_MAX,
@@ -374,6 +405,8 @@ int den_model_playback_smart_shuffle(
     offset = 0u;
     seam_album_id = prev_album_id;
     seam_artist_id = prev_artist_id;
+    seam_album_valid = prev_album_valid;
+    seam_artist_valid = prev_artist_valid;
     seam_has_prev = has_prev;
     while (offset < count)
     {
@@ -384,16 +417,30 @@ int den_model_playback_smart_shuffle(
         const den_model_playback_shuffle_entry *seam_entry;
 
         if (den_model_playback_shuffle_block(
-                entries + offset, block, seam_album_id, seam_artist_id,
-                seam_has_prev, random_fn, random_context) != 1)
+                entries + offset, block, seam_album_id, seam_album_valid,
+                seam_artist_id, seam_artist_valid, seam_has_prev, random_fn,
+                random_context) != 1)
         {
             return 0;
         }
         seam_entry = &entries[offset + block - 1u];
         seam_album_id = seam_entry->album_id;
         seam_artist_id = seam_entry->artist_id;
+        seam_album_valid = seam_entry->album_id_valid;
+        seam_artist_valid = seam_entry->artist_id_valid;
         seam_has_prev = 1;
         offset += block;
     }
     return 1;
+}
+
+int den_model_playback_smart_shuffle(
+    den_model_playback_shuffle_entry *entries, uint32_t count,
+    uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    den_model_playback_random_fn random_fn, void *random_context)
+{
+    return den_model_playback_smart_shuffle_ex(
+        entries, count, prev_album_id, prev_artist_id,
+        DEN_MODEL_SHUFFLE_ID_LEGACY, DEN_MODEL_SHUFFLE_ID_LEGACY, has_prev,
+        random_fn, random_context);
 }

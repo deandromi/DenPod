@@ -283,6 +283,9 @@ final class FirstInstallWizardTests: XCTestCase {
         fileBytes: UInt64 = 120_000_000_000,
         serviceState: FirstInstallBox<(isServiceMode: Bool, isReadOnly: Bool)> = FirstInstallBox((false, false)),
         unlockOutcomes: [ServiceUnlockOutcome] = [],
+        alwaysAwaitingHardwareConfirm: Bool = false,
+        unlockAttemptCounter: FirstInstallBox<Int>? = nil,
+        unlockConfirmationWindowNanoseconds: UInt64 = 10_000_000_000,
         onRelock: (@Sendable () -> Void)? = nil,
         dfuScanResult: DFUScanProbeResult? = nil,
         dfuFlashRunner: DFUUpdateWizardController.FlashRunner? = nil,
@@ -327,6 +330,12 @@ final class FirstInstallWizardTests: XCTestCase {
             },
             serviceModeStateProvider: { serviceState.get() },
             unlockRequester: {
+                if let counter = unlockAttemptCounter {
+                    counter.set(counter.get() + 1)
+                }
+                if alwaysAwaitingHardwareConfirm {
+                    return .awaitingHardwareConfirm
+                }
                 var queue = unlockQueue.get()
                 let outcome = queue.isEmpty ? .unlocked : queue.removeFirst()
                 unlockQueue.set(queue)
@@ -356,6 +365,7 @@ final class FirstInstallWizardTests: XCTestCase {
             },
             workspaceEjectFallback: { _, _ in fallbackEjects },
             unlockRetryDelayNanoseconds: 1_000_000,
+            unlockConfirmationWindowNanoseconds: unlockConfirmationWindowNanoseconds,
             backupPollIntervalNanoseconds: 5_000_000,
             postEjectHoldNanoseconds: 5_000_000,
             dfuSuccessHoldNanoseconds: 5_000_000)
@@ -578,6 +588,72 @@ final class FirstInstallWizardTests: XCTestCase {
             return
         }
         XCTAssertLessThan(relockIndex, ejectIndex)
+    }
+
+    /// The nonblocking confirm refuses immediately, so the retry loop must
+    /// spend the existing 10-second confirmation window and then stop — a
+    /// zero window still asks exactly once and never retries forever.
+    func testServiceModeUnlockRefusalStopsAtTheConfirmationWindow() async throws {
+        let fixture = try makeArtifactFixture()
+        let serviceState = FirstInstallBox((isServiceMode: true, isReadOnly: true))
+        let script = FirstInstallHelperScript(queues: [
+            "unmount": [ok("unmounted /dev/disk8")],
+            "prepare-new-device": [ok("must not run")],
+        ])
+        let attempts = FirstInstallBox(0)
+        let (controller, _) = makeController(
+            target: serviceTarget(),
+            artifacts: fixture.artifacts,
+            script: script,
+            serviceState: serviceState,
+            alwaysAwaitingHardwareConfirm: true,
+            unlockAttemptCounter: attempts,
+            unlockConfirmationWindowNanoseconds: 0)
+
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+
+        controller.startPrepare(bundledManifest: fixture.manifest)
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(attempts.get(), 1,
+                       "a spent confirmation window must stop the retry loop")
+        XCTAssertEqual(script.count("prepare-new-device"), 0)
+        XCTAssertEqual(controller.failure?.stepTitle, "Service Mode Unlock")
+    }
+
+    /// An ambiguous transport failure is not a plain refusal: it fails the
+    /// pipeline on the first attempt instead of being retried, because the
+    /// command may have reached the device and the helper has already run
+    /// its relock cleanup.
+    func testServiceModeUnlockAmbiguousFailureIsNotRetriedAsAPlainRefusal() async throws {
+        let fixture = try makeArtifactFixture()
+        let serviceState = FirstInstallBox((isServiceMode: true, isReadOnly: true))
+        let script = FirstInstallHelperScript(queues: [
+            "unmount": [ok("unmounted /dev/disk8")],
+            "prepare-new-device": [ok("must not run")],
+        ])
+        let attempts = FirstInstallBox(0)
+        let (controller, _) = makeController(
+            target: serviceTarget(),
+            artifacts: fixture.artifacts,
+            script: script,
+            serviceState: serviceState,
+            unlockOutcomes: [.failed("transport lost")],
+            unlockAttemptCounter: attempts)
+
+        await controller.beginSetup(bundledManifest: fixture.manifest)
+        controller.selectBackupChoice(.withoutBackup)
+        controller.understandsLoss = true
+
+        controller.startPrepare(bundledManifest: fixture.manifest)
+        await controller.awaitPipelineForTesting()
+
+        XCTAssertEqual(attempts.get(), 1,
+                       "an ambiguous failure must not be retried as a refusal")
+        XCTAssertEqual(script.count("prepare-new-device"), 0)
+        XCTAssertEqual(controller.failure?.stepTitle, "Service Mode Unlock")
     }
 
     // MARK: - safety refusals & dismissability

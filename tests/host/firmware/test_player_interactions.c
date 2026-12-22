@@ -1155,7 +1155,8 @@ static int case_app_hold_timers_and_safe_mode(void)
     wheel_up(DEN_WHEEL_RAW_NEXT);
     CHECK_EQ(app.ui_router.now_playing.scrub_active, 0u);
 
-    /* Error screen -> 3 s CENTRE hold starts 10 s Safe Mode countdown; MENU cancels. */
+    /* Error screen -> 3 s CENTRE hold starts the countdown; real release
+     * cancels it immediately rather than letting it complete in the background. */
     CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_ERROR), DEN_OK);
     app.ui_router.error.safe_mode_available = 1u;
     wheel_down(DEN_WHEEL_RAW_CENTRE);
@@ -1163,42 +1164,66 @@ static int case_app_hold_timers_and_safe_mode(void)
     CHECK_EQ(app.safe_mode_counting, 1u);
     CHECK_EQ(app.ui_router.error.safe_mode_countdown, 10u);
     wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.safe_mode_counting, 0u);
+    CHECK_EQ(app.ui_router.error.safe_mode_countdown, 0u);
+    CHECK_EQ(den_ui_router_safe_mode(&app.ui_router), 0u);
 
+    /* Menu remains a second cancellation path while Centre is still held. */
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    pump_app(1u, DEN_APP_SAFE_MODE_HOLD_US + 50000u);
+    CHECK_EQ(app.safe_mode_counting, 1u);
     wheel_down(DEN_WHEEL_RAW_MENU);
     CHECK_EQ(app.safe_mode_counting, 0u);
     CHECK_EQ(app.ui_router.error.safe_mode_countdown, 0u);
     wheel_up(DEN_WHEEL_RAW_MENU);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
 
-    /* Re-arm 3 s CENTRE hold and tick through 10 seconds to activate Safe Mode. */
+    /* Activation requires the same continuous press through all ten seconds. */
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     pump_app(1u, DEN_APP_SAFE_MODE_HOLD_US + 50000u);
     CHECK_EQ(app.safe_mode_counting, 1u);
-    wheel_up(DEN_WHEEL_RAW_CENTRE);
-
     for (s = 0u; s < 10u; ++s)
         pump_app(1u, 1000000u);
 
     CHECK_EQ(app.safe_mode_counting, 0u);
     CHECK_EQ(den_ui_router_safe_mode(&app.ui_router), 1u);
-    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ALBUMS);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
 
-    /* A countdown that completes while the person has navigated away from
-     * the Error screen must not yank them back to the Root: only an Error
-     * screen in front is left by completion. */
-    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_ERROR), DEN_OK);
+    /* Firmware-originated screen requests obey the same limited interface:
+     * Settings is refused and a Root reset lands on Albums, not Root's other rows. */
+    CHECK(den_app_show_screen(&app, DEN_UI_SCREEN_SETTINGS) != DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ALBUMS);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ALBUMS);
+
+    /* Now Playing cannot cycle or be left in Lyrics/Queue, and a carried row
+     * is cancelled at the firmware seam before queue editing can occur. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    app.ui_router.now_playing.view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
+    app.ui_router.now_playing.queue_carrying = 1u;
+    pump_app(1u, 1000u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(app.ui_router.now_playing.view, (uint8_t)DEN_UI_NP_VIEW_FULL);
+    CHECK_EQ(app.ui_router.now_playing.queue_carrying, 0u);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.view, (uint8_t)DEN_UI_NP_VIEW_FULL);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.view, (uint8_t)DEN_UI_NP_VIEW_FULL);
+
+    /* Leaving Error also invalidates a pending countdown on the actual show.
+     * Disable the already-active mode first so this independent hold can start. */
+    den_ui_router_set_safe_mode(&app.ui_router, 0u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ERROR), DEN_OK);
     app.ui_router.error.safe_mode_available = 1u;
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     pump_app(1u, DEN_APP_SAFE_MODE_HOLD_US + 50000u);
     CHECK_EQ(app.safe_mode_counting, 1u);
-    wheel_up(DEN_WHEEL_RAW_CENTRE);
-    /* Now Playing (a system screen, so it replaces the Error top slot even
-     * at full stack depth) stands in for "navigated away". */
-    CHECK_EQ(den_ui_router_show(&app.ui_router, DEN_UI_SCREEN_NOW_PLAYING),
-             DEN_OK);
-    for (s = 0u; s < 10u; ++s)
-        pump_app(1u, 1000000u);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
     CHECK_EQ(app.safe_mode_counting, 0u);
+    CHECK_EQ(app.ui_router.error.safe_mode_countdown, 0u);
     CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
 
     /* Centre on the Error screen requests a retry, taken exactly once:
      * this is the flag main.c polls to reopen the drive and library. */

@@ -48,7 +48,12 @@ COMPANION_SIM_DYLIB = build/firmware/libdenpod_sim.dylib
 # always embeds the freshest firmware and bootloader.
 COMPANION_BUNDLE_RELEASE_DIR ?= build/release
 COMPANION_SKIP_DEVICE_BUILD ?= 0
-COMPANION_REQUIRE_BUNDLED_IMAGES ?= 0
+COMPANION_REQUIRE_BUNDLED_IMAGES ?= 1
+# A staged release may intentionally omit the public bootloader (§14.6); a
+# local build must contain it. The other four artifacts are always required.
+COMPANION_REQUIRED_BUNDLED_IMAGES ?= denpod-firmware-update.denpod \
+	firmware-ipod6g-dev.part firmware.bin DenPodUpdate.bin \
+	$(if $(filter 1,$(COMPANION_SKIP_DEVICE_BUILD)),,bootloader-ipod6g.ipod)
 
 TEST_TARGETS  += companion-test
 ALL_TARGETS   += companion-app
@@ -89,7 +94,8 @@ companion-app:
 	  --configuration $(COMPANION_CONFIG) --product DenPodApp
 	@$(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
 	  --configuration $(COMPANION_CONFIG) --product DenPodHelper
-	@bin="$$($(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
+	@set -e; \
+	bin="$$($(COMPANION_SWIFT) build --package-path $(COMPANION_DIR) \
 	  --configuration $(COMPANION_CONFIG) --show-bin-path)"; \
 	rm -rf $(COMPANION_APP); \
 	mkdir -p $(COMPANION_APP)/Contents/MacOS \
@@ -137,7 +143,7 @@ companion-app:
 	fi; \
 	if [ "$(COMPANION_REQUIRE_BUNDLED_IMAGES)" = "1" ]; then \
 	  missing=0; \
-	  for f in denpod-firmware-update.denpod firmware-ipod6g-dev.part firmware.bin bootloader-ipod6g.ipod DenPodUpdate.bin; do \
+	  for f in $(COMPANION_REQUIRED_BUNDLED_IMAGES); do \
 	    if [ ! -f "$(COMPANION_APP)/Contents/Resources/Firmware/$$f" ]; then \
 	      echo "companion-app: REFUSED — required bundled image is missing: $$f"; \
 	      missing=1; \

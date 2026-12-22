@@ -97,14 +97,18 @@ static uint8_t sector_finds(den_sector_io *io, den_lba_t sector)
     return begins_with(block, DEN_HEADER_MAGIC, 8u);
 }
 
-void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
-                         den_boot_diag_report *out)
+void den_boot_diag_probe_raw(den_sector_io *io,
+                             den_boot_diag_raw_read raw_read,
+                             void *raw_context, den_lba_t sectors,
+                             den_boot_diag_report *out)
 {
     /* Two sectors of stack, because "the same sector read twice is the same
      * bytes" is a comparison and not a sum. 1 KiB against the 16 KiB stack. */
     uint8_t first[DEN_SECTOR_BYTES];
     uint8_t second[DEN_SECTOR_BYTES];
     den_lba_t scan;
+    den_lba_t displayed_sectors = sectors;
+    den_refusal first_read;
     uint32_t i;
 
     if ((io == 0) || (out == 0) || (io->read == 0))
@@ -121,6 +125,7 @@ void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
     out->st0_swapped = 0u;
     out->found_0800 = 0u;
     out->found_near = 0u;
+    out->sectors_clamped = 0u;
     for (i = 0u; i < 4u; i++)
     {
         out->lba0[i] = 0u;
@@ -137,7 +142,15 @@ void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
      * bytes 0..1 are the first two of whatever boot record is there. A drive
      * that answers all zeroes here did not get a first stage, which is a
      * different fault from a record area that is blank. */
-    if (io->read(io, 0u, 1u, first) == DEN_REFUSE_NONE)
+    if (raw_read != 0)
+    {
+        first_read = raw_read(raw_context, 0u, 1u, first);
+    }
+    else
+    {
+        first_read = io->read(io, 0u, 1u, first);
+    }
+    if (first_read == DEN_REFUSE_NONE)
     {
         out->lba0[0] = first[0];
         out->lba0[1] = first[1];
@@ -221,10 +234,15 @@ void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
     out->rows[4][1] = out->st0[1];
     out->rows[5][0] = out->st0[2];
     out->rows[5][1] = out->st0[3];
-    out->rows[6][0] = (uint8_t)((sectors >> 24) & 0xffu);
-    out->rows[6][1] = (uint8_t)((sectors >> 16) & 0xffu);
-    out->rows[7][0] = (uint8_t)((sectors >> 8) & 0xffu);
-    out->rows[7][1] = (uint8_t)(sectors & 0xffu);
+    if (displayed_sectors > (den_lba_t)0xffffffffu)
+    {
+        displayed_sectors = (den_lba_t)0xffffffffu;
+        out->sectors_clamped = 1u;
+    }
+    out->rows[6][0] = (uint8_t)((displayed_sectors >> 24) & 0xffu);
+    out->rows[6][1] = (uint8_t)((displayed_sectors >> 16) & 0xffu);
+    out->rows[7][0] = (uint8_t)((displayed_sectors >> 8) & 0xffu);
+    out->rows[7][1] = (uint8_t)(displayed_sectors & 0xffu);
 
     out->diag = (uint8_t)(((out->hdr_magic != 0u) ? 0x40u : 0u)
                           | ((out->found_0800 != 0u) ? 0x20u : 0u)
@@ -233,4 +251,10 @@ void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
                           | ((out->mbr_sig != 0u) ? 0x04u : 0u)
                           | ((out->st0_nonzero != 0u) ? 0x02u : 0u)
                           | 0x01u);
+}
+
+void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
+                         den_boot_diag_report *out)
+{
+    den_boot_diag_probe_raw(io, 0, 0, sectors, out);
 }

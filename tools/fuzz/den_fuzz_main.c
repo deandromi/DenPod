@@ -21,6 +21,15 @@
  * --crash-dir, and exits non-zero. A harness that detects the spin itself
  * aborts with a diagnostic; either way the fuzzer never hangs.
  *
+ * Every fatal signal saves the current input too: SIGABRT (a sanitizer
+ * report, or a harness abort) always, and SIGSEGV, SIGBUS, SIGILL and SIGFPE
+ * in a sanitizer-less build, each writing the input to
+ * <crash-dir>/<signal>.bin before the previous disposition runs, so a
+ * violation always leaves its bytes behind. Under ASan only SIGABRT is
+ * hooked -- ASan owns the other signals, and with abort_on_error every
+ * violation funnels into abort() after its report -- so its diagnostics are
+ * never suppressed. Without --crash-dir nothing changes.
+ *
  * Usage:
  *
  *     den_fuzz_main --name wav --corpus seeds/wav --iters 10000 --seed 1
@@ -35,6 +44,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -80,6 +90,63 @@ static uint64_t g_rng = 1u;
 static const uint8_t *volatile g_watch_data;
 static volatile size_t g_watch_len;
 static const char *volatile g_watch_crash;
+
+/* --- crash evidence ------------------------------------------------------ */
+
+/* The fatal signals that mean the current input violated the harness. The
+ * handler saves the input, then restores the disposition that was in place
+ * when the driver started and re-raises, so the exit status stays the
+ * signal's. Only async-signal-safe calls appear in the handler.
+ *
+ * Under AddressSanitizer only SIGABRT is hooked: ASan owns SIGSEGV and
+ * friends, and with abort_on_error (below, and in run_fuzz.py's environment)
+ * every violation -- instrumented report or raw bad access -- ends in abort()
+ * after ASan has printed its report, so SIGABRT is the one signal that
+ * arrives everywhere. Hooking SIGSEGV under ASan would replace its handler
+ * and suppress the report. A sanitizer-less build hooks all five, because
+ * there is no sanitizer to own them. */
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define FUZZ_UNDER_ASAN 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#  define FUZZ_UNDER_ASAN 1
+#endif
+
+#define FUZZ_CRASH_SIGNALS 5u
+static const int g_crash_signals[FUZZ_CRASH_SIGNALS] = {
+    SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE
+};
+static const char *const g_crash_names[FUZZ_CRASH_SIGNALS] = {
+    "sigabrt", "sigsegv", "sigbus", "sigill", "sigfpe"
+};
+static char g_crash_paths[FUZZ_CRASH_SIGNALS][4096];
+static struct sigaction g_crash_previous[FUZZ_CRASH_SIGNALS];
+static volatile sig_atomic_t g_in_crash_handler;
+
+/* How many of the five are hooked in this build. */
+static size_t crash_signal_count(void)
+{
+#ifdef FUZZ_UNDER_ASAN
+    return 1u; /* SIGABRT only: ASan owns the rest */
+#else
+    return FUZZ_CRASH_SIGNALS;
+#endif
+}
+
+/* Sanitizer defaults, so a direct run (no ASAN_OPTIONS in the environment)
+ * still aborts on a violation and lets the handler above save the input.
+ * The environment overrides these, as it overrides any default. */
+const char *__asan_default_options(void)
+{
+    return "abort_on_error=1";
+}
+
+const char *__ubsan_default_options(void)
+{
+    return "halt_on_error=1:abort_on_error=1";
+}
 
 /* --- the corpus --------------------------------------------------------- */
 
@@ -405,6 +472,69 @@ static void run_one(const uint8_t *data, size_t len)
     alarm(0u);
 }
 
+/* Save the input the violation happened on, then hand the signal back to
+ * whatever disposition was here before the driver installed itself. */
+static void crash_handler(int sig)
+{
+    size_t i;
+    size_t count = crash_signal_count();
+    int fd;
+
+    for (i = 0u; i < count; i++)
+    {
+        if (g_crash_signals[i] == sig)
+        {
+            break;
+        }
+    }
+    if (i < count && g_crash_paths[i][0] != '\0'
+        && g_in_crash_handler == 0)
+    {
+        g_in_crash_handler = 1;
+        fd = open(g_crash_paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0)
+        {
+            (void)write(fd, (const void *)g_watch_data, g_watch_len);
+            (void)close(fd);
+        }
+    }
+    if (i < count)
+    {
+        (void)sigaction(sig, &g_crash_previous[i], NULL);
+    }
+    else
+    {
+        (void)signal(sig, SIG_DFL);
+    }
+    (void)raise(sig);
+    _exit(128 + sig); /* only reached if the restored disposition returned */
+}
+
+static void crash_handlers_arm(const char *crash_dir)
+{
+    size_t i;
+    size_t count = crash_signal_count();
+    struct sigaction action;
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = crash_handler;
+    sigemptyset(&action.sa_mask);
+    for (i = 0u; i < count; i++)
+    {
+        if (snprintf(g_crash_paths[i], sizeof g_crash_paths[i], "%s/%s.bin",
+                     crash_dir, g_crash_names[i]) >= (int)sizeof g_crash_paths[i])
+        {
+            fprintf(stderr, "den_fuzz: crash path too long\n");
+            exit(2);
+        }
+        if (sigaction(g_crash_signals[i], &action, &g_crash_previous[i]) != 0)
+        {
+            fprintf(stderr, "den_fuzz: cannot install the crash handler\n");
+            exit(2);
+        }
+    }
+}
+
 /* --- the mutation engine ------------------------------------------------ */
 
 static uint64_t rng_next(void)
@@ -675,6 +805,27 @@ static void mutate_once(uint8_t *buf, size_t *len, size_t max_len)
 
 /* --- the command line --------------------------------------------------- */
 
+static int parse_size(const char *text, size_t *out)
+{
+    char *end = NULL;
+    unsigned long long value;
+
+    if ((text == NULL) || (out == NULL)
+        || (text[0] < '0') || (text[0] > '9'))
+    {
+        return 0;
+    }
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if ((errno != 0) || (end == text) || (*end != '\0')
+        || (value > (unsigned long long)SIZE_MAX))
+    {
+        return 0;
+    }
+    *out = (size_t)value;
+    return 1;
+}
+
 static void usage(const char *program)
 {
     fprintf(stderr,
@@ -694,6 +845,7 @@ int main(int argc, char **argv)
     uint64_t seed = 1u;
     uint8_t *work;
     char crash_path[4096];
+    size_t iteration;
     int i;
 
     for (i = 1; i < argc; i++)
@@ -712,7 +864,11 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--iters") == 0 && (i + 1) < argc)
         {
-            iters = (size_t)strtoull(argv[++i], NULL, 10);
+            if (parse_size(argv[++i], &iters) == 0)
+            {
+                fprintf(stderr, "den_fuzz: --iters needs a non-negative size\n");
+                return 2;
+            }
         }
         else if (strcmp(argv[i], "--seed") == 0 && (i + 1) < argc)
         {
@@ -720,7 +876,11 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--max-len") == 0 && (i + 1) < argc)
         {
-            max_len = (size_t)strtoull(argv[++i], NULL, 10);
+            if (parse_size(argv[++i], &max_len) == 0)
+            {
+                fprintf(stderr, "den_fuzz: --max-len needs a non-negative size\n");
+                return 2;
+            }
         }
         else if (strcmp(argv[i], "--crash-dir") == 0 && (i + 1) < argc)
         {
@@ -758,6 +918,7 @@ int main(int argc, char **argv)
             return 2;
         }
         g_watch_crash = crash_path;
+        crash_handlers_arm(crash_dir);
     }
 
     work = (uint8_t *)malloc(max_len);
@@ -775,7 +936,7 @@ int main(int argc, char **argv)
         run_one(g_corpus[i].bytes, g_corpus[i].len);
     }
 
-    for (i = 0; i < (int)iters; i++)
+    for (iteration = 0u; iteration < iters; iteration++)
     {
         const den_fuzz_blob *base = &g_corpus[rng_below(g_corpus_count)];
         size_t len = (base->len > max_len) ? max_len : base->len;

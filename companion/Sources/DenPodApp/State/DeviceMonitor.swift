@@ -684,6 +684,11 @@ private enum DeviceScan {
         var readWasClean = true
         var entries: [DeviceEntry] = []
         var lyricsEntries: [LyricsDeviceEntry] = []
+        let indexedTracks = (try? DenPodIndexWriter.readTracks(
+            at: root.appendingPathComponent(DenPodIndexWriter.fileName))) ?? []
+        let indexByPath = Dictionary(
+            indexedTracks.map { ($0.path, $0) },
+            uniquingKeysWith: { first, _ in first })
 
         func processFile(_ url: URL, path: String) {
             if Task.isCancelled { return }
@@ -713,10 +718,13 @@ private enum DeviceScan {
                     sourceHash: hash, path: path, bytes: UInt64(size),
                     kind: kind(of: path)))
             } else {
+                let indexed = indexByPath[path]
                 entries.append(DeviceEntry(sourceHash: hash,
                                            path: path,
                                            bytes: UInt64(size),
-                                           kind: kind(of: path)))
+                                           kind: kind(of: path),
+                                           format: indexed?.format,
+                                           bitrateKilobits: indexed.map(\.bitrateKilobits)))
             }
         }
 

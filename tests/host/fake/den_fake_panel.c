@@ -81,6 +81,7 @@ typedef struct fp_model
     uint32_t ch_config;
     uint32_t dma_polls_left;
     uint32_t dma_polls_setting;
+    uint32_t dma_disable_polls_setting;
     uint8_t dma_active;
     uint8_t dma_raw_tc;     /* DMACRAWINTTCSTS bit 0: the transfer retired */
     uint8_t dma_raw_err;    /* DMACRAWINTERRSTS bit 0: bus error latched */
@@ -204,6 +205,11 @@ const fp_state *fp_get(void)
 void fp_set_dma_polls(uint32_t polls)
 {
     m.dma_polls_setting = polls;
+}
+
+void fp_set_dma_disable_polls(uint32_t polls)
+{
+    m.dma_disable_polls_setting = polls;
 }
 
 void fp_set_dma_error(uint8_t on)
@@ -789,7 +795,17 @@ void fp_write(uint32_t addr, uint32_t value)
             }
             else if ((value & CFG_ENABLE) == 0u)
             {
-                m.dma_active = 0u;
+                /* Clearing E does not necessarily retire an in-flight PL080
+                 * transfer. Keep ACTIVE up for the configured number of reads
+                 * so the driver's buffer-release contract is exercised. */
+                if ((m.dma_active != 0u) && (m.dma_disable_polls_setting != 0u))
+                {
+                    m.dma_polls_left = m.dma_disable_polls_setting;
+                }
+                else
+                {
+                    m.dma_active = 0u;
+                }
             }
         }
         else if (addr == R_DMA_CONFIG)

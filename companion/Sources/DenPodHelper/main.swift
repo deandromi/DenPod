@@ -79,6 +79,19 @@ final class SIGTERMForwarderBox: @unchecked Sendable {
     let lock = NSLock()
     var installed = false
     var source: DispatchSourceSignal?
+    private var terminationRequested = false
+
+    func requestTermination() {
+        lock.lock()
+        terminationRequested = true
+        lock.unlock()
+    }
+
+    var isTerminationRequested: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return terminationRequested
+    }
 }
 
 let sigtermForwarderBox = SIGTERMForwarderBox()
@@ -96,13 +109,15 @@ func installSIGTERMForwarder() {
     let source = DispatchSource.makeSignalSource(signal: SIGTERM,
                                                  queue: .global(qos: .utility))
     source.setEventHandler {
+        // Do not exit from the signal handler: top-level and function defers
+        // must run for relock, helper resume and atomic-file cleanup.
+        sigtermForwarderBox.requestTermination()
         let pid = activeChildBox.currentPid
         if pid > 0 {
             _ = kill(pid, SIGTERM)
             _ = usleep(500_000)
             _ = kill(pid, SIGKILL)
         }
-        exit(143)
     }
     source.resume()
     sigtermForwarderBox.source = source
@@ -125,6 +140,10 @@ func installSIGTERMForwarder() {
 func runProcessCaptured(executable: String, arguments: [String],
                         timeoutSeconds: TimeInterval = 180) -> CapturedRun {
     installSIGTERMForwarder()
+    if sigtermForwarderBox.isTerminationRequested {
+        return CapturedRun(status: 143, stdout: "",
+                           stderr: "Terminated before the next privileged step could start.\n")
+    }
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
@@ -183,8 +202,17 @@ func runProcessCaptured(executable: String, arguments: [String],
         }
         stderrText += "Timed out after \(Int(timeoutSeconds))s.\n"
     }
+    if sigtermForwarderBox.isTerminationRequested {
+        if !stderrText.isEmpty, !stderrText.hasSuffix("\n") {
+            stderrText += "\n"
+        }
+        stderrText += "Terminated cooperatively; cleanup handlers may now run.\n"
+    }
+    let status = sigtermForwarderBox.isTerminationRequested
+        ? 143
+        : (timedOut ? 124 : process.terminationStatus)
     return CapturedRun(
-        status: timedOut ? 124 : process.terminationStatus,
+        status: status,
         stdout: String(decoding: outBox.data, as: UTF8.self),
         stderr: stderrText)
 }
@@ -390,6 +418,12 @@ do {
 
 let executable = argv[0]
 let arguments = Array(argv.dropFirst())
+
+if case .dfuFlashBootloader = command,
+   !PrivilegedCommand.isTrustedRootExecutable(atPath: executable) {
+    fail("refusing untrusted DFU executable: \(executable). Root DFU tools must be regular root-owned files, not group/other writable, beneath equally trusted directories",
+         subcommand: subcommand, code: 69)
+}
 
 guard FileManager.default.isExecutableFile(atPath: executable) else {
     fail("required executable is not installed: \(executable)",
@@ -625,7 +659,11 @@ exit(stateInitError != nil ? 1 : status)
 /// first — the MBR is not a mounted volume's to cache — and remounted
 /// after, best effort. Returns an error sentence, or nil on success.
 func initializeStatePartition(bsdDisk: String) -> String? {
-    runDiskutil(["unmountDisk", "/dev/\(bsdDisk)"])
+    let unmount = runDiskutil(["unmountDisk", "/dev/\(bsdDisk)"])
+    guard unmount.exitCode == 0 else {
+        return "partitioned, but the disk could not be claimed for DENSTATE "
+            + "initialisation (unmount exited \(unmount.exitCode)): \(unmount.stderr)"
+    }
 
     let rawPath = "/dev/r\(bsdDisk)"
     guard let handle = try? FileHandle(forUpdating: URL(fileURLWithPath: rawPath)) else {
@@ -806,6 +844,14 @@ func runRepairFlow(slice: String) -> (exitCode: Int32, stdout: String, stderr: S
         + "/dev/\(rootDisk) exited \(initialUnmount.exitCode).\n"
     stdoutText += initialUnmount.stdout
     stderrText += initialUnmount.stderr
+    guard initialUnmount.exitCode == 0 else {
+        stderrText += "Pre-repair unmount failed; refusing to repair a disk "
+            + "that is not claimed.\n"
+        return (exitCode: initialUnmount.exitCode,
+                stdout: stdoutText, stderr: stderrText,
+                executable: PrivilegedCommand.diskutilPath,
+                arguments: ["unmountDisk", "force", "/dev/\(rootDisk)"])
+    }
 
     stdoutText += "Step A: diskutil repairVolume /dev/\(slice)\n"
     let stepA = runProcessCaptured(

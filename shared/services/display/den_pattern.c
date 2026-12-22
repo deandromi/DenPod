@@ -78,7 +78,8 @@ void den_pattern_checker(den_fb *fb, den_rgb565 a, den_rgb565 b, uint16_t cell)
     uint32_t y_in_cell = 0u;
     uint32_t band = 0u;
 
-    if ((fb == NULL) || (fb->pixels == NULL) || (cell == 0u))
+    if ((fb == NULL) || (fb->pixels == NULL) || (cell == 0u)
+        || (fb->flushing != 0u))
     {
         return;
     }

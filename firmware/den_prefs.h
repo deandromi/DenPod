@@ -103,28 +103,33 @@
 
 /* The saved queue holds up to 1024 tracks. One state-log record holds a
  * 1024-byte payload, so at most 120 hashes (8 header bytes + 120 x 8 = 968)
- * ride in the single legacy record. Above that the queue is a manifest plus
- * continuation chunks, with the manifest first:
+ * ride in the single legacy record. The original chunked format has an
+ * 8-byte manifest followed by 8-byte chunk headers; it remains readable.
  *
- *   manifest   type DEN_PREFS_TYPE_QUEUE, key DEN_PREFS_KEY_QUEUE_STATE,
- *              payload the 8-byte header alone (total count, cursor,
- *              elapsed), written only when the total exceeds one chunk.
- *   chunks     type DEN_PREFS_TYPE_QUEUE_CHUNK, key = chunk index,
- *              payload an 8-byte chunk header (hashes in this chunk, chunk
- *              index, total count, reserved zero) then the hashes.
+ * A queue of at most 120 tracks keeps the exact legacy single-record format.
+ * New chunked saves instead carry a 32-bit generation in 16-byte headers:
  *
- * A queue of at most 120 tracks keeps the exact legacy single-record format,
- * so every record an older firmware wrote loads unchanged, and a later
- * small queue supersedes an earlier chunked one whole: its single record is
- * complete on its own and the loader ignores chunk records once a legacy
- * record is the live manifest. The chunked live set is at most nine chunk
- * keys beside the manifest — comfortably inside DEN_PREFS_INDEX_SLOTS, and
- * compaction keeps them beside the settings as one record per (type, key). */
+ *   manifest   type DEN_PREFS_TYPE_QUEUE, key 16 + generation parity,
+ *              count, cursor, elapsed, generation, version 1, reserved zero;
+ *              written last as the commit record.
+ *   chunks     type DEN_PREFS_TYPE_QUEUE_CHUNK,
+ *              key 16 + parity * 16 + chunk index, with the same generation
+ *              and version in a 16-byte header, written before the manifest.
+ *
+ * Two generation parities have distinct keys, so an interrupted save can
+ * overwrite only the older slot; the previous complete generation remains
+ * readable and a retry reuses the uncommitted generation. Legacy records
+ * form an epoch boundary for the generationed format. The live set stays
+ * bounded at two manifests and eighteen chunk keys, beside the settings. */
 #define DEN_PREFS_QUEUE_MAX_TRACKS 1024u
 #define DEN_PREFS_QUEUE_CHUNK_TRACKS 120u
 #define DEN_PREFS_QUEUE_CHUNKS_MAX 9u
 #define DEN_PREFS_QUEUE_HEADER_BYTES 8u
 #define DEN_PREFS_QUEUE_CHUNK_HEADER_BYTES 8u
+#define DEN_PREFS_QUEUE_V2_HEADER_BYTES 16u
+#define DEN_PREFS_QUEUE_V2_VERSION 1u
+#define DEN_PREFS_QUEUE_V2_KEY_BASE 16u
+#define DEN_PREFS_QUEUE_V2_KEY_STRIDE 16u
 #define DEN_PREFS_EQ_CUSTOM_BYTES 6u
 #define DEN_PREFS_FAILURE_BYTES 16u
 #define DEN_PREFS_GAME2048_LEGACY_BYTES 32u

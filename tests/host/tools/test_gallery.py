@@ -254,5 +254,100 @@ class GalleryTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+def load_gallery_module():
+    """The gallery as a module; its PIL imports are function-local."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("den_screen_gallery", GALLERY)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["den_screen_gallery"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+den_screen_gallery = load_gallery_module()
+
+
+class BaselineStateComparison(unittest.TestCase):
+    """The baseline compares the state beside the pixels, not only the pixels.
+
+    A frame that draws the same picture for the wrong reason -- the wrong
+    screen, the light off, a track playing that should be paused -- used to
+    pass on its sha256 alone. These cases drive check_baseline directly with
+    crafted records; prev_dir is None so no PNG and no PIL is involved.
+    """
+
+    def record(self, **overrides):
+        record = {
+            "label": "boot",
+            "sha256": "a" * 64,
+            "sim_hash": 12345,
+            "unique_colors": 7,
+            "screen": 1,
+            "backlight_on": 1,
+            "playing": 0,
+            "battery_percent": 80,
+        }
+        record.update(overrides)
+        return record
+
+    def check(self, directory, baseline_record, current_record):
+        baseline_path = Path(directory) / "baseline.json"
+        baseline_path.write_text(json.dumps(
+            {"version": 1, "frames": {"boot": baseline_record}}))
+        frame = dict(current_record, id="boot")
+        return den_screen_gallery.check_baseline(
+            baseline_path, [(frame, None)], None, None, Path(directory))
+
+    def test_an_identical_frame_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.check(directory, self.record(), self.record())
+        self.assertEqual(0, code)
+
+    def test_a_sim_hash_only_mutation_is_refused(self):
+        # Same pixels, same colors -- only the simulator hash moved.
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.check(directory, self.record(),
+                              self.record(sim_hash=999))
+        self.assertEqual(1, code)
+
+    def test_a_backlight_state_mutation_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.check(directory, self.record(),
+                              self.record(backlight_on=0))
+        self.assertEqual(1, code)
+
+    def test_a_screen_state_mutation_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.check(directory, self.record(), self.record(screen=2))
+        self.assertEqual(1, code)
+
+    def test_a_battery_state_mutation_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.check(directory, self.record(),
+                              self.record(battery_percent=5))
+        self.assertEqual(1, code)
+
+    def test_an_old_format_baseline_keeps_its_meaning(self):
+        # Records written before the state fields existed carry only these
+        # four; the check skips what a record does not record.
+        old_format = {key: self.record()[key]
+                      for key in ("label", "sha256", "sim_hash", "unique_colors")}
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.check(directory, old_format,
+                              self.record(screen=99, backlight_on=0,
+                                          playing=1, battery_percent=0))
+        self.assertEqual(0, code)
+
+    def test_the_tracked_baseline_records_no_state_fields_yet(self):
+        # Documents where the tracked baseline stands: regenerating it would
+        # add the state comparison, and that is the owner's call.
+        if not REPO_BASELINE.exists():
+            self.skipTest(f"no baseline at {REPO_BASELINE}")
+        baseline = json.loads(REPO_BASELINE.read_text())
+        for frame_id, record in baseline["frames"].items():
+            self.assertNotIn("screen", record, frame_id)
+
+
 if __name__ == "__main__":
     unittest.main()

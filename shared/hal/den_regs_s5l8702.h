@@ -10,8 +10,9 @@
  * The audio blocks are named as plain addresses rather than DEN_REG32
  * lvalues: `den_codec.c` and `den_i2s.c` reach them through
  * `den_hw_read32`/`den_hw_write32`, which is the seam the host suite models
- * (§12.17). A raw dereference here would be a second way to touch a register
- * and only `den_hw_device.c` may have one.
+ * (§12.17). Raw lvalue dereferences are confined to the named device bodies
+ * (`den_hw_device.c`, `den_clock.c`, `den_timer.c`, `den_power.c`); the HAL
+ * check scans both literal dereferences and uses of these macros.
  */
 #ifndef DEN_REGS_S5L8702_H
 #define DEN_REGS_S5L8702_H

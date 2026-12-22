@@ -47,12 +47,15 @@ What is proven:
 Run: make -f mk/tools.mk tools-test
 """
 
+import contextlib
+import io
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKS = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools", "checks"))
@@ -257,6 +260,85 @@ class Export(unittest.TestCase):
         self.assertEqual("unknown", den_gates.commit_of(self.repo, "no-such-ref"))
         self.assertEqual("unknown",
                          den_gates.commit_of(os.path.join(self.directory, "nope"), "HEAD"))
+
+
+@unittest.skipUnless(shutil.which("git"), "no git on this machine")
+class ExpectationSource(unittest.TestCase):
+    """The expectation belongs to what is judged, not to the checkout.
+
+    An uncommitted edit to the working tree's expected.txt used to change the
+    verdict on a ref that never contained it -- the same shared-checkout fault
+    the export exists to prevent. These cases judge a commit whose recorded
+    expectation the working tree has since edited.
+    """
+
+    GHOST = "asm|firmware/ghost.c|ghost message|tools|recorded in the commit\n"
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.repo = os.path.join(self.directory, "repo")
+        os.makedirs(self.repo)
+        _git(self.repo, "init", "-q")
+        _git(self.repo, "config", "user.email", "probe@example.invalid")
+        _git(self.repo, "config", "user.name", "probe")
+        _git(self.repo, "config", "commit.gpgsign", "false")
+        self.write("tools/checks/expected.txt", "# committed expectation\n" + self.GHOST)
+        _git(self.repo, "add", "tools/checks/expected.txt")
+        _git(self.repo, "commit", "-q", "-m", "one")
+
+    def write(self, name, text):
+        path = os.path.join(self.repo, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def run_gates(self, *argv):
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "argv", ["den_gates.py"] + list(argv)), \
+                contextlib.redirect_stdout(stdout):
+            code = den_gates.main()
+        return code, stdout.getvalue()
+
+    def test_a_ref_is_judged_against_its_own_committed_expectation(self):
+        # The working tree deletes the recorded line, uncommitted. Judging
+        # HEAD must still see the commit's record: the ghost finding is FIXED
+        # in the commit's tree, and the expectation named is the export's.
+        self.write("tools/checks/expected.txt", "# edited, not committed\n")
+        code, output = self.run_gates("--repo", self.repo, "--at", "HEAD",
+                                      "--skip-compile")
+        self.assertEqual(0, code, output)
+        self.assertIn("FIXED", output)
+        self.assertIn("firmware/ghost.c", output)
+        expectation = [line for line in output.splitlines()
+                       if "expectation:" in line]
+        self.assertEqual(1, len(expectation), output)
+        named = expectation[0].split("expectation:", 1)[1].strip()
+        self.assertNotEqual(os.path.join(self.repo, "tools", "checks",
+                                         "expected.txt"), named)
+        self.assertTrue(named.endswith(os.path.join("tools", "checks",
+                                                    "expected.txt")), named)
+
+    def test_the_working_tree_keeps_the_scripts_own_expectation(self):
+        # --at none judges the directory, so the script's beside-it file is
+        # the expectation, as before.
+        code, output = self.run_gates("--repo", self.repo, "--at", "none",
+                                      "--skip-compile")
+        self.assertEqual(0, code, output)
+        self.assertIn("expectation: %s"
+                      % os.path.join(os.path.dirname(den_gates.__file__),
+                                     "expected.txt"), output)
+
+    def test_an_explicit_expected_file_wins(self):
+        chosen = os.path.join(self.directory, "chosen.txt")
+        with open(chosen, "w") as handle:
+            handle.write(self.GHOST)
+        code, output = self.run_gates("--repo", self.repo, "--at", "HEAD",
+                                      "--skip-compile", "--expected", chosen)
+        self.assertEqual(0, code, output)
+        self.assertIn("expectation: %s" % chosen, output)
+        self.assertIn("FIXED", output)
 
 
 class Fixture(unittest.TestCase):

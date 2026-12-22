@@ -2719,6 +2719,8 @@ static void smoke_wave2c(void)
         s_shuffle[i].track = (den_model_track)(i + 1u);
         s_shuffle[i].album_id = i + 1u;
         s_shuffle[i].artist_id = 600u - i;
+        s_shuffle[i].album_id_valid = DEN_MODEL_SHUFFLE_ID_LEGACY;
+        s_shuffle[i].artist_id_valid = DEN_MODEL_SHUFFLE_ID_LEGACY;
         s_shuffle[i].just_played = (i & 7u) == 0u ? 1u : 0u;
         s_shuffle[i].album_group = 0u;
         s_shuffle[i].artist_group = 0u;

@@ -619,15 +619,15 @@ struct InstallWizardView: View {
                 // physical offsets this cable cannot reach is refused
                 // here, with the way into Service Mode named.
                 if let disk = device.bsdDisk,
-                   RawDiskSafety.assess(rawDiskFacts(
+                   let refusal = RawDiskSafety.refusalMessage(for: rawDiskFacts(
                     forDisk: disk,
                     attached: store.monitor.attachedDevice,
-                    wholeDiskLayoutKnown: device.isServiceMode)) == .shroudedSyncLUN {
+                    wholeDiskLayoutKnown: device.isServiceMode)) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Format unavailable over this connection")
                             .font(DenPodTheme.nameFont)
                             .foregroundStyle(DenPodTheme.ink)
-                        Text(RawDiskSafety.shroudedLUNRefusalMessage)
+                        Text(refusal)
                             .font(DenPodTheme.infoFont)
                             .foregroundStyle(DenPodTheme.ink)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1137,11 +1137,14 @@ struct InstallWizardView: View {
         // A sync-mode LUN behind this identifier is not the physical disk:
         // raw sectors at physical offsets would corrupt the volume. The
         // helper refuses again as the backstop.
+        let wholeDiskKnown = await Task.detached(priority: .userInitiated) {
+            isWholeDiskLayout(for: disk)
+        }.value
         let facts = rawDiskFacts(forDisk: disk,
                                  attached: store.monitor.attachedDevice,
-                                 wholeDiskLayoutKnown: isServiceFlashContext)
-        if RawDiskSafety.assess(facts) == .shroudedSyncLUN {
-            errorText = RawDiskSafety.shroudedLUNRefusalMessage
+                                 wholeDiskLayoutKnown: wholeDiskKnown)
+        if let refusal = RawDiskSafety.refusalMessage(for: facts) {
+            errorText = refusal
             return
         }
 

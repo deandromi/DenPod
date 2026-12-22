@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>
@@ -63,9 +64,13 @@ static int write_file(char *outfile, unsigned char* buf,
     if (fd < 0)
         _ERR("Could not open %s for writing", outfile);
 
-    if (write(fd, buf, bufsize) != bufsize)
+    if (write(fd, buf, bufsize) != bufsize) {
+        /* A short write must not leave a truncated image that looks whole. */
+        close(fd);
+        unlink(outfile);
         _ERR("Could not write file %s", outfile);
-
+    }
+    close(fd);
     return 1;
 
 error:
@@ -83,18 +88,34 @@ static unsigned char *read_file(char *infile, int *bufsize,
     if (fd < 0)
         _ERR("Could not open %s for reading", infile);
 
-    if (fstat(fd, &s) < 0)
+    if (fstat(fd, &s) < 0) {
+        close(fd);
         _ERR("Checking size of input file %s", infile);
-
-    *bufsize = s.st_size;
+    }
+    /* The size is carried in an int everywhere below: refuse what would
+     * truncate or wrap it, and refuse an empty file before malloc(0). */
+    if (s.st_size <= 0) {
+        close(fd);
+        _ERR("Input file %s is empty", infile);
+    }
+    if (s.st_size > (off_t)(INT_MAX - 4)) {
+        close(fd);
+        _ERR("Input file %s is too large", infile);
+    }
+    *bufsize = (int)s.st_size;
 
     buf = malloc(*bufsize);
-    if (buf == NULL)
+    if (buf == NULL) {
+        close(fd);
         _ERR("Could not allocate memory for %s", infile);
+    }
 
-    if (read(fd, buf, *bufsize) != *bufsize)
+    if (read(fd, buf, *bufsize) != *bufsize) {
+        free(buf);
+        close(fd);
         _ERR("Could not read file %s", infile);
-
+    }
+    close(fd);
     return buf;
 
 error:
@@ -170,7 +191,7 @@ int main(int argc, char* argv[])
     int loop = 0;
     int single = 0;
     char errstr[200];
-    unsigned char *dfubuf;
+    unsigned char *dfubuf = NULL;
     int dfusize;
 
     fprintf(stderr,
@@ -187,7 +208,9 @@ int main(int argc, char* argv[])
     while (--argc)
     {
         argv++;
-        if (!memcmp(*argv, "--bl", 4)) {
+        /* strncmp, not memcmp: an argument shorter than the pattern must not
+         * be read past its terminator. */
+        if (!strncmp(*argv, "--bl", 4)) {
             if      (!strcmp(*argv+4, "-inst"))   dfu_type = DFU_INST;
             else if (!strcmp(*argv+4, "-uninst")) dfu_type = DFU_UNINST;
             else usage();
@@ -195,7 +218,7 @@ int main(int argc, char* argv[])
             dfu_arg = *++argv;
             n_cmds++;
         }
-        else if (!memcmp(*argv, "--mkdfu", 7)) {
+        else if (!strncmp(*argv, "--mkdfu", 7)) {
             if      (!strcmp(*argv+7, "-inst"))   dfu_type = DFU_INST;
             else if (!strcmp(*argv+7, "-uninst")) dfu_type = DFU_UNINST;
             else if (!strcmp(*argv+7, "-raw"))    dfu_type = DFU_RAW;
@@ -264,7 +287,7 @@ int main(int argc, char* argv[])
             if (!loop)
                 exit(!res);
             fflush(stdout);
-            sleep_ms(loop*1000);
+            sleep_ms((unsigned int)loop * 1000u); /* unsigned: no signed overflow */
             cnt += loop;
         }
     }
@@ -280,17 +303,20 @@ int main(int argc, char* argv[])
     if (dfuoutfile) {
         if (write_file(dfuoutfile, dfubuf, dfusize, errstr, sizeof(errstr))) {
             printf("[INFO] Created file %s (%d bytes)\n", dfuoutfile, dfusize);
+            free(dfubuf);
             exit(0);
         }
     }
     else {
         if (ipoddfu_send(pid, dfubuf, dfusize, errstr, sizeof(errstr))) {
             printf("[INFO] DFU image sent successfully (%d bytes)\n", dfusize);
+            free(dfubuf);
             exit(0);
         }
     }
 
 error:
+    free(dfubuf);
     printf("%s\n", errstr);
     exit(1);
 }

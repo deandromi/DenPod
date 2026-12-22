@@ -220,19 +220,25 @@ void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
 
 static char az_anchor_for(const char *label)
 {
-    static const char anchors[8] = { 'A', 'D', 'G', 'K', 'M', 'R', 'T', 'Z' };
-    char c;
+    static const uint8_t anchors[8] = {
+        (uint8_t)'A', (uint8_t)'D', (uint8_t)'G', (uint8_t)'K',
+        (uint8_t)'M', (uint8_t)'R', (uint8_t)'T', (uint8_t)'Z'
+    };
+    uint8_t c;
     uint32_t i;
-    char best = 'A';
+    uint8_t best = (uint8_t)'A';
 
     if ((label == NULL) || (label[0] == '\0'))
     {
         return 'A';
     }
-    c = label[0];
-    if ((c >= 'a') && (c <= 'z'))
+    /* The first byte is an unsigned value on every host. In particular, a
+     * UTF-8 leading byte must not become negative on a signed-char host and
+     * select a different rail bucket from the device. */
+    c = (uint8_t)label[0];
+    if ((c >= (uint8_t)'a') && (c <= (uint8_t)'z'))
     {
-        c = (char)(c - ('a' - 'A'));
+        c = (uint8_t)(c - ((uint8_t)'a' - (uint8_t)'A'));
     }
     for (i = 0u; i < 8u; i++)
     {
@@ -241,7 +247,7 @@ static char az_anchor_for(const char *label)
             best = anchors[i];
         }
     }
-    return best;
+    return (char)best;
 }
 
 void den_ui_albums_draw_az_rail(den_ui_frame *frame, const char *active_label)

@@ -311,8 +311,12 @@ static void fw_release_for_usb(void)
         den_usb_bridge_set_music_window(&s_usb, 0u, 0u);
     }
 
-    /* The bridge is about to own the rail. The player stops, the settings
-     * unbind, and §9.5's window is closed before the controller is touched. */
+    /* The bridge is about to own the rail. Save the queue while its prefs and
+     * library are still bound, then stop the player (which writes a newer
+     * spoken resume), unbind settings, and close §9.5's window before the
+     * controller is touched. Restore treats the dedicated resume as newer
+     * than the queue's elapsed fallback. */
+    den_playback_bridge_save_queue(&s_playback);
     den_playback_bridge_stop(&s_playback);
     (void)den_app_set_prefs(&s_app, NULL);
     den_library_bridge_close(&s_library);
@@ -403,7 +407,8 @@ static void fw_check_staged_update(void)
              && (res <= DEN_UPDATE_REFUSED_IO))
     {
         (void)den_prefs_log_failure(&s_prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
-                                    10u, (uint32_t)res, 0u);
+                                    DEN_UPDATE_FAILURE_CODE(res),
+                                    (uint32_t)res, 0u);
     }
 }
 
@@ -736,17 +741,11 @@ void den_main(void)
             }
 
             /* Wave 4's per-pass power state, before anything polls at a
-             * cadence this pass chooses: the standby interlock (plugged —
-             * VBUS, a USB session, or the charging screen — never powers
-             * off), the adaptive poll intervals (dark and unplugged
-             * stretches the ADC to 30 s and Hold to 40 ms and USB to 100 ms), and the
-             * clickwheel rail, which follows Hold so the wheel controller
-             * is unpowered exactly while it is blocked. */
-            s_app.charging_active =
-                ((s_usb.vbus != 0u) || (s_usb.active != 0u)
-                 || (s_app.ui_router.active == DEN_UI_SCREEN_CHARGING))
-                    ? 1u
-                    : 0u;
+             * cadence this pass chooses: the adaptive poll intervals (dark
+             * and unplugged stretches the ADC to 30 s and Hold to 40 ms and
+             * USB to 100 ms), and the clickwheel rail, which follows Hold so
+             * the wheel controller is unpowered exactly while it is blocked.
+             * The standby interlock is assigned after both polls below. */
             if ((s_app.light_off != 0u) && (s_usb.vbus == 0u)
                 && (s_usb.active == 0u)) {
                 s_battery_interval_ms = DEN_MAIN_BATTERY_DARK_MS;
@@ -856,6 +855,16 @@ void den_main(void)
             /* §3.6's cable, after USB data state settles so a host connection
              * enters Sync first and Charging stays for wall adapters. */
             fw_poll_battery(now);
+
+            /* One standby-interlock owner, after both USB and battery polling:
+             * an older battery answer can neither clear a newer VBUS sample
+             * nor set the flag after the cable has gone. Plugged VBUS, a USB
+             * session, or the Charging screen all block automatic standby. */
+            s_app.charging_active =
+                ((s_usb.vbus != 0u) || (s_usb.active != 0u)
+                 || (s_app.ui_router.active == DEN_UI_SCREEN_CHARGING))
+                    ? 1u
+                    : 0u;
 
             /* Wave 4's governor, last in the pass: track the disk's last
              * work (a wake, a prefetch read, or a burst still filling),

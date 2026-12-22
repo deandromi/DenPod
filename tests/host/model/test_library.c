@@ -36,6 +36,9 @@
  *   9. The jumps are bounded: a 5,000-track index opened through an 8-page
  *      cache costs fewer misses than the record count, where a linear walk
  *      of one random page per record could not.
+ *  10. A v1.1 directory row whose run or first record lies outside the
+ *      header's records is a named refusal, so a malformed row cannot wrap
+ *      a caller's walk onto another track.
  */
 #include "den_test.h"
 
@@ -1472,6 +1475,100 @@ static int test_v11_artist_and_album_at_are_direct(void)
     return 0;
 }
 
+/* Little-endian field read over the fixture's bytes, for reading a link back
+ * after the rows around it were patched. The writer's own layout, not the
+ * reader's. */
+static uint32_t load32_at(const uint8_t *bytes, uint64_t offset)
+{
+    const uint8_t *at = bytes + offset;
+
+    return (uint32_t)at[0] | ((uint32_t)at[1] << 8) | ((uint32_t)at[2] << 16) |
+           ((uint32_t)at[3] << 24);
+}
+
+static int test_v11_malformed_directory_rows_are_refused(void)
+{
+    struct library_v11 v11;
+    struct memory_file local_file;
+    struct den_model_library vlib;
+    struct den_model_library_entry entry;
+    uint32_t album_index = 0xabcdefu;
+    uint32_t linked_album;
+    uint64_t artist_dir;
+    uint64_t album_dir;
+    uint64_t artist_albums;
+    uint64_t row;
+
+    CHECK(library_v11_build(&v11, RECORDS, 0u) == 0);
+    CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
+
+    /* The regions the builder appended after the legacy bytes, so a row can
+     * be patched where the reader will fetch it. Directory reads go through
+     * the file callback and not the cache, so a patch made after the open is
+     * what the next call reads. */
+    artist_dir = (uint64_t)v11.legacy.size;
+    album_dir = artist_dir + (uint64_t)v11.artists * DEN_INDEX_ARTIST_DIR_BYTES;
+    artist_albums = album_dir + (uint64_t)v11.albums * DEN_INDEX_ALBUM_DIR_BYTES;
+
+    /* The boundary is accepted: the runs partition the order, so the last
+     * row's run ends exactly at the record count, and a check that refused
+     * equality would break every well-formed index. */
+    CHECK_EQ(den_model_library_album_at(&vlib, v11.albums - 1u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(entry.first + entry.tracks, RECORDS);
+
+    /* A run reaching past the records is the header's inconsistency, and the
+     * entry is untouched. */
+    store32(v11.bytes + album_dir, RECORDS - 1u);  /* first */
+    store32(v11.bytes + album_dir + 4u, 2u);       /* tracks */
+    entry.id = 0xabcdefu;
+    CHECK_EQ(den_model_library_album_at(&vlib, 0u, &entry),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(entry.id, 0xabcdefu);
+    CHECK_EQ(den_model_library_index_error(&vlib), DEN_INDEX_ERR_HEADER);
+
+    /* The wrap case: first + tracks wraps uint32 to 16, which a 32-bit sum
+     * would accept — and a caller walking first + i wraps onto position 0 at
+     * i = 16 and reads another track. The 64-bit sum refuses the row. */
+    row = album_dir + (uint64_t)DEN_INDEX_ALBUM_DIR_BYTES;
+    store32(v11.bytes + row, 0xfffffff0u);         /* first */
+    store32(v11.bytes + row + 4u, 0x20u);          /* tracks */
+    CHECK_EQ(den_model_library_album_at(&vlib, 1u, &entry),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(entry.id, 0xabcdefu);
+
+    /* A first record past the records: the refusal that was already there,
+     * locked in beside the new one. */
+    row = album_dir + 2u * (uint64_t)DEN_INDEX_ALBUM_DIR_BYTES;
+    store32(v11.bytes + row + 16u, RECORDS);       /* first_record */
+    CHECK_EQ(den_model_library_album_at(&vlib, 2u, &entry),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(entry.id, 0xabcdefu);
+
+    /* The artist directory answers through the same check. */
+    store32(v11.bytes + artist_dir, RECORDS);      /* first */
+    store32(v11.bytes + artist_dir + 4u, 1u);      /* tracks */
+    CHECK_EQ(den_model_library_artist_at(&vlib, 0u, &entry),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(entry.id, 0xabcdefu);
+
+    /* The artist-to-albums path reads a link and then the album row it
+     * names; a malformed row is refused there too, both outputs untouched. */
+    linked_album = load32_at(v11.bytes, artist_albums + 4u);
+    CHECK(linked_album < v11.albums);
+    row = album_dir + (uint64_t)linked_album * DEN_INDEX_ALBUM_DIR_BYTES;
+    store32(v11.bytes + row, RECORDS);             /* first */
+    store32(v11.bytes + row + 4u, 1u);             /* tracks */
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, 0u, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(album_index, 0xabcdefu);
+    CHECK_EQ(entry.id, 0xabcdefu);
+
+    library_v11_free(&v11);
+    return 0;
+}
+
 static int test_find_by_hash_on_v11_and_v1(void)
 {
     static const uint32_t hits[] = { 0u, 37u, 3999u };
@@ -1642,6 +1739,8 @@ int main(void)
           test_v11_open_takes_counts_from_the_header },
         { "v1.1 artist and album at are direct",
           test_v11_artist_and_album_at_are_direct },
+        { "v1.1 malformed directory rows are refused",
+          test_v11_malformed_directory_rows_are_refused },
         { "find by hash on v1.1 and v1", test_find_by_hash_on_v11_and_v1 },
         { "v1 direct access matches the walks",
           test_v1_direct_access_matches_the_walks },

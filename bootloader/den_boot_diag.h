@@ -53,6 +53,7 @@ typedef struct den_boot_diag_report
     uint8_t st0_swapped;        /* it begins with EDPN: a byte-swapped read */
     uint8_t found_0800;         /* DENPBOOT at 0x0800, the record area at 4 KiB */
     uint8_t found_near;         /* DENPBOOT in the near set below */
+    uint8_t sectors_clamped;    /* capacity exceeded the grid's 32 bits */
 
     /* The third band, as drawn: bit 7 is 0 so this form is never the loaded-state
      * form (whose bit 7 is 1), bit 6 hdr_magic, bit 5 found_0800, bit 4
@@ -62,9 +63,11 @@ typedef struct den_boot_diag_report
 
     /* The grid above the mark: eight rows of two bytes, MSB first. Row 0 is
      * lba0[0..1], 1 lba0[2..3], 2 hdr[0..1], 3 hdr[2..3], 4 st0[0..1],
-     * 5 st0[2..3], 6 the sector count's bytes 3 and 2, 7 its bytes 1 and 0. The
-     * first byte of a row is the left-hand group of pips, the second the right;
-     * within a group bit 7 is leftmost. */
+     * 5 st0[2..3], 6 the displayed sector count's bytes 3 and 2, 7 its bytes
+     * 1 and 0. A count above 32 bits is saturated at 0xFFFFFFFF and marked by
+     * sectors_clamped rather than wrapped. The first byte of a row is the
+     * left-hand group of pips, the second the right; within a group bit 7 is
+     * leftmost. */
     uint8_t rows[8][2];
 } den_boot_diag_report;
 
@@ -77,5 +80,16 @@ typedef struct den_boot_diag_report
  * that has already been decided. A NULL `io` or `out` is ignored. */
 void den_boot_diag_probe(den_sector_io *io, den_lba_t sectors,
                          den_boot_diag_report *out);
+
+/* The production form with a separate physical-LBA read for the drive's own
+ * sector 0. Record-area reads still use `io`; only LBA0 uses `raw_read`.
+ * A NULL raw_read falls back to `io->read`, which is what the host wrapper
+ * above uses. */
+typedef den_refusal (*den_boot_diag_raw_read)(void *context, uint64_t sector,
+                                              uint32_t count, uint8_t *into);
+void den_boot_diag_probe_raw(den_sector_io *io,
+                             den_boot_diag_raw_read raw_read,
+                             void *raw_context, den_lba_t sectors,
+                             den_boot_diag_report *out);
 
 #endif /* DEN_BOOT_DIAG_H */

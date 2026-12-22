@@ -266,6 +266,21 @@ final class TranscoderTests: XCTestCase {
                          device: DeviceSnapshot(entries: [], freeBytes: 1_000_000_000))
     }
 
+    /// These cases exercise encoding, not capacity planning. Give unknown
+    /// rewrites a zero-byte fit placeholder; the executor still verifies the
+    /// artefact's real bytes and hash. The app measures real sizes before sync.
+    private func executable(_ plan: SyncPlan) -> SyncPlan {
+        let items = plan.items.map { item -> PlanItem in
+            guard item.transfers, item.bytes == nil else { return item }
+            return PlanItem(action: item.action, sourceHash: item.sourceHash,
+                            path: item.path, bytes: 0, kind: item.kind)
+        }
+        return SyncPlan(items: items, requiredBytes: plan.requiredBytes,
+                        freedBytes: plan.freedBytes, unknownSizes: 0,
+                        freeBytes: plan.freeBytes, refusals: plan.refusals,
+                        lyricsWarnings: plan.lyricsWarnings)
+    }
+
     /// The producer the app composes with: the scan's file for each content hash.
     private func producer(_ sources: [ContentHash: TranscodeSource])
         -> SyncTranscoder
@@ -342,7 +357,7 @@ final class TranscoderTests: XCTestCase {
         let report = SyncExecutor(
             volume: volume,
             uploads: LineUploads(byPath: [plan.items[0].path: upload]))
-            .execute(plan)
+            .execute(executable(plan))
         XCTAssertTrue(report.isComplete)
         XCTAssertEqual(report.entries.map(\.result),
                        [.copied(bytes: UInt64(try Data(contentsOf: upload.file).count))])
@@ -760,7 +775,7 @@ final class TranscoderTests: XCTestCase {
             volume: volume,
             uploads: producer([
                 track.contentHash: TranscodeSource(file: source, track: track),
-            ])).execute(plan)
+            ])).execute(executable(plan))
 
         guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
             return XCTFail("the line must be reported as not prepared: "
@@ -803,7 +818,7 @@ final class TranscoderTests: XCTestCase {
         XCTAssertEqual(producer.preparation(for: copyItem), .absent,
                        "the producer does not answer for a copy")
 
-        let report = SyncExecutor(volume: volume, uploads: uploads).execute(plan)
+        let report = SyncExecutor(volume: volume, uploads: uploads).execute(executable(plan))
 
         XCTAssertEqual(report.entries.map(\.succeeded), [true, true])
         XCTAssertEqual(try Data(contentsOf: volumeFile(copyItem.path)),
@@ -869,7 +884,7 @@ final class TranscoderTests: XCTestCase {
             uploads: producer([
                 prepared.contentHash: TranscodeSource(file: preparedSource,
                                                       track: prepared),
-            ])).execute(plan)
+            ])).execute(executable(plan))
 
         XCTAssertFalse(report.isComplete)
         XCTAssertEqual(report.entries.map(\.result).count, 2)
@@ -906,7 +921,7 @@ final class TranscoderTests: XCTestCase {
             uploads: producer([
                 wma.contentHash: TranscodeSource(file: wmaSource, track: wma),
                 opus.contentHash: TranscodeSource(file: opusSource, track: opus),
-            ])).execute(plan)
+            ])).execute(executable(plan))
 
         XCTAssertEqual(report.entries.count, 2)
         guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
@@ -939,7 +954,7 @@ final class TranscoderTests: XCTestCase {
         ])
         try FileManager.default.removeItem(at: source)
 
-        let report = SyncExecutor(volume: volume, uploads: producer).execute(plan)
+        let report = SyncExecutor(volume: volume, uploads: producer).execute(executable(plan))
 
         guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
             return XCTFail("the line must be reported as not prepared: "
@@ -965,7 +980,7 @@ final class TranscoderTests: XCTestCase {
             volume: volume,
             uploads: producer([
                 track.contentHash: TranscodeSource(file: source, track: track),
-            ])).execute(plan)
+            ])).execute(executable(plan))
 
         guard case let .failed(.notPrepared(reason)) = report.entries[0].result else {
             return XCTFail("the line must be reported as not prepared: "
@@ -999,7 +1014,7 @@ final class TranscoderTests: XCTestCase {
         ])
         let uploads = ComposedUploads(copies: copies, rewrites: producer)
 
-        let report = SyncExecutor(volume: volume, uploads: uploads).execute(plan)
+        let report = SyncExecutor(volume: volume, uploads: uploads).execute(executable(plan))
 
         XCTAssertTrue(report.isComplete)
         XCTAssertEqual(report.entries.count, 2)
@@ -1033,7 +1048,7 @@ final class TranscoderTests: XCTestCase {
         let report = SyncExecutor(
             volume: volume,
             uploads: LineUploads(byPath: [plan.items[0].path: upload]))
-            .execute(plan)
+            .execute(executable(plan))
         XCTAssertEqual(report.entries.map(\.result), [
             .failed(.hashMismatch(expected: upload.hash, actual: actual)),
         ])

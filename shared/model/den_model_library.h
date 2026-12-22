@@ -479,7 +479,10 @@ int den_model_library_artist_albums_next(
  * answers. Refused with ARGUMENT for a null pointer, RANGE for an index past
  * the list, or INDEX_READ / INDEX_FORMAT; `entry` (and every other output)
  * is untouched on every refusal except the documented miss of
- * artist_album_count, which writes its insertion point.
+ * artist_album_count, which writes its insertion point. On a v1.1 index a
+ * directory row whose run [first, first + tracks) or first record lies
+ * outside the header's record count is INDEX_FORMAT, so a malformed row
+ * cannot wrap a caller's position arithmetic onto another track.
  */
 int den_model_library_artist_at(struct den_model_library *library,
                                 uint32_t artist_idx,

@@ -149,18 +149,25 @@ public enum RawImageCapturer {
                                                      availableBytes: available)
         }
 
-        var dstFD = Darwin.open(destinationPath, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        // Create a new regular file beside the destination. O_EXCL and
+        // O_NOFOLLOW refuse links and collisions; the old destination is not
+        // opened, truncated, or removed on any failure path.
+        let temporaryPath = "\(destinationPath).tmp.\(UUID().uuidString)"
+        var dstFD = Darwin.open(temporaryPath,
+                                O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
+                                0o600)
         guard dstFD >= 0 else {
             let openedErrno = errno
             throw CaptureError.cannotOpenDestination(
-                "could not open \(destinationPath) for writing (errno \(openedErrno)): "
+                "could not open a temporary image beside \(destinationPath) "
+                + "for writing (errno \(openedErrno)): "
                 + String(cString: strerror(openedErrno)))
         }
         var keepFile = false
         defer {
             if dstFD >= 0 { Darwin.close(dstFD) }
             if !keepFile {
-                try? FileManager.default.removeItem(atPath: destinationPath)
+                try? FileManager.default.removeItem(atPath: temporaryPath)
             }
         }
 
@@ -217,8 +224,8 @@ public enum RawImageCapturer {
                 "short read from \(sourcePath): read \(bytesWritten) of \(totalBytes) bytes")
         }
 
-        // Flush to the platter, then close: the file that is hashed below
-        // is the file on disk, not a page-cache promise.
+        // Flush, then read back through the same descriptor. Re-opening the
+        // path would allow a replacement between writing and verification.
         _ = fcntl(dstFD, F_FULLFSYNC)
         if fsync(dstFD) != 0 {
             let syncErrno = errno
@@ -226,43 +233,51 @@ public enum RawImageCapturer {
                 "fsync of \(destinationPath) failed (errno \(syncErrno)): "
                 + String(cString: strerror(syncErrno)))
         }
+        if Darwin.lseek(dstFD, 0, SEEK_SET) != 0 {
+            let seekErrno = errno
+            throw CaptureError.ioError(
+                "could not rewind \(destinationPath) for read-back "
+                + "(errno \(seekErrno)): " + String(cString: strerror(seekErrno)))
+        }
+
+        let writeHex = writeHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let readBackHex = try readBackSHA256(fileDescriptor: dstFD,
+                                             path: destinationPath)
+        guard readBackHex == writeHex else {
+            throw CaptureError.readBackMismatch(expected: writeHex, actual: readBackHex)
+        }
         Darwin.close(dstFD)
         dstFD = -1
 
         // The helper runs as root; the backup must belong to the person
         // whose disk it is. Permissions are the image's own, ownership is
         // the destination directory's — best effort, never fatal.
-        _ = Darwin.chmod(destinationPath, 0o644)
+        _ = Darwin.chmod(temporaryPath, 0o644)
         var parent = (destinationPath as NSString).deletingLastPathComponent
         if parent.isEmpty { parent = "." }
         var parentStat = stat()
         if stat(parent, &parentStat) == 0 {
-            _ = chown(destinationPath, parentStat.st_uid, parentStat.st_gid)
+            _ = chown(temporaryPath, parentStat.st_uid, parentStat.st_gid)
         }
 
-        let writeHex = writeHasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let readBackHex = try readBackSHA256(path: destinationPath)
-        guard readBackHex == writeHex else {
-            throw CaptureError.readBackMismatch(expected: writeHex, actual: readBackHex)
+        // Publication is the only operation that touches the destination.
+        // rename is atomic within this directory and replaces a symlink
+        // itself rather than following it to a victim.
+        if Darwin.rename(temporaryPath, destinationPath) != 0 {
+            let renameErrno = errno
+            throw CaptureError.ioError(
+                "could not publish the verified image at \(destinationPath) "
+                + "(errno \(renameErrno)): " + String(cString: strerror(renameErrno)))
         }
-
         keepFile = true
         return Result(bytes: bytesWritten,
                       sha256: writeHex,
                       destinationPath: destinationPath)
     }
 
-    /// One local read-back pass over a finished image, in 256 KiB chunks.
-    private static func readBackSHA256(path: String) throws -> String {
-        let fd = Darwin.open(path, O_RDONLY)
-        guard fd >= 0 else {
-            let openedErrno = errno
-            throw CaptureError.ioError(
-                "could not re-open \(path) for the read-back check "
-                + "(errno \(openedErrno)): " + String(cString: strerror(openedErrno)))
-        }
-        defer { Darwin.close(fd) }
-
+    /// One local read-back pass over the already-open image, in 256 KiB chunks.
+    private static func readBackSHA256(fileDescriptor fd: Int32,
+                                       path: String) throws -> String {
         var hasher = SHA256()
         var buffer = Data(count: 256 * 1024)
         let bufferCount = buffer.count

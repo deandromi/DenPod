@@ -546,6 +546,15 @@ def baseline_of(frames: list) -> dict:
                 "sha256": frame["sha256"],
                 "sim_hash": frame["sim_hash"],
                 "unique_colors": frame["unique_colors"],
+                # The simulator state captured beside the pixels: the same
+                # picture drawn for the wrong reason must not pass a check.
+                # Baselines written before these fields existed simply do not
+                # record them, and the check skips what a record does not
+                # carry -- so old baselines keep their meaning.
+                "screen": frame["screen"],
+                "backlight_on": frame["backlight_on"],
+                "playing": frame["playing"],
+                "battery_percent": frame["battery_percent"],
             }
             for frame, _ in frames
         },
@@ -613,13 +622,28 @@ def check_baseline(
         record = expected[frame_id]
         wanted = record.get("sha256") if isinstance(record, dict) else None
         frame, image = current[frame_id]
+        # Pixels are not the whole frame: the simulator hash and the state
+        # captured beside the pixels are compared too, when the baseline
+        # records them. A frame that draws the same picture for the wrong
+        # reason -- the wrong screen, the light off, a track playing that
+        # should be paused -- used to pass on its sha256 alone.
+        mismatches = []
         if wanted != frame["sha256"]:
+            mismatches.append(("sha256", wanted, frame["sha256"]))
+        if isinstance(record, dict):
+            for field in ("sim_hash", "unique_colors", "screen",
+                          "backlight_on", "playing", "battery_percent"):
+                if field in record and record[field] != frame.get(field):
+                    mismatches.append((field, record[field], frame.get(field)))
+        if mismatches:
             failed.append(frame_id)
-            print(
-                f"FAIL {frame_id}: sha256 {frame['sha256']} "
-                f"!= baseline {wanted}"
-            )
-            if prev_dir is not None:
+            for field, expected_value, got in mismatches:
+                print(
+                    f"FAIL {frame_id}: {field} {got} "
+                    f"!= baseline {expected_value}"
+                )
+            if prev_dir is not None and any(
+                    field == "sha256" for field, _, _ in mismatches):
                 target = (diff_dir or fallback_diff_dir) / f"diff_{frame_id}.png"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if not write_diff(prev_dir / f"{frame_id}.png", image, target):

@@ -9,9 +9,11 @@
 # mounted and bootstrapped (an empty denpod-index and .denpod/device.json)
 # so the first boot never stops at E-09.
 #
-# Partitioning erases the disk. A backup is required -- a copy of the
-# mounted volume's files plus the diskutil facts and MBR sector 0, or a
-# full raw image -- unless --no-backup says otherwise on purpose.
+# Partitioning erases the disk. A backup is required -- a single-slice copy
+# whose complete file tree, hashes and exact MBR are read back, or a full raw
+# image whose exact size and SHA-256 are verified before atomic no-clobber
+# publication -- unless --no-backup says otherwise on purpose. Physical disks
+# must expose a stable serial; identity is revalidated before destructive work.
 #
 #   tools/install/den_partition_ipod.sh --disk diskN --backup /path/to/ipod-backup
 #   tools/install/den_partition_ipod.sh --disk /dev/diskN --raw-backup /path/to/ipod.img
@@ -35,15 +37,17 @@ Options:
                         (e.g. disk4). disk0 is refused. If omitted, external
                         physical disks are listed and you are prompted.
   --name <VolumeName>   HFS+ volume name (default: DenPod)
-  --backup <dir>        copy the mounted volume's files into <dir>/files/ and
-                        save <dir>/diskutil-info.txt and <dir>/mbr-sector0.bin
-                        (e.g. /path/to/ipod-backup)
-  --raw-backup <file>   unmount and write a full raw image (sudo dd if=/dev/rdiskN
-                        of=<file> bs=4m), e.g. /path/to/ipod-backup.img
+  --backup <dir>        copy one mounted slice into <dir>/files/, save diskutil
+                        facts and MBR sector 0, then verify every file,
+                        directory, hash and the exact MBR; multiple slices refuse
+  --raw-backup <file>   unmount, write a full raw image to a temporary file,
+                        verify exact size and SHA-256, then publish atomically
+                        without overwriting an existing destination
   --no-backup           partition without a backup (data loss is certain)
   --yes                 skip the "type the disk ID" confirmation
-  --allow-disk-image    admit a virtual disk image (testing without root);
-                        disk0 is still refused
+  --allow-disk-image    explicitly admit a virtual disk image (testing without
+                        root); physical destructive writes require a serial and
+                        stable identity; disk0 is always refused
   -h, --help            this help
 
 If none of --backup, --raw-backup or --no-backup is given, you are prompted
@@ -163,6 +167,21 @@ if [ "$ALLOW_DISK_IMAGE" -eq 1 ]; then
 else
     python3 "$LIB" check-disk --disk "$DISK"
 fi
+IDENTITY_ARGS=(--disk "$DISK")
+CHECK_JSON_ARGS=(--disk "$DISK" --json)
+if [ "$ALLOW_DISK_IMAGE" -eq 1 ]; then
+    IDENTITY_ARGS+=(--allow-disk-image)
+    CHECK_JSON_ARGS+=(--allow-disk-image)
+fi
+IDENTITY_BEFORE="$(python3 "$LIB" check-disk "${CHECK_JSON_ARGS[@]}")"
+revalidate_disk() {
+    local current
+    current="$(python3 "$LIB" check-disk "${CHECK_JSON_ARGS[@]}")"
+    if [ "$current" != "$IDENTITY_BEFORE" ]; then
+        echo "REFUSED: disk identity changed; nothing else was written" >&2
+        exit 1
+    fi
+}
 
 if [ "$NO_BACKUP" -eq 0 ] && [ -z "$BACKUP_DIR" ] && [ -z "$RAW_BACKUP" ]; then
     if [ ! -t 0 ]; then
@@ -171,7 +190,7 @@ if [ "$NO_BACKUP" -eq 0 ] && [ -z "$BACKUP_DIR" ] && [ -z "$RAW_BACKUP" ]; then
     fi
     echo "No backup choice was given. Partitioning erases $DISK."
     echo "  1) Copy the mounted volume's files (+ disk info and MBR) to a directory"
-    echo "  2) Write a full raw disk image with sudo dd"
+    echo "  2) Write, verify and atomically publish a full raw disk image"
     echo "  3) No backup (--no-backup)"
     printf 'Choose 1, 2 or 3: '
     read -r BACKUP_CHOICE || { echo "REFUSED: no backup choice read" >&2; exit 1; }
@@ -205,6 +224,16 @@ fi
 # --- backup (before anything destructive) ----------------------------------
 
 if [ -n "$BACKUP_DIR" ]; then
+    if [ -e "$BACKUP_DIR" ]; then
+        if [ ! -d "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; then
+            echo "REFUSED: backup destination is not a real directory" >&2
+            exit 1
+        fi
+        if [ -n "$(find "$BACKUP_DIR" -mindepth 1 -print -quit)" ]; then
+            echo "REFUSED: backup directory must be empty; refusing to mix generations" >&2
+            exit 1
+        fi
+    fi
     mkdir -p "$BACKUP_DIR/files"
     diskutil info "/dev/$DISK" > "$BACKUP_DIR/diskutil-info.txt"
     if [ -r "/dev/$DISK" ]; then
@@ -213,27 +242,36 @@ if [ -n "$BACKUP_DIR" ]; then
         sudo dd if="/dev/$DISK" of="$BACKUP_DIR/mbr-sector0.bin" bs=512 count=1
     fi
     MOUNT_POINT="$(find_mount_point)"
-    if [ -n "$MOUNT_POINT" ]; then
-        cp -a "$MOUNT_POINT/." "$BACKUP_DIR/files/"
-        echo "Backup: copied $MOUNT_POINT to $BACKUP_DIR/files/ (plus diskutil-info.txt and mbr-sector0.bin)"
-    else
-        echo "WARNING: no mounted volume found on $DISK; nothing to copy into $BACKUP_DIR/files/ (disk info and MBR saved)" >&2
+    if [ -z "$MOUNT_POINT" ]; then
+        echo "REFUSED: no mounted slice found; a file backup would be incomplete" >&2
+        exit 1
     fi
+    cp -a "$MOUNT_POINT/." "$BACKUP_DIR/files/"
+    python3 "$LIB" verify-file-backup --mount "$MOUNT_POINT" \
+        --backup "$BACKUP_DIR" "${IDENTITY_ARGS[@]}"
+    echo "Backup: every file, directory, hash and MBR sector verified in $BACKUP_DIR"
 fi
 
 if [ -n "$RAW_BACKUP" ]; then
-    mkdir -p "$(dirname "$RAW_BACKUP")"
-    diskutil unmountDisk force "/dev/$DISK"
-    if [ -r "/dev/r$DISK" ]; then
-        dd if="/dev/r$DISK" of="$RAW_BACKUP" bs=4m
-    else
-        sudo dd if="/dev/r$DISK" of="$RAW_BACKUP" bs=4m
-    fi
-    if [ ! -s "$RAW_BACKUP" ]; then
-        echo "REFUSED: raw backup $RAW_BACKUP is missing or empty; not partitioning" >&2
+    if [ -e "$RAW_BACKUP" ] || [ -L "$RAW_BACKUP" ]; then
+        echo "REFUSED: raw backup destination already exists; refusing to overwrite it" >&2
         exit 1
     fi
-    echo "Backup: raw image written to $RAW_BACKUP"
+    mkdir -p "$(dirname "$RAW_BACKUP")"
+    RAW_BACKUP_TMP="$(mktemp "${RAW_BACKUP}.tmp.XXXXXX")"
+    trap 'rm -f "$RAW_BACKUP_TMP"' EXIT
+    revalidate_disk
+    diskutil unmountDisk force "/dev/$DISK"
+    if [ -r "/dev/r$DISK" ]; then
+        dd if="/dev/r$DISK" of="$RAW_BACKUP_TMP" bs=4m
+    else
+        sudo dd if="/dev/r$DISK" of="$RAW_BACKUP_TMP" bs=4m
+    fi
+    python3 "$LIB" verify-raw-backup --image "$RAW_BACKUP_TMP" "${IDENTITY_ARGS[@]}"
+    ln "$RAW_BACKUP_TMP" "$RAW_BACKUP"
+    rm -f "$RAW_BACKUP_TMP"
+    trap - EXIT
+    echo "Backup: full raw image size and SHA-256 verified at $RAW_BACKUP"
 fi
 
 if [ "$NO_BACKUP" -eq 1 ]; then
@@ -242,16 +280,18 @@ fi
 
 # --- partition, type the state partition, bootstrap -------------------------
 
+revalidate_disk
 diskutil unmountDisk force "/dev/$DISK"
+revalidate_disk
 diskutil partitionDisk "/dev/$DISK" MBR "Free Space" DENBOOT 135M "Free Space" DENSTATE 68M JHFS+ "$VOL_NAME" R
 diskutil unmountDisk force "/dev/$DISK"
 
 # sudo only when the raw device is not directly writable (a real disk);
 # a writable image-backed disk being tested without root needs no sudo.
 if [ -e "/dev/r$DISK" ] && [ -w "/dev/r$DISK" ]; then
-    python3 "$LIB" patch-state --target "/dev/r$DISK"
+    python3 "$LIB" patch-state --target "/dev/r$DISK" "${IDENTITY_ARGS[@]}"
 else
-    sudo python3 "$LIB" patch-state --target "/dev/r$DISK"
+    sudo python3 "$LIB" patch-state --target "/dev/r$DISK" "${IDENTITY_ARGS[@]}"
 fi
 
 diskutil mount "${DISK}s1" || true

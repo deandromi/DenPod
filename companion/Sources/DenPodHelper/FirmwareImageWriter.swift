@@ -46,6 +46,7 @@ public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError
     case invalidReleasePublicKey
     case imageLength(value: UInt32)
     case truncatedPayload(expectedBytes: UInt64, actualBytes: UInt64)
+    case invalidPartLength(expectedBytes: UInt64, actualBytes: UInt64)
     case payloadDigestMismatch(expected: String, actual: String)
     case mbrOverlap(detail: String)
     case ambiguousMBR
@@ -85,6 +86,10 @@ public enum FirmwareImageWriterError: Error, Equatable, Sendable, LocalizedError
         case .truncatedPayload(let expectedBytes, let actualBytes):
             return "firmware image is truncated: \(actualBytes) payload bytes present, "
                 + "\(expectedBytes) required by the manifest"
+        case .invalidPartLength(let expected, let actual):
+            return "firmware part length \(actual) does not equal the authenticated "
+                + "\(expected) bytes (fixed records plus sector-padded payload); "
+                + "missing or trailing bytes are refused"
         case .payloadDigestMismatch(let expected, let actual):
             return "firmware payload SHA-256 \(actual) does not match the manifest digest \(expected)"
         case .mbrOverlap(let detail):
@@ -178,22 +183,30 @@ public enum FirmwareImageWriter {
     /// The write path's policy selector is internal so tests can prove the
     /// `/dev/` gate using a fixture path without opening a real device.
     static func inspectPartImageForWrite(at path: String,
-                                         targetPath: String) throws -> InspectedPart {
+                                         targetPath: String,
+                                         sourceHandle: FileHandle? = nil) throws -> InspectedPart {
         try inspectPartImage(
             at: path,
-            policy: targetPath.hasPrefix("/dev/") ? .release : .structureOnly)
+            policy: targetPath.hasPrefix("/dev/") ? .release : .structureOnly,
+            sourceHandle: sourceHandle)
     }
 
     private static func inspectPartImage(at path: String,
-                                         policy: InspectionPolicy) throws -> InspectedPart {
-        let url = URL(fileURLWithPath: path)
+                                         policy: InspectionPolicy,
+                                         sourceHandle: FileHandle? = nil) throws -> InspectedPart {
         let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
-            throw FirmwareImageWriterError.unreadable(path)
+        if let sourceHandle {
+            handle = sourceHandle
+        } else {
+            do {
+                handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+            } catch {
+                throw FirmwareImageWriterError.unreadable(path)
+            }
         }
-        defer { try? handle.close() }
+        defer {
+            if sourceHandle == nil { try? handle.close() }
+        }
 
         let fileSize = try handle.seekToEnd()
 
@@ -274,6 +287,13 @@ public enum FirmwareImageWriter {
                 expectedBytes: UInt64(imageLength),
                 actualBytes: fileSize > payloadOffset ? fileSize - payloadOffset : 0)
         }
+        let resident = payloadSectorInRecords * sectorBytes
+            + alignUp(UInt64(imageLength), to: sectorBytes)
+        let expectedFileSize = baseOffset + resident
+        guard fileSize == expectedFileSize else {
+            throw FirmwareImageWriterError.invalidPartLength(
+                expectedBytes: expectedFileSize, actualBytes: fileSize)
+        }
         let expectedHex = manifest[36..<68].map { String(format: "%02x", $0) }.joined()
         let actualHex = try hashPayload(at: payloadOffset, length: UInt64(imageLength),
                                         in: handle)
@@ -289,7 +309,6 @@ public enum FirmwareImageWriter {
                 expectedKeyID: releaseKeyID)
         }
 
-        let resident = fileSize - baseOffset
         return InspectedPart(
             origin: origin,
             baseOffset: baseOffset,
@@ -428,10 +447,9 @@ public enum FirmwareImageWriter {
         for index in 0..<4 {
             let at = 446 + index * 16
             let type = mbr[at + 4]
-            guard type == 0xAF || type == 0xDF else { continue }
             let start = UInt64(u32(mbr, at: at + 8))
             let count = UInt64(u32(mbr, at: at + 12))
-            guard start > 0, count > 0 else { continue }
+            guard type != 0, start > 0, count > 0 else { continue }
             candidates.append(Entry(type: type, start: start, count: count))
         }
         guard !candidates.isEmpty else { return }
@@ -456,34 +474,26 @@ public enum FirmwareImageWriter {
                 let sig = signature(at: base + 1024, count: 2)
                 return sig == Array("H+".utf8) || sig == Array("HX".utf8)
             }
-            return signature(at: base, count: 4) == Array("DNB1".utf8)
+            if entry.type == 0xDF {
+                return signature(at: base, count: 4) == Array("DNB1".utf8)
+            }
+            return false
         }
 
         let valid512 = candidates.contains { validates($0, unitBytes: 512) }
         let valid4096 = candidates.contains { validates($0, unitBytes: 4096) }
+
+        // A validated signature selects one reading. Without one, guessing a
+        // default can move a partition away from the write; check both instead.
+        let unitChoices: [UInt64]
         if valid512 && valid4096 {
             throw FirmwareImageWriterError.ambiguousMBR
-        }
-
-        let unitBytes: UInt64
-        if valid512 {
-            unitBytes = 512
+        } else if valid512 {
+            unitChoices = [512]
         } else if valid4096 {
-            unitBytes = 4096
+            unitChoices = [4096]
         } else {
-            // Neither reading validates (a synthetic or freshly partitioned
-            // disk): a span past the end of the target disqualifies that
-            // reading; if size decides nothing, the Apple 4 KiB reading
-            // stands. `deviceSize` is the ioctl-backed size above, for a
-            // regular file and a raw device alike.
-            let size = deviceSize
-            let fits512 = candidates.allSatisfy {
-                ($0.start + $0.count) * 512 <= size
-            }
-            let fits4096 = candidates.allSatisfy {
-                ($0.start + $0.count) * 4096 <= size
-            }
-            unitBytes = (fits512 && !fits4096) ? 512 : 4096
+            unitChoices = [512, 4096]
         }
 
         let writeStart = seekSectors
@@ -492,17 +502,24 @@ public enum FirmwareImageWriter {
             throw FirmwareImageWriterError.mbrOverlap(
                 detail: "refusing to write: sector range \(seekSectors)+\(writeSectors) overflows")
         }
-        let sectorsPerUnit = unitBytes / sectorBytes
-        for entry in candidates {
-            let partStart = entry.start * sectorsPerUnit
-            let partEnd = (entry.start + entry.count) * sectorsPerUnit
-            if writeStart < partEnd && partStart < writeEnd {
-                let kind = entry.type == 0xAF ? "HFS+ (0xAF)" : "DENSTATE (0xDF)"
-                throw FirmwareImageWriterError.mbrOverlap(
-                    detail: "refusing to write sectors \(writeStart)..<\(writeEnd): "
-                        + "the range overlaps the \(kind) partition at sector "
-                        + "\(partStart) (MBR word \(entry.start) in "
-                        + "\(unitBytes)-byte units)")
+        for unitBytes in unitChoices {
+            let sectorsPerUnit = unitBytes / sectorBytes
+            for entry in candidates {
+                let partStart = entry.start * sectorsPerUnit
+                let partEnd = (entry.start + entry.count) * sectorsPerUnit
+                if writeStart < partEnd && partStart < writeEnd {
+                    let kind: String
+                    switch entry.type {
+                    case 0xAF: kind = "HFS+ (0xAF)"
+                    case 0xDF: kind = "DENSTATE (0xDF)"
+                    default: kind = String(format: "type 0x%02X", entry.type)
+                    }
+                    throw FirmwareImageWriterError.mbrOverlap(
+                        detail: "refusing to write sectors \(writeStart)..<\(writeEnd): "
+                            + "the range overlaps the \(kind) partition at sector "
+                            + "\(partStart) (MBR word \(entry.start) in "
+                            + "\(unitBytes)-byte units)")
+                }
             }
         }
     }
@@ -526,11 +543,23 @@ public enum FirmwareImageWriter {
         guard blockSize > 0 else {
             throw FirmwareImageWriterError.ioFailure("block size must be positive")
         }
+        // One source descriptor is shared by inspection, writing and read-back.
+        // Re-opening the path would allow a replacement between those steps.
+        let sourceHandle: FileHandle
+        do {
+            sourceHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: partPath))
+        } catch {
+            throw FirmwareImageWriterError.ioFailure(
+                "could not open \(partPath) for reading: \(error.localizedDescription)")
+        }
+        defer { try? sourceHandle.close() }
+
         // Refuse an incompatible or wrongly signed image before the target is
         // opened. Regular files retain structural inspection for synthetic
         // fixtures; every raw /dev/ target requires the release signature.
         let inspected = try inspectPartImageForWrite(at: partPath,
-                                                     targetPath: targetPath)
+                                                     targetPath: targetPath,
+                                                     sourceHandle: sourceHandle)
         try checkMBROverlap(in: URL(fileURLWithPath: targetPath),
                             seekSectors: seekSectors,
                             writeSectors: inspected.writeSectors)
@@ -578,15 +607,6 @@ public enum FirmwareImageWriter {
             }
         }
 
-        let sourceHandle: FileHandle
-        do {
-            sourceHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: partPath))
-        } catch {
-            throw FirmwareImageWriterError.ioFailure(
-                "could not open \(partPath) for reading: \(error.localizedDescription)")
-        }
-        defer { try? sourceHandle.close() }
-
         var blockStart = firstBlock
         while blockStart < lastEnd {
             // Read the current block, zero-padded past end of file, then
@@ -601,6 +621,11 @@ public enum FirmwareImageWriter {
                                         with: [UInt8](chunk))
                 readCount += chunk.count
             }
+            if targetPath.hasPrefix("/dev/"), readCount != blockSize {
+                throw FirmwareImageWriterError.ioFailure(
+                    "short read from \(targetPath) at byte \(blockStart): "
+                    + "\(readCount) of \(blockSize) bytes; refusing to zero-fill a raw write")
+            }
 
             let overlapStart = max(blockStart, destinationOffset)
             let overlapEnd = min(blockStart + block, destinationOffset + paddedLength)
@@ -608,11 +633,15 @@ public enum FirmwareImageWriter {
                 let sourceOffset = inspected.baseOffset + (overlapStart - destinationOffset)
                 let length = Int(overlapEnd - overlapStart)
                 try sourceHandle.seek(toOffset: sourceOffset)
-                if let slice = try sourceHandle.read(upToCount: length) {
-                    let bytes = [UInt8](slice)
-                    let at = Int(overlapStart - blockStart)
-                    current.replaceSubrange(at..<(at + bytes.count), with: bytes)
+                guard let slice = try sourceHandle.read(upToCount: length),
+                      slice.count == length else {
+                    throw FirmwareImageWriterError.ioFailure(
+                        "short read from \(partPath) at byte \(sourceOffset): "
+                        + "\(length) bytes required")
                 }
+                let bytes = [UInt8](slice)
+                let at = Int(overlapStart - blockStart)
+                current.replaceSubrange(at..<(at + bytes.count), with: bytes)
                 // Bytes in the zero-padded final sector beyond the source
                 // length are written as zeros.
                 let sourceEnd = destinationOffset + sourceLength
@@ -633,26 +662,62 @@ public enum FirmwareImageWriter {
 
         return try verifyWrittenImage(partPath: partPath,
                                       targetPath: targetPath,
-                                      seekSectors: seekSectors)
+                                      seekSectors: seekSectors,
+                                      sourceHandle: sourceHandle,
+                                      targetHandle: targetHandle)
     }
 
-    /// Read `DENPBOOT`, slot 0 `DENPMANI` and the payload SHA-256 back from
-    /// a written target and throw on any mismatch. Returns the proof sentence.
+    /// Read the complete authenticated resident image back from a written
+    /// target and throw on any mismatch. Returns the proof sentence.
     @discardableResult
     public static func verifyWrittenImage(partPath: String,
                                           targetPath: String,
                                           seekSectors: UInt64) throws -> String {
-        let inspected = try inspectPartImage(at: partPath)
-        let destinationOffset = seekSectors * sectorBytes
+        try verifyWrittenImage(partPath: partPath,
+                               targetPath: targetPath,
+                               seekSectors: seekSectors,
+                               sourceHandle: nil,
+                               targetHandle: nil)
+    }
 
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: targetPath))
-        } catch {
-            throw FirmwareImageWriterError.ioFailure(
-                "could not open \(targetPath) for read-back: \(error.localizedDescription)")
+    @discardableResult
+    static func verifyWrittenImage(partPath: String,
+                                   targetPath: String,
+                                   seekSectors: UInt64,
+                                   sourceHandle: FileHandle?,
+                                   targetHandle: FileHandle?) throws -> String {
+        let inspected = try inspectPartImage(
+            at: partPath, policy: .structureOnly, sourceHandle: sourceHandle)
+        let source: FileHandle
+        if let sourceHandle {
+            source = sourceHandle
+        } else {
+            do {
+                source = try FileHandle(forReadingFrom: URL(fileURLWithPath: partPath))
+            } catch {
+                throw FirmwareImageWriterError.ioFailure(
+                    "could not open \(partPath) for read-back: \(error.localizedDescription)")
+            }
         }
-        defer { try? handle.close() }
+        defer {
+            if sourceHandle == nil { try? source.close() }
+        }
+
+        let destinationOffset = seekSectors * sectorBytes
+        let handle: FileHandle
+        if let targetHandle {
+            handle = targetHandle
+        } else {
+            do {
+                handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: targetPath))
+            } catch {
+                throw FirmwareImageWriterError.ioFailure(
+                    "could not open \(targetPath) for read-back: \(error.localizedDescription)")
+            }
+        }
+        defer {
+            if targetHandle == nil { try? handle.close() }
+        }
 
         func readBack(at offset: UInt64, count: Int) throws -> [UInt8] {
             try handle.seek(toOffset: offset)
@@ -682,10 +747,39 @@ public enum FirmwareImageWriter {
                     + "the manifest digest \(inspected.imageSHA256)")
         }
 
+        // Magic and payload hashes alone leave state records and padding
+        // unchecked. Compare every authenticated resident byte as well.
+        var compared: UInt64 = 0
+        while compared < inspected.residentBytes {
+            let count = Int(min(UInt64(64 * 1024), inspected.residentBytes - compared))
+            try source.seek(toOffset: inspected.baseOffset + compared)
+            guard let expectedData = try source.read(upToCount: count),
+                  expectedData.count == count else {
+                throw FirmwareImageWriterError.ioFailure(
+                    "short source read during full verification at byte \(compared)")
+            }
+            let expected = [UInt8](expectedData)
+            let actual = try readBack(at: destinationOffset + compared, count: count)
+            guard actual.count == count else {
+                throw FirmwareImageWriterError.readBackMismatch(
+                    detail: "short target read during full verification at byte \(compared)")
+            }
+            if expected != actual {
+                var mismatch = 0
+                for index in expected.indices where expected[index] != actual[index] {
+                    mismatch = index
+                    break
+                }
+                throw FirmwareImageWriterError.readBackMismatch(
+                    detail: "full read-back differs at resident byte \(compared + UInt64(mismatch))")
+            }
+            compared += UInt64(count)
+        }
+
         return "wrote \(inspected.residentBytes) bytes from \(partPath) "
             + "(\(inspected.origin.rawValue)-origin) to \(targetPath) at sector "
-            + "\(seekSectors); verified DENPBOOT, slot 0 DENPMANI and payload "
-            + "SHA-256 \(actualHex.prefix(12))… on read-back"
+            + "\(seekSectors); verified the full resident read-back, DENPBOOT, "
+            + "slot 0 DENPMANI and payload SHA-256 \(actualHex.prefix(12))…"
     }
 
     // MARK: - field helpers

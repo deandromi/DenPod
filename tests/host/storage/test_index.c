@@ -333,6 +333,116 @@ static int test_seek_region_opens_on_the_first_seek(void)
     return 0;
 }
 
+/*
+ * One seek on a byte copy, opened fresh so no cached page can hide the
+ * mutation. The cache's buffers are static and re-inited per call:
+ * den_index_cache_init forgets every tag.
+ */
+static int seek_on_copy(const uint8_t *bytes, size_t size, uint32_t record,
+                        unsigned int anchor, uint64_t *position)
+{
+    static uint8_t pages[SLOTS * DEN_INDEX_PAGE_BYTES];
+    static uint32_t tags[SLOTS];
+    struct memory_file source = { bytes, size, 0u };
+    struct den_index opened;
+    struct den_index_cache cache;
+    int rc = den_index_open(&opened, memory_read, &source, (uint64_t)size);
+
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    rc = den_index_cache_init(&cache, pages, tags, SLOTS);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    return den_index_seek_anchor(&opened, &cache, record, anchor, position);
+}
+
+/*
+ * A seek entry is validated as one slot before any byte of its table is
+ * read: the anchor count is §11.9's twelve, the whole table the entry names
+ * fits inside the seek-data region, and the record the entry belongs to
+ * carries DEN_INDEX_FLAG_SEEK_TABLE. Each mutation leaves the header and
+ * the region bounds untouched, so only the entry validation can refuse the
+ * read.
+ */
+static int test_malformed_seek_entries_are_refused(void)
+{
+    struct index_fixture local;
+    struct memory_file local_file;
+    struct den_index probe;
+    uint8_t *copy;
+    uint64_t position = 0;
+    uint64_t entry0;
+    uint64_t flags0;
+
+    CHECK(index_fixture_build(&local, 64u, 1u, 8u) == 0);
+    local_file.bytes = local.bytes;
+    local_file.size = local.size;
+    local_file.reads = 0;
+    CHECK(den_index_open(&probe, memory_read, &local_file,
+                         (uint64_t)local_file.size) == DEN_INDEX_OK);
+    CHECK_U64(probe.header.seek_entries, 8u);
+    CHECK(probe.header.seek_data_bytes >= DEN_INDEX_SEEK_TABLE_BYTES);
+
+    copy = malloc(local.size);
+    CHECK(copy != NULL);
+    if (copy == NULL) {
+        index_fixture_free(&local);
+        return 1;
+    }
+
+    /* Entry 0 names record 0, which the fixture flagged as seekable. */
+    entry0 = probe.header.seek_index_offset;
+    flags0 = probe.header.records_offset + 40u;
+
+    /* Control: the pristine entry answers. */
+    memcpy(copy, local.bytes, local.size);
+    CHECK(seek_on_copy(copy, local.size, 0u, 0u, &position) == DEN_INDEX_OK);
+    CHECK_U64(position, 0u);
+
+    /* A zero anchor count is a malformed entry, not a track without a
+     * table. */
+    memcpy(copy, local.bytes, local.size);
+    write16(copy + entry0 + 8u, 0u);
+    CHECK(seek_on_copy(copy, local.size, 0u, 0u, &position) ==
+          DEN_INDEX_ERR_HEADER);
+
+    /* …and so is a count past §11.9's twelve. */
+    memcpy(copy, local.bytes, local.size);
+    write16(copy + entry0 + 8u, (uint16_t)(DEN_INDEX_SEEK_ANCHORS + 1u));
+    CHECK(seek_on_copy(copy, local.size, 0u, 0u, &position) ==
+          DEN_INDEX_ERR_HEADER);
+
+    /* The whole slot must fit, not just the anchor asked for: eight bytes
+     * remain in the region, so anchor 0 alone would fit and anchors 1…11
+     * would not — but the entry claims twelve. */
+    memcpy(copy, local.bytes, local.size);
+    write32(copy + entry0 + 4u,
+            (uint32_t)(probe.header.seek_data_bytes - 8u));
+    CHECK(seek_on_copy(copy, local.size, 0u, 0u, &position) ==
+          DEN_INDEX_ERR_HEADER);
+
+    /* An entry whose record does not carry the flag is the two regions
+     * disagreeing. */
+    memcpy(copy, local.bytes, local.size);
+    copy[flags0] =
+        (uint8_t)(copy[flags0] & (uint8_t)~DEN_INDEX_FLAG_SEEK_TABLE);
+    CHECK(seek_on_copy(copy, local.size, 0u, 0u, &position) ==
+          DEN_INDEX_ERR_HEADER);
+
+    /* A well-formed entry with fewer anchors than asked is still an
+     * answer, not a malformation. */
+    memcpy(copy, local.bytes, local.size);
+    write16(copy + entry0 + 8u, 5u);
+    CHECK(seek_on_copy(copy, local.size, 0u, 4u, &position) == DEN_INDEX_OK);
+    CHECK_U64(position, 4ull * 83ull);
+    CHECK(seek_on_copy(copy, local.size, 0u, 5u, &position) ==
+          DEN_INDEX_ERR_NO_SEEK_TABLE);
+
+    free(copy);
+    index_fixture_free(&local);
+    return 0;
+}
+
 static int test_cache_on_a_sequential_pass(void)
 {
     uint8_t pages[SLOTS * DEN_INDEX_PAGE_BYTES];
@@ -1088,6 +1198,8 @@ int main(void)
           test_orders_are_what_the_daemon_would_draw },
         { "the seek region opens on the first seek",
           test_seek_region_opens_on_the_first_seek },
+        { "malformed seek entries are refused",
+          test_malformed_seek_entries_are_refused },
         { "the cache on a sequential pass", test_cache_on_a_sequential_pass },
         { "a malformed header is refused", test_malformed_headers_are_refused },
         { "overlapping regions are refused",

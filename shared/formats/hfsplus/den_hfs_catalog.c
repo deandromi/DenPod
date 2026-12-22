@@ -158,6 +158,13 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
 
     *entry = (struct den_hfs_entry){ 0 };
     entry->kind = be16(data);
+    /* The catalog holds exactly four record kinds — folder, file, and their
+     * two thread records. Anything else is not a record this reader
+     * understands: accepting it silently would walk a malformed image past
+     * as an entry with no name and no fork. */
+    if (entry->kind < DEN_HFS_RECORD_FOLDER ||
+        entry->kind > DEN_HFS_RECORD_FILE_THREAD)
+        return DEN_HFS_ERR_FORMAT;
     entry->flags = be16(data + 2);
     entry->parent = parsed.parent;
     entry->id = be32(data + 8);

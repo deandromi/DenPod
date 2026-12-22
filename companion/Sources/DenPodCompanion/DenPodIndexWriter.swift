@@ -194,6 +194,14 @@ public enum DenPodIndexWriter {
     /// offset 128 and the `artist_dir`/`album_dir`/`artist_albums`/
     /// `hash_index` regions follow `seekData`.
     public static let headerFlagDirs: UInt32 = 0x0000_0001
+    /// `DEN_INDEX_HEADER_FLAG_SEEK_TABLES` — header bit 0x04: at least one
+    /// track carries a sparse seek table (§11.9), emitted when
+    /// `seek_entries > 0`. This is a **header** flag, distinct from the
+    /// record flag `flagSeekTable` above even though it carries the same bit
+    /// value: the record byte marks one track, the header bit marks the
+    /// file. The storage lane's `den_index.h` names the bit so both ends
+    /// spell it the same way; files already emitted carry 0x04 here.
+    public static let headerFlagSeekTables: UInt32 = 0x0000_0004
     public static let artistDirEntryBytes = 16
     public static let albumDirEntryBytes = 24
     public static let artistAlbumsEntryBytes = 8
@@ -631,7 +639,7 @@ public enum DenPodIndexWriter {
         let total = try checkedAdd(hashIndexOffset, hashIndexArea.count)
         var headerFlags: UInt32 = headerFlagDirs
         if seekEntries > 0 {
-            headerFlags |= UInt32(flagSeekTable)
+            headerFlags |= headerFlagSeekTables
         }
 
         var file = [UInt8](repeating: 0, count: total)

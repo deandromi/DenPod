@@ -528,5 +528,126 @@ class Boot04PinStamp(unittest.TestCase):
         self.assertGreater(os.stat(self.stamp).st_mtime_ns, object_ns)
 
 
+# --- TOOL-11 ---------------------------------------------------------------
+
+class Tool11CompanionRecipe(unittest.TestCase):
+    """The app recipe propagates failures and verifies its required assets."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="den-companion-recipe."))
+        self.addCleanup(shutil.rmtree, self.directory)
+        (self.directory / "mk").mkdir()
+        shutil.copy(ROOT / "mk" / "companion.mk",
+                    self.directory / "mk" / "companion.mk")
+        self.write("mk/firmware.mk",
+                   ".PHONY: firmware-sim\n"
+                   "firmware-sim:\n"
+                   "\t@mkdir -p build/firmware\n"
+                   "\t@printf 'dylib' > build/firmware/libdenpod_sim.dylib\n")
+        self.write("mk/tools.mk",
+                   ".PHONY: tools-mks5lboot tools-release-local\n"
+                   "tools-mks5lboot:\n"
+                   "\t@mkdir -p build/tools\n"
+                   "\t@printf '#!/bin/sh\\nexit 0\\n' > build/tools/mks5lboot\n"
+                   "\t@chmod 755 build/tools/mks5lboot\n"
+                   "tools-release-local:\n"
+                   "\t@exit 99\n")
+        self.write("companion/Packaging/Info.plist",
+                   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                   "<plist version=\"1.0\"><dict/></plist>\n")
+        for name in ("denpod-firmware-update.denpod",
+                     "firmware-ipod6g-dev.part", "firmware.bin",
+                     "denpod-update-manifest"):
+            self.write("release/" + name, name)
+        self.write("swift-stub",
+                   "#!/bin/sh\n"
+                   "case \" $* \" in\n"
+                   "  *\" --show-bin-path \"*)\n"
+                   "    if [ \"${FAIL_SHOW_BIN_PATH:-0}\" = 1 ]; then exit 42; fi\n"
+                   "    printf '%s\\n' \"$FIXTURE_DIR/bin\" ;;\n"
+                   "  *\" --product \"*)\n"
+                   "    for last do :; done\n"
+                   "    mkdir -p \"$FIXTURE_DIR/bin\"\n"
+                   "    printf '#!/bin/sh\\nexit 0\\n' > \"$FIXTURE_DIR/bin/$last\"\n"
+                   "    chmod 755 \"$FIXTURE_DIR/bin/$last\" ;;\n"
+                   "esac\n",
+                   executable=True)
+        self.write("stubs/codesign", "#!/bin/sh\nexit 0\n", executable=True)
+
+    def write(self, relative, text, executable=False):
+        path = self.directory / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        if executable:
+            path.chmod(0o755)
+        return path
+
+    def run_app(self, fail_show_bin_path=False):
+        env = dict(os.environ)
+        env["PATH"] = str(self.directory / "stubs") + os.pathsep + env["PATH"]
+        env["FIXTURE_DIR"] = str(self.directory)
+        if fail_show_bin_path:
+            env["FAIL_SHOW_BIN_PATH"] = "1"
+        return subprocess.run(
+            ["make", "--no-print-directory", "-f", "mk/companion.mk",
+             "companion-app", "DEN_ROOT=1",
+             "COMPANION_SWIFT=" + str(self.directory / "swift-stub"),
+             "COMPANION_SKIP_DEVICE_BUILD=1",
+             "COMPANION_BUNDLE_RELEASE_DIR=release",
+             "DEN_CC=" + str(self.directory / "missing-compiler")],
+            cwd=self.directory, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=60)
+
+    def required_images(self, skip_device_build):
+        self.write("print.mk",
+                   "include mk/companion.mk\n"
+                   ".PHONY: print-required\n"
+                   "print-required:\n"
+                   "\t@printf '%s\\n' $(COMPANION_REQUIRED_BUNDLED_IMAGES)\n")
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-f", "print.mk",
+             "print-required", "DEN_ROOT=1",
+             "COMPANION_SKIP_DEVICE_BUILD=" + str(skip_device_build)],
+            cwd=self.directory, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stdout)
+        return result.stdout.split()
+
+    def test_stub_compiler_failure_inside_the_long_recipe_is_not_masked(self):
+        result = self.run_app(fail_show_bin_path=True)
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertNotIn("companion-app: build/companion/DenPod.app",
+                         result.stdout)
+
+    def test_malformed_plist_is_not_masked_by_the_final_echo(self):
+        self.write("companion/Packaging/Info.plist", "not a plist\n")
+        result = self.run_app()
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertNotIn("companion-app: build/companion/DenPod.app",
+                         result.stdout)
+
+    def test_required_firmware_asset_is_verified(self):
+        (self.directory / "release" / "firmware.bin").unlink()
+        result = self.run_app()
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("required bundled image is missing: firmware.bin",
+                      result.stdout)
+
+    def test_staged_release_keeps_the_bootloader_optional(self):
+        required = self.required_images(skip_device_build=1)
+        self.assertNotIn("bootloader-ipod6g.ipod", required)
+        self.assertEqual([
+            "denpod-firmware-update.denpod", "firmware-ipod6g-dev.part",
+            "firmware.bin", "DenPodUpdate.bin",
+        ], required)
+        result = self.run_app()
+        self.assertEqual(0, result.returncode, result.stdout)
+
+    def test_local_build_requires_the_bootloader(self):
+        self.assertIn("bootloader-ipod6g.ipod",
+                      self.required_images(skip_device_build=0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

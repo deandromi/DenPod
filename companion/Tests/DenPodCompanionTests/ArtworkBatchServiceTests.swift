@@ -228,6 +228,60 @@ final class ArtworkBatchServiceTests: XCTestCase {
         XCTAssertEqual(service.cachedCover(forTrackHash: hash(20)), png)
     }
 
+    func testTrackMapPrunesEntriesWhoseCoverTheBoundEvicted() async throws {
+        // §7.3: neither the cache files nor the track map may grow without
+        // bound. The cache's persistent 64-entry LRU bound evicts the oldest
+        // cover here for real, and the next map persist must prune the
+        // dangling entry instead of accumulating it forever.
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = try solidPNG()
+        let cache = EditorialCacheStore(baseURL: dir)
+        let goneKey = "album::Talk Talk::Gone"
+        let aliveKey = "album::Talk Talk::Alive"
+        try cache.saveCoverData(png, forKey: goneKey)   // the oldest write
+        try cache.saveCoverData(png, forKey: aliveKey)
+
+        // Seed the track map with one entry per cover.
+        let seeded: [String: String] = [
+            hash(9).hex.lowercased(): goneKey,
+            hash(2).hex.lowercased(): aliveKey,
+        ]
+        try JSONEncoder().encode(seeded)
+            .write(to: dir.appendingPathComponent(ArtworkBatchService.mappingFileName))
+
+        // Fill the cache past its bound: 2 covers + 63 editorial files, so
+        // exactly one eviction — the oldest file, the gone cover.
+        for index in 0..<63 {
+            try cache.saveEditorial("text \(index)", forKey: "filler-\(index)")
+        }
+        XCTAssertNil(cache.loadCoverData(forKey: goneKey))
+        XCTAssertNotNil(cache.loadCoverData(forKey: aliveKey))
+
+        // A batch that persists mappings (a plain cache hit, no network)
+        // prunes the dangling entry and keeps the live ones.
+        let transport = ArtworkMockTransport { request in
+            XCTFail("cache hit must not fetch: \(request.url?.absoluteString ?? "")")
+            return (Data(), httpResponse(request.url!, status: 500))
+        }
+        let service = ArtworkBatchService(cache: cache,
+                                          metadataLookupEnabled: true,
+                                          transport: transport)
+        let result = await service.fetchMissingCovers(
+            for: [track(3, album: "Alive")])
+        XCTAssertEqual(result.cachedAlbumCount, 1)
+        XCTAssertTrue(transport.requests.isEmpty)
+
+        let mapData = try Data(contentsOf:
+            dir.appendingPathComponent(ArtworkBatchService.mappingFileName))
+        let mappings = try JSONDecoder().decode([String: String].self,
+                                                from: mapData)
+        XCTAssertNil(mappings[hash(9).hex.lowercased()],
+                     "the evicted cover's map entry is pruned")
+        XCTAssertEqual(mappings[hash(2).hex.lowercased()], aliveKey)
+        XCTAssertEqual(mappings[hash(3).hex.lowercased()], aliveKey)
+    }
+
     func testLegacyTrackKeyCacheIsFoundByHashHelper() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

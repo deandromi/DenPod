@@ -6,7 +6,8 @@
 # the whole disk, in the DENBOOT gap in front of the state partition --
 # never over the MBR at sector 0. den_install_lib.py write-part proves
 # the payload fits before the first partition (0xDF state or 0xAF HFS+),
-# writes it in aligned blocks, and reads DENPBOOT back.
+# writes it in aligned blocks, requires flush/fsync, revalidates disk identity,
+# and reads the complete payload back for a SHA-256 comparison.
 #
 #   tools/install/den_install_firmware.sh --disk diskN
 #   tools/install/den_install_firmware.sh --disk /dev/diskN --part /path/to/firmware.part --no-eject
@@ -22,7 +23,9 @@ Usage: den_install_firmware.sh --disk <diskN> [--part <file.part>] [options]
 
 Write the DenPod firmware .part payload at sector 16384 (0x4000) of a
 whole, unshrouded disk -- the DENBOOT gap, before the state and HFS+
-partitions. The MBR is validated and read, never modified.
+partitions. The MBR is validated and read, never modified. The write is flushed
+and fsynced, disk identity is revalidated, and the full payload SHA-256 is read
+back before success is reported.
 
 Options:
   --disk <diskN>        whole disk to write: diskN, /dev/diskN or /dev/rdiskN
@@ -35,8 +38,9 @@ Options:
   --no-eject            leave the disk mounted/unmounted as found instead
                         of ejecting it after the write
   --yes                 skip the "type the disk ID" confirmation
-  --allow-disk-image    admit a virtual disk image (testing without root);
-                        disk0 is still refused
+  --allow-disk-image    explicitly admit a virtual disk image (testing without
+                        root); physical destructive writes require a serial and
+                        stable identity; disk0 is always refused
   -h, --help            this help
 
 Unless --yes is given you must type the exact disk ID to continue. The
@@ -128,6 +132,21 @@ if [ "$ALLOW_DISK_IMAGE" -eq 1 ]; then
 else
     python3 "$LIB" check-disk --disk "$DISK"
 fi
+IDENTITY_ARGS=(--disk "$DISK")
+CHECK_JSON_ARGS=(--disk "$DISK" --json)
+if [ "$ALLOW_DISK_IMAGE" -eq 1 ]; then
+    IDENTITY_ARGS+=(--allow-disk-image)
+    CHECK_JSON_ARGS+=(--allow-disk-image)
+fi
+IDENTITY_BEFORE="$(python3 "$LIB" check-disk "${CHECK_JSON_ARGS[@]}")"
+revalidate_disk() {
+    local current
+    current="$(python3 "$LIB" check-disk "${CHECK_JSON_ARGS[@]}")"
+    if [ "$current" != "$IDENTITY_BEFORE" ]; then
+        echo "REFUSED: disk identity changed; nothing was written" >&2
+        exit 1
+    fi
+}
 python3 "$LIB" inspect-part --part "$PART_FILE"
 
 if [ "$YES" -eq 0 ]; then
@@ -141,14 +160,16 @@ if [ "$YES" -eq 0 ]; then
     fi
 fi
 
+revalidate_disk
 diskutil unmountDisk force "/dev/$DISK"
+revalidate_disk
 
 # sudo only when the raw device is not directly writable (a real disk);
 # a writable image-backed disk being tested without root needs no sudo.
 if [ -e "/dev/r$DISK" ] && [ -w "/dev/r$DISK" ]; then
-    python3 "$LIB" write-part --target "/dev/r$DISK" --part "$PART_FILE"
+    python3 "$LIB" write-part --target "/dev/r$DISK" --part "$PART_FILE" "${IDENTITY_ARGS[@]}"
 else
-    sudo python3 "$LIB" write-part --target "/dev/r$DISK" --part "$PART_FILE"
+    sudo python3 "$LIB" write-part --target "/dev/r$DISK" --part "$PART_FILE" "${IDENTITY_ARGS[@]}"
 fi
 
 if [ "$NO_EJECT" -eq 0 ]; then

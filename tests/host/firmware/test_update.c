@@ -18,6 +18,7 @@
 #include "den_block.h"
 #include "den_bootstate.h"
 #include "den_crc32c.h"
+#include "den_hfs_volume.h"
 #include "den_records.h"
 #include "den_sector_io.h"
 #include "den_sha256.h"
@@ -783,6 +784,24 @@ static int case_full_lifecycle(void)
     return 0;
 }
 
+static int case_hfs_open_errors_are_not_collapsed_into_absence(void)
+{
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_OK), DEN_UPDATE_NONE);
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_ERR_NOT_FOUND),
+             DEN_UPDATE_NONE);
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_ERR_IO),
+             DEN_UPDATE_REFUSED_IO);
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_ERR_FORMAT),
+             DEN_UPDATE_REFUSED_FORMAT);
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_ERR_NOT_HFS),
+             DEN_UPDATE_REFUSED_FORMAT);
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_ERR_IS_DIR),
+             DEN_UPDATE_REFUSED_FORMAT);
+    CHECK_EQ(den_update_hfs_open_result(DEN_HFS_ERR_ARGUMENT),
+             DEN_UPDATE_REFUSED_FORMAT);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -799,6 +818,7 @@ int main(void)
           case_active_trying_is_refused_state },
         { "read-back corruption refuses the stage",
           case_readback_corruption },
+        { "HFS open errors are not absence", case_hfs_open_errors_are_not_collapsed_into_absence },
         { "the full A/B lifecycle", case_full_lifecycle }
     };
 

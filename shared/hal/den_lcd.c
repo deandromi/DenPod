@@ -261,6 +261,7 @@ den_err den_lcd_probe(den_lcd *lcd, const den_lcd_panel *panel,
     lcd->panel = panel;
     lcd->t_start = 0u;
     lcd->push_polls = 0u;
+    lcd->push_error = DEN_OK;
     lcd->lli = lli_arena;
     lcd->lli_count = lli_count;
     lcd->chunk = 0u;
@@ -662,6 +663,7 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
 
     lcd->chunk = used;
     lcd->push_polls = 0u;
+    lcd->push_error = DEN_OK;
     lcd->push_pending = 1u;
     lcd->t_start = den_time_now();
 
@@ -670,6 +672,31 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
     lcd->stat.bytes += n_pixels * 2u;
     lcd->stat.llis += used;
     return DEN_OK;
+}
+
+/* Disable a failed push and retain its source until ACTIVE falls. Clearing the
+ * channel enable does not necessarily retire the in-flight PL080 transfer, so
+ * returning the error immediately could let the caller overwrite live DMA
+ * memory. The error is sticky while the stop drains; done is the release. */
+static den_err lcd_stop_push(den_lcd *lcd, uint32_t cfg, den_err error,
+                             uint8_t *done)
+{
+    lcd->push_error = error;
+    den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~(DEN_DMA_CONFIG_E | DEN_DMA_CH_ACTIVE));
+    den_hw_write32(DEN_DMA_INTTCCLR, 1u);
+    den_hw_write32(DEN_DMA_INTERRCLR, 1u);
+
+    cfg = den_hw_read32(DEN_DMA_CH_CONFIG);
+    if ((cfg & DEN_DMA_CH_ACTIVE) != 0u)
+    {
+        *done = 0u;
+        return DEN_OK;
+    }
+
+    lcd->push_pending = 0u;
+    lcd->push_error = DEN_OK;
+    *done = 1u;
+    return error;
 }
 
 den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
@@ -688,18 +715,31 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
 
     lcd->stat.busy_polls++;
     cfg = den_hw_read32(DEN_DMA_CH_CONFIG);
+    if (lcd->push_error != DEN_OK)
+    {
+        den_err error = lcd->push_error;
 
-    /* A bus error outranks the active bit: the channel may still read active
-     * with the error latched, and the frame in GRAM is then not the frame that
-     * was asked for. The error is acknowledged, the channel disabled, and the
-     * caller is told the transfer failed rather than that it completed. */
+        /* The disable was already written when the error was latched. Only
+         * retire the source here; writing disable again must not restart or
+         * prolong the controller's stop. */
+        if ((cfg & DEN_DMA_CH_ACTIVE) != 0u)
+        {
+            *done = 0u;
+            return DEN_OK;
+        }
+        den_hw_write32(DEN_DMA_INTTCCLR, 1u);
+        den_hw_write32(DEN_DMA_INTERRCLR, 1u);
+        lcd->push_pending = 0u;
+        lcd->push_error = DEN_OK;
+        *done = 1u;
+        return error;
+    }
+
+    /* A bus error outranks the active bit: the frame in GRAM is then not the
+     * frame that was asked for. Stop and drain it like a timeout. */
     if ((den_hw_read32(DEN_DMA_RAWINTERRSTS) & 1u) != 0u)
     {
-        den_hw_write32(DEN_DMA_INTERRCLR, 1u);
-        den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
-        lcd->push_pending = 0u;
-        *done = 1u;
-        return DEN_ERR_STATE;
+        return lcd_stop_push(lcd, cfg, DEN_ERR_STATE, done);
     }
 
     /* Two facts, not one: the channel is no longer active *and* the terminal
@@ -715,12 +755,7 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
         lcd->push_polls++;
         if (lcd->push_polls >= DEN_LCD_POLL_LIMIT)
         {
-            den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
-            den_hw_write32(DEN_DMA_INTTCCLR, 1u);
-            den_hw_write32(DEN_DMA_INTERRCLR, 1u);
-            lcd->push_pending = 0u;
-            *done = 1u;
-            return DEN_ERR_TIMEOUT;
+            return lcd_stop_push(lcd, cfg, DEN_ERR_TIMEOUT, done);
         }
         *done = 0u;
         return DEN_OK;
@@ -728,7 +763,7 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
 
     /* Idle with the terminal count latched: disable the channel, acknowledge
      * the count, and only then is the source range free to change. */
-    den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~DEN_DMA_CONFIG_E);
+    den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~(DEN_DMA_CONFIG_E | DEN_DMA_CH_ACTIVE));
     den_hw_write32(DEN_DMA_INTTCCLR, 1u);
 
     {

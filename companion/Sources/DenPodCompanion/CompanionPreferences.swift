@@ -97,8 +97,25 @@ public final class CompanionPreferencesStore: @unchecked Sendable {
         public static let scrobblingEnabled = "scrobblingEnabled"
         public static let scrobbleProvider = "scrobbleProvider"
         public static let updateFeedURL = "updateFeedURL"
+        public static let updateFeedURLChoice = "updateFeedURLChoice"
         public static let lyricsLookupEnabled = "lyricsLookupEnabled"
         public static let recentFolders = "recentFolders"
+    }
+
+    /// The provenance of the saved update feed URL: whether the person
+    /// explicitly chose it, and which choice they made. Recorded beside the
+    /// URL so a reload can tell an explicit choice apart from a value that
+    /// merely fell through from the environment or the default — the
+    /// distinction `save(_:)` cannot make from the value alone, because an
+    /// explicit choice of the default URL looks exactly like the default
+    /// fallback.
+    public enum UpdateFeedURLChoice: String, Codable, Sendable {
+        /// The person chose the official default feed. The URL string is not
+        /// stored; the choice is, so the official URL can move without
+        /// stranding the choice and `DENPOD_UPDATE_URL` cannot override it.
+        case official
+        /// The person chose a specific URL, stored under `updateFeedURL`.
+        case custom
     }
 
     public let defaults: UserDefaults
@@ -140,6 +157,21 @@ public final class CompanionPreferencesStore: @unchecked Sendable {
         let fallbackFeed = environmentFeed.flatMap {
             $0.isEmpty ? nil : $0
         } ?? CompanionPreferences.defaultUpdateFeedURL
+        let feedChoice = defaults.string(
+            forKey: fullKey(KeyName.updateFeedURLChoice))
+            .flatMap { UpdateFeedURLChoice(rawValue: $0) }
+        // An explicit choice outranks the environment fallback: the person
+        // chose this feed, so a `DENPOD_UPDATE_URL` present on this run
+        // cannot override the choice on reload. With no recorded choice, a
+        // stored URL (a legacy save) still wins, then the environment, then
+        // the default.
+        let feedURL: String
+        switch feedChoice {
+        case .official:
+            feedURL = CompanionPreferences.defaultUpdateFeedURL
+        case .custom, nil:
+            feedURL = storedFeed ?? fallbackFeed
+        }
 
         let recentFolders = defaults.stringArray(
             forKey: fullKey(KeyName.recentFolders)) ?? []
@@ -150,14 +182,23 @@ public final class CompanionPreferencesStore: @unchecked Sendable {
             metadataLookupEnabled: bool(for: KeyName.metadataLookupEnabled),
             scrobblingEnabled: bool(for: KeyName.scrobblingEnabled),
             scrobbleProvider: provider,
-            updateFeedURL: storedFeed ?? fallbackFeed,
+            updateFeedURL: feedURL,
             lyricsLookupEnabled: bool(for: KeyName.lyricsLookupEnabled),
             recentFolders: recentFolders
         )
     }
 
     /// Persist every preference field.
-    public func save(_ preferences: CompanionPreferences) {
+    ///
+    /// `explicitUpdateFeedURLChoice` records that the feed URL in
+    /// `preferences` was deliberately chosen by the person (the feed setting
+    /// itself was edited), not carried along by an unrelated edit. An
+    /// explicit choice is always persisted — including the default URL,
+    /// which the fallback heuristic below would otherwise mistake for a
+    /// carried-along environment value — and its provenance is stored so the
+    /// environment cannot override the choice on reload.
+    public func save(_ preferences: CompanionPreferences,
+                     explicitUpdateFeedURLChoice: Bool = false) {
         defaults.set(preferences.density.rawValue, forKey: fullKey(KeyName.density))
         defaults.set(preferences.convertAllToAAC320,
                      forKey: fullKey(KeyName.convertAllToAAC320))
@@ -167,7 +208,9 @@ public final class CompanionPreferencesStore: @unchecked Sendable {
                      forKey: fullKey(KeyName.scrobblingEnabled))
         defaults.set(preferences.scrobbleProvider,
                      forKey: fullKey(KeyName.scrobbleProvider))
-        if shouldPersistUpdateFeedURL(preferences.updateFeedURL) {
+        if explicitUpdateFeedURLChoice {
+            saveExplicitUpdateFeedURLChoice(preferences.updateFeedURL)
+        } else if shouldPersistUpdateFeedURL(preferences.updateFeedURL) {
             defaults.set(preferences.updateFeedURL,
                          forKey: fullKey(KeyName.updateFeedURL))
         }
@@ -175,6 +218,22 @@ public final class CompanionPreferencesStore: @unchecked Sendable {
                      forKey: fullKey(KeyName.lyricsLookupEnabled))
         defaults.set(preferences.recentFolders,
                      forKey: fullKey(KeyName.recentFolders))
+    }
+
+    /// Persist an explicit feed choice together with its provenance.
+    /// Choosing the default URL stores the *choice*, not the string, so the
+    /// official URL can move without stranding the choice; choosing any
+    /// other URL stores the URL beside a `.custom` provenance.
+    private func saveExplicitUpdateFeedURLChoice(_ value: String) {
+        if value == CompanionPreferences.defaultUpdateFeedURL {
+            defaults.removeObject(forKey: fullKey(KeyName.updateFeedURL))
+            defaults.set(UpdateFeedURLChoice.official.rawValue,
+                         forKey: fullKey(KeyName.updateFeedURLChoice))
+        } else {
+            defaults.set(value, forKey: fullKey(KeyName.updateFeedURL))
+            defaults.set(UpdateFeedURLChoice.custom.rawValue,
+                         forKey: fullKey(KeyName.updateFeedURLChoice))
+        }
     }
 
     /// Remove every key this store owns, returning the defaults that result.
@@ -187,6 +246,7 @@ public final class CompanionPreferencesStore: @unchecked Sendable {
             KeyName.scrobblingEnabled,
             KeyName.scrobbleProvider,
             KeyName.updateFeedURL,
+            KeyName.updateFeedURLChoice,
             KeyName.lyricsLookupEnabled,
             KeyName.recentFolders,
         ] {

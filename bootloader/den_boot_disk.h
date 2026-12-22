@@ -94,6 +94,9 @@ uint8_t den_boot_disk_locate_records(den_boot_disk *disk);
  * Service Mode and MBR inspection). */
 den_refusal den_boot_disk_raw_read(den_boot_disk *disk, uint64_t lba,
                                    uint32_t count, uint8_t *into);
+/* void*-context adapter for diagnostic callbacks; still bypasses base_sector. */
+den_refusal den_boot_disk_raw_read_context(void *context, uint64_t lba,
+                                           uint32_t count, uint8_t *into);
 den_refusal den_boot_disk_raw_write(den_boot_disk *disk, uint64_t lba,
                                     uint32_t count, const uint8_t *from);
 den_refusal den_boot_disk_flush(den_boot_disk *disk);

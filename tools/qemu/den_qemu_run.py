@@ -38,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -48,10 +49,15 @@ sys.path.insert(0, str(CHECKS))
 import den_check  # noqa: E402  (path is the repository's, not an installed one)
 import den_gates  # noqa: E402
 
-# §12.4's MOVE window in the bootloader: the image lives at its base, the
-# supervisor stack ends at its top (bootloader/bootloader.ld).
+# §12.4's IRAM1 window in the bootloader (bootloader/bootloader.ld): the
+# loaded image lives in MOVE, and the section table and the supervisor stack
+# are pinned above it. MOVE's top is where TTB begins -- a file-backed byte
+# past it would be loaded over the section table -- and the window's top is
+# the top of STACK, the end of IRAM1 (§1.4).
 MOVE_BASE = 0x22020800
-MOVE_LIMIT = 0x22040000
+MOVE_TOP = 0x22038000          # MOVE region: 96,256 bytes, den_check's ceiling
+TTB_TOP = 0x2203C000           # TTB region: 16 KiB
+WINDOW_TOP = 0x22040000        # STACK region top = the end of the IRAM1 window
 
 BOOTLOADER_ENTRY = MOVE_BASE
 FIRMWARE_ENTRY = 0x08000000
@@ -167,11 +173,12 @@ class QemuResult(object):
 # --- running tools ---------------------------------------------------------
 
 
-def _run_tool(command, cwd=None, timeout=None):
+def _run_tool(command, cwd=None, timeout=None, env=None):
     try:
         return subprocess.run(
             [str(part) for part in command],
             cwd=None if cwd is None else str(cwd),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -430,6 +437,38 @@ def verify_elf_symbols(nm, elf, float_symbols=den_check.FLOAT_SYMBOLS,
 # --- the real DenPod ELFs --------------------------------------------------
 
 
+def check_boot_records_fresh(root):
+    """qemu_boot_records.h must be what its generator writes today.
+
+    The smoke suite verifies signed boot records compiled from this header;
+    a stale header means the suite checked records the current key and
+    formats no longer produce, and nothing would say so. Regenerate to a
+    temporary file and compare bytes -- a difference is refused with the
+    command that fixes it, because a fixture nobody re-generates rots
+    silently.
+    """
+    script = Path(root) / "tools" / "qemu" / "den_qemu_records.py"
+    header = Path(root) / "tools" / "qemu" / "qemu_boot_records.h"
+    if not header.is_file():
+        raise QemuCheckError(
+            "%s is missing; regenerate it with `python3 %s`" % (header, script))
+    with tempfile.TemporaryDirectory(prefix="den-qemu-records-") as directory:
+        regenerated = Path(directory) / "qemu_boot_records.h"
+        result = _run_tool([sys.executable, str(script), "--out",
+                            str(regenerated)], cwd=root)
+        if result.returncode != 0:
+            raise QemuCheckError(
+                "the boot-records generator failed:\n%s%s"
+                % (result.stdout, result.stderr))
+        if regenerated.read_bytes() != header.read_bytes():
+            raise QemuCheckError(
+                "%s is stale: `python3 %s` writes different bytes today.\n"
+                "  Regenerate it and commit the result -- the smoke suite "
+                "signs its boot records from this header."
+                % (header, script))
+    return "qemu_boot_records.h: fresh (matches den_qemu_records.py)"
+
+
 def _readelf_header(readelf, elf):
     text = _must_run([readelf, "-h", elf]).stdout
     fields = {}
@@ -512,20 +551,47 @@ def inspect_bootloader(root, tools):
 
     for segment in _load_segments(tools["arm-elf-eabi-readelf"], elf):
         start = segment["vaddr"]
-        end = start + segment["memsz"]
-        # The file-backed image must live in MOVE. Zero-filled segments are
-        # checked only when they claim part of MOVE -- the bootloader also
-        # owns a .dram_bss segment at 0x08800000, which is DRAM, not MOVE.
-        if segment["filesz"] > 0:
-            if start < MOVE_BASE or end > MOVE_LIMIT:
-                raise QemuCheckError(
-                    "%s: load segment 0x%08x..0x%08x is outside MOVE "
-                    "0x%08x..0x%08x"
-                    % (elf, start, end, MOVE_BASE, MOVE_LIMIT))
-        elif start >= MOVE_BASE and end > MOVE_LIMIT:
+        end = start + segment["memsz"]     # exact: these integers cannot wrap
+        file_end = start + segment["filesz"]
+        # File-backed bytes must live in MOVE, whose top is where TTB begins:
+        # a file-backed byte in TTB or STACK would be loaded over the section
+        # table or the stack.
+        if segment["filesz"] > 0 and (start < MOVE_BASE or file_end > MOVE_TOP):
             raise QemuCheckError(
-                "%s: segment 0x%08x..0x%08x runs past the top of MOVE"
-                % (elf, start, end))
+                "%s: file-backed segment 0x%08x..0x%08x is outside MOVE "
+                "0x%08x..0x%08x"
+                % (elf, start, file_end, MOVE_BASE, MOVE_TOP))
+        # Zero-filled bytes may fill MOVE (.bss), the pinned TTB and STACK, or
+        # DRAM below the window (.dram_bss at 0x08800000) -- but they may not
+        # cross into the window from below it, straddle two of its regions, or
+        # run past its top. Every intersection is computed with max/min, never
+        # by subtraction, so no comparison can wrap.
+        zero_start = file_end
+        if zero_start < end:
+            if zero_start < MOVE_BASE < end:
+                raise QemuCheckError(
+                    "%s: zero-fill segment 0x%08x..0x%08x crosses the bottom "
+                    "of the IRAM1 window at 0x%08x"
+                    % (elf, zero_start, end, MOVE_BASE))
+            lo = max(zero_start, MOVE_BASE)
+            hi = min(end, WINDOW_TOP)
+            if lo < hi:
+                if end > WINDOW_TOP:
+                    raise QemuCheckError(
+                        "%s: zero-fill segment 0x%08x..0x%08x runs past the "
+                        "top of the IRAM1 window at 0x%08x"
+                        % (elf, zero_start, end, WINDOW_TOP))
+                regions = 0
+                for region_lo, region_hi in ((MOVE_BASE, MOVE_TOP),
+                                             (MOVE_TOP, TTB_TOP),
+                                             (TTB_TOP, WINDOW_TOP)):
+                    if lo < region_hi and region_lo < hi:
+                        regions += 1
+                if regions > 1:
+                    raise QemuCheckError(
+                        "%s: zero-fill segment 0x%08x..0x%08x straddles a "
+                        "MOVE/TTB/STACK boundary inside the IRAM1 window"
+                        % (elf, zero_start, end))
 
     symbols = _symbol_table(tools["arm-elf-eabi-nm"], elf)
     for name in ("den_vectors", "den_entry"):
@@ -549,9 +615,11 @@ def inspect_bootloader(root, tools):
             "0x%08x" % (elf, target, symbols["den_entry"]))
 
     return ("bootloader.elf: PASS ELF32 ARM EABI5, entry 0x%08x, reset "
-            "branch -> den_entry 0x%08x, segments inside MOVE "
+            "branch -> den_entry 0x%08x, file-backed segments inside MOVE "
+            "0x%08x..0x%08x, zero-fill inside the IRAM1 window "
             "0x%08x..0x%08x"
-            % (entry, symbols["den_entry"], MOVE_BASE, MOVE_LIMIT))
+            % (entry, symbols["den_entry"], MOVE_BASE, MOVE_TOP,
+               MOVE_BASE, WINDOW_TOP))
 
 
 def image_max_bytes(root):
@@ -578,6 +646,11 @@ def inspect_firmware(root, tools):
         raise QemuCheckError(
             "%s is missing; build it with `make -f mk/firmware.mk "
             "firmware-image`" % elf)
+    packed = elf.parent / "firmware.bin"
+    if not packed.is_file():
+        raise QemuCheckError(
+            "%s is missing; build it with `make -f mk/firmware.mk "
+            "firmware-image`" % packed)
     header = _readelf_header(tools["arm-elf-eabi-readelf"], elf)
     entry = _check_eabi(elf, header)
     if entry != FIRMWARE_ENTRY:
@@ -595,21 +668,17 @@ def inspect_firmware(root, tools):
 
     limit = image_max_bytes(root)
     size = elf.stat().st_size
-    packed = elf.parent / "firmware.bin"
-    packed_size = packed.stat().st_size if packed.is_file() else None
+    packed_size = packed.stat().st_size
     for label, measured in (("firmware.elf", size),
                             ("firmware.bin", packed_size)):
-        if measured is not None and measured > limit:
+        if measured > limit:
             raise QemuCheckError(
                 "%s is %d bytes, over DEN_IMAGE_MAX_BYTES %d"
                 % (label, measured, limit))
 
     return ("firmware.elf: PASS ELF32 ARM EABI5, entry 0x%08x, den_start "
-            "0x%08x, %d bytes%s <= DEN_IMAGE_MAX_BYTES %d"
-            % (entry, symbols["den_start"], size,
-               "" if packed_size is None
-               else " (firmware.bin %d)" % packed_size,
-               limit))
+            "0x%08x, %d bytes (firmware.bin %d) <= DEN_IMAGE_MAX_BYTES %d"
+            % (entry, symbols["den_start"], size, packed_size, limit))
 
 
 # --- running QEMU ---------------------------------------------------------
@@ -704,20 +773,21 @@ def _build_dir(root, value):
 def _maybe_build_images(root, toolchain, build_images):
     boot = Path(root) / "build" / "bootloader" / "bootloader.elf"
     firmware = Path(root) / "build" / "firmware" / "firmware.elf"
+    firmware_bin = firmware.parent / "firmware.bin"
     environment = dict(os.environ)
     environment["DEN_TOOLCHAIN"] = str(toolchain)
     if build_images and not boot.is_file():
         print("building bootloader.elf ...")
         result = _run_tool(["make", "-f", "mk/boot.mk", "boot-image"],
-                           cwd=root)
+                           cwd=root, env=environment)
         if result.returncode != 0:
             raise QemuCheckError(
                 "`make -f mk/boot.mk boot-image` failed:\n%s%s"
                 % (result.stdout, result.stderr))
-    if build_images and not firmware.is_file():
-        print("building firmware.elf ...")
+    if build_images and not (firmware.is_file() and firmware_bin.is_file()):
+        print("building firmware.elf and firmware.bin ...")
         result = _run_tool(["make", "-f", "mk/firmware.mk", "firmware-image"],
-                           cwd=root)
+                           cwd=root, env=environment)
         if result.returncode != 0:
             raise QemuCheckError(
                 "`make -f mk/firmware.mk firmware-image` failed:\n%s%s"
@@ -746,6 +816,7 @@ def run(args):
     print("qemu:      %s" % qemu)
 
     build_dir = _build_dir(root, args.build_dir)
+    print(check_boot_records_fresh(root))
     elfs, compiled = build_elfs(root, toolchain, build_dir, jobs=args.jobs)
     print("build:     %s (%d object%s compiled, the rest cached)"
           % (build_dir, compiled, "" if compiled == 1 else "s"))

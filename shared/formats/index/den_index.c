@@ -535,17 +535,39 @@ int den_index_seek_anchor(struct den_index *index,
     int rc = seek_entry(index, cache, record, &offset, &anchors);
     if (rc != DEN_INDEX_OK)
         return rc;
+
+    /*
+     * The entry's own claims, checked as one slot before any byte of the
+     * table is read. The anchor count is §11.9's twelve: a zero or a larger
+     * count is a malformed entry, not a track without a table. The whole
+     * table the entry names must fit inside the seek-data region, not just
+     * the one anchor asked for. And the record the entry belongs to must
+     * carry the flag that says a table exists — an entry naming a record
+     * without DEN_INDEX_FLAG_SEEK_TABLE is the two regions disagreeing,
+     * which is a malformed file, not an answer.
+     */
+    if (anchors == 0u || anchors > DEN_INDEX_SEEK_ANCHORS)
+        return DEN_INDEX_ERR_HEADER;
+    if ((uint64_t)offset > index->header.seek_data_bytes ||
+        (uint64_t)anchors * DEN_INDEX_SEEK_ANCHOR_BYTES >
+            index->header.seek_data_bytes - (uint64_t)offset)
+        return DEN_INDEX_ERR_HEADER;
+    {
+        struct den_index_record owner;
+        rc = den_index_record(index, cache, record, &owner);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if ((owner.flags & DEN_INDEX_FLAG_SEEK_TABLE) == 0u)
+            return DEN_INDEX_ERR_HEADER;
+    }
+
     if (anchor >= anchors)
         return DEN_INDEX_ERR_NO_SEEK_TABLE;
 
-    uint64_t table_end = index->header.seek_data_offset +
-                         index->header.seek_data_bytes;
-    uint64_t at = index->header.seek_data_offset + offset +
+    /* Inside the validated slot by construction: anchor < anchors, and the
+     * whole slot was checked against the region above. */
+    uint64_t at = index->header.seek_data_offset + (uint64_t)offset +
                   (uint64_t)anchor * DEN_INDEX_SEEK_ANCHOR_BYTES;
-    if (at > table_end ||
-        table_end - at < DEN_INDEX_SEEK_ANCHOR_BYTES)
-        return DEN_INDEX_ERR_HEADER;
-
     uint8_t raw[DEN_INDEX_SEEK_ANCHOR_BYTES];
     rc = den_index_cache_read(cache, index, at, raw, sizeof(raw));
     if (rc != DEN_INDEX_OK)

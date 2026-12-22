@@ -223,10 +223,8 @@ static uint8_t boot_step4_loaded_diag(void)
 static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
                         const uint8_t (*grid)[2]) __attribute__((noreturn));
 
-/* Tri-state VBUS sample for den_boot_refuse_vbus_settle(): distinguishes a
- * failed PMU read from a confirmed-absent cable. boot_vbus_read below keeps
- * the 0/1 shape den_boot_service_run() and the Service Mode entry wait
- * expect, mapping both ABSENT and UNKNOWN to 0. */
+/* Tri-state VBUS sample for refusal settling and Service Mode: a failed PMU
+ * read is UNKNOWN, never evidence that the cable is absent or present. */
 static uint8_t boot_vbus_sample(void *context)
 {
     uint8_t connected = 0u;
@@ -241,7 +239,7 @@ static uint8_t boot_vbus_sample(void *context)
 
 static uint8_t boot_vbus_read(void *context)
 {
-    return (boot_vbus_sample(context) == DEN_BOOT_VBUS_CONNECTED) ? 1u : 0u;
+    return boot_vbus_sample(context);
 }
 
 /* After a host eject in Service Mode the cable (and therefore VBUS) is
@@ -257,7 +255,7 @@ static void boot_wait_vbus_drop(void)
 {
     uint32_t start = den_timer_now_us();
 
-    while ((boot_vbus_read(NULL) != 0u) &&
+    while ((boot_vbus_read(NULL) != DEN_BOOT_VBUS_ABSENT) &&
            (den_timer_elapsed_us(start) < DEN_BOOT_VBUS_DROP_TIMEOUT_US))
     {
         boot_dwell(10000u);
@@ -337,7 +335,7 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
 
         /* Non-terminal refusal: offer Service Mode on a connected cable,
          * then reset so a transient failure gets a fresh boot. */
-        if (boot_vbus_read(NULL) != 0u)
+        if (boot_vbus_read(NULL) == DEN_BOOT_VBUS_CONNECTED)
         {
             if (den_boot_service_init(&s_service, &media, NULL,
                                       den_board_6g_wheel_read,
@@ -503,15 +501,25 @@ void den_main(void)
     /* §3.9 battery cutoff BEFORE any hold handling or spinning up ATA:
      * below 10% without USB power or charging, blink #C63A2E red room for
      * 5 s and power off cleanly. On USB power the check passes by
-     * construction, so a plugged-in DFU/Service gesture is unaffected. */
+     * construction, so a plugged-in DFU/Service gesture is unaffected. A PMU
+     * read failure powers off before ATA rather than failing open on UNKNOWN. */
     {
         den_battery_status batt;
+        den_err battery_result = den_board_6g_battery(&s_splash.pmu, &batt);
 
-        if ((den_board_6g_battery(&s_splash.pmu, &batt) == DEN_OK)
-            && (den_boot_service_low_battery_check(&batt) != 0u))
+        if (den_boot_service_battery_allows_ata(battery_result, &batt) == 0u)
         {
-            den_boot_service_low_battery_shutdown(&s_splash, &s_splash.pmu,
-                                                  boot_dwell);
+            if (battery_result == DEN_OK)
+            {
+                den_boot_service_low_battery_shutdown(&s_splash, &s_splash.pmu,
+                                                      boot_dwell);
+            }
+            else
+            {
+                /* An unreadable battery is not proof of sufficient charge.
+                 * Do not spin up ATA on an unknown level (§8.4). */
+                (void)den_board_6g_power_off(&s_splash.pmu);
+            }
             den_power_reset();
         }
     }
@@ -580,7 +588,7 @@ void den_main(void)
         (void)den_boot_splash_error(&s_splash);
         (void)den_boot_splash_code(&s_splash, 0u, 0u,
                                    den_boot_disk_ceata_strap(), 0x81u);
-        while ((boot_vbus_read(NULL) == 0u)
+        while ((boot_vbus_read(NULL) != DEN_BOOT_VBUS_CONNECTED)
                && (den_timer_elapsed_us(wait_start) < 15000000u))
         {
             if ((den_board_6g_wheel_read()
@@ -588,7 +596,7 @@ void den_main(void)
                 == (DEN_WHEEL_RAW_MENU | DEN_WHEEL_RAW_CENTRE))
                 break;
         }
-        if ((boot_vbus_read(NULL) != 0u)
+        if ((boot_vbus_read(NULL) == DEN_BOOT_VBUS_CONNECTED)
             && (den_boot_service_init(&s_service, &media, NULL,
                                       den_board_6g_wheel_read,
                                       den_timer_now_us, boot_vbus_read, NULL,
@@ -635,7 +643,8 @@ void den_main(void)
         {
             boot_refuse(4u, refusal, boot_step4_loaded_diag(), NULL);
         }
-        den_boot_diag_probe(&s_disk.io, s_disk.ident.sectors, &report);
+        den_boot_diag_probe_raw(&s_disk.io, den_boot_disk_raw_read_context,
+                                &s_disk, s_disk.ident.sectors, &report);
         boot_refuse(4u, refusal, report.diag, report.rows);
     }
 

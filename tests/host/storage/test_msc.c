@@ -1978,18 +1978,27 @@ static int case_large_lun_block_count_saturates(void)
     CHECK(fake_usb.device[8] == 0u);
     CHECK(get_be24(&fake_usb.device[9]) == 4096u);
 
-    /* 4 TB LUN (0x3B9ACA00 blocks): density stays 0, 24-bit count clamps. */
+    /* 4 TB LUN (0x3B9ACA00 blocks): density stays 0, 24-bit count clamps,
+     * in both header shapes. */
     msc.disk.sector_count_512 = 0x3B9ACA00ull * 8ull;
     CHECK(run_bot(cdb6, 6u, 12u, true, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(fake_usb.last_data_length == 12u);
     CHECK(get_be32(&fake_usb.device[4]) == 0x00FFFFFFu);
-    msc.disk.sector_count_512 = 0x100000005ull * 8ull;
-
     CHECK(run_bot(cdb10, 10u, 16u, true, NULL, 0u) == 0);
     CHECK(expect_csw(0u) == 0);
     CHECK(fake_usb.last_data_length == 16u);
-    CHECK(get_be32(&fake_usb.device[8]) == 0xFFFFFFFFu);
+    CHECK(get_be32(&fake_usb.device[8]) == 0x00FFFFFFu);
+    CHECK(fake_usb.device[8] == 0u); /* density code, not count bits */
+    msc.disk.sector_count_512 = 0x100000005ull * 8ull;
+
+    /* Past 32 bits the count still clamps to the descriptor's 24 bits: the
+     * top byte of the be32 is the density code and must stay zero. */
+    CHECK(run_bot(cdb10, 10u, 16u, true, NULL, 0u) == 0);
+    CHECK(expect_csw(0u) == 0);
+    CHECK(fake_usb.last_data_length == 16u);
+    CHECK(get_be32(&fake_usb.device[8]) == 0x00FFFFFFu);
+    CHECK(fake_usb.device[8] == 0u);
     CHECK(fake_usb.device[12] == 0u);
     CHECK(get_be24(&fake_usb.device[13]) == 4096u);
 

@@ -348,7 +348,11 @@ def main():
                              "`auto` (the default): HEAD when the directory is a "
                              "git repository, the directory itself when it is not — "
                              "a release tarball has no history to judge")
-    parser.add_argument("--expected", default=os.path.join(HERE, "expected.txt"))
+    parser.add_argument("--expected", default=None,
+                        help="the expectation file (default: the judged "
+                             "tree's own tools/checks/expected.txt when a "
+                             "ref is exported, this script's beside it when "
+                             "the working tree is judged)")
     parser.add_argument("--cc", default=os.path.join(DEFAULT_TOOLCHAIN,
                                                      "arm-elf-eabi-gcc"))
     parser.add_argument("--nm", default=os.path.join(DEFAULT_TOOLCHAIN,
@@ -356,8 +360,6 @@ def main():
     parser.add_argument("--skip-compile", action="store_true",
                         help="the static gates only; no compiler needed")
     args = parser.parse_args()
-
-    expected = load_expected(args.expected)
 
     at = args.at
     if at.lower() == "auto":
@@ -379,6 +381,19 @@ def main():
             print("gates: cannot export %s: %s" % (at, error))
             return 2
         judged = temporary
+
+    # The expectation belongs to what is judged. When a ref is exported, the
+    # working tree's expected.txt is that tree's draft, not the commit's: an
+    # uncommitted edit there would change the verdict on a ref that never
+    # contained it, which is the same shared-checkout fault the export exists
+    # to prevent. `--at none` keeps the script's own file, as before.
+    if args.expected is not None:
+        expected_path = args.expected
+    elif at.lower() != "none":
+        expected_path = os.path.join(judged, "tools", "checks", "expected.txt")
+    else:
+        expected_path = os.path.join(HERE, "expected.txt")
+    expected = load_expected(expected_path)
 
     try:
         findings = static_gates(judged)
@@ -413,6 +428,7 @@ def main():
 
     print("== gates, judged at %s"
           % (at if at.lower() == "none" else "%s (%s)" % (at, commit_of(args.repo, at))))
+    print("  expectation: %s" % expected_path)
     if at.lower() == "none":
         print("  NOTE: the directory, not a commit — there is no git history here to "
               "judge, so anything uncommitted in it counts.")

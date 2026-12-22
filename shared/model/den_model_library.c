@@ -399,6 +399,13 @@ static int grouped_entry_at(struct den_model_library *library,
  * the same value entry_step builds from the order walk. A first_record past
  * the records disagrees with the header that counted them: INDEX_FORMAT,
  * recorded as the header refusal it is. Writes `entry` only on success.
+ *
+ * The run itself is checked the same way: [first, first + tracks) must lie
+ * inside the order the header counted, and the sum is taken in 64 bits so a
+ * malformed row cannot wrap uint32. A wrapped first + tracks looks like a
+ * small position, and a caller walking the run — the album screen reads
+ * first + 0 .. first + tracks - 1 of the order — would land on another
+ * track instead of being refused.
  */
 static int entry_from_dir(struct den_model_library *library, uint32_t id,
                           uint32_t tracks, uint32_t first, uint32_t first_record,
@@ -406,6 +413,12 @@ static int entry_from_dir(struct den_model_library *library, uint32_t id,
 {
     struct den_model_library_entry candidate;
 
+    if ((uint64_t)first + (uint64_t)tracks >
+        (uint64_t)library->index->header.records)
+    {
+        library->index_error = DEN_INDEX_ERR_HEADER;
+        return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
+    }
     if (first_record >= library->index->header.records)
     {
         library->index_error = DEN_INDEX_ERR_HEADER;

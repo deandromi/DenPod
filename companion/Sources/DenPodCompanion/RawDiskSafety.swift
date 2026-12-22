@@ -44,8 +44,8 @@ public enum RawDiskAssessment: Equatable, Sendable {
     case unshroudedWholeDisk
     /// A sync-mode LUN: writes would land at the wrong offsets.
     case shroudedSyncLUN
-    /// The facts do not say. Callers that can only proceed on positive
-    /// evidence (the UI) refuse; the helper refuses only on `.shroudedSyncLUN`.
+    /// The facts do not say. Every raw-write caller refuses unless positive
+    /// evidence establishes `.unshroudedWholeDisk`.
     case unknown
 }
 
@@ -91,7 +91,7 @@ public enum RawDiskSafety {
         // `WholeDisk == true` it is safe; without that proof, refuse.
         if facts.usbVendorID == appleVendorID && facts.usbProductID == 0x1261
             && product.contains("ipod") {
-            return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .shroudedSyncLUN
+            return facts.wholeDiskLayoutKnown ? .unshroudedWholeDisk : .unknown
         }
 
         // Any other Apple iPod: the same shrouded LUN under Apple's VID.

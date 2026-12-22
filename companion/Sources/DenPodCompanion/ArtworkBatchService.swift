@@ -16,6 +16,11 @@
 // `cachedCover(forTrackHash:)`/`loadCachedCover(forTrackHash:from:)` consult
 // both the map and the existing `track::<hash>` cache convention. The cover
 // bytes themselves are stored once per album, not duplicated per track.
+//
+// The cache files are bounded by `EditorialCacheStore`'s persistent 64-entry
+// LRU count bound (§7.3: no unbounded cache), which covers the cover files
+// this service writes; the track map prunes entries whose cover file was
+// evicted the next time it persists, so neither file grows without bound.
 
 import Foundation
 
@@ -476,6 +481,12 @@ public struct ArtworkBatchService: Sendable {
     private func persistMappings(_ additions: [String: String]) {
         guard !additions.isEmpty else { return }
         var mappings = Self.loadMappings(from: cache)
+        // A cover the cache evicted past its persistent bound must not leave
+        // a dangling map entry behind: the map only points at live cover
+        // files, so it cannot grow without bound either (§7.3). Existence is
+        // checked without recording a use, so pruning does not refresh the
+        // recency of every mapped cover.
+        mappings = mappings.filter { cache.coverFileExists(forKey: $0.value) }
         for (key, value) in additions {
             mappings[key.lowercased()] = value
         }

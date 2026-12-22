@@ -429,9 +429,8 @@ den_refusal den_state_read(const den_sector_io *io, den_boot_state *out,
         /* Neither copy validated. A transport failure is not an empty device:
          * the state may be on the disk and merely unreadable, and §10.10's
          * "the bootloader does not invent a state" means this read fails rather
-         * than letting the boot continue from a default. Only a disk that was
-         * read and failed record validation (magic, version, CRC on both
-         * copies) is an unprovisioned device. */
+         * than letting the boot continue from a default. Only two missing
+         * magics are unprovisioned; version and CRC failures stay refusals. */
         if ((err_a == DEN_REFUSE_IO) || (err_a == DEN_REFUSE_TIMEOUT)
             || (err_a == DEN_REFUSE_ARGUMENT)) {
             cache->loaded = 0u;
@@ -442,18 +441,29 @@ den_refusal den_state_read(const den_sector_io *io, den_boot_state *out,
             cache->loaded = 0u;
             return err_b;
         }
-        /* Both copies were readable and both failed record validation: a device
-         * that has never been written by the companion. §10.10: the empty device
-         * is not an error the bootloader invents a state for. */
-        out->generation = 0u;
-        out->active_slot = 0u;
-        out->slot_state[0] = (uint16_t)DEN_SLOT_EMPTY;
-        out->slot_state[1] = (uint16_t)DEN_SLOT_EMPTY;
-        out->attempts[0] = 0u;
-        out->attempts[1] = 0u;
-        out->last_reason = 0u;
+        /* Only two absent magics prove an unprovisioned device. A readable
+         * record with another format or a torn payload is not absence: preserve
+         * that refusal so the caller does not misclassify it as NO_IMAGE. */
+        if ((err_a == DEN_REFUSE_MAGIC) && (err_b == DEN_REFUSE_MAGIC)) {
+            out->generation = 0u;
+            out->active_slot = 0u;
+            out->slot_state[0] = (uint16_t)DEN_SLOT_EMPTY;
+            out->slot_state[1] = (uint16_t)DEN_SLOT_EMPTY;
+            out->attempts[0] = 0u;
+            out->attempts[1] = 0u;
+            out->last_reason = 0u;
+            cache->loaded = 0u;
+            return DEN_REFUSE_NONE;
+        }
         cache->loaded = 0u;
-        return DEN_REFUSE_NONE;
+        if ((err_a == DEN_REFUSE_VERSION) || (err_b == DEN_REFUSE_VERSION)) {
+            return DEN_REFUSE_VERSION;
+        }
+        if ((err_a == DEN_REFUSE_RECORD_CRC)
+            || (err_b == DEN_REFUSE_RECORD_CRC)) {
+            return DEN_REFUSE_RECORD_CRC;
+        }
+        return (err_a != DEN_REFUSE_NONE) ? err_a : err_b;
     }
 
     cache->copy = winner;

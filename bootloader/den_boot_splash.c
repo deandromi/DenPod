@@ -242,6 +242,10 @@ static den_err draw_pip(den_boot_splash *splash, uint32_t x, uint32_t y,
     uint32_t i;
     den_err err;
 
+    if (splash->lcd.push_pending != 0u)
+    {
+        return DEN_ERR_BUSY;
+    }
     for (i = 0u; i < pixels; i++)
     {
         splash->row[i] = color;
@@ -265,6 +269,10 @@ static den_err clear_white(den_boot_splash *splash)
     uint32_t y;
     den_err err;
 
+    if (splash->lcd.push_pending != 0u)
+    {
+        return DEN_ERR_BUSY;
+    }
     for (x = 0u; x < width; x++)
     {
         splash->row[x] = SPLASH_WHITE;
@@ -294,6 +302,10 @@ static den_err paint_mark(den_boot_splash *splash, den_boot_splash_state state)
     uint32_t y = ((uint32_t)splash->lcd.panel->height - DEN_BOOT_SPLASH_LOGO_H) / 2u;
     den_err err;
 
+    if (splash->lcd.push_pending != 0u)
+    {
+        return DEN_ERR_BUSY;
+    }
     logo_draw(splash, state);
     err = den_lcd_window(&splash->lcd, (uint16_t)x, (uint16_t)y,
                          (uint16_t)DEN_BOOT_SPLASH_LOGO_W,
@@ -423,6 +435,10 @@ den_err den_boot_splash_blank(den_boot_splash *splash)
     if ((splash == NULL) || (splash->lit == 0u))
     {
         return DEN_ERR_STATE;
+    }
+    if (splash->lcd.push_pending != 0u)
+    {
+        return DEN_ERR_BUSY;
     }
     x = ((uint32_t)splash->lcd.panel->width - DEN_BOOT_SPLASH_LOGO_W) / 2u;
     y = ((uint32_t)splash->lcd.panel->height - DEN_BOOT_SPLASH_LOGO_H) / 2u;

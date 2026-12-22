@@ -144,6 +144,112 @@ final class ListeningHistoryTests: XCTestCase {
         XCTAssertEqual(summary.playCounts.first?.count, 2)
     }
 
+    func testTwoTracksSharingAStoredSequenceAreBothKept() {
+        // A wiped device restarts its sequence counter, so two different
+        // tracks can arrive as stored entries with the same sequence. The
+        // dedup identity is (sequence, artist, track), so both plays survive;
+        // only an exact re-import of the same play dedups. Timestamps and
+        // played/duration milliseconds are independent per play, so each
+        // assertion names the play it proves.
+        let tracks = [
+            indexTrack(hashLow: dawnHash, artist: "Boards of Canada",
+                       title: "Dawn Chorus"),
+            indexTrack(hashLow: edenHash, artist: "Talk Talk", title: "Eden"),
+        ]
+        let snap = snapshot(scrobbles: [
+            ringPlay(hash: dawnHash, sequence: 1,
+                     playedMS: 101, durationMS: 1_001),
+            ringPlay(hash: edenHash, sequence: 2,
+                     playedMS: 202, durationMS: 2_002),
+        ])
+        let stored = [
+            ScrobbleEntry(artist: "Boards of Canada", track: "Dawn Chorus",
+                          playedAtUnixSeconds: 100, sequence: 1),
+            ScrobbleEntry(artist: "Talk Talk", track: "Eden",
+                          playedAtUnixSeconds: 200, sequence: 1),
+            // A re-import of the first play: same identity, fresh timestamp.
+            ScrobbleEntry(artist: "Boards of Canada", track: "Dawn Chorus",
+                          playedAtUnixSeconds: 300, sequence: 1),
+        ]
+
+        let summary = ListeningHistory.build(
+            snapshot: snap, indexTracks: tracks, storedEntries: stored,
+            importedThroughSequence: 2)
+
+        // Both same-sequence tracks survive; the exact re-import counts once.
+        XCTAssertEqual(summary.totalPlayCount, 3)
+
+        // The first entry pairs with its exact ring record and inherits the
+        // ring play's identity, content hash and milliseconds.
+        let dawn = summary.plays.first {
+            $0.title == "Dawn Chorus" && $0.playedAtUnixSeconds != nil
+        }
+        XCTAssertEqual(dawn?.sequence, 1)
+        XCTAssertEqual(dawn?.playedAtUnixSeconds, 100)
+        XCTAssertEqual(dawn?.contentHashLow, dawnHash)
+        XCTAssertEqual(dawn?.playedMS, 101)
+        XCTAssertEqual(dawn?.durationMS, 1_001)
+
+        // The second track finds no ring record with sequence 1 and its own
+        // title, so it stays a stored-only play — keeping its sequence.
+        let edenStored = summary.plays.first {
+            $0.title == "Eden" && $0.playedAtUnixSeconds != nil
+        }
+        XCTAssertEqual(edenStored?.sequence, 1)
+        XCTAssertEqual(edenStored?.playedAtUnixSeconds, 200)
+
+        // The ring's own sequence-2 play is nobody's match and still appears.
+        let edenRing = summary.plays.first {
+            $0.title == "Eden" && $0.playedAtUnixSeconds == nil
+        }
+        XCTAssertEqual(edenRing?.sequence, 2)
+        XCTAssertEqual(edenRing?.playedMS, 202)
+        XCTAssertEqual(edenRing?.durationMS, 2_002)
+    }
+
+    func testStoredSequenceTwoPairsWithRingSequenceTwoNotOne() {
+        // A sequenced stored entry was imported from one ring record: it must
+        // consume exactly that sequence, not the first same-titled ring play
+        // at or below the watermark (which paired stored sequence 2 with ring
+        // sequence 1 and double-counted the play). Independent milliseconds
+        // prove which ring record was consumed.
+        let tracks = [
+            indexTrack(hashLow: dawnHash, artist: "Boards of Canada",
+                       title: "Dawn Chorus"),
+        ]
+        let snap = snapshot(scrobbles: [
+            ringPlay(hash: dawnHash, sequence: 1,
+                     playedMS: 111, durationMS: 1_111),
+            ringPlay(hash: dawnHash, sequence: 2,
+                     playedMS: 222, durationMS: 2_222),
+        ])
+        let stored = [
+            ScrobbleEntry(artist: "Boards of Canada", track: "Dawn Chorus",
+                          playedAtUnixSeconds: 500, sequence: 2),
+        ]
+
+        let summary = ListeningHistory.build(
+            snapshot: snap, indexTracks: tracks, storedEntries: stored,
+            importedThroughSequence: 2)
+
+        XCTAssertEqual(summary.totalPlayCount, 2)
+        let merged = summary.plays.first { $0.playedAtUnixSeconds == 500 }
+        XCTAssertEqual(merged?.sequence, 2)
+        XCTAssertEqual(merged?.contentHashLow, dawnHash)
+        XCTAssertEqual(merged?.playedMS, 222)
+        XCTAssertEqual(merged?.durationMS, 2_222)
+
+        // Ring sequence 1 was never imported and still appears from the ring.
+        let ringOnly = summary.plays.first { $0.playedAtUnixSeconds == nil }
+        XCTAssertEqual(ringOnly?.sequence, 1)
+        XCTAssertEqual(ringOnly?.playedMS, 111)
+        XCTAssertEqual(ringOnly?.durationMS, 1_111)
+
+        // One track, two plays, one count row: no double-count, no split.
+        XCTAssertEqual(summary.playCounts.count, 1)
+        XCTAssertEqual(summary.playCounts.first?.count, 2)
+    }
+
     func testFlushRestoresRingPlaysWithoutStoredEntries() {
         // After an opt-in flush the stored file is cleared; the ring plays
         // remain the record and must not vanish or double.

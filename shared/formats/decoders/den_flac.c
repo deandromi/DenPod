@@ -77,15 +77,17 @@
 typedef struct
 {
     const uint8_t *buf; /* the padded frame copy, never the caller's window */
-    int32_t index;      /* bit position; the guards compare it to size_in_bits */
+    int32_t index;      /* bit position; every read is checked against the end */
     int32_t size_in_bits;
+    int32_t error;      /* sticky: a read beyond the copied frame refuses it */
 } den_bits;
 
 /* --- the bit reader: ffmpeg_get_bits.h, ALT_BITSTREAM_READER, big endian ---
  * The cache is recomputed from `index` on every read, exactly as the upstream
- * macros do; there is no cache in the struct to keep consistent. Reads may
- * run a bounded distance past size_in_bits — that is what the guards in the
- * frame decoder check, and what the zero padding absorbs. */
+ * macros do; there is no cache in the struct to keep consistent. A 32-bit
+ * cache load may touch the zero padding after the last valid byte, but no
+ * read may advance past size_in_bits. The sticky error makes truncation a
+ * refused frame instead of samples invented from that padding. */
 
 static inline uint32_t den_rb32(const uint8_t *p)
 {
@@ -93,22 +95,46 @@ static inline uint32_t den_rb32(const uint8_t *p)
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static inline uint32_t den_bits_cache(const den_bits *gb)
-{
-    return den_rb32(gb->buf + ((uint32_t)gb->index >> 3)) <<
-           ((uint32_t)gb->index & 7u);
-}
-
 static inline int32_t den_bits_left(const den_bits *gb)
 {
     return gb->size_in_bits - gb->index;
+}
+
+static int32_t den_bits_require(den_bits *gb, int32_t n)
+{
+    if (gb->error != 0)
+    {
+        return 0;
+    }
+    if ((n < 0) || (n > 32) || (gb->index < 0) ||
+        (n > den_bits_left(gb)))
+    {
+        gb->error = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t den_bits_cache(const den_bits *gb)
+{
+    if ((gb->error != 0) || (gb->index < 0) ||
+        (gb->index >= gb->size_in_bits))
+    {
+        return 0u;
+    }
+    return den_rb32(gb->buf + ((uint32_t)gb->index >> 3)) <<
+           ((uint32_t)gb->index & 7u);
 }
 
 static uint32_t den_get_bits(den_bits *gb, int32_t n)
 {
     uint32_t value;
 
-    if (n <= 0)
+    if (n == 0)
+    {
+        return 0u;
+    }
+    if (!den_bits_require(gb, n))
     {
         return 0u;
     }
@@ -121,7 +147,11 @@ static int32_t den_get_sbits(den_bits *gb, int32_t n)
 {
     int32_t value;
 
-    if (n <= 0)
+    if (n == 0)
+    {
+        return 0;
+    }
+    if (!den_bits_require(gb, n))
     {
         return 0;
     }
@@ -132,41 +162,82 @@ static int32_t den_get_sbits(den_bits *gb, int32_t n)
 
 static uint32_t den_get_bits1(den_bits *gb)
 {
-    uint32_t byte = (uint32_t)gb->buf[(uint32_t)gb->index >> 3];
-    uint32_t bit = ((byte << ((uint32_t)gb->index & 7u)) & 0x80u) >> 7;
+    uint32_t byte;
+    uint32_t bit;
 
+    if (!den_bits_require(gb, 1))
+    {
+        return 0u;
+    }
+    byte = (uint32_t)gb->buf[(uint32_t)gb->index >> 3];
+    bit = ((byte << ((uint32_t)gb->index & 7u)) & 0x80u) >> 7;
     gb->index += 1;
     return bit;
 }
 
 static void den_skip_bits(den_bits *gb, int32_t n)
 {
+    if ((n == 0) || !den_bits_require(gb, n))
+    {
+        return;
+    }
     gb->index += n;
 }
 
 static void den_align_bits(den_bits *gb)
 {
-    gb->index = (gb->index + 7) & ~7;
+    int32_t aligned;
+
+    if (gb->error != 0)
+    {
+        return;
+    }
+    aligned = (gb->index + 7) & ~7;
+    if (aligned > gb->size_in_bits)
+    {
+        gb->error = 1;
+        return;
+    }
+    gb->index = aligned;
 }
 
 static uint32_t den_get_bits_long(den_bits *gb, int32_t n)
 {
     uint32_t high;
+    uint32_t low;
 
     if (n <= 25)
     {
         return den_get_bits(gb, n);
     }
     high = den_get_bits(gb, 16);
-    return (high << (n - 16)) | den_get_bits(gb, n - 16);
+    low = den_get_bits(gb, n - 16);
+    return (gb->error != 0) ? 0u : ((high << (n - 16)) | low);
 }
 
 /* get_sbits_long, for an escaped partition's width of up to 31 bits. */
 static int32_t den_get_sbits_long(den_bits *gb, int32_t n)
 {
-    int32_t value = (int32_t)den_get_bits_long(gb, n);
+    uint32_t value;
 
-    return (value << (32 - n)) >> (32 - n);
+    if ((n <= 0) || (n > 31))
+    {
+        gb->error = 1;
+        return 0;
+    }
+    value = den_get_bits_long(gb, n);
+    if (gb->error != 0)
+    {
+        return 0;
+    }
+    /* Sign-extend in 64-bit arithmetic. Shifting a signed 32-bit value into
+     * its sign bit is undefined in C, including for an escaped Rice value
+     * whose unsigned representation has the high bit set. */
+    if ((value & ((uint32_t)1u << (n - 1))) != 0u)
+    {
+        return (int32_t)((int64_t)value - ((int64_t)1 << n));
+    }
+    return (int32_t)value;
 }
 
 /* av_log2, as a count of leading zeros. Rockbox and FFmpeg build it from a
@@ -186,22 +257,35 @@ static int32_t den_flac_log2(uint32_t value)
 static int32_t den_get_ur_golomb_jpegls(den_bits *gb, int32_t k, int32_t limit,
                                         int32_t esc_len)
 {
-    uint32_t buf = den_bits_cache(gb);
-    int32_t log = den_flac_log2(buf);
+    uint32_t buf;
+    int32_t log;
     int32_t i;
+
+    if (gb->error != 0)
+    {
+        return -1;
+    }
+    buf = den_bits_cache(gb);
+    log = den_flac_log2(buf);
 
     if (((log - k) >= 7) && ((32 - log) < limit))
     {
+        int32_t used = 32 + k - log;
+
+        if (!den_bits_require(gb, used))
+        {
+            return -1;
+        }
         buf >>= (log - k);
         buf += (30u - (uint32_t)log) << (uint32_t)k;
-        gb->index += (32 + k - log);
+        gb->index += used;
         return (int32_t)buf;
     }
 
     i = 0;
     while (((i + 25) <= limit) && ((den_bits_cache(gb) >> 7) == 0u))
     {
-        if (gb->size_in_bits <= gb->index)
+        if (!den_bits_require(gb, 25))
         {
             return -1;
         }
@@ -210,7 +294,13 @@ static int32_t den_get_ur_golomb_jpegls(den_bits *gb, int32_t k, int32_t limit,
     }
     while (i < limit)
     {
-        if (den_get_bits1(gb) != 0u)
+        uint32_t bit = den_get_bits1(gb);
+
+        if (gb->error != 0)
+        {
+            return -1;
+        }
+        if (bit != 0u)
         {
             break;
         }
@@ -245,7 +335,7 @@ static int32_t den_get_ur_golomb_jpegls(den_bits *gb, int32_t k, int32_t limit,
     {
         buf = 0xffffffffu;
     }
-    return (int32_t)buf;
+    return (gb->error != 0) ? -1 : (int32_t)buf;
 }
 
 /* The folded value can use all 32 bits, so unfold it as unsigned. */
@@ -335,10 +425,14 @@ static int64_t den_flac_get_utf8(den_bits *gb)
     while (den_get_bits1(gb) != 0u)
     {
         ones += 1;
-        if (ones > 7)
+        if ((gb->error != 0) || (ones > 7))
         {
             return -1;
         }
+    }
+    if (gb->error != 0)
+    {
+        return -1;
     }
 
     if (ones == 0)
@@ -366,7 +460,7 @@ static int64_t den_flac_get_utf8(den_bits *gb)
         }
         val = (val << 6) | (uint64_t)(tmp & 0x3fu);
     }
-    return (int64_t)val;
+    return (gb->error != 0) ? -1 : (int64_t)val;
 }
 
 /* --- decoder.c: one frame's decode, over the padded frame copy ---------- */
@@ -425,10 +519,15 @@ static int32_t den_flac_decode_residuals(den_flac_frame *s, int32_t *decoded,
 
     method_type = (int32_t)den_get_bits(&gb, 2);
     rice_order = (int32_t)den_get_bits(&gb, 4);
+    if (gb.error != 0)
+    {
+        return -3;
+    }
 
     samples = s->blocksize >> (uint32_t)rice_order;
     rice_bits = 4 + method_type;
-    rice_esc = 1 << rice_bits;
+    /* RFC 9639 §9.2.7: the all-ones parameter is the escape code. */
+    rice_esc = (1 << rice_bits) - 1;
 
     decoded += pred_order;
     i = (uint32_t)pred_order;
@@ -443,16 +542,24 @@ static int32_t den_flac_decode_residuals(den_flac_frame *s, int32_t *decoded,
     for (partition = 0; partition < (1 << rice_order); partition++)
     {
         tmp = (int32_t)den_get_bits(&gb, rice_bits);
+        if (gb.error != 0)
+        {
+            return -3;
+        }
         if (tmp == rice_esc)
         {
             tmp = (int32_t)den_get_bits(&gb, 5);
-            if ((den_bits_left(&gb) <= 0) ||
+            if ((gb.error != 0) || (den_bits_left(&gb) < 0) ||
                 (((int64_t)(samples - i) * (int64_t)tmp) >
                  (int64_t)den_bits_left(&gb)))
             {
                 return -3;
             }
             decoded = den_flac_decode_escaped(&gb, decoded, samples - i, tmp);
+            if (gb.error != 0)
+            {
+                return -3;
+            }
         }
         else
         {
@@ -468,7 +575,7 @@ static int32_t den_flac_decode_residuals(den_flac_frame *s, int32_t *decoded,
 
                 /* a corrupt partition can run past the end of the data, so
                  * check every DEN_FLAC_RICE_CHUNK codes that it has not */
-                if (den_bits_left(&gb) < 0)
+                if ((gb.error != 0) || (den_bits_left(&gb) < 0))
                 {
                     return -3;
                 }
@@ -476,7 +583,7 @@ static int32_t den_flac_decode_residuals(den_flac_frame *s, int32_t *decoded,
                 {
                     int32_t v = den_get_sr_golomb_flac(&gb, tmp, real_limit, 0);
 
-                    if ((uint32_t)v == 0x80000000u)
+                    if ((gb.error != 0) || ((uint32_t)v == 0x80000000u))
                     {
                         return -3;
                     }
@@ -491,6 +598,10 @@ static int32_t den_flac_decode_residuals(den_flac_frame *s, int32_t *decoded,
 
     /* only a frame that decoded whole advances the shared reader, which is
      * upstream's local-copy discipline: a refused frame leaves no trace. */
+    if (gb.error != 0)
+    {
+        return -3;
+    }
     s->gb = gb;
     return 0;
 }
@@ -509,6 +620,10 @@ static int32_t den_flac_decode_subframe_fixed(den_flac_frame *s, int32_t *decode
     for (i = 0u; i < (uint32_t)pred_order; i++)
     {
         decoded[i] = den_get_sbits(&s->gb, bps);
+    }
+    if (s->gb.error != 0)
+    {
+        return -4;
     }
 
     if (den_flac_decode_residuals(s, decoded, pred_order) < 0)
@@ -619,14 +734,18 @@ static int32_t den_flac_decode_subframe_lpc(den_flac_frame *s, int32_t *decoded,
     {
         decoded[i] = den_get_sbits(&s->gb, bps);
     }
+    if (s->gb.error != 0)
+    {
+        return -6;
+    }
 
     coeff_prec = (int32_t)den_get_bits(&s->gb, 4) + 1;
-    if (coeff_prec == 16)
+    if ((s->gb.error != 0) || (coeff_prec == 16))
     {
         return -6;
     }
     qlevel = den_get_sbits(&s->gb, 5);
-    if (qlevel < 0)
+    if ((s->gb.error != 0) || (qlevel < 0))
     {
         return -7;
     }
@@ -634,6 +753,10 @@ static int32_t den_flac_decode_subframe_lpc(den_flac_frame *s, int32_t *decoded,
     for (j = 0; j < pred_order; j++)
     {
         coeffs[j] = den_get_sbits(&s->gb, coeff_prec);
+    }
+    if (s->gb.error != 0)
+    {
+        return -6;
     }
 
     if (den_flac_decode_residuals(s, decoded, pred_order) < 0)
@@ -770,6 +893,10 @@ static int32_t den_flac_decode_subframe(den_flac_frame *s, int32_t channel,
         return -12;
     }
 
+    if (s->gb.error != 0)
+    {
+        return -9;
+    }
     if ((wasted != 0) && (wasted < 32))
     {
         for (block = 0u; block < s->blocksize; block++)
@@ -1013,6 +1140,7 @@ static int32_t den_flac_try_frame(den_flac *f, uint32_t copied,
     s.gb.buf = f->frame;
     s.gb.index = 0;
     s.gb.size_in_bits = (int32_t)(copied * 8u);
+    s.gb.error = 0;
     s.bps = (int32_t)f->bps;
     s.channels = (int32_t)f->channels;
     s.ch_mode = DEN_FLAC_CH_INDEPENDENT;
@@ -1036,9 +1164,9 @@ static int32_t den_flac_try_frame(den_flac *f, uint32_t copied,
     }
 
     result = den_flac_decode_frame(&s, variable);
-    if (result < 0)
+    if ((result < 0) || (s.gb.error != 0))
     {
-        return result;
+        return (result < 0) ? result : -42;
     }
 
     den_flac_decorrelate(&s);

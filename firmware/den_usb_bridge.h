@@ -212,7 +212,6 @@ typedef struct den_usb_bridge
     uint8_t state;
     uint8_t ata_step;
     uint8_t host_seen;           /* bus reset / SETUP / configured observed */
-    uint8_t require_vbus_cycle;  /* ejected: wait for VBUS 0, then 1 */
     uint8_t msc_ready;           /* den_msc_init has bound this session */
     uint8_t ata_powered_up;      /* den_ata_6g_power_up ran this session */
     uint8_t ident_ready;         /* a validated IDENTIFY is in hand */

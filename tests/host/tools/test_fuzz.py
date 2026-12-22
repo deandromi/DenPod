@@ -23,7 +23,10 @@ The claims, each proved in both directions where a direction exists:
      mutations really reach the harness (a token that random bytes cannot
      produce is seen by a probe harness);
   6. --seeds and --jobs run every (target, seed) pair and the JSON summary
-     carries both the old keys and the per-seed aggregate.
+     carries both the old keys and the per-seed aggregate;
+  7. a sanitizer violation saves the offending input under --crash-dir, byte
+     for byte, and the sanitizer's report still precedes the abort -- and
+     `--target all` names every registered target without a second list.
 
 Run: python3 -m unittest tests/host/tools/test_fuzz.py -v
      (or `make -f mk/tools.mk tools-test`)
@@ -32,6 +35,7 @@ Run: python3 -m unittest tests/host/tools/test_fuzz.py -v
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -291,6 +295,32 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         with self.assertRaises(run_fuzz.FuzzError):
             run_fuzz.parse_seeds("")
 
+    def test_iteration_arguments_are_strict_in_python_and_c(self):
+        self.assertEqual(0, run_fuzz.validate_iterations(0))
+        self.assertEqual(run_fuzz.SIZE_T_MAX,
+                         run_fuzz.validate_iterations(run_fuzz.SIZE_T_MAX))
+        for value in (-1, run_fuzz.SIZE_T_MAX + 1, 1.5, True):
+            with self.assertRaises(run_fuzz.FuzzError):
+                run_fuzz.validate_iterations(value)
+        with self.assertRaises(run_fuzz.FuzzError):
+            run_fuzz.run_binary("accept", Path("/missing"), iters=-1)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            accept = scratch / "accept.c"
+            accept.write_text(ACCEPT_SOURCE)
+            binary = run_fuzz.compile_sources(
+                [accept, DRIVER], scratch / "accept",
+                includes=[run_fuzz.FUZZ_DIR])
+            for value in ("-1", "1x", str(run_fuzz.SIZE_T_MAX + 1)):
+                result = subprocess.run(
+                    [str(binary), "--iters", value],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=30)
+                self.assertEqual(2, result.returncode,
+                                 "%s: %s" % (value, result.stdout))
+                self.assertIn("--iters", result.stdout)
+
     def test_a_multi_seed_parallel_campaign_writes_aggregate_json(self):
         document_path = self.build_dir.parent / "campaign.json"
         code = run_fuzz.main([
@@ -313,6 +343,74 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         self.assertEqual(2, len(document["runs"]))
         self.assertIn("msc", document["dict_used"])
         self.assertTrue(document["dict_used"]["msc"].endswith("msc.dict"))
+
+    def test_a_violation_saves_its_input_under_the_crash_dir(self):
+        # A crash nobody can replay is a crash nobody can fix: the run must
+        # leave the offending bytes behind. The harness overflows only on one
+        # magic prefix no builtin seed carries, and the driver executes every
+        # corpus entry unchanged before mutating, so the crash happens on
+        # exactly the corpus file below and the saved bytes must equal it.
+        # Under ASan only SIGABRT is hooked (ASan owns the other signals), so
+        # the saved file is sigabrt.bin; a plain build hooks all five.
+        magic = b"\xde\xad\xbe\xefcrash-me"
+        source = """
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    volatile uint8_t *heap = (volatile uint8_t *)malloc(4u);
+
+    if (heap == NULL)
+        return 0;
+    if (size >= 5u && data[0] == 0xDEu && data[1] == 0xADu
+        && data[2] == 0xBEu && data[3] == 0xEFu)
+        heap[8] = data[size - 1u]; /* heap-buffer-overflow by intent */
+    free((void *)heap);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            buggy = scratch / "buggy.c"
+            buggy.write_text(source)
+            binary = run_fuzz.compile_sources([buggy, DRIVER],
+                                              scratch / "buggy")
+            corpus = scratch / "corpus" / "buggy"
+            corpus.mkdir(parents=True)
+            (corpus / "seed").write_bytes(magic)
+            crashes = scratch / "crashes"
+            result = run_fuzz.run_binary("buggy", binary, seed_dir=scratch / "corpus",
+                                         iters=1, seed=1, crash_dir=crashes,
+                                         timeout=60, quiet=True)
+            self.assertFalse(result.ok)
+            self.assertNotEqual(0, result.returncode)
+            # The sanitizer's report still precedes the abort: saving the
+            # input must not swallow the diagnostic.
+            self.assertIn("AddressSanitizer", result.output)
+            saved = list((crashes / "buggy").glob("sig*.bin"))
+            self.assertEqual(1, len(saved),
+                             "no crash input saved; output:\n%s"
+                             % result.output)
+            self.assertEqual(magic, saved[0].read_bytes())
+
+
+class TargetAggregate(unittest.TestCase):
+    """`all` names every registered target, present and future."""
+
+    def test_all_expands_to_the_registered_targets(self):
+        self.assertEqual(list(run_fuzz.TARGET_NAMES),
+                         run_fuzz.expand_targets(["all"]))
+
+    def test_all_inside_a_list_does_not_duplicate(self):
+        names = run_fuzz.expand_targets(["msc,all"])
+        self.assertEqual(set(run_fuzz.TARGET_NAMES), set(names))
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_an_unknown_name_is_still_refused(self):
+        with self.assertRaises(run_fuzz.FuzzError):
+            run_fuzz.expand_targets(["no-such-target"])
 
 
 if __name__ == "__main__":

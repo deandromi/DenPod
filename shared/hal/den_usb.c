@@ -20,10 +20,11 @@
  * only hardware waits are the core's reset handshakes, each counted against
  * DEN_USB_POLL_LIMIT, and reaching the limit is DEN_ERR_TIMEOUT (§10.9).
  *
- * Nothing here reads a receive buffer through its cached pointer. The core
- * writes physical memory, the CPU reads `+0x40000000`, and every receive
- * callback is handed that alias. The TX path is the other half: the caller's
- * cached buffer is cleaned to the point of coherency before EPDMA is armed.
+ * Nothing here reads a device receive buffer through its cached pointer. The
+ * core writes physical memory, the CPU reads `+0x40000000`, and device receive
+ * callbacks are handed that alias; host callbacks receive the direct address.
+ * The TX path is the other half: the caller's cached buffer is cleaned to the
+ * point of coherency before EPDMA is armed.
  */
 #include <stddef.h>
 
@@ -133,24 +134,30 @@ static void usb_write(uint32_t address, uint32_t value)
 }
 
 /* The uncached alias of a DMA receive buffer. §12.4's board file owns the
- * offset; this file only applies it.
- *
- * The S5L8702 build reads the alias through den_hw.h. A host build cannot: the
- * +0x40000000 address is not mapped on a Mac, so the same source reads the
- * buffer directly there, exactly as den_timer.c and den_clock.c do with
- * DEN_TIMER_HOST. The alias itself is still computed for receive callbacks on
- * both builds, because the caller's contract is the same one. */
+ * offset; this file only applies it. Device callbacks receive this alias. A
+ * host build cannot dereference it, so both its reads and its callbacks use the
+ * direct address; the public contract names that per-build difference. */
 static uintptr_t usb_rx_alias(uintptr_t address)
 {
     return address + (uintptr_t)DEN_BOARD_UNCACHED_OFFSET;
 }
 
 #if defined(DEN_TIMER_HOST) || !defined(__arm__)
+static uintptr_t usb_rx_callback_address(uintptr_t address)
+{
+    return address;
+}
+
 static uint32_t usb_rx_read(uintptr_t address)
 {
     return *(const volatile uint32_t *)address;
 }
 #else
+static uintptr_t usb_rx_callback_address(uintptr_t address)
+{
+    return usb_rx_alias(address);
+}
+
 static uint32_t usb_rx_read(uintptr_t address)
 {
     return den_hw_read32((uint32_t)usb_rx_alias(address));
@@ -416,6 +423,9 @@ static void usb_handle_setup(den_usb *usb)
 
     usb_read_setup(usb);
     usb->setups++;
+    /* A new SETUP cancels a previous request whose status never completed. */
+    usb->address_pending = 0u;
+    usb->pending_address = 0u;
     usb_flush_tx_fifo(usb, 0u);
 
     /* A SETUP cancels a STALL, as it does in the core. */
@@ -429,8 +439,13 @@ static void usb_handle_setup(den_usb *usb)
         if ((usb->setup.bRequest == USB_REQ_SET_ADDRESS)
             && (usb->setup.wLength == 0u))
         {
-            (void)den_usb_set_address(usb,
-                                      (uint8_t)(usb->setup.wValue & 0x7Fu));
+            if ((usb->setup.wValue > 127u) || (usb->setup.wIndex != 0u))
+            {
+                (void)den_usb_ep0_stall(usb);
+                return;
+            }
+            usb->pending_address = (uint32_t)usb->setup.wValue;
+            usb->address_pending = 1u;
             usb_ep0_status(usb);
             return;
         }
@@ -499,6 +514,14 @@ static void usb_handle_ep0_in_complete(den_usb *usb)
         usb_ep0_status(usb);
         return;
     }
+    if ((usb->ep0_state == DEN_USB_EP0_STATUS_IN)
+        && (usb->address_pending != 0u))
+    {
+        /* DWC-otg applies SET_ADDRESS after the status stage, not while the
+         * SETUP packet is being decoded. The host's next request may therefore
+         * already use the new address when this completion is handled. */
+        (void)den_usb_set_address(usb, (uint8_t)usb->pending_address);
+    }
     usb_arm_ep0_setup(usb);
 }
 
@@ -521,7 +544,7 @@ static void usb_handle_ep0_out_complete(den_usb *usb)
         {
             usb->cb->setup_request(
                 usb->cb_ctx, &usb->setup,
-                (const void *)(uintptr_t)usb_rx_alias(
+                (const void *)(uintptr_t)usb_rx_callback_address(
                     (uintptr_t)&usb->ep0_data[0]),
                 received);
         }
@@ -566,7 +589,7 @@ static void usb_handle_bulk_out(den_usb *usb, uint8_t ep)
     {
         usb->cb->bulk_out_complete(
             usb->cb_ctx, ep,
-            (const void *)(uintptr_t)usb_rx_alias(state->address), length);
+            (const void *)(uintptr_t)usb_rx_callback_address(state->address), length);
     }
 }
 
@@ -602,6 +625,8 @@ static void usb_handle_endpoint_irqs(den_usb *usb)
                      * not wedged behind a transfer that will never complete. */
                     usb->timeouts++;
                     usb->ep0_state = DEN_USB_EP0_IDLE;
+                    usb->address_pending = 0u;
+                    usb->pending_address = 0u;
                     usb_write(DEN_OTG_DIEPCTL(0u),
                               usb_read(DEN_OTG_DIEPCTL(0u))
                               & ~USB_EPCTL_EPENA);
@@ -820,6 +845,8 @@ den_err den_usb_stop(den_usb *usb)
     usb->initialised = 0u;
     usb->configured = 0u;
     usb->configuration = 0u;
+    usb->pending_address = 0u;
+    usb->address_pending = 0u;
     usb->ep0_state = DEN_USB_EP0_IDLE;
     return DEN_OK;
 }
@@ -942,6 +969,8 @@ den_err den_usb_set_address(den_usb *usb, uint8_t address)
     dcfg = usb_read(DEN_OTG_DCFG) & ~USB_DCFG_DAD_MASK;
     usb_write(DEN_OTG_DCFG, dcfg | USB_DCFG_DAD((uint32_t)address));
     usb->address = (uint32_t)address;
+    usb->pending_address = 0u;
+    usb->address_pending = 0u;
     return DEN_OK;
 }
 

@@ -175,10 +175,11 @@ den_model_repeat den_model_playback_repeat(const den_model_playback *playback);
  *
  * The facts are the caller's, because they are other modules' answers:
  * album_id and artist_id are the library's grouping keys
- * (den_model_library_track_info), zero when the caller does not know —
- * zero matches nothing, so an unknown entry never clumps and never counts
- * as another entry's group. just_played is the caller's history ring
- * speaking, any nonzero value counting as just played. The predecessor
+ * (den_model_library_track_info). Their validity fields distinguish a real
+ * id zero from an unreadable id: legacy zero fields infer nonzero-as-known,
+ * KNOWN includes zero, and UNKNOWN matches nothing. just_played is the
+ * caller's history ring speaking, any nonzero value counting as just played.
+ * The predecessor
  * for position 0 is the caller's has_prev/prev_album_id/prev_artist_id —
  * the track playing now when a tail is shuffled, the track just finished
  * when a whole run is reshuffled; from position 1 on, the predecessor is
@@ -208,11 +209,21 @@ den_model_repeat den_model_playback_repeat(const den_model_playback *playback);
 typedef uint32_t (*den_model_playback_random_fn)(void *context,
                                                  uint32_t limit);
 
+/* Validity is separate from the id's value. Legacy callers leave these zero,
+ * which preserves the original nonzero-means-known rule; the library bridge
+ * uses KNOWN after a successful read (including id zero) and UNKNOWN after a
+ * failed one. */
+#define DEN_MODEL_SHUFFLE_ID_LEGACY 0u
+#define DEN_MODEL_SHUFFLE_ID_KNOWN 1u
+#define DEN_MODEL_SHUFFLE_ID_UNKNOWN 2u
+
 typedef struct den_model_playback_shuffle_entry
 {
     den_model_track track;
-    uint32_t album_id;      /* the library's album grouping key, or 0 unknown */
-    uint32_t artist_id;     /* the library's artist grouping key, or 0 unknown */
+    uint32_t album_id;      /* the library's album grouping key */
+    uint32_t artist_id;     /* the library's artist grouping key */
+    uint8_t album_id_valid; /* DEN_MODEL_SHUFFLE_ID_* */
+    uint8_t artist_id_valid;/* DEN_MODEL_SHUFFLE_ID_* */
     uint8_t just_played;    /* nonzero when §2.7's history holds this track */
     uint32_t album_group;   /* working fields: still-remaining group sizes, */
     uint32_t artist_group;  /* written by the shuffle, not by the caller */
@@ -221,6 +232,15 @@ typedef struct den_model_playback_shuffle_entry
 int den_model_playback_smart_shuffle(
     den_model_playback_shuffle_entry *entries, uint32_t count,
     uint32_t prev_album_id, uint32_t prev_artist_id, int has_prev,
+    den_model_playback_random_fn random_fn, void *random_context);
+
+/* The same policy with explicit predecessor validity. Entry validity fields
+ * serve the same purpose for every remaining candidate. The original entry
+ * point above is the legacy-validity wrapper and remains source-compatible. */
+int den_model_playback_smart_shuffle_ex(
+    den_model_playback_shuffle_entry *entries, uint32_t count,
+    uint32_t prev_album_id, uint32_t prev_artist_id,
+    uint8_t prev_album_valid, uint8_t prev_artist_valid, int has_prev,
     den_model_playback_random_fn random_fn, void *random_context);
 
 #endif /* DEN_MODEL_PLAYBACK_H */

@@ -739,11 +739,36 @@ def damaged_good_fallback_when_demotion_cannot_commit(suite):
     suite.equal(fields["s0"], bi.GOOD, "the corrupt slot is not demoted in a state nobody wrote")
     suite.equal(fields["a0"], 0, "and no attempt is invented in memory")
     suite.equal(fields["active"], 0, "and the active slot on the disk is unchanged")
+    suite.equal(engine.number("promote 1"), OK,
+                "firmware accepts the already-GOOD spare named by the handoff")
+    fields = state_of(engine)
+    suite.equal(fields["active"], 0,
+                "the no-write promotion does not invent a takeover")
+    suite.equal(fields["gen"], 10,
+                "and it does not advance the state generation")
 
     engine.send("reload")                        # the next power-on, write still refusing
     outcome, slot = decide_parts(engine)
     suite.equal(outcome, OK, "and the next restart recovers the same way")
     suite.equal(slot, 1, "again from the spare")
+    engine.close()
+
+    suite.scenario("damaged GOOD active, one write fails, spare takeover commits")
+    engine = new_engine(suite, damaged_disk())
+    engine.send("iofail 1 %d" % IO)             # only the demotion write fails
+    outcome, slot = decide_parts(engine)
+    suite.equal(outcome, OK, "the verified GOOD spare still boots")
+    suite.equal(slot, 1, "and the handoff names that spare")
+    fields = state_of(engine)
+    suite.equal(fields["active"], 1, "the takeover write commits")
+    suite.equal(fields["gen"], 11, "with exactly one new state generation")
+    suite.equal(engine.number("promote 1"), OK,
+                "firmware promotion is already complete and needs no write")
+    suite.equal(state_of(engine)["gen"], 11, "without a second generation")
+    engine.send("reload")
+    outcome, slot = decide_parts(engine)
+    suite.equal((outcome, slot), (OK, 1),
+                "the next boot starts directly from the committed active slot")
     engine.close()
 
     suite.scenario("damaged GOOD active, state write fails, TRYING spare is not launched")

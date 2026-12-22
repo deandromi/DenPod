@@ -77,6 +77,11 @@ DEFAULT_BUILD = Path("build") / "tools" / "qemu-ipod"
 DEFAULT_WAIT = 8.0
 DEFAULT_TIMEOUT = 120.0
 
+# The pinned toolchain's bin directory, for the recursive makes that build a
+# missing image: the same default den_qemu_run.py and den_stack.py carry.
+DEFAULT_TOOLCHAIN = os.path.join(os.path.expanduser("~"),
+                                 ".rockbox-toolchain", "bin")
+
 # --- the disk, from the C headers -----------------------------------------
 SECTOR = 512
 
@@ -393,11 +398,24 @@ def qemu_supports_machine(qemu):
     return MACHINE in result.stdout
 
 
-def build_images(root):
-    """Build the bootloader and firmware ELFs if they are missing."""
+def build_images(root, toolchain=None):
+    """Build the bootloader and firmware ELFs if they are missing.
+
+    The recursive makes get the prepared toolchain environment: a make that
+    inherits the caller's environment but not DEN_TOOLCHAIN builds with
+    whatever compiler it finds first, which is not necessarily the pin.
+    """
+    environment = dict(os.environ)
+    if toolchain:
+        environment["DEN_TOOLCHAIN"] = str(toolchain)
+    else:
+        # Do not let an ambient pin leak into a run that explicitly has no
+        # prepared toolchain; the recursive make must use its own default.
+        environment.pop("DEN_TOOLCHAIN", None)
     for mk, target in (("mk/boot.mk", "boot-image"),
                        ("mk/firmware.mk", "firmware-image")):
         result = subprocess.run(["make", "-f", mk, target], cwd=str(root),
+                                env=environment,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
         if result.returncode != 0:
@@ -476,8 +494,11 @@ def run_session(qemu, bootloader, disk, script, log_path, snapshot=True,
                 try:
                     process.stdin.write(line + "\n")
                     process.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    break
+                except (BrokenPipeError, OSError) as error:
+                    raise IpodQemuError(
+                        "QEMU closed the monitor before script command %r "
+                        "(exit %s): %s; see %s"
+                        % (line, process.poll(), error, log_path))
                 if quit_sent:
                     break
         finally:
@@ -499,20 +520,60 @@ def run_session(qemu, bootloader, disk, script, log_path, snapshot=True,
 def frame_summary(path):
     """What the screen holds: size, dark pixels, colour count and the hash."""
     data = Path(path).read_bytes()
-    if not data.startswith(b"P6"):
-        raise IpodQemuError("%s is not a P6 PPM" % path)
     fields = data.split(b"\n", 3)
-    width, height = (int(part) for part in fields[1].split())
-    pixels = fields[3] if len(fields) > 3 else b""
+    if len(fields) != 4 or fields[0].strip() != b"P6":
+        raise IpodQemuError("%s is not a P6 PPM" % path)
+    try:
+        width, height = (int(part) for part in fields[1].split())
+    except ValueError:
+        raise IpodQemuError("%s has an invalid PPM dimension header" % path)
+    if (width, height) != (320, 240):
+        raise IpodQemuError(
+            "%s is %dx%d, expected the iPod's 320x240 frame"
+            % (path, width, height))
+    if fields[2].strip() != b"255":
+        raise IpodQemuError("%s has no 8-bit PPM maxval" % path)
+    pixels = fields[3]
+    expected = width * height * 3
+    if len(pixels) != expected:
+        raise IpodQemuError(
+            "%s has %d pixel bytes, expected exactly %d"
+            % (path, len(pixels), expected))
     colors = set()
     dark = 0
-    for offset in range(0, min(len(pixels), width * height * 3), 3):
+    for offset in range(0, expected, 3):
         pixel = pixels[offset:offset + 3]
         colors.add(bytes(pixel))
         if sum(pixel) < 600:
             dark += 1
     return ("%dx%d, %d dark pixels, %d colours, sha256 %s"
             % (width, height, dark, len(colors), sha256(path)))
+
+
+def remove_stale_dumps(script):
+    """A dump proves this session only if no older file can satisfy it."""
+    for action, argument in script:
+        if action != "dump":
+            continue
+        path = Path(argument)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            raise IpodQemuError("cannot remove stale screendump %s: %s"
+                                % (path, error))
+
+
+def check_session(returncode, script, log_path):
+    """Require both a clean QEMU exit and fresh, complete frame evidence."""
+    if returncode != 0:
+        raise IpodQemuError("QEMU exited %s; see %s" % (returncode, log_path))
+    for action, argument in script:
+        if action != "dump":
+            continue
+        path = Path(argument)
+        if not path.is_file():
+            raise IpodQemuError("the screendump %s was not written" % path)
+        print("frame: %s: %s" % (path, frame_summary(path)))
 
 
 # --- the self-test -------------------------------------------------------
@@ -613,7 +674,8 @@ def run(args):
     if args.build_images and not (bootloader.is_file()
                                   and firmware_bin.is_file()):
         print("building the bootloader and firmware ...")
-        build_images(root)
+        build_images(root, args.toolchain or os.environ.get("DEN_TOOLCHAIN")
+                     or DEFAULT_TOOLCHAIN)
 
     if args.direct_firmware:
         kernel = tool_path(root, "build/firmware/firmware.elf")
@@ -663,6 +725,7 @@ def run(args):
                 else build_dir / "qemu.log")
     trace_log = build_dir / "trace.log"
 
+    remove_stale_dumps(script)
     returncode = run_session(
         qemu, kernel, disk, script, log_path,
         snapshot=not args.write, trace=args.trace,
@@ -671,14 +734,7 @@ def run(args):
     print("monitor log: %s" % log_path)
     if args.trace:
         print("trace log:   %s" % trace_log)
-    for action, argument in script:
-        if action == "dump":
-            path = Path(argument)
-            if not path.is_file():
-                raise IpodQemuError("the screendump %s was not written" % path)
-            print("frame: %s: %s" % (path, frame_summary(path)))
-    if returncode not in (0, None):
-        print("qemu exited %d (see %s)" % (returncode, log_path))
+    check_session(returncode, script, log_path)
     print("")
     print("DenPod on QEMU iPod-Classic: %s"
           % ("PASS" if args.direct_firmware or disk else "PASS (no disk)"))
@@ -697,6 +753,11 @@ def main(argv=None):
                         help="qemu-system-arm built from the qemu-ipod-classic "
                              "fork (default: $QEMU_IPOD_CLASSIC, the fork's "
                              "build, then PATH)")
+    parser.add_argument("--toolchain", default=None,
+                        help="bin directory of the pinned arm-elf-eabi "
+                             "toolchain, handed to the recursive makes that "
+                             "build a missing image (default: $DEN_TOOLCHAIN "
+                             "or %s)" % DEFAULT_TOOLCHAIN)
     parser.add_argument("--build-dir", default=str(DEFAULT_BUILD),
                         help="where the disk image and screendumps go "
                              "(default: %s)" % DEFAULT_BUILD)

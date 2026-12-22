@@ -40,6 +40,15 @@ enum {
     DEN_UPDATE_REFUSED_IO = 8
 };
 
+/* Failure-record codes 16..31 belong to update refusals, disjoint from
+ * den_promote.h's 10..15. The result is already in 4..8 at the logging call;
+ * keep that precondition explicit rather than sharing promotion's old code. */
+#define DEN_UPDATE_FAILURE_CODE_MIN 16u
+#define DEN_UPDATE_FAILURE_CODE_MAX 31u
+#define DEN_UPDATE_FAILURE_CODE(result) \
+    ((uint16_t)(DEN_UPDATE_FAILURE_CODE_MIN \
+                + ((uint32_t)(result) - (uint32_t)DEN_UPDATE_REFUSED_FORMAT)))
+
 /* Caller-owned workspace, held in .bss by the caller (main.c): the payload
  * chunk and the three package/record sectors it works through. Never put
  * this on the stack. */
@@ -84,8 +93,13 @@ typedef struct den_update_io {
 den_update_result den_update_stage_io(const den_update_io *io,
                                       den_update_work *work);
 
+/* Map an HFS open result without collapsing corruption or IO into absence.
+ * Only NOT_FOUND is DEN_UPDATE_NONE; IO and every format/argument failure are
+ * explicit refusals the caller can log. */
+den_update_result den_update_hfs_open_result(int open_error);
+
 /* Stage the package at `path` (DEN_UPDATE_DEFAULT_PATH when NULL) on an
- * HFS+ volume. A dirty journal is refused before anything is read; an
+ * HFS+ volume. A dirty journal is refused before anything is read; only an
  * absent file is DEN_UPDATE_NONE, not a refusal. */
 den_update_result den_update_apply_from_hfs(den_storage *storage,
                                             struct den_hfs_filesystem *fs,

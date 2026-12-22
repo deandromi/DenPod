@@ -171,6 +171,28 @@ int main(int argc, char **argv)
         CHECK_EQ(direct.thread_parent, 0);
     }
 
+    /* A record kind outside the catalog's four (folder, file, and the two
+     * thread records) is refused, not decoded as an entry with no name and
+     * no fork. The record is long enough for every kind's decode, so only
+     * the kind check can refuse it. */
+    {
+        uint8_t key[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+        uint8_t data[248];
+        struct den_hfs_entry direct;
+        static const uint16_t unknown[] = { 0u, 5u, 6u, 0xFFFFu };
+
+        key[3] = (uint8_t)DEN_HFS_ROOT_PARENT;
+        memset(data, 0, sizeof(data));
+        for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); ++i) {
+            data[0] = (uint8_t)(unknown[i] >> 8);
+            data[1] = (uint8_t)unknown[i];
+            CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key,
+                                           sizeof(key), data, sizeof(data),
+                                           &direct),
+                     DEN_HFS_ERR_FORMAT);
+        }
+    }
+
     /* An empty directory reports no entries, not an error. */
     {
         uint32_t empty = 0;

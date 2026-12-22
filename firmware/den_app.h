@@ -227,7 +227,7 @@ struct den_app
     uint8_t              sleep_mode_saved; /* last persisted den_ui_root_sleep */
     uint8_t              panel_asleep; /* light-off also slept the panel (Wave 4) */
     uint8_t              auto_standby_due; /* §6.6 idle power-off; main.c acts on it */
-    uint8_t              charging_active; /* plugged/USB/charging; blocks standby */
+    uint8_t              charging_active; /* main.c, after USB/battery polls; blocks standby */
     uint8_t              hold_active; /* §6.6 Hold as of the last input poll */
     uint8_t              pb_clock_dirty; /* last draw was the clock band only */
     uint8_t              redraw_needed_on_wake; /* the picture changed while dark */
@@ -286,7 +286,7 @@ struct den_app
     uint8_t              prev_scrub_active;
     uint8_t              next_down;
     uint8_t              next_scrub_active;
-    uint8_t              safe_mode_counting;
+    uint8_t              safe_mode_counting; /* continuous Centre hold; release/invalidation cancels */
     uint8_t              ladder_active;
     /* §3.6's charging screen. The text is the program's because the screen
      * borrows it, and the cached level is what tells "changed" from "same
@@ -426,7 +426,9 @@ den_err den_app_set_playback(den_app *app, struct den_playback_bridge *playback)
  *     `usb_data_active`: the Sync screen owns the cable and Charging stays out.
  *
  * `ui_dirty` is raised when the visible text or bar actually changes, so an
- * idle pass over the same reading costs one comparison. Errors:
+ * idle pass over the same reading costs one comparison. This function owns
+ * screen policy only; main.c assigns `charging_active` after USB and battery
+ * polling so a stale reading cannot clear a newer VBUS interlock. Errors:
  * DEN_ERR_ARGUMENT for a NULL app or reading, DEN_ERR_STATE before the boot
  * (there is no router to show a screen on). */
 den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
@@ -441,7 +443,10 @@ den_err den_app_update_about(den_app *app);
 
 /* Decode and import Companion /.denpod/settings.bin when its timestamp is new.
  * Byte 32's sleep_timer_minutes selects the unified device sleep timer and is
- * stored in prefs so the next boot restores the same root selection. */
+ * stored in prefs so the next boot restores the same root selection. Semantic
+ * or setter refusal leaves the live router unchanged. Store refusals are
+ * returned with their saved markers left retryable; the timestamp is appended
+ * last and remembered only after every settings append succeeds. */
 den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
                                     size_t length);
 

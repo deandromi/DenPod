@@ -1620,6 +1620,56 @@ static int case_short_menu_after_wake_does_not_hold(void)
     return 0;
 }
 
+/* Menu first pressed under Hold remains blocked after Hold comes off. The
+ * flip and every later pass until the real release report down=0, so the app
+ * must not adopt that blocked level as a fresh 750 ms hold-to-Root. A real
+ * release followed by a fresh press still works normally. */
+static int case_menu_pressed_under_hold_does_not_fire_after_release(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    CHECK(to_root_settings_row());
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 1);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.hold_active, 1u);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 1);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+
+    /* Hold off while Menu is still physically down, then wait past the hold
+     * threshold. The blocked Menu level must not arm menu_down_at here. */
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 0);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_APP_MENU_HOLD_US + 50000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(app.menu_down, 0u);
+    CHECK_EQ(app.menu_hold_fired, 0u);
+
+    den_fake_wheel_press(DEN_WHEEL_RAW_MENU, 0);
+    den_fake_time_advance(1000u);
+    CHECK(pass_ok());
+    den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
+    CHECK(pass_ok());
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(app.menu_hold_fired, 0u);
+
+    CHECK(press(DEN_WHEEL_RAW_MENU));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+    return 0;
+}
+
 /* The live clock: with Now Playing in front and no input at all, a
  * changed second/progress/track redraws once (and resyncs the drawn
  * snapshot); an unchanged pass redraws nothing. */
@@ -2137,6 +2187,8 @@ static const struct den_test_case cases[] = {
      case_centre_on_a_collection_queues_its_run},
     {"short Menu after wake does not trigger hold",
      case_short_menu_after_wake_does_not_hold},
+    {"Menu pressed under Hold does not fire after Hold release",
+     case_menu_pressed_under_hold_does_not_fire_after_release},
     {"a poll redraws the live Now Playing clock",
      case_poll_redraws_the_live_clock},
     {"panel deep sleep suppresses and wakes",

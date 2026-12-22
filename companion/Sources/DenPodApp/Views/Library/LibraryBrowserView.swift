@@ -45,7 +45,15 @@ struct TrackFacts: Hashable, Sendable {
 enum LibraryMedia {
     private static var factsCache: [ContentHash: TrackFacts] = [:]
     private static var artworkCache: [ContentHash: NSImage] = [:]
-    private static var artworkMisses: Set<ContentHash> = []
+
+    /// Test hooks: the caches hold only positive answers (see below), and the
+    /// suite resets them between tests.
+    static var factsCacheCountForTesting: Int { factsCache.count }
+    static var artworkCacheCountForTesting: Int { artworkCache.count }
+    static func resetCachesForTesting() {
+        factsCache = [:]
+        artworkCache = [:]
+    }
 
     /// Where the file is, if this app can reach it.
     ///
@@ -105,8 +113,14 @@ enum LibraryMedia {
         if let cached = factsCache[track.contentHash] { return cached }
         let loaded = await loadFacts(for: track, deviceRoot: deviceRoot,
                                      sourceURL: sourceURL)
-        factsCache[track.contentHash] = loaded
-        return loaded
+        // Only a reachable file is cached. A file this read could not reach
+        // (the device unmounted, the path moved) is a miss, not a fact, and
+        // a static cache must never make a miss permanent: the device may
+        // mount a moment later and the same hash must read again.
+        if loaded.reachable {
+            factsCache[track.contentHash] = loaded.facts
+        }
+        return loaded.facts
     }
 
     /// Load a set of tracks with a small concurrency limit.
@@ -134,19 +148,22 @@ enum LibraryMedia {
             let end = min(start + limit, missing.count)
             let chunk = Array(missing[start..<end])
 
-            await withTaskGroup(of: (ContentHash, TrackFacts).self) { group in
+            await withTaskGroup(of: (ContentHash, TrackFacts, Bool).self) { group in
                 for track in chunk {
                     group.addTask {
-                        let facts = await loadFacts(
+                        let loaded = await loadFacts(
                             for: track,
                             deviceRoot: deviceRoot,
                             sourceURL: sourceURLs[track.contentHash]
                         )
-                        return (track.contentHash, facts)
+                        return (track.contentHash, loaded.facts, loaded.reachable)
                     }
                 }
-                for await (hash, facts) in group {
-                    factsCache[hash] = facts
+                for await (hash, facts, reachable) in group {
+                    // Misses are never cached (see `facts(for:)`).
+                    if reachable {
+                        factsCache[hash] = facts
+                    }
                     results[hash] = facts
                 }
             }
@@ -158,14 +175,18 @@ enum LibraryMedia {
     }
 
     /// The file's own cover art, or nil. A lookup is never automatic (§7.5).
+    ///
+    /// Only a found image is cached. There is deliberately no miss cache: a
+    /// miss usually means the file was unreachable at that moment (the device
+    /// was not mounted), and a static negative cache would hide the cover
+    /// forever after — even across a reconnect — because nothing ever asks
+    /// again.
     static func artwork(for track: Track, deviceRoot: URL?,
                         sourceURL: URL? = nil) async -> NSImage? {
         if let cached = artworkCache[track.contentHash] { return cached }
-        if artworkMisses.contains(track.contentHash) { return nil }
 
         guard let url = fileURL(for: track, deviceRoot: deviceRoot,
                                 sourceURL: sourceURL) else {
-            artworkMisses.insert(track.contentHash)
             return nil
         }
 
@@ -183,17 +204,19 @@ enum LibraryMedia {
             }
         }
 
-        artworkMisses.insert(track.contentHash)
         return nil
     }
 
     // MARK: Reading the asset
 
+    /// The file's facts and whether the file was reachable at all. The two
+    /// are different facts: an unreachable file reports `.empty` for display
+    /// but must not be cached as if its emptiness were measured.
     private static func loadFacts(for track: Track, deviceRoot: URL?,
-                                  sourceURL: URL? = nil) async -> TrackFacts {
+                                  sourceURL: URL? = nil) async -> (facts: TrackFacts, reachable: Bool) {
         guard let url = fileURL(for: track, deviceRoot: deviceRoot,
                                 sourceURL: sourceURL) else {
-            return .empty
+            return (.empty, false)
         }
 
         let asset = AVURLAsset(url: url)
@@ -224,7 +247,7 @@ enum LibraryMedia {
             bitrate = Int((rate / 1000).rounded())
         }
 
-        return TrackFacts(
+        return (TrackFacts(
             metadata: TrackMetadata(
                 title: title,
                 artist: artist,
@@ -232,7 +255,7 @@ enum LibraryMedia {
                 hasEmbeddedCover: hasArtwork
             ),
             bitrateKbps: bitrate
-        )
+        ), true)
     }
 
     private static func commonMetadataItems(for asset: AVURLAsset) async -> [AVMetadataItem] {

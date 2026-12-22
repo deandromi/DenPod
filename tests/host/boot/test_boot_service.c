@@ -463,6 +463,15 @@ static int case_low_battery_cutoff_and_blink(void)
     CHECK_EQ(den_boot_service_low_battery_check(&batt), 0u);
     CHECK_EQ(den_boot_service_low_battery_check(NULL), 0u);
 
+    batt.percent = 100u;
+    batt.usb_present = 0u;
+    batt.charging = 0u;
+    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_OK, &batt), 1u);
+    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_ERR_TIMEOUT, &batt), 0u);
+    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_OK, NULL), 0u);
+    batt.percent = 9u;
+    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_OK, &batt), 0u);
+
     /* Red room 5-second blink and PMU standby write. */
     fp_configure(0u, (uint16_t)DEN_LCD_CMD_8, (uint16_t)FP_W, (uint16_t)FP_H,
                  0u);
@@ -578,6 +587,8 @@ static int case_service_mode_ro_and_unlock_confirm(void)
     den_boot_service_media media;
     den_boot_service_usb_ops ops;
     uint8_t inq_copy[36];
+    uint32_t refused_start;
+    uint32_t i;
 
     CHECK_EQ(alloc_disk(), 0);
     media.context = NULL;
@@ -634,13 +645,24 @@ static int case_service_mode_ro_and_unlock_confirm(void)
     CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
     CHECK_EQ(svc.write_unlocked, 0u);
 
-    /* Attempt 0xE0 write-unlock with no buttons -> times out and stays read-only. */
+    /* No buttons refuses immediately; the old callback burned the full 10 s
+     * inside the USB/MSC callback instead. */
     s_wheel_word = 0u;
+    refused_start = s_clock_us;
     send_cbw_vendor(3u, DEN_MSC_VENDOR_UNLOCK, 0u, 0u);
     CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
+    CHECK((uint32_t)(s_clock_us - refused_start) < DEN_BOOT_SERVICE_CONFIRM_US);
 
-    /* Hold CENTRE for >= 500 ms -> unlocks write access cleanly. */
+    /* Hold CENTRE across normal service polls for >= 500 ms, then the same
+     * nonblocking request succeeds without a recursive USB poll. */
     s_wheel_word = DEN_WHEEL_RAW_CENTRE;
+    send_cbw_vendor(40u, DEN_MSC_VENDOR_UNLOCK, 0u, 0u);
+    CHECK_EQ(den_msc_is_read_only(&svc.msc), true);
+    for (i = 0u; i < 6u; ++i)
+    {
+        s_clock_us += s_clock_step_us;
+        (void)den_boot_service_poll(&svc);
+    }
     send_cbw_vendor(4u, DEN_MSC_VENDOR_UNLOCK, 0u, 0u);
     CHECK_EQ(den_msc_is_read_only(&svc.msc), false);
     CHECK_EQ(svc.write_unlocked, 1u);
@@ -665,6 +687,11 @@ static int case_service_mode_ro_and_unlock_confirm(void)
     /* Unlock again, then a bare den_msc_reset() (the SET_CONFIGURATION
      * path inside the MSC) restores read-only on its own. */
     s_wheel_word = DEN_WHEEL_RAW_CENTRE;
+    for (i = 0u; i < 6u; ++i)
+    {
+        s_clock_us += s_clock_step_us;
+        (void)den_boot_service_poll(&svc);
+    }
     send_cbw_vendor(6u, DEN_MSC_VENDOR_UNLOCK, 0u, 0u);
     CHECK_EQ(den_msc_is_read_only(&svc.msc), false);
     CHECK_EQ(svc.write_unlocked, 1u);
@@ -925,9 +952,37 @@ static int case_service_vbus(void)
     return 0;
 }
 
+static uint8_t unknown_then_absent_vbus(void *context)
+{
+    uint32_t *samples = context;
+    ++*samples;
+    return (*samples <= 8u) ? DEN_BOOT_VBUS_UNKNOWN : DEN_BOOT_VBUS_ABSENT;
+}
+
+static int case_service_vbus_unknown_is_not_absent(void)
+{
+    den_boot_service_usb_ops ops;
+    den_boot_service_media media = {0};
+    uint32_t samples = 0u;
+
+    fill_fake_usb_ops(&ops);
+    media.read_512 = fake_read_512;
+    s_wheel_word = 0u;
+    s_clock_us = 0u;
+    s_clock_step_us = 25000u;
+    CHECK_EQ(den_boot_service_init(&svc, &media, &ops, fake_wheel, fake_now_us,
+                                   unknown_then_absent_vbus, &samples, 0x040bu),
+             DEN_OK);
+    CHECK_EQ(den_boot_service_run(&svc), DEN_OK);
+    CHECK(samples > 8u); /* the old zero-mapping exited during UNKNOWN */
+    CHECK_EQ(svc.active, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "Service Mode survives brief VBUS loss and exits on sustained loss",
       case_service_vbus },
+    { "PMU UNKNOWN is not VBUS absence", case_service_vbus_unknown_is_not_absent },
     { "low battery <10% cutoff and #C63A2E blink",
       case_low_battery_cutoff_and_blink },
     { "0xDF refusal logger never formats",

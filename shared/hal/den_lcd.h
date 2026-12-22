@@ -116,6 +116,7 @@ typedef struct den_lcd
     uint32_t chunk;         /* descriptors in the transfer in flight */
     uint32_t t_start;
     uint32_t push_polls;    /* polls spent waiting for the active DMA band */
+    den_err push_error;     /* stop reason held until ACTIVE falls */
     den_lcd_stat stat;
     uint8_t initialised;    /* the panel has run its init sequence once */
     uint8_t display_on;
@@ -164,6 +165,11 @@ den_err den_lcd_window(den_lcd *lcd, uint16_t x, uint16_t y,
  *
  * Returns as soon as the channel is running: no spin on hardware (§12.12).
  * den_lcd_push_poll() is the completion half, driven from the yield loop.
+ * `done` means the source buffer is free. After a timeout or bus error the
+ * driver disables the channel but keeps `push_pending` set until ACTIVE falls;
+ * meanwhile poll returns DEN_OK with `done == 0`. The saved error is returned
+ * together with `done == 1` only when the DMA can no longer read the buffer.
+ * Callers must not reuse or overwrite the source while `push_pending` is set.
  */
 den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels);
 den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done);

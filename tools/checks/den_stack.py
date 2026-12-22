@@ -344,7 +344,8 @@ class Analysis(object):
                             step["cumulative"]))
         if not self.proven:
             lines.append("  (a lower bound: recursion and/or unresolved "
-                     "indirect calls, see --allow-recursion)")
+                         "indirect calls; --allow-recursion cuts cycles "
+                         "only, and no flag resolves an indirect call)")
         raise StackRefusal("\n".join(lines), self)
 
     def as_dict(self):
@@ -439,8 +440,10 @@ def analyze_elf(elf_path, su_paths, roots, budget, objdump,
     veneers = set(name for name in nodes if is_veneer(name))
     current = None
     for name, instructions in blocks:
-        if name in nodes:
-            current = name
+        # A block whose symbol is not a node owns no edges: leaving `current`
+        # at the previous node would attribute this block's calls and indirect
+        # branches to a function that never executed them.
+        current = name if name in nodes else None
         if current is None:
             continue
         for address, mnemonic, operands in instructions:
@@ -661,6 +664,14 @@ def make_variables(repo, toolchain, makefile, goal):
     result = subprocess.run(
         ["make", "-n", "-p", "-f", makefile, goal], cwd=repo,
         env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        # A make that failed but still printed assignments used to pass
+        # silently: the database of a broken makefile is not the build's
+        # flags, and measuring with them would measure a different image.
+        raise StackRefusal(
+            "REFUSED: `make -n -p -f %s %s` exited %d:\n%s"
+            % (makefile, goal, result.returncode,
+               result.stderr.decode("utf-8", "replace").rstrip()))
     variables = {}
     for line in result.stdout.decode("utf-8", "replace").splitlines():
         match = _VARIABLE.match(line)

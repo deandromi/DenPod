@@ -812,9 +812,11 @@ final class CompanionAppTests: XCTestCase {
     func testSyncSweepsStaleTemporariesAtStart() async throws {
         let dir = try tempDeviceDir("SweepAtSync")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let staleRoot = dir.appendingPathComponent(".denpod-tmp-stale")
+        let staleRoot = dir.appendingPathComponent(
+            ".denpod-tmp-\(UUID().uuidString)")
         try Data("stale".utf8).write(to: staleRoot)
-        let staleMusic = dir.appendingPathComponent("Music/.denpod-index-x.tmp")
+        let staleMusic = dir.appendingPathComponent(
+            "Music/.denpod-index-\(UUID().uuidString).tmp")
         try FileManager.default.createDirectory(
             at: staleMusic.deletingLastPathComponent(),
             withIntermediateDirectories: true)

@@ -46,6 +46,11 @@ public struct VerifiedUpdateArtifact: Equatable, Sendable {
 public enum UpdateFeedError: Error, Equatable, LocalizedError {
     /// The server answered with a status outside 2xx.
     case httpStatus(Int)
+    /// The URL is not HTTPS. The update check is §3.10's one named network
+    /// exception, and it fetches code that runs on the device; a plaintext
+    /// transport would let anyone on the path choose that code, so the
+    /// companion refuses it before a byte is requested.
+    case insecureTransport(String)
     /// The 512 bytes were not an update payload this companion understands.
     case manifestInvalid
     /// The bytes arrived but are not the release's bytes. The temporary file has
@@ -56,6 +61,8 @@ public enum UpdateFeedError: Error, Equatable, LocalizedError {
         switch self {
         case .httpStatus(let code):
             return "the update server returned HTTP \(code)"
+        case .insecureTransport(let url):
+            return "the update feed must be HTTPS, refusing \(url)"
         case .manifestInvalid:
             return "the update manifest is not a valid DenPod release"
         case .verificationRefused(let refusal):
@@ -83,10 +90,20 @@ public struct UpdateFeedClient: Sendable {
     /// wants the specific one.
     /// A request with a short timeout, so an offline or unreachable feed
     /// stalls a connect for seconds rather than the 60-second default.
-    private func makeRequest(url: URL) -> URLRequest {
+    private func makeRequest(url: URL) throws -> URLRequest {
+        try requireHTTPS(url)
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         return request
+    }
+
+    /// The update feed is code that runs on the device, so it is fetched over
+    /// HTTPS only — §3.10's named exception grants the fetch, not a
+    /// plaintext transport for it.
+    private func requireHTTPS(_ url: URL) throws {
+        guard url.scheme?.lowercased() == "https" else {
+            throw UpdateFeedError.insecureTransport(url.absoluteString)
+        }
     }
 
     public func fetchManifest(from url: URL) async throws -> UpdateManifest {
@@ -116,6 +133,23 @@ public struct UpdateFeedClient: Sendable {
         let (data, response) = try await transport.data(for: makeRequest(url: url))
         guard (200..<300).contains(response.statusCode) else {
             throw UpdateFeedError.httpStatus(response.statusCode)
+        }
+
+        // The download is bounded by the release's own declared length,
+        // checked before a byte is written: a body that promises or delivers
+        // more than the manifest names is refused here, not buffered to disk
+        // and measured afterwards. The transport answers a whole body, so
+        // this bound is the earliest seam this architecture has.
+        let expectedLength = Int(manifest.imageLength(for: role))
+        if response.expectedContentLength > Int64(expectedLength) {
+            throw UpdateFeedError.verificationRefused(.length(
+                role: role, expected: manifest.imageLength(for: role),
+                actual: UInt64(max(0, response.expectedContentLength))))
+        }
+        guard data.count <= expectedLength else {
+            throw UpdateFeedError.verificationRefused(.length(
+                role: role, expected: manifest.imageLength(for: role),
+                actual: UInt64(data.count)))
         }
 
         do {

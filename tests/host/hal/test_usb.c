@@ -712,6 +712,71 @@ static int case_ep0_ack_and_stall(void)
     return 0;
 }
 
+static int case_set_address_waits_for_status(void)
+{
+    static const uint8_t address_nine[8] =
+    {
+        0x00u, 0x05u, 0x09u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    static const uint8_t address_ten[8] =
+    {
+        0x00u, 0x05u, 0x0Au, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    static const uint8_t address_invalid[8] =
+    {
+        0x00u, 0x05u, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+
+    fresh();
+    CHECK_EQ(init_ok(), 0);
+
+    model_setup(address_nine);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_STATUS_IN);
+    CHECK_EQ(g_usb.address_pending, 1u);
+    CHECK_EQ(g_usb.pending_address, 9u);
+    CHECK_EQ(g_usb.address, 0u);
+    CHECK_EQ(reg(R_DCFG) & 0x7F0u, 0u);
+
+    model_ep0_in_complete();
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.address_pending, 0u);
+    CHECK_EQ(g_usb.address, 9u);
+    CHECK_EQ(reg(R_DCFG) & 0x7F0u, 9u << 4);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_SETUP);
+
+    /* A reset before the status completion cancels the deferred address. */
+    model_setup(address_ten);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.address_pending, 1u);
+    CHECK_EQ(g_usb.address, 9u);
+    model_irq(B_GINTSTS_USBRST);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.address_pending, 0u);
+    CHECK_EQ(g_usb.address, 0u);
+    CHECK_EQ(reg(R_DCFG) & 0x7F0u, 0u);
+
+    model_setup(address_invalid);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_STALLED);
+    CHECK_EQ(g_usb.address_pending, 0u);
+    CHECK_EQ(g_usb.address, 0u);
+
+    /* An EP0-IN timeout also cancels the deferred request; a later status
+     * must never apply its stale address. */
+    model_setup(address_ten);
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.address_pending, 1u);
+    CHECK_EQ(g_usb.pending_address, 10u);
+    model_ep0_in_timeout();
+    den_usb_poll(&g_usb);
+    CHECK_EQ(g_usb.ep0_state, DEN_USB_EP0_SETUP);
+    CHECK_EQ(g_usb.address_pending, 0u);
+    CHECK_EQ(g_usb.pending_address, 0u);
+    CHECK_EQ(g_usb.address, 0u);
+    return 0;
+}
+
 static int case_set_configuration_is_the_driver_s(void)
 {
     static const uint8_t configure[8] =
@@ -763,9 +828,6 @@ static int case_bulk_endpoints(void)
         0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
         0x90u, 0xA0u
     };
-    const uint8_t *via_alias;
-    uintptr_t expected;
-
     fresh();
     CHECK_EQ(init_ok(), 0);
 
@@ -810,12 +872,10 @@ static int case_bulk_endpoints(void)
     CHECK_EQ(g_cap.out_ep, 2u);
     CHECK_EQ(g_cap.out_len, 10u);
 
-    /* The callback's pointer is the uncached alias, and the bytes behind it
-     * are the host's. */
-    expected = (uintptr_t)rx + 0x40000000u;
-    CHECK_EQ((uintptr_t)g_cap.out_data, expected);
-    via_alias = (const uint8_t *)((uintptr_t)g_cap.out_data - 0x40000000u);
-    CHECK_EQ(memcmp(via_alias, payload, 10u), 0);
+    /* A host callback receives the direct, dereferenceable buffer address;
+     * the device build supplies the uncached alias under the same contract. */
+    CHECK_EQ((uintptr_t)g_cap.out_data, (uintptr_t)rx);
+    CHECK_EQ(memcmp(g_cap.out_data, payload, 10u), 0);
 
     CHECK_EQ(den_usb_bulk_stall(&g_usb, 1u, DEN_USB_DIR_IN, 1u), DEN_OK);
     CHECK_EQ(reg(R_DIEPCTL(1)) & B_EPCTL_STALL, B_EPCTL_STALL);
@@ -1079,6 +1139,7 @@ int main(void)
         { "init times out and powers off", case_init_times_out_and_powers_off },
         { "init powers and configures", case_init_powers_and_configures },
         { "reset, enumeration and address", case_reset_enumeration_and_address },
+        { "set address waits for status", case_set_address_waits_for_status },
         { "ep0 setup then data in", case_ep0_setup_then_data_in },
         { "ep0 toc timeout re-arms setup", case_ep0_toc_timeout_rearms_setup },
         { "ep0 ack and stall", case_ep0_ack_and_stall },
