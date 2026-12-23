@@ -249,6 +249,92 @@ public enum DenPodLyrics {
         return recased.map { directory.appendingPathComponent($0) }
     }
 
+    // MARK: - companion-side timed-line parsing (no device caps)
+
+    /// Parse timed lines from LRC data for Companion search and display.
+    /// Unlike `prepare(data:)`, this does NOT truncate to the device's
+    /// 96-line cap, 95-byte line cap, or 8192-byte scratch cap — the
+    /// Companion covers the whole song. The `[offset:]` tag is applied.
+    public static func parseTimedLines(from data: Data) -> [LyricsLine] {
+        var bytes = data
+        if bytes.count >= 3, bytes[bytes.startIndex] == 0xEF,
+           bytes[bytes.startIndex + 1] == 0xBB,
+           bytes[bytes.startIndex + 2] == 0xBF {
+            bytes = bytes.subdata(in: (bytes.startIndex + 3)..<bytes.endIndex)
+        }
+        if let utf8 = String(data: bytes, encoding: .utf8) {
+            return parseTimedLines(from: utf8)
+        }
+        let latin1 = String(data: bytes, encoding: .isoLatin1)
+            ?? String(decoding: bytes, as: UTF8.self)
+        return parseTimedLines(from: latin1)
+    }
+
+    /// Parse timed lines from LRC text for Companion search and display.
+    /// Returns every timed line sorted by timestamp (stable for equal
+    /// stamps), with `[offset:]` applied. No device caps are applied.
+    public static func parseTimedLines(from text: String) -> [LyricsLine] {
+        var offsetMilliseconds = 0
+        var sawOffset = false
+        var entries: [LyricsLine] = []
+
+        for rawLine in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
+            if rawLine.isEmpty { continue }
+
+            if !sawOffset, let offset = lrcOffset(in: rawLine) {
+                offsetMilliseconds = offset
+                sawOffset = true
+                continue
+            }
+
+            var rest = rawLine[...]
+            var times: [UInt32] = []
+            while times.count < 4,
+                  let (milliseconds, _, after) = lrcTag(at: rest)
+            {
+                times.append(milliseconds)
+                rest = after
+            }
+            guard !times.isEmpty else { continue }
+
+            let trimmed = rest.trimmingCharacters(
+                in: CharacterSet(charactersIn: " \t"))
+            guard !trimmed.isEmpty else { continue }
+            for time in times {
+                entries.append(LyricsLine(timeMilliseconds: time, text: trimmed))
+            }
+        }
+
+        guard !entries.isEmpty else { return [] }
+
+        // Apply the offset with the same saturating-then-clamping arithmetic
+        // `prepare(text:)` uses, so a Companion timestamp always matches what
+        // the device would show for the same source.
+        let shifted = entries.map { line -> LyricsLine in
+            let (sum, overflowed) = Int64(line.timeMilliseconds)
+                .addingReportingOverflow(Int64(offsetMilliseconds))
+            let saturated = overflowed
+                ? (offsetMilliseconds > 0 ? Int64.max : Int64.min)
+                : sum
+            let clamped = UInt32(clamping: max(saturated, 0))
+            return LyricsLine(timeMilliseconds: clamped, text: line.text)
+        }
+        return shifted.enumerated().sorted { lhs, rhs in
+            if lhs.element.timeMilliseconds != rhs.element.timeMilliseconds {
+                return lhs.element.timeMilliseconds < rhs.element.timeMilliseconds
+            }
+            return lhs.offset < rhs.offset
+        }.map { $0.element }
+    }
+
+    /// Format a millisecond timestamp as `m:ss` (e.g. 84_000 -> "1:24").
+    public static func formatTimestamp(_ milliseconds: UInt32) -> String {
+        let totalSeconds = milliseconds / 1_000
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        return "\(minutes):\(String(format: "%02d", seconds))"
+    }
+
     // MARK: - normalising
 
     /// Normalise sidecar bytes: strip a BOM, decode, then `prepare(text:)`.

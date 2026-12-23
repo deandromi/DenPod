@@ -84,6 +84,11 @@ public struct EditorialDetailView: View {
     @State private var isFetchingCover = false
     @State private var coverStatusMessage: String?
     @State private var lyricsStatusMessage: String?
+    @State private var sonicDNAProfile: SonicDNA?
+    @State private var isAnalysingSonicDNA = false
+    @State private var similarTracks: [(track: Track, similarityPercent: UInt8)] = []
+    @State private var isFindingSimilar = false
+    @State private var sonicDNAStatusMessage: String?
 
     private let notesProvider: (@Sendable (LibrarySelection) async -> String?)?
     private let onRemove: (@MainActor () -> Void)?
@@ -111,6 +116,10 @@ public struct EditorialDetailView: View {
 
                 if selection.tracks.count > 1 {
                     trackList
+                }
+
+                if selection.primaryTrack != nil {
+                    sonicDNASection
                 }
 
                 editorial
@@ -350,6 +359,200 @@ public struct EditorialDetailView: View {
         .padding(.vertical, 6)
     }
 
+    // MARK: Sonic DNA
+
+    /// The Sonic DNA section: a local acoustic fingerprint shown as an
+    /// eight-band visual with plain-language descriptors, plus "Find
+    /// Similar" when enough profiles exist. Everything is offline and
+    /// user-initiated (§7.4).
+    private var sonicDNASection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Sonic DNA")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            if let profile = sonicDNAProfile {
+                sonicDNAContent(profile)
+            } else {
+                Text("Local acoustic fingerprint — timbre, tempo, energy and dynamics, completely offline.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        analyseSonicDNA()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isAnalysingSonicDNA {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(isAnalysingSonicDNA ? "Analysing…" : "Analyse Sonic DNA")
+                                .font(DenPodTheme.infoFont)
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isAnalysingSonicDNA)
+
+                    if store.libraryTracks.count > 1 {
+                        Button {
+                            analyseLibrarySonicDNA()
+                        } label: {
+                            Text("Analyse Library")
+                                .font(DenPodTheme.infoFont)
+                        }
+                        .buttonStyle(.glass)
+                        .disabled(isAnalysingSonicDNA)
+                        .help("Analyse every track so Find Similar has neighbours to compare")
+                    }
+                }
+            }
+
+            if let sonicDNAStatusMessage {
+                Text(sonicDNAStatusMessage)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 32)
+        .padding(.vertical, 26)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
+    }
+
+    @ViewBuilder
+    private func sonicDNAContent(_ profile: SonicDNA) -> some View {
+        // Eight-band frequency visual.
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(Array(profile.bands.enumerated()), id: \.offset) { index, band in
+                    VStack(spacing: 2) {
+                        Rectangle()
+                            .fill(DenPodTheme.ink)
+                            .frame(width: 22,
+                                   height: max(2, CGFloat(band) / 255 * 64))
+                        Text(SonicDNA.bandLabels[index])
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                }
+            }
+
+            // Tempo and plain-language badges.
+            HStack(spacing: 16) {
+                Text(profile.bpm > 0 ? "\(profile.bpm) BPM" : "Free")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+
+                Text(profile.energyLabel)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                Text(profile.dynamicsLabel)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                Text(profile.pulseLabel)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+            }
+        }
+
+        HStack(spacing: 10) {
+            Button {
+                findSimilar()
+            } label: {
+                HStack(spacing: 6) {
+                    if isFindingSimilar {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(isFindingSimilar ? "Finding…" : "Find Similar")
+                        .font(DenPodTheme.infoFont)
+                }
+            }
+            .buttonStyle(.glass)
+            .disabled(isFindingSimilar)
+        }
+
+        if !similarTracks.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(similarTracks.enumerated()), id: \.offset) { _, entry in
+                    HStack(spacing: 8) {
+                        Text("\(entry.similarityPercent)%")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                            .frame(width: 40, alignment: .trailing)
+                        Text(denPodDisplayFilename(entry.track))
+                            .font(DenPodTheme.infoFont)
+                            .foregroundStyle(DenPodTheme.ink)
+                            .lineLimit(1)
+                    }
+                }
+
+                Button {
+                    saveSimilarAsPlaylist()
+                } label: {
+                    Text("Save as Playlist")
+                        .font(DenPodTheme.infoFont)
+                }
+                .buttonStyle(.glass)
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    private func analyseSonicDNA() {
+        guard let track = selection.primaryTrack, !isAnalysingSonicDNA else { return }
+        isAnalysingSonicDNA = true
+        sonicDNAStatusMessage = nil
+        Task { @MainActor in
+            defer { isAnalysingSonicDNA = false }
+            let results = await store.analyseSonicDNA(for: [track])
+            if let profile = results.values.first {
+                sonicDNAProfile = profile
+            } else {
+                sonicDNAStatusMessage = "Sonic DNA could not be analysed for this track."
+            }
+        }
+    }
+
+    private func analyseLibrarySonicDNA() {
+        guard !isAnalysingSonicDNA else { return }
+        isAnalysingSonicDNA = true
+        sonicDNAStatusMessage = nil
+        let tracks = store.libraryTracks
+        Task { @MainActor in
+            defer { isAnalysingSonicDNA = false }
+            let results = await store.analyseSonicDNA(for: tracks)
+            if let track = selection.primaryTrack {
+                sonicDNAProfile = await store.sonicDNA(for: track)
+            }
+            sonicDNAStatusMessage = "Analysed \(results.count) of \(tracks.count) tracks."
+        }
+    }
+
+    private func findSimilar() {
+        guard let track = selection.primaryTrack, !isFindingSimilar else { return }
+        isFindingSimilar = true
+        sonicDNAStatusMessage = nil
+        Task { @MainActor in
+            defer { isFindingSimilar = false }
+            let matches = await store.findSimilarTracks(to: track)
+            similarTracks = matches
+            if matches.isEmpty {
+                sonicDNAStatusMessage = "No similar tracks found. Analyse more of the library first."
+            }
+        }
+    }
+
+    private func saveSimilarAsPlaylist() {
+        guard let track = selection.primaryTrack else { return }
+        let title = primaryFacts?.metadata.title ?? denPodDisplayFilename(track)
+        let name = "Similar to \(title)"
+        let tracks = similarTracks.map(\.track)
+        store.createSimilarPlaylist(name: name, tracks: tracks)
+        sonicDNAStatusMessage = "Saved \"\(name)\" with \(tracks.count) tracks."
+    }
+
     // MARK: Editorial
 
     private var editorial: some View {
@@ -484,6 +687,9 @@ public struct EditorialDetailView: View {
         isFetchingCover = false
         coverStatusMessage = nil
         lyricsStatusMessage = nil
+        sonicDNAProfile = nil
+        similarTracks = []
+        sonicDNAStatusMessage = nil
 
         for track in selection.tracks where store.fetchedCovers[track.contentHash] == nil {
             if let cached = store.cachedArtwork(for: track.contentHash) {
@@ -501,6 +707,11 @@ public struct EditorialDetailView: View {
 
         if Task.isCancelled { return }
         loadedFacts.merge(facts) { _, new in new }
+
+        // Load any cached Sonic DNA profile for the primary track.
+        if let track = selection.primaryTrack {
+            sonicDNAProfile = await store.sonicDNA(for: track)
+        }
     }
 
     private func fetchEditorialNotes() {

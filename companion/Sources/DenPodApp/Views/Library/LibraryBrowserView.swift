@@ -787,6 +787,10 @@ public struct LibraryBrowserView: View {
     @State private var searchText = ""
     @State private var debouncedSearchText = ""
     @State private var searchHaystacks: [String: String] = [:]
+    /// Timed lyric lines per track row id, loaded on demand when facts
+    /// load so lyric phrases can find their song (§7.4: never fetched
+    /// silently — only what is already on disk is read).
+    @State private var lyricLinesByTrackID: [String: [LyricsLine]] = [:]
 
     public init(section: SidebarSection) {
         self.section = section
@@ -1147,10 +1151,10 @@ public struct LibraryBrowserView: View {
                 .foregroundStyle(DenPodTheme.muted)
                 .accessibilityHidden(true)
 
-            TextField("Search \(section.title.lowercased())", text: $searchText)
+            TextField(searchPlaceholder, text: $searchText)
                 .textFieldStyle(.plain)
                 .font(DenPodTheme.infoFont)
-                .accessibilityLabel("Search \(section.title)")
+                .accessibilityLabel(searchPlaceholder)
 
             if !searchText.isEmpty {
                 Button {
@@ -1178,6 +1182,11 @@ public struct LibraryBrowserView: View {
 
     private var isSearching: Bool {
         !LibrarySearch.tokens(debouncedSearchText).isEmpty
+    }
+
+    private var searchPlaceholder: String {
+        section == .tracks ? "Search tracks or lyrics"
+            : "Search \(section.title.lowercased())"
     }
 
     private var headerSubtitle: String {
@@ -2086,6 +2095,48 @@ public struct LibraryBrowserView: View {
 
     // MARK: The list
 
+    /// The lyric snippet for a row when a search matched via lyrics:
+    /// `♪ 1:24 · "matched lyric line"`, or nil when the row did not match
+    /// through its lyrics.
+    private func lyricSnippet(for row: LibraryRow) -> String? {
+        guard isSearching else { return nil }
+        let query = debouncedSearchText
+        for track in row.selection.tracks {
+            let trackID = DenPodLibraryRowIdentity.trackID(for: track)
+            guard let lines = lyricLinesByTrackID[trackID], !lines.isEmpty
+            else { continue }
+            if let match = LibrarySearch.matchingLyricLine(query: query, in: lines) {
+                let stamp = DenPodLyrics.formatTimestamp(match.timeMilliseconds)
+                return "♪ \(stamp) · \"\(match.text)\""
+            }
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func rowWithLyricSnippet(_ row: LibraryRow) -> some View {
+        let snippet = lyricSnippet(for: row)
+        VStack(alignment: .leading, spacing: 0) {
+            LibraryRowView(
+                row: row,
+                density: store.density,
+                accent: store.accent.color,
+                showFormat: store.showFormatAndBitrate,
+                isSelected: isSelected(row),
+                onOpen: { open(row) },
+                onRemove: { remove(row) }
+            )
+            if let snippet {
+                Text(snippet)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .lineLimit(1)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 4)
+            }
+        }
+    }
+
     @ViewBuilder
     private var list: some View {
         switch store.density {
@@ -2093,15 +2144,7 @@ public struct LibraryBrowserView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(displayedRows) { row in
-                        LibraryRowView(
-                            row: row,
-                            density: store.density,
-                            accent: store.accent.color,
-                            showFormat: store.showFormatAndBitrate,
-                            isSelected: isSelected(row),
-                            onOpen: { open(row) },
-                            onRemove: { remove(row) }
-                        )
+                        rowWithLyricSnippet(row)
                     }
                 }
                 .padding(.top, 8)
@@ -2116,15 +2159,7 @@ public struct LibraryBrowserView: View {
                     spacing: 28
                 ) {
                     ForEach(displayedRows) { row in
-                        LibraryRowView(
-                            row: row,
-                            density: store.density,
-                            accent: store.accent.color,
-                            showFormat: store.showFormatAndBitrate,
-                            isSelected: isSelected(row),
-                            onOpen: { open(row) },
-                            onRemove: { remove(row) }
-                        )
+                        rowWithLyricSnippet(row)
                     }
                 }
                 .padding(.horizontal, 28)
@@ -2431,6 +2466,11 @@ public struct LibraryBrowserView: View {
         let tracks = sectionTracks
         let missing = tracks.filter { loadedFacts[$0.contentHash] == nil }
 
+        // Load cached/sidecar timed lyrics for tracks that do not have them
+        // yet — bounded, on this background task, reading only what is
+        // already on disk (§7.4).
+        await loadLyricLines(for: tracks)
+
         guard !missing.isEmpty else {
             isLoadingFacts = false
             rebuildSearchHaystacks()
@@ -2450,21 +2490,49 @@ public struct LibraryBrowserView: View {
         rebuildSearchHaystacks()
     }
 
+    /// Load timed lyric lines for tracks that do not have them cached yet.
+    /// Reads only what is already on disk — a sidecar `.lrc` beside the
+    /// audio file or the file's own embedded timed lyrics — so a lyric
+    /// phrase can find its song without any network fetch (§7.4).
+    private func loadLyricLines(for tracks: [Track]) async {
+        var loaded: [String: [LyricsLine]] = [:]
+        for track in tracks {
+            if Task.isCancelled { break }
+            let trackID = DenPodLibraryRowIdentity.trackID(for: track)
+            if lyricLinesByTrackID[trackID] != nil { continue }
+            let lines = store.loadLyricsLines(for: track)
+            if !lines.isEmpty {
+                loaded[trackID] = lines
+            }
+        }
+        if Task.isCancelled { return }
+        if !loaded.isEmpty {
+            lyricLinesByTrackID.merge(loaded) { _, new in new }
+        }
+    }
+
     /// Fold each section track's searchable fields once (§3.9's scale: the
     /// fold is paid when facts arrive, not per keystroke). A track whose
     /// facts have not loaded yet contributes its display filename — the
     /// same fallback its row title uses — so it stays findable meanwhile.
+    /// Timed lyrics already on disk join the haystack so a lyric phrase
+    /// finds its song.
     private func rebuildSearchHaystacks() {
         var rebuilt: [String: String] = [:]
         rebuilt.reserveCapacity(sectionTracks.count)
         for track in sectionTracks {
             let metadata = facts(for: track).metadata
-            rebuilt[DenPodLibraryRowIdentity.trackID(for: track)] =
+            let trackID = DenPodLibraryRowIdentity.trackID(for: track)
+            let lyrics = lyricLinesByTrackID[trackID].map {
+                LibrarySearch.lyricSearchText(from: $0)
+            }
+            rebuilt[trackID] =
                 LibrarySearch.haystack(
                     title: metadata.title ?? denPodDisplayFilename(track),
                     artist: metadata.artist,
                     album: metadata.album,
-                    filename: denPodDisplayFilename(track))
+                    filename: denPodDisplayFilename(track),
+                    lyrics: lyrics)
         }
         searchHaystacks = rebuilt
     }

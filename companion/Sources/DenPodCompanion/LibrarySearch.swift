@@ -38,12 +38,59 @@ public enum LibrarySearch {
     public static let fieldSeparator = "\u{1F}"
 
     /// One track's searchable text: every field a person might type, folded
-    /// once and joined. Empty fields contribute nothing.
+    /// once and joined. Empty fields contribute nothing. The optional
+    /// `lyrics` field carries the track's timed-lyric text (already joined
+    /// by `lyricSearchText(from:)`), so a lyric phrase finds its song.
     public static func haystack(title: String?, artist: String?,
-                                album: String?, filename: String?) -> String {
-        [title, artist, album, filename]
+                                album: String?, filename: String?,
+                                lyrics: String? = nil) -> String {
+        [title, artist, album, filename, lyrics]
             .compactMap { $0.flatMap { folded($0).isEmpty ? nil : folded($0) } }
             .joined(separator: fieldSeparator)
+    }
+
+    /// Join timed lyric lines into one searchable string, line texts
+    /// separated by spaces so a phrase spanning a line break still matches.
+    public static func lyricSearchText(from lines: [LyricsLine]) -> String {
+        lines.map(\.text)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// The first timed line matching every query token, or nil when the
+    /// query is blank or no line matches. Each individual line is checked
+    /// first so a single-line phrase returns its exact timestamp; only when
+    /// no single line matches are adjacent lines tried as a contiguous
+    /// phrase, so a line break inside a sentence still finds the song
+    /// without matching unrelated words that happen to share a pair.
+    public static func matchingLyricLine(query: String,
+                                         in lines: [LyricsLine]) -> LyricsLine? {
+        let queryTokens = tokens(query)
+        guard !queryTokens.isEmpty, !lines.isEmpty else { return nil }
+
+        // Single lines first: the exact timestamp for a phrase that lives
+        // on one line.
+        for line in lines {
+            let haystack = folded(line.text)
+            if queryTokens.allSatisfy({ haystack.contains($0) }) {
+                return line
+            }
+        }
+
+        // Adjacent pairs: a phrase the songwriter split across two lines.
+        // The folded query must appear as a contiguous substring of the
+        // combined text — tokens scattered across both lines do not match.
+        let foldedQuery = folded(query)
+        if lines.count >= 2, !foldedQuery.isEmpty {
+            for index in 0..<(lines.count - 1) {
+                let combined = folded(lines[index].text + " " + lines[index + 1].text)
+                if combined.contains(foldedQuery) {
+                    return lines[index]
+                }
+            }
+        }
+
+        return nil
     }
 
     /// The query's tokens: folded, split on whitespace. Empty for a blank

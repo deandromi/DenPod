@@ -39,6 +39,58 @@ public struct SonicDNA: Equatable, Sendable {
         }.prefix(limit).map(\.profile)
     }
 
+    /// A plain-language similarity: 100 means the same fingerprint, and the
+    /// value falls off exponentially with distance so a small spectral
+    /// difference still reads as "very similar" rather than "99%".
+    public func similarityPercent(to other: Self) -> UInt8 {
+        let d = distance(to: other)
+        if !d.isFinite || d < 0 { return 0 }
+        if d == 0 { return 100 }
+        return UInt8(clamping: Int(max(1.0, min(100.0, (exp(-d * 1.1) * 100.0).rounded()))))
+    }
+
+    /// Ranked neighbours with their similarity, for the companion's
+    /// "Find Similar" and the device's `.sim` sidecar alike.
+    public func nearestMatches(in library: [Self],
+                               limit: Int = SonicDNAMatches.maxMatches) -> [SonicDNAMatch] {
+        nearest(in: library, limit: limit).map {
+            SonicDNAMatch(hash: $0.hash, similarityPercent: similarityPercent(to: $0))
+        }
+    }
+
+    // MARK: - plain-language descriptors
+
+    /// The eight spectral bands, low to high, as a person names them.
+    public static let bandLabels: [String] =
+        ["Sub", "Bass", "Low", "Mid", "Upper", "Presence", "Brilliance", "Air"]
+
+    public var energyLabel: String {
+        switch energy {
+        case 0..<64: return "Calm"
+        case 64..<128: return "Moderate"
+        case 128..<192: return "Energetic"
+        default: return "Intense"
+        }
+    }
+
+    public var dynamicsLabel: String {
+        switch dynamics {
+        case 0..<64: return "Compressed"
+        case 64..<128: return "Balanced"
+        case 128..<192: return "Dynamic"
+        default: return "Wide"
+        }
+    }
+
+    public var pulseLabel: String {
+        switch pulse {
+        case 0..<40: return "Free-flowing"
+        case 40..<100: return "Gentle pulse"
+        case 100..<170: return "Steady groove"
+        default: return "Driving beat"
+        }
+    }
+
     private static let magic: UInt32 = 0x31534E44 // DNS1
     public var encoded: Data {
         var bytes = [UInt8](repeating: 0, count: 128)
@@ -176,6 +228,118 @@ public struct SonicDNA: Equatable, Sendable {
                     bands: spectrum.map { byte(sqrt($0 / total)) },
                     energy: byte(1 + log10(max(level, 1e-8)) / 3),
                     dynamics: byte((maximum - level) / maximum), bpm: beat.0, pulse: beat.1)
+    }
+}
+
+/// One neighbour in a `.sim` sidecar: the neighbour's fingerprint hash and
+/// how similar it sounds, as a whole percentage.
+public struct SonicDNAMatch: Equatable, Sendable {
+    public let hash: UInt64
+    public let similarityPercent: UInt8
+
+    public init(hash: UInt64, similarityPercent: UInt8) {
+        self.hash = hash
+        self.similarityPercent = similarityPercent
+    }
+}
+
+/// The 128-byte `Covers/<16-hex-lowercase>.sim` sidecar the iPod firmware
+/// reads for "Find Similar" on the device. The layout is fixed:
+///
+///   0..3     magic "DNM1" (0x314D4E44 little-endian)
+///   4..11    sourceHash (UInt64 LE)
+///   12       count (UInt8, 0...12)
+///   13..15   reserved, zero
+///   16..111  12 × UInt64 LE neighbour hashes (0 for unused slots)
+///   112..123 12 × UInt8 similarity percentages (0 for unused slots)
+///   124..127 RecordCRC32C.checksum(bytes[..<124]) (UInt32 LE)
+public struct SonicDNAMatches: Equatable, Sendable {
+    public static let maxMatches = 12
+
+    public let sourceHash: UInt64
+    public let matches: [SonicDNAMatch]
+
+    public init(sourceHash: UInt64, matches: [SonicDNAMatch]) {
+        self.sourceHash = sourceHash
+        self.matches = Array(matches.prefix(SonicDNAMatches.maxMatches))
+    }
+
+    private static let magic: UInt32 = 0x314D4E44 // "DNM1" LE
+
+    public var encoded: Data {
+        var bytes = [UInt8](repeating: 0, count: 128)
+        RecordBytes.put(Self.magic, into: &bytes, at: 0)
+        RecordBytes.put(sourceHash, into: &bytes, at: 4)
+        bytes[12] = UInt8(matches.count)
+        // 13..15 stay zero (reserved).
+        for (index, match) in matches.enumerated() {
+            RecordBytes.put(match.hash, into: &bytes, at: 16 + index * 8)
+            bytes[112 + index] = min(match.similarityPercent, 100)
+        }
+        RecordBytes.put(RecordCRC32C.checksum(bytes[..<124]), into: &bytes, at: 124)
+        return Data(bytes)
+    }
+
+    /// Decode a `.sim` sidecar, refusing anything that is not exactly the
+    /// record this type writes: wrong length, wrong magic, wrong source hash,
+    /// a count past the 12 slots, a percentage above 100, or a bad CRC-32C.
+    public static func decode(_ data: Data, hash: UInt64) -> Self? {
+        guard data.count == 128 else { return nil }
+        let b = Array(data)
+        guard RecordBytes.u32(b, at: 0) == magic,
+              RecordBytes.u64(b, at: 4) == hash,
+              RecordBytes.u32(b, at: 124) == RecordCRC32C.checksum(b[..<124])
+        else { return nil }
+        let count = Int(b[12])
+        guard count <= maxMatches else { return nil }
+        var matches: [SonicDNAMatch] = []
+        matches.reserveCapacity(count)
+        for index in 0..<count {
+            let neighbourHash = RecordBytes.u64(b, at: 16 + index * 8)
+            let pct = b[112 + index]
+            guard pct <= 100 else { return nil }
+            matches.append(SonicDNAMatch(hash: neighbourHash, similarityPercent: pct))
+        }
+        return Self(sourceHash: hash, matches: matches)
+    }
+
+    /// `Covers/<16-hex-lowercase>.sim` under the mounted volume.
+    public static func fileURL(hash: UInt64, mount: URL) -> URL {
+        DenPodCoverWriter.directory(in: mount)
+            .appendingPathComponent(String(format: "%016llx.sim", hash))
+    }
+
+    /// The cached sidecar for `hash`, or nil when the file is absent, a
+    /// symlink, the wrong size, or fails `decode`.
+    public static func cached(hash: UInt64, mount: URL) -> Self? {
+        let url = fileURL(hash: hash, mount: mount)
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]),
+              values.fileSize == 128, values.isSymbolicLink != true,
+              let data = try? Data(contentsOf: url)
+        else { return nil }
+        return decode(data, hash: hash)
+    }
+
+    /// Atomic write with the same symlink guard and read-back verification
+    /// `SonicDNA.write(to:)` uses.
+    public func write(to mount: URL) throws {
+        let url = Self.fileURL(hash: sourceHash, mount: mount)
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard directory.resolvingSymlinksInPath().deletingLastPathComponent().path ==
+              mount.resolvingSymlinksInPath().path
+        else { throw CocoaError(.fileWriteNoPermission) }
+        try encoded.write(to: url, options: .atomic)
+        guard Self.cached(hash: sourceHash, mount: mount) == self
+        else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    /// Build the sidecar for one profile against the library: the nearest
+    /// neighbours, each with its similarity percentage.
+    public static func build(for profile: SonicDNA, in library: [SonicDNA],
+                             limit: Int = maxMatches) -> Self {
+        Self(sourceHash: profile.hash,
+             matches: profile.nearestMatches(in: library, limit: limit))
     }
 }
 

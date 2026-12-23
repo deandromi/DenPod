@@ -4045,11 +4045,15 @@ public final class CompanionStore {
 
     /// Reuse a local copy only for identical bytes. A converted file must
     /// be analysed in its delivered form, even when the tags are unchanged.
+    /// After every profile is written, each track's `.sim` sidecar is built
+    /// from the full set so the device's "Find Similar" has neighbours to
+    /// name.
     private func writeProfiles(_ tracks: [DenPodIndexTrack], mount: URL,
                                deviceID: String) async -> String {
         var seen = Set<UInt64>()
         var failed = 0
         var written = 0
+        var allProfiles: [SonicDNA] = []
         let cancelLock = syncCancellationLock
         let cancelled: @Sendable () -> Bool = { cancelLock.withLock { $0 } }
         for (index, track) in tracks.enumerated() {
@@ -4060,7 +4064,9 @@ public final class CompanionStore {
             syncProgress = Double(index) / Double(tracks.count)
             statusMessage = "Sonic DNA · " + String(index + 1) + " of " + String(tracks.count)
             let profile = Task.detached(priority: .utility) { () -> SonicDNA? in
-                guard SonicDNA.cached(hash: hash, mount: mount) == nil else { return nil }
+                if let cached = SonicDNA.cached(hash: hash, mount: mount) {
+                    return cached
+                }
                 let deviceFile = mount.appendingPathComponent(track.path).standardizedFileURL
                     .resolvingSymlinksInPath()
                 guard deviceFile.path.hasPrefix(mount.resolvingSymlinksInPath().path + "/") else {
@@ -4074,19 +4080,53 @@ public final class CompanionStore {
             }
             do {
                 guard let result = try await profile.value else { continue }
+                allProfiles.append(result)
                 guard monitor.connectedDevice?.id == deviceID, !isCancellingSync else { break }
-                try await Task.detached(priority: .utility) {
-                    try result.write(to: mount)
-                }.value
-                written += 1
+                if SonicDNA.cached(hash: hash, mount: mount) == nil {
+                    try await Task.detached(priority: .utility) {
+                        try result.write(to: mount)
+                    }.value
+                    written += 1
+                }
             } catch is CancellationError {
                 break
             } catch {
                 failed += 1
             }
         }
+
+        // Build and write the `.sim` match sidecars now that every profile
+        // is known. Only when at least two profiles exist does "Find
+        // Similar" have anything to compare.
+        var linksWritten = 0
+        if !isCancellingSync, !Task.isCancelled,
+           monitor.connectedDevice?.id == deviceID, allProfiles.count >= 2 {
+            for profile in allProfiles {
+                if isCancellingSync || Task.isCancelled
+                    || monitor.connectedDevice?.id != deviceID { break }
+                let built = SonicDNAMatches.build(for: profile, in: allProfiles)
+                guard SonicDNAMatches.cached(hash: profile.hash, mount: mount) != built
+                else { continue }
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try built.write(to: mount)
+                    }.value
+                    linksWritten += 1
+                } catch is CancellationError {
+                    break
+                } catch {
+                    // A `.sim` that cannot be written is not a sync failure:
+                    // the `.dna` profiles are already on the volume.
+                }
+            }
+        }
+
         var note = written > 0 ? " Sonic DNA analysed " + String(written) + " tracks." : ""
         if failed > 0 { note += " Sonic DNA unavailable for " + String(failed) + " tracks." }
+        if linksWritten > 0 {
+            note += " Sonic DNA match links written for "
+                + String(linksWritten) + " tracks."
+        }
         return note
     }
 
@@ -4586,6 +4626,181 @@ public final class CompanionStore {
         formatter.allowedUnits = bytes >= 1_000_000_000
             ? [.useGB] : [.useMB, .useKB]
         return formatter.string(fromByteCount: Int64(clamping: bytes))
+    }
+
+    // MARK: - Sonic DNA and lyrics, interactive (user-initiated only)
+
+    /// The local Sonic DNA cache: `Application Support/DenPod/SonicDNA`.
+    /// Profiles analysed on demand are stored here so "Find Similar" works
+    /// without a device connected. Under XCTest this redirects into the
+    /// per-test temporary root so suites never pollute each other.
+    private var sonicDNACacheDirectory: URL {
+        if let testRoot = testRootToCleanUp {
+            return testRoot.appendingPathComponent("SonicDNA", isDirectory: true)
+        }
+        let support = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return support.appendingPathComponent("DenPod", isDirectory: true)
+            .appendingPathComponent("SonicDNA", isDirectory: true)
+    }
+
+    /// The low 8 bytes of a content hash as the `.dna`/`.sim` file name
+    /// carries them — the same little-endian reading `DenPodIndexTrack`
+    /// uses for the record's `content_hash` field.
+    private static func sonicHash(_ contentHash: ContentHash) -> UInt64 {
+        let digest = DenPodIndexWriter.hexBytes(contentHash.hex)
+        var value: UInt64 = 0
+        for index in 0..<min(8, digest.count) {
+            value |= UInt64(digest[index]) << (8 * UInt64(index))
+        }
+        return value
+    }
+
+    /// The local cache file for one track's Sonic DNA profile.
+    private func localSonicDNAURL(for hash: UInt64) -> URL {
+        sonicDNACacheDirectory.appendingPathComponent(
+            String(format: "%016llx.dna", hash))
+    }
+
+    /// Read a cached `.dna` from the local cache directory.
+    private func localCachedSonicDNA(hash: UInt64) -> SonicDNA? {
+        let url = localSonicDNAURL(for: hash)
+        guard let values = try? url.resourceValues(
+                  forKeys: [.fileSizeKey, .isSymbolicLinkKey]),
+              values.fileSize == 128, values.isSymbolicLink != true,
+              let data = try? Data(contentsOf: url)
+        else { return nil }
+        return SonicDNA.decode(data, hash: hash)
+    }
+
+    /// Write a profile into the local cache, best-effort.
+    private func cacheLocalSonicDNA(_ profile: SonicDNA) {
+        let directory = sonicDNACacheDirectory
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        try? profile.encoded.write(
+            to: localSonicDNAURL(for: profile.hash), options: .atomic)
+    }
+
+    /// The Mac file behind a track, when this session can reach it: the
+    /// staged copy first, then the connected device's mounted volume.
+    private func localFileURL(for track: Track) -> URL? {
+        if let staged = stagedFiles[track.contentHash],
+           FileManager.default.isReadableFile(atPath: staged.path) {
+            return staged
+        }
+        guard let mount = monitor.connectedDevice?.mountURL else { return nil }
+        let deviceFile = mount.appendingPathComponent(track.path)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        guard deviceFile.path.hasPrefix(
+                  mount.resolvingSymlinksInPath().path + "/"),
+              FileManager.default.isReadableFile(atPath: deviceFile.path)
+        else { return nil }
+        return deviceFile
+    }
+
+    /// The Sonic DNA profile for one track, if one is already cached —
+    /// from the connected device's `Covers/<hash>.dna` first, then the
+    /// local cache. Never analyses; that is `analyseSonicDNA(for:)`.
+    public func sonicDNA(for track: Track) async -> SonicDNA? {
+        let hash = Self.sonicHash(track.contentHash)
+        if let mount = monitor.connectedDevice?.mountURL,
+           let cached = SonicDNA.cached(hash: hash, mount: mount) {
+            return cached
+        }
+        return localCachedSonicDNA(hash: hash)
+    }
+
+    /// Analyse Sonic DNA for the given tracks on demand (user-initiated
+    /// only, §7.4). Reachable local or device audio files are analysed and
+    /// the resulting `.dna` profiles are stored in the local cache.
+    /// Returns the profiles keyed by their UInt64 fingerprint hash.
+    public func analyseSonicDNA(for tracks: [Track]) async -> [UInt64: SonicDNA] {
+        var results: [UInt64: SonicDNA] = [:]
+        for track in tracks {
+            if Task.isCancelled { break }
+            let hash = Self.sonicHash(track.contentHash)
+            if let existing = await sonicDNA(for: track) {
+                results[hash] = existing
+                continue
+            }
+            guard let file = localFileURL(for: track) else { continue }
+            do {
+                let profile = try await Task.detached(priority: .utility) {
+                    try SonicDNA.analyse(file, hash: hash)
+                }.value
+                cacheLocalSonicDNA(profile)
+                results[hash] = profile
+            } catch {
+                continue
+            }
+        }
+        return results
+    }
+
+    /// Find tracks that sound similar to the given one, ranked by
+    /// similarity. Profiles come from the device's `Covers/*.dna` and the
+    /// local cache across the current library; only tracks with a cached
+    /// profile participate. User-initiated only (§7.4).
+    public func findSimilarTracks(
+        to track: Track,
+        limit: Int = SonicDNAMatches.maxMatches
+    ) async -> [(track: Track, similarityPercent: UInt8)] {
+        guard let source = await sonicDNA(for: track) else { return [] }
+
+        // Gather every profile we already hold for the library tracks.
+        var profiles: [UInt64: SonicDNA] = [source.hash: source]
+        for candidate in libraryTracks {
+            if Task.isCancelled { break }
+            let hash = Self.sonicHash(candidate.contentHash)
+            if profiles[hash] != nil { continue }
+            if let profile = await sonicDNA(for: candidate) {
+                profiles[hash] = profile
+            }
+        }
+
+        let all = Array(profiles.values)
+        let matches = source.nearestMatches(in: all, limit: limit)
+
+        // Map fingerprint hashes back to library tracks.
+        var trackByHash: [UInt64: Track] = [:]
+        for candidate in libraryTracks {
+            trackByHash[Self.sonicHash(candidate.contentHash)] = candidate
+        }
+
+        return matches.compactMap { match in
+            guard let matched = trackByHash[match.hash] else { return nil }
+            return (track: matched, similarityPercent: match.similarityPercent)
+        }
+    }
+
+    /// Save a set of tracks as a playlist in one click, using the existing
+    /// playlist creation path so the result syncs like any other playlist.
+    public func createSimilarPlaylist(name: String, tracks: [Track]) {
+        addPlaylist(name: name, trackPaths: tracks.map(\.path))
+    }
+
+    /// Load the timed lyric lines for a track: the sidecar `.lrc` beside
+    /// the local audio file or on the connected device mount, or the
+    /// file's own embedded timed lyrics. Parsed without the device's
+    /// 96-line cap so Companion search covers the whole song.
+    public func loadLyricsLines(for track: Track) -> [LyricsLine] {
+        guard let file = localFileURL(for: track) else { return [] }
+
+        // Sidecar first (§7.5's file-first order).
+        if let sidecar = DenPodLyrics.sidecarURL(forAudioURL: file),
+           let data = try? Data(contentsOf: sidecar) {
+            let lines = DenPodLyrics.parseTimedLines(from: data)
+            if !lines.isEmpty { return lines }
+        }
+
+        // Embedded timed lyrics second.
+        if let embedded = DenPodLyrics.embeddedLyrics(at: file) {
+            return DenPodLyrics.parseTimedLines(from: embedded)
+        }
+
+        return []
     }
 }
 
