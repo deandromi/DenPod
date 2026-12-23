@@ -70,6 +70,17 @@
 /* §4.2: root plus three levels, and never a fifth. */
 #define DEN_UI_ROUTER_DEPTH 4u
 
+/* Offline Sonic DNA "Find similar" match rows (Extras -> Sonic DNA). */
+#define DEN_UI_SIMILAR_MAX 12u
+#define DEN_UI_SIMILAR_ROWS 4u
+
+typedef struct den_ui_similar_item
+{
+    const char *title;   /* UTF-8, track title */
+    const char *artist;  /* UTF-8, artist name (or NULL) */
+    const char *match;   /* UTF-8, e.g. "94%" */
+} den_ui_similar_item;
+
 /* §4.7's seven rows plus §5.6's accent, Repeat, ReplayGain, Brightness and
  * the header Battery icon and two player choices: fourteen rows, seven visible at a time. */
 #define DEN_UI_ROUTER_ROWS 14u
@@ -188,6 +199,13 @@ typedef struct den_ui_router
     uint8_t rounds_dirty;
     char journey[5][64];
     uint8_t journey_count;
+    const den_ui_similar_item *similar_items;
+    uint8_t similar_count;
+    uint8_t similar_open;
+    uint8_t similar_selected;
+    uint8_t similar_first;
+    uint8_t similar_play_pending;
+    uint8_t similar_play_index;
     den_ui_root root;                     /* owned screens and root state */
     den_ui_settings settings;
     den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
@@ -405,6 +423,18 @@ void den_ui_router_clear_sleep(den_ui_router *router);
  * any request nobody took, so a stale retry cannot fire on a later error.
  * A NULL router reads 0u. */
 uint8_t den_ui_router_take_error_retry(den_ui_router *router);
+
+/* Bind the offline Sonic DNA similar-track rows shown under Extras -> Sonic DNA.
+ * The caller owns the array and its strings; passing NULL or count 0 clears it. */
+void den_ui_router_set_similar(den_ui_router *router,
+                               const den_ui_similar_item *items,
+                               uint8_t count);
+
+/* Consume a one-shot "Play similar" confirmation from Extras -> Sonic DNA.
+ * Returns 1 and writes *out_start_index (0 = Play all from first match,
+ * k = start at match k) once; 0 otherwise. */
+uint8_t den_ui_router_take_similar_play(den_ui_router *router,
+                                        uint8_t *out_start_index);
 
 /* Show a screen the product enters without a button: charging on a cable, sync
  * on the companion, error on a failure, now playing from a row. Browsing screens

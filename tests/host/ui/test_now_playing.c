@@ -568,6 +568,119 @@ static int test_np_queue_sliding_window_out_of_window(void)
     return 0;
 }
 
+static int test_np_lyric_navigation_browse_seek_cancel(void)
+{
+    static const char *const lyrics[8] = {
+        "Line 0", "Line 1", "Line 2", "Line 3",
+        "Line 4", "Line 5", "Line 6", "Line 7"
+    };
+    den_ui_now_playing np;
+    uint32_t seek_idx = 99u;
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.view = (uint8_t)DEN_UI_NP_VIEW_LYRICS;
+    np.lyrics = lyrics;
+    np.lyric_count = 8u;
+    np.lyric_active = 2u;
+
+    /* Turning the wheel starts browsing from lyric_active and reaches every line. */
+    den_ui_now_playing_wheel(&np, 1);
+    CHECK_EQ(np.lyric_browsing, 1u);
+    CHECK_EQ(np.lyric_selected, 3u);
+    CHECK_EQ(np.lyric_first, 3u);
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+
+    /* Scroll all the way to the final line (index 7); window stays clamped at 3. */
+    den_ui_now_playing_wheel(&np, 10);
+    CHECK_EQ(np.lyric_selected, 7u);
+    CHECK_EQ(np.lyric_first, 3u);
+
+    /* Centre while browsing confirms seek without leaving LYRICS view. */
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, (uint8_t)DEN_UI_NP_VIEW_LYRICS);
+    CHECK_EQ(np.lyric_browsing, 0u);
+    CHECK_EQ(np.lyric_active, 7u);
+    CHECK_EQ(den_ui_now_playing_take_lyric_seek(&np, &seek_idx), 1u);
+    CHECK_EQ(seek_idx, 7u);
+    CHECK_EQ(den_ui_now_playing_take_lyric_seek(&np, &seek_idx), 0u);
+
+    /* Centre while NOT browsing cycles to QUEUE as usual. */
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, (uint8_t)DEN_UI_NP_VIEW_QUEUE);
+
+    /* Menu while browsing cancels browsing without leaving LYRICS; second Menu returns to FULL. */
+    np.view = (uint8_t)DEN_UI_NP_VIEW_LYRICS;
+    den_ui_now_playing_wheel(&np, -2);
+    CHECK_EQ(np.lyric_browsing, 1u);
+    CHECK_EQ(den_ui_now_playing_press_menu(&np), 0u);
+    CHECK_EQ(np.lyric_browsing, 0u);
+    CHECK_EQ(np.view, (uint8_t)DEN_UI_NP_VIEW_LYRICS);
+    CHECK_EQ(den_ui_now_playing_press_menu(&np), 0u);
+    CHECK_EQ(np.view, (uint8_t)DEN_UI_NP_VIEW_FULL);
+    return 0;
+}
+
+static int test_np_turntable_animation_and_artwork(void)
+{
+    den_ui_now_playing np;
+    den_rgb565 paused_cart;
+    den_rgb565 playing_cart;
+    uint32_t i;
+
+    /* Fill synthetic cover art with a distinctive bright tone so spinning
+     * album-cover labels are clearly distinguishable from the fallback label. */
+    for (i = 0u; i < (DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE); ++i)
+    {
+        cover_pattern[i] = 0x07E0u; /* distinct green */
+    }
+
+    /* 1) Playing vs Paused: tonearm cues from vinyl onto arm rest, and
+     *    Start/Stop + 33 RPM indicators light up in accent only while playing. */
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.view = (uint8_t)DEN_UI_NP_VIEW_LYRICS;
+    np.playing = 0u;
+    np.progress_255 = 255u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    /* Start/Stop LED bar at (28, 206) is muted when paused; arm parked at (120, 136). */
+    CHECK(pixel_at(28u, 206u) != palette.rgb[DEN_UI_ACCENT]);
+    paused_cart = pixel_at(120u, 136u);
+    CHECK_EQ(paused_cart, palette.rgb[DEN_UI_ACCENT]);
+
+    setup_frame();
+    np.playing = 1u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(28u, 206u), palette.rgb[DEN_UI_ACCENT]);
+    playing_cart = pixel_at(93u, 136u);
+    CHECK_EQ(playing_cart, palette.rgb[DEN_UI_ACCENT]);
+
+    /* 2) Track progress sweep: at progress=0 tonearm sits on outer groove (103,131). */
+    setup_frame();
+    np.progress_255 = 0u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(103u, 131u), palette.rgb[DEN_UI_ACCENT]);
+
+    /* 3) Rotation animates the vinyl label & strobe rim. */
+    setup_frame();
+    frame.motion.rotation = 0u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    {
+        den_rgb565 label_t0 = pixel_at(66u, 124u);
+        setup_frame();
+        frame.motion.rotation = 32u << 14; /* 90-degree turn */
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        CHECK(pixel_at(66u, 124u) != label_t0);
+    }
+
+    /* 4) Album cover artwork renders inside the rotating center label. */
+    setup_frame();
+    np.cover_112 = cover_pattern;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(74u, 134u), 0x07E0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "np_title_wrap", test_np_title_wrap },
     { "np_guards", test_np_guards },
@@ -575,6 +688,8 @@ static const struct den_test_case cases[] = {
     { "np_wheel_volume_and_queue", test_np_wheel_volume_and_queue },
     { "np_draw_all_views", test_np_draw_all_views },
     { "np_lyrics_scroll_and_carry_scrub", test_np_lyrics_scroll_and_carry_scrub },
+    { "np_lyric_navigation_browse_seek_cancel", test_np_lyric_navigation_browse_seek_cancel },
+    { "np_turntable_animation_and_artwork", test_np_turntable_animation_and_artwork },
     { "np_art_and_audio", test_np_art_and_audio },
     { "np_draw_clock_matches_full", test_np_draw_clock_matches_full },
     { "np_queue_sliding_window_matches_full",

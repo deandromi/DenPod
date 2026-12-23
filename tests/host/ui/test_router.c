@@ -1753,7 +1753,76 @@ static int test_motion(void)
     return 0;
 }
 
+static int test_sonic_dna_similar_navigation(void)
+{
+    static const den_ui_similar_item items[5] = {
+        { "Blue in Green", "Miles Davis", "96%" },
+        { "Flamenco Sketches", "Miles Davis", "91%" },
+        { "Nardis", "Bill Evans", "87%" },
+        { "Peace Piece", "Bill Evans", "84%" },
+        { "Idle Moments", "Grant Green", "79%" }
+    };
+    den_ui_router r;
+    uint8_t start_idx = 99u;
+    unsigned i;
+
+    setup_frame();
+    den_ui_router_init(&r);
+    r.now_playing.title = "So What";
+    r.now_playing.waveform_complete = 1u;
+    r.now_playing.bpm = 136u;
+    r.now_playing.energy = 142u;
+    for (i = 0u; i < 8u; ++i)
+        r.now_playing.bands[i] = (uint8_t)(40u + i * 24u);
+
+    den_ui_router_set_similar(&r, items, 5u);
+    CHECK_EQ(den_ui_router_show(&r, DEN_UI_SCREEN_GAMES), DEN_OK);
+    r.games.selected = 5u; /* Sonic DNA */
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(r.extras_page, 1u);
+    CHECK_EQ(r.similar_open, 0u);
+    CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
+
+    /* Centre on Sonic DNA opens the Similar Tracks list. */
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(r.similar_open, 1u);
+    CHECK_EQ(r.similar_selected, 0u);
+    CHECK_EQ(r.similar_first, 0u);
+    CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
+
+    /* Wheel scrolls through Play all (0) + 5 matches (1..5), sliding window. */
+    for (i = 0u; i < 6u; ++i)
+        CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    CHECK_EQ(r.similar_selected, 5u);
+    CHECK_EQ(r.similar_first, 2u);
+    CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
+
+    /* Menu steps back from Similar list to Sonic DNA chart; second Menu returns to Extras. */
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(r.similar_open, 0u);
+    CHECK_EQ(r.extras_page, 1u);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(r.extras_page, 0u);
+
+    /* Re-open, select row 3 (match index 2 = Nardis) and press Centre -> Now Playing. */
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    CHECK_EQ(r.similar_selected, 3u);
+    CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(r.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(r.similar_open, 0u);
+    CHECK_EQ(r.extras_page, 0u);
+    CHECK_EQ(den_ui_router_take_similar_play(&r, &start_idx), 1u);
+    CHECK_EQ(start_idx, 2u);
+    CHECK_EQ(den_ui_router_take_similar_play(&r, &start_idx), 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    {"sonic_dna_similar_navigation", test_sonic_dna_similar_navigation},
     {"playlist_return",test_playlist_return},
     {"navigation_and_vinyl",test_navigation_motion},
     {"motion_wrap_and_interrupt",test_motion},

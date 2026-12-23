@@ -59,6 +59,9 @@ typedef struct den_ui_now_playing
     uint8_t progress_style;
     uint8_t waveform[DEN_UI_NP_LEVELS];
     uint8_t bands[8], bpm;
+    uint8_t energy;             /* Sonic DNA energy (0..255) */
+    uint8_t dynamics;           /* Sonic DNA dynamics (0..255) */
+    uint8_t pulse;              /* Sonic DNA rhythmic confidence (0..255) */
     uint8_t waveform_complete;
     uint8_t show_format;        /* §4.4: format/bitrate toggleable in Settings */
     uint8_t progress_255;       /* 0..255 track progress */
@@ -84,6 +87,10 @@ typedef struct den_ui_now_playing
     uint32_t lyric_first;       /* top visible lyric line */
     uint16_t lyric_fraction;
     uint32_t lyric_active;      /* highlighted lyric line */
+    uint32_t lyric_selected;    /* wheel-targeted lyric line while browsing */
+    uint32_t lyric_seek_index;  /* confirmed lyric line awaiting firmware seek */
+    uint8_t lyric_browsing;     /* non-zero while user scrolled to pick a line */
+    uint8_t lyric_seek_pending; /* one-shot flag consumed by firmware */
 
     const den_ui_np_queue_item *queue;
     uint32_t queue_count;
@@ -98,8 +105,14 @@ typedef struct den_ui_now_playing
 
 void den_ui_now_playing_init(den_ui_now_playing *np);
 
-/* Cycle to the next view in the 4-view stack (§4.4). */
+/* Cycle to the next view in the 4-view stack (§4.4), or confirm a browsed
+ * lyric line for seek when lyric_browsing is active. */
 void den_ui_now_playing_press_center(den_ui_now_playing *np);
+
+/* Consume a pending lyric-line seek confirmed by Centre. Returns 1 and writes
+ * *out_index once; 0 otherwise. */
+uint8_t den_ui_now_playing_take_lyric_seek(den_ui_now_playing *np,
+                                           uint32_t *out_index);
 
 /* Handle Menu (§4.6): returns 0 if it stepped back to FULL from another view,
  * or 1 if already at FULL (caller should leave Now Playing). */

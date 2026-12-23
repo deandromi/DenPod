@@ -228,7 +228,10 @@ static uint8_t den_ui_router_push(den_ui_router *router, den_ui_screen screen)
     if (screen == DEN_UI_SCREEN_SETTINGS)
         router->category = router->category_row = 0u;
     if (screen == DEN_UI_SCREEN_GAMES)
+    {
         router->extras_page = 0u;
+        router->similar_open = 0u;
+    }
     router->active = screen;
     return 1u;
 }
@@ -482,6 +485,23 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
             else if (delta < 0 && router->games.selected)
                 --router->games.selected;
         }
+        else if (router->extras_page == 1u && router->similar_open != 0u &&
+                 router->similar_count > 0u)
+        {
+            uint32_t total = (uint32_t)router->similar_count + 1u;
+            int32_t next = (int32_t)router->similar_selected + delta;
+            if (next < 0) next = 0;
+            if ((uint32_t)next >= total) next = (int32_t)(total - 1u);
+            router->similar_selected = (uint8_t)next;
+            if (router->similar_selected < router->similar_first)
+                router->similar_first = router->similar_selected;
+            if ((uint32_t)(router->similar_selected - router->similar_first)
+                >= DEN_UI_SIMILAR_ROWS)
+            {
+                router->similar_first =
+                    (uint8_t)((router->similar_selected - DEN_UI_SIMILAR_ROWS) + 1u);
+            }
+        }
         break;
     case DEN_UI_SCREEN_GAME2048:
     case DEN_UI_SCREEN_SUDOKU:
@@ -724,9 +744,43 @@ static void den_ui_router_center(den_ui_router *router)
         break;
     case DEN_UI_SCREEN_GAMES:
     {
+        if (router->extras_page == 1u)
+        {
+            if (router->similar_open == 0u)
+            {
+                if ((router->similar_count > 0u) && (router->similar_items != NULL))
+                {
+                    router->similar_open = 1u;
+                    router->similar_selected = 0u;
+                    router->similar_first = 0u;
+                }
+            }
+            else if ((router->similar_count > 0u) && (router->similar_items != NULL))
+            {
+                uint8_t start = (router->similar_selected > 0u)
+                                    ? (uint8_t)(router->similar_selected - 1u)
+                                    : 0u;
+                if (start >= router->similar_count)
+                {
+                    start = 0u;
+                }
+                router->similar_play_index = start;
+                router->similar_play_pending = 1u;
+                router->similar_open = 0u;
+                router->extras_page = 0u;
+                (void)den_ui_router_push_or_replace(router,
+                                                    DEN_UI_SCREEN_NOW_PLAYING);
+            }
+            break;
+        }
+        if (router->extras_page != 0u)
+        {
+            break;
+        }
         if (router->games.selected >= 5u)
         {
             router->extras_page = (uint8_t)(router->games.selected - 4u);
+            router->similar_open = 0u;
             break;
         }
         router->history_open = 0u;
@@ -900,6 +954,11 @@ static void den_ui_router_menu(den_ui_router *router)
     }
     if (router->active == DEN_UI_SCREEN_GAMES && router->extras_page)
     {
+        if (router->extras_page == 1u && router->similar_open != 0u)
+        {
+            router->similar_open = 0u;
+            return;
+        }
         router->extras_page = 0u;
         return;
     }
@@ -978,6 +1037,13 @@ void den_ui_router_init(den_ui_router *router)
     router->settings.count_text = "14 items";
     router->category = router->category_row = router->extras_page = 0u;
     router->history_index = router->history_open = router->rounds_dirty = router->journey_count = 0u;
+    router->similar_items = NULL;
+    router->similar_count = 0u;
+    router->similar_open = 0u;
+    router->similar_selected = 0u;
+    router->similar_first = 0u;
+    router->similar_play_pending = 0u;
+    router->similar_play_index = 0u;
     for (i = 0u; i < 5u; ++i)
     {
         uint32_t j;
@@ -2165,6 +2231,150 @@ den_err den_ui_router_handle_event(den_ui_router *router,
     return DEN_OK;
 }
 
+static const char *sonic_energy_label(uint8_t energy)
+{
+    if (energy < 64u) return "Calm";
+    if (energy < 128u) return "Moderate";
+    if (energy < 192u) return "Energetic";
+    return "Intense";
+}
+
+void den_ui_router_set_similar(den_ui_router *router,
+                               const den_ui_similar_item *items,
+                               uint8_t count)
+{
+    if (router == NULL)
+    {
+        return;
+    }
+    if ((items == NULL) || (count == 0u))
+    {
+        router->similar_items = NULL;
+        router->similar_count = 0u;
+        router->similar_open = 0u;
+        router->similar_selected = 0u;
+        router->similar_first = 0u;
+        return;
+    }
+    if (count > DEN_UI_SIMILAR_MAX)
+    {
+        count = (uint8_t)DEN_UI_SIMILAR_MAX;
+    }
+    router->similar_items = items;
+    router->similar_count = count;
+    if (router->similar_selected > count)
+    {
+        router->similar_selected = 0u;
+        router->similar_first = 0u;
+    }
+}
+
+uint8_t den_ui_router_take_similar_play(den_ui_router *router,
+                                        uint8_t *out_start_index)
+{
+    if ((router == NULL) || (router->similar_play_pending == 0u))
+    {
+        return 0u;
+    }
+    if (out_start_index != NULL)
+    {
+        *out_start_index = router->similar_play_index;
+    }
+    router->similar_play_pending = 0u;
+    return 1u;
+}
+
+static den_err draw_similar_list(den_ui_frame *f, const den_ui_router *r)
+{
+    char count_buf[16];
+    char num_buf[12];
+    uint32_t total = (uint32_t)r->similar_count + 1u;
+    unsigned row;
+    unsigned k = 0u;
+    const char *suffix = (r->similar_count == 1u) ? " match" : " matches";
+
+    den_ui_games_fmt_u32(num_buf, sizeof num_buf, r->similar_count);
+    while ((num_buf[k] != '\0') && (k < (sizeof count_buf - 1u)))
+    {
+        count_buf[k] = num_buf[k];
+        ++k;
+    }
+    while ((*suffix != '\0') && (k < (sizeof count_buf - 1u)))
+    {
+        count_buf[k++] = *suffix++;
+    }
+    count_buf[k] = '\0';
+
+    den_ui_albums_draw_header(f, "Similar Tracks", count_buf, DEN_UI_ROOM_QUIET);
+
+    for (row = 0u; row < DEN_UI_SIMILAR_ROWS; ++row)
+    {
+        uint32_t idx = (uint32_t)r->similar_first + row;
+        int16_t row_y = (int16_t)(48 + (int)row * 46 + den_ui_arrival_y(&f->motion, row));
+        uint8_t is_sel = (uint8_t)(idx == r->similar_selected);
+
+        if (idx >= total)
+        {
+            break;
+        }
+        if (is_sel)
+        {
+            den_ui_rect bar;
+            bar.x = 0u;
+            bar.y = (uint16_t)(row_y + 6 + f->motion.dy);
+            bar.w = 3u;
+            bar.h = 26u;
+            (void)den_ui_fill(f, bar, DEN_UI_ACCENT);
+        }
+        if (idx == 0u)
+        {
+            (void)den_ui_type_draw_width(f, DEN_UI_NAME, 12, (int16_t)(row_y + 18),
+                                         "Play all similar",
+                                         is_sel ? DEN_UI_ACCENT : DEN_UI_INK, 296u);
+            (void)den_ui_type_draw_width(f, DEN_UI_META, 12, (int16_t)(row_y + 34),
+                                         "Queue matched tracks in order",
+                                         DEN_UI_MUTED, 296u);
+        }
+        else if (r->similar_items != NULL)
+        {
+            const den_ui_similar_item *it = &r->similar_items[idx - 1u];
+            uint16_t match_w = 0u;
+
+            if (it->match != NULL)
+            {
+                uint32_t mw = den_ui_type_width(DEN_UI_META, it->match);
+                if (mw < 60u)
+                {
+                    match_w = (uint16_t)(mw + 10u);
+                    (void)den_ui_type_draw(f, DEN_UI_META,
+                                           (uint16_t)(308u - mw),
+                                           (int16_t)(row_y + 18),
+                                           it->match,
+                                           is_sel ? DEN_UI_ACCENT : DEN_UI_MUTED);
+                }
+            }
+            if (it->title != NULL)
+            {
+                (void)den_ui_type_draw_width(f, DEN_UI_NAME, 12,
+                                             (int16_t)(row_y + 18), it->title,
+                                             is_sel ? DEN_UI_ACCENT : DEN_UI_INK,
+                                             (uint16_t)(296u - match_w));
+            }
+            if (it->artist != NULL)
+            {
+                (void)den_ui_type_draw_width(f, DEN_UI_META, 12,
+                                             (int16_t)(row_y + 34), it->artist,
+                                             DEN_UI_MUTED, 296u);
+            }
+        }
+        if ((row + 1u) < DEN_UI_SIMILAR_ROWS && (idx + 1u) < total)
+        {
+            (void)den_ui_hairline(f, 12u, (uint16_t)(row_y + 43), 296u);
+        }
+    }
+    return DEN_OK;
+}
+
 static den_err draw_discovery(den_ui_frame *f, const den_ui_router *r)
 {
     const den_ui_now_playing *np = &r->now_playing;
@@ -2185,9 +2395,13 @@ static den_err draw_discovery(den_ui_frame *f, const den_ui_router *r)
         }
         return DEN_OK;
     }
+    if ((r->similar_open != 0u) && (r->similar_count > 0u) && (r->similar_items != NULL))
+    {
+        return draw_similar_list(f, r);
+    }
     den_ui_albums_draw_header(f, "Sonic DNA", NULL, DEN_UI_ROOM_QUIET);
     if (np->title)
-        (void)den_ui_type_draw_width(f, DEN_UI_NAME, 12, 65, np->title, DEN_UI_INK, 296);
+        (void)den_ui_type_draw_width(f, DEN_UI_NAME, 12, 60, np->title, DEN_UI_INK, 296);
     if (!np->waveform_complete || !np->title)
     {
         den_ui_type_draw_centered(f, DEN_UI_INFO, 123, np->title ?
@@ -2196,16 +2410,49 @@ static den_err draw_discovery(den_ui_frame *f, const den_ui_router *r)
     }
     for (i = 0; i < 8; ++i)
     {
-        uint16_t height = (uint16_t)(1u + ((np->bands[i]*96u)>>8));
+        uint16_t height = (uint16_t)(1u + ((np->bands[i]*78u)>>8));
         height=(uint16_t)den_ui_between(1,height,den_ui_arrival(&f->motion,i));
-        den_ui_rect bar = {(uint16_t)(14u+i*37u),(uint16_t)(178u-height),32u,height};
+        den_ui_rect bar = {(uint16_t)(14u+i*37u),(uint16_t)(152u-height),32u,height};
         (void)den_ui_fill(f, bar, DEN_UI_ACCENT);
     }
-    (void)den_ui_type_draw(f,DEN_UI_META,12,195,"Bass",DEN_UI_MUTED);
-    (void)den_ui_type_draw(f,DEN_UI_META,278,195,"Treble",DEN_UI_MUTED);
+    (void)den_ui_type_draw(f,DEN_UI_META,12,167,"Bass",DEN_UI_MUTED);
+    (void)den_ui_type_draw(f,DEN_UI_META,278,167,"Treble",DEN_UI_MUTED);
     den_ui_games_fmt_u32(bpm, sizeof bpm, np->bpm);
-    (void)den_ui_type_draw(f,DEN_UI_INFO,12,224,"Tempo (BPM)",DEN_UI_MUTED);
-    (void)den_ui_type_draw(f,DEN_UI_INFO,112,224,np->bpm ? bpm : "Unknown",DEN_UI_INK);
+    (void)den_ui_type_draw(f,DEN_UI_INFO,12,191,"BPM",DEN_UI_MUTED);
+    (void)den_ui_type_draw(f,DEN_UI_INFO,48,191,np->bpm ? bpm : "Free",DEN_UI_INK);
+    (void)den_ui_type_draw(f,DEN_UI_INFO,148,191,"Energy",DEN_UI_MUTED);
+    (void)den_ui_type_draw(f,DEN_UI_INFO,204,191,sonic_energy_label(np->energy),DEN_UI_INK);
+    (void)den_ui_hairline(f, 12u, 204u, 296u);
+    if ((r->similar_count > 0u) && (r->similar_items != NULL))
+    {
+        char cnt[16];
+        char nb[12];
+        unsigned k = 0u;
+        const char *sfx = (r->similar_count == 1u) ? " song" : " songs";
+        uint32_t cw;
+
+        den_ui_games_fmt_u32(nb, sizeof nb, r->similar_count);
+        while ((nb[k] != '\0') && (k < (sizeof cnt - 1u)))
+        {
+            cnt[k] = nb[k];
+            ++k;
+        }
+        while ((*sfx != '\0') && (k < (sizeof cnt - 1u)))
+        {
+            cnt[k++] = *sfx++;
+        }
+        cnt[k] = '\0';
+        (void)den_ui_type_draw(f, DEN_UI_INFO, 12, 226,
+                               "Centre - Find similar", DEN_UI_ACCENT);
+        cw = den_ui_type_width(DEN_UI_META, cnt);
+        (void)den_ui_type_draw(f, DEN_UI_META, (uint16_t)(308u - cw), 226,
+                               cnt, DEN_UI_MUTED);
+    }
+    else
+    {
+        (void)den_ui_type_draw(f, DEN_UI_META, 12, 226,
+                               "Sync more tracks to find similar", DEN_UI_MUTED);
+    }
     return DEN_OK;
 }
 
@@ -2509,7 +2756,10 @@ static int focus_position(const den_ui_router *r, int *x, uint32_t *tile)
     switch (r->active)
     {
     case DEN_UI_SCREEN_SETTINGS: return 28*r->category_row;
-    case DEN_UI_SCREEN_GAMES: return 25*r->games.selected+(r->games.selected>=5u ? 8 : 0);
+    case DEN_UI_SCREEN_GAMES:
+        if (r->extras_page == 1u && r->similar_open != 0u)
+            return 46*(int)(r->similar_selected - r->similar_first);
+        return 25*r->games.selected+(r->games.selected>=5u ? 8 : 0);
     case DEN_UI_SCREEN_EQUALIZER: return 33*r->equalizer.selected_band;
     case DEN_UI_SCREEN_CHESS:
         *x=24*(r->chess.cursor&7);
@@ -2537,9 +2787,12 @@ static int focus_position(const den_ui_router *r, int *x, uint32_t *tile)
         break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         if (np->view==DEN_UI_NP_VIEW_QUEUE) return 30*(int)(np->queue_selected-np->queue_first);
-        if (np->view==DEN_UI_NP_VIEW_LYRICS && np->lyric_active>=np->lyric_first &&
-            np->lyric_active-np->lyric_first<DEN_UI_NP_LYRIC_ROWS)
-            return 28*(int)(np->lyric_active-np->lyric_first);
+        if (np->view==DEN_UI_NP_VIEW_LYRICS)
+        {
+            uint32_t focus_line = np->lyric_browsing ? np->lyric_selected : np->lyric_active;
+            if (focus_line>=np->lyric_first && focus_line-np->lyric_first<DEN_UI_NP_LYRIC_ROWS)
+                return 28*(int)(focus_line-np->lyric_first);
+        }
         break;
     case DEN_UI_SCREEN_ALBUMS: if (l->albums) *tile=l->albums->selected; break;
     case DEN_UI_SCREEN_ARTISTS: if (l->artists) *tile=l->artists->selected; break;
@@ -2557,7 +2810,7 @@ static void sample_navigation(den_ui_motion *m,const den_ui_router *r,uint32_t n
     uint32_t tile;
     int y=focus_position(r,&x,&tile);
     unsigned pane = r->active==DEN_UI_SCREEN_SETTINGS ? r->category :
-                    r->active==DEN_UI_SCREEN_GAMES ? r->extras_page :
+                    r->active==DEN_UI_SCREEN_GAMES ? (unsigned)(r->extras_page + (r->similar_open ? 4u : 0u)) :
                     r->active==DEN_UI_SCREEN_NOW_PLAYING ? r->now_playing.view :
                     is_game(r->active) && r->game_options ? 1u+r->history_open : 0u;
     if (changed || pane!=m->pane)
