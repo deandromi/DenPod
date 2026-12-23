@@ -1590,9 +1590,154 @@ static int case_carry_manual_ignored_and_natural_end_drop(void)
     return 0;
 }
 
+struct test_sim_ctx
+{
+    uint8_t bytes[128];
+    uint8_t present;
+};
+
+static int test_sim_cover_read(void *context, const char *path,
+                               void *buffer, size_t capacity,
+                               size_t *out_size)
+{
+    const struct test_sim_ctx *ctx = (const struct test_sim_ctx *)context;
+    size_t len;
+
+    if ((ctx == NULL) || (ctx->present == 0u) || (path == NULL)
+        || (buffer == NULL) || (capacity < 128u))
+        return -1;
+    len = strlen(path);
+    if ((len < 4u) || (strcmp(path + len - 4u, ".sim") != 0))
+        return -1;
+    memcpy(buffer, ctx->bytes, 128u);
+    if (out_size != NULL)
+        *out_size = 128u;
+    return 0;
+}
+
+static void build_dnm1(uint8_t out[128], uint64_t source_hash,
+                       const uint64_t *neighbors, const uint8_t *pcts,
+                       uint8_t count)
+{
+    uint32_t crc;
+    unsigned i;
+
+    memset(out, 0, 128u);
+    out[0] = 'D';
+    out[1] = 'N';
+    out[2] = 'M';
+    out[3] = '1';
+    put_le64(&out[4], source_hash);
+    out[12] = count;
+    for (i = 0u; i < count; ++i)
+    {
+        put_le64(&out[16u + i * 8u], neighbors[i]);
+        out[112u + i] = pcts[i];
+    }
+    crc = den_crc32c(0u, out, 124u);
+    put_le32(&out[124], crc);
+}
+
+static int case_lyric_seek_and_sonic_dna_similar(void)
+{
+    struct test_sim_ctx sim;
+    uint64_t src_hash = 0x100001003ULL;
+    uint64_t neighbors[2] = { 0x10000100aULL, 0x100001011ULL };
+    uint8_t pcts[2] = { 94u, 81u };
+    den_model_track t0, t1, t2;
+    uint8_t sim_count = 0u;
+    const den_model_track *sim_tracks;
+
+    if (boot_full_env(1u) != 0)
+        return 1;
+    if (open_fixture_library(30u) != 0)
+        return 1;
+
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 100);
+    build_wav(&wav_b, WAV_SMALL_FRAMES, 200);
+
+    t0 = den_library_bridge_find_by_hash(&library, src_hash);
+    t1 = den_library_bridge_find_by_hash(&library, neighbors[0]);
+    t2 = den_library_bridge_find_by_hash(&library, neighbors[1]);
+    CHECK(t0 != DEN_MODEL_TRACK_NONE);
+    CHECK(t1 != DEN_MODEL_TRACK_NONE);
+    CHECK(t2 != DEN_MODEL_TRACK_NONE);
+
+    src_map.wav_a_track = t0;
+    src_map.wav_b_track = t1;
+
+    /* 1) Lyric Navigation: browse -> Centre seeks to line timestamp & resumes. */
+    lrc_ctx.text =
+        "[00:00.01]Opening line\n[00:00.05]Second verse\n[00:00.08]Chorus line\n";
+    den_library_bridge_set_lrc_reader(&library, test_lrc_read, &lrc_ctx);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, t0, 0u), 1);
+    app.ui_router.now_playing.playing = 1u;
+    for (unsigned pass = 0u; pass < 4u; ++pass)
+        den_playback_bridge_service(&playback);
+    CHECK_EQ(playback.started, 1u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_count, 3u);
+
+    /* Pause, enter Lyrics view, scroll to line 2 ("Chorus line" at 80 ms), seek. */
+    playback.running = 0u;
+    app.ui_router.now_playing.playing = 0u;
+    app.ui_router.now_playing.view = (uint8_t)DEN_UI_NP_VIEW_LYRICS;
+    den_playback_bridge_note_lyric_scroll(&playback);
+    den_ui_now_playing_wheel(&app.ui_router.now_playing, 2);
+    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 1u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_selected, 2u);
+    CHECK_EQ(den_playback_bridge_seek_lyric(&playback, 2u), DEN_OK);
+    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 0u);
+    CHECK_EQ(playback.lyric_user_scrolled, 0u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_active, 2u);
+    CHECK_EQ(den_model_playback_elapsed(&playback.playback), 80u);
+    CHECK_EQ(playback.running, 1u);
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+
+    /* Menu cancel helper resets lyric_user_scrolled and lyric_browsing. */
+    den_playback_bridge_note_lyric_scroll(&playback);
+    app.ui_router.now_playing.lyric_browsing = 1u;
+    den_playback_bridge_reset_lyric_scroll(&playback);
+    CHECK_EQ(playback.lyric_user_scrolled, 0u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 0u);
+
+    /* 2) Sonic DNA .sim (DNM1): corrupted CRC is rejected, valid loads & plays. */
+    memset(&sim, 0, sizeof sim);
+    sim.present = 1u;
+    build_dnm1(sim.bytes, src_hash, neighbors, pcts, 2u);
+    sim.bytes[50] ^= 0xFFu; /* break CRC */
+    den_library_bridge_set_cover_reader(&library, test_sim_cover_read, &sim);
+    CHECK_EQ(den_library_bridge_load_similar(&library, src_hash), 0u);
+    CHECK_EQ(app.ui_router.similar_count, 0u);
+
+    build_dnm1(sim.bytes, src_hash, neighbors, pcts, 2u);
+    CHECK_EQ(den_library_bridge_load_similar(&library, src_hash), 2u);
+    CHECK_EQ(app.ui_router.similar_count, 2u);
+    CHECK(app.ui_router.similar_items[0].title != NULL);
+    CHECK(app.ui_router.similar_items[0].title[0] != '\0');
+    CHECK_STR(app.ui_router.similar_items[0].match, "94%");
+    CHECK_STR(app.ui_router.similar_items[1].match, "81%");
+
+    sim_tracks = den_library_bridge_similar_tracks(&library, &sim_count);
+    CHECK(sim_tracks != NULL);
+    CHECK_EQ(sim_count, 2u);
+    CHECK_EQ(sim_tracks[0], t1);
+    CHECK_EQ(sim_tracks[1], t2);
+
+    /* Play all similar -> queues t1 followed by t2 and starts playing t1. */
+    CHECK_EQ(den_playback_bridge_play_similar(&playback, 0u), 1);
+    CHECK_EQ(playback.current, t1);
+    CHECK_EQ(den_model_queue_count(&playback.queue), 2u);
+    CHECK_EQ(playback.running, 1u);
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "lyric seek on Centre and Sonic DNA DNM1 similar queue",
+          case_lyric_seek_and_sonic_dna_similar },
         { "prefs extra settings, queue, failure and settings.bin import",
           case_prefs_extra_and_import_settings },
         { "library bridge hash, seek anchors, ladder letter and lrc",

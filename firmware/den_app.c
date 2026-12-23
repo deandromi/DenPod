@@ -98,6 +98,8 @@ static void app_snapshot_take(den_app *app)
     app->snap_lyrics = app->ui_router.now_playing.lyrics;
     app->snap_lyric_count = app->ui_router.now_playing.lyric_count;
     app->snap_lyric_first = app->ui_router.now_playing.lyric_first;
+    app->snap_lyric_selected = app->ui_router.now_playing.lyric_selected;
+    app->snap_lyric_browsing = app->ui_router.now_playing.lyric_browsing;
     app->snap_queue = app->ui_router.now_playing.queue;
     app->snap_queue_count = app->ui_router.now_playing.queue_count;
     app->snap_queue_selected = app->ui_router.now_playing.queue_selected;
@@ -148,6 +150,8 @@ static uint8_t app_np_clock_only_ok(const den_app *app)
         || (np->lyrics != app->snap_lyrics)
         || (np->lyric_count != app->snap_lyric_count)
         || (np->lyric_first != app->snap_lyric_first)
+        || (np->lyric_selected != app->snap_lyric_selected)
+        || (np->lyric_browsing != app->snap_lyric_browsing)
         || (np->queue != app->snap_queue)
         || (np->queue_count != app->snap_queue_count)
         || (np->queue_selected != app->snap_queue_selected)
@@ -2231,6 +2235,31 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
                     den_playback_bridge_select_audiobook(
                         app->playback, app->audiobook_detail.selected);
                 }
+                else if (app->playback != NULL)
+                {
+                    uint32_t lyric_idx = 0u;
+                    uint8_t similar_start = 0u;
+
+                    if (den_ui_now_playing_take_lyric_seek(
+                            &app->ui_router.now_playing, &lyric_idx)
+                        != 0u)
+                    {
+                        (void)den_playback_bridge_seek_lyric(app->playback,
+                                                             lyric_idx);
+                        handled = 1u;
+                    }
+                    else if (den_ui_router_take_similar_play(&app->ui_router,
+                                                             &similar_start)
+                             != 0u)
+                    {
+                        if (den_playback_bridge_play_similar(app->playback,
+                                                             similar_start)
+                            != 0)
+                        {
+                            handled = 1u;
+                        }
+                    }
+                }
             }
         }
         else if (((ev.down & DEN_INPUT_BTN_CENTRE) != 0u)
@@ -2512,7 +2541,17 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         }
         else
         {
+            uint8_t was_lyric_browsing = (uint8_t)(
+                (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                && (app->ui_router.now_playing.view
+                    == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
+                && (app->ui_router.now_playing.lyric_browsing != 0u));
+
             app_dispatch(app, DEN_UI_INPUT_MENU, &handled);
+            if ((was_lyric_browsing != 0u) && (app->playback != NULL))
+            {
+                den_playback_bridge_reset_lyric_scroll(app->playback);
+            }
         }
     }
     else if ((ev.down & DEN_INPUT_BTN_MENU) != 0u)

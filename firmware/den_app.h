@@ -324,6 +324,8 @@ struct den_app
     const char          *snap_queue_count_text;
     uint32_t             snap_lyric_count;
     uint32_t             snap_lyric_first;
+    uint32_t             snap_lyric_selected;
+    uint8_t              snap_lyric_browsing;
     uint32_t             snap_queue_count;
     uint32_t             snap_queue_selected;
     uint32_t             snap_queue_first;

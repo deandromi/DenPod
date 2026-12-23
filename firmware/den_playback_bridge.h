@@ -427,6 +427,19 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge);
 /* Notify that the user manually scrolled the Lyrics view with the wheel. */
 void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge);
 
+/* Cancel manual lyric browsing and snap the Lyrics window back to live follow. */
+void den_playback_bridge_reset_lyric_scroll(den_playback_bridge *bridge);
+
+/* Seek playback to the timestamp of timed lyric line `lyric_index`, resume
+ * live auto-scroll and start playback if paused. */
+den_err den_playback_bridge_seek_lyric(den_playback_bridge *bridge,
+                                       uint32_t lyric_index);
+
+/* Queue the currently loaded Sonic DNA similar tracks starting at `start_index`
+ * and begin playback. Returns 1 when a queue was started, 0 otherwise. */
+int den_playback_bridge_play_similar(den_playback_bridge *bridge,
+                                     uint8_t start_index);
+
 /* Kept for source compatibility with settings imports. The device root owns
  * the one sleep timer now, so the bridge has no per-track countdown or fade
  * and this is a harmless no-op. */

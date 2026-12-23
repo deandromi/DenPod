@@ -353,6 +353,17 @@ typedef struct den_library_bridge
     den_library_settings_read_fn settings_read;
     void *settings_context;
 
+    /* Offline Sonic DNA "Find similar" matches loaded from Covers/<hash>.sim
+     * (128-byte DNM1 record). Resolved against the open index so the router
+     * draws titles, artists and match percentages with zero heap allocation. */
+    den_model_track similar_tracks[DEN_UI_SIMILAR_MAX];
+    den_ui_similar_item similar_items[DEN_UI_SIMILAR_MAX];
+    char similar_titles[DEN_UI_SIMILAR_MAX][DEN_LIBRARY_TRACK_TITLE_BYTES];
+    char similar_artists[DEN_UI_SIMILAR_MAX][DEN_LIBRARY_ARTIST_NAME_BYTES];
+    char similar_pcts[DEN_UI_SIMILAR_MAX][6];
+    uint8_t similar_count;
+    uint64_t similar_loaded_hash;
+
     char error_code[12];
     char error_title[48];
     char error_detail[64];
@@ -548,6 +559,14 @@ void den_library_bridge_set_cover_reader(den_library_bridge *bridge,
  * it; the playback bridge copies nothing and points Now Playing at it. */
 void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
                                  den_ui_now_playing *np);
+/* Load the offline Sonic DNA matches (Covers/<hash>.sim, 128-byte DNM1),
+ * resolve them against the index and bind them to the router. Returns the
+ * number of resolved similar tracks (0..DEN_UI_SIMILAR_MAX). */
+uint8_t den_library_bridge_load_similar(den_library_bridge *bridge,
+                                        uint64_t content_hash);
+/* Resolved similar tracks from the last load_similar call. */
+const den_model_track *den_library_bridge_similar_tracks(
+    const den_library_bridge *bridge, uint8_t *out_count);
 const den_rgb565 *den_library_bridge_cover_112(den_library_bridge *bridge,
                                                uint64_t content_hash);
 

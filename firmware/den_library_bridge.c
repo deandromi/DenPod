@@ -552,6 +552,12 @@ void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
     if (!np)
         return;
     np->waveform_complete = 0u;
+    np->energy = 0u;
+    np->dynamics = 0u;
+    np->bpm = 0u;
+    np->pulse = 0u;
+    for (i = 0; i < 8u; i++)
+        np->bands[i] = 0u;
     for (i = 0; i < DEN_UI_NP_LEVELS; i++)
         np->waveform[i] = 0u;
     if (lb_read_cover(bridge, hash, ".dna", data, sizeof data) != 0 ||
@@ -568,8 +574,155 @@ void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
         np->waveform[i] = data[12+i];
     for (i = 0; i < 8; ++i)
         np->bands[i] = data[86+i];
+    np->energy = data[94];
+    np->dynamics = data[95];
     np->bpm = data[96];
+    np->pulse = data[97];
     np->waveform_complete = 1u;
+}
+
+static void lb_fmt_pct(char out[6], uint8_t pct)
+{
+    unsigned pos = 0u;
+    unsigned v = pct;
+
+    if (v >= 100u)
+    {
+        out[0] = '1';
+        out[1] = '0';
+        out[2] = '0';
+        out[3] = '%';
+        out[4] = '\0';
+        return;
+    }
+    if (v >= 10u)
+    {
+        unsigned tens = 0u;
+        while (v >= 10u)
+        {
+            v -= 10u;
+            ++tens;
+        }
+        out[pos++] = (char)('0' + tens);
+    }
+    out[pos++] = (char)('0' + v);
+    out[pos++] = '%';
+    out[pos] = '\0';
+}
+
+/* The DNM1 sidecar (Covers/<hash>.sim, 128 bytes) is optional. Refuse wrong
+ * magic, mismatched source hash, out-of-range count/percentages or bad CRC
+ * before publishing any row to the UI. */
+uint8_t den_library_bridge_load_similar(den_library_bridge *bridge,
+                                        uint64_t content_hash)
+{
+    uint8_t data[128];
+    uint64_t hashes[DEN_UI_SIMILAR_MAX];
+    den_model_track resolved[DEN_UI_SIMILAR_MAX];
+    uint8_t pcts[DEN_UI_SIMILAR_MAX];
+    uint8_t count;
+    uint8_t out_n = 0u;
+    uint32_t crc;
+    unsigned i;
+
+    if (bridge == NULL)
+        return 0u;
+
+    bridge->similar_count = 0u;
+    bridge->similar_loaded_hash = content_hash;
+    if (bridge->app != NULL)
+        den_ui_router_set_similar(&bridge->app->ui_router, NULL, 0u);
+
+    if ((bridge->open == 0u) || (content_hash == 0u))
+        return 0u;
+    if (lb_read_cover(bridge, content_hash, ".sim", data, sizeof data) != 0)
+        return 0u;
+    if ((data[0] != 'D') || (data[1] != 'N') || (data[2] != 'M') || (data[3] != '1'))
+        return 0u;
+    for (i = 0u; i < 8u; ++i)
+    {
+        if (data[4u + i] != (uint8_t)(content_hash >> (8u * i)))
+            return 0u;
+    }
+    count = data[12];
+    if ((count == 0u) || (count > DEN_UI_SIMILAR_MAX))
+        return 0u;
+    crc = den_crc32c(0u, data, 124u);
+    for (i = 0u; i < 4u; ++i)
+    {
+        if (data[124u + i] != (uint8_t)(crc >> (8u * i)))
+            return 0u;
+    }
+
+    for (i = 0u; i < count; ++i)
+    {
+        uint64_t h = 0u;
+        unsigned b;
+
+        if (data[112u + i] > 100u)
+            return 0u;
+        for (b = 0u; b < 8u; ++b)
+            h |= ((uint64_t)data[16u + (i * 8u) + b]) << (8u * b);
+        hashes[i] = h;
+        pcts[i] = data[112u + i];
+    }
+
+    den_library_bridge_resolve_hashes(bridge, hashes, count, resolved);
+    for (i = 0u; i < count; ++i)
+    {
+        if ((resolved[i] == DEN_MODEL_TRACK_NONE) || (hashes[i] == content_hash))
+            continue;
+        bridge->similar_tracks[out_n] = resolved[i];
+        if (den_library_bridge_display_title(bridge, resolved[i],
+                                             bridge->similar_titles[out_n],
+                                             DEN_LIBRARY_TRACK_TITLE_BYTES)
+                != DEN_MODEL_LIBRARY_OK
+            || bridge->similar_titles[out_n][0] == '\0')
+        {
+            bridge->similar_titles[out_n][0] = 'U';
+            bridge->similar_titles[out_n][1] = 'n';
+            bridge->similar_titles[out_n][2] = 't';
+            bridge->similar_titles[out_n][3] = 'i';
+            bridge->similar_titles[out_n][4] = 't';
+            bridge->similar_titles[out_n][5] = 'l';
+            bridge->similar_titles[out_n][6] = 'e';
+            bridge->similar_titles[out_n][7] = 'd';
+            bridge->similar_titles[out_n][8] = '\0';
+        }
+        if (den_library_bridge_display_artist_name(bridge, resolved[i],
+                                                   bridge->similar_artists[out_n],
+                                                   DEN_LIBRARY_ARTIST_NAME_BYTES)
+            != DEN_MODEL_LIBRARY_OK)
+        {
+            bridge->similar_artists[out_n][0] = '\0';
+        }
+        lb_fmt_pct(bridge->similar_pcts[out_n], pcts[i]);
+        bridge->similar_items[out_n].title = bridge->similar_titles[out_n];
+        bridge->similar_items[out_n].artist =
+            (bridge->similar_artists[out_n][0] != '\0')
+                ? bridge->similar_artists[out_n]
+                : NULL;
+        bridge->similar_items[out_n].match = bridge->similar_pcts[out_n];
+        ++out_n;
+    }
+
+    bridge->similar_count = out_n;
+    if ((bridge->app != NULL) && (out_n > 0u))
+        den_ui_router_set_similar(&bridge->app->ui_router,
+                                  bridge->similar_items, out_n);
+    return out_n;
+}
+
+const den_model_track *den_library_bridge_similar_tracks(
+    const den_library_bridge *bridge, uint8_t *out_count)
+{
+    if (out_count != NULL)
+        *out_count = 0u;
+    if ((bridge == NULL) || (bridge->similar_count == 0u))
+        return NULL;
+    if (out_count != NULL)
+        *out_count = bridge->similar_count;
+    return bridge->similar_tracks;
 }
 
 const den_rgb565 *den_library_bridge_cover_112(den_library_bridge *bridge,
@@ -2649,6 +2802,10 @@ void den_library_bridge_init(den_library_bridge *bridge, den_app *app)
     bridge->playlist_count = 0u;
     bridge->podcast_count = 0u;
     bridge->audiobook_count = 0u;
+    bridge->similar_count = 0u;
+    bridge->similar_loaded_hash = 0u;
+    if (app != NULL)
+        den_ui_router_set_similar(&app->ui_router, NULL, 0u);
     bridge->playlist_track_count = 0u;
     bridge->podcast_episode_count = 0u;
     bridge->audiobook_chapter_count = 0u;
@@ -2729,6 +2886,10 @@ den_err den_library_bridge_open_index(den_library_bridge *bridge,
     bridge->playlist_count = 0u;
     bridge->podcast_count = 0u;
     bridge->audiobook_count = 0u;
+    bridge->similar_count = 0u;
+    bridge->similar_loaded_hash = 0u;
+    if (bridge->app != NULL)
+        den_ui_router_set_similar(&bridge->app->ui_router, NULL, 0u);
     bridge->playlist_pool_used = 0u;
     bridge->spoken_pool_used = 0u;
     bridge->playlist_loaded = 0u;

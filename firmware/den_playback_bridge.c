@@ -780,6 +780,9 @@ static void pb_load_track_lrc(den_playback_bridge *b)
         return;
     b->lyric_user_scrolled = 0u;
     b->lyric_last_active = 0u;
+    b->app->ui_router.now_playing.lyric_browsing = 0u;
+    b->app->ui_router.now_playing.lyric_selected = 0u;
+    b->app->ui_router.now_playing.lyric_seek_pending = 0u;
     if ((b->current != DEN_MODEL_TRACK_NONE)
         && (den_library_bridge_load_lrc(b->library, b->current) == DEN_OK)
         && (b->library->lyric_count > 0u))
@@ -1108,6 +1111,7 @@ static void pb_set_metadata(den_playback_bridge *b)
     b->app->ui_router.now_playing.cover_112 =
         den_library_bridge_cover_112(b->library, info.content_hash);
     den_library_bridge_waveform(b->library, info.content_hash, &b->app->ui_router.now_playing);
+    (void)den_library_bridge_load_similar(b->library, info.content_hash);
     pb_update_clock(b);
 }
 
@@ -4402,6 +4406,132 @@ void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge)
 {
     if (bridge != NULL)
         bridge->lyric_user_scrolled = 1u;
+}
+
+void den_playback_bridge_reset_lyric_scroll(den_playback_bridge *bridge)
+{
+    uint32_t act;
+    uint32_t first;
+    uint32_t max_first;
+
+    if (bridge == NULL)
+        return;
+    bridge->lyric_user_scrolled = 0u;
+    if ((bridge->app == NULL) || (bridge->library == NULL))
+        return;
+    bridge->app->ui_router.now_playing.lyric_browsing = 0u;
+    act = bridge->app->ui_router.now_playing.lyric_active;
+    first = (act > 1u) ? (act - 1u) : 0u;
+    max_first = (bridge->library->lyric_count > DEN_UI_NP_LYRIC_ROWS)
+                    ? (bridge->library->lyric_count - DEN_UI_NP_LYRIC_ROWS)
+                    : 0u;
+    if (first > max_first)
+        first = max_first;
+    bridge->app->ui_router.now_playing.lyric_first = first;
+    bridge->lyric_last_active = act;
+}
+
+den_err den_playback_bridge_seek_lyric(den_playback_bridge *bridge,
+                                       uint32_t lyric_index)
+{
+    uint32_t target_ms;
+    uint32_t first;
+    uint32_t max_first;
+    den_err err = DEN_OK;
+
+    if ((bridge == NULL) || (bridge->library == NULL)
+        || (lyric_index >= bridge->library->lyric_count))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+
+    target_ms = bridge->library->lyric_times_ms[lyric_index];
+    bridge->lyric_user_scrolled = 0u;
+    bridge->lyric_last_active = lyric_index;
+
+    if (bridge->app != NULL)
+    {
+        bridge->app->ui_router.now_playing.lyric_browsing = 0u;
+        bridge->app->ui_router.now_playing.lyric_seek_pending = 0u;
+        bridge->app->ui_router.now_playing.lyric_active = lyric_index;
+        bridge->app->ui_router.now_playing.lyric_selected = lyric_index;
+        first = (lyric_index > 1u) ? (lyric_index - 1u) : 0u;
+        max_first = (bridge->library->lyric_count > DEN_UI_NP_LYRIC_ROWS)
+                        ? (bridge->library->lyric_count - DEN_UI_NP_LYRIC_ROWS)
+                        : 0u;
+        if (first > max_first)
+            first = max_first;
+        bridge->app->ui_router.now_playing.lyric_first = first;
+    }
+
+    if (bridge->current != DEN_MODEL_TRACK_NONE)
+    {
+        if (bridge->started != 0u)
+        {
+            err = den_playback_bridge_seek_ms(bridge, target_ms);
+            if (err == DEN_ERR_STATE)
+            {
+                (void)den_model_playback_seek(&bridge->playback, target_ms);
+                bridge->pending_seek_ms = target_ms;
+                err = DEN_OK;
+            }
+            if (bridge->running == 0u)
+            {
+                bridge->running = 1u;
+                bridge->ui_playing = 1u;
+                if (bridge->app != NULL)
+                    bridge->app->ui_router.now_playing.playing = 1u;
+                pb_audio_begin(bridge);
+            }
+        }
+        else
+        {
+            pb_play_current(bridge, 1u);
+            if (bridge->started != 0u)
+            {
+                bridge->running = 1u;
+                bridge->ui_playing = 1u;
+                if (bridge->app != NULL)
+                    bridge->app->ui_router.now_playing.playing = 1u;
+                err = den_playback_bridge_seek_ms(bridge, target_ms);
+                if (err == DEN_ERR_STATE)
+                {
+                    (void)den_model_playback_seek(&bridge->playback, target_ms);
+                    bridge->pending_seek_ms = target_ms;
+                    err = DEN_OK;
+                }
+            }
+            else
+            {
+                (void)den_model_playback_seek(&bridge->playback, target_ms);
+                bridge->pending_seek_ms = target_ms;
+            }
+        }
+    }
+
+    pb_update_clock(bridge);
+    return err;
+}
+
+int den_playback_bridge_play_similar(den_playback_bridge *bridge,
+                                     uint8_t start_index)
+{
+    uint8_t count = 0u;
+    const den_model_track *tracks;
+    uint32_t i;
+    uint32_t idx;
+
+    if ((bridge == NULL) || (bridge->library == NULL))
+        return 0;
+    tracks = den_library_bridge_similar_tracks(bridge->library, &count);
+    if ((tracks == NULL) || (count == 0u))
+        return 0;
+    idx = (start_index < count) ? (uint32_t)start_index : 0u;
+    for (i = 0u; i < (uint32_t)count; ++i)
+        bridge->orig_slots[i] = tracks[i];
+    bridge->orig_count = (uint32_t)count;
+    pb_start_selected_run(bridge, idx, idx, 0u);
+    return 1;
 }
 
 /* --- Contract D: Wave 4A power hooks -------------------------------------- */
