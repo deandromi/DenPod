@@ -146,9 +146,9 @@
     },
     "14c_np_lyrics": {
       "label": "Now Playing: Lyrics",
-      "sha256": "ef11b2972572e2847f71e42794d3c0bda3214d1d602a9bec53014b79202cc352",
-      "sim_hash": 4221394681,
-      "unique_colors": 39
+      "sha256": "69cb49534a71895c2e666b6f7e059b379c084a3f726a68f8575543fb322d7060",
+      "sim_hash": 711429714,
+      "unique_colors": 55
     },
     "14d_np_queue": {
       "label": "Now Playing: Queue",
