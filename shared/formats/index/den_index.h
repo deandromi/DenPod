@@ -251,6 +251,13 @@ int den_index_order_position(struct den_index *index,
                              unsigned int order, uint32_t position,
                              uint32_t *number);
 
+/* Find a NUL in at most budget bytes, counting the terminator against the
+ * budget. Return BUFFER on budget exhaustion, HEADER on earlier pool
+ * exhaustion, or RANGE when offset is outside the pool. Length excludes NUL. */
+int den_index_text_length(struct den_index *index,
+                          struct den_index_cache *cache, uint32_t offset,
+                          size_t budget, size_t *length);
+
 /*
  * A string from the text table. `capacity` includes the terminator; a string
  * longer than the buffer is refused rather than truncated, because a truncated
@@ -293,6 +300,10 @@ int den_index_artist_album_at(const struct den_index *index, uint32_t pos,
 int den_index_artist_albums_find(const struct den_index *index,
                                  uint32_t artist_id, uint32_t *out_first,
                                  uint32_t *out_count);
+/* Sequential windows use the same counted direct path as hash probes. */
+#define DEN_INDEX_HASH_BATCH 256u
+int den_index_hash_read(const struct den_index *index, uint32_t first,
+                        struct den_index_hash_entry *out, uint32_t count);
 int den_index_hash_find(const struct den_index *index, uint64_t content_hash,
                         uint32_t *out_record);
 

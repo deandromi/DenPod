@@ -450,37 +450,56 @@ int den_index_order_position(struct den_index *index,
     return DEN_INDEX_OK;
 }
 
-int den_index_text(struct den_index *index, struct den_index_cache *cache,
-                   uint32_t offset, char *buffer, size_t capacity)
+int den_index_text_length(struct den_index *index,
+                          struct den_index_cache *cache, uint32_t offset,
+                          size_t budget, size_t *length)
 {
-    if (index == NULL || cache == NULL || buffer == NULL)
+    uint8_t bytes[128];
+    if (index == NULL || cache == NULL || length == NULL)
         return DEN_INDEX_ERR_ARGUMENT;
-    if (capacity == 0)
+    if (budget == 0u)
         return DEN_INDEX_ERR_BUFFER;
     if ((uint64_t)offset >= index->header.text_bytes)
         return DEN_INDEX_ERR_RANGE;
 
     uint64_t base = index->header.text_offset + offset;
     uint64_t limit = index->header.text_bytes - offset;
-    size_t used = 0;
-
-    while ((uint64_t)used < limit) {
-        uint8_t byte = 0;
-        int rc = den_index_cache_read(cache, index, base + used, &byte, 1);
+    size_t used = 0u;
+    while (used < budget && (uint64_t)used < limit) {
+        uint64_t at = base + used;
+        size_t chunk = DEN_INDEX_PAGE_BYTES -
+                       (size_t)(at & (DEN_INDEX_PAGE_BYTES - 1u));
+        if (chunk > sizeof bytes)
+            chunk = sizeof bytes;
+        if (chunk > budget - used)
+            chunk = budget - used;
+        if ((uint64_t)chunk > limit - used)
+            chunk = (size_t)(limit - used);
+        int rc = den_index_cache_read(cache, index, at, bytes, chunk);
         if (rc != DEN_INDEX_OK)
             return rc;
-        if (byte == 0) {
-            buffer[used] = '\0';
-            return DEN_INDEX_OK;
+        for (size_t i = 0u; i < chunk; ++i) {
+            if (bytes[i] == 0u) {
+                *length = used + i;
+                return DEN_INDEX_OK;
+            }
         }
-        if (used + 1u >= capacity)
-            return DEN_INDEX_ERR_BUFFER;
-        buffer[used] = (char)byte;
-        ++used;
+        used += chunk;
     }
-    /* Ran to the end of the table without a terminator: the table is malformed,
-     * not the caller's buffer. */
-    return DEN_INDEX_ERR_HEADER;
+    return used == budget ? DEN_INDEX_ERR_BUFFER : DEN_INDEX_ERR_HEADER;
+}
+
+int den_index_text(struct den_index *index, struct den_index_cache *cache,
+                   uint32_t offset, char *buffer, size_t capacity)
+{
+    size_t length;
+    if (buffer == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    int rc = den_index_text_length(index, cache, offset, capacity, &length);
+    if (rc != DEN_INDEX_OK)
+        return rc;
+    return den_index_cache_read(cache, index, index->header.text_offset + offset,
+                                buffer, length + 1u);
 }
 
 /*
@@ -605,19 +624,31 @@ static int read_artist_album_entry(const struct den_index *index, uint32_t pos,
     return DEN_INDEX_OK;
 }
 
-static int read_hash_entry(const struct den_index *index, uint32_t pos,
-                           struct den_index_hash_entry *out)
+int den_index_hash_read(const struct den_index *index, uint32_t first,
+                        struct den_index_hash_entry *out, uint32_t count)
 {
-    uint8_t raw[DEN_INDEX_HASH_ENTRY_BYTES];
+    uint8_t raw[DEN_INDEX_HASH_BATCH * DEN_INDEX_HASH_ENTRY_BYTES];
+    if (index == NULL || out == NULL)
+        return DEN_INDEX_ERR_ARGUMENT;
+    if (den_index_has_dirs(index) == 0)
+        return DEN_INDEX_ERR_UNSUPPORTED;
+    if (count > DEN_INDEX_HASH_BATCH || first > index->header.records ||
+        count > index->header.records - first)
+        return DEN_INDEX_ERR_RANGE;
+    if (count == 0u)
+        return DEN_INDEX_OK;
     int rc = den_index_fetch(
         (struct den_index *)index,
         index->header.hash_index_offset +
-            (uint64_t)pos * DEN_INDEX_HASH_ENTRY_BYTES,
-        raw, sizeof(raw));
+            (uint64_t)first * DEN_INDEX_HASH_ENTRY_BYTES,
+        raw, (size_t)count * DEN_INDEX_HASH_ENTRY_BYTES);
     if (rc != DEN_INDEX_OK)
         return rc;
-    out->content_hash = le64(raw);
-    out->record = le32(raw + 8);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t *entry = raw + i * DEN_INDEX_HASH_ENTRY_BYTES;
+        out[i].content_hash = le64(entry);
+        out[i].record = le32(entry + 8);
+    }
     return DEN_INDEX_OK;
 }
 
@@ -651,6 +682,22 @@ static int artist_albums_upper(const struct den_index *index,
 {
     uint32_t low = first;
     uint32_t high = index->header.album_count;
+
+    uint32_t remaining = high - first;
+    for (uint32_t step = 1u; step <= remaining; step <<= 1u) {
+        uint32_t pos = first + step - 1u;
+        struct den_index_artist_album entry;
+        int rc = read_artist_album_entry(index, pos, &entry);
+        if (rc != DEN_INDEX_OK)
+            return rc;
+        if (entry.artist_id > artist_id) {
+            high = pos;
+            break;
+        }
+        low = pos + 1u;
+        if (step > (remaining >> 1u))
+            break;
+    }
 
     while (low < high) {
         uint32_t mid = low + ((high - low) >> 1u);
@@ -771,7 +818,7 @@ int den_index_hash_find(const struct den_index *index, uint64_t content_hash,
     while (low < high) {
         uint32_t mid = low + ((high - low) >> 1u);
         struct den_index_hash_entry entry;
-        int rc = read_hash_entry(index, mid, &entry);
+        int rc = den_index_hash_read(index, mid, &entry, 1u);
         if (rc != DEN_INDEX_OK)
             return rc;
         if (entry.content_hash == content_hash) {

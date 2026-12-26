@@ -227,6 +227,51 @@ static int test_text_is_the_path(void)
     return 0;
 }
 
+static int test_text_chunk_and_page_boundaries(void)
+{
+    static uint8_t bytes[2u * DEN_INDEX_PAGE_BYTES];
+    uint8_t pages[4u * DEN_INDEX_PAGE_BYTES];
+    uint32_t tags[4];
+    struct den_index_cache cache;
+    struct memory_file source = {bytes, sizeof bytes, 0u};
+    const uint32_t start = DEN_INDEX_PAGE_BYTES - 64u;
+    struct den_index index = {0};
+    char out[513];
+    char unchanged[sizeof out];
+
+    index.read = memory_read;
+    index.context = &source;
+    index.length = sizeof bytes;
+    index.header.text_offset = start;
+    index.header.text_bytes = 512u;
+    memset(bytes + start, 'a', 511u);
+    CHECK(den_index_cache_init(&cache, pages, tags, 4u) == DEN_INDEX_OK);
+    memset(out, 'x', sizeof out);
+    CHECK(den_index_text(&index, &cache, 0u, out, 512u) == DEN_INDEX_OK);
+    CHECK_U64(strlen(out), 511u);
+    CHECK_U64(out[512], 'x');
+    /* Five page-bounded scan chunks and two page copies, down from 512. */
+    CHECK_U64(cache.hits + cache.misses, 7u);
+
+    memset(unchanged, 'x', sizeof unchanged);
+    memcpy(out, unchanged, sizeof out);
+    CHECK(den_index_text(&index, &cache, 0u, out, 511u) == DEN_INDEX_ERR_BUFFER);
+    CHECK(den_index_text(&index, &cache, 512u, out, sizeof out) == DEN_INDEX_ERR_RANGE);
+    CHECK(memcmp(out, unchanged, sizeof out) == 0);
+
+    bytes[start + 511u] = 'a';
+    den_index_cache_clear(&cache);
+    CHECK(den_index_text(&index, &cache, 0u, out, 512u) == DEN_INDEX_ERR_BUFFER);
+    CHECK(den_index_text(&index, &cache, 0u, out, sizeof out) == DEN_INDEX_ERR_HEADER);
+    CHECK(memcmp(out, unchanged, sizeof out) == 0);
+
+    source.size = DEN_INDEX_PAGE_BYTES;
+    den_index_cache_clear(&cache);
+    CHECK(den_index_text(&index, &cache, 0u, out, sizeof out) == DEN_INDEX_ERR_IO);
+    CHECK(memcmp(out, unchanged, sizeof out) == 0);
+    return 0;
+}
+
 static int test_orders_are_what_the_daemon_would_draw(void)
 {
     uint8_t pages[SLOTS * DEN_INDEX_PAGE_BYTES];
@@ -1194,6 +1239,8 @@ int main(void)
           test_the_non_letter_bucket_is_not_the_ladder },
         { "a record decodes field by field", test_record_decodes_every_field },
         { "the text table is the path", test_text_is_the_path },
+        { "chunked text preserves refusal and page-boundary behavior",
+          test_text_chunk_and_page_boundaries },
         { "the orders are what the screen would draw",
           test_orders_are_what_the_daemon_would_draw },
         { "the seek region opens on the first seek",
