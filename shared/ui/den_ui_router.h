@@ -165,6 +165,18 @@ typedef enum den_ui_input_event
     DEN_UI_INPUT_COUNT
 } den_ui_input_event;
 
+typedef enum den_ui_listening_action
+{
+    DEN_UI_LISTENING_NONE = 0,
+    DEN_UI_LISTENING_PREMIERE,
+    DEN_UI_LISTENING_DURATION,
+    DEN_UI_LISTENING_PIN,
+    DEN_UI_LISTENING_ROOM,
+    DEN_UI_LISTENING_MOOD
+} den_ui_listening_action;
+
+#define DEN_UI_MOOD_DIRECTIONS 8u
+
 /* The caller's library screens, borrowed and not copied. A NULL pointer is a
  * screen with nothing to show yet; drawing it is DEN_ERR_STATE rather than a
  * second, invented empty state (§3.2). */
@@ -206,6 +218,13 @@ typedef struct den_ui_router
     uint8_t similar_first;
     uint8_t similar_play_pending;
     uint8_t similar_play_index;
+    uint8_t listening_selected;
+    uint8_t duration_minutes;
+    uint8_t room_selected;
+    uint8_t room_active;
+    uint8_t mood_selected;
+    den_ui_listening_action listening_action;
+    const char *listening_status;         /* static message from firmware */
     den_ui_root root;                     /* owned screens and root state */
     den_ui_settings settings;
     den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
@@ -242,6 +261,10 @@ typedef struct den_ui_router
  * value at `router->about_value`, so a router that is copied after init leaves
  * those pointers behind. Initialise it where it lives. */
 void den_ui_router_init(den_ui_router *router);
+
+void den_ui_router_set_blind_mode(den_ui_router *router, uint8_t enabled);
+den_ui_listening_action den_ui_router_take_listening_action(
+    den_ui_router *router, uint8_t *argument);
 
 /* Apply a §5.6 accent to the router's palette and to the Settings row that
  * shows it. The palette is what den_ui_router_draw installs, so the change is

@@ -681,7 +681,170 @@ static int test_np_turntable_animation_and_artwork(void)
     return 0;
 }
 
+static uint32_t screen_hash(void)
+{
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0u; i < DEN_FB_PIXELS; ++i)
+        hash = (hash ^ pixels[i]) * 16777619u;
+    return hash;
+}
+
+static int test_blind_listening_masks_art_and_metadata(void)
+{
+    den_ui_now_playing np;
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    CHECK_EQ(np.blind_mode, 0u);
+    CHECK_EQ(np.blind_revealed, 0u);
+    CHECK_EQ(np.premiere_mode, 0u);
+    np.blind_mode = 1u;
+    for (uint8_t view = DEN_UI_NP_VIEW_FULL; view <= DEN_UI_NP_VIEW_MINIMAL; ++view)
+    {
+        np.view = view;
+        np.blind_revealed = 0u;
+        np.title = "An unmistakable name";
+        np.artist = "Original Artist";
+        np.album = "Original Album · 2026";
+        np.cover_112 = cover_pattern;
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        uint32_t hidden = screen_hash();
+        np.title = "Another title";
+        np.artist = "Another Artist";
+        np.album = "Another Album · 1999";
+        np.cover_112 = NULL;
+        np.cover_kind = 4u;
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        CHECK_EQ(screen_hash(), hidden);
+        if (view == DEN_UI_NP_VIEW_FULL)
+        {
+            CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
+            CHECK_EQ(screen_hash(), hidden);
+        }
+        den_ui_now_playing_press_center(&np);
+        CHECK_EQ(np.view, view);
+        CHECK_EQ(np.blind_revealed, 1u);
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        CHECK(screen_hash() != hidden);
+        den_ui_now_playing_press_center(&np);
+        CHECK_EQ(np.view, view + 1u);
+    }
+    return 0;
+}
+
+static int test_premiere_masks_totals_and_upcoming_titles(void)
+{
+    den_ui_now_playing np;
+    den_ui_np_queue_item item;
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.premiere_mode = 1u;
+    np.title = "Current Track";
+    np.elapsed = "0:12";
+    for (uint8_t layout = DEN_UI_NP_BESIDE; layout <= DEN_UI_NP_SLEEVE; ++layout)
+    {
+        np.layout = layout;
+        np.track_of = "1 of 5";
+        np.duration = "4:00";
+        np.progress_255 = 50u;
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        uint32_t masked = screen_hash();
+        np.track_of = "1 of 21";
+        np.duration = "23:00";
+        np.progress_255 = 180u;
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        CHECK_EQ(screen_hash(), masked);
+    }
+    np.view = DEN_UI_NP_VIEW_QUEUE;
+    np.queue = &item;
+    np.queue_count = 1u;
+    np.queue_count_text = "1 track";
+    item.title = "Secret song";
+    item.duration = "4:00";
+    item.number = "02";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    uint32_t masked = screen_hash();
+    item.title = "A Different Secret";
+    item.duration = "12:04";
+    item.number = "03";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), masked);
+    np.title = "A Different Secret";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK(screen_hash() != masked);
+    np.premiere_mode = 0u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK(screen_hash() != masked);
+    return 0;
+}
+
+static uint32_t first_note_line_hash(void)
+{
+    uint32_t hash = 0u;
+    for (uint16_t y = 40u; y < 59u; ++y)
+        for (uint16_t x = 0u; x < DEN_FB_W; ++x)
+            hash = hash * 31u + pixel_at(x, y);
+    return hash;
+}
+
+static int test_liner_notes_wrap_scroll_and_cycle(void)
+{
+    static const char tail[] =
+        "\r\n\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen\nEleven\n";
+    char note[192];
+    den_ui_now_playing np;
+    uint32_t fit = DEN_UI_COLUMN / den_ui_type_width(DEN_UI_INFO, "é");
+    uint32_t wrapped, initial;
+
+    CHECK((fit + 1u) * 2u + sizeof tail < sizeof note);
+    for (uint32_t i = 0u; i <= fit; ++i)
+    {
+        note[2u * i] = "é"[0];
+        note[2u * i + 1u] = "é"[1];
+    }
+    for (size_t i = 0u; i < sizeof tail; ++i)
+        note[(fit + 1u) * 2u + i] = tail[i];
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    den_ui_now_playing_set_liner_note(&np, note);
+    CHECK_EQ(np.note_lines, 12u); /* wrapped word, paragraph break, nine lines */
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, DEN_UI_NP_VIEW_MINIMAL);
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, DEN_UI_NP_VIEW_LYRICS);
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, DEN_UI_NP_VIEW_NOTES);
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    initial = screen_hash();
+    den_ui_now_playing_wheel(&np, 1);
+    CHECK_EQ(np.note_first, 1u);
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK(screen_hash() != initial);
+    wrapped = first_note_line_hash();
+    den_ui_now_playing_wheel(&np, INT32_MAX);
+    CHECK_EQ(np.note_first, 12u - DEN_UI_NP_NOTE_ROWS);
+    den_ui_now_playing_wheel(&np, INT32_MIN);
+    CHECK_EQ(np.note_first, 0u);
+    CHECK_EQ(np.volume_255, 128u);
+    den_ui_now_playing_set_liner_note(&np, "é");
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(first_note_line_hash(), wrapped);
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, DEN_UI_NP_VIEW_QUEUE);
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, DEN_UI_NP_VIEW_FULL);
+    den_ui_now_playing_set_liner_note(&np, "");
+    for (uint32_t i = 0u; i < 3u; ++i)
+        den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.view, DEN_UI_NP_VIEW_QUEUE);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    { "liner notes wrap UTF-8, scroll and join the Centre cycle when present",
+      test_liner_notes_wrap_scroll_and_cycle },
+    { "blind listening masks artwork and metadata", test_blind_listening_masks_art_and_metadata },
+    { "premiere hides totals and upcoming titles", test_premiere_masks_totals_and_upcoming_titles },
     { "np_title_wrap", test_np_title_wrap },
     { "np_guards", test_np_guards },
     { "np_stack_cycle_and_menu", test_np_stack_cycle_and_menu },

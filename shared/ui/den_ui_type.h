@@ -115,6 +115,11 @@ den_err den_ui_type_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
                          int16_t baseline, const char *text,
                          den_ui_role role);
 
+/* Draw a UTF-8 byte slice, ending at len bytes or the first NUL. */
+den_err den_ui_type_draw_n(den_ui_frame *frame, den_ui_style style, uint16_t x,
+                            int16_t baseline, const char *text, size_t len,
+                            den_ui_role role);
+
 /* The same, with tracking: extra pixels after every glyph but the last. Roon's
  * micro-labels are letterspaced and that is most of why they read as labels
  * rather than as small text, so the meta style needs it (§5.2's sans, §5.4's

@@ -18,6 +18,7 @@
 #include "den_ui_type.h"
 
 #define DEN_UI_GAMES_COUNT 5u
+#define DEN_UI_EXTRAS_ROWS 8u
 
 /* The §4.1 pair, in the order the document names them. */
 typedef enum den_ui_game_id

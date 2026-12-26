@@ -22,6 +22,7 @@
 #define DEN_UI_NP_LEVELS 74u
 #define DEN_UI_NP_LYRIC_ROWS 5u
 #define DEN_UI_NP_QUEUE_ROWS 4u
+#define DEN_UI_NP_NOTE_ROWS 9u
 
 typedef enum den_ui_np_view
 {
@@ -29,6 +30,7 @@ typedef enum den_ui_np_view
     DEN_UI_NP_VIEW_MINIMAL,
     DEN_UI_NP_VIEW_LYRICS,
     DEN_UI_NP_VIEW_QUEUE,
+    DEN_UI_NP_VIEW_NOTES,
     DEN_UI_NP_VIEW_COUNT
 } den_ui_np_view;
 
@@ -51,7 +53,7 @@ enum { DEN_UI_NP_STUDIO, DEN_UI_NP_PLAYHEAD, DEN_UI_NP_WAVEFORM, DEN_UI_NP_STYLE
 
 typedef struct den_ui_now_playing
 {
-    uint8_t view;               /* den_ui_np_view (0..3) */
+    uint8_t view;               /* den_ui_np_view */
     uint8_t playing;            /* non-zero when playing */
     uint8_t shuffle;            /* non-zero when shuffle is on */
     uint8_t repeat;             /* den_ui_np_repeat */
@@ -71,6 +73,9 @@ typedef struct den_ui_now_playing
     uint8_t cover_kind;         /* fallback palette index (0..5) */
     uint8_t queue_carrying;     /* non-zero while reordering picked-up row */
     uint8_t scrub_active;       /* non-zero while Prev/Next hold scrubs */
+    uint8_t blind_mode;
+    uint8_t blind_revealed;
+    uint8_t premiere_mode;
 
     const char *title;
     const char *artist;
@@ -92,6 +97,10 @@ typedef struct den_ui_now_playing
     uint8_t lyric_browsing;     /* non-zero while user scrolled to pick a line */
     uint8_t lyric_seek_pending; /* one-shot flag consumed by firmware */
 
+    const char *liner_note;
+    uint32_t note_lines;
+    uint32_t note_first;
+
     const den_ui_np_queue_item *queue;
     uint32_t queue_count;
     uint32_t queue_selected;
@@ -105,7 +114,11 @@ typedef struct den_ui_now_playing
 
 void den_ui_now_playing_init(den_ui_now_playing *np);
 
-/* Cycle to the next view in the 4-view stack (§4.4), or confirm a browsed
+/* The caller owns the NUL-terminated note until the next call. NULL removes
+ * the optional view. A new note starts at its first line. */
+void den_ui_now_playing_set_liner_note(den_ui_now_playing *np, const char *note);
+
+/* Cycle to the next view in the stack (§4.4), or confirm a browsed
  * lyric line for seek when lyric_browsing is active. */
 void den_ui_now_playing_press_center(den_ui_now_playing *np);
 
@@ -118,8 +131,8 @@ uint8_t den_ui_now_playing_take_lyric_seek(den_ui_now_playing *np,
  * or 1 if already at FULL (caller should leave Now Playing). */
 uint8_t den_ui_now_playing_press_menu(den_ui_now_playing *np);
 
-/* Handle wheel delta: adjusts volume in FULL/MINIMAL, scrolls lyrics in
- * LYRICS, or scrolls the queue selection in QUEUE. */
+/* Handle wheel delta: adjusts volume in FULL/MINIMAL, scrolls text in
+ * LYRICS/NOTES, or scrolls the queue selection in QUEUE. */
 void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta);
 
 /* Draw the active Now Playing view into `frame`. */

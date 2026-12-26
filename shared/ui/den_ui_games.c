@@ -176,6 +176,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
 {
     den_ui_rect full;
     uint32_t i;
+    uint32_t first;
 
     if ((frame == NULL) || (games == NULL))
     {
@@ -185,7 +186,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
     {
         return DEN_ERR_STATE;
     }
-    if ((uint32_t)games->selected >= 7u)
+    if ((uint32_t)games->selected >= DEN_UI_EXTRAS_ROWS)
     {
         return DEN_ERR_ARGUMENT;
     }
@@ -199,10 +200,11 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
 
     den_ui_albums_draw_header(frame, "Extra's", "Games & music", DEN_UI_ROOM_QUIET);
 
-    (void)den_ui_hairline(frame,12,168,296);
-    for (i = 0u; i < 7u; i++)
+    first = (games->selected >= 7u) ? 1u : 0u;
+    (void)den_ui_hairline(frame, 12, (uint16_t)(168u - first * GAMES_ROW_STEP), 296);
+    for (i = first; i < first + 7u; i++)
     {
-        uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + (i * GAMES_ROW_STEP) + (i>=5u ? 8u : 0u));
+        uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + ((i - first) * GAMES_ROW_STEP) + (i>=5u ? 8u : 0u));
         row_y = (uint16_t)(row_y+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,i));
         uint16_t baseline = (uint16_t)(row_y + 18u);
         uint8_t is_selected = (games->selected == (uint8_t)i);
@@ -218,7 +220,8 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
         }
         (void)den_ui_type_draw(frame, DEN_UI_NAME, GAMES_MARGIN,
-                               (int16_t)baseline, i<5u ? game_labels[i] : i==5u ? "Sonic DNA" : "Musical Journey",
+                               (int16_t)baseline, i<5u ? game_labels[i] : i==5u ?
+                                   "Sonic DNA" : i==6u ? "Musical Journey" : "Listening",
                                is_selected ? DEN_UI_ACCENT : DEN_UI_INK);
         if (i<5u && games->values[i] != NULL)
         {
@@ -233,7 +236,7 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
         }
     }
 
-    (void)den_ui_type_draw(frame,DEN_UI_META,246,193,"Profile",DEN_UI_MUTED);
-    (void)den_ui_type_draw(frame,DEN_UI_META,246,218,"Recent",DEN_UI_MUTED);
+    (void)den_ui_type_draw(frame,DEN_UI_META,246,(int16_t)(193u-first*25u),"Profile",DEN_UI_MUTED);
+    (void)den_ui_type_draw(frame,DEN_UI_META,246,(int16_t)(218u-first*25u),"Recent",DEN_UI_MUTED);
     return DEN_OK;
 }

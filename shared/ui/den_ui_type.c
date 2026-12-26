@@ -631,7 +631,7 @@ static void ui_mark(den_ui_frame *frame, int32_t x0, int32_t y0, int32_t x1,
 
 static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
                        int16_t baseline, const char *text, den_ui_role role,
-                       uint8_t tracking, uint32_t limit)
+                       uint8_t tracking, uint32_t limit, size_t len)
 {
     const den_ui_font *font = den_ui_type_font(style);
     den_rgb565 fg;
@@ -662,10 +662,10 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
     fg = frame->palette->rgb[role];
 
     pen = (int32_t)x;
-    while ((text[0] != '\0') && (limit != 0u))
+    while ((len != 0u) && (text[0] != '\0') && (limit != 0u))
     {
         size_t used = 0u;
-        const den_ui_glyph *g = ui_resolve_glyph(font, text, (size_t)-1, &used);
+        const den_ui_glyph *g = ui_resolve_glyph(font, text, len, &used);
 
         if (g != NULL)
         {
@@ -700,7 +700,7 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
             ui_blit(frame, font, g, pen, (int32_t)baseline, fg);
             pen += (int32_t)step;
             limit -= step;
-            if ((tracking != 0u) && (text[used] != '\0'))
+            if ((tracking != 0u) && (used < len) && (text[used] != '\0'))
             {
                 if ((uint32_t)tracking > limit)
                 {
@@ -711,6 +711,7 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
             }
         }
         text += used;
+        len -= used;
     }
 
     ui_mark(frame, bx0, by0, bx1, by1);
@@ -766,13 +767,20 @@ uint32_t den_ui_type_ink(den_ui_style style, const char *text, int32_t *bearing)
 den_err den_ui_type_draw_offset(den_ui_frame *frame, den_ui_style style, int32_t x,
                                 int16_t baseline, const char *text, den_ui_role role)
 {
-    return ui_draw(frame, style, x, baseline, text, role, 0u, UI_NO_LIMIT);
+    return ui_draw(frame, style, x, baseline, text, role, 0u, UI_NO_LIMIT, (size_t)-1);
 }
 
 den_err den_ui_type_draw(den_ui_frame *frame, den_ui_style style, uint16_t x,
                          int16_t baseline, const char *text, den_ui_role role)
 {
-    return ui_draw(frame, style, x, baseline, text, role, 0u, UI_NO_LIMIT);
+    return den_ui_type_draw_n(frame, style, x, baseline, text, (size_t)-1, role);
+}
+
+den_err den_ui_type_draw_n(den_ui_frame *frame, den_ui_style style, uint16_t x,
+                            int16_t baseline, const char *text, size_t len,
+                            den_ui_role role)
+{
+    return ui_draw(frame, style, x, baseline, text, role, 0u, UI_NO_LIMIT, len);
 }
 
 den_err den_ui_type_draw_tracked(den_ui_frame *frame, den_ui_style style,
@@ -781,14 +789,14 @@ den_err den_ui_type_draw_tracked(den_ui_frame *frame, den_ui_style style,
                                  uint8_t tracking)
 {
     return ui_draw(frame, style, x, baseline, text, role, tracking,
-                   UI_NO_LIMIT);
+                   UI_NO_LIMIT, (size_t)-1);
 }
 
 den_err den_ui_type_draw_width(den_ui_frame *frame, den_ui_style style,
                                uint16_t x, int16_t baseline, const char *text,
                                den_ui_role role, uint32_t width)
 {
-    return ui_draw(frame, style, x, baseline, text, role, 0u, width);
+    return ui_draw(frame, style, x, baseline, text, role, 0u, width, (size_t)-1);
 }
 
 void den_ui_type_draw_clipped(den_ui_frame *frame, den_ui_style style,
