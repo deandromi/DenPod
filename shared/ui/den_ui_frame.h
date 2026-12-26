@@ -112,7 +112,7 @@ typedef struct den_ui_motion
     uint32_t audible, boot_at, reorder_at;
     uint8_t reorder, pending_order, history_slot, entering;
     int8_t delta[4];
-    uint8_t boot, edge, toggle, setting, enabled, intro;
+    uint8_t boot, toggle, setting, enabled, intro;
     uint32_t wheel_at, best, record_at, palette_at, end_at, append_at;
     uint8_t wheel, force, moon, chess_from, chess_to, moving, record, ended, append;
     uint8_t colors[2][3][3], prior[2][3][3], palette_valid, blending;
@@ -156,14 +156,7 @@ static inline int den_ui_arrival_y(const den_ui_motion *m, unsigned index)
 
 static inline int den_ui_row_offset(const den_ui_motion *m)
 {
-    int dy = m->scroll * den_ui_between(6,0,m->progress);
-    if (m->wheel && m->edge)
-    {
-        unsigned t = den_ui_ease(m->sampled-m->wheel_at,DEN_UI_SELECT);
-        int nudge = (int)((t*(256u-t))>>12);
-        dy = m->edge==1 ? nudge : -nudge;
-    }
-    return dy;
+    return m->scroll * den_ui_between(6,0,m->progress);
 }
 
 typedef struct den_ui_frame

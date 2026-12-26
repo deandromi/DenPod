@@ -1,5 +1,6 @@
 /* den_ui_podcast_detail.c — DenPod Podcast Detail screen (PE2). */
 #include "den_ui_podcast_detail.h"
+#include "den_ui_art.h"
 
 #define PE_MARGIN 12u
 #define PE_COVER_Y 44u
@@ -10,30 +11,12 @@
 #define PE_ROW_STEP 37u
 #define PE_RIGHT_MAX_W 172u
 
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
-
 void den_ui_podcast_detail_draw_cover_96(den_ui_frame *frame, uint16_t x,
                                          uint16_t y,
                                          const den_rgb565 *cover_96,
                                          uint8_t kind)
 {
-    static const uint8_t pal[6][9] = {
-        { 0x1Eu, 0x2Du, 0x3Du, 0x2Eu, 0x4Au, 0x62u, 0xE8u, 0xDFu, 0xCEu },
-        { 0x2Cu, 0x22u, 0x1Eu, 0x6Bu, 0x34u, 0x23u, 0xEFu, 0xE6u, 0xD8u },
-        { 0x1Cu, 0x28u, 0x26u, 0x37u, 0x5Au, 0x53u, 0xE4u, 0xECu, 0xE9u },
-        { 0x2Bu, 0x26u, 0x2Du, 0x58u, 0x4Bu, 0x5Cu, 0xEDu, 0xE7u, 0xEEu },
-        { 0x2Fu, 0x2Au, 0x22u, 0x75u, 0x65u, 0x4Du, 0xF2u, 0xECu, 0xE1u },
-        { 0x24u, 0x29u, 0x2Eu, 0x4Au, 0x58u, 0x66u, 0xEAu, 0xECu, 0xEFu }
-    };
-    const uint8_t *p;
-    den_rgb565 bg;
-    den_rgb565 mid;
-    den_rgb565 fg;
+    const den_ui_art_colours *colours;
     den_ui_rect r;
 
     if ((frame == NULL) || (frame->fb == NULL))
@@ -50,21 +33,18 @@ void den_ui_podcast_detail_draw_cover_96(den_ui_frame *frame, uint16_t x,
         return;
     }
 
-    p = pal[kind % 6u];
-    bg = rgb888_to_565(p[0], p[1], p[2]);
-    mid = rgb888_to_565(p[3], p[4], p[5]);
-    fg = rgb888_to_565(p[6], p[7], p[8]);
+    colours = den_ui_art_cover(DEN_UI_ART_COLLECTION_COVERS, kind);
 
     den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_PODCAST_COVER_96,
-                                  DEN_UI_PODCAST_COVER_96, bg);
+                                  DEN_UI_PODCAST_COVER_96, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 12u),
-                                  (uint16_t)(y + 13u), 72u, 50u, mid);
+                                  (uint16_t)(y + 13u), 72u, 50u, colours->mid);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 32u),
-                                  (uint16_t)(y + 22u), 32u, 32u, fg);
+                                  (uint16_t)(y + 22u), 32u, 32u, colours->fg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 44u),
-                                  (uint16_t)(y + 34u), 8u, 8u, bg);
+                                  (uint16_t)(y + 34u), 8u, 8u, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 12u),
-                                  (uint16_t)(y + 71u), 44u, 3u, fg);
+                                  (uint16_t)(y + 71u), 44u, 3u, colours->fg);
 
     r.x = (uint16_t)(x + 12u);
     r.y = (uint16_t)(y + 78u);

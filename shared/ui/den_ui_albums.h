@@ -28,6 +28,16 @@ typedef struct den_ui_album_item
     uint8_t cover_kind;         /* palette index (0..5) when cover_68 is NULL */
 } den_ui_album_item;
 
+typedef struct den_ui_album_title
+{
+    const char *text;
+    int32_t bearing;
+    uint32_t width;
+    int32_t short_bearing;
+    uint32_t short_width;
+    char abbreviated[96];
+} den_ui_album_title;
+
 typedef struct den_ui_albums
 {
     const den_ui_album_item *items;
@@ -36,6 +46,8 @@ typedef struct den_ui_albums
     uint32_t hover_us;
     uint32_t title_step;        /* zero shows the abbreviated label */
     uint32_t title_wait_us;
+    const char *marquee_title;
+    den_ui_album_title titles[DEN_UI_ALBUMS_PAGE];
     uint32_t first_row;         /* top visible row index (3 items per row) */
     const char *count_text;     /* optional header meta, e.g. "142" */
     den_ui_room_state room_state;
@@ -67,11 +79,14 @@ void den_ui_albums_draw_header(den_ui_frame *frame, const char *title,
                                den_ui_room_state room_state);
 void den_ui_albums_draw_az_rail(den_ui_frame *frame, const char *active_label);
 
+/* Invalidate measurements before reusing a window's title storage. */
+void den_ui_albums_invalidate_titles(den_ui_albums *albums);
+
 /* Elapsed visible time. Return nonzero only when the label needs repainting. */
 int den_ui_albums_tick(den_ui_albums *albums, uint32_t elapsed_us);
 
 /* Draw the 320x240 Albums grid screen into `frame`. */
-den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums);
+den_err den_ui_albums_draw(den_ui_frame *frame, den_ui_albums *albums);
 
 /* Shared two-line caption for 68 px artwork. */
 void den_ui_albums_caption(den_ui_frame *frame, uint16_t x, uint16_t y,

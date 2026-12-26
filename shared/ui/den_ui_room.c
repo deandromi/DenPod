@@ -1,12 +1,6 @@
 /* den_ui_room.c — integer-only rendering of §5.3's Vinyl Corner Studio (L3a-1). */
 #include "den_ui_room.h"
-
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
+#include "den_ui_art.h"
 
 static void fill_clipped_rgb(den_ui_frame *frame, int32_t x, int32_t y,
                              int32_t w, int32_t h, den_rgb565 color)
@@ -94,13 +88,13 @@ den_err den_ui_room_draw_scaled(den_ui_frame *frame, uint16_t x, uint16_t y,
     int32_t ox = (int32_t)x;
     int32_t oy = (int32_t)y;
     int32_t s = (scale == 0u) ? 1 : (int32_t)scale;
-    den_rgb565 soft_l = rgb888_to_565(0xF6u, 0xF3u, 0xEDu);
-    den_rgb565 soft_r = rgb888_to_565(0xEAu, 0xE4u, 0xD7u);
+    den_rgb565 soft_l = den_ui_rgb888_to_565(0xF6u, 0xF3u, 0xEDu);
+    den_rgb565 soft_r = den_ui_rgb888_to_565(0xEAu, 0xE4u, 0xD7u);
     den_rgb565 wall_col;
     den_rgb565 state_col;
-    den_rgb565 ink_col = rgb888_to_565(0x14u, 0x12u, 0x0Eu);
-    den_rgb565 hair_col = rgb888_to_565(0xDAu, 0xD2u, 0xC2u);
-    den_rgb565 muted_col = rgb888_to_565(0x6Eu, 0x65u, 0x59u);
+    den_rgb565 ink_col = den_ui_rgb888_to_565(0x14u, 0x12u, 0x0Eu);
+    den_rgb565 hair_col = den_ui_rgb888_to_565(0xDAu, 0xD2u, 0xC2u);
+    den_rgb565 muted_col = den_ui_rgb888_to_565(0x6Eu, 0x65u, 0x59u);
     int32_t row;
 
     if ((frame == NULL) || (frame->fb == NULL))
@@ -113,21 +107,21 @@ den_err den_ui_room_draw_scaled(den_ui_frame *frame, uint16_t x, uint16_t y,
     }
 
     wall_col = (state == DEN_UI_ROOM_ERROR)
-                   ? rgb888_to_565(0x2Eu, 0x5Bu, 0x88u)
+                   ? den_ui_rgb888_to_565(0x2Eu, 0x5Bu, 0x88u)
                    : ink_col;
     if (state == DEN_UI_ROOM_PLAYING)
     {
         state_col = (frame->palette != NULL)
                         ? frame->palette->rgb[DEN_UI_ACCENT]
-                        : rgb888_to_565(0xB4u, 0x55u, 0x2Au);
+                        : den_ui_rgb888_to_565(0xB4u, 0x55u, 0x2Au);
     }
     else if (state == DEN_UI_ROOM_SYNCING)
     {
-        state_col = rgb888_to_565(0x2Eu, 0x6Fu, 0x4Eu);
+        state_col = den_ui_rgb888_to_565(0x2Eu, 0x6Fu, 0x4Eu);
     }
     else if (state == DEN_UI_ROOM_ERROR)
     {
-        state_col = rgb888_to_565(0x2Eu, 0x5Bu, 0x88u);
+        state_col = den_ui_rgb888_to_565(0x2Eu, 0x5Bu, 0x88u);
     }
     else
     {
@@ -161,7 +155,7 @@ den_err den_ui_room_draw_scaled(den_ui_frame *frame, uint16_t x, uint16_t y,
     /* Doorway on upper-left wall */
     room_rect_rgb(frame, ox, oy, s, 7, 10, 2, 5, state_col);
     room_rect_rgb(frame, ox, oy, s, 8, 12, 1, 1,
-                  rgb888_to_565(0xFFu, 0xFFu, 0xFFu));
+                  den_ui_rgb888_to_565(0xFFu, 0xFFu, 0xFFu));
 
     /* Isometric vinyl record + center label + tonearm on floor */
     room_rect_rgb(frame, ox, oy, s, 9, 15, 7, 3, ink_col);

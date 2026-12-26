@@ -58,6 +58,7 @@
 #include "den_ui_chess.h"
 #include "den_ui_games.h"
 #include "den_ui_now_playing.h"
+#include "den_ui_listening.h"
 #include "den_ui_playlist_detail.h"
 #include "den_ui_playlists.h"
 #include "den_ui_podcast_detail.h"
@@ -165,17 +166,13 @@ typedef enum den_ui_input_event
     DEN_UI_INPUT_COUNT
 } den_ui_input_event;
 
-typedef enum den_ui_listening_action
+typedef enum den_ui_extras_page
 {
-    DEN_UI_LISTENING_NONE = 0,
-    DEN_UI_LISTENING_PREMIERE,
-    DEN_UI_LISTENING_DURATION,
-    DEN_UI_LISTENING_PIN,
-    DEN_UI_LISTENING_ROOM,
-    DEN_UI_LISTENING_MOOD
-} den_ui_listening_action;
-
-#define DEN_UI_MOOD_DIRECTIONS 8u
+    DEN_UI_EXTRAS_GAMES,
+    DEN_UI_EXTRAS_PROFILE,
+    DEN_UI_EXTRAS_JOURNEY,
+    DEN_UI_EXTRAS_LISTENING
+} den_ui_extras_page;
 
 /* The caller's library screens, borrowed and not copied. A NULL pointer is a
  * screen with nothing to show yet; drawing it is DEN_ERR_STATE rather than a
@@ -202,7 +199,8 @@ typedef struct den_ui_router
     den_ui_accent accent;                 /* §5.6, a setting (§4.7 row 7) */
     den_ui_palette palette;               /* accent applied; draw installs it */
 
-    uint8_t category, category_row, extras_page, history_open, history_index;
+    uint8_t category, category_row, history_open, history_index;
+    den_ui_extras_page extras_page;
     /* Five most recent archived rounds per game, little-endian scores. */
     uint8_t rounds[5][5][6];
     /* Three recent actions per archived game, oldest first. Zero means
@@ -218,13 +216,7 @@ typedef struct den_ui_router
     uint8_t similar_first;
     uint8_t similar_play_pending;
     uint8_t similar_play_index;
-    uint8_t listening_selected;
-    uint8_t duration_minutes;
-    uint8_t room_selected;
-    uint8_t room_active;
-    uint8_t mood_selected;
-    den_ui_listening_action listening_action;
-    const char *listening_status;         /* static message from firmware */
+    den_ui_listening listening;
     den_ui_root root;                     /* owned screens and root state */
     den_ui_settings settings;
     den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
@@ -263,8 +255,6 @@ typedef struct den_ui_router
 void den_ui_router_init(den_ui_router *router);
 
 void den_ui_router_set_blind_mode(den_ui_router *router, uint8_t enabled);
-den_ui_listening_action den_ui_router_take_listening_action(
-    den_ui_router *router, uint8_t *argument);
 
 /* Apply a §5.6 accent to the router's palette and to the Settings row that
  * shows it. The palette is what den_ui_router_draw installs, so the change is
@@ -489,13 +479,17 @@ den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen);
 den_err den_ui_router_handle_event(den_ui_router *router,
                                    den_ui_input_event event);
 
+/* Dispatch an event and report whether it changed the picture. */
+int den_ui_router_input(den_ui_router *router, den_ui_input_event event);
+
 /* Install the router's palette on `frame` and draw the active screen through
  * it. DEN_ERR_ARGUMENT for a NULL frame or router, DEN_ERR_STATE for an unbound
  * frame or a library screen whose state has not been pointed at anything. */
 /* A local resident row, or 256 when the window is empty. */
 unsigned den_ui_router_preview_slot(unsigned index, unsigned count, unsigned base, unsigned window);
 int den_ui_router_chess_tick(den_ui_router *r);
-void den_ui_motion_turn(den_ui_motion *m,const den_ui_router *r,int32_t rows,uint32_t now);
+void den_ui_motion_turn(den_ui_motion *m, const den_ui_router *r,
+                         int32_t rows, uint32_t now);
 int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t now);
 void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now);
 den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router);

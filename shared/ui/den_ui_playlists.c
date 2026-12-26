@@ -1,5 +1,6 @@
 /* den_ui_playlists.c — DenPod Playlists 3x2 cover/mosaic grid screen (PL3). */
 #include "den_ui_playlists.h"
+#include "den_ui_art.h"
 #include "den_ui_list.h"
 
 #define PLAYLISTS_GRID_X0 12u
@@ -33,40 +34,22 @@ static const den_ui_playlist_item *playlists_item_at(
     return &playlists->items[local];
 }
 
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
-
 static void draw_mini_quad_33(den_ui_frame *frame, uint16_t x, uint16_t y,
                               uint8_t kind)
 {
-    static const uint8_t pal[6][9] = {
-        { 0x1Eu, 0x2Du, 0x3Du, 0x2Eu, 0x4Au, 0x62u, 0xE8u, 0xDFu, 0xCEu },
-        { 0x2Cu, 0x22u, 0x1Eu, 0x6Bu, 0x34u, 0x23u, 0xEFu, 0xE6u, 0xD8u },
-        { 0x1Cu, 0x28u, 0x26u, 0x37u, 0x5Au, 0x53u, 0xE4u, 0xECu, 0xE9u },
-        { 0x2Bu, 0x26u, 0x2Du, 0x58u, 0x4Bu, 0x5Cu, 0xEDu, 0xE7u, 0xEEu },
-        { 0x2Fu, 0x2Au, 0x22u, 0x75u, 0x65u, 0x4Du, 0xF2u, 0xECu, 0xE1u },
-        { 0x24u, 0x29u, 0x2Eu, 0x4Au, 0x58u, 0x66u, 0xEAu, 0xECu, 0xEFu }
-    };
-    const uint8_t *p = pal[kind % 6u];
-    den_rgb565 bg = rgb888_to_565(p[0], p[1], p[2]);
-    den_rgb565 mid = rgb888_to_565(p[3], p[4], p[5]);
-    den_rgb565 fg = rgb888_to_565(p[6], p[7], p[8]);
+    const den_ui_art_colours *colours = den_ui_art_cover(DEN_UI_ART_COLLECTION_COVERS, kind);
     den_ui_rect r;
 
     den_ui_frame_fill_clipped_rgb(frame, x, y, PLAYLISTS_QUAD_SIZE,
-                                  PLAYLISTS_QUAD_SIZE, bg);
+                                  PLAYLISTS_QUAD_SIZE, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 4u),
-                                  (uint16_t)(y + 4u), 25u, 17u, mid);
+                                  (uint16_t)(y + 4u), 25u, 17u, colours->mid);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 11u),
-                                  (uint16_t)(y + 8u), 10u, 10u, fg);
+                                  (uint16_t)(y + 8u), 10u, 10u, colours->fg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 15u),
-                                  (uint16_t)(y + 12u), 2u, 2u, bg);
+                                  (uint16_t)(y + 12u), 2u, 2u, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 4u),
-                                  (uint16_t)(y + 25u), 16u, 2u, fg);
+                                  (uint16_t)(y + 25u), 16u, 2u, colours->fg);
 
     r.x = (uint16_t)(x + 4u);
     r.y = (uint16_t)(y + 28u);

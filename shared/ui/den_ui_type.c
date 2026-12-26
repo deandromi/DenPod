@@ -520,112 +520,26 @@ void den_ui_type_ladder(den_ui_frame *frame, uint8_t letter, uint16_t x,
 }
 
 static void ui_blit(den_ui_frame *frame, const den_ui_font *font,
-                    const den_ui_glyph *g, int32_t pen, int32_t baseline,
+                    const den_ui_glyph *g, int32_t left, int32_t top,
+                    int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                     den_rgb565 fg)
 {
-    const int32_t left = pen + (int32_t)g->x;
-    const int32_t top = baseline - (int32_t)g->y;
-    const int32_t cx0 = (int32_t)frame->clip.x;
-    const int32_t cy0 = (int32_t)frame->clip.y;
-    const int32_t cx1 = cx0 + (int32_t)frame->clip.w;
-    const int32_t cy1 = cy0 + (int32_t)frame->clip.h;
-    int32_t row;
+    uint32_t stride = ((uint32_t)g->w + 1u) >> 1;
+    int32_t first = x0 - left;
+    int32_t end = x1 - left;
+    const uint8_t *bits = font->bits + g->offset + (uint32_t)(y0 - top) * stride;
 
-    for (row = 0; row < (int32_t)g->h; row++)
+    for (int32_t y = y0; y < y1; ++y, bits += stride)
     {
-        const int32_t y = top + row;
-        const uint8_t *bits;
-        int32_t col;
-
-        if ((y < cy0) || (y >= cy1))
+        den_rgb565 *dst = frame->fb->pixels + (uint32_t)y * DEN_FB_W + (uint32_t)x0;
+        for (int32_t col = first; col < end; ++col, ++dst)
         {
-            continue;
+            uint32_t packed = bits[col >> 1];
+            uint32_t alpha = (col & 1) == 0 ? packed >> 4 : packed & 15u;
+
+            if (alpha != 0u)
+                *dst = alpha == 15u ? fg : ui_mix(fg, *dst, alpha);
         }
-        /* A glyph starts on a byte boundary and a row is ceil(w/2) bytes, so the
-         * row offset is that product — no shift left to get wrong. */
-        bits = font->bits + g->offset
-               + ((uint32_t)row * (((uint32_t)g->w + 1u) >> 1));
-
-        for (col = 0; col < (int32_t)g->w; col++)
-        {
-            const int32_t x = left + col;
-            uint32_t nibble;
-            den_rgb565 *dst;
-            den_rgb565 old;
-
-            if ((x < cx0) || (x >= cx1))
-            {
-                continue;
-            }
-            nibble = (uint32_t)bits[col >> 1];
-            nibble = ((col & 1) == 0) ? (nibble >> 4) : (nibble & 0x0Fu);
-            if (nibble == 0u)
-            {
-                continue;
-            }
-            dst = &frame->fb->pixels[((uint32_t)y * DEN_FB_W) + (uint32_t)x];
-            old = *dst;
-            *dst = (nibble == 15u) ? fg : ui_mix(fg, old, nibble);
-        }
-    }
-}
-
-/* Mark the union of what the glyphs touched, once. A per-glyph mark would count
- * the same row eight times for no extra safety.
- *
- * The mark is the viewport's too, not only the panel's: ui_blit skips every
- * pixel outside frame->clip, so a row outside it was never written and marking
- * it would hand §12.16's dirty path a row with nothing on it. The clip is what a
- * list narrows to one column, so this is the ordinary case, not an edge. */
-static void ui_mark(den_ui_frame *frame, int32_t x0, int32_t y0, int32_t x1,
-                    int32_t y1)
-{
-    const int32_t cx0 = (int32_t)frame->clip.x;
-    const int32_t cy0 = (int32_t)frame->clip.y;
-    const int32_t cx1 = cx0 + (int32_t)frame->clip.w - 1;
-    const int32_t cy1 = cy0 + (int32_t)frame->clip.h - 1;
-
-    if ((x1 < x0) || (y1 < y0))
-    {
-        return;
-    }
-    if (x0 < 0)
-    {
-        x0 = 0;
-    }
-    if (y0 < 0)
-    {
-        y0 = 0;
-    }
-    if (x1 >= (int32_t)DEN_FB_W)
-    {
-        x1 = (int32_t)DEN_FB_W - 1;
-    }
-    if (y1 >= (int32_t)DEN_FB_H)
-    {
-        y1 = (int32_t)DEN_FB_H - 1;
-    }
-    if (x0 < cx0)
-    {
-        x0 = cx0;
-    }
-    if (y0 < cy0)
-    {
-        y0 = cy0;
-    }
-    if (x1 > cx1)
-    {
-        x1 = cx1;
-    }
-    if (y1 > cy1)
-    {
-        y1 = cy1;
-    }
-    if ((x1 >= x0) && (y1 >= y0))
-    {
-        den_fb_mark_rect(frame->fb, (uint16_t)x0, (uint16_t)y0,
-                         (uint16_t)((x1 - x0) + 1),
-                         (uint16_t)((y1 - y0) + 1));
     }
 }
 
@@ -636,10 +550,10 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
     const den_ui_font *font = den_ui_type_font(style);
     den_rgb565 fg;
     int32_t pen;
-    int32_t bx0 = 0;
-    int32_t by0 = 0;
-    int32_t bx1 = -1;
-    int32_t by1 = -1;
+    int32_t bx0 = DEN_FB_W;
+    int32_t by0 = DEN_FB_H;
+    int32_t bx1 = 0;
+    int32_t by1 = 0;
 
     if ((frame == NULL) || (frame->fb == NULL) || (frame->fb->pixels == NULL)
         || (frame->palette == NULL))
@@ -659,6 +573,10 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
     {
         return DEN_ERR_ARGUMENT;
     }
+    int32_t cx0 = frame->clip.x;
+    int32_t cy0 = frame->clip.y;
+    int32_t cx1 = cx0 + frame->clip.w;
+    int32_t cy1 = cy0 + frame->clip.h;
     fg = frame->palette->rgb[role];
 
     pen = (int32_t)x;
@@ -675,29 +593,23 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
             {
                 break;
             }
-            if ((g->w != 0u) && (g->h != 0u))
-            {
-                const int32_t left = pen + (int32_t)g->x;
-                const int32_t top = (int32_t)baseline - (int32_t)g->y;
-                const int32_t right = left + (int32_t)g->w - 1;
-                const int32_t bottom = top + (int32_t)g->h - 1;
+            const int32_t left = pen + g->x;
+            const int32_t top = (int32_t)baseline - g->y;
+            const int32_t right = left + g->w;
+            const int32_t bottom = top + g->h;
+            const int32_t x0 = left > cx0 ? left : cx0;
+            const int32_t y0 = top > cy0 ? top : cy0;
+            const int32_t x1 = right < cx1 ? right : cx1;
+            const int32_t y1 = bottom < cy1 ? bottom : cy1;
 
-                if (bx1 < bx0)
-                {
-                    bx0 = left;
-                    by0 = top;
-                    bx1 = right;
-                    by1 = bottom;
-                }
-                else
-                {
-                    bx0 = (left < bx0) ? left : bx0;
-                    by0 = (top < by0) ? top : by0;
-                    bx1 = (right > bx1) ? right : bx1;
-                    by1 = (bottom > by1) ? bottom : by1;
-                }
+            if (x0 < x1 && y0 < y1)
+            {
+                ui_blit(frame, font, g, left, top, x0, y0, x1, y1, fg);
+                bx0 = x0 < bx0 ? x0 : bx0;
+                by0 = y0 < by0 ? y0 : by0;
+                bx1 = x1 > bx1 ? x1 : bx1;
+                by1 = y1 > by1 ? y1 : by1;
             }
-            ui_blit(frame, font, g, pen, (int32_t)baseline, fg);
             pen += (int32_t)step;
             limit -= step;
             if ((tracking != 0u) && (used < len) && (text[used] != '\0'))
@@ -714,7 +626,9 @@ static den_err ui_draw(den_ui_frame *frame, den_ui_style style, int32_t x,
         len -= used;
     }
 
-    ui_mark(frame, bx0, by0, bx1, by1);
+    if (bx0 < bx1 && by0 < by1)
+        den_fb_mark_rect(frame->fb, (uint16_t)bx0, (uint16_t)by0,
+                         (uint16_t)(bx1 - bx0), (uint16_t)(by1 - by0));
     return DEN_OK;
 }
 

@@ -1,5 +1,6 @@
 /* den_ui_game2048.c — 2048: slide, merge, spawn, and a 4x4 board to draw. */
 #include "den_ui_game2048.h"
+#include "den_ui_art.h"
 
 #include "den_ui_albums.h"
 #include "den_ui_room.h"
@@ -16,13 +17,6 @@ static const char *const tile_text[DEN_UI_2048_MAX_EXP] = {
     "2", "4", "8", "16", "32", "64", "128", "256",
     "512", "1024", "2048", "4096", "8192", "16384", "32768"
 };
-
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
 
 static void refresh_text(den_ui_game2048 *game)
 {
@@ -432,7 +426,7 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
         uint16_t x = (uint16_t)(G2048_X0 + (i & 3u) * (G2048_CELL + G2048_GAP));
         uint16_t y = (uint16_t)(G2048_Y0 + (i >> 2) * (G2048_CELL + G2048_GAP));
         den_ui_frame_fill_clipped_rgb(frame, x, y, G2048_CELL, G2048_CELL,
-                                      rgb888_to_565(244u, 241u, 236u));
+                                      den_ui_rgb888_to_565(244u, 241u, 236u));
     }
     for (i = 0u; i < DEN_UI_2048_CELLS; i++)
     {
@@ -469,8 +463,8 @@ den_err den_ui_game2048_draw(den_ui_frame *frame, const den_ui_game2048 *game)
         }
         if (e <= 2u)
             den_ui_frame_fill_clipped_rgb(frame, x, y, cell.w, cell.h,
-                (e == 1u) ? rgb888_to_565(235u, 225u, 210u)
-                          : rgb888_to_565(212u, 195u, 169u));
+                (e == 1u) ? den_ui_rgb888_to_565(235u, 225u, 210u)
+                          : den_ui_rgb888_to_565(212u, 195u, 169u));
         else
             (void)den_ui_fill(frame, cell, ((game->monochrome == 0u) && (e >= 5u))
                                           ? DEN_UI_ACCENT : (e == 3u ? DEN_UI_MUTED : DEN_UI_INK));

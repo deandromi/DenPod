@@ -1,5 +1,6 @@
 /* den_ui_albums.c — DenPod Albums 3x2 cover grid screen (A2). */
 #include "den_ui_albums.h"
+#include "den_ui_art.h"
 #include "den_ui_list.h"
 
 #include "den_ui_battery.h"
@@ -16,16 +17,12 @@
 #define ALBUMS_COL_STEP 90u
 #define ALBUMS_ROW_STEP 98u
 #define TITLE_WIDTH DEN_UI_ALBUMS_COVER_SIZE
+#define TITLE_START_US 1200000u
+#define TITLE_PIXEL_US 50000u
+#define TITLE_END_US 1000000u
 #define ALBUMS_RING_PAD 2u
 #define ALBUMS_AZ_LINE_X 286u
 #define ALBUMS_AZ_TEXT_X 298u
-
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
 
 /* Windowed lookup: items[k] holds logical index (items_base + k). A logical
  * index outside [items_base, items_base + items_window) has no entry here;
@@ -64,21 +61,8 @@ void den_ui_audible(den_ui_frame *frame,uint32_t index,uint16_t x,uint16_t y)
 void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  const den_rgb565 *cover_68, uint8_t kind)
 {
-    static const uint8_t pal_rgb[6][9] = {
-        { 0x1E, 0x2D, 0x3D, 0x2E, 0x4A, 0x62, 0xE8, 0xDF, 0xCE },
-        { 0x2C, 0x22, 0x1E, 0x6B, 0x34, 0x23, 0xEF, 0xE6, 0xD8 },
-        { 0x1C, 0x28, 0x26, 0x37, 0x5A, 0x53, 0xE4, 0xEC, 0xE9 },
-        { 0x2B, 0x26, 0x2D, 0x58, 0x4B, 0x5C, 0xED, 0xE7, 0xEE },
-        { 0x2F, 0x2A, 0x22, 0x75, 0x65, 0x4D, 0xF2, 0xEC, 0xE1 },
-        { 0x1E, 0x24, 0x2B, 0x3B, 0x4A, 0x59, 0xE5, 0xEB, 0xF0 }
-    };
-    uint8_t k = kind;
-    den_rgb565 bg;
-    den_rgb565 mid;
-    den_rgb565 fg;
+    const den_ui_art_colours *colours;
     den_ui_rect bar;
-    uint16_t dy;
-    uint16_t dx;
 
     if ((frame == NULL) || (frame->fb == NULL))
     {
@@ -94,38 +78,18 @@ void den_ui_albums_draw_cover_68(den_ui_frame *frame, uint16_t x, uint16_t y,
         return;
     }
 
-    while (k >= 6u)
-    {
-        k = (uint8_t)(k - 6u);
-    }
-    bg = rgb888_to_565(pal_rgb[k][0], pal_rgb[k][1], pal_rgb[k][2]);
-    mid = rgb888_to_565(pal_rgb[k][3], pal_rgb[k][4], pal_rgb[k][5]);
-    fg = rgb888_to_565(pal_rgb[k][6], pal_rgb[k][7], pal_rgb[k][8]);
+    colours = den_ui_art_cover(DEN_UI_ART_ALBUM_COVERS, kind);
 
     den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_ALBUMS_COVER_SIZE,
-                                  DEN_UI_ALBUMS_COVER_SIZE, bg);
+                                  DEN_UI_ALBUMS_COVER_SIZE, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 8u),
-                                  (uint16_t)(y + 10u), 52u, 35u, mid);
+                                  (uint16_t)(y + 10u), 52u, 35u, colours->mid);
 
-    /* 22px vinyl circle at centre (34, 27) with 6px centre hole */
-    for (dy = 0u; dy < 22u; dy++)
-    {
-        int32_t cy = (int32_t)dy - 11;
-        for (dx = 0u; dx < 22u; dx++)
-        {
-            int32_t cx = (int32_t)dx - 11;
-            int32_t d2 = (cx * cx) + (cy * cy);
-            if ((d2 <= 121) && (d2 > 9))
-            {
-                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 23u + dx),
-                                              (uint16_t)(y + 16u + dy), 1u,
-                                              1u, fg);
-            }
-        }
-    }
+    den_ui_art_disc(frame, (int32_t)x + 34, (int32_t)y + 27,
+                     11, 9, 11, colours->fg);
 
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 8u),
-                                  (uint16_t)(y + 50u), 31u, 2u, fg);
+                                  (uint16_t)(y + 50u), 31u, 2u, colours->fg);
     bar.x = (uint16_t)(x + 8u);
     bar.y = (uint16_t)(y + 55u);
     bar.w = 20u;
@@ -289,6 +253,12 @@ static void sync_first_row(den_ui_albums *albums)
                                DEN_UI_ALBUMS_ROWS);
 }
 
+void den_ui_albums_invalidate_titles(den_ui_albums *albums)
+{
+    for (uint32_t i = 0u; i < DEN_UI_ALBUMS_PAGE; ++i)
+        albums->titles[i].text = NULL;
+}
+
 void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,
                         uint32_t count)
 {
@@ -299,6 +269,8 @@ void den_ui_albums_init(den_ui_albums *albums, const den_ui_album_item *items,
     albums->items = items;
     albums->count = count;
     albums->hover_us = albums->title_step = albums->title_wait_us = 0u;
+    albums->marquee_title = NULL;
+    den_ui_albums_invalidate_titles(albums);
     albums->selected = 0u;
     albums->first_row = 0u;
     albums->count_text = NULL;
@@ -364,94 +336,138 @@ static void draw_selection_ring(den_ui_frame *frame, uint16_t x, uint16_t y)
     den_ui_tile_outline(frame,x,y,DEN_UI_ALBUMS_COVER_SIZE);
 }
 
+static den_ui_album_title *album_title_measure(den_ui_albums *albums,
+                                                uint32_t index, const char *text)
+{
+    if (text == NULL)
+        return NULL;
+    den_ui_album_title *title = &albums->titles[index % DEN_UI_ALBUMS_PAGE];
+    if (title->text == text)
+        return title;
+    title->text = text;
+    title->width = den_ui_type_ink(DEN_UI_BODY, text, &title->bearing);
+    if (title->width > TITLE_WIDTH)
+    {
+        char *short_title = title->abbreviated;
+        size_t n = den_ui_type_fit(DEN_UI_BODY, text,
+                                   TITLE_WIDTH - den_ui_type_width(DEN_UI_BODY, "..."));
+        if (n > sizeof title->abbreviated - 4u)
+        {
+            n = sizeof title->abbreviated - 4u;
+            while (n && ((uint8_t)text[n] & 192u) == 128u)
+                --n;
+        }
+        while (n && text[n - 1u] == ' ')
+            --n;
+        for (size_t i = 0u; i < n; ++i)
+            short_title[i] = text[i];
+        short_title[n++] = '.';
+        short_title[n++] = '.';
+        short_title[n++] = '.';
+        short_title[n] = '\0';
+        title->short_width = den_ui_type_ink(DEN_UI_BODY, short_title,
+                                              &title->short_bearing);
+    }
+    return title;
+}
+
 int den_ui_albums_tick(den_ui_albums *albums, uint32_t elapsed_us)
 {
-    const den_ui_album_item *item;
-    uint32_t width, delay;
-    int lifting = albums && albums->hover_us < 1200000u + DEN_UI_SELECT;
-    if (!albums || albums->selected >= albums->count) return 0;
-    if (albums->ladder_letter)
+    if (albums == NULL || albums->selected >= albums->count)
+        return 0;
+    if (albums->ladder_letter != 0u)
     {
         albums->hover_us = albums->title_step = albums->title_wait_us = 0u;
         return 0;
     }
-    if (albums->hover_us < 1200000u + DEN_UI_SELECT)
+    const den_ui_album_item *item = albums_item_at(albums, albums->selected);
+    const char *text = item != NULL ? item->title : NULL;
+    if (text != albums->marquee_title)
     {
-        uint32_t left = 1200000u + DEN_UI_SELECT - albums->hover_us;
-        albums->hover_us += elapsed_us < left ? elapsed_us : left;
+        albums->marquee_title = text;
+        albums->hover_us = albums->title_step = albums->title_wait_us = 0u;
     }
-    delay = albums->title_step ? 50000u : 1200000u;
-    if (albums->title_wait_us < delay && elapsed_us < delay - albums->title_wait_us)
+    uint32_t old_hover = albums->hover_us;
+    uint32_t left = TITLE_START_US + DEN_UI_SELECT - old_hover;
+    albums->hover_us += elapsed_us < left ? elapsed_us : left;
+    int lifting = albums->hover_us > TITLE_START_US && albums->hover_us != old_hover;
+    if (albums->hover_us < TITLE_START_US)
     {
-        albums->title_wait_us += elapsed_us;
-        return lifting && albums->hover_us > 1200000u;
+        albums->title_wait_us = albums->hover_us;
+        return lifting;
     }
-    item = albums_item_at(albums, albums->selected);
-    width = item ? den_ui_type_ink(DEN_UI_BODY, item->title, NULL) : 0u;
-    if (width <= TITLE_WIDTH)
+    const den_ui_album_title *title = album_title_measure(albums, albums->selected, text);
+    if (title == NULL || title->width <= TITLE_WIDTH)
+        return lifting;
+
+    uint32_t old_step = albums->title_step;
+    uint32_t last_step = title->width - TITLE_WIDTH + 1u;
+    uint32_t step = old_step;
+    uint32_t wait = albums->title_wait_us;
+    if (step > last_step)
+        step = wait = 0u;
+    for (;;)
     {
-        albums->title_wait_us = 0u;
-        return lifting && albums->hover_us > 1200000u;
-    }
-    if (albums->title_step > width - TITLE_WIDTH)
-    {
-        if (elapsed_us < 1000000u - albums->title_wait_us)
+        uint32_t delay = step == 0u ? TITLE_START_US :
+                         step == last_step ? TITLE_END_US : TITLE_PIXEL_US;
+        uint32_t until = delay - wait;
+        if (elapsed_us < until)
         {
-            albums->title_wait_us += elapsed_us;
-            return 0;
+            wait += elapsed_us;
+            break;
         }
-        albums->title_step = 0u;
+        elapsed_us -= until;
+        wait = 0u;
+        if (step == last_step)
+            step = 0u;
+        else
+        {
+            ++step;
+            uint32_t pixels = elapsed_us / TITLE_PIXEL_US;
+            if (pixels > last_step - step)
+                pixels = last_step - step;
+            step += pixels;
+            elapsed_us -= pixels * TITLE_PIXEL_US;
+        }
     }
-    else
-        ++albums->title_step;
-    albums->title_wait_us = 0u;
-    return 1;
+    albums->title_step = step;
+    albums->title_wait_us = wait;
+    return lifting || step != old_step;
 }
 
 static void album_title(den_ui_frame *frame, uint16_t x, uint16_t y,
-                        const char *title, uint32_t step, den_ui_role role)
+                        const den_ui_album_title *metrics, uint32_t step, den_ui_role role)
 {
-    char short_title[96];
-    den_ui_rect clip = frame->clip;
-    int32_t bearing, pen;
-    uint32_t width;
-    if (!title) return;
-    width = den_ui_type_ink(DEN_UI_BODY, title, &bearing);
-    if (width > TITLE_WIDTH && !step)
+    if (metrics == NULL)
+        return;
+    const char *title = metrics->text;
+    uint32_t width = metrics->width;
+    int32_t bearing = metrics->bearing;
+    if (width > TITLE_WIDTH && step == 0u)
     {
-        size_t n = den_ui_type_fit(DEN_UI_BODY,title,
-                                  TITLE_WIDTH - den_ui_type_width(DEN_UI_BODY,"..."));
-        size_t i;
-        if (n > sizeof short_title - 4u)
-        {
-            n = sizeof short_title - 4u;
-            while (n && ((uint8_t)title[n] & 192u) == 128u) --n;
-        }
-        while (n && title[n-1] == ' ') --n;
-        for (i=0;i<n;++i) short_title[i]=title[i];
-        short_title[n++]='.';
-        short_title[n++]='.';
-        short_title[n++]='.';
-        short_title[n]=0;
-        title=short_title;
-        width = den_ui_type_ink(DEN_UI_BODY,title,&bearing);
+        title = metrics->abbreviated;
+        width = metrics->short_width;
+        bearing = metrics->short_bearing;
     }
-    pen = (int32_t)x-bearing;
-    if (width <= TITLE_WIDTH) pen += (int32_t)((TITLE_WIDTH-width)>>1);
-    else if (step) pen -= (int32_t)(step-1u);
+    int32_t pen = (int32_t)x - bearing;
+    if (width <= TITLE_WIDTH)
+        pen += (int32_t)((TITLE_WIDTH-width)>>1);
+    else if (step != 0u)
+        pen -= (int32_t)(step - 1u);
     /* Intersect the horizontal title slot with the caller's dirty viewport. */
-    {
-        uint16_t left = x > clip.x ? x : clip.x;
-        uint16_t right = (uint16_t)(x + TITLE_WIDTH);
-        if (right > clip.x + clip.w) right = (uint16_t)(clip.x + clip.w);
-        if (right <= left) return;
-        den_ui_frame_set_clip(frame,left,clip.y,(uint16_t)(right-left),clip.h);
-    }
+    den_ui_rect clip = frame->clip;
+    uint16_t left = x > clip.x ? x : clip.x;
+    uint16_t right = (uint16_t)(x + TITLE_WIDTH);
+    if (right > clip.x + clip.w)
+        right = (uint16_t)(clip.x + clip.w);
+    if (right <= left)
+        return;
+    den_ui_frame_set_clip(frame,left,clip.y,(uint16_t)(right-left),clip.h);
     (void)den_ui_type_draw_offset(frame,DEN_UI_BODY,pen,(int16_t)(y+85u),title,role);
     den_ui_frame_set_clip(frame,clip.x,clip.y,clip.w,clip.h);
 }
 
-den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
+den_err den_ui_albums_draw(den_ui_frame *frame, den_ui_albums *albums)
 {
     uint32_t row;
     uint32_t col;
@@ -518,9 +534,9 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
 
             {
                 uint16_t x = cx, y = cy;
-                if (is_sel && albums->hover_us > 1200000u)
+                if (is_sel && albums->hover_us > TITLE_START_US)
                 {
-                    unsigned t = den_ui_ease(albums->hover_us-1200000u,DEN_UI_SELECT);
+                    unsigned t = den_ui_ease(albums->hover_us-TITLE_START_US,DEN_UI_SELECT);
                     int lift = den_ui_between(0,4,t);
                     if (lift && !frame->motion.cover_x)
                     {
@@ -543,8 +559,9 @@ den_err den_ui_albums_draw(den_ui_frame *frame, const den_ui_albums *albums)
                 }
             }
 
-            album_title(frame, cx, cy, item->title, is_sel ? albums->title_step : 0u,
-                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
+            album_title(frame, cx, cy, album_title_measure(albums, idx, item->title),
+                        is_sel ? albums->title_step : 0u,
+                        is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
             idx++;
         }
     }

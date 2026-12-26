@@ -681,6 +681,38 @@ static int test_np_turntable_animation_and_artwork(void)
     return 0;
 }
 
+static int test_np_turntable_clipped_cache(void)
+{
+    den_ui_now_playing np;
+    den_ui_now_playing_init(&np);
+    np.view = DEN_UI_NP_VIEW_LYRICS;
+    np.playing = 1u;
+    np.cover_112 = cover_pattern;
+    setup_frame();
+    palette.rgb[DEN_UI_INK] = 0xFB20u;
+    palette.rgb[DEN_UI_HAIRLINE_ROLE] = 0x5780u;
+    den_ui_frame_set_clip(&frame, 48u, 70u, 68u, 111u);
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    save_queue_snapshot();
+
+    /* The clipped cache miss must never seed a full-frame cache. */
+    den_ui_frame_set_clip(&frame, 0u, 0u, DEN_FB_W, DEN_FB_H);
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    for (unsigned y = 70u; y < 181u; ++y)
+        for (unsigned x = 48u; x < 116u; ++x)
+            CHECK_EQ(pixels[y * DEN_FB_W + x], clock_snapshot[y * DEN_FB_W + x]);
+    save_queue_snapshot();
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(queue_frame_mismatches(), 0u);
+
+    /* A cover slot may be reused at the same address for the next track. */
+    for (unsigned i = 0u; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; ++i)
+        cover_pattern[i] = 0xF800u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(pixel_at(74u, 134u), 0xF800u);
+    return 0;
+}
+
 static uint32_t screen_hash(void)
 {
     uint32_t hash = 2166136261u;
@@ -840,7 +872,47 @@ static int test_liner_notes_wrap_scroll_and_cycle(void)
     return 0;
 }
 
+static int test_visual_revision(void)
+{
+    den_ui_now_playing np;
+    den_ui_now_playing_init(&np);
+    den_ui_now_playing previous = np;
+    np.progress_255 = 1u;
+    den_ui_now_playing_sync_revision(&np, &previous);
+    CHECK_EQ(np.revision, previous.revision);
+
+    np.blind_mode = 1u;
+    den_ui_now_playing_sync_revision(&np, &previous);
+    CHECK_EQ(np.revision, previous.revision + 1u);
+    previous = np;
+    den_ui_now_playing_press_center(&np);
+    CHECK_EQ(np.revision, previous.revision + 1u);
+    CHECK_EQ(np.blind_revealed, 1u);
+
+    previous = np;
+    np.premiere_mode = 1u;
+    den_ui_now_playing_sync_revision(&np, &previous);
+    CHECK_EQ(np.revision, previous.revision + 1u);
+    previous = np;
+    den_ui_now_playing_set_liner_note(&np, "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen");
+    CHECK_EQ(np.revision, previous.revision + 1u);
+    np.view = DEN_UI_NP_VIEW_NOTES;
+    previous = np;
+    den_ui_now_playing_wheel(&np, 1);
+    CHECK_EQ(np.note_first, 1u);
+    CHECK_EQ(np.revision, previous.revision + 1u);
+    CHECK_EQ(den_ui_now_playing_press_menu(&np), 0u);
+    CHECK_EQ(np.revision, previous.revision + 2u);
+    np.view = DEN_UI_NP_VIEW_LYRICS;
+    previous = np;
+    np.lyric_active = 1u;
+    den_ui_now_playing_sync_revision(&np, &previous);
+    CHECK_EQ(np.revision, previous.revision + 1u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    { "non-clock visual revisions", test_visual_revision },
     { "liner notes wrap UTF-8, scroll and join the Centre cycle when present",
       test_liner_notes_wrap_scroll_and_cycle },
     { "blind listening masks artwork and metadata", test_blind_listening_masks_art_and_metadata },
@@ -853,6 +925,7 @@ static const struct den_test_case cases[] = {
     { "np_lyrics_scroll_and_carry_scrub", test_np_lyrics_scroll_and_carry_scrub },
     { "np_lyric_navigation_browse_seek_cancel", test_np_lyric_navigation_browse_seek_cancel },
     { "np_turntable_animation_and_artwork", test_np_turntable_animation_and_artwork },
+    { "np_turntable_clipped_cache", test_np_turntable_clipped_cache },
     { "np_art_and_audio", test_np_art_and_audio },
     { "np_draw_clock_matches_full", test_np_draw_clock_matches_full },
     { "np_queue_sliding_window_matches_full",

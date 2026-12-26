@@ -1683,7 +1683,8 @@ static int test_navigation_motion(void)
     den_ui_motion_sample(&m,&r,t);
     den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
     CHECK_EQ(m.rotation,DEN_UI_PAGE);
-    CHECK(den_ui_motion_due(&m,&r,t+32000u));
+    CHECK(!den_ui_motion_due(&m,&r,t+32000u));
+    CHECK(den_ui_motion_due(&m,&r,t+49152u));
     r.now_playing.playing=0;
     den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
     den_ui_motion_sample(&m,&r,t+=DEN_UI_PAGE);
@@ -1702,12 +1703,13 @@ static int test_motion(void)
     den_ui_router_init(&r);
     den_ui_motion_sample(&m,&r,start);
     CHECK_EQ(m.progress,256u);
-    den_ui_motion_turn(&m,&r,-3,start);
-    CHECK_EQ(m.edge,1u);
+    CHECK_EQ(den_ui_router_input(&r, DEN_UI_INPUT_UP), 0);
+    CHECK(!m.wheel);
     den_ui_motion_sample(&m,&r,start+60000u);
-    CHECK_EQ(den_ui_row_offset(&m),4);
+    CHECK_EQ(den_ui_row_offset(&m),0);
+    CHECK_EQ(den_ui_router_input(&r, DEN_UI_INPUT_DOWN), 1);
     den_ui_motion_turn(&m,&r,2,start+60000u);
-    CHECK_EQ(m.edge,0u);
+    CHECK_EQ(m.force,2u);
     start += 60000u;
     r.root.selected = 2;
     den_ui_motion_sample(&m,&r,start);
@@ -1844,38 +1846,38 @@ static int test_listening_actions_from_extras(void)
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(r.now_playing.blind_mode, 0u);
     CHECK_EQ(r.now_playing.blind_revealed, 0u);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_NONE);
+    CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_NONE);
 
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_PREMIERE);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_NONE);
+    CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_PREMIERE);
+    CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_NONE);
 
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(r.duration_minutes, 60u);
+    CHECK_EQ(r.listening.duration_minutes, 60u);
     for (uint32_t i = 0u; i < 30u; ++i)
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CCW), DEN_OK);
-    CHECK_EQ(r.duration_minutes, 15u);
+    CHECK_EQ(r.listening.duration_minutes, 15u);
     for (uint32_t i = 0u; i < 30u; ++i)
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
-    CHECK_EQ(r.duration_minutes, 120u);
+    CHECK_EQ(r.listening.duration_minutes, 120u);
     CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_DURATION);
+    CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_DURATION);
     CHECK_EQ(argument, 120u);
 
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, NULL), DEN_UI_LISTENING_PIN);
+    CHECK_EQ(den_ui_listening_take(&r.listening, NULL), DEN_UI_LISTENING_PIN);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_ROOM);
+    CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_ROOM);
     CHECK_EQ(argument, 2u);
     CHECK_EQ(r.depth, 2u);
     return 0;
@@ -1891,37 +1893,78 @@ static int test_mood_compass_wheel_and_menu(void)
     CHECK_EQ(den_ui_router_show(&r, DEN_UI_SCREEN_GAMES), DEN_OK);
     r.games.selected = DEN_UI_EXTRAS_ROWS - 1u;
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    uint8_t listening_page = r.extras_page;
+    den_ui_listening_page listening_page = r.listening.page;
     for (uint32_t i = 0u; i < 5u; ++i)
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK(r.extras_page != listening_page);
-    CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_NONE);
+    CHECK(r.listening.page != listening_page);
+    CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_NONE);
     for (uint8_t i = 0u; i <= DEN_UI_MOOD_DIRECTIONS; ++i)
     {
         CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
-        CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_MOOD);
+        CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_MOOD);
         CHECK_EQ(argument, i == DEN_UI_MOOD_DIRECTIONS ? 0u : i);
-        CHECK_EQ(den_ui_router_take_listening_action(&r, &argument), DEN_UI_LISTENING_NONE);
+        CHECK_EQ(den_ui_listening_take(&r.listening, &argument), DEN_UI_LISTENING_NONE);
         if (i != DEN_UI_MOOD_DIRECTIONS)
             CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
     }
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CCW), DEN_OK);
-    CHECK_EQ(r.mood_selected, DEN_UI_MOOD_DIRECTIONS - 1u);
-    r.listening_status = "Sync Mood Compass from DenPod Companion";
+    CHECK_EQ(r.listening.mood_selected, DEN_UI_MOOD_DIRECTIONS - 1u);
+    r.listening.status = "Sync Mood Compass from DenPod Companion";
     CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
-    CHECK_EQ(r.extras_page, listening_page);
-    CHECK_EQ(r.listening_selected, 5u);
-    CHECK(r.listening_status == NULL);
+    CHECK_EQ(r.listening.page, listening_page);
+    CHECK_EQ(r.listening.selected, 5u);
+    CHECK(r.listening.status == NULL);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_MENU), DEN_OK);
     CHECK_EQ(r.extras_page, 0u);
     CHECK_EQ(r.games.selected, DEN_UI_EXTRAS_ROWS - 1u);
     return 0;
 }
 
+static int test_listening_marker_motion(void)
+{
+    static const den_ui_listening_page pages[] = {
+        DEN_UI_LISTENING_MENU, DEN_UI_LISTENING_ROOMS, DEN_UI_LISTENING_COMPASS
+    };
+    static const uint16_t baseline[] = { 58u, 58u, 49u };
+    static const uint16_t step[] = { 28u, 31u, 22u };
+
+    for (unsigned i = 0u; i < sizeof pages / sizeof pages[0]; ++i)
+    {
+        den_ui_router r;
+        setup_frame();
+        den_ui_router_init(&r);
+        CHECK_EQ(den_ui_router_show(&r, DEN_UI_SCREEN_GAMES), DEN_OK);
+        r.extras_page = DEN_UI_EXTRAS_LISTENING;
+        r.listening.page = pages[i];
+        den_ui_motion_sample(&frame.motion, &r, 1000u);
+        CHECK_EQ(den_ui_router_input(&r, DEN_UI_INPUT_WHEEL_CW), 1);
+        den_ui_motion_sample(&frame.motion, &r, 2000u);
+        CHECK_EQ(frame.motion.dy, -(int)step[i]);
+        CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
+        uint16_t start = (uint16_t)(baseline[i] - 14u);
+        CHECK_EQ(pixel_at(0u, start), r.palette.rgb[DEN_UI_ACCENT]);
+
+        den_ui_motion_sample(&frame.motion, &r, 2000u + DEN_UI_SELECT / 2u);
+        CHECK(frame.motion.dy > -(int)step[i] && frame.motion.dy < 0);
+        CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
+        uint16_t middle = (uint16_t)((int)start + step[i] + frame.motion.dy);
+        CHECK_EQ(pixel_at(0u, middle), r.palette.rgb[DEN_UI_ACCENT]);
+        CHECK_EQ(pixel_at(0u, start), r.palette.rgb[DEN_UI_GROUND]);
+
+        den_ui_motion_sample(&frame.motion, &r, 2000u + DEN_UI_SELECT);
+        CHECK_EQ(frame.motion.dy, 0);
+        CHECK_EQ(frame.motion.focus_active, 0u);
+        CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
+        CHECK_EQ(pixel_at(0u, (uint16_t)(start + step[i])), r.palette.rgb[DEN_UI_ACCENT]);
+    }
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
+    {"Listening, Rooms and Mood selection travel settles in 120 ms", test_listening_marker_motion},
     {"Mood Compass wheel selection, status and back navigation", test_mood_compass_wheel_and_menu},
     {"listening actions from Extras", test_listening_actions_from_extras},
     {"sonic_dna_similar_navigation", test_sonic_dna_similar_navigation},

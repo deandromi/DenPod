@@ -53,6 +53,7 @@ enum { DEN_UI_NP_STUDIO, DEN_UI_NP_PLAYHEAD, DEN_UI_NP_WAVEFORM, DEN_UI_NP_STYLE
 
 typedef struct den_ui_now_playing
 {
+    uint32_t revision;          /* non-clock visual and policy changes */
     uint8_t view;               /* den_ui_np_view */
     uint8_t playing;            /* non-zero when playing */
     uint8_t shuffle;            /* non-zero when shuffle is on */
@@ -113,6 +114,11 @@ typedef struct den_ui_now_playing
 } den_ui_now_playing;
 
 void den_ui_now_playing_init(den_ui_now_playing *np);
+
+/* Observe direct assignments by callers with shared screen state. If the
+ * revision still matches the previous picture, mark any visible change. */
+void den_ui_now_playing_sync_revision(den_ui_now_playing *np,
+                                      const den_ui_now_playing *previous);
 
 /* The caller owns the NUL-terminated note until the next call. NULL removes
  * the optional view. A new note starts at its first line. */

@@ -565,8 +565,40 @@ static int test_title_motion(void)
     return 0;
 }
 
+static int test_marquee_elapsed_remainder(void)
+{
+    den_ui_album_item item = { "An album title that needs to scroll", NULL, NULL, 0u };
+    den_ui_albums albums;
+    den_ui_albums_init(&albums, &item, 1u);
+    CHECK_EQ(den_ui_albums_tick(&albums, 1199999u), 0);
+    CHECK_EQ(albums.title_step, 0u);
+    CHECK_EQ(den_ui_albums_tick(&albums, 1u), 1);
+    CHECK_EQ(albums.title_step, 1u);
+    (void)den_ui_albums_tick(&albums, 149999u);
+    CHECK_EQ(albums.title_step, 3u);
+    CHECK_EQ(albums.title_wait_us, 49999u);
+    for (unsigned i = 0u; i < 10u; ++i)
+        CHECK_EQ(den_ui_albums_tick(&albums, 0u), 0);
+    CHECK_EQ(den_ui_albums_tick(&albums, 1u), 1);
+    CHECK_EQ(albums.title_step, 4u);
+    CHECK_EQ(albums.title_wait_us, 0u);
+    CHECK_EQ(den_ui_albums_tick(&albums, 175000u), 1);
+    CHECK_EQ(albums.title_step, 7u);
+    CHECK_EQ(albums.title_wait_us, 25000u);
+    (void)den_ui_albums_tick(&albums, 24999u);
+    CHECK_EQ(albums.title_step, 7u);
+    CHECK_EQ(den_ui_albums_tick(&albums, 1u), 1);
+    CHECK_EQ(albums.title_step, 8u);
+
+    item.title = "Short";
+    CHECK_EQ(den_ui_albums_tick(&albums, 1u), 0);
+    CHECK_EQ(albums.title_step, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"title_motion", test_title_motion},
+    {"marquee depends on elapsed time and carries remainder", test_marquee_elapsed_remainder},
     { "albums_guards_and_empty", test_albums_guards_and_empty },
     { "albums_grid_scroll_and_select", test_albums_grid_scroll_and_select },
     { "albums_draw_ring_and_covers", test_albums_draw_ring_and_covers },

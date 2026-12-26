@@ -1,63 +1,19 @@
 /* den_ui_now_playing.c — DenPod Now Playing horizontal stack (§4.4). */
 #include "den_ui_now_playing.h"
+#include "den_ui_art.h"
+#include "den_ui_turntable.h"
 
 #include "den_ui_albums.h"
 
 #define NP_MARGIN 12u
 #define NP_RIGHT_END 308u
 
-static const uint8_t cover_pal_rgb[6][9] = {
-    { 0x1E, 0x2D, 0x3D, 0x2E, 0x4A, 0x62, 0xE8, 0xDF, 0xCE },
-    { 0x2C, 0x22, 0x1E, 0x6B, 0x34, 0x23, 0xEF, 0xE6, 0xD8 },
-    { 0x1C, 0x28, 0x26, 0x37, 0x5A, 0x53, 0xE4, 0xEC, 0xE9 },
-    { 0x2B, 0x26, 0x2D, 0x58, 0x4B, 0x5C, 0xED, 0xE7, 0xEE },
-    { 0x2F, 0x2A, 0x22, 0x75, 0x65, 0x4D, 0xF2, 0xEC, 0xE1 },
-    { 0x1E, 0x24, 0x2B, 0x3B, 0x4A, 0x59, 0xE5, 0xEB, 0xF0 }
-};
-
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
-
-static void draw_soft_card(den_ui_frame *frame, uint16_t x, uint16_t y,
-                           uint16_t w, uint16_t h)
-{
-    den_rgb565 soft = rgb888_to_565(0xF6u, 0xF3u, 0xEDu);
-    den_ui_rect r;
-
-    den_ui_frame_fill_clipped_rgb(frame, x, y, w, h, soft);
-
-    r.x = x;
-    r.y = y;
-    r.w = w;
-    r.h = 1u;
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-
-    r.y = (uint16_t)(((uint32_t)y + (uint32_t)h) - 1u);
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-
-    r.y = y;
-    r.w = 1u;
-    r.h = h;
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-
-    r.x = (uint16_t)(((uint32_t)x + (uint32_t)w) - 1u);
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-}
 
 static void draw_cover_112(den_ui_frame *frame, uint16_t x, uint16_t y,
                            const den_rgb565 *cover_112, uint8_t kind)
 {
-    uint8_t k = kind;
-    den_rgb565 bg;
-    den_rgb565 mid;
-    den_rgb565 fg;
+    const den_ui_art_colours *colours;
     den_ui_rect bar;
-    uint16_t dy;
-    uint16_t dx;
 
     if (cover_112 != NULL)
     {
@@ -69,41 +25,18 @@ static void draw_cover_112(den_ui_frame *frame, uint16_t x, uint16_t y,
         return;
     }
 
-    while (k >= 6u)
-    {
-        k = (uint8_t)(k - 6u);
-    }
-    bg = rgb888_to_565(cover_pal_rgb[k][0], cover_pal_rgb[k][1],
-                       cover_pal_rgb[k][2]);
-    mid = rgb888_to_565(cover_pal_rgb[k][3], cover_pal_rgb[k][4],
-                        cover_pal_rgb[k][5]);
-    fg = rgb888_to_565(cover_pal_rgb[k][6], cover_pal_rgb[k][7],
-                       cover_pal_rgb[k][8]);
+    colours = den_ui_art_cover(DEN_UI_ART_ALBUM_COVERS, kind);
 
     den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_NP_COVER_SIZE,
-                                  DEN_UI_NP_COVER_SIZE, bg);
+                                  DEN_UI_NP_COVER_SIZE, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 13u),
-                                  (uint16_t)(y + 16u), 85u, 58u, mid);
+                                  (uint16_t)(y + 16u), 85u, 58u, colours->mid);
 
-    /* 38px vinyl circle at centre (56, 45) with 8px centre hole */
-    for (dy = 0u; dy < 38u; dy++)
-    {
-        int32_t cy = (int32_t)dy - 19;
-        for (dx = 0u; dx < 38u; dx++)
-        {
-            int32_t cx = (int32_t)dx - 19;
-            int32_t d2 = (cx * cx) + (cy * cy);
-            if ((d2 <= 361) && (d2 > 16))
-            {
-                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 37u + dx),
-                                              (uint16_t)(y + 26u + dy), 1u, 1u,
-                                              fg);
-            }
-        }
-    }
+    den_ui_art_disc(frame, (int32_t)x + 56, (int32_t)y + 45,
+                     19, 16, 19, colours->fg);
 
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 13u),
-                                  (uint16_t)(y + 83u), 52u, 3u, fg);
+                                  (uint16_t)(y + 83u), 52u, 3u, colours->fg);
     bar.x = (uint16_t)(x + 13u);
     bar.y = (uint16_t)(y + 91u);
     bar.w = 34u;
@@ -114,70 +47,21 @@ static void draw_cover_112(den_ui_frame *frame, uint16_t x, uint16_t y,
 static void draw_cover_32(den_ui_frame *frame, uint16_t x, uint16_t y,
                           uint8_t kind)
 {
-    uint8_t k = kind;
-    den_rgb565 bg;
-    den_rgb565 mid;
-    den_rgb565 fg;
+    const den_ui_art_colours *colours;
     den_ui_rect bar;
 
-    while (k >= 6u)
-    {
-        k = (uint8_t)(k - 6u);
-    }
-    bg = rgb888_to_565(cover_pal_rgb[k][0], cover_pal_rgb[k][1],
-                       cover_pal_rgb[k][2]);
-    mid = rgb888_to_565(cover_pal_rgb[k][3], cover_pal_rgb[k][4],
-                        cover_pal_rgb[k][5]);
-    fg = rgb888_to_565(cover_pal_rgb[k][6], cover_pal_rgb[k][7],
-                       cover_pal_rgb[k][8]);
+    colours = den_ui_art_cover(DEN_UI_ART_ALBUM_COVERS, kind);
 
-    den_ui_frame_fill_clipped_rgb(frame, x, y, 32u, 32u, bg);
+    den_ui_frame_fill_clipped_rgb(frame, x, y, 32u, 32u, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 4u),
-                                  (uint16_t)(y + 4u), 24u, 17u, mid);
+                                  (uint16_t)(y + 4u), 24u, 17u, colours->mid);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 11u),
-                                  (uint16_t)(y + 8u), 10u, 9u, fg);
+                                  (uint16_t)(y + 8u), 10u, 9u, colours->fg);
     bar.x = (uint16_t)(x + 4u);
     bar.y = (uint16_t)(y + 25u);
     bar.w = 12u;
     bar.h = 2u;
     (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
-}
-
-static void draw_line_rgb(den_ui_frame *frame, int32_t x0, int32_t y0,
-                          int32_t x1, int32_t y1, uint16_t thick,
-                          den_rgb565 color)
-{
-    int32_t dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
-    int32_t sx = (x0 < x1) ? 1 : -1;
-    int32_t dy = (y1 >= y0) ? -(y1 - y0) : -(y0 - y1);
-    int32_t sy = (y0 < y1) ? 1 : -1;
-    int32_t err = dx + dy;
-
-    for (;;)
-    {
-        if ((x0 >= 0) && (y0 >= 0))
-        {
-            den_ui_frame_fill_clipped_rgb(frame, (uint16_t)x0, (uint16_t)y0,
-                                          thick, thick, color);
-        }
-        if ((x0 == x1) && (y0 == y1))
-        {
-            break;
-        }
-        {
-            int32_t e2 = 2 * err;
-            if (e2 >= dy)
-            {
-                err += dy;
-                x0 += sx;
-            }
-            if (e2 <= dx)
-            {
-                err += dx;
-                y0 += sy;
-            }
-        }
-    }
 }
 
 static den_ui_room_state effective_room(const den_ui_now_playing *np)
@@ -220,22 +104,12 @@ static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255, int sleeve)
         den_ui_fade(frame,(den_ui_rect){sleeve ? 164u : 0u,228,320,12},frame->motion.volume?t:256u-t);
 }
 
-/* Interpolate two palette colours in sixteenths, keeping the red and
- * blue fields separate from green during the multiply. */
-static den_rgb565 slider_mix(den_rgb565 a, den_rgb565 b, uint32_t alpha)
-{
-    uint32_t inv = 16u - alpha;
-    uint32_t rb = (a & 0xF81Fu) * inv + (b & 0xF81Fu) * alpha;
-    uint32_t g = (a & 0x07E0u) * inv + (b & 0x07E0u) * alpha;
-    return (den_rgb565)(((rb >> 4) & 0xF81Fu) | ((g >> 4) & 0x07E0u));
-}
-
 /* A 20 by 14 capsule, with half-pixel coverage at the rounded ends. */
 static void draw_slider_thumb(den_ui_frame *frame, uint16_t centre, int y, uint8_t scrub)
 {
     den_rgb565 row[20];
     const den_rgb565 *rgb = frame->palette->rgb;
-    den_rgb565 edge = slider_mix(rgb[DEN_UI_GROUND], rgb[DEN_UI_MUTED], 9u);
+    den_rgb565 edge = den_ui_art_mix(rgb[DEN_UI_GROUND], rgb[DEN_UI_MUTED], 9u);
     int dy;
     for (dy = -7; dy < 7; dy++)
     {
@@ -253,7 +127,7 @@ static void draw_slider_thumb(den_ui_frame *frame, uint16_t centre, int y, uint8
                 bg = rgb[x < 10 ? DEN_UI_ACCENT : DEN_UI_HAIRLINE_ROLE];
             if (x >= 9 && x <= 10 && dy >= -3 && dy < 3)
                 face = rgb[scrub ? DEN_UI_GROUND : DEN_UI_ACCENT];
-            row[x] = slider_mix(slider_mix(bg, edge, outer), face, inner);
+            row[x] = den_ui_art_mix(den_ui_art_mix(bg, edge, outer), face, inner);
         }
         den_ui_frame_blit_clipped_rgb565(frame, (int)centre - 10, y + dy,
                                           20u, 1u, row, 20u);
@@ -330,11 +204,33 @@ static void draw_progress(den_ui_frame *frame, const den_ui_now_playing *np,
     }
 }
 
-static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
+typedef struct np_visibility
+{
+    const char *clock_right;
+    const char *track_of;
+    const char *queue_meta;
+    int details;
+    int blind;
+} np_visibility;
+
+static np_visibility np_visible(const den_ui_now_playing *np)
+{
+    int details = np->premiere_mode == 0u;
+    return (np_visibility){
+        details ? (np->duration ? np->duration : np->remaining) : NULL,
+        details ? np->track_of : NULL,
+        np->queue_carrying ? "Moving" : details ? np->queue_count_text : NULL,
+        details,
+        np->blind_mode && !np->blind_revealed &&
+            (np->view == DEN_UI_NP_VIEW_FULL || np->view == DEN_UI_NP_VIEW_MINIMAL)
+    };
+}
+
+static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np,
+                            const np_visibility *visible)
 {
     const char *mode_tag = NULL;
-    const char *right = np->premiere_mode ? NULL :
-                        (np->duration ? np->duration : np->remaining);
+    const char *right = visible->clock_right;
     int sleeve = np->layout == DEN_UI_NP_SLEEVE;
     uint16_t left = sleeve ? 170u : NP_MARGIN;
     uint16_t limit = sleeve ? 66u : 92u;
@@ -344,7 +240,7 @@ static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
     if (frame->palette == NULL)
         return;
     (void)den_ui_fill(frame, band, DEN_UI_GROUND);
-    if (!np->premiere_mode)
+    if (visible->details)
         draw_progress(frame, np, left, sleeve ? 187 : 192);
     if (np->elapsed)
         (void)den_ui_type_draw_width(frame, DEN_UI_INFO, left, baseline, np->elapsed,
@@ -354,7 +250,7 @@ static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np)
         uint16_t rx = (uint16_t)(NP_RIGHT_END - (rw < limit ? rw : limit));
         (void)den_ui_type_draw_width(frame, DEN_UI_INFO, rx, baseline, right, DEN_UI_MUTED, limit);
     }
-    if (np->premiere_mode)
+    if (!visible->details)
     {
         mode_tag = "Album Premiere";
     }
@@ -564,7 +460,7 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
     if (!cover)
     {
         frame->motion.palette_valid = frame->motion.blending = 0;
-        den_ui_frame_fill_clipped_rgb(frame, 0, 0, 156, 240, rgb888_to_565(22, 36, 53));
+        den_ui_frame_fill_clipped_rgb(frame, 0, 0, 156, 240, den_ui_rgb888_to_565(22, 36, 53));
         return 0;
     }
     for (j = 0; j < 2u; j++)
@@ -618,7 +514,7 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
             unsigned t = ((x - i * 78u) * 841u) >> 8;
             for (c = 0; c < 3u; c++)
                 rgb[c] = sleeve_mix(stops[i][c], stops[i+1u][c], t);
-            row[x] = rgb888_to_565((uint8_t)(rgb[0] + bias),
+            row[x] = den_ui_rgb888_to_565((uint8_t)(rgb[0] + bias),
                                    (uint8_t)(rgb[1] + (bias >> 1)),
                                    (uint8_t)(rgb[2] + bias));
         }
@@ -627,7 +523,8 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
     return 3u * patches[1][1][0] + 6u * patches[1][1][1] + patches[1][1][2] > 1370u;
 }
 
-static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np)
+static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np,
+                        const np_visibility *visible)
 {
     den_ui_palette text = *frame->palette;
     den_ui_frame label = *frame;
@@ -664,21 +561,22 @@ static void draw_sleeve(den_ui_frame *frame, const den_ui_now_playing *np)
         progress_rect(frame, 170, 18, 2, 10, DEN_UI_ACCENT);
         progress_rect(frame, 174, 18, 2, 10, DEN_UI_ACCENT);
     }
-    if (np->track_of && !np->premiere_mode)
-        (void)den_ui_type_draw_width(frame, DEN_UI_META, 182, 27, np->track_of, DEN_UI_ACCENT, 126);
+    if (visible->track_of != NULL)
+        (void)den_ui_type_draw_width(frame, DEN_UI_META, 182, 27, visible->track_of, DEN_UI_ACCENT, 126);
     draw_track_title(frame, np->title, 170, 138, 91);
 }
 
-static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
+static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np,
+                      const np_visibility *visible)
 {
     int sleeve = np->layout == DEN_UI_NP_SLEEVE;
     int wrapped = 0;
     if (sleeve)
-        draw_sleeve(frame, np);
+        draw_sleeve(frame, np, visible);
     else
     {
         den_ui_albums_draw_header(frame, "Now playing",
-                                  np->premiere_mode ? NULL : np->track_of,
+                                  visible->track_of,
                                   effective_room(np));
         player_cover(frame, np);
         wrapped = draw_track_title(frame, np->title, 146, 162, 109);
@@ -693,7 +591,7 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np)
         den_ui_rect text={sleeve ? 164u : 142u,36,178,126};
         den_ui_fade(frame,text,80u+((frame->motion.track_progress*176u)>>8));
     }
-    draw_clock_band(frame, np);
+    draw_clock_band(frame, np, visible);
     if (np->volume_visible || frame->motion.volume_change)
         draw_volume_bar(frame, np->volume_255, sleeve);
 }
@@ -764,540 +662,6 @@ static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
                     frame->motion.track_progress : den_ui_arrival(&frame->motion,4));
 }
 
-/* Quarter-wave sine table scaled to 127 (7-bit fixed point), 128 steps/turn. */
-static int32_t trig128_sin(unsigned angle)
-{
-    static const int8_t q[33] = {
-        0,   6,  12,  19,  25,  31,  37,  43,
-        49,  54,  60,  65,  71,  76,  81,  85,
-        90,  94,  98, 102, 106, 109, 112, 115,
-       117, 120, 122, 123, 125, 126, 126, 127,
-       127
-    };
-    unsigned a = angle & 127u;
-    unsigned k = a & 31u;
-    int32_t v = (int32_t)q[(a & 32u) ? (32u - k) : k];
-    return (a & 64u) ? -v : v;
-}
-
-static int32_t trig128_cos(unsigned angle)
-{
-    return trig128_sin(angle + 32u);
-}
-
-/* Tiny 3x5 silkscreen digits for the turntable's 33/45 RPM fascia mark. */
-static void draw_micro_digit(den_ui_frame *frame, uint16_t x, uint16_t y,
-                             uint8_t digit, den_rgb565 color)
-{
-    static const uint8_t d3[5] = { 7u, 1u, 7u, 1u, 7u };
-    static const uint8_t d4[5] = { 5u, 5u, 7u, 1u, 1u };
-    static const uint8_t d5[5] = { 7u, 4u, 7u, 1u, 7u };
-    const uint8_t *rows = (digit == 3u) ? d3 : ((digit == 4u) ? d4 : d5);
-    uint16_t r;
-    uint16_t c;
-
-    for (r = 0u; r < 5u; ++r)
-    {
-        for (c = 0u; c < 3u; ++c)
-        {
-            if ((rows[r] & (uint8_t)(4u >> c)) != 0u)
-            {
-                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + c),
-                                              (uint16_t)(y + r), 1u, 1u, color);
-            }
-        }
-    }
-}
-
-static void draw_filled_disc(den_ui_frame *frame, int32_t cx, int32_t cy,
-                             int32_t radius, den_rgb565 color)
-{
-    int32_t r2 = radius * radius;
-    int32_t dy;
-
-    for (dy = -radius; dy <= radius; ++dy)
-    {
-        int32_t dx = 0;
-        while ((dx * dx + dy * dy) <= r2)
-        {
-            ++dx;
-        }
-        if (dx > 0)
-        {
-            int32_t span = dx - 1;
-            int32_t x0 = cx - span;
-            int32_t y0 = cy + dy;
-            if ((x0 >= 0) && (y0 >= 0))
-            {
-                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)x0, (uint16_t)y0,
-                                              (uint16_t)(span * 2 + 1), 1u,
-                                              color);
-            }
-        }
-    }
-}
-
-/* Full-fledged animated DenPod museum turntable:
- * - Architectural cream-stone & walnut-trimmed plinth with drop shadow,
- *   corner fasteners, tactile Start/Stop keycap, 33/45 speed marks, strobe
- *   prism lamp and vertical pitch fader.
- * - Machined aluminum platter with 24 animated strobe dots, matte vinyl with
- *   micro-grooves, track-break bands, anisotropic diagonal light sheen and
- *   rotating groove shimmer.
- * - Rotating centre label: spins actual album cover art when available, or
- *   DenPod's accent editorial record label with rotating side-A print stripes.
- * - S-shaped brushed-aluminum tonearm with gimbal, counterweight, anti-skate
- *   dial, cast shadow and dynamic cueing + song-progress groove tracking. */
-static void draw_turntable(den_ui_frame *frame, const den_ui_now_playing *np)
-{
-    const int32_t cx = 66;
-    const int32_t cy = 134;
-    const unsigned angle =
-        ((frame->motion.rotation >> 14) + ((unsigned)np->vinyl_phase << 5)) & 127u;
-    const int32_t cos_a = trig128_cos(angle);
-    const int32_t sin_a = trig128_sin(angle);
-    const den_rgb565 accent = frame->palette->rgb[DEN_UI_ACCENT];
-    const den_rgb565 ink = frame->palette->rgb[DEN_UI_INK];
-    const den_rgb565 muted = frame->palette->rgb[DEN_UI_MUTED];
-    const den_rgb565 hairline = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
-
-    /* Architectural DenPod plinth & brushed-metal palette */
-    const den_rgb565 shadow_col   = rgb888_to_565(0xEBu, 0xE5u, 0xDBu);
-    const den_rgb565 plinth_bg    = rgb888_to_565(0xF6u, 0xF3u, 0xEDu);
-    const den_rgb565 plinth_hi    = rgb888_to_565(0xFDu, 0xFBu, 0xF7u);
-    const den_rgb565 plinth_lo    = rgb888_to_565(0xE6u, 0xDFu, 0xD4u);
-    const den_rgb565 walnut_lt    = rgb888_to_565(0xD6u, 0xC9u, 0xB5u);
-    const den_rgb565 walnut_dk    = rgb888_to_565(0xC2u, 0xB2u, 0x9Au);
-    const den_rgb565 well_dk      = rgb888_to_565(0xD8u, 0xD0u, 0xC2u);
-    const den_rgb565 well_lt      = rgb888_to_565(0xEEu, 0xE8u, 0xDEu);
-    const den_rgb565 metal_hi     = rgb888_to_565(0xE2u, 0xDCu, 0xD2u);
-    const den_rgb565 metal_mid    = rgb888_to_565(0xC8u, 0xC0u, 0xB4u);
-    const den_rgb565 metal_dk     = rgb888_to_565(0x8Eu, 0x85u, 0x78u);
-    const den_rgb565 anodized     = rgb888_to_565(0x2Eu, 0x2Au, 0x25u);
-    const den_rgb565 anodized_hi  = rgb888_to_565(0x4Cu, 0x46u, 0x3Eu);
-    const den_rgb565 mat_lip      = rgb888_to_565(0x26u, 0x22u, 0x1Eu);
-    const den_rgb565 vinyl_groove = rgb888_to_565(0x21u, 0x1Eu, 0x19u);
-    const den_rgb565 vinyl_dead   = rgb888_to_565(0x1Bu, 0x18u, 0x15u);
-    const den_rgb565 vinyl_sheen1 = rgb888_to_565(0x2Au, 0x26u, 0x20u);
-    const den_rgb565 vinyl_sheen2 = rgb888_to_565(0x39u, 0x34u, 0x2Cu);
-    const den_rgb565 vinyl_glint  = rgb888_to_565(0x4Du, 0x46u, 0x3Cu);
-    const den_rgb565 label_cream  = rgb888_to_565(0xF6u, 0xF3u, 0xEDu);
-    const den_rgb565 label_soft   = slider_mix(accent, label_cream, 10u);
-    const den_rgb565 arm_shadow   = rgb888_to_565(0xDDu, 0xD5u, 0xC8u);
-    const den_rgb565 spec_white   = rgb888_to_565(0xFFu, 0xFFu, 0xFFu);
-
-    den_rgb565 scan[103];
-    int32_t dy;
-    unsigned i;
-
-    /* 1) Plinth soft cast shadow + beveled architectural chassis */
-    den_ui_frame_fill_clipped_rgb(frame, 136u, 50u, 2u, 176u, shadow_col);
-    den_ui_frame_fill_clipped_rgb(frame, 14u, 224u, 124u, 2u, shadow_col);
-    draw_soft_card(frame, 12u, 48u, 124u, 176u);
-
-    /* Subtle top/left highlight bevel and bottom/right inner shadow */
-    den_ui_frame_fill_clipped_rgb(frame, 13u, 49u, 122u, 1u, plinth_hi);
-    den_ui_frame_fill_clipped_rgb(frame, 13u, 49u, 1u, 174u, plinth_hi);
-    den_ui_frame_fill_clipped_rgb(frame, 13u, 222u, 122u, 1u, plinth_lo);
-    den_ui_frame_fill_clipped_rgb(frame, 134u, 49u, 1u, 174u, plinth_lo);
-
-    /* Warm walnut architectural side cheeks */
-    den_ui_frame_fill_clipped_rgb(frame, 13u, 50u, 2u, 172u, walnut_lt);
-    den_ui_frame_fill_clipped_rgb(frame, 15u, 50u, 1u, 172u, walnut_dk);
-    den_ui_frame_fill_clipped_rgb(frame, 132u, 50u, 1u, 172u, walnut_dk);
-    den_ui_frame_fill_clipped_rgb(frame, 133u, 50u, 2u, 172u, walnut_lt);
-
-    /* Recessed horizontal deck fascia line above bottom controls */
-    den_ui_frame_fill_clipped_rgb(frame, 17u, 195u, 114u, 1u, plinth_lo);
-    den_ui_frame_fill_clipped_rgb(frame, 17u, 196u, 114u, 1u, plinth_hi);
-
-    /* Four recessed corner isolation fasteners */
-    {
-        static const uint16_t fx[4] = { 19u, 127u, 19u, 127u };
-        static const uint16_t fy[4] = { 52u, 52u, 217u, 217u };
-        for (i = 0u; i < 4u; ++i)
-        {
-            den_ui_frame_fill_clipped_rgb(frame, fx[i], fy[i], 2u, 2u, metal_dk);
-            den_ui_frame_fill_clipped_rgb(frame, fx[i], fy[i], 1u, 1u, plinth_hi);
-        }
-    }
-
-    /* 45-RPM brushed-aluminum spindle adapter resting in top-left recessed pocket */
-    draw_filled_disc(frame, 28, 66, 9, plinth_lo);
-    draw_filled_disc(frame, 28, 66, 8, metal_mid);
-    draw_filled_disc(frame, 27, 65, 6, metal_hi);
-    draw_filled_disc(frame, 28, 66, 3, plinth_bg);
-    den_ui_frame_fill_clipped_rgb(frame, 27u, 65u, 2u, 2u, well_dk);
-
-    /* 2) Platter well, machined aluminum rim, 12" vinyl & rotating label (scanline-blitted) */
-    for (dy = -51; dy <= 51; ++dy)
-    {
-        int32_t dy2 = dy * dy;
-        int32_t max_dx = 0;
-        int32_t dx;
-        int32_t py = cy + dy;
-
-        if ((py < 0) || (py >= (int32_t)DEN_FB_H))
-        {
-            continue;
-        }
-        while (((max_dx + 1) * (max_dx + 1) + dy2) <= 2601)
-        {
-            ++max_dx;
-        }
-        for (dx = -max_dx; dx <= max_dx; ++dx)
-        {
-            int32_t d2 = (dx * dx) + dy2;
-            den_rgb565 col = plinth_bg;
-
-            if (d2 > 2401)
-            {
-                /* Recessed circular platter well shadow */
-                col = ((dx + dy) < 0) ? well_dk : well_lt;
-            }
-            else if (d2 > 2209)
-            {
-                /* Machined aluminum platter bevel */
-                col = ((dx + dy) < 0) ? metal_hi : metal_mid;
-            }
-            else if (d2 > 2116)
-            {
-                /* Dark rubber platter mat lip */
-                col = mat_lip;
-            }
-            else if (d2 > 361)
-            {
-                /* 12" Vinyl grooves + dual diagonal sheen + rotating shimmer */
-                int32_t diag = dx - dy;
-                int32_t abs_diag = (diag < 0) ? -diag : diag;
-                int32_t rot_u = (dx * cos_a - dy * sin_a) >> 7;
-                int32_t rot_v = (dx * sin_a + dy * cos_a) >> 7;
-                int32_t abs_rv = (rot_v < 0) ? -rot_v : rot_v;
-
-                if (d2 >= 2025)
-                {
-                    col = mat_lip; /* Lead-in outer bevel */
-                }
-                else if (d2 <= 441)
-                {
-                    /* Inner run-out deadwax with subtle lock-groove ring */
-                    col = ((d2 >= 382) && (d2 <= 402)) ? vinyl_sheen1 : vinyl_dead;
-                }
-                else if (((d2 >= 1255) && (d2 <= 1305)) ||
-                         ((d2 >= 750) && (d2 <= 790)))
-                {
-                    /* Smooth silent track-break gap between album tracks */
-                    col = ink;
-                }
-                else
-                {
-                    /* Crisp evenly spaced concentric vinyl grooves (no quadratic moire) */
-                    uint8_t is_ring = (uint8_t)(
-                        ((d2 >= 1820) && (d2 <= 1875)) ||
-                        ((d2 >= 1530) && (d2 <= 1580)) ||
-                        ((d2 >= 1040) && (d2 <= 1082)) ||
-                        ((d2 >= 890)  && (d2 <= 926))  ||
-                        ((d2 >= 585)  && (d2 <= 616))  ||
-                        ((d2 >= 475)  && (d2 <= 502)));
-                    col = is_ring ? vinyl_groove : ink;
-                }
-
-                /* Anisotropic bowtie specular light sheen across upper-left & lower-right */
-                if ((d2 > 441) && (d2 < 2025))
-                {
-                    if ((abs_diag * 5) < ((dx * dx + dy2) >> 5) + 18)
-                    {
-                        col = vinyl_sheen2;
-                    }
-                    else if ((abs_diag * 3) < ((dx * dx + dy2) >> 5) + 28)
-                    {
-                        col = (col == ink) ? vinyl_sheen1 : vinyl_sheen2;
-                    }
-                    /* Subtle rotating groove reflections orbiting 180 deg apart */
-                    if ((abs_rv == 0) && (rot_u > 23) && (rot_u < 42))
-                    {
-                        col = vinyl_glint;
-                    }
-                    else if ((abs_rv <= 1) && (rot_u > 25) && (rot_u < 40))
-                    {
-                        col = vinyl_sheen2;
-                    }
-                    else if ((abs_rv == 0) && (rot_u < -24) && (rot_u > -41))
-                    {
-                        col = vinyl_sheen1;
-                    }
-                }
-            }
-            else if (d2 > 225)
-            {
-                /* Inner deadwax collar around the record label */
-                col = ((d2 >= 248) && (d2 <= 264)) ? vinyl_sheen1 : vinyl_dead;
-            }
-            else if (d2 > 12)
-            {
-                /* Rotating centre record label (r = 4..15) */
-                int32_t lx = (dx * cos_a - dy * sin_a) >> 7;
-                int32_t ly = (dx * sin_a + dy * cos_a) >> 7;
-                int32_t abs_lx = (lx < 0) ? -lx : lx;
-
-                if (np->cover_112 != NULL)
-                {
-                    if (d2 >= 196)
-                    {
-                        col = accent; /* Crisp accent collar around spinning album art */
-                    }
-                    else if (d2 <= 25)
-                    {
-                        col = label_cream;
-                    }
-                    else
-                    {
-                        int32_t sx = 56 + (lx * 3);
-                        int32_t sy = 56 + (ly * 3);
-                        if (sx < 0) sx = 0;
-                        if (sx > 111) sx = 111;
-                        if (sy < 0) sy = 0;
-                        if (sy > 111) sy = 111;
-                        col = np->cover_112[(uint32_t)sy * 112u + (uint32_t)sx];
-                    }
-                }
-                else
-                {
-                    /* DenPod editorial accent label with rotating print stripes */
-                    col = accent;
-                    if (d2 >= 200)
-                    {
-                        col = label_cream;
-                    }
-                    else if (d2 <= 22)
-                    {
-                        col = label_soft;
-                    }
-                    else if ((ly >= -11) && (ly <= -9) && (abs_lx <= 7))
-                    {
-                        col = label_cream;
-                    }
-                    else if ((ly == -6) && (abs_lx <= 5))
-                    {
-                        col = label_soft;
-                    }
-                    else if ((ly >= 8) && (ly <= 9) && (abs_lx <= 6))
-                    {
-                        col = ink;
-                    }
-                }
-            }
-            else
-            {
-                /* Machined chrome centre spindle (r <= 3) */
-                if ((dx == -1) && (dy == -1))
-                {
-                    col = spec_white;
-                }
-                else if (d2 <= 4)
-                {
-                    col = metal_hi;
-                }
-                else
-                {
-                    col = ((dx + dy) > 0) ? metal_dk : metal_mid;
-                }
-            }
-
-            scan[dx + max_dx] = col;
-        }
-        den_ui_frame_blit_clipped_rgb565(frame, cx - max_dx, py,
-                                         (uint16_t)(max_dx * 2 + 1), 1u,
-                                         scan, (uint16_t)(max_dx * 2 + 1));
-    }
-
-    /* 3) 24 Animated strobe dots marching around the machined aluminum rim (r = 49) */
-    {
-        static const uint8_t strobe_ang[24] = {
-              0u,   5u,  11u,  16u,  21u,  27u,  32u,  37u,
-             43u,  48u,  53u,  59u,  64u,  69u,  75u,  80u,
-             85u,  91u,  96u, 101u, 107u, 112u, 117u, 123u
-        };
-        for (i = 0u; i < 24u; ++i)
-        {
-            unsigned dot_a = ((unsigned)strobe_ang[i] + angle) & 127u;
-            int32_t sx = cx + ((trig128_cos(dot_a) * 49) >> 7);
-            int32_t sy = cy + ((trig128_sin(dot_a) * 49) >> 7);
-            if ((sx >= 13) && (sx <= 134) && (sy >= 49) && (sy <= 222))
-            {
-                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)sx, (uint16_t)sy,
-                                              2u, 2u, anodized);
-            }
-        }
-    }
-
-    /* Optical strobe prism housing + glowing emitter aiming at platter rim */
-    den_ui_frame_fill_clipped_rgb(frame, 17u, 174u, 7u, 9u, anodized);
-    den_ui_frame_fill_clipped_rgb(frame, 18u, 175u, 5u, 1u, anodized_hi);
-    if (np->playing != 0u)
-    {
-        /* Subtle strobe pulse synchronized to platter rotation */
-        den_rgb565 glow = ((angle & 3u) == 0u)
-                              ? slider_mix(accent, spec_white, 5u)
-                              : accent;
-        den_ui_frame_fill_clipped_rgb(frame, 22u, 176u, 3u, 5u, glow);
-        den_ui_frame_fill_clipped_rgb(frame, 25u, 177u, 2u, 3u,
-                                      slider_mix(accent, plinth_bg, 9u));
-    }
-    else
-    {
-        den_ui_frame_fill_clipped_rgb(frame, 22u, 176u, 2u, 5u, metal_dk);
-    }
-
-    /* 4) Vertical pitch fader on right side of plinth (x = 122..131, y = 148..190) */
-    den_ui_frame_fill_clipped_rgb(frame, 126u, 150u, 2u, 38u, anodized);
-    den_ui_frame_fill_clipped_rgb(frame, 125u, 150u, 1u, 38u, plinth_lo);
-    den_ui_frame_fill_clipped_rgb(frame, 128u, 150u, 1u, 38u, plinth_hi);
-    for (i = 0u; i < 5u; ++i)
-    {
-        uint16_t ty = (uint16_t)(152u + i * 8u);
-        den_ui_frame_fill_clipped_rgb(frame, 121u, ty, 3u, 1u,
-                                      (i == 2u) ? accent : metal_dk);
-    }
-    /* Pitch slider thumb at zero-detent center */
-    den_ui_frame_fill_clipped_rgb(frame, 122u, 166u, 9u, 6u, metal_mid);
-    den_ui_frame_fill_clipped_rgb(frame, 122u, 166u, 9u, 1u, plinth_hi);
-    den_ui_frame_fill_clipped_rgb(frame, 122u, 171u, 9u, 1u, metal_dk);
-    den_ui_frame_fill_clipped_rgb(frame, 123u, 168u, 7u, 1u, ink);
-
-    /* 5) Bottom tactile control fascia (Start/Stop button + 33/45 RPM + DenPod mark) */
-    /* Start/Stop beveled keycap */
-    den_ui_frame_fill_clipped_rgb(frame, 19u, 200u, 22u, 14u, metal_hi);
-    den_ui_frame_fill_clipped_rgb(frame, 19u, 200u, 22u, 1u, plinth_hi);
-    den_ui_frame_fill_clipped_rgb(frame, 19u, 213u, 22u, 1u, metal_dk);
-    den_ui_frame_fill_clipped_rgb(frame, 40u, 200u, 1u, 14u, metal_dk);
-    den_ui_frame_fill_clipped_rgb(frame, 19u, 200u, 1u, 14u, hairline);
-    den_ui_frame_fill_clipped_rgb(frame, 24u, 206u, 12u, 2u,
-                                  (np->playing != 0u) ? accent : metal_dk);
-
-    /* 33 / 45 RPM indicators */
-    den_ui_frame_fill_clipped_rgb(frame, 47u, 202u, 15u, 11u, plinth_lo);
-    den_ui_frame_fill_clipped_rgb(frame, 48u, 203u, 13u, 9u, plinth_bg);
-    draw_micro_digit(frame, 50u, 205u, 3u, (np->playing != 0u) ? ink : muted);
-    draw_micro_digit(frame, 55u, 205u, 3u, (np->playing != 0u) ? ink : muted);
-    den_ui_frame_fill_clipped_rgb(frame, 50u, 214u, 9u, 2u,
-                                  (np->playing != 0u) ? accent : hairline);
-
-    den_ui_frame_fill_clipped_rgb(frame, 66u, 202u, 15u, 11u, plinth_lo);
-    den_ui_frame_fill_clipped_rgb(frame, 67u, 203u, 13u, 9u, plinth_bg);
-    draw_micro_digit(frame, 69u, 205u, 4u, muted);
-    draw_micro_digit(frame, 74u, 205u, 5u, muted);
-
-    /* Subtle DenPod architectural badge mark on bottom right fascia */
-    den_ui_frame_fill_clipped_rgb(frame, 92u, 206u, 28u, 1u, hairline);
-    den_ui_frame_fill_clipped_rgb(frame, 92u, 209u, 18u, 1u, metal_mid);
-    den_ui_frame_fill_clipped_rgb(frame, 114u, 208u, 4u, 3u,
-                                  (np->playing != 0u) ? accent : muted);
-
-    /* 6) Tonearm assembly: base, counterweight, anti-skate dial, rest & S-arm */
-    {
-        const int32_t piv_x = 116;
-        const int32_t piv_y = 68;
-        unsigned arrive = den_ui_arrival(&frame->motion, 4u);
-        unsigned play_t;
-        unsigned cue_t;
-        int32_t vinyl_x;
-        int32_t vinyl_y;
-        int32_t tip_x;
-        int32_t tip_y;
-        int32_t elbow_x;
-        int32_t elbow_y;
-        int32_t head_x;
-        int32_t head_y;
-
-        /* Tonearm rest cradle */
-        den_ui_frame_fill_clipped_rgb(frame, 119u, 124u, 6u, 7u, anodized);
-        den_ui_frame_fill_clipped_rgb(frame, 120u, 125u, 4u, 2u, metal_mid);
-
-        /* Gimbal circular base & bearing housing */
-        draw_filled_disc(frame, piv_x, piv_y, 11, anodized);
-        draw_filled_disc(frame, piv_x, piv_y, 9, anodized_hi);
-        draw_filled_disc(frame, piv_x, piv_y, 7, metal_mid);
-        draw_filled_disc(frame, piv_x - 1, piv_y - 1, 5, metal_hi);
-        draw_filled_disc(frame, piv_x, piv_y, 3, anodized);
-        den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(piv_x - 1),
-                                      (uint16_t)(piv_y - 1), 1u, 1u, spec_white);
-
-        /* Counterweight barrel behind the gimbal */
-        draw_line_rgb(frame, piv_x + 2, piv_y - 6, piv_x + 6, piv_y - 13, 6u, anodized);
-        draw_line_rgb(frame, piv_x + 4, piv_y - 9, piv_x + 6, piv_y - 11, 2u, metal_hi);
-
-        /* Anti-skate micro-dial next to the gimbal */
-        draw_filled_disc(frame, 126, 82, 3, metal_mid);
-        den_ui_frame_fill_clipped_rgb(frame, 125u, 81u, 2u, 2u, anodized);
-
-        /* Dynamic cueing: smoothly cues on arrival and Play/Pause toggles */
-        if (frame->motion.play_change != 0u)
-        {
-            play_t = (np->playing != 0u)
-                         ? frame->motion.progress
-                         : (256u - frame->motion.progress);
-        }
-        else
-        {
-            play_t = (np->playing != 0u) ? 256u : 0u;
-        }
-        cue_t = (arrive * play_t) >> 8;
-
-        /* Track-progress groove sweep: outer groove (103,131) -> inner groove (93,136) */
-        vinyl_x = 103 - ((10 * (int32_t)np->progress_255) >> 8);
-        vinyl_y = 131 + ((5 * (int32_t)np->progress_255) >> 8);
-
-        /* Interpolate between parked arm rest (120,136) and active vinyl groove */
-        tip_x = den_ui_between(120, vinyl_x, cue_t);
-        tip_y = den_ui_between(136, vinyl_y, cue_t);
-
-        /* S-shaped tonearm elbow curves gently outward before angling to the groove */
-        elbow_x = piv_x + (((tip_x - piv_x) * 128) >> 8) + 7;
-        elbow_y = 114;
-        head_x = tip_x + 3;
-        head_y = tip_y - 5;
-
-        /* Soft cast shadow offset slightly down-right */
-        draw_line_rgb(frame, piv_x + 2, piv_y + 3, elbow_x + 2, elbow_y + 3,
-                      2u, arm_shadow);
-        draw_line_rgb(frame, elbow_x + 2, elbow_y + 3, head_x + 2, head_y + 3,
-                      2u, arm_shadow);
-
-        /* Brushed aluminum S-shaped arm tube (dark backing + bright metallic core) */
-        draw_line_rgb(frame, piv_x, piv_y, elbow_x, elbow_y, 3u, ink);
-        draw_line_rgb(frame, elbow_x, elbow_y, head_x, head_y, 3u, ink);
-        draw_line_rgb(frame, piv_x, piv_y, elbow_x, elbow_y, 1u, metal_hi);
-        draw_line_rgb(frame, elbow_x, elbow_y, head_x, head_y, 1u, metal_hi);
-
-        /* Anodized headshell bracket + sleek metallic finger lift */
-        draw_line_rgb(frame, head_x, head_y, tip_x - 1, tip_y + 1, 5u, anodized);
-        draw_line_rgb(frame, head_x + 3, head_y + 1, head_x + 6, head_y - 2,
-                      1u, metal_dk);
-
-        /* Accent cartridge body centered directly over (tip_x, tip_y) */
-        if ((tip_x >= 3) && (tip_y >= 3))
-        {
-            den_ui_rect cart;
-            cart.x = (uint16_t)(tip_x - 2);
-            cart.y = (uint16_t)(tip_y - 2);
-            cart.w = 6u;
-            cart.h = 6u;
-            (void)den_ui_fill(frame, cart, DEN_UI_ACCENT);
-            /* Specular metallic top highlight on cartridge + fine stylus needle tip */
-            den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(tip_x - 2),
-                                          (uint16_t)(tip_y - 2), 6u, 1u,
-                                          slider_mix(accent, spec_white, 5u));
-            den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(tip_x - 2),
-                                          (uint16_t)(tip_y + 4), 2u, 1u,
-                                          anodized);
-            den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(tip_x - 2),
-                                          (uint16_t)(tip_y + 5), 1u, 1u,
-                                          metal_hi);
-        }
-    }
-}
-
 static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     uint32_t i;
@@ -1305,7 +669,7 @@ static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
     uint16_t lw = (uint16_t)(NP_RIGHT_END - lx);
 
     view_tabs(frame,np);
-    draw_turntable(frame, np);
+    den_ui_turntable_draw(frame, np);
 
     if ((np->lyric_count == 0u) || (np->lyrics == NULL))
     {
@@ -1404,7 +768,8 @@ static const den_ui_np_queue_item *now_playing_queue_at(
     return &np->queue[local];
 }
 
-static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
+static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np,
+                       const np_visibility *visible)
 {
     uint32_t row;
 
@@ -1428,9 +793,9 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
         (void)den_ui_type_draw(frame,DEN_UI_META,267,56,np->playing ? "Playing" : "Paused",DEN_UI_ACCENT);
     (void)den_ui_hairline(frame,12,86,296);
     (void)den_ui_type_draw(frame,DEN_UI_META,12,103,"Up next",DEN_UI_MUTED);
-    if (np->queue_carrying || (np->queue_count_text && !np->premiere_mode))
+    if (visible->queue_meta != NULL)
     {
-        const char *mv = np->queue_carrying ? "Moving" : np->queue_count_text;
+        const char *mv = visible->queue_meta;
         uint32_t mw = den_ui_type_width(DEN_UI_META, mv);
         (void)den_ui_type_draw(frame, DEN_UI_META, (uint16_t)(298u - mw), 100u,
                                mv, DEN_UI_ACCENT);
@@ -1504,7 +869,7 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
             {
                 (void)den_ui_fill(frame,(den_ui_rect){0,row_y,320,26},DEN_UI_GROUND);
                 (void)den_ui_hairline(frame,NP_MARGIN,(uint16_t)(row_y+25),DEN_UI_COLUMN);
-                den_rgb565 carry_bg = rgb888_to_565(0xF3u, 0xECu, 0xE2u);
+                den_rgb565 carry_bg = den_ui_rgb888_to_565(0xF3u, 0xECu, 0xE2u);
                 den_ui_frame_fill_clipped_rgb(frame, NP_MARGIN, row_y,
                                               DEN_UI_COLUMN, 24u, carry_bg);
             }
@@ -1515,14 +880,14 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
         }
 
-        if (item->number != NULL && !np->premiere_mode)
+        if (item->number != NULL && visible->details)
         {
             (void)den_ui_type_draw(frame, DEN_UI_META, NP_MARGIN,
                                    (int16_t)baseline, item->number,
                                    is_sel ? DEN_UI_ACCENT : DEN_UI_MUTED);
         }
 
-        if (item->duration != NULL && !np->premiere_mode)
+        if (item->duration != NULL && visible->details)
         {
             uint32_t dw = den_ui_type_width(DEN_UI_META, item->duration);
             if (dw < (NP_RIGHT_END - 40u))
@@ -1540,8 +905,8 @@ static void draw_queue(den_ui_frame *frame, const den_ui_now_playing *np)
                         ? (uint16_t)((NP_RIGHT_END - 40u) - dur_w)
                         : 0u;
         den_ui_type_draw_clipped(frame, DEN_UI_INFO, 40u, (int16_t)baseline,
-                                 title_max, np->premiere_mode ?
-                                     "Upcoming track" : item->title,
+                                 title_max, visible->details ?
+                                     item->title : "Upcoming track",
                                  is_sel ? DEN_UI_ACCENT : DEN_UI_INK);
         if (opacity<256u) den_ui_fade(frame,(den_ui_rect){0,row_y,320,24},opacity);
     }
@@ -1583,7 +948,12 @@ void den_ui_now_playing_set_liner_note(den_ui_now_playing *np, const char *note)
 
     if (np == NULL)
         return;
-    np->liner_note = (note != NULL && note[0] != '\0') ? note : NULL;
+    note = (note != NULL && note[0] != '\0') ? note : NULL;
+    /* The bridge can replace the content in the same backing buffer. */
+    if (note != NULL || np->liner_note != NULL || np->note_first != 0u ||
+        np->view == DEN_UI_NP_VIEW_NOTES)
+        ++np->revision;
+    np->liner_note = note;
     np->note_first = 0u;
     np->note_lines = 0u;
     if (np->liner_note == NULL)
@@ -1623,6 +993,7 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     {
         return;
     }
+    np->revision = 0u;
     np->view = (uint8_t)DEN_UI_NP_VIEW_FULL;
     np->playing = 0u;
     np->shuffle = 0u;
@@ -1668,7 +1039,9 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->lyric_seek_index = 0u;
     np->lyric_browsing = 0u;
     np->lyric_seek_pending = 0u;
-    den_ui_now_playing_set_liner_note(np, NULL);
+    np->liner_note = NULL;
+    np->note_first = 0u;
+    np->note_lines = 0u;
 
     np->queue = NULL;
     np->queue_count = 0u;
@@ -1681,19 +1054,44 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->room_override = DEN_UI_ROOM_QUIET;
 }
 
-static int listening_blind(const den_ui_now_playing *np)
+void den_ui_now_playing_sync_revision(den_ui_now_playing *np,
+                                      const den_ui_now_playing *previous)
 {
-    return np->blind_mode && !np->blind_revealed &&
-           (np->view == DEN_UI_NP_VIEW_FULL || np->view == DEN_UI_NP_VIEW_MINIMAL);
+    if (np->revision != previous->revision)
+        return;
+    if (np->view != previous->view || np->playing != previous->playing ||
+        np->layout != previous->layout || np->progress_style != previous->progress_style ||
+        np->show_format != previous->show_format || np->format != previous->format ||
+        np->title != previous->title || np->artist != previous->artist ||
+        np->album != previous->album || np->track_of != previous->track_of ||
+        np->cover_112 != previous->cover_112 || np->cover_kind != previous->cover_kind ||
+        np->room_override != previous->room_override ||
+        np->blind_mode != previous->blind_mode || np->blind_revealed != previous->blind_revealed ||
+        np->premiere_mode != previous->premiere_mode || np->liner_note != previous->liner_note ||
+        np->note_first != previous->note_first || np->note_lines != previous->note_lines ||
+        np->volume_visible != previous->volume_visible ||
+        (np->volume_visible && np->volume_255 != previous->volume_255) ||
+        np->shuffle != previous->shuffle || np->repeat != previous->repeat ||
+        np->scrub_active != previous->scrub_active ||
+        np->lyrics != previous->lyrics || np->lyric_count != previous->lyric_count ||
+        np->lyric_first != previous->lyric_first || np->lyric_selected != previous->lyric_selected ||
+        (np->view == DEN_UI_NP_VIEW_LYRICS && np->lyric_active != previous->lyric_active) ||
+        np->lyric_browsing != previous->lyric_browsing ||
+        np->queue != previous->queue || np->queue_count != previous->queue_count ||
+        np->queue_count_text != previous->queue_count_text ||
+        np->queue_first != previous->queue_first || np->queue_selected != previous->queue_selected ||
+        np->queue_base != previous->queue_base || np->queue_window != previous->queue_window ||
+        np->queue_carrying != previous->queue_carrying)
+        ++np->revision;
 }
 
 static void draw_blind(den_ui_frame *frame, const den_ui_now_playing *np)
 {
     den_ui_albums_draw_header(frame, "Blind Listening", NULL, DEN_UI_ROOM_QUIET);
     (void)den_ui_fill(frame, (den_ui_rect){104u, 45u, 112u, 112u}, DEN_UI_HAIRLINE_ROLE);
-    draw_filled_disc(frame, 160, 101, 42, frame->palette->rgb[DEN_UI_INK]);
-    draw_filled_disc(frame, 160, 101, 14, frame->palette->rgb[DEN_UI_ACCENT]);
-    draw_filled_disc(frame, 160, 101, 2, frame->palette->rgb[DEN_UI_INK]);
+    den_ui_art_disc(frame, 160, 101, 42, -1, 43, frame->palette->rgb[DEN_UI_INK]);
+    den_ui_art_disc(frame, 160, 101, 14, -1, 15, frame->palette->rgb[DEN_UI_ACCENT]);
+    den_ui_art_disc(frame, 160, 101, 2, -1, 3, frame->palette->rgb[DEN_UI_INK]);
     den_ui_type_draw_centered(frame, DEN_UI_NAME, 185, "Listening blind", DEN_UI_INK);
     den_ui_type_draw_centered(frame, DEN_UI_INFO, 215, "Centre · Reveal", DEN_UI_MUTED);
     if (np->volume_visible)
@@ -1706,7 +1104,8 @@ void den_ui_now_playing_press_center(den_ui_now_playing *np)
     {
         return;
     }
-    if (listening_blind(np))
+    ++np->revision;
+    if (np_visible(np).blind)
     {
         np->blind_revealed = 1u;
         return;
@@ -1759,12 +1158,14 @@ uint8_t den_ui_now_playing_press_menu(den_ui_now_playing *np)
         && (np->lyric_browsing != 0u))
     {
         np->lyric_browsing = 0u;
+        ++np->revision;
         return 0u;
     }
     if (np->view != (uint8_t)DEN_UI_NP_VIEW_FULL)
     {
         np->lyric_browsing = 0u;
         np->view = (uint8_t)DEN_UI_NP_VIEW_FULL;
+        ++np->revision;
         return 0u;
     }
     return 1u;
@@ -1787,7 +1188,11 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
             next = 0;
         if (next > (int64_t)max_first)
             next = max_first;
-        np->note_first = (uint32_t)next;
+        if (np->note_first != (uint32_t)next)
+        {
+            np->note_first = (uint32_t)next;
+            ++np->revision;
+        }
         return;
     }
     if (np->view == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
@@ -1805,6 +1210,8 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
         {
             next = (int64_t)np->queue_count - 1;
         }
+        uint32_t previous_row = np->queue_selected;
+        uint32_t previous_first = np->queue_first;
         np->queue_selected = (uint32_t)next;
         if (np->queue_selected < np->queue_first)
         {
@@ -1817,6 +1224,8 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
             np->queue_first =
                 (np->queue_selected - DEN_UI_NP_QUEUE_ROWS) + 1u;
         }
+        if (np->queue_selected != previous_row || np->queue_first != previous_first)
+            ++np->revision;
         return;
     }
     if (np->view == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
@@ -1828,6 +1237,8 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
         {
             return;
         }
+        uint32_t old_selected = np->lyric_selected;
+        uint8_t old_browsing = np->lyric_browsing;
         if (np->lyric_browsing == 0u)
         {
             np->lyric_selected =
@@ -1844,6 +1255,8 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
             next_sel = (int64_t)(np->lyric_count - 1u);
         }
         np->lyric_selected = (uint32_t)next_sel;
+        if (old_browsing != np->lyric_browsing || old_selected != np->lyric_selected)
+            ++np->revision;
         if (np->lyric_count > DEN_UI_NP_LYRIC_ROWS)
         {
             max_first = np->lyric_count - DEN_UI_NP_LYRIC_ROWS;
@@ -1862,6 +1275,8 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
     {
         next = 255;
     }
+    if (np->volume_255 != (uint8_t)next || np->volume_visible == 0u)
+        ++np->revision;
     np->volume_255 = (uint8_t)next;
     np->volume_visible = 1u;
 }
@@ -1879,7 +1294,8 @@ den_err den_ui_now_playing_draw(den_ui_frame *frame,
     }
 
     (void)den_ui_frame_clear(frame, DEN_UI_GROUND);
-    if (listening_blind(np))
+    np_visibility visible = np_visible(np);
+    if (visible.blind)
     {
         draw_blind(frame, np);
         return DEN_OK;
@@ -1888,7 +1304,7 @@ den_err den_ui_now_playing_draw(den_ui_frame *frame,
     switch ((den_ui_np_view)np->view)
     {
         case DEN_UI_NP_VIEW_FULL:
-            draw_full(frame, np);
+            draw_full(frame, np, &visible);
             break;
         case DEN_UI_NP_VIEW_MINIMAL:
             draw_minimal(frame, np);
@@ -1897,7 +1313,7 @@ den_err den_ui_now_playing_draw(den_ui_frame *frame,
             draw_lyrics(frame, np);
             break;
         case DEN_UI_NP_VIEW_QUEUE:
-            draw_queue(frame, np);
+            draw_queue(frame, np, &visible);
             break;
         case DEN_UI_NP_VIEW_NOTES:
             draw_notes(frame, np);
@@ -1925,7 +1341,8 @@ den_err den_ui_now_playing_draw_clock(den_ui_frame *frame,
         return DEN_ERR_ARGUMENT;
     }
 
-    if (!listening_blind(np))
-        draw_clock_band(frame, np);
+    np_visibility visible = np_visible(np);
+    if (!visible.blind)
+        draw_clock_band(frame, np, &visible);
     return DEN_OK;
 }

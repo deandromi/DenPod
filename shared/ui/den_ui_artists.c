@@ -1,5 +1,6 @@
 /* den_ui_artists.c — DenPod Artists 3x2 monogram grid with A-Z rail (AR3). */
 #include "den_ui_artists.h"
+#include "den_ui_art.h"
 #include "den_ui_list.h"
 
 #define ARTISTS_MARGIN 12u
@@ -9,13 +10,6 @@
 #define ARTISTS_ROW_STEP 98u
 #define ARTISTS_TEXT_MAX_W 82u
 #define ARTISTS_RING_PAD 2u
-
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
 
 /* Windowed lookup: items[k] holds logical index (items_base + k). A logical
  * index outside [items_base, items_base + items_window) has no entry here;
@@ -86,7 +80,6 @@ void den_ui_artists_draw_tile_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  const char *monogram, const char *name,
                                  uint8_t accent)
 {
-    den_rgb565 soft = rgb888_to_565(0xF6u, 0xF3u, 0xEDu);
     den_ui_rect r;
     int32_t dy;
     int32_t dx;
@@ -99,25 +92,8 @@ void den_ui_artists_draw_tile_68(den_ui_frame *frame, uint16_t x, uint16_t y,
         return;
     }
 
-    /* Through the viewport, not straight at the framebuffer: a tile clipped by
-     * a narrowed frame must not mark a row it never wrote (§12.16). */
-    den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_ARTISTS_TILE_SIZE,
-                                  DEN_UI_ARTISTS_TILE_SIZE, soft);
-
-    /* 1px hairline border */
-    r.x = x;
-    r.y = y;
-    r.w = DEN_UI_ARTISTS_TILE_SIZE;
-    r.h = 1u;
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-    r.y = (uint16_t)(y + DEN_UI_ARTISTS_TILE_SIZE - 1u);
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-    r.y = y;
-    r.w = 1u;
-    r.h = DEN_UI_ARTISTS_TILE_SIZE;
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-    r.x = (uint16_t)(x + DEN_UI_ARTISTS_TILE_SIZE - 1u);
-    (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
+    den_ui_art_soft_card(frame, x, y, DEN_UI_ARTISTS_TILE_SIZE,
+                          DEN_UI_ARTISTS_TILE_SIZE);
 
     /* Subtle vinyl ring (r=18 at centre (x+34, y+30)) */
     for (dy = -18; dy <= 18; dy++)

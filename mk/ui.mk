@@ -63,6 +63,8 @@ UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_battery.c \
             $(UI_DIR)/den_ui_list.c $(UI_DIR)/den_ui_room.c \
             $(UI_DIR)/den_ui_root.c $(UI_DIR)/den_ui_albums.c \
             $(UI_DIR)/den_ui_album_info.c $(UI_DIR)/den_ui_now_playing.c \
+             $(UI_DIR)/den_ui_art.c $(UI_DIR)/den_ui_turntable.c \
+             $(UI_DIR)/den_ui_listening.c \
             $(UI_DIR)/den_ui_artists.c $(UI_DIR)/den_ui_artist_detail.c \
             $(UI_DIR)/den_ui_playlists.c $(UI_DIR)/den_ui_playlist_detail.c \
             $(UI_DIR)/den_ui_podcasts.c $(UI_DIR)/den_ui_podcast_detail.c \
@@ -74,7 +76,7 @@ UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_battery.c \
             $(UI_DIR)/den_ui_sudoku.c $(UI_DIR)/den_ui_chess.c $(UI_DIR)/den_ui_music_game.c \
             $(UI_DIR)/den_ui_router.c
 UI_UNITS := den_ui_frame den_ui_battery den_ui_type den_ui_list den_ui_room \
-            den_ui_root den_ui_albums den_ui_album_info den_ui_now_playing \
+            den_ui_root den_ui_albums den_ui_album_info den_ui_now_playing den_ui_art den_ui_turntable den_ui_listening \
             den_ui_artists den_ui_artist_detail \
             den_ui_playlists den_ui_playlist_detail \
             den_ui_podcasts den_ui_podcast_detail \
@@ -87,6 +89,7 @@ UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_battery.h \
             $(UI_DIR)/den_ui_list.h $(UI_DIR)/den_ui_room.h \
             $(UI_DIR)/den_ui_root.h $(UI_DIR)/den_ui_albums.h \
             $(UI_DIR)/den_ui_album_info.h $(UI_DIR)/den_ui_now_playing.h \
+            $(UI_DIR)/den_ui_art.h $(UI_DIR)/den_ui_turntable.h $(UI_DIR)/den_ui_listening.h \
             $(UI_DIR)/den_ui_artists.h $(UI_DIR)/den_ui_artist_detail.h \
             $(UI_DIR)/den_ui_playlists.h $(UI_DIR)/den_ui_playlist_detail.h \
             $(UI_DIR)/den_ui_podcasts.h $(UI_DIR)/den_ui_podcast_detail.h \

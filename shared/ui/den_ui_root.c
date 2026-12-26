@@ -1,5 +1,6 @@
 /* den_ui_root.c — the DenPod root screen, 4px-grid editorial layout. */
 #include "den_ui_root.h"
+#include "den_ui_art.h"
 
 #include "den_ui_battery.h"
 
@@ -86,51 +87,26 @@ static void root_sleep_focus(den_ui_root *root, uint8_t option)
     root_sleep_keep_visible(root);
 }
 
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
-
 static void draw_default_cover(den_ui_frame *frame, uint16_t x, uint16_t y)
 {
     /* Minimalist slate-blue & ivory vinyl sleeve (56x56) when no art is loaded. */
-    const den_rgb565 slate_bg = rgb888_to_565(0x1E, 0x2D, 0x3D);
-    const den_rgb565 slate_in = rgb888_to_565(0x2E, 0x4A, 0x62);
-    const den_rgb565 ivory = rgb888_to_565(0xE8, 0xDF, 0xCE);
+    const den_ui_art_colours *colours = den_ui_art_cover(DEN_UI_ART_ALBUM_COVERS, 0u);
     den_ui_rect r;
-    uint16_t dy;
-    uint16_t dx;
 
     if ((frame == NULL) || (frame->fb == NULL))
     {
         return;
     }
     den_ui_frame_fill_clipped_rgb(frame, x, y, DEN_UI_ROOT_COVER_SIZE,
-                                  DEN_UI_ROOT_COVER_SIZE, slate_bg);
+                                  DEN_UI_ROOT_COVER_SIZE, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 7u),
-                                  (uint16_t)(y + 8u), 42u, 29u, slate_in);
+                                  (uint16_t)(y + 8u), 42u, 29u, colours->mid);
 
-    /* Crisp 18px circle approximation at centre (28, 22) */
-    for (dy = 0u; dy < 18u; dy++)
-    {
-        int32_t cy = (int32_t)dy - 9;
-        for (dx = 0u; dx < 18u; dx++)
-        {
-            int32_t cx = (int32_t)dx - 9;
-            int32_t d2 = (cx * cx) + (cy * cy);
-            if ((d2 <= 81) && (d2 > 6))
-            {
-                den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 19u + dx),
-                                              (uint16_t)(y + 13u + dy), 1u,
-                                              1u, ivory);
-            }
-        }
-    }
+    den_ui_art_disc(frame, (int32_t)x + 28, (int32_t)y + 22,
+                     9, 6, 9, colours->fg);
 
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 7u),
-                                  (uint16_t)(y + 42u), 26u, 2u, ivory);
+                                  (uint16_t)(y + 42u), 26u, 2u, colours->fg);
     r.x = (uint16_t)(x + 7u);
     r.y = (uint16_t)(y + 46u);
     r.w = 17u;

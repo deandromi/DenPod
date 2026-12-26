@@ -19,6 +19,7 @@
  * more honest than inventing an empty screen §3.2 has not approved.
  */
 #include "den_ui_router.h"
+#include "den_ui_turntable.h"
 
 /* §4.7 row 5's cycle and the milliseconds each option means. One table serves
  * both the Centre press that advances the row and the getter the firmware's
@@ -229,7 +230,7 @@ static uint8_t den_ui_router_push(den_ui_router *router, den_ui_screen screen)
         router->category = router->category_row = 0u;
     if (screen == DEN_UI_SCREEN_GAMES)
     {
-        router->extras_page = 0u;
+        router->extras_page = DEN_UI_EXTRAS_GAMES;
         router->similar_open = 0u;
     }
     router->active = screen;
@@ -392,156 +393,144 @@ static den_ui_screen den_ui_router_open_target(const den_ui_router *router,
     }
 }
 
-enum {
-    EXTRAS_PROFILE = 1, EXTRAS_JOURNEY, EXTRAS_LISTENING,
-    EXTRAS_DURATION, EXTRAS_ROOMS, EXTRAS_MOOD
-};
-
-enum {
-    LISTEN_BLIND, LISTEN_PREMIERE, LISTEN_DURATION, LISTEN_PIN, LISTEN_ROOMS,
-    LISTEN_MOOD,
-    LISTEN_COUNT
-};
-
-static const char *const room_names[] = {"Default", "Late Night", "On the Road"};
-
-static void move_listening(den_ui_router *r, int32_t delta)
-{
-    int32_t first = 0;
-    int32_t last;
-    int32_t step = 1;
-    uint8_t *selected;
-
-    switch (r->extras_page)
-    {
-    case EXTRAS_LISTENING:
-        selected = &r->listening_selected;
-        last = LISTEN_COUNT - 1;
-        break;
-    case EXTRAS_DURATION:
-        selected = &r->duration_minutes;
-        first = 15;
-        last = 120;
-        step = 5;
-        break;
-    case EXTRAS_ROOMS:
-        selected = &r->room_selected;
-        last = (int32_t)(sizeof room_names / sizeof room_names[0]) - 1;
-        break;
-    case EXTRAS_MOOD:
-        r->mood_selected = (uint8_t)(((uint32_t)r->mood_selected
-            + (uint32_t)delta) & (DEN_UI_MOOD_DIRECTIONS - 1u));
-        r->listening_status = NULL;
-        return;
-    default:
-        return;
-    }
-
-    int32_t next = (int32_t)*selected + delta * step;
-    if (next < first)
-        next = first;
-    if (next > last)
-        next = last;
-    *selected = (uint8_t)next;
-    r->listening_status = NULL;
-}
-
-static void den_ui_router_move(den_ui_router *router, int32_t delta)
+static int den_ui_router_move(den_ui_router *router, int32_t delta)
 {
     switch (router->active)
     {
     case DEN_UI_SCREEN_ROOT:
-        den_ui_root_move(&router->root, delta);
-        break;
+    {
+        den_ui_root *root = &router->root;
+        uint8_t selected = root->selected;
+        uint8_t cursor = root->sleep_cursor;
+        uint8_t first = root->sleep_first;
+        den_ui_root_move(root, delta);
+        return root->selected != selected || root->sleep_cursor != cursor ||
+               root->sleep_first != first;
+    }
     case DEN_UI_SCREEN_ALBUMS:
         if (router->library.albums != NULL)
         {
+            uint32_t selected = router->library.albums->selected;
             den_ui_albums_move(router->library.albums, delta);
+            return router->library.albums->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_ARTISTS:
         if (router->library.artists != NULL)
         {
+            uint32_t selected = router->library.artists->selected;
             den_ui_artists_move(router->library.artists, delta);
+            return router->library.artists->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_PLAYLISTS:
         if (router->library.playlists != NULL)
         {
+            uint32_t selected = router->library.playlists->selected;
             den_ui_playlists_move(router->library.playlists, delta);
+            return router->library.playlists->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_PODCASTS:
         if (router->library.podcasts != NULL)
         {
+            uint32_t selected = router->library.podcasts->selected;
             den_ui_podcasts_move(router->library.podcasts, delta);
+            return router->library.podcasts->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_AUDIOBOOKS:
         if (router->library.audiobooks != NULL)
         {
+            uint32_t selected = router->library.audiobooks->selected;
             den_ui_audiobooks_move(router->library.audiobooks, delta);
+            return router->library.audiobooks->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_ALBUM_INFO:
         if (router->library.album_info != NULL)
         {
+            uint32_t selected = router->library.album_info->selected;
             den_ui_album_info_move(router->library.album_info, delta);
+            return router->library.album_info->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_ARTIST_DETAIL:
         if (router->library.artist_detail != NULL)
         {
+            uint32_t selected = router->library.artist_detail->selected;
             den_ui_artist_detail_move(router->library.artist_detail, delta);
+            return router->library.artist_detail->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_PLAYLIST_DETAIL:
         if (router->library.playlist_detail != NULL)
         {
+            uint32_t selected = router->library.playlist_detail->selected;
             den_ui_playlist_detail_move(router->library.playlist_detail,
                                         delta);
+            return router->library.playlist_detail->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_PODCAST_DETAIL:
         if (router->library.podcast_detail != NULL)
         {
+            uint32_t selected = router->library.podcast_detail->selected;
             den_ui_podcast_detail_move(router->library.podcast_detail, delta);
+            return router->library.podcast_detail->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
         if (router->library.audiobook_detail != NULL)
         {
+            uint32_t selected = router->library.audiobook_detail->selected;
             den_ui_audiobook_detail_move(router->library.audiobook_detail,
                                          delta);
+            return router->library.audiobook_detail->selected != selected;
         }
-        break;
+        return 0;
     case DEN_UI_SCREEN_SETTINGS:
+    {
+        uint8_t old = router->category_row;
         if (delta > 0 && router->category_row + 1u < group_size[router->category])
             ++router->category_row;
         else if (delta < 0 && router->category_row)
             --router->category_row;
         if (router->category)
             den_ui_settings_select(&router->settings, groups[router->category-1][router->category_row]);
-        break;
+        return router->category_row != old;
+    }
     case DEN_UI_SCREEN_EQUALIZER:
-        den_ui_equalizer_adjust(&router->equalizer, (int8_t)delta);
-        router->equalizer.preset_name = "Custom";
+    {
+        den_ui_equalizer *eq = &router->equalizer;
+        uint8_t band = eq->selected_band < DEN_UI_EQ_BANDS ? eq->selected_band : 0u;
+        int8_t old = eq->levels_db[band];
+        den_ui_equalizer_adjust(eq, (int8_t)delta);
+        int changed = !router->eq_custom_active || eq->levels_db[band] != old;
+        eq->preset_name = "Custom";
         router->eq_custom_active = 1u;
-        break;
+        return changed;
+    }
     case DEN_UI_SCREEN_NOW_PLAYING:
+    {
+        uint32_t revision = router->now_playing.revision;
         den_ui_now_playing_wheel(&router->now_playing, delta);
-        break;
+        return router->now_playing.revision != revision;
+    }
     case DEN_UI_SCREEN_GAMES:
-        if (!router->extras_page)
+        if (router->extras_page == DEN_UI_EXTRAS_GAMES)
         {
+            uint8_t old = router->games.selected;
             if (delta > 0 && router->games.selected + 1u < DEN_UI_EXTRAS_ROWS)
                 ++router->games.selected;
             else if (delta < 0 && router->games.selected)
                 --router->games.selected;
+            return router->games.selected != old;
         }
-        else if (router->extras_page == 1u && router->similar_open != 0u &&
+        else if (router->extras_page == DEN_UI_EXTRAS_PROFILE && router->similar_open != 0u &&
                  router->similar_count > 0u)
         {
+            uint8_t old = router->similar_selected, first = router->similar_first;
             uint32_t total = (uint32_t)router->similar_count + 1u;
             int32_t next = (int32_t)router->similar_selected + delta;
             if (next < 0) next = 0;
@@ -555,22 +544,13 @@ static void den_ui_router_move(den_ui_router *router, int32_t delta)
                 router->similar_first =
                     (uint8_t)((router->similar_selected - DEN_UI_SIMILAR_ROWS) + 1u);
             }
+            return router->similar_selected != old || router->similar_first != first;
         }
-        else
-            move_listening(router, delta);
-        break;
-    case DEN_UI_SCREEN_GAME2048:
-    case DEN_UI_SCREEN_SUDOKU:
-    case DEN_UI_SCREEN_NEEDLE:
-    case DEN_UI_SCREEN_TIMELINE:
-    case DEN_UI_SCREEN_CHESS:
-        /* Routed by game_event before ordinary navigation. */
-        break;
-    case DEN_UI_SCREEN_CHARGING:
-    case DEN_UI_SCREEN_SYNC:
-    case DEN_UI_SCREEN_ERROR:
+        if (router->extras_page == DEN_UI_EXTRAS_LISTENING)
+            return den_ui_listening_move(&router->listening, delta);
+        return 0;
     default:
-        break;
+        return 0;
     }
 }
 
@@ -760,71 +740,17 @@ static uint8_t den_ui_router_window_local(uint32_t idx, uint32_t base,
 
 void den_ui_router_set_blind_mode(den_ui_router *router, uint8_t enabled)
 {
-    if (router != NULL && router->now_playing.blind_mode != (enabled != 0u))
-    {
-        router->now_playing.blind_mode = (uint8_t)(enabled != 0u);
-        router->now_playing.blind_revealed = 0u;
-    }
+    if (router != NULL)
+        den_ui_listening_set_blind(&router->now_playing, enabled);
 }
 
-den_ui_listening_action den_ui_router_take_listening_action(
-    den_ui_router *router, uint8_t *argument)
-{
-    if (router == NULL)
-        return DEN_UI_LISTENING_NONE;
-    den_ui_listening_action action = router->listening_action;
-    router->listening_action = DEN_UI_LISTENING_NONE;
-    if (argument != NULL)
-        *argument = action == DEN_UI_LISTENING_DURATION ? router->duration_minutes :
-                    action == DEN_UI_LISTENING_ROOM ? router->room_selected :
-                    action == DEN_UI_LISTENING_MOOD ? router->mood_selected : 0u;
-    return action;
-}
-
-static void center_listening(den_ui_router *r)
-{
-    r->listening_status = NULL;
-    if (r->extras_page == EXTRAS_DURATION)
-        r->listening_action = DEN_UI_LISTENING_DURATION;
-    else if (r->extras_page == EXTRAS_ROOMS)
-        r->listening_action = DEN_UI_LISTENING_ROOM;
-    else if (r->extras_page == EXTRAS_MOOD)
-        r->listening_action = DEN_UI_LISTENING_MOOD;
-    else if (r->extras_page == EXTRAS_LISTENING)
-    {
-        switch (r->listening_selected)
-        {
-        case LISTEN_BLIND:
-            den_ui_router_set_blind_mode(r, (uint8_t)!r->now_playing.blind_mode);
-            break;
-        case LISTEN_PREMIERE:
-            r->listening_action = DEN_UI_LISTENING_PREMIERE;
-            break;
-        case LISTEN_DURATION:
-            r->extras_page = EXTRAS_DURATION;
-            break;
-        case LISTEN_PIN:
-            r->listening_action = DEN_UI_LISTENING_PIN;
-            break;
-        case LISTEN_ROOMS:
-            r->room_selected = r->room_active;
-            r->extras_page = EXTRAS_ROOMS;
-            break;
-        case LISTEN_MOOD:
-            r->extras_page = EXTRAS_MOOD;
-            break;
-        default:
-            break;
-        }
-    }
-}
-
-static void den_ui_router_center(den_ui_router *router)
+static int den_ui_router_center(den_ui_router *router)
 {
     switch (router->active)
     {
     case DEN_UI_SCREEN_ROOT:
     {
+        uint8_t focus = router->root.focus;
         den_ui_root_item item = DEN_UI_ROOT_ALBUMS;
         den_ui_root_action action =
             den_ui_root_press_center(&router->root, &item);
@@ -836,10 +762,10 @@ static void den_ui_router_center(den_ui_router *router)
             if ((target != DEN_UI_SCREEN_ROOT) &&
                 (den_ui_router_screen_allowed(router, target) != 0u))
             {
-                (void)den_ui_router_push(router, target);
+                return den_ui_router_push(router, target);
             }
         }
-        break;
+        return router->root.focus != focus;
     }
     case DEN_UI_SCREEN_SETTINGS:
     {
@@ -849,19 +775,22 @@ static void den_ui_router_center(den_ui_router *router)
             router->category = (uint8_t)(router->category_row + 1u);
             router->category_row = 0u;
             den_ui_settings_select(&router->settings, groups[router->category-1][0]);
-            break;
+            return 1;
         }
-        if (router->category == 3u) break;
+        if (router->category == 3u)
+            return 0;
         index = groups[router->category-1][router->category_row];
+        const char *before = router->setting_rows[index].value;
         den_ui_router_toggle_setting(router, index);
-        break;
+        return router->active != DEN_UI_SCREEN_SETTINGS ||
+               router->setting_rows[index].value != before;
     }
     case DEN_UI_SCREEN_EQUALIZER:
         den_ui_equalizer_next_band(&router->equalizer);
-        break;
+        return 1;
     case DEN_UI_SCREEN_GAMES:
     {
-        if (router->extras_page == 1u)
+        if (router->extras_page == DEN_UI_EXTRAS_PROFILE)
         {
             if (router->similar_open == 0u)
             {
@@ -870,6 +799,7 @@ static void den_ui_router_center(den_ui_router *router)
                     router->similar_open = 1u;
                     router->similar_selected = 0u;
                     router->similar_first = 0u;
+                    return 1;
                 }
             }
             else if ((router->similar_count > 0u) && (router->similar_items != NULL))
@@ -884,23 +814,27 @@ static void den_ui_router_center(den_ui_router *router)
                 router->similar_play_index = start;
                 router->similar_play_pending = 1u;
                 router->similar_open = 0u;
-                router->extras_page = 0u;
-                (void)den_ui_router_push_or_replace(router,
-                                                    DEN_UI_SCREEN_NOW_PLAYING);
+                router->extras_page = DEN_UI_EXTRAS_GAMES;
+                return den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING);
             }
-            break;
+            return 0;
         }
-        if (router->extras_page != 0u)
+        if (router->extras_page == DEN_UI_EXTRAS_LISTENING)
         {
-            center_listening(router);
-            break;
+            den_ui_listening_center(&router->listening, &router->now_playing);
+            return 1;
         }
+        if (router->extras_page != DEN_UI_EXTRAS_GAMES)
+            return 0;
         if (router->games.selected >= 5u)
         {
-            router->extras_page = (uint8_t)(router->games.selected - 4u);
+            static const den_ui_extras_page destinations[] = {
+                DEN_UI_EXTRAS_PROFILE, DEN_UI_EXTRAS_JOURNEY, DEN_UI_EXTRAS_LISTENING
+            };
+            router->extras_page = destinations[router->games.selected - 5u];
             router->similar_open = 0u;
-            router->listening_status = NULL;
-            break;
+            (void)den_ui_listening_back(&router->listening);
+            return 1;
         }
         router->history_open = 0u;
         router->game_options = 0u;
@@ -908,22 +842,12 @@ static void den_ui_router_center(den_ui_router *router)
         den_ui_screen target = (den_ui_screen)(DEN_UI_SCREEN_GAME2048 +
                                                (int)den_ui_games_selected(&router->games));
 
-        if (den_ui_router_screen_allowed(router, target) != 0u)
-        {
-            (void)den_ui_router_push(router, target);
-        }
-        break;
+        return den_ui_router_screen_allowed(router, target) != 0u &&
+               den_ui_router_push(router, target);
     }
-    case DEN_UI_SCREEN_GAME2048:
-    case DEN_UI_SCREEN_SUDOKU:
-    case DEN_UI_SCREEN_NEEDLE:
-    case DEN_UI_SCREEN_TIMELINE:
-    case DEN_UI_SCREEN_CHESS:
-        /* Routed by game_event before ordinary navigation. */
-        break;
     case DEN_UI_SCREEN_NOW_PLAYING:
         den_ui_now_playing_press_center(&router->now_playing);
-        break;
+        return 1;
     case DEN_UI_SCREEN_ALBUMS:
     case DEN_UI_SCREEN_ARTISTS:
     case DEN_UI_SCREEN_PLAYLISTS:
@@ -934,11 +858,7 @@ static void den_ui_router_center(den_ui_router *router)
         den_ui_screen target =
             den_ui_router_open_target(router, router->active);
 
-        if (target != router->active)
-        {
-            (void)den_ui_router_push(router, target);
-        }
-        break;
+        return target != router->active && den_ui_router_push(router, target);
     }
     case DEN_UI_SCREEN_ALBUM_INFO:
     case DEN_UI_SCREEN_PLAYLIST_DETAIL:
@@ -1050,44 +970,43 @@ static void den_ui_router_center(den_ui_router *router)
             router->now_playing.cover_kind = cover_kind;
             router->now_playing.cover_112 = NULL;
             router->now_playing.playing = 1u;
+            return 1;
         }
-        break;
+        return 0;
     }
     case DEN_UI_SCREEN_ERROR:
         router->error_retry_requested = 1u;
-        break;
-    case DEN_UI_SCREEN_CHARGING:
-    case DEN_UI_SCREEN_SYNC:
+        return 0; /* The retry request itself has no visible state. */
     default:
-        break;
+        return 0;
     }
 }
 
-static void den_ui_router_menu(den_ui_router *router)
+static int den_ui_router_menu(den_ui_router *router)
 {
     if (router->active == DEN_UI_SCREEN_SETTINGS && router->category)
     {
         router->category_row = (uint8_t)(router->category - 1u);
         router->category = 0u;
-        return;
+        return 1;
     }
-    if (router->active == DEN_UI_SCREEN_GAMES && router->extras_page)
+    if (router->active == DEN_UI_SCREEN_GAMES && router->extras_page != DEN_UI_EXTRAS_GAMES)
     {
-        if (router->extras_page == 1u && router->similar_open != 0u)
+        if (router->extras_page == DEN_UI_EXTRAS_PROFILE && router->similar_open != 0u)
         {
             router->similar_open = 0u;
-            return;
+            return 1;
         }
-        router->extras_page = router->extras_page >= EXTRAS_DURATION ?
-                              EXTRAS_LISTENING : 0u;
-        router->listening_status = NULL;
-        return;
+        if (router->extras_page != DEN_UI_EXTRAS_LISTENING ||
+            !den_ui_listening_back(&router->listening))
+            router->extras_page = DEN_UI_EXTRAS_GAMES;
+        return 1;
     }
     if (router->active == DEN_UI_SCREEN_SYNC)
     {
         /* Menu does not pop out of an active sync session, mirroring the
          * root: leaving here would strand the USB device half-unbound. */
-        return;
+        return 0;
     }
     if (router->active == DEN_UI_SCREEN_SUDOKU)
     {
@@ -1096,7 +1015,7 @@ static void den_ui_router_menu(den_ui_router *router)
          * nothing open, pops as usual below. */
         if (den_ui_sudoku_cancel_edit(&router->sudoku) != 0u)
         {
-            return;
+            return 1;
         }
     }
     if (router->active == DEN_UI_SCREEN_NOW_PLAYING)
@@ -1104,20 +1023,21 @@ static void den_ui_router_menu(den_ui_router *router)
         /* §4.6: Menu leaves now playing, but first steps back through §4.4's
          * stack. The screen module owns that distinction; the router only pops
          * once the screen says it is at the first view. */
-        if (den_ui_now_playing_press_menu(&router->now_playing) != 0u)
-        {
-            den_ui_router_pop(router);
-        }
-        return;
+        if (den_ui_now_playing_press_menu(&router->now_playing) == 0u)
+            return 1;
     }
     if (router->active == DEN_UI_SCREEN_ROOT)
     {
         /* §4.6: at the root Menu does nothing. The one exception is §4.1's
          * inline sleep timer, which the root screen treats as a focus step. */
+        uint8_t focus = router->root.focus;
         den_ui_root_press_menu(&router->root);
-        return;
+        return focus != router->root.focus;
     }
+    den_ui_screen previous = router->active;
+    uint32_t depth = router->depth;
     den_ui_router_pop(router);
+    return router->active != previous || router->depth != depth;
 }
 
 void den_ui_router_init(den_ui_router *router)
@@ -1156,7 +1076,8 @@ void den_ui_router_init(den_ui_router *router)
     den_ui_settings_init(&router->settings, router->setting_rows,
                          DEN_UI_ROUTER_ROWS);
     router->settings.count_text = "14 items";
-    router->category = router->category_row = router->extras_page = 0u;
+    router->category = router->category_row = 0u;
+    router->extras_page = DEN_UI_EXTRAS_GAMES;
     router->history_index = router->history_open = router->rounds_dirty = router->journey_count = 0u;
     router->similar_items = NULL;
     router->similar_count = 0u;
@@ -1165,13 +1086,7 @@ void den_ui_router_init(den_ui_router *router)
     router->similar_first = 0u;
     router->similar_play_pending = 0u;
     router->similar_play_index = 0u;
-    router->listening_selected = LISTEN_BLIND;
-    router->duration_minutes = 60u;
-    router->room_selected = 0u;
-    router->room_active = 0u;
-    router->listening_action = DEN_UI_LISTENING_NONE;
-    router->mood_selected = 0u;
-    router->listening_status = NULL;
+    den_ui_listening_init(&router->listening);
     for (i = 0u; i < 5u; ++i)
     {
         uint32_t j;
@@ -2056,7 +1971,7 @@ static uint8_t option_count(const den_ui_router *r)
     return (r->active == DEN_UI_SCREEN_NEEDLE || r->active == DEN_UI_SCREEN_TIMELINE) ? 5u : 7u;
 }
 
-static void game_event(den_ui_router *r, den_ui_input_event event)
+static int game_event(den_ui_router *r, den_ui_input_event event)
 {
     int sudoku = r->active == DEN_UI_SCREEN_SUDOKU;
     int chess = r->active == DEN_UI_SCREEN_CHESS;
@@ -2071,12 +1986,13 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
         r->history_open = 0u;
         *row = r->confirm_restart = 0u;
         den_ui_router_hold(r);
-        return;
+        return 1;
     }
     if (*row && r->history_open)
     {
         if (chess && (event == DEN_UI_INPUT_PREV || event == DEN_UI_INPUT_NEXT))
             delta = event == DEN_UI_INPUT_NEXT ? 1 : -1;
+        uint8_t previous = r->history_index;
         if (event == DEN_UI_INPUT_MENU || event == DEN_UI_INPUT_CENTER)
             r->history_open = 0u;
         else if (delta < 0 && r->history_index)
@@ -2084,10 +2000,12 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
         else if (delta > 0 && r->history_index < 4u &&
                  r->rounds[r->active-DEN_UI_SCREEN_GAME2048][r->history_index+1u][0])
             ++r->history_index;
-        return;
+        return !r->history_open || r->history_index != previous;
     }
     if (*row)
     {
+        uint8_t previous = *row;
+        uint8_t confirming = r->confirm_restart;
         if (chess && (event == DEN_UI_INPUT_PREV || event == DEN_UI_INPUT_NEXT))
             delta = event == DEN_UI_INPUT_NEXT ? 1 : -1;
         if (event != DEN_UI_INPUT_CENTER)
@@ -2104,7 +2022,7 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
             {
                 r->history_index = 0u;
                 r->history_open = 1u;
-                return;
+                return 1;
             }
             switch (*row)
             {
@@ -2113,7 +2031,7 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
                 if (!r->confirm_restart)
                 {
                     r->confirm_restart = 1u;
-                    return;
+                    return 1;
                 }
                 archive_round(r, *row == 2u);
                 game_reset(r, *row == 3u);
@@ -2142,7 +2060,7 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
                 }
                 else
                     r->game2048.still ^= 1u;
-                return;
+                return 1;
             case 6:
                 if (sudoku)
                     r->sudoku.hide_conflicts ^= 1u;
@@ -2153,13 +2071,14 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
                 }
                 else
                     r->game2048.monochrome ^= 1u;
-                return;
+                return 1;
             default:
                 break;
             }
             *row = 0u;
+            return 1;
         }
-        return;
+        return *row != previous || r->confirm_restart != confirming;
     }
     if (event == DEN_UI_INPUT_CENTER_HOLD || (!tiles && !chess && event == DEN_UI_INPUT_PLAY_PAUSE) ||
         (event == DEN_UI_INPUT_CENTER &&
@@ -2169,12 +2088,15 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
     {
         r->game2048.motion = r->sudoku.motion = 0u;
         *row = 1u;
-        return;
+        return 1;
     }
     if (tiles)
     {
         if (event == DEN_UI_INPUT_CENTER)
+        {
             den_ui_game2048_press_center(&r->game2048);
+            return 1;
+        }
         else if (!r->game2048.won)
         {
             den_ui_2048_dir dir;
@@ -2193,22 +2115,25 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
                 dir = DEN_UI_2048_RIGHT;
                 break;
             default:
-                return;
+                return 0;
             }
-            if (den_ui_game2048_move(&r->game2048, dir))
-                for (uint8_t k=0;k<16;k++)
-                    if (r->game2048.before[k] && r->game2048.target[k]!=k)
-                    {
-                        remember_action(r,k,r->game2048.target[k],r->game2048.before[k]);
-                        break;
-                    }
+            if (!den_ui_game2048_move(&r->game2048, dir))
+                return 0;
+            for (uint8_t k=0;k<16;k++)
+                if (r->game2048.before[k] && r->game2048.target[k]!=k)
+                {
+                    remember_action(r,k,r->game2048.target[k],r->game2048.before[k]);
+                    break;
+                }
+            return 1;
         }
     }
     else if (chess)
     {
+        uint8_t cursor = c->cursor, from = c->from, promotion = c->promotion;
+        uint8_t side = c->pos.side;
         if (event == DEN_UI_INPUT_CENTER)
         {
-            uint8_t side = c->pos.side;
             den_ui_chess_choose(c);
             if (side != c->pos.side && c->last_to < 64)
                 remember_action(r,c->last_from,c->last_to,(uint8_t)c->pos.board[c->last_to]);
@@ -2217,9 +2142,11 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
             den_ui_chess_step(c, 0, event == DEN_UI_INPUT_MENU ? -1 : 1);
         else if (event == DEN_UI_INPUT_PREV || event == DEN_UI_INPUT_NEXT)
             den_ui_chess_step(c, event == DEN_UI_INPUT_PREV ? -1 : 1, 0);
+        return c->cursor != cursor || c->from != from ||
+               c->promotion != promotion || c->pos.side != side;
     }
     else if (event == DEN_UI_INPUT_MENU)
-        den_ui_router_menu(r);
+        return den_ui_router_menu(r);
     else if (sudoku)
     {
         if (event == DEN_UI_INPUT_CENTER)
@@ -2227,9 +2154,13 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
             uint8_t at = r->sudoku.cursor, writing = r->sudoku.editing;
             den_ui_sudoku_press_center(&r->sudoku);
             if (writing && at < 81) remember_action(r,at,at,r->sudoku.entries[at]);
+            return r->sudoku.editing != writing;
         }
-        else if (delta)
+        if (delta)
+        {
             den_ui_sudoku_wheel(&r->sudoku, delta);
+            return 1;
+        }
     }
     else
     {
@@ -2238,13 +2169,19 @@ static void game_event(den_ui_router *r, den_ui_input_event event)
             uint8_t choice = q->save.selected, stage = q->save.stage;
             den_ui_music_choose(q);
             if (stage == DEN_QUIZ_READY) remember_action(r,choice,choice,q->correct);
+            return q->save.stage != stage;
         }
-        else if (delta)
+        if (delta)
+        {
+            uint8_t selected = q->save.selected;
             den_ui_music_turn(q, delta);
-        else if (event == DEN_UI_INPUT_NEXT && !q->save.timeline &&
+            return q->save.selected != selected;
+        }
+        if (event == DEN_UI_INPUT_NEXT && !q->save.timeline &&
                  q->save.stage == DEN_QUIZ_READY)
             q->request = 1u;
     }
+    return 0;
 }
 
 static den_err draw_game_options(den_ui_frame *frame, const den_ui_router *r)
@@ -2300,62 +2237,48 @@ static den_err draw_game_options(den_ui_frame *frame, const den_ui_router *r)
     return DEN_OK;
 }
 
-den_err den_ui_router_handle_event(den_ui_router *router,
-                                   den_ui_input_event event)
+int den_ui_router_input(den_ui_router *router, den_ui_input_event event)
 {
-    if (router == NULL)
-    {
-        return DEN_ERR_ARGUMENT;
-    }
-
+    if (router == NULL || (uint32_t)event >= DEN_UI_INPUT_COUNT)
+        return 0;
     if (is_game(router->active))
-    {
-        if ((uint32_t)event >= DEN_UI_INPUT_COUNT)
-            return DEN_ERR_ARGUMENT;
-        game_event(router, event);
-        return DEN_OK;
-    }
+        return game_event(router, event);
 
     switch (event)
     {
-    case DEN_UI_INPUT_WHEEL_CCW:
-        den_ui_router_move(router, -1);
-        break;
-    case DEN_UI_INPUT_WHEEL_CW:
-        den_ui_router_move(router, 1);
-        break;
-    case DEN_UI_INPUT_CENTER:
-        den_ui_router_center(router);
-        break;
-    case DEN_UI_INPUT_MENU:
-        den_ui_router_menu(router);
-        break;
+    case DEN_UI_INPUT_WHEEL_CCW: return den_ui_router_move(router, -1);
+    case DEN_UI_INPUT_WHEEL_CW: return den_ui_router_move(router, 1);
+    case DEN_UI_INPUT_CENTER: return den_ui_router_center(router);
+    case DEN_UI_INPUT_MENU: return den_ui_router_menu(router);
     case DEN_UI_INPUT_MENU_HOLD:
+    {
+        int changed = router->active != DEN_UI_SCREEN_ROOT ||
+                      router->root.focus != DEN_UI_ROOT_FOCUS_NAV;
         den_ui_router_hold(router);
-        break;
-    case DEN_UI_INPUT_PLAY_PAUSE:
-        /* §4.6: pause without leaving the screen. Which row is playing belongs
-         * to the model; the flag here is only what the screen draws. */
-        router->now_playing.playing =
-            (uint8_t)((router->now_playing.playing != 0u) ? 0u : 1u);
-        break;
-    case DEN_UI_INPUT_PLAY_HOLD:
-        if ((router->active != DEN_UI_SCREEN_NOW_PLAYING) &&
-            (router->active != DEN_UI_SCREEN_CHARGING) &&
-            (router->active != DEN_UI_SCREEN_SYNC) &&
-            (router->active != DEN_UI_SCREEN_ERROR))
-        {
-            (void)den_ui_router_push_or_replace(router,
-                                                DEN_UI_SCREEN_NOW_PLAYING);
-        }
-        break;
-    case DEN_UI_INPUT_CENTER_HOLD:
-    case DEN_UI_INPUT_PREV:
-    case DEN_UI_INPUT_NEXT:
-    case DEN_UI_INPUT_COUNT:
-    default:
-        break;
+        return changed;
     }
+    case DEN_UI_INPUT_PLAY_PAUSE:
+        router->now_playing.playing = (uint8_t)!router->now_playing.playing;
+        return 1;
+    case DEN_UI_INPUT_PLAY_HOLD:
+        if (router->active != DEN_UI_SCREEN_NOW_PLAYING &&
+            router->active != DEN_UI_SCREEN_CHARGING &&
+            router->active != DEN_UI_SCREEN_SYNC &&
+            router->active != DEN_UI_SCREEN_ERROR)
+            return den_ui_router_push_or_replace(router, DEN_UI_SCREEN_NOW_PLAYING);
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+den_err den_ui_router_handle_event(den_ui_router *router,
+                                   den_ui_input_event event)
+{
+    if (router == NULL ||
+        (is_game(router->active) && (uint32_t)event >= DEN_UI_INPUT_COUNT))
+        return DEN_ERR_ARGUMENT;
+    (void)den_ui_router_input(router, event);
     return DEN_OK;
 }
 
@@ -2503,89 +2426,13 @@ static den_err draw_similar_list(den_ui_frame *f, const den_ui_router *r)
     return DEN_OK;
 }
 
-static den_err draw_listening(den_ui_frame *f, const den_ui_router *r)
-{
-    static const char *const labels[LISTEN_COUNT] = {
-        "Blind Listening", "Album Premiere", "One Perfect Hour",
-        "Pin current position", "Listening Rooms", "Mood Compass"
-    };
-    static const char *const moods[DEN_UI_MOOD_DIRECTIONS] = {
-        "Energetic", "Energetic & Upbeat", "Upbeat", "Calm & Upbeat",
-        "Calm", "Calm & Melancholy", "Melancholy", "Energetic & Melancholy"
-    };
-    const char *status = r->listening_status;
-
-    (void)den_ui_frame_clear(f, DEN_UI_GROUND);
-    if (r->extras_page == EXTRAS_DURATION)
-    {
-        char number[4];
-        den_ui_albums_draw_header(f, "One Perfect Hour", NULL, DEN_UI_ROOM_QUIET);
-        den_ui_games_fmt_u32(number, sizeof number, r->duration_minutes);
-        den_ui_type_draw_centered(f, DEN_UI_DISPLAY, 109, number, DEN_UI_ACCENT);
-        den_ui_type_draw_centered(f, DEN_UI_INFO, 134, "minutes", DEN_UI_MUTED);
-        den_ui_type_draw_centered(f, DEN_UI_INFO, 178, "Turn wheel to adjust", DEN_UI_MUTED);
-        if (status == NULL)
-            status = "Centre · Build and play";
-    }
-    else
-    {
-        const char *const *items = labels;
-        const char *title = "Listening";
-        uint8_t selected = r->listening_selected;
-        uint32_t count = LISTEN_COUNT;
-        uint32_t first = 58u;
-        uint32_t step = 28u;
-        uint8_t rooms = (uint8_t)(r->extras_page == EXTRAS_ROOMS);
-
-        if (rooms)
-        {
-            items = room_names;
-            title = "Listening Rooms";
-            selected = r->room_selected;
-            count = sizeof room_names / sizeof room_names[0];
-            step = 31u;
-        }
-        else if (r->extras_page == EXTRAS_MOOD)
-        {
-            items = moods;
-            title = "Mood Compass";
-            selected = r->mood_selected;
-            count = DEN_UI_MOOD_DIRECTIONS;
-            first = 49u;
-            step = 22u;
-        }
-        den_ui_albums_draw_header(f, title, NULL, DEN_UI_ROOM_QUIET);
-        for (uint32_t i = 0u; i < count; ++i)
-        {
-            uint16_t y = (uint16_t)(first + step * i);
-            den_ui_role role = (i == selected) ? DEN_UI_ACCENT : DEN_UI_INK;
-            const char *value = NULL;
-
-            if (i == selected)
-                (void)den_ui_fill(f, (den_ui_rect){0u, (uint16_t)(y - 14u), 3u, 19u}, role);
-            (void)den_ui_type_draw(f, DEN_UI_NAME, 12u, (int16_t)y,
-                                   items[i], role);
-            if (rooms && i == r->room_active)
-                value = "Active";
-            else if (r->extras_page == EXTRAS_LISTENING && i == LISTEN_BLIND)
-                value = r->now_playing.blind_mode ? "On" : "Off";
-            if (value != NULL)
-                (void)den_ui_type_draw(f, DEN_UI_META, 260u, (int16_t)y,
-                                       value, DEN_UI_MUTED);
-        }
-    }
-    if (status != NULL)
-        den_ui_type_draw_centered(f, DEN_UI_INFO, 224, status, DEN_UI_ACCENT);
-    return DEN_OK;
-}
-
 static den_err draw_discovery(den_ui_frame *f, const den_ui_router *r)
 {
     const den_ui_now_playing *np = &r->now_playing;
     unsigned i;
     char bpm[12];
     (void)den_ui_frame_clear(f, DEN_UI_GROUND);
-    if (r->extras_page == 2u)
+    if (r->extras_page == DEN_UI_EXTRAS_JOURNEY)
     {
         den_ui_albums_draw_header(f, "Musical Journey", "This session", DEN_UI_ROOM_QUIET);
         if (!r->journey_count)
@@ -2885,36 +2732,25 @@ static uint32_t grid_first(const den_ui_router *r)
     }
 }
 
-void den_ui_motion_turn(den_ui_motion *m,const den_ui_router *r,int32_t rows,uint32_t now)
+/* Called after the wheel moves the selection. Only Root and the grid
+ * ladder animate a property beyond the selection's normal travel. */
+void den_ui_motion_turn(den_ui_motion *m, const den_ui_router *r,
+                         int32_t rows, uint32_t now)
 {
-    uint32_t row=0, count=0;
-    const den_ui_router_library *l=&r->library;
-    unsigned steps=rows<0 ? 0u-(unsigned)rows : (unsigned)rows;
-    switch (r->active)
+    if (r->active == DEN_UI_SCREEN_ROOT)
     {
-    case DEN_UI_SCREEN_ROOT:
-        if (r->root.focus != DEN_UI_ROOT_FOCUS_NAV) return;
-        row=r->root.selected; count=DEN_UI_ROOT_COUNT; break;
-    case DEN_UI_SCREEN_SETTINGS: row=r->category_row; count=group_size[r->category]; break;
-    case DEN_UI_SCREEN_GAMES:
-        if (r->extras_page >= EXTRAS_LISTENING) return;
-        row=r->games.selected; count=DEN_UI_EXTRAS_ROWS; break;
-    case DEN_UI_SCREEN_ALBUMS:
-        if (l->albums) { row=l->albums->selected; count=l->albums->count; } break;
-    case DEN_UI_SCREEN_ARTISTS:
-        if (l->artists) { row=l->artists->selected; count=l->artists->count; } break;
-    case DEN_UI_SCREEN_PLAYLISTS:
-        if (l->playlists) { row=l->playlists->selected; count=l->playlists->count; } break;
-    case DEN_UI_SCREEN_PODCASTS:
-        if (l->podcasts) { row=l->podcasts->selected; count=l->podcasts->count; } break;
-    case DEN_UI_SCREEN_AUDIOBOOKS:
-        if (l->audiobooks) { row=l->audiobooks->selected; count=l->audiobooks->count; } break;
-    default: return;
+        if (r->root.focus != DEN_UI_ROOT_FOCUS_NAV)
+            return;
     }
-    if (!count || !rows) return;
+    else if (r->active != DEN_UI_SCREEN_ALBUMS && r->active != DEN_UI_SCREEN_ARTISTS &&
+             r->active != DEN_UI_SCREEN_PLAYLISTS && r->active != DEN_UI_SCREEN_PODCASTS &&
+             r->active != DEN_UI_SCREEN_AUDIOBOOKS)
+    {
+        return;
+    }
+    unsigned steps = rows < 0 ? 0u - (unsigned)rows : (unsigned)rows;
     m->force = (uint8_t)(steps > 6u ? 6u : steps);
-    m->edge = !row && rows<0 ? 1u : row+1u==count && rows>0 ? 2u : 0u;
-    m->wheel = 1;
+    m->wheel = 1u;
     m->wheel_at = now;
 }
 
@@ -2944,7 +2780,8 @@ int den_ui_motion_due(const den_ui_motion *m, const den_ui_router *r, uint32_t n
     {
         if (r->now_playing.view == DEN_UI_NP_VIEW_FULL &&
             r->now_playing.progress_style == DEN_UI_NP_WAVEFORM) return 1;
-        if (r->now_playing.view == DEN_UI_NP_VIEW_LYRICS) return 1;
+        if (r->now_playing.view == DEN_UI_NP_VIEW_LYRICS)
+            return den_ui_turntable_due(m->rotation, elapsed);
     }
     return r->battery_charging && r->battery_percent_255<255u && elapsed>=160000u;
 }
@@ -2963,8 +2800,10 @@ static int focus_position(const den_ui_router *r, int *x, uint32_t *tile)
     {
     case DEN_UI_SCREEN_SETTINGS: return 28*r->category_row;
     case DEN_UI_SCREEN_GAMES:
-        if (r->extras_page == 1u && r->similar_open != 0u)
+        if (r->extras_page == DEN_UI_EXTRAS_PROFILE && r->similar_open != 0u)
             return 46*(int)(r->similar_selected - r->similar_first);
+        if (r->extras_page == DEN_UI_EXTRAS_LISTENING)
+            return den_ui_listening_focus(&r->listening);
         return 25*(r->games.selected >= 7u ? 6 : r->games.selected) +
                (r->games.selected >= 5u ? 8 : 0);
     case DEN_UI_SCREEN_EQUALIZER: return 33*r->equalizer.selected_band;
@@ -3011,14 +2850,22 @@ static int focus_position(const den_ui_router *r, int *x, uint32_t *tile)
     return 0;
 }
 
+static unsigned extras_pane(const den_ui_router *router)
+{
+    if (router->extras_page == DEN_UI_EXTRAS_LISTENING)
+        return DEN_UI_EXTRAS_LISTENING + (unsigned)router->listening.page;
+    if (router->extras_page == DEN_UI_EXTRAS_PROFILE && router->similar_open)
+        return DEN_UI_EXTRAS_LISTENING + (unsigned)DEN_UI_LISTENING_COMPASS + 1u;
+    return (unsigned)router->extras_page;
+}
+
 static void sample_navigation(den_ui_motion *m,const den_ui_router *r,uint32_t now,int changed)
 {
     int x;
     uint32_t tile;
     int y=focus_position(r,&x,&tile);
     unsigned pane = r->active==DEN_UI_SCREEN_SETTINGS ? r->category :
-                    r->active==DEN_UI_SCREEN_GAMES ? (r->similar_open ? 5u :
-                        r->extras_page == EXTRAS_ROOMS ? 6u : r->extras_page) :
+                    r->active==DEN_UI_SCREEN_GAMES ? extras_pane(r) :
                     r->active==DEN_UI_SCREEN_NOW_PLAYING ? r->now_playing.view :
                     is_game(r->active) && r->game_options ? 1u+r->history_open : 0u;
     if (changed || pane!=m->pane)
@@ -3092,7 +2939,6 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
     m->best = r->game2048.best;
     m->chess_from = r->chess.last_from;
     m->chess_to = r->chess.last_to;
-    if (now-m->wheel_at >= DEN_UI_SELECT) m->wheel = 0;
     if (now-m->record_at >= 2u*DEN_UI_TRACK_TIME) m->record = 0;
     if (now-m->append_at >= DEN_UI_TRACK_TIME) m->append = 0;
     if (now-m->end_at >= DEN_UI_TRACK_TIME || np->playing) m->ended = 0;
@@ -3179,6 +3025,7 @@ void den_ui_motion_sample(den_ui_motion *m, const den_ui_router *r, uint32_t now
             m->from[i] = changed ? 0 : m->eq_change && m->progress<256u ?
                 (int8_t)den_ui_between(m->from[i],m->levels[i],m->progress) : m->levels[i];
     }
+    if (now - m->wheel_at >= DEN_UI_SELECT) m->wheel = 0;
     /* Integrate only presented, playing time. A pause or a return from
      * another pane must not move the label through the missed interval. */
     if (player && m->pane==DEN_UI_NP_VIEW_LYRICS && np->view==DEN_UI_NP_VIEW_LYRICS &&
@@ -3439,9 +3286,10 @@ static den_err draw_screen(den_ui_frame *frame, const den_ui_router *router)
     case DEN_UI_SCREEN_GAMES:
     {
         den_ui_games list = router->games;
-        if (router->extras_page >= EXTRAS_LISTENING)
-            return draw_listening(frame, router);
-        if (router->extras_page)
+        if (router->extras_page == DEN_UI_EXTRAS_LISTENING)
+            return den_ui_listening_draw(frame, &router->listening,
+                                          router->now_playing.blind_mode);
+        if (router->extras_page != DEN_UI_EXTRAS_GAMES)
             return draw_discovery(frame, router);
         const den_ui_chess *c = &router->chess;
         uint32_t i;

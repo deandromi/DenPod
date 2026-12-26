@@ -1,5 +1,6 @@
 /* den_ui_artist_detail.c — DenPod Artist Detail screen. */
 #include "den_ui_artist_detail.h"
+#include "den_ui_art.h"
 
 #define DETAIL_MARGIN 12u
 #define DETAIL_RIGHT_END 308u
@@ -10,28 +11,10 @@
 #define DETAIL_ROW_H 27u
 #define DETAIL_ALBUM_TITLE_X 40u
 
-static den_rgb565 rgb888_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (den_rgb565)((((uint16_t)(r >> 3)) << 11) |
-                        (((uint16_t)(g >> 2)) << 5) |
-                        ((uint16_t)(b >> 3)));
-}
-
 static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
                                const den_rgb565 *cover_20, uint8_t kind)
 {
-    static const uint8_t pal_rgb[6][9] = {
-        { 0x1E, 0x2D, 0x3D, 0x2E, 0x4A, 0x62, 0xE8, 0xDF, 0xCE },
-        { 0x2C, 0x22, 0x1E, 0x6B, 0x34, 0x23, 0xEF, 0xE6, 0xD8 },
-        { 0x1C, 0x28, 0x26, 0x37, 0x5A, 0x53, 0xE4, 0xEC, 0xE9 },
-        { 0x2B, 0x26, 0x2D, 0x58, 0x4B, 0x5C, 0xED, 0xE7, 0xEE },
-        { 0x2F, 0x2A, 0x22, 0x75, 0x65, 0x4D, 0xF2, 0xEC, 0xE1 },
-        { 0x1E, 0x24, 0x2B, 0x3B, 0x4A, 0x59, 0xE5, 0xEB, 0xF0 }
-    };
-    uint8_t k = kind;
-    den_rgb565 bg;
-    den_rgb565 mid;
-    den_rgb565 fg;
+    const den_ui_art_colours *colours;
     den_ui_rect bar;
 
     if (cover_20 != NULL)
@@ -41,19 +24,13 @@ static void draw_mini_cover_20(den_ui_frame *frame, uint16_t x, uint16_t y,
         return;
     }
 
-    while (k >= 6u)
-    {
-        k = (uint8_t)(k - 6u);
-    }
-    bg = rgb888_to_565(pal_rgb[k][0], pal_rgb[k][1], pal_rgb[k][2]);
-    mid = rgb888_to_565(pal_rgb[k][3], pal_rgb[k][4], pal_rgb[k][5]);
-    fg = rgb888_to_565(pal_rgb[k][6], pal_rgb[k][7], pal_rgb[k][8]);
+    colours = den_ui_art_cover(DEN_UI_ART_ALBUM_COVERS, kind);
 
-    den_ui_frame_fill_clipped_rgb(frame, x, y, 20u, 20u, bg);
+    den_ui_frame_fill_clipped_rgb(frame, x, y, 20u, 20u, colours->bg);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 2u),
-                                  (uint16_t)(y + 3u), 16u, 10u, mid);
+                                  (uint16_t)(y + 3u), 16u, 10u, colours->mid);
     den_ui_frame_fill_clipped_rgb(frame, (uint16_t)(x + 7u),
-                                  (uint16_t)(y + 5u), 6u, 6u, fg);
+                                  (uint16_t)(y + 5u), 6u, 6u, colours->fg);
     bar.x = (uint16_t)(x + 2u);
     bar.y = (uint16_t)(y + 16u);
     bar.w = 8u;
