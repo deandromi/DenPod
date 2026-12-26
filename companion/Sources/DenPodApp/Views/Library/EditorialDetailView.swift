@@ -89,6 +89,10 @@ public struct EditorialDetailView: View {
     @State private var similarTracks: [(track: Track, similarityPercent: UInt8)] = []
     @State private var isFindingSimilar = false
     @State private var sonicDNAStatusMessage: String?
+    @State private var personalLinerNoteStory = ""
+    @State private var personalLinerNoteAcquiredAt = ""
+    @State private var personalLinerNoteIntroducedBy = ""
+    @State private var personalLinerNoteStatusMessage: String?
 
     private let notesProvider: (@Sendable (LibrarySelection) async -> String?)?
     private let onRemove: (@MainActor () -> Void)?
@@ -120,6 +124,10 @@ public struct EditorialDetailView: View {
 
                 if selection.primaryTrack != nil {
                     sonicDNASection
+                }
+
+                if personalLinerNoteSubject != nil {
+                    personalLinerNoteSection
                 }
 
                 editorial
@@ -553,6 +561,128 @@ public struct EditorialDetailView: View {
         sonicDNAStatusMessage = "Saved \"\(name)\" with \(tracks.count) tracks."
     }
 
+    // MARK: Personal Liner Note
+
+    /// The permanent note's subject: the inspected track by content hash, or
+    /// the inspected album by its artist and title. An artist page has no
+    /// personal note subject, so the section stays off it.
+    private var personalLinerNoteSubject: LinerNoteSubject? {
+        switch selection {
+        case .track(let track):
+            return .track(contentHashHex: track.contentHash.hex)
+        case .album(let title, let artist, _):
+            return .album(artist: artist, title: title)
+        case .artist:
+            return nil
+        }
+    }
+
+    private var personalLinerNoteSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Personal Liner Note")
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            Text("A small, permanent story attached to this selection. Personal notes are never evicted and sync to the iPod.")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Story")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                TextField("Where does it come from? Why does it matter?",
+                          text: $personalLinerNoteStory, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(DenPodTheme.bodySerifFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .lineLimit(3...10)
+                    .padding(10)
+                    .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
+                    }
+            }
+
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Acquired")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                    TextField("Record shop, year…", text: $personalLinerNoteAcquiredAt)
+                        .discoverInputField()
+                        .frame(maxWidth: 240)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Introduced by")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.muted)
+                    TextField("Who shared it?", text: $personalLinerNoteIntroducedBy)
+                        .discoverInputField()
+                        .frame(maxWidth: 240)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    savePersonalLinerNote()
+                } label: {
+                    Text("Save Liner Note")
+                        .font(DenPodTheme.infoFont)
+                }
+                .buttonStyle(.glass)
+                .disabled(personalLinerNoteSubject == nil)
+            }
+
+            if let personalLinerNoteStatusMessage {
+                Text(personalLinerNoteStatusMessage)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 32)
+        .padding(.vertical, 26)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
+    }
+
+    private func savePersonalLinerNote() {
+        guard let subject = personalLinerNoteSubject else { return }
+        let story = personalLinerNoteStory
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !story.isEmpty else {
+            personalLinerNoteStatusMessage = "Write a story before saving."
+            return
+        }
+        let acquiredAt = personalLinerNoteAcquiredAt
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let introducedBy = personalLinerNoteIntroducedBy
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let note = PersonalLinerNote(
+            subject: subject,
+            story: story,
+            acquiredAt: acquiredAt.isEmpty ? nil : acquiredAt,
+            introducedBy: introducedBy.isEmpty ? nil : introducedBy)
+        do {
+            try store.personalLinerNotesStore.save(note)
+            if let mount = store.monitor.connectedDevice?.mountURL {
+                let synced = store.syncPersonalLinerNotes(
+                    to: mount, store: store.personalLinerNotesStore)
+                personalLinerNoteStatusMessage = synced > 0
+                    ? "Saved. Personal liner note synced to the iPod."
+                    : "Saved. Personal liner note will sync on the next device sync."
+            } else {
+                personalLinerNoteStatusMessage = "Saved. Personal notes are permanent and sync to the iPod when connected."
+            }
+        } catch {
+            personalLinerNoteStatusMessage = "Could not save the note: \(error.localizedDescription)"
+        }
+    }
+
     // MARK: Editorial
 
     private var editorial: some View {
@@ -690,6 +820,17 @@ public struct EditorialDetailView: View {
         sonicDNAProfile = nil
         similarTracks = []
         sonicDNAStatusMessage = nil
+        personalLinerNoteStatusMessage = nil
+        if let subject = personalLinerNoteSubject,
+           let note = store.personalLinerNotesStore.load(for: subject) {
+            personalLinerNoteStory = note.story
+            personalLinerNoteAcquiredAt = note.acquiredAt ?? ""
+            personalLinerNoteIntroducedBy = note.introducedBy ?? ""
+        } else {
+            personalLinerNoteStory = ""
+            personalLinerNoteAcquiredAt = ""
+            personalLinerNoteIntroducedBy = ""
+        }
 
         for track in selection.tracks where store.fetchedCovers[track.contentHash] == nil {
             if let cached = store.cachedArtwork(for: track.contentHash) {

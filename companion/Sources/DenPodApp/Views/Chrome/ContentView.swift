@@ -141,8 +141,9 @@ public struct ContentView: View {
 
     // MARK: - Sidebar
 
-    /// The ten sections in four bands, in the order §4.1 and §7.6 read them:
-    /// the library, the spoken word, games, and the device itself.
+    /// The eleven sections in five bands, in the order §4.1 and §7.6 read
+    /// them: the library, Discover, the spoken word, games, and the device
+    /// itself.
     ///
     /// The banding is a property of this view, not of `SidebarSection`: the enum
     /// owns the names and the symbols, and the sidebar owns the order a person
@@ -154,6 +155,12 @@ public struct ContentView: View {
                     Label(section.title, systemImage: section.systemImage)
                         .tag(section)
                 }
+            }
+
+            Section("Discover") {
+                Label(SidebarSection.discover.title,
+                      systemImage: SidebarSection.discover.systemImage)
+                    .tag(SidebarSection.discover)
             }
 
             Section("Spoken") {
@@ -200,6 +207,8 @@ public struct ContentView: View {
             LibraryBrowserView(section: store.selectedSection)
         case .history:
             ListeningHistoryView()
+        case .discover:
+            DiscoverHubView()
         case .settings:
             DeviceSettingsView()
         case .updatesAndRepair:

@@ -15,6 +15,7 @@ final class StateLogReaderTests: XCTestCase {
     private let resumeType: UInt16 = 2
     private let failureType: UInt16 = 4
     private let scrobbleType: UInt16 = 5
+    private let pinType: UInt16 = 8
     private let bankSize = 65536
 
     // MARK: - fixtures
@@ -46,6 +47,16 @@ final class StateLogReaderTests: XCTestCase {
         RecordBytes.put(durationMS, into: &payload, at: 12)
         RecordBytes.put(sequence, into: &payload, at: 16)
         RecordBytes.put(flags, into: &payload, at: 20)
+        return Data(payload)
+    }
+
+    private func pinPayload(hash: UInt64, positionMS: UInt32,
+                            sequence: UInt32, flags: UInt32) -> Data {
+        var payload = [UInt8](repeating: 0, count: 20)
+        RecordBytes.put(hash, into: &payload, at: 0)
+        RecordBytes.put(positionMS, into: &payload, at: 8)
+        RecordBytes.put(sequence, into: &payload, at: 12)
+        RecordBytes.put(flags, into: &payload, at: 16)
         return Data(payload)
     }
 
@@ -309,6 +320,66 @@ final class StateLogReaderTests: XCTestCase {
         // The newest record's payload, not the first ring pass.
         XCTAssertEqual(snapshot.scrobbles.last?.contentHash, 0x1000 + 40)
         XCTAssertEqual(snapshot.scrobbles.last?.playedMS, 40)
+    }
+
+    func testPinsDecodeTypeEightOrderBySequenceAndRejectMalformed() throws {
+        let hashA: UInt64 = 0x0102_0304_0506_0708
+        let hashB: UInt64 = 0x1112_1314_1516_1718
+        let hashC: UInt64 = 0x2122_2324_2526_2728
+        let hashD: UInt64 = 0x3132_3334_3536_3738
+        // Scrambled log order: sequence order and ring-slot supersession both
+        // come from the records, not from where they sit in the log.
+        let frames = [
+            frame(pinType, key: 2,
+                  payload: pinPayload(hash: hashB, positionMS: 3_000,
+                                      sequence: 3, flags: 2)),
+            frame(pinType, key: 4,
+                  payload: pinPayload(hash: hashC, positionMS: 5_000,
+                                      sequence: 5, flags: 1)),
+            frame(pinType, key: 0,
+                  payload: pinPayload(hash: hashA, positionMS: 1_000,
+                                      sequence: 1, flags: 0)),
+            frame(pinType, key: 5,
+                  payload: pinPayload(hash: hashD, positionMS: 6_000,
+                                      sequence: 6, flags: 0)),
+            // Malformed widths are ignored and do not erase the readable pin
+            // already stored in that slot.
+            frame(pinType, key: 2, payload: Data(repeating: 0, count: 19)),
+            frame(pinType, key: 7, payload: Data(repeating: 0, count: 21)),
+            // Sequence 33 wraps the 32-slot ring onto key 0 and replaces
+            // sequence 1 there.
+            frame(pinType, key: 0,
+                  payload: pinPayload(hash: hashA, positionMS: 33_000,
+                                      sequence: 33, flags: 1)),
+        ]
+
+        let snapshot = try StateLogReader.read(
+            data: StateLogFormatter.encodePartition(bank0Frames: frames,
+                                                    bankSize: bankSize),
+            bankSize: bankSize)
+
+        XCTAssertEqual(snapshot.rawRecordCount, 7)
+        XCTAssertEqual(snapshot.pins.map(\.sequence), [3, 5, 6, 33])
+        XCTAssertEqual(snapshot.pins.map(\.sequence),
+                       snapshot.pins.map(\.sequence).sorted())
+        XCTAssertEqual(snapshot.pins.map(\.contentHashLow),
+                       [hashB, hashC, hashD, hashA])
+        XCTAssertEqual(snapshot.pins.map(\.positionMS),
+                       [3_000, 5_000, 6_000, 33_000])
+        // Only bit 0 is the spoken flag; flags value 2 is not spoken.
+        XCTAssertEqual(snapshot.pins.map(\.isSpoken),
+                       [false, true, false, true])
+
+        XCTAssertEqual(
+            DeviceMemoryPin.decode(payload: [UInt8](
+                pinPayload(hash: hashD, positionMS: 6_000,
+                           sequence: 6, flags: 0))),
+            DeviceMemoryPin(contentHashLow: hashD, positionMS: 6_000,
+                            sequence: 6, isSpoken: false))
+        XCTAssertNil(DeviceMemoryPin.decode(
+            payload: [UInt8](repeating: 0, count: 19)))
+        XCTAssertNil(DeviceMemoryPin.decode(
+            payload: [UInt8](repeating: 0, count: 21)))
     }
 
     // MARK: - scrobbles to the network client

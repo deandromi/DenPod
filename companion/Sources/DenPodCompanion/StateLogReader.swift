@@ -11,7 +11,8 @@
 //     `DEN_STATE_MAX_PAYLOAD`, and a CRC that starts over the frame's first 16
 //     bytes and is then chained through the payload.
 //   * `den_prefs.c` fixes what the payloads mean: resume (type 2), failure
-//     (type 4) and scrobble (type 5), all little-endian at fixed offsets.
+//     (type 4), scrobble (type 5) and pin (type 8), all little-endian at fixed
+//     offsets.
 //
 // Three rules make a device partition readable after a power cut:
 //
@@ -88,16 +89,20 @@ public struct StateLogSnapshot: Equatable, Sendable {
     public let lastFailure: StateLogFailure?
     /// The live 32-slot scrobble ring, sorted by sequence ascending.
     public let scrobbles: [StateLogScrobble]
+    /// The live 32-slot pin ring, sorted by sequence ascending.
+    public let pins: [DeviceMemoryPin]
 
     public init(activeBank: Int, sequence: UInt32, rawRecordCount: Int,
                 resumes: [UInt64: UInt32], lastFailure: StateLogFailure?,
-                scrobbles: [StateLogScrobble]) {
+                scrobbles: [StateLogScrobble],
+                pins: [DeviceMemoryPin] = []) {
         self.activeBank = activeBank
         self.sequence = sequence
         self.rawRecordCount = rawRecordCount
         self.resumes = resumes
         self.lastFailure = lastFailure
         self.scrobbles = scrobbles
+        self.pins = pins
     }
 }
 
@@ -210,7 +215,8 @@ public enum StateLogReader {
                                 rawRecordCount: scan.rawRecordCount,
                                 resumes: scan.resumes,
                                 lastFailure: scan.lastFailure,
-                                scrobbles: scan.scrobbles)
+                                scrobbles: scan.scrobbles,
+                                pins: scan.pins)
     }
 
     private struct BankHeader {
@@ -244,6 +250,7 @@ public enum StateLogReader {
         var resumes: [UInt64: UInt32] = [:]
         var lastFailure: StateLogFailure?
         var scrobbles: [StateLogScrobble] = []
+        var pins: [DeviceMemoryPin] = []
     }
 
     private struct LiveResume {
@@ -262,6 +269,11 @@ public enum StateLogReader {
         let scrobble: StateLogScrobble
     }
 
+    private struct LivePin {
+        let order: Int
+        let pin: DeviceMemoryPin
+    }
+
     private static func scan(source: Source, bank: Int, bankSize: Int) throws
         -> ScanResult {
         let bankOffset = bank * bankSize
@@ -270,6 +282,7 @@ public enum StateLogReader {
         var resumeLive: [UInt32: LiveResume] = [:]
         var failureLive: [UInt32: LiveFailure] = [:]
         var scrobbleLive: [UInt32: LiveScrobble] = [:]
+        var pinLive: [UInt32: LivePin] = [:]
 
         while offset + frameHeaderBytes <= bankSize {
             let headerData = try source.read(at: bankOffset + offset,
@@ -311,7 +324,7 @@ public enum StateLogReader {
             let order = rawRecordCount
             decode(type: type, key: key, payload: payload, order: order,
                    resumeLive: &resumeLive, failureLive: &failureLive,
-                   scrobbleLive: &scrobbleLive)
+                   scrobbleLive: &scrobbleLive, pinLive: &pinLive)
             offset += frameHeaderBytes + Int(length)
         }
 
@@ -334,6 +347,15 @@ public enum StateLogReader {
             }
             .map(\.scrobble)
 
+        result.pins = pinLive.values
+            .sorted {
+                if $0.pin.sequence != $1.pin.sequence {
+                    return $0.pin.sequence < $1.pin.sequence
+                }
+                return $0.order < $1.order
+            }
+            .map(\.pin)
+
         return result
     }
 
@@ -344,7 +366,8 @@ public enum StateLogReader {
                                order: Int,
                                resumeLive: inout [UInt32: LiveResume],
                                failureLive: inout [UInt32: LiveFailure],
-                               scrobbleLive: inout [UInt32: LiveScrobble]) {
+                               scrobbleLive: inout [UInt32: LiveScrobble],
+                               pinLive: inout [UInt32: LivePin]) {
         switch type {
         case 2 where payload.count == 12: // DEN_PREFS_TYPE_RESUME
             let high = u32(payload, 0)
@@ -367,6 +390,10 @@ public enum StateLogReader {
                                            durationMS: u32(payload, 12),
                                            sequence: u32(payload, 16),
                                            flags: u32(payload, 20)))
+        case DeviceMemoryPin.stateLogRecordType: // DEN_PREFS_TYPE_PIN
+            if let pin = DeviceMemoryPin.decode(payload: payload) {
+                pinLive[key] = LivePin(order: order, pin: pin)
+            }
         default:
             break
         }

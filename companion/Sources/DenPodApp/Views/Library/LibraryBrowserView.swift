@@ -296,7 +296,7 @@ enum DenPodLibraryPresentation {
         case .podcasts: return .podcasts
         case .audiobooks: return .audiobooks
         case .games: return .games
-        case .playlists, .history, .settings, .updatesAndRepair: return nil
+        case .playlists, .history, .discover, .settings, .updatesAndRepair: return nil
         }
     }
 
@@ -981,7 +981,7 @@ public struct LibraryBrowserView: View {
         switch section {
         case .albums, .artists, .tracks, .podcasts, .audiobooks:
             return true
-        case .playlists, .games, .history, .settings, .updatesAndRepair:
+        case .playlists, .games, .history, .discover, .settings, .updatesAndRepair:
             return false
         }
     }
@@ -1139,7 +1139,7 @@ public struct LibraryBrowserView: View {
         switch section {
         case .albums, .artists, .tracks, .podcasts, .audiobooks, .games:
             return true
-        case .playlists, .history, .settings, .updatesAndRepair:
+        case .playlists, .history, .discover, .settings, .updatesAndRepair:
             return false
         }
     }
@@ -1205,7 +1205,7 @@ public struct LibraryBrowserView: View {
         case .audiobooks: return denPodCountText(displayedRows.count, singular: "audiobook")
         case .playlists: return denPodCountText(store.playlists.count, singular: "playlist")
         case .games: return denPodCountText(displayedRows.count, singular: "game")
-        case .settings, .updatesAndRepair, .history: return ""
+        case .settings, .updatesAndRepair, .history, .discover: return ""
         }
     }
 
@@ -2068,7 +2068,7 @@ public struct LibraryBrowserView: View {
         case .audiobooks: return "No audiobooks yet"
         case .playlists: return "No playlists yet"
         case .games: return "No games yet"
-        case .settings, .updatesAndRepair, .history: return "Nothing here"
+        case .settings, .updatesAndRepair, .history, .discover: return "Nothing here"
         }
     }
 
@@ -2088,7 +2088,7 @@ public struct LibraryBrowserView: View {
             return "Playlists are kept on the device. The companion does not make a second library."
         case .games:
             return "Games arrive with a device sync."
-        case .settings, .updatesAndRepair, .history:
+        case .settings, .updatesAndRepair, .history, .discover:
             return ""
         }
     }
@@ -2186,7 +2186,7 @@ public struct LibraryBrowserView: View {
             return groupedRows(by: .artist)
         case .tracks, .games:
             return trackRows
-        case .playlists, .settings, .updatesAndRepair, .history:
+        case .playlists, .settings, .updatesAndRepair, .history, .discover:
             return []
         }
     }
@@ -2543,7 +2543,7 @@ public struct LibraryBrowserView: View {
         switch section {
         case .albums, .artists, .tracks, .podcasts, .audiobooks:
             return true
-        case .playlists, .games, .settings, .updatesAndRepair, .history:
+        case .playlists, .games, .settings, .updatesAndRepair, .history, .discover:
             return false
         }
     }

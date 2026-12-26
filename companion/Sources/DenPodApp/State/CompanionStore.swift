@@ -35,6 +35,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case tracks
     case playlists
     case history
+    case discover
     case podcasts
     case audiobooks
     case games
@@ -50,6 +51,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .tracks: return "Tracks"
         case .playlists: return "Playlists"
         case .history: return "History"
+        case .discover: return "Discover"
         case .podcasts: return "Podcasts"
         case .audiobooks: return "Audiobooks"
         case .games: return "Games"
@@ -65,6 +67,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
         case .tracks: return "music.note.list"
         case .playlists: return "list.bullet.rectangle"
         case .history: return "clock.arrow.circlepath"
+        case .discover: return "safari"
         case .podcasts: return "mic"
         case .audiobooks: return "book"
         case .games: return "gamecontroller"
@@ -450,6 +453,13 @@ public final class CompanionStore {
     public private(set) var serviceModeAwaitingConfirm: Bool = false
     public private(set) var settingsAndPlaylistsDirty: Bool = false
     public let editorialCache: EditorialCacheStore
+    /// The permanent store device memory pins are imported into and the
+    /// Discover views read. Injected by tests; under XCTest the default points
+    /// inside the per-test temporary root instead of Application Support.
+    public let memoryPinStore: MemoryPinStore
+    /// The permanent store for personal liner notes. Injected by tests so a
+    /// suite never reads or writes the person's real notes.
+    public let personalLinerNotesStore: PersonalLinerNotesStore
     public private(set) var activeManifest: UpdateManifest?
 
     // MARK: - batch artwork, lyrics and podcast lookup state
@@ -872,7 +882,9 @@ public final class CompanionStore {
                 lyricsLookupTransport: (any HTTPTransport)? = nil,
                 artworkTransport: (any HTTPTransport)? = nil,
                 deviceEjector: DeviceEjector = DeviceEjector(),
-                staleTemporarySweeper: (@Sendable (URL) async -> Void)? = nil) {
+                staleTemporarySweeper: (@Sendable (URL) async -> Void)? = nil,
+                memoryPinStore: MemoryPinStore? = nil,
+                personalLinerNotesStore: PersonalLinerNotesStore? = nil) {
         let runningTests = Self.isRunningUnderXCTest
         let testRoot: URL? = runningTests
             ? FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -932,6 +944,26 @@ public final class CompanionStore {
                                                          isDirectory: true))
         } else {
             self.editorialCache = EditorialCacheStore()
+        }
+
+        if let memoryPinStore {
+            self.memoryPinStore = memoryPinStore
+        } else if let testRoot {
+            self.memoryPinStore = MemoryPinStore(
+                baseURL: testRoot.appendingPathComponent("MemoryPins",
+                                                         isDirectory: true))
+        } else {
+            self.memoryPinStore = MemoryPinStore()
+        }
+
+        if let personalLinerNotesStore {
+            self.personalLinerNotesStore = personalLinerNotesStore
+        } else if let testRoot {
+            self.personalLinerNotesStore = PersonalLinerNotesStore(
+                baseURL: testRoot.appendingPathComponent("LinerNotes",
+                                                         isDirectory: true))
+        } else {
+            self.personalLinerNotesStore = PersonalLinerNotesStore()
         }
 
         self.lyricsLookupTransport = lyricsLookupTransport
@@ -1783,6 +1815,8 @@ public final class CompanionStore {
                 }.value
                 tracks.append(contentsOf: mountedTracks)
             } catch {
+                _ = importStateLogPins(snapshot.pins,
+                                       indexTracks: lastHistoryIndexTracks)
                 let message = "Could not read the device index; scrobble import stopped before its watermark changed: \(error.localizedDescription)"
                 statusMessage = message
                 return message
@@ -1815,6 +1849,13 @@ public final class CompanionStore {
 
         lastHistoryIndexTracks = tracks
 
+        let importedPins = importStateLogPins(snapshot.pins,
+                                              indexTracks: tracks)
+        let pinNote = importedPins > 0
+            ? " Imported \(importedPins) memory pin"
+                + (importedPins == 1 ? "." : "s.")
+            : ""
+
         // A relaunch starts with the watermark at 0; continue from what the
         // volume already records, or the same ring is imported all over
         // again (Oscar bug 3).
@@ -1825,7 +1866,7 @@ public final class CompanionStore {
                 }.value
                 loadScrobbleWatermark(from: mountURL, storedEntries: stored)
             } catch {
-                let message = "Could not read stored scrobbles; import stopped before its watermark changed: \(error.localizedDescription)"
+                let message = "Could not read stored scrobbles; import stopped before its watermark changed: \(error.localizedDescription)" + pinNote
                 statusMessage = message
                 return message
             }
@@ -1891,7 +1932,7 @@ public final class CompanionStore {
 
             let count = imported.entries.count
             let message = "Imported \(count) scrobble" + (count == 1 ? "" : "s")
-                + " from 0xDF bank \(snapshot.activeBank) (seq \(imported.maxSequence))."
+                + " from 0xDF bank \(snapshot.activeBank) (seq \(imported.maxSequence))." + pinNote
             statusMessage = message
             return message
         }
@@ -1922,14 +1963,45 @@ public final class CompanionStore {
 
         let message: String
         if snapshot.scrobbles.isEmpty {
-            message = "Read 0xDF bank \(snapshot.activeBank): no scrobble records found."
+            message = "Read 0xDF bank \(snapshot.activeBank): no scrobble records found." + pinNote
         } else {
             message = "Read 0xDF bank \(snapshot.activeBank): \(snapshot.scrobbles.count) scrobble"
                 + (snapshot.scrobbles.count == 1 ? "" : "s")
-                + " (seq \(imported.maxSequence)), 0 new matched tracks."
+                + " (seq \(imported.maxSequence)), 0 new matched tracks." + pinNote
         }
         statusMessage = message
         return message
+    }
+
+    /// Import the device's memory pins from a state-log snapshot into the
+    /// permanent `MemoryPinStore`, resolving each pin's display facts from the
+    /// loaded index records by low content hash. Re-imports are no-ops: the
+    /// store deduplicates on the device pin's `(hash, position, sequence)`
+    /// tuple.
+    @discardableResult
+    private func importStateLogPins(_ pins: [DeviceMemoryPin],
+                                    indexTracks: [DenPodIndexTrack]) -> Int {
+        guard !pins.isEmpty else { return 0 }
+        var tracksByLowHash: [UInt64: DenPodIndexTrack] = [:]
+        for track in indexTracks where tracksByLowHash[track.contentHashLow] == nil {
+            tracksByLowHash[track.contentHashLow] = track
+        }
+        do {
+            return try memoryPinStore.importDevicePins(pins) { lowHash in
+                guard let track = tracksByLowHash[lowHash] else { return nil }
+                let filename = URL(fileURLWithPath: track.path)
+                    .deletingPathExtension().lastPathComponent
+                let title = track.title.isEmpty
+                    ? (filename.isEmpty ? track.path : filename)
+                    : track.title
+                let artist = track.artist.isEmpty ? "Unknown Artist" : track.artist
+                return (title: title,
+                        artist: artist,
+                        album: track.album.isEmpty ? nil : track.album)
+            }
+        } catch {
+            return 0
+        }
     }
 
     /// Append imported plays to the session list, skipping any whose stable
@@ -3964,9 +4036,15 @@ public final class CompanionStore {
             // active manifest. Fields the new record does not know are
             // preserved by the merge.
             try writeDeviceJSON(for: device)
+            let linerNotesSynced = syncPersonalLinerNotes(
+                to: device.mountURL, store: personalLinerNotesStore)
+            let linerNoteNote = linerNotesSynced > 0
+                ? " Personal liner notes synced for \(linerNotesSynced) tracks."
+                : ""
             return (" Index written: \(summary.records) record"
                 + (summary.records == 1 ? "" : "s")
-                + ", \(summary.bytes) bytes." + coverNote + sonicNote, true)
+                + ", \(summary.bytes) bytes." + coverNote + sonicNote
+                + linerNoteNote, true)
         } catch {
             return (" The device index could not be written: "
                 + error.localizedDescription, false)
@@ -4121,13 +4199,54 @@ public final class CompanionStore {
             }
         }
 
+        // Write `.denpod/mood-compass.bin` from the same fingerprints once at
+        // least two are available so the device's compass has a table.
+        var moodCount = 0
+        if !isCancellingSync, !Task.isCancelled,
+           monitor.connectedDevice?.id == deviceID, allProfiles.count >= 2 {
+            let profilesForCompass = allProfiles
+            moodCount = (try? await Task.detached(priority: .utility) {
+                try CompanionStore.writeMoodCompassTable(
+                    for: profilesForCompass, to: mount)
+            }.value) ?? 0
+        }
+
         var note = written > 0 ? " Sonic DNA analysed " + String(written) + " tracks." : ""
         if failed > 0 { note += " Sonic DNA unavailable for " + String(failed) + " tracks." }
         if linksWritten > 0 {
             note += " Sonic DNA match links written for "
                 + String(linksWritten) + " tracks."
         }
+        if moodCount > 0 {
+            note += " Mood compass written for "
+                + String(moodCount) + " tracks."
+        }
         return note
+    }
+
+    /// Build the compact mood-compass table from Sonic DNA fingerprints and
+    /// write it to `<mount>/.denpod/mood-compass.bin`. Returns the number of
+    /// tracks in the table, or 0 when fewer than two distinct profiles exist
+    /// (the compass has nothing to compare). Duplicate profile hashes are
+    /// considered once.
+    @discardableResult
+    internal nonisolated static func writeMoodCompassTable(
+        for profiles: [SonicDNA],
+        to mount: URL
+    ) throws -> Int {
+        var seen = Set<UInt64>()
+        var entries: [MoodEntry] = []
+        for profile in profiles where seen.insert(profile.hash).inserted {
+            entries.append(MoodEntry(
+                hash: profile.hash,
+                coordinate: MoodCompass.map(profile)))
+        }
+        guard entries.count >= 2 else { return 0 }
+        let table = MoodCompassTable(entries: entries)
+        if MoodCompassTable.load(from: mount) != table {
+            try table.write(to: mount)
+        }
+        return entries.count
     }
 
     /// §9.10's covers: one `Covers/<hash>.rgb68` and one `.rgb112` per record
@@ -4779,6 +4898,81 @@ public final class CompanionStore {
     /// playlist creation path so the result syncs like any other playlist.
     public func createSimilarPlaylist(name: String, tracks: [Track]) {
         addPlaylist(name: name, trackPaths: tracks.map(\.path))
+    }
+
+    /// Export saved personal liner notes as device sidecars beside the music:
+    /// `Covers/<16-hex>.txt`, keyed by the track's low eight hash bytes.
+    ///
+    /// A track-specific note (`.track(contentHashHex:)`) always wins over an
+    /// album note (`.album(artist:title:)`); an album note is written onto
+    /// each of the album's tracks that has no track note of its own. Track
+    /// notes are written from their content hash directly; album notes are
+    /// matched against the mounted volume's `denpod-index` and the session's
+    /// loaded index records. Returns how many sidecars were written.
+    @discardableResult
+    public func syncPersonalLinerNotes(
+        to mount: URL,
+        store: PersonalLinerNotesStore = PersonalLinerNotesStore()
+    ) -> Int {
+        let notes = store.allNotes()
+        guard !notes.isEmpty else { return 0 }
+
+        var trackNotesByHash: [String: PersonalLinerNote] = [:]
+        var albumNotesByKey: [String: PersonalLinerNote] = [:]
+        for note in notes {
+            switch note.subject {
+            case .track(let contentHashHex):
+                let key = contentHashHex
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if !key.isEmpty { trackNotesByHash[key] = note }
+            case .album:
+                albumNotesByKey[note.subject.storageKey] = note
+            }
+        }
+
+        var written = 0
+        var handledHashes = Set<UInt64>()
+        for (hex, note) in trackNotesByHash {
+            guard let contentHash = ContentHash(hex),
+                  handledHashes.insert(contentHash.contentHashLow).inserted
+            else { continue }
+            do {
+                try store.writeDeviceSidecar(
+                    forHash: contentHash.contentHashLow,
+                    note: note, to: mount)
+                written += 1
+            } catch {
+                continue
+            }
+        }
+
+        guard !albumNotesByKey.isEmpty else { return written }
+
+        var indexTracks: [DenPodIndexTrack] = []
+        let indexURL = mount.appendingPathComponent(DenPodIndexWriter.fileName)
+        if let mounted = try? DenPodIndexWriter.readTracks(at: indexURL) {
+            indexTracks.append(contentsOf: mounted)
+        }
+        indexTracks.append(contentsOf: lastHistoryIndexTracks)
+
+        for track in indexTracks {
+            let low = track.contentHashLow
+            guard handledHashes.insert(low).inserted else { continue }
+            guard !track.album.isEmpty else { continue }
+            let albumSubject = LinerNoteSubject.album(
+                artist: track.artist, title: track.album)
+            guard let albumNote = albumNotesByKey[albumSubject.storageKey]
+            else { continue }
+            do {
+                try store.writeDeviceSidecar(
+                    forHash: low, note: albumNote, to: mount)
+                written += 1
+            } catch {
+                continue
+            }
+        }
+        return written
     }
 
     /// Load the timed lyric lines for a track: the sidecar `.lrc` beside
