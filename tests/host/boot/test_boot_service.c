@@ -443,34 +443,43 @@ static void send_cbw_media_fail_in(uint32_t tag, uint8_t opcode, uint32_t data_l
     (void)den_msc_poll(&svc.msc);
 }
 
+static int case_precharge_defers_ata(void)
+{
+    den_power_guard guard = {0};
+
+    /* The unloaded cell rebounded above the floor on a plugged-in restart. */
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_LOW_MV + 1u,
+                                          DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_RESUME_MV - 1u,
+                                          DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_RESUME_MV,
+                                          DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_RESUME_MV,
+                                          DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_RESUME_MV,
+                                          DEN_POWER_SUPPLY_PRESENT), DEN_POWER_RUN);
+
+    guard = (den_power_guard){0};
+    CHECK_EQ(den_boot_service_battery_mode(&guard, 0u,
+                                          DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, 0u,
+                                          DEN_POWER_SUPPLY_UNKNOWN), DEN_POWER_CHARGE_HOLD);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, 0u,
+                                          DEN_POWER_SUPPLY_ABSENT), DEN_POWER_OFF);
+    return 0;
+}
+
 static int case_low_battery_cutoff_and_blink(void)
 {
-    den_battery_status batt;
+    den_power_guard guard = {0};
 
-    memset(&batt, 0, sizeof batt);
-    batt.percent = 9u;
-    CHECK_EQ(den_boot_service_low_battery_check(&batt), 1u);
-
-    batt.percent = 10u;
-    CHECK_EQ(den_boot_service_low_battery_check(&batt), 0u);
-
-    batt.percent = 4u;
-    batt.usb_present = 1u;
-    CHECK_EQ(den_boot_service_low_battery_check(&batt), 0u);
-
-    batt.usb_present = 0u;
-    batt.charging = 1u;
-    CHECK_EQ(den_boot_service_low_battery_check(&batt), 0u);
-    CHECK_EQ(den_boot_service_low_battery_check(NULL), 0u);
-
-    batt.percent = 100u;
-    batt.usb_present = 0u;
-    batt.charging = 0u;
-    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_OK, &batt), 1u);
-    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_ERR_TIMEOUT, &batt), 0u);
-    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_OK, NULL), 0u);
-    batt.percent = 9u;
-    CHECK_EQ(den_boot_service_battery_allows_ata(DEN_OK, &batt), 0u);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_LOW_MV,
+                                          DEN_POWER_SUPPLY_ABSENT), DEN_POWER_RUN);
+    CHECK_EQ(den_boot_service_battery_mode(&guard, DEN_POWER_LOW_MV - 1u,
+                                          DEN_POWER_SUPPLY_ABSENT), DEN_POWER_OFF);
+    guard = (den_power_guard){0};
+    CHECK_EQ(den_boot_service_battery_mode(&guard, 0u,
+                                          DEN_POWER_SUPPLY_UNKNOWN), DEN_POWER_OFF);
 
     /* Red room 5-second blink and PMU standby write. */
     fp_configure(0u, (uint16_t)DEN_LCD_CMD_8, (uint16_t)FP_W, (uint16_t)FP_H,
@@ -985,6 +994,7 @@ static const struct den_test_case cases[] = {
     { "PMU UNKNOWN is not VBUS absence", case_service_vbus_unknown_is_not_absent },
     { "low battery <10% cutoff and #C63A2E blink",
       case_low_battery_cutoff_and_blink },
+    { "pre-charge defers ATA until stable recovery", case_precharge_defers_ata },
     { "0xDF refusal logger never formats",
       case_refusal_logging_never_formats },
     { "service mode read-only, DenPod Service identity and 0xE0 confirm",

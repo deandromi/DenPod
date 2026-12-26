@@ -1,9 +1,8 @@
 /* den_boot_service.h — bootloader battery cutoff, refusal logging & Service Mode.
  *
  * §3.9 / §8.5 / §8.6:
- *   1. Before spinning up ATA on a cold boot, check battery state: below 10%
- *      off external power/charge, blink the #C63A2E red room for 5 seconds and
- *      power off cleanly.
+ *   1. Before spinning up ATA on a cold boot, check battery state. Below 10%,
+ *      wait for recovery on external power or show the red room and power off.
  *   2. On a boot refusal after the disk is ready, inspect MBR for a valid,
  *      already-formatted 0xDF state partition and append one failure record
  *      (type 4, key 1, source 1). Never format or erase unformatted media.
@@ -24,11 +23,11 @@
 #include "den_boot_splash.h"
 #include "den_err.h"
 #include "den_msc.h"
+#include "den_power.h"
 #include "den_state_log.h"
 #include "den_usb.h"
 #include "den_wheel.h"
 
-#define DEN_BOOT_SERVICE_LOW_BATT_PCT 10u
 #define DEN_BOOT_SERVICE_BLINK_CYCLES 5u
 #define DEN_BOOT_SERVICE_BLINK_HALF_US 500000u
 
@@ -119,14 +118,10 @@ typedef struct den_boot_service
 uint8_t den_boot_service_hold_requested(uint32_t (*wheel_read)(void),
                                         uint32_t (*now_us)(void));
 
-/* Returns 1 when battery is strictly below 10% and neither USB nor charging
- * is present; returns 0 otherwise. */
-uint8_t den_boot_service_low_battery_check(const den_battery_status *batt);
-
-/* ATA may start only after a successful battery read that is not below the
- * cutoff. UNKNOWN is not evidence of sufficient charge and fails closed. */
-uint8_t den_boot_service_battery_allows_ata(den_err battery_result,
-                                            const den_battery_status *batt);
+/* Cold boot requires a valid ADC result before ATA may start. */
+den_power_mode den_boot_service_battery_mode(den_power_guard *guard,
+                                             uint16_t millivolts,
+                                             den_power_supply supply);
 
 /* Blinks the #C63A2E red room 5 times (5 seconds) and cuts power cleanly via
  * den_board_6g_power_off(). */

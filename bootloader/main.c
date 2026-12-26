@@ -133,6 +133,124 @@ static void boot_dwell(uint32_t us)
     }
 }
 
+static den_power_supply boot_power_supply(uint8_t *sources)
+{
+    if (den_pmu_read_supplies(&s_pre_pmu, sources) != DEN_OK)
+        return DEN_POWER_SUPPLY_UNKNOWN;
+    return (*sources != 0u) ? DEN_POWER_SUPPLY_PRESENT : DEN_POWER_SUPPLY_ABSENT;
+}
+
+static void boot_low_power_off(void) __attribute__((noreturn));
+
+static void boot_low_power_off(void)
+{
+    for (;;)
+    {
+        (void)den_board_6g_power_off(&s_pre_pmu);
+        (void)den_board_6g_idle_us(1000000u);
+    }
+}
+
+/* Poll the existing USB transport with a zero-sector medium. A host must
+ * configure it to authorize charging. An idle PHY uses the normal firmware
+ * wall-charger timeout. */
+static void boot_precharge_usb(uint8_t sources, uint32_t *started,
+                               uint8_t *charge_enabled)
+{
+    if ((sources & DEN_PMU_SUPPLY_USB) == 0u)
+    {
+        (void)den_boot_service_stop(&s_service);
+        *charge_enabled = 0u;
+        return;
+    }
+    if (s_service.active == 0u)
+    {
+        den_boot_service_media media;
+        uint32_t now = den_timer_now_us();
+
+        if (now - *started < 1000000u)
+            return;
+
+        *started = now;
+        media = den_boot_service_disk_media(&s_disk);
+        media.flush = NULL;
+        if (den_boot_service_init(&s_service, &media, NULL, NULL, NULL,
+                                  NULL, NULL, 0u) != DEN_OK
+            || den_boot_service_start(&s_service) != DEN_OK)
+            return;
+        den_board_6g_usb_power(0u, 0u);
+    }
+
+    (void)den_boot_service_poll(&s_service);
+    if (*charge_enabled == 0u
+        && ((s_service.usb.configured != 0u)
+            || (s_service.usb.resets == 0u && s_service.usb.setups == 0u
+                && den_timer_elapsed_us(*started) >= 3000000u)))
+    {
+        den_board_6g_usb_power(1u, 0u);
+        *charge_enabled = 1u;
+    }
+}
+
+/* Pre-charge runs before the splash, ATA, and boot-attempt records.
+ * The existing Service Mode USB transport can negotiate with no medium. */
+static den_power_mode boot_check_battery(void)
+{
+    den_power_guard guard = {0};
+    den_battery_status batt;
+    uint8_t sources = 0u;
+    uint16_t millivolts = 0u;
+    uint32_t sampled;
+    uint32_t supply_sampled;
+    uint32_t usb_started;
+    uint8_t charge_enabled = 0u;
+    den_power_supply supply;
+
+    if (den_board_6g_battery(&s_pre_pmu, &batt) == DEN_OK)
+        millivolts = batt.millivolts;
+    supply = boot_power_supply(&sources);
+    (void)den_boot_service_battery_mode(&guard, millivolts, supply);
+    if (guard.mode == DEN_POWER_OFF && millivolts == 0u)
+        boot_low_power_off();
+    if (guard.mode != DEN_POWER_CHARGE_HOLD)
+        return guard.mode;
+
+    if (s_splash.opened != 0u)
+        (void)den_backlight_off(&s_splash.backlight);
+    else
+        (void)den_pmu_write(&s_pre_pmu, DEN_PMU_REG_LIGHT_ON, 0u);
+    (void)den_board_6g_ata_power(&s_pre_pmu, 0u);
+    (void)den_board_6g_set_cpu_perf(&s_pre_pmu, DEN_BOARD_PERF_CRUISE);
+    sampled = den_timer_now_us();
+    supply_sampled = sampled;
+    usb_started = sampled - 1000000u;
+    while (guard.mode == DEN_POWER_CHARGE_HOLD)
+    {
+        boot_precharge_usb(sources, &usb_started, &charge_enabled);
+        (void)den_board_6g_idle_us(20000u);
+        if (den_timer_elapsed_us(supply_sampled) >= 100000u)
+        {
+            supply_sampled = den_timer_now_us();
+            supply = boot_power_supply(&sources);
+            if (supply == DEN_POWER_SUPPLY_ABSENT)
+                break;
+        }
+        if (den_timer_elapsed_us(sampled) >= 1000000u)
+        {
+            sampled = den_timer_now_us();
+            millivolts = (den_board_6g_battery(&s_pre_pmu, &batt) == DEN_OK)
+                ? batt.millivolts : 0u;
+            supply = boot_power_supply(&sources);
+            (void)den_boot_service_battery_mode(&guard, millivolts, supply);
+        }
+    }
+    (void)den_boot_service_stop(&s_service);
+    if (guard.mode != DEN_POWER_RUN)
+        boot_low_power_off();
+    (void)den_board_6g_set_cpu_perf(&s_pre_pmu, DEN_BOARD_PERF_NORMAL);
+    return guard.mode;
+}
+
 static den_refusal boot_load_verified(den_sector_io *io,
                                       const den_verified *verified)
 {
@@ -436,6 +554,7 @@ void den_main(void)
     den_refusal refusal;
     den_err err;
     uint8_t want_service = 0u;
+    den_power_mode battery_mode;
 
     /* §10.8 and Rockbox's system_preinit() order: the timer is registers only,
      * then the board's cold-boot preinit (clocks, GPIO, PMU rails, MIU SDRAM),
@@ -482,6 +601,8 @@ void den_main(void)
         den_power_reset();
     }
 
+    battery_mode = boot_check_battery();
+
     /* The panel, and only a picture on it: the backlight is programmed off by
      * den_boot_splash_open() and comes on inside show(), after the frame
      * (§10.7). A panel that does not come up leaves nowhere to report, so the
@@ -490,38 +611,26 @@ void den_main(void)
     if (den_boot_splash_open(&s_splash) != DEN_OK)
     {
         boot_fail_blink(3u);
+        if (battery_mode == DEN_POWER_OFF)
+            boot_low_power_off();
         den_power_reset();
     }
     if (den_boot_splash_show(&s_splash) != DEN_OK)
     {
         boot_fail_blink(4u);
+        if (battery_mode == DEN_POWER_OFF)
+            boot_low_power_off();
         den_power_reset();
     }
 
-    /* §3.9 battery cutoff BEFORE any hold handling or spinning up ATA:
-     * below 10% without USB power or charging, blink #C63A2E red room for
-     * 5 s and power off cleanly. On USB power the check passes by
-     * construction, so a plugged-in DFU/Service gesture is unaffected. A PMU
-     * read failure powers off before ATA rather than failing open on UNKNOWN. */
+    /* Preserve the unplugged low-battery indication before standby. */
+    if (battery_mode == DEN_POWER_OFF)
     {
-        den_battery_status batt;
-        den_err battery_result = den_board_6g_battery(&s_splash.pmu, &batt);
-
-        if (den_boot_service_battery_allows_ata(battery_result, &batt) == 0u)
-        {
-            if (battery_result == DEN_OK)
-            {
-                den_boot_service_low_battery_shutdown(&s_splash, &s_splash.pmu,
-                                                      boot_dwell);
-            }
-            else
-            {
-                /* An unreadable battery is not proof of sufficient charge.
-                 * Do not spin up ATA on an unknown level (§8.4). */
-                (void)den_board_6g_power_off(&s_splash.pmu);
-            }
-            den_power_reset();
-        }
+        den_boot_service_low_battery_shutdown(&s_splash, NULL, boot_dwell);
+        /* A charger can arrive while the warning is visible. */
+        if (boot_check_battery() != DEN_POWER_RUN)
+            boot_low_power_off();
+        (void)den_boot_splash_show(&s_splash);
     }
 
     /* §1.5's one recovery path, before anything this image could break. The

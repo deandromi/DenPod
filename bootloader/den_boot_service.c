@@ -59,22 +59,14 @@ static void svc_put_le64(uint8_t *p, uint64_t v)
 
 /* --- §3.9 battery cutoff ------------------------------------------------- */
 
-uint8_t den_boot_service_low_battery_check(const den_battery_status *batt)
+den_power_mode den_boot_service_battery_mode(den_power_guard *guard,
+                                             uint16_t millivolts,
+                                             den_power_supply supply)
 {
-    if (batt == NULL)
-        return 0u;
-    if ((batt->percent < DEN_BOOT_SERVICE_LOW_BATT_PCT)
-        && (batt->usb_present == 0u) && (batt->charging == 0u))
-        return 1u;
-    return 0u;
-}
-
-uint8_t den_boot_service_battery_allows_ata(den_err battery_result,
-                                            const den_battery_status *batt)
-{
-    if ((battery_result != DEN_OK) || (batt == NULL))
-        return 0u;
-    return (den_boot_service_low_battery_check(batt) == 0u) ? 1u : 0u;
+    if (guard->mode == DEN_POWER_RUN && millivolts == 0u
+        && supply != DEN_POWER_SUPPLY_PRESENT)
+        guard->mode = DEN_POWER_OFF;
+    return den_power_guard_start(guard, millivolts, supply);
 }
 
 void den_boot_service_low_battery_shutdown(den_boot_splash *splash,
