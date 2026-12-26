@@ -9,6 +9,14 @@
  */
 #include "den_prefs.h"
 
+#define PREFS_ROOM_HEADER_BYTES 16u
+#define PREFS_ROOM_VERSION 1u
+#define PREFS_ROOM_ACTIVE_KEY DEN_PREFS_ROOM_COUNT
+
+typedef char den_room_record_fits[
+    (PREFS_ROOM_HEADER_BYTES + 8u * DEN_PREFS_ROOM_MAX_TRACKS <=
+     DEN_STATE_MAX_PAYLOAD) ? 1 : -1];
+
 #include <stddef.h>
 
 #include "den_crc32c.h"
@@ -43,6 +51,7 @@ struct prefs_scan
     uint8_t *game_data;
     uint32_t game_len;
     uint8_t found_data;
+    den_prefs_room_record *room_out;
     uint8_t found_game2048;
     den_prefs_game2048_record game2048_out;
     uint8_t found_game_sudoku;
@@ -153,6 +162,37 @@ static void prefs_scan_init(struct prefs_scan *scan, uint16_t type, uint32_t key
     scan->key = key;
 }
 
+static int prefs_room_valid(uint16_t count, uint16_t cursor, uint8_t eq,
+                            uint8_t shuffle, uint8_t repeat, uint8_t brightness)
+{
+    return count <= DEN_PREFS_ROOM_MAX_TRACKS &&
+           (count == 0u ? cursor == 0u : cursor < count) &&
+           eq <= 6u && shuffle <= 1u && repeat <= 2u && brightness <= 3u;
+}
+
+static void prefs_decode_room(const uint8_t *bytes, uint32_t length,
+                              den_prefs_room_record *room)
+{
+    if (length < PREFS_ROOM_HEADER_BYTES || bytes[13] != PREFS_ROOM_VERSION)
+        return;
+    uint16_t count = prefs_le16(bytes);
+    uint16_t cursor = prefs_le16(&bytes[2]);
+    if (length != PREFS_ROOM_HEADER_BYTES + (uint32_t)count * 8u ||
+        !prefs_room_valid(count, cursor, bytes[9], bytes[10], bytes[11], bytes[12]))
+        return;
+
+    room->count = count;
+    room->cursor = cursor;
+    room->elapsed_ms = prefs_le32(&bytes[4]);
+    room->volume = bytes[8];
+    room->eq_preset = bytes[9];
+    room->shuffle = bytes[10];
+    room->repeat = bytes[11];
+    room->brightness = bytes[12];
+    for (uint32_t i = 0u; i < count; ++i)
+        room->hashes[i] = prefs_le64(&bytes[PREFS_ROOM_HEADER_BYTES + i * 8u]);
+}
+
 static void prefs_scrobble_scan_init(struct prefs_scrobble_scan *scan,
                                      den_prefs_scrobble_record *records,
                                      uint8_t *occupied)
@@ -251,7 +291,14 @@ static den_state_status prefs_visit(void *context, uint16_t type, uint32_t key,
         scan->found_u64 = 1u;
         scan->u64_val = prefs_le64(bytes);
     }
-    else if ((type == DEN_PREFS_TYPE_SETTING) && (length == 1u))
+    else if ((type == DEN_PREFS_TYPE_ROOM) && (scan->room_out != NULL))
+    {
+        prefs_decode_room(bytes, length, scan->room_out);
+    }
+    else if ((length == 1u) &&
+             ((type == DEN_PREFS_TYPE_SETTING) ||
+              ((type == DEN_PREFS_TYPE_ROOM) && (key == PREFS_ROOM_ACTIVE_KEY)
+               && (bytes[0] < DEN_PREFS_ROOM_COUNT))))
     {
         scan->found_byte = 1u;
         scan->byte = bytes[0];
@@ -1626,6 +1673,169 @@ den_err den_prefs_load_scrobbles(den_prefs *prefs,
         out[i] = table[i];
     }
     *out_count = written;
+    return DEN_OK;
+}
+
+typedef struct prefs_pin_scan
+{
+    uint32_t newest;
+    den_prefs_pin_record *slots;
+} prefs_pin_scan;
+
+static den_state_status prefs_visit_pin(void *context, uint16_t type,
+                                        uint32_t key, const void *payload,
+                                        uint32_t length)
+{
+    prefs_pin_scan *scan = context;
+    const uint8_t *bytes = payload;
+    if (type != DEN_PREFS_TYPE_PIN || length != DEN_PREFS_PIN_BYTES)
+        return DEN_STATE_OK;
+
+    uint64_t hash = prefs_le64(bytes);
+    uint32_t sequence = prefs_le32(&bytes[12]);
+    if (hash == 0u || sequence == 0u ||
+        key != ((sequence - 1u) & (DEN_PREFS_PIN_RING_SLOTS - 1u)))
+        return DEN_STATE_OK;
+    if (sequence > scan->newest)
+        scan->newest = sequence;
+    if (scan->slots != NULL && sequence > scan->slots[key].sequence)
+    {
+        scan->slots[key].content_hash = hash;
+        scan->slots[key].position_ms = prefs_le32(&bytes[8]);
+        scan->slots[key].sequence = sequence;
+        scan->slots[key].flags = prefs_le32(&bytes[16]);
+    }
+    return DEN_STATE_OK;
+}
+
+den_err den_prefs_log_pin(den_prefs *prefs, uint64_t content_hash,
+                         uint32_t position_ms, uint32_t flags)
+{
+    uint8_t payload[DEN_PREFS_PIN_BYTES];
+    if (prefs == NULL || content_hash == 0u)
+        return DEN_ERR_ARGUMENT;
+    if (prefs->open == 0u)
+        return DEN_ERR_STATE;
+    if (!prefs->pin_seq_loaded)
+    {
+        prefs_pin_scan scan = {0u, NULL};
+        den_err err = prefs_read_log(prefs, prefs_visit_pin, &scan);
+        if (err != DEN_OK)
+            return err;
+        prefs->pin_next_seq = scan.newest + 1u;
+        prefs->pin_seq_loaded = 1u;
+    }
+    uint32_t sequence = prefs->pin_next_seq;
+    if (sequence == 0u)
+        return DEN_ERR_FULL;
+
+    prefs_put64(payload, content_hash);
+    prefs_put32(&payload[8], position_ms);
+    prefs_put32(&payload[12], sequence);
+    prefs_put32(&payload[16], flags);
+    den_err err = prefs_append(prefs, DEN_PREFS_TYPE_PIN,
+        (sequence - 1u) & (DEN_PREFS_PIN_RING_SLOTS - 1u), payload, sizeof payload);
+    if (err == DEN_OK)
+        prefs->pin_next_seq = sequence + 1u;
+    return err;
+}
+
+static den_prefs_pin_record s_pin_slots[DEN_PREFS_PIN_RING_SLOTS];
+
+den_err den_prefs_load_pins(den_prefs *prefs, den_prefs_pin_record *out,
+                           uint32_t capacity, uint32_t *out_count)
+{
+    if (prefs == NULL || out_count == NULL || (capacity != 0u && out == NULL))
+        return DEN_ERR_ARGUMENT;
+    for (uint32_t i = 0u; i < DEN_PREFS_PIN_RING_SLOTS; ++i)
+        s_pin_slots[i].sequence = 0u;
+
+    prefs_pin_scan scan = {0u, s_pin_slots};
+    den_err err = prefs_read_log(prefs, prefs_visit_pin, &scan);
+    if (err != DEN_OK)
+        return err;
+    uint32_t count = 0u;
+    if (scan.newest != 0u)
+    {
+        uint32_t live = scan.newest < DEN_PREFS_PIN_RING_SLOTS ?
+                        scan.newest : DEN_PREFS_PIN_RING_SLOTS;
+        for (uint32_t i = 0u; i < live && count < capacity; ++i)
+        {
+            uint32_t sequence = scan.newest - (live - 1u - i);
+            uint32_t key = (sequence - 1u) & (DEN_PREFS_PIN_RING_SLOTS - 1u);
+            if (s_pin_slots[key].sequence == sequence)
+                out[count++] = s_pin_slots[key];
+        }
+    }
+    *out_count = count;
+    return DEN_OK;
+}
+
+den_err den_prefs_save_room(den_prefs *prefs, uint8_t room_id,
+                            const den_prefs_room_record *room)
+{
+    uint8_t bytes[PREFS_ROOM_HEADER_BYTES + 8u * DEN_PREFS_ROOM_MAX_TRACKS];
+    if (prefs == NULL || room == NULL || room_id >= DEN_PREFS_ROOM_COUNT ||
+        !prefs_room_valid(room->count, room->cursor, room->eq_preset,
+                          room->shuffle, room->repeat, room->brightness))
+        return DEN_ERR_ARGUMENT;
+    if (!prefs->open)
+        return DEN_ERR_STATE;
+
+    prefs_put16(bytes, room->count);
+    prefs_put16(&bytes[2], room->cursor);
+    prefs_put32(&bytes[4], room->elapsed_ms);
+    bytes[8] = room->volume;
+    bytes[9] = room->eq_preset;
+    bytes[10] = room->shuffle;
+    bytes[11] = room->repeat;
+    bytes[12] = room->brightness;
+    bytes[13] = PREFS_ROOM_VERSION;
+    prefs_put16(&bytes[14], 0u);
+    for (uint32_t i = 0u; i < room->count; ++i)
+        prefs_put64(&bytes[PREFS_ROOM_HEADER_BYTES + i * 8u], room->hashes[i]);
+    return prefs_append(prefs, DEN_PREFS_TYPE_ROOM, room_id, bytes,
+                        PREFS_ROOM_HEADER_BYTES + (uint32_t)room->count * 8u);
+}
+
+den_err den_prefs_load_room(den_prefs *prefs, uint8_t room_id,
+                            den_prefs_room_record *room)
+{
+    struct prefs_scan scan;
+    if (prefs == NULL || room == NULL || room_id >= DEN_PREFS_ROOM_COUNT)
+        return DEN_ERR_ARGUMENT;
+    room->count = 0u;
+    room->cursor = 0u;
+    room->elapsed_ms = 0u;
+    room->volume = DEN_PREFS_DEFAULT_VOLUME;
+    room->eq_preset = 0u;
+    room->shuffle = 0u;
+    room->repeat = 0u;
+    room->brightness = 1u;
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_ROOM, room_id);
+    scan.room_out = room;
+    return prefs_scan_log(prefs, &scan);
+}
+
+den_err den_prefs_save_active_room(den_prefs *prefs, uint8_t room_id)
+{
+    if (prefs == NULL || room_id >= DEN_PREFS_ROOM_COUNT)
+        return DEN_ERR_ARGUMENT;
+    if (!prefs->open)
+        return DEN_ERR_STATE;
+    return prefs_append(prefs, DEN_PREFS_TYPE_ROOM, PREFS_ROOM_ACTIVE_KEY, &room_id, 1u);
+}
+
+den_err den_prefs_load_active_room(den_prefs *prefs, uint8_t *room_id)
+{
+    struct prefs_scan scan;
+    if (prefs == NULL || room_id == NULL)
+        return DEN_ERR_ARGUMENT;
+    prefs_scan_init(&scan, DEN_PREFS_TYPE_ROOM, PREFS_ROOM_ACTIVE_KEY);
+    den_err err = prefs_scan_log(prefs, &scan);
+    if (err != DEN_OK || !scan.found_byte)
+        return DEN_ERR_STATE;
+    *room_id = scan.byte;
     return DEN_OK;
 }
 

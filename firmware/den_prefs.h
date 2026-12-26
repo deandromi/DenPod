@@ -35,7 +35,10 @@
  *                           1024 slots has room for the settings beside it.
  *   type 7 (game)           key 1 = 2048 (32 bytes), key 2 = sudoku (84 bytes);
  *                           fixed little-endian snapshots of the two games.
- *                           The companion's settings.bin layout is untouched.
+ *   type 8 (memory pin)     64 ring slots, one 20-byte record per slot.
+ *   type 9 (room)           keys 0..2 are room snapshots, and key 3 is the
+ *                           active room. Each snapshot stores a versioned
+ *                           16-byte header followed by little-endian hashes.
  *
  * The resume record carries the whole 64-bit hash in its payload because the
  * log's key is 32 bits (§9.5's frame, and the companion reads the same frame).
@@ -72,6 +75,15 @@
  * per chunk after the manifest, keyed by chunk index (0-based). */
 #define DEN_PREFS_TYPE_QUEUE_CHUNK 6u
 #define DEN_PREFS_TYPE_GAME 7u
+#define DEN_PREFS_TYPE_PIN 8u
+#define DEN_PREFS_TYPE_ROOM 9u
+
+#define DEN_PREFS_PIN_BYTES 20u
+#define DEN_PREFS_PIN_RING_SLOTS 64u
+#define DEN_PREFS_PIN_FLAG_SPOKEN 1u
+#define DEN_PREFS_ROOM_COUNT 3u
+#define DEN_PREFS_ROOM_MAX_TRACKS 120u
+#define DEN_PREFS_DEFAULT_VOLUME 160u
 
 #define DEN_PREFS_KEY_ACCENT 1u
 #define DEN_PREFS_KEY_BACKLIGHT 2u
@@ -188,6 +200,27 @@ typedef struct den_prefs_scrobble_record
     uint32_t flags;
 } den_prefs_scrobble_record;
 
+typedef struct den_prefs_pin_record
+{
+    uint64_t content_hash;
+    uint32_t position_ms;
+    uint32_t sequence;
+    uint32_t flags;
+} den_prefs_pin_record;
+
+typedef struct den_prefs_room_record
+{
+    uint16_t count;
+    uint16_t cursor;
+    uint32_t elapsed_ms;
+    uint8_t volume;
+    uint8_t eq_preset;
+    uint8_t shuffle;
+    uint8_t repeat;
+    uint8_t brightness;
+    uint64_t hashes[DEN_PREFS_ROOM_MAX_TRACKS];
+} den_prefs_room_record;
+
 /* The two game snapshots. The record layout is fixed and little-endian; the
  * UI modules validate the fields on restore, while the store only keeps the
  * bytes. 2048: tiles[16], score, best, aim, over, won, keep_going, rng_state, opening_seed.
@@ -264,6 +297,8 @@ typedef struct den_prefs
     uint32_t faults;     /* appends the medium refused */
     uint32_t scrobble_next_seq; /* the next 1-based scrobble sequence */
     uint8_t scrobble_seq_loaded; /* next_seq recovered from the log */
+    uint32_t pin_next_seq;
+    uint8_t pin_seq_loaded;
 } den_prefs;
 
 /* Open the store on a state partition window. The window's base and length are
@@ -392,6 +427,22 @@ den_err den_prefs_save_settings_ts(den_prefs *prefs, uint64_t ts);
 den_err den_prefs_load_queue(den_prefs *prefs, den_prefs_queue_record *out);
 den_err den_prefs_save_queue(den_prefs *prefs,
                              const den_prefs_queue_record *q);
+
+/* Type 8, key (sequence - 1) & 63. Payload is little-endian hash,
+ * position, sequence and flags at offsets 0, 8, 12 and 16. */
+den_err den_prefs_log_pin(den_prefs *prefs, uint64_t content_hash,
+                         uint32_t position_ms, uint32_t flags);
+den_err den_prefs_load_pins(den_prefs *prefs, den_prefs_pin_record *out,
+                           uint32_t capacity, uint32_t *out_count);
+
+/* Type 9 uses one atomic record per room and one key for the active room.
+ * A room with no record loads with an empty queue and factory settings. */
+den_err den_prefs_save_room(den_prefs *prefs, uint8_t room_id,
+                            const den_prefs_room_record *room);
+den_err den_prefs_load_room(den_prefs *prefs, uint8_t room_id,
+                            den_prefs_room_record *room);
+den_err den_prefs_save_active_room(den_prefs *prefs, uint8_t room_id);
+den_err den_prefs_load_active_room(den_prefs *prefs, uint8_t *room_id);
 
 den_err den_prefs_log_failure(den_prefs *prefs, uint16_t source, uint16_t code,
                               uint32_t detail, uint64_t context);

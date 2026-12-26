@@ -29,7 +29,6 @@
 
 /* §4.4's knob when nothing has ever been stored. The middle of the 0..255
  * ladder, and deliberately not 0: a first boot at silence looks like a fault. */
-#define APP_VOLUME_DEFAULT 160u
 
 /* §15.7's About row carries name, version, build hash and licence on one
  * Settings row; device builds supply DEN_BUILD_HASH from git HEAD while host
@@ -613,12 +612,12 @@ static void app_persist_eq_preset(den_app *app)
  * nothing was turned. */
 static void app_load_volume(den_app *app)
 {
-    uint8_t saved = APP_VOLUME_DEFAULT;
+    uint8_t saved = DEN_PREFS_DEFAULT_VOLUME;
 
     if ((app->prefs != NULL)
         && (den_prefs_load_volume(app->prefs, &saved) != DEN_OK))
     {
-        saved = APP_VOLUME_DEFAULT;
+        saved = DEN_PREFS_DEFAULT_VOLUME;
     }
     den_ui_router_set_volume(&app->ui_router, saved, 0u);
 }
@@ -1343,6 +1342,12 @@ static void app_persist_extra_settings(den_app *app)
 /* The same settings, compared and appended. One callsite, once per loop pass. */
 static void app_persist_settings(den_app *app)
 {
+    uint8_t brightness = app->brightness_saved;
+    uint8_t shuffle = app->shuffle_saved;
+    uint8_t repeat = app->repeat_saved;
+    uint8_t eq = app->eq_preset_saved;
+    uint8_t volume = app->volume_saved;
+
     app_persist_accent(app);
     app_persist_backlight(app);
     app_persist_brightness(app);
@@ -1355,6 +1360,11 @@ static void app_persist_settings(den_app *app)
     app_persist_sleep_timer(app);
     app_persist_extra_settings(app);
     app_persist_games(app);
+    if (app->playback != NULL && app->playback->rooms_enabled &&
+        (brightness != app->brightness_saved || shuffle != app->shuffle_saved ||
+         repeat != app->repeat_saved || eq != app->eq_preset_saved ||
+         volume != app->volume_saved))
+        den_playback_bridge_save_queue(app->playback);
 }
 
 /* 1 when a panel actually booted and can be slept and woken. A degraded
@@ -1569,7 +1579,9 @@ static uint8_t app_safe_mode_enforce(den_app *app)
             || (app->ui_router.now_playing.view
                 == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
             || (app->ui_router.now_playing.view
-                == (uint8_t)DEN_UI_NP_VIEW_QUEUE)))
+                == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
+            || (app->ui_router.now_playing.view
+                == (uint8_t)DEN_UI_NP_VIEW_NOTES)))
     {
         app->ui_router.now_playing.view = (uint8_t)DEN_UI_NP_VIEW_FULL;
     }
@@ -1925,6 +1937,71 @@ static void app_dispatch(den_app *app, den_ui_input_event event, uint8_t *handle
     }
 }
 
+static void app_listening_action(den_app *app)
+{
+    /* Clockwise from Energetic, in the order shown by the selector. */
+    static const int8_t moods[DEN_UI_MOOD_DIRECTIONS][2] = {
+        {0, 100}, {71, 71}, {100, 0}, {71, -71},
+        {0, -100}, {-71, -71}, {-100, 0}, {-71, 71}
+    };
+    den_ui_router *router = &app->ui_router;
+    uint8_t argument;
+    uint32_t total_ms;
+    uint32_t count;
+    den_err err;
+    den_ui_listening_action action = den_ui_router_take_listening_action(
+        router, &argument);
+
+    if (action == DEN_UI_LISTENING_NONE)
+        return;
+    if (app->playback == NULL)
+    {
+        router->listening_status = "Playback unavailable";
+        return;
+    }
+
+    switch (action)
+    {
+    case DEN_UI_LISTENING_PREMIERE:
+        err = den_playback_bridge_start_premiere(app->playback);
+        if (err != DEN_OK)
+            router->listening_status = "Open a playable album first";
+        break;
+    case DEN_UI_LISTENING_DURATION:
+        err = den_playback_bridge_play_perfect_duration(app->playback,
+            argument, &total_ms, &count);
+        if (err != DEN_OK)
+            router->listening_status = "No playable music found";
+        break;
+    case DEN_UI_LISTENING_MOOD:
+        if (argument >= DEN_UI_MOOD_DIRECTIONS)
+            return;
+        err = den_playback_bridge_play_mood(app->playback,
+            moods[argument][0], moods[argument][1]);
+        if (err != DEN_OK)
+            router->listening_status = "Sync Mood Compass from DenPod Companion";
+        break;
+    case DEN_UI_LISTENING_PIN:
+        err = den_playback_bridge_pin_current(app->playback);
+        router->listening_status = err == DEN_OK ? "Memory pin saved" :
+            app->playback->current_hash == 0u ? "Play a track to pin it" :
+            "Could not save memory pin";
+        return;
+    case DEN_UI_LISTENING_ROOM:
+        err = den_playback_bridge_switch_room(app->playback, argument);
+        router->listening_status = err == DEN_OK ? "Room ready" :
+                                   "Could not switch rooms";
+        return;
+    default:
+        return;
+    }
+    if (err == DEN_OK)
+    {
+        router->now_playing.view = DEN_UI_NP_VIEW_FULL;
+        (void)den_ui_router_show(router, DEN_UI_SCREEN_NOW_PLAYING);
+    }
+}
+
 /* §6.2's rows and §6.4's buttons, dispatched into §4.6's mapping. The wheel
  * turns clockwise into DOWN because a clockwise turn moves a list's selection
  * downward (den_ui_router.h's names), and §6.2's positive rows are "later in
@@ -2207,6 +2284,7 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
                 app->centre_down = 0u;
                 app->centre_hold_fired = 0u;
                 app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
+                app_listening_action(app);
                 if ((before == DEN_UI_SCREEN_ALBUM_INFO)
                     && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
                     && (app->playback != NULL))
@@ -2719,7 +2797,7 @@ den_err den_app_init(den_app *app, const den_lcd_panel *panel,
     app->backlight_saved = (uint8_t)DEN_UI_ROUTER_BACKLIGHT_DEFAULT_INDEX;
     app->brightness_saved = 1u;
     app->repeat_saved = (uint8_t)DEN_UI_NP_REPEAT_OFF;
-    app->volume_saved = APP_VOLUME_DEFAULT;
+    app->volume_saved = DEN_PREFS_DEFAULT_VOLUME;
     app->panel_error = DEN_OK;
 
     /* §10.8 group 0. The limit is the provisional bound from the header, and

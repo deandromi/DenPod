@@ -295,6 +295,8 @@ typedef struct den_playback_bridge
     den_model_track orig_slots[DEN_PLAYBACK_QUEUE_ROWS];
     uint32_t orig_count;
     uint8_t shuffle_seen;
+    uint8_t rooms_enabled;
+    uint8_t published_spoken;
     uint32_t rng_state;
 
     den_model_track history[DEN_PLAYBACK_HISTORY_MAX];
@@ -365,6 +367,15 @@ void den_playback_bridge_stop(den_playback_bridge *bridge);
  * an index past the loaded album (the caller's screen already refuses both). */
 void den_playback_bridge_select(den_playback_bridge *bridge,
                                 uint32_t track_index);
+
+den_err den_playback_bridge_start_premiere(den_playback_bridge *bridge);
+den_err den_playback_bridge_play_perfect_duration(den_playback_bridge *bridge,
+    uint16_t target_minutes, uint32_t *out_total_ms, uint32_t *out_count);
+den_err den_playback_bridge_play_mood(den_playback_bridge *bridge,
+                                     int8_t valence, int8_t arousal);
+den_err den_playback_bridge_pin_current(den_playback_bridge *bridge);
+den_err den_playback_bridge_switch_room(den_playback_bridge *bridge,
+                                        uint8_t room_id);
 
 /* The same from §4.3's three other drill-downs. The row that was chosen plays
  * and the rest of the screen's list is the queue; `spoken` also marks the run

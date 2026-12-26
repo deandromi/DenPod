@@ -1122,9 +1122,135 @@ static int case_queue_interrupted_save_preserves_complete_generation(void)
     return 0;
 }
 
+static den_state_status verify_pin_wire(void *context, uint16_t type,
+                                        uint32_t key, const void *payload,
+                                        uint32_t length)
+{
+    static const uint8_t expected[] = {
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+        0x01u, 0x02u, 0x03u, 0x04u, 0x01u, 0u, 0u, 0u, 0x01u, 0u, 0u, 0u
+    };
+    uint32_t *seen = context;
+    if (type == 8u && key == 0u && length == sizeof expected &&
+        memcmp(payload, expected, sizeof expected) == 0)
+        ++*seen;
+    return DEN_STATE_OK;
+}
+
+static int case_pin_ring_and_crc(void)
+{
+    struct den_state_media handle = tsm_handle();
+    den_prefs_pin_record pins[DEN_PREFS_PIN_RING_SLOTS];
+    uint32_t count = 0u;
+    uint32_t seen = 0u;
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_log_pin(&prefs, 0u, 0u, 0u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_pins(&prefs, NULL, 0u, &count), DEN_OK);
+    CHECK_EQ(count, 0u);
+    CHECK_EQ(den_prefs_log_pin(&prefs, 0x8877665544332211ull,
+                              0x04030201u, DEN_PREFS_PIN_FLAG_SPOKEN), DEN_OK);
+    CHECK_EQ(den_state_log_read(&prefs.log, prefs.scratch, sizeof prefs.scratch,
+                                verify_pin_wire, &seen), DEN_STATE_OK);
+    CHECK_EQ(seen, 1u);
+
+    for (uint32_t i = 2u; i <= 70u; ++i)
+        CHECK_EQ(den_prefs_log_pin(&prefs, 0x1000u + i, 100u * i, i & 1u), DEN_OK);
+    CHECK_EQ(den_state_log_compact(&prefs.log, prefs.scratch, sizeof prefs.scratch),
+             DEN_STATE_OK);
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_pins(&prefs_again, pins, 64u, &count), DEN_OK);
+    CHECK_EQ(count, 64u);
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        CHECK_EQ(pins[i].sequence, i + 7u);
+        CHECK_EQ(pins[i].content_hash, 0x1000u + i + 7u);
+        CHECK_EQ(pins[i].position_ms, (i + 7u) * 100u);
+        CHECK_EQ(pins[i].flags, (i + 7u) & 1u);
+    }
+
+    CHECK_EQ(den_prefs_log_pin(&prefs_again, 0x2000u, 7100u, 0u), DEN_OK);
+    CHECK_EQ(den_prefs_load_pins(&prefs_again, pins, 64u, &count), DEN_OK);
+    CHECK_EQ(pins[0].sequence, 8u);
+    CHECK_EQ(pins[63].sequence, 71u);
+    /* A damaged tail does not become a live pin or advance the next sequence. */
+    tsm.bytes[prefs_again.log.bank + prefs_again.log.used - 1u] ^= 0x80u;
+    CHECK_EQ(den_prefs_open_media(&prefs, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_pins(&prefs, pins, 2u, &count), DEN_OK);
+    CHECK_EQ(count, 2u);
+    CHECK_EQ(pins[0].sequence, 7u);
+    CHECK_EQ(den_prefs_log_pin(&prefs, 0x2001u, 1700u, 1u), DEN_OK);
+    CHECK_EQ(den_prefs_load_pins(&prefs, pins, 64u, &count), DEN_OK);
+    CHECK_EQ(pins[63].sequence, 71u);
+    CHECK_EQ(pins[63].content_hash, 0x2001u);
+    return 0;
+}
+
+static int case_room_snapshots_are_independent(void)
+{
+    struct den_state_media handle = tsm_handle();
+    den_prefs_room_record room;
+    uint8_t active;
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_load_active_room(&prefs, &active), DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_room(&prefs, 0u, &room), DEN_OK);
+    CHECK_EQ(room.count, 0u);
+    CHECK_EQ(room.volume, DEN_PREFS_DEFAULT_VOLUME);
+    CHECK_EQ(room.brightness, 1u);
+    room.count = DEN_PREFS_ROOM_MAX_TRACKS;
+    room.cursor = 37u;
+    room.elapsed_ms = 246813u;
+    room.volume = 66u;
+    room.eq_preset = 6u;
+    room.shuffle = 1u;
+    room.repeat = 2u;
+    room.brightness = 3u;
+    for (uint32_t i = 0u; i < room.count; ++i)
+        room.hashes[i] = 0x67893412ABCDEF00ull + i;
+    CHECK_EQ(den_prefs_save_room(&prefs, 0u, &room), DEN_OK);
+    room.cursor = room.count;
+    CHECK_EQ(den_prefs_save_room(&prefs, 0u, &room), DEN_ERR_ARGUMENT);
+    room.count = 1u;
+    room.cursor = 0u;
+    room.volume = 98u;
+    CHECK_EQ(den_prefs_save_room(&prefs, 2u, &room), DEN_OK);
+    CHECK_EQ(den_prefs_save_active_room(&prefs, 2u), DEN_OK);
+    CHECK_EQ(den_prefs_save_active_room(&prefs, 3u), DEN_ERR_ARGUMENT);
+
+    tsm.fail_after = 1u;
+    tsm.fail_writes = UINT32_MAX;
+    room.volume = 99u;
+    CHECK_EQ(den_prefs_save_room(&prefs, 2u, &room), DEN_ERR_STATE);
+    tsm.fail_writes = 0u;
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_prefs_load_active_room(&prefs_again, &active), DEN_OK);
+    CHECK_EQ(active, 2u);
+    CHECK_EQ(den_prefs_load_room(&prefs_again, 2u, &room), DEN_OK);
+    CHECK_EQ(room.count, 1u);
+    CHECK_EQ(room.volume, 98u);
+    CHECK_EQ(den_prefs_load_room(&prefs_again, 1u, &room), DEN_OK);
+    CHECK_EQ(room.count, 0u);
+    CHECK_EQ(den_prefs_load_room(&prefs_again, 0u, &room), DEN_OK);
+    CHECK_EQ(room.count, 120u);
+    CHECK_EQ(room.cursor, 37u);
+    CHECK_EQ(room.elapsed_ms, 246813u);
+    CHECK_EQ(room.volume, 66u);
+    CHECK_EQ(room.eq_preset, 6u);
+    CHECK_EQ(room.shuffle, 1u);
+    CHECK_EQ(room.repeat, 2u);
+    CHECK_EQ(room.brightness, 3u);
+    CHECK_EQ(room.hashes[119], 0x67893412ABCDEF77ull);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "pins preserve their wire format, ring order and sequence after CRC failure",
+          case_pin_ring_and_crc },
+        { "rooms save independent atomic queue and settings records",
+          case_room_snapshots_are_independent },
         { "an unformatted partition is refused", case_unformatted_is_refused },
         { "the accent round-trips across a reboot", case_accent_round_trips },
         { "the last record wins", case_last_record_wins },

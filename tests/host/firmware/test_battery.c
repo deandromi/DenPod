@@ -432,6 +432,10 @@ static int case_header_icon_follows_every_reading(void)
  * Always. */
 static int case_battery_icon_hidden_on_system_screens(void)
 {
+    static const den_ui_np_view views[] = {
+        DEN_UI_NP_VIEW_FULL, DEN_UI_NP_VIEW_MINIMAL, DEN_UI_NP_VIEW_LYRICS,
+        DEN_UI_NP_VIEW_NOTES, DEN_UI_NP_VIEW_QUEUE
+    };
     den_battery_status batt;
     uint32_t view;
 
@@ -449,9 +453,10 @@ static int case_battery_icon_hidden_on_system_screens(void)
 
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
-    for (view = 0u; view < (uint32_t)DEN_UI_NP_VIEW_COUNT; view++)
+    den_ui_now_playing_set_liner_note(&app.ui_router.now_playing, "Personal note");
+    for (view = 0u; view < sizeof views / sizeof views[0]; view++)
     {
-        CHECK_EQ(app.ui_router.now_playing.view, view);
+        CHECK_EQ(app.ui_router.now_playing.view, views[view]);
         CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);
         CHECK_EQ(app.ui_frame.battery_visible, 0u);
         CHECK_EQ(den_ui_router_handle_event(&app.ui_router,

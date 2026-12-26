@@ -1733,9 +1733,529 @@ static int case_lyric_seek_and_sonic_dna_similar(void)
     return 0;
 }
 
+static int open_listening_fixture(void)
+{
+    static const uint32_t minutes[] = {6u, 3u, 7u, 1u, 2u, 0u, 20u, 16u, 1u};
+    struct den_index index;
+    index_fixture_free(&fx);
+    CHECK_EQ(index_fixture_build(&fx, sizeof minutes / sizeof minutes[0], 0u, 0u), 0);
+    CHECK_EQ(den_index_open(&index, fixture_read_cb, &fx, (uint64_t)fx.size), DEN_INDEX_OK);
+    for (uint32_t i = 0u; i < sizeof minutes / sizeof minutes[0]; ++i)
+    {
+        uint8_t *record = fx.bytes + index.header.records_offset + i * DEN_INDEX_RECORD_BYTES;
+        record[38] = DEN_INDEX_FORMAT_WAV;
+        put_le32(&record[28], minutes[i] * 60000u);
+        if (i == 4u)
+            record[40] = DEN_INDEX_FLAG_UNPLAYABLE;
+        if (i == 3u || i == 8u)
+        {
+            uint32_t path = (uint32_t)record[8] | ((uint32_t)record[9] << 8) |
+                            ((uint32_t)record[10] << 16) | ((uint32_t)record[11] << 24);
+            uint8_t *text = fx.bytes + index.header.text_offset + path;
+            if (i == 3u)
+                memcpy(text, "/Podcasts/", sizeof "/Podcasts/" - 1u);
+            else
+                memcpy(text, "/Audiobooks/", sizeof "/Audiobooks/" - 1u);
+        }
+    }
+
+    CHECK_EQ(den_library_bridge_open_index(&library, fixture_read_cb, &fx,
+                                           (uint64_t)fx.size), DEN_OK);
+    den_playback_bridge_bind_library(&playback, &library);
+    den_playback_bridge_set_track_source(&playback, map_track_source, &src_map);
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 100);
+    return 0;
+}
+
+#define MOOD_FIXTURE_ENTRIES 2051u
+
+struct mood_fixture
+{
+    uint8_t bytes[16u + MOOD_FIXTURE_ENTRIES * 12u];
+    size_t size;
+    size_t read_limit;
+    uint8_t absent;
+};
+
+static struct mood_fixture mood;
+
+static uint64_t fixture_hash(uint32_t number)
+{
+    return 0x100000000ull + index_fixture_hash_low(number);
+}
+
+static void mood_build(uint32_t count)
+{
+    memset(&mood, 0, sizeof mood);
+    mood.size = 16u + count * 12u;
+    mood.read_limit = mood.size;
+    memcpy(mood.bytes, "DNMC", 4u);
+    put_le32(mood.bytes + 4u, 1u);
+    put_le32(mood.bytes + 8u, count);
+}
+
+static void mood_entry(uint32_t row, uint64_t hash, int8_t v, int8_t a)
+{
+    uint8_t *entry = mood.bytes + 12u + row * 12u;
+    put_le64(entry, hash);
+    entry[8] = (uint8_t)v;
+    entry[9] = (uint8_t)a;
+}
+
+static void mood_seal(void)
+{
+    put_le32(mood.bytes + mood.size - 4u,
+             den_crc32c(0u, mood.bytes, mood.size - 4u));
+}
+
+static int mood_read(void *context, uint64_t offset, void *buffer, size_t length)
+{
+    const struct mood_fixture *fixture = context;
+    if (offset > fixture->read_limit || length > fixture->read_limit - offset
+        || length > 512u)
+        return -1;
+    memcpy(buffer, fixture->bytes + (size_t)offset, length);
+    return 0;
+}
+
+static int mood_open(void *context, const char *path, den_library_read_fn *read,
+                     void **file, uint64_t *size)
+{
+    const struct mood_fixture *fixture = context;
+    if (fixture->absent || strcmp(path, "/.denpod/mood-compass.bin") != 0)
+        return -1;
+    *read = mood_read;
+    *file = context;
+    *size = fixture->size;
+    return 0;
+}
+
+static int case_mood_format_and_ranking(void)
+{
+    den_model_track tracks[DEN_LIBRARY_MOOD_TRACKS];
+    static const struct { uint8_t offset; uint8_t bad; } invalid[] = {
+        {0u, 'X'}, {4u, 2u}, {8u, 255u}, {20u, 101u},
+        {21u, 155u}, {22u, 1u}, {23u, 1u}
+    };
+
+    if (boot_full_env(0u) != 0 || open_fixture_library(6u) != 0)
+        return 1;
+    den_library_bridge_set_mood_reader(&library, mood_open, &mood);
+    mood_build(7u);
+    mood_entry(0u, fixture_hash(4u), 0, 94); /* distance squared 36 */
+    mood_entry(1u, fixture_hash(3u), 4, 96); /* 32, after two ties */
+    mood_entry(2u, fixture_hash(2u), -3, 96); /* 25 */
+    mood_entry(3u, fixture_hash(1u), 0, 95); /* 25, lower full hash */
+    mood_entry(4u, fixture_hash(5u), -100, -100);
+    mood_entry(5u, 0x200001000ull, 0, 100); /* missing from index */
+    mood_entry(6u, fixture_hash(3u), 100, -100); /* duplicate */
+    mood_seal();
+
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 5u);
+    for (uint32_t i = 0u; i < 5u; ++i)
+        CHECK_EQ(tracks[i], den_library_bridge_find_by_hash(&library, fixture_hash(i + 1u)));
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 101, 100, tracks), 0u);
+
+    mood.bytes[mood.size - 1u] ^= 1u;
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 0u);
+    mood_seal();
+    for (size_t i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i)
+    {
+        uint8_t saved = mood.bytes[invalid[i].offset];
+        mood.bytes[invalid[i].offset] = invalid[i].bad;
+        mood_seal();
+        CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 0u);
+        mood.bytes[invalid[i].offset] = saved;
+    }
+    mood_seal();
+    --mood.size;
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 0u);
+    mood.size += 2u;
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 0u);
+    --mood.size;
+    --mood.read_limit;
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 0u);
+    mood_build(0u);
+    mood_seal();
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, 0, 100, tracks), 0u);
+    return 0;
+}
+
+static int case_mood_streams_and_caps_the_queue(void)
+{
+    den_model_track tracks[DEN_LIBRARY_MOOD_TRACKS];
+
+    if (boot_full_env(0u) != 0 || open_fixture_library(26u) != 0)
+        return 1;
+    den_library_bridge_set_mood_reader(&library, mood_open, &mood);
+    mood_build(MOOD_FIXTURE_ENTRIES);
+    for (uint32_t i = 0u; i < MOOD_FIXTURE_ENTRIES - 26u; ++i)
+        mood_entry(i, fixture_hash(25u), 100, -100);
+    for (uint32_t i = 0u; i < 26u; ++i)
+        mood_entry(MOOD_FIXTURE_ENTRIES - 26u + i, fixture_hash(25u - i), -100, 100);
+    mood_seal();
+
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, -100, 100, tracks),
+             DEN_LIBRARY_MOOD_TRACKS);
+    for (uint32_t i = 0u; i < DEN_LIBRARY_MOOD_TRACKS; ++i)
+        CHECK_EQ(tracks[i], den_library_bridge_find_by_hash(&library, fixture_hash(i)));
+    /* Reject a bad entry in the final chunk even with a matching CRC. */
+    mood.bytes[mood.size - 5u] = 1u;
+    mood_seal();
+    CHECK_EQ(den_library_bridge_mood_tracks(&library, -100, 100, tracks), 0u);
+    return 0;
+}
+
+static int case_mood_selector_launches_and_handles_unavailable(void)
+{
+    den_model_track track;
+
+    if (boot_full_env(0u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback,
+        den_library_bridge_find_by_hash(&library, fixture_hash(7u)), 0u), 1);
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&playback);
+    CHECK_EQ(playback.current_hash, fixture_hash(7u));
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_EXTRAS_ROWS - 1u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    for (uint32_t i = 0u; i < 5u; ++i)
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    for (uint32_t i = 0u; i < 2u; ++i)
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+
+    mood_build(1u);
+    mood_entry(0u, 0x200001000ull, 100, 0);
+    mood_seal();
+    den_library_bridge_set_mood_reader(&library, mood_open, &mood);
+    for (uint8_t i = 0u; i < 3u; ++i)
+    {
+        /* Missing file, corrupt trailer, then a valid but unresolved hash. */
+        mood.absent = (uint8_t)(i == 0u);
+        mood_seal();
+        if (i == 1u)
+            mood.bytes[mood.size - 1u] ^= 1u;
+        wheel_down(DEN_WHEEL_RAW_CENTRE);
+        wheel_up(DEN_WHEEL_RAW_CENTRE);
+        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_GAMES);
+        CHECK(app.ui_router.listening_status != NULL);
+        CHECK_STR(app.ui_router.listening_status, "Sync Mood Compass from DenPod Companion");
+        CHECK_EQ(playback.current_hash, fixture_hash(7u));
+        CHECK_EQ(den_model_queue_count(&playback.queue), 1u);
+        CHECK_EQ(playback.running, 0u);
+    }
+    mood_build(3u);
+    mood_entry(0u, fixture_hash(0u), 0, 100);
+    mood_entry(1u, fixture_hash(1u), 99, -1);
+    mood_entry(2u, fixture_hash(2u), 100, 0);
+    mood_seal();
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(den_playback_bridge_is_playing(&playback), 1u);
+    CHECK_EQ(playback.current_hash, fixture_hash(2u));
+    CHECK_EQ(den_model_queue_count(&playback.queue), 3u);
+    CHECK_EQ(den_model_queue_row(&playback.queue, 1u, &track), 1);
+    CHECK_EQ(track, den_library_bridge_find_by_hash(&library, fixture_hash(1u)));
+    CHECK_EQ(den_model_queue_row(&playback.queue, 2u, &track), 1);
+    CHECK_EQ(track, den_library_bridge_find_by_hash(&library, fixture_hash(0u)));
+    CHECK_EQ(den_ui_router_shuffle(&app.ui_router), 1u);
+    return 0;
+}
+
+struct liner_fixture
+{
+    const char *text;
+    size_t length;
+};
+
+static int liner_read(void *context, const char *path, void *buffer,
+                      size_t capacity, size_t *size)
+{
+    const struct liner_fixture *fixture = context;
+    if (strcmp(path, "/Covers/000000010000100a.txt") != 0
+        || capacity != DEN_LIBRARY_LINER_NOTE_BYTES)
+        return -1;
+    *size = fixture->length;
+    if (*size <= capacity)
+        memcpy(buffer, fixture->text, *size);
+    return 0;
+}
+
+static int case_liner_sidecar_loads_and_tracks_playback(void)
+{
+    static const char note[] = "Été à Montréal.\nFrom my friend Zoë.";
+    char full[DEN_LIBRARY_LINER_NOTE_BYTES];
+    struct liner_fixture liner = {note, sizeof note - 1u};
+    den_model_track run[2];
+    den_ui_now_playing *np = &app.ui_router.now_playing;
+    const char *text;
+
+    if (boot_full_env(0u) != 0 || open_fixture_library(12u) != 0)
+        return 1;
+    den_library_bridge_set_cover_reader(&library, liner_read, &liner);
+    CHECK(den_library_bridge_load_liner_note(&library, fixture_hash(0u)) == NULL);
+    text = den_library_bridge_load_liner_note(&library, fixture_hash(10u));
+    CHECK(text != NULL);
+    CHECK_STR(text, note);
+    memset(full, 'x', sizeof full);
+    liner.text = full;
+    liner.length = sizeof full;
+    text = den_library_bridge_load_liner_note(&library, fixture_hash(10u));
+    CHECK(text != NULL);
+    CHECK_EQ(strlen(text), DEN_LIBRARY_LINER_NOTE_BYTES);
+    CHECK_EQ(text[DEN_LIBRARY_LINER_NOTE_BYTES - 1u], 'x');
+    liner.length += 1u;
+    CHECK(den_library_bridge_load_liner_note(&library, fixture_hash(10u)) == NULL);
+    liner.length = 0u;
+    CHECK(den_library_bridge_load_liner_note(&library, fixture_hash(10u)) == NULL);
+    liner.text = note;
+    liner.length = sizeof note;
+    CHECK(den_library_bridge_load_liner_note(&library, fixture_hash(10u)) == NULL);
+    --liner.length;
+
+    /* Both tracks must use the fixture WAV decoder. */
+    struct den_index index;
+    CHECK_EQ(den_index_open(&index, fixture_read_cb, &fx, (uint64_t)fx.size), DEN_INDEX_OK);
+    fx.bytes[index.header.records_offset + 10u * DEN_INDEX_RECORD_BYTES + 38u] =
+        DEN_INDEX_FORMAT_WAV;
+    fx.bytes[index.header.records_offset + 11u * DEN_INDEX_RECORD_BYTES + 38u] =
+        DEN_INDEX_FORMAT_WAV;
+    CHECK_EQ(den_library_bridge_open_index(&library, fixture_read_cb, &fx,
+                                           (uint64_t)fx.size), DEN_OK);
+    build_wav(&wav_a, WAV_SMALL_FRAMES, 100);
+    run[0] = den_library_bridge_find_by_hash(&library, fixture_hash(10u));
+    run[1] = den_library_bridge_find_by_hash(&library, fixture_hash(11u));
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, run[0], 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, run[1], 0u), 1);
+    CHECK(np->liner_note != NULL);
+    CHECK_STR(np->liner_note, note);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    for (uint8_t i = 0u; i < 3u; ++i)
+    {
+        wheel_down(DEN_WHEEL_RAW_CENTRE);
+        wheel_up(DEN_WHEEL_RAW_CENTRE);
+    }
+    CHECK_EQ(np->view, DEN_UI_NP_VIEW_NOTES);
+    den_playback_bridge_next(&playback);
+    CHECK_EQ(playback.current_hash, fixture_hash(11u));
+    CHECK(np->liner_note == NULL);
+    CHECK_EQ(np->view, DEN_UI_NP_VIEW_FULL);
+    for (uint8_t i = 0u; i < 3u; ++i)
+    {
+        wheel_down(DEN_WHEEL_RAW_CENTRE);
+        wheel_up(DEN_WHEEL_RAW_CENTRE);
+    }
+    CHECK_EQ(np->view, DEN_UI_NP_VIEW_QUEUE);
+    return 0;
+}
+
+static int case_listening_modes_follow_the_audible_track(void)
+{
+    den_prefs_pin_record pin[2];
+    uint32_t count;
+    if (boot_full_env(1u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ALBUMS), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ALBUM_INFO), DEN_OK);
+    (void)den_library_bridge_service(&library);
+    CHECK_EQ(den_library_bridge_album_track_count(&library), 9u);
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL), DEN_OK);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = 7u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.blind_mode, 1u);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(app.ui_router.now_playing.premiere_mode, 1u);
+    CHECK_EQ(playback.current_hash, 0x100001000ull);
+    CHECK_EQ(playback.shuffle_seen, 0u);
+
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.blind_revealed, 1u);
+    CHECK_EQ(app.ui_router.now_playing.view, DEN_UI_NP_VIEW_FULL);
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 88u), 1);
+    CHECK_EQ(den_playback_bridge_pin_current(&playback), DEN_OK);
+    CHECK_EQ(den_prefs_load_pins(&prefs, pin, 2u, &count), DEN_OK);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(pin[0].content_hash, 0x100001000ull);
+    CHECK_EQ(pin[0].position_ms, 88u);
+    CHECK_EQ(pin[0].flags, 0u);
+
+    den_playback_bridge_next(&playback);
+    CHECK_EQ(playback.current_hash, 0x100001001ull);
+    CHECK_EQ(app.ui_router.now_playing.blind_mode, 1u);
+    CHECK_EQ(app.ui_router.now_playing.blind_revealed, 0u);
+    CHECK_EQ(app.ui_router.now_playing.premiere_mode, 1u);
+    for (uint32_t i = 0u; i < 3000u && playback.started; ++i)
+        den_playback_bridge_service(&playback);
+    CHECK_EQ(playback.started, 0u);
+    CHECK_EQ(app.ui_router.now_playing.premiere_mode, 0u);
+    CHECK_EQ(den_ui_router_repeat(&app.ui_router), DEN_UI_NP_REPEAT_ALL);
+
+    CHECK_EQ(den_playback_bridge_start_premiere(&playback), DEN_OK);
+    den_playback_bridge_select(&playback, 1u);
+    CHECK_EQ(app.ui_router.now_playing.premiere_mode, 0u);
+
+    /* A spoken pin sets the flag consumed by the companion. */
+    den_playback_bridge_stop(&playback);
+    CHECK_EQ(den_model_queue_clear(&playback.queue), 1);
+    den_model_track spoken = den_library_bridge_find_by_hash(&library, 0x100001003ull);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, spoken, 1u), 1);
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&playback);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = 7u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    app.ui_router.listening_selected = 3u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_STR(app.ui_router.listening_status, "Memory pin saved");
+    CHECK_EQ(den_prefs_load_pins(&prefs, pin, 2u, &count), DEN_OK);
+    CHECK_EQ(count, 2u);
+    CHECK_EQ(pin[1].content_hash, 0x100001003ull);
+    CHECK_EQ(pin[1].flags, DEN_PREFS_PIN_FLAG_SPOKEN);
+    return 0;
+}
+
+static int case_duration_queue_fits_with_a_swap(void)
+{
+    den_model_track one_track[1];
+    den_model_track track;
+    uint32_t total;
+    uint32_t count;
+    if (boot_full_env(0u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play_perfect_duration(&playback, 9u, &total, &count),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_playback_bridge_play_perfect_duration(&playback, 10u, &total, &count),
+             DEN_OK);
+    CHECK_EQ(total, 600000u);
+    CHECK_EQ(count, 2u);
+    CHECK_EQ(playback.current_hash, 0x100001001ull);
+    CHECK_EQ(den_model_queue_next(&playback.queue, &track), 1);
+    CHECK_EQ(track, den_library_bridge_find_by_hash(&library, 0x100001002ull));
+    CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    CHECK_EQ(den_library_bridge_build_duration(&library, 10u, one_track, 1u,
+                                               &total, &count), DEN_OK);
+    CHECK_EQ(total, 420000u);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(one_track[0], track);
+
+    /* With no fitting song the shortest eligible track wins. */
+    const uint64_t base = library.index.header.records_offset;
+    for (uint32_t i = 0u; i < 3u; ++i)
+        put_le32(&fx.bytes[base + i * DEN_INDEX_RECORD_BYTES + 28u], 1200000u);
+    CHECK_EQ(den_library_bridge_open_index(&library, fixture_read_cb, &fx,
+                                           (uint64_t)fx.size), DEN_OK);
+    CHECK_EQ(den_playback_bridge_play_perfect_duration(&playback, 10u, &total, &count),
+             DEN_OK);
+    CHECK_EQ(total, 960000u);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(playback.current_hash, 0x100001007ull);
+    return 0;
+}
+
+static int case_listening_rooms_switch_and_restore(void)
+{
+    if (boot_full_env(1u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    den_model_track first = den_library_bridge_find_by_hash(&library, 0x100001000ull);
+    den_model_track next = den_library_bridge_find_by_hash(&library, 0x100001001ull);
+    den_model_track late = den_library_bridge_find_by_hash(&library, 0x100001002ull);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, first, 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, next, 0u), 1);
+    den_playback_bridge_next(&playback);
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 127u), 1);
+    den_ui_router_set_volume(&app.ui_router, 77u, 0u);
+    CHECK_EQ(den_ui_router_set_eq_preset(&app.ui_router, 3u), DEN_OK);
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL), DEN_OK);
+    CHECK_EQ(den_ui_router_set_brightness_index(&app.ui_router, 3u), DEN_OK);
+
+    /* Let the outgoing room reach disk, then refuse the active-room marker. */
+    tsm.fail_after = 3u;
+    tsm.fail_writes = UINT32_MAX;
+    CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_ERR_STATE);
+    CHECK_EQ(app.ui_router.room_active, 0u);
+    CHECK_EQ(playback.current_hash, 0x100001001ull);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 127u);
+    tsm.fail_writes = 0u;
+
+    CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_OK);
+    CHECK_EQ(app.ui_router.room_active, 1u);
+    CHECK_EQ(den_model_queue_count(&playback.queue), 0u);
+    CHECK(app.ui_router.now_playing.title == NULL);
+    CHECK_EQ(app.ui_router.now_playing.volume_255, DEN_PREFS_DEFAULT_VOLUME);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, late, 0u), 1);
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 55u), 1);
+    den_ui_router_set_volume(&app.ui_router, 49u, 0u);
+    CHECK_EQ(den_ui_router_set_brightness_index(&app.ui_router, 0u), DEN_OK);
+
+    CHECK_EQ(den_playback_bridge_switch_room(&playback, 0u), DEN_OK);
+    CHECK_EQ(playback.current_hash, 0x100001001ull);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 127u);
+    CHECK_EQ(playback.history_count, 1u);
+    CHECK_EQ(playback.history[0], first);
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(app.ui_router.now_playing.volume_255, 77u);
+    CHECK_EQ(den_ui_router_eq_preset(&app.ui_router), 3u);
+    CHECK_EQ(den_ui_router_shuffle(&app.ui_router), 1u);
+    CHECK_EQ(den_ui_router_repeat(&app.ui_router), DEN_UI_NP_REPEAT_ALL);
+    CHECK_EQ(den_ui_router_brightness_index(&app.ui_router), 3u);
+
+    CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_OK);
+    CHECK_EQ(playback.current_hash, 0x100001002ull);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 55u);
+    CHECK_EQ(app.ui_router.now_playing.volume_255, 49u);
+    CHECK_EQ(den_ui_router_brightness_index(&app.ui_router), 0u);
+    den_playback_bridge_save_queue(&playback);
+    struct den_state_media handle = tsm_handle();
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &prefs_again), DEN_OK);
+    den_playback_bridge_init(&playback, &app);
+    den_playback_bridge_bind_library(&playback, &library);
+    den_playback_bridge_set_track_source(&playback, map_track_source, &src_map);
+    den_playback_bridge_restore_queue(&playback);
+    CHECK_EQ(app.ui_router.room_active, 1u);
+    CHECK_EQ(playback.current_hash, 0x100001002ull);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 55u);
+    CHECK_EQ(app.ui_router.now_playing.volume_255, 49u);
+    CHECK_EQ(playback.running, 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "DNMC format validation and exact mood ranking", case_mood_format_and_ranking },
+        { "DNMC full streaming validation and 20-track cap", case_mood_streams_and_caps_the_queue },
+        { "Mood Compass launches a ranked queue and handles missing data",
+          case_mood_selector_launches_and_handles_unavailable },
+        { "liner note sidecar bounds, UTF-8 and audible track changes",
+          case_liner_sidecar_loads_and_tracks_playback },
+        { "blind reveal, album premiere and memory pins follow playback",
+          case_listening_modes_follow_the_audible_track },
+        { "duration queue skips spoken tracks and improves its fit by swapping",
+          case_duration_queue_fits_with_a_swap },
+        { "listening rooms switch atomically and restore paused after reopen",
+          case_listening_rooms_switch_and_restore },
         { "lyric seek on Centre and Sonic DNA DNM1 similar queue",
           case_lyric_seek_and_sonic_dna_similar },
         { "prefs extra settings, queue, failure and settings.bin import",

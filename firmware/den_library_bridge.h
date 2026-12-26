@@ -135,6 +135,12 @@ typedef int (*den_library_settings_read_fn)(void *context, uint8_t *buffer,
 typedef int (*den_library_read_fn)(void *context, uint64_t offset, void *buffer,
                                    size_t length);
 
+typedef int (*den_library_sidecar_open_fn)(void *context, const char *path,
+    den_library_read_fn *read, void **read_context, uint64_t *size);
+
+#define DEN_LIBRARY_MOOD_TRACKS 20u
+#define DEN_LIBRARY_LINER_NOTE_BYTES 2048u
+
 /* §9.10's cover reader, injectable so a host suite can answer without a volume.
  * `path` is the one the bridge built ("/Covers/<16 hex>.rgb68"), `capacity` the
  * slot's exact length, and `out_size` the bytes the file actually had. Returns
@@ -352,6 +358,9 @@ typedef struct den_library_bridge
     void *lrc_context;
     den_library_settings_read_fn settings_read;
     void *settings_context;
+    den_library_sidecar_open_fn mood_open;
+    void *mood_context;
+    char liner_note[DEN_LIBRARY_LINER_NOTE_BYTES + 1u];
 
     /* Offline Sonic DNA "Find similar" matches loaded from Covers/<hash>.sim
      * (128-byte DNM1 record). Resolved against the open index so the router
@@ -548,6 +557,13 @@ uint32_t den_library_bridge_copy_audiobook_tracks(den_library_bridge *bridge,
  * bridge is not open. */
 uint32_t den_library_bridge_track_count(const den_library_bridge *bridge);
 
+/* Scan at most this many index records in file order. If nothing fits,
+ * return the shortest playable music track in that window. */
+#define DEN_LIBRARY_DURATION_SCAN 512u
+den_err den_library_bridge_build_duration(den_library_bridge *bridge,
+    uint16_t target_minutes, den_model_track *tracks, uint32_t capacity,
+    uint32_t *out_total_ms, uint32_t *out_count);
+
 /* §9.10's cover reader for a host suite (or a future in-memory volume). NULL
  * restores the default: the mounted volume's `/Covers` directory. */
 void den_library_bridge_set_cover_reader(den_library_bridge *bridge,
@@ -564,6 +580,20 @@ void den_library_bridge_waveform(den_library_bridge *bridge, uint64_t hash,
  * number of resolved similar tracks (0..DEN_UI_SIMILAR_MAX). */
 uint8_t den_library_bridge_load_similar(den_library_bridge *bridge,
                                         uint64_t content_hash);
+/* NULL restores the mounted HFS+ reader. The supplied source must read exact
+ * byte ranges and remain valid for the duration of a Mood Compass scan. */
+void den_library_bridge_set_mood_reader(den_library_bridge *bridge,
+    den_library_sidecar_open_fn open, void *context);
+
+/* Find the 20 closest distinct hashes, then resolve in that order. Returns
+ * the number of resolved tracks, or zero for an unavailable or invalid table. */
+uint16_t den_library_bridge_mood_tracks(den_library_bridge *bridge,
+    int8_t valence, int8_t arousal, den_model_track tracks[DEN_LIBRARY_MOOD_TRACKS]);
+
+/* Return the track's NUL-terminated UTF-8 note, or NULL. The bytes are owned
+ * by the bridge and may be replaced by the next load. */
+const char *den_library_bridge_load_liner_note(den_library_bridge *bridge,
+                                              uint64_t content_hash);
 /* Resolved similar tracks from the last load_similar call. */
 const den_model_track *den_library_bridge_similar_tracks(
     const den_library_bridge *bridge, uint8_t *out_count);
@@ -615,11 +645,12 @@ den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
 /* Resolve up to `count` 64-bit content hashes to track references. On a v1.1
  * index each hash is answered by den_model_library_find_by_hash (the hash
  * index, O(log tracks)); on a legacy v1 index one sequential walk resolves
- * them all. Unresolved slots receive DEN_MODEL_TRACK_NONE. */
-void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
-                                       const uint64_t *hashes,
-                                       uint16_t count,
-                                       den_model_track *out_tracks);
+ * them all. Missing hashes receive DEN_MODEL_TRACK_NONE. An index read
+ * failure returns DEN_ERR_STATE and leaves any unresolved slots empty. */
+den_err den_library_bridge_resolve_hashes(den_library_bridge *bridge,
+                                          const uint64_t *hashes,
+                                          uint16_t count,
+                                          den_model_track *out_tracks);
 
 /* Look up sparse seek anchor 0..11 via den_index_seek_anchor. */
 int den_library_bridge_seek_anchor(den_library_bridge *bridge,

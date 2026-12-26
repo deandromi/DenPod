@@ -457,6 +457,183 @@ static int lb_read_cover(den_library_bridge *b, uint64_t hash,
     return (size == capacity) ? 0 : -1;
 }
 
+const char *den_library_bridge_load_liner_note(den_library_bridge *bridge,
+                                              uint64_t content_hash)
+{
+    char path[48];
+    size_t size = 0u;
+
+    if (bridge == NULL || bridge->open == 0u || bridge->cover_read == NULL
+        || content_hash == 0u)
+        return NULL;
+    lb_cover_path(path, (uint32_t)sizeof path, content_hash, ".txt");
+    if (bridge->cover_read(bridge->cover_context, path, bridge->liner_note,
+                           DEN_LIBRARY_LINER_NOTE_BYTES, &size) != 0
+        || size == 0u || size > DEN_LIBRARY_LINER_NOTE_BYTES)
+        return NULL;
+    for (size_t i = 0u; i < size; ++i)
+    {
+        if (bridge->liner_note[i] == '\0')
+            return NULL;
+    }
+    bridge->liner_note[size] = '\0';
+    return bridge->liner_note;
+}
+
+#define LB_MOOD_ENTRY_BYTES 12u
+#define LB_MOOD_CHUNK_ENTRIES 32u
+
+struct lb_mood_candidate
+{
+    uint64_t hash;
+    uint32_t distance;
+};
+
+static uint32_t lb_mood_le32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8)
+        | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static int32_t lb_mood_axis(uint8_t byte)
+{
+    return byte < 128u ? (int32_t)byte : (int32_t)byte - 256;
+}
+
+static void lb_mood_rank(struct lb_mood_candidate *best, uint16_t *used,
+                         uint64_t hash, uint32_t distance)
+{
+    uint16_t at = 0u;
+    uint16_t end = *used;
+
+    while (at < end && (best[at].distance < distance
+           || (best[at].distance == distance && best[at].hash < hash)))
+    {
+        if (best[at].hash == hash)
+            return;
+        ++at;
+    }
+    if (at == DEN_LIBRARY_MOOD_TRACKS)
+        return;
+    /* A duplicate can re-enter only with a shorter distance. Reuse its slot
+     * as the end of the shift so the queue never repeats a hash. */
+    for (uint16_t i = at; i < end; ++i)
+    {
+        if (best[i].hash == hash)
+        {
+            end = i;
+            break;
+        }
+    }
+    if (end == DEN_LIBRARY_MOOD_TRACKS)
+        --end;
+    else if (end == *used)
+        ++*used;
+    while (end > at)
+    {
+        best[end] = best[end - 1u];
+        --end;
+    }
+    best[at] = (struct lb_mood_candidate){hash, distance};
+}
+
+void den_library_bridge_set_mood_reader(den_library_bridge *bridge,
+    den_library_sidecar_open_fn open, void *context)
+{
+    if (bridge != NULL)
+    {
+        bridge->mood_open = open;
+        bridge->mood_context = context;
+    }
+}
+
+uint16_t den_library_bridge_mood_tracks(den_library_bridge *bridge,
+    int8_t valence, int8_t arousal, den_model_track tracks[DEN_LIBRARY_MOOD_TRACKS])
+{
+    static const char path[] = "/.denpod/mood-compass.bin";
+    struct lb_mood_candidate best[DEN_LIBRARY_MOOD_TRACKS];
+    uint64_t hashes[DEN_LIBRARY_MOOD_TRACKS];
+    uint8_t bytes[LB_MOOD_CHUNK_ENTRIES * LB_MOOD_ENTRY_BYTES];
+    den_library_read_fn read;
+    void *context;
+    uint64_t size;
+    uint64_t offset = 12u;
+    uint32_t remaining;
+    uint32_t crc;
+    uint16_t used = 0u;
+    uint16_t resolved = 0u;
+
+    if (bridge == NULL || bridge->open == 0u || tracks == NULL
+        || valence < -100 || valence > 100 || arousal < -100 || arousal > 100)
+        return 0u;
+    if (bridge->mood_open != NULL)
+    {
+        if (bridge->mood_open(bridge->mood_context, path, &read, &context, &size) != 0)
+            return 0u;
+    }
+    else
+    {
+        if (bridge->has_filesystem == 0u
+            || den_hfs_filesystem_open_file(&bridge->filesystem, path, &bridge->aux_file)
+               != DEN_HFS_OK)
+            return 0u;
+        read = den_hfs_index_read;
+        context = &bridge->aux_file;
+        size = bridge->aux_file.size;
+    }
+    if (size < 16u || read == NULL || read(context, 0u, bytes, 12u) != 0
+        || lb_mood_le32(bytes) != 0x434d4e44u || lb_mood_le32(bytes + 4u) != 1u)
+        return 0u;
+    remaining = lb_mood_le32(bytes + 8u);
+    if (size != 16u + (uint64_t)remaining * LB_MOOD_ENTRY_BYTES)
+        return 0u;
+    crc = den_crc32c(0u, bytes, 12u);
+
+    /* Consume the entire file in fixed-size chunks. The shortlist is local
+     * until every entry and the trailing CRC have been validated. */
+    while (remaining != 0u)
+    {
+        uint32_t count = remaining < LB_MOOD_CHUNK_ENTRIES
+            ? remaining : LB_MOOD_CHUNK_ENTRIES;
+        uint32_t length = count * LB_MOOD_ENTRY_BYTES;
+
+        if (read(context, offset, bytes, length) != 0)
+            return 0u;
+        crc = den_crc32c(crc, bytes, length);
+        for (uint32_t i = 0u; i < length; i += LB_MOOD_ENTRY_BYTES)
+        {
+            const uint8_t *entry = bytes + i;
+            int32_t v = lb_mood_axis(entry[8]);
+            int32_t a = lb_mood_axis(entry[9]);
+            uint64_t hash = (uint64_t)lb_mood_le32(entry)
+                | ((uint64_t)lb_mood_le32(entry + 4u) << 32);
+            int32_t dv = v - valence;
+            int32_t da = a - arousal;
+
+            if (v < -100 || v > 100 || a < -100 || a > 100
+                || entry[10] != 0u || entry[11] != 0u)
+                return 0u;
+            if (hash != 0u)
+                lb_mood_rank(best, &used, hash, (uint32_t)(dv * dv + da * da));
+        }
+        offset += length;
+        remaining -= count;
+    }
+    if (read(context, offset, bytes, 4u) != 0 || lb_mood_le32(bytes) != crc)
+        return 0u;
+
+    for (uint16_t i = 0u; i < used; ++i)
+        hashes[i] = best[i].hash;
+    if (den_library_bridge_resolve_hashes(bridge, hashes, used, tracks) != DEN_OK)
+        return 0u;
+    for (uint16_t i = 0u; i < used; ++i)
+    {
+        if (tracks[i] != DEN_MODEL_TRACK_NONE)
+            tracks[resolved++] = tracks[i];
+    }
+    return resolved;
+}
+
 /* Clear any UI pointers still referencing an evicted (or invalidated) 68x68
  * cache slot so a drawn tile never displays the wrong cover's pixels. */
 static void lb_cover68_detach(den_library_bridge *b, const den_rgb565 *slot_ptr)
@@ -667,7 +844,7 @@ uint8_t den_library_bridge_load_similar(den_library_bridge *bridge,
         pcts[i] = data[112u + i];
     }
 
-    den_library_bridge_resolve_hashes(bridge, hashes, count, resolved);
+    (void)den_library_bridge_resolve_hashes(bridge, hashes, count, resolved);
     for (i = 0u; i < count; ++i)
     {
         if ((resolved[i] == DEN_MODEL_TRACK_NONE) || (hashes[i] == content_hash))
@@ -2846,6 +3023,8 @@ void den_library_bridge_init(den_library_bridge *bridge, den_app *app)
     bridge->lrc_context = NULL;
     bridge->settings_read = NULL;
     bridge->settings_context = NULL;
+    bridge->mood_open = NULL;
+    bridge->mood_context = NULL;
     bridge->error_code[0] = '\0';
     bridge->error_title[0] = '\0';
     bridge->error_detail[0] = '\0';
@@ -3423,6 +3602,112 @@ uint32_t den_library_bridge_track_count(const den_library_bridge *bridge)
     return bridge->library.counts.tracks;
 }
 
+typedef struct lb_duration_candidate
+{
+    den_model_track track;
+    uint32_t ms;
+    uint8_t selected;
+} lb_duration_candidate;
+
+/* Bounded workspace for the single-threaded bridge. Retaining the filtered
+ * candidates lets the swap pass run without re-reading the index. */
+static lb_duration_candidate s_duration_candidates[DEN_LIBRARY_DURATION_SCAN];
+
+den_err den_library_bridge_build_duration(den_library_bridge *bridge,
+    uint16_t target_minutes, den_model_track *tracks, uint32_t capacity,
+    uint32_t *out_total_ms, uint32_t *out_count)
+{
+    uint32_t target = (uint32_t)target_minutes * 60000u;
+    uint32_t scanned = lb_min_u32(den_library_bridge_track_count(bridge),
+                                  DEN_LIBRARY_DURATION_SCAN);
+    uint32_t candidates = 0u;
+    uint32_t shortest = 0u;
+    uint32_t total = 0u;
+    uint32_t count = 0u;
+    uint32_t swap_out = 0u;
+    uint32_t swap_in = 0u;
+    uint32_t gain = 0u;
+
+    if (tracks == NULL || capacity == 0u || out_total_ms == NULL ||
+        out_count == NULL || target_minutes < 10u || target_minutes > 180u)
+        return DEN_ERR_ARGUMENT;
+    *out_total_ms = 0u;
+    *out_count = 0u;
+
+    for (uint32_t i = 0u; i < scanned; ++i)
+    {
+        den_model_track track;
+        struct den_model_library_track_info info;
+        char path[513];
+
+        if (den_model_library_reference(&bridge->library, i, &track) != 0 ||
+            den_library_bridge_track_info(bridge, track, &info) != 0 ||
+            info.duration_ms == 0u || (info.flags & DEN_INDEX_FLAG_UNPLAYABLE) ||
+            info.format == DEN_INDEX_FORMAT_UNKNOWN ||
+            info.format > DEN_INDEX_FORMAT_AAC ||
+            den_model_library_path(&bridge->library, track, path, sizeof path) != 0 ||
+            lb_spoken_kind(path) != 0u)
+            continue;
+        lb_duration_candidate *candidate = &s_duration_candidates[candidates];
+        candidate->track = track;
+        candidate->ms = info.duration_ms;
+        candidate->selected = (uint8_t)(count < capacity &&
+                                         info.duration_ms <= target - total);
+        if (candidate->selected)
+        {
+            total += info.duration_ms;
+            ++count;
+        }
+        if (candidate->ms < s_duration_candidates[shortest].ms)
+            shortest = candidates;
+        ++candidates;
+    }
+
+    if (candidates == 0u)
+        return DEN_ERR_STATE;
+    if (count == 0u)
+    {
+        s_duration_candidates[shortest].selected = 1u;
+        total = s_duration_candidates[shortest].ms;
+    }
+    else if (total < target)
+    {
+        /* Replace at most one chosen track, using the best improvement among
+         * all pairs. Ties keep the earlier candidates in index order. */
+        for (uint32_t i = 0u; i < candidates; ++i)
+        {
+            if (!s_duration_candidates[i].selected)
+                continue;
+            uint32_t old_ms = s_duration_candidates[i].ms;
+            for (uint32_t j = 0u; j < candidates; ++j)
+            {
+                uint32_t new_ms = s_duration_candidates[j].ms;
+                if (!s_duration_candidates[j].selected && new_ms > old_ms &&
+                    new_ms - old_ms <= target - total && new_ms - old_ms > gain)
+                {
+                    swap_in = j;
+                    swap_out = i;
+                    gain = new_ms - old_ms;
+                }
+            }
+        }
+        if (gain != 0u)
+        {
+            s_duration_candidates[swap_out].selected = 0u;
+            s_duration_candidates[swap_in].selected = 1u;
+            total += gain;
+        }
+    }
+    count = 0u;
+    for (uint32_t i = 0u; i < candidates; ++i)
+        if (s_duration_candidates[i].selected)
+            tracks[count++] = s_duration_candidates[i].track;
+
+    *out_count = count;
+    *out_total_ms = total;
+    return DEN_OK;
+}
+
 uint32_t den_library_bridge_album_track_count(
     const den_library_bridge *bridge)
 {
@@ -3596,45 +3881,53 @@ void den_library_bridge_close(den_library_bridge *bridge)
 {
     if (bridge == NULL)
         return;
+    if (bridge->app != NULL)
+        den_ui_now_playing_set_liner_note(&bridge->app->ui_router.now_playing, NULL);
     den_library_bridge_init(bridge, bridge->app);
 }
 
-void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
-                                       const uint64_t *hashes,
-                                       uint16_t count,
-                                       den_model_track *out_tracks)
+den_err den_library_bridge_resolve_hashes(den_library_bridge *bridge,
+                                          const uint64_t *hashes,
+                                          uint16_t count,
+                                          den_model_track *out_tracks)
 {
     uint32_t i;
     uint16_t j;
     uint16_t remaining = 0u;
 
-    if ((out_tracks == NULL) || (count == 0u))
-        return;
+    if (count == 0u)
+        return DEN_OK;
+    if (out_tracks == NULL)
+        return DEN_ERR_ARGUMENT;
     for (j = 0u; j < count; ++j)
     {
         out_tracks[j] = DEN_MODEL_TRACK_NONE;
         if ((hashes != NULL) && (hashes[j] != 0u))
             ++remaining;
     }
-    if ((bridge == NULL) || (bridge->open == 0u) || (hashes == NULL)
-        || (remaining == 0u))
-    {
-        return;
-    }
+    if (hashes == NULL)
+        return DEN_ERR_ARGUMENT;
+    if (bridge == NULL || bridge->open == 0u)
+        return DEN_ERR_STATE;
+    if (remaining == 0u)
+        return DEN_OK;
     if (den_index_has_dirs(&bridge->index) != 0)
     {
+        den_err status = DEN_OK;
         /* v1.1: every hash through the hash index, O(Q log tracks). */
         for (j = 0u; j < count; ++j)
         {
             den_model_track track = DEN_MODEL_TRACK_NONE;
 
-            if ((hashes[j] != 0u)
-                && (den_model_library_find_by_hash(&bridge->library, hashes[j],
-                                                   &track)
-                    == DEN_MODEL_LIBRARY_OK))
+            if (hashes[j] == 0u)
+                continue;
+            int rc = den_model_library_find_by_hash(&bridge->library, hashes[j], &track);
+            if (rc == DEN_MODEL_LIBRARY_OK)
                 out_tracks[j] = track;
+            else if (rc != DEN_MODEL_LIBRARY_ERR_RANGE)
+                status = DEN_ERR_STATE;
         }
-        return;
+        return status;
     }
     /* Legacy v1: one sequential walk resolves them all. */
     for (i = 0u; (i < bridge->index.header.records) && (remaining > 0u); ++i)
@@ -3645,7 +3938,7 @@ void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
         if (den_index_record(&bridge->index, &bridge->cache, i, &rec)
             != DEN_INDEX_OK)
         {
-            break;
+            return DEN_ERR_STATE;
         }
         if (rec.content_hash == 0u)
             continue;
@@ -3659,7 +3952,7 @@ void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
                     if (den_model_library_reference(&bridge->library, i, &trk)
                         != DEN_MODEL_LIBRARY_OK)
                     {
-                        break;
+                        return DEN_ERR_STATE;
                     }
                 }
                 out_tracks[j] = trk;
@@ -3667,6 +3960,7 @@ void den_library_bridge_resolve_hashes(den_library_bridge *bridge,
             }
         }
     }
+    return DEN_OK;
 }
 
 den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,
