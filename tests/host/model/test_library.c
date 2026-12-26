@@ -1050,6 +1050,52 @@ static int test_one_album_run_longer_than_a_page(void)
     return 0;
 }
 
+static int test_strict_text_validates_before_classifying_buffer(void)
+{
+    struct den_model_library local_library;
+    struct index_fixture fixture;
+    struct memory_file source;
+    struct den_index_record record;
+    den_model_track track;
+    char out[129];
+    char unchanged[sizeof out];
+    CHECK_EQ(open_local(&local_library, &fixture, &source, 26u), 0);
+    struct den_index *index = local_library.index;
+    struct den_index_cache *local_cache = local_library.cache;
+    CHECK_EQ(den_index_record(index, local_cache, 0u, &record), DEN_INDEX_OK);
+    CHECK_EQ(den_model_library_reference(&local_library, 0u, &track), DEN_MODEL_LIBRARY_OK);
+    char *text = (char *)fixture.bytes + index->header.text_offset + record.title_offset;
+    CHECK(index->header.text_bytes - record.title_offset >= sizeof out);
+    memset(text, 'a', sizeof out);
+    text[127] = '\0';
+    den_index_cache_clear(local_cache);
+    memset(unchanged, 'x', sizeof unchanged);
+    memcpy(out, unchanged, sizeof out);
+    CHECK_EQ(den_model_library_title(&local_library, track, out, 127u),
+             DEN_MODEL_LIBRARY_ERR_BUFFER);
+    CHECK(memcmp(out, unchanged, sizeof out) == 0);
+    CHECK_EQ(den_model_library_title(&local_library, track, out, 128u),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(strlen(out), 127u);
+    CHECK_EQ(out[128], 'x');
+
+    text[127] = 'a';
+    index->header.text_bytes = record.title_offset + 128u;
+    den_index_cache_clear(local_cache);
+    memcpy(out, unchanged, sizeof out);
+    CHECK_EQ(den_model_library_title(&local_library, track, out, 127u),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(den_model_library_index_error(&local_library), DEN_INDEX_ERR_HEADER);
+    CHECK(memcmp(out, unchanged, sizeof out) == 0);
+    index->header.text_bytes = record.title_offset;
+    CHECK_EQ(den_model_library_title(&local_library, track, out, sizeof out),
+             DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
+    CHECK_EQ(den_model_library_index_error(&local_library), DEN_INDEX_ERR_RANGE);
+    CHECK(memcmp(out, unchanged, sizeof out) == 0);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 static int test_display_text_fits_and_truncates_ascii(void)
 {
     struct den_index_record record;
@@ -1690,6 +1736,8 @@ static int test_v1_direct_access_matches_the_walks(void)
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "strict text preserves malformed and buffer refusals",
+          test_strict_text_validates_before_classifying_buffer },
         { "open counts the kinds", test_open_counts_the_kinds },
         { "the artist list is the display-name order",
           test_the_artist_list_is_the_display_name_order },

@@ -79,14 +79,6 @@ static int library_error(struct den_model_library *library, int error)
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
     case DEN_INDEX_ERR_IO:
         return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
-    case DEN_INDEX_ERR_BUFFER:
-        /* Only the text path can see an index BUFFER, and it has already checked
-         * the string's length against the caller's capacity (text_for). So this
-         * cannot mean the caller's buffer: it means the text disagreed with
-         * itself between the counting read and the decoding one, which is the
-         * index's format. This module's own BUFFER is returned by text_for, and
-         * only there. */
-        return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
     default:
         return DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT;
     }
@@ -715,50 +707,12 @@ int den_model_library_track(struct den_model_library *library,
 
 /*
  * Whether `[offset, offset + length)` lies inside the index's text region.
- * One bounds check for both text readers below: text_length asks for one byte
- * (its NUL), the display accessor for the caller's whole length. The sum is
- * 64-bit, so a wrapped 32-bit offset-plus-length cannot pass as a small range
- * inside the pool.
+ * Use a 64-bit sum so a wrapped offset plus length cannot pass the check.
  */
 static int text_range_ok(const struct den_index *index, uint32_t offset,
                          uint32_t length)
 {
     return (uint64_t)offset + (uint64_t)length <= index->header.text_bytes;
-}
-
-/*
- * The length of the string at `offset`, without writing one: the same byte walk
- * den_index_text does, but counting. A text accessor uses it to refuse a buffer
- * that is too small before the caller's bytes are touched; it is not a second
- * text reader, because den_index_text still does the decoding afterwards.
- */
-static int text_length(struct den_index *index, struct den_index_cache *cache,
-                       uint32_t offset, size_t *length)
-{
-    uint64_t limit;
-    uint64_t base;
-    size_t used = 0;
-
-    if (!text_range_ok(index, offset, 1u))
-        return DEN_INDEX_ERR_RANGE;
-
-    base = index->header.text_offset + offset;
-    limit = index->header.text_bytes - offset;
-
-    while ((uint64_t)used < limit)
-    {
-        uint8_t byte = 0;
-        int rc = den_index_cache_read(cache, index, base + used, &byte, 1);
-        if (rc != DEN_INDEX_OK)
-            return rc;
-        if (byte == 0)
-        {
-            *length = used;
-            return DEN_INDEX_OK;
-        }
-        ++used;
-    }
-    return DEN_INDEX_ERR_HEADER;
 }
 
 static int text_for(struct den_model_library *library, den_model_track track,
@@ -799,17 +753,17 @@ static int text_for(struct den_model_library *library, den_model_track track,
         break;
     }
 
-    rc = text_length(library->index, library->cache, offset, &length);
+    /* Validate the complete field before classifying a small buffer. */
+    rc = den_index_text_length(library->index, library->cache, offset,
+                               SIZE_MAX, &length);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
     if ((uint64_t)length + 1u > (uint64_t)capacity)
         return DEN_MODEL_LIBRARY_ERR_BUFFER;
 
-    /* The length was just checked against `capacity`, so an index BUFFER here
-     * cannot mean the caller's buffer; library_error maps it as the format
-     * disagreement it is. */
-    rc = den_index_text(library->index, library->cache, offset, buffer,
-                        capacity);
+    rc = den_index_cache_read(library->cache, library->index,
+                              library->index->header.text_offset + offset,
+                              buffer, length + 1u);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
     return DEN_MODEL_LIBRARY_OK;
