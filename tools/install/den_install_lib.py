@@ -75,7 +75,7 @@ INDEX_PAGE_SHIFT = 12
 INDEX_RECORD_BYTES = 64
 INDEX_ANCHOR_COUNT = 27
 
-DEVICE_JSON_VERSION = "0.1.2"
+DEVICE_JSON_VERSION = "0.2.0"
 DEVICE_JSON_BOARD_ID = 1
 
 _DISK_RE = re.compile(r"^disk[0-9]+$")
@@ -486,7 +486,7 @@ def make_device_json_bytes(
     name: str,
     *,
     version: str = DEVICE_JSON_VERSION,
-    bootloader: str = "0.1.2",
+    bootloader: str = "0.2.0",
     board_id: int = DEVICE_JSON_BOARD_ID,
 ) -> bytes:
     """`.denpod/device.json` as the companion's `DeviceJSONFile` encodes it.
@@ -741,7 +741,7 @@ def _revalidate_destructive_target(target, disk, allow_disk_image, before,
 
 
 def write_bootstrap(mount, name, *, force=False, version=DEVICE_JSON_VERSION,
-                    bootloader="0.1.2", board_id=DEVICE_JSON_BOARD_ID):
+                    bootloader="0.2.0", board_id=DEVICE_JSON_BOARD_ID):
     """Write `<mount>/denpod-index` and `<mount>/.denpod/device.json`.
 
     The index is written only when absent (or `--force`): a volume that
@@ -1335,7 +1335,7 @@ def build_parser():
                    help="rewrite denpod-index even when one is present")
     p.add_argument("--version", default=DEVICE_JSON_VERSION,
                    help="device.json version (default %(default)s)")
-    p.add_argument("--bootloader", default="0.1.2",
+    p.add_argument("--bootloader", default="0.2.0",
                    help="device.json bootloader version (default %(default)s)")
     p.add_argument("--board-id", type=int, default=DEVICE_JSON_BOARD_ID,
                    help="device.json board id (default %(default)s)")

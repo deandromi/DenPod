@@ -21,25 +21,30 @@ DenPod is (so far) a very stable and lightweight firmware/bootloader for the iPo
 
 This header is for a list that continues to grow for facts about DenPod. In the list as seen below are future goals and the things already present that DenPod aims for:
 
-- Complete stable Semi-automatic installation (close to finished)
-- Easy installation (close to finished)
-- Extreme power-efficiency (half-way there)
-- Consistent UI everywhere (half-way there)
-- Wide range of supported audio codecs (half-way there (currently supported: FLAC, ALAC, WAV, AIFF, MP3 & AAC-LC))
+- Complete stable Semi-automatic installation (finished and tested, including 24-hour resumable First Install)
+- Easy installation (finished and tested, with guided setup in DenPod.app and Homebrew support)
+- Extreme power-efficiency (mostly finished and tested (3-tier CPU scaling, WFI idle, dark/paused/static LCD flush skipping, cached turntable base, anti-brownout Charge Hold below 3.670 V with 3.790 V recovery and bootloader pre-charge); full real-world battery measurements in progress)
+- Consistent UI everywhere (finished and tested (unified DenPod museum design across the iPod and the macOS companion app, Beside cover and Sleeve layouts, Studio/Playhead/Waveform progress bars, animated turntable beside lyrics))
+- Wide range of supported audio codecs (finished and tested (currently supported: FLAC, ALAC, WAV, AIFF, MP3 & AAC-LC, including 32/44.1/48 kHz and gapless playback))
 - Complete anti-corruption prevention against loss of **Music** files (finished and tested)
-- Bit-perfect audio (almost technically finished, not tested)
-- Built to sustain a giant library of music (closed to finished)
-- Safer updates and repairs (tested on the Mac, recovery still needs device testing)
+- Bit-perfect audio (technically finished, ReplayGain & 10-band EQ included, bit-exact hardware output measurement still pending)
+- Built to sustain a giant library of music (finished and tested (chunked index text decoding, sorted-merge batch hash lookups, fast v1.1 index writer and cached disk playlist windows))
+- Safer updates and repairs (finished and tested (dual-slot A/B firmware updates, signing-key verification before flashing, confirmed-slot protection and verified file repair))
 - No user facing annoyances (finished, always kept measure with during development)
-- True shuffling (technically finished, not tested)
-- Quick repair options (finished, partially tested)
-- Fun games designed for the wheel (finished and tested (current games: sudoku & 2048)); saving and restoring progress across a power cycle is host-tested, not yet device-run
+- True shuffling (finished and tested (smart shuffle following logical queue order))
+- Quick repair options (finished and tested)
+- Fun games designed for the wheel (finished and tested (current games: Sudoku, 2048, Chess, Needle Drop & Music Timeline, all with saved progress and round history/replays))
 - More media kinds (finished (current media kinds include: Music, Podcasts, Audiobooks & games))
-- Podcast/audiobooks feed watching (technically finished, not tested; companion podcast persistence, refresh-all, OPML import/export and bulk download are host-tested, not yet device-run)
+- Podcast/audiobooks feed watching (finished and tested (companion podcast persistence, refresh-all, OPML import/export and on-demand bulk episode downloads))
+- Offline Sonic DNA & Mood Compass (finished and tested (8-band acoustic fingerprint, Find Similar on the iPod and Mac, and an 8-direction integer-only Mood Compass))
+- Seekable timed lyrics & full-text lyric search (finished and tested (scroll timed lyrics beside the turntable on the iPod to jump to any line, search lyric phrases anywhere in the Mac app))
+- Focused listening modes on the iPod (finished and tested (Blind Listening, Album Premiere, One Perfect Hour, three persistent Listening Rooms, Memory Pins & Personal Liner Notes))
+- Companion Discover & Studio workspace (finished and tested (Musical Journey, Mastering Vault A/B alignment, Intelligent Transitions, Mixtape Studio, read-only Library Archaeology, Musical X-Ray credits, Digital Box Sets, Library Time Capsule & offline DenPod Radio))
+- Calm daily library & sync tools on macOS (finished and tested (Find Everywhere with ⌘F, persistent search/sort/filter, one-click Sync Preview, visible sync & lyric warnings, and an actionable flat Storage & Device Health ledger))
 
 ## Installation
 
-**0.1.2 (Fix-1)** includes the bootloader in Mac build 5 and as a separate download. If you built DenPod locally, check which key signed your firmware before changing anything. A release bootloader refuses development firmware even when the version numbers match. If your iPod is already restarting, keep your backup and avoid First Install.
+**0.2** includes the release bootloader in `DenPod.app` (build 6) and as a separate download. If you built DenPod locally, check which key signed your firmware before changing anything. A release bootloader refuses development firmware even when the version numbers match. If your iPod is already restarting, keep your backup and avoid First Install.
 
 Open **DenPod.app** to start First Install. Choose **Set up my iPod** or **Explore first**. You can reopen setup from **Updates & Repair**. First Install erases the selected disk. Check the disk and choose a verified backup before continuing.
 

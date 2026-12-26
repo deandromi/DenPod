@@ -239,7 +239,7 @@ jobs:
               shutil.copyfile(
                   boot_path,
                   os.path.join(out_dir, "DenPod-bootloader-ipod6g.ipod"))
-              boot_version = "0.1.2"
+              boot_version = "0.2.0"
               print("§14.6 records a hardware run for %s; shipping the bootloader"
                     % boot_sha[:12])
           else:
@@ -266,7 +266,7 @@ jobs:
             --bootloader build/bootloader/bootloader-ipod6g.ipod \
             --firmware build/firmware/firmware.bin \
             --boot-version "$BOOT_VER" \
-            --fw-version 0.1.2 \
+            --fw-version 0.2.0 \
             --out "$RUNNER_TEMP/release-device/denpod-update-manifest"
 
       - name: Upload device assets
