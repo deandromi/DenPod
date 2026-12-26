@@ -85,6 +85,12 @@ static uint8_t s_battery_seen;
 static den_battery_status s_battery_last;
 static uint8_t s_battery_valid;
 static uint8_t s_battery_failures;
+static den_power_guard s_battery_guard;
+static uint32_t s_supply_ms;
+static uint8_t s_power_supplies;
+
+#define DEN_MAIN_CHARGE_BATTERY_MS 1000u
+#define DEN_MAIN_CHARGE_SUPPLY_MS 100u
 
 /* The hold switch, read at the wheel's own cadence: the PMU read behind
  * den_board_6g_hold is I2C, so it is throttled to every 20 ms here and the
@@ -174,41 +180,157 @@ static uint32_t fw_wheel_read(void)
     return raw;
 }
 
-/* §3.6's charging screen, on the PMU's own cadence: one ADC conversion every
- * two seconds, and the screen decides for itself whether the cable owns it. A
- * refused reading keeps the previous one — but only briefly: three refusals
- * in a row (the PMU is not answering at all) are applied as "no cable", so
- * the Charging screen leaves cleanly instead of standing on a dead reading
- * forever. A single success resets the count. */
-static void fw_poll_battery(uint32_t now)
+static den_power_supply fw_read_supply(void)
+{
+    if (den_pmu_read_supplies(&s_pmu, &s_power_supplies) != DEN_OK)
+        return DEN_POWER_SUPPLY_UNKNOWN;
+    return s_power_supplies != 0u ? DEN_POWER_SUPPLY_PRESENT
+                                  : DEN_POWER_SUPPLY_ABSENT;
+}
+
+static void fw_set_charge_hold(uint8_t held)
+{
+    den_app_set_charge_hold(&s_app, held);
+    den_usb_bridge_set_charge_hold(&s_usb, held);
+    if (held == 0u)
+    {
+        if (den_board_6g_set_cpu_perf(&s_pmu, DEN_BOARD_PERF_NORMAL) == DEN_OK)
+            s_perf_level = DEN_BOARD_PERF_NORMAL;
+        return;
+    }
+
+    /* Park an already-running drive; never wake a sleeping drive for a
+     * state append. An older bootloader may have left an unbound rail on. */
+    if (s_storage.open != 0u)
+        (void)den_storage_sleep(&s_storage, 1u);
+    else if (s_usb.rail_on == 0u)
+        (void)den_board_6g_ata_power(&s_pmu, 0u);
+    if (den_board_6g_set_cpu_perf(&s_pmu, DEN_BOARD_PERF_CRUISE) == DEN_OK)
+        s_perf_level = DEN_BOARD_PERF_CRUISE;
+}
+
+static void fw_poll_battery(uint32_t now, uint8_t force)
 {
     den_battery_status batt;
+    den_power_mode previous = s_battery_guard.mode;
+    den_power_supply supply;
+    uint32_t interval = (previous == DEN_POWER_CHARGE_HOLD)
+        ? DEN_MAIN_CHARGE_BATTERY_MS : s_battery_interval_ms;
+    uint8_t initial = (uint8_t)(s_battery_seen == 0u);
+    uint8_t valid;
+    uint16_t millivolts;
 
-    if ((s_battery_seen != 0u)
-        && ((uint32_t)(now - s_battery_ms) < s_battery_interval_ms))
+    if ((force == 0u || previous == DEN_POWER_CHARGE_HOLD)
+        && s_battery_seen != 0u && now - s_battery_ms < interval)
+    {
+        if (previous == DEN_POWER_CHARGE_HOLD
+            && now - s_supply_ms >= DEN_MAIN_CHARGE_SUPPLY_MS)
+        {
+            s_supply_ms = now;
+            if (fw_read_supply() == DEN_POWER_SUPPLY_ABSENT)
+                (void)den_power_guard_sample(&s_battery_guard, 0u,
+                                              DEN_POWER_SUPPLY_ABSENT);
+        }
         return;
+    }
+
     s_battery_seen = 1u;
     s_battery_ms = now;
-    if (den_board_6g_battery(&s_pmu, &batt) == DEN_OK)
+    s_supply_ms = now;
+    valid = (uint8_t)(den_board_6g_battery(&s_pmu, &batt) == DEN_OK);
+    supply = fw_read_supply();
+    if (valid != 0u && supply == DEN_POWER_SUPPLY_UNKNOWN
+        && (batt.usb_present != 0u || batt.charging != 0u || batt.full != 0u))
+        supply = DEN_POWER_SUPPLY_PRESENT;
+    millivolts = (valid != 0u) ? batt.millivolts : 0u;
+    if (initial != 0u)
+        (void)den_power_guard_start(&s_battery_guard, millivolts, supply);
+    else
+        (void)den_power_guard_sample(&s_battery_guard, millivolts, supply);
+    if (s_battery_guard.mode == DEN_POWER_OFF)
+        return;
+    if (previous != s_battery_guard.mode)
+        fw_set_charge_hold((uint8_t)(s_battery_guard.mode == DEN_POWER_CHARGE_HOLD));
+
+    if (valid != 0u)
     {
         s_battery_last = batt;
         s_battery_valid = 1u;
         s_battery_failures = 0u;
         (void)den_app_update_battery(&s_app, &batt, s_usb.active);
     }
-    else if (s_battery_valid != 0u)
+    else if (s_battery_valid != 0u && supply == DEN_POWER_SUPPLY_ABSENT
+             && ++s_battery_failures >= 3u)
     {
-        s_battery_failures++;
-        if (s_battery_failures >= 3u)
-        {
-            den_battery_status gone = s_battery_last;
+        den_battery_status gone = s_battery_last;
 
-            gone.usb_present = 0u;
-            gone.charging = 0u;
-            gone.full = 0u;
-            (void)den_app_update_battery(&s_app, &gone, s_usb.active);
-            s_battery_failures = 0u;
-        }
+        gone.usb_present = 0u;
+        gone.charging = 0u;
+        gone.full = 0u;
+        (void)den_app_update_battery(&s_app, &gone, s_usb.active);
+        s_battery_failures = 0u;
+    }
+}
+
+static void fw_power_off(uint8_t low_battery) __attribute__((noreturn));
+
+static void fw_power_off(uint8_t low_battery)
+{
+    if (low_battery != 0u)
+        den_playback_bridge_charge_hold(&s_playback);
+    if (den_board_6g_set_cpu_perf(&s_pmu, DEN_BOARD_PERF_NORMAL) == DEN_OK)
+        s_perf_level = DEN_BOARD_PERF_NORMAL;
+    if (s_storage.open != 0u && s_library.open != 0u
+        && (low_battery == 0u || s_storage.disk_sleeping == 0u))
+        den_playback_bridge_save_queue(&s_playback);
+
+    if (low_battery == 0u)
+        den_playback_bridge_stop(&s_playback);
+    (void)den_codec_power_off(&s_codec);
+    (void)den_i2s_stop(&s_i2s);
+    den_app_blank_display(&s_app);
+    den_usb_bridge_shutdown(&s_usb);
+    den_storage_release(&s_storage);
+    for (;;)
+    {
+        (void)den_board_6g_power_off(&s_pmu);
+        (void)den_board_6g_idle_us(1000000u);
+    }
+}
+
+/* The low-load pass still runs input, display and USB power negotiation.
+ * Media access and reset/standby requests belong to the normal loop. */
+static uint8_t fw_service_charge_hold(uint32_t now)
+{
+    uint32_t idle_us;
+
+    if (s_battery_guard.mode == DEN_POWER_OFF)
+        fw_power_off(1u);
+    if (s_battery_guard.mode != DEN_POWER_CHARGE_HOLD)
+        return 0u;
+
+    (void)den_app_poll(&s_app);
+    if (now - s_usb_poll_ms >= DEN_MAIN_POLL_MS)
+    {
+        s_usb_poll_ms = now;
+        den_usb_bridge_poll(&s_usb);
+    }
+    idle_us = den_app_desired_idle_us(&s_app, 0u, 0u);
+    if ((s_power_supplies & DEN_PMU_SUPPLY_USB) != 0u && idle_us > DEN_MAIN_POLL_MS * 1000u)
+        idle_us = DEN_MAIN_POLL_MS * 1000u;
+    (void)den_board_6g_idle_us(idle_us);
+    return 1u;
+}
+
+static void fw_wait_for_charge_recovery(uint8_t force_sample)
+{
+    for (;;) {
+        uint32_t now = fw_clock_ms(NULL);
+
+        fw_poll_battery(now, force_sample);
+        if (fw_service_charge_hold(now) == 0u)
+            return;
+        force_sample = 0u;
     }
 }
 
@@ -401,6 +523,7 @@ static void fw_check_staged_update(void)
         if (s_playback.app != NULL)
             den_playback_bridge_stop(&s_playback);
         den_storage_release(&s_storage);
+        fw_wait_for_charge_recovery(1u);
         den_power_reset();
     }
     else if ((res >= DEN_UPDATE_REFUSED_FORMAT)
@@ -589,6 +712,11 @@ void den_main(void)
         }
     }
 
+    /* Older bootloaders can hand off with a depleted cell and VBUS high.
+     * Check before this firmware opens storage or powers the codec. */
+    den_app_set_lcd_clock(&s_app, fw_lcd_clock_cb, NULL);
+    fw_wait_for_charge_recovery(0u);
+
     /* §9.5: the drive, then the state partition through the window the MBR
      * named. A cable on the port at boot does not skip this open: the
      * bridge polls beside the open drive in its pre-ATA states and the
@@ -682,10 +810,13 @@ void den_main(void)
 
         if (s_update_confirmed != 0u)
             den_app_confirm_update(&s_app);
-        fw_poll_battery(fw_clock_ms(NULL));
 
         for (;;) {
             uint32_t now = fw_clock_ms(NULL);
+
+            fw_poll_battery(now, 0u);
+            if (fw_service_charge_hold(now) != 0u)
+                continue;
 
             if (den_app_poll(&s_app) == DEN_ERR_TIMEOUT) {
                 den_power_reset();
@@ -707,37 +838,16 @@ void den_main(void)
                 }
             }
 
-            /* §4.1's sleep timer fired, or §6.6's auto-standby came due:
-             * den_app has already cleared its timer, dropped the light and
-             * marked the flag. The program turns the device off through the
-             * PMU's own standby path (GOSTDBY) — the same act as the power
-             * button — stepping the CPU back to NORMAL first, saving the
-             * queue while the drive is still open, and stopping the cable,
-             * the codec and the drive in that order, so a write is never
-             * cut in half. */
-            if ((s_app.auto_standby_due != 0u)
-                || (s_app.sleep_expired != 0u)) {
+            if (s_app.auto_standby_due != 0u || s_app.sleep_expired != 0u) {
+                fw_poll_battery(now, 1u);
+                if (fw_service_charge_hold(now) != 0u)
+                    continue;
+                if (fw_read_supply() == DEN_POWER_SUPPLY_ABSENT)
+                    fw_power_off(0u);
+                if (s_app.sleep_expired != 0u)
+                    den_playback_bridge_charge_hold(&s_playback);
                 s_app.auto_standby_due = 0u;
                 s_app.sleep_expired = 0u;
-                if (den_board_6g_set_cpu_perf(&s_pmu,
-                                              DEN_BOARD_PERF_NORMAL) == DEN_OK) {
-                    s_perf_level = DEN_BOARD_PERF_NORMAL;
-                }
-                if ((s_storage.open != 0u) && (s_library.open != 0u)) {
-                    den_playback_bridge_save_queue(&s_playback);
-                }
-                den_playback_bridge_stop(&s_playback);
-                (void)den_codec_power_off(&s_codec);
-                (void)den_i2s_stop(&s_i2s);
-                (void)den_bringup_sleep(&s_app.bringup);
-                (void)den_board_6g_lcd_clock(0u);
-                den_usb_bridge_shutdown(&s_usb);
-                den_storage_release(&s_storage);
-                if (den_board_6g_power_off(&s_pmu) != DEN_OK) {
-                    den_power_reset();
-                }
-                for (;;) {
-                }
             }
 
             /* Wave 4's per-pass power state, before anything polls at a
@@ -746,8 +856,8 @@ void den_main(void)
              * USB to 100 ms), and the clickwheel rail, which follows Hold so
              * the wheel controller is unpowered exactly while it is blocked.
              * The standby interlock is assigned after both polls below. */
-            if ((s_app.light_off != 0u) && (s_usb.vbus == 0u)
-                && (s_usb.active == 0u)) {
+            if ((s_app.light_off != 0u) && (s_power_supplies == 0u)
+                && (s_usb.vbus == 0u) && (s_usb.active == 0u)) {
                 s_battery_interval_ms = DEN_MAIN_BATTERY_DARK_MS;
                 s_hold_interval_ms = 2u * DEN_MAIN_POLL_MS;
                 s_usb_interval_ms = DEN_MAIN_POLL_DARK_MS;
@@ -776,10 +886,20 @@ void den_main(void)
              * settle, before any IDENTIFY is attempted. */
             if ((fw_bridge_poll_allowed() != 0u)
                 && ((uint32_t)(now - s_usb_poll_ms) >= s_usb_interval_ms)) {
+                uint8_t had_vbus = s_usb.vbus;
+
                 s_usb_poll_ms = now;
                 den_usb_bridge_poll(&s_usb);
+                if (s_usb.vbus != had_vbus) {
+                    fw_poll_battery(now, 1u);
+                    if (fw_service_charge_hold(now) != 0u)
+                        continue;
+                }
             }
             if (s_usb.should_reset != 0u) {
+                fw_poll_battery(now, 1u);
+                if (fw_service_charge_hold(now) != 0u)
+                    continue;
                 den_power_reset();
             }
             if ((s_usb.active != 0u) && (s_usb_session_owned == 0u)) {
@@ -852,16 +972,12 @@ void den_main(void)
                 }
             }
 
-            /* §3.6's cable, after USB data state settles so a host connection
-             * enters Sync first and Charging stays for wall adapters. */
-            fw_poll_battery(now);
-
             /* One standby-interlock owner, after both USB and battery polling:
              * an older battery answer can neither clear a newer VBUS sample
              * nor set the flag after the cable has gone. Plugged VBUS, a USB
              * session, or the Charging screen all block automatic standby. */
             s_app.charging_active =
-                ((s_usb.vbus != 0u) || (s_usb.active != 0u)
+                ((s_power_supplies != 0u) || (s_usb.vbus != 0u) || (s_usb.active != 0u)
                  || (s_app.ui_router.active == DEN_UI_SCREEN_CHARGING))
                     ? 1u
                     : 0u;

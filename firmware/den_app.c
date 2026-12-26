@@ -27,6 +27,11 @@
  * multiplies with it. */
 #define APP_US_PER_MS 1000u
 
+/* Chosen charge-hold caps: six-bit LEDOUT and a short status-view window. */
+#define APP_CHARGE_HOLD_LIGHT 4u
+#define APP_CHARGE_HOLD_LIGHT_MS 5000u
+#define APP_CHARGE_HOLD_STATUS "Charging before playback"
+
 /* §4.4's knob when nothing has ever been stored. The middle of the 0..255
  * ladder, and deliberately not 0: a first boot at silence looks like a fault. */
 
@@ -85,37 +90,20 @@ static void app_snapshot_take(den_app *app)
     app->last_drawn_playing = app->ui_router.now_playing.playing;
     app->last_drawn_track_hash =
         (app->playback != NULL) ? app->playback->current_hash : 0u;
-    /* The rest of the drawn picture, so the poll can tell "only the clock
-     * moved" from "the screen changed" (Wave 4's clock-band redraw). The
-     * track hash above guards the text buffers the bridge rewrites in
-     * place: a new track is a full draw even when a pointer is reused. */
-    app->snap_title = app->ui_router.now_playing.title;
-    app->snap_artist = app->ui_router.now_playing.artist;
-    app->snap_album = app->ui_router.now_playing.album;
-    app->snap_track_of = app->ui_router.now_playing.track_of;
-    app->snap_cover = app->ui_router.now_playing.cover_112;
-    app->snap_lyrics = app->ui_router.now_playing.lyrics;
-    app->snap_lyric_count = app->ui_router.now_playing.lyric_count;
-    app->snap_lyric_first = app->ui_router.now_playing.lyric_first;
-    app->snap_lyric_selected = app->ui_router.now_playing.lyric_selected;
-    app->snap_lyric_browsing = app->ui_router.now_playing.lyric_browsing;
-    app->snap_queue = app->ui_router.now_playing.queue;
-    app->snap_queue_count = app->ui_router.now_playing.queue_count;
-    app->snap_queue_selected = app->ui_router.now_playing.queue_selected;
-    app->snap_queue_first = app->ui_router.now_playing.queue_first;
-    app->snap_queue_base = app->ui_router.now_playing.queue_base;
-    app->snap_queue_window = app->ui_router.now_playing.queue_window;
-    app->snap_queue_count_text =
-        app->ui_router.now_playing.queue_count_text;
-    app->snap_view = app->ui_router.now_playing.view;
-    app->snap_shuffle = app->ui_router.now_playing.shuffle;
-    app->snap_repeat = app->ui_router.now_playing.repeat;
-    app->snap_player = app_player_style(&app->ui_router.now_playing);
-    app->snap_show_format = app->ui_router.now_playing.show_format;
-    app->snap_volume_visible = app->ui_router.now_playing.volume_visible;
-    app->snap_scrub_active = app->ui_router.now_playing.scrub_active;
-    app->snap_queue_carrying = app->ui_router.now_playing.queue_carrying;
+    den_ui_now_playing *np = &app->ui_router.now_playing;
+    if (app->snap_valid != 0u)
+        den_ui_now_playing_sync_revision(np, &app->snap_now_playing);
+    app->snap_now_playing = *np;
     app->snap_valid = 1u;
+}
+
+static uint8_t app_display_visible(const den_app *app)
+{
+    const den_lcd *lcd = &app->bringup.lcd;
+
+    return (uint8_t)(app->light_off == 0u && app->panel_asleep == 0u
+        && (lcd->initialised == 0u || lcd->display_on != 0u)
+        && (app->light == NULL || (app->light->on != 0u && app->light->level != 0u)));
 }
 
 /* 1 when the Now Playing change since the last clean draw is the clock
@@ -131,7 +119,7 @@ static uint8_t app_np_clock_only_ok(const den_app *app)
     if ((app->snap_valid == 0u)
         || (app->ui_router.active != DEN_UI_SCREEN_NOW_PLAYING)
         || (np->view != (uint8_t)DEN_UI_NP_VIEW_FULL)
-        || (app->light_off != 0u) || (app->panel_asleep != 0u)
+        || (app_display_visible(app) == 0u)
         || (app->draw_pending != 0u) || (app->ui_dirty != 0u)
         || (app->bringup.fb.flushing != 0u))
     {
@@ -142,34 +130,7 @@ static uint8_t app_np_clock_only_ok(const den_app *app)
     {
         return 0u;
     }
-    if ((np->title != app->snap_title) || (np->artist != app->snap_artist)
-        || (np->album != app->snap_album)
-        || (np->track_of != app->snap_track_of)
-        || (np->cover_112 != app->snap_cover)
-        || (np->lyrics != app->snap_lyrics)
-        || (np->lyric_count != app->snap_lyric_count)
-        || (np->lyric_first != app->snap_lyric_first)
-        || (np->lyric_selected != app->snap_lyric_selected)
-        || (np->lyric_browsing != app->snap_lyric_browsing)
-        || (np->queue != app->snap_queue)
-        || (np->queue_count != app->snap_queue_count)
-        || (np->queue_selected != app->snap_queue_selected)
-        || (np->queue_first != app->snap_queue_first)
-        || (np->queue_base != app->snap_queue_base)
-        || (np->queue_window != app->snap_queue_window)
-        || (np->queue_count_text != app->snap_queue_count_text)
-        || (np->view != app->snap_view) || (np->shuffle != app->snap_shuffle)
-        || (np->repeat != app->snap_repeat)
-        || (app_player_style(np) != app->snap_player)
-        || (np->show_format != app->snap_show_format)
-        || (np->volume_visible != app->snap_volume_visible)
-        || (np->scrub_active != app->snap_scrub_active)
-        || (np->queue_carrying != app->snap_queue_carrying)
-        || (np->playing != app->last_drawn_playing))
-    {
-        return 0u;
-    }
-    return 1u;
+    return np->revision == app->snap_now_playing.revision;
 }
 
 /* The one draw door for this file. A clean draw refreshes the snapshot
@@ -209,22 +170,9 @@ static uint32_t app_audible_tile(const den_app *app)
     return 0;
 }
 
-static den_err app_draw_router(den_app *app)
+static den_err app_paint_router(den_app *app)
 {
     den_err err;
-
-    /* While the panel sleeps nothing is drawn into the framebuffer for the
-     * glass: the change is remembered owed (redraw_needed_on_wake) and the
-     * wake path repaints it whole. Answering DEN_OK keeps callers from
-     * treating a dark pass as a refusal; the display participant clears
-     * ui_dirty while asleep, so no flush is ever started on a sleeping
-     * panel. */
-    if (app->panel_asleep != 0u)
-    {
-        app->redraw_needed_on_wake = 1u;
-        app->draw_pending = 1u;
-        return DEN_OK;
-    }
 
     if (app->ui_router.active == DEN_UI_SCREEN_ROOT)
     {
@@ -254,14 +202,28 @@ static den_err app_draw_router(den_app *app)
         app_snapshot_take(app);
         app->pb_clock_dirty = 0u;
         app->ui_dirty = 1u;
-        app->draw_pending =
-            (app->bringup.fb.flushing != 0u) ? 1u : 0u;
+        app->draw_pending = 0u;
     }
     else
     {
         app->draw_pending = 1u;
     }
     return err;
+}
+
+static den_err app_draw_router(den_app *app)
+{
+    if (app_display_visible(app) == 0u)
+    {
+        app->redraw_needed_on_wake = 1u;
+        return DEN_OK;
+    }
+    if (app->bringup.fb.flushing != 0u)
+    {
+        app->draw_pending = 1u;
+        return DEN_OK;
+    }
+    return app_paint_router(app);
 }
 
 /* Restore §5.6's accent from §9.5's log, when one is bound. The router's
@@ -372,6 +334,8 @@ static void app_apply_brightness(den_app *app)
     if (app->light != NULL)
     {
         uint8_t level = den_ui_router_brightness_level(&app->ui_router);
+        if (app->charge_hold != 0u && level > APP_CHARGE_HOLD_LIGHT)
+            level = APP_CHARGE_HOLD_LIGHT;
         if (app->light->level != level)
             (void)den_backlight_level(app->light, level);
     }
@@ -1342,12 +1306,6 @@ static void app_persist_extra_settings(den_app *app)
 /* The same settings, compared and appended. One callsite, once per loop pass. */
 static void app_persist_settings(den_app *app)
 {
-    uint8_t brightness = app->brightness_saved;
-    uint8_t shuffle = app->shuffle_saved;
-    uint8_t repeat = app->repeat_saved;
-    uint8_t eq = app->eq_preset_saved;
-    uint8_t volume = app->volume_saved;
-
     app_persist_accent(app);
     app_persist_backlight(app);
     app_persist_brightness(app);
@@ -1360,11 +1318,7 @@ static void app_persist_settings(den_app *app)
     app_persist_sleep_timer(app);
     app_persist_extra_settings(app);
     app_persist_games(app);
-    if (app->playback != NULL && app->playback->rooms_enabled &&
-        (brightness != app->brightness_saved || shuffle != app->shuffle_saved ||
-         repeat != app->repeat_saved || eq != app->eq_preset_saved ||
-         volume != app->volume_saved))
-        den_playback_bridge_save_queue(app->playback);
+    den_playback_bridge_service_room(app->playback);
 }
 
 /* 1 when a panel actually booted and can be slept and woken. A degraded
@@ -1377,67 +1331,47 @@ static uint8_t app_panel_usable(const den_app *app)
                : 0u;
 }
 
-/* Push whatever the framebuffer holds to completion, synchronously. The
- * panel sleep below must not cut a transfer in flight, and the wake flush
- * must finish inside the wake pass: both are the one moment a bounded
- * synchronous flush is the right shape. An in-flight band is stepped to
- * done (den_bringup_flush would refuse a second begin); otherwise the
- * bring-up's own flush loop runs. */
-static void app_flush_complete(den_app *app)
+/* Drain a transfer already started before removing the panel's clock.
+ * Dirty rows that haven't started can wait for wake. */
+static void app_finish_transfer(den_app *app)
 {
-    if (app->bringup.fb.flushing != 0u)
-    {
-        uint8_t done = 0u;
-        uint32_t steps = 0u;
+    uint8_t done = 0u;
+    uint32_t steps = 0u;
 
-        while ((done == 0u) && (steps < DEN_BRINGUP_MAX_FLUSH_STEPS))
-        {
-            if (den_fb_flush_step(&app->bringup.fb, &done) != DEN_OK)
-            {
-                break;
-            }
-            steps++;
-        }
-    }
-    else if (den_fb_dirty_rows(&app->bringup.fb) != 0u)
+    while (app->bringup.fb.flushing != 0u && done == 0u
+           && steps < DEN_BRINGUP_MAX_FLUSH_STEPS)
     {
-        (void)den_bringup_flush(&app->bringup);
+        if (den_fb_flush_step(&app->bringup.fb, &done) != DEN_OK)
+            break;
+        steps++;
     }
 }
 
-/* The light_off 0 -> 1 transition (Wave 4): the backlight goes out at the
- * user's own timeout — never earlier, never shortened — and the panel then
- * sleeps behind it (den_bringup_sleep, which turns the light off first
- * itself and then runs den_lcd_sleep), the LCD clock is gated, and the
- * panel is recorded asleep. Repeated calls while already off are no-ops,
- * so the sleep sequence runs exactly once per dark period. */
-static void app_enter_light_off(den_app *app)
+void den_app_blank_display(den_app *app)
 {
-    uint8_t slept = 0u;
+    uint32_t rotation;
 
-    if (app->light_off != 0u)
-    {
+    if (app == NULL || app->light_off != 0u)
         return;
+    if (app_panel_usable(app) != 0u)
+    {
+        app_finish_transfer(app);
+        (void)den_bringup_sleep(&app->bringup);
+        app->panel_asleep = 1u;
     }
-    if (app->light != NULL)
+    else if (app->light != NULL)
     {
         (void)den_backlight_off(app->light);
     }
-    app->light_off = 1u;
-    if (app_panel_usable(app) != 0u)
-    {
-        app_flush_complete(app);
-        (void)den_bringup_sleep(&app->bringup);
-        slept = 1u;
-    }
     if (app->lcd_clock_fn != NULL)
-    {
         app->lcd_clock_fn(app->lcd_clock_ctx, 0u);
-    }
-    if (slept != 0u)
-    {
-        app->panel_asleep = 1u;
-    }
+    app->light_off = 1u;
+    app->ui_dirty = 0u;
+
+    /* Drop transient animations once, preserving the last vinyl angle. */
+    rotation = app->ui_frame.motion.rotation;
+    app->ui_frame.motion = (den_ui_motion){0};
+    app->ui_frame.motion.rotation = rotation;
 }
 
 /* A person touched the device. The light comes back without moving anything
@@ -1467,7 +1401,7 @@ static void app_note_activity(den_app *app)
             /* Compose in RAM. Wake transfers the latest picture before
              * enabling the light, including when GRAM lost power. */
             app->panel_asleep = 0u;
-            if (((need_redraw != 0u) && (app_draw_router(app) != DEN_OK))
+            if (((need_redraw != 0u) && (app_paint_router(app) != DEN_OK))
                 || (den_bringup_wake(&app->bringup) != DEN_OK))
             {
                 app->display_faults++;
@@ -1611,6 +1545,24 @@ static uint8_t app_safe_mode_countdown_cancel(den_app *app)
     return changed;
 }
 
+static uint32_t app_backlight_timeout_ms(const den_app *app)
+{
+    uint32_t timeout = den_ui_router_backlight_timeout_ms(&app->ui_router);
+
+    if (app->charge_hold != 0u && (timeout == 0u || timeout > APP_CHARGE_HOLD_LIGHT_MS))
+        return APP_CHARGE_HOLD_LIGHT_MS;
+    return timeout;
+}
+
+static void app_service_backlight(den_app *app)
+{
+    uint32_t timeout_ms = app_backlight_timeout_ms(app);
+
+    if (timeout_ms != 0u && app->light_off == 0u
+        && den_time_since(app->last_activity_us) >= timeout_ms * APP_US_PER_MS)
+        den_app_blank_display(app);
+}
+
 /* §4.7 row 5's backlight timeout and §4.1's sleep timer, once per loop pass.
  * Both are settings the router owns; this function reads them through the
  * router's getters and acts only through the light's module and the timer's
@@ -1618,7 +1570,6 @@ static uint8_t app_safe_mode_countdown_cancel(den_app *app)
 static void app_service_timers(den_app *app)
 {
     den_ui_root_sleep mode;
-    uint32_t timeout_ms;
     uint32_t minutes;
     uint8_t safe_redraw;
 
@@ -1640,18 +1591,6 @@ static void app_service_timers(den_app *app)
     if (safe_redraw != 0u)
     {
         (void)app_draw_router(app);
-        app->ui_dirty = 1u;
-    }
-
-    /* The user's own timeout, at exactly its length: app_enter_light_off
-     * only adds the panel sleep and the LCD clock gate behind the same
-     * backlight edge, so no timeout is shortened by a millisecond. */
-    timeout_ms = den_ui_router_backlight_timeout_ms(&app->ui_router);
-    if ((timeout_ms > 0u) && (app->light_off == 0u)
-        && (den_time_since(app->last_activity_us)
-            >= timeout_ms * APP_US_PER_MS))
-    {
-        app_enter_light_off(app);
     }
 
     /* Arm on a change of mode, and only then: re-arming every pass would make
@@ -1719,10 +1658,9 @@ static void app_service_timers(den_app *app)
             app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
             den_ui_router_clear_sleep(&app->ui_router);
             app_persist_sleep_timer(app);
-            app_enter_light_off(app);
+            den_app_blank_display(app);
             app->sleep_expired = 1u;
             (void)app_draw_router(app);
-            app->ui_dirty = 1u;
         }
         else
         {
@@ -1745,10 +1683,9 @@ static void app_service_timers(den_app *app)
         app->sleep_mode_seen = (uint8_t)DEN_UI_SLEEP_OFF;
         den_ui_router_clear_sleep(&app->ui_router);
         app_persist_sleep_timer(app);
-        app_enter_light_off(app);
+        den_app_blank_display(app);
         app->sleep_expired = 1u;
         (void)app_draw_router(app);
-        app->ui_dirty = 1u;
     }
 
     /* §6.6's standby, beside the two timers above: same pass cadence, same
@@ -1779,7 +1716,6 @@ static void app_service_timers(den_app *app)
                 (void)app_safe_mode_enforce(app);
             }
             (void)app_draw_router(app);
-            app->ui_dirty = 1u;
         }
     }
 }
@@ -1862,7 +1798,6 @@ static void app_enter_loop(den_app *app)
     }
 
     (void)app_draw_router(app);
-    app->ui_dirty = 1u;
     app->booted = 1u;
 }
 
@@ -1926,7 +1861,7 @@ static void app_dispatch(den_app *app, den_ui_input_event event, uint8_t *handle
             return;
         }
     }
-    if (den_ui_router_handle_event(&app->ui_router, event) == DEN_OK)
+    if (den_ui_router_input(&app->ui_router, event) != 0)
     {
         *handled = 1u;
     }
@@ -1939,24 +1874,19 @@ static void app_dispatch(den_app *app, den_ui_input_event event, uint8_t *handle
 
 static void app_listening_action(den_app *app)
 {
-    /* Clockwise from Energetic, in the order shown by the selector. */
-    static const int8_t moods[DEN_UI_MOOD_DIRECTIONS][2] = {
-        {0, 100}, {71, 71}, {100, 0}, {71, -71},
-        {0, -100}, {-71, -71}, {-100, 0}, {-71, 71}
-    };
     den_ui_router *router = &app->ui_router;
     uint8_t argument;
     uint32_t total_ms;
     uint32_t count;
     den_err err;
-    den_ui_listening_action action = den_ui_router_take_listening_action(
-        router, &argument);
+    den_ui_listening_action action = den_ui_listening_take(&router->listening,
+                                                            &argument);
 
     if (action == DEN_UI_LISTENING_NONE)
         return;
     if (app->playback == NULL)
     {
-        router->listening_status = "Playback unavailable";
+        router->listening.status = "Playback unavailable";
         return;
     }
 
@@ -1965,31 +1895,33 @@ static void app_listening_action(den_app *app)
     case DEN_UI_LISTENING_PREMIERE:
         err = den_playback_bridge_start_premiere(app->playback);
         if (err != DEN_OK)
-            router->listening_status = "Open a playable album first";
+            router->listening.status = "Open a playable album first";
         break;
     case DEN_UI_LISTENING_DURATION:
         err = den_playback_bridge_play_perfect_duration(app->playback,
             argument, &total_ms, &count);
         if (err != DEN_OK)
-            router->listening_status = "No playable music found";
+            router->listening.status = "No playable music found";
         break;
     case DEN_UI_LISTENING_MOOD:
-        if (argument >= DEN_UI_MOOD_DIRECTIONS)
+    {
+        const den_ui_listening_mood *mood = den_ui_listening_mood_at(argument);
+        if (mood == NULL)
             return;
-        err = den_playback_bridge_play_mood(app->playback,
-            moods[argument][0], moods[argument][1]);
+        err = den_playback_bridge_play_mood(app->playback, mood->valence, mood->energy);
         if (err != DEN_OK)
-            router->listening_status = "Sync Mood Compass from DenPod Companion";
+            router->listening.status = "Sync Mood Compass from DenPod Companion";
         break;
+    }
     case DEN_UI_LISTENING_PIN:
         err = den_playback_bridge_pin_current(app->playback);
-        router->listening_status = err == DEN_OK ? "Memory pin saved" :
+        router->listening.status = err == DEN_OK ? "Memory pin saved" :
             app->playback->current_hash == 0u ? "Play a track to pin it" :
             "Could not save memory pin";
         return;
     case DEN_UI_LISTENING_ROOM:
         err = den_playback_bridge_switch_room(app->playback, argument);
-        router->listening_status = err == DEN_OK ? "Room ready" :
+        router->listening.status = err == DEN_OK ? "Room ready" :
                                    "Could not switch rooms";
         return;
     default:
@@ -2000,6 +1932,115 @@ static void app_listening_action(den_app *app)
         router->now_playing.view = DEN_UI_NP_VIEW_FULL;
         (void)den_ui_router_show(router, DEN_UI_SCREEN_NOW_PLAYING);
     }
+}
+
+static int app_wheel(den_app *app, int32_t rows)
+{
+    den_ui_router *router = &app->ui_router;
+    den_ui_now_playing *np = &router->now_playing;
+    if (router->active == DEN_UI_SCREEN_NOW_PLAYING && app->playback != NULL)
+    {
+        if (np->view == DEN_UI_NP_VIEW_QUEUE && np->queue_carrying)
+            return den_playback_bridge_queue_move_carry(app->playback, rows);
+        if (np->view == DEN_UI_NP_VIEW_LYRICS)
+            den_playback_bridge_note_lyric_scroll(app->playback);
+    }
+
+    den_ui_input_event event = rows > 0 ? DEN_UI_INPUT_WHEEL_CW : DEN_UI_INPUT_WHEEL_CCW;
+    uint32_t left = rows > 0 ? (uint32_t)rows : 0u - (uint32_t)rows;
+    uint8_t moved = 0u;
+    while (left-- > 0u)
+        app_dispatch(app, event, &moved);
+    if (moved)
+        den_ui_motion_turn(&app->ui_frame.motion, router, rows, den_time_now());
+    return moved;
+}
+
+static int app_center(den_app *app)
+{
+    den_ui_router *router = &app->ui_router;
+    den_ui_screen before = router->active;
+    uint8_t changed = 0u;
+
+    app_dispatch(app, DEN_UI_INPUT_CENTER, &changed);
+    app_listening_action(app);
+    if (app->playback == NULL)
+        return changed;
+
+    if (router->active == DEN_UI_SCREEN_NOW_PLAYING && before != router->active)
+    {
+        switch (before)
+        {
+        case DEN_UI_SCREEN_ALBUM_INFO:
+            den_playback_bridge_select(app->playback, app->album_info.selected);
+            return 1;
+        case DEN_UI_SCREEN_PLAYLIST_DETAIL:
+            den_playback_bridge_select_playlist(app->playback, app->playlist_detail.selected);
+            return 1;
+        case DEN_UI_SCREEN_PODCAST_DETAIL:
+            den_playback_bridge_select_podcast(app->playback, app->podcast_detail.selected);
+            return 1;
+        case DEN_UI_SCREEN_AUDIOBOOK_DETAIL:
+            den_playback_bridge_select_audiobook(app->playback, app->audiobook_detail.selected);
+            return 1;
+        default:
+            break;
+        }
+    }
+
+    uint32_t lyric;
+    uint8_t similar;
+    if (den_ui_now_playing_take_lyric_seek(&router->now_playing, &lyric))
+    {
+        (void)den_playback_bridge_seek_lyric(app->playback, lyric);
+        return 1;
+    }
+    if (den_ui_router_take_similar_play(router, &similar) &&
+        den_playback_bridge_play_similar(app->playback, similar) != 0)
+        return 1;
+    return changed;
+}
+
+static int app_play_hold(den_app *app)
+{
+    den_ui_router *router = &app->ui_router;
+    den_library_bridge *library = app->library;
+    den_model_track track;
+    uint8_t changed = 0u;
+
+    if (app->playback != NULL)
+    {
+        if (router->active == DEN_UI_SCREEN_NOW_PLAYING &&
+            router->now_playing.view == DEN_UI_NP_VIEW_QUEUE)
+            return den_playback_bridge_queue_pick_up(app->playback);
+
+        if (router->active == DEN_UI_SCREEN_ALBUM_INFO &&
+            app->album_info.selected < den_library_bridge_album_track_count(library))
+        {
+            if (den_library_bridge_copy_album_tracks(library, app->album_info.selected,
+                                                    &track, 1u) != 1u ||
+                !den_playback_bridge_queue_play_or_append_track(app->playback, track, 0u))
+                return 0;
+        }
+        else if (router->active == DEN_UI_SCREEN_PLAYLIST_DETAIL &&
+                 app->playlist_detail.selected < den_library_bridge_playlist_track_count(library))
+        {
+            if (den_library_bridge_copy_playlist_tracks(library, app->playlist_detail.selected,
+                                                       &track, 1u) != 1u ||
+                !den_playback_bridge_queue_play_or_append_track(app->playback, track, 0u))
+                return 0;
+        }
+    }
+    app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &changed);
+    return changed;
+}
+
+/* Input refreshes windows before drawing. The background pass services a
+ * library that input did not already visit, including when input was idle. */
+static void app_service_library(den_app *app)
+{
+    app->library_serviced = 1u;
+    app->library_changed = (uint8_t)(den_library_bridge_service(app->library) != 0);
 }
 
 /* §6.2's rows and §6.4's buttons, dispatched into §4.6's mapping. The wheel
@@ -2017,6 +2058,20 @@ static void app_listening_action(den_app *app)
  * consumer decides how long is long. The press itself pops one level first (a
  * short press is the ordinary case), and reaching DEN_APP_MENU_HOLD_US without a
  * release clears the stack instead. */
+static void app_reset_held_input(den_app *app)
+{
+    app->play_down = 0u;
+    app->play_hold_fired = 0u;
+    app->centre_down = 0u;
+    app->centre_hold_fired = 0u;
+    app->prev_down = 0u;
+    app->prev_scrub_active = 0u;
+    app->next_down = 0u;
+    app->next_scrub_active = 0u;
+    app->menu_down = 0u;
+    app->menu_hold_fired = 0u;
+}
+
 static void input_step(den_sched_participant *self, den_time_t deadline)
 {
     den_app_input *input = (den_app_input *)self;
@@ -2036,6 +2091,13 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
     }
     app->hold_active = (ev.hold != 0u) ? 1u : 0u;
 
+    if (app->charge_hold != 0u)
+    {
+        if (ev.hold == 0u && (ev.pressed != 0u || ev.rows != 0))
+            app_note_activity(app);
+        return;
+    }
+
     /* §6.6: flipping hold ON cancels any held buttons without fabricating a
      * release edge, and keeps a dark screen asleep. */
     if ((ev.hold_changed != 0u) && (ev.hold != 0u))
@@ -2050,20 +2112,10 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             den_playback_bridge_scrub_end(app->playback);
             (void)app_draw_router(app);
         }
-        app->play_down = 0u;
-        app->play_hold_fired = 0u;
-        app->centre_down = 0u;
-        app->centre_hold_fired = 0u;
-        app->prev_down = 0u;
-        app->prev_scrub_active = 0u;
-        app->next_down = 0u;
-        app->next_scrub_active = 0u;
-        app->menu_down = 0u;
-        app->menu_hold_fired = 0u;
+        app_reset_held_input(app);
         if (app_safe_mode_countdown_cancel(app) != 0u)
         {
             (void)app_draw_router(app);
-            app->ui_dirty = 1u;
         }
         /* Engaging Hold is an interaction (the 30 s standby counts from
          * here) but it never wakes a dark screen: §6.6's hold blocks the
@@ -2126,10 +2178,9 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             (void)app_safe_mode_enforce(app);
             if (app->library != NULL)
             {
-                app->library_changed = (den_library_bridge_service(app->library) != 0) ? 1u : 0u;
+                app_service_library(app);
             }
             (void)app_draw_router(app);
-            app->ui_dirty = 1u;
         }
         return;
     }
@@ -2206,42 +2257,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         return;
     }
 
-    if (ev.rows != 0)
-    {
-        den_ui_motion_turn(&app->ui_frame.motion,&app->ui_router,ev.rows,den_time_now());
-        if (app->ui_frame.motion.edge) app->draw_pending = 1u;
-        if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-            && (app->ui_router.now_playing.view == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
-            && (app->ui_router.now_playing.queue_carrying != 0u)
-            && (app->playback != NULL))
-        {
-            if (den_playback_bridge_queue_move_carry(app->playback, ev.rows)
-                != 0)
-            {
-                handled = 1u;
-            }
-        }
-        else
-        {
-            const den_ui_input_event event = (ev.rows > 0)
-                                                 ? DEN_UI_INPUT_WHEEL_CW
-                                                 : DEN_UI_INPUT_WHEEL_CCW;
-            int32_t left = (ev.rows > 0) ? ev.rows : -ev.rows;
-
-            if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                && (app->ui_router.now_playing.view
-                    == (uint8_t)DEN_UI_NP_VIEW_LYRICS)
-                && (app->playback != NULL))
-            {
-                den_playback_bridge_note_lyric_scroll(app->playback);
-            }
-            while (left > 0)
-            {
-                app_dispatch(app, event, &handled);
-                left--;
-            }
-        }
-    }
+    if (ev.rows != 0 && app_wheel(app, ev.rows))
+        handled = 1u;
 
     if (((ev.ladder == 0u) || (app->library == NULL))
         && (app->ladder_active != 0u))
@@ -2279,65 +2296,10 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             }
             else
             {
-                den_ui_screen before = app->ui_router.active;
-
                 app->centre_down = 0u;
                 app->centre_hold_fired = 0u;
-                app_dispatch(app, DEN_UI_INPUT_CENTER, &handled);
-                app_listening_action(app);
-                if ((before == DEN_UI_SCREEN_ALBUM_INFO)
-                    && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                    && (app->playback != NULL))
-                {
-                    den_playback_bridge_select(app->playback,
-                                               app->album_info.selected);
-                }
-                else if ((before == DEN_UI_SCREEN_PLAYLIST_DETAIL)
-                         && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                         && (app->playback != NULL))
-                {
-                    den_playback_bridge_select_playlist(
-                        app->playback, app->playlist_detail.selected);
-                }
-                else if ((before == DEN_UI_SCREEN_PODCAST_DETAIL)
-                         && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                         && (app->playback != NULL))
-                {
-                    den_playback_bridge_select_podcast(
-                        app->playback, app->podcast_detail.selected);
-                }
-                else if ((before == DEN_UI_SCREEN_AUDIOBOOK_DETAIL)
-                         && (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                         && (app->playback != NULL))
-                {
-                    den_playback_bridge_select_audiobook(
-                        app->playback, app->audiobook_detail.selected);
-                }
-                else if (app->playback != NULL)
-                {
-                    uint32_t lyric_idx = 0u;
-                    uint8_t similar_start = 0u;
-
-                    if (den_ui_now_playing_take_lyric_seek(
-                            &app->ui_router.now_playing, &lyric_idx)
-                        != 0u)
-                    {
-                        (void)den_playback_bridge_seek_lyric(app->playback,
-                                                             lyric_idx);
-                        handled = 1u;
-                    }
-                    else if (den_ui_router_take_similar_play(&app->ui_router,
-                                                             &similar_start)
-                             != 0u)
-                    {
-                        if (den_playback_bridge_play_similar(app->playback,
-                                                             similar_start)
-                            != 0)
-                        {
-                            handled = 1u;
-                        }
-                    }
-                }
+                if (app_center(app))
+                    handled = 1u;
             }
         }
         else if (((ev.down & DEN_INPUT_BTN_CENTRE) != 0u)
@@ -2425,50 +2387,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
             && (den_time_since(app->play_down_at) >= DEN_APP_PLAY_HOLD_US))
         {
             app->play_hold_fired = 1u;
-            if ((app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
-                && (app->ui_router.now_playing.view
-                    == (uint8_t)DEN_UI_NP_VIEW_QUEUE)
-                && (app->playback != NULL))
-            {
-                if (den_playback_bridge_queue_pick_up(app->playback) != 0)
-                {
-                    handled = 1u;
-                }
-            }
-            else if ((app->ui_router.active == DEN_UI_SCREEN_ALBUM_INFO)
-                     && (app->library != NULL) && (app->playback != NULL)
-                     && (app->album_info.selected
-                         < app->library->album_track_count))
-            {
-                if (den_playback_bridge_queue_play_or_append_track(
-                        app->playback,
-                        app->library->album_refs[app->album_info.selected],
-                        0u)
-                    != 0)
-                {
-                    app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &handled);
-                }
-            }
-            else if ((app->ui_router.active == DEN_UI_SCREEN_PLAYLIST_DETAIL)
-                     && (app->library != NULL) && (app->playback != NULL)
-                     && (app->playlist_detail.selected
-                         < app->library->playlist_track_count))
-            {
-                if (den_playback_bridge_queue_play_or_append_track(
-                        app->playback,
-                        app->library
-                            ->playlist_data[app->library->playlist_loaded_index]
-                            .refs[app->playlist_detail.selected],
-                        0u)
-                    != 0)
-                {
-                    app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &handled);
-                }
-            }
-            else
-            {
-                app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &handled);
-            }
+            if (app_play_hold(app))
+                handled = 1u;
         }
     }
     else if (app->play_down != 0u)
@@ -2530,11 +2450,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         else
         {
             app_dispatch(app, DEN_UI_INPUT_PREV, &handled);
-            if (app->playback != NULL)
-            {
-                den_playback_bridge_prev(app->playback);
+            if (den_playback_bridge_prev(app->playback))
                 handled = 1u;
-            }
         }
         app->prev_down = 0u;
         app->prev_scrub_active = 0u;
@@ -2589,11 +2506,8 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         else
         {
             app_dispatch(app, DEN_UI_INPUT_NEXT, &handled);
-            if (app->playback != NULL)
-            {
-                den_playback_bridge_next(app->playback);
+            if (den_playback_bridge_next(app->playback))
                 handled = 1u;
-            }
         }
         app->next_down = 0u;
         app->next_scrub_active = 0u;
@@ -2656,35 +2570,27 @@ static void input_step(den_sched_participant *self, den_time_t deadline)
         app->menu_hold_fired = 0u;
     }
 
-    /* One redraw per pass, and only when something moved: the draw marks its own
-     * dirty rows, and the display participant below pushes them as bands. A pass
-     * with no event marks nothing, which is what keeps an idle pass free of
-     * controller traffic (§12.16).
-     *
-     * The library's drill-down is refreshed *before* the draw: a Centre press
-     * has just pushed Album Info or Artist Detail, and the first frame of that
-     * screen must be the album or artist that was chosen, not the empty table
-     * the loop was holding. The bridge's service is idempotent, so the pass
-     * after this one costs a comparison. */
-    if (handled != 0u)
+    /* The chosen library window has to be resident before the draw. A
+     * fast turn at the edge can still reveal the letter ladder on its own. */
+    if (app->library != NULL)
     {
-        if (app->library != NULL)
+        if (handled)
+            app_service_library(app);
+        if (ev.ladder && (handled || !app->ladder_active))
         {
-            app->library_changed = (den_library_bridge_service(app->library) != 0) ? 1u : 0u;
-            /* A wheel step can cross the resident window. Resolve the
-             * selected letter after the refill and before the same draw. */
-            if (ev.ladder != 0u)
+            uint8_t letter = den_library_bridge_active_ladder_letter(app->library);
+            den_ui_router_set_ladder(&app->ui_router, letter);
+            if (letter && !app->ladder_active)
             {
-                uint8_t letter =
-                    den_library_bridge_active_ladder_letter(app->library);
-
-                den_ui_router_set_ladder(&app->ui_router, letter);
-                app->ladder_active = (letter != 0u) ? 1u : 0u;
+                den_ui_motion_turn(&app->ui_frame.motion, &app->ui_router,
+                                   ev.rows, den_time_now());
+                handled = 1u;
             }
+            app->ladder_active = (uint8_t)(letter != 0u);
         }
-        (void)app_draw_router(app);
-        app->ui_dirty = 1u;
     }
+    if (handled)
+        (void)app_draw_router(app);
 }
 
 /* The loop's display participant, and the reason the loop is a loop rather than a
@@ -2721,10 +2627,12 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
         return; /* §10.8's order owns the boot; the loop begins after it */
     }
 
+    app_service_backlight(app);
+
     /* A sleeping panel is never flushed to: background churn while dark
      * keeps ui_dirty clean, and the wake path repaints and flushes whole
      * before the light returns (app_note_activity). */
-    if (app->panel_asleep != 0u)
+    if (app_display_visible(app) == 0u)
     {
         app->ui_dirty = 0u;
         return;
@@ -2735,12 +2643,11 @@ static void display_step(den_sched_participant *self, den_time_t deadline)
         /* A draw that refused, or landed while the LCD was flushing, is
          * retried here — before the next flush_begin, on an idle panel —
          * and the retry clears the flag only when it draws cleanly. */
-        if (app->draw_pending != 0u)
+        if (app->draw_pending != 0u || app->redraw_needed_on_wake != 0u)
         {
-            if (app_draw_router(app) != DEN_OK)
-            {
+            if (app_paint_router(app) != DEN_OK)
                 return;
-            }
+            app->redraw_needed_on_wake = 0u;
         }
         if (den_fb_dirty_rows(fb) == 0u)
         {
@@ -2876,6 +2783,25 @@ void den_app_confirm_update(den_app *app)
     app->draw_pending = 1u;
 }
 
+/* Charging alone does not buy an animation frame. Keep the router's
+ * input-driven transitions and playback motion, with the live charging
+ * flag restored before rendering the battery indicator. */
+static void app_schedule_motion(den_app *app)
+{
+    den_ui_router *router = &app->ui_router;
+    uint32_t limit = app_backlight_timeout_ms(app);
+    uint8_t charging = router->battery_charging;
+
+    if (app_display_visible(app) == 0u
+        || (limit != 0u && den_time_since(app->last_activity_us) >= limit * APP_US_PER_MS))
+        return;
+
+    router->battery_charging = 0u;
+    if (den_ui_motion_due(&app->ui_frame.motion, router, den_time_now()))
+        app->draw_pending = 1u;
+    router->battery_charging = charging;
+}
+
 den_err den_app_poll(den_app *app)
 {
     return den_app_poll_paced(app,1);
@@ -2908,15 +2834,12 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
         return DEN_ERR_BUSY;
     }
 
-    if (app->light_off || app->panel_asleep)
-        app->ui_frame.motion = (den_ui_motion){0};
-    else
+    if (app->charge_hold != 0u)
     {
-        uint32_t limit = den_ui_router_backlight_timeout_ms(&app->ui_router);
-        if ((!limit || den_time_since(app->last_activity_us) < limit*APP_US_PER_MS) &&
-            den_ui_motion_due(&app->ui_frame.motion,&app->ui_router,den_time_now()))
-            app->draw_pending = 1u;
+        den_sched_pass(&app->sched);
+        return DEN_OK;
     }
+    app_schedule_motion(app);
     if (app->ui_router.root.update_notice != NULL)
     {
         if ((app->ui_router.active != DEN_UI_SCREEN_ROOT) || (app->light_off != 0u))
@@ -2927,7 +2850,7 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
             app->draw_pending = 1u;
         }
     }
-    if (app->ui_router.active == DEN_UI_SCREEN_ALBUMS && !app->light_off && !app->panel_asleep)
+    if (app->ui_router.active == DEN_UI_SCREEN_ALBUMS && app_display_visible(app) != 0u)
     {
         if (den_ui_albums_tick(&app->albums,den_time_since(app->album_tick_at)))
             app->draw_pending = 1u;
@@ -2936,8 +2859,7 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
         app->albums.hover_us = app->albums.title_step = app->albums.title_wait_us = 0u;
     app->album_tick_at = den_time_now();
 
-    if (app->ui_router.active == DEN_UI_SCREEN_ROOT && !app->light_off &&
-        !app->panel_asleep && !app->ui_router.root.update_notice &&
+    if (app->ui_router.active == DEN_UI_SCREEN_ROOT && app_display_visible(app) != 0u && !app->ui_router.root.update_notice &&
         app->ui_router.root.selected != DEN_UI_ROOT_SLEEP)
     {
         den_ui_root *home = &app->ui_router.root;
@@ -2959,33 +2881,20 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
     else
         app->preview_at = den_time_now();
     app->library_changed = 0u;
+    app->library_serviced = 0u;
     den_sched_pass(&app->sched);
-    /* The library's drill-down is refreshed before the picture is promised:
-     * a Centre press inside the pass has just pushed Album Info or Artist
-     * Detail, and the screen must draw the album or artist that was selected,
-     * not the previous one. A refresh marks the frame dirty through the same
-     * "one redraw per pass" rule the input participant uses. */
-    if ((app->library != NULL) && (app->library_changed == 0u)
-        && (den_library_bridge_service(app->library) != 0))
+    if (app->library != NULL && !app->library_serviced)
     {
-        app->library_changed = 1u;
-        /* A rebuilt window while dark is remembered, not drawn: the panel
-         * is asleep and the wake repaints the new window whole. */
-        if ((app->light_off != 0u) || (app->panel_asleep != 0u))
-        {
-            app->redraw_needed_on_wake = 1u;
-        }
-        else if (app_draw_router(app) == DEN_OK)
-        {
-            app->ui_dirty = 1u;
-        }
+        app_service_library(app);
+        if (app->library_changed)
+            (void)app_draw_router(app);
     }
     /* The audio path: UI play/pause mirrored into the model, one bounded decode
      * step or I2S transfer, and Now Playing's live metadata and volume. */
     if (app->playback != NULL)
     {
         if (audio_ready) den_playback_bridge_service(app->playback);
-        if (!app->light_off && !app->panel_asleep &&
+        if (app_display_visible(app) != 0u &&
             (app->ui_router.active == DEN_UI_SCREEN_ALBUMS ||
              app->ui_router.active == DEN_UI_SCREEN_ARTISTS ||
              app->ui_router.active == DEN_UI_SCREEN_PODCASTS ||
@@ -3009,6 +2918,9 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
         {
             uint32_t elapsed_s =
                 den_playback_bridge_elapsed(app->playback) / 1000u;
+            den_ui_now_playing *np = &app->ui_router.now_playing;
+            if (app->snap_valid != 0u)
+                den_ui_now_playing_sync_revision(np, &app->snap_now_playing);
             uint8_t changed =
                 ((elapsed_s != app->last_drawn_elapsed_s)
                  || (app->ui_router.now_playing.progress_255
@@ -3016,13 +2928,15 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
                  || (app->ui_router.now_playing.playing
                      != app->last_drawn_playing)
                  || (app->playback->current_hash
-                     != app->last_drawn_track_hash))
+                     != app->last_drawn_track_hash)
+                 || (app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING &&
+                     np->revision != app->snap_now_playing.revision))
                     ? 1u
                     : 0u;
 
             if (changed != 0u)
             {
-                if ((app->light_off != 0u) || (app->panel_asleep != 0u))
+                if (app_display_visible(app) == 0u)
                 {
                     app->redraw_needed_on_wake = 1u;
                 }
@@ -3104,7 +3018,6 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen)
     {
         return err;
     }
-    app->ui_dirty = 1u;
     return DEN_OK;
 }
 
@@ -3117,6 +3030,35 @@ void den_app_force_charging(den_app *app)
     app->battery_charging_auto = 1u;
     app->charging_dismissed = 0u;
     (void)den_app_show_screen(app, DEN_UI_SCREEN_CHARGING);
+}
+
+void den_app_set_charge_hold(den_app *app, uint8_t held)
+{
+    if (app == NULL || app->booted == 0u || app->charge_hold == held)
+        return;
+
+    app->charge_hold = held;
+    app->auto_standby_due = 0u;
+    app->sleep_expired = 0u;
+    app->last_input_us = den_time_now();
+    app->last_activity_us = app->last_input_us;
+    app_apply_brightness(app);
+    if (held != 0u)
+    {
+        app_reset_held_input(app);
+        (void)app_safe_mode_countdown_cancel(app);
+        den_playback_bridge_charge_hold(app->playback);
+        app->ui_router.now_playing.playing = 0u;
+        app->ui_router.charging.status_text = APP_CHARGE_HOLD_STATUS;
+        app->ui_router.charging.playback_state = "Paused";
+        den_app_force_charging(app);
+    }
+    else
+    {
+        /* Recover into the usual UI with playback still paused. A timer
+         * running before charge hold resumes from the remaining time. */
+        app->sleep_last_us = den_time_now();
+    }
 }
 
 den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
@@ -3145,10 +3087,7 @@ den_err den_app_set_prefs(den_app *app, struct den_prefs *prefs)
      * because the store may be a second handle after a cable released the drive,
      * and a setting changed on the other handle is still the live one. */
     app_load_settings(app);
-    if (app_draw_router(app) == DEN_OK)
-    {
-        app->ui_dirty = 1u;
-    }
+    (void)app_draw_router(app);
     return DEN_OK;
 }
 
@@ -3262,7 +3201,8 @@ uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
     {
         return 0u;
     }
-    if ((app->light_off == 0u) && (app->draw_pending != 0u))
+    if (app_display_visible(app) != 0u
+        && (app->draw_pending != 0u || app->redraw_needed_on_wake != 0u))
         return 0u;
     /* Stay responsive across detent boundaries. A finger resting partway
      * through a detent should not keep the CPU polling at full speed. */
@@ -3270,7 +3210,7 @@ uint32_t den_app_desired_idle_us(const den_app *app, uint8_t usb_active,
         || ((app->hold_active == 0u) && (app->input.wheel.phase_valid != 0u)
             && (den_time_since(app->input.wheel.phase_since) < 32000u)))
         return DEN_APP_INPUT_SLICE_US;
-    if (app->light_off == 0u)
+    if (app_display_visible(app) != 0u)
     {
         return 8000u;
     }
@@ -3810,10 +3750,7 @@ den_err den_app_import_settings_bin(den_app *app, const uint8_t *bytes,
      * still needs to be drawn; its unsaved markers retry on the next pass. */
     if ((app->booted != 0u) && (app->ui_frame.fb != NULL))
     {
-        if (app_draw_router(app) == DEN_OK)
-        {
-            app->ui_dirty = 1u;
-        }
+        (void)app_draw_router(app);
     }
     return err;
 }
@@ -3885,7 +3822,8 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
                              (uint32_t)sizeof app->battery_percent_text,
                              batt->percent);
 
-    status = (batt->full != 0u)
+    status = (app->charge_hold != 0u) ? APP_CHARGE_HOLD_STATUS
+             : (batt->full != 0u)
                  ? "Fully charged"
                  : ((batt->charging != 0u) ? "Charging" : "On battery");
 
@@ -3906,6 +3844,7 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
                 != app->battery_always_visible_saved)
             || (app_str_eq(app->battery_track_title, title) == 0u)
             || (app_str_eq(app->battery_track_artist, artist) == 0u)
+            || (charging->status_text != status)
             || (charging->playback_state != pb_state))
         {
             changed = 1u;
@@ -3936,7 +3875,11 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         /* Screen policy only: main.c owns the standby interlock after its
          * USB and battery polls, so this battery answer cannot overwrite a
          * newer VBUS sample. */
-        if ((usb_data_active == 0u) && (cable_charging != 0u))
+        if (app->charge_hold != 0u)
+        {
+            app->battery_charging_auto = 1u;
+        }
+        else if ((usb_data_active == 0u) && (cable_charging != 0u))
         {
             if ((app->ui_router.active == DEN_UI_SCREEN_ROOT)
                 && (app->ui_router.root.update_notice == NULL)
@@ -4005,9 +3948,9 @@ den_err den_app_update_battery(den_app *app, const den_battery_status *batt,
         {
             app->redraw_needed_on_wake = 1u;
         }
-        else if (app_draw_router(app) == DEN_OK)
+        else
         {
-            app->ui_dirty = 1u;
+            (void)app_draw_router(app);
         }
     }
     return DEN_OK;

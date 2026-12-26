@@ -26,6 +26,7 @@ struct fixture_source
     const uint8_t *bytes;
     uint64_t size;
     uint32_t reads;
+    uint64_t fail_at;
 };
 
 static den_app app;
@@ -109,6 +110,8 @@ static int fixture_read(void *context, uint64_t offset, void *buffer,
     struct fixture_source *s = (struct fixture_source *)context;
 
     if ((offset > s->size) || ((uint64_t)length > s->size - offset))
+        return -1;
+    if (s->fail_at != 0u && offset <= s->fail_at && s->fail_at - offset < length)
         return -1;
     memcpy(buffer, s->bytes + (size_t)offset, length);
     ++s->reads;
@@ -944,6 +947,7 @@ struct lb_fake_drive
     uint32_t count;
     uint32_t done;
     uint32_t offset;
+    uint32_t reads;
     uint8_t phase; /* 0 idle, 2 read */
     uint8_t status;
 };
@@ -1048,6 +1052,7 @@ static void lb_hfs_out8(void *context, enum den_ata_reg reg, uint8_t value)
     {
         if ((value == 0x20u) || (value == 0x24u))
         {
+            ++d->reads;
             d->lba = (uint64_t)d->regs[DEN_ATA_REG_LBA0]
                      | ((uint64_t)d->regs[DEN_ATA_REG_LBA1] << 8)
                      | ((uint64_t)d->regs[DEN_ATA_REG_LBA2] << 16)
@@ -1079,7 +1084,7 @@ static uint32_t lb_hfs_clock(void *context)
     return ++s_hfs_clock_ms;
 }
 
-static int case_dirty_journal_is_refused_e08(void)
+static void lb_hfs_connect(void)
 {
     memset(&s_hfs_drive, 0, sizeof s_hfs_drive);
     memset(&s_hfs_storage, 0, sizeof s_hfs_storage);
@@ -1097,7 +1102,11 @@ static int case_dirty_journal_is_refused_e08(void)
     s_hfs_storage.have_music = 1u;
     s_hfs_storage.music_base = 0u;
     s_hfs_storage.music_length = LB_HFS_BYTES;
+}
 
+static int case_dirty_journal_is_refused_e08(void)
+{
+    lb_hfs_connect();
     /* Dirty: refused at the journal check, mount torn down. */
     lb_hfs_build(1u);
     fresh();
@@ -1118,6 +1127,131 @@ static int case_dirty_journal_is_refused_e08(void)
              DEN_ERR_STATE);
     CHECK_EQ(bridge.open, 0u);
     CHECK_STR(bridge.error_code, "E-09");
+    return 0;
+}
+
+static uint16_t lb_hfs_catalog_row(uint8_t *leaf, uint16_t row, uint16_t at,
+                                   uint32_t parent, const char *name, uint32_t id,
+                                   uint32_t block, uint32_t bytes)
+{
+    uint16_t units = (uint16_t)strlen(name);
+    lb_put16be(leaf + 4096u - (row + 1u) * 2u, at);
+    uint8_t *key = leaf + at;
+    lb_put16be(key, (uint16_t)(6u + units * 2u));
+    lb_put32be(key + 2u, parent);
+    lb_put16be(key + 6u, units);
+    for (uint16_t i = 0u; i < units; ++i)
+        lb_put16be(key + 8u + i * 2u, (uint8_t)name[i]);
+    uint8_t *data = key + 8u + units * 2u;
+    lb_put32be(data + 8u, id);
+    if (block == 0u)
+    {
+        lb_put16be(data, DEN_HFS_RECORD_FOLDER);
+        return (uint16_t)(data + 88u - leaf);
+    }
+    lb_put16be(data, DEN_HFS_RECORD_FILE);
+    lb_hfs_fork(data, 88u, block, (bytes + 4095u) / 4096u);
+    lb_put64be(data + 88u, bytes);
+    return (uint16_t)(data + 248u - leaf);
+}
+
+static int case_disk_playlist_window_reuses_resolved_rows(void)
+{
+    enum { ROWS = 500, A_BLOCK = 12, Z_BLOCK = 25 };
+    struct index_fixture fixture;
+    CHECK_EQ(index_fixture_build(&fixture, 60u, 0u, 0u), 0);
+    CHECK(fixture.size <= (A_BLOCK - 5u) * 4096u);
+    fresh();
+    lb_hfs_connect();
+    lb_hfs_build(0u);
+    uint8_t *volume = s_hfs_image + 1024u;
+    lb_hfs_fork(volume, 192u, 4u, 1u);
+    lb_hfs_fork(volume, 272u, 2u, 2u);
+    lb_hfs_btree_header_node(s_hfs_image + 4u * 4096u);
+    uint8_t *catalog = s_hfs_image + 2u * 4096u + 14u;
+    lb_put16be(catalog, 1u);
+    lb_put32be(catalog + 2u, 1u);
+    lb_put32be(catalog + 6u, 4u);
+    lb_put32be(catalog + 10u, 1u);
+    lb_put32be(catalog + 14u, 1u);
+    lb_put16be(catalog + 18u, 4096u);
+    lb_put16be(catalog + 20u, 516u); /* maxKeyLength */
+    lb_put32be(catalog + 22u, 2u);
+    uint8_t *leaf = s_hfs_image + 3u * 4096u;
+    memset(leaf, 0, 4096u);
+    leaf[8] = 0xFFu;
+    leaf[9] = 1u;
+    lb_put16be(leaf + 10u, 4u);
+    memcpy(s_hfs_image + 5u * 4096u, fixture.bytes, fixture.size);
+    char *playlist = (char *)s_hfs_image + A_BLOCK * 4096u;
+    size_t space = (Z_BLOCK - A_BLOCK) * 4096u;
+    memcpy(playlist, "\xef\xbb\xbf", 3u);
+    size_t bytes = 3u;
+    for (uint32_t i = 0u; i < ROWS; ++i)
+    {
+        char path[128];
+        index_fixture_path(i % 60u, path, sizeof path);
+        int added = snprintf(playlist + bytes, space - bytes, "#note\r\n/no-track\n%s%s",
+                             path, i + 1u == ROWS ? "" : "\r\n");
+        CHECK(added > 0 && (size_t)added < space - bytes);
+        bytes += (size_t)added;
+    }
+    char *other = (char *)s_hfs_image + Z_BLOCK * 4096u;
+    index_fixture_path(59u, other, 128u);
+    uint16_t at = lb_hfs_catalog_row(leaf, 0u, 14u, 2u, "denpod-index", 16u,
+                                      5u, (uint32_t)fixture.size);
+    at = lb_hfs_catalog_row(leaf, 1u, at, 2u, "Playlists", 17u, 0u, 0u);
+    at = lb_hfs_catalog_row(leaf, 2u, at, 17u, "A.m3u", 18u, A_BLOCK, (uint32_t)bytes);
+    at = lb_hfs_catalog_row(leaf, 3u, at, 17u, "Z.m3u", 19u, Z_BLOCK, (uint32_t)strlen(other));
+    lb_put16be(leaf + 4096u - 10u, at);
+
+    den_err opened = den_library_bridge_open_hfs(&bridge, &s_hfs_storage);
+    if (opened != DEN_OK)
+        fprintf(stderr, "%s\n", bridge.error_detail);
+    CHECK_EQ(opened, DEN_OK);
+    CHECK_EQ(bridge.playlist_count, 2u);
+    CHECK_EQ(bridge.playlist_data[0].track_count, ROWS);
+    CHECK_EQ(bridge.playlist_data[1].track_count, 1u);
+    app.ui_router.active = DEN_UI_SCREEN_PLAYLIST_DETAIL;
+    app.playlists.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    den_model_track tracks[DEN_LIBRARY_WINDOW];
+    uint32_t reads = s_hfs_drive.reads;
+    uint64_t probes = bridge.cache.hits + bridge.cache.misses;
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, 0u, tracks, DEN_LIBRARY_WINDOW),
+             DEN_LIBRARY_WINDOW);
+    CHECK_EQ(s_hfs_drive.reads, reads);
+    CHECK_EQ(bridge.cache.hits + bridge.cache.misses, probes);
+    for (uint32_t i = 0u; i < DEN_LIBRARY_WINDOW; ++i)
+        CHECK_EQ(tracks[i], order_track(i));
+
+    /* Return the end of the resident window and continue the same scan. */
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, DEN_LIBRARY_WINDOW - 4u,
+                                                    tracks, 8u), 8u);
+    for (uint32_t i = 0u; i < 8u; ++i)
+        CHECK_EQ(tracks[i], order_track(DEN_LIBRARY_WINDOW - 4u + i));
+
+    den_ui_playlist_detail_select(&app.playlist_detail, ROWS - 10u);
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    reads = s_hfs_drive.reads;
+    probes = bridge.cache.hits + bridge.cache.misses;
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, ROWS - 3u, tracks, 8u), 3u);
+    CHECK_EQ(s_hfs_drive.reads, reads);
+    CHECK_EQ(bridge.cache.hits + bridge.cache.misses, probes);
+    CHECK_EQ(tracks[2], order_track((ROWS - 1u) % 60u));
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, ROWS - 100u, tracks, 5u), 5u);
+    CHECK_EQ(tracks[0], order_track((ROWS - 100u) % 60u));
+    CHECK_EQ(tracks[4], order_track((ROWS - 96u) % 60u));
+
+    app.playlists.selected = 1u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, 0u, tracks, 1u), 1u);
+    CHECK_EQ(tracks[0], order_track(59u));
+    app.playlists.selected = 0u;
+    CHECK_EQ(den_library_bridge_service(&bridge), 1);
+    CHECK_EQ(den_library_bridge_copy_playlist_tracks(&bridge, 0u, tracks, 1u), 1u);
+    CHECK_EQ(tracks[0], order_track(0u));
+    index_fixture_free(&fixture);
     return 0;
 }
 
@@ -1247,6 +1381,47 @@ static int append_fixture_path(struct index_fixture *fixture, uint32_t record,
     fx_put64(bytes + 32, (uint64_t)new_offset);
     fx_put64(bytes + 88, old_bytes + (uint64_t)path_bytes);
     fixture->size = new_size;
+    return 0;
+}
+
+static int case_duration_samples_the_library_tail(void)
+{
+    const uint32_t records = 2048u;
+    struct index_fixture fixture;
+    char path[700];
+    den_model_track tracks[4];
+    uint32_t count;
+    uint32_t duration;
+    uint32_t number;
+
+    fresh();
+    CHECK_EQ(index_fixture_build(&fixture, records, 0u, 0u), 0);
+    for (uint32_t i = 0u; i < records; ++i)
+        fx_record(fixture.bytes, i)[40] |= DEN_INDEX_FLAG_UNPLAYABLE;
+    memset(path, 'a', sizeof path - 1u);
+    path[sizeof path - 1u] = '\0';
+    memcpy(path, "/Audiobooks/", sizeof "/Audiobooks/" - 1u);
+    CHECK_EQ(append_fixture_path(&fixture, records - 5u, path), 0);
+    memset(path, 'a', sizeof "/Audiobooks/" - 1u);
+    memcpy(path, "/Music/", sizeof "/Music/" - 1u);
+    CHECK_EQ(append_fixture_path(&fixture, records - 1u, path), 0);
+    for (uint32_t i = records - 5u; i < records; i += 4u)
+    {
+        uint8_t *record = fx_record(fixture.bytes, i);
+        fx_put32(record + 28u, 300000u);
+        record[38] = DEN_INDEX_FORMAT_FLAC;
+        record[40] = 0u;
+    }
+    source.bytes = fixture.bytes;
+    source.size = fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source, source.size), DEN_OK);
+    CHECK_EQ(den_library_bridge_build_duration(&bridge, 60u, tracks, 4u,
+                                               &duration, &count), DEN_OK);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(duration, 300000u);
+    CHECK_EQ(den_model_library_number(&bridge.library, tracks[0], &number), DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(number, records - 1u);
+    index_fixture_free(&fixture);
     return 0;
 }
 
@@ -2052,6 +2227,72 @@ static int case_v11_hash_resolution(void)
     return 0;
 }
 
+static int case_batch_hashes_match_single_lookups(void)
+{
+    enum { RECORDS = 4096, REQUESTS = 1024 };
+    const uint64_t first_hash = 0x100001000ull;
+    struct index_fixture fixture;
+    uint64_t hashes[REQUESTS];
+    den_model_track expected[REQUESTS];
+    den_model_track out[REQUESTS];
+
+    fresh();
+    CHECK_EQ(index_fixture_build(&fixture, RECORDS, 0u, 0u), 0);
+    uint32_t legacy_size = (uint32_t)fixture.size;
+    source.bytes = fixture.bytes;
+    source.size = fixture.size;
+    for (uint32_t i = 0u; i < REQUESTS; ++i)
+        hashes[i] = first_hash + ((i * 13u) & (RECORDS - 1u));
+    hashes[0] = 0u;
+    hashes[1] = first_hash - 1u;
+    hashes[2] = first_hash + RECORDS;
+    hashes[3] = first_hash + 255u;
+    hashes[4] = first_hash + 256u;
+    hashes[5] = hashes[3];
+    hashes[6] = first_hash + RECORDS - 1u;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source, source.size), DEN_OK);
+    CHECK_EQ(den_library_bridge_resolve_hashes(&bridge, hashes, REQUESTS, out), DEN_OK);
+    for (uint32_t i = 0u; i < REQUESTS; ++i)
+        CHECK_EQ(out[i], den_library_bridge_find_by_hash(&bridge, hashes[i]));
+
+    /* Add the sorted hash region to the same records. The duplicate at the
+     * block boundary must give the same answer as the binary single lookup. */
+    fixture.size += RECORDS * DEN_INDEX_HASH_ENTRY_BYTES;
+    uint8_t *bytes = realloc(fixture.bytes, fixture.size);
+    CHECK(bytes != NULL);
+    fixture.bytes = bytes;
+    memset(bytes + legacy_size, 0, fixture.size - legacy_size);
+    fx_put32(bytes + 76u, DEN_INDEX_HEADER_FLAG_DIRS);
+    fx_put64(bytes + 216u, legacy_size);
+    fx_put64(bytes + 224u, RECORDS * DEN_INDEX_HASH_ENTRY_BYTES);
+    for (uint32_t i = 0u; i < RECORDS; ++i)
+    {
+        uint8_t *entry = bytes + legacy_size + i * DEN_INDEX_HASH_ENTRY_BYTES;
+        fx_put64(entry, first_hash + (i == 256u ? 255u : i));
+        fx_put32(entry + 8u, i);
+    }
+    source.bytes = bytes;
+    source.size = fixture.size;
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source, source.size), DEN_OK);
+    uint32_t before = source.reads;
+    for (uint32_t i = 0u; i < REQUESTS; ++i)
+        expected[i] = den_library_bridge_find_by_hash(&bridge, hashes[i]);
+    uint32_t singles = source.reads - before;
+    before = source.reads;
+    CHECK_EQ(den_library_bridge_resolve_hashes(&bridge, hashes, REQUESTS, out), DEN_OK);
+    uint32_t batch = source.reads - before;
+    CHECK(memcmp(out, expected, sizeof out) == 0);
+    CHECK_EQ(expected[4], DEN_MODEL_TRACK_NONE);
+    CHECK_EQ(batch, RECORDS / DEN_INDEX_HASH_BATCH + 4u);
+    CHECK(batch * 100u < singles);
+    printf("hash resolution: %u single-lookup reads, %u batch reads\n", singles, batch);
+    source.fail_at = (uint64_t)legacy_size + DEN_INDEX_PAGE_BYTES;
+    CHECK_EQ(den_library_bridge_resolve_hashes(&bridge, hashes, REQUESTS, out), DEN_ERR_STATE);
+    CHECK_EQ(den_index_counters(&bridge.index)->bypass_reads, 2u);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 /* --- §4.4's .lrc caps: a long song stays whole --------------------------- */
 
 struct lb_lrc_fixture
@@ -2288,6 +2529,8 @@ int main(void)
         { "display text truncates where the strict path refuses",
           case_display_text_truncates },
         { "a dirty journal is refused with E-08", case_dirty_journal_is_refused_e08 },
+        { "disk playlist windows reuse resolved rows and skip missing files",
+          case_disk_playlist_window_reuses_resolved_rows },
         { "a stale episode stays unplayed despite a hash-0 resume",
           case_stale_podcast_episode_stays_unplayed },
         { "album 199 of 200 opens behind the window",
@@ -2306,6 +2549,10 @@ int main(void)
           case_big_playlist_and_many_playlists },
         { "40 shows and books, one with 200 episodes",
           case_many_spoken_groups_and_episodes },
+        { "duration sampling reaches long-path tracks at the library tail",
+          case_duration_samples_the_library_tail },
+        { "1,024 batch hashes match single lookup in both formats",
+          case_batch_hashes_match_single_lookups },
         { "v1.1 hash resolution through the hash index",
           case_v11_hash_resolution },
         { "a long song keeps every lyric line within the device caps",

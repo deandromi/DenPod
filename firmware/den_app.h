@@ -227,6 +227,7 @@ struct den_app
     uint8_t              sleep_mode_saved; /* last persisted den_ui_root_sleep */
     uint8_t              panel_asleep; /* light-off also slept the panel (Wave 4) */
     uint8_t              auto_standby_due; /* §6.6 idle power-off; main.c acts on it */
+    uint8_t              charge_hold; /* main.c's battery load interlock */
     uint8_t              charging_active; /* main.c, after USB/battery polls; blocks standby */
     uint8_t              hold_active; /* §6.6 Hold as of the last input poll */
     uint8_t              pb_clock_dirty; /* last draw was the clock band only */
@@ -236,6 +237,7 @@ struct den_app
     uint32_t             draw_clock_only_count; /* clock-band-only redraws */
     den_app_lcd_clock_fn lcd_clock_fn; /* panel clock gate, or NULL */
     void                *lcd_clock_ctx;
+    uint8_t              library_serviced;
     uint8_t              library_changed; /* window rebuilt in the current pass */
     uint8_t              sleep_mode_seen; /* the router sleep mode last serviced */
     uint8_t              accent_saved; /* the accent last loaded or persisted */
@@ -314,31 +316,7 @@ struct den_app
     /* The Now Playing picture as last drawn, field by field: when only the
      * clock group (elapsed/duration/remaining/progress/vinyl phase) moved,
      * the poll redraws the ~54-row clock band instead of the whole screen. */
-    const char          *snap_title;
-    const char          *snap_artist;
-    const char          *snap_album;
-    const char          *snap_track_of;
-    const den_rgb565    *snap_cover;
-    const char *const   *snap_lyrics;
-    const den_ui_np_queue_item *snap_queue;
-    const char          *snap_queue_count_text;
-    uint32_t             snap_lyric_count;
-    uint32_t             snap_lyric_first;
-    uint32_t             snap_lyric_selected;
-    uint8_t              snap_lyric_browsing;
-    uint32_t             snap_queue_count;
-    uint32_t             snap_queue_selected;
-    uint32_t             snap_queue_first;
-    uint32_t             snap_queue_base;
-    uint32_t             snap_queue_window;
-    uint8_t              snap_view;
-    uint8_t              snap_shuffle;
-    uint8_t              snap_repeat;
-    uint8_t              snap_player;
-    uint8_t              snap_show_format;
-    uint8_t              snap_volume_visible;
-    uint8_t              snap_scrub_active;
-    uint8_t              snap_queue_carrying;
+    den_ui_now_playing   snap_now_playing;
     uint8_t              snap_valid;
     den_err              panel_error; /* den_bringup_boot's status, DEN_OK when none */
 };
@@ -385,7 +363,8 @@ den_err den_app_poll_paced(den_app *app, int audio_ready);
 void den_app_confirm_update(den_app *app);
 
 /* Switch the active screen from outside the input participant (e.g. USB Sync)
- * and mark the framebuffer dirty for the display participant. */
+ * and request a frame for the display participant. A busy or dark panel
+ * draws the new screen when it can next present a frame. */
 den_err den_app_show_screen(den_app *app, den_ui_screen screen);
 
 /* §3.6's charging screen, entered by the program rather than by a battery
@@ -394,6 +373,12 @@ den_err den_app_show_screen(den_app *app, den_ui_screen screen);
  * and a later battery reading's exit rule may leave it. Also clears any
  * earlier button dismissal. A NULL app is a no-op. */
 void den_app_force_charging(den_app *app);
+
+/* While held, schedule only input and display. No media or settings work. */
+void den_app_set_charge_hold(den_app *app, uint8_t held);
+
+/* Finish pending DMA before sleeping the panel and gating its clock. */
+void den_app_blank_display(den_app *app);
 
 /* Bind §9.5's state partition, or unbind it with NULL. A bound store is read
  * once at boot (or immediately when this is called after the boot) to restore

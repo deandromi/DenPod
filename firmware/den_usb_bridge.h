@@ -194,6 +194,7 @@ typedef struct den_usb_bridge
     uint32_t next_try_ms;
     den_err last_err;     /* the last connect outcome; DEN_OK after a connect */
 
+    uint8_t charge_hold;  /* negotiate USB power with media withdrawn */
     uint8_t vbus;         /* the last sample the PMU answered */
     uint8_t vbus_seen;    /* one sample has been taken */
     uint8_t rail_on;      /* the ATA rail is powered and must be removed */
@@ -275,6 +276,8 @@ void den_usb_bridge_set_music_window(den_usb_bridge *bridge,
  * clock read. The last outcome is in `last_err`.
  */
 void den_usb_bridge_poll(den_usb_bridge *bridge);
+
+void den_usb_bridge_set_charge_hold(den_usb_bridge *bridge, uint8_t held);
 
 /* Cable power alone does not require the data path's CPU budget. */
 uint8_t den_usb_bridge_needs_boost(const den_usb_bridge *bridge);

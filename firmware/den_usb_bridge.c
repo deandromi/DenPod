@@ -423,8 +423,11 @@ static void bridge_rail_off(den_usb_bridge *b)
         (void)b->ops.stop(&b->usb);
         b->usb_ready = 0u;
     }
-    (void)den_board_6g_ata_power(b->pmu, 0u);
-    b->rail_on = 0u;
+    if (b->rail_on != 0u)
+    {
+        (void)den_board_6g_ata_power(b->pmu, 0u);
+        b->rail_on = 0u;
+    }
 }
 
 /* An HFS+ volume header answers at this sector: 'H+', version 4, the pair
@@ -985,6 +988,13 @@ static void bridge_sample_vbus(den_usb_bridge *b, uint32_t now)
         b->vbus = connected;
 }
 
+void den_usb_bridge_set_charge_hold(den_usb_bridge *bridge, uint8_t held)
+{
+    if (held != 0u && (bridge->active != 0u || bridge->rail_on != 0u))
+        den_usb_bridge_shutdown(bridge);
+    bridge->charge_hold = held;
+}
+
 void den_usb_bridge_poll(den_usb_bridge *bridge)
 {
     den_usb_bridge *b = bridge;
@@ -1069,6 +1079,19 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
             || (b->usb.setups != b->snap_setups)
             || (b->usb.configured != 0u)))
     {
+        if (b->charge_hold != 0u)
+        {
+            /* Answer USB with the existing media-absent LUN. A real host
+             * grants the higher current when it configures the device. */
+            if (b->usb.configured != 0u && b->state != DEN_USB_BRIDGE_CHARGER_IDLE)
+            {
+                b->state = DEN_USB_BRIDGE_CHARGER_IDLE;
+                den_board_6g_usb_power(1u, 0u);
+            }
+            if (b->msc_ready != 0u)
+                (void)den_msc_poll(&b->msc);
+            return;
+        }
         bridge_begin_enumerating(b, now);
     }
 

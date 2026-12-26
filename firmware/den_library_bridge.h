@@ -151,6 +151,14 @@ typedef int (*den_library_cover_read_fn)(void *context, const char *path,
                                          void *buffer, size_t capacity,
                                          size_t *out_size);
 
+#define DEN_LIBRARY_PLAYLIST_SEEKS 16u
+
+typedef struct den_library_playlist_seek
+{
+    uint64_t offset;   /* start of a line */
+    uint32_t position; /* resolved tracks before this offset */
+} den_library_playlist_seek;
+
 /* One playlist: a compact descriptor, never its whole track list.
  *
  * A memory playlist (den_library_bridge_add_playlist_m3u) resolved its tracks
@@ -158,7 +166,7 @@ typedef int (*den_library_cover_read_fn)(void *context, const char *path,
  * `track_count` resolved in all) and `refs` points at that segment. A disk
  * playlist resolved nothing into the pool: `refs` points at the bridge's one
  * cached window (`first_cached_pos` .. +`cached_len`) and every other range is
- * re-streamed from `hfs_path` on demand, so a disk `.m3u` has no track bound.
+ * streamed from nearby line boundaries on demand, with no track bound.
  * `count` is kept for the callers that read it as the row count: the stored
  * count for a memory playlist, the resolved total for a disk one. */
 typedef struct den_library_playlist
@@ -172,6 +180,8 @@ typedef struct den_library_playlist
     uint32_t first_cached_pos;
     uint32_t cached_len;
     uint8_t is_memory;
+    uint8_t seek_count;
+    den_library_playlist_seek seeks[DEN_LIBRARY_PLAYLIST_SEEKS];
     char hfs_path[DEN_LIBRARY_PLAYLIST_PATH_BYTES];
 } den_library_playlist;
 
@@ -212,6 +222,8 @@ typedef struct den_library_bridge
      * leaves them zero. */
     struct den_index index;
     struct den_index_cache cache;
+    uint32_t sorted_end;
+    uint8_t sorted_end_valid;
     struct den_hfs_filesystem filesystem;
     struct den_hfs_file index_file;
     struct den_hfs_file track_file;
@@ -294,6 +306,8 @@ typedef struct den_library_bridge
     den_model_track playlist_track_pool[DEN_LIBRARY_PLAYLIST_TRACK_POOL];
     uint32_t playlist_pool_used;
     den_model_track playlist_cache_refs[DEN_LIBRARY_WINDOW];
+    uint32_t playlist_cache_slot;
+    uint64_t playlist_cache_next;
 
     den_ui_podcast_item podcasts[DEN_LIBRARY_PODCASTS_MAX];
     den_library_spoken_group podcast_groups[DEN_LIBRARY_PODCASTS_MAX];
@@ -559,7 +573,8 @@ uint32_t den_library_bridge_track_count(const den_library_bridge *bridge);
 
 /* Scan at most this many index records in file order. If nothing fits,
  * return the shortest playable music track in that window. */
-#define DEN_LIBRARY_DURATION_SCAN 512u
+#define DEN_LIBRARY_DURATION_SHIFT 9u
+#define DEN_LIBRARY_DURATION_SCAN (1u << DEN_LIBRARY_DURATION_SHIFT)
 den_err den_library_bridge_build_duration(den_library_bridge *bridge,
     uint16_t target_minutes, den_model_track *tracks, uint32_t capacity,
     uint32_t *out_total_ms, uint32_t *out_count);

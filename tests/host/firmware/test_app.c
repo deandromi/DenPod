@@ -40,6 +40,7 @@
 #include "den_pattern.h"
 #include "den_playback_bridge.h"
 #include "den_prefs.h"
+#include "den_power.h"
 #include "den_test.h"
 #include "den_ui_router.h"
 #include "den_wheel.h"
@@ -1874,6 +1875,49 @@ static int case_clock_only_redraw_while_lit(void)
     return 0;
 }
 
+static int case_np_policy_changes_force_full_draw(void)
+{
+    static den_playback_bridge playback;
+    CHECK_EQ(boot_the_app(), 0);
+    den_playback_bridge_init(&playback, &app);
+    CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    playback.current_hash = 0x1234u;
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 3000u), 1);
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+
+    den_ui_now_playing *np = &app.ui_router.now_playing;
+    uint32_t clock_count = app.draw_clock_only_count;
+    for (uint32_t i = 0u; i < 5u; ++i)
+    {
+        uint32_t revision = np->revision;
+        if (i == 0u)
+            den_ui_router_set_blind_mode(&app.ui_router, 1u);
+        else if (i == 1u)
+            den_ui_now_playing_press_center(np);
+        else if (i == 2u)
+            np->premiere_mode = 1u;
+        else if (i == 3u)
+            den_ui_now_playing_set_liner_note(np, "Album notes");
+        else
+            den_ui_now_playing_set_liner_note(np, NULL);
+        /* The liner note also forces a full redraw when the clock is still. */
+        uint32_t seconds = i < 3u ? 4u + i : 6u;
+        CHECK_EQ(den_model_playback_seek(&playback.playback, seconds * 1000u), 1);
+        CHECK(pass_ok());
+        (void)flush_to_idle();
+        CHECK_EQ(app.draw_clock_only_count, clock_count);
+        CHECK_EQ(np->revision, revision + 1u);
+        CHECK_EQ(app.snap_now_playing.revision, np->revision);
+        CHECK_EQ(app.last_drawn_elapsed_s, seconds);
+    }
+    app.playback = NULL;
+    return 0;
+}
+
 /* §6.6's 90 s: paused and unplugged, standby comes due at the threshold
  * and not before. */
 static int case_auto_standby_after_90s_paused(void)
@@ -2154,6 +2198,216 @@ static int case_power_governor_helpers(void)
     return 0;
 }
 
+static int case_charge_hold_pauses_and_wakes(void)
+{
+    static den_playback_bridge playback;
+    den_battery_status battery = {3600u, 6u, 1u, 0u, 1u};
+    uint8_t brightness;
+
+    CHECK_EQ(boot_the_app(), 0);
+    den_playback_bridge_init(&playback, &app);
+    CHECK_EQ(den_app_set_playback(&app, &playback), DEN_OK);
+    brightness = light.level;
+    playback.started = 1u;
+    playback.running = 1u;
+    playback.ui_playing = 1u;
+    playback.prefetch_filling = 1u;
+    app.ui_router.now_playing.playing = 1u;
+    app.sleep_expired = 1u;
+    app.auto_standby_due = 1u;
+
+    den_app_set_charge_hold(&app, 1u);
+    CHECK_EQ(den_app_update_battery(&app, &battery, 0u), DEN_OK);
+    (void)flush_to_idle();
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    CHECK_STR(app.ui_router.charging.status_text, "Charging before playback");
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(playback.prefetch_filling, 0u);
+    CHECK_EQ(playback.started, 1u);
+    CHECK_EQ(app.sleep_expired, 0u);
+    CHECK_EQ(app.auto_standby_due, 0u);
+    CHECK_EQ(light.level, 4u);
+    CHECK_EQ(fp_i2c_register(DEN_PMU_REG_BRIGHTNESS), 4u);
+
+    den_fake_time_advance(90000000u);
+    CHECK(pass_ok());
+    CHECK_EQ(app.auto_standby_due, 0u);
+    CHECK_EQ(app.light_off, 1u);
+    CHECK(press(DEN_WHEEL_RAW_PLAY));
+    CHECK_EQ(app.light_off, 0u);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    CHECK_EQ(playback.running, 0u);
+    CHECK_EQ(light.level, 4u);
+
+    den_app_set_charge_hold(&app, 0u);
+    battery.millivolts = DEN_POWER_RESUME_MV;
+    battery.percent = 48u;
+    CHECK_EQ(den_app_update_battery(&app, &battery, 0u), DEN_OK);
+    CHECK_STR(app.ui_router.charging.status_text, "Charging");
+    CHECK_EQ(light.level, brightness);
+    CHECK_EQ(playback.running, 0u);
+    return 0;
+}
+
+/* Model two seconds of disconnected input, with enough passes to service
+ * any DMA the animation asks for. Count the transfer as well as RAM draws. */
+static int check_idle_frames(const char *label)
+{
+    den_fb *fb = &app.bringup.fb;
+    uint32_t flushes = fb->stat.flushes;
+    uint32_t bytes = fb->stat.bytes;
+    uint32_t marks = fb->stat.dirty_marks;
+
+    for (unsigned i = 0u; i < 50u; ++i)
+    {
+        den_fake_time_advance(40000u);
+        CHECK(pass_ok());
+        CHECK(pass_ok());
+        CHECK(pass_ok());
+    }
+    printf("    %s (2 s): %u flushes, %u DMA bytes\n", label,
+           (unsigned)(fb->stat.flushes - flushes), (unsigned)(fb->stat.bytes - bytes));
+    CHECK_EQ(fb->stat.flushes - flushes, 0u);
+    CHECK_EQ(fb->stat.bytes - bytes, 0u);
+    CHECK_EQ(fb->stat.dirty_marks - marks, 0u);
+    CHECK(den_app_desired_idle_us(&app, 0u, 0u) > 0u);
+    return 0;
+}
+
+static int case_idle_charging_has_no_frames(void)
+{
+    const den_battery_status battery = {3940u, 73u, 1u, 0u, 1u};
+
+    CHECK_EQ(boot_the_app(), 0);
+    (void)flush_to_idle();
+    CHECK_EQ(den_app_update_battery(&app, &battery, 0u), DEN_OK);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CHARGING);
+    (void)flush_to_idle();
+    CHECK_EQ(den_app_update_battery(&app, &battery, 0u), DEN_OK);
+    return check_idle_frames("static Charging");
+}
+
+static int case_paused_turntable_has_no_frames(void)
+{
+    uint32_t angle;
+
+    CHECK_EQ(boot_the_app(), 0);
+    (void)flush_to_idle();
+    app.ui_router.now_playing.view = DEN_UI_NP_VIEW_LYRICS;
+    app.ui_router.now_playing.playing = 1u;
+    CHECK_EQ(den_ui_router_set_battery(&app.ui_router, 120u, 1u, 1u), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    (void)flush_to_idle();
+    den_fake_time_advance(40000u);
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    angle = app.ui_frame.motion.rotation;
+    CHECK(angle > 0u);
+    app.ui_router.now_playing.playing = 0u;
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    (void)flush_to_idle();
+    den_fake_time_advance(1000000u);
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK_EQ(app.ui_frame.motion.rotation, angle);
+    CHECK_EQ(check_idle_frames("paused turntable on external power"), 0);
+    CHECK_EQ(app.ui_frame.motion.rotation, angle);
+    return 0;
+}
+
+static int case_noop_input_has_no_frames(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    (void)flush_to_idle();
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    den_fake_time_advance(DEN_UI_PAGE);
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+
+    den_fb *fb = &app.bringup.fb;
+    uint32_t flushes = fb->stat.flushes;
+    uint32_t marks = fb->stat.dirty_marks;
+    uint32_t bytes = fb->stat.bytes;
+    for (unsigned i = 0u; i < 10u; ++i)
+    {
+        CHECK(detent(-1));
+        (void)flush_to_idle();
+        CHECK(press(DEN_WHEEL_RAW_PREV));
+        (void)flush_to_idle();
+    }
+    printf("    10 edge detents and 10 ignored Prev presses: %u flushes, %u DMA bytes\n",
+           (unsigned)(fb->stat.flushes - flushes), (unsigned)(fb->stat.bytes - bytes));
+    CHECK_EQ(app.ui_router.category_row, 0u);
+    CHECK_EQ(fb->stat.flushes, flushes);
+    CHECK_EQ(fb->stat.dirty_marks, marks);
+
+    CHECK(detent(1));
+    (void)flush_to_idle();
+    CHECK_EQ(app.ui_router.category_row, 1u);
+    CHECK(fb->stat.flushes > flushes);
+    return 0;
+}
+
+static int case_playing_turntable_caps_frames(void)
+{
+    CHECK_EQ(boot_the_app(), 0);
+    (void)flush_to_idle();
+    app.ui_router.now_playing.view = DEN_UI_NP_VIEW_LYRICS;
+    app.ui_router.now_playing.playing = 1u;
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    den_fake_time_advance(DEN_UI_PAGE);
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+
+    den_fb *fb = &app.bringup.fb;
+    uint32_t flushes = fb->stat.flushes;
+    uint32_t bytes = fb->stat.bytes;
+    for (unsigned i = 0u; i < 2000u; ++i)
+    {
+        den_fake_time_advance(1000u);
+        CHECK(pass_ok());
+        (void)flush_to_idle();
+    }
+    uint32_t frames = fb->stat.flushes - flushes;
+    printf("    playing turntable (2 s at 1 ms polling): %u flushes, %u DMA bytes\n",
+           (unsigned)frames, (unsigned)(fb->stat.bytes - bytes));
+    CHECK_EQ(frames, 40u);
+    return 0;
+}
+
+static int case_blank_display_defers_draw(void)
+{
+    uint32_t flushes;
+    uint32_t marks;
+
+    CHECK_EQ(boot_the_app(), 0);
+    (void)flush_to_idle();
+    flushes = app.bringup.fb.stat.flushes;
+    marks = app.bringup.fb.stat.dirty_marks;
+    CHECK_EQ(den_backlight_off(&light), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.bringup.fb.stat.flushes, flushes);
+    CHECK_EQ(app.bringup.fb.stat.dirty_marks, marks);
+    CHECK_EQ(app.redraw_needed_on_wake, 1u);
+
+    /* With the LCD output disabled, even a logically on backlight is
+     * insufficient to start a draw or transfer. */
+    CHECK_EQ(den_backlight_on(&light), DEN_OK);
+    app.bringup.lcd.display_on = 0u;
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    CHECK(pass_ok());
+    CHECK_EQ(app.bringup.fb.stat.flushes, flushes);
+    CHECK_EQ(app.bringup.fb.stat.dirty_marks, marks);
+
+    app.bringup.lcd.display_on = 1u;
+    CHECK(pass_ok());
+    (void)flush_to_idle();
+    CHECK_EQ(app.bringup.fb.stat.flushes, flushes + 1u);
+    CHECK_EQ(app.redraw_needed_on_wake, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"the gaps are named", case_gaps},
     {"the order, and the light last", case_boot},
@@ -2194,6 +2448,7 @@ static const struct den_test_case cases[] = {
     {"panel deep sleep suppresses and wakes",
      case_panel_sleep_suppresses_clock_and_wakes},
     {"the clock band redraws alone while lit", case_clock_only_redraw_while_lit},
+    {"blind, premiere and liner note changes take a full redraw", case_np_policy_changes_force_full_draw},
     {"standby after 90 s paused", case_auto_standby_after_90s_paused},
     {"standby after 30 s under Hold", case_auto_standby_30s_under_hold},
     {"standby 90 s across the time wrap",
@@ -2203,6 +2458,12 @@ static const struct den_test_case cases[] = {
     {"standby resets on pause, never while charging",
      case_auto_standby_pause_reset_and_charging_guard},
     {"the power governor's pure answers", case_power_governor_helpers},
+    {"charge hold pauses and dims, with wake-only input", case_charge_hold_pauses_and_wakes},
+    {"edge detents and ignored buttons schedule no frames", case_noop_input_has_no_frames},
+    {"steady turntable presents every third rotation step", case_playing_turntable_caps_frames},
+    {"static Charging schedules no frames", case_idle_charging_has_no_frames},
+    {"paused turntable schedules no frames", case_paused_turntable_has_no_frames},
+    {"blank display defers rendering and DMA", case_blank_display_defers_draw},
 };
 
 int main(void)

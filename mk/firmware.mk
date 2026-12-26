@@ -103,6 +103,8 @@ FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_battery.c \
              shared/ui/den_ui_list.c shared/ui/den_ui_room.c \
              shared/ui/den_ui_root.c shared/ui/den_ui_albums.c \
              shared/ui/den_ui_album_info.c shared/ui/den_ui_now_playing.c \
+             shared/ui/den_ui_art.c shared/ui/den_ui_turntable.c \
+             shared/ui/den_ui_listening.c \
              shared/ui/den_ui_artists.c shared/ui/den_ui_artist_detail.c \
              shared/ui/den_ui_playlists.c shared/ui/den_ui_playlist_detail.c \
              shared/ui/den_ui_podcasts.c shared/ui/den_ui_podcast_detail.c \

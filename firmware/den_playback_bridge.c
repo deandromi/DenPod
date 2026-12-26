@@ -79,6 +79,7 @@ static void pb_set_premiere(den_playback_bridge *b, uint8_t active)
     if (b->app != NULL && b->app->ui_router.now_playing.premiere_mode != active)
     {
         b->app->ui_router.now_playing.premiere_mode = active;
+        ++b->app->ui_router.now_playing.revision;
         b->app->draw_pending = 1u;
     }
 }
@@ -1121,6 +1122,7 @@ static void pb_publish_current(den_playback_bridge *b)
             pb_text(r->journey[i], sizeof r->journey[i], r->journey[i-1]);
         pb_text(r->journey[0], sizeof r->journey[0], b->now_title);
     }
+    ++b->app->ui_router.now_playing.revision;
     b->app->ui_router.now_playing.title = b->now_title;
     if (b->app->ui_router.now_playing.blind_revealed)
         b->app->draw_pending = 1u;
@@ -1447,8 +1449,6 @@ static void pb_volume_flush(den_playback_bridge *b)
     {
         b->app->volume_saved = vol;
         b->volume_dirty = 0u;
-        if (b->rooms_enabled && b->library != NULL)
-            (void)pb_save_room(b);
     }
     else
     {
@@ -3039,6 +3039,8 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->orig_count = 0u;
     bridge->shuffle_seen = 0u;
     bridge->rooms_enabled = 0u;
+    bridge->room_saved_id = DEN_PREFS_ROOM_COUNT;
+    bridge->room_save_pending = 0u;
     bridge->published_spoken = 0u;
     bridge->rng_state = 0x13579BDFu;
     bridge->history_count = 0u;
@@ -3084,6 +3086,8 @@ void den_playback_bridge_bind_library(den_playback_bridge *bridge,
 {
     if (bridge != NULL)
     {
+        if (bridge->library != library)
+            bridge->room_saved_id = DEN_PREFS_ROOM_COUNT;
         bridge->library = library;
     }
 }
@@ -3297,6 +3301,28 @@ void den_playback_bridge_stop(den_playback_bridge *bridge)
     bridge->consecutive_bad_tracks = 0u;
     if (bridge->app != NULL)
         bridge->app->ui_router.now_playing.playing = 0u;
+}
+
+void den_playback_bridge_charge_hold(den_playback_bridge *bridge)
+{
+    if (bridge == NULL)
+        return;
+
+    if (bridge->preview != 0u)
+        den_playback_bridge_stop(bridge);
+    bridge->running = 0u;
+    bridge->ui_playing = 0u;
+    bridge->prefetch_filling = 0u;
+    if (bridge->app != NULL)
+    {
+        bridge->app->ui_router.now_playing.playing = 0u;
+        bridge->app->ui_router.now_playing.scrub_active = 0u;
+    }
+    pb_audio_silence(bridge);
+    pb_note_pause(bridge);
+    if (pb_codec_ready(bridge) != 0u
+        && den_codec_power_off(bridge->codec) == DEN_OK)
+        bridge->codec_powered_down = 1u;
 }
 
 /* Start the run already copied into `orig_slots`. When the selected list
@@ -3881,31 +3907,32 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
     pb_update_clock(bridge);
 }
 
-void den_playback_bridge_next(den_playback_bridge *bridge)
+int den_playback_bridge_next(den_playback_bridge *bridge)
 {
     if ((bridge == NULL) || (den_model_queue_count(&bridge->queue) == 0u))
-        return;
+        return 0;
     /* Mid-carry a manual Next is ignored, exactly as Prev is: the carry's
      * own acts are the only ones happening (§6.5), and Menu must still be
      * able to put the row back. Only an automatic track end resolves a
      * carry (pb_drop_carry_at_track_end). */
     if (den_model_queue_carrying(&bridge->queue) != 0)
-        return;
+        return 0;
     /* A person's Next ends the failing run: the count belongs to one attempt
      * at one queue, not to the bridge's life. */
     bridge->consecutive_bad_tracks = 0u;
     pb_advance_to_next(bridge);
     den_playback_bridge_save_queue(bridge);
+    return 1;
 }
 
-void den_playback_bridge_prev(den_playback_bridge *bridge)
+int den_playback_bridge_prev(den_playback_bridge *bridge)
 {
     if ((bridge == NULL) || (bridge->library == NULL))
-        return;
+        return 0;
     if (bridge->current == DEN_MODEL_TRACK_NONE)
-        return;
+        return 0;
     if (den_model_queue_carrying(&bridge->queue) != 0)
-        return;
+        return 0;
     bridge->consecutive_bad_tracks = 0u;
     /* Explicit intent for the restart below: Prev while paused restages
      * silently, Prev while sounding keeps sounding. (The >= 3 s seek path
@@ -3918,7 +3945,7 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
             (void)den_playback_bridge_seek_ms(bridge, 0u);
         else
             (void)den_model_playback_seek(&bridge->playback, 0u);
-        return;
+        return 1;
     }
     if (bridge->history_count > 0u)
     {
@@ -3961,10 +3988,11 @@ void den_playback_bridge_prev(den_playback_bridge *bridge)
             pb_sync_queue_ui(bridge);
             pb_play_current(bridge, was_running);
             den_playback_bridge_save_queue(bridge);
-            return;
+            return 1;
         }
     }
     pb_play_current(bridge, was_running);
+    return 1;
 }
 
 uint32_t den_playback_bridge_elapsed(const den_playback_bridge *bridge)
@@ -4388,22 +4416,38 @@ static den_model_track s_pb_restore_resolved[DEN_PLAYBACK_QUEUE_ROWS];
 static den_prefs_room_record s_pb_room_save;
 static den_prefs_room_record s_pb_room_restore;
 
-static den_err pb_save_room_hash(den_playback_bridge *b, den_model_track track,
-                                 uint64_t *hash)
+static den_playback_room_controls pb_room_controls(const den_ui_router *router)
 {
-    struct den_model_library_track_info info;
-    if (den_library_bridge_track_info(b->library, track, &info) != 0)
-        return DEN_ERR_STATE;
-    *hash = info.content_hash;
-    return DEN_OK;
+    return (den_playback_room_controls){
+        router->now_playing.volume_255, den_ui_router_eq_preset(router),
+        den_ui_router_shuffle(router), (uint8_t)den_ui_router_repeat(router),
+        den_ui_router_brightness_index(router)
+    };
+}
+
+static int pb_room_controls_equal(den_playback_room_controls a, den_playback_room_controls b)
+{
+    return a.volume == b.volume && a.eq_preset == b.eq_preset &&
+           a.shuffle == b.shuffle && a.repeat == b.repeat && a.brightness == b.brightness;
+}
+
+static den_playback_room_controls pb_saved_controls(const den_prefs_room_record *room)
+{
+    return (den_playback_room_controls){
+        room->volume, room->eq_preset, room->shuffle, room->repeat, room->brightness
+    };
 }
 
 static den_err pb_save_room(den_playback_bridge *b)
 {
     den_prefs_room_record *room = &s_pb_room_save;
-    den_ui_router *router = &b->app->ui_router;
+    const den_prefs_room_record *saved = &b->room_saved;
+    const den_ui_router *router = &b->app->ui_router;
+    den_playback_room_controls controls = pb_room_controls(router);
     uint32_t count = den_model_queue_count(&b->queue);
     uint32_t history = b->history_count;
+    int same_room = b->room_saved_id == router->listening.room_active;
+    den_model_track refs[DEN_PREFS_ROOM_MAX_TRACKS];
 
     /* Keep current and upcoming rows first if the manifest must be trimmed.
      * The available prefix holds the most recent Prev history. */
@@ -4417,25 +4461,65 @@ static den_err pb_save_room(den_playback_bridge *b)
     room->cursor = (uint16_t)history;
     room->elapsed_ms = count == 0u || b->gapless_pending ? 0u :
         b->preview ? b->saved_ms : den_model_playback_elapsed(&b->playback);
-    room->volume = router->now_playing.volume_255;
-    room->eq_preset = den_ui_router_eq_preset(router);
-    room->shuffle = den_ui_router_shuffle(router);
-    room->repeat = (uint8_t)den_ui_router_repeat(router);
-    room->brightness = den_ui_router_brightness_index(router);
-    for (uint32_t i = 0u; i < history; ++i)
+    room->volume = controls.volume;
+    room->eq_preset = controls.eq_preset;
+    room->shuffle = controls.shuffle;
+    room->repeat = controls.repeat;
+    room->brightness = controls.brightness;
+    int same = same_room && room->count == saved->count && room->cursor == saved->cursor &&
+               room->elapsed_ms == saved->elapsed_ms &&
+               pb_room_controls_equal(controls, pb_saved_controls(saved));
+    for (uint32_t i = 0u; i < room->count; ++i)
     {
-        den_model_track track = b->history[b->history_count - history + i];
-        if (pb_save_room_hash(b, track, &room->hashes[i]) != DEN_OK)
+        if (i < history)
+            refs[i] = b->history[b->history_count - history + i];
+        else if (den_model_queue_row(&b->queue, i - history, &refs[i]) != 1)
             return DEN_ERR_STATE;
+        if (same_room && i < saved->count && refs[i] == b->room_saved_refs[i])
+            room->hashes[i] = saved->hashes[i];
+        else
+        {
+            struct den_model_library_track_info info;
+            if (den_library_bridge_track_info(b->library, refs[i], &info) != 0)
+                return DEN_ERR_STATE;
+            room->hashes[i] = info.content_hash;
+            same = 0;
+        }
     }
-    for (uint32_t i = 0u; i < count; ++i)
+    if (!same)
     {
-        den_model_track track;
-        if (den_model_queue_row(&b->queue, i, &track) != 1 ||
-            pb_save_room_hash(b, track, &room->hashes[history + i]) != DEN_OK)
-            return DEN_ERR_STATE;
+        den_err err = den_prefs_save_room(b->app->prefs, router->listening.room_active, room);
+        if (err != DEN_OK)
+            return err;
+        b->room_saved = *room;
+        b->room_saved_id = router->listening.room_active;
+        for (uint32_t i = 0u; i < room->count; ++i)
+            b->room_saved_refs[i] = refs[i];
     }
-    return den_prefs_save_room(b->app->prefs, router->room_active, room);
+    b->room_seen = controls;
+    b->room_save_pending = 0u;
+    return DEN_OK;
+}
+
+void den_playback_bridge_service_room(den_playback_bridge *b)
+{
+    if (b == NULL || !b->rooms_enabled || b->app == NULL || b->app->prefs == NULL ||
+        b->library == NULL || !b->library->open)
+        return;
+    den_playback_room_controls controls = pb_room_controls(&b->app->ui_router);
+    den_time_t now = den_time_now();
+    if (!pb_room_controls_equal(controls, b->room_seen))
+    {
+        b->room_seen = controls;
+        b->room_save_pending = 1u;
+        b->room_save_since = now;
+    }
+    if (b->room_save_pending != 0u && now - b->room_save_since >= 1000000u &&
+        !b->preview && !den_model_queue_carrying(&b->queue))
+    {
+        if (pb_save_room(b) != DEN_OK)
+            b->room_save_since = now;
+    }
 }
 
 static den_err pb_load_room(den_playback_bridge *b, uint8_t room_id)
@@ -4492,8 +4576,10 @@ static void pb_apply_room(den_playback_bridge *b, uint8_t room_id,
     b->album_sleep_expired = 0u;
     b->queue_mixed_spoken = 0u;
     b->last_clock_valid = 0u;
-    router->room_active = room_id;
+    router->listening.room_active = room_id;
+    uint32_t revision = np->revision;
     den_ui_now_playing_init(np);
+    np->revision = revision + 1u;
     np->blind_mode = blind_mode;
     np->layout = layout;
     np->progress_style = progress_style;
@@ -4533,6 +4619,15 @@ static void pb_apply_room(den_playback_bridge *b, uint8_t room_id,
         }
     }
     pb_sync_queue_ui(b);
+    if (count == room->count)
+    {
+        b->room_saved = *room;
+        b->room_saved_id = room_id;
+        for (uint32_t i = 0u; i < count; ++i)
+            b->room_saved_refs[i] = resolved[i];
+    }
+    b->room_seen = pb_room_controls(router);
+    b->room_save_pending = 0u;
     b->app->draw_pending = 1u;
 }
 
@@ -4545,7 +4640,7 @@ den_err den_playback_bridge_switch_room(den_playback_bridge *bridge,
         bridge->library == NULL || !bridge->library->open || bridge->preview ||
         den_model_queue_carrying(&bridge->queue))
         return DEN_ERR_STATE;
-    if (room_id == bridge->app->ui_router.room_active)
+    if (room_id == bridge->app->ui_router.listening.room_active)
         return DEN_OK;
 
     den_prefs *prefs = bridge->app->prefs;
@@ -4573,7 +4668,11 @@ void den_playback_bridge_save_queue(den_playback_bridge *bridge)
         return;
     if (bridge->rooms_enabled)
     {
-        (void)pb_save_room(bridge);
+        if (pb_save_room(bridge) != DEN_OK)
+        {
+            bridge->room_save_pending = 1u;
+            bridge->room_save_since = den_time_now();
+        }
         return;
     }
     count = den_model_queue_count(&bridge->queue);
@@ -4614,6 +4713,10 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
     if (bridge == NULL)
         return;
 
+    bridge->room_saved_id = DEN_PREFS_ROOM_COUNT;
+    bridge->room_save_pending = 0u;
+    bridge->rooms_enabled = 0u;
+
     /* Clear first, before any early return: after a USB reclaim the index
      * may be a different file than the one these track ids came from, and
      * a stale id pointing into the new index is a wrong song (or a track
@@ -4646,8 +4749,7 @@ void den_playback_bridge_restore_queue(den_playback_bridge *bridge)
         }
         return;
     }
-    bridge->rooms_enabled = 0u;
-    bridge->app->ui_router.room_active = 0u;
+    bridge->app->ui_router.listening.room_active = 0u;
     pb_set_premiere(bridge, 0u);
     if (den_prefs_load_queue(bridge->app->prefs, rec) != DEN_OK)
         return;

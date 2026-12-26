@@ -53,6 +53,7 @@
 #include "den_model_playback.h"
 #include "den_model_queue.h"
 #include "den_model_track.h"
+#include "den_prefs.h"
 #include "den_time.h"
 #include "den_wav.h"
 
@@ -144,6 +145,15 @@ typedef struct den_playback_prefetch_segment
     den_playback_read_fn read;
     void *read_context;
 } den_playback_prefetch_segment;
+
+typedef struct den_playback_room_controls
+{
+    uint8_t volume;
+    uint8_t eq_preset;
+    uint8_t shuffle;
+    uint8_t repeat;
+    uint8_t brightness;
+} den_playback_room_controls;
 
 typedef struct den_playback_bridge
 {
@@ -296,6 +306,12 @@ typedef struct den_playback_bridge
     uint32_t orig_count;
     uint8_t shuffle_seen;
     uint8_t rooms_enabled;
+    uint8_t room_saved_id;
+    uint8_t room_save_pending;
+    den_time_t room_save_since;
+    den_playback_room_controls room_seen;
+    den_prefs_room_record room_saved;
+    den_model_track room_saved_refs[DEN_PREFS_ROOM_MAX_TRACKS];
     uint8_t published_spoken;
     uint32_t rng_state;
 
@@ -362,6 +378,9 @@ den_err den_playback_bridge_play(den_playback_bridge *bridge, uint8_t format,
  * untouched; the clock is stopped. */
 void den_playback_bridge_stop(den_playback_bridge *bridge);
 
+/* Pause the saved stream and remove audio load without accessing storage. */
+void den_playback_bridge_charge_hold(den_playback_bridge *bridge);
+
 /* §6.4's "play from here" in Album Info: the album's track run becomes the
  * queue and `track_index` becomes row 0. Does nothing without a library or for
  * an index past the loaded album (the caller's screen already refuses both). */
@@ -394,12 +413,12 @@ void den_playback_bridge_service(den_playback_bridge *bridge);
 
 /* §6.4's Next: consume the playing row and play the new row 0. At the end the
  * clock stops and the queue empties as the model defines it. */
-void den_playback_bridge_next(den_playback_bridge *bridge);
+int den_playback_bridge_next(den_playback_bridge *bridge);
 
 /* §6.4's Prev: the three-second rule is the model's elapsed, and because the
  * queue keeps no history this restarts the track that is playing rather than
  * inventing a row it does not have. */
-void den_playback_bridge_prev(den_playback_bridge *bridge);
+int den_playback_bridge_prev(den_playback_bridge *bridge);
 
 /* The position inside the current track, in milliseconds. */
 uint32_t den_playback_bridge_elapsed(const den_playback_bridge *bridge);
@@ -433,6 +452,8 @@ int den_playback_bridge_queue_play_or_append_track(den_playback_bridge *bridge,
 
 /* §6.8 queue persistence via 0xDF state log. */
 void den_playback_bridge_save_queue(den_playback_bridge *bridge);
+/* Sample room controls each pass and persist after a quiet second. */
+void den_playback_bridge_service_room(den_playback_bridge *bridge);
 void den_playback_bridge_restore_queue(den_playback_bridge *bridge);
 
 /* Notify that the user manually scrolled the Lyrics view with the wheel. */

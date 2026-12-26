@@ -263,75 +263,35 @@ static int lb_display_text(den_library_bridge *b, den_model_track track,
     struct den_index_record record;
     uint32_t number = 0u;
     uint32_t offset = 0u;
-    uint32_t length = 0u;
-    uint64_t base;
-    uint64_t limit;
-    uint32_t used;
+    size_t length;
     int rc;
 
     if ((b == NULL) || (out == NULL) || (capacity == 0u))
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
     rc = den_model_library_number(&b->library, track, &number);
     if (rc != DEN_MODEL_LIBRARY_OK)
-    {
-        out[0] = '\0';
         return rc;
-    }
     rc = den_index_record(&b->index, &b->cache, number, &record);
     if (rc != DEN_INDEX_OK)
-    {
-        out[0] = '\0';
         return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
-    }
     offset = (which == LB_TEXT_TITLE) ? record.title_offset
              : ((which == LB_TEXT_ARTIST) ? record.artist_offset
                                           : record.album_offset);
     if ((uint64_t)offset >= b->index.header.text_bytes)
-    {
-        out[0] = '\0';
         return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
-    }
     if (capacity == 1u)
-    {
         return den_model_library_text_display(&b->library, offset, 0u, out,
                                               capacity);
-    }
-    base = b->index.header.text_offset + (uint64_t)offset;
-    limit = b->index.header.text_bytes - (uint64_t)offset;
-    length = capacity;
-    {
-        uint8_t found = 0u;
 
-        for (used = 0u; (used < capacity) && ((uint64_t)used < limit);
-             ++used)
-        {
-            uint8_t byte = 0u;
-
-            rc = den_index_cache_read(&b->cache, &b->index, base + used,
-                                      &byte, 1u);
-            if (rc != DEN_INDEX_OK)
-            {
-                out[0] = '\0';
-                return DEN_MODEL_LIBRARY_ERR_INDEX_READ;
-            }
-            if (byte == 0u)
-            {
-                length = used;
-                found = 1u;
-                break;
-            }
-        }
-        if ((found == 0u) && (limit <= (uint64_t)capacity))
-        {
-            /* No terminator inside the text region: not a string. (When
-             * the region runs past the buffer the string is simply
-             * longer than it, and the display read below truncates.) */
-            out[0] = '\0';
-            return DEN_MODEL_LIBRARY_ERR_ARGUMENT;
-        }
-    }
-    return den_model_library_text_display(&b->library, offset, length, out,
-                                          capacity);
+    rc = den_index_text_length(&b->index, &b->cache, offset, capacity, &length);
+    if (rc == DEN_INDEX_ERR_BUFFER &&
+        b->index.header.text_bytes - offset > capacity)
+        length = capacity;
+    else if (rc != DEN_INDEX_OK)
+        return rc == DEN_INDEX_ERR_IO ? DEN_MODEL_LIBRARY_ERR_INDEX_READ
+                                      : DEN_MODEL_LIBRARY_ERR_ARGUMENT;
+    return den_model_library_text_display(&b->library, offset, (uint32_t)length,
+                                          out, capacity);
 }
 
 int den_library_bridge_display_title(den_library_bridge *bridge,
@@ -1047,6 +1007,7 @@ static void lb_fill_album_window(den_library_bridge *b, uint32_t base)
     b->album_win_len = len;
     if (b->app != NULL)
     {
+        den_ui_albums_invalidate_titles(&b->app->albums);
         b->app->albums.items = b->albums;
         b->app->albums.count = total;
         b->app->albums.items_base = base;
@@ -1563,13 +1524,13 @@ static void lb_build_spoken(den_library_bridge *b)
     }
     else
     {
-        uint32_t sorted_end = total;
+        uint32_t sorted_end = b->sorted_end;
         static const char *const prefixes[4] = {
             "/audiobooks/", "/podcasts/", "audiobooks/", "podcasts/"
         };
         uint32_t p;
 
-        if (lb_find_unsorted_start(b, total, &sorted_end) == 0)
+        if (b->sorted_end_valid != 0u)
         {
             for (p = 0u; p < 4u; ++p)
                 lb_scan_spoken_prefix(b, 0u, sorted_end, prefixes[p]);
@@ -1819,12 +1780,12 @@ static int lb_find_track(den_library_bridge *b, const char *wanted,
                          den_model_track *out)
 {
     uint32_t total = b->library.counts.tracks;
-    uint32_t sorted_end = 0u;
+    uint32_t sorted_end = b->sorted_end;
     int found;
 
     if (total == 0u)
         return 0;
-    if (lb_find_unsorted_start(b, total, &sorted_end) != 0)
+    if (b->sorted_end_valid == 0u)
         return -1;
     found = lb_find_track_range(b, 0u, sorted_end, wanted, out);
     if (found != 0)
@@ -1899,144 +1860,163 @@ static void lb_playlist_meta_fill(den_library_bridge *b, uint32_t slot,
     b->playlist_items[slot].mosaic_kinds[3] = (uint8_t)((slot + 3u) % 6u);
 }
 
-/* Finish one streamed line: resolve it, count it, copy it into the requested
- * range, and (only when `cover` is asked for) remember the first resolved
- * track's hash. */
-static void lb_hfs_finish_line(den_library_bridge *b, char *line,
-                               uint32_t length, uint8_t overflow,
-                               uint32_t start, den_model_track *out,
-                               uint32_t max_count, uint32_t *io_copied,
-                               uint32_t *io_resolved, uint64_t *cover)
+typedef struct lb_playlist_scan
+{
+    den_model_track *out;
+    uint64_t next;
+    uint64_t cover;
+    uint32_t start;
+    uint32_t capacity;
+    uint32_t copied;
+    uint32_t resolved;
+    uint8_t discover;
+} lb_playlist_scan;
+
+static void lb_hfs_finish_line(den_library_bridge *b, lb_playlist_scan *scan,
+                               char *line, uint32_t length, uint8_t overflow,
+                               uint64_t next)
 {
     den_model_track track = lb_m3u_line_track(b, line, length, overflow);
-    uint32_t at;
-
     if (track == DEN_MODEL_TRACK_NONE)
         return;
-    if ((cover != NULL) && (*cover == 0u))
+    if (scan->discover != 0u && scan->cover == 0u)
     {
         struct den_model_library_track_info info;
-
         if (den_library_bridge_track_info(b, track, &info) == 0)
-            *cover = info.content_hash;
+            scan->cover = info.content_hash;
     }
-    at = *io_resolved;
-    if ((out != NULL) && (at >= start) && ((at - start) < max_count))
+    if (scan->resolved++ >= scan->start && scan->copied < scan->capacity)
     {
-        out[at - start] = track;
-        (*io_copied)++;
+        scan->out[scan->copied++] = track;
+        scan->next = next;
     }
-    (*io_resolved)++;
 }
 
-/* Stream a disk `.m3u` line by line (DEN_LIBRARY_PLAYLIST_LINE_BYTES chunks,
- * one bounded line buffer): count every resolved track, copy the ones in
- * [`start`, `start` + `max_count`), and optionally report the total and the
- * first track's cover hash. There is no track or byte ceiling. */
-static uint32_t lb_hfs_playlist_range(den_library_bridge *b,
-                                      const den_library_playlist *desc,
-                                      uint32_t start, den_model_track *out,
-                                      uint32_t max_count, uint32_t *out_total,
-                                      uint64_t *out_cover)
+/* Discovery counts resolved tracks and records sparse line boundaries.
+ * Later reads resume at one of those boundaries or the end of the cached
+ * window. Missing files and comments never consume a logical position. */
+static int lb_hfs_playlist_range(den_library_bridge *b,
+                                 den_library_playlist *desc,
+                                 lb_playlist_scan *scan)
 {
     struct den_hfs_file file;
-    uint64_t offset = 0u;
-    uint32_t resolved = 0u;
-    uint32_t copied = 0u;
+    uint64_t offset = scan->next;
     char line[512];
     uint32_t line_len = 0u;
     uint8_t overflow = 0u;
 
     if (den_hfs_filesystem_open_file(&b->filesystem, desc->hfs_path, &file)
         != DEN_HFS_OK)
-    {
-        if (out_total != NULL)
-            *out_total = 0u;
-        return 0u;
-    }
-    {
-        char bom[3];
-        size_t got = 0u;
+        return 0;
 
-        if (den_hfs_file_read(&file, 0u, bom, 3u, &got) == DEN_HFS_OK
-            && (got == 3u)
-            && ((unsigned char)bom[0] == 0xEFu)
-            && ((unsigned char)bom[1] == 0xBBu)
-            && ((unsigned char)bom[2] == 0xBFu))
-            offset = 3u;
-    }
-    for (;;)
+    uint64_t seek_step = (file.size / DEN_LIBRARY_PLAYLIST_SEEKS) + 1u;
+    uint64_t seek_at = seek_step;
+    while (offset < file.size)
     {
-        size_t got = 0u;
-        size_t i;
-
-        if (den_hfs_file_read(&file, offset, b->playlist_scratch,
-                              DEN_LIBRARY_PLAYLIST_LINE_BYTES, &got)
+        uint64_t remaining = file.size - offset;
+        size_t bytes = remaining < sizeof b->playlist_scratch ?
+                       (size_t)remaining : sizeof b->playlist_scratch;
+        if (den_hfs_file_read(&file, offset, b->playlist_scratch, bytes, NULL)
             != DEN_HFS_OK)
-            break;
-        if (got == 0u)
-            break;
-        for (i = 0u; i < got; ++i)
+            return 0;
+
+        size_t first = 0u;
+        if (offset == 0u && bytes >= 3u &&
+            (uint8_t)b->playlist_scratch[0] == 0xEFu &&
+            (uint8_t)b->playlist_scratch[1] == 0xBBu &&
+            (uint8_t)b->playlist_scratch[2] == 0xBFu)
+            first = 3u;
+        for (size_t i = first; i < bytes; ++i)
         {
             char c = b->playlist_scratch[i];
-
             if (c == '\n')
             {
-                lb_hfs_finish_line(b, line, line_len, overflow, start, out,
-                                   max_count, &copied, &resolved, out_cover);
+                uint64_t next = offset + i + 1u;
+                lb_hfs_finish_line(b, scan, line, line_len, overflow, next);
                 line_len = 0u;
                 overflow = 0u;
+                if (scan->discover == 0u && scan->copied == scan->capacity)
+                    return 1;
+                if (scan->discover != 0u && next >= seek_at &&
+                    desc->seek_count < DEN_LIBRARY_PLAYLIST_SEEKS)
+                {
+                    den_library_playlist_seek *seek = &desc->seeks[desc->seek_count++];
+                    seek->position = scan->resolved;
+                    seek->offset = next;
+                    seek_at = next + seek_step;
+                }
             }
-            else if (c == '\r')
+            else if (c != '\r')
             {
-                continue;
-            }
-            else if (line_len + 1u < (uint32_t)sizeof line)
-            {
-                line[line_len] = c;
-                line_len++;
-            }
-            else
-            {
-                overflow = 1u;
+                if (line_len + 1u < sizeof line)
+                    line[line_len++] = c;
+                else
+                    overflow = 1u;
             }
         }
-        offset += (uint64_t)got;
-        if (got < (size_t)DEN_LIBRARY_PLAYLIST_LINE_BYTES)
-            break;
+        offset += bytes;
     }
-    if ((line_len != 0u) || (overflow != 0u))
-        lb_hfs_finish_line(b, line, line_len, overflow, start, out, max_count,
-                           &copied, &resolved, out_cover);
-    if (out_total != NULL)
-        *out_total = resolved;
-    return copied;
+    if (line_len != 0u || overflow != 0u)
+        lb_hfs_finish_line(b, scan, line, line_len, overflow, offset);
+    return 1;
 }
 
-/* Copy [`start`, `start` + `max_count`) of playlist `slot`: from the shared
- * pool for a memory playlist, by streaming its file for a disk one. */
+/* Both queue playback and the screen use this window reader. When extending
+ * the shared window in place, the overlapping prefix moves toward slot zero. */
 static uint32_t lb_playlist_copy_range(den_library_bridge *b, uint32_t slot,
                                        uint32_t start, den_model_track *out,
-                                       uint32_t max_count)
+                                       uint32_t max_count, uint64_t *next)
 {
-    den_library_playlist *desc;
-
-    if ((b == NULL) || (out == NULL) || (max_count == 0u)
-        || (slot >= b->playlist_count))
+    if (b == NULL || out == NULL || max_count == 0u || slot >= b->playlist_count)
         return 0u;
-    desc = &b->playlist_data[slot];
+    den_library_playlist *desc = &b->playlist_data[slot];
     if (desc->is_memory != 0u)
     {
-        uint32_t n;
-
         if (start >= desc->mem_len)
             return 0u;
-        n = lb_min_u32(max_count, desc->mem_len - start);
+        uint32_t n = lb_min_u32(max_count, desc->mem_len - start);
         for (uint32_t i = 0u; i < n; ++i)
-            out[i] = b->playlist_track_pool[desc->mem_offset + start + i];
+            out[i] = desc->refs[start + i];
         return n;
     }
-    return lb_hfs_playlist_range(b, desc, start, out, max_count, NULL, NULL);
+    if (start >= desc->track_count)
+        return 0u;
+    lb_playlist_scan scan = {0};
+    scan.out = out;
+    scan.start = start;
+    scan.capacity = lb_min_u32(max_count, desc->track_count - start);
+    if (slot == b->playlist_cache_slot && start >= desc->first_cached_pos)
+    {
+        uint32_t local = start - desc->first_cached_pos;
+        if (local < desc->cached_len)
+        {
+            scan.copied = lb_min_u32(scan.capacity, desc->cached_len - local);
+            for (uint32_t i = 0u; i < scan.copied; ++i)
+                out[i] = b->playlist_cache_refs[local + i];
+        }
+        scan.resolved = desc->first_cached_pos + desc->cached_len;
+        scan.next = b->playlist_cache_next;
+    }
+    if (scan.copied < scan.capacity)
+    {
+        uint32_t wanted = start + scan.copied;
+        for (uint32_t i = 0u; i < desc->seek_count; ++i)
+        {
+            const den_library_playlist_seek *seek = &desc->seeks[i];
+            if (seek->position > wanted)
+                break;
+            if (seek->offset > scan.next)
+            {
+                scan.resolved = seek->position;
+                scan.next = seek->offset;
+            }
+        }
+        /* The stream appends after any rows copied from the cache. */
+        (void)lb_hfs_playlist_range(b, desc, &scan);
+    }
+    if (next != NULL)
+        *next = scan.next;
+    return scan.copied;
 }
 
 static void lb_playlist_rebind(den_library_bridge *b)
@@ -2086,6 +2066,8 @@ den_err den_library_bridge_add_playlist_m3u(den_library_bridge *bridge,
     list->first_cached_pos = 0u;
     list->cached_len = 0u;
     list->is_memory = 1u;
+    if (bridge->playlist_cache_slot == slot)
+        bridge->playlist_cache_slot = DEN_LIBRARY_PLAYLISTS_MAX;
     list->hfs_path[0] = '\0';
 
     /* A UTF-8 BOM is not a path and not a comment. */
@@ -2185,8 +2167,6 @@ static void lb_open_playlists_dir(den_library_bridge *b)
     do
     {
         uint32_t slot = 0u;
-        uint32_t total = 0u;
-        uint64_t cover = 0u;
         char title[DEN_LIBRARY_ALBUM_TITLE_BYTES];
         den_library_playlist *list;
 
@@ -2196,29 +2176,32 @@ static void lb_open_playlists_dir(den_library_bridge *b)
 
         lb_join(path, (uint32_t)sizeof path, "/Playlists/", entry.name);
         lb_strip_extension(title, (uint32_t)sizeof title, entry.name);
-        if (lb_playlist_slot(b, title, &slot) == 0u)
+
+        den_library_playlist found = {0};
+        lb_copy(found.hfs_path, (uint32_t)sizeof found.hfs_path, path);
+        lb_playlist_scan scan = {
+            .out = b->playlist_cache_refs,
+            .capacity = DEN_LIBRARY_WINDOW,
+            .discover = 1u
+        };
+        b->playlist_cache_slot = UINT32_MAX;
+        if (!lb_hfs_playlist_range(b, &found, &scan) ||
+            lb_playlist_slot(b, title, &slot) == 0u)
             continue;
+
         list = &b->playlist_data[slot];
         /* Replacing a memory playlist of the same name rewinds its segment. */
-        if ((list->is_memory != 0u)
-            && (list->mem_offset + list->mem_len == b->playlist_pool_used))
+        if (list->is_memory != 0u &&
+            list->mem_offset + list->mem_len == b->playlist_pool_used)
             b->playlist_pool_used = list->mem_offset;
-        list->refs = b->playlist_cache_refs;
-        list->is_memory = 0u;
-        list->mem_offset = 0u;
-        list->mem_len = 0u;
-        list->first_cached_pos = 0u;
-        list->cached_len = 0u;
-        list->cover_hash = 0u;
-        lb_copy(list->hfs_path, (uint32_t)sizeof list->hfs_path, path);
-        list->cached_len = lb_hfs_playlist_range(b, list, 0u,
-                                                 b->playlist_cache_refs,
-                                                 DEN_LIBRARY_WINDOW, &total,
-                                                 &cover);
-        list->count = total;
-        list->track_count = total;
-        list->cover_hash = cover;
-        lb_playlist_meta_fill(b, slot, total);
+        found.refs = b->playlist_cache_refs;
+        found.cached_len = scan.copied;
+        found.count = found.track_count = scan.resolved;
+        found.cover_hash = scan.cover;
+        *list = found;
+        b->playlist_cache_slot = slot;
+        b->playlist_cache_next = scan.next;
+        lb_playlist_meta_fill(b, slot, scan.resolved);
         b->playlist_loaded = 0u;
         lb_playlist_rebind(b);
     } while (den_hfs_catalog_next(&b->filesystem.catalog, &iter, &entry) > 0);
@@ -2540,7 +2523,9 @@ static void lb_fill_playlist_window(den_library_bridge *b, uint32_t base)
     else
     {
         len = lb_playlist_copy_range(b, b->playlist_loaded_index, base,
-                                     b->playlist_cache_refs, DEN_LIBRARY_WINDOW);
+                                     b->playlist_cache_refs, DEN_LIBRARY_WINDOW,
+                                     &b->playlist_cache_next);
+        b->playlist_cache_slot = b->playlist_loaded_index;
         list->first_cached_pos = base;
         list->cached_len = len;
         list->refs = b->playlist_cache_refs;
@@ -2990,6 +2975,8 @@ void den_library_bridge_init(den_library_bridge *bridge, den_app *app)
     bridge->album_win_len = 0u;
     bridge->artist_win_base = 0u;
     bridge->artist_win_len = 0u;
+    bridge->playlist_cache_slot = DEN_LIBRARY_PLAYLISTS_MAX;
+    bridge->playlist_cache_next = 0u;
     bridge->playlist_pool_used = 0u;
     bridge->spoken_pool_used = 0u;
     bridge->album_order_first = 0u;
@@ -3056,6 +3043,8 @@ den_err den_library_bridge_open_index(den_library_bridge *bridge,
         != DEN_MODEL_LIBRARY_OK)
         return DEN_ERR_STATE;
 
+    bridge->sorted_end_valid = (uint8_t)(lb_find_unsorted_start(
+        bridge, bridge->library.counts.tracks, &bridge->sorted_end) == 0);
     bridge->open = 1u;
     bridge->album_loaded = 0u;
     bridge->artist_loaded = 0u;
@@ -3069,6 +3058,8 @@ den_err den_library_bridge_open_index(den_library_bridge *bridge,
     bridge->similar_loaded_hash = 0u;
     if (bridge->app != NULL)
         den_ui_router_set_similar(&bridge->app->ui_router, NULL, 0u);
+    bridge->playlist_cache_slot = DEN_LIBRARY_PLAYLISTS_MAX;
+    bridge->playlist_cache_next = 0u;
     bridge->playlist_pool_used = 0u;
     bridge->spoken_pool_used = 0u;
     bridge->playlist_loaded = 0u;
@@ -3613,13 +3604,37 @@ typedef struct lb_duration_candidate
  * candidates lets the swap pass run without re-reading the index. */
 static lb_duration_candidate s_duration_candidates[DEN_LIBRARY_DURATION_SCAN];
 
+/* The longest classification prefix is "/Audiobooks/". This probes only
+ * the prefix needed to classify a track, even when its full path is long. */
+static int lb_music_path(den_library_bridge *b, uint32_t offset)
+{
+    char prefix[sizeof "/Audiobooks/"];
+    if ((uint64_t)offset >= b->index.header.text_bytes)
+        return 0;
+    uint64_t remaining = b->index.header.text_bytes - offset;
+    size_t count = sizeof prefix - 1u;
+    if (remaining < count)
+        count = (size_t)remaining;
+    if (den_index_cache_read(&b->cache, &b->index,
+                             b->index.header.text_offset + offset,
+                             prefix, count) != DEN_INDEX_OK)
+        return 0;
+    prefix[count] = '\0';
+    size_t end = 0u;
+    while (end < count && prefix[end] != '\0')
+        ++end;
+    return (end < count || (uint64_t)count < remaining) &&
+           lb_spoken_kind(prefix) == 0u;
+}
+
 den_err den_library_bridge_build_duration(den_library_bridge *bridge,
     uint16_t target_minutes, den_model_track *tracks, uint32_t capacity,
     uint32_t *out_total_ms, uint32_t *out_count)
 {
     uint32_t target = (uint32_t)target_minutes * 60000u;
-    uint32_t scanned = lb_min_u32(den_library_bridge_track_count(bridge),
-                                  DEN_LIBRARY_DURATION_SCAN);
+    uint32_t records = den_library_bridge_track_count(bridge);
+    uint32_t scanned = lb_min_u32(records, DEN_LIBRARY_DURATION_SCAN);
+    uint64_t sample = records == 0u ? 0u : records - 1u;
     uint32_t candidates = 0u;
     uint32_t shortest = 0u;
     uint32_t total = 0u;
@@ -3634,19 +3649,23 @@ den_err den_library_bridge_build_duration(den_library_bridge *bridge,
     *out_total_ms = 0u;
     *out_count = 0u;
 
-    for (uint32_t i = 0u; i < scanned; ++i)
+    for (uint32_t i = 0u; i < scanned; ++i, sample += records)
     {
+        /* For large libraries take the last record of each of the 512
+         * evenly spaced bins, including the last record of the library. */
+        uint32_t number = records <= scanned ? i :
+            (uint32_t)(sample >> DEN_LIBRARY_DURATION_SHIFT);
         den_model_track track;
-        struct den_model_library_track_info info;
-        char path[513];
+        struct den_index_record info;
 
-        if (den_model_library_reference(&bridge->library, i, &track) != 0 ||
-            den_library_bridge_track_info(bridge, track, &info) != 0 ||
+        if (den_index_record(&bridge->index, &bridge->cache, number, &info) !=
+                DEN_INDEX_OK ||
             info.duration_ms == 0u || (info.flags & DEN_INDEX_FLAG_UNPLAYABLE) ||
             info.format == DEN_INDEX_FORMAT_UNKNOWN ||
             info.format > DEN_INDEX_FORMAT_AAC ||
-            den_model_library_path(&bridge->library, track, path, sizeof path) != 0 ||
-            lb_spoken_kind(path) != 0u)
+            !lb_music_path(bridge, info.path_offset) ||
+            den_model_library_reference(&bridge->library, number, &track) !=
+                DEN_MODEL_LIBRARY_OK)
             continue;
         lb_duration_candidate *candidate = &s_duration_candidates[candidates];
         candidate->track = track;
@@ -3759,7 +3778,7 @@ uint32_t den_library_bridge_copy_playlist_tracks(den_library_bridge *bridge,
     if ((bridge == NULL) || (bridge->playlist_loaded == 0u))
         return 0u;
     return lb_playlist_copy_range(bridge, bridge->playlist_loaded_index,
-                                  start, out, max_count);
+                                  start, out, max_count, NULL);
 }
 
 uint32_t den_library_bridge_podcast_track_count(
@@ -3886,81 +3905,196 @@ void den_library_bridge_close(den_library_bridge *bridge)
     den_library_bridge_init(bridge, bridge->app);
 }
 
+/* One index into the caller's hashes per possible uint16_t slot. The bridge
+ * uses this workspace synchronously, including during queue and room restore. */
+static uint16_t s_hash_slots[UINT16_MAX];
+
+static void lb_hash_sift(const uint64_t *hashes, uint32_t root, uint32_t end)
+{
+    uint16_t slot = s_hash_slots[root];
+    for (uint32_t child = 2u * root + 1u; child < end; child = 2u * root + 1u)
+    {
+        if (child + 1u < end &&
+            hashes[s_hash_slots[child]] < hashes[s_hash_slots[child + 1u]])
+            ++child;
+        if (hashes[slot] >= hashes[s_hash_slots[child]])
+            break;
+        s_hash_slots[root] = s_hash_slots[child];
+        root = child;
+    }
+    s_hash_slots[root] = slot;
+}
+
+static void lb_hash_sort(const uint64_t *hashes, uint32_t count)
+{
+    for (uint32_t i = count >> 1u; i != 0u; --i)
+        lb_hash_sift(hashes, i - 1u, count);
+    for (uint32_t i = count; i > 1u; --i)
+    {
+        uint16_t last = s_hash_slots[i - 1u];
+        s_hash_slots[i - 1u] = s_hash_slots[0];
+        s_hash_slots[0] = last;
+        lb_hash_sift(hashes, 0u, i - 1u);
+    }
+}
+
+static uint32_t lb_hash_publish(const uint64_t *hashes, uint32_t first,
+                               uint32_t count, den_model_track track,
+                               den_model_track *out)
+{
+    uint64_t hash = hashes[s_hash_slots[first]];
+    do
+    {
+        out[s_hash_slots[first++]] = track;
+    } while (first < count && hashes[s_hash_slots[first]] == hash);
+    return first;
+}
+
+static den_err lb_hash_probe(den_library_bridge *b, uint64_t hash,
+                             den_model_track *track)
+{
+    int rc = den_model_library_find_by_hash(&b->library, hash, track);
+    return (rc == DEN_MODEL_LIBRARY_OK || rc == DEN_MODEL_LIBRARY_ERR_RANGE)
+        ? DEN_OK : DEN_ERR_STATE;
+}
+
+/* The on-disk hash table is sorted. Read contiguous blocks and merge with
+ * the sorted requests. If the file itself has duplicate hashes, the single
+ * lookup's binary search determines which record wins. */
+static den_err lb_hash_merge(den_library_bridge *b, const uint64_t *hashes,
+                             uint32_t count, den_model_track *out)
+{
+    struct den_index_hash_entry entries[DEN_INDEX_HASH_BATCH];
+    struct den_index_hash_entry previous = {0u, 0u};
+    uint32_t request = 0u;
+    uint32_t total = b->index.header.records;
+
+    for (uint32_t base = 0u; base < total && request < count; )
+    {
+        uint32_t n = lb_min_u32(total - base, DEN_INDEX_HASH_BATCH);
+        if (den_index_hash_read(&b->index, base, entries, n) != DEN_INDEX_OK)
+            return DEN_ERR_STATE;
+        for (uint32_t i = 0u; i < n && request < count; ++i)
+        {
+            struct den_index_hash_entry entry = entries[i];
+            while (request < count && hashes[s_hash_slots[request]] < entry.content_hash)
+            {
+                den_model_track track = DEN_MODEL_TRACK_NONE;
+                uint64_t hash = hashes[s_hash_slots[request]];
+                if (hash == previous.content_hash &&
+                    den_model_library_reference(&b->library, previous.record,
+                                                 &track) != DEN_MODEL_LIBRARY_OK)
+                    return DEN_ERR_STATE;
+                request = lb_hash_publish(hashes, request, count, track, out);
+            }
+            if (request < count && entry.content_hash == previous.content_hash &&
+                entry.content_hash == hashes[s_hash_slots[request]])
+            {
+                den_model_track track = DEN_MODEL_TRACK_NONE;
+                if (lb_hash_probe(b, entry.content_hash, &track) != DEN_OK)
+                    return DEN_ERR_STATE;
+                request = lb_hash_publish(hashes, request, count, track, out);
+            }
+            previous = entry;
+        }
+        base += n;
+    }
+    if (request < count && previous.content_hash == hashes[s_hash_slots[request]])
+    {
+        den_model_track track;
+        if (den_model_library_reference(&b->library, previous.record, &track) !=
+            DEN_MODEL_LIBRARY_OK)
+            return DEN_ERR_STATE;
+        (void)lb_hash_publish(hashes, request, count, track, out);
+    }
+    return DEN_OK;
+}
+
+/* Legacy records are in library order. Scan once and binary-search the
+ * sorted requests for each record, preserving the first record on a tie. */
+static den_err lb_hash_scan_records(den_library_bridge *b, const uint64_t *hashes,
+                                    uint32_t count, den_model_track *out)
+{
+    uint32_t remaining = count;
+    for (uint32_t i = 0u; i < b->index.header.records && remaining != 0u; ++i)
+    {
+        struct den_index_record record;
+        if (den_index_record(&b->index, &b->cache, i, &record) != DEN_INDEX_OK)
+            return DEN_ERR_STATE;
+        uint32_t lo = 0u;
+        uint32_t hi = count;
+        while (lo < hi)
+        {
+            uint32_t mid = lo + ((hi - lo) >> 1u);
+            if (hashes[s_hash_slots[mid]] < record.content_hash)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        if (lo < count && hashes[s_hash_slots[lo]] == record.content_hash &&
+            out[s_hash_slots[lo]] == DEN_MODEL_TRACK_NONE)
+        {
+            den_model_track track;
+            if (den_model_library_reference(&b->library, i, &track) != DEN_MODEL_LIBRARY_OK)
+                return DEN_ERR_STATE;
+            remaining -= lb_hash_publish(hashes, lo, count, track, out) - lo;
+        }
+    }
+    return DEN_OK;
+}
+
 den_err den_library_bridge_resolve_hashes(den_library_bridge *bridge,
                                           const uint64_t *hashes,
                                           uint16_t count,
                                           den_model_track *out_tracks)
 {
-    uint32_t i;
-    uint16_t j;
-    uint16_t remaining = 0u;
-
+    uint32_t used = 0u;
     if (count == 0u)
         return DEN_OK;
     if (out_tracks == NULL)
         return DEN_ERR_ARGUMENT;
-    for (j = 0u; j < count; ++j)
+    for (uint16_t i = 0u; i < count; ++i)
     {
-        out_tracks[j] = DEN_MODEL_TRACK_NONE;
-        if ((hashes != NULL) && (hashes[j] != 0u))
-            ++remaining;
+        out_tracks[i] = DEN_MODEL_TRACK_NONE;
+        if (hashes != NULL && hashes[i] != 0u)
+            s_hash_slots[used++] = i;
     }
     if (hashes == NULL)
         return DEN_ERR_ARGUMENT;
     if (bridge == NULL || bridge->open == 0u)
         return DEN_ERR_STATE;
-    if (remaining == 0u)
+    if (used == 0u)
         return DEN_OK;
-    if (den_index_has_dirs(&bridge->index) != 0)
-    {
-        den_err status = DEN_OK;
-        /* v1.1: every hash through the hash index, O(Q log tracks). */
-        for (j = 0u; j < count; ++j)
-        {
-            den_model_track track = DEN_MODEL_TRACK_NONE;
 
-            if (hashes[j] == 0u)
-                continue;
-            int rc = den_model_library_find_by_hash(&bridge->library, hashes[j], &track);
-            if (rc == DEN_MODEL_LIBRARY_OK)
-                out_tracks[j] = track;
-            else if (rc != DEN_MODEL_LIBRARY_ERR_RANGE)
-                status = DEN_ERR_STATE;
-        }
-        return status;
-    }
-    /* Legacy v1: one sequential walk resolves them all. */
-    for (i = 0u; (i < bridge->index.header.records) && (remaining > 0u); ++i)
-    {
-        struct den_index_record rec;
-        den_model_track trk = DEN_MODEL_TRACK_NONE;
+    lb_hash_sort(hashes, used);
+    if (den_index_has_dirs(&bridge->index) == 0)
+        return lb_hash_scan_records(bridge, hashes, used, out_tracks);
 
-        if (den_index_record(&bridge->index, &bridge->cache, i, &rec)
-            != DEN_INDEX_OK)
-        {
-            return DEN_ERR_STATE;
-        }
-        if (rec.content_hash == 0u)
-            continue;
-        for (j = 0u; j < count; ++j)
-        {
-            if ((out_tracks[j] == DEN_MODEL_TRACK_NONE)
-                && (hashes[j] == rec.content_hash))
-            {
-                if (trk == DEN_MODEL_TRACK_NONE)
-                {
-                    if (den_model_library_reference(&bridge->library, i, &trk)
-                        != DEN_MODEL_LIBRARY_OK)
-                    {
-                        return DEN_ERR_STATE;
-                    }
-                }
-                out_tracks[j] = trk;
-                --remaining;
-            }
-        }
+    /* A sparse request is cheaper as direct probes, especially when most
+     * of the supplied slots repeat the same content hash. */
+    uint32_t distinct = 1u;
+    for (uint32_t i = 1u; i < used; ++i)
+        if (hashes[s_hash_slots[i]] != hashes[s_hash_slots[i - 1u]])
+            ++distinct;
+    /* Bound a full scan by the estimated number of direct index probes.
+     * Sparse requests in a large library still use binary search. */
+    uint32_t records = bridge->index.header.records;
+    uint32_t probes = 0u;
+    for (uint32_t n = records; n != 0u; n >>= 1u)
+        ++probes;
+    uint32_t batches = records / DEN_INDEX_HASH_BATCH + (records % DEN_INDEX_HASH_BATCH != 0u);
+    if (distinct >= 64u && batches <= distinct * probes)
+        return lb_hash_merge(bridge, hashes, used, out_tracks);
+
+    den_err status = DEN_OK;
+    for (uint32_t i = 0u; i < used; )
+    {
+        den_model_track track = DEN_MODEL_TRACK_NONE;
+        if (lb_hash_probe(bridge, hashes[s_hash_slots[i]], &track) != DEN_OK)
+            status = DEN_ERR_STATE;
+        i = lb_hash_publish(hashes, i, used, track, out_tracks);
     }
-    return DEN_OK;
+    return status;
 }
 
 den_model_track den_library_bridge_find_by_hash(den_library_bridge *bridge,

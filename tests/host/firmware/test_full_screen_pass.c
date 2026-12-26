@@ -226,14 +226,13 @@ static den_err boot(void)
     return status;
 }
 
-/* Poll until nothing is dirty and nothing is in flight. Returns 1 when the
- * loop went idle inside the bound. */
+/* Poll until the requested frame has been drawn and transferred. */
 static int flush_to_idle(void)
 {
     uint32_t passes = 0u;
 
     while (((den_fb_dirty_rows(&app.bringup.fb) != 0u)
-            || (app.bringup.fb.flushing != 0u))
+            || (app.bringup.fb.flushing != 0u) || (app.draw_pending != 0u))
            && (passes < MAX_FLUSH_PASSES)) {
         if (den_app_poll(&app) != DEN_OK) {
             return 0;
@@ -567,16 +566,19 @@ static int case_battery_icon_placement_across_screens(void)
         {
             CHECK_EQ(den_app_show_screen(&app, shown[i]), DEN_OK);
         }
+        CHECK(flush_to_idle());
         CHECK_EQ(app.ui_frame.battery_visible, 1u);
     }
     for (i = 0u; i < 3u; i++)
     {
         CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
         CHECK_EQ(den_app_show_screen(&app, hidden[i]), DEN_OK);
+        CHECK(flush_to_idle());
         CHECK_EQ(app.ui_frame.battery_visible, 0u);
     }
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    CHECK(flush_to_idle());
     for (view = 0u; view < (uint32_t)DEN_UI_NP_VIEW_COUNT; view++)
     {
         CHECK_EQ(den_ui_router_draw(&app.ui_frame, &app.ui_router), DEN_OK);

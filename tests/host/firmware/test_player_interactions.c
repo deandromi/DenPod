@@ -1944,8 +1944,8 @@ static int case_mood_selector_launches_and_handles_unavailable(void)
         wheel_down(DEN_WHEEL_RAW_CENTRE);
         wheel_up(DEN_WHEEL_RAW_CENTRE);
         CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_GAMES);
-        CHECK(app.ui_router.listening_status != NULL);
-        CHECK_STR(app.ui_router.listening_status, "Sync Mood Compass from DenPod Companion");
+        CHECK(app.ui_router.listening.status != NULL);
+        CHECK_STR(app.ui_router.listening.status, "Sync Mood Compass from DenPod Companion");
         CHECK_EQ(playback.current_hash, fixture_hash(7u));
         CHECK_EQ(den_model_queue_count(&playback.queue), 1u);
         CHECK_EQ(playback.running, 0u);
@@ -2123,10 +2123,10 @@ static int case_listening_modes_follow_the_audible_track(void)
     app.ui_router.games.selected = 7u;
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     wheel_up(DEN_WHEEL_RAW_CENTRE);
-    app.ui_router.listening_selected = 3u;
+    app.ui_router.listening.selected = 3u;
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     wheel_up(DEN_WHEEL_RAW_CENTRE);
-    CHECK_STR(app.ui_router.listening_status, "Memory pin saved");
+    CHECK_STR(app.ui_router.listening.status, "Memory pin saved");
     CHECK_EQ(den_prefs_load_pins(&prefs, pin, 2u, &count), DEN_OK);
     CHECK_EQ(count, 2u);
     CHECK_EQ(pin[1].content_hash, 0x100001003ull);
@@ -2193,13 +2193,13 @@ static int case_listening_rooms_switch_and_restore(void)
     tsm.fail_after = 3u;
     tsm.fail_writes = UINT32_MAX;
     CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_ERR_STATE);
-    CHECK_EQ(app.ui_router.room_active, 0u);
+    CHECK_EQ(app.ui_router.listening.room_active, 0u);
     CHECK_EQ(playback.current_hash, 0x100001001ull);
     CHECK_EQ(den_playback_bridge_elapsed(&playback), 127u);
     tsm.fail_writes = 0u;
 
     CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_OK);
-    CHECK_EQ(app.ui_router.room_active, 1u);
+    CHECK_EQ(app.ui_router.listening.room_active, 1u);
     CHECK_EQ(den_model_queue_count(&playback.queue), 0u);
     CHECK(app.ui_router.now_playing.title == NULL);
     CHECK_EQ(app.ui_router.now_playing.volume_255, DEN_PREFS_DEFAULT_VOLUME);
@@ -2233,7 +2233,7 @@ static int case_listening_rooms_switch_and_restore(void)
     den_playback_bridge_bind_library(&playback, &library);
     den_playback_bridge_set_track_source(&playback, map_track_source, &src_map);
     den_playback_bridge_restore_queue(&playback);
-    CHECK_EQ(app.ui_router.room_active, 1u);
+    CHECK_EQ(app.ui_router.listening.room_active, 1u);
     CHECK_EQ(playback.current_hash, 0x100001002ull);
     CHECK_EQ(den_playback_bridge_elapsed(&playback), 55u);
     CHECK_EQ(app.ui_router.now_playing.volume_255, 49u);

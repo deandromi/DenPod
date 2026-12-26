@@ -1220,6 +1220,47 @@ static int case_charger_timeout_and_late_host(void)
     return 0;
 }
 
+static int case_charge_hold_withdraws_media(void)
+{
+    if (fresh() != 0)
+        return 1;
+    den_usb_bridge_set_charge_hold(&bridge, 1u);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+
+    bridge.usb.resets++;
+    now_ms += DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS + 1u;
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.active, 0u);
+    CHECK_EQ(bridge.rail_on, 0u);
+    CHECK_EQ(fp_get()->gpiocmd, 0xc010fu); /* configuration still pending */
+
+    bridge.usb.configured = 1u;
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(fp_get()->gpiocmd, 0xc010eu);
+    CHECK_EQ(bridge.active, 0u);
+    CHECK_EQ(bridge.rail_on, 0u);
+    CHECK_EQ(bridge.msc.disk.sector_count_512, 0u);
+
+    den_usb_bridge_set_charge_hold(&bridge, 0u);
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_ENUMERATING);
+    CHECK_EQ(bridge.rail_on, 0u); /* ownership still changes before ATA */
+
+    if (fresh() != 0)
+        return 1;
+    den_usb_bridge_set_charge_hold(&bridge, 1u);
+    if (plug_and_connect_phy() != 0)
+        return 1;
+    now_ms += DEN_USB_BRIDGE_CHARGER_TIMEOUT_MS + 1u;
+    den_usb_bridge_poll(&bridge);
+    CHECK_EQ(bridge.state, DEN_USB_BRIDGE_CHARGER_IDLE);
+    CHECK_EQ(fp_get()->gpiocmd, 0xc010eu);
+    CHECK_EQ(bridge.rail_on, 0u);
+    CHECK_EQ(bridge.active, 0u);
+    return 0;
+}
+
 static int case_precaptured_music_window(void)
 {
     /* Aligned window: exposed verbatim at 4096-byte blocks. */
@@ -1312,6 +1353,7 @@ int main(void)
         { "a slow spin-up still connects", case_slow_spin_up_connects },
         { "a failed connect keeps the rail", case_failed_connect_keeps_the_rail },
         { "charger timeout, then a late host", case_charger_timeout_and_late_host },
+        { "charge hold negotiates without media or ATA", case_charge_hold_withdraws_media },
         { "a precaptured music window wins", case_precaptured_music_window },
         { "missing core latches until replug", case_missing_core_latches_until_replug }
     };

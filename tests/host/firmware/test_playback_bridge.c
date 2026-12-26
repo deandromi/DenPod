@@ -2804,6 +2804,61 @@ static int case_long_queue_ui_window_and_row_499(void)
     return 0;
 }
 
+static int case_room_saves_coalesce(void)
+{
+    struct index_fixture fixture;
+    den_prefs_room_record saved;
+    den_model_track tracks[DEN_PREFS_ROOM_MAX_TRACKS];
+    CHECK_EQ(open_run_index(&fixture, 150u), 0);
+    CHECK_EQ(open_store(), 0);
+    den_fake_time_reset();
+    CHECK_EQ(den_time_init(den_fake_time_read), DEN_OK);
+    CHECK_EQ(den_playback_bridge_switch_room(&bridge, 1u), DEN_OK);
+    CHECK_EQ(fill_run(tracks, DEN_PREFS_ROOM_MAX_TRACKS, 0u), 0);
+    CHECK_EQ(den_model_queue_set(&bridge.queue, tracks, DEN_PREFS_ROOM_MAX_TRACKS), 1);
+    uint32_t before = prefs.writes;
+    den_playback_bridge_save_queue(&bridge);
+    CHECK_EQ(prefs.writes, before + 1u);
+
+    uint64_t index_probes = lib.cache.hits + lib.cache.misses;
+    for (uint32_t i = 0u; i < 100u; ++i)
+        den_playback_bridge_save_queue(&bridge);
+    CHECK_EQ(prefs.writes, before + 1u);
+    CHECK_EQ(lib.cache.hits + lib.cache.misses, index_probes);
+
+    for (uint8_t vol = 100u; vol < 110u; ++vol)
+    {
+        den_ui_router_set_volume(&app.ui_router, vol, 1u);
+        den_playback_bridge_service_room(&bridge);
+        den_fake_time_advance(100000u);
+    }
+    CHECK_EQ(prefs.writes, before + 1u);
+    den_fake_time_advance(900000u);
+    den_playback_bridge_service_room(&bridge);
+    CHECK_EQ(prefs.writes, before + 2u);
+    CHECK_EQ(lib.cache.hits + lib.cache.misses, index_probes);
+    CHECK_EQ(den_prefs_load_room(&prefs, 1u, &saved), DEN_OK);
+    CHECK_EQ(saved.volume, 109u);
+    CHECK_EQ(saved.count, DEN_PREFS_ROOM_MAX_TRACKS);
+
+    /* Explicit saves flush a pending adjustment before its debounce deadline. */
+    den_ui_router_set_volume(&app.ui_router, 111u, 1u);
+    den_playback_bridge_service_room(&bridge);
+    den_playback_bridge_save_queue(&bridge);
+    CHECK_EQ(prefs.writes, before + 3u);
+    CHECK_EQ(den_prefs_load_room(&prefs, 1u, &saved), DEN_OK);
+    CHECK_EQ(saved.volume, 111u);
+    /* The room switch also flushes pending settings. */
+    den_ui_router_set_volume(&app.ui_router, 112u, 1u);
+    den_playback_bridge_service_room(&bridge);
+    CHECK_EQ(den_playback_bridge_switch_room(&bridge, 2u), DEN_OK);
+    CHECK_EQ(prefs.writes, before + 5u);
+    CHECK_EQ(den_prefs_load_room(&prefs, 1u, &saved), DEN_OK);
+    CHECK_EQ(saved.volume, 112u);
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 /* Wave 3B: the saved queue round-trips at the 1,024-track prefs ceiling. */
 static int case_queue_prefs_roundtrip_at_1024_tracks(void)
 {
@@ -3433,6 +3488,7 @@ int main(void)
           case_select_copies_window_from_chosen_track },
         { "32-row queue UI window and row 499 without clamping",
           case_long_queue_ui_window_and_row_499 },
+        { "room saves coalesce and still flush explicitly", case_room_saves_coalesce },
         { "queue prefs round-trip at 1024 tracks",
           case_queue_prefs_roundtrip_at_1024_tracks },
         { "a newer spoken resume beats the queue elapsed",
