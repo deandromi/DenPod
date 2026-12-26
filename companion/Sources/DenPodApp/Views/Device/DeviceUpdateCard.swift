@@ -39,7 +39,6 @@ struct DeviceUpdateCard: View {
     var body: some View {
         UpdatesChrome.settingsGroup("Firmware Update") {
             infoTable
-            UpdatesChrome.divider()
             primaryAction
             checkForUpdatesRow
             advancedDisclosure
@@ -273,7 +272,6 @@ struct DeviceUpdateCard: View {
         DisclosureGroup("Advanced — custom image & bundled build") {
             VStack(alignment: .leading, spacing: 14) {
                 bundledRows
-                UpdatesChrome.divider()
                 customImageRow
                 manualWriteRow
                 flowCatalogSection
@@ -322,7 +320,7 @@ struct DeviceUpdateCard: View {
             UpdatesChrome.infoRow(label, url?.lastPathComponent ?? "Not bundled")
             if url != nil, let info = artifacts[name] {
                 Text("\(bytesText(info.bytes)) · SHA-256 \(info.sha256.prefix(12))…")
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(DenPodTheme.metaFont.monospacedDigit())
                     .foregroundStyle(DenPodTheme.muted)
                     .textSelection(.enabled)
                     .padding(.leading, 112)

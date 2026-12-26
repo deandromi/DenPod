@@ -15,6 +15,7 @@ import DenPodCompanion
 struct DFUUpdateWizardView: View {
     @Environment(CompanionStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var controller: DFUUpdateWizardController
 
@@ -147,18 +148,14 @@ struct DFUUpdateWizardView: View {
                 state: morphVisualState,
                 accent: store.accent.color,
                 size: 92)
-                .animation(.spring(response: 0.45, dampingFraction: 0.76),
+                .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.76),
                            value: morphVisualState)
 
             heroContent
         }
-        .padding(24)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity)
-        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
+        .denPodBlockHairline()
     }
 
     @ViewBuilder
@@ -277,11 +274,11 @@ struct DFUUpdateWizardView: View {
         Text(text)
             .font(DenPodTheme.metaFont.weight(.semibold))
             .foregroundStyle(DenPodTheme.ink)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(DenPodTheme.canvas, in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .overlay {
-                Capsule().stroke(DenPodTheme.hairline.opacity(0.8), lineWidth: 1)
+                Rectangle()
+                    .stroke(DenPodTheme.hairline, lineWidth: 1)
             }
     }
 

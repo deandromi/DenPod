@@ -313,7 +313,7 @@ public struct MusicalJourneyView: View {
     private func transitionRow(index: Int, distance: Double) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.down")
-                .font(.caption)
+                .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
                 .accessibilityHidden(true)
 

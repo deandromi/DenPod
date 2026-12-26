@@ -119,17 +119,22 @@ struct RepairWizardView: View {
             }
             .padding(.horizontal, 32)
             .padding(.top, 28)
-            recoverySteps.padding(.horizontal, 32).padding(.vertical, 16)
-            Divider()
+            recoverySteps
+                .padding(.horizontal, 32)
+                .padding(.vertical, 14)
+                .denPodBlockHairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     statusRow
+                        .padding(.bottom, 14)
+                        .denPodBlockHairline()
                     heroContent
+                        .padding(.bottom, 12)
+                        .denPodBlockHairline()
                 }
                 .padding(.horizontal, 32)
                 .padding(.vertical, 20)
             }
-            Divider()
             footer.padding(.horizontal, 32).padding(.vertical, 18)
         }
         .frame(minWidth: 620, idealWidth: 700, minHeight: 500, idealHeight: 630)
@@ -184,16 +189,21 @@ struct RepairWizardView: View {
         case .ejecting, .succeeded: step = 3
         case .failed: step = -1
         }
-        return HStack(spacing: 8) {
+        return HStack(spacing: 12) {
             ForEach(Array(["Check", "Backup", "Repair", "Eject"].enumerated()), id: \.offset) { index, name in
-                if index > 0 { Rectangle().fill(DenPodTheme.hairline).frame(height: 1) }
+                if index > 0 {
+                    Rectangle()
+                        .fill(DenPodTheme.hairline)
+                        .frame(height: 1)
+                        .frame(maxWidth: 18)
+                        .accessibilityHidden(true)
+                }
                 Text(name)
-                    .font(DenPodTheme.metaFont)
-                    .fontWeight(index == step ? .bold : .regular)
-                    .foregroundStyle(index == step ? DenPodTheme.ink : DenPodTheme.muted)
-                    .padding(.vertical, 5)
-                    .padding(.horizontal, 8)
-                    .background(index == step ? store.accent.color.opacity(0.14) : Color.clear, in: Capsule())
+                    .font(DenPodTheme.metaFont.weight(index == step ? .semibold : .regular))
+                    .foregroundStyle(index == step ? store.accent.color : DenPodTheme.muted)
+                    .padding(.leading, 10)
+                    .padding(.vertical, 4)
+                    .denPodSelectionMark(isSelected: index == step, accent: store.accent.color)
                     .accessibilityAddTraits(index == step ? .isSelected : [])
             }
         }
@@ -364,15 +374,9 @@ struct RepairWizardView: View {
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(12)
+            .padding(.leading, 12)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DenPodTheme.canvas, in: RoundedRectangle(cornerRadius: 12))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(isSelected ? store.accent.color
-                                       : DenPodTheme.hairline.opacity(0.6),
-                            lineWidth: isSelected ? 1.5 : 1)
-            }
             .denPodSelectionMark(isSelected: isSelected, accent: store.accent.color)
         }
         .buttonStyle(.plain)
@@ -635,11 +639,11 @@ struct RepairWizardView: View {
         Text(text)
             .font(DenPodTheme.metaFont.weight(.semibold))
             .foregroundStyle(DenPodTheme.ink)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(DenPodTheme.canvas, in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .overlay {
-                Capsule().stroke(DenPodTheme.hairline.opacity(0.8), lineWidth: 1)
+                Rectangle()
+                    .stroke(DenPodTheme.hairline, lineWidth: 1)
             }
     }
 

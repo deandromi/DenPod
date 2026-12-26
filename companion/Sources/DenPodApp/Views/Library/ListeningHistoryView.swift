@@ -46,7 +46,8 @@ public struct ListeningHistoryView: View {
     @Environment(CompanionStore.self) private var store
 
     @State private var mode: Mode = .recent
-    @State private var searchText = ""
+    @FocusState private var isSearchFocused: Bool
+    @State private var lastHandledFocusRequest = 0
 
     public init() {}
 
@@ -65,6 +66,14 @@ public struct ListeningHistoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DenPodTheme.canvas)
+        .onChange(of: store.searchState.focusRequestCount) { _, newValue in
+            guard newValue != lastHandledFocusRequest else { return }
+            lastHandledFocusRequest = newValue
+            isSearchFocused = true
+        }
+        .onAppear {
+            lastHandledFocusRequest = store.searchState.focusRequestCount
+        }
     }
 
     // MARK: - Header
@@ -99,40 +108,20 @@ public struct ListeningHistoryView: View {
             + denPodCountText(history.resumes.count, singular: "last position")
     }
 
+    private var queryBinding: Binding<String> {
+        Binding(
+            get: { store.searchState.query },
+            set: { store.searchState.query = $0 }
+        )
+    }
+
     private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.muted)
-                .accessibilityHidden(true)
-
-            TextField("Search history", text: $searchText)
-                .textFieldStyle(.plain)
-                .font(DenPodTheme.infoFont)
-                .accessibilityLabel("Search history")
-
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(DenPodTheme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-                .help("Clear search")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(maxWidth: 420, alignment: .leading)
-        .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
-        .padding(.horizontal, 28)
-        .padding(.bottom, 12)
+        DenPodSearchField("Search history",
+                          text: queryBinding,
+                          focus: $isSearchFocused)
+            .frame(maxWidth: 420, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.bottom, 12)
     }
 
     // MARK: - Mode
@@ -273,9 +262,10 @@ public struct ListeningHistoryView: View {
     }
 
     private func matches(title: String, artist: String, album: String?) -> Bool {
-        guard !LibrarySearch.tokens(searchText).isEmpty else { return true }
+        let query = store.searchState.query
+        guard !LibrarySearch.tokens(query).isEmpty else { return true }
         return LibrarySearch.matches(
-            query: searchText,
+            query: query,
             haystack: LibrarySearch.haystack(
                 title: title, artist: artist, album: album, filename: nil))
     }

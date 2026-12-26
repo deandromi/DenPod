@@ -1,9 +1,9 @@
-// DenPod companion — the shared card chrome for Updates & Repair.
+// DenPod companion — the shared editorial chrome for Updates & Repair.
 //
-// DeviceSettingsView's `settingsGroup` recipe, factored so the four cards
-// on this page draw exactly that card: a `headingFont` title outside, the
-// content padded 18 on `surface` in a 16 pt rounded rectangle stroked with
-// the hairline. Rows are 96 pt labels; dividers are the hairline.
+// §5.4's museum rules: a block is a serif heading over generously spaced
+// content with one pixel hairline beneath it — never a rounded surface card,
+// never a divider between rows. Status is a calm dot and tabular meta text,
+// never capsule chrome inside content.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -22,11 +22,14 @@ enum UpdatesChrome {
         return types
     }
 
+    /// A flat museum section: serif heading, generous spacing, and a single
+    /// hairline beneath the whole block. No background, no rounded card.
+    @MainActor
     static func settingsGroup<Content: View>(
         _ title: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             Text(title)
                 .font(DenPodTheme.headingFont)
                 .foregroundStyle(DenPodTheme.ink)
@@ -34,14 +37,11 @@ enum UpdatesChrome {
             VStack(alignment: .leading, spacing: 14) {
                 content()
             }
-            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-            }
         }
+        .padding(.bottom, 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
     }
 
     static func infoRow(_ label: String, _ value: String) -> some View {
@@ -57,27 +57,20 @@ enum UpdatesChrome {
         }
     }
 
-    static func divider() -> some View {
-        Divider().background(DenPodTheme.hairline)
-    }
-
-    /// A small status pill: a coloured dot and one concise line.
+    /// A calm status mark: a small colour dot and tabular meta text. No
+    /// capsule, no fill, no stroke.
     static func pill(_ text: String, color: Color) -> some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(color)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
             Text(text)
-                .font(DenPodTheme.metaFont)
+                .font(DenPodTheme.metaFont.monospacedDigit())
                 .foregroundStyle(DenPodTheme.ink)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(DenPodTheme.canvas, in: Capsule())
-        .overlay {
-            Capsule().stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
+        .accessibilityElement(children: .combine)
     }
 
     static func helperText(_ text: String) -> some View {
@@ -105,7 +98,7 @@ enum UpdatesChrome {
 
     static func monoLine(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11.5, design: .monospaced))
+            .font(DenPodTheme.metaFont)
             .foregroundStyle(DenPodTheme.muted)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)

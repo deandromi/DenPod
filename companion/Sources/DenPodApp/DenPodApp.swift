@@ -46,6 +46,12 @@ public struct DenPodApp: App {
                     presentAddMusicPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
+
+                Button("Find") {
+                    switchToSearchableSectionIfNeeded()
+                    store.searchState.requestFocus()
+                }
+                .keyboardShortcut("f", modifiers: .command)
             }
 
             CommandGroup(after: .sidebar) {
@@ -116,6 +122,19 @@ public struct DenPodApp: App {
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
             }
+        }
+    }
+
+    /// Find Everywhere: every searchable section keeps its search field; a
+    /// section without one (Playlists, History, Discover, Settings, Updates)
+    /// switches to Tracks before focusing.
+    @MainActor
+    private func switchToSearchableSectionIfNeeded() {
+        switch store.selectedSection {
+        case .albums, .artists, .tracks, .podcasts, .audiobooks, .games:
+            break
+        case .playlists, .history, .discover, .settings, .updatesAndRepair:
+            store.selectedSection = .tracks
         }
     }
 

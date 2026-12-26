@@ -259,14 +259,15 @@ public extension View {
 
 // Keep navigation effects on the rendered content. Replacing a view's identity
 // would also reset its search field, scroll position and in-flight work.
-private struct DenPodArrival<Key: Equatable>: ViewModifier {
+private struct DenPodArrival<Key: Equatable & Sendable>: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let key: Key
 
     func body(content: Content) -> some View {
-        content.keyframeAnimator(initialValue: 1.0, trigger: key) { view, phase in
-            view.opacity(reduceMotion ? 1 : 0.78 + 0.22 * phase)
-                .offset(y: reduceMotion ? 0 : 7 * (1 - phase))
+        let shouldReduce = reduceMotion
+        return content.keyframeAnimator(initialValue: 1.0, trigger: key) { view, phase in
+            view.opacity(shouldReduce ? 1 : 0.78 + 0.22 * phase)
+                .offset(y: shouldReduce ? 0 : 7 * (1 - phase))
         } keyframes: { _ in
             MoveKeyframe(0.0)
             CubicKeyframe(1.0, duration: 0.224, endVelocity: 0)
@@ -283,7 +284,7 @@ private struct DenPodChange<Key: Equatable>: ViewModifier {
 }
 
 extension View {
-    func denPodArrival<Key: Equatable>(on key: Key) -> some View {
+    func denPodArrival<Key: Equatable & Sendable>(on key: Key) -> some View {
         modifier(DenPodArrival(key: key))
     }
 

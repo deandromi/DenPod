@@ -1,0 +1,506 @@
+// DenPod companion — CompanionStore extension.
+
+import Foundation
+import SwiftUI
+import DenPodCompanion
+
+extension CompanionStore {
+    /// Compatibility view over the one canonical `stagedRecords` map, in
+    /// staging order. The source URL is the exact Mac file behind a staged
+    /// track; views use `sourceURL(for:)` instead of guessing from its path.
+    public var stagedTracks: [Track] {
+        stagedOrder.compactMap { stagedRecords[$0]?.track }
+    }
+
+    /// The exact Mac file behind a staged track, by content hash.
+    public func sourceURL(for hash: ContentHash) -> URL? {
+        stagedRecords[hash]?.sourceURL
+    }
+
+    /// Every staged track's Mac source, keyed by content hash.
+    public var stagedSourceURLs: [ContentHash: URL] {
+        Dictionary(uniqueKeysWithValues: stagedRecords.map {
+            ($0.key, $0.value.sourceURL)
+        })
+    }
+
+    func setStagedLyrics(_ lyrics: LyricsPreparation?, for hash: ContentHash) {
+        stagedRecords[hash]?.lyrics = lyrics
+    }
+
+    var stagedLyricsByHash: [ContentHash: LyricsPreparation] {
+        Dictionary(uniqueKeysWithValues: stagedRecords.compactMap { key, value in
+            value.lyrics.map { (key, $0) }
+        })
+    }
+
+    public var simulatorStagedFiles: [ContentHash: URL] {
+        stagedSourceURLs
+    }
+
+    /// Device entries projected as tracks for the library browser and the
+    /// batch actions. The hash is the entry's source identity so the planner
+    /// and the cover cache agree with what the device already holds; the
+    /// format comes from the path's extension and the rate/depth are the
+    /// neutral defaults the device plays natively.
+    public var deviceTracks: [Track] {
+        deviceSnapshot.entries.map { entry in
+            Track(contentHash: entry.sourceHash,
+                  path: entry.path,
+                  bytes: entry.bytes,
+                  format: AudioInspection.format(
+                      forExtension: (entry.path as NSString).pathExtension),
+                  sampleRate: 48_000,
+                  bitDepth: 16,
+                  kind: entry.kind)
+        }
+    }
+
+    /// Staged tracks plus device-only tracks, deduplicated by content hash and
+    /// folded path, with the staged copy winning on either match.
+    public var libraryTracks: [Track] {
+        var result = stagedTracks
+        let stagedHashes = Set(stagedTracks.map(\.contentHash))
+        let stagedPaths = Set(stagedTracks.map { Self.foldedPathKey($0.path) })
+        for track in deviceTracks {
+            if stagedHashes.contains(track.contentHash) { continue }
+            if stagedPaths.contains(Self.foldedPathKey(track.path)) { continue }
+            result.append(track)
+        }
+        return result
+    }
+
+    /// True when this track is represented by a staged copy (by content
+    /// identity or by the same folded path). Device-only entries are false.
+    public func isStaged(_ track: Track) -> Bool {
+        let folded = Self.foldedPathKey(track.path)
+        return stagedTracks.contains { staged in
+            staged.contentHash == track.contentHash
+                || Self.foldedPathKey(staged.path) == folded
+        }
+    }
+    public func removeFromLibrary(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+        var scheduledDeviceRemovals = 0
+        for track in tracks {
+            if isStaged(track) {
+                let ids = stagedTracks.filter { staged in
+                    staged.contentHash == track.contentHash
+                        || Self.foldedPathKey(staged.path)
+                            == Self.foldedPathKey(track.path)
+                }.map(\.contentHash)
+                for id in ids {
+                    removeStagedTrack(id: id)
+                }
+            } else {
+                let foldedTrackPath = SyncPlanner.foldedDevicePath(track.path)
+                let matchedEntry = deviceSnapshot.entries.first { entry in
+                    SyncPlanner.foldedDevicePath(entry.path) == foldedTrackPath
+                } ?? deviceSnapshot.entries.first { entry in
+                    entry.sourceHash == track.contentHash
+                }
+                // Only schedule a path that is actually in the snapshot; an
+                // entry already gone must not become a removal of whatever
+                // later takes its name.
+                guard let matchedEntry else { continue }
+                let currentDeviceID = monitor.connectedDevice?.id
+                if pendingDeviceRemovalDeviceID != currentDeviceID {
+                    clearPendingDeviceRemovals()
+                }
+                if pendingDeviceRemovalDeviceID == nil {
+                    pendingDeviceRemovalDeviceID = currentDeviceID
+                }
+                let foldedPath = SyncPlanner.foldedDevicePath(matchedEntry.path)
+                pendingDeviceRemovalIdentities[foldedPath] = matchedEntry.sourceHash
+                if pendingDeviceRemovalPaths.insert(matchedEntry.path).inserted {
+                    scheduledDeviceRemovals += 1
+                }
+                if selectedTrackID == track.contentHash.hex {
+                    selectedTrackID = nil
+                }
+            }
+        }
+        if scheduledDeviceRemovals > 0 {
+            recomputePlan()
+            statusMessage = scheduledDeviceRemovals == 1
+                ? "Removal scheduled for the next sync."
+                : "\(scheduledDeviceRemovals) removals scheduled for the next sync."
+        }
+    }
+
+    /// Withdraw every device removal that has not run yet and recompute the
+    /// plan so nothing on the device is deleted.
+    public func cancelPendingDeviceRemovals() {
+        guard !pendingDeviceRemovalPaths.isEmpty else { return }
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+        clearPendingDeviceRemovals()
+        recomputePlan()
+        statusMessage = "Pending device removals cancelled."
+    }
+
+    func clearPendingDeviceRemovals() {
+        if pendingDeviceRemovalPaths.isEmpty {
+            pendingDeviceRemovalIdentities.removeAll()
+            pendingDeviceRemovalDeviceID = nil
+        } else {
+            pendingDeviceRemovalPaths.removeAll()
+            pendingDeviceRemovalIdentities.removeAll()
+            pendingDeviceRemovalDeviceID = nil
+        }
+    }
+
+    /// Removals that belong to the device connected right now. A stale
+    /// removal from a previous device is ignored even before the next reload
+    /// gets a chance to clear it.
+    var activePendingDeviceRemovalPaths: Set<String> {
+        guard let deviceID = monitor.connectedDevice?.id,
+              pendingDeviceRemovalDeviceID == deviceID else { return [] }
+        return pendingDeviceRemovalPaths
+    }
+    // MARK: - staging files
+
+    /// Audio container extensions recognised while expanding a chosen folder.
+    nonisolated static let audioFileExtensions: Set<String> = [
+        "flac", "alac", "m4a", "m4b", "mp4", "aac", "wav", "wave",
+        "aif", "aiff", "aifc", "mp3", "ogg", "oga", "opus", "wma",
+        "ape", "dsf", "dff",
+    ]
+
+    /// Expand local files and folders into the files `addFiles` should stage.
+    /// Folders are walked recursively and filtered to audio containers (or
+    /// any regular file for games/settings); hidden entries are skipped.
+    nonisolated static func expandedImportURLs(_ urls: [URL],
+                                                       kind: LibraryKind) -> [URL] {
+        let fm = FileManager.default
+        var collected: [URL] = []
+        var seen = Set<String>()
+
+        func append(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                collected.append(url)
+            }
+        }
+
+        for input in urls {
+            if Task.isCancelled { break }
+            let url = input.standardizedFileURL
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                continue
+            }
+            if !isDirectory.boolValue {
+                append(url)
+                continue
+            }
+            let keys: [URLResourceKey] = [
+                .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey,
+            ]
+            guard let enumerator = fm.enumerator(
+                at: url,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let item as URL in enumerator {
+                if Task.isCancelled { break }
+                guard let values = try? item.resourceValues(forKeys: Set(keys)),
+                      values.isRegularFile == true,
+                      values.isSymbolicLink != true else {
+                    continue
+                }
+                if kind == .games || kind == .settings
+                    || Self.audioFileExtensions.contains(item.pathExtension.lowercased()) {
+                    append(item)
+                }
+            }
+            if Task.isCancelled { break }
+        }
+        return collected.sorted {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }
+    }
+
+    /// Expand chosen files/folders (with security-scoped access), remember
+    /// recent folders, and hand the resulting files to `addFiles`.
+    public func addURLs(_ urls: [URL], kind: LibraryKind = .music) async {
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+        guard !urls.isEmpty else { return }
+        activeImports += 1
+        defer { activeImports -= 1 }
+        monitor.startMonitoring()
+
+        var scopedURLs: [URL] = []
+        for url in urls where url.startAccessingSecurityScopedResource() {
+            scopedURLs.append(url)
+        }
+        defer {
+            for url in scopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let fm = FileManager.default
+        var folderInputs: [String] = []
+        for url in urls {
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                folderInputs.append(url.standardizedFileURL.path)
+            }
+        }
+        if !folderInputs.isEmpty {
+            var updated = recentFolders.filter { !folderInputs.contains($0) }
+            for path in folderInputs.reversed() where !updated.contains(path) {
+                updated.insert(path, at: 0)
+            }
+            if updated.count > 12 { updated = Array(updated.prefix(12)) }
+            if updated != recentFolders { recentFolders = updated }
+        }
+
+        statusMessage = "Scanning for audio files…"
+        // Directory enumeration is filesystem work: keep it off the main actor
+        // while the security-scoped access started above stays held. The
+        // detached task is cancelled with this call so a huge folder walk can
+        // stop promptly.
+        let expansionTask = Task.detached(priority: .utility) {
+            Self.expandedImportURLs(urls, kind: kind)
+        }
+        let expanded = await withTaskCancellationHandler(operation: {
+            await expansionTask.value
+        }, onCancel: {
+            expansionTask.cancel()
+        })
+        if Task.isCancelled {
+            statusMessage = "Import cancelled."
+            return
+        }
+        guard !expanded.isEmpty else {
+            statusMessage = "No audio files were found."
+            return
+        }
+        statusMessage = "Adding \(expanded.count) file"
+            + (expanded.count == 1 ? "…" : "s…")
+        await addFiles(urls: expanded, kind: kind)
+    }
+
+    /// Add Mac files to the staged library and recompute the plan.
+    ///
+    /// The path is placed under the folder for `kind` because the device infers
+    /// its kinds from those prefixes (`Music/`, `Podcasts/`, `Audiobooks/`,
+    /// `Games/`). The bytes, format, rate and depth come from the file itself; a
+    /// file whose hash cannot be read is left out rather than given an identity
+    /// that would make it compare equal to something else. Returns how many
+    /// files were actually staged.
+    @discardableResult
+    public func addFiles(urls: [URL], kind: LibraryKind = .music) async -> Int {
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return 0
+        }
+        guard !urls.isEmpty else { return 0 }
+        activeImports += 1
+        defer { activeImports -= 1 }
+
+        // The panel can be the first thing the app does; idempotently make sure
+        // the monitor has looked at /Volumes before the plan is computed.
+        monitor.startMonitoring()
+
+        var added = 0
+        var skipped = 0
+        for url in urls {
+            if Task.isCancelled { break }
+
+            guard let facts = await AudioInspection.inspect(url) else {
+                skipped += 1
+                continue
+            }
+            if Task.isCancelled { break }
+            // A second import can finish while inspection awaits the file.
+            if stagedRecords[facts.hash] != nil {
+                skipped += 1
+                continue
+            }
+
+            let path = destinationPath(for: url, kind: kind,
+                                       hash: facts.hash,
+                                       format: facts.format,
+                                       sampleRate: facts.sampleRate)
+            let track = Track(contentHash: facts.hash,
+                              path: path,
+                              bytes: facts.bytes,
+                              format: facts.format,
+                              sampleRate: facts.sampleRate,
+                              bitDepth: facts.bitDepth,
+                              kind: kind)
+            stagedRecords[facts.hash] = StagedTrack(
+                track: track,
+                sourceURL: url,
+                channels: facts.channels,
+                lyrics: prepareLyrics(for: url))
+            stagedOrder.append(facts.hash)
+            added += 1
+        }
+
+        recomputePlan()
+
+        if Task.isCancelled {
+            statusMessage = "Import cancelled. Kept \(added) added files."
+        } else if added > 0 && skipped > 0 {
+            statusMessage = "Added \(added); skipped \(skipped)."
+        } else if added > 0 {
+            statusMessage = added == 1 ? "Added 1 file." : "Added \(added) files."
+        } else if skipped > 0 {
+            statusMessage = "No files were added."
+        }
+        return added
+    }
+    /// Remove one staged track by the only identity it has (§7.7).
+    public func removeStagedTrack(id: ContentHash) {
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+
+        stagedRecords.removeValue(forKey: id)
+        stagedOrder.removeAll { $0 == id }
+        if selectedTrackID == id.hex {
+            selectedTrackID = nil
+        }
+        recomputePlan()
+    }
+    internal static func plannedDestinationExtension(
+        for urlExtension: String,
+        kind: LibraryKind,
+        format: AudioFormat,
+        blanketAAC320: Bool = false,
+        sampleRate: UInt32 = 44_100
+    ) -> String {
+        // The blanket switch is on at staging time: every audio kind it
+        // applies to lands as AAC `.m4a`, whatever the source extension was.
+        if blanketAAC320, kind != .games, kind != .settings,
+           format.deviceDecodable {
+            return "m4a"
+        }
+        // A non-native-rate MP3 is converted to AAC-LC at sync (see
+        // `Track.transformation`): its destination is `.m4a` from staging,
+        // so plan item, file and index record all name the container the
+        // device will actually decode. The default rate is native, so a
+        // caller that did not measure one keeps the source extension.
+        if kind != .games, kind != .settings, format == .mp3,
+           !DeviceLimits.isNativePlayableRate(sampleRate) {
+            return "m4a"
+        }
+        if kind != .games && kind != .settings && !format.deviceDecodable {
+            switch TranscodePolicy.conversionContainer(for: format) {
+            case .alac, .aacLC:
+                return "m4a"
+            case .mp3:
+                return "mp3"
+            case .flac:
+                return "flac"
+            case .wav:
+                return "wav"
+            case .aiff:
+                return "aiff"
+            case .vorbis, .opus, .heAAC, .wma, .ape, .dsd, .unknown:
+                break
+            }
+        }
+        return urlExtension
+    }
+    func destinationPath(for url: URL, kind: LibraryKind,
+                                 hash: ContentHash,
+                                 format: AudioFormat = .unknown,
+                                 sampleRate: UInt32 = 44_100) -> String {
+        let folder = Self.folder(for: kind)
+        let base = url.deletingPathExtension().lastPathComponent
+        // The blanket switch is a staging-time fact: a file staged while
+        // "convert everything to AAC 320" is on lands as `.m4a` from the
+        // first plan, so the plan item, the index record and the file on
+        // the volume all name the AAC container.
+        let extensionName = Self.plannedDestinationExtension(
+            for: url.pathExtension,
+            kind: kind,
+            format: format,
+            blanketAAC320: convertAllToAAC320,
+            sampleRate: sampleRate)
+        let safeBase = base.isEmpty ? "track-\(hash.hex.prefix(8))" : base
+        let initialName = extensionName.isEmpty
+            ? safeBase
+            : "\(safeBase).\(extensionName)"
+
+        // Cross-session dedup: a destination taken only on the device —
+        // written by an earlier session, so no staged track names it —
+        // collides just as much as one taken in this session. Without this
+        // check the new file would be planned onto the device's path and
+        // refused (or, worse, overwrite it). The one exception is the
+        // device entry that already holds *this* content: its path is
+        // this track's path, and renaming the staged track away from it
+        // would turn a no-op held match into a pointless move.
+        func taken(_ folded: String) -> Bool {
+            if stagedTracks.contains(where: {
+                Self.foldedPathKey($0.path) == folded
+            }) { return true }
+            return deviceSnapshot.entries.contains(where: { entry in
+                guard Self.foldedPathKey(entry.path) == folded else {
+                    return false
+                }
+                // The device entry holding THIS content keeps its path —
+                // by its (identity-corrected) source hash, or by the raw
+                // device hash through the merged identity map, which is
+                // what makes cross-session dedup work for a file an
+                // earlier session wrote reduced/converted.
+                if entry.sourceHash == hash { return false }
+                let rawDeviceHash = deviceFileHashByPath[entry.path]
+                    ?? entry.sourceHash
+                if sourceHashByDeviceHash[rawDeviceHash] == hash {
+                    return false
+                }
+                return true
+            })
+        }
+
+        var candidate = "\(folder)/\(initialName)"
+        var counter = 2
+        while taken(Self.foldedPathKey(candidate)) {
+            let name = extensionName.isEmpty
+                ? "\(safeBase) \(counter)"
+                : "\(safeBase) \(counter).\(extensionName)"
+            candidate = "\(folder)/\(name)"
+            counter += 1
+        }
+        // HFS+ stores names decomposed, and the index paths and playlist
+        // paths are built the same way, so the destination is spelled NFD:
+        // a composed Mac name would otherwise name a file the volume holds
+        // under its decomposed bytes.
+        return candidate.decomposedStringWithCanonicalMapping
+    }
+
+    static func folder(for kind: LibraryKind) -> String {
+        switch kind {
+        case .music: return "Music"
+        case .podcasts: return "Podcasts"
+        case .audiobooks: return "Audiobooks"
+        case .games: return "Games"
+        case .settings: return "Settings"
+        }
+    }
+    /// §7.7's "this is 14 GB too much", with the number a person can read.
+    static func byteText(_ bytes: UInt64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowedUnits = bytes >= 1_000_000_000
+            ? [.useGB] : [.useMB, .useKB]
+        return formatter.string(fromByteCount: Int64(clamping: bytes))
+    }
+}

@@ -17,7 +17,6 @@ import DenPodCompanion
 
 public struct ContentView: View {
     @Environment(CompanionStore.self) private var store
-    @Environment(\.openWindow) private var openWindow
 
     @State private var isImporting = false
     @State private var isShowingStorage = false
@@ -57,31 +56,12 @@ public struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(DenPodTheme.canvas)
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if let statusBanner {
-                        HStack(spacing: 10) {
-                            Image(systemName: "info.circle")
-                                .foregroundStyle(DenPodTheme.muted)
-                                .accessibilityHidden(true)
-                            Text(statusBanner)
-                                .font(DenPodTheme.infoFont)
-                                .foregroundStyle(DenPodTheme.ink)
-                                .lineLimit(2)
-                            Spacer(minLength: 12)
-                            Button("Dismiss") {
-                                self.statusBanner = nil
-                            }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DenPodTheme.surface)
-                        .denPodBlockHairline()
+                    if hasNotices {
+                        noticesStrip
                     }
                 }
         }
-        .denPodChange(on: statusBanner != nil)
+        .denPodChange(on: hasNotices)
         .navigationSplitViewStyle(.balanced)
         .toolbar { toolbar }
         .sheet(isPresented: $isShowingStorage) {
@@ -137,6 +117,83 @@ public struct ContentView: View {
                     .background(DenPodTheme.surface, in: Capsule())
             }
             .allowsHitTesting(false)
+    }
+
+    // MARK: - Visible activity / result / warnings strip
+
+    private var trimmedStatusMessage: String? {
+        guard let message = store.statusMessage?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !message.isEmpty else { return nil }
+        return message
+    }
+
+    private var trimmedIndexError: String? {
+        guard let message = store.indexWriteError?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !message.isEmpty else { return nil }
+        return message
+    }
+
+    private var hasNotices: Bool {
+        statusBanner != nil || trimmedStatusMessage != nil
+            || trimmedIndexError != nil || !store.lyricsWarnings.isEmpty
+    }
+
+    @ViewBuilder
+    private var noticesStrip: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let statusBanner {
+                noticeRow(icon: "info.circle",
+                          text: statusBanner,
+                          color: DenPodTheme.muted) {
+                    self.statusBanner = nil
+                }
+            }
+            if let status = trimmedStatusMessage, status != statusBanner {
+                noticeRow(icon: "info.circle",
+                          text: status,
+                          color: DenPodTheme.muted)
+            }
+            if let error = trimmedIndexError,
+               trimmedStatusMessage?.contains(error) != true {
+                noticeRow(icon: "exclamationmark.triangle",
+                          text: "Device index: \(error)",
+                          color: DenPodTheme.roomEmpty)
+            }
+            if !store.lyricsWarnings.isEmpty {
+                noticeRow(icon: "exclamationmark.triangle",
+                          text: "Lyrics: \(store.lyricsWarnings.denPodSummary)",
+                          color: DenPodTheme.roomEmpty)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DenPodTheme.surface)
+        .denPodBlockHairline()
+    }
+
+    private func noticeRow(icon: String,
+                           text: String,
+                           color: Color,
+                           onDismiss: (() -> Void)? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.ink)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 12)
+            if let onDismiss {
+                Button("Dismiss", action: onDismiss)
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
     }
 
     // MARK: - Sidebar
@@ -218,55 +275,14 @@ public struct ContentView: View {
 
     // MARK: - Toolbar
 
-    /// What the connected-device pill says, or nil when nothing is attached.
-    ///
-    /// A mounted device is §7.6's connected state. A device the USB bus can see
-    /// but macOS has not mounted is not the same thing, and the pill says so
-    /// instead of disappearing.
-    private var deviceStatus: (name: String, color: Color, help: String, isService: Bool)? {
-        if let device = store.monitor.connectedDevice {
-            if store.isServiceMode {
-                let lockText = store.serviceModeReadOnly ? "Read-Only" : "Write Unlocked"
-                return ("\(device.name) · Service (\(lockText))",
-                        store.serviceModeReadOnly ? DenPodTheme.roomError : DenPodTheme.roomSync,
-                        "DenPod Service Mode (\(lockText))",
-                        true)
-            }
-            return (device.name,
-                    DenPodTheme.roomSync,
-                    "Connected to \(device.name)",
-                    false)
-        }
-        if let attached = store.attachedButUnmounted {
-            if attached.isDFU {
-                return ("\(attached.name) · DFU/Recovery",
-                        DenPodTheme.roomError,
-                        "DFU/Recovery mode: no volume mounts in DFU. "
-                            + "Open Updates & Repair to flash the bootloader.",
-                        true)
-            }
-            if store.isServiceMode {
-                return ("\(attached.name) · Service Mode",
-                        DenPodTheme.roomError,
-                        "DenPod Service Mode attached over USB",
-                        true)
-            }
-            return (attached.name,
-                    DenPodTheme.muted,
-                    "\(attached.name) is connected over USB, but its music "
-                        + "volume is not mounted",
-                    false)
-        }
-        return nil
-    }
-
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            if let status = deviceStatus {
+            let status = store.deviceStatus
+            if let pill = status.pillText {
                 GlassEffectContainer(spacing: 8) {
                     Button {
-                        if status.isService {
+                        if status.opensUpdatesAndRepair {
                             store.selectedSection = .updatesAndRepair
                         }
                     } label: {
@@ -275,7 +291,7 @@ public struct ContentView: View {
                                 .fill(status.color)
                                 .frame(width: 7, height: 7)
 
-                            Text(status.name)
+                            Text(pill)
                                 .font(DenPodTheme.metaFont)
                                 .foregroundStyle(DenPodTheme.ink)
                                 .lineLimit(1)
@@ -293,13 +309,6 @@ public struct ContentView: View {
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
-            Button {
-                openWindow(id: "denpod-simulator")
-            } label: {
-                Label("Simulator", systemImage: "display")
-            }
-            .help("Open the interactive DenPod host simulator")
-
             Button {
                 isImporting = true
             } label: {

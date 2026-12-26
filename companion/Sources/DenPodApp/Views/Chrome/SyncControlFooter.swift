@@ -7,6 +7,7 @@ public struct SyncControlFooter: View {
     @Environment(CompanionStore.self) private var store
 
     @State private var showingFailures = false
+    @State private var showingPreview = false
 
     public init() {}
 
@@ -119,7 +120,8 @@ public struct SyncControlFooter: View {
     // MARK: - Room + Sync control
 
     private var syncCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let status = store.deviceStatus
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
                 VinylRoomView(
                     state: store.roomState,
@@ -128,14 +130,14 @@ public struct SyncControlFooter: View {
                 )
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(deviceTitle)
+                    Text(status.title)
                         .font(DenPodTheme.infoFont)
                         .foregroundStyle(DenPodTheme.ink)
                         .lineLimit(1)
 
-                    Text(statusSubtitle)
+                    Text(status.subtitle)
                         .font(DenPodTheme.metaFont)
-                        .foregroundStyle(statusColor)
+                        .foregroundStyle(status.color)
                         .lineLimit(2)
                 }
             }
@@ -145,6 +147,57 @@ public struct SyncControlFooter: View {
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .lineLimit(2)
+            }
+
+            if !store.isSyncing {
+                HStack(spacing: 8) {
+                    Button {
+                        showingPreview.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "list.bullet.rectangle")
+                                .font(DenPodTheme.metaFont)
+                            Text("\(store.pendingCount) pending")
+                                .font(DenPodTheme.metaFont)
+                        }
+                        .foregroundStyle(DenPodTheme.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(DenPodTheme.surface, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .stroke(DenPodTheme.hairline.opacity(0.65), lineWidth: 1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open the sync preview")
+                    .accessibilityLabel("Sync preview, \(store.pendingCount) pending")
+                    .popover(isPresented: $showingPreview) {
+                        SyncPreviewPopover(preview: store.syncPreview)
+                    }
+
+                    if store.settingsAndPlaylistsDirty {
+                        Text("Settings pending")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
+            if !store.lyricsWarnings.isEmpty && !store.isSyncing {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.roomEmpty)
+                        .accessibilityHidden(true)
+                    Text("Lyrics: \(store.lyricsWarnings.denPodSummary)")
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.roomEmpty)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if !store.planRefusals.isEmpty && !store.isSyncing {
@@ -262,70 +315,6 @@ public struct SyncControlFooter: View {
         return "Sync"
     }
 
-    private var deviceTitle: String {
-        store.monitor.connectedDevice?.name
-            ?? store.attachedButUnmounted?.name
-            ?? "No DenPod"
-    }
-
-    private var statusSubtitle: String {
-        if store.isServiceMode && store.serviceModeReadOnly {
-            return "Service Mode · Read-only"
-        }
-        if store.monitor.connectedDevice == nil {
-            if store.attachedButUnmounted != nil {
-                return "Connected — music volume not mounted"
-            }
-            return "Connect via USB"
-        }
-        if !store.isSnapshotLoaded {
-            return "Reading device…"
-        }
-        if let overflow = store.overflowBytes {
-            return "This is \(formatBytes(overflow)) too much"
-        }
-        if store.isSyncing {
-            if store.isCancellingSync {
-                return "Cancelling sync…"
-            }
-            let pct = Int((store.syncProgress * 100).rounded())
-            return "Syncing · \(pct)%"
-        }
-        if store.preparingLibrary { return "Preparing library…" }
-        if store.pendingCount > 0 {
-            return "\(store.pendingCount) pending"
-        }
-        if !store.pendingDeviceRemovalPaths.isEmpty {
-            let count = store.pendingDeviceRemovalPaths.count
-            return count == 1 ? "1 removal pending" : "\(count) removals pending"
-        }
-        if store.settingsAndPlaylistsDirty {
-            return "Settings or playlists updated"
-        }
-        if !store.planRefusals.isEmpty {
-            let noun = store.planRefusals.count == 1 ? "item" : "items"
-            return "\(store.planRefusals.count) \(noun) not planned"
-        }
-        return "Up to date"
-    }
-
-    private var statusColor: Color {
-        if store.overflowBytes != nil {
-            return DenPodTheme.roomEmpty
-        }
-        if !store.planRefusals.isEmpty && store.pendingCount == 0
-            && !store.settingsAndPlaylistsDirty {
-            return DenPodTheme.roomEmpty
-        }
-        if store.isSyncing {
-            return DenPodTheme.roomSync
-        }
-        if store.isServiceMode && store.serviceModeReadOnly {
-            return DenPodTheme.roomError
-        }
-        return DenPodTheme.muted
-    }
-
     private var breakdownSummary: String {
         store.pendingBreakdown
             .map { "\($0.1) \(kindLabel($0.0))" }
@@ -342,7 +331,4 @@ public struct SyncControlFooter: View {
         }
     }
 
-    private func formatBytes(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
-    }
 }

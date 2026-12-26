@@ -92,10 +92,6 @@ public struct FirstInstallWizardView: View {
             failed: controller.failure != nil)
     }
 
-    private var dfuVisualState: DFUMorphVisualState {
-        DFUUpdateWizardView.morphVisualState(for: controller.dfuController.phase)
-    }
-
     private var presenceKey: String {
         [
             monitor.connectedDevice?.id ?? "",
@@ -172,38 +168,43 @@ public struct FirstInstallWizardView: View {
             ("Ready", .complete),
         ]
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 12) {
             ForEach(Array(milestones.enumerated()), id: \.offset) { index, item in
                 let isCurrent = controller.stage == item.stage
                 let isDone = controller.stage.rawValue > item.stage.rawValue
+
+                if index > 0 {
+                    Rectangle()
+                        .fill(isDone ? DenPodTheme.roomSync.opacity(0.55) : DenPodTheme.hairline)
+                        .frame(height: 1)
+                        .frame(maxWidth: 20)
+                        .accessibilityHidden(true)
+                }
 
                 HStack(spacing: 6) {
                     Circle()
                         .fill(isDone
                               ? DenPodTheme.roomSync
                               : (isCurrent ? store.accent.color : DenPodTheme.hairline))
-                        .frame(width: 8, height: 8)
-                        .scaleEffect(isCurrent ? 1.15 : 1.0)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
 
                     Text(item.title)
                         .font(DenPodTheme.metaFont.weight(isCurrent ? .semibold : .regular))
-                        .foregroundStyle(isCurrent || isDone ? DenPodTheme.ink : DenPodTheme.muted)
+                        .foregroundStyle(isCurrent
+                                         ? store.accent.color
+                                         : (isDone ? DenPodTheme.ink : DenPodTheme.muted))
                         .lineLimit(1)
                 }
-
-                if index < milestones.count - 1 {
-                    Rectangle()
-                        .fill(isDone ? DenPodTheme.roomSync.opacity(0.6) : DenPodTheme.hairline.opacity(0.6))
-                        .frame(height: 1)
-                }
+                .padding(.leading, 10)
+                .padding(.vertical, 4)
+                .denPodSelectionMark(isSelected: isCurrent, accent: store.accent.color)
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(DenPodTheme.surface.opacity(0.92), in: Capsule())
-        .overlay {
-            Capsule().stroke(DenPodTheme.hairline.opacity(0.55), lineWidth: 1)
-        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
     }
 
     // MARK: - stage switcher
@@ -260,16 +261,20 @@ public struct FirstInstallWizardView: View {
     }
 
     private var introduction: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            Text("Welcome to DenPod")
-                .font(DenPodTheme.welcomeFont)
-                .foregroundStyle(DenPodTheme.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-            Text("Your music, your iPod, your rules, without the hassle.")
-                .font(DenPodTheme.headingFont)
-                .foregroundStyle(DenPodTheme.ink)
-            Divider()
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Welcome to DenPod")
+                    .font(DenPodTheme.welcomeFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Your music, your iPod, your rules, without the hassle.")
+                    .font(DenPodTheme.headingFont)
+                    .foregroundStyle(DenPodTheme.ink)
+            }
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .denPodBlockHairline()
             Text("Connect your iPod Classic to your Mac. We’ll help you choose a backup, prepare your iPod and install DenPod.")
                 .font(DenPodTheme.introductionFont)
                 .foregroundStyle(DenPodTheme.muted)
@@ -438,13 +443,9 @@ public struct FirstInstallWizardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(16)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DenPodTheme.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
+        .denPodBlockHairline()
     }
 
     private var backupChoiceCard: some View {
@@ -458,7 +459,7 @@ public struct FirstInstallWizardView: View {
                 .font(DenPodTheme.nameFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 24) {
                 backupOptionButton(
                     selected: !wantsBackup,
                     title: "Without Backup",
@@ -521,13 +522,9 @@ public struct FirstInstallWizardView: View {
                 }
             }
         }
-        .padding(16)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DenPodTheme.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
+        .denPodBlockHairline()
     }
 
     private func backupOptionButton(
@@ -545,15 +542,9 @@ public struct FirstInstallWizardView: View {
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(12)
-            .padding(.leading, 4)
+            .padding(.leading, 12)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DenPodTheme.canvas.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(selected ? store.accent.color : DenPodTheme.hairline.opacity(0.55),
-                            lineWidth: selected ? 1.5 : 1)
-            }
             .denPodSelectionMark(isSelected: selected, accent: store.accent.color)
         }
         .buttonStyle(.plain)
@@ -568,9 +559,12 @@ public struct FirstInstallWizardView: View {
                     .frame(width: 96, alignment: .leading)
 
                 TextField("DenPod", text: $controller.volumeName)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .font(DenPodTheme.infoFont)
-                    .frame(maxWidth: 260)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: 260, alignment: .leading)
+                    .denPodBlockHairline()
             }
 
             if !controller.isVolumeNameValid {
@@ -585,13 +579,9 @@ public struct FirstInstallWizardView: View {
                 .font(DenPodTheme.infoFont)
                 .foregroundStyle(DenPodTheme.ink)
         }
-        .padding(16)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DenPodTheme.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
+        .denPodBlockHairline()
     }
 
     private func chooseBackupDestination() {
@@ -617,19 +607,15 @@ public struct FirstInstallWizardView: View {
                     accent: store.accent.color,
                     size: 96
                 )
-                .animation(.spring(response: 0.45, dampingFraction: 0.78),
+                .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.78),
                            value: prepareVisualState)
 
                 preparingHeroText
                 preparingChecklist
             }
-            .padding(24)
+            .padding(.vertical, 16)
             .frame(maxWidth: .infinity)
-            .background(DenPodTheme.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-            }
+            .denPodBlockHairline()
 
             if !controller.transcriptLines.isEmpty {
                 UpdatesChrome.technicalDetails("Technical details") {
@@ -795,237 +781,10 @@ public struct FirstInstallWizardView: View {
     // MARK: - Stage 3: Animated DFU Bootloader Installation (--bl-inst only)
 
     private var dfuContent: some View {
-        let dfu = controller.dfuController
-        let snapshot = dfu.applePauseSnapshot
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                if snapshot.isActive {
-                    UpdatesChrome.pill(
-                        snapshot.pausedCount > 0
-                            ? "Apple Device Manager blocked (\(snapshot.pausedCount))"
-                            : "Apple Device Manager blocked",
-                        color: DenPodTheme.roomSync)
-                } else {
-                    UpdatesChrome.pill("Apple Device Manager idle", color: DenPodTheme.muted)
-                }
-
-                UpdatesChrome.pill(dfuPhasePillText(dfu.phase), color: dfuPhasePillColor(dfu.phase))
-                UpdatesChrome.pill("Dual-boot (--bl-inst)", color: store.accent.color)
-                Spacer(minLength: 0)
-            }
-
-            VStack(alignment: .center, spacing: 16) {
-                DFUMorphingStatusIcon(
-                    state: dfuVisualState,
-                    accent: store.accent.color,
-                    size: 96
-                )
-                .animation(.spring(response: 0.45, dampingFraction: 0.76),
-                           value: dfuVisualState)
-
-                dfuHeroContent(dfu.phase)
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity)
-            .background(DenPodTheme.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-            }
-
-            dfuImageRow
-
-            UpdatesChrome.technicalDetails("Technical details") {
-                if let manifestStatus = dfu.manifestStatus {
-                    UpdatesChrome.monoLine(manifestStatus)
-                }
-                if !snapshot.pausedProcessNames.isEmpty {
-                    UpdatesChrome.monoLine(
-                        "Paused Apple helpers: \(snapshot.pausedProcessNames.joined(separator: ", "))")
-                }
-                if let diagnostic = dfu.lastScanDiagnostic, !diagnostic.isEmpty {
-                    UpdatesChrome.monoLine(diagnostic)
-                }
-                switch dfu.phase {
-                case .succeeded(let result) where !result.transcript.isEmpty:
-                    UpdatesChrome.monoLine(result.transcript)
-                case .failed(let failure) where !failure.detail.isEmpty:
-                    UpdatesChrome.monoLine(failure.detail)
-                case .scanning, .detected, .flashing, .succeeded, .failed:
-                    EmptyView()
-                }
-            }
-
-            dfuFooter
-        }
-    }
-
-    @ViewBuilder
-    private func dfuHeroContent(_ phase: DFUUpdateWizardPhase) -> some View {
-        switch phase {
-        case .scanning:
-            if controller.dfuController.bootloaderImage == nil
-                || controller.dfuController.manifestRefused {
-                heroHeader(
-                    "Choose a valid bootloader image",
-                    controller.dfuController.manifestStatus
-                        ?? "The DFU loop scanner starts automatically once a valid .ipod bootloader image is selected."
-                )
-            } else {
-                VStack(spacing: 12) {
-                    Text("Put your iPod into DFU mode")
-                        .font(DenPodTheme.headingFont)
-                        .foregroundStyle(DenPodTheme.ink)
-
-                    HStack(spacing: 8) {
-                        keycap("Menu")
-                        Text("+")
-                            .font(DenPodTheme.infoFont)
-                            .foregroundStyle(DenPodTheme.muted)
-                        keycap("Select (Centre)")
-                    }
-
-                    Text("Keep the cable plugged in and hold Menu + Select together for about 12 seconds until the screen stays dark. DFU detection flashes the bootloader automatically using --bl-inst.")
-                        .font(DenPodTheme.infoFont)
-                        .foregroundStyle(DenPodTheme.muted)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if controller.dfuController.isBusyAccessingUSB {
-                        UpdatesChrome.helperText("DFU device spotted on USB — pausing Apple helpers and claiming access…")
-                    }
-                }
-            }
-
-        case .detected(let device):
-            VStack(spacing: 12) {
-                heroHeader(
-                    "iPod detected in DFU mode!",
-                    "You can release Menu + Select. Starting dual-boot bootloader install…"
-                )
-                UpdatesChrome.pill(
-                    "\(device.modelName) · \(device.usbIdentifierText) · \(device.mode)",
-                    color: DenPodTheme.roomSync)
-            }
-
-        case .flashing(let device):
-            heroHeader(
-                "Installing bootloader…",
-                "Flashing \(controller.dfuController.bootloaderImage?.lastPathComponent ?? "bootloader") via --bl-inst to \(device.modelName). Do not unplug."
-            )
-
-        case .succeeded(let result):
-            VStack(spacing: 10) {
-                heroHeader(
-                    "Bootloader installed!",
-                    "Verified DFU install on \(result.device.modelName). Wrapping up…"
-                )
-            }
-
-        case .failed(let failure):
-            heroHeader("Bootloader installation failed", failure.message)
-        }
-    }
-
-    private var dfuImageRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text("Bootloader")
-                .font(DenPodTheme.metaFont)
-                .foregroundStyle(DenPodTheme.muted)
-                .frame(width: 84, alignment: .leading)
-
-            Text(controller.dfuController.bootloaderImage?.lastPathComponent ?? "None selected")
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.ink)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer(minLength: 8)
-
-            Button(controller.dfuController.bootloaderImage == nil
-                   ? "Choose Image…"
-                   : "Choose Another…") {
-                chooseBootloaderImage()
-            }
-            .buttonStyle(.glass)
-            .disabled(!controller.dfuController.canChangeImage)
-        }
-    }
-
-    private var dfuFooter: some View {
-        HStack {
-            if case .failed = controller.dfuController.phase {
-                Button("Back") {
-                    controller.backToSetup()
-                }
-                .buttonStyle(.glass)
-
-                Spacer()
-
-                Button("Try Again") {
-                    controller.retry()
-                }
-                .buttonStyle(.glassProminent)
-                .tint(store.accent.color)
-                .keyboardShortcut(.defaultAction)
-            } else {
-                Button("Back") {
-                    controller.backToSetup()
-                }
-                .buttonStyle(.glass)
-                .disabled(!controller.canDismiss)
-
-                Button("Cancel") {
-                    finishAndDismiss()
-                }
-                .buttonStyle(.glass)
-                .disabled(!controller.canDismiss)
-
-                Spacer()
-
-                UpdatesChrome.helperText("Apple Device Manager resumes automatically when finished.")
-            }
-        }
-    }
-
-    private func dfuPhasePillText(_ phase: DFUUpdateWizardPhase) -> String {
-        switch phase {
-        case .scanning(let attempt):
-            return attempt > 0 ? "DFU scanner active · #\(attempt)" : "DFU scanner ready"
-        case .detected:
-            return "DFU detected"
-        case .flashing:
-            return "Flashing --bl-inst…"
-        case .succeeded:
-            return "Bootloader installed"
-        case .failed:
-            return "DFU failed"
-        }
-    }
-
-    private func dfuPhasePillColor(_ phase: DFUUpdateWizardPhase) -> Color {
-        switch phase {
-        case .scanning: return store.accent.color
-        case .detected, .flashing, .succeeded: return DenPodTheme.roomSync
-        case .failed: return DenPodTheme.roomEmpty
-        }
-    }
-
-    private func chooseBootloaderImage() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Bootloader Image"
-        panel.prompt = "Choose"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = UpdatesChrome.imageContentTypes(
-            forExtensions: ["ipod", "dfu", "bin", "img"])
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        controller.dfuController.selectImage(
-            url,
-            bundledManifest: store.bundledManifest,
-            activeManifest: store.activeManifest)
+        FirstInstallDFUStageView(
+            controller: controller,
+            store: store,
+            onCancel: finishAndDismiss)
     }
 
     // MARK: - Stage 4: Complete celebration
@@ -1075,13 +834,9 @@ public struct FirstInstallWizardView: View {
                     UpdatesChrome.infoRow("Bootloader", "\(dfuResult.imageName) (--bl-inst)")
                 }
             }
-            .padding(16)
+            .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DenPodTheme.canvas.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(DenPodTheme.hairline.opacity(0.55), lineWidth: 1)
-            }
+            .denPodBlockHairline()
 
             Button("Start Using DenPod") {
                 finishAndDismiss()
@@ -1091,13 +846,8 @@ public struct FirstInstallWizardView: View {
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
         }
-        .padding(24)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity)
-        .background(DenPodTheme.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 20))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-        }
     }
 
     // MARK: - helpers
@@ -1106,11 +856,11 @@ public struct FirstInstallWizardView: View {
         Text(text)
             .font(DenPodTheme.metaFont.weight(.semibold))
             .foregroundStyle(DenPodTheme.ink)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(DenPodTheme.canvas, in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .overlay {
-                Capsule().stroke(DenPodTheme.hairline.opacity(0.8), lineWidth: 1)
+                Rectangle()
+                    .stroke(DenPodTheme.hairline, lineWidth: 1)
             }
     }
 

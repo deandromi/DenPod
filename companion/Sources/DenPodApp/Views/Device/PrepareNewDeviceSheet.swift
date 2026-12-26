@@ -224,18 +224,24 @@ struct PrepareNewDeviceSheet: View {
             }
 
             TextField("Volume name", text: $volumeName)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .font(DenPodTheme.infoFont)
-                .frame(maxWidth: 320)
+                .foregroundStyle(DenPodTheme.ink)
+                .padding(.vertical, 5)
+                .frame(maxWidth: 320, alignment: .leading)
+                .denPodBlockHairline()
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Type the volume name again to confirm")
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                 TextField("Type \u{201C}\(volumeName)\u{201D} exactly", text: $typedName)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .font(DenPodTheme.infoFont)
-                    .frame(maxWidth: 320)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: 320, alignment: .leading)
+                    .denPodBlockHairline()
             }
 
             if !volumeName.isEmpty && !VolumeNameValidator.isValid(volumeName) {

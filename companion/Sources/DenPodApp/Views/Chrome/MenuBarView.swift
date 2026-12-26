@@ -14,12 +14,41 @@ struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var isEjecting = false
+    @State private var showingPreview = false
 
     var body: some View {
+        let status = store.deviceStatus
         VStack(alignment: .leading, spacing: 12) {
-            header
+            header(status: status)
 
-            Divider()
+            hairline
+
+            if !store.isSyncing {
+                Button {
+                    showingPreview.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("\(store.pendingCount) pending")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.ink)
+                        if store.settingsAndPlaylistsDirty {
+                            Text("· Settings pending")
+                                .font(DenPodTheme.metaFont)
+                                .foregroundStyle(DenPodTheme.muted)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Open the sync preview")
+                .popover(isPresented: $showingPreview) {
+                    SyncPreviewPopover(preview: store.syncPreview)
+                }
+            }
 
             if !store.pendingDeviceRemovalPaths.isEmpty {
                 HStack(spacing: 8) {
@@ -30,13 +59,20 @@ struct MenuBarView: View {
                     Button("Cancel") {
                         store.cancelPendingDeviceRemovals()
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(.glass)
                     .controlSize(.small)
                 }
             }
 
-            if let status = store.statusMessage, !status.isEmpty {
-                Text(status)
+            if !store.lyricsWarnings.isEmpty {
+                Text("Lyrics: \(store.lyricsWarnings.denPodSummary)")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.roomEmpty)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let statusMessage = store.statusMessage, !statusMessage.isEmpty {
+                Text(statusMessage)
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -48,67 +84,27 @@ struct MenuBarView: View {
         .frame(width: 300, alignment: .leading)
     }
 
+    private var hairline: some View {
+        Rectangle()
+            .fill(DenPodTheme.hairline)
+            .frame(height: 1)
+    }
+
     // MARK: - State
 
-    private var stateSymbol: String {
-        if store.monitor.connectedDevice != nil { return "internaldrive" }
-        if store.attachedButUnmounted != nil { return "externaldrive.badge.exclamationmark" }
-        return "internaldrive"
-    }
-
-    private var stateColor: Color {
-        if store.isSyncing { return DenPodTheme.roomSync }
-        if store.overflowBytes != nil { return DenPodTheme.roomEmpty }
-        if store.isServiceMode && store.serviceModeReadOnly { return DenPodTheme.roomError }
-        if store.monitor.connectedDevice != nil { return DenPodTheme.roomSync }
-        return DenPodTheme.muted
-    }
-
-    private var deviceTitle: String {
-        store.monitor.connectedDevice?.name
-            ?? store.attachedButUnmounted?.name
-            ?? "No DenPod connected"
-    }
-
-    private var stateSubtitle: String {
-        if let device = store.monitor.connectedDevice {
-            if store.isServiceMode {
-                return store.serviceModeReadOnly
-                    ? "\(device.name) · Service Mode (Read-Only)"
-                    : "\(device.name) · Service Mode (Write Unlocked)"
-            }
-            if !store.isSnapshotLoaded { return "Reading device…" }
-            if store.isSyncing {
-                let percent = Int((min(max(store.syncProgress, 0), 1) * 100).rounded())
-                return "Syncing · \(percent)%"
-            }
-            if let overflow = store.overflowBytes {
-                let bytes = ByteCountFormatter.string(
-                    fromByteCount: Int64(clamping: overflow),
-                    countStyle: .file)
-                return "This is \(bytes) too much · \(store.pendingCount) pending"
-            }
-            return "Connected · \(store.pendingCount) pending"
-        }
-        if store.attachedButUnmounted != nil {
-            return "Connected over USB · volume not mounted"
-        }
-        return "Connect via USB"
-    }
-
-    private var header: some View {
+    private func header(status: DeviceStatusPresentation) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            Image(systemName: stateSymbol)
-                .font(.title3)
-                .foregroundStyle(stateColor)
+            Image(systemName: status.systemImage)
+                .font(DenPodTheme.headingFont)
+                .foregroundStyle(status.color)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(deviceTitle)
+                Text(status.title)
                     .font(DenPodTheme.nameFont)
                     .foregroundStyle(DenPodTheme.ink)
                     .lineLimit(1)
-                Text(stateSubtitle)
+                Text(status.subtitle)
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
                     .lineLimit(2)
@@ -116,9 +112,8 @@ struct MenuBarView: View {
 
             Spacer(minLength: 4)
         }
+        .help(status.help)
     }
-
-
 
     private var actions: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -168,7 +163,7 @@ struct MenuBarView: View {
                       || isEjecting || store.isSyncing || store.isSyncStarting || store.deviceWizardActive)
             .help("Eject the connected DenPod")
 
-            Divider()
+            hairline
 
             Button {
                 NSApplication.shared.terminate(nil)
@@ -178,7 +173,7 @@ struct MenuBarView: View {
             }
             .keyboardShortcut("q")
         }
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
+        .buttonStyle(.glass)
+        .controlSize(.small)
     }
 }

@@ -14,7 +14,7 @@ public struct DeviceSettingsView: View {
         @Bindable var store = store
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 28) {
                 header
 
                 settingsGroup("Appearance",
@@ -23,8 +23,6 @@ public struct DeviceSettingsView: View {
                                detail: "Applies across the companion window and synced to the DenPod display.") {
                         accentPicker(selection: accentBinding(for: store))
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("Mac library density",
                                detail: "Compact lists rows only; Standard adds artwork; Covers displays an artwork grid.") {
@@ -38,8 +36,6 @@ public struct DeviceSettingsView: View {
                         .frame(width: 260)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Device album view",
                                detail: "Choose whether Albums open as a cover grid or list rows on the iPod.") {
                         Picker("Device album view", selection: albumViewBinding(for: store)) {
@@ -50,8 +46,6 @@ public struct DeviceSettingsView: View {
                         .pickerStyle(.segmented)
                         .frame(width: 180)
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("Now Playing layout",
                                detail: "Sleeve groups the album and artist below the artwork.") {
@@ -69,8 +63,6 @@ public struct DeviceSettingsView: View {
                         .pickerStyle(.segmented)
                         .frame(width: 210)
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("Progress bar",
                                detail: "Waveform shows audio levels measured by Sonic DNA during sync.") {
@@ -90,8 +82,6 @@ public struct DeviceSettingsView: View {
                         .frame(width: 260)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Format & bitrate badge",
                                detail: "Displays codec and bitrate details on the Now Playing screen.") {
                         toggle("Format & bitrate", isOn: showFormatBinding(for: store))
@@ -105,8 +95,6 @@ public struct DeviceSettingsView: View {
                         toggle("Shuffle", isOn: shuffleBinding(for: store))
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Repeat",
                                detail: "Cycles between Off, Repeat All, and Repeat One track.") {
                         Picker("Repeat", selection: repeatBinding(for: store)) {
@@ -118,8 +106,6 @@ public struct DeviceSettingsView: View {
                         .pickerStyle(.segmented)
                         .frame(width: 210)
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("ReplayGain",
                                detail: "Normalizes playback loudness using embedded track or album gain tags.") {
@@ -133,14 +119,10 @@ public struct DeviceSettingsView: View {
                         .frame(width: 210)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Volume limit",
                                detail: "Caps maximum headphone output level.") {
                         toggle("Volume limit", isOn: volumeLimitBinding(for: store))
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("Sleep timer",
                                detail: "Stops playback when the timer runs out.") {
@@ -154,8 +136,6 @@ public struct DeviceSettingsView: View {
                         .frame(width: 150)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Equalizer preset",
                                detail: "Select a built-in tone curve or enable Custom 5-band tuning below.") {
                         Picker("Equalizer preset", selection: eqPresetBinding(for: store)) {
@@ -167,8 +147,6 @@ public struct DeviceSettingsView: View {
                         .pickerStyle(.menu)
                         .frame(width: 180)
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     customEQSection(store: store)
                 }
@@ -188,8 +166,6 @@ public struct DeviceSettingsView: View {
                         .frame(width: 150)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Brightness",
                                detail: "Screen backlight intensity.") {
                         Picker("Brightness", selection: brightnessBinding(for: store)) {
@@ -201,8 +177,6 @@ public struct DeviceSettingsView: View {
                         .pickerStyle(.menu)
                         .frame(width: 150)
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("Battery icon",
                                detail: "When the battery icon is shown in the DenPod status bar.") {
@@ -216,16 +190,12 @@ public struct DeviceSettingsView: View {
                         .frame(width: 150)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Convert everything to AAC 320",
                                detail: "Transcodes all synced files to AAC 320 kbps to maximize storage capacity.") {
                         toggle("Convert to AAC 320", isOn: $store.convertAllToAAC320)
                     }
 
                     if store.monitor.connectedDevice != nil {
-                        Divider().background(DenPodTheme.hairline)
-
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Device configuration")
@@ -258,14 +228,10 @@ public struct DeviceSettingsView: View {
                         toggle("Metadata lookup", isOn: $store.metadataLookupEnabled)
                     }
 
-                    Divider().background(DenPodTheme.hairline)
-
                     settingRow("Lyrics lookup",
                                detail: "Disabled by default. Opt-in LRCLIB synced lyrics lookup for staged tracks. No account or credentials are stored; only a track's title, artist, album and duration are sent, and only when you request lyrics.") {
                         toggle("Lyrics lookup", isOn: $store.lyricsLookupEnabled)
                     }
-
-                    Divider().background(DenPodTheme.hairline)
 
                     settingRow("Scrobbling",
                                detail: "Off by default. Sends playback history only to your chosen ListenBrainz or Last.fm service.") {
@@ -273,8 +239,6 @@ public struct DeviceSettingsView: View {
                     }
 
                     if store.scrobblingEnabled {
-                        Divider().background(DenPodTheme.hairline)
-
                         settingRow("Scrobble service",
                                    detail: "Credentials are stored securely in macOS Keychain.") {
                             Picker("Scrobble service", selection: $store.scrobbleProvider) {
@@ -290,28 +254,20 @@ public struct DeviceSettingsView: View {
                         if store.scrobbleProvider == .listenBrainz {
                             settingRow("ListenBrainz token",
                                        detail: "User token from your ListenBrainz profile.") {
-                                SecureField("Token", text: $store.listenBrainzToken)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 240)
+                                flatSecureField("Token", text: $store.listenBrainzToken)
                             }
                         } else {
                             settingRow("Last.fm API key",
                                        detail: "Application API key.") {
-                                SecureField("API key", text: $store.lastFMAPIKey)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 240)
+                                flatSecureField("API key", text: $store.lastFMAPIKey)
                             }
                             settingRow("Last.fm session key",
                                        detail: "Authorized session token.") {
-                                SecureField("Session key", text: $store.lastFMSessionKey)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 240)
+                                flatSecureField("Session key", text: $store.lastFMSessionKey)
                             }
                             settingRow("Last.fm API secret",
                                        detail: "Shared secret for request signing.") {
-                                SecureField("API secret", text: $store.lastFMAPISecret)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 240)
+                                flatSecureField("API secret", text: $store.lastFMAPISecret)
                             }
                         }
 
@@ -389,22 +345,19 @@ public struct DeviceSettingsView: View {
         disabled: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             Text(title)
                 .font(DenPodTheme.headingFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 20) {
                 content()
             }
-            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DenPodTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(DenPodTheme.hairline.opacity(0.6), lineWidth: 1)
-            }
         }
+        .padding(.bottom, 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .denPodBlockHairline()
         // While a connected device is still being read, its settings
         // pickers are disabled (`settingsEditingDisabled`); with nothing
         // connected they stay enabled.
@@ -438,7 +391,7 @@ public struct DeviceSettingsView: View {
                             .foregroundStyle(isSelected ? DenPodTheme.ink : DenPodTheme.muted)
 
                         Text(accent.hex)
-                            .font(.caption2.monospaced())
+                            .font(DenPodTheme.metaFont.monospacedDigit())
                             .foregroundStyle(DenPodTheme.muted)
                     }
                     .frame(width: 68)
@@ -687,6 +640,18 @@ public struct DeviceSettingsView: View {
 
             control()
         }
+    }
+
+    /// A clean flat inline field: plain text over a single bottom hairline,
+    /// never a rounded text-field box.
+    private func flatSecureField(_ placeholder: String, text: Binding<String>) -> some View {
+        SecureField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(DenPodTheme.infoFont)
+            .foregroundStyle(DenPodTheme.ink)
+            .padding(.vertical, 6)
+            .frame(width: 240, alignment: .leading)
+            .denPodBlockHairline()
     }
 
     private func toggle(_ title: String, isOn: Binding<Bool>) -> some View {

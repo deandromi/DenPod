@@ -163,12 +163,15 @@ struct RepairRecoveryCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(12)
+        .padding(.leading, 12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DenPodTheme.roomError.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(DenPodTheme.roomError.opacity(0.35), lineWidth: 1)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(DenPodTheme.roomError)
+                .frame(width: 3)
+                .accessibilityHidden(true)
         }
+        .denPodBlockHairline()
     }
 }
