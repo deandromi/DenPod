@@ -5,6 +5,11 @@
 
 #include "den_pmu.h"
 
+#define DEN_PMU_OOCSTAT 0x12u
+#define DEN_PMU_OOCSTAT_EXTON2 0x04u
+#define DEN_PMU_MBCS1 0x4Bu
+#define DEN_PMU_MBCS1_ADAPTPRES 0x04u
+
 den_err den_pmu_init(den_pmu *pmu)
 {
     den_err err;
@@ -59,5 +64,23 @@ den_err den_pmu_read(den_pmu *pmu, uint8_t reg, uint8_t *value)
     if (err == DEN_OK) {
         pmu->reads++;
     }
+    return err;
+}
+
+den_err den_pmu_read_supplies(den_pmu *pmu, uint8_t *supplies)
+{
+    /* Same OOCSTAT.EXTON2 and MBCS1.ADAPTPRES as the board's ADC reading. */
+    uint8_t usb;
+    uint8_t adapter;
+    den_err err;
+
+    if (supplies == NULL)
+        return DEN_ERR_ARGUMENT;
+    err = den_pmu_read(pmu, DEN_PMU_OOCSTAT, &usb);
+    if (err == DEN_OK)
+        err = den_pmu_read(pmu, DEN_PMU_MBCS1, &adapter);
+    if (err == DEN_OK)
+        *supplies = (uint8_t)(((usb & DEN_PMU_OOCSTAT_EXTON2) != 0u ? DEN_PMU_SUPPLY_USB : 0u)
+                      | ((adapter & DEN_PMU_MBCS1_ADAPTPRES) != 0u ? DEN_PMU_SUPPLY_ADAPTER : 0u));
     return err;
 }

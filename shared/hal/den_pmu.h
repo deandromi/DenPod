@@ -1,14 +1,8 @@
 /* den_pmu.h — the power-management chip, as a register file reached over I2C.
  *
- * The 6G's PMU is a PCF5063x: one I2C address, one-byte registers, and the two
- * things this project asks of it now (the backlight and, later, the supplies).
- * It is a separate module from den_i2c because it is a separate part: the bus
- * belongs to the SoC, the register meanings belong to the chip, and a second
- * board with the same PMU keeps this file while a board with a different one
- * replaces it (§12.3).
- *
- * Nothing here interprets a register. The meanings are the backlight's, in
- * den_backlight.c, next to the comment that says where each value came from.
+ * The 6G's PCF5063x uses one I2C address and one-byte registers.
+ * The bus controller belongs to den_i2c, and the live supply comparators
+ * belong to this chip. Backlight programming lives in den_backlight.c.
  */
 #ifndef DEN_PMU_H_INCLUDED
 #define DEN_PMU_H_INCLUDED
@@ -38,5 +32,11 @@ den_err den_pmu_write(den_pmu *pmu, uint8_t reg, uint8_t value);
  * with another owner, so that this project never writes a value it invented
  * over bits somebody else set. */
 den_err den_pmu_read(den_pmu *pmu, uint8_t reg, uint8_t *value);
+
+#define DEN_PMU_SUPPLY_USB 0x01u
+#define DEN_PMU_SUPPLY_ADAPTER 0x02u
+
+/* Live PCF50635 supply comparators. A failing read leaves supplies unchanged. */
+den_err den_pmu_read_supplies(den_pmu *pmu, uint8_t *supplies);
 
 #endif /* DEN_PMU_H_INCLUDED */

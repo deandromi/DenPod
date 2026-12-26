@@ -22,6 +22,7 @@
 #include "den_fake_clock.h"
 #include "den_fake_i2c.h"
 #include "den_pmu.h"
+#include "den_power.h"
 #include "den_time.h"
 
 /* --- the fake HAL --------------------------------------------------------- */
@@ -427,6 +428,59 @@ static void case_usb_power_pins(void)
     DEN_CHECK_EQ(s_gpiocmd, 0xc010eu);
 }
 
+static void case_live_supplies(void)
+{
+    uint8_t supplies = 0xffu;
+
+    fresh();
+    boot();
+    /* A stale charging phase cannot stand in for a live input. */
+    set_state(800u, 0u, 0u, 0x03u);
+    DEN_CHECK_EQ(den_pmu_read_supplies(&g_pmu, &supplies), DEN_OK);
+    DEN_CHECK_EQ(supplies, 0u);
+
+    fp_i2c_set_register(REG_OOCSTAT, OOCSTAT_EXTON2);
+    DEN_CHECK_EQ(den_pmu_read_supplies(&g_pmu, &supplies), DEN_OK);
+    DEN_CHECK_EQ(supplies, DEN_PMU_SUPPLY_USB);
+
+    fp_i2c_set_register(REG_OOCSTAT, 0u);
+    fp_i2c_set_register(REG_MBCS1, 0x04u);
+    DEN_CHECK_EQ(den_pmu_read_supplies(&g_pmu, &supplies), DEN_OK);
+    DEN_CHECK_EQ(supplies, DEN_PMU_SUPPLY_ADAPTER);
+
+    g_pmu.initialised = 0u;
+    DEN_CHECK_EQ(den_pmu_read_supplies(&g_pmu, &supplies), DEN_ERR_STATE);
+    DEN_CHECK_EQ(supplies, DEN_PMU_SUPPLY_ADAPTER);
+}
+
+static void case_charge_guard(void)
+{
+    den_power_guard guard = {0};
+
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_LOW_MV,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_RUN);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_LOW_MV - 1u,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_RESUME_MV - 1u,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(guard.recovery, 0u);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_RESUME_MV,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, 0u,
+                                       DEN_POWER_SUPPLY_UNKNOWN), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(guard.recovery, 0u);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_RESUME_MV,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_RESUME_MV + 1u,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_RESUME_MV,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_RUN);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, DEN_POWER_LOW_MV - 1u,
+                                       DEN_POWER_SUPPLY_PRESENT), DEN_POWER_CHARGE_HOLD);
+    DEN_CHECK_EQ(den_power_guard_sample(&guard, 0u,
+                                       DEN_POWER_SUPPLY_ABSENT), DEN_POWER_OFF);
+}
+
 int main(void)
 {
     case_conversion();
@@ -436,6 +490,8 @@ int main(void)
     case_guards_and_bus_errors();
     case_hold_switch();
     case_usb_power_pins();
+    case_live_supplies();
+    case_charge_guard();
 
     return den_check_report("den_test_battery");
 }
