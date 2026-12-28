@@ -1012,9 +1012,74 @@ static int case_32k_drives_codec_and_i2s_rate(void)
     return 0;
 }
 
+static uint8_t dma_busy;
+
+static uint8_t simulate_dma_active(const den_i2s *output)
+{
+    return output->running ? dma_busy : 0u;
+}
+
+static int case_dma_clock_counts_retirement(void)
+{
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV,
+                                      wav_read, &source, source.size), DEN_OK);
+    bridge.i2s_active_fn = simulate_dma_active;
+    dma_busy = 1u;
+    for (uint32_t pass = 0u; pass < 30u && bridge.i2s_inflight == 0u; ++pass)
+        den_playback_bridge_service(&bridge);
+    uint32_t pairs = bridge.i2s_inflight;
+    CHECK(pairs > 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 0u);
+    CHECK_EQ(bridge.scrobble_played_ms, 0u);
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.i2s_inflight, 0u);
+    CHECK_EQ(bridge.i2s_batch_len, pairs);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 0u);
+
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.i2s_inflight, pairs);
+    dma_busy = 0u;
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), pairs * 1000u / 44100u);
+    return 0;
+}
+
+static int case_eq_and_replaygain_refusal_is_atomic(void)
+{
+    if (fresh() != 0)
+        return 1;
+    den_audio_eq before = bridge.eq;
+    const int8_t excessive[DEN_AUDIO_EQ_BANDS] = { 12, 12, 12, 12, 12 };
+
+    CHECK_EQ(den_ui_router_set_eq_custom(&app.ui_router, excessive), DEN_OK);
+    CHECK_EQ(den_ui_router_set_replaygain(&app.ui_router, DEN_UI_RG_TRACK), DEN_OK);
+    bridge.track_rg.has_track = 1u;
+    bridge.track_rg.track_q29 = DEN_AUDIO_RG_UNITY_Q29;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.eq.headroom_q16, before.headroom_q16);
+    CHECK_EQ(bridge.eq.replaygain_on, 0u);
+    CHECK_EQ(bridge.rg_mode_seen, DEN_UI_RG_OFF);
+    for (uint32_t band = 0u; band < DEN_AUDIO_EQ_BANDS; ++band)
+        CHECK_EQ(bridge.eq.band[band].gain_q29, before.band[band].gain_q29);
+
+    const int8_t safe[DEN_AUDIO_EQ_BANDS] = { 2, 0, 0, 0, 0 };
+    CHECK_EQ(den_ui_router_set_eq_custom(&app.ui_router, safe), DEN_OK);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.rg_mode_seen, DEN_UI_RG_TRACK);
+    CHECK_EQ(bridge.eq.replaygain_on, 1u);
+    CHECK_EQ(bridge.eq_levels[0], 2);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "DMA advances time only for a retired transfer", case_dma_clock_counts_retirement },
+        { "a refused EQ and gain combination is atomic", case_eq_and_replaygain_refusal_is_atomic },
         { "a start mutes the codec, sets the rate and unmutes it",
           case_start_is_muted_then_unmuted },
         { "the ring is drained by the DMA, not dropped",

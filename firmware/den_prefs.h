@@ -302,8 +302,8 @@ typedef struct den_prefs
 } den_prefs;
 
 /* Open the store on a state partition window. The window's base and length are
- * the caller's, because only the partition map knows them; this module never
- * guesses an offset (§9.4).
+ * the caller's, as are the final music window's. Both must fit and occupy
+ * disjoint ATA sectors (§9.4).
  *
  * A partition that was never formatted opens as DEN_STATE_CORRUPT and this call
  * reports DEN_ERR_STATE: formatting is the companion's act and never a surprise
@@ -314,8 +314,12 @@ typedef struct den_prefs
  * or a log that did not open). */
 den_err den_prefs_open(den_prefs *prefs, struct den_ata *ata,
                        const struct den_ata_ident *ident, den_offset_t base,
-                       den_offset_t length, void (*yield)(void *context),
+                       den_offset_t length, den_offset_t music_base,
+                       den_offset_t music_length, void (*yield)(void *context),
                        void *yield_context);
+
+/* Invalidate the handle before relinquishing ownership of the drive. */
+void den_prefs_close(den_prefs *prefs);
 
 /* The same, on a media the caller already has. This is the host suite's door
  * and the shape a future in-memory or card-backed partition would use. */
@@ -490,5 +494,46 @@ den_err den_prefs_load_game_sudoku(den_prefs *prefs,
                                    den_prefs_game_sudoku_record *out);
 den_err den_prefs_save_game_sudoku(den_prefs *prefs,
                                    const den_prefs_game_sudoku_record *record);
+
+/* --- Internal cross-module helpers -------------------------------------
+ * Shared by the den_prefs_*.c modules split from den_prefs.c. These are
+ * not public API: outside callers use the functions above. They live here
+ * rather than in a separate internal header because §13.14 pairs every
+ * header with a .c of the same basename, and den_prefs.c is the core
+ * module that defines them. */
+
+/* Little-endian payload codecs. Every record format in this family is
+ * little-endian on the wire regardless of the CPU's native order. */
+uint16_t den_prefs_le16(const uint8_t *p);
+uint32_t den_prefs_le32(const uint8_t *p);
+uint64_t den_prefs_le64(const uint8_t *p);
+void den_prefs_put16(uint8_t *p, uint16_t value);
+void den_prefs_put32(uint8_t *p, uint32_t value);
+void den_prefs_put64(uint8_t *p, uint64_t value);
+
+/* One sequential pass over the active bank, streaming every valid record
+ * to `visit`. DEN_ERR_STATE when the store is not open or the log refuses. */
+den_err den_prefs_read_log(den_prefs *prefs, den_state_visit visit,
+                           void *context);
+
+/* One append, with the one compaction this module performs when the active
+ * bank is full. Counts writes and faults on the handle. */
+den_err den_prefs_append(den_prefs *prefs, uint16_t type, uint32_t key,
+                         const void *payload, uint32_t length);
+
+/* The single-byte setting primitives: load the last type-1 record for `key`
+ * (DEN_ERR_STATE when absent) and append one. Every byte-valued public
+ * setting is a one-line call into these. */
+den_err den_prefs_load_byte(den_prefs *prefs, uint32_t key, uint8_t *value);
+den_err den_prefs_save_byte(den_prefs *prefs, uint32_t key, uint8_t value);
+
+/* The one place the sleep timer's offered set lives. Both the log record
+ * and settings.bin byte 32 are judged against it (§3.1.2). */
+uint8_t den_prefs_sleep_timer_valid(uint8_t minutes);
+
+/* The queue's chunk arithmetic, by subtraction only: this image has no
+ * divide (§1.2), and at most nine iterations separate the two spellings. */
+uint16_t den_prefs_queue_chunks_needed(uint16_t total);
+uint16_t den_prefs_queue_chunk_expected(uint16_t total, uint16_t index);
 
 #endif /* DEN_PREFS_H_INCLUDED */

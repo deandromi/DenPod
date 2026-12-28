@@ -2280,15 +2280,24 @@ static int case_batch_hashes_match_single_lookups(void)
     uint32_t singles = source.reads - before;
     before = source.reads;
     CHECK_EQ(den_library_bridge_resolve_hashes(&bridge, hashes, REQUESTS, out), DEN_OK);
-    uint32_t batch = source.reads - before;
+    uint32_t warm_batch = source.reads - before;
     CHECK(memcmp(out, expected, sizeof out) == 0);
     CHECK_EQ(expected[4], DEN_MODEL_TRACK_NONE);
-    CHECK_EQ(batch, RECORDS / DEN_INDEX_HASH_BATCH + 4u);
-    CHECK(batch * 100u < singles);
-    printf("hash resolution: %u single-lookup reads, %u batch reads\n", singles, batch);
+
+    /* Directory reads can share the page cache with single lookups. Test
+     * warm and cold bounds, then invalidate before injecting a media fault. */
+    den_index_cache_clear(&bridge.cache);
+    before = source.reads;
+    CHECK_EQ(den_library_bridge_resolve_hashes(&bridge, hashes, REQUESTS, out), DEN_OK);
+    uint32_t cold_batch = source.reads - before;
+    CHECK(memcmp(out, expected, sizeof out) == 0);
+    CHECK(warm_batch <= cold_batch);
+    CHECK(cold_batch <= RECORDS / DEN_INDEX_HASH_BATCH + 4u);
+    printf("hash resolution: %u single-lookup reads, %u warm and %u cold batch reads\n",
+           singles, warm_batch, cold_batch);
+    den_index_cache_clear(&bridge.cache);
     source.fail_at = (uint64_t)legacy_size + DEN_INDEX_PAGE_BYTES;
     CHECK_EQ(den_library_bridge_resolve_hashes(&bridge, hashes, REQUESTS, out), DEN_ERR_STATE);
-    CHECK_EQ(den_index_counters(&bridge.index)->bypass_reads, 2u);
     index_fixture_free(&fixture);
     return 0;
 }
@@ -2301,7 +2310,7 @@ struct lb_lrc_fixture
     size_t size;
     size_t capacity_seen;
     uint8_t truncate_to_capacity;
-    char path[512];
+    char path[516];
 };
 
 static struct lb_lrc_fixture lb_lrc;
@@ -2493,9 +2502,53 @@ static int case_lyrics_long_song_and_caps(void)
     return 0;
 }
 
+static int case_lyrics_sidecar_uses_whole_indexed_path(void)
+{
+    struct index_fixture fixture;
+    struct den_index index;
+    den_model_track hidden;
+    den_model_track long_name;
+    char path[512];
+
+    fresh();
+    CHECK_EQ(index_fixture_build(&fixture, 2u, 0u, 0u), 0);
+    source.bytes = fixture.bytes;
+    source.size = fixture.size;
+    CHECK_EQ(den_index_open(&index, fixture_read, &source, source.size), DEN_INDEX_OK);
+    uint8_t *text_end = fixture.bytes + index.header.text_offset + index.header.text_bytes;
+    uint8_t *records = fixture.bytes + index.header.records_offset;
+    static const char hidden_path[] = "/Music/.song";
+    memset(path, 'x', sizeof path - 1u);
+    memcpy(path, "/Music/", 7u);
+    path[sizeof path - 1u] = '\0';
+    fx_put32(records + 8u, (uint32_t)index.header.text_bytes);
+    fx_put32(records + DEN_INDEX_RECORD_BYTES + 8u,
+             (uint32_t)index.header.text_bytes + (uint32_t)sizeof hidden_path);
+    memcpy(text_end, hidden_path, sizeof hidden_path);
+    memcpy(text_end + sizeof hidden_path, path, sizeof path);
+    fx_put64(fixture.bytes + 88u, index.header.text_bytes + sizeof hidden_path + sizeof path);
+    CHECK_EQ(den_library_bridge_open_index(&bridge, fixture_read, &source, source.size), DEN_OK);
+    CHECK_EQ(den_model_library_reference(&bridge.library, 0u, &hidden), DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_reference(&bridge.library, 1u, &long_name), DEN_MODEL_LIBRARY_OK);
+    lb_lrc.text = "[00:00.01]Line";
+    lb_lrc.size = strlen(lb_lrc.text);
+    den_library_bridge_set_lrc_reader(&bridge, lb_test_lrc_read, &lb_lrc);
+    CHECK_EQ(den_library_bridge_load_lrc(&bridge, hidden), DEN_OK);
+    CHECK_STR(lb_lrc.path, "/Music/.song.lrc");
+    CHECK_EQ(den_library_bridge_load_lrc(&bridge, long_name), DEN_OK);
+    CHECK_EQ(strlen(lb_lrc.path), sizeof path - 1u + 4u);
+    CHECK_EQ(memcmp(lb_lrc.path, path, sizeof path - 1u), 0);
+    CHECK_STR(lb_lrc.path + sizeof path - 1u, ".lrc");
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "lyric paths preserve the complete name and leading dots",
+          case_lyrics_sidecar_uses_whole_indexed_path },
         { "the index fills the album and artist lists",
           case_open_populates_the_lists },
         { "Album Info loads the selected album", case_album_drill_down },

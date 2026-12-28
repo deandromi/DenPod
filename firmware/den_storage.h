@@ -91,8 +91,10 @@ typedef struct den_storage
 
     uint64_t music_base;   /* first byte of the music volume */
     uint64_t music_length; /* bytes in the music volume */
-    uint64_t state_base;   /* first byte of §9.5's partition */
-    uint64_t state_length; /* bytes in the state partition */
+    /* Discovered state extent, reserved during updates even when the
+     * final layout prevents binding a writable state window. */
+    uint64_t state_base;
+    uint64_t state_length;
 
     uint8_t have_music;
     uint8_t have_state;
@@ -248,6 +250,9 @@ int den_storage_probe_raw_hfs(den_storage *storage,
 
 /* The two windows, in bytes, for a caller that wants one. False when the MBR
  * carried no partition of that kind. */
+/* Check the final discovery result before publishing writable state. */
+void den_storage_validate_windows(den_storage *storage);
+
 int den_storage_music_window(const den_storage *storage, uint64_t *base,
                              uint64_t *length);
 int den_storage_state_window(const den_storage *storage, uint64_t *base,

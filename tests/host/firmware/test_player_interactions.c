@@ -2241,9 +2241,173 @@ static int case_listening_rooms_switch_and_restore(void)
     return 0;
 }
 
+static int case_lyric_seek_waits_for_header_and_reports_failure(void)
+{
+    if (boot_full_env(0u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    struct test_lrc_ctx lyrics = { .text = "[00:00.01]Opening\n[00:00.08]Second\n" };
+    den_library_bridge_set_lrc_reader(&library, test_lrc_read, &lyrics);
+    den_model_track track = den_library_bridge_find_by_hash(&library, fixture_hash(0u));
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, track, 0u), 1);
+    CHECK_EQ(playback.sample_rate, 0u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_active, UINT32_MAX);
+    CHECK_EQ(den_playback_bridge_seek_lyric(&playback, 1u), DEN_ERR_BUSY);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 0u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_active, UINT32_MAX);
+    CHECK_EQ(playback.pending_seek_ms, 80u);
+    for (uint32_t i = 0u; i < 30u && playback.lyric_seek_waiting; ++i)
+        den_playback_bridge_service(&playback);
+    CHECK_EQ(playback.lyric_seek_waiting, 0u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_active, 1u);
+    CHECK_EQ(den_playback_bridge_elapsed(&playback), 80u);
+
+    den_playback_bridge_stop(&playback);
+    CHECK_EQ(den_playback_bridge_seek_lyric(&playback, 0u), DEN_ERR_STATE);
+    CHECK_EQ(app.ui_router.now_playing.lyric_active, 1u);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    app.ui_router.now_playing.view = DEN_UI_NP_VIEW_LYRICS;
+    app.ui_router.now_playing.lyric_browsing = 1u;
+    app.ui_router.now_playing.lyric_selected = 0u;
+    app.ui_router.now_playing.lyric_seek_pending = 1u;
+    app.ui_router.similar_play_pending = 1u;
+    CHECK_EQ(den_app_set_playback(&app, NULL), DEN_OK);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.lyric_active, 1u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 1u);
+    CHECK_EQ(app.ui_router.now_playing.lyric_seek_pending, 0u);
+    CHECK_EQ(app.ui_router.similar_play_pending, 0u);
+    return 0;
+}
+
+static int case_failed_run_preserves_carry_and_playing_track(void)
+{
+    if (boot_full_env(0u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    den_model_track first = den_library_bridge_find_by_hash(&library, fixture_hash(0u));
+    den_model_track next = den_library_bridge_find_by_hash(&library, fixture_hash(1u));
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ALBUM_INFO), DEN_OK);
+    (void)den_library_bridge_service(&library);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, first, 0u), 1);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, next, 0u), 1);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+    app.ui_router.now_playing.view = DEN_UI_NP_VIEW_QUEUE;
+    CHECK_EQ(den_playback_bridge_queue_pick_up(&playback), 1);
+
+    library.similar_tracks[0] = next;
+    library.similar_count = 1u;
+    uint32_t total = 0u, count = 0u;
+    CHECK_EQ(den_playback_bridge_play_similar(&playback, 0u), 0);
+    CHECK_EQ(den_playback_bridge_start_premiere(&playback), DEN_ERR_STATE);
+    CHECK_EQ(den_playback_bridge_play_perfect_duration(&playback, 10u,
+                                                       &total, &count), DEN_ERR_STATE);
+    CHECK_EQ(playback.orig_count, 2u);
+    CHECK_EQ(playback.orig_slots[0], first);
+    CHECK_EQ(playback.orig_slots[1], next);
+    CHECK_EQ(playback.current_hash, fixture_hash(0u));
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_CHARGING), DEN_OK);
+    CHECK_EQ(den_model_queue_carrying(&playback.queue), 0);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ALBUM_INFO), DEN_OK);
+    (void)den_library_bridge_service(&library);
+    src_map.unopenable_track = next;
+    CHECK_EQ(den_playback_bridge_play_similar(&playback, 0u), 0);
+    CHECK_EQ(playback.current_hash, fixture_hash(0u));
+    app.album_info.selected = 1u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ALBUM_INFO);
+    CHECK_EQ(playback.current_hash, fixture_hash(0u));
+    CHECK_STR(app.ui_router.now_playing.title, playback.now_title);
+    return 0;
+}
+
+static int case_room_restore_refusal_and_save_retry(void)
+{
+    if (boot_full_env(1u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    den_model_track track = den_library_bridge_find_by_hash(&library, fixture_hash(0u));
+    CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_OK);
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, track, 0u), 1);
+    CHECK_EQ(den_model_playback_seek(&playback.playback, 45u), 1);
+    tsm.fail_writes = UINT32_MAX;
+    den_playback_bridge_save_queue(&playback);
+    CHECK_EQ(playback.room_save_pending, 1u);
+    tsm.fail_writes = 0u;
+    den_fake_time_advance(1000000u);
+    den_playback_bridge_service_room(&playback);
+    CHECK_EQ(playback.room_save_pending, 0u);
+    den_prefs_room_record room;
+    CHECK_EQ(den_prefs_load_room(&prefs, 1u, &room), DEN_OK);
+    CHECK_EQ(room.elapsed_ms, 45u);
+
+    uint8_t invalid = UINT8_MAX;
+    CHECK_EQ(den_state_log_append(&prefs.log, DEN_PREFS_TYPE_ROOM, 1u,
+                                   &invalid, sizeof invalid), DEN_STATE_OK);
+    den_playback_bridge_restore_queue(&playback);
+    CHECK_EQ(playback.rooms_enabled, 0u);
+    CHECK_EQ(app.ui_router.listening.room_active, 0u);
+    CHECK_EQ(den_model_queue_count(&playback.queue), 0u);
+    CHECK(app.ui_router.now_playing.title == NULL);
+    CHECK_EQ(den_playback_bridge_switch_room(&playback, 1u), DEN_ERR_STATE);
+    return 0;
+}
+
+static int case_now_playing_play_hold_pins_without_changing_transport(void)
+{
+    if (boot_full_env(1u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    den_model_track track = den_library_bridge_find_by_hash(&library, fixture_hash(0u));
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, track, 0u), 1);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
+
+    /* A short Centre still changes view and a short Play still pauses. */
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.view, DEN_UI_NP_VIEW_MINIMAL);
+    wheel_down(DEN_WHEEL_RAW_PLAY);
+    wheel_up(DEN_WHEEL_RAW_PLAY);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+
+    wheel_down(DEN_WHEEL_RAW_PLAY);
+    pump_app(1u, DEN_APP_PLAY_HOLD_US);
+    CHECK_STR(app.pin_status, "Memory pin saved");
+    pump_app(1u, 100000u);
+    wheel_up(DEN_WHEEL_RAW_PLAY);
+    CHECK_EQ(app.ui_router.now_playing.view, DEN_UI_NP_VIEW_MINIMAL);
+    CHECK_EQ(app.ui_router.now_playing.playing, 0u);
+    den_prefs_pin_record pins[2];
+    uint32_t count = 0u;
+    CHECK_EQ(den_prefs_load_pins(&prefs, pins, 2u, &count), DEN_OK);
+    CHECK_EQ(count, 1u);
+    CHECK_EQ(pins[0].content_hash, fixture_hash(0u));
+    pump_app(1u, 1500000u);
+    CHECK(app.pin_status == NULL);
+
+    app.ui_router.now_playing.blind_mode = 1u;
+    app.ui_router.now_playing.blind_revealed = 0u;
+    app.ui_router.now_playing.view = DEN_UI_NP_VIEW_NOTES;
+    pump_app(1u, 1000u);
+    CHECK_EQ(app.ui_router.now_playing.view, DEN_UI_NP_VIEW_FULL);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.now_playing.blind_revealed, 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "a deferred lyric seek publishes only after landing",
+          case_lyric_seek_waits_for_header_and_reports_failure },
+        { "failed starts preserve playback and leaving Queue cancels carry",
+          case_failed_run_preserves_carry_and_playing_track },
+        { "failed room restore clears UI and a refused save is retried",
+          case_room_restore_refusal_and_save_retry },
+        { "Now Playing Play hold pins while Centre and short Play keep their actions",
+          case_now_playing_play_hold_pins_without_changing_transport },
         { "DNMC format validation and exact mood ranking", case_mood_format_and_ranking },
         { "DNMC full streaming validation and 20-track cap", case_mood_streams_and_caps_the_queue },
         { "Mood Compass launches a ranked queue and handles missing data",

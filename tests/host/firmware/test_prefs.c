@@ -1244,9 +1244,48 @@ static int case_room_snapshots_are_independent(void)
     return 0;
 }
 
+static int case_closed_prefs_refuses_old_writes(void)
+{
+    if (formatted_store() != 0)
+        return 1;
+    uint32_t writes = tsm.writes;
+    den_prefs_close(&prefs);
+    CHECK_EQ(den_prefs_log_failure(&prefs, DEN_PREFS_FAIL_SRC_FIRMWARE,
+                                    9u, 1u, 0u), DEN_ERR_STATE);
+    CHECK_EQ(prefs.open, 0u);
+    CHECK(prefs.state.media.context == NULL);
+    CHECK_EQ(tsm.writes, writes);
+    return 0;
+}
+
+static int case_invalid_latest_room_refuses_older_snapshot(void)
+{
+    den_prefs_room_record room = { 0 };
+    uint8_t active = 0u;
+    uint8_t invalid = UINT8_MAX;
+
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_save_room(&prefs, 1u, &room), DEN_OK);
+    CHECK_EQ(den_prefs_save_active_room(&prefs, 1u), DEN_OK);
+    CHECK_EQ(den_state_log_append(&prefs.log, DEN_PREFS_TYPE_ROOM, 1u,
+                                   &invalid, sizeof invalid), DEN_STATE_OK);
+    CHECK_EQ(den_state_log_append(&prefs.log, DEN_PREFS_TYPE_ROOM,
+                                   DEN_PREFS_ROOM_COUNT, &invalid,
+                                   sizeof invalid), DEN_STATE_OK);
+    CHECK_EQ(den_prefs_load_room(&prefs, 1u, &room), DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_active_room(&prefs, &active), DEN_ERR_STATE);
+    CHECK_EQ(active, 0u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "closed preferences cannot log through the old medium",
+          case_closed_prefs_refuses_old_writes },
+        { "invalid latest room record refuses stale state",
+          case_invalid_latest_room_refuses_older_snapshot },
         { "pins preserve their wire format, ring order and sequence after CRC failure",
           case_pin_ring_and_crc },
         { "rooms save independent atomic queue and settings records",

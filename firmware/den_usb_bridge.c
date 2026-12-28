@@ -988,10 +988,12 @@ static void bridge_sample_vbus(den_usb_bridge *b, uint32_t now)
         b->vbus = connected;
 }
 
+static den_err bridge_shutdown(den_usb_bridge *bridge, uint8_t emergency);
+
 void den_usb_bridge_set_charge_hold(den_usb_bridge *bridge, uint8_t held)
 {
     if (held != 0u && (bridge->active != 0u || bridge->rail_on != 0u))
-        den_usb_bridge_shutdown(bridge);
+        (void)bridge_shutdown(bridge, 1u);
     bridge->charge_hold = held;
 }
 
@@ -1141,14 +1143,15 @@ void den_usb_bridge_poll(den_usb_bridge *bridge)
     }
 }
 
-void den_usb_bridge_shutdown(den_usb_bridge *bridge)
+static den_err bridge_shutdown(den_usb_bridge *bridge, uint8_t emergency)
 {
     if ((bridge == NULL) || (bridge->clock_ms == NULL))
-        return;
+        return DEN_OK;
     if ((bridge->active != 0u) || (bridge->usb_ready != 0u)
         || (bridge->rail_on != 0u))
     {
-        (void)bridge_flush_media(bridge);
+        if (bridge_flush_media(bridge) == 0u && emergency == 0u)
+            return DEN_ERR_STATE;
         bridge_rail_off(bridge);
         if (bridge->msc_ready != 0u)
             den_msc_set_media_present(&bridge->msc, false);
@@ -1164,6 +1167,12 @@ void den_usb_bridge_shutdown(den_usb_bridge *bridge)
         bridge->ident_ready = 0u;
         bridge->identify_tries = 0u;
     }
+    return DEN_OK;
+}
+
+den_err den_usb_bridge_shutdown(den_usb_bridge *bridge)
+{
+    return bridge_shutdown(bridge, 0u);
 }
 
 uint8_t den_usb_bridge_needs_boost(const den_usb_bridge *bridge)

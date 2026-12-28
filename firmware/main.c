@@ -272,12 +272,29 @@ static void fw_poll_battery(uint32_t now, uint8_t force)
     }
 }
 
+static uint32_t s_shutdown_retry_ms;
+static uint8_t s_shutdown_retry_pending;
+
+static den_err fw_shutdown_usb(uint32_t now)
+{
+    if (s_shutdown_retry_pending &&
+        now - s_shutdown_retry_ms < DEN_USB_BRIDGE_RETRY_MS)
+        return DEN_ERR_BUSY;
+    den_err err = den_usb_bridge_shutdown(&s_usb);
+    s_shutdown_retry_pending = (uint8_t)(err != DEN_OK);
+    s_shutdown_retry_ms = now;
+    return err;
+}
+
 static void fw_power_off(uint8_t low_battery) __attribute__((noreturn));
 
 static void fw_power_off(uint8_t low_battery)
 {
     if (low_battery != 0u)
+    {
         den_playback_bridge_charge_hold(&s_playback);
+        den_usb_bridge_set_charge_hold(&s_usb, 1u);
+    }
     if (den_board_6g_set_cpu_perf(&s_pmu, DEN_BOARD_PERF_NORMAL) == DEN_OK)
         s_perf_level = DEN_BOARD_PERF_NORMAL;
     if (s_storage.open != 0u && s_library.open != 0u
@@ -289,7 +306,6 @@ static void fw_power_off(uint8_t low_battery)
     (void)den_codec_power_off(&s_codec);
     (void)den_i2s_stop(&s_i2s);
     den_app_blank_display(&s_app);
-    den_usb_bridge_shutdown(&s_usb);
     den_storage_release(&s_storage);
     for (;;)
     {
@@ -391,12 +407,17 @@ static void fw_bind_prefs(void)
     uint64_t base = 0u;
     uint64_t length = 0u;
 
-    if (s_storage.open == 0u)
-        return;
-    if (!den_storage_state_window(&s_storage, &base, &length))
+    uint64_t music_base;
+    uint64_t music_length;
+
+    (void)den_app_set_prefs(&s_app, NULL);
+    den_prefs_close(&s_prefs);
+    if ((s_storage.open == 0u)
+        || !den_storage_music_window(&s_storage, &music_base, &music_length)
+        || !den_storage_state_window(&s_storage, &base, &length))
         return;
     if (den_prefs_open(&s_prefs, &s_storage.ata, &s_storage.ident, base, length,
-                       NULL, NULL)
+                       music_base, music_length, NULL, NULL)
         == DEN_OK)
     {
         (void)den_app_set_prefs(&s_app, &s_prefs);
@@ -438,9 +459,11 @@ static void fw_release_for_usb(void)
      * spoken resume), unbind settings, and close §9.5's window before the
      * controller is touched. Restore treats the dedicated resume as newer
      * than the queue's elapsed fallback. */
+    (void)den_playback_bridge_queue_cancel(&s_playback);
     den_playback_bridge_save_queue(&s_playback);
     den_playback_bridge_stop(&s_playback);
     (void)den_app_set_prefs(&s_app, NULL);
+    den_prefs_close(&s_prefs);
     den_library_bridge_close(&s_library);
     (void)den_app_set_library(&s_app, NULL);
     den_playback_bridge_bind_library(&s_playback, NULL);
@@ -843,11 +866,17 @@ void den_main(void)
                 if (fw_service_charge_hold(now) != 0u)
                     continue;
                 if (fw_read_supply() == DEN_POWER_SUPPLY_ABSENT)
-                    fw_power_off(0u);
-                if (s_app.sleep_expired != 0u)
-                    den_playback_bridge_charge_hold(&s_playback);
-                s_app.auto_standby_due = 0u;
-                s_app.sleep_expired = 0u;
+                {
+                    if (fw_shutdown_usb(now) == DEN_OK)
+                        fw_power_off(0u);
+                }
+                else
+                {
+                    if (s_app.sleep_expired != 0u)
+                        den_playback_bridge_charge_hold(&s_playback);
+                    s_app.auto_standby_due = 0u;
+                    s_app.sleep_expired = 0u;
+                }
             }
 
             /* Wave 4's per-pass power state, before anything polls at a

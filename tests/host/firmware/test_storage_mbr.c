@@ -879,7 +879,7 @@ static int case_nested_oob_disqualifies_the_reading(void)
     nested->bytes[446u + 4u] = DEN_STORAGE_TYPE_HFS;
     put_le32(&nested->bytes[446u + 8u], 2000u);
     put_le32(&nested->bytes[446u + 12u], 32768u);
-    nested->bytes[462u + 4u] = DEN_STORAGE_TYPE_HFS;
+    nested->bytes[462u + 4u] = 0x83u;
     put_le32(&nested->bytes[462u + 8u], (uint32_t)DRIVE_SECTORS);
     put_le32(&nested->bytes[462u + 12u], 100u);
     nested->bytes[510] = 0x55u;
@@ -889,6 +889,16 @@ static int case_nested_oob_disqualifies_the_reading(void)
     CHECK_EQ(den_storage_probe_nested_mbr(&storage, mbr, &probe,
                                           fake_read_sector, NULL),
              0);
+    CHECK_EQ(check_no_windows(), 0);
+
+    put_le32(&nested->bytes[462u + 12u], 0u);
+    CHECK_EQ(den_storage_probe_nested_mbr(&storage, mbr, &probe,
+                                          fake_read_sector, NULL), 1);
+    mbr[462u + 4u] = 0x83u;
+    put_le32(&mbr[462u + 8u], (uint32_t)DRIVE_SECTORS);
+    put_le32(&mbr[462u + 12u], 1u);
+    CHECK_EQ(den_storage_probe_nested_mbr(&storage, mbr, &probe,
+                                          fake_read_sector, NULL), 0);
     return check_no_windows();
 }
 
@@ -1112,7 +1122,35 @@ static int case_raw_hfs_at_sector_zero(void)
     CHECK_EQ(den_storage_music_window(&storage, &base, &length), 1);
     CHECK_EQ(base, 0u);
     CHECK_EQ(length, DRIVE_SECTORS * SECTOR_BYTES);
-    return 0;
+    page_at(2u, 0)->bytes[0] = 0u;
+    CHECK_EQ(den_storage_probe_raw_hfs(&storage, &probe), 0);
+    return check_no_windows();
+}
+
+static int case_final_windows_protect_music_sectors(void)
+{
+    build_mbr(0u);
+    storage.have_music = 1u;
+    storage.music_base = 8u * SECTOR_BYTES;
+    storage.music_length = SECTOR_BYTES + 1u;
+    storage.have_state = 1u;
+    storage.state_base = 10u * SECTOR_BYTES;
+    storage.state_length = SECTOR_BYTES;
+    den_storage_validate_windows(&storage);
+    CHECK_EQ(storage.have_state, 1u);
+
+    storage.state_base = storage.music_base + storage.music_length;
+    den_storage_validate_windows(&storage);
+    CHECK_EQ(storage.have_music, 1u);
+    CHECK_EQ(storage.have_state, 0u);
+    CHECK_EQ(storage.state_length, SECTOR_BYTES); /* still reserved for update */
+
+    storage.have_state = 1u;
+    storage.state_base = 10u * SECTOR_BYTES;
+    storage.state_length = SECTOR_BYTES;
+    storage.music_length = DRIVE_SECTORS * SECTOR_BYTES;
+    den_storage_validate_windows(&storage);
+    return check_no_windows();
 }
 
 static int case_sleep_cuts_rail_and_wake_restores(void)
@@ -1307,7 +1345,9 @@ int main(void)
           case_gpt_native_4kn_uses_explicit_logical_units },
         { "a GPT entry prefix crosses a callback sector",
           case_gpt_entry_prefix_crosses_callback_sector },
-        { "raw HFS+ at sector 0", case_raw_hfs_at_sector_zero },
+        { "final state and music windows occupy disjoint ATA sectors",
+          case_final_windows_protect_music_sectors },
+        { "raw HFS+ at sector 0 and failed reprobe", case_raw_hfs_at_sector_zero },
         { "fallback promotion returns a flush failure",
           case_fallback_promotion_propagates_flush_failure },
         { "sleep flushes, stands by, gates the clock and cuts the rail; wake restores",

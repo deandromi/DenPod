@@ -520,7 +520,7 @@ static int storage_evaluate_candidate(den_storage *s, const uint8_t *mbr,
         uint64_t count = storage_partition_count(entry, shift);
         uint64_t end = start + count;
 
-        if ((type == 0x00u) || (count == 0u))
+        if (count == 0u)
             continue;
         /* §9.2: one past-the-drive entry disqualifies this reading of the
          * whole table, including windows already validated above. */
@@ -703,14 +703,14 @@ static int storage_evaluate_nested_candidate(
         uint8_t nested[DEN_BLOCK_SECTOR_BYTES];
         uint32_t j;
 
-        if (entry[4] != DEN_STORAGE_TYPE_HFS)
-            continue;
         start = storage_partition_start(entry, shift);
         count = storage_partition_count(entry, shift);
         if (count == 0u)
             continue;
         if ((start > drive_sectors) || (count > (drive_sectors - start)))
             goto disqualified;
+        if (entry[4] != DEN_STORAGE_TYPE_HFS)
+            continue;
 
         /* A direct outer volume wins over interpreting its first sector as a
          * nested table. Every later entry is still bounds-checked below. */
@@ -737,8 +737,6 @@ static int storage_evaluate_nested_candidate(
             uint64_t inner_start;
             uint64_t inner_count;
 
-            if (inner[4] != DEN_STORAGE_TYPE_HFS)
-                continue;
             relative = storage_partition_start(inner, shift);
             inner_count = storage_partition_count(inner, shift);
             if (inner_count == 0u)
@@ -749,7 +747,7 @@ static int storage_evaluate_nested_candidate(
             if ((inner_start > drive_sectors)
                 || (inner_count > (drive_sectors - inner_start)))
                 goto disqualified;
-            if ((out->have_music == 0u)
+            if ((inner[4] == DEN_STORAGE_TYPE_HFS) && (out->have_music == 0u)
                 && (storage_music_candidate(storage, probe, inner_start,
                                             inner_count, &base, &length) != 0))
             {
@@ -967,11 +965,40 @@ int den_storage_probe_raw_hfs(den_storage *storage,
 {
     uint64_t drive_sectors;
 
-    if ((storage == NULL) || (probe == NULL) || (probe->music_valid == NULL)
+    if (storage == NULL)
+        return 0;
+    storage->have_music = 0u;
+    storage->music_base = 0u;
+    storage->music_length = 0u;
+    if ((probe == NULL) || (probe->music_valid == NULL)
         || (storage_drive_sectors_512(storage, &drive_sectors) == 0)
         || (drive_sectors == 0u))
         return 0;
     return storage_expose_music(storage, probe, 0u, drive_sectors);
+}
+
+void den_storage_validate_windows(den_storage *storage)
+{
+    struct den_disk music;
+    struct den_disk_state state;
+
+    if (storage == NULL)
+        return;
+    if ((storage->have_music == 0u) || (storage->music_length == 0u)
+        || (den_disk_init(&music, &storage->ata, &storage->ident,
+                          storage->music_base, storage->music_length,
+                          NULL, NULL) != 0))
+    {
+        storage->have_music = 0u;
+        storage->music_base = 0u;
+        storage->music_length = 0u;
+    }
+    if ((storage->have_state == 0u) || (storage->have_music == 0u)
+        || (den_disk_open_state_protected(
+                &state, &storage->ata, &storage->ident,
+                storage->state_base, storage->state_length,
+                storage->music_base, storage->music_length, NULL, NULL) != 0))
+        storage->have_state = 0u;
 }
 
 den_err den_storage_open(den_storage *storage, den_pmu *pmu,
@@ -991,6 +1018,8 @@ den_err den_storage_open(den_storage *storage, den_pmu *pmu,
     storage->clock_ctx = clock_ctx;
     storage->have_music = 0u;
     storage->have_state = 0u;
+    storage->state_base = 0u;
+    storage->state_length = 0u;
     storage->ready = 0u;
     /* A fresh open starts awake with no yield installed; the caller installs
      * its pump with den_storage_set_yield once the drive is up. */
@@ -1126,6 +1155,7 @@ den_err den_storage_open(den_storage *storage, den_pmu *pmu,
         }
     }
 
+    den_storage_validate_windows(storage);
     storage->open = 1u;
     return DEN_OK;
 }

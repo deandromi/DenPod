@@ -469,6 +469,19 @@ den_update_result den_update_stage_io(const den_update_io *io,
         }
     }
 
+    /* The failed bit describes the old manifest. Retire that association
+     * durably before replacing it, so a cut before TRYING is retryable. */
+    if (state.slot_state[target_slot] == (uint16_t)DEN_SLOT_FAILED)
+    {
+        den_boot_state next = state;
+
+        next.slot_state[target_slot] = (uint16_t)DEN_SLOT_EMPTY;
+        next.attempts[target_slot] = 0u;
+        if (den_state_write(io->records_io, &next, &state, &cache)
+            != DEN_REFUSE_NONE || upd_flush(io) != DEN_OK)
+            return DEN_UPDATE_REFUSED_IO;
+    }
+
     /* 9. The manifest, flushed, then read back and compared field by
      * field. A mismatch here costs the staging, not the boot state. */
     if (den_manifest_write(io->records_io, &target_man) != DEN_REFUSE_NONE)
@@ -580,13 +593,9 @@ den_update_result den_update_apply_from_hfs(den_storage *storage,
                         : 0u;
     io.music_base_bytes = base;
     io.music_length_bytes = length;
-    base = 0u;
-    length = 0u;
-    io.have_state = (den_storage_state_window(storage, &base, &length) != 0)
-                        ? 1u
-                        : 0u;
-    io.state_base_bytes = base;
-    io.state_length_bytes = length;
+    io.have_state = (uint8_t)(storage->state_length != 0u);
+    io.state_base_bytes = storage->state_base;
+    io.state_length_bytes = storage->state_length;
     io.board_id = board_id;
     io.expected_load_address = DEN_BOARD_DRAM_BASE;
     return den_update_stage_io(&io, work);

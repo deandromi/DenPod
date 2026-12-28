@@ -693,4 +693,38 @@ void den_library_bridge_set_settings_reader(den_library_bridge *bridge,
 int den_library_bridge_read_settings_bin(den_library_bridge *bridge,
                                          uint8_t out[64], size_t *out_len);
 
+/* --- internal cross-module surface (not public API) -----------------------
+ *
+ * The bridge is decomposed into den_library_*.c modules that share the one
+ * den_library_bridge struct above. These declarations are the seams between
+ * them: every symbol here is defined in exactly one module and consumed by
+ * the others. They are not part of the public contract — external callers
+ * (den_app.c, den_playback_bridge.c, host suites) use only the API above. */
+
+/* Core text/formatting helpers, defined in den_library_bridge.c. */
+void den_library_text_copy(char *out, uint32_t capacity, const char *text);
+uint8_t den_library_text_same(const char *a, const char *b);
+char den_library_text_lower(char c);
+uint8_t den_library_text_prefix(const char *text, const char *prefix);
+void den_library_text_count(char *out, uint32_t capacity, uint32_t value,
+                            const char *suffix);
+void den_library_text_duration(char *out, uint32_t capacity, uint32_t ms);
+uint32_t den_library_text_udiv64(uint64_t numerator, uint64_t denominator);
+uint8_t den_library_text_progress_255(uint64_t elapsed_ms,
+                                      uint64_t duration_ms);
+uint64_t den_library_text_spoken_total_add(uint64_t total, uint32_t value);
+uint32_t den_library_text_min_u32(uint32_t a, uint32_t b);
+uint32_t den_library_text_window_anchor(uint32_t selected, uint32_t first,
+                                        uint32_t page, uint32_t cur_base,
+                                        uint32_t cur_len, uint32_t total);
+int den_library_bridge_hfs_path_open(den_library_bridge *bridge,
+                                     const char *path,
+                                     struct den_hfs_file *out);
+const den_model_track *den_library_bridge_loaded_tracks(
+    const den_library_bridge *b, uint8_t loaded, uint32_t n,
+    const den_model_track *refs, uint32_t *count);
+
+/* Feature-module seams live in their matching den_library_*.h headers. This
+ * umbrella keeps the public API and the core helpers shared by those modules. */
+
 #endif /* DEN_LIBRARY_BRIDGE_H_INCLUDED */

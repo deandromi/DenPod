@@ -3391,9 +3391,116 @@ static int case_mp3_seek_anchor_intervals(void)
     return 0;
 }
 
+static int case_truncated_wav_fails_at_empty_eof(void)
+{
+    fresh();
+    /* The disk ends exactly on a PCM boundary, with declared data left. */
+    source.size = 44u + 4u * DEN_PLAYBACK_CHUNK_PAIRS;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size), DEN_OK);
+    for (uint32_t pass = 0u; pass < 100u && bridge.started; ++pass)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(bridge.refused, 1u);
+    return 0;
+}
+
+static int case_finished_wav_keeps_unconsumed_tail(void)
+{
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size), DEN_OK);
+    uint32_t header_bytes = 0u;
+    while (header_bytes < 44u)
+    {
+        uint32_t consumed = 0u;
+        CHECK(den_wav_feed(&bridge.decoder.wav, source.bytes + header_bytes,
+                           44u - header_bytes, &consumed) >= 0);
+        CHECK(consumed > 0u);
+        header_bytes += consumed;
+    }
+
+    memcpy(bridge.window, source.bytes + header_bytes, TEST_DATA_BYTES);
+    bridge.window_len = TEST_DATA_BYTES;
+    den_wav_finish(&bridge.decoder.wav);
+    bridge.finished = 1u;
+    uint32_t peak = 0u;
+    for (uint32_t pass = 0u; pass < 100u && bridge.started; ++pass)
+    {
+        den_playback_bridge_service(&bridge);
+        uint32_t elapsed = den_playback_bridge_elapsed(&bridge);
+        if (elapsed > peak)
+            peak = elapsed;
+    }
+    CHECK_EQ(bridge.refused, 0u);
+    CHECK_EQ(bridge.started, 0u);
+    CHECK_EQ(peak, TEST_FRAMES * 1000u / 44100u);
+    return 0;
+}
+
+static int case_alac_seek_reports_packet_landing(void)
+{
+    fresh();
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_ALAC, wav_read,
+                                      &source, source.size), DEN_OK);
+    bridge.sample_rate = 44100u;
+    bridge.duration_ms = 1000u;
+    den_alac *alac = &bridge.decoder.alac;
+    alac->have_cookie = 1u;
+    alac->frame_length = 4096u;
+    alac->total_samples = 8192u;
+    alac->m4a.audio_started = 1u;
+    alac->m4a.have_stco = 1u;
+    alac->m4a.have_stsc = 1u;
+    alac->m4a.have_stsz = 1u;
+    alac->m4a.packet_count = 2u;
+    alac->m4a.chunk_count = 1u;
+    alac->m4a.fixed_size = 100u;
+    alac->m4a.mdat_end = 200u;
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 500u), DEN_OK);
+    CHECK_EQ(bridge.file_offset, 200u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 185u);
+    return 0;
+}
+
+static int case_flac_seek_waits_for_landing_frame(void)
+{
+    struct flac_source stream;
+
+    fresh();
+    flac_build_22050_frames(&stream, 64u);
+    stream.bytes[18] = 0x0Bu;
+    stream.bytes[19] = 0xB8u;
+    stream.bytes[20] = 0x02u; /* STREAMINFO rate 48,000 */
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_FLAC,
+                                      flac_read, &stream, stream.size), DEN_OK);
+    for (uint32_t pass = 0u; pass < 20u && bridge.sample_rate == 0u; ++pass)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sample_rate, 48000u);
+    bridge.duration_ms = 341u;
+    uint32_t before = den_playback_bridge_elapsed(&bridge);
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 150u), DEN_ERR_BUSY);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), before);
+    for (uint32_t pass = 0u; pass < 30u && bridge.seek_waiting_for_frame; ++pass)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.seek_waiting_for_frame, 0u);
+    CHECK(bridge.decoder.flac.frame_first_sample > 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge),
+             bridge.decoder.flac.frame_first_sample / 48u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "a truncated WAV refuses an empty post-finish feed",
+          case_truncated_wav_fails_at_empty_eof },
+        { "post-finish WAV feed retains the rest of the window",
+          case_finished_wav_keeps_unconsumed_tail },
+        { "ALAC seek publishes the decoder packet landing",
+          case_alac_seek_reports_packet_landing },
+        { "FLAC seek waits for its decoded landing frame",
+          case_flac_seek_waits_for_landing_frame },
         { "a WAV decodes through the ring", case_wav_decodes_through_the_ring },
         { "pause and resume follow the UI", case_pause_and_resume_follow_the_ui },
         { "the equaliser follows the UI curve",

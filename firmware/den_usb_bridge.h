@@ -288,8 +288,9 @@ uint8_t den_usb_bridge_needs_boost(const den_usb_bridge *bridge);
  * a cable leaving does. The program calls this before it powers the device off
  * (§4.1's sleep timer) so no transfer is in flight when the supply goes.
  *
- * A bridge that is not active, or one never bound to a clock, is a no-op.
+ * A flush refusal returns DEN_ERR_STATE with the session intact for retry.
+ * An inactive bridge or one never bound to a clock returns DEN_OK.
  */
-void den_usb_bridge_shutdown(den_usb_bridge *bridge);
+den_err den_usb_bridge_shutdown(den_usb_bridge *bridge);
 
 #endif /* DEN_USB_BRIDGE_H_INCLUDED */

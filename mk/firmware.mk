@@ -61,16 +61,46 @@ FW_KEY_FORCE := $(if $(filter-out $(FW_ROOT)/shared/services/state,$(DEN_KEY_DIR
 # build that changes when somebody saves a draft. The files under shared/ and
 # tests/host/fake/ are named one by one for a second reason — this list is the
 # firmware's dependency on other lanes, and it should be readable as one.
-FW_SRC        := $(FW_DIR)/den_app.c $(FW_DIR)/den_gaps.c \
-                 $(FW_DIR)/den_prefs.c $(FW_DIR)/den_usb_bridge.c \
-                 $(FW_DIR)/den_storage.c $(FW_DIR)/den_library_bridge.c \
-                 $(FW_DIR)/den_playback_bridge.c $(FW_DIR)/den_promote.c \
+FW_SRC        := $(FW_DIR)/den_app.c \
+                 $(FW_DIR)/den_app_input.c $(FW_DIR)/den_app_power.c \
+                 $(FW_DIR)/den_app_settings.c $(FW_DIR)/den_app_import.c \
+                 $(FW_DIR)/den_app_games_state.c \
+                 $(FW_DIR)/den_gaps.c \
+                 $(FW_DIR)/den_prefs.c $(FW_DIR)/den_prefs_settings.c \
+                 $(FW_DIR)/den_prefs_queue.c $(FW_DIR)/den_prefs_records.c \
+                 $(FW_DIR)/den_prefs_import.c \
+                 $(FW_DIR)/den_usb_bridge.c \
+                 $(FW_DIR)/den_storage.c \
+                 $(FW_DIR)/den_library_bridge.c \
+                 $(FW_DIR)/den_library_sidecar.c $(FW_DIR)/den_library_lyrics.c \
+                 $(FW_DIR)/den_library_spoken.c $(FW_DIR)/den_library_playlists.c \
+                 $(FW_DIR)/den_library_windows.c $(FW_DIR)/den_library_duration.c \
+                 $(FW_DIR)/den_library_service.c $(FW_DIR)/den_library_paths.c \
+                 $(FW_DIR)/den_playback_bridge.c \
+                 $(FW_DIR)/den_playback_util.c $(FW_DIR)/den_playback_queue.c \
+                 $(FW_DIR)/den_playback_run.c $(FW_DIR)/den_playback_listening.c \
+                 $(FW_DIR)/den_playback_quiz.c $(FW_DIR)/den_playback_audio.c \
+                 $(FW_DIR)/den_playback_nowplaying.c $(FW_DIR)/den_playback_prefetch.c \
+                 $(FW_DIR)/den_playback_stream.c $(FW_DIR)/den_playback_track.c \
+                 $(FW_DIR)/den_promote.c \
                  $(FW_DIR)/den_update.c
 FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_DIR)/den_runtime.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
-FW_UNITS      := main den_runtime den_app den_gaps den_prefs den_usb_bridge \
-                 den_storage den_library_bridge den_playback_bridge den_promote \
-                 den_update
+FW_UNITS      := main den_runtime \
+                 den_app den_app_input den_app_power den_app_settings \
+                 den_app_import den_app_games_state \
+                 den_gaps \
+                 den_prefs den_prefs_settings den_prefs_queue \
+                 den_prefs_records den_prefs_import \
+                 den_usb_bridge den_storage \
+                 den_library_bridge den_library_sidecar den_library_lyrics \
+                 den_library_spoken den_library_playlists den_library_windows \
+                 den_library_duration den_library_service den_library_paths \
+                 den_playback_bridge den_playback_util den_playback_queue \
+                 den_playback_run den_playback_listening den_playback_quiz \
+                 den_playback_audio den_playback_nowplaying den_playback_prefetch \
+                 den_playback_stream den_playback_track \
+                 den_promote den_update
 
 # The USB mass-storage bridge's dependencies, named as this lane's dependency
 # list and readable as one (§3.1): the OTG controller and the 6G ATA block are
@@ -114,7 +144,11 @@ FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_battery.c \
              shared/ui/den_ui_sync.c shared/ui/den_ui_error.c \
              shared/ui/den_ui_games.c shared/ui/den_ui_game2048.c \
              shared/ui/den_ui_sudoku.c shared/ui/den_ui_chess.c shared/ui/den_ui_music_game.c \
-             shared/ui/den_ui_router.c
+             shared/ui/den_ui_router.c \
+             shared/ui/den_ui_router_stack.c shared/ui/den_ui_router_settings.c \
+             shared/ui/den_ui_router_library.c shared/ui/den_ui_extras.c \
+             shared/ui/den_ui_game_rounds.c shared/ui/den_ui_motion.c \
+             shared/ui/den_ui_transitions.c
 
 # The input service and the wheel it owns. den_wheel.c is the HAL under it;
 # den_input.c is §6.2's curve and §6.4's edges, and it is the only poller of the

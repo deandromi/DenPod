@@ -210,6 +210,8 @@ struct den_app
     den_time_t           album_tick_at;
     den_time_t           preview_at;
     den_time_t           update_shown_at;
+    den_time_t           pin_status_at;
+    const char          *pin_status;
     den_time_t           menu_down_at;   /* when Menu went down; §4.6's hold */
     den_time_t           last_activity_us; /* the light's idle timer (§4.7 row 5) */
     den_time_t           sleep_deadline_us; /* §4.1's sleep wake time, 0 when none */
@@ -465,4 +467,52 @@ uint8_t den_app_should_sleep_disk(const den_app *app, uint8_t disk_open,
                                   uint8_t disk_can_sleep,
                                   uint32_t last_disk_ms, uint32_t now_ms);
 
+/* --- internal to the den_app module family --------------------------------
+ *
+ * Not public API. These are the seams between den_app.c and its split modules
+ * (den_app_input, den_app_power, den_app_settings, den_app_games_state,
+ * den_app_import). Each module declares the exports it defines in its own
+ * header; the ones den_app.c itself defines are declared here because
+ * den_app.h is den_app.c's own header (§13.14). main.c, the bridges and the
+ * suites use only the public API above.
+ *
+ * One millisecond and one minute in den_time_t's microseconds. The timer
+ * header owns DEN_US_PER_MS and is main.c's to include (the lane's check keeps
+ * the clock adoption in one file); these are the same units, shared by the
+ * family members that multiply with them. The idle reference is kept in
+ * den_time_t microseconds, never in divided milliseconds: subtracting two
+ * already-divided timestamps breaks at the 2^32 µs wrap (a reference just
+ * before it and a reading just after it differ by ~49 days in the millisecond
+ * domain), so every idle elapsed subtracts in microseconds first and scales
+ * the difference. 120 minutes is 7.2e9 µs: it exceeds both a 32-bit tick and
+ * den_time.h's signed comparison window, so the sleep timer counts down by
+ * wrap-safe unsigned deltas and keeps the deadline separately for diagnostics.
+ */
+#define APP_US_PER_MS 1000u
+#define APP_US_PER_MINUTE 60000000u
+
+/* §15.7's About row and the root's update notice carry the same version
+ * string; device builds supply DEN_BUILD_HASH from git HEAD while host
+ * simulations default to "dev" (each module that reads it keeps its own
+ * #ifndef fallback). */
+#define APP_VERSION_TEXT "0.2.0"
+
+/* The one draw door: a clean draw refreshes the snapshot the poll compares
+ * against; a refused draw or a draw landed while flushing owes a retry. */
+den_err den_app_draw_router(den_app *app);
+den_err den_app_paint_router(den_app *app);
+
+/* 1 when the panel can present a frame right now (lit, awake, display on). */
+uint8_t den_app_display_visible(const den_app *app);
+
+/* Keep queue carry confined to its view, and display the existing blind player
+ * when a new track starts while an identifying pane is selected. */
+void den_app_reconcile_player_view(den_app *app);
+
+/* Decimal, no divide helper: the divisor is the constant ten, which the pinned
+ * compiler folds into a multiply (§1.2). Returns 0 when the buffer cannot hold
+ * the number. */
+uint32_t den_app_decimal(char *out, uint32_t capacity, uint32_t value);
+
 #endif /* DEN_APP_H_INCLUDED */
+

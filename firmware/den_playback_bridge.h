@@ -208,6 +208,8 @@ typedef struct den_playback_bridge
     /* NULL selects den_i2s_write. A host suite can supply a bounded partial-
      * write fake without replacing the HAL or manufacturing batch state. */
     den_playback_i2s_write_fn i2s_write_fn;
+    uint8_t (*i2s_active_fn)(const den_i2s *i2s); /* optional host DMA model */
+    uint32_t i2s_inflight; /* submitted pairs still owned by DMA */
     den_pmu *pmu; /* borrowed by bind_pmu; the codec's lazy power-off door */
 
     /* Lazy codec power-off: 5 s after playback stops being `running` the
@@ -239,20 +241,16 @@ typedef struct den_playback_bridge
 
     /* One assembled DMA batch: up to DEN_I2S_HALF_FRAMES (4,096 frames =
      * four 1,024-pair chunks) copied from consecutive ring chunks. Ring
-     * chunks stay published until their whole original extent is accepted.
-     * `i2s_batch_len` is the unaccepted suffix retained at the batch head;
-     * `i2s_batch_accepted` is the cumulative acceptance toward the head
-     * original chunk; `i2s_batch_pairs` keeps those original extents. */
+     * chunks stay published until their whole original extent retires.
+     * `i2s_batch_len` includes the in-flight prefix and unsent suffix.
+     * `i2s_batch_accepted` counts retired pairs in the first ring chunk;
+     * `i2s_batch_pairs` keeps the original chunk lengths. */
     int16_t i2s_batch[DEN_I2S_HALF_FRAMES * 2u];
     uint32_t i2s_batch_len;
     uint32_t i2s_batch_accepted;
     uint32_t i2s_batch_pairs[16];
     uint32_t i2s_batch_chunk_count;
 
-    /* The chunk being handed to the DMA, and how much of it has been accepted.
-     * A ring chunk is popped only once `den_i2s_write` has taken every pair,
-     * because the ring's contract is that a published chunk is still the
-     * consumer's until it is released (§12.9). */
     uint32_t i2s_out_pos;
     uint32_t i2s_chunk;
     uint8_t i2s_draining;
@@ -306,6 +304,8 @@ typedef struct den_playback_bridge
     uint32_t orig_count;
     uint8_t shuffle_seen;
     uint8_t rooms_enabled;
+    uint8_t room_restore_failed;
+    uint8_t queue_refresh_pending;
     uint8_t room_saved_id;
     uint8_t room_save_pending;
     den_time_t room_save_since;
@@ -323,6 +323,9 @@ typedef struct den_playback_bridge
     uint32_t current_album_id;
     uint32_t consecutive_bad_tracks;
     uint32_t pending_seek_ms;
+    uint8_t decoded_pcm;
+    uint8_t lyric_seek_waiting;
+    uint8_t seek_waiting_for_frame; /* FLAC: publish the decoded landing sample */
     uint32_t gapless_tail_chunks; /* PCM ring chunks of the old track left */
     uint8_t gapless_pending;
     uint8_t lyric_user_scrolled;
@@ -341,7 +344,7 @@ typedef struct den_playback_bridge
     uint8_t eq_ready;
     uint8_t started;  /* a decoder is initialised for `format` */
     uint8_t running;  /* the model is playing, not paused */
-    uint8_t finished; /* the last unit has been fed */
+    uint8_t finished; /* 0: input open, 1: EOF awaiting feed, 2: decoder done */
     uint8_t ui_playing; /* the UI's last play/pause bit, mirrored */
     uint8_t have_levels;
     uint8_t refused;  /* the stream was refused; the UI shows stopped */
@@ -384,7 +387,7 @@ void den_playback_bridge_charge_hold(den_playback_bridge *bridge);
 /* §6.4's "play from here" in Album Info: the album's track run becomes the
  * queue and `track_index` becomes row 0. Does nothing without a library or for
  * an index past the loaded album (the caller's screen already refuses both). */
-void den_playback_bridge_select(den_playback_bridge *bridge,
+den_err den_playback_bridge_select(den_playback_bridge *bridge,
                                 uint32_t track_index);
 
 den_err den_playback_bridge_start_premiere(den_playback_bridge *bridge);
@@ -400,11 +403,11 @@ den_err den_playback_bridge_switch_room(den_playback_bridge *bridge,
  * and the rest of the screen's list is the queue; `spoken` also marks the run
  * for §6.8's resume record, so a podcast episode or a chapter remembers where
  * it stopped. The album form above keeps the queue behaviour it always had. */
-void den_playback_bridge_select_playlist(den_playback_bridge *bridge,
+den_err den_playback_bridge_select_playlist(den_playback_bridge *bridge,
                                          uint32_t track_index);
-void den_playback_bridge_select_podcast(den_playback_bridge *bridge,
+den_err den_playback_bridge_select_podcast(den_playback_bridge *bridge,
                                         uint32_t track_index);
-void den_playback_bridge_select_audiobook(den_playback_bridge *bridge,
+den_err den_playback_bridge_select_audiobook(den_playback_bridge *bridge,
                                           uint32_t track_index);
 
 /* One pass: mirror the UI's play/pause bit and equaliser curve into the model,
@@ -428,7 +431,8 @@ void den_playback_bridge_set_track_source(den_playback_bridge *bridge,
                                           den_playback_track_source_fn fn,
                                           void *context);
 
-/* Seek active stream to `target_ms` (uses VBR anchors for MP3 or decoder seek). */
+/* Seek the active stream. FLAC returns DEN_ERR_BUSY until the first frame
+ * at the new offset provides the landing sample. */
 den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
                                     uint32_t target_ms);
 
@@ -463,7 +467,8 @@ void den_playback_bridge_note_lyric_scroll(den_playback_bridge *bridge);
 void den_playback_bridge_reset_lyric_scroll(den_playback_bridge *bridge);
 
 /* Seek playback to the timestamp of timed lyric line `lyric_index`, resume
- * live auto-scroll and start playback if paused. */
+ * live auto-scroll and start playback if paused. DEN_ERR_BUSY means the
+ * request is queued behind header parsing or waiting for the landing frame. */
 den_err den_playback_bridge_seek_lyric(den_playback_bridge *bridge,
                                        uint32_t lyric_index);
 

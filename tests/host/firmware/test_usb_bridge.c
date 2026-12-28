@@ -74,6 +74,7 @@ struct fake_drive
 
     uint8_t status;
     uint8_t mbr_present;
+    uint8_t refuse_flush;
     uint8_t superfloppy_present;
 
     /* A spun-down 6G is BSY until it is ready; the model reports that as a
@@ -172,7 +173,7 @@ static void drive_command(struct fake_drive *d, uint8_t opcode)
     case 0xEAu: /* FLUSH CACHE EXT */
         ++d->flushes;
         d->phase = FD_IDLE;
-        d->status = FD_DRDY;
+        d->status = d->refuse_flush ? (uint8_t)(FD_DRDY | FD_ERR) : FD_DRDY;
         return;
     default:
         d->phase = FD_IDLE;
@@ -1331,9 +1332,31 @@ static int case_missing_core_latches_until_replug(void)
     return 0;
 }
 
+static int case_shutdown_preserves_unflushed_session(void)
+{
+    if (attach() != 0 || write_one_block() != 0)
+        return 1;
+    drive.refuse_flush = 1u;
+    CHECK_EQ(den_usb_bridge_shutdown(&bridge), DEN_ERR_STATE);
+    CHECK_EQ(bridge.active, 1u);
+    CHECK_EQ(bridge.rail_on, 1u);
+    CHECK_EQ(bridge.wrote, 1u);
+    CHECK_EQ(cable.stops, 0u);
+
+    drive.refuse_flush = 0u;
+    CHECK_EQ(den_usb_bridge_shutdown(&bridge), DEN_OK);
+    CHECK_EQ(drive.flushes, 2u);
+    CHECK_EQ(bridge.active, 0u);
+    CHECK_EQ(bridge.rail_on, 0u);
+    CHECK_EQ(cable.stops, 1u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "shutdown waits for a successful flush",
+          case_shutdown_preserves_unflushed_session },
         { "connect needs vbus", case_connect_needs_vbus },
         { "connect without a shroud", case_connect_without_shroud },
         { "connect as an HFS+ superfloppy", case_connect_superfloppy },

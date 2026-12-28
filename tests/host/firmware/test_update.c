@@ -228,6 +228,7 @@ struct test_media {
     uint32_t writes;
     uint32_t flushes;
     uint8_t corrupt_image_reads;
+    uint32_t refuse_flush_at;
 };
 
 static struct test_media media;
@@ -314,8 +315,8 @@ static den_err test_flush(void *context)
 {
     struct test_media *m = (struct test_media *)context;
 
-    if (m != NULL)
-        m->flushes++;
+    if (m != NULL && ++m->flushes == m->refuse_flush_at)
+        return DEN_ERR_STATE;
     return DEN_OK;
 }
 
@@ -802,9 +803,36 @@ static int case_hfs_open_errors_are_not_collapsed_into_absence(void)
     return 0;
 }
 
+static int case_retry_after_replacing_failed_manifest(void)
+{
+    den_boot_state state;
+    den_boot_state_cache cache = { 0 };
+
+    fresh_pkg();
+    CHECK_EQ(setup_records(0u, (uint16_t)DEN_SLOT_GOOD, (uint16_t)DEN_SLOT_FAILED,
+                           0u, 3u), 0);
+    CHECK_EQ(write_manifest_raw(0u, k_man0_a), 0);
+    CHECK_EQ(write_manifest_raw(1u, k_man1_a), 0);
+    /* Flush fails after the manifest write, before the TRYING commit. */
+    media.refuse_flush_at = 3u;
+    CHECK_EQ(do_stage(), DEN_UPDATE_REFUSED_IO);
+    CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.active_slot, 0u);
+    CHECK_EQ(state.slot_state[1], DEN_SLOT_EMPTY);
+
+    media.refuse_flush_at = 0u;
+    CHECK_EQ(do_stage(), DEN_UPDATE_STAGED_REBOOT);
+    CHECK_EQ(den_state_read(&media.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(state.active_slot, 1u);
+    CHECK_EQ(state.slot_state[1], DEN_SLOT_TRYING);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
+        { "a cut after replacing a failed manifest can retry",
+          case_retry_after_replacing_failed_manifest },
         { "slot 0 good stages to slot 1", case_stage_slot0_good_to_slot1 },
         { "slot 1 good stages to slot 0", case_stage_slot1_good_to_slot0 },
         { "already installed", case_already_installed },
