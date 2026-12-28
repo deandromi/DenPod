@@ -1,6 +1,7 @@
 /* test_now_playing.c — host suite for den_ui_now_playing (§4.4 stack). */
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "den_fb.h"
 #include "den_test.h"
@@ -911,6 +912,223 @@ static int test_visual_revision(void)
     return 0;
 }
 
+/* --- UT1 and the render caches --------------------------------------------
+ *
+ * Two synthetic covers with disjoint palettes: the sleeve field's six vote
+ * patches differ between them, so alternating the cover forces a cache
+ * recompute on every draw while repeating one cover hits the cache.
+ */
+static den_rgb565 cover_a[DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE];
+static den_rgb565 cover_b[DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE];
+
+static void fill_covers(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; ++i)
+    {
+        cover_a[i] = (den_rgb565)((i & 1u) ? 0x1082u : 0x2104u);
+        cover_b[i] = (den_rgb565)((i & 1u) ? 0xB2A5u : 0xF79Eu);
+    }
+}
+
+static int64_t np_now_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    {
+        return 0;
+    }
+    return ((int64_t)ts.tv_sec * 1000000000) + (int64_t)ts.tv_nsec;
+}
+
+static void np_meta(den_ui_now_playing *np)
+{
+    np->title = "So What";
+    np->artist = "Miles Davis";
+    np->album = "Kind of Blue";
+    np->track_of = "1 of 5";
+    np->elapsed = "4:41";
+    np->duration = "09:22";
+    np->format = "FLAC";
+}
+
+/* UT1 at the notes level: a liner note with embedded tabs wraps and draws
+ * exactly like the same note with spaces — no '?' fallback glyphs. */
+static int test_np_liner_note_tab_matches_space(void)
+{
+    den_ui_now_playing np;
+    uint32_t with_tab;
+    uint32_t lines_tab;
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    den_ui_now_playing_set_liner_note(&np, "One\tTwo\tThree\nFour\nFive");
+    np.view = DEN_UI_NP_VIEW_NOTES;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    with_tab = screen_hash();
+    lines_tab = np.note_lines;
+
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    den_ui_now_playing_set_liner_note(&np, "One Two Three\nFour\nFive");
+    np.view = DEN_UI_NP_VIEW_NOTES;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), with_tab);
+    CHECK_EQ(np.note_lines, lines_tab);
+    return 0;
+}
+
+/* The sleeve field cache must return byte-identical pixels on a hit, key
+ * correctly across covers, and be measurably faster than recomputing. */
+static int test_np_sleeve_field_cache_pixel_exact_and_fast(void)
+{
+    enum { ITERS = 64 };
+    den_ui_now_playing np;
+    uint32_t ha1;
+    uint32_t hb1;
+    int64_t t0;
+    int64_t t1;
+    int64_t cold_ns;
+    int64_t warm_ns;
+    int i;
+
+    fill_covers();
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np_meta(&np);
+    np.layout = DEN_UI_NP_SLEEVE;
+
+    np.cover_112 = cover_b;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    hb1 = screen_hash();
+    np.cover_112 = cover_a;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    ha1 = screen_hash();
+    CHECK(ha1 != hb1);
+
+    /* Warm hits reproduce the identical frame, in both key directions. */
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), ha1);
+    np.cover_112 = cover_b;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), hb1);
+    np.cover_112 = cover_a;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), ha1);
+
+    /* Cold: alternating covers recompute the field on every draw. */
+    t0 = np_now_ns();
+    for (i = 0; i < ITERS; ++i)
+    {
+        np.cover_112 = (i & 1) ? cover_a : cover_b;
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    }
+    t1 = np_now_ns();
+    cold_ns = t1 - t0;
+
+    /* Warm: one cover repeated hits the cache every draw but the first. */
+    np.cover_112 = cover_a;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    t0 = np_now_ns();
+    for (i = 0; i < ITERS; ++i)
+    {
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    }
+    t1 = np_now_ns();
+    warm_ns = t1 - t0;
+
+    printf("  sleeve field: cold %lld ns vs warm %lld ns over %d draws "
+           "(%lld.%lldx)\n",
+           (long long)cold_ns, (long long)warm_ns, ITERS,
+           (long long)((cold_ns * 10u) / (warm_ns > 0 ? warm_ns : 1) / 10u),
+           (long long)((cold_ns * 10u) / (warm_ns > 0 ? warm_ns : 1) % 10u));
+    CHECK(warm_ns < cold_ns);
+    return 0;
+}
+
+/* The 112->120 cover tile cache: identical pixels on hits, invalidated by
+ * content (hashed) even under the same pointer, and measurably faster. */
+static int test_np_cover_tile_cache_pixel_exact_and_fast(void)
+{
+    enum { ITERS = 64 };
+    den_ui_now_playing np;
+    uint32_t h1;
+    int64_t t0;
+    int64_t t1;
+    int64_t cold_ns;
+    int64_t warm_ns;
+    int i;
+
+    fill_covers();
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np_meta(&np);
+    np.cover_112 = cover_a;
+    np.revision = 1u;
+
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    h1 = screen_hash();
+
+    /* Same pointer and revision: fast-path hit, identical frame. */
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), h1);
+
+    /* A revision bump with unchanged content re-keys without rescanning:
+     * the pixels stay identical. */
+    np.revision = 2u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), h1);
+
+    /* Content replaced under the same pointer, with the revision bump the
+     * firmware bridge performs on every publication: the tile rescales. */
+    cover_a[0] = (den_rgb565)(cover_a[0] ^ 0xFFFFu);
+    cover_a[5000] = (den_rgb565)(cover_a[5000] ^ 0x1234u);
+    np.revision = 3u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK(screen_hash() != h1);
+
+    /* Restoring the content restores the exact original frame. */
+    cover_a[0] = (den_rgb565)(cover_a[0] ^ 0xFFFFu);
+    cover_a[5000] = (den_rgb565)(cover_a[5000] ^ 0x1234u);
+    np.revision = 4u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    CHECK_EQ(screen_hash(), h1);
+
+    /* Cold: alternating pointers rescale every draw. Warm: one pointer and
+     * revision hit the fast path every draw but the first. */
+    np.revision = 5u;
+    t0 = np_now_ns();
+    for (i = 0; i < ITERS; ++i)
+    {
+        np.cover_112 = (i & 1) ? cover_a : cover_b;
+        np.revision = (uint32_t)(6u + (unsigned)i);
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    }
+    t1 = np_now_ns();
+    cold_ns = t1 - t0;
+
+    np.cover_112 = cover_a;
+    np.revision = 100u;
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    t0 = np_now_ns();
+    for (i = 0; i < ITERS; ++i)
+    {
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    }
+    t1 = np_now_ns();
+    warm_ns = t1 - t0;
+
+    printf("  cover tile 112->120: cold %lld ns vs warm %lld ns over %d draws "
+           "(%lld.%lldx)\n",
+           (long long)cold_ns, (long long)warm_ns, ITERS,
+           (long long)((cold_ns * 10u) / (warm_ns > 0 ? warm_ns : 1) / 10u),
+           (long long)((cold_ns * 10u) / (warm_ns > 0 ? warm_ns : 1) % 10u));
+    CHECK(warm_ns < cold_ns);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "non-clock visual revisions", test_visual_revision },
     { "liner notes wrap UTF-8, scroll and join the Centre cycle when present",
@@ -931,7 +1149,13 @@ static const struct den_test_case cases[] = {
     { "np_queue_sliding_window_matches_full",
       test_np_queue_sliding_window_matches_full },
     { "np_queue_sliding_window_out_of_window",
-      test_np_queue_sliding_window_out_of_window }
+      test_np_queue_sliding_window_out_of_window },
+    { "liner note tabs render as spaces, never '?' (UT1)",
+      test_np_liner_note_tab_matches_space },
+    { "sleeve field cache is pixel-exact and faster",
+      test_np_sleeve_field_cache_pixel_exact_and_fast },
+    { "cover tile cache is pixel-exact and faster",
+      test_np_cover_tile_cache_pixel_exact_and_fast }
 };
 
 int main(void)

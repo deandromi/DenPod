@@ -86,7 +86,13 @@ typedef struct den_ui_now_playing
     const char *duration;       /* e.g. "09:22" */
     const char *remaining;      /* e.g. "-4:41" */
     const char *format;         /* e.g. "FLAC 24/96" */
-    const den_rgb565 *cover_112;/* optional 112x112 RGB565 cover, or NULL */
+    const den_rgb565 *cover_112;/* optional 112x112 RGB565 cover, or NULL.
+                                   The scaled-tile cache keys on this pointer
+                                   plus the content and the revision, so a
+                                   caller that replaces the cover's pixels
+                                   under the same pointer must bump revision
+                                   (the firmware bridge does, on every
+                                   publication). */
 
     const char *const *lyrics;
     uint32_t lyric_count;

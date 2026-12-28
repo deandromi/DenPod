@@ -373,6 +373,15 @@ static const den_ui_glyph *ui_resolve_glyph(const den_ui_font *font,
     {
         cp = (uint32_t)'"';
     }
+    else if (cp == 0x09u)
+    {
+        /* A tab is whitespace, not a missing glyph: the atlas starts at
+         * 0x20, so without this a note's embedded tabs drew the '?'
+         * fallback. Render the tab as a space so draw, width and fit
+         * advance exactly like the wrap that already treats '\\t' as a
+         * word boundary (UT1). */
+        cp = (uint32_t)' ';
+    }
 
     glyph = ui_glyph(font, cp);
     if (glyph == NULL)

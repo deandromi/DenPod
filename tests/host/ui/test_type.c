@@ -426,6 +426,55 @@ static int test_draw_refuses_bad_role_and_unbound_pixels(void)
     return 0;
 }
 
+/* UT1: an embedded tab is whitespace, not a missing glyph. The atlas starts
+ * at 0x20, so before the fix a note's tab drew the '?' fallback; now it
+ * resolves to the space glyph, so width, fit and pixels all match a space. */
+static int test_tab_renders_as_space(void)
+{
+    ink_box tab_ink;
+    ink_box space_ink;
+    uint32_t i;
+    uint32_t hash_tab;
+    uint32_t hash_space;
+
+    CHECK_EQ(den_ui_type_width(DEN_UI_INFO, "a\tb"),
+             den_ui_type_width(DEN_UI_INFO, "a b"));
+    CHECK_EQ(den_ui_type_width(DEN_UI_INFO, "\t"),
+             den_ui_type_width(DEN_UI_INFO, " "));
+
+    /* Pixel-exact: drawing "a\tb" is byte-identical to drawing "a b". */
+    reset();
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_INFO, 10u, 40, "a\tb",
+                              DEN_UI_INK), DEN_OK);
+    hash_tab = 2166136261u;
+    for (i = 0u; i < DEN_FB_PIXELS; ++i)
+    {
+        hash_tab = (hash_tab ^ pixels[i]) * 16777619u;
+    }
+    tab_ink = ink();
+
+    reset();
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_INFO, 10u, 40, "a b",
+                              DEN_UI_INK), DEN_OK);
+    hash_space = 2166136261u;
+    for (i = 0u; i < DEN_FB_PIXELS; ++i)
+    {
+        hash_space = (hash_space ^ pixels[i]) * 16777619u;
+    }
+    space_ink = ink();
+
+    CHECK_EQ(hash_tab, hash_space);
+    CHECK_EQ(tab_ink.count, space_ink.count);
+    CHECK(tab_ink.count != 0u); /* the letters still ink */
+
+    /* A lone tab inks nothing at all, where the '?' fallback drew a glyph. */
+    reset();
+    CHECK_EQ(den_ui_type_draw(&frame, DEN_UI_INFO, 10u, 40, "\t",
+                              DEN_UI_INK), DEN_OK);
+    CHECK_EQ(ink().count, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"five fonts", test_five_fonts},
     {"glyphs are sorted and fit", test_glyphs_are_sorted_and_fit},
@@ -446,7 +495,8 @@ static const struct den_test_case cases[] = {
     {"draw marks only the rows it wrote",
      test_draw_marks_only_the_rows_it_wrote},
     {"draw refuses bad role and unbound pixels",
-     test_draw_refuses_bad_role_and_unbound_pixels}
+     test_draw_refuses_bad_role_and_unbound_pixels},
+    {"a tab renders as a space, never as '?' (UT1)", test_tab_renders_as_space}
 };
 
 int main(void)

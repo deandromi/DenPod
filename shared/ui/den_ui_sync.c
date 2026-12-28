@@ -1,6 +1,8 @@
 /* den_ui_sync.c — DenPod Sync screen (SY1, §3.5). */
 #include "den_ui_sync.h"
 
+#include "den_ui_art.h"
+
 #define SY_BAR_X 56u
 #define SY_BAR_Y 166u
 #define SY_BAR_W 208u
@@ -69,20 +71,26 @@ den_err den_ui_sync_draw(den_ui_frame *frame, const den_ui_sync *sync)
         (void)den_ui_fill(frame,(den_ui_rect){207,58,34,55},DEN_UI_INK);
         (void)den_ui_fill(frame,(den_ui_rect){209,60,30,51},DEN_UI_GROUND);
         (void)den_ui_fill(frame,(den_ui_rect){211,62,26,20},DEN_UI_HAIRLINE_ROLE);
-        for (int dy=-11;dy<=11;dy++) for (int dx=-11;dx<=11;dx++)
-        {
-            int d=dx*dx+dy*dy;
-            if (d>=18 && d<=119)
-                (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(224+dx),(uint16_t)(97+dy),1,1},DEN_UI_INK);
-        }
+        /* The wheel ring is 18 <= d2 <= 119 about (224, 97): one scanline
+         * annulus instead of ~300 one-pixel fills, same pixels. */
+        den_ui_art_ring(frame, 224, 97, 119, 17,
+                        frame->palette->rgb[DEN_UI_INK]);
         int half=den_ui_between(1,11,scale);
         den_ui_rect art={(uint16_t)(x-half),(uint16_t)(y-half),(uint16_t)(2*half),(uint16_t)(2*half)};
         (void)den_ui_fill(frame,art,DEN_UI_ACCENT);
-        for (int dy=-6;dy<=6;dy++) for (int dx=-6;dx<=6;dx++)
+        /* The knocked-out centre: 2 < d2 <= 36 and d2 < half^2, which is
+         * exactly the annulus (2, min(36, half^2 - 1)]. */
         {
-            int d=dx*dx+dy*dy;
-            if (d>2 && d<=36 && d<half*half)
-                (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(x+dx),(uint16_t)(y+dy),1,1},DEN_UI_GROUND);
+            int32_t r2 = half * half - 1;
+            if (r2 > 36)
+            {
+                r2 = 36;
+            }
+            if (r2 > 2)
+            {
+                den_ui_art_ring(frame, x, y, r2, 2,
+                                frame->palette->rgb[DEN_UI_GROUND]);
+            }
         }
         if (phase>24u && phase<224u)
         {

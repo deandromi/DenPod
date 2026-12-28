@@ -294,10 +294,11 @@ static void draw_sleep_preview(den_ui_frame *frame, const den_ui_root *root)
     if (frame->motion.moon)
     {
         int visible = frame->motion.moon;
-        for (int j=-7;j<=7;++j)
-            for (int i=-7;i<=7;++i)
-                if (i*i+j*j<=49 && (i-4)*(i-4)+(j+3)*(j+3)>36 && j < visible-8)
-                    (void)den_ui_fill(frame,(den_ui_rect){(uint16_t)(294+i),(uint16_t)(48+j),1,1},DEN_UI_ACCENT);
+        /* Crescent moon: the disc i^2+j^2 <= 49 minus the offset disc
+         * (i-4)^2+(j+3)^2 <= 36, on rows j < visible-8. One scanline span
+         * per row instead of ~100 one-pixel fills, same pixels. */
+        den_ui_art_crescent(frame, 294, 48, 49, 4, -3, 36, visible - 8,
+                            frame->palette->rgb[DEN_UI_ACCENT]);
         (void)den_ui_fill(frame,(den_ui_rect){283,56,22,3},DEN_UI_HAIRLINE_ROLE);
         (void)den_ui_fill(frame,(den_ui_rect){289,53,9,3},DEN_UI_HAIRLINE_ROLE);
     }

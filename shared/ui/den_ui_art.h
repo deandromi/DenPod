@@ -33,4 +33,19 @@ void den_ui_art_soft_card(den_ui_frame *frame, uint16_t x, uint16_t y,
 void den_ui_art_disc(den_ui_frame *frame, int32_t cx, int32_t cy, int32_t radius,
                      int32_t hole2, int32_t end, den_rgb565 colour);
 
+/* Scanline annulus: every pixel whose squared distance from (cx, cy) falls
+ * in (inner2, outer2]; inner2 < 0 fills the whole disc. One horizontal span
+ * per row instead of one fill per pixel — the pixels written are exactly
+ * the ones a per-pixel d2 test would write, so a converted loop stays
+ * byte-for-byte identical while issuing ~radius fills instead of ~r^2. */
+void den_ui_art_ring(den_ui_frame *frame, int32_t cx, int32_t cy,
+                     int32_t outer2, int32_t inner2, den_rgb565 colour);
+
+/* Scanline crescent: the disc {d2 <= r2} at (cx, cy) minus the offset disc
+ * {(d - o)^2 <= or2} centred at (cx + ox, cy + oy), drawn only on rows
+ * dy < row_end. Same span-per-row contract as den_ui_art_ring. */
+void den_ui_art_crescent(den_ui_frame *frame, int32_t cx, int32_t cy,
+                         int32_t r2, int32_t ox, int32_t oy, int32_t or2,
+                         int32_t row_end, den_rgb565 colour);
+
 #endif /* DEN_UI_ART_H_INCLUDED */

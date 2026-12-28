@@ -335,22 +335,36 @@ den_err den_ui_list_draw(den_ui_frame *frame, const den_ui_list *list)
     }
 
     bottom = (uint32_t)frame->clip.y + (uint32_t)frame->clip.h;
-    for (index = list->first; index < list->count; index++)
     {
-        const uint32_t top = (uint32_t)list->top
-                             + ((index - list->first) * (uint32_t)DEN_UI_ROW);
-        uint32_t visible;
+        /* Active wheel-scroll glide: rows ride the shared row offset, which
+         * is 0 at rest, so a settled list draws exactly as before. The
+         * shifted top is signed so an upward glide can never wrap a row
+         * back into the panel; a row glided above the top is simply not
+         * drawn while it leaves. */
+        const int slide = den_ui_row_offset(&frame->motion);
 
-        if (top >= bottom)
+        for (index = list->first; index < list->count; index++)
         {
-            break;
+            const uint32_t top = (uint32_t)list->top
+                                 + ((index - list->first) * (uint32_t)DEN_UI_ROW);
+            const int32_t shifted = (int32_t)top + slide;
+            uint32_t visible;
+
+            if (shifted >= (int32_t)bottom)
+            {
+                break;
+            }
+            if (shifted < 0)
+            {
+                continue;
+            }
+            visible = bottom - (uint32_t)shifted;
+            if (visible > (uint32_t)DEN_UI_ROW)
+            {
+                visible = (uint32_t)DEN_UI_ROW;
+            }
+            ui_row(frame, list, index, (uint16_t)shifted, (uint16_t)visible);
         }
-        visible = bottom - top;
-        if (visible > (uint32_t)DEN_UI_ROW)
-        {
-            visible = (uint32_t)DEN_UI_ROW;
-        }
-        ui_row(frame, list, index, (uint16_t)top, (uint16_t)visible);
     }
     if (list->ladder_letter != 0u)
     {

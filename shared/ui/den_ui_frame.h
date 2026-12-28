@@ -156,7 +156,10 @@ static inline int den_ui_arrival_y(const den_ui_motion *m, unsigned index)
 
 static inline int den_ui_row_offset(const den_ui_motion *m)
 {
-    return m->scroll * den_ui_between(6,0,m->progress);
+    /* Active wheel-scroll travel glides across a full row (§5.4's 26 px)
+     * on the already-eased progress and settles to exactly 0 at rest
+     * (progress 256 or no scroll), so steady-state frames are untouched. */
+    return m->scroll * den_ui_between((int)DEN_UI_ROW,0,m->progress);
 }
 
 typedef struct den_ui_frame

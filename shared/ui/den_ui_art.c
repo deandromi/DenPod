@@ -68,7 +68,6 @@ static void disc_span(den_ui_frame *frame, int32_t x, int32_t y,
         den_ui_frame_fill_clipped_rgb(frame, (uint16_t)x, (uint16_t)y,
                                       (uint16_t)(right - x + 1), 1u, colour);
 }
-
 void den_ui_art_disc(den_ui_frame *frame, int32_t cx, int32_t cy, int32_t radius,
                      int32_t hole2, int32_t end, den_rgb565 colour)
 {
@@ -99,6 +98,121 @@ void den_ui_art_disc(den_ui_frame *frame, int32_t cx, int32_t cy, int32_t radius
         {
             disc_span(frame, cx - span, cy + dy, cx - hole - 1, colour);
             disc_span(frame, cx + hole + 1, cy + dy, cx + right, colour);
+        }
+    }
+}
+
+/* Largest d with d * d <= n, counted rather than divided (§1.2). */
+static int32_t art_isqrt(int32_t n)
+{
+    int32_t d = 0;
+
+    while ((d + 1) * (d + 1) <= n)
+    {
+        ++d;
+    }
+    return d;
+}
+
+void den_ui_art_ring(den_ui_frame *frame, int32_t cx, int32_t cy,
+                     int32_t outer2, int32_t inner2, den_rgb565 colour)
+{
+    int32_t span = 0;
+    int32_t hole = -1;
+    int32_t maxdy;
+    int32_t dy;
+
+    if ((frame == NULL) || (frame->fb == NULL) || (outer2 < 0))
+    {
+        return;
+    }
+    maxdy = art_isqrt(outer2);
+    for (dy = -maxdy; dy <= maxdy; ++dy)
+    {
+        const int32_t dy2 = dy * dy;
+
+        /* Along either half of the circle each endpoint moves monotonically,
+         * so the span and the hole walk instead of searching every row. */
+        while ((span + 1) * (span + 1) + dy2 <= outer2)
+        {
+            ++span;
+        }
+        while (span * span + dy2 > outer2)
+        {
+            --span;
+        }
+        if (inner2 >= 0)
+        {
+            while ((hole + 1) * (hole + 1) + dy2 <= inner2)
+            {
+                ++hole;
+            }
+            while ((hole >= 0) && (hole * hole + dy2 > inner2))
+            {
+                --hole;
+            }
+        }
+        if (hole < 0)
+        {
+            disc_span(frame, cx - span, cy + dy, cx + span, colour);
+        }
+        else
+        {
+            disc_span(frame, cx - span, cy + dy, cx - hole - 1, colour);
+            disc_span(frame, cx + hole + 1, cy + dy, cx + span, colour);
+        }
+    }
+}
+
+void den_ui_art_crescent(den_ui_frame *frame, int32_t cx, int32_t cy,
+                         int32_t r2, int32_t ox, int32_t oy, int32_t or2,
+                         int32_t row_end, den_rgb565 colour)
+{
+    int32_t span = 0;
+    int32_t maxdy;
+    int32_t dy;
+
+    if ((frame == NULL) || (frame->fb == NULL) || (r2 < 0))
+    {
+        return;
+    }
+    maxdy = art_isqrt(r2);
+    for (dy = -maxdy; (dy <= maxdy) && (dy < row_end); ++dy)
+    {
+        const int32_t dy2 = dy * dy;
+        const int32_t oy2 = (dy - oy) * (dy - oy);
+        const int32_t rem = or2 - oy2;
+
+        while ((span + 1) * (span + 1) + dy2 <= r2)
+        {
+            ++span;
+        }
+        while (span * span + dy2 > r2)
+        {
+            --span;
+        }
+        if (rem < 0)
+        {
+            /* The offset disc does not reach this row. */
+            disc_span(frame, cx - span, cy + dy, cx + span, colour);
+        }
+        else
+        {
+            /* Excluded dx are exactly [ox - s, ox + s] with s = isqrt(rem). */
+            const int32_t s = art_isqrt(rem);
+            int32_t left_end = ox - s - 1;
+            int32_t right_start = ox + s + 1;
+
+            if (left_end > span)
+            {
+                left_end = span;
+            }
+            if (right_start < -span)
+            {
+                right_start = -span;
+            }
+            disc_span(frame, cx - span, cy + dy, cx + left_end, colour);
+            disc_span(frame, cx + right_start, cy + dy, cx + span, colour);
         }
     }
 }

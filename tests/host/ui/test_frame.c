@@ -410,6 +410,155 @@ static int test_motion_fade(void)
     return 0;
 }
 
+/* The fade's endpoints are exact and its middle is ordered-dithered:
+ * opacity 0 lands every pixel exactly on the ground, opacity 255 leaves the
+ * frame untouched, and in between each channel moves monotonically from the
+ * ground toward the pixel while the 4x4 Bayer threshold spreads the
+ * quantisation spatially instead of banding. */
+static int test_fade_bayer_endpoints_monotonic_and_dithered(void)
+{
+    static const den_rgb565 colours[] = {
+        0x0000u, 0xF800u, 0x07E0u, 0x001Fu, 0x1082u, 0xB2A5u, 0x7BEFu
+    };
+    den_ui_rect one = { 100u, 100u, 1u, 1u };
+    unsigned ground = frame.palette->rgb[DEN_UI_GROUND];
+    uint32_t ci;
+    unsigned opacity;
+
+    reset();
+    for (ci = 0u; ci < sizeof colours / sizeof colours[0]; ++ci)
+    {
+        const den_rgb565 p = colours[ci];
+        const unsigned pr = ((unsigned)p >> 11) & 31u;
+        const unsigned pg = ((unsigned)p >> 5) & 63u;
+        const unsigned pb = (unsigned)p & 31u;
+        const unsigned gr = (ground >> 11) & 31u;
+        const unsigned gg = (ground >> 5) & 63u;
+        const unsigned gb = ground & 31u;
+        int pr_prev = -1;
+        int pg_prev = -1;
+        int pb_prev = -1;
+
+        for (opacity = 0u; opacity <= 255u; ++opacity)
+        {
+            int r;
+            int g;
+            int b;
+
+            den_ui_frame_fill_clipped_rgb(&frame, 100u, 100u, 1u, 1u, p);
+            den_ui_fade(&frame, one, opacity);
+            r = (int)(((unsigned)pixel(100u, 100u) >> 11) & 31u);
+            g = (int)(((unsigned)pixel(100u, 100u) >> 5) & 63u);
+            b = (int)((unsigned)pixel(100u, 100u) & 31u);
+
+            if (opacity == 0u)
+            {
+                /* Endpoint: exactly the ground, every channel. */
+                CHECK_EQ(pixel(100u, 100u), ground);
+            }
+            if (opacity == 255u)
+            {
+                /* Endpoint: untouched. */
+                CHECK_EQ(pixel(100u, 100u), p);
+            }
+            if (pr_prev >= 0)
+            {
+                /* Monotonic per channel toward the pixel as opacity grows. */
+                CHECK((pr >= gr) ? (r >= pr_prev) : (r <= pr_prev));
+                CHECK((pg >= gg) ? (g >= pg_prev) : (g <= pg_prev));
+                CHECK((pb >= gb) ? (b >= pb_prev) : (b <= pb_prev));
+            }
+            pr_prev = r;
+            pg_prev = g;
+            pb_prev = b;
+        }
+    }
+
+    /* Ordered dither: a 4x4 block of black faded at weight 32 (opacity 126)
+     * has V = 992 per red/blue channel, 992 mod 64 = 32, so thresholds below
+     * 32 round down and thresholds of 32 or more round up. The old fixed
+     * half-LSB bias gave one value across the cell; Bayer gives two. */
+    {
+        den_ui_rect block = { 20u, 20u, 4u, 4u };
+        unsigned seen[32];
+        unsigned count = 0u;
+        unsigned x;
+        unsigned y;
+
+        reset();
+        den_ui_frame_fill_clipped_rgb(&frame, 20u, 20u, 4u, 4u, 0x0000u);
+        den_ui_fade(&frame, block, 126u);
+        for (y = 20u; y < 24u; ++y)
+        {
+            for (x = 20u; x < 24u; ++x)
+            {
+                const unsigned r = ((unsigned)pixel((uint16_t)x, (uint16_t)y) >> 11) & 31u;
+                unsigned k;
+
+                CHECK(r != 0u);
+                CHECK(r != 31u);
+                for (k = 0u; k < count; ++k)
+                {
+                    if (seen[k] == r)
+                    {
+                        break;
+                    }
+                }
+                if (k == count)
+                {
+                    seen[count++] = r;
+                }
+            }
+        }
+        CHECK(count >= 2u);
+    }
+    return 0;
+}
+
+/* The active wheel-scroll glide travels a full row and settles to exactly
+ * zero at rest, in both directions. */
+static int test_row_offset_glides_a_full_row_and_settles(void)
+{
+    den_ui_motion m = {0};
+    int prev;
+    unsigned p;
+
+    CHECK_EQ(den_ui_row_offset(&m), 0);
+    m.scroll = 1;
+    m.progress = 256u;
+    CHECK_EQ(den_ui_row_offset(&m), 0);
+    m.progress = 0u;
+    CHECK_EQ(den_ui_row_offset(&m), (int)DEN_UI_ROW);
+
+    prev = den_ui_row_offset(&m);
+    for (p = 1u; p <= 256u; ++p)
+    {
+        const int cur = (m.progress = (uint16_t)p, den_ui_row_offset(&m));
+        CHECK(cur <= prev);
+        CHECK(cur >= 0);
+        prev = cur;
+    }
+    CHECK_EQ(prev, 0);
+
+    m.scroll = -1;
+    m.progress = 0u;
+    CHECK_EQ(den_ui_row_offset(&m), -(int)DEN_UI_ROW);
+    prev = den_ui_row_offset(&m);
+    for (p = 1u; p <= 256u; ++p)
+    {
+        const int cur = (m.progress = (uint16_t)p, den_ui_row_offset(&m));
+        CHECK(cur >= prev);
+        CHECK(cur <= 0);
+        prev = cur;
+    }
+    CHECK_EQ(prev, 0);
+
+    m.scroll = 0;
+    m.progress = 0u;
+    CHECK_EQ(den_ui_row_offset(&m), 0);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"focus corners meet without covering the artwork",test_focus_outline},
     {"motion fade stays inside the dirty clip",test_motion_fade},
@@ -434,7 +583,11 @@ static const struct den_test_case cases[] = {
      test_fill_marks_only_the_rows_it_wrote},
     {"blit writes span and marks once", test_blit_writes_span_and_marks_once},
     {"blit clips to viewport and panel", test_blit_clips_to_viewport_and_panel},
-    {"blit honours stride", test_blit_honours_stride}
+    {"blit honours stride", test_blit_honours_stride},
+    {"fade endpoints exact, monotonic, Bayer-dithered",
+     test_fade_bayer_endpoints_monotonic_and_dithered},
+    {"row offset glides a full row and settles",
+     test_row_offset_glides_a_full_row_and_settles}
 };
 
 int main(void)

@@ -467,6 +467,13 @@ void den_ui_tile_outline(den_ui_frame *frame,uint16_t x,uint16_t y,uint16_t side
 
 void den_ui_fade(den_ui_frame *frame, den_ui_rect area, unsigned opacity)
 {
+    /* 4x4 Bayer ordered-dither matrix, values 0..15. */
+    static const uint8_t bayer[4][4] = {
+        { 0u,  8u,  2u, 10u},
+        {12u,  4u, 14u,  6u},
+        { 3u, 11u,  1u,  9u},
+        {15u,  7u, 13u,  5u}
+    };
     den_fb *fb = frame->fb;
     unsigned left=area.x, top=area.y, right=left+area.w, bottom=top+area.h;
     unsigned weight=(opacity+2u)>>2;
@@ -488,8 +495,17 @@ void den_ui_fade(den_ui_frame *frame, den_ui_rect area, unsigned opacity)
         {
             unsigned pixel=row[x];
             if (pixel==ground) continue;
-            unsigned a=((pixel&0xf81fu)*weight+rb+0x10020u)>>6;
-            unsigned b=((pixel&0x07e0u)*weight+green+1024u)>>6;
+            /* Ordered dithering instead of a fixed half-LSB round: the
+             * rounding threshold varies per pixel over 0..60 sixteenth-LSB
+             * steps (mean 30), so an active fade ramps as a dithered
+             * gradient rather than 5-6-5 bands (§5.3). The threshold stays
+             * below one LSB (64), so weight 0 still lands exactly on the
+             * ground and weight >= 64 still returns untouched — the
+             * endpoints stay pixel-identical, and for a fixed pixel the
+             * blend stays monotonic in the weight. */
+            unsigned bias=(unsigned)bayer[y&3u][x&3u]*4u;
+            unsigned a=((pixel&0xf81fu)*weight+rb+(bias<<11)+bias)>>6;
+            unsigned b=((pixel&0x07e0u)*weight+green+(bias<<5))>>6;
             row[x]=(den_rgb565)((a&0xf81fu)|(b&0x07e0u));
         }
     }

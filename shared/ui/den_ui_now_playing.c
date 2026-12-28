@@ -394,10 +394,40 @@ static int settle(const den_ui_frame *frame)
     return (int)((t*(256u-t))>>11);
 }
 
+/* The 112 -> 120 cover rescale is a pure function of the cover pixels, so
+ * the scaled tile is cached statically. The key is the cover pointer plus
+ * its content hash, with the now-playing revision as a fast path: the
+ * firmware reuses one cover buffer across tracks but bumps the revision on
+ * every publication that can replace its content, so a matching pointer
+ * and revision means the tile is still valid without re-hashing 12,544
+ * pixels. A revision bump with an unchanged hash (volume turns, shuffles)
+ * re-keys without rescanning. Bounded static buffer; no heap. */
+#define NP_SCALED_COVER 120u
+static struct
+{
+    const den_rgb565 *ptr;
+    uint32_t hash;
+    uint32_t revision;
+    uint8_t valid;
+    den_rgb565 tile[NP_SCALED_COVER * NP_SCALED_COVER];
+} cover_cache;
+
+static uint32_t cover_hash(const den_rgb565 *cover)
+{
+    uint32_t h = 2166136261u;
+    uint32_t i;
+
+    for (i = 0u; i < DEN_UI_NP_COVER_SIZE * DEN_UI_NP_COVER_SIZE; ++i)
+    {
+        h ^= (uint32_t)cover[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np)
 {
-    den_rgb565 row[120];
-    uint32_t size = 120u;
+    uint32_t size = NP_SCALED_COVER;
     uint32_t step = 61167u;
     uint32_t y, x;
     if (!np->cover_112)
@@ -405,14 +435,29 @@ static void player_cover(den_ui_frame *frame, const den_ui_now_playing *np)
         draw_cover_112(frame, 16u, (uint16_t)(53+settle(frame)), NULL, np->cover_kind);
         return;
     }
-    for (y = 0; y < size; y++)
+    if ((cover_cache.valid == 0u) || (cover_cache.ptr != np->cover_112) ||
+        (cover_cache.revision != np->revision))
     {
-        uint32_t src = ((y * step + (step >> 1)) >> 16) * DEN_UI_NP_COVER_SIZE;
-        for (x = 0; x < size; x++)
-            row[x] = np->cover_112[src + ((x * step + (step >> 1)) >> 16)];
-        den_ui_frame_blit_clipped_rgb565(frame, 12, (int)y + 49 + settle(frame),
-                                         (uint16_t)size, 1u, row, (uint16_t)size);
+        uint32_t hash = cover_hash(np->cover_112);
+        if ((cover_cache.valid == 0u) || (cover_cache.ptr != np->cover_112) ||
+            (cover_cache.hash != hash))
+        {
+            for (y = 0; y < size; y++)
+            {
+                uint32_t src = ((y * step + (step >> 1)) >> 16) * DEN_UI_NP_COVER_SIZE;
+                for (x = 0; x < size; x++)
+                    cover_cache.tile[y * size + x] =
+                        np->cover_112[src + ((x * step + (step >> 1)) >> 16)];
+            }
+            cover_cache.ptr = np->cover_112;
+            cover_cache.hash = hash;
+            cover_cache.valid = 1u;
+        }
+        cover_cache.revision = np->revision;
     }
+    den_ui_frame_blit_clipped_rgb565(frame, 12, 49 + settle(frame),
+                                     (uint16_t)size, (uint16_t)size,
+                                     cover_cache.tile, (uint16_t)size);
 }
 
 /* Vote in RGB333 but retain an actual RGB565 pixel from the winning
@@ -448,6 +493,20 @@ static unsigned sleeve_mix(unsigned a, unsigned b, unsigned weight)
     return (a * (256u - t) + b * t + 128u) >> 8;
 }
 
+/* The sleeve field is a pure function of the six post-blend patch colours
+ * (18 bytes): the threshold matrix and every mix are constant. Cache the
+ * 156x240 RGB565 field keyed by those bytes, so a steady sleeve redraw
+ * costs 18 compares and one blit instead of 37,440 dithered pixels with
+ * six 512-byte vote arrays. Bounded static buffer; no heap. */
+#define NP_SLEEVE_W 156u
+#define NP_SLEEVE_H 240u
+static struct
+{
+    uint8_t key[18];
+    uint8_t valid;
+    den_rgb565 field[NP_SLEEVE_H * NP_SLEEVE_W];
+} sleeve_cache;
+
 static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
 {
     /* Distribute fractional RGB565 steps across neighbouring pixels. */
@@ -455,7 +514,6 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
         {0, 4, 1, 5}, {6, 2, 7, 3}, {1, 5, 0, 4}, {7, 3, 6, 2}
     };
     unsigned patches[2][3][3], stops[3][3];
-    den_rgb565 row[156];
     unsigned i, j, x, y, c;
     if (!cover)
     {
@@ -491,34 +549,57 @@ static int sleeve_field(den_ui_frame *frame, const den_rgb565 *cover)
         m->palette_progress = m->blending ? (uint16_t)t : 256u;
     }
 
-    for (y = 0; y < 240u; y++)
     {
-        unsigned vertical = y < 160u ? (y * 205u) >> 7 : 256u;
-        /* Bring the lower centre swatch behind the labels. Keep a small
-         * tonal shift even on flat artwork, without a dark overlay. */
-        unsigned focus = y < 134u ? 0u : y < 178u ? (y - 134u) * 5u : 220u;
-        unsigned shade = y < 134u ? (134u - y) >> 2 : (y - 134u) >> 1;
-        for (i = 0; i < 3u; i++)
-            for (c = 0; c < 3u; c++)
-            {
-                unsigned value = sleeve_mix(patches[0][i][c], patches[1][i][c], vertical);
-                value = sleeve_mix(value, patches[1][1][c], focus);
-                stops[i][c] = (value * (256u - shade)) >> 8;
-            }
-        for (x = 0; x < 156u; x++)
+        uint8_t key[18];
+        unsigned k = 0u;
+        int hit = sleeve_cache.valid != 0u;
+
+        for (j = 0u; j < 2u; ++j)
+            for (i = 0u; i < 3u; ++i)
+                for (c = 0u; c < 3u; ++c)
+                    key[k++] = (uint8_t)patches[j][i][c];
+        for (k = 0u; k < 18u; ++k)
+            if (sleeve_cache.key[k] != key[k])
+                hit = 0;
+        if (hit == 0)
         {
-            unsigned rgb[3];
-            unsigned bias = threshold[y & 3u][x & 3u];
-            i = x < 78u ? 0u : 1u;
-            /* 841 / 256 approximates the Q8 step for 78 pixels. */
-            unsigned t = ((x - i * 78u) * 841u) >> 8;
-            for (c = 0; c < 3u; c++)
-                rgb[c] = sleeve_mix(stops[i][c], stops[i+1u][c], t);
-            row[x] = den_ui_rgb888_to_565((uint8_t)(rgb[0] + bias),
-                                   (uint8_t)(rgb[1] + (bias >> 1)),
-                                   (uint8_t)(rgb[2] + bias));
+            for (y = 0; y < NP_SLEEVE_H; y++)
+            {
+                unsigned vertical = y < 160u ? (y * 205u) >> 7 : 256u;
+                /* Bring the lower centre swatch behind the labels. Keep a small
+                 * tonal shift even on flat artwork, without a dark overlay. */
+                unsigned focus = y < 134u ? 0u : y < 178u ? (y - 134u) * 5u : 220u;
+                unsigned shade = y < 134u ? (134u - y) >> 2 : (y - 134u) >> 1;
+                for (i = 0; i < 3u; i++)
+                    for (c = 0; c < 3u; c++)
+                    {
+                        unsigned value = sleeve_mix(patches[0][i][c], patches[1][i][c], vertical);
+                        value = sleeve_mix(value, patches[1][1][c], focus);
+                        stops[i][c] = (value * (256u - shade)) >> 8;
+                    }
+                for (x = 0; x < NP_SLEEVE_W; x++)
+                {
+                    unsigned rgb[3];
+                    unsigned bias = threshold[y & 3u][x & 3u];
+                    i = x < 78u ? 0u : 1u;
+                    /* 841 / 256 approximates the Q8 step for 78 pixels. */
+                    unsigned t = ((x - i * 78u) * 841u) >> 8;
+                    for (c = 0; c < 3u; c++)
+                        rgb[c] = sleeve_mix(stops[i][c], stops[i+1u][c], t);
+                    sleeve_cache.field[y * NP_SLEEVE_W + x] =
+                        den_ui_rgb888_to_565((uint8_t)(rgb[0] + bias),
+                                               (uint8_t)(rgb[1] + (bias >> 1)),
+                                               (uint8_t)(rgb[2] + bias));
+                }
+            }
+            for (k = 0u; k < 18u; ++k)
+                sleeve_cache.key[k] = key[k];
+            sleeve_cache.valid = 1u;
         }
-        den_ui_frame_blit_clipped_rgb565(frame, 0, (int)y, 156u, 1u, row, 156u);
+        den_ui_frame_blit_clipped_rgb565(frame, 0, 0, (uint16_t)NP_SLEEVE_W,
+                                         (uint16_t)NP_SLEEVE_H,
+                                         sleeve_cache.field,
+                                         (uint16_t)NP_SLEEVE_W);
     }
     return 3u * patches[1][1][0] + 6u * patches[1][1][1] + patches[1][1][2] > 1370u;
 }

@@ -81,8 +81,6 @@ void den_ui_artists_draw_tile_68(den_ui_frame *frame, uint16_t x, uint16_t y,
                                  uint8_t accent)
 {
     den_ui_rect r;
-    int32_t dy;
-    int32_t dx;
     char mono[3];
     uint32_t mw;
     uint16_t mx;
@@ -95,22 +93,10 @@ void den_ui_artists_draw_tile_68(den_ui_frame *frame, uint16_t x, uint16_t y,
     den_ui_art_soft_card(frame, x, y, DEN_UI_ARTISTS_TILE_SIZE,
                           DEN_UI_ARTISTS_TILE_SIZE);
 
-    /* Subtle vinyl ring (r=18 at centre (x+34, y+30)) */
-    for (dy = -18; dy <= 18; dy++)
-    {
-        for (dx = -18; dx <= 18; dx++)
-        {
-            int32_t d2 = (dx * dx) + (dy * dy);
-            if ((d2 >= 289) && (d2 <= 340))
-            {
-                r.x = (uint16_t)((int32_t)x + 34 + dx);
-                r.y = (uint16_t)((int32_t)y + 30 + dy);
-                r.w = 1u;
-                r.h = 1u;
-                (void)den_ui_fill(frame, r, DEN_UI_HAIRLINE_ROLE);
-            }
-        }
-    }
+    /* Subtle vinyl ring (289 <= d2 <= 340 at centre (x+34, y+30)): one
+     * scanline annulus instead of ~160 one-pixel fills, same pixels. */
+    den_ui_art_ring(frame, (int32_t)x + 34, (int32_t)y + 30, 340, 288,
+                    frame->palette->rgb[DEN_UI_HAIRLINE_ROLE]);
 
     derive_monogram(monogram, name, mono);
     mw = den_ui_type_width(DEN_UI_NAME, mono);

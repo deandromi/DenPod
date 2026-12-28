@@ -357,6 +357,66 @@ static int test_sync_first_row_large_jumps(void)
     return 0;
 }
 
+static uint32_t list_hash(void)
+{
+    uint32_t h = 2166136261u;
+    uint32_t i;
+
+    for (i = 0u; i < DEN_FB_PIXELS; ++i)
+    {
+        h = (h ^ pixels[i]) * 16777619u;
+    }
+    return h;
+}
+
+/* The list rides the shared row-offset glide while a wheel scroll is
+ * active, and draws exactly as before once it settles. */
+static int test_list_draw_rides_the_scroll_glide(void)
+{
+    den_ui_list list;
+    uint32_t rest;
+    uint32_t glided;
+
+    reset();
+    den_ui_list_init(&list, items, 8u);
+    den_ui_list_select(&list, 0u);
+    CHECK_EQ(den_ui_list_draw(&frame, &list), DEN_OK);
+    rest = list_hash();
+
+    /* Full travel downward: every row moves down by exactly one row. */
+    reset();
+    den_ui_list_init(&list, items, 8u);
+    den_ui_list_select(&list, 0u);
+    frame.motion.scroll = 1;
+    frame.motion.progress = 0u;
+    CHECK_EQ(den_ui_list_draw(&frame, &list), DEN_OK);
+    glided = list_hash();
+    CHECK(glided != rest);
+    CHECK_EQ(pixel(1u, 12u), 0xFFFFu); /* the old bar position is clear */
+    CHECK_EQ(pixel(1u, (uint16_t)(12u + DEN_UI_ROW)),
+             palette.rgb[DEN_UI_ACCENT]);
+
+    /* Settled: byte-identical to the rest frame. */
+    reset();
+    den_ui_list_init(&list, items, 8u);
+    den_ui_list_select(&list, 0u);
+    frame.motion.scroll = 1;
+    frame.motion.progress = 256u;
+    CHECK_EQ(den_ui_list_draw(&frame, &list), DEN_OK);
+    CHECK_EQ(list_hash(), rest);
+
+    /* Full travel upward: the top row slides off instead of wrapping. */
+    reset();
+    den_ui_list_init(&list, items, 8u);
+    den_ui_list_select(&list, 0u);
+    frame.motion.scroll = -1;
+    frame.motion.progress = 0u;
+    CHECK_EQ(den_ui_list_draw(&frame, &list), DEN_OK);
+    CHECK(list_hash() != rest);
+    CHECK(list_hash() != glided);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"init", test_init},
     {"select is clamped", test_select_is_clamped},
@@ -372,7 +432,9 @@ static const struct den_test_case cases[] = {
     {"an empty list is not an error", test_an_empty_list_is_not_an_error},
     {"the window scrolls", test_the_window_scrolls},
     {"ladder overlay", test_ladder_overlay},
-    {"sync first row large jumps", test_sync_first_row_large_jumps}
+    {"sync first row large jumps", test_sync_first_row_large_jumps},
+    {"list draw rides the scroll glide and settles",
+     test_list_draw_rides_the_scroll_glide}
 };
 
 int main(void)
