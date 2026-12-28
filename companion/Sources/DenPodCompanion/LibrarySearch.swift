@@ -22,13 +22,35 @@ public enum LibrarySearch {
     /// and "UNKNOWN" finds "Unknown". Whitespace runs collapse to one space
     /// and the ends are trimmed; the separator below is not whitespace, so
     /// folded fields cannot fuse into a token that was never typed.
+    ///
+    /// Control characters are stripped (C6): a folded field must never
+    /// contain `fieldSeparator` itself, or metadata like an artist
+    /// "a\u{1F}b" could collide with a different artist/title split of the
+    /// same joined key (in `LinerNoteSubject.storageKey`) or let a query
+    /// token span a field boundary. Stripping — not replacing — keeps the
+    /// output byte-identical for every string that carries no control
+    /// characters, so existing storage keys and haystacks are stable; only
+    /// the previously ambiguous inputs change.
     public static func folded(_ text: String) -> String {
         let lowered = text
             .folding(options: [.caseInsensitive, .diacriticInsensitive],
                      locale: Locale(identifier: "en_US"))
-        return lowered
+        let collapsed = lowered
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
+        guard collapsed.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0)
+        }) else {
+            return collapsed
+        }
+        var stripped = String()
+        stripped.reserveCapacity(collapsed.count)
+        for scalar in collapsed.unicodeScalars {
+            if !CharacterSet.controlCharacters.contains(scalar) {
+                stripped.unicodeScalars.append(scalar)
+            }
+        }
+        return stripped
     }
 
     /// The separator between folded fields inside one haystack. A control

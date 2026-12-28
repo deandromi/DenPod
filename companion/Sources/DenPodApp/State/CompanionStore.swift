@@ -110,7 +110,16 @@ public final class CompanionStore {
 
     public var convertAllToAAC320: Bool = false {
         didSet {
-            if oldValue != convertAllToAAC320 { recomputePlan() }
+            if oldValue != convertAllToAAC320 {
+                // CC13: the staged path is a staging-time fact, but the
+                // planner picks the container from the switch as it stands at
+                // plan time. Re-derive the staged paths so a track staged as
+                // `.m4a` under the switch is never planned, after the switch
+                // turns off, as a plain copy of its original bytes under that
+                // `.m4a` name.
+                rederiveStagedDestinationPaths()
+                recomputePlan()
+            }
             persistPreferences()
         }
     }
@@ -239,6 +248,14 @@ public final class CompanionStore {
     /// mid-flight would read the same outbox and send the same plays again,
     /// so it is refused rather than queued.
     public internal(set) var isFlushingScrobbles: Bool = false
+    /// True while a 0xDF state-log import is in flight. A second import asked
+    /// for mid-flight would interleave its awaits with the first one's
+    /// snapshot, index-cache, pin and watermark mutations, so it is refused
+    /// rather than queued (PI4) — the same single-flight rule
+    /// `isFlushingScrobbles` gives the flush. The two guards cross-refuse, so
+    /// an import and a flush never run their store read-modify-writes
+    /// concurrently (CC12).
+    public internal(set) var isImportingStateLog: Bool = false
     /// Identities the service accepted this session whose local cleanup is
     /// unconfirmed, for the case no volume is mounted to hold
     /// `ScrobbleHistoryStore`'s tombstone file. Session memory only: a

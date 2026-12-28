@@ -214,10 +214,14 @@ public enum DenPodCoverWriter {
                 "cover112 is \(images.cover112.count) bytes, not \(bytes112)")
         }
 
-        let directory = Self.directory(in: mountURL)
+        // The Covers directory is created only through the verified helper:
+        // a `Covers` symlink — or any symlink component between the mount and
+        // the directory — is refused before AND after creation, so no cover is
+        // ever written outside the mounted volume (C2/CC7 class).
+        let directory: URL
         do {
-            try FileManager.default.createDirectory(at: directory,
-                                                    withIntermediateDirectories: true)
+            directory = try SafeMountPath.createVerifiedDirectory(
+                Self.directory(in: mountURL), relativeTo: mountURL)
         } catch {
             throw CoverError.writeFailed(error.localizedDescription)
         }
@@ -233,29 +237,45 @@ public enum DenPodCoverWriter {
         var rollbackStack: [(url: URL, prior: Data?, existed: Bool)] = []
         do {
             for file in files {
-                if isAlreadyWritten(file.data, at: file.url) {
+                // Refuse a symlinked destination before anything reads or
+                // writes through it; the verified standardized URL is what
+                // every operation below uses.
+                let verifiedFile: URL
+                do {
+                    verifiedFile = try SafeMountPath.verifiedFileURL(file.url,
+                                                                     relativeTo: mountURL)
+                } catch {
+                    throw CoverError.writeFailed(error.localizedDescription)
+                }
+                if isAlreadyWritten(file.data, at: verifiedFile) {
                     continue
                 }
-                let prior = try? Data(contentsOf: file.url)
-                let existed = FileManager.default.fileExists(atPath: file.url.path)
-                let temporary = try writeTemporary(file.data, for: file.url,
+                // The prior generation is read through the same verified path,
+                // capped at the larger cover size, so a symlinked or oversized
+                // pre-existing file is never loaded (and never rolled back
+                // through).
+                let prior = try? SafeMountPath.readVerifiedFile(
+                    verifiedFile, relativeTo: mountURL,
+                    maximumBytes: max(bytes68, bytes112))
+                let existed = FileManager.default.fileExists(atPath: verifiedFile.path)
+                let temporary = try writeTemporary(file.data, for: verifiedFile,
                                                    in: directory)
                 do {
-                    try publishGuard?(file.url)
-                    try publish(temporary, to: file.url)
+                    try publishGuard?(verifiedFile)
+                    try publish(temporary, to: verifiedFile)
                     // The published file must read back at the exact length.
                     guard let attributes = try? FileManager.default.attributesOfItem(
-                              atPath: file.url.path),
+                              atPath: verifiedFile.path),
                           let size = attributes[.size] as? NSNumber,
                           size.intValue == file.data.count else {
                         throw CoverError.wrongLength(
-                            "\(file.url.lastPathComponent) is not \(file.data.count) bytes")
+                            "\(verifiedFile.lastPathComponent) is not \(file.data.count) bytes")
                     }
                 } catch {
                     try? FileManager.default.removeItem(at: temporary)
                     throw error
                 }
-                rollbackStack.append((file.url, prior, existed))
+                rollbackStack.append((verifiedFile, prior, existed))
             }
         } catch {
             // Roll back every publish this run made, newest first, so the

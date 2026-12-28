@@ -28,6 +28,15 @@
 //     rewrites exactly that set, so a reader that wants the current state keeps
 //     the latest record it saw per frame key instead of replaying every append.
 //
+// Pins are the one module with its own supersession rule (`prefs_visit_pin`
+// and `den_prefs_load_pins` in `den_prefs.c`): a pin record counts only when
+// its payload hash and sequence are non-zero and its frame key equals
+// `(sequence - 1) mod 64` (`DEN_PREFS_PIN_RING_SLOTS`), a ring slot is
+// replaced only by a strictly newer sequence, and the live set is the window
+// of the `min(newest, 64)` most recent sequences whose slot still holds
+// exactly that sequence. This reader mirrors all three, so invalid, sparse,
+// foreign or out-of-order records resolve exactly as the device resolves them.
+//
 // The file is streamed, never loaded: a 64 MB partition costs two 20-byte header
 // reads and then one frame at a time. A 32 MB `Data` argument is already in
 // memory, so the memory path indexes it without making a second copy.
@@ -89,7 +98,12 @@ public struct StateLogSnapshot: Equatable, Sendable {
     public let lastFailure: StateLogFailure?
     /// The live 32-slot scrobble ring, sorted by sequence ascending.
     public let scrobbles: [StateLogScrobble]
-    /// The live 32-slot pin ring, sorted by sequence ascending.
+    /// The live pin ring, sorted by sequence ascending: the window of the
+    /// `min(newest, 64)` most recent pin sequences whose 64-slot ring slot
+    /// still holds exactly that sequence, exactly as `den_prefs_load_pins`
+    /// returns them. A record with a zero hash, a zero sequence, or a frame
+    /// key that is not `(sequence - 1) mod 64` is not a pin and never appears
+    /// here, and an older record never replaces a newer one in its slot.
     public let pins: [DeviceMemoryPin]
 
     public init(activeBank: Int, sequence: UInt32, rawRecordCount: Int,
@@ -139,6 +153,10 @@ public enum StateLogReader {
     public static let frameHeaderBytes = 20
     public static let frameAreaOffset = 512
     public static let maxPayloadBytes = 1024
+
+    /// `DEN_PREFS_PIN_RING_SLOTS`: the firmware's pin ring has 64 slots, and a
+    /// pin record is valid only when its frame key is `(sequence - 1) mod 64`.
+    public static let pinRingSlots: UInt32 = 64
 
     static let bankMagic: UInt32 = 0x3142_4E44 // "DNB1" little-endian
     static let frameMagic: UInt32 = 0x3153_4E44 // "DNS1" little-endian
@@ -283,6 +301,7 @@ public enum StateLogReader {
         var failureLive: [UInt32: LiveFailure] = [:]
         var scrobbleLive: [UInt32: LiveScrobble] = [:]
         var pinLive: [UInt32: LivePin] = [:]
+        var newestPinSequence: UInt32 = 0
 
         while offset + frameHeaderBytes <= bankSize {
             let headerData = try source.read(at: bankOffset + offset,
@@ -324,7 +343,8 @@ public enum StateLogReader {
             let order = rawRecordCount
             decode(type: type, key: key, payload: payload, order: order,
                    resumeLive: &resumeLive, failureLive: &failureLive,
-                   scrobbleLive: &scrobbleLive, pinLive: &pinLive)
+                   scrobbleLive: &scrobbleLive, pinLive: &pinLive,
+                   newestPinSequence: &newestPinSequence)
             offset += frameHeaderBytes + Int(length)
         }
 
@@ -347,27 +367,37 @@ public enum StateLogReader {
             }
             .map(\.scrobble)
 
-        result.pins = pinLive.values
-            .sorted {
-                if $0.pin.sequence != $1.pin.sequence {
-                    return $0.pin.sequence < $1.pin.sequence
+        // `den_prefs_load_pins` emits the live window: the min(newest, 64)
+        // most recent sequence numbers, and only when the ring slot still
+        // holds exactly that sequence. The loop walks sequences ascending, so
+        // the result is already sorted by sequence.
+        if newestPinSequence > 0 {
+            let live = Int(min(newestPinSequence, pinRingSlots))
+            var pins: [DeviceMemoryPin] = []
+            for index in 0..<live {
+                let sequence = newestPinSequence - UInt32(live - 1 - index)
+                let key = (sequence - 1) & (pinRingSlots - 1)
+                if let livePin = pinLive[key], livePin.pin.sequence == sequence {
+                    pins.append(livePin.pin)
                 }
-                return $0.order < $1.order
             }
-            .map(\.pin)
+            result.pins = pins
+        }
 
         return result
     }
 
     /// The payload's meaning, from `den_prefs.c`. A known type with the wrong
     /// payload length is ignored, exactly as `prefs_visit` ignores it: it does
-    /// not erase the last record the module could read.
+    /// not erase the last record the module could read. Pins add `prefs_visit_pin`'s
+    /// own validation and newer-sequence-wins supersession on top.
     private static func decode(type: UInt16, key: UInt32, payload: [UInt8],
                                order: Int,
                                resumeLive: inout [UInt32: LiveResume],
                                failureLive: inout [UInt32: LiveFailure],
                                scrobbleLive: inout [UInt32: LiveScrobble],
-                               pinLive: inout [UInt32: LivePin]) {
+                               pinLive: inout [UInt32: LivePin],
+                               newestPinSequence: inout UInt32) {
         switch type {
         case 2 where payload.count == 12: // DEN_PREFS_TYPE_RESUME
             let high = u32(payload, 0)
@@ -391,9 +421,25 @@ public enum StateLogReader {
                                            sequence: u32(payload, 16),
                                            flags: u32(payload, 20)))
         case DeviceMemoryPin.stateLogRecordType: // DEN_PREFS_TYPE_PIN
-            if let pin = DeviceMemoryPin.decode(payload: payload) {
-                pinLive[key] = LivePin(order: order, pin: pin)
+            // `prefs_visit_pin`: a pin record counts only when its hash and
+            // sequence are non-zero and its frame key is exactly
+            // (sequence - 1) mod DEN_PREFS_PIN_RING_SLOTS (64). Anything else
+            // — foreign, sparse or corrupt — is ignored, not stored. The
+            // sequence check comes first so `sequence - 1` never underflows.
+            guard let pin = DeviceMemoryPin.decode(payload: payload),
+                  pin.contentHashLow != 0,
+                  pin.sequence != 0,
+                  key == ((pin.sequence - 1) & (pinRingSlots - 1))
+            else { break }
+            if pin.sequence > newestPinSequence {
+                newestPinSequence = pin.sequence
             }
+            // Newer sequence wins: an older or equal record never replaces
+            // the slot, exactly as `sequence > scan->slots[key].sequence`.
+            if let existing = pinLive[key], existing.pin.sequence >= pin.sequence {
+                break
+            }
+            pinLive[key] = LivePin(order: order, pin: pin)
         default:
             break
         }

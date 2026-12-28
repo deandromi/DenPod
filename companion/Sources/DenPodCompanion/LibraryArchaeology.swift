@@ -9,6 +9,15 @@
 // The optional audio pass opens source files for reading only (AVAudioFile)
 // and samples windows with a Hann-windowed Accelerate FFT; it never writes,
 // renames or modifies a file on disk.
+//
+// Album-level checks group by album title AND artist — the album artist when
+// the tag carries one, else the track artist — so two different artists'
+// equal-titled albums never merge into one group, while a compilation whose
+// tracks share one album artist stays a single album. Public track/disc
+// numbers outside 1...999 are ignored as absurd so a corrupt tag cannot drive
+// an unbounded range. When the disc tag is absent, an unambiguous "CD1" /
+// "Disc 2" path component derives the disc number; a declared track total
+// (TRCK "3/12") lets the missing-track check see a missing final track.
 
 import Accelerate
 import AVFoundation
@@ -71,8 +80,19 @@ public struct ArchaeologyTrackInput: Equatable, Sendable {
     public let artist: String?
     public let album: String?
 
+    /// Album artist, when the tag carries one. Album-level checks group by
+    /// album title and this artist (falling back to the track artist when it
+    /// is absent), so different artists' equal-titled albums stay separate
+    /// while a compilation sharing one album artist stays together.
+    public let albumArtist: String?
+
     /// One-based track number, or nil when the tag is absent.
     public let trackNumber: Int?
+
+    /// The number of tracks the disc declares (for example TRCK "3/12"), or
+    /// nil when unknown. This is what lets the missing-track check report a
+    /// missing FINAL track, which the highest present number alone cannot.
+    public let trackTotal: Int?
 
     /// One-based disc number, or nil/0 when the tag is absent.
     public let discNumber: Int?
@@ -101,7 +121,9 @@ public struct ArchaeologyTrackInput: Equatable, Sendable {
                 title: String? = nil,
                 artist: String? = nil,
                 album: String? = nil,
+                albumArtist: String? = nil,
                 trackNumber: Int? = nil,
+                trackTotal: Int? = nil,
                 discNumber: Int? = nil,
                 discTotal: Int? = nil,
                 durationMS: Int? = nil,
@@ -114,7 +136,9 @@ public struct ArchaeologyTrackInput: Equatable, Sendable {
         self.title = title
         self.artist = artist
         self.album = album
+        self.albumArtist = albumArtist
         self.trackNumber = trackNumber
+        self.trackTotal = trackTotal
         self.discNumber = discNumber
         self.discTotal = discTotal
         self.durationMS = durationMS
@@ -220,6 +244,16 @@ public enum LibraryArchaeology {
 
     public static let upsamplingEnergyFractionThreshold = 0.995
 
+    /// Largest track number the checks will reason about. Public track inputs
+    /// outside `1...maximumReasonableTrackNumber` are ignored as absurd, so a
+    /// corrupt or hostile tag cannot make the checks iterate or allocate an
+    /// unbounded `(1...highest)` range.
+    public static let maximumReasonableTrackNumber = 999
+
+    /// Largest disc number the checks will reason about; see
+    /// `maximumReasonableTrackNumber`.
+    public static let maximumReasonableDiscNumber = 999
+
     /// Scan a library snapshot and return plain-language findings. The call is
     /// synchronous, deterministic and read-only: no source file is written,
     /// renamed, moved or modified.
@@ -238,41 +272,68 @@ public enum LibraryArchaeology {
 
     // MARK: album-level checks
 
+    /// Album-level checks group by album title AND artist: the album artist
+    /// when the tag carries one, else the track artist. Two different
+    /// artists' equal-titled albums are different albums, while a compilation
+    /// whose tracks share one album artist stays together even though its
+    /// track artists differ. Callers that hold an album-artist tag should pass
+    /// it as `albumArtist` so compilations are not split by track artist.
+    private struct AlbumGroup: Hashable {
+        let album: String
+        let artist: String
+    }
+
     private static func albumFindings(_ inputs: [ArchaeologyTrackInput]) -> [ArchaeologyFinding] {
-        var grouped: [String: [ArchaeologyTrackInput]] = [:]
+        var grouped: [AlbumGroup: [ArchaeologyTrackInput]] = [:]
         for track in inputs {
-            let key = normalised(track.album)
-            guard !key.isEmpty else { continue }
+            let album = normalised(track.album)
+            guard !album.isEmpty else { continue }
+            let key = AlbumGroup(album: album, artist: groupArtistKey(track))
             grouped[key, default: []].append(track)
         }
 
         var findings: [ArchaeologyFinding] = []
-        for key in grouped.keys.sorted() {
+        for key in grouped.keys.sorted(by: { ($0.album, $0.artist) < ($1.album, $1.artist) }) {
             guard let tracks = grouped[key] else { continue }
             let albumName = displayAlbum(tracks)
+            let artistName = displayGroupArtist(tracks)
+            // Length-prefixed components keep the finding ID unambiguous even
+            // when album or artist names contain the separator characters.
+            let groupID = encodedIDComponents([key.album, key.artist])
             let sortedTracks = tracks.sorted { lhs, rhs in
                 lhs.path == rhs.path ? lhs.contentHash.hex < rhs.contentHash.hex : lhs.path < rhs.path
             }
 
-            findings.append(contentsOf: missingTrackFindings(albumKey: key,
+            findings.append(contentsOf: missingTrackFindings(groupID: groupID,
                                                              albumName: albumName,
+                                                             artistName: artistName,
                                                              tracks: sortedTracks))
-            findings.append(contentsOf: discNumberingFindings(albumKey: key,
+            findings.append(contentsOf: discNumberingFindings(groupID: groupID,
                                                               albumName: albumName,
+                                                              artistName: artistName,
                                                               tracks: sortedTracks))
-            findings.append(contentsOf: coverFindings(albumKey: key,
+            findings.append(contentsOf: coverFindings(groupID: groupID,
                                                       albumName: albumName,
+                                                      artistName: artistName,
                                                       tracks: sortedTracks))
         }
         return findings
     }
 
-    private static func missingTrackFindings(albumKey: String,
+    /// The folded artist an album group is keyed by: the album artist when
+    /// present, else the track artist.
+    private static func groupArtistKey(_ track: ArchaeologyTrackInput) -> String {
+        let albumArtist = normalised(track.albumArtist)
+        return albumArtist.isEmpty ? normalised(track.artist) : albumArtist
+    }
+
+    private static func missingTrackFindings(groupID: String,
                                              albumName: String,
+                                             artistName: String,
                                              tracks: [ArchaeologyTrackInput]) -> [ArchaeologyFinding] {
         var byDisc: [Int: [ArchaeologyTrackInput]] = [:]
         for track in tracks {
-            let disc = track.discNumber.flatMap { $0 > 0 ? $0 : nil } ?? 1
+            let disc = effectiveDiscNumber(track) ?? 1
             byDisc[disc, default: []].append(track)
         }
 
@@ -280,25 +341,42 @@ public enum LibraryArchaeology {
         for disc in byDisc.keys.sorted() {
             guard let discTracks = byDisc[disc] else { continue }
             var presentNumbers: Set<Int> = []
+            var declaredTotal = 0
             for track in discTracks {
-                if let number = track.trackNumber, number > 0 {
+                if let number = sanePositive(track.trackNumber,
+                                             maximum: maximumReasonableTrackNumber) {
                     presentNumbers.insert(number)
                 }
+                if let total = sanePositive(track.trackTotal,
+                                            maximum: maximumReasonableTrackNumber) {
+                    declaredTotal = max(declaredTotal, total)
+                }
             }
+            // With no numbered track there is nothing to compare a declared
+            // total against, so the check stays silent rather than claiming
+            // every track is missing.
             guard let highest = presentNumbers.max(), highest > 0 else { continue }
-            let missing = (1...highest).filter { !presentNumbers.contains($0) }
+            // A declared track total extends the search past the highest
+            // present number; that is the only way a missing FINAL track can
+            // be seen. Without one, the check can only see internal gaps —
+            // a limitation callers lift by passing `trackTotal`.
+            let expectedMax = max(highest, declaredTotal)
+            let missing = (1...expectedMax).filter { !presentNumbers.contains($0) }
             guard !missing.isEmpty else { continue }
 
             let presentSorted = presentNumbers.sorted()
             let missingLabel = missing.count == 1
                 ? "track \(missing[0])"
                 : "tracks \(numberList(missing))"
-            let explanation = "\"\(albumName)\" (disc \(disc)) appears to be missing \(missingLabel). "
+            var explanation = "\"\(albumName)\"\(artistPhrase(artistName)) (disc \(disc)) appears to be missing \(missingLabel). "
                 + "The tracks found on this disc are numbered \(numberList(presentSorted))."
+            if declaredTotal > highest {
+                explanation += " The disc declares \(declaredTotal) tracks."
+            }
             let (paths, hashes) = affected(discTracks)
             let noun = missing.count == 1 ? "track" : "tracks"
             findings.append(ArchaeologyFinding(
-                id: "\(ArchaeologyCategory.missingTracks.rawValue):\(albumKey):disc\(disc)",
+                id: "\(ArchaeologyCategory.missingTracks.rawValue):\(groupID):disc\(disc)",
                 category: .missingTracks,
                 severity: .warning,
                 title: "Missing \(noun) in \"\(albumName)\"",
@@ -309,24 +387,31 @@ public enum LibraryArchaeology {
         return findings
     }
 
-    private static func discNumberingFindings(albumKey: String,
+    private static func discNumberingFindings(groupID: String,
                                               albumName: String,
+                                              artistName: String,
                                               tracks: [ArchaeologyTrackInput]) -> [ArchaeologyFinding] {
-        let withDisc = tracks.filter { ($0.discNumber ?? 0) > 0 }
-        let withoutDisc = tracks.filter { ($0.discNumber ?? 0) <= 0 }
+        let withDisc = tracks.filter { effectiveDiscNumber($0) != nil }
+        let withoutDisc = tracks.filter { effectiveDiscNumber($0) == nil }
         let mixedPresence = !withDisc.isEmpty && !withoutDisc.isEmpty
 
-        let positiveDiscs = Set(withDisc.compactMap(\.discNumber))
+        let positiveDiscs = Set(withDisc.compactMap { effectiveDiscNumber($0) })
         let maxDisc = positiveDiscs.max() ?? 0
-        let declaredTotal = tracks.compactMap(\.discTotal).filter { $0 > 0 }.max() ?? 0
+        let declaredTotal = tracks.compactMap {
+            sanePositive($0.discTotal, maximum: maximumReasonableDiscNumber)
+        }.max() ?? 0
 
         let exceeding = tracks.filter { track in
-            guard let disc = track.discNumber, disc > 0 else { return false }
-            if let total = track.discTotal, total > 0, disc > total { return true }
+            guard let disc = effectiveDiscNumber(track) else { return false }
+            if let total = sanePositive(track.discTotal,
+                                        maximum: maximumReasonableDiscNumber),
+               disc > total { return true }
             if declaredTotal > 0, disc > declaredTotal { return true }
             return false
         }
 
+        // Both bounds are capped at maximumReasonableDiscNumber, so this range
+        // is bounded no matter what the public inputs claimed.
         let expectedMax = max(maxDisc, declaredTotal)
         let missingDiscs: [Int]
         if positiveDiscs.isEmpty || expectedMax == 0 {
@@ -342,7 +427,7 @@ public enum LibraryArchaeology {
             parts.append("Some tracks in this album have a disc number and others do not.")
         }
         if !exceeding.isEmpty {
-            let discs = Array(Set(exceeding.compactMap(\.discNumber))).sorted()
+            let discs = Array(Set(exceeding.compactMap { effectiveDiscNumber($0) })).sorted()
             let subject = discs.count == 1
                 ? "Disc number \(discs[0]) exceeds"
                 : "Disc numbers \(numberList(discs)) exceed"
@@ -364,27 +449,28 @@ public enum LibraryArchaeology {
 
         let (paths, hashes) = affected(tracks)
         return [ArchaeologyFinding(
-            id: "\(ArchaeologyCategory.inconsistentDiscNumbering.rawValue):\(albumKey)",
+            id: "\(ArchaeologyCategory.inconsistentDiscNumbering.rawValue):\(groupID)",
             category: .inconsistentDiscNumbering,
             severity: .warning,
             title: "Inconsistent disc numbering in \"\(albumName)\"",
-            explanation: "\"\(albumName)\": " + parts.joined(separator: " "),
+            explanation: "\"\(albumName)\"\(artistPhrase(artistName)): " + parts.joined(separator: " "),
             affectedPaths: paths,
             affectedHashes: hashes)]
     }
 
-    private static func coverFindings(albumKey: String,
+    private static func coverFindings(groupID: String,
                                       albumName: String,
+                                      artistName: String,
                                       tracks: [ArchaeologyTrackInput]) -> [ArchaeologyFinding] {
         let covered = tracks.filter { $0.coverHash != nil }
         let distinctCovers = Set(covered.compactMap(\.coverHash))
         guard distinctCovers.count > 1 else { return [] }
 
         let (paths, hashes) = affected(covered)
-        let explanation = "\"\(albumName)\" has \(distinctCovers.count) different cover images "
+        let explanation = "\"\(albumName)\"\(artistPhrase(artistName)) has \(distinctCovers.count) different cover images "
             + "attached to its tracks. Tracks in the same album usually share one cover."
         return [ArchaeologyFinding(
-            id: "\(ArchaeologyCategory.mismatchedCovers.rawValue):\(albumKey)",
+            id: "\(ArchaeologyCategory.mismatchedCovers.rawValue):\(groupID)",
             category: .mismatchedCovers,
             severity: .warning,
             title: "Mismatched covers in \"\(albumName)\"",
@@ -469,7 +555,7 @@ public enum LibraryArchaeology {
                     + "different names or on different albums."
                 let (paths, hashes) = affected([lhs.input, rhs.input])
                 findings.append(ArchaeologyFinding(
-                    id: "\(ArchaeologyCategory.duplicateRecordings.rawValue):\(paths.joined(separator: "|"))",
+                    id: "\(ArchaeologyCategory.duplicateRecordings.rawValue):\(encodedIDComponents(paths))",
                     category: .duplicateRecordings,
                     severity: .warning,
                     title: "Possible duplicate recordings: \"\(labelA)\" and \"\(labelB)\"",
@@ -586,7 +672,7 @@ public enum LibraryArchaeology {
                 + "loudness-war remaster."
             let (paths, hashes) = affected([lhs.input, rhs.input])
             findings.append(ArchaeologyFinding(
-                id: "\(ArchaeologyCategory.distinctMasterings.rawValue):\(paths.joined(separator: "|"))",
+                id: "\(ArchaeologyCategory.distinctMasterings.rawValue):\(encodedIDComponents(paths))",
                 category: .distinctMasterings,
                 severity: .info,
                 title: title,
@@ -620,7 +706,7 @@ public enum LibraryArchaeology {
                 let label = displayTitle(track)
                 let (paths, hashes) = affected([track])
                 findings.append(ArchaeologyFinding(
-                    id: "\(ArchaeologyCategory.damagedAudio.rawValue):\(track.path)",
+                    id: "\(ArchaeologyCategory.damagedAudio.rawValue):\(encodedIDComponents([track.path]))",
                     category: .damagedAudio,
                     severity: .critical,
                     title: "Damaged or unreadable audio: \"\(label)\"",
@@ -631,7 +717,7 @@ public enum LibraryArchaeology {
                 let label = displayTitle(track)
                 let (paths, hashes) = affected([track])
                 findings.append(ArchaeologyFinding(
-                    id: "\(ArchaeologyCategory.suspectedUpsampling.rawValue):\(track.path)",
+                    id: "\(ArchaeologyCategory.suspectedUpsampling.rawValue):\(encodedIDComponents([track.path]))",
                     category: .suspectedUpsampling,
                     severity: .warning,
                     title: "Suspected upsampling: \"\(label)\"",
@@ -842,6 +928,78 @@ public enum LibraryArchaeology {
 
     // MARK: text and collection helpers
 
+    /// Join finding-ID components unambiguously: every component is prefixed
+    /// with its UTF-8 length, so two different component lists can never
+    /// serialize to the same string. A raw separator join collides — the path
+    /// lists ["Music/a", "Music/b|Music/c"] and ["Music/a|Music/b", "Music/c"]
+    /// both used to serialize as `Music/a|Music/b|Music/c`.
+    private static func encodedIDComponents(_ components: [String]) -> String {
+        components.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+    }
+
+    /// A positive Int inside the sane range, or nil. Public track/disc inputs
+    /// outside `1...maximum` are treated as absent so an absurd tag cannot
+    /// drive an unbounded `(1...highest)` / `(1...expectedMax)` range.
+    private static func sanePositive(_ value: Int?, maximum: Int) -> Int? {
+        guard let value, value > 0, value <= maximum else { return nil }
+        return value
+    }
+
+    /// The disc number the checks use for a track: the tag's disc number when
+    /// it is sane, else a disc marker derived from the library path, else nil.
+    private static func effectiveDiscNumber(_ track: ArchaeologyTrackInput) -> Int? {
+        if let disc = sanePositive(track.discNumber,
+                                   maximum: maximumReasonableDiscNumber) {
+            return disc
+        }
+        return discNumberDerived(fromPath: track.path)
+    }
+
+    /// Derive a one-based disc number from a library path when the disc tag is
+    /// absent. A path component that is exactly a disc marker — "CD1", "CD 2",
+    /// "Disc-3", "Disk 4" (case-insensitive, at most one separator) — names its
+    /// disc, and a component's file extension is ignored so "CD2.flac" also
+    /// marks disc 2. Returns nil when no component is a marker or when markers
+    /// conflict, so ordinary file names never invent a disc number. Disc
+    /// *totals* are not derived: no path signal states one unambiguously.
+    public static func discNumberDerived(fromPath path: String) -> Int? {
+        var found: Int?
+        for component in path.split(separator: "/", omittingEmptySubsequences: true) {
+            guard let number = discMarkerNumber(in: String(component)) else { continue }
+            if let existing = found, existing != number { return nil }
+            found = number
+        }
+        return found
+    }
+
+    /// The disc number a single path component marks, or nil when it is not an
+    /// unambiguous disc marker.
+    private static func discMarkerNumber(in component: String) -> Int? {
+        let lowered = component.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for text in [lowered, (lowered as NSString).deletingPathExtension] {
+            for prefix in ["disc", "disk", "cd"] {
+                guard text.hasPrefix(prefix) else { continue }
+                var rest = text.dropFirst(prefix.count)
+                if let first = rest.first,
+                   first == " " || first == "-" || first == "_" || first == "." {
+                    rest = rest.dropFirst()
+                }
+                let digits = rest.trimmingCharacters(in: .whitespaces)
+                guard !digits.isEmpty, digits.count <= 3,
+                      digits.allSatisfy({ $0.isNumber }),
+                      let number = Int(digits),
+                      number > 0, number <= maximumReasonableDiscNumber
+                else { continue }
+                return number
+            }
+        }
+        return nil
+    }
+
+    private static func artistPhrase(_ artistName: String) -> String {
+        artistName.isEmpty ? "" : " by \(artistName)"
+    }
+
     private static func normalised(_ value: String?) -> String {
         guard let value else { return "" }
         return LibrarySearch.folded(value)
@@ -869,6 +1027,22 @@ public enum LibraryArchaeology {
             if !album.isEmpty { return album }
         }
         return "Untitled album"
+    }
+
+    /// The display artist for an album group: the album artist when any track
+    /// carries one, else the first non-empty track artist. Shown next to the
+    /// album name so equal-titled albums by different artists stay
+    /// distinguishable in a report.
+    private static func displayGroupArtist(_ tracks: [ArchaeologyTrackInput]) -> String {
+        for track in tracks {
+            let albumArtist = trimmed(track.albumArtist)
+            if !albumArtist.isEmpty { return albumArtist }
+        }
+        for track in tracks {
+            let artist = trimmed(track.artist)
+            if !artist.isEmpty { return artist }
+        }
+        return ""
     }
 
     private static func numberList(_ numbers: [Int]) -> String {

@@ -28,6 +28,7 @@ struct BoxSetsXRayView: View {
 
     @Environment(CompanionStore.self) private var store
     let infos: [ContentHash: DiscoverTrackInfo]
+    let isLoadingLibrary: Bool
 
     private let boxSetStore = DigitalBoxSetStore()
 
@@ -47,6 +48,13 @@ struct BoxSetsXRayView: View {
 
     private var orderedTracks: [DiscoverTrackInfo] {
         DiscoverLibrary.orderedTracks(store.libraryTracks, infos: infos)
+    }
+
+    /// DJ2: box-set creation and credits consume `infos`, so both wait for
+    /// metadata readiness instead of capturing empty tags.
+    private var readiness: DiscoverLibraryReadiness {
+        DiscoverLibraryReadiness(isLoading: isLoadingLibrary,
+                                 trackCount: store.libraryTracks.count)
     }
 
     var body: some View {
@@ -124,7 +132,11 @@ struct BoxSetsXRayView: View {
                 DiscoverActionButton(title: "Create",
                                      systemImage: "plus",
                                      action: createBoxSet)
-                    .disabled(store.libraryTracks.isEmpty)
+                    .disabled(!readiness.isReady)
+            }
+
+            if let pendingNote = readiness.pendingNote {
+                DiscoverStatusNote(message: pendingNote)
             }
 
             DiscoverMetaText("Matching music tracks are grouped by album into studio-album sections.")
@@ -321,7 +333,10 @@ struct BoxSetsXRayView: View {
                     DiscoverActionButton(title: "Add Credit",
                                          systemImage: "plus",
                                          action: addCredit)
-                        .disabled(creditTrackHash == nil)
+                        .disabled(creditTrackHash == nil || !readiness.isReady)
+                }
+                if let pendingNote = readiness.pendingNote {
+                    DiscoverStatusNote(message: pendingNote)
                 }
             }
         }
@@ -433,6 +448,10 @@ struct BoxSetsXRayView: View {
     }
 
     private func createBoxSet() {
+        guard readiness.isReady else {
+            statusMessage = readiness.blockedNote
+            return
+        }
         let draft: DigitalBoxSet
         do {
             draft = try BoxSetDraftBuilder.makeBoxSet(
@@ -459,8 +478,22 @@ struct BoxSetsXRayView: View {
 
     private func deleteBoxSet(_ boxSet: DigitalBoxSet) {
         do {
+            // BA1: never claim "Deleted" unless the store actually removed
+            // the set — `delete(id:)` no-ops silently for a missing id.
+            guard boxSetStore.loadAll().contains(where: { $0.id == boxSet.id }) else {
+                reloadBoxSets()
+                if selectedBoxSetID == boxSet.id {
+                    selectedBoxSetID = boxSets.first?.id
+                }
+                statusMessage = "“\(boxSet.title)” is no longer in the store — nothing was deleted."
+                return
+            }
             try boxSetStore.delete(id: boxSet.id)
             reloadBoxSets()
+            guard !boxSets.contains(where: { $0.id == boxSet.id }) else {
+                statusMessage = "Couldn’t delete “\(boxSet.title)” — it is still stored."
+                return
+            }
             if selectedBoxSetID == boxSet.id {
                 selectedBoxSetID = boxSets.first?.id
             }
@@ -474,6 +507,7 @@ struct BoxSetsXRayView: View {
         guard let playlistText = BoxSetPlaylistExporter.playlistText(
             boxSet: boxSet,
             library: store.libraryTracks,
+            convertAllToAAC320: store.convertAllToAAC320,
             store: boxSetStore
         ) else {
             statusMessage = "No tracks in “\(boxSet.title)” are in the current library."
@@ -509,6 +543,10 @@ struct BoxSetsXRayView: View {
     }
 
     private func addCredit() {
+        guard readiness.isReady else {
+            statusMessage = readiness.blockedNote
+            return
+        }
         guard let hash = creditTrackHash,
               let info = orderedTracks.first(where: { $0.track.contentHash == hash }) else {
             statusMessage = "Choose a track first."

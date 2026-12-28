@@ -2,6 +2,11 @@ import Accelerate
 import AVFoundation
 import Foundation
 
+/// The fixed on-disk size of both the `.dna` and `.sim` sidecar records.
+/// Also used as the read cap so an oversized file is refused before its
+/// bytes are loaded into memory.
+private let sonicSidecarByteCount = 128
+
 /// A fixed-size offline descriptor. No names, genre labels or artwork enter the analysis.
 public struct SonicDNA: Equatable, Sendable {
     public let hash: UInt64
@@ -121,19 +126,27 @@ public struct SonicDNA: Equatable, Sendable {
 
     public static func cached(hash: UInt64, mount: URL) -> Self? {
         let url = fileURL(hash: hash, mount: mount)
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]),
-              values.fileSize == 128, values.isSymbolicLink != true,
-              let data = try? Data(contentsOf: url) else { return nil }
+        // Read through the canonical mount-containment helper: it refuses
+        // symlink components and symlink targets, non-regular files and
+        // files over the record-size cap BEFORE loading bytes. An absent or
+        // unsafe path reads as nil, as before.
+        guard let data = try? SafeMountPath.readVerifiedFile(
+            url, relativeTo: mount, maximumBytes: sonicSidecarByteCount
+        ) else { return nil }
         return decode(data, hash: hash)
     }
 
     public func write(to mount: URL) throws {
         let url = Self.fileURL(hash: hash, mount: mount)
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard directory.resolvingSymlinksInPath().deletingLastPathComponent().path ==
-              mount.resolvingSymlinksInPath().path else { throw CocoaError(.fileWriteNoPermission) }
-        try encoded.write(to: url, options: .atomic)
+        // Create the Covers directory only after verifying it stays inside
+        // the mount (and re-verify after creation), then write through the
+        // verified file URL. SafeMountPathError propagates when the path
+        // escapes the mount or crosses a symlink.
+        _ = try SafeMountPath.createVerifiedDirectory(
+            url.deletingLastPathComponent(), relativeTo: mount)
+        let verifiedURL = try SafeMountPath.verifiedFileURL(url,
+                                                            relativeTo: mount)
+        try encoded.write(to: verifiedURL, options: .atomic)
         guard Self.cached(hash: hash, mount: mount) == self else { throw CocoaError(.fileWriteUnknown) }
     }
 
@@ -239,7 +252,12 @@ public struct SonicDNAMatch: Equatable, Sendable {
 
     public init(hash: UInt64, similarityPercent: UInt8) {
         self.hash = hash
-        self.similarityPercent = similarityPercent
+        // The `.sim` record stores whole percentages 0...100. Clamp at
+        // init so the accepted value, the encoded byte and the decoded
+        // read-back all agree; previously 101...255 were accepted, clamped
+        // only at encode time, and the post-write read-back comparison then
+        // threw after the file had already been written.
+        self.similarityPercent = min(similarityPercent, 100)
     }
 }
 
@@ -310,26 +328,28 @@ public struct SonicDNAMatches: Equatable, Sendable {
     }
 
     /// The cached sidecar for `hash`, or nil when the file is absent, a
-    /// symlink, the wrong size, or fails `decode`.
+    /// symlink, outside the mount, the wrong size, or fails `decode`.
     public static func cached(hash: UInt64, mount: URL) -> Self? {
         let url = fileURL(hash: hash, mount: mount)
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey]),
-              values.fileSize == 128, values.isSymbolicLink != true,
-              let data = try? Data(contentsOf: url)
-        else { return nil }
+        // Same canonical containment read as `SonicDNA.cached`: symlink
+        // chains, non-regular files and oversized files are refused before
+        // any bytes are loaded; unsafe or absent paths read as nil.
+        guard let data = try? SafeMountPath.readVerifiedFile(
+            url, relativeTo: mount, maximumBytes: sonicSidecarByteCount
+        ) else { return nil }
         return decode(data, hash: hash)
     }
 
-    /// Atomic write with the same symlink guard and read-back verification
-    /// `SonicDNA.write(to:)` uses.
+    /// Atomic write through the canonical mount-containment helper (verified
+    /// directory creation plus verified file URL) with read-back
+    /// verification, matching `SonicDNA.write(to:)`.
     public func write(to mount: URL) throws {
         let url = Self.fileURL(hash: sourceHash, mount: mount)
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard directory.resolvingSymlinksInPath().deletingLastPathComponent().path ==
-              mount.resolvingSymlinksInPath().path
-        else { throw CocoaError(.fileWriteNoPermission) }
-        try encoded.write(to: url, options: .atomic)
+        _ = try SafeMountPath.createVerifiedDirectory(
+            url.deletingLastPathComponent(), relativeTo: mount)
+        let verifiedURL = try SafeMountPath.verifiedFileURL(url,
+                                                            relativeTo: mount)
+        try encoded.write(to: verifiedURL, options: .atomic)
         guard Self.cached(hash: sourceHash, mount: mount) == self
         else { throw CocoaError(.fileWriteUnknown) }
     }

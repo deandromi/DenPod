@@ -4,6 +4,27 @@ import Foundation
 import SwiftUI
 import DenPodCompanion
 
+/// The most a lyric sidecar read may take, in bytes. Timed lyrics are a few
+/// KB; a sidecar past this cap is refused rather than read without bound (C1).
+let maxLyricSidecarBytes = 1_048_576
+
+/// Read a lyric sidecar with bounded, symlink-refusing I/O (C1): a symlink, a
+/// non-regular file, an unreadable size, or a file past `maxLyricSidecarBytes`
+/// is refused instead of followed or read without limit.
+func readLyricSidecarBounded(at url: URL) -> Data? {
+    let keys: Set<URLResourceKey> = [
+        .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+    ]
+    guard let values = try? url.resourceValues(forKeys: keys),
+          values.isRegularFile == true,
+          values.isSymbolicLink != true,
+          let size = values.fileSize,
+          size >= 0, size <= maxLyricSidecarBytes else {
+        return nil
+    }
+    return try? Data(contentsOf: url)
+}
+
 extension CompanionStore {
     func evictFetchedCoversIfNeeded() {
         guard !isEvictingCovers, fetchedCovers.count > 64 else { return }
@@ -372,26 +393,37 @@ extension CompanionStore {
     /// The normalisation itself is `DenPodLyrics`' — this is only the
     /// finding. It runs here, when the file is added, so the warnings are
     /// the store's from the first plan on.
-    func prepareLyrics(for url: URL) -> LyricsPreparation? {
-        if let sidecar = DenPodLyrics.sidecarURL(forAudioURL: url),
-           let data = try? Data(contentsOf: sidecar) {
-            return DenPodLyrics.prepare(data: data)
-        }
-        if let embedded = DenPodLyrics.embeddedLyrics(at: url) {
-            return DenPodLyrics.prepare(text: embedded)
-        }
-        return nil
+    ///
+    /// The whole lookup — the sidecar directory listing, the bounded sidecar
+    /// read and the embedded-tag scan — runs on a detached task: none of it
+    /// may block the main actor (C1).
+    func prepareLyrics(for url: URL) async -> LyricsPreparation? {
+        await Task.detached(priority: .utility) {
+            if let sidecar = DenPodLyrics.sidecarURL(forAudioURL: url),
+               let data = readLyricSidecarBounded(at: sidecar) {
+                return DenPodLyrics.prepare(data: data)
+            }
+            if let embedded = DenPodLyrics.embeddedLyrics(at: url) {
+                return DenPodLyrics.prepare(text: embedded)
+            }
+            return nil
+        }.value
     }
     /// Load the timed lyric lines for a track: the sidecar `.lrc` beside
     /// the local audio file or on the connected device mount, or the
     /// file's own embedded timed lyrics. Parsed without the device's
     /// 96-line cap so Companion search covers the whole song.
+    ///
+    /// The sidecar read is bounded and refuses symlinks (C1). The sidecar
+    /// directory listing and the embedded-tag scan still touch the disk on
+    /// the calling actor, so a caller that can await should prefer
+    /// `loadLyricsLinesAsync(for:)`, which runs the whole lookup detached.
     public func loadLyricsLines(for track: Track) -> [LyricsLine] {
         guard let file = localFileURL(for: track) else { return [] }
 
         // Sidecar first (§7.5's file-first order).
         if let sidecar = DenPodLyrics.sidecarURL(forAudioURL: file),
-           let data = try? Data(contentsOf: sidecar) {
+           let data = readLyricSidecarBounded(at: sidecar) {
             let lines = DenPodLyrics.parseTimedLines(from: data)
             if !lines.isEmpty { return lines }
         }
@@ -402,5 +434,23 @@ extension CompanionStore {
         }
 
         return []
+    }
+
+    /// `loadLyricsLines(for:)` with the entire lookup — sidecar directory
+    /// listing, bounded sidecar read and embedded-tag scan — running on a
+    /// detached task instead of the main actor (C1).
+    public func loadLyricsLinesAsync(for track: Track) async -> [LyricsLine] {
+        guard let file = localFileURL(for: track) else { return [] }
+        return await Task.detached(priority: .utility) {
+            if let sidecar = DenPodLyrics.sidecarURL(forAudioURL: file),
+               let data = readLyricSidecarBounded(at: sidecar) {
+                let lines = DenPodLyrics.parseTimedLines(from: data)
+                if !lines.isEmpty { return lines }
+            }
+            if let embedded = DenPodLyrics.embeddedLyrics(at: file) {
+                return DenPodLyrics.parseTimedLines(from: embedded)
+            }
+            return []
+        }.value
     }
 }

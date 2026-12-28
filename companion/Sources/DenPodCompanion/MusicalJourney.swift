@@ -178,8 +178,19 @@ public enum MusicalJourney {
     }
 
     private static func sanitize(_ value: String) -> String {
-        value.replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
+        // Flatten the full Unicode newline class (CR, LF, VT, FF, NEL,
+        // U+2028, U+2029), not just CR/LF, so neither M3U labels nor paths
+        // can carry an embedded line separator that splits the export.
+        var flattened = String()
+        flattened.reserveCapacity(value.utf8.count)
+        for scalar in value.unicodeScalars {
+            if CharacterSet.newlines.contains(scalar) {
+                flattened.append(" ")
+            } else {
+                flattened.unicodeScalars.append(scalar)
+            }
+        }
+        return flattened
     }
 
     private static func makeM3U(tracks: [JourneyCandidate]) -> String {

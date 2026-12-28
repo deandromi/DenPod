@@ -10,6 +10,15 @@
 
 import Foundation
 
+/// Saturating addition for duration sums: same-sign overflow clamps to
+/// Int.max / Int.min instead of trapping, so extreme or hostile mixtape
+/// documents can never crash duration arithmetic.
+private func saturatedAdd(_ lhs: Int, _ rhs: Int) -> Int {
+    let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+    guard overflow else { return sum }
+    return (lhs >= 0 && rhs >= 0) ? Int.max : Int.min
+}
+
 // MARK: - cassette options
 
 public enum CassetteLength: Int, CaseIterable, Codable, Sendable {
@@ -88,11 +97,13 @@ public struct MixtapeDocument: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var sideADurationSeconds: Int {
-        sideA.reduce(0) { $0 + $1.durationSeconds }
+        // Negative durations count as zero and the sum saturates, so
+        // overflowing or hostile input clamps instead of trapping.
+        sideA.reduce(0) { saturatedAdd($0, max(0, $1.durationSeconds)) }
     }
 
     public var sideBDurationSeconds: Int {
-        sideB.reduce(0) { $0 + $1.durationSeconds }
+        sideB.reduce(0) { saturatedAdd($0, max(0, $1.durationSeconds)) }
     }
 
     public var sideAOverLimit: Bool {
@@ -198,7 +209,7 @@ public enum MixtapeStudio {
                 let display = spec.artist.isEmpty
                     ? spec.title
                     : "\(spec.artist) - \(spec.title)"
-                lines.append("#EXTINF:\(spec.durationSeconds),\(singleLine(display))")
+                lines.append("#EXTINF:\(max(0, spec.durationSeconds)),\(singleLine(display))")
                 if let note = spec.transitionNote,
                    !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     lines.append("# transition: \(singleLine(note))")
@@ -259,8 +270,16 @@ public enum MixtapeStudio {
     }
 
     private static func singleLine(_ text: String) -> String {
+        // Flatten the full Unicode newline class, not just CR/LF, so M3U
+        // metadata cannot carry an embedded line separator (VT, FF, NEL,
+        // U+2028, U+2029) that splits the exported playlist.
         text.replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\u{0B}", with: " ")
+            .replacingOccurrences(of: "\u{0C}", with: " ")
+            .replacingOccurrences(of: "\u{85}", with: " ")
+            .replacingOccurrences(of: "\u{2028}", with: " ")
+            .replacingOccurrences(of: "\u{2029}", with: " ")
     }
 }

@@ -761,7 +761,7 @@ final class ReviewFixTests: XCTestCase {
         let podcastStore = PodcastStore(
             directoryURL: sandbox.appendingPathComponent("Podcasts"))
         let corrupt = Data("not a podcast list".utf8)
-        try write(corrupt, to: podcastStore.fileURL)
+        _ = try write(corrupt, to: podcastStore.fileURL)
         let store = makeStore(podcastStore: podcastStore)
 
         store.podcastFeeds.append(PodcastFeed(

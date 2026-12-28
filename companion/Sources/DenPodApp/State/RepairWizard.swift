@@ -654,13 +654,21 @@ public final class RepairWizardController {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && $0.localizedCaseInsensitiveContains("lost+found") }
 
-        // 6. Relock what we unlocked, then eject.
+        // 6. Relock what we unlocked, then eject. The relock is verified
+        // against the live Service Mode state before it is recorded as
+        // success (CC4): a requester that returned without the device
+        // actually answering read-only must not be reported as relocked.
         phase = .ejecting
         var relocked = false
         if didUnlock {
             await relockRequester()
-            relocked = true
-            appendTranscript("Service Mode relocked read-only.")
+            let state = serviceModeStateProvider()
+            if state.isReadOnly || !state.isServiceMode {
+                relocked = true
+                appendTranscript("Service Mode relocked read-only.")
+            } else {
+                appendTranscript("Service Mode relock was not confirmed: the DenPod still reports writable. Do not disconnect it until it relocks.")
+            }
         }
         let eject = await helperRunner(["eject", disk], 45)
         appendTranscript(eject.displayText)

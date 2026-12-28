@@ -6,6 +6,8 @@ import DenPodCompanion
 struct TransitionCueRow: View {
     let transition: AudioCraftPlannedTransition
     let accent: Color
+    var isPreviewing: Bool = false
+    var onPreviewJoin: (() -> Void)? = nil
 
     private var cue: TransitionCue { transition.cue }
 
@@ -38,6 +40,22 @@ struct TransitionCueRow: View {
                             .foregroundStyle(DenPodTheme.muted)
                             .lineLimit(1)
                     }
+                }
+
+                Spacer(minLength: 12)
+
+                if let onPreviewJoin {
+                    DiscoverActionButton(
+                        title: isPreviewing ? "Stop Preview" : "Preview Join",
+                        systemImage: isPreviewing ? "stop" : "play",
+                        small: true,
+                        action: onPreviewJoin
+                    )
+                    .accessibilityLabel(
+                        isPreviewing
+                            ? "Stop preview of join \(transition.id + 1)"
+                            : "Preview join \(transition.id + 1): \(transition.fromTitle) to \(transition.toTitle)"
+                    )
                 }
             }
 

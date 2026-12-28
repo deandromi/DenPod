@@ -319,8 +319,25 @@ public enum DenPodIndexWriter {
     @discardableResult
     public static func write(_ tracks: [DenPodIndexTrack],
                              to url: URL) throws -> Summary {
+        // The index lives at the mount's root, so the file's own directory is
+        // the mount anchor: verification refuses a symlinked `denpod-index`
+        // and any resolved escape before a byte is written (C2/CC7 class).
+        try write(tracks, to: url, relativeTo: url.deletingLastPathComponent())
+    }
+
+    /// `write(_:to:)` with an explicit mount anchor, for callers that hold the
+    /// volume root (e.g. `DeviceBootstrap`). The target is verified with
+    /// `SafeMountPath.verifiedFileURL` — parent-chain containment plus a
+    /// refusal of a symlinked final component — and the verified standardized
+    /// URL is what every subsequent operation uses. Throws
+    /// `SafeMountPathError` when the path is unsafe.
+    @discardableResult
+    public static func write(_ tracks: [DenPodIndexTrack],
+                             to url: URL,
+                             relativeTo mount: URL) throws -> Summary {
+        let verifiedURL = try SafeMountPath.verifiedFileURL(url, relativeTo: mount)
         let data = try encode(tracks)
-        let directory = url.deletingLastPathComponent()
+        let directory = verifiedURL.deletingLastPathComponent()
         let temporary = directory.appendingPathComponent(
             ".\(fileName)-\(UUID().uuidString).tmp")
 
@@ -354,11 +371,11 @@ public enum DenPodIndexWriter {
         }
 
         do {
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url,
+            if FileManager.default.fileExists(atPath: verifiedURL.path) {
+                _ = try FileManager.default.replaceItemAt(verifiedURL,
                                                           withItemAt: temporary)
             } else {
-                try FileManager.default.moveItem(at: temporary, to: url)
+                try FileManager.default.moveItem(at: temporary, to: verifiedURL)
             }
         } catch {
             try? FileManager.default.removeItem(at: temporary)

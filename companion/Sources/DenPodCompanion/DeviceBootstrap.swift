@@ -146,20 +146,43 @@ public enum DeviceBootstrap {
             .appendingPathComponent(deviceJSONFileName)
     }
 
-    /// The record `device.json` would be read from. When `.denpod` is a
-    /// regular file (the old marker spelling `readFacts` also accepts) the
-    /// JSON goes into that file; otherwise it is `.denpod/device.json`.
-    private static func deviceJSONTargetURL(at mountURL: URL) -> URL {
+    /// The record `device.json` would be read from, verified against the mount.
+    ///
+    /// When `.denpod` is a regular file (the old marker spelling `readFacts`
+    /// also accepts) the JSON goes into that file; otherwise it is
+    /// `.denpod/device.json`. A `.denpod` that is a **symlink** — to a
+    /// directory or to a file — is refused with `SafeMountPathError` before
+    /// either spelling is chosen, so the legacy regular-file spelling is only
+    /// ever followed when it is a real regular file inside the mount (CC7).
+    private static func deviceJSONTargetURL(at mountURL: URL) throws -> URL {
         let marker = mountURL.appendingPathComponent(markerDirectoryName)
-        let values = try? marker.resourceValues(forKeys: [.isDirectoryKey])
-        if values?.isDirectory == false {
-            return marker
+        let verifiedMarker = try SafeMountPath.verifiedFileURL(marker,
+                                                               relativeTo: mountURL)
+        let values = try? verifiedMarker.resourceValues(
+            forKeys: [.isDirectoryKey, .isRegularFileKey])
+        if values?.isRegularFile == true {
+            // Legacy spelling: `.denpod` is a regular file holding the JSON.
+            // `verifiedFileURL` already refused it when it is a symlink.
+            return verifiedMarker
         }
-        return deviceJSONURL(at: mountURL)
+        // Missing, or a real directory: the JSON lives at `.denpod/device.json`,
+        // whose parent chain `verifiedFileURL` walks for symlink components.
+        return try SafeMountPath.verifiedFileURL(deviceJSONURL(at: mountURL),
+                                                 relativeTo: mountURL)
     }
 
+    /// The most `readDeviceJSON` will load: `device.json` carries a handful of
+    /// small fields, so 1 MB is far past any legitimate record and a file over
+    /// the cap is refused before its bytes are loaded into memory.
+    private static let maximumDeviceJSONBytes = 1024 * 1024
+
     public static func readDeviceJSON(at mountURL: URL) -> DeviceJSONFile? {
-        guard let data = try? Data(contentsOf: deviceJSONTargetURL(at: mountURL)) else {
+        guard let target = try? deviceJSONTargetURL(at: mountURL),
+              let data = try? SafeMountPath.readVerifiedFile(
+                  target, relativeTo: mountURL,
+                  maximumBytes: maximumDeviceJSONBytes) else {
+            // Unsafe path (symlinked `.denpod` or target, escape, non-regular
+            // file, over the cap) or absent: nil, never a followed symlink.
             return nil
         }
         return try? JSONDecoder().decode(DeviceJSONFile.self, from: data)
@@ -188,11 +211,13 @@ public enum DeviceBootstrap {
         let merged = (readDeviceJSON(at: mountURL) ?? DeviceJSONFile())
             .merging(newer: incoming, clearFailureCode: clearFailureCode)
 
-        let target = deviceJSONTargetURL(at: mountURL)
+        let target = try deviceJSONTargetURL(at: mountURL)
         if target.lastPathComponent == deviceJSONFileName {
-            try FileManager.default.createDirectory(
-                at: target.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
+            // Create `.denpod` only through the verified helper, so a symlinked
+            // (or raced-swapped) `.denpod` is refused before the JSON is
+            // written through it (CC7).
+            _ = try SafeMountPath.createVerifiedDirectory(
+                target.deletingLastPathComponent(), relativeTo: mountURL)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
@@ -221,7 +246,12 @@ public enum DeviceBootstrap {
     /// there cannot be read as an index). Returns true when a file was written.
     @discardableResult
     public static func ensureEmptyIndex(at mountURL: URL) throws -> Bool {
-        let url = indexURL(at: mountURL)
+        // The index lives at the mount's root; verify the target itself so a
+        // symlinked `/denpod-index` is refused rather than read or replaced
+        // through (CC7). `readTracks(at:)` and `write(_:to:)` verify again
+        // relative to the file's own directory.
+        let url = try SafeMountPath.verifiedFileURL(indexURL(at: mountURL),
+                                                    relativeTo: mountURL)
         if FileManager.default.fileExists(atPath: url.path),
            (try? DenPodIndexWriter.readTracks(at: url)) != nil {
             return false

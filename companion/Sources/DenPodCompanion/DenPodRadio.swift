@@ -17,6 +17,28 @@
 
 import Foundation
 
+// MARK: - overflow-safe arithmetic
+//
+// Programme building and transcript rendering add and multiply caller-supplied
+// Int durations. Extreme inputs (Int.max minutes, Int.max track durations)
+// must clamp instead of trapping, so every sum/product below goes through
+// these saturating helpers.
+
+/// Saturating addition: same-sign overflow clamps to Int.max / Int.min
+/// instead of trapping. Mixed-sign addition cannot overflow.
+private func saturatedAdd(_ lhs: Int, _ rhs: Int) -> Int {
+    let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+    guard overflow else { return sum }
+    return (lhs >= 0 && rhs >= 0) ? Int.max : Int.min
+}
+
+/// Saturating multiplication for budget arithmetic (minutes → seconds).
+private func saturatedMultiply(_ lhs: Int, _ rhs: Int) -> Int {
+    let (product, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+    guard overflow else { return product }
+    return (lhs < 0) != (rhs < 0) ? Int.min : Int.max
+}
+
 public enum RadioSegmentKind: String, Codable, Equatable, Sendable {
     case showIntro
     case trackIntro
@@ -111,9 +133,14 @@ public struct RadioProgramme: Identifiable, Codable, Equatable, Sendable {
             let stamp = Self.timecode(elapsed)
             let label = segment.kind.displayLabel
             lines.append("[\(stamp)] \(label) — \(DenPodRadio.singleLine(segment.title))")
-            if let script = segment.spokenScript,
-               !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                lines.append(script.trimmingCharacters(in: .whitespacesAndNewlines))
+            if let script = segment.spokenScript {
+                // Sanitize the raw script like every other metadata line: an
+                // embedded newline of any Unicode class must not break the
+                // transcript's line structure.
+                let line = DenPodRadio.singleLine(script)
+                if !line.isEmpty {
+                    lines.append(line)
+                }
             } else if segment.kind == .musicTrack {
                 let duration = Self.timecode(max(0, segment.estimatedDurationSeconds))
                 if let path = segment.trackPath {
@@ -123,7 +150,7 @@ public struct RadioProgramme: Identifiable, Codable, Equatable, Sendable {
                 }
             }
             lines.append("")
-            elapsed += max(0, segment.estimatedDurationSeconds)
+            elapsed = saturatedAdd(elapsed, max(0, segment.estimatedDurationSeconds))
         }
         return lines.joined(separator: "\n")
     }
@@ -199,7 +226,9 @@ public enum DenPodRadio {
             ? "DenPod Radio" : singleLine(title)
         let themeText = singleLine(theme)
         let ordered = orderTracks(tracks)
-        let budget = max(0, targetMinutes) * 60
+        // Saturating: an extreme targetMinutes clamps to Int.max seconds
+        // instead of trapping on the multiplication.
+        let budget = saturatedMultiply(max(0, targetMinutes), 60)
 
         let introText = showIntroScript(title: programmeTitle, theme: themeText)
         let introDuration = speechSeconds(introText)
@@ -220,13 +249,13 @@ public enum DenPodRadio {
                 trackHashHex: pending.hash,
                 trackPath: pending.path,
                 estimatedDurationSeconds: pending.duration))
-            total += pending.duration
+            total = saturatedAdd(total, pending.duration)
         }
 
         let includeOutro = outroDuration <= budget
         let outroReserve = includeOutro ? outroDuration : 0
 
-        if introDuration + outroReserve <= budget {
+        if saturatedAdd(introDuration, outroReserve) <= budget {
             append(PendingRadioSegment(
                 kind: .showIntro,
                 title: programmeTitle,
@@ -293,9 +322,9 @@ public enum DenPodRadio {
                 duration: max(0, track.durationSeconds)))
 
             let blockDuration = block.reduce(0) {
-                $0 + max(0, $1.duration)
+                saturatedAdd($0, max(0, $1.duration))
             }
-            guard total + blockDuration <= budget - outroReserve else {
+            guard saturatedAdd(total, blockDuration) <= budget - outroReserve else {
                 break
             }
             for pending in block {
@@ -308,7 +337,7 @@ public enum DenPodRadio {
             let outroText = showOutroScript(title: programmeTitle,
                                             trackCount: acceptedCount)
             let duration = speechSeconds(outroText)
-            if total + duration <= budget {
+            if saturatedAdd(total, duration) <= budget {
                 append(PendingRadioSegment(
                     kind: .showOutro,
                     title: programmeTitle,
@@ -318,10 +347,33 @@ public enum DenPodRadio {
             }
         }
 
-        var fingerprint = programmeTitle + "\u{1F}" + themeText
+        // Programme identity covers every input that can change the output:
+        // title, theme, the minute budget, the jingle policy, the ordered
+        // track list and the segments actually accepted. Each component is
+        // length-prefixed before joining, so an embedded U+001F (or any other
+        // separator) inside caller text can never make two distinct
+        // programmes produce the same fingerprint.
+        var identityComponents: [String] = [
+            "radio-programme-v2",
+            programmeTitle,
+            themeText,
+            String(max(0, targetMinutes)),
+            includeJingles ? "jingles" : "no-jingles",
+        ]
         for track in ordered {
-            fingerprint += "\u{1F}" + track.hashHex
+            identityComponents.append(track.hashHex)
         }
+        for segment in segments {
+            identityComponents.append(segment.kind.rawValue)
+            identityComponents.append(segment.title)
+            identityComponents.append(segment.spokenScript ?? "")
+            identityComponents.append(segment.trackHashHex ?? "")
+            identityComponents.append(segment.trackPath ?? "")
+            identityComponents.append(String(segment.estimatedDurationSeconds))
+        }
+        let fingerprint = identityComponents
+            .map { "\($0.utf8.count):\($0)" }
+            .joined(separator: "\u{1F}")
         let programmeID = String(format: "radio-%016llx",
                                  stableHash(fingerprint))
 
@@ -331,7 +383,7 @@ public enum DenPodRadio {
             themeDescription: themeText,
             segments: segments,
             totalDurationSeconds: segments.reduce(0) {
-                $0 + max(0, $1.estimatedDurationSeconds)
+                saturatedAdd($0, max(0, $1.estimatedDurationSeconds))
             })
     }
 
@@ -387,9 +439,12 @@ public enum DenPodRadio {
         if let first = a.dna, let second = b.dna {
             return first.distance(to: second)
         }
-        // No shared fingerprint evidence: stay in input order behind every
-        // scored pair, so DNA-informed pairs are still preferred.
-        return 10.0
+        // No shared fingerprint evidence: rank behind every scored pair, so
+        // DNA-informed pairs are still preferred. The fallback must be
+        // infinite: `SonicDNA.distance` is an unbounded sum that can exceed
+        // any finite constant, and a finite fallback would let an unscored
+        // pair outrank a real scored distance.
+        return Double.infinity
     }
 
     private static func artistKey(_ track: RadioTrackInput) -> String {
@@ -523,9 +578,19 @@ public enum DenPodRadio {
     }
 
     static func singleLine(_ text: String) -> String {
-        text.replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Flatten the full Unicode newline class (CR, LF, VT, FF, NEL,
+        // U+2028, U+2029), not just CR/LF, so no embedded line separator can
+        // survive into M3U metadata or the script transcript.
+        var flattened = String()
+        flattened.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            if CharacterSet.newlines.contains(scalar) {
+                flattened.append(" ")
+            } else {
+                flattened.unicodeScalars.append(scalar)
+            }
+        }
+        return flattened.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func speechSeconds(_ text: String) -> Int {

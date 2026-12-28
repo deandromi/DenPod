@@ -94,7 +94,7 @@ final class DiscoverSyncTests: XCTestCase {
             sequence: 7,
             isSpoken: true)
         let frame = (type: DeviceMemoryPin.stateLogRecordType,
-                     key: UInt32(7),
+                     key: UInt32(6),
                      payload: Data(devicePin.encodedPayload))
         let image = sandbox.appendingPathComponent("state.df")
         let partition = StateLogFormatter.encodePartition(

@@ -450,14 +450,31 @@ public struct SyncExecutor: Sendable {
             resolved.appendPathComponent(component)
             guard !isSymbolicLink(resolved) else { throw PathRefused() }
         }
-        return resolved
+        // C2/CC7: the canonical containment check, on top of the component
+        // walk above (which already refuses `.`/`..`, absolute paths and
+        // symlink components by lstat, dangling links included).
+        // `SafeMountPath` adds the lexical and resolved containment proofs
+        // and refuses a symlinked final target; the URL it returns is the
+        // standardized form that was verified, and it is what every read,
+        // write, move and removal below then uses — lyric sidecars included.
+        do {
+            return try SafeMountPath.verifiedFileURL(resolved,
+                                                     relativeTo: volume)
+        } catch {
+            throw PathRefused()
+        }
     }
 
     private func makeParent(of url: URL) throws {
         let parent = url.deletingLastPathComponent()
         guard parent.path != volume.path else { return }
-        try FileManager.default.createDirectory(at: parent,
-                                                withIntermediateDirectories: true)
+        // C2/CC7: create through the canonical helper, which verifies
+        // containment and the absence of symlink components before creating
+        // and verifies again afterwards, so a directory swapped for a symlink
+        // between the plan's resolution and this creation is caught before
+        // any file is written through it.
+        _ = try SafeMountPath.createVerifiedDirectory(parent,
+                                                      relativeTo: volume)
     }
 
     // MARK: - disk

@@ -32,6 +32,7 @@ struct LinerNotesStudioView: View {
 
     @Environment(CompanionStore.self) private var store
     let infos: [ContentHash: DiscoverTrackInfo]
+    let isLoadingLibrary: Bool
 
     private var noteStore: PersonalLinerNotesStore { store.personalLinerNotesStore }
 
@@ -43,6 +44,10 @@ struct LinerNotesStudioView: View {
     @State private var introducedBy = ""
     @State private var notes: [PersonalLinerNote] = []
     @State private var statusMessage: String?
+    /// DJ3: the subject whose note is loaded in the editor. Reloads only when
+    /// the subject identity changes, so an infos refresh never overwrites an
+    /// unsaved draft.
+    @State private var loadedSubject: LinerNoteSubject?
 
     private var orderedTracks: [DiscoverTrackInfo] {
         DiscoverLibrary.orderedTracks(store.libraryTracks, infos: infos)
@@ -98,9 +103,10 @@ struct LinerNotesStudioView: View {
         }
         .background(DenPodTheme.canvas)
         .task(id: infos.count) {
+            // DJ3: refresh the list and selections only — never reload the
+            // editor behind the person's back on an infos-only change.
             reloadNotes()
             ensureSelections()
-            loadSelectedNote()
         }
         .onChange(of: subjectKind) { _, _ in
             ensureSelections()
@@ -141,7 +147,9 @@ struct LinerNotesStudioView: View {
                     )
                 }
             } else {
-                if albums.isEmpty {
+                if isLoadingLibrary {
+                    DiscoverStatusNote(message: "Reading your library’s tags and durations…")
+                } else if albums.isEmpty {
                     DiscoverStatusNote(message: "No tagged albums in your library yet.")
                 } else {
                     DiscoverField("Album") {
@@ -281,13 +289,17 @@ struct LinerNotesStudioView: View {
         }
     }
 
-    private func loadSelectedNote() {
+    private func loadSelectedNote(force: Bool = false) {
         guard let subject = currentSubject else {
+            loadedSubject = nil
             story = ""
             acquiredAt = ""
             introducedBy = ""
             return
         }
+        // DJ3: same subject already loaded — keep the person's draft untouched.
+        guard force || subject != loadedSubject else { return }
+        loadedSubject = subject
         if let note = noteStore.load(for: subject) {
             story = note.story
             acquiredAt = note.acquiredAt ?? ""
@@ -330,7 +342,7 @@ struct LinerNotesStudioView: View {
         if noteStore.delete(for: note.subject) {
             notes = noteStore.allNotes()
             if currentSubject == note.subject {
-                loadSelectedNote()
+                loadSelectedNote(force: true)
             }
             statusMessage = "Deleted the liner note."
         } else {

@@ -42,12 +42,20 @@ extension FirstInstallWizardController {
     }
 
     /// Relocks Service Mode when this pipeline unlocked it — exactly
-    /// once, on the way out whether the run finished or failed.
+    /// once, on the way out whether the run finished or failed. The relock
+    /// is verified against the live state before it is claimed (CC4): a
+    /// device still answering writable is reported as unconfirmed, never as
+    /// relocked.
     func relockServiceModeIfUnlocked() async {
         guard pipelineNeedsRelock else { return }
         pipelineNeedsRelock = false
         await relockRequester()
-        appendTranscript("Service Mode relocked read-only.")
+        let state = serviceModeStateProvider()
+        if state.isReadOnly || !state.isServiceMode {
+            appendTranscript("Service Mode relocked read-only.")
+        } else {
+            appendTranscript("Service Mode relock was not confirmed: the DenPod still reports writable.")
+        }
     }
 
     func failPrepare(stepTitle: String, message: String) async {

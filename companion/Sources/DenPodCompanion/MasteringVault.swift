@@ -143,8 +143,17 @@ public enum MasteringVault {
         }
 
         guard found else { return (0, 0) }
-        let offset = Int64(bestLag) * Int64(hopMS)
-        return (Int32(clamping: offset), bestCorrelation)
+        // `hopMS` is a public input, so lag × hop can overflow Int64 before
+        // the Int32 clamp is reached; report the overflow and clamp to the
+        // Int32 ends instead of trapping on the multiply.
+        let product = Int64(bestLag).multipliedReportingOverflow(by: Int64(hopMS))
+        let offsetMS: Int32
+        if product.overflow {
+            offsetMS = bestLag < 0 ? Int32.min : Int32.max
+        } else {
+            offsetMS = Int32(clamping: product.partialValue)
+        }
+        return (offsetMS, bestCorrelation)
     }
 
     // MARK: - Loudness matching
@@ -203,14 +212,16 @@ public struct MasteringVaultStore: Sendable {
     }
 
     /// Load every stored group. A missing file is an empty vault; malformed
-    /// JSON throws so a corrupt vault is never silently replaced.
+    /// JSON — including a zero-byte file, which is not valid JSON — throws so
+    /// a corrupt vault is never silently replaced. Every read-modify-write
+    /// operation (`upsert`, `addEdition`, `removeGroup`) loads through here
+    /// first, so they all refuse to overwrite a corrupt vault.
     public func load() throws -> [VaultTrackGroup] {
         let url = fileURL
         guard FileManager.default.fileExists(atPath: url.path) else {
             return []
         }
         let data = try Data(contentsOf: url)
-        guard !data.isEmpty else { return [] }
         return try JSONDecoder().decode([VaultTrackGroup].self, from: data)
     }
 

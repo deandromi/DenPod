@@ -80,13 +80,18 @@ enum BoxSetDraftBuilder {
 
 enum BoxSetPlaylistExporter {
     /// Returns the extended M3U text only when at least one audio track resolves
-    /// to a path in the current library.
+    /// to a path in the current library. Paths are the effective device
+    /// destinations the sync planner will write (BA3), not the raw staged
+    /// paths, so a post-staging AAC-toggle change cannot export a nonexistent
+    /// `.mp3` after the device received `.m4a`.
     static func playlistText(boxSet: DigitalBoxSet,
                              library: [Track],
+                             convertAllToAAC320: Bool,
                              store: DigitalBoxSetStore) -> String? {
         var pathByHash: [String: String] = [:]
         for track in library {
-            pathByHash[track.contentHash.hex] = track.path
+            pathByHash[track.contentHash.hex] = SyncPlanner.effectiveDestinationPath(
+                for: track, convertAllToAAC320: convertAllToAAC320)
         }
         let playlistText = store.exportDevicePlaylist(boxSet) { hash in
             pathByHash[hash.lowercased()]

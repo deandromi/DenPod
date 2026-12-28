@@ -335,6 +335,7 @@ public struct LibraryArchaeologyView: View {
                 let rawTitle = info?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let rawArtist = info?.artist.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let rawAlbum = info?.album.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawAlbumArtist = info?.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let duration = info.flatMap { $0.durationMS > 0 ? Int($0.durationMS) : nil }
                 let fileURL: URL? = deep
                     ? LibraryMedia.fileURL(for: track, deviceRoot: root)
@@ -346,12 +347,14 @@ public struct LibraryArchaeologyView: View {
                     title: rawTitle.isEmpty ? nil : rawTitle,
                     artist: rawArtist.isEmpty ? nil : rawArtist,
                     album: rawAlbum.isEmpty ? nil : rawAlbum,
-                    trackNumber: nil,
-                    discNumber: nil,
-                    discTotal: nil,
+                    albumArtist: rawAlbumArtist.isEmpty ? nil : rawAlbumArtist,
+                    trackNumber: info?.trackNumber,
+                    trackTotal: info?.trackTotal,
+                    discNumber: info?.discNumber,
+                    discTotal: info?.discTotal,
                     durationMS: duration,
                     sampleRateHz: track.sampleRate,
-                    coverHash: nil,
+                    coverHash: info?.coverHash,
                     sonicDNA: loadedProfiles[track.contentHash],
                     fileURL: fileURL
                 ))

@@ -13,6 +13,9 @@ import DenPodCompanion
 struct DenPodRadioView: View {
     @Environment(CompanionStore.self) private var store
     let infos: [ContentHash: DiscoverTrackInfo]
+    let isLoadingLibrary: Bool
+    /// False while another studio tab covers this room; playback stops then.
+    let isActive: Bool
 
     @State private var showTitle = "DenPod Radio"
     @State private var themeDescription = ""
@@ -21,6 +24,15 @@ struct DenPodRadioView: View {
     @State private var programme: RadioProgramme?
     @State private var isBuilding = false
     @State private var statusMessage: String?
+
+    @State private var audioPlayer = DiscoverAudioPlayer()
+    @State private var spokenHost = true
+
+    /// DJ2: building a programme consumes `infos`, so it waits for readiness.
+    private var readiness: DiscoverLibraryReadiness {
+        DiscoverLibraryReadiness(isLoading: isLoadingLibrary,
+                                 trackCount: store.libraryTracks.count)
+    }
 
     var body: some View {
         ScrollView {
@@ -31,10 +43,17 @@ struct DenPodRadioView: View {
                 )
                 controls
                 programmeSection
+                if programme != nil {
+                    playbackSection
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(DenPodTheme.canvas)
+        .onDisappear { audioPlayer.stop() }
+        .onChange(of: isActive) { _, active in
+            if !active { audioPlayer.stop() }
+        }
     }
 
     private var controls: some View {
@@ -93,6 +112,8 @@ struct DenPodRadioView: View {
 
             if store.libraryTracks.isEmpty {
                 DiscoverStatusNote(message: "Add music to your library to build a programme.")
+            } else if let pendingNote = readiness.pendingNote {
+                DiscoverStatusNote(message: pendingNote)
             }
 
             DiscoverActionFooter(note: statusMessage) {
@@ -103,7 +124,7 @@ struct DenPodRadioView: View {
                     isBusy: isBuilding,
                     action: buildProgramme
                 )
-                .disabled(isBuilding || store.libraryTracks.isEmpty)
+                .disabled(isBuilding || !readiness.isReady)
             }
         }
     }
@@ -167,8 +188,102 @@ struct DenPodRadioView: View {
             + "\(DiscoverFormat.countText(spokenCount, singular: "spoken segment"))"
     }
 
+    /// Live playback of the built programme: local music files in order,
+    /// with the host's spoken lines synthesized only when the toggle is on.
+    /// Always starts from an explicit press (§7.4).
+    private var playbackSection: some View {
+        DiscoverBlock(spacing: 12) {
+            DiscoverBlockHeader(
+                title: "Live Playback",
+                subtitle: "Plays the programme’s music files on this Mac, in order. Spoken host lines use the Mac’s voice."
+            )
+
+            Toggle("Spoken host", isOn: $spokenHost)
+                .toggleStyle(.switch)
+                .font(DenPodTheme.infoFont)
+                .foregroundStyle(DenPodTheme.ink)
+
+            HStack(spacing: 10) {
+                DiscoverActionButton(
+                    title: audioPlayer.isPaused ? "Resume" : "Play",
+                    systemImage: audioPlayer.isPaused ? "playpause" : "play",
+                    action: playProgramme
+                )
+                .disabled(audioPlayer.isPlaying || programme == nil)
+
+                DiscoverActionButton(title: "Pause", systemImage: "pause",
+                                     action: { audioPlayer.pause() })
+                    .disabled(!audioPlayer.isPlaying)
+
+                DiscoverActionButton(title: "Next", systemImage: "forward",
+                                     action: { audioPlayer.nextSegment() })
+                    .disabled(audioPlayer.programmeIndex == nil)
+
+                DiscoverActionButton(title: "Stop", systemImage: "stop",
+                                     action: { audioPlayer.stop() })
+                    .disabled(audioPlayer.programmeIndex == nil && !audioPlayer.isPlaying)
+            }
+
+            if let title = audioPlayer.nowPlayingTitle {
+                HStack(spacing: 8) {
+                    DiscoverBadge(text: "On air", accent: store.accent.color)
+                    DiscoverMetaText("Now playing segment: \(title)")
+                    if let index = audioPlayer.programmeIndex {
+                        DiscoverMetaText("(\(index + 1) of \(audioPlayer.programmeSegmentCount))")
+                    }
+                }
+            }
+
+            DiscoverStatusNote(message: audioPlayer.lastError)
+        }
+    }
+
+    private func playProgramme() {
+        guard let programme else { return }
+        if audioPlayer.isPaused {
+            audioPlayer.resume()
+            return
+        }
+        let root = store.monitor.connectedDevice?.mountURL
+        var byPath: [String: Track] = [:]
+        for track in store.libraryTracks {
+            byPath[track.path] = track
+        }
+        var segments: [DiscoverAudioSegment] = []
+        var skipped = 0
+        for segment in programme.segments {
+            if segment.kind == .musicTrack {
+                guard let path = segment.trackPath,
+                      let track = byPath[path],
+                      let url = LibraryMedia.fileURL(for: track, deviceRoot: root) else {
+                    skipped += 1
+                    continue
+                }
+                segments.append(.audio(url: url, title: segment.title))
+            } else if let script = segment.spokenScript,
+                      !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                segments.append(.spoken(text: script, title: segment.title))
+            }
+        }
+        guard !segments.isEmpty else {
+            statusMessage = "No playable audio — the programme’s music files aren’t reachable on disk."
+            return
+        }
+        audioPlayer.playProgramme(segments: segments, spokenHost: spokenHost)
+        if skipped > 0 {
+            let noun = skipped == 1 ? "segment" : "segments"
+            statusMessage = "\(skipped) \(noun) skipped — the audio file isn’t reachable."
+        } else {
+            statusMessage = nil
+        }
+    }
+
     private func buildProgramme() {
         guard !isBuilding else { return }
+        guard readiness.isReady else {
+            statusMessage = readiness.blockedNote
+            return
+        }
         isBuilding = true
         statusMessage = nil
         let tracks = store.libraryTracks

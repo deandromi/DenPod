@@ -124,11 +124,22 @@ public struct MemoryPin: Identifiable, Equatable, Codable, Sendable {
 /// Why a Memory Pins store operation refused to update a record.
 public enum MemoryPinStoreError: Error, Equatable, LocalizedError {
     case pinNotFound(String)
+    /// The store file exists but could not be read at all.
+    case unreadableFile(URL)
+    /// The store file exists but is not valid pin JSON — including a zero-byte
+    /// file. Writes are refused so recoverable bytes are never silently
+    /// replaced by a list that reads as empty.
+    case corruptFile(URL)
 
     public var errorDescription: String? {
         switch self {
         case .pinNotFound(let id):
             return "no memory pin has identifier \(id)"
+        case .unreadableFile(let url):
+            return "the memory-pin store at \(url.path) exists but could not be read"
+        case .corruptFile(let url):
+            return "the memory-pin store at \(url.path) is not valid JSON; " +
+                "refusing to overwrite it"
         }
     }
 }
@@ -166,17 +177,46 @@ public struct MemoryPinStore: Sendable {
     }
 
     /// Every stored pin in the order it was added. A missing, empty or
-    /// unreadable file is an empty list; the store never destroys a file it
-    /// could not parse until a later write replaces it.
+    /// unreadable file is an empty list. This safe load never throws; use
+    /// `loadAllStrict()` when the caller must tell "no store yet" apart from
+    /// "the store on disk is corrupt".
     public func loadAll() -> [MemoryPin] {
         guard let data = try? Data(contentsOf: pinsFileURL), !data.isEmpty
         else { return [] }
         return (try? JSONDecoder().decode([MemoryPin].self, from: data)) ?? []
     }
 
+    /// Every stored pin, or an explicit error when the file on disk exists but
+    /// cannot be read or decoded. A missing file is an empty list; an existing
+    /// file that is unreadable, zero-byte or not valid JSON throws
+    /// `MemoryPinStoreError` instead of reading as empty, so callers can refuse
+    /// to overwrite recoverable bytes.
+    public func loadAllStrict() throws -> [MemoryPin] {
+        guard FileManager.default.fileExists(atPath: pinsFileURL.path) else {
+            return []
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: pinsFileURL)
+        } catch {
+            throw MemoryPinStoreError.unreadableFile(pinsFileURL)
+        }
+        guard !data.isEmpty else {
+            throw MemoryPinStoreError.corruptFile(pinsFileURL)
+        }
+        do {
+            return try JSONDecoder().decode([MemoryPin].self, from: data)
+        } catch {
+            throw MemoryPinStoreError.corruptFile(pinsFileURL)
+        }
+    }
+
     /// Insert a pin, or replace the stored pin with the same identifier.
+    /// Throws `MemoryPinStoreError.corruptFile` without writing when the
+    /// existing store file cannot be decoded, so a corrupt `pins.json` is never
+    /// silently replaced.
     public func add(_ pin: MemoryPin) throws {
-        var pins = loadAll()
+        var pins = try loadAllStrict()
         if let index = pins.firstIndex(where: { $0.id == pin.id }) {
             pins[index] = pin
         } else {
@@ -185,9 +225,10 @@ public struct MemoryPinStore: Sendable {
         try save(pins)
     }
 
-    /// Replace the caption of the pin with `id`.
+    /// Replace the caption of the pin with `id`. Refuses to touch a store file
+    /// that exists but fails to decode, like `add`.
     public func updateCaption(id: String, caption: String?) throws {
-        var pins = loadAll()
+        var pins = try loadAllStrict()
         guard let index = pins.firstIndex(where: { $0.id == id }) else {
             throw MemoryPinStoreError.pinNotFound(id)
         }
@@ -202,9 +243,10 @@ public struct MemoryPinStore: Sendable {
     }
 
     /// Remove the pin with `id`. Deleting an identifier that is not stored is
-    /// a no-op.
+    /// a no-op. Like `add`, this refuses to touch a store file that exists but
+    /// fails to decode.
     public func delete(id: String) throws {
-        var pins = loadAll()
+        var pins = try loadAllStrict()
         let before = pins.count
         pins.removeAll { $0.id == id }
         guard pins.count != before else { return }
@@ -217,13 +259,16 @@ public struct MemoryPinStore: Sendable {
     /// A pin whose tuple `(contentHashLow, positionMS, sequence)` is already in
     /// the store — or already seen earlier in `devicePins` — is skipped, so a
     /// re-sync never duplicates pins. Pins whose track cannot be resolved are
-    /// skipped rather than stored without a title or artist.
+    /// skipped rather than stored without a title or artist. The import
+    /// refuses with `MemoryPinStoreError.corruptFile` when the existing store
+    /// file cannot be decoded, rather than overwriting it with only the newly
+    /// imported pins.
     @discardableResult
     public func importDevicePins(
         _ devicePins: [DeviceMemoryPin],
         resolveTrack: (UInt64) -> (title: String, artist: String, album: String?)?
     ) throws -> Int {
-        var pins = loadAll()
+        var pins = try loadAllStrict()
         var seen = Set(pins.map {
             PinIdentity(contentHashLow: $0.contentHashLow,
                         positionMS: $0.positionMS,

@@ -22,6 +22,10 @@ public struct MusicalJourneyView: View {
     @State private var isAnalysing = false
     @State private var isLoading = true
     @State private var statusMessage: String?
+    /// DJ4: bumped on every library load; a stale analysis discards its
+    /// results instead of replacing newer profiles.
+    @State private var libraryGeneration = 0
+    @State private var analysisTask: Task<Void, Never>?
 
     public init() {}
 
@@ -47,6 +51,7 @@ public struct MusicalJourneyView: View {
         .task(id: store.libraryTracks) {
             await loadLibrary()
         }
+        .onDisappear { analysisTask?.cancel() }
     }
 
     // MARK: - Sections
@@ -157,7 +162,7 @@ public struct MusicalJourneyView: View {
                         .font(DenPodTheme.infoFont)
                 }
                 .buttonStyle(.glass)
-                .disabled(startHash == nil || endHash == nil || isAnalysing)
+                .disabled(startHash == nil || endHash == nil || isAnalysing || isLoading)
 
                 Button {
                     analyseLibrary()
@@ -171,7 +176,7 @@ public struct MusicalJourneyView: View {
                     }
                 }
                 .buttonStyle(.glass)
-                .disabled(isAnalysing)
+                .disabled(isAnalysing || isLoading)
             }
 
             Text(profileSummary)
@@ -263,7 +268,7 @@ public struct MusicalJourneyView: View {
                         .font(DenPodTheme.infoFont)
                 }
                 .buttonStyle(.glass)
-                .disabled(playlistTracks(plan).isEmpty)
+                .disabled(playlistTracks(plan).isEmpty || isLoading)
             }
 
             ForEach(Array(plan.tracks.enumerated()), id: \.offset) { index, candidate in
@@ -335,6 +340,8 @@ public struct MusicalJourneyView: View {
     @MainActor
     private func loadLibrary() async {
         isLoading = true
+        libraryGeneration += 1
+        analysisTask?.cancel()
         let tracks = store.libraryTracks
         let root = store.monitor.connectedDevice?.mountURL
         let loaded = await DiscoverLibrary.loadInfos(for: tracks, deviceRoot: root)
@@ -357,15 +364,18 @@ public struct MusicalJourneyView: View {
     }
 
     private func analyseLibrary() {
-        guard !isAnalysing else { return }
+        guard !isAnalysing, !isLoading else { return }
         isAnalysing = true
         statusMessage = nil
         let tracks = store.libraryTracks
-        Task { @MainActor in
+        let generation = libraryGeneration
+        // DJ4: a stored, generation-checked task — results captured from an
+        // older library are discarded instead of replacing newer profiles.
+        analysisTask = Task { @MainActor in
             defer { isAnalysing = false }
             let results = await store.analyseSonicDNA(for: tracks)
             let loadedProfiles = await DiscoverLibrary.cachedProfiles(for: tracks, store: store)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == libraryGeneration else { return }
             profiles = loadedProfiles
             statusMessage = "Analysed \(results.count) of \(tracks.count) tracks."
         }
@@ -377,6 +387,10 @@ public struct MusicalJourneyView: View {
     }
 
     private func buildJourney() {
+        guard !isLoading else {
+            statusMessage = "Reading your library — try again in a moment."
+            return
+        }
         guard let startHash, let endHash,
               let startInfo = infos[startHash], let endInfo = infos[endHash] else {
             statusMessage = "Choose a start track and an end track."
@@ -430,6 +444,10 @@ public struct MusicalJourneyView: View {
     }
 
     private func savePlaylist(_ plan: JourneyPlan) {
+        guard !isLoading else {
+            statusMessage = "Reading your library — try again in a moment."
+            return
+        }
         guard let startHash, let endHash,
               let startInfo = infos[startHash], let endInfo = infos[endHash] else { return }
         let tracks = playlistTracks(plan)

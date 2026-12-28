@@ -371,13 +371,16 @@ public enum DenPodHelperRunner {
     /// An elevated run with a hard deadline.
     ///
     /// `osascript`'s privileged child cannot be signalled reliably from the
-    /// app, so there is nothing to terminate at the deadline — and a plain
-    /// `withTaskGroup` would still wait for the group to drain at scope
-    /// exit. Instead the detached work and a sleeping timer race through a
-    /// lock-guarded continuation resumed exactly once by whichever finishes
-    /// first, so this returns at the deadline itself. The abandoned work
-    /// keeps running detached until `osascript` answers; its late resume
-    /// is a no-op.
+    /// app, so there is nothing that can guarantee the privileged operation
+    /// stops at the deadline. What the app CAN do is terminate the
+    /// `osascript` process it spawns (CC9) and say plainly, in the outcome
+    /// every caller reads, that the operation may still be running — a bare
+    /// exit 124 used to look like an ordinary failure and invite an immediate
+    /// retry that overlaps the abandoned operation. The detached work and a
+    /// sleeping timer race through a lock-guarded continuation resumed exactly
+    /// once by whichever finishes first, so this returns at the deadline
+    /// itself. The abandoned work keeps running detached until `osascript`
+    /// answers; its late resume is a no-op.
     private static func elevatedRunWithTimeout(timeoutSeconds: TimeInterval,
                                                helperPath: String,
                                                arguments: [String]) async -> Outcome {
@@ -400,22 +403,28 @@ public enum DenPodHelperRunner {
             }
 
             let box = ContinuationBox(continuation)
+            let processBox = ActiveProcessBox()
             _ = Task.detached(priority: .userInitiated) {
                 let outcome = execute(executablePath: osascriptPath,
                                       arguments: ["-e",
                                                   appleScriptCommand(
                                                     helperPath: helperPath,
-                                                    arguments: arguments)])
+                                                    arguments: arguments)],
+                                      processBox: processBox)
                 box.resumeOnce(outcome)
             }
             _ = Task.detached(priority: .userInitiated) {
                 let nanoseconds = UInt64(max(0, timeoutSeconds) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanoseconds)
+                // Best-effort: stop the osascript child this app spawned. The
+                // privileged grandchild may survive it, which is exactly what
+                // the outcome's message warns about.
+                processBox.requestTermination()
                 box.resumeOnce(Outcome(
                     ok: false,
                     stdout: "",
                     stderr: "",
-                    error: "The elevated command did not respond within \(Int(timeoutSeconds))s.",
+                    error: "The elevated command did not respond within \(Int(timeoutSeconds))s and may still be running with administrator privileges; do not retry it or disconnect the device until it finishes.",
                     exitCode: 124))
             }
         }

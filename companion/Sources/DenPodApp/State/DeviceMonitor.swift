@@ -691,7 +691,13 @@ private enum DeviceScan {
             uniquingKeysWith: { first, _ in first })
 
         func processFile(_ url: URL, path: String) {
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                // A cancelled walk answers a partial picture; it must not
+                // wear the clean flag, or its entries could be published as
+                // the whole volume (CC3).
+                readWasClean = false
+                return
+            }
             // A `.lrc` beside a track is the device's lyrics sidecar (§4.4):
             // read it into the snapshot's own list, so the next plan can
             // recognise the copy it wrote instead of sending it again. It is
@@ -729,7 +735,10 @@ private enum DeviceScan {
         }
 
         func walk(_ dir: URL, topLevel: Bool) {
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                readWasClean = false
+                return
+            }
             let items: [URL]
             do {
                 items = try fileManager.contentsOfDirectory(
@@ -741,7 +750,10 @@ private enum DeviceScan {
                 return
             }
             for url in items {
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    readWasClean = false
+                    return
+                }
                 let path = relativePath(of: url, under: root)
                 guard !path.isEmpty else { continue }
                 if topLevel {

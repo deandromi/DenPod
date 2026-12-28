@@ -522,10 +522,22 @@ public enum DeviceSettingsStore {
         directoryURL(for: mountURL).appendingPathComponent(binaryFileName)
     }
 
+    // MARK: - verified sidecar paths
+
+    /// The most a settings sidecar read will load: `settings.bin` is exactly
+    /// 64 bytes and `settings.json` a few hundred, so 1 MB is far past any
+    /// legitimate file and an oversized file is refused before its bytes are
+    /// loaded into memory.
+    private static let maximumSidecarBytes = 1024 * 1024
+
     public static func write(_ settings: DeviceSettings, to mountURL: URL) throws {
-        let dir = directoryURL(for: mountURL)
-        try FileManager.default.createDirectory(at: dir,
-                                                withIntermediateDirectories: true)
+        // `.denpod` is created only through the verified helper: a symlinked
+        // `.denpod` (or any symlink component up from the mount) is refused
+        // before AND after creation, so settings are never written outside
+        // the mounted volume (C2/CC7 class). Throws `SafeMountPathError` when
+        // the path is unsafe.
+        _ = try SafeMountPath.createVerifiedDirectory(directoryURL(for: mountURL),
+                                                      relativeTo: mountURL)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let jsonData = try encoder.encode(settings)
@@ -537,8 +549,20 @@ public enum DeviceSettingsStore {
         // file already holding the new settings (and the companion read
         // agreeing with it), rather than the firmware's file lagging a
         // generation behind the JSON.
-        try writeAtomically(binData, to: binaryURL(for: mountURL))
-        try writeAtomically(jsonData, to: jsonURL(for: mountURL))
+        try writeAtomically(binData, to: binaryURL(for: mountURL),
+                            relativeTo: mountURL)
+        try writeAtomically(jsonData, to: jsonURL(for: mountURL),
+                            relativeTo: mountURL)
+    }
+
+    /// `writeAtomically(_:to:relativeTo:)` is the mount-aware form: the target
+    /// is verified with `SafeMountPath.verifiedFileURL` first, so a symlinked
+    /// destination or a symlinked `.denpod` parent is refused with
+    /// `SafeMountPathError` before a byte is written (C2/CC7 class).
+    public static func writeAtomically(_ data: Data, to url: URL,
+                                       relativeTo mount: URL) throws {
+        let verified = try SafeMountPath.verifiedFileURL(url, relativeTo: mount)
+        try writeAtomically(data, to: verified)
     }
 
     /// Write `data` to a hidden temporary sibling, `fsync` it
@@ -575,8 +599,15 @@ public enum DeviceSettingsStore {
 
     public static func read(from mountURL: URL) throws -> DeviceSettings? {
         let fm = FileManager.default
-        let binPath = binaryURL(for: mountURL)
-        let jsonPath = jsonURL(for: mountURL)
+        // Both sidecar paths are verified BEFORE they are touched: a
+        // symlinked `.denpod`, a symlinked settings file, or any escape from
+        // the mount throws `SafeMountPathError` — it is never read through
+        // and never reported as "no settings were written" (C2/CC7 class).
+        // A plain missing file passes verification and reads as absent.
+        let binPath = try SafeMountPath.verifiedFileURL(binaryURL(for: mountURL),
+                                                        relativeTo: mountURL)
+        let jsonPath = try SafeMountPath.verifiedFileURL(jsonURL(for: mountURL),
+                                                         relativeTo: mountURL)
 
         let hasBin = fm.fileExists(atPath: binPath.path)
         let hasJSON = fm.fileExists(atPath: jsonPath.path)
@@ -586,13 +617,18 @@ public enum DeviceSettingsStore {
         // Decode each sibling independently: one corrupt file must not
         // lose the valid other (a cable pull can stale one of them), and
         // "both unreadable" is a real error to surface, not an empty
-        // settings object the caller would treat as defaults.
+        // settings object the caller would treat as defaults. A containment
+        // refusal, though, always propagates: it is not corruption.
         var decodedBin: DeviceSettings?
         var binError: Error?
         if hasBin {
             do {
                 decodedBin = try DeviceSettings.decodeBinary(
-                    try Data(contentsOf: binPath))
+                    try SafeMountPath.readVerifiedFile(
+                        binPath, relativeTo: mountURL,
+                        maximumBytes: maximumSidecarBytes))
+            } catch let error as SafeMountPathError {
+                throw error
             } catch {
                 binError = error
             }
@@ -603,7 +639,11 @@ public enum DeviceSettingsStore {
             do {
                 decodedJSON = try JSONDecoder().decode(
                     DeviceSettings.self,
-                    from: try Data(contentsOf: jsonPath))
+                    from: try SafeMountPath.readVerifiedFile(
+                        jsonPath, relativeTo: mountURL,
+                        maximumBytes: maximumSidecarBytes))
+            } catch let error as SafeMountPathError {
+                throw error
             } catch {
                 jsonError = error
             }

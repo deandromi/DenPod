@@ -37,6 +37,9 @@ struct IntelligentTransitionsView: View {
 
     let infos: [ContentHash: DiscoverTrackInfo]
     let profiles: [ContentHash: SonicDNA]
+    let isLoadingLibrary: Bool
+    /// False while the Mastering Vault room covers this one; audio stops.
+    let isActive: Bool
 
     @State private var source: SequenceSource = .library
     @State private var sequence: [ContentHash] = []
@@ -48,6 +51,15 @@ struct IntelligentTransitionsView: View {
     @State private var plannedTransitions: [AudioCraftPlannedTransition] = []
     @State private var isPlanning = false
     @State private var planMessage: String?
+
+    @State private var audioPlayer = DiscoverAudioPlayer()
+    @State private var previewingTransitionID: Int?
+
+    /// DJ2: planning consumes `infos`/`profiles`, so it waits for readiness.
+    private var readiness: DiscoverLibraryReadiness {
+        DiscoverLibraryReadiness(isLoading: isLoadingLibrary,
+                                 trackCount: store.libraryTracks.count)
+    }
 
     var body: some View {
         ScrollView {
@@ -80,6 +92,10 @@ struct IntelligentTransitionsView: View {
         }
         .onChange(of: store.playlists) { _, _ in
             ensureSelections()
+        }
+        .onDisappear { audioPlayer.stop() }
+        .onChange(of: isActive) { _, active in
+            if !active { audioPlayer.stop() }
         }
     }
 
@@ -285,15 +301,29 @@ struct IntelligentTransitionsView: View {
                     isBusy: isPlanning,
                     action: planTransitions
                 )
-                .disabled(sequence.count < 2 || isPlanning)
+                .disabled(sequence.count < 2 || isPlanning || !readiness.isReady)
             }
 
             DiscoverMetaText(profileSummary)
+            if let pendingNote = readiness.pendingNote {
+                DiscoverStatusNote(message: pendingNote)
+            }
             DiscoverStatusNote(message: planMessage)
 
             if !plannedTransitions.isEmpty {
                 transitionPlanList
             }
+
+            if audioPlayer.isPlaying || audioPlayer.isPaused,
+               let title = audioPlayer.nowPlayingTitle {
+                HStack(spacing: 8) {
+                    DiscoverBadge(text: "Preview", accent: store.accent.color)
+                    DiscoverMetaText("Playing join: \(title)")
+                    DiscoverActionButton(title: "Stop", small: true,
+                                         action: { audioPlayer.stop() })
+                }
+            }
+            DiscoverStatusNote(message: audioPlayer.lastError)
         }
     }
 
@@ -310,7 +340,10 @@ struct IntelligentTransitionsView: View {
 
             ForEach(plannedTransitions) { transition in
                 TransitionCueRow(transition: transition,
-                                 accent: store.accent.color)
+                                 accent: store.accent.color,
+                                 isPreviewing: previewingTransitionID == transition.id
+                                     && (audioPlayer.isPlaying || audioPlayer.isPaused),
+                                 onPreviewJoin: { togglePreviewJoin(transition) })
             }
         }
         .padding(.top, 4)
@@ -445,10 +478,47 @@ struct IntelligentTransitionsView: View {
     private func invalidatePlan() {
         plannedTransitions = []
         planMessage = nil
+        previewingTransitionID = nil
+        audioPlayer.stop()
+    }
+
+    /// Render and play the join for one planned pair: the outgoing tail, the
+    /// cue's equal-power bridge, then the incoming head (§7.4: explicit press).
+    private func togglePreviewJoin(_ transition: AudioCraftPlannedTransition) {
+        if previewingTransitionID == transition.id,
+           audioPlayer.isPlaying || audioPlayer.isPaused {
+            audioPlayer.stop()
+            previewingTransitionID = nil
+            return
+        }
+        guard sequence.indices.contains(transition.id),
+              sequence.indices.contains(transition.id + 1),
+              let fromTrack = trackByContentHash[sequence[transition.id]],
+              let toTrack = trackByContentHash[sequence[transition.id + 1]] else {
+            planMessage = "Those tracks are no longer in the library."
+            return
+        }
+        let root = store.monitor.connectedDevice?.mountURL
+        guard let fromURL = LibraryMedia.fileURL(for: fromTrack, deviceRoot: root),
+              let toURL = LibraryMedia.fileURL(for: toTrack, deviceRoot: root) else {
+            planMessage = "Preview needs both tracks’ local audio files — one isn’t reachable on disk."
+            return
+        }
+        previewingTransitionID = transition.id
+        planMessage = nil
+        audioPlayer.playTransitionPreview(outgoingURL: fromURL,
+                                          incomingURL: toURL,
+                                          cue: transition.cue,
+                                          fromTitle: transition.fromTitle,
+                                          toTitle: transition.toTitle)
     }
 
     private func planTransitions() {
         guard !isPlanning else { return }
+        guard readiness.isReady else {
+            planMessage = readiness.blockedNote
+            return
+        }
         let hashes = sequence
         guard hashes.count >= 2 else {
             planMessage = "Choose at least two tracks in order before planning."

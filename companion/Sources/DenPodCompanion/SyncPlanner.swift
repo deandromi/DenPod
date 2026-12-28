@@ -153,10 +153,22 @@ public enum SyncPlanner {
         var lyricsRenames: [PlanItem] = []
         var desiredLyricsFolds: Set<String> = []
         var desiredLyricsHashes: [String: ContentHash] = [:]
+        // Folds where the device already holds the exact bytes a kept track
+        // supplies, mapped to the device's own spelling. That sidecar occupies
+        // its path for the rest of the plan (seeded into `occupied` below), so
+        // a second track deriving the same stem is refused by name instead of
+        // being admitted over the first track's words — the alternation SC3
+        // describes. A track whose update differs from the held bytes plans a
+        // copy as always and never lands in this dictionary, so legitimate
+        // same-track updates are not refused.
+        var deviceHeldLyricsOccupancy: [String: String] = [:]
         // Folds a lyrics rename moves away from: still on the device when the
         // removals run, and the rename needs the file, so the stale-removal
         // pass below must leave them — as a track's own rename is consumed
-        // from `bySource` rather than removed.
+        // from `bySource` rather than removed. Built from the renames that
+        // were actually admitted, after the admission pass: a refused rename
+        // moves nothing, and its source is then handled by the same mirror
+        // rule as any other unwanted sidecar (SC4).
         var renamedAwayLyricsFolds: Set<String> = []
         var lyricsWarnings: [LyricsWarningRecord] = []
 
@@ -181,6 +193,10 @@ public enum SyncPlanner {
 
             if let existing = deviceLyricsByFoldedPath[desiredFolded],
                existing.sourceHash == supply.contentHash {
+                // The device already holds this track's words at the desired
+                // path, so no line is planned — and the held sidecar occupies
+                // the path for every later claimant (SC3).
+                deviceHeldLyricsOccupancy[desiredFolded] = existing.path
                 return
             }
             if audioWillRename, let held {
@@ -193,7 +209,6 @@ public enum SyncPlanner {
                         action: .rename(from: stale.path),
                         sourceHash: supply.contentHash, path: desiredPath,
                         bytes: nil, kind: track.kind))
-                    renamedAwayLyricsFolds.insert(oldFolded)
                     return
                 }
             }
@@ -346,6 +361,19 @@ public enum SyncPlanner {
         // derive `song.lrc`, which on this volume is one file. The earlier
         // line keeps it and the later is refused by name, never truncated
         // over silently — the same rule two audio transfers follow above.
+        //
+        // A sidecar the device already holds for a track this plan keeps
+        // occupies its path too (SC3). Without this seed the track that
+        // already holds the path plans no line of its own, so nothing marked
+        // it occupied and a second track deriving the same stem was admitted
+        // over those bytes — after which the next plan admitted the first
+        // track's copy back over the second's, alternating the winner on
+        // every sync. The held bytes win consistently now, and the later
+        // claimant is refused by name.
+        for (folded, path) in deviceHeldLyricsOccupancy
+        where occupied[folded] == nil {
+            occupied[folded] = path
+        }
         lyricsCopies = admitted(lyricsCopies, occupied: &occupied,
                                 refusing: PlanRefusal.transferOntoHeldPath,
                                 refusals: &refusals)
@@ -359,9 +387,33 @@ public enum SyncPlanner {
         renames = admitted(renames, occupied: &occupied,
                            refusing: PlanRefusal.renameOntoHeldPath,
                            refusals: &refusals)
+        // The device's own sidecars occupy their paths for the rename pass
+        // (SC4). A lyrics rename whose destination `.lrc` the device already
+        // holds would be refused by the executor as `destinationOccupied` on
+        // this plan and on every later one, leaving the old and the new
+        // sidecar both stale; the conflict is reported here by name instead.
+        // A destination already holding the supply's own bytes never reaches
+        // this pass — `decideLyrics` returns early for it — and a rename whose
+        // destination is free is unaffected, because only folded paths the
+        // device actually holds are seeded.
+        for (folded, entry) in deviceLyricsByFoldedPath
+        where occupied[folded] == nil {
+            occupied[folded] = entry.path
+        }
         lyricsRenames = admitted(lyricsRenames, occupied: &occupied,
                                  refusing: PlanRefusal.renameOntoHeldPath,
                                  refusals: &refusals)
+        // Only an admitted rename protects its source from the removal passes
+        // below. A refused rename moves nothing, so its source fold is released
+        // and the stale sidecar left at the old stem is removed by the same
+        // mirror rule as any other sidecar no supplied track wants (SC4's "old
+        // path handled consistently").
+        renamedAwayLyricsFolds = Set(lyricsRenames.compactMap { item -> String? in
+            if case let .rename(from) = item.action {
+                return foldedDevicePath(from)
+            }
+            return nil
+        })
 
         // Whatever the device still holds was not consumed by a library track:
         // remove unlisted entries only when `removeUnlistedDeviceEntries` is
@@ -478,7 +530,11 @@ public enum SyncPlanner {
     /// plan item, file on the volume and index record name one container.
     /// Every other track keeps its path, including a refused-format
     /// conversion, whose staging-time extension already is the target's.
-    static func effectiveDestinationPath(for track: Track,
+    ///
+    /// Public so export surfaces (box-set M3U, BA3) can name the same
+    /// destination the planner will actually write instead of the raw
+    /// staged path.
+    public static func effectiveDestinationPath(for track: Track,
                                          convertAllToAAC320: Bool) -> String
     {
         if convertAllToAAC320, track.blanketConversionApplies {

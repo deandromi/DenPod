@@ -341,11 +341,20 @@ public struct FirmwareUpdatePackage: Equatable, Sendable {
                              toVolume mountURL: URL) throws -> StagedUpdate {
         let package = try inspect(at: packageURL)
 
-        let directory = mountURL.appendingPathComponent(".denpod", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory,
-                                                withIntermediateDirectories: true)
-        let temporary = directory.appendingPathComponent("update.denpod.tmp")
-        let destination = directory.appendingPathComponent("update.denpod")
+        // The staging directory is created only through the verified helper:
+        // a `.denpod` symlink — or any symlink component between the mount
+        // and the directory — is refused before AND after creation, so no
+        // package byte is ever staged outside the mounted volume (C2/CC7
+        // class). Throws `SafeMountPathError` when the path is unsafe.
+        let directory = try SafeMountPath.createVerifiedDirectory(
+            mountURL.appendingPathComponent(".denpod", isDirectory: true),
+            relativeTo: mountURL)
+        let temporary = try SafeMountPath.verifiedFileURL(
+            directory.appendingPathComponent("update.denpod.tmp"),
+            relativeTo: mountURL)
+        let destination = try SafeMountPath.verifiedFileURL(
+            directory.appendingPathComponent("update.denpod"),
+            relativeTo: mountURL)
 
         if FileManager.default.fileExists(atPath: temporary.path) {
             try FileManager.default.removeItem(at: temporary)

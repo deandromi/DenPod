@@ -63,17 +63,29 @@ extension VaultEdition {
     }
 }
 
-// MARK: - Result + A/B playback
+// MARK: - Result + live A/B playback
 
 struct AlignmentResultView: View {
     let result: AudioCraftAlignmentResult
     let accent: Color
+    let referenceURL: URL?
+    let candidateURL: URL?
+    /// False while another Audio Craft room covers this one; audio stops.
+    let isActive: Bool
 
-    @State private var activeEditionID: String?
-    @State private var positionMS: Double = 0
+    @State private var player = DiscoverAudioPlayer()
 
     private var activeID: String {
-        activeEditionID ?? result.referenceEdition.id
+        player.abActiveEditionID ?? result.referenceEdition.id
+    }
+
+    private var activeSideURL: URL? {
+        activeID == result.referenceEdition.id ? referenceURL : candidateURL
+    }
+
+    private var activeEditionLabel: String {
+        activeID == result.referenceEdition.id
+            ? result.referenceEdition.label : result.candidateEdition.label
     }
 
     var body: some View {
@@ -118,20 +130,38 @@ struct AlignmentResultView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(DenPodTheme.hairline.opacity(0.55), lineWidth: 1)
         }
+        .task(id: result) { configurePlayer() }
+        .onChange(of: referenceURL) { _, _ in configurePlayer() }
+        .onChange(of: candidateURL) { _, _ in configurePlayer() }
+        .onDisappear { player.stop() }
+        .onChange(of: isActive) { _, active in
+            if !active { player.stop() }
+        }
+    }
+
+    private func configurePlayer() {
+        player.configureAB(
+            reference: DiscoverABSide(url: referenceURL,
+                                      edition: result.referenceEdition,
+                                      durationMS: result.referenceDurationMS),
+            candidate: DiscoverABSide(url: candidateURL,
+                                      edition: result.candidateEdition,
+                                      durationMS: result.candidateDurationMS),
+            gainAdjustmentDB: result.gainAdjustmentDB)
     }
 
     private var abPlaybackSection: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("A/B Playback Position")
+            Text("Live A/B Playback")
                 .font(DenPodTheme.nameFont)
                 .foregroundStyle(DenPodTheme.ink)
 
-            DiscoverMetaText("Move the slider to choose a moment. Switching editions keeps that musical moment aligned.")
+            DiscoverMetaText("Press Play to hear the active edition from the chosen moment. Switching A/B keeps the same musical moment, sample-aligned, with the loudness match applied live.")
 
             Picker("Active edition",
                    selection: Binding(
                     get: { activeID },
-                    set: { switchPreviewEdition(to: $0) }
+                    set: { player.switchABEdition(to: $0) }
                    )) {
                 Text("A · \(result.referenceEdition.label)")
                     .tag(result.referenceEdition.id)
@@ -141,12 +171,37 @@ struct AlignmentResultView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(maxWidth: 460, alignment: .leading)
-            .accessibilityLabel("Active edition for position mapping")
+            .accessibilityLabel("Active edition for live A/B playback")
 
-            Slider(value: $positionMS,
-                   in: 0...Double(max(1_000, previewDurationMS(for: activeID))))
+            Slider(value: Binding(
+                get: { player.positionMS },
+                set: { player.seekAB(toMS: $0) }
+            ), in: 0...Double(max(1_000, previewDurationMS(for: activeID))))
                 .frame(maxWidth: 460)
                 .accessibilityLabel("A/B playback position")
+
+            HStack(spacing: 10) {
+                DiscoverActionButton(
+                    title: player.isPaused ? "Resume" : "Play",
+                    systemImage: "play",
+                    action: {
+                        if player.isPaused { player.resume() } else { player.playAB() }
+                    }
+                )
+                .disabled(player.isPlaying || activeSideURL == nil)
+
+                DiscoverActionButton(title: "Pause", systemImage: "pause",
+                                     action: { player.pause() })
+                    .disabled(!player.isPlaying)
+
+                DiscoverActionButton(title: "Stop", systemImage: "stop",
+                                     action: { player.stop() })
+                    .disabled(!player.isPlaying && !player.isPaused)
+            }
+
+            if activeSideURL == nil {
+                DiscoverStatusNote(message: "No local audio file on disk for “\(activeEditionLabel)” — live playback needs the file itself. The position mapping below still works.")
+            }
 
             HStack(alignment: .top, spacing: 28) {
                 positionReadout(
@@ -159,7 +214,15 @@ struct AlignmentResultView: View {
                 )
             }
 
+            if player.isPlaying || player.isPaused {
+                let linear = DiscoverAudioDSP.linearGain(forGainDB: player.activeGainDB)
+                DiscoverMetaText(
+                    "Playing \(activeID == result.referenceEdition.id ? "A" : "B") · gain \(AudioCraftFormat.signedDecibels(player.activeGainDB)) (×\(String(format: "%.2f", linear))) · \(AudioCraftFormat.preciseClock(milliseconds: UInt64(max(0, player.positionMS))))"
+                )
+            }
+
             DiscoverMetaText(mappingDescription)
+            DiscoverStatusNote(message: player.lastError)
         }
     }
 
@@ -200,7 +263,7 @@ struct AlignmentResultView: View {
     }
 
     private var clampedPositionMS: UInt32 {
-        let rounded = max(0, positionMS.rounded())
+        let rounded = max(0, player.positionMS.rounded())
         let bounded = min(Double(UInt32.max), rounded)
         return UInt32(clamping: Int(bounded))
     }
@@ -227,22 +290,6 @@ struct AlignmentResultView: View {
             fromEdition: result.referenceEdition,
             toEdition: result.candidateEdition
         )
-    }
-
-    private func switchPreviewEdition(to newID: String) {
-        guard newID != activeID else { return }
-        let fromEdition = activeID == result.referenceEdition.id
-            ? result.referenceEdition : result.candidateEdition
-        let toEdition = newID == result.referenceEdition.id
-            ? result.referenceEdition : result.candidateEdition
-        let mapped = MasteringVault.mappedPositionMS(
-            fromPositionMS: clampedPositionMS,
-            fromEdition: fromEdition,
-            toEdition: toEdition
-        )
-        let duration = previewDurationMS(for: newID)
-        activeEditionID = newID
-        positionMS = Double(min(mapped, duration))
     }
 
     private var mappingDescription: String {

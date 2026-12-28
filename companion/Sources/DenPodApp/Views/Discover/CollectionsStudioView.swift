@@ -35,6 +35,7 @@ public struct CollectionsStudioView: View {
 
     @State private var section: CollectionsStudioSection = .linerNotes
     @State private var infos: [ContentHash: DiscoverTrackInfo] = [:]
+    @State private var isLoadingInfos = true
 
     public init() {}
 
@@ -49,19 +50,25 @@ public struct CollectionsStudioView: View {
             )
 
             ZStack(alignment: .topLeading) {
-                LinerNotesStudioView(infos: infos)
+                LinerNotesStudioView(infos: infos,
+                                     isLoadingLibrary: isLoadingInfos)
                     .discoverTabLayer(active: section == .linerNotes)
 
-                MixtapeStudioView(infos: infos)
+                MixtapeStudioView(infos: infos,
+                                  isLoadingLibrary: isLoadingInfos)
                     .discoverTabLayer(active: section == .mixtapeStudio)
 
-                TimeCapsuleStudioView(infos: infos)
+                TimeCapsuleStudioView(infos: infos,
+                                      isLoadingLibrary: isLoadingInfos)
                     .discoverTabLayer(active: section == .timeCapsule)
 
-                DenPodRadioView(infos: infos)
+                DenPodRadioView(infos: infos,
+                                isLoadingLibrary: isLoadingInfos,
+                                isActive: section == .radio)
                     .discoverTabLayer(active: section == .radio)
 
-                BoxSetsXRayView(infos: infos)
+                BoxSetsXRayView(infos: infos,
+                                isLoadingLibrary: isLoadingInfos)
                     .discoverTabLayer(active: section == .boxSetsXRay)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -69,11 +76,14 @@ public struct CollectionsStudioView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DenPodTheme.canvas)
         .task(id: store.libraryTracks) {
+            // DJ2: children must not consume `infos` until metadata is ready.
+            isLoadingInfos = true
             let tracks = store.libraryTracks
             let root = store.monitor.connectedDevice?.mountURL
             let loaded = await DiscoverLibrary.loadInfos(for: tracks, deviceRoot: root)
             guard !Task.isCancelled else { return }
             infos = loaded
+            isLoadingInfos = false
         }
     }
 }

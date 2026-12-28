@@ -27,6 +27,14 @@ public enum LinerNoteSubject: Hashable, Codable, Sendable {
     /// Canonical normalized storage key. Case, diacritics and surrounding
     /// whitespace are folded for album fields; track hashes are lowercased.
     /// A control-character separator keeps artist/title fields from fusing.
+    ///
+    /// `LibrarySearch.folded` strips control characters (C6), so a folded
+    /// field can never contain the separator itself and two different
+    /// field splits cannot produce the same key. The scheme is deliberately
+    /// stable: any artist/title without control characters folds to exactly
+    /// the bytes it folded to before, so existing notes keep their keys and
+    /// filenames; only metadata that carried control characters — the
+    /// ambiguous inputs this fix exists for — hashes to a new key.
     public var storageKey: String {
         switch self {
         case .album(let artist, let title):
@@ -189,13 +197,19 @@ public struct PersonalLinerNotesStore: Sendable {
 
     /// Device-side plain UTF-8 text for a note, capped at `maxBytes`.
     ///
+    /// Control characters except newline are replaced with a single space
+    /// before the cap is applied (UT1): the device's glyph atlas starts at
+    /// 0x20, so a raw tab or any other control byte renders as "?" with the
+    /// fallback glyph advance. Newlines are kept — they are the note's line
+    /// structure, and the device's line wrapper handles them.
+    ///
     /// Truncation walks extended grapheme clusters so a multi-byte code point
     /// (accents, CJK, emoji) is either kept whole or omitted — never split into
     /// an invalid byte sequence.
     public static func formatForDevice(_ note: PersonalLinerNote,
                                        maxBytes: Int = 2048) -> Data {
         guard maxBytes > 0 else { return Data() }
-        let text = note.story
+        let text = sanitizedForDevice(note.story)
         if text.utf8.count <= maxBytes {
             return Data(text.utf8)
         }
@@ -210,6 +224,27 @@ public struct PersonalLinerNotesStore: Sendable {
         return Data(result.utf8)
     }
 
+    /// The story as the device can render it: every control character except
+    /// newline (U+000A) becomes one space. Text with no control characters is
+    /// returned untouched, so ordinary notes format byte-for-byte as before.
+    private static func sanitizedForDevice(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: {
+            $0 != "\n" && CharacterSet.controlCharacters.contains($0)
+        }) else {
+            return text
+        }
+        var result = String()
+        result.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || !CharacterSet.controlCharacters.contains(scalar) {
+                result.unicodeScalars.append(scalar)
+            } else {
+                result.append(" ")
+            }
+        }
+        return result
+    }
+
     /// `Covers/<16 lowercase hex of the low 8 hash bytes>.txt` under a mount.
     public static func sidecarURL(forHash hash: UInt64, mount: URL) -> URL {
         DenPodCoverWriter.directory(in: mount)
@@ -217,49 +252,43 @@ public struct PersonalLinerNotesStore: Sendable {
                                     isDirectory: false)
     }
 
-    /// Write the note's device text atomically beside the music, refusing a
-    /// `Covers` directory or destination that is a symlink.
+    /// Write the note's device text atomically beside the music, refusing any
+    /// path that escapes the mount. The `Covers` chain and the destination
+    /// are verified through `SafeMountPath` (C2) — the same canonical check
+    /// every other device-mount sidecar writer uses — instead of an ad-hoc
+    /// partial check: an existing destination symlink is refused before
+    /// anything is touched, the directory is created only after verification
+    /// and verified again after creation, and the destination is re-verified
+    /// beneath it. `SafeMountPathError` maps to `unsafeSidecarPath`.
     public func writeDeviceSidecar(forHash hash: UInt64,
                                    note: PersonalLinerNote,
                                    to mount: URL,
                                    maxBytes: Int = 2048) throws {
-        let manager = FileManager.default
         let directory = DenPodCoverWriter.directory(in: mount)
-
-        // Check a pre-existing destination symlink before touching anything.
         let target = Self.sidecarURL(forHash: hash, mount: mount)
-        if isSymbolicLink(target) {
-            throw PersonalLinerNotesError.unsafeSidecarPath(target.path)
-        }
 
+        let verifiedTarget: URL
         do {
-            try manager.createDirectory(at: directory,
-                                        withIntermediateDirectories: true)
+            // Refuse an existing destination symlink before touching anything.
+            _ = try SafeMountPath.verifiedFileURL(target, relativeTo: mount)
+            // createVerifiedDirectory verifies the chain before AND after
+            // creation, so a raced symlink swap is caught before the write.
+            let verifiedDirectory = try SafeMountPath.createVerifiedDirectory(
+                directory, relativeTo: mount)
+            verifiedTarget = try SafeMountPath.verifiedFileURL(
+                verifiedDirectory.appendingPathComponent(target.lastPathComponent),
+                relativeTo: mount)
+        } catch let error as SafeMountPathError {
+            throw PersonalLinerNotesError.unsafeSidecarPath(error.offendingPath)
         } catch {
             throw PersonalLinerNotesError.sidecarWriteFailed(
                 error.localizedDescription)
         }
 
-        // The directory must resolve to `<mount>/Covers`; a `Covers` symlink
-        // pointing anywhere else (or at a file) is refused.
-        let resolvedMount = mount.resolvingSymlinksInPath().standardizedFileURL
-        let expected = resolvedMount
-            .appendingPathComponent(DenPodCoverWriter.directoryName,
-                                    isDirectory: true)
-            .standardizedFileURL
-        let resolvedDirectory = directory.resolvingSymlinksInPath()
-            .standardizedFileURL
-        guard resolvedDirectory.path == expected.path else {
-            throw PersonalLinerNotesError.unsafeSidecarPath(directory.path)
-        }
-        if isSymbolicLink(target) {
-            throw PersonalLinerNotesError.unsafeSidecarPath(target.path)
-        }
-
         let payload = Self.formatForDevice(note, maxBytes: maxBytes)
         do {
-            try payload.write(to: target, options: .atomic)
-            guard try Data(contentsOf: target) == payload else {
+            try payload.write(to: verifiedTarget, options: .atomic)
+            guard try Data(contentsOf: verifiedTarget) == payload else {
                 throw PersonalLinerNotesError.sidecarWriteFailed(
                     "read-back did not match")
             }
@@ -286,5 +315,21 @@ public struct PersonalLinerNotesStore: Sendable {
             return false
         }
         return (attributes[.type] as? FileAttributeType) == .typeSymbolicLink
+    }
+}
+
+// MARK: - error mapping
+
+private extension SafeMountPathError {
+    /// The offending path, for `PersonalLinerNotesError.unsafeSidecarPath`.
+    var offendingPath: String {
+        switch self {
+        case .outsideMount(let path, _),
+             .symlinkComponent(let path),
+             .symlinkTarget(let path),
+             .notRegularFile(let path),
+             .fileTooLarge(let path, _, _):
+            return path
+        }
     }
 }

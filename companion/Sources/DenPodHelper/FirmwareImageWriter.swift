@@ -401,6 +401,23 @@ public enum FirmwareImageWriter {
 
     // MARK: - the MBR overlap check
 
+    /// The full 512-byte MBR through an already-open target, or a thrown
+    /// refusal (CC10). The overlap check must never fail open: a short or
+    /// failed sector-0 read means the partition layout is unknown, and a
+    /// write that proceeds on an unknown layout can land on a live
+    /// partition. A target smaller than 512 bytes never reaches this — it
+    /// cannot hold an MBR — and returns before the read. Internal so the
+    /// security tests can feed a short read without fault injection.
+    static func readMBR(handle: FileHandle, targetPath: String) throws -> [UInt8] {
+        try handle.seek(toOffset: 0)
+        guard let data = try handle.read(upToCount: 512), data.count == 512 else {
+            throw FirmwareImageWriterError.ioFailure(
+                "could not read the full 512-byte MBR from \(targetPath); "
+                + "refusing to write without the partition-overlap check")
+        }
+        return [UInt8](data)
+    }
+
     /// Refuse a write that would land on a validated `0xAF` HFS+ or `0xDF`
     /// state partition.
     ///
@@ -435,11 +452,7 @@ public enum FirmwareImageWriter {
         let deviceSize = try targetByteCount(forPath: targetURL.path,
                                              atFileDescriptor: handle.fileDescriptor)
         guard deviceSize >= 512 else { return }
-        try handle.seek(toOffset: 0)
-        guard let mbrData = try handle.read(upToCount: 512), mbrData.count == 512 else {
-            return
-        }
-        let mbr = [UInt8](mbrData)
+        let mbr = try readMBR(handle: handle, targetPath: targetURL.path)
         guard mbr[510] == 0x55, mbr[511] == 0xAA else { return }
 
         struct Entry { let type: UInt8; let start: UInt64; let count: UInt64 }
@@ -455,13 +468,12 @@ public enum FirmwareImageWriter {
         guard !candidates.isEmpty else { return }
 
         func signature(at offset: UInt64, count: Int) -> [UInt8] {
-            guard let handle2 = try? FileHandle(forReadingFrom: targetURL) else {
-                return []
-            }
-            defer { try? handle2.close() }
+            // Read through the same descriptor the MBR came from (CC10):
+            // re-opening the path for every probe would allow a replacement
+            // between the overlap check's reads.
             do {
-                try handle2.seek(toOffset: offset)
-                guard let data = try handle2.read(upToCount: count) else { return [] }
+                try handle.seek(toOffset: offset)
+                guard let data = try handle.read(upToCount: count) else { return [] }
                 return [UInt8](data)
             } catch {
                 return []

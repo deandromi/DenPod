@@ -14,6 +14,9 @@ struct MasteringVaultView: View {
     let vaultStore: MasteringVaultStore
     let infos: [ContentHash: DiscoverTrackInfo]
     let profiles: [ContentHash: SonicDNA]
+    let isLoadingLibrary: Bool
+    /// False while the Transitions room covers this one; playback stops then.
+    let isActive: Bool
 
     @State private var groups: [VaultTrackGroup] = []
     @State private var selectedGroupID: String?
@@ -89,6 +92,20 @@ struct MasteringVaultView: View {
             map[track.contentHash.hex] = track
         }
         return map
+    }
+
+    /// DJ2: alignment and saving consume `infos`/`profiles`, so both wait
+    /// for metadata readiness instead of capturing empty facts.
+    private var readiness: DiscoverLibraryReadiness {
+        DiscoverLibraryReadiness(isLoading: isLoadingLibrary,
+                                 trackCount: store.libraryTracks.count)
+    }
+
+    /// The local file for an edition, when it is reachable on disk.
+    private func audioURL(for edition: VaultEdition) -> URL? {
+        guard let track = trackByHashHex[edition.contentHashHex] else { return nil }
+        return LibraryMedia.fileURL(for: track,
+                                    deviceRoot: store.monitor.connectedDevice?.mountURL)
     }
 
     private var canSaveDraft: Bool {
@@ -173,7 +190,10 @@ struct MasteringVaultView: View {
                     DiscoverActionButton(title: "Save Edition Group",
                                          systemImage: "checkmark",
                                          action: saveGroup)
-                        .disabled(!canSaveDraft)
+                        .disabled(!canSaveDraft || !readiness.isReady)
+                }
+                if let pendingNote = readiness.pendingNote {
+                    DiscoverStatusNote(message: pendingNote)
                 }
             }
         }
@@ -293,12 +313,19 @@ struct MasteringVaultView: View {
                             isBusy: isAligning,
                             action: runAlignment
                         )
-                        .disabled(candidateEdition == nil || isAligning)
+                        .disabled(candidateEdition == nil || isAligning || !readiness.isReady)
+                    }
+
+                    if let pendingNote = readiness.pendingNote {
+                        DiscoverStatusNote(message: pendingNote)
                     }
 
                     if let alignment {
                         AlignmentResultView(result: alignment,
-                                            accent: store.accent.color)
+                                            accent: store.accent.color,
+                                            referenceURL: audioURL(for: alignment.referenceEdition),
+                                            candidateURL: audioURL(for: alignment.candidateEdition),
+                                            isActive: isActive)
                     }
                 }
             }
@@ -456,6 +483,10 @@ struct MasteringVaultView: View {
     }
 
     private func saveGroup() {
+        guard readiness.isReady else {
+            vaultMessage = readiness.blockedNote
+            return
+        }
         let title = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else {
             vaultMessage = "Give the edition group a canonical title."
@@ -549,6 +580,10 @@ struct MasteringVaultView: View {
 
     private func runAlignment() {
         guard !isAligning else { return }
+        guard readiness.isReady else {
+            alignmentMessage = readiness.blockedNote
+            return
+        }
         guard let reference = referenceEdition,
               let candidate = candidateEdition,
               reference.id != candidate.id else {

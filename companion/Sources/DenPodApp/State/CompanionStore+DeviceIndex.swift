@@ -78,6 +78,29 @@ extension CompanionStore {
             .appendingPathComponent(DenPodIndexWriter.fileName)
 
         let previous = (try? DenPodIndexWriter.readTracks(at: indexURL)) ?? []
+
+        // CC3: never publish an index built from a snapshot that was not read
+        // cleanly. An unclean read may be missing entries — a failed directory
+        // listing or hash read looks exactly like an absent file — so the
+        // records built below could be a strict subset of what the volume
+        // holds, and writing them could replace a larger previous index with
+        // a smaller one. The only unclean write still allowed publishes
+        // nothing over nothing: no entries in the snapshot (the record loop
+        // below appends exactly one record per entry, so this is the same
+        // fact as an empty record list) and no previous index to lose. A
+        // CLEAN read is the opposite fact — the entries are the whole volume
+        // — so any write from it, including repairing an index down to zero
+        // records, is allowed. The gate sits before the record loop both to
+        // refuse before any per-entry metadata work and to keep the loop's
+        // `records` flow exactly as a clean read's.
+        let snapshotReadCleanly = deviceSnapshot.readWasClean
+        let publishesNothingOverNothing =
+            deviceSnapshot.entries.isEmpty && previous.isEmpty
+        guard snapshotReadCleanly || publishesNothingOverNothing else {
+            return indexWriteFailure(" The device index could not be written: "
+                + "the DenPod's last read was incomplete, so the previous index was left untouched.")
+        }
+
         // Keyed by folded path: a record written before paths were spelled
         // NFD, or under another case, is still this entry's record. The
         // hash checks below decide whether it may be reused.
@@ -163,23 +186,6 @@ extension CompanionStore {
             if sourceURL != nil || fallbackData != nil {
                 covers.append((record.contentHashLow, sourceURL, fallbackData))
             }
-        }
-
-        // Never overwrite a non-empty index with zero records from a
-        // snapshot that was not read cleanly. The gate above refuses an
-        // index from a snapshot that was never loaded; this is the same
-        // guard at the write itself for the case that reaches here with
-        // an empty snapshot anyway (a settings-only sync racing a re-read,
-        // a snapshot that read no entries from a volume the previous
-        // index plainly holds tracks from, because its read failed): the
-        // previous index stays on the volume and the run reports the
-        // failure, rather than the device booting to an empty library.
-        // A CLEAN empty read is the opposite fact — the device really is
-        // empty — and repairing its index down to zero records is allowed.
-        guard !records.isEmpty || previous.isEmpty
-                || deviceSnapshot.readWasClean else {
-            return indexWriteFailure(" The device index could not be written: "
-                + "the DenPod has not been read yet.")
         }
 
         // The record loop above awaited per entry; recheck the pinned

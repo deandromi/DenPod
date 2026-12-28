@@ -149,15 +149,26 @@ public enum RawImageCapturer {
                                                      availableBytes: available)
         }
 
-        // Create a new regular file beside the destination. O_EXCL and
-        // O_NOFOLLOW refuse links and collisions; the old destination is not
+        // Stage inside a private directory beside the destination rather
+        // than directly in it (CC1). The helper runs as root, so the
+        // directory is root-owned mode 0700: a same-user watcher of a
+        // user-writable destination directory cannot enter it, and the
+        // staged name cannot be swapped between verification and
+        // publication. The directory sits inside the destination's parent
+        // so the final rename stays on one volume. O_EXCL and O_NOFOLLOW
+        // still refuse links and collisions; the old destination is not
         // opened, truncated, or removed on any failure path.
-        let temporaryPath = "\(destinationPath).tmp.\(UUID().uuidString)"
+        let stagingDirectory = try makePrivateStagingDirectory(beside: destinationPath)
+        let stagedName = (destinationPath as NSString).lastPathComponent
+            + ".tmp.\(UUID().uuidString)"
+        let temporaryPath = (stagingDirectory as NSString)
+            .appendingPathComponent(stagedName)
         var dstFD = Darwin.open(temporaryPath,
                                 O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
                                 0o600)
         guard dstFD >= 0 else {
             let openedErrno = errno
+            Darwin.rmdir(stagingDirectory)
             throw CaptureError.cannotOpenDestination(
                 "could not open a temporary image beside \(destinationPath) "
                 + "for writing (errno \(openedErrno)): "
@@ -169,6 +180,9 @@ public enum RawImageCapturer {
             if !keepFile {
                 try? FileManager.default.removeItem(atPath: temporaryPath)
             }
+            // Removed on every path; after a successful publish the rename
+            // already emptied it.
+            Darwin.rmdir(stagingDirectory)
         }
 
         var writeHasher = SHA256()
@@ -246,23 +260,27 @@ public enum RawImageCapturer {
         guard readBackHex == writeHex else {
             throw CaptureError.readBackMismatch(expected: writeHex, actual: readBackHex)
         }
-        Darwin.close(dstFD)
-        dstFD = -1
-
-        // The helper runs as root; the backup must belong to the person
-        // whose disk it is. Permissions are the image's own, ownership is
-        // the destination directory's — best effort, never fatal.
-        _ = Darwin.chmod(temporaryPath, 0o644)
+        // Permissions and ownership are set through the still-open
+        // descriptor (CC1): no path-based chmod/chown remains for a
+        // watcher to race. The helper runs as root; the backup must belong
+        // to the person whose disk it is — ownership is the destination
+        // directory's, best effort, never fatal.
         var parent = (destinationPath as NSString).deletingLastPathComponent
         if parent.isEmpty { parent = "." }
         var parentStat = stat()
         if stat(parent, &parentStat) == 0 {
-            _ = chown(temporaryPath, parentStat.st_uid, parentStat.st_gid)
+            _ = Darwin.fchown(dstFD, parentStat.st_uid, parentStat.st_gid)
         }
+        _ = Darwin.fchmod(dstFD, 0o644)
+
+        Darwin.close(dstFD)
+        dstFD = -1
 
         // Publication is the only operation that touches the destination.
-        // rename is atomic within this directory and replaces a symlink
-        // itself rather than following it to a victim.
+        // rename is atomic within this volume and replaces a symlink itself
+        // rather than following it to a victim; the source name lives inside
+        // the private staging directory, so the verified bytes cannot be
+        // swapped before they are published.
         if Darwin.rename(temporaryPath, destinationPath) != 0 {
             let renameErrno = errno
             throw CaptureError.ioError(
@@ -273,6 +291,41 @@ public enum RawImageCapturer {
         return Result(bytes: bytesWritten,
                       sha256: writeHex,
                       destinationPath: destinationPath)
+    }
+
+    /// A private mode-0700 staging directory inside the destination's
+    /// parent, named with a fresh UUID (CC1). Internal so the security
+    /// tests can prove its shape without racing a live capture.
+    ///
+    /// In production the helper runs as root, so the directory is
+    /// root-owned and mode 0700 keeps a same-user watcher of a
+    /// user-writable destination directory from entering it — the staged
+    /// name cannot be swapped between verification and publication.
+    /// `mkdir` refuses an existing name of any kind (file, link or
+    /// directory), and the mode is re-asserted with `chmod` so the umask
+    /// cannot widen it. A name collision retries with a fresh UUID.
+    static func makePrivateStagingDirectory(beside destinationPath: String) throws -> String {
+        var parent = (destinationPath as NSString).deletingLastPathComponent
+        if parent.isEmpty { parent = "." }
+        for _ in 0..<8 {
+            let candidate = (parent as NSString)
+                .appendingPathComponent(".denpod-capture-\(UUID().uuidString)")
+            if Darwin.mkdir(candidate, 0o700) == 0 {
+                _ = Darwin.chmod(candidate, 0o700)
+                return candidate
+            }
+            let candidateErrno = errno
+            guard candidateErrno == EEXIST else {
+                throw CaptureError.cannotOpenDestination(
+                    "could not create a private staging directory beside \(destinationPath) "
+                    + "(errno \(candidateErrno)): "
+                    + String(cString: strerror(candidateErrno)))
+            }
+        }
+        // Eight UUID collisions in a row is not a naming accident; refuse.
+        throw CaptureError.cannotOpenDestination(
+            "could not create a private staging directory beside \(destinationPath) "
+            + "(errno \(EEXIST)): " + String(cString: strerror(EEXIST)))
     }
 
     /// One local read-back pass over the already-open image, in 256 KiB chunks.

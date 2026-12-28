@@ -239,13 +239,28 @@ public enum SCSIPassthrough {
             throw SCSIPassthroughError.taskFailed("Service Mode is read-only")
         }
         let after = try request(action)
-        if action == .unlock && after.isReadOnly {
-            throw SCSIPassthroughError.writeProtectedAwaitingConfirm
-        }
-        if action == .relock && !after.isReadOnly {
+        try verifyPostCommandStatus(action: action, status: after,
+                                    awaitingHardwareConfirm: false)
+        return after
+    }
+
+    /// The post-command status gate both transports apply (CC4). A relock
+    /// reports success only when the device's own status confirms it is
+    /// read-only again — a GOOD relock task that left the disk writable is
+    /// a failure, never a success. An unlock that leaves the device
+    /// read-only is a definitive DATA_PROTECT refusal, unless the unlock
+    /// task itself already reported the refusal and the payload carries
+    /// `awaitingHardwareConfirm` for the app's retry window. Internal so
+    /// the security tests can exercise the gate without hardware.
+    static func verifyPostCommandStatus(action: SCSIServiceAction,
+                                        status: ServiceModeStatusPayload,
+                                        awaitingHardwareConfirm: Bool) throws {
+        if action == .relock && !status.isReadOnly {
             throw SCSIPassthroughError.taskFailed("Could not verify read-only mode")
         }
-        return after
+        if action == .unlock && status.isReadOnly && !awaitingHardwareConfirm {
+            throw SCSIPassthroughError.writeProtectedAwaitingConfirm
+        }
     }
 
     private static func serviceDevice(_ media: io_registry_entry_t, disk: String) throws -> io_service_t {
@@ -506,7 +521,14 @@ public enum SCSIPassthrough {
         guard statusResult.taskStatus == kSCSITaskStatus_GOOD else {
             throw SCSIPassthroughError.taskFailed("status query failed with \(statusResult.taskStatus.rawValue)")
         }
-        return try decodeStatusPayload(statusResult.data, awaitingHardwareConfirm: awaitingConfirm)
+        let payload = try decodeStatusPayload(statusResult.data,
+                                              awaitingHardwareConfirm: awaitingConfirm)
+        // CC4: the SCSI transport applies the same post-command gate as the
+        // control transport, so a relock that left the disk writable (or an
+        // unlock that left it read-only) is never reported as success.
+        try verifyPostCommandStatus(action: action, status: payload,
+                                    awaitingHardwareConfirm: awaitingConfirm)
+        return payload
     }
 
     private static func runOneTask(

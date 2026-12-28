@@ -260,4 +260,27 @@ enum AudioInspection {
         default: return .unknown
         }
     }
+
+    /// SHA-256 of the file's embedded cover art, or nil when the file carries
+    /// none or is unreachable. Two tracks in one album with different cover
+    /// hashes have different images attached (the archaeology mismatched-cover
+    /// check, BA2); the hash is of the raw artwork bytes, not a re-encode.
+    static func coverHash(for url: URL) async -> ContentHash? {
+        await Task.detached(priority: .utility) {
+            let asset = AVURLAsset(url: url)
+            guard let items = try? await asset.load(.commonMetadata) else {
+                return nil
+            }
+            for item in items {
+                let isArtwork = item.commonKey == .commonKeyArtwork
+                    || item.identifier == .iTunesMetadataCoverArt
+                    || item.identifier == .id3MetadataAttachedPicture
+                guard isArtwork,
+                      let data = try? await item.load(.dataValue),
+                      !data.isEmpty else { continue }
+                return ContentHash.of(data: data)
+            }
+            return nil
+        }.value
+    }
 }

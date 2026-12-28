@@ -156,6 +156,10 @@ public struct LibraryTimeCapsuleStore: Sendable {
     }
 
     /// Snapshot the library as it stands now and persist it.
+    ///
+    /// The id must be safe (see `isSafeID`): in particular it may not start
+    /// with a dot, because the listing skips hidden files and a leading-dot id
+    /// would write a capsule that `listSnapshots()` could never show.
     @discardableResult
     public func capture(label: String,
                         tracks: [TimeCapsuleTrack],
@@ -189,7 +193,9 @@ public struct LibraryTimeCapsuleStore: Sendable {
         return snapshot
     }
 
-    /// All readable snapshots, newest first (ties by id).
+    /// All readable snapshots, newest first (ties by id). Hidden files are
+    /// skipped, which is why `isSafeID` refuses leading-dot ids: every capsule
+    /// `capture` can write is a capsule this listing can show.
     public func listSnapshots() -> [TimeCapsuleSnapshot] {
         let manager = FileManager.default
         guard let items = try? manager.contentsOfDirectory(
@@ -315,7 +321,11 @@ public struct LibraryTimeCapsuleStore: Sendable {
     }
 
     private static func isSafeID(_ id: String) -> Bool {
+        // A leading dot would name a hidden file, which the `.skipsHiddenFiles`
+        // listing never shows: write, list, load and delete all refuse such ids
+        // so the four operations always agree about which capsules exist.
         guard !id.isEmpty, id != ".", id != "..",
+              !id.hasPrefix("."),
               !id.contains("/"), !id.contains("\\"),
               !id.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
         else { return false }

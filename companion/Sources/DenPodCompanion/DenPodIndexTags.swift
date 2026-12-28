@@ -26,10 +26,17 @@ extension DenPodIndexWriter {
     public struct DenPodTagNumbers: Hashable, Sendable {
         public let track: UInt16
         public let disc: UInt16
+        /// The declared track total from a "3/12"-style tag, or 0 when absent.
+        public let trackTotal: UInt16
+        /// The declared disc total from a "1/2"-style tag, or 0 when absent.
+        public let discTotal: UInt16
 
-        public init(track: UInt16 = 0, disc: UInt16 = 0) {
+        public init(track: UInt16 = 0, disc: UInt16 = 0,
+                    trackTotal: UInt16 = 0, discTotal: UInt16 = 0) {
             self.track = track
             self.disc = disc
+            self.trackTotal = trackTotal
+            self.discTotal = discTotal
         }
 
         /// Neither tag present. The record then carries `0` in both fields, and
@@ -42,7 +49,9 @@ extension DenPodIndexWriter {
         /// first tag that said something is the one kept.
         func merging(_ other: DenPodTagNumbers) -> DenPodTagNumbers {
             DenPodTagNumbers(track: track == 0 ? other.track : track,
-                             disc: disc == 0 ? other.disc : disc)
+                             disc: disc == 0 ? other.disc : disc,
+                             trackTotal: trackTotal == 0 ? other.trackTotal : trackTotal,
+                             discTotal: discTotal == 0 ? other.discTotal : discTotal)
         }
     }
 
@@ -136,6 +145,25 @@ extension DenPodIndexWriter {
         return value
     }
 
+    /// The total after the separator in a `"3/12"`-style tag: `"3/12"` is
+    /// twelve, `"07"` has no total (zero), and anything without a numeric
+    /// second component is zero. This is the field the archaeology
+    /// missing-final-track check needs (§BA2/BA5); §9.9's index record still
+    /// carries only the one number.
+    public static func total(fromTagText text: String) -> UInt16 {
+        let parts = text.split(separator: "/", maxSplits: 1,
+                               omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return 0 }
+        let trimmed = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        var digits = ""
+        for character in trimmed {
+            guard character.isASCII, character.isNumber else { break }
+            digits.append(character)
+        }
+        guard !digits.isEmpty, let value = UInt16(digits) else { return 0 }
+        return value
+    }
+
     // MARK: - ID3v2 (MP3)
 
     /// `TRCK` / `TPOS` from an ID3v2 tag: v2.2's three-character `TRK`/`TPA`,
@@ -147,10 +175,17 @@ extension DenPodIndexWriter {
         let base = data.startIndex
         let major = Int(data[base + 3])
         let flags = data[base + 5]
-        // v2.3 and v2.4 use four syncsafe bytes; v2.2's size predates that and
-        // is a plain 32-bit big-endian number.
-        let declared = major == 2 ? Int(be32(data, at: base + 6))
-                                  : syncsafe(data, at: base + 6)
+        // The tag-header size is four syncsafe bytes in EVERY major version —
+        // seven bits per byte, high bit must be zero (ID3v2.2's "ID3v2 size"
+        // field, ID3v2.3.0 §3.1, ID3v2.4.0 §4; `MP3SeekTableBuilder`'s
+        // `id3v2TagTotalSize` reads it the same way). Only the FRAME sizes
+        // depend on the version (three plain bytes in v2.2, plain big-endian
+        // in v2.3, syncsafe in v2.4; decoded at the frame sites below).
+        // Reading the header size as plain big-endian overestimates it (the
+        // big-endian reading of syncsafe bytes is never smaller), pushing
+        // `end` past the declared tag so the frame walk can accept a fake
+        // frame in the audio bytes that follow the tag (AE2).
+        guard let declared = syncsafeTagSize(data, at: base + 6) else { return .none }
         let end = min(data.endIndex, base + 10 + declared)
         var cursor = base + 10
 
@@ -173,6 +208,8 @@ extension DenPodIndexWriter {
         let discID = major == 2 ? "TPA" : "TPOS"
         var track: UInt16 = 0
         var disc: UInt16 = 0
+        var trackTotal: UInt16 = 0
+        var discTotal: UInt16 = 0
 
         while cursor + headerBytes <= end {
             let idLength = major == 2 ? 3 : 4
@@ -194,15 +231,20 @@ extension DenPodIndexWriter {
             let payload = payloadStart..<(payloadStart + size)
 
             if id == trackID, track == 0 {
-                track = number(fromTagText: id3Text(data[payload]))
+                let text = id3Text(data[payload])
+                track = number(fromTagText: text)
+                trackTotal = total(fromTagText: text)
             } else if id == discID, disc == 0 {
-                disc = number(fromTagText: id3Text(data[payload]))
+                let text = id3Text(data[payload])
+                disc = number(fromTagText: text)
+                discTotal = total(fromTagText: text)
             }
             if track != 0 && disc != 0 { break }
             cursor = payloadStart + size
         }
 
-        return DenPodTagNumbers(track: track, disc: disc)
+        return DenPodTagNumbers(track: track, disc: disc,
+                                trackTotal: trackTotal, discTotal: discTotal)
     }
 
     /// A frame body: one encoding byte and then the text in that encoding.
@@ -242,8 +284,10 @@ extension DenPodIndexWriter {
         let base = data.startIndex
         let major = Int(data[base + 3])
         let flags = data[base + 5]
-        let declared = major == 2 ? Int(be32(data, at: base + 6))
-                                  : syncsafe(data, at: base + 6)
+        // The tag-header size is syncsafe in every major version (see
+        // `id3Numbers`); a header whose size bytes carry a high bit is not a
+        // tag this walk will enter (AE2).
+        guard let declared = syncsafeTagSize(data, at: base + 6) else { return "" }
         let end = min(data.endIndex, base + 10 + declared)
         var cursor = base + 10
 
@@ -327,6 +371,8 @@ extension DenPodIndexWriter {
 
         var track: UInt16 = 0
         var disc: UInt16 = 0
+        var trackTotal: UInt16 = 0
+        var discTotal: UInt16 = 0
         for _ in 0..<min(count, 4096) {
             guard cursor + 4 <= range.upperBound else { break }
             let length = Int(le32(data, at: cursor))
@@ -341,15 +387,26 @@ extension DenPodIndexWriter {
             let value = String(entry[entry.index(after: separator)...])
             switch key {
             case "TRACKNUMBER", "TRACK":
-                if track == 0 { track = number(fromTagText: value) }
+                if track == 0 {
+                    track = number(fromTagText: value)
+                    trackTotal = total(fromTagText: value)
+                }
+            case "TRACKTOTAL", "TOTALTRACKS":
+                if trackTotal == 0 { trackTotal = number(fromTagText: value) }
             case "DISCNUMBER", "DISC":
-                if disc == 0 { disc = number(fromTagText: value) }
+                if disc == 0 {
+                    disc = number(fromTagText: value)
+                    discTotal = total(fromTagText: value)
+                }
+            case "DISCTOTAL", "TOTALDISCS":
+                if discTotal == 0 { discTotal = number(fromTagText: value) }
             default:
                 break
             }
             if track != 0 && disc != 0 { break }
         }
-        return DenPodTagNumbers(track: track, disc: disc)
+        return DenPodTagNumbers(track: track, disc: disc,
+                                trackTotal: trackTotal, discTotal: discTotal)
     }
 
     /// The `ALBUMARTIST` comment in a FLAC file's `VORBIS_COMMENT` block:
@@ -444,13 +501,17 @@ extension DenPodIndexWriter {
                 result = result.merging(mp4Numbers(in: data, in: children, depth: depth + 1))
             case "trkn":
                 if result.track == 0,
-                   let value = mp4ItemValue(data, in: payload) {
-                    result = DenPodTagNumbers(track: value, disc: result.disc)
+                   let pair = mp4ItemPair(data, in: payload) {
+                    result = DenPodTagNumbers(track: pair.number, disc: result.disc,
+                                              trackTotal: pair.total,
+                                              discTotal: result.discTotal)
                 }
             case "disk":
                 if result.disc == 0,
-                   let value = mp4ItemValue(data, in: payload) {
-                    result = DenPodTagNumbers(track: result.track, disc: value)
+                   let pair = mp4ItemPair(data, in: payload) {
+                    result = DenPodTagNumbers(track: result.track, disc: pair.number,
+                                              trackTotal: result.trackTotal,
+                                              discTotal: pair.total)
                 }
             default:
                 break
@@ -461,10 +522,13 @@ extension DenPodIndexWriter {
         return result
     }
 
-    /// The number inside a `trkn`/`disk` atom: its `data` child, then the
-    /// payload. A type indicator of 1 means UTF-8 text; anything else is the
-    /// binary tuple, whose number is the third and fourth bytes.
-    private static func mp4ItemValue(_ data: Data, in payload: Range<Int>) -> UInt16? {
+    /// The number and total inside a `trkn`/`disk` atom: its `data` child,
+    /// then the payload. A type indicator of 1 means UTF-8 text ("3/12");
+    /// anything else is the binary tuple — two reserved bytes, the number,
+    /// the total, two more — whose number is at +2 and total at +4.
+    private static func mp4ItemPair(_ data: Data, in payload: Range<Int>)
+        -> (number: UInt16, total: UInt16)?
+    {
         var cursor = payload.lowerBound
         while cursor + 8 <= payload.upperBound {
             let size = Int(be32(data, at: cursor))
@@ -475,34 +539,38 @@ extension DenPodIndexWriter {
                 // locale before the value; a body shorter than that is not one.
                 guard size >= 16 else { break }
                 let body = (cursor + 16)..<(cursor + size)
-                return mp4DataValue(data, in: body, type: be32(data, at: cursor + 8))
+                return mp4DataPair(data, in: body, type: be32(data, at: cursor + 8))
             }
             cursor += size
         }
         // Some writers store the tuple without a `data` child; the atom's body
         // is then the value itself.
-        return mp4DataValue(data, in: payload, type: 0)
+        return mp4DataPair(data, in: payload, type: 0)
     }
 
-    private static func mp4DataValue(_ data: Data, in range: Range<Int>,
-                                     type: UInt32) -> UInt16? {
+    private static func mp4DataPair(_ data: Data, in range: Range<Int>,
+                                    type: UInt32) -> (number: UInt16, total: UInt16)? {
         guard range.lowerBound <= range.upperBound,
               range.upperBound <= data.endIndex,
               !range.isEmpty else { return nil }
         let kind = type & 0x00FF_FFFF
         if kind == 1 {
             let text = String(decoding: data[range], as: UTF8.self)
-            return number(fromTagText: text)
+            return (number(fromTagText: text), total(fromTagText: text))
         }
         // The binary tuple is two reserved bytes, the number, the total and two
-        // more: the number is at +2 however many of the pair were written, and a
-        // body with no reserved bytes starts with it.
+        // more: the number is at +2 and the total at +4 however many of the
+        // pair were written, and a body with no reserved bytes starts with it.
         let base = range.lowerBound
+        if range.count >= 6 {
+            return (UInt16(be16(data, at: base + 2)),
+                    UInt16(be16(data, at: base + 4)))
+        }
         if range.count >= 4 {
-            return UInt16(be16(data, at: base + 2))
+            return (UInt16(be16(data, at: base + 2)), 0)
         }
         if range.count >= 2 {
-            return UInt16(be16(data, at: base))
+            return (UInt16(be16(data, at: base)), 0)
         }
         return nil
     }
@@ -626,6 +694,27 @@ extension DenPodIndexWriter {
             | (Int(data[offset + 1] & 0x7F) << 14)
             | (Int(data[offset + 2] & 0x7F) << 7)
             | Int(data[offset + 3] & 0x7F)
+    }
+
+    /// The ID3v2 **tag-header** size, strict: four syncsafe bytes, seven bits
+    /// each, and every high bit must be zero — in every major version,
+    /// v2.2 included (ID3v2.2's "ID3v2 size" field is `4 * %0xxxxxxx`, the
+    /// same shape v2.3 §3.1 and v2.4 §4 specify; `MP3SeekTableBuilder`'s
+    /// `id3v2TagTotalSize` refuses a high bit the same way). Returns nil when
+    /// any byte carries its high bit: a size field that is not syncsafe is
+    /// not a size, and reading it as plain big-endian would overestimate the
+    /// tag and let the frame walk run past the tag into the audio bytes
+    /// (AE2). Frame sizes keep their own per-version rules at the frame
+    /// sites; this helper is only for the ten-byte tag header.
+    private static func syncsafeTagSize(_ data: Data, at offset: Int) -> Int? {
+        guard offset + 4 <= data.endIndex else { return nil }
+        var value = 0
+        for index in 0..<4 {
+            let byte = data[offset + index]
+            guard byte & 0x80 == 0 else { return nil }
+            value = (value << 7) | Int(byte)
+        }
+        return value
     }
 
     private static func be16(_ data: Data, at offset: Int) -> UInt16 {

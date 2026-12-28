@@ -215,16 +215,28 @@ final class MemoryPinsTests: XCTestCase {
         XCTAssertTrue(store.loadAll().isEmpty)
     }
 
-    func testCorruptJSONLoadsEmpty() throws {
+    func testCorruptJSONLoadsEmptyButWritesRefuseToClobber() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = MemoryPinStore(baseURL: dir)
-        try Data("not json".utf8).write(to: store.pinsFileURL)
-        XCTAssertTrue(store.loadAll().isEmpty)
+        let corrupt = Data("not json".utf8)
+        try corrupt.write(to: store.pinsFileURL)
 
-        let pin = samplePin(id: "fresh")
-        try store.add(pin)
-        XCTAssertEqual(store.loadAll(), [pin])
+        // The safe load still reads a corrupt file as empty...
+        XCTAssertTrue(store.loadAll().isEmpty)
+        // ...but the strict load surfaces the corruption...
+        XCTAssertThrowsError(try store.loadAllStrict()) { error in
+            XCTAssertEqual(error as? MemoryPinStoreError,
+                           .corruptFile(store.pinsFileURL))
+        }
+        // ...and every write refuses to overwrite the recoverable bytes.
+        XCTAssertThrowsError(try store.add(samplePin(id: "fresh")))
+        XCTAssertThrowsError(try store.updateCaption(id: "fresh", caption: "x"))
+        XCTAssertThrowsError(try store.delete(id: "fresh"))
+        XCTAssertThrowsError(try store.importDevicePins(
+            [DeviceMemoryPin(contentHashLow: 1, positionMS: 1_000, sequence: 1)],
+            resolveTrack: { _ in ("Track", "Artist", nil) }))
+        XCTAssertEqual(try Data(contentsOf: store.pinsFileURL), corrupt)
     }
 
     // MARK: - device import

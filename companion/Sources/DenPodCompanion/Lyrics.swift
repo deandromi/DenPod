@@ -199,26 +199,40 @@ public enum DenPodLyrics {
     /// `DEN_LIBRARY_LRC_SCRATCH_BYTES`.
     public static let maxScratchBytes = 8192
 
+    /// The most an embedded-lyrics scan may map, in bytes (1 GiB). This cap
+    /// is deliberately far above the 1 MiB a `.lrc` sidecar read allows: the
+    /// scan reads an audio *container*, whose embedded tag can sit anywhere
+    /// in the file — an ID3v2 tag carrying cover art runs to megabytes, a
+    /// FLAC `PICTURE` block likewise, and an MP4 `moov` atom can sit at the
+    /// tail — and the read is mapped rather than copied, so resident memory
+    /// stays small. The cap exists to refuse a corrupt or hostile size
+    /// BEFORE anything is mapped (C1), not to second-guess legitimate
+    /// tracks; a file past it simply answers no embedded lyrics, and the
+    /// sidecar path is unaffected.
+    public static let maximumEmbeddedScanBytes = 1_073_741_824
+
     // MARK: - paths
 
     /// The device path of a track's lyrics: the track's path with `.lrc` for
     /// its extension, or appended when the file name has none. This is
     /// `den_library_bridge_load_lrc`'s own derivation — the last dot after the
     /// last slash — so the file written here is the file the device opens.
+    ///
+    /// The firmware stores the slash as `i + 1` and truncates at the last dot
+    /// only when `last_dot > last_slash`, so a dot counts as the extension
+    /// separator only when it lies strictly inside the last path component:
+    /// a leading dot — `.song` — starts the name rather than an extension,
+    /// and the sidecar is `.song.lrc`, never `.lrc`. A dot in a folder is not
+    /// the file's extension either. (P1: the companion once derived
+    /// `/Music/.lrc` for `/Music/.song` while the firmware derives
+    /// `/Music/.song.lrc`, so the two sides opened different files.)
     public static func devicePath(forTrackPath trackPath: String) -> String {
-        var lastDot: String.Index?
-        var lastSlash: String.Index?
-        var index = trackPath.startIndex
-        while index < trackPath.endIndex {
-            if trackPath[index] == "/" { lastSlash = index }
-            if trackPath[index] == "." { lastDot = index }
-            index = trackPath.index(after: index)
-        }
+        let componentStart = trackPath.lastIndex(of: "/")
+            .map { trackPath.index(after: $0) } ?? trackPath.startIndex
         let stemEnd: String.Index
-        if let lastDot, let lastSlash {
-            stemEnd = lastDot > lastSlash ? lastDot : trackPath.endIndex
-        } else if let lastDot, lastSlash == nil {
-            stemEnd = lastDot
+        if let dot = trackPath[componentStart...].lastIndex(of: "."),
+           dot != componentStart {
+            stemEnd = dot
         } else {
             stemEnd = trackPath.endIndex
         }
@@ -230,6 +244,12 @@ public enum DenPodLyrics {
     /// case-insensitive (`Song.LRC` is a sidecar people actually write), and
     /// an exact `.lrc` wins over a recased one when a directory somehow holds
     /// both.
+    ///
+    /// A symlink is never vended (C1): the read that follows this lookup must
+    /// not be led through a link, so a candidate whose own directory entry is
+    /// a symbolic link — dangling or not — is skipped rather than returned.
+    /// The check is `attributesOfItem`, which lstats the final component
+    /// instead of following it.
     public static func sidecarURL(forAudioURL audioURL: URL,
                                   fileManager: FileManager = .default) -> URL? {
         let directory = audioURL.deletingLastPathComponent()
@@ -243,6 +263,10 @@ public enum DenPodLyrics {
             let url = directory.appendingPathComponent(name)
             guard url.deletingPathExtension().lastPathComponent == stem,
                   url.pathExtension.lowercased() == "lrc" else { continue }
+            if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+               (attributes[.type] as? FileAttributeType) == .typeSymbolicLink {
+                continue
+            }
             if url.pathExtension == "lrc" { return url }
             if recased == nil { recased = name }
         }
@@ -674,10 +698,84 @@ public enum DenPodLyrics {
     /// The embedded lyrics of the file at `url`, mapped rather than copied —
     /// the tag lives at the front of the file and the parser walks offsets,
     /// so an album-sized FLAC costs no second copy of itself.
-    public static func embeddedLyrics(at url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe)
+    ///
+    /// The read is hardened (C1): a symlink target — dangling or not — a
+    /// non-regular file, and a file past `maximumBytes` are all refused
+    /// BEFORE anything is mapped, the size taken from the file's resource
+    /// values rather than learned by reading. This overload has no mount
+    /// concept, so it cannot verify a parent chain; a caller reading under a
+    /// mounted volume should use the `relativeTo:` overload, which routes
+    /// through `SafeMountPath` and refuses symlinked parent chains too.
+    public static func embeddedLyrics(
+        at url: URL,
+        maximumBytes: Int = maximumEmbeddedScanBytes,
+        fileManager: FileManager = .default
+    ) -> String? {
+        guard let verified = verifiedReadableFile(
+            url, maximumBytes: maximumBytes, fileManager: fileManager)
+        else { return nil }
+        return mappedLyrics(in: verified, maximumBytes: maximumBytes)
+    }
+
+    /// The embedded lyrics of a file under a mounted volume, verified through
+    /// `SafeMountPath` first (C2/CC7): the path must stay inside `mount`, no
+    /// existing component between the mount and the file may be a symlink,
+    /// and the file itself must not be one. The size cap is checked before
+    /// the map, as in the plain overload. Returns nil on any refusal — the
+    /// caller's fallback (a sidecar, or no lyrics) is unaffected.
+    public static func embeddedLyrics(
+        at url: URL,
+        relativeTo mount: URL,
+        maximumBytes: Int = maximumEmbeddedScanBytes,
+        fileManager: FileManager = .default
+    ) -> String? {
+        guard let contained = try? SafeMountPath.verifiedFileURL(
+            url, relativeTo: mount, fileManager: fileManager),
+              let verified = verifiedReadableFile(
+                  contained, maximumBytes: maximumBytes,
+                  fileManager: fileManager)
+        else { return nil }
+        return mappedLyrics(in: verified, maximumBytes: maximumBytes)
+    }
+
+    /// Map a verified file and parse its embedded lyrics, refusing the read
+    /// when the mapping itself comes back larger than the cap (a file that
+    /// grew between the size check and the map).
+    private static func mappedLyrics(in verified: URL,
+                                     maximumBytes: Int) -> String? {
+        guard let data = try? Data(contentsOf: verified, options: .mappedIfSafe),
+              data.count <= maximumBytes
         else { return nil }
         return embeddedLyrics(in: data)
+    }
+
+    /// Refuse a symlink target, a non-regular file, and a file past the cap —
+    /// all before any bytes are read (C1). The symlink check lstats the final
+    /// component (`attributesOfItem` does not follow it, so a dangling link is
+    /// caught too) and is repeated through resource values; the size comes
+    /// from resource values, never from reading the file. Returns the
+    /// standardized URL to read.
+    private static func verifiedReadableFile(
+        _ url: URL,
+        maximumBytes: Int,
+        fileManager: FileManager
+    ) -> URL? {
+        let standardized = url.standardizedFileURL
+        if let attributes = try? fileManager.attributesOfItem(
+            atPath: standardized.path),
+           (attributes[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return nil
+        }
+        guard let values = try? standardized.resourceValues(forKeys: [
+            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey
+        ]),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true
+        else { return nil }
+        if let size = values.fileSize {
+            guard size >= 0, size <= maximumBytes else { return nil }
+        }
+        return standardized
     }
 
     /// `USLT` from an ID3v2 tag (v2.2's `ULT`): an encoding byte, a
@@ -689,23 +787,19 @@ public enum DenPodLyrics {
         let base = data.startIndex
         let major = Int(data[base + 3])
         let flags = data[base + 5]
-        // The tag-header size is syncsafe in v2.3 (ID3v2.3.0 §3.1) and v2.4
-        // alike — the repository's firmware reader states this in
-        // `den_audio_rg.c` (`rg_id3_tag_size`) and `den_mp3.c`, and
-        // `tests/host/audio/test_rg.c` builds its v2.3 fixtures that way.
-        // Only the FRAME sizes depend on the version (plain big-endian in
-        // v2.3, syncsafe in v2.4; decoded at the frame sites below). Reading
-        // a v2.3 header as plain big-endian overestimates the size (the
-        // big-endian reading of syncsafe bytes is never smaller), pushing
-        // `end` past the declared tag so the frame walk can accept a fake
-        // frame in the bytes that follow the tag.
-        // v2.2 is audited separately against repository evidence: the only
-        // other reader here that walks v2.2 frames, `DenPodIndexWriter`,
-        // reads its tag size as a plain 32-bit big-endian number, and the
-        // firmware refuses v2.2 outright — so v2.2 keeps that reading
-        // rather than this file guessing at a different one.
-        let declared = major == 2 ? Int(be32(data, at: base + 6))
-                                  : syncsafe(data, at: base + 6)
+        // The tag-header size is syncsafe in every ID3v2 version, v2.2
+        // included: the v2.2.0 header writes it as `4 * %0xxxxxxx` (seven
+        // bits a byte), and the repository's own readers agree —
+        // `MP3SeekTableBuilder.id3v2TagTotalSize` and the firmware's
+        // `rg_id3_tag_size` (`den_audio_rg.c`) both decode it as syncsafe
+        // with no version check. Only the FRAME sizes depend on the version
+        // (24-bit plain big-endian in v2.2, plain big-endian in v2.3,
+        // syncsafe in v2.4; decoded at the frame sites below). Reading the
+        // header as plain big-endian overestimates the size whenever the tag
+        // is 128 bytes or longer (the big-endian reading of syncsafe bytes is
+        // never smaller), pushing `end` past the declared tag so the frame
+        // walk can accept a fake frame in the audio bytes that follow (AE2).
+        let declared = syncsafe(data, at: base + 6)
         let end = min(data.endIndex, base + 10 + declared)
         var cursor = base + 10
 

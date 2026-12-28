@@ -203,16 +203,25 @@ final class DigitalBoxSetsTests: XCTestCase {
         XCTAssertTrue(store.loadAll().isEmpty)
     }
 
-    func testCorruptJSONLoadsEmpty() throws {
+    func testCorruptJSONLoadsEmptyButWritesRefuseToClobber() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = DigitalBoxSetStore(baseURL: dir)
-        try Data("not json".utf8).write(to: store.fileURL)
-        XCTAssertTrue(store.loadAll().isEmpty)
+        let corrupt = Data("not json".utf8)
+        try corrupt.write(to: store.fileURL)
 
-        let boxSet = sampleBoxSet(id: "fresh", updatedAt: 50)
-        try store.save(boxSet)
-        XCTAssertEqual(store.loadAll(), [boxSet])
+        // The safe load still reads a corrupt file as empty...
+        XCTAssertTrue(store.loadAll().isEmpty)
+        // ...but the strict load surfaces the corruption...
+        XCTAssertThrowsError(try store.loadAllStrict()) { error in
+            XCTAssertEqual(error as? DigitalBoxSetStoreError,
+                           .corruptFile(store.fileURL))
+        }
+        // ...and writes refuse to overwrite the recoverable bytes.
+        XCTAssertThrowsError(try store.save(sampleBoxSet(id: "fresh",
+                                                         updatedAt: 50)))
+        XCTAssertThrowsError(try store.delete(id: "fresh"))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), corrupt)
     }
 
     // MARK: - device playlist export

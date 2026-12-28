@@ -230,6 +230,11 @@ public struct TrackCreditsRecord: Equatable, Codable, Sendable {
 }
 
 /// A searchable view over local credit records.
+///
+/// Records are keyed to their content hash: the distinct-recording counts in
+/// `allPeople()` and `collaborators(forPerson:)` treat two records carrying
+/// the same `contentHashHex` as one recording, so a duplicated record never
+/// inflates a person's recording count.
 public struct MusicalXRayIndex: Equatable, Sendable {
     public let records: [TrackCreditsRecord]
 
@@ -239,26 +244,30 @@ public struct MusicalXRayIndex: Equatable, Sendable {
 
     /// Every credited person, alphabetically by folded name, with the number
     /// of distinct recordings they appear on and their distinct roles.
+    /// Recordings are distinct by content hash: two records carrying the same
+    /// `contentHashHex` are the same recording and count once, however many
+    /// times they appear in `records`.
     public func allPeople()
         -> [(person: String, recordingCount: Int, roles: [CreditRole])] {
         struct Entry {
             var person: String
-            var recordingIndices: Set<Int>
+            var recordingIdentities: Set<String>
             var roles: Set<CreditRole>
         }
         var byKey: [String: Entry] = [:]
 
         for (recordIndex, record) in records.enumerated() {
+            let identity = Self.recordingIdentity(record, index: recordIndex)
             for credit in record.credits {
                 let name = credit.person
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let key = LibrarySearch.folded(name)
                 guard !key.isEmpty else { continue }
                 var entry = byKey[key] ?? Entry(person: name,
-                                                recordingIndices: [],
+                                                recordingIdentities: [],
                                                 roles: [])
                 if entry.person.isEmpty { entry.person = name }
-                entry.recordingIndices.insert(recordIndex)
+                entry.recordingIdentities.insert(identity)
                 entry.roles.insert(credit.role)
                 byKey[key] = entry
             }
@@ -272,7 +281,7 @@ public struct MusicalXRayIndex: Equatable, Sendable {
                 return left < right
             }
             return (person: entry.person,
-                    recordingCount: entry.recordingIndices.count,
+                    recordingCount: entry.recordingIdentities.count,
                     roles: roles)
         }
     }
@@ -292,7 +301,9 @@ public struct MusicalXRayIndex: Equatable, Sendable {
     }
 
     /// People who share at least one recording with `name`, ordered by most
-    /// shared recordings first and then alphabetically by folded name.
+    /// shared recordings first and then alphabetically by folded name. Shared
+    /// recordings are distinct by content hash, so duplicate records for the
+    /// same recording count once.
     public func collaborators(forPerson name: String)
         -> [(person: String, sharedRecordings: Int)] {
         let target = LibrarySearch.folded(name)
@@ -300,7 +311,7 @@ public struct MusicalXRayIndex: Equatable, Sendable {
 
         struct Entry {
             var person: String
-            var recordIndices: Set<Int>
+            var recordIdentities: Set<String>
         }
         var byKey: [String: Entry] = [:]
 
@@ -309,6 +320,7 @@ public struct MusicalXRayIndex: Equatable, Sendable {
                 LibrarySearch.folded($0.person) == target
             }
             guard hasTarget else { continue }
+            let identity = Self.recordingIdentity(record, index: recordIndex)
 
             var othersOnRecord: [String: String] = [:]
             for credit in record.credits {
@@ -322,9 +334,9 @@ public struct MusicalXRayIndex: Equatable, Sendable {
             }
             for (key, display) in othersOnRecord {
                 var entry = byKey[key] ?? Entry(person: display,
-                                                recordIndices: [])
+                                                recordIdentities: [])
                 if entry.person.isEmpty { entry.person = display }
-                entry.recordIndices.insert(recordIndex)
+                entry.recordIdentities.insert(identity)
                 byKey[key] = entry
             }
         }
@@ -332,7 +344,7 @@ public struct MusicalXRayIndex: Equatable, Sendable {
         return byKey.keys.sorted().compactMap { key in
             guard let entry = byKey[key] else { return nil }
             return (person: entry.person,
-                    sharedRecordings: entry.recordIndices.count)
+                    sharedRecordings: entry.recordIdentities.count)
         }.sorted { lhs, rhs in
             if lhs.sharedRecordings != rhs.sharedRecordings {
                 return lhs.sharedRecordings > rhs.sharedRecordings
@@ -340,6 +352,19 @@ public struct MusicalXRayIndex: Equatable, Sendable {
             return LibrarySearch.folded(lhs.person)
                 < LibrarySearch.folded(rhs.person)
         }
+    }
+
+    /// The identity one record contributes to distinct-recording counts: its
+    /// content hash, compared case-insensitively, so duplicate records for the
+    /// same recording count once. A record with no hash cannot be proven to be
+    /// a duplicate of anything, so it counts as its own recording rather than
+    /// merging with every other hashless record.
+    private static func recordingIdentity(_ record: TrackCreditsRecord,
+                                          index: Int) -> String {
+        let hash = record.contentHashHex
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return hash.isEmpty ? "index:\(index)" : "hash:\(hash)"
     }
 
     // MARK: - tag parsing

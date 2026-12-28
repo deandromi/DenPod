@@ -253,7 +253,7 @@ final class ScrobbleImportWatermarkTests: XCTestCase {
                       "tombstones are retired once the removal is confirmed")
         XCTAssertEqual(store.pendingScrobbleCount, 0)
         XCTAssertTrue(store.statusMessage?.contains("without re-sending") ?? false,
-                      "got: \(store.statusMessage)")
+                      "got: \(store.statusMessage ?? "nil")")
     }
 
     /// Fault injection: the cable comes out mid-request, after the service
@@ -277,9 +277,9 @@ final class ScrobbleImportWatermarkTests: XCTestCase {
         XCTAssertEqual(sent, 2, "the service accepted the batch")
         XCTAssertEqual(transport.requests.count, 1)
         XCTAssertTrue(store.statusMessage?.contains("at-least-once") ?? false,
-                      "the failure must be honest about possible re-sends, got: \(store.statusMessage)")
+                      "the failure must be honest about possible re-sends, got: \(store.statusMessage ?? "nil")")
         XCTAssertTrue(store.statusMessage?.contains("may be sent again") ?? false,
-                      "got: \(store.statusMessage)")
+                      "got: \(store.statusMessage ?? "nil")")
     }
 
     /// Fault injection on the import side: the store directory is blocked by
@@ -345,7 +345,7 @@ final class ScrobbleImportWatermarkTests: XCTestCase {
         XCTAssertEqual(transport.requests.count, 0,
                        "a corrupt store must stop the flush before anything is sent")
         XCTAssertTrue(store.statusMessage?.contains("Could not read") ?? false,
-                      "got: \(store.statusMessage)")
+                      "got: \(store.statusMessage ?? "nil")")
     }
 
     /// One flush at a time: a second flush asked for while the first is on
@@ -366,7 +366,7 @@ final class ScrobbleImportWatermarkTests: XCTestCase {
         let second = await store.flushPendingScrobbles(transport: transport)
         XCTAssertEqual(second, 0)
         XCTAssertTrue(store.statusMessage?.contains("already running") ?? false,
-                      "got: \(store.statusMessage)")
+                      "got: \(store.statusMessage ?? "nil")")
         transport.openGate()
         let sent = await firstTask.value
 

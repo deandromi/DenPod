@@ -346,11 +346,11 @@ final class StateLogReaderTests: XCTestCase {
             // already stored in that slot.
             frame(pinType, key: 2, payload: Data(repeating: 0, count: 19)),
             frame(pinType, key: 7, payload: Data(repeating: 0, count: 21)),
-            // Sequence 33 wraps the 32-slot ring onto key 0 and replaces
-            // sequence 1 there.
+            // Sequence 65 wraps the firmware's 64-slot ring onto key 0
+            // ((65 - 1) mod 64) and replaces sequence 1 there.
             frame(pinType, key: 0,
-                  payload: pinPayload(hash: hashA, positionMS: 33_000,
-                                      sequence: 33, flags: 1)),
+                  payload: pinPayload(hash: hashA, positionMS: 65_000,
+                                      sequence: 65, flags: 1)),
         ]
 
         let snapshot = try StateLogReader.read(
@@ -359,13 +359,13 @@ final class StateLogReaderTests: XCTestCase {
             bankSize: bankSize)
 
         XCTAssertEqual(snapshot.rawRecordCount, 7)
-        XCTAssertEqual(snapshot.pins.map(\.sequence), [3, 5, 6, 33])
+        XCTAssertEqual(snapshot.pins.map(\.sequence), [3, 5, 6, 65])
         XCTAssertEqual(snapshot.pins.map(\.sequence),
                        snapshot.pins.map(\.sequence).sorted())
         XCTAssertEqual(snapshot.pins.map(\.contentHashLow),
                        [hashB, hashC, hashD, hashA])
         XCTAssertEqual(snapshot.pins.map(\.positionMS),
-                       [3_000, 5_000, 6_000, 33_000])
+                       [3_000, 5_000, 6_000, 65_000])
         // Only bit 0 is the spoken flag; flags value 2 is not spoken.
         XCTAssertEqual(snapshot.pins.map(\.isSpoken),
                        [false, true, false, true])

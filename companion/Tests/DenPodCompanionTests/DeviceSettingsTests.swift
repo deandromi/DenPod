@@ -402,6 +402,7 @@ final class DeviceSettingsTests: XCTestCase {
     func testFirmwareCDecoderMatchesSwiftBinaryOutput() throws {
         let root = repositoryRoot
         let prefsSource = root.appendingPathComponent("firmware/den_prefs.c")
+        let prefsImportSource = root.appendingPathComponent("firmware/den_prefs_import.c")
         let crcSource = root.appendingPathComponent("shared/services/state/den_crc32c.c")
         let logSource = root.appendingPathComponent("shared/services/state/den_state_log.c")
 
@@ -443,6 +444,18 @@ final class DeviceSettingsTests: XCTestCase {
         {
             (void)state; (void)ata; (void)ident; (void)base; (void)length;
             (void)yield; (void)yield_context;
+            return -1;
+        }
+
+        int den_disk_open_state_protected(
+            struct den_disk_state *state, const struct den_ata *ata,
+            const struct den_ata_ident *ident, den_offset_t base,
+            den_offset_t length, den_offset_t music_base,
+            den_offset_t music_length, void (*yield)(void *context),
+            void *yield_context)
+        {
+            (void)state; (void)ata; (void)ident; (void)base; (void)length;
+            (void)music_base; (void)music_length; (void)yield; (void)yield_context;
             return -1;
         }
 
@@ -497,6 +510,7 @@ final class DeviceSettingsTests: XCTestCase {
             "-o", exeURL.path,
             driverURL.path,
             prefsSource.path,
+            prefsImportSource.path,
             crcSource.path,
             logSource.path,
         ]

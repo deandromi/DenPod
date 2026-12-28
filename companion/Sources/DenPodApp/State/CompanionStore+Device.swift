@@ -312,9 +312,21 @@ extension CompanionStore {
             let status = try await serviceModeTransport.relock()
             serviceModeStatus = status
             serviceModeAwaitingConfirm = false
-            statusMessage = "DenPod returned to read-only Service Mode."
+            if status.isReadOnly {
+                serviceModeStatusError = nil
+                statusMessage = "DenPod returned to read-only Service Mode."
+            } else {
+                // CC4: a relock that still answers writable is not a relock.
+                // Say so instead of claiming read-only, and keep the status
+                // the device actually reported (writable) on display.
+                serviceModeStatusError = "The DenPod did not confirm read-only mode after the relock."
+                statusMessage = "The DenPod did not confirm read-only Service Mode; treat it as still writable."
+            }
         } catch {
-            statusMessage = error.localizedDescription
+            // CC4: a transport failure must not leave the previous status
+            // looking like a confirmed relock — carry the error beside it.
+            serviceModeStatusError = error.localizedDescription
+            statusMessage = "Could not relock Service Mode: \(error.localizedDescription)"
         }
     }
 

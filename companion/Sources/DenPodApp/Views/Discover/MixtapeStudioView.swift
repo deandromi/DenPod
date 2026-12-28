@@ -30,6 +30,7 @@ struct MixtapeStudioView: View {
 
     @Environment(CompanionStore.self) private var store
     let infos: [ContentHash: DiscoverTrackInfo]
+    let isLoadingLibrary: Bool
 
     @State private var document = MixtapeDocument(title: "Untitled Mixtape")
     @State private var selectedTrackHash: ContentHash?
@@ -37,6 +38,12 @@ struct MixtapeStudioView: View {
 
     private var orderedTracks: [DiscoverTrackInfo] {
         DiscoverLibrary.orderedTracks(store.libraryTracks, infos: infos)
+    }
+
+    /// DJ2: adding a track captures its tags and duration from `infos`.
+    private var readiness: DiscoverLibraryReadiness {
+        DiscoverLibraryReadiness(isLoading: isLoadingLibrary,
+                                 trackCount: store.libraryTracks.count)
     }
 
     var body: some View {
@@ -133,13 +140,16 @@ struct MixtapeStudioView: View {
                                          systemImage: "plus") {
                         addSelectedTrack(to: .a)
                     }
-                    .disabled(selectedTrackHash == nil)
+                    .disabled(selectedTrackHash == nil || !readiness.isReady)
 
                     DiscoverActionButton(title: "Add to Side B",
                                          systemImage: "plus") {
                         addSelectedTrack(to: .b)
                     }
-                    .disabled(selectedTrackHash == nil)
+                    .disabled(selectedTrackHash == nil || !readiness.isReady)
+                }
+                if let pendingNote = readiness.pendingNote {
+                    DiscoverStatusNote(message: pendingNote)
                 }
             }
         }
@@ -241,6 +251,10 @@ struct MixtapeStudioView: View {
     }
 
     private func addSelectedTrack(to side: MixtapeSide) {
+        guard readiness.isReady else {
+            statusMessage = readiness.blockedNote
+            return
+        }
         guard let hash = selectedTrackHash,
               let info = orderedTracks.first(where: { $0.track.contentHash == hash }) else {
             statusMessage = "Choose a track first."

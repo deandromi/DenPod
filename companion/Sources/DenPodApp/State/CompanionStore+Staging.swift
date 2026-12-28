@@ -346,7 +346,7 @@ extension CompanionStore {
                 track: track,
                 sourceURL: url,
                 channels: facts.channels,
-                lyrics: prepareLyrics(for: url))
+                lyrics: await prepareLyrics(for: url))
             stagedOrder.append(facts.hash)
             added += 1
         }
@@ -421,7 +421,9 @@ extension CompanionStore {
     func destinationPath(for url: URL, kind: LibraryKind,
                                  hash: ContentHash,
                                  format: AudioFormat = .unknown,
-                                 sampleRate: UInt32 = 44_100) -> String {
+                                 sampleRate: UInt32 = 44_100,
+                                 excludingStagedHash: ContentHash? = nil,
+                                 additionalTakenPaths: Set<String> = []) -> String {
         let folder = Self.folder(for: kind)
         let base = url.deletingPathExtension().lastPathComponent
         // The blanket switch is a staging-time fact: a file staged while
@@ -448,8 +450,10 @@ extension CompanionStore {
         // this track's path, and renaming the staged track away from it
         // would turn a no-op held match into a pointless move.
         func taken(_ folded: String) -> Bool {
+            if additionalTakenPaths.contains(folded) { return true }
             if stagedTracks.contains(where: {
-                Self.foldedPathKey($0.path) == folded
+                $0.contentHash != excludingStagedHash
+                    && Self.foldedPathKey($0.path) == folded
             }) { return true }
             return deviceSnapshot.entries.contains(where: { entry in
                 guard Self.foldedPathKey(entry.path) == folded else {
@@ -484,6 +488,65 @@ extension CompanionStore {
         // a composed Mac name would otherwise name a file the volume holds
         // under its decomposed bytes.
         return candidate.decomposedStringWithCanonicalMapping
+    }
+
+    /// Re-derive every staged track's destination path after the blanket AAC
+    /// switch changes (CC13). The staged path is a staging-time fact, but the
+    /// planner picks the container from the switch as it stands at plan time:
+    /// a track staged as `.m4a` while the switch was on, and planned after it
+    /// was turned off, would have its original bytes copied under an `.m4a`
+    /// name. Re-deriving through the same `destinationPath` rule keeps the
+    /// staged path, the plan item and the index record naming one container
+    /// in both directions. Playlist rows name tracks by path, so references
+    /// to a path that changed are rewritten to its new spelling.
+    func rederiveStagedDestinationPaths() {
+        guard !stagedOrder.isEmpty else { return }
+        var claimed: Set<String> = []
+        var remapped: [String: String] = [:]    // folded old path -> new path
+        for hash in stagedOrder {
+            guard let record = stagedRecords[hash] else { continue }
+            let track = record.track
+            let newPath = destinationPath(for: record.sourceURL,
+                                          kind: track.kind,
+                                          hash: track.contentHash,
+                                          format: track.format,
+                                          sampleRate: track.sampleRate,
+                                          excludingStagedHash: hash,
+                                          additionalTakenPaths: claimed)
+            claimed.insert(Self.foldedPathKey(newPath))
+            guard newPath != track.path else { continue }
+            remapped[Self.foldedPathKey(track.path)] = newPath
+            stagedRecords[hash] = StagedTrack(
+                track: Track(contentHash: track.contentHash,
+                             path: newPath,
+                             bytes: track.bytes,
+                             format: track.format,
+                             sampleRate: track.sampleRate,
+                             bitDepth: track.bitDepth,
+                             kind: track.kind),
+                sourceURL: record.sourceURL,
+                channels: record.channels,
+                lyrics: record.lyrics)
+        }
+        guard !remapped.isEmpty else { return }
+        var playlistsChanged = false
+        for index in playlists.indices {
+            var list = playlists[index]
+            var changed = false
+            for pathIndex in list.trackPaths.indices {
+                if let newPath = remapped[Self.foldedPathKey(list.trackPaths[pathIndex])] {
+                    list.trackPaths[pathIndex] = newPath
+                    changed = true
+                }
+            }
+            if changed {
+                playlists[index] = list
+                playlistsChanged = true
+            }
+        }
+        if playlistsChanged {
+            markPlaylistsDirty()
+        }
     }
 
     static func folder(for kind: LibraryKind) -> String {

@@ -24,6 +24,37 @@ struct DiscoverTrackInfo: Hashable, Sendable {
     let artist: String
     let album: String
     let durationMS: UInt32
+    /// Album artist from the file's own tag, when present (BA2). Used by
+    /// archaeology album grouping so compilations stay together.
+    let albumArtist: String
+    /// One-based track number from the file's tag, when present.
+    let trackNumber: Int?
+    /// Declared track total from a "3/12"-style tag, when present.
+    let trackTotal: Int?
+    /// One-based disc number from the file's tag, when present.
+    let discNumber: Int?
+    /// Declared disc total from a "1/2"-style tag, when present.
+    let discTotal: Int?
+    /// SHA-256 of the embedded cover art, when the file carries one.
+    let coverHash: ContentHash?
+
+    init(track: Track, title: String, artist: String, album: String,
+         durationMS: UInt32, albumArtist: String = "",
+         trackNumber: Int? = nil, trackTotal: Int? = nil,
+         discNumber: Int? = nil, discTotal: Int? = nil,
+         coverHash: ContentHash? = nil) {
+        self.track = track
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.durationMS = durationMS
+        self.albumArtist = albumArtist
+        self.trackNumber = trackNumber
+        self.trackTotal = trackTotal
+        self.discNumber = discNumber
+        self.discTotal = discTotal
+        self.coverHash = coverHash
+    }
 
     var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -95,7 +126,10 @@ enum DiscoverFormat {
             guard !part.isEmpty,
                   part.allSatisfy({ $0.isNumber }),
                   let value = UInt64(part) else { return nil }
-            total = total * 60 + value
+            let (multiplied, overflowM) = total.multipliedReportingOverflow(by: 60)
+            let (added, overflowA) = multiplied.addingReportingOverflow(value)
+            guard !overflowM, !overflowA else { return nil }
+            total = added
         }
         guard total <= UInt64(UInt32.max / 1000) else { return nil }
         return UInt32(total * 1000)
@@ -140,31 +174,46 @@ enum DiscoverLibrary {
             let end = min(start + chunkSize, tracks.count)
             let chunk = Array(tracks[start..<end])
 
-            let durations = await withTaskGroup(of: (ContentHash, UInt32).self) { group in
+            let loaded = await withTaskGroup(
+                of: (ContentHash, UInt32, DenPodIndexWriter.DenPodTagNumbers, String, ContentHash?).self
+            ) { group in
                 for track in chunk {
                     let hash = track.contentHash
                     let url = LibraryMedia.fileURL(for: track, deviceRoot: deviceRoot)
                     group.addTask {
-                        guard let url else { return (hash, 0) }
+                        guard let url else {
+                            return (hash, 0, .none, "", nil)
+                        }
                         let ms = await durationMilliseconds(for: url)
-                        return (hash, ms)
+                        let numbers = DenPodIndexWriter.numbers(at: url)
+                        let albumArtist = DenPodIndexWriter.albumArtist(at: url)
+                        let coverHash = await AudioInspection.coverHash(for: url)
+                        return (hash, ms, numbers, albumArtist, coverHash)
                     }
                 }
-                var map: [ContentHash: UInt32] = [:]
-                for await (hash, ms) in group {
-                    map[hash] = ms
+                var map: [ContentHash: (UInt32, DenPodIndexWriter.DenPodTagNumbers, String, ContentHash?)] = [:]
+                for await (hash, ms, numbers, albumArtist, coverHash) in group {
+                    map[hash] = (ms, numbers, albumArtist, coverHash)
                 }
                 return map
             }
 
             for track in chunk {
                 let metadata = facts[track.contentHash]?.metadata
+                let extra = loaded[track.contentHash]
+                let numbers = extra?.1 ?? .none
                 result[track.contentHash] = DiscoverTrackInfo(
                     track: track,
                     title: metadata?.title ?? "",
                     artist: metadata?.artist ?? "",
                     album: metadata?.album ?? "",
-                    durationMS: durations[track.contentHash] ?? 0
+                    durationMS: extra?.0 ?? 0,
+                    albumArtist: extra?.2 ?? "",
+                    trackNumber: numbers.track > 0 ? Int(numbers.track) : nil,
+                    trackTotal: numbers.trackTotal > 0 ? Int(numbers.trackTotal) : nil,
+                    discNumber: numbers.disc > 0 ? Int(numbers.disc) : nil,
+                    discTotal: numbers.discTotal > 0 ? Int(numbers.discTotal) : nil,
+                    coverHash: extra?.3 ?? nil
                 )
             }
             start = end
@@ -205,6 +254,32 @@ enum DiscoverLibrary {
         let milliseconds = (seconds * 1000).rounded()
         guard milliseconds <= Double(UInt32.max) else { return UInt32.max }
         return UInt32(max(0, milliseconds))
+    }
+}
+
+/// Readiness gate for Studio actions that consume loaded library metadata
+/// (DJ2). Parents pass `isLoadingLibrary` down; actions stay disabled with a
+/// calm note until tags and durations have finished loading.
+struct DiscoverLibraryReadiness: Equatable, Sendable {
+    let isLoading: Bool
+    let trackCount: Int
+
+    var isReady: Bool { !isLoading && trackCount > 0 }
+
+    /// Calm feedback shown while metadata is still on its way.
+    var pendingNote: String? {
+        isLoading ? "Reading your library’s tags and durations…" : nil
+    }
+
+    /// Plain-language reason an action is unavailable right now.
+    var blockedNote: String? {
+        if isLoading {
+            return "Reading your library — this action unlocks when the tags and durations finish loading."
+        }
+        if trackCount == 0 {
+            return "Add music to your library first."
+        }
+        return nil
     }
 }
 

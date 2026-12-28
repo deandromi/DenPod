@@ -158,6 +158,12 @@ public struct MoodCompassTable: Equatable, Sendable {
     public static let directoryName = ".denpod"
     public static let fileName = "mood-compass.bin"
 
+    /// The most `load(from:)` will read before refusing the file: 8 MB is
+    /// room for ~700,000 twelve-byte entries, far past any library a device
+    /// holds, and a file over the cap is refused before its bytes are loaded
+    /// into memory.
+    public static let maximumFileBytes = 8 * 1024 * 1024
+
     private static let headerSize = 12
     private static let entrySize = 12
     private static let trailerSize = 4
@@ -231,23 +237,50 @@ public struct MoodCompassTable: Equatable, Sendable {
             .appendingPathComponent(fileName)
     }
 
+    /// The mount a `container` URL is anchored at for containment checks: the
+    /// container itself when it names the volume root, otherwise the directory
+    /// that holds the `.denpod` marker (or the file's own directory when the
+    /// URL names a file outside `.denpod`). `fileURL(in:)` accepts all three
+    /// spellings, so the anchor is derived the same way here.
+    private static func mountAnchor(for container: URL) -> URL {
+        if container.lastPathComponent == fileName {
+            let parent = container.deletingLastPathComponent()
+            return parent.lastPathComponent == directoryName
+                ? parent.deletingLastPathComponent()
+                : parent
+        }
+        if container.lastPathComponent == directoryName {
+            return container.deletingLastPathComponent()
+        }
+        return container
+    }
+
+    /// Load the table, refusing any path that is not safely contained in the
+    /// mount: a `.denpod` parent-directory symlink, a symlinked
+    /// `mood-compass.bin`, a non-regular file, or a file over
+    /// `maximumFileBytes` all load as nil rather than being followed (C2).
     public static func load(from container: URL) -> Self? {
+        let mount = mountAnchor(for: container)
         let url = fileURL(in: container)
-        guard let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-              values.isSymbolicLink != true,
-              let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? SafeMountPath.readVerifiedFile(
+                url, relativeTo: mount, maximumBytes: maximumFileBytes)
+        else { return nil }
         return decode(data)
     }
 
+    /// Write the table through verified paths only: the `.denpod` directory is
+    /// created with `SafeMountPath.createVerifiedDirectory` (which refuses a
+    /// symlinked `.denpod` before AND after creation) and the target is
+    /// verified with `SafeMountPath.verifiedFileURL`, so a parent-directory
+    /// symlink escapes the mount nowhere (C2). Throws `SafeMountPathError` when
+    /// the path is unsafe.
     public func write(to container: URL) throws {
+        let mount = Self.mountAnchor(for: container)
         let url = Self.fileURL(in: container)
-        if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
-           values.isSymbolicLink == true {
-            throw CocoaError(.fileWriteNoPermission)
-        }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try encoded.write(to: url, options: .atomic)
+        _ = try SafeMountPath.createVerifiedDirectory(
+            url.deletingLastPathComponent(), relativeTo: mount)
+        let verifiedURL = try SafeMountPath.verifiedFileURL(url, relativeTo: mount)
+        try encoded.write(to: verifiedURL, options: .atomic)
         guard Self.load(from: container) == self else {
             throw CocoaError(.fileWriteUnknown)
         }

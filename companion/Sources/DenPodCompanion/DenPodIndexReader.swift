@@ -21,9 +21,23 @@ extension DenPodIndexWriter {
     /// low eight bytes — the only part the format has — are exact, and writing
     /// the record again reproduces the same `content_hash`.
     public static func readTracks(at url: URL) throws -> [DenPodIndexTrack] {
+        // The index lives at the mount's root, so the file's own directory is
+        // the mount anchor: verification refuses a symlinked `denpod-index`
+        // and any resolved escape before the file is mapped (C2/CC7 class).
+        try readTracks(at: url, relativeTo: url.deletingLastPathComponent())
+    }
+
+    /// `readTracks(at:)` with an explicit mount anchor. The target is verified
+    /// with `SafeMountPath.verifiedFileURL` — parent-chain containment plus a
+    /// refusal of a symlinked final component — and the verified standardized
+    /// URL is what gets mapped. Throws `SafeMountPathError` when the path is
+    /// unsafe; a plain unreadable file still throws `IndexError.notAnIndex`.
+    public static func readTracks(at url: URL,
+                                  relativeTo mount: URL) throws -> [DenPodIndexTrack] {
+        let verifiedURL = try SafeMountPath.verifiedFileURL(url, relativeTo: mount)
         let data: Data
         do {
-            data = try Data(contentsOf: url, options: .mappedIfSafe)
+            data = try Data(contentsOf: verifiedURL, options: .mappedIfSafe)
         } catch {
             throw IndexError.notAnIndex(error.localizedDescription)
         }

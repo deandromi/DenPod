@@ -60,6 +60,10 @@ extension CompanionStore {
             statusMessage = "A scrobble flush is already running."
             return 0
         }
+        guard !isImportingStateLog else {
+            statusMessage = "Wait for the state-log import to finish before flushing scrobbles."
+            return 0
+        }
         isFlushingScrobbles = true
         defer { isFlushingScrobbles = false }
 
@@ -84,12 +88,15 @@ extension CompanionStore {
         let sessionEntries = importedScrobbles
         let entries = mountedEntries + sessionEntries
         pendingScrobbleCount = entries.count
-        guard !entries.isEmpty else { return 0 }
 
         // Tombstones whose plays are no longer in the outbox belong to a
         // cleanup that already succeeded (or a play that is gone); retiring
         // them keeps the record bounded and stops an old identity from
-        // suppressing a future, genuinely new play with the same key.
+        // suppressing a future, genuinely new play with the same key. This
+        // runs even when the outbox is empty: returning before the
+        // retirement used to leave a stale tombstone on the volume forever
+        // after a failed `retireSent`, suppressing a genuinely new play that
+        // later reused the same (sequence, artist, track) identity (CC5).
         let staleIdentities = sentIdentities.subtracting(
             Set(entries.map(\.identity)))
         if !staleIdentities.isEmpty {
@@ -101,6 +108,8 @@ extension CompanionStore {
                 }.value
             }
         }
+
+        guard !entries.isEmpty else { return 0 }
 
         // Plays the service already accepted are never put on the wire
         // again; only their local cleanup is retried below.
@@ -229,6 +238,24 @@ extension CompanionStore {
     }
 
     public func importStateLogScrobbles(from stateImageURL: URL) async -> String {
+        // Single flight, and never alongside a flush: both sides mutate the
+        // same store files across independent awaits, and an overlap could
+        // resurrect a sent entry or drop a newly appended one (PI4/CC12).
+        // The check-and-set runs synchronously before the first await, so two
+        // callers on the main actor cannot both pass.
+        guard !isImportingStateLog else {
+            let message = "A state-log import is already running."
+            statusMessage = message
+            return message
+        }
+        guard !isFlushingScrobbles else {
+            let message = "Wait for the scrobble flush to finish before importing a state log."
+            statusMessage = message
+            return message
+        }
+        isImportingStateLog = true
+        defer { isImportingStateLog = false }
+
         let snapshot: StateLogSnapshot
         do {
             snapshot = try await Task.detached(priority: .utility) {
@@ -241,7 +268,6 @@ extension CompanionStore {
         }
 
         lastStateLogFailure = snapshot.lastFailure
-        lastStateLogSnapshot = snapshot
 
         var tracks: [DenPodIndexTrack] = []
         if let mountURL = monitor.connectedDevice?.mountURL {
@@ -252,9 +278,13 @@ extension CompanionStore {
                 }.value
                 tracks.append(contentsOf: mountedTracks)
             } catch {
-                _ = importStateLogPins(snapshot.pins,
-                                       indexTracks: lastHistoryIndexTracks)
-                let message = "Could not read the device index; scrobble import stopped before its watermark changed: \(error.localizedDescription)"
+                // PI1: never fall back to `lastHistoryIndexTracks` here. That
+                // cache belongs to an earlier, successful import; resolving
+                // this image's pins against it would permanently save pins
+                // carrying another index's titles, and retaining this snapshot
+                // beside the old tracks would corrupt every later history
+                // rebuild. Nothing is imported and no retained state changes.
+                let message = "Could not read the device index; scrobble and pin import stopped before anything changed: \(error.localizedDescription)"
                 statusMessage = message
                 return message
             }
@@ -284,14 +314,27 @@ extension CompanionStore {
             }
         }
 
+        // The snapshot is retained only now, beside the index records it was
+        // actually joined against (PI1): an import that stopped earlier
+        // leaves the previous snapshot/tracks pair untouched, so no later
+        // history rebuild can join a rejected image to a stale index.
+        lastStateLogSnapshot = snapshot
         lastHistoryIndexTracks = tracks
 
-        let importedPins = importStateLogPins(snapshot.pins,
-                                              indexTracks: tracks)
-        let pinNote = importedPins > 0
-            ? " Imported \(importedPins) memory pin"
-                + (importedPins == 1 ? "." : "s.")
-            : ""
+        // V12: a pin-save failure is surfaced in the status, never swallowed
+        // into a silent 0 — the scrobbles still import, but the person is
+        // told the pins did not persist.
+        var pinNote = ""
+        do {
+            let importedPins = try importStateLogPins(snapshot.pins,
+                                                      indexTracks: tracks)
+            if importedPins > 0 {
+                pinNote = " Imported \(importedPins) memory pin"
+                    + (importedPins == 1 ? "." : "s.")
+            }
+        } catch {
+            pinNote = " Memory pins could not be saved: \(error.localizedDescription)"
+        }
 
         // A relaunch starts with the watermark at 0; continue from what the
         // volume already records, or the same ring is imported all over
@@ -415,29 +458,28 @@ extension CompanionStore {
     /// loaded index records by low content hash. Re-imports are no-ops: the
     /// store deduplicates on the device pin's `(hash, position, sequence)`
     /// tuple.
+    ///
+    /// Throws when the permanent store refuses the save: the caller reports
+    /// the failure rather than converting it into a silent zero (V12).
     @discardableResult
     func importStateLogPins(_ pins: [DeviceMemoryPin],
-                                    indexTracks: [DenPodIndexTrack]) -> Int {
+                            indexTracks: [DenPodIndexTrack]) throws -> Int {
         guard !pins.isEmpty else { return 0 }
         var tracksByLowHash: [UInt64: DenPodIndexTrack] = [:]
         for track in indexTracks where tracksByLowHash[track.contentHashLow] == nil {
             tracksByLowHash[track.contentHashLow] = track
         }
-        do {
-            return try memoryPinStore.importDevicePins(pins) { lowHash in
-                guard let track = tracksByLowHash[lowHash] else { return nil }
-                let filename = URL(fileURLWithPath: track.path)
-                    .deletingPathExtension().lastPathComponent
-                let title = track.title.isEmpty
-                    ? (filename.isEmpty ? track.path : filename)
-                    : track.title
-                let artist = track.artist.isEmpty ? "Unknown Artist" : track.artist
-                return (title: title,
-                        artist: artist,
-                        album: track.album.isEmpty ? nil : track.album)
-            }
-        } catch {
-            return 0
+        return try memoryPinStore.importDevicePins(pins) { lowHash in
+            guard let track = tracksByLowHash[lowHash] else { return nil }
+            let filename = URL(fileURLWithPath: track.path)
+                .deletingPathExtension().lastPathComponent
+            let title = track.title.isEmpty
+                ? (filename.isEmpty ? track.path : filename)
+                : track.title
+            let artist = track.artist.isEmpty ? "Unknown Artist" : track.artist
+            return (title: title,
+                    artist: artist,
+                    album: track.album.isEmpty ? nil : track.album)
         }
     }
 

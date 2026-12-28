@@ -131,6 +131,10 @@ public struct MoodCompassView: View {
     @State private var isAnalysing = false
     @State private var isLoading = true
     @State private var statusMessage: String?
+    /// DJ4: bumped on every library load; a stale analysis discards its
+    /// results instead of replacing newer profiles.
+    @State private var libraryGeneration = 0
+    @State private var analysisTask: Task<Void, Never>?
 
     private static let directions: [MoodDirection] = [
         MoodDirection(label: "Energetic", angleDegrees: 0, radius: 0.9),
@@ -164,6 +168,7 @@ public struct MoodCompassView: View {
         .task(id: store.libraryTracks) {
             await loadLibrary()
         }
+        .onDisappear { analysisTask?.cancel() }
     }
 
     // MARK: - Sections
@@ -219,7 +224,7 @@ public struct MoodCompassView: View {
                             }
                         }
                         .buttonStyle(.glass)
-                        .disabled(isAnalysing)
+                        .disabled(isAnalysing || isLoading)
                     }
 
                     Text(profileSummary)
@@ -304,7 +309,7 @@ public struct MoodCompassView: View {
                         .font(DenPodTheme.infoFont)
                 }
                 .buttonStyle(.glass)
-                .disabled(matchedTracks.isEmpty)
+                .disabled(matchedTracks.isEmpty || isLoading)
             }
 
             if mappedEntries.isEmpty {
@@ -384,7 +389,7 @@ public struct MoodCompassView: View {
                             .font(DenPodTheme.infoFont)
                     }
                     .buttonStyle(.glass)
-                    .disabled(mappedEntries.isEmpty)
+                    .disabled(mappedEntries.isEmpty || isLoading)
 
                     Text("\(device.name) is mounted.")
                         .font(DenPodTheme.metaFont)
@@ -429,6 +434,8 @@ public struct MoodCompassView: View {
     @MainActor
     private func loadLibrary() async {
         isLoading = true
+        libraryGeneration += 1
+        analysisTask?.cancel()
         let tracks = store.libraryTracks
         let root = store.monitor.connectedDevice?.mountURL
         let loaded = await DiscoverLibrary.loadInfos(for: tracks, deviceRoot: root)
@@ -462,15 +469,18 @@ public struct MoodCompassView: View {
     }
 
     private func analyseLibrary() {
-        guard !isAnalysing else { return }
+        guard !isAnalysing, !isLoading else { return }
         isAnalysing = true
         statusMessage = nil
         let tracks = store.libraryTracks
-        Task { @MainActor in
+        let generation = libraryGeneration
+        // DJ4: a stored, generation-checked task — results captured from an
+        // older library are discarded instead of replacing newer profiles.
+        analysisTask = Task { @MainActor in
             defer { isAnalysing = false }
             let results = await store.analyseSonicDNA(for: tracks)
             let loadedProfiles = await DiscoverLibrary.cachedProfiles(for: tracks, store: store)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == libraryGeneration else { return }
             profiles = loadedProfiles
             rebuildMappings()
             statusMessage = "Analysed \(results.count) of \(tracks.count) tracks."
@@ -478,6 +488,10 @@ public struct MoodCompassView: View {
     }
 
     private func savePlaylist() {
+        guard !isLoading else {
+            statusMessage = "Reading your library — try again in a moment."
+            return
+        }
         let tracks = matchedTracks
         guard !tracks.isEmpty else {
             statusMessage = "No tracks to save."
@@ -501,6 +515,10 @@ public struct MoodCompassView: View {
     }
 
     private func syncMoodTable() {
+        guard !isLoading else {
+            statusMessage = "Reading your library — try again in a moment."
+            return
+        }
         guard let device = store.monitor.connectedDevice else {
             statusMessage = "Connect and mount a DenPod first."
             return

@@ -31,6 +31,7 @@ public struct AudioCraftView: View {
     @State private var mode: AudioCraftMode = .masteringVault
     @State private var infos: [ContentHash: DiscoverTrackInfo] = [:]
     @State private var profiles: [ContentHash: SonicDNA] = [:]
+    @State private var isLoadingLibrary = true
 
     public init(vaultStore: MasteringVaultStore = MasteringVaultStore()) {
         self.vaultStore = vaultStore
@@ -48,10 +49,14 @@ public struct AudioCraftView: View {
             ZStack(alignment: .topLeading) {
                 MasteringVaultView(vaultStore: vaultStore,
                                    infos: infos,
-                                   profiles: profiles)
+                                   profiles: profiles,
+                                   isLoadingLibrary: isLoadingLibrary,
+                                   isActive: mode == .masteringVault)
                     .discoverTabLayer(active: mode == .masteringVault)
 
-                IntelligentTransitionsView(infos: infos, profiles: profiles)
+                IntelligentTransitionsView(infos: infos, profiles: profiles,
+                                           isLoadingLibrary: isLoadingLibrary,
+                                           isActive: mode == .transitions)
                     .discoverTabLayer(active: mode == .transitions)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -59,6 +64,8 @@ public struct AudioCraftView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DenPodTheme.canvas)
         .task(id: store.libraryTracks) {
+            // DJ2: readiness covers both metadata and cached DNA profiles.
+            isLoadingLibrary = true
             let tracks = store.libraryTracks
             let root = store.monitor.connectedDevice?.mountURL
             let loaded = await DiscoverLibrary.loadInfos(for: tracks, deviceRoot: root)
@@ -68,6 +75,7 @@ public struct AudioCraftView: View {
             let cached = await DiscoverLibrary.cachedProfiles(for: tracks, store: store)
             guard !Task.isCancelled else { return }
             profiles = cached
+            isLoadingLibrary = false
         }
     }
 }

@@ -11,6 +11,7 @@ import DenPodCompanion
 struct TimeCapsuleStudioView: View {
     @Environment(CompanionStore.self) private var store
     let infos: [ContentHash: DiscoverTrackInfo]
+    let isLoadingLibrary: Bool
 
     private let capsuleStore = LibraryTimeCapsuleStore()
     private var notesStore: PersonalLinerNotesStore { store.personalLinerNotesStore }
@@ -20,6 +21,12 @@ struct TimeCapsuleStudioView: View {
     @State private var label = ""
     @State private var diff: TimeCapsuleDiff?
     @State private var statusMessage: String?
+
+    /// DJ2: capture consumes `infos`, so it waits for metadata readiness.
+    private var readiness: DiscoverLibraryReadiness {
+        DiscoverLibraryReadiness(isLoading: isLoadingLibrary,
+                                 trackCount: store.libraryTracks.count)
+    }
 
     var body: some View {
         ScrollView {
@@ -41,6 +48,14 @@ struct TimeCapsuleStudioView: View {
         .onChange(of: selectedSnapshotID) { _, _ in
             updateDiff()
         }
+        // DJ7: the diff follows library and playlist changes even while this
+        // room stays mounted hidden behind another studio tab.
+        .onChange(of: store.libraryTracks) { _, _ in
+            updateDiff()
+        }
+        .onChange(of: store.playlists) { _, _ in
+            updateDiff()
+        }
     }
 
     private var captureSection: some View {
@@ -55,13 +70,15 @@ struct TimeCapsuleStudioView: View {
 
             if store.libraryTracks.isEmpty {
                 DiscoverStatusNote(message: "Add music to your library before capturing a snapshot.")
+            } else if let pendingNote = readiness.pendingNote {
+                DiscoverStatusNote(message: pendingNote)
             }
 
             DiscoverActionFooter(note: statusMessage) {
                 DiscoverActionButton(title: "Capture Snapshot",
                                      systemImage: "camera",
                                      action: captureSnapshot)
-                    .disabled(store.libraryTracks.isEmpty)
+                    .disabled(!readiness.isReady)
 
                 DiscoverMetaText(
                     "\(DiscoverFormat.countText(store.libraryTracks.count, singular: "track")) · \(DiscoverFormat.countText(store.playlists.count, singular: "playlist"))"
@@ -248,6 +265,10 @@ struct TimeCapsuleStudioView: View {
     }
 
     private func captureSnapshot() {
+        guard readiness.isReady else {
+            statusMessage = readiness.blockedNote
+            return
+        }
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalLabel = trimmed.isEmpty
             ? "Library — \(DiscoverFormat.shortDate(unixSeconds: UInt64(Date().timeIntervalSince1970)))"
