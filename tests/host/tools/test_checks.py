@@ -233,6 +233,24 @@ class Size(unittest.TestCase):
             self.assertEqual(1, len(offences))
             self.assertIn("the ceiling is 96256", offences[0].message)
 
+    def test_a_file_shorter_than_the_header_is_refused(self):
+        """A 0..7-byte file must not pass on a negative payload."""
+        for size in (0, 1, den_check.HEADER_BYTES - 1):
+            with tempfile.NamedTemporaryFile(suffix=".ipod") as image:
+                image.write(b"\0" * size)
+                image.flush()
+                offences = den_check.check_size(image.name)
+                self.assertEqual(1, len(offences), "size %d" % size)
+                self.assertIn("shorter than the %d-byte header"
+                              % den_check.HEADER_BYTES,
+                              offences[0].message)
+
+    def test_a_header_only_file_is_at_the_boundary_not_below_it(self):
+        with tempfile.NamedTemporaryFile(suffix=".ipod") as image:
+            image.write(b"\0" * den_check.HEADER_BYTES)
+            image.flush()
+            self.assertEqual([], den_check.check_size(image.name))
+
 
 class DivideNm(unittest.TestCase):
     """§13.9: an object nm could not read has an unknown divide answer."""

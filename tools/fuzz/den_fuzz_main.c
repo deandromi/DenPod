@@ -506,6 +506,17 @@ static void crash_handler(int sig)
     {
         (void)signal(sig, SIG_DFL);
     }
+    /* A handler runs with its own signal blocked, so raise() would only
+     * queue sig as pending and the _exit() below would run first, never
+     * delivering the signal to the restored disposition. Unblock sig so
+     * the re-raise takes effect immediately. */
+    {
+        sigset_t unblocked;
+
+        sigemptyset(&unblocked);
+        sigaddset(&unblocked, sig);
+        (void)sigprocmask(SIG_UNBLOCK, &unblocked, NULL);
+    }
     (void)raise(sig);
     _exit(128 + sig); /* only reached if the restored disposition returned */
 }

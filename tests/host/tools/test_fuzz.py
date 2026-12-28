@@ -35,11 +35,13 @@ Run: python3 -m unittest tests/host/tools/test_fuzz.py -v
 import importlib.util
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -394,6 +396,50 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                              "no crash input saved; output:\n%s"
                              % result.output)
             self.assertEqual(magic, saved[0].read_bytes())
+
+    def test_the_crash_reraise_reaches_the_previous_disposition(self):
+        """The re-raised signal must kill the process, not queue behind _exit.
+
+        A handler runs with its own signal blocked, so raise() inside it
+        would stay pending while _exit(128+sig) ran and the restored
+        disposition never saw the signal. Unblocked, the re-raise delivers:
+        in a plain build the previous disposition is SIG_DFL, so the process
+        must die BY SIGABRT (subprocess returncode -SIGABRT), not exit with
+        status 128+SIGABRT -- and the input must still be saved first.
+        """
+        magic = b"\xde\xad\xbe\xefreraise-me"
+        source = """
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size >= 4u && data[0] == 0xDEu && data[1] == 0xADu
+        && data[2] == 0xBEu && data[3] == 0xEFu)
+        abort();
+    return 0;
+}
+"""
+        plain = ["-std=c99", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            harness = scratch / "reraise.c"
+            harness.write_text(source)
+            with mock.patch.object(run_fuzz, "CFLAGS", plain):
+                binary = run_fuzz.compile_sources([harness, DRIVER],
+                                                  scratch / "reraise")
+            corpus = scratch / "corpus" / "reraise"
+            corpus.mkdir(parents=True)
+            (corpus / "seed").write_bytes(magic)
+            crashes = scratch / "crashes"
+            result = run_fuzz.run_binary(
+                "reraise", binary, seed_dir=scratch / "corpus", iters=1,
+                seed=1, crash_dir=crashes, timeout=60, quiet=True)
+            self.assertFalse(result.ok)
+            self.assertEqual(-signal.SIGABRT, result.returncode)
+            saved = crashes / "reraise" / "sigabrt.bin"
+            self.assertEqual(magic, saved.read_bytes())
 
 
 class TargetAggregate(unittest.TestCase):

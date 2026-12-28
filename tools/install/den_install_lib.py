@@ -862,15 +862,28 @@ def _disk_partitions(disk, layout_plist=None):
             layout = plistlib.loads(bytes(layout_plist))
         except Exception as error:
             raise ValueError("cannot parse diskutil layout: %s" % error)
-    disks = layout.get("WholeDisks") if isinstance(layout, dict) else None
-    if not isinstance(disks, list):
+    if not isinstance(layout, dict):
+        raise ValueError("diskutil layout is not a dictionary")
+    # The shape macOS actually prints for `diskutil list -plist`: WholeDisks
+    # holds the whole-disk identifiers as strings, and the per-disk
+    # dictionaries -- each carrying its nested Partitions array -- live under
+    # AllDisksAndPartitions. Membership in WholeDisks is the whole-disk
+    # guard: a slice such as disk4s1 is never listed there.
+    whole_disks = layout.get("WholeDisks")
+    if not isinstance(whole_disks, list):
         raise ValueError("diskutil layout has no WholeDisks array")
-    for whole in disks:
-        if not isinstance(whole, dict):
+    if disk_id not in whole_disks:
+        raise ValueError("diskutil layout does not list %s as a whole disk"
+                         % disk_id)
+    entries = layout.get("AllDisksAndPartitions")
+    if not isinstance(entries, list):
+        raise ValueError("diskutil layout has no AllDisksAndPartitions array")
+    for entry in entries:
+        if not isinstance(entry, dict):
             continue
-        if whole.get("DeviceIdentifier") != disk_id:
+        if entry.get("DeviceIdentifier") != disk_id:
             continue
-        partitions = whole.get("Partitions", whole.get("Slices"))
+        partitions = entry.get("Partitions", entry.get("Slices"))
         if not isinstance(partitions, list):
             raise ValueError("diskutil layout has no partition array for %s"
                              % disk_id)

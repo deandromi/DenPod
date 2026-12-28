@@ -564,12 +564,15 @@ def remove_stale_dumps(script):
 
 
 def check_session(returncode, script, log_path):
-    """Require both a clean QEMU exit and fresh, complete frame evidence."""
+    """Require a clean QEMU exit and fresh, complete frame evidence."""
     if returncode != 0:
         raise IpodQemuError("QEMU exited %s; see %s" % (returncode, log_path))
-    for action, argument in script:
-        if action != "dump":
-            continue
+    dumps = [argument for action, argument in script if action == "dump"]
+    if not dumps:
+        raise IpodQemuError(
+            "the script commands no screendump; PASS requires frame evidence "
+            "from at least one dump (see %s)" % log_path)
+    for argument in dumps:
         path = Path(argument)
         if not path.is_file():
             raise IpodQemuError("the screendump %s was not written" % path)

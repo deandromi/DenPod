@@ -535,21 +535,15 @@ def _check_eabi(elf, header):
     return entry
 
 
-def inspect_bootloader(root, tools):
-    """Entry, MOVE window and the reset branch -- the three a header states."""
-    elf = Path(root) / "build" / "bootloader" / "bootloader.elf"
-    if not elf.is_file():
-        raise QemuCheckError(
-            "%s is missing; build it with `make -f mk/boot.mk boot-image`"
-            % elf)
-    header = _readelf_header(tools["arm-elf-eabi-readelf"], elf)
-    entry = _check_eabi(elf, header)
-    if entry != BOOTLOADER_ENTRY:
-        raise QemuCheckError(
-            "%s: entry is 0x%08x, expected 0x%08x"
-            % (elf, entry, BOOTLOADER_ENTRY))
+def check_bootloader_segments(elf, segments):
+    """The MOVE/TTB/STACK interval rules for one bootloader's LOAD segments.
 
-    for segment in _load_segments(tools["arm-elf-eabi-readelf"], elf):
+    File-backed bytes must live in MOVE; zero-filled bytes may fill MOVE
+    (.bss), the pinned TTB and STACK, or DRAM below the window, but may not
+    cross into the window from below it, straddle two of its regions, or run
+    past its top. Raises QemuCheckError naming the first violation.
+    """
+    for segment in segments:
         start = segment["vaddr"]
         end = start + segment["memsz"]     # exact: these integers cannot wrap
         file_end = start + segment["filesz"]
@@ -573,14 +567,17 @@ def inspect_bootloader(root, tools):
                     "%s: zero-fill segment 0x%08x..0x%08x crosses the bottom "
                     "of the IRAM1 window at 0x%08x"
                     % (elf, zero_start, end, MOVE_BASE))
+            # The top refusal must not sit inside the lo < hi intersection: a
+            # segment that begins at or above WINDOW_TOP has lo >= hi and
+            # would otherwise skip every check below it.
+            if zero_start >= MOVE_BASE and end > WINDOW_TOP:
+                raise QemuCheckError(
+                    "%s: zero-fill segment 0x%08x..0x%08x runs past the "
+                    "top of the IRAM1 window at 0x%08x"
+                    % (elf, zero_start, end, WINDOW_TOP))
             lo = max(zero_start, MOVE_BASE)
             hi = min(end, WINDOW_TOP)
             if lo < hi:
-                if end > WINDOW_TOP:
-                    raise QemuCheckError(
-                        "%s: zero-fill segment 0x%08x..0x%08x runs past the "
-                        "top of the IRAM1 window at 0x%08x"
-                        % (elf, zero_start, end, WINDOW_TOP))
                 regions = 0
                 for region_lo, region_hi in ((MOVE_BASE, MOVE_TOP),
                                              (MOVE_TOP, TTB_TOP),
@@ -592,6 +589,24 @@ def inspect_bootloader(root, tools):
                         "%s: zero-fill segment 0x%08x..0x%08x straddles a "
                         "MOVE/TTB/STACK boundary inside the IRAM1 window"
                         % (elf, zero_start, end))
+
+
+def inspect_bootloader(root, tools):
+    """Entry, MOVE window and the reset branch -- the three a header states."""
+    elf = Path(root) / "build" / "bootloader" / "bootloader.elf"
+    if not elf.is_file():
+        raise QemuCheckError(
+            "%s is missing; build it with `make -f mk/boot.mk boot-image`"
+            % elf)
+    header = _readelf_header(tools["arm-elf-eabi-readelf"], elf)
+    entry = _check_eabi(elf, header)
+    if entry != BOOTLOADER_ENTRY:
+        raise QemuCheckError(
+            "%s: entry is 0x%08x, expected 0x%08x"
+            % (elf, entry, BOOTLOADER_ENTRY))
+
+    check_bootloader_segments(
+        elf, _load_segments(tools["arm-elf-eabi-readelf"], elf))
 
     symbols = _symbol_table(tools["arm-elf-eabi-nm"], elf)
     for name in ("den_vectors", "den_entry"):

@@ -771,18 +771,86 @@ class WriteBootstrap(TemporaryDirectoryCase):
             self.assertEqual(lib.make_empty_index_bytes(), handle.read())
 
 
+def realistic_diskutil_layout(whole_disk, partitions):
+    """The shape macOS actually prints for `diskutil list -plist /dev/diskN`.
+
+    Mirrors the companion's RepairTargetResolverTests realisticPlistData:
+    `WholeDisks` (and `AllDisks`) hold the identifier as a plain string,
+    and `AllDisksAndPartitions` holds one dictionary per whole disk whose
+    nested `Partitions` array carries the slice dictionaries with their
+    Content, Size and MountPoint keys alongside DeviceIdentifier.
+    """
+    entries = []
+    for content, identifier in partitions:
+        entry = {"Content": content, "DeviceIdentifier": identifier,
+                 "Size": 1234567}
+        if identifier != whole_disk:
+            entry["MountPoint"] = "/Volumes/DenPod"
+        entries.append(entry)
+    whole_entry = {
+        "Content": "FDisk_partition_scheme",
+        "DeviceIdentifier": whole_disk,
+        "Partitions": entries,
+        "Volumes": [identifier for _, identifier in partitions],
+        "Size": 9876543,
+    }
+    return {
+        "AllDisks": [whole_disk],
+        "AllDisksAndPartitions": [whole_entry],
+        "WholeDisks": [whole_disk],
+    }
+
+
 class VerifiedBackups(TemporaryDirectoryCase):
     def test_disk_layout_requires_the_exact_whole_disk_identifier(self):
-        partitions = [{"DeviceIdentifier": "disk4s1"}]
-        exact = {"WholeDisks": [
-            {"DeviceIdentifier": "disk4", "Partitions": partitions}]}
-        self.assertEqual(partitions, lib._disk_partitions("disk4", exact))
+        layout = realistic_diskutil_layout("disk4", [("Apple_HFS", "disk4s1")])
+        expected = layout["AllDisksAndPartitions"][0]["Partitions"]
+        self.assertEqual(expected, lib._disk_partitions("disk4", layout))
         for malformed in (
-                {"WholeDisks": [{"Partitions": partitions}]},
-                {"WholeDisks": [
-                    {"DeviceIdentifier": "disk5", "Partitions": partitions}]}):
+                # the entry describes a different whole disk
+                realistic_diskutil_layout(
+                    "disk5", [("Apple_HFS", "disk5s1")]),
+                # described on disk, but not listed as a *whole* disk
+                {"AllDisksAndPartitions":
+                     layout["AllDisksAndPartitions"],
+                 "WholeDisks": ["disk5"]},
+                # listed as a whole disk, but no entry describes it
+                {"WholeDisks": ["disk4"], "AllDisksAndPartitions": []},
+                # no WholeDisks array at all
+                {"AllDisksAndPartitions":
+                     layout["AllDisksAndPartitions"]},
+                # no AllDisksAndPartitions array at all
+                {"WholeDisks": ["disk4"]},
+                # the whole-disk entry carries no partition array
+                {"WholeDisks": ["disk4"], "AllDisksAndPartitions": [
+                    {"DeviceIdentifier": "disk4"}]},
+                # the old synthetic shape -- dictionaries inside WholeDisks --
+                # is not a shape diskutil ever prints and stays refused
+                {"WholeDisks": [{"DeviceIdentifier": "disk4",
+                                 "Partitions": expected}]}):
             with self.assertRaises(ValueError):
                 lib._disk_partitions("disk4", malformed)
+
+    def test_a_slice_identifier_is_refused_before_the_plist_is_read(self):
+        with self.assertRaises(ValueError):
+            lib._disk_partitions(
+                "disk4s1",
+                realistic_diskutil_layout("disk4", [("Apple_HFS", "disk4s1")]))
+
+    def test_the_real_diskutil_plist_bytes_are_accepted(self):
+        """The parser takes diskutil's XML plist bytes, not only dicts."""
+        layout = realistic_diskutil_layout(
+            "disk7", [("Windows_FAT_32", "disk7s1"),
+                      ("Apple_HFS", "disk7s2")])
+        blob = plistlib.dumps(layout, fmt=plistlib.FMT_XML)
+        partitions = lib._disk_partitions("/dev/disk7", blob)
+        self.assertEqual(["disk7s1", "disk7s2"],
+                         [p["DeviceIdentifier"] for p in partitions])
+        self.assertEqual("/Volumes/DenPod", partitions[0]["MountPoint"])
+        # Bare, /dev/ and /dev/rdisk identifiers all normalize to disk7.
+        self.assertEqual(partitions, lib._disk_partitions("disk7", layout))
+        self.assertEqual(partitions,
+                         lib._disk_partitions("/dev/rdisk7", blob))
 
     def test_raw_backup_requires_exact_size_and_sha256(self):
         payload = bytes(range(256)) * 8193 + b"tail"

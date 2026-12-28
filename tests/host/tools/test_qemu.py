@@ -223,6 +223,85 @@ class QemuFailureGates(unittest.TestCase):
                 den_ipod_qemu.frame_summary(dump)
         self.assertIn("expected exactly", str(caught.exception))
 
+    def test_a_script_without_a_dump_cannot_print_pass(self):
+        """A clean exit alone is not evidence: PASS needs a screendump."""
+        with tempfile.TemporaryDirectory() as directory:
+            result, output, error = self.run_ipod_main(
+                Path(directory), "wait 0.01; key ret; quit",
+                lambda *args, **kwargs: 0)
+        self.assertEqual(1, result)
+        self.assertNotIn("DenPod on QEMU iPod-Classic: PASS", output)
+        self.assertIn("no screendump", error)
+
+
+def seg(vaddr, filesz, memsz):
+    return {"offset": 0, "vaddr": vaddr, "paddr": vaddr,
+            "filesz": filesz, "memsz": memsz}
+
+
+class BootloaderSegmentRules(unittest.TestCase):
+    """The MOVE/TTB/STACK interval rules, without needing a toolchain.
+
+    check_bootloader_segments is the pure heart of inspect_bootloader, so
+    each interval rule is exercised here on crafted segment lists -- including
+    the zero-fill segment that begins at or above WINDOW_TOP, which the
+    lo < hi intersection used to let through unchecked.
+    """
+
+    ELF = "bootloader.elf"
+
+    def assert_refused(self, segments, phrase):
+        with self.assertRaises(den_qemu_run.QemuCheckError) as caught:
+            den_qemu_run.check_bootloader_segments(self.ELF, segments)
+        self.assertIn(phrase, str(caught.exception))
+
+    def assert_allowed(self, segments):
+        den_qemu_run.check_bootloader_segments(self.ELF, segments)
+
+    def test_a_file_backed_segment_in_ttb_is_refused(self):
+        self.assert_refused([seg(0x22038000, 0x100, 0x100)], "outside MOVE")
+
+    def test_a_file_backed_segment_below_the_window_is_refused(self):
+        self.assert_refused([seg(0x22020000, 0x900, 0x900)], "outside MOVE")
+
+    def test_a_zero_fill_crossing_the_window_bottom_is_refused(self):
+        self.assert_refused([seg(0x22020000, 0, 0x900)], "crosses the bottom")
+
+    def test_a_zero_fill_straddling_move_and_ttb_is_refused(self):
+        self.assert_refused([seg(0x22037F00, 0, 0x200)], "straddles")
+
+    def test_a_zero_fill_straddling_ttb_and_stack_is_refused(self):
+        self.assert_refused([seg(0x2203BF00, 0, 0x200)], "straddles")
+
+    def test_a_zero_fill_straddling_the_window_top_is_refused(self):
+        self.assert_refused([seg(0x22040000 - 0x100, 0, 0x200)],
+                            "runs past the top")
+
+    def test_a_zero_fill_beginning_at_the_window_top_is_refused(self):
+        self.assert_refused([seg(0x22040000, 0, 0x1000)], "runs past the top")
+
+    def test_a_zero_fill_beginning_above_the_window_top_is_refused(self):
+        self.assert_refused([seg(0x22041000, 0, 0x1000)], "runs past the top")
+
+    def test_a_huge_memsz_cannot_wrap_past_the_top(self):
+        self.assert_refused([seg(0x22020800, 0, 0xFFFFFFFF)],
+                            "runs past the top")
+
+    def test_a_zero_fill_of_exactly_move_is_allowed(self):
+        self.assert_allowed([seg(0x22020800, 0, 0x17800)])
+
+    def test_a_zero_fill_of_exactly_ttb_is_allowed(self):
+        self.assert_allowed([seg(0x22038000, 0, 0x4000)])
+
+    def test_a_zero_fill_of_exactly_stack_is_allowed(self):
+        self.assert_allowed([seg(0x2203C000, 0, 0x4000)])
+
+    def test_a_zero_fill_in_dram_below_the_window_is_allowed(self):
+        self.assert_allowed([seg(0x08800000, 0, 0x1000)])
+
+    def test_a_file_backed_segment_inside_move_is_allowed(self):
+        self.assert_allowed([seg(0x22020800, 0x100, 0x100)])
+
 
 BOOT_ELF = ROOT / "build" / "bootloader" / "bootloader.elf"
 READELF_TOOLS = None

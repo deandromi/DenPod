@@ -608,6 +608,9 @@ def check_size(ipod_path, limit=IMAGE_MAX):
     if not os.path.exists(path):
         return [Offence(path, "does not exist")]
     size = os.path.getsize(path)
+    if size < HEADER_BYTES:
+        return [Offence(path, "is %d bytes, shorter than the %d-byte header"
+                        % (size, HEADER_BYTES))]
     payload = size - HEADER_BYTES
     if payload > limit:
         return [Offence(path, "payload is %d bytes, the ceiling is %d (§1.4)"
@@ -951,6 +954,13 @@ def selftest_size(probe):
     probe.expect("size", "ceiling",
                  check_size_with_size(IMAGE_MAX + HEADER_BYTES),
                  should_refuse=False)
+    probe.expect("size", "header-only",
+                 check_size_with_size(HEADER_BYTES),
+                 should_refuse=False)
+    probe.expect("size", "short-of-header",
+                 check_size_with_size(HEADER_BYTES - 1))
+    probe.expect("size", "empty",
+                 check_size_with_size(0))
 
 
 def check_size_with_size(size):
