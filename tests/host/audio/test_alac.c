@@ -890,6 +890,246 @@ static int test_m4a_second_sample_entry_refused(void)
     return 0;
 }
 
+/* --- crafted fixtures: wrong-format refusal and the channel cross-check -- */
+
+/* A bit writer for hand-built ALAC frames, MSB first as the format reads. */
+typedef struct
+{
+    uint8_t *buf;
+    uint32_t bit;
+} bit_writer;
+
+static void bw_put(bit_writer *w, uint32_t value, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0u; i < n; i++)
+    {
+        if (((value >> (n - 1u - i)) & 1u) != 0u)
+        {
+            w->buf[w->bit >> 3] =
+                (uint8_t)(w->buf[w->bit >> 3] |
+                          (uint8_t)(1u << (7u - (w->bit & 7u))));
+        }
+        w->bit += 1u;
+    }
+}
+
+static void put_be16(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)((value >> 8) & 0xffu);
+    p[1] = (uint8_t)(value & 0xffu);
+}
+
+/* An AAC .m4a offered to the ALAC decoder must be refused where the
+ * container names the codec, not played to the end as a track of bad
+ * frames. The file is the AAC corpus's own, read by path because this
+ * suite's directory is the ALAC corpus; audio-test builds both. */
+static int test_aac_m4a_refused(void)
+{
+    char path[512];
+    FILE *fp;
+    size_t got;
+    uint32_t flen;
+    uint32_t pairs = 0u;
+    uint32_t frames = 0u;
+    int32_t st;
+
+    if (snprintf(path, sizeof(path), "build/audio/aac_corpus/%s",
+                 "m4a_stereo_44_128.m4a") >= (int)sizeof(path))
+    {
+        return 1;
+    }
+    fp = fopen(path, "rb");
+    if (fp == 0)
+    {
+        fprintf(stderr, "  missing %s; run aac_corpus.py\n", path);
+        return 1;
+    }
+    got = fread(s_file, 1, MAX_FILE - 1u, fp);
+    fclose(fp);
+    if (got == 0u)
+    {
+        return 1;
+    }
+    flen = (uint32_t)got;
+
+    st = run_decode(&s_decoder, s_file, flen, 4096u, PULL_CHUNK, s_out,
+                    &pairs, s_frames, &frames);
+    CHECK_EQ(st, (int32_t)DEN_ALAC_BAD_LAYOUT);
+    CHECK_EQ(s_decoder.m4a.codec, (uint32_t)DEN_M4A_CODEC_AAC);
+    /* not one packet reached the frame decoder, so nothing was counted
+     * as a bad ALAC frame and nothing was played */
+    CHECK_EQ(s_decoder.bad_frames, 0u);
+    CHECK_EQ(pairs, 0u);
+    return 0;
+}
+
+/* Builds a one-packet ALAC .m4a in memory: moov/trak/mdia/minf/stbl with
+ * stsd (one alac sample entry carrying the 28-byte cookie), stts, stsc,
+ * stco and stsz, then mdat holding one hand-built uncompressed frame.
+ * `cookie_ch` is the cookie's channel count (1 or 2) and `frame_ch` the
+ * frame header's (0 mono, 1 stereo); the sample entry repeats the
+ * cookie's count. The frame carries `samples` uncompressed 16-bit samples
+ * per channel from `left`/`right`. Returns the file length. */
+static uint32_t build_channel_fixture(uint8_t *out, uint32_t cookie_ch,
+                                      uint32_t frame_ch, const int16_t *left,
+                                      const int16_t *right, uint32_t samples)
+{
+    uint32_t frame_at = 232u; /* the mdat body, from the layout below */
+    bit_writer w;
+    uint32_t frame_bytes;
+    uint32_t i;
+
+    memset(out, 0, 1024u);
+
+    /* the frame first, so its padded byte count can go into stsz and mdat */
+    w.buf = out + frame_at;
+    w.bit = 0u;
+    bw_put(&w, frame_ch, 3u);  /* channels */
+    bw_put(&w, 0u, 4u);        /* element/instance */
+    bw_put(&w, 0u, 12u);       /* unused */
+    bw_put(&w, 1u, 1u);        /* hassize */
+    bw_put(&w, 0u, 2u);        /* uncompressed_bytes */
+    bw_put(&w, 1u, 1u);        /* isnotcompressed */
+    bw_put(&w, samples, 32u);  /* outsamples */
+    for (i = 0u; i < samples; i++)
+    {
+        bw_put(&w, (uint32_t)(uint16_t)left[i], 16u);
+        if (frame_ch == 1u)
+        {
+            bw_put(&w, (uint32_t)(uint16_t)right[i], 16u);
+        }
+    }
+    /* upstream's byte count: the last partial byte plus the read-ahead */
+    frame_bytes = (w.bit >> 3) + (((w.bit & 7u) > 5u) ? 2u : 1u);
+
+    /* the container chain, each size including its own 8-byte header */
+    put_be32(out + 0u, 224u);   memcpy(out + 4u, "moov", 4u);
+    put_be32(out + 8u, 216u);   memcpy(out + 12u, "trak", 4u);
+    put_be32(out + 16u, 208u);  memcpy(out + 20u, "mdia", 4u);
+    put_be32(out + 24u, 200u);  memcpy(out + 28u, "minf", 4u);
+    put_be32(out + 32u, 192u);  memcpy(out + 36u, "stbl", 4u);
+
+    /* stsd at 40: version/flags, one entry, the alac sample entry at 56 */
+    put_be32(out + 40u, 88u);   memcpy(out + 44u, "stsd", 4u);
+    put_be32(out + 52u, 1u);    /* entry count */
+    put_be32(out + 56u, 72u);   memcpy(out + 60u, "alac", 4u);
+    /* the 28-byte AudioSampleEntry body at 64: version 0, the cookie's
+     * channel count, 16-bit samples, the rate as 16.16 fixed */
+    put_be16(out + 70u, 1u);            /* data reference index */
+    put_be16(out + 80u, cookie_ch);     /* channels */
+    put_be16(out + 82u, 16u);           /* sample size */
+    put_be32(out + 88u, 44100u << 16); /* sample rate */
+    /* the inner alac atom at 92: 4 bytes of version, then the config */
+    put_be32(out + 92u, 36u);   memcpy(out + 96u, "alac", 4u);
+    put_be32(out + 104u, 4096u);          /* frameLength */
+    out[109] = 16u;                       /* bitDepth */
+    out[110] = 40u;                       /* pb */
+    out[111] = 10u;                       /* mb */
+    out[112] = 14u;                       /* kb */
+    out[113] = (uint8_t)cookie_ch;        /* numChannels */
+    put_be16(out + 114u, 255u);           /* maxRun */
+    put_be32(out + 116u, 512u);           /* maxFrameBytes */
+    put_be32(out + 124u, 44100u);         /* sampleRate */
+
+    /* stts at 128: one packet of `samples` samples */
+    put_be32(out + 128u, 24u);  memcpy(out + 132u, "stts", 4u);
+    put_be32(out + 140u, 1u);
+    put_be32(out + 144u, 1u);
+    put_be32(out + 148u, samples);
+
+    /* stsc at 152: one chunk, one packet per chunk */
+    put_be32(out + 152u, 28u);  memcpy(out + 156u, "stsc", 4u);
+    put_be32(out + 164u, 1u);
+    put_be32(out + 168u, 1u);
+    put_be32(out + 172u, 1u);
+    put_be32(out + 176u, 1u);
+
+    /* stco at 180: the one chunk starts at the mdat body */
+    put_be32(out + 180u, 20u);  memcpy(out + 184u, "stco", 4u);
+    put_be32(out + 192u, 1u);
+    put_be32(out + 196u, frame_at);
+
+    /* stsz at 200: one packet of the frame's padded byte count */
+    put_be32(out + 200u, 24u);  memcpy(out + 204u, "stsz", 4u);
+    put_be32(out + 216u, 1u);
+    put_be32(out + 220u, frame_bytes);
+
+    /* mdat at 224 */
+    put_be32(out + 224u, 8u + frame_bytes);
+    memcpy(out + 228u, "mdat", 4u);
+
+    return frame_at + frame_bytes;
+}
+
+/* The frame's own channel count must agree with the cookie's: pull lays
+ * the output out by the cookie, so a disagreeing frame used to be heard
+ * wrong — a mono cookie with a stereo frame discarding the real right
+ * channel, a stereo cookie with a mono frame playing dual mono — instead
+ * of being skipped as the damaged frame it is (§11.14). */
+static int test_frame_channels_match_cookie(void)
+{
+    static const int16_t left[8] = {
+        0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007
+    };
+    static const int16_t right[8] = {
+        0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007
+    };
+    uint32_t flen;
+    uint32_t pairs = 0u;
+    uint32_t frames = 0u;
+    uint32_t i;
+    int32_t st;
+
+    /* matching mono: the frame decodes and pull duplicates the sample */
+    flen = build_channel_fixture(s_file, 1u, 0u, left, right, 8u);
+    st = run_decode(&s_decoder, s_file, flen, 4096u, PULL_CHUNK, s_out,
+                    &pairs, s_frames, &frames);
+    CHECK_EQ(st, (int32_t)DEN_ALAC_DONE);
+    CHECK_EQ(s_decoder.bad_frames, 0u);
+    CHECK_EQ(s_decoder.size_mismatches, 0u);
+    CHECK_EQ(pairs, 8u);
+    for (i = 0u; i < 8u; i++)
+    {
+        CHECK_EQ(s_out[2u * i], (int32_t)left[i]);
+        CHECK_EQ(s_out[2u * i + 1u], (int32_t)left[i]);
+    }
+
+    /* matching stereo: both channels arrive exactly */
+    flen = build_channel_fixture(s_file, 2u, 1u, left, right, 8u);
+    st = run_decode(&s_decoder, s_file, flen, 4096u, PULL_CHUNK, s_out,
+                    &pairs, s_frames, &frames);
+    CHECK_EQ(st, (int32_t)DEN_ALAC_DONE);
+    CHECK_EQ(s_decoder.bad_frames, 0u);
+    CHECK_EQ(pairs, 8u);
+    for (i = 0u; i < 8u; i++)
+    {
+        CHECK_EQ(s_out[2u * i], (int32_t)left[i]);
+        CHECK_EQ(s_out[2u * i + 1u], (int32_t)right[i]);
+    }
+
+    /* mono cookie, stereo frame: the frame contradicts the cookie and is
+     * skipped and counted, not heard with its right channel discarded */
+    flen = build_channel_fixture(s_file, 1u, 1u, left, right, 8u);
+    st = run_decode(&s_decoder, s_file, flen, 4096u, PULL_CHUNK, s_out,
+                    &pairs, s_frames, &frames);
+    CHECK_EQ(st, (int32_t)DEN_ALAC_DONE);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK_EQ(pairs, 0u);
+
+    /* stereo cookie, mono frame: the same refusal in the other direction,
+     * where the frame used to play as dual mono */
+    flen = build_channel_fixture(s_file, 2u, 0u, left, right, 8u);
+    st = run_decode(&s_decoder, s_file, flen, 4096u, PULL_CHUNK, s_out,
+                    &pairs, s_frames, &frames);
+    CHECK_EQ(st, (int32_t)DEN_ALAC_DONE);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK_EQ(pairs, 0u);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -902,6 +1142,10 @@ int main(int argc, char **argv)
         { "m4a probe recognises an atom window", test_m4a_probe },
         { "second sample entry of same codec is refused",
           test_m4a_second_sample_entry_refused },
+        { "an AAC .m4a is refused, not played as bad frames",
+          test_aac_m4a_refused },
+        { "frame channels must match the cookie",
+          test_frame_channels_match_cookie },
         { "not an m4a stream", test_not_an_m4a },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },

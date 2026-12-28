@@ -1354,6 +1354,157 @@ static int test_elst_seek(void)
     return 0;
 }
 
+/* --- a false sync that contradicts the established stream ----------------- */
+/* The resync scan used to accept any header that passed validation, so a
+ * damaged region holding a valid-looking header with a different rate or
+ * channel count became the new "frame boundary" and the next parse refused
+ * the track outright. A candidate that contradicts the established stream
+ * is a false sync: the scan skips it, and a contradicting header at the
+ * window's front is damage — skipped by resync and counted once, like any
+ * other lost region (§11.14) — not a new stream. */
+static int test_adts_false_sync_contradicting_stream(void)
+{
+    uint32_t len = 0u;
+    uint32_t clean = 0u;
+    uint32_t pairs = 0u;
+    uint32_t frame;
+    uint32_t damaged_len;
+    uint8_t junk[107];
+    int32_t st;
+
+    if (!read_file("adts_stereo_44_128.aac", s_file, MAX_FILE, &len))
+    {
+        return 1;
+    }
+    CHECK(run_decode(&s_decoder, s_file, len, 4096u, PULL_CHUNK, s_out,
+                     &clean) == DEN_AAC_DONE);
+    CHECK(clean > 0u);
+    CHECK_EQ(s_decoder.bad_frames, 0u);
+
+    frame = adts_frame_length(s_file);
+    CHECK(frame >= 7u);
+    CHECK(frame < len);
+
+    /* (a) junk, then a convincing false sync: a valid LC header whose
+     * rate is 32,000 Hz against the established 44,100, followed by
+     * payload. The scan must skip the candidate and find the real frame. */
+    memset(junk, 0x55, sizeof(junk));
+    junk[16] = 0xffu;
+    junk[17] = 0xf1u;
+    junk[18] = 0x54u; /* profile LC, sf 5 (32,000 Hz) */
+    junk[19] = 0x80u; /* channel 2 */
+    junk[20] = 0x0du; /* frame length 107 */
+    junk[21] = 0x7fu;
+    junk[22] = 0xfcu; /* raw_blocks 0 */
+    CHECK_EQ(adts_frame_length(junk + 16), 107u);
+
+    damaged_len = insert_bytes(s_ref, s_file, len, frame, junk, sizeof(junk));
+    st = run_decode(&s_decoder, s_ref, damaged_len, 4096u, PULL_CHUNK, s_out2,
+                    &pairs);
+    CHECK_EQ(st, (int32_t)DEN_AAC_DONE);
+    CHECK_EQ(pairs, clean);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
+
+    /* (b) the false sync exactly at the frame boundary, lying about
+     * channels this time: mono against the established stereo. The parse
+     * at the window's front must treat it as damage and resync, not
+     * refuse the track. */
+    memset(junk, 0x55, sizeof(junk));
+    junk[0] = 0xffu;
+    junk[1] = 0xf1u;
+    junk[2] = 0x50u; /* profile LC, sf 4 (44,100 Hz) */
+    junk[3] = 0x40u; /* channel 1 (mono) */
+    junk[4] = 0x0du; /* frame length 107 */
+    junk[5] = 0x7fu;
+    junk[6] = 0xfcu;
+    CHECK_EQ(adts_frame_length(junk), 107u);
+
+    damaged_len = insert_bytes(s_ref, s_file, len, frame, junk, sizeof(junk));
+    st = run_decode(&s_decoder, s_ref, damaged_len, 4096u, PULL_CHUNK, s_out2,
+                    &pairs);
+    CHECK_EQ(st, (int32_t)DEN_AAC_DONE);
+    CHECK_EQ(pairs, clean);
+    CHECK_EQ(s_decoder.bad_frames, 1u);
+    CHECK(memcmp(s_out, s_out2, (size_t)clean * 4u) == 0);
+
+    return 0;
+}
+
+/* --- iTunSMPB validation --------------------------------------------------- */
+/* The tag's hex fields are 32-bit values and the window they describe must
+ * fit the sample table. A field with more than eight significant hex digits
+ * used to wrap modulo 2^32, and a priming + valid window larger than stts
+ * was accepted on the valid count alone — after which the container, the
+ * stage, the feed termination and the seek disagreed about the gapless
+ * window. Both malformed records are now refused whole, once, and the file
+ * plays as if the tag were absent. */
+static int test_smpb_malformed_records_refused(void)
+{
+    uint32_t flen = 0u;
+    uint32_t mod_len;
+    uint32_t pairs = 0u;
+    uint32_t marker;
+    uint32_t rel;
+    uint32_t at;
+    int32_t st;
+
+    if (elst_load_fixture(&flen) == 0)
+    {
+        fprintf(stderr, "  smpb: fixture missing\n");
+        return 1;
+    }
+
+    /* (a) a priming field with nine significant hex digits. 0x100000841
+     * wraps a 32-bit shift to 0x841; the record is refused whole instead,
+     * and the file plays untrimmed — 28,672 pairs, the stts total — exactly
+     * as the no-metadata case does. */
+    memcpy(s_mod, s_file, flen);
+    mod_len = flen;
+    marker = elst_find(s_mod, mod_len, "iTunSMPB");
+    CHECK(marker < mod_len);
+    rel = elst_find(s_mod + marker, mod_len - marker, "00000840 00000064");
+    CHECK(rel < mod_len - marker);
+    at = marker + rel;
+    CHECK(memcmp(s_mod + at, "00000840 00000064", 17u) == 0);
+    memcpy(s_mod + at, "100000841 0000006", 17u); /* same byte count */
+
+    st = run_decode(&s_decoder, s_mod, mod_len, 4096u, PULL_CHUNK, s_out,
+                    &pairs);
+    CHECK_EQ(st, (int32_t)DEN_AAC_DONE);
+    CHECK_EQ(s_decoder.m4a.have_smpb, 0u);
+    CHECK_EQ(s_decoder.priming, 0u);
+    CHECK_EQ(s_decoder.total_samples, 0u); /* play every decoded sample */
+    CHECK_EQ(s_decoder.m4a.total_samples, 28672u); /* the stts fallback */
+    CHECK_EQ(pairs, 28672u);
+
+    /* (b) a priming that with the valid count overflows the sample table:
+     * 0x7FFFF000 + 26,460 is far past stts's 28,672. The container used to
+     * accept the record on the valid count alone, and the stage then
+     * trimmed every frame away — zero output, and the track ended refused.
+     * The record is dropped at the container, once, and the file plays
+     * untrimmed. */
+    memcpy(s_mod, s_file, flen);
+    mod_len = flen;
+    marker = elst_find(s_mod, mod_len, "iTunSMPB");
+    CHECK(marker < mod_len);
+    rel = elst_find(s_mod + marker, mod_len - marker, "00000840");
+    CHECK(rel < mod_len - marker);
+    at = marker + rel;
+    CHECK(memcmp(s_mod + at, "00000840", 8u) == 0);
+    memcpy(s_mod + at, "7FFFF000", 8u);
+
+    st = run_decode(&s_decoder, s_mod, mod_len, 4096u, PULL_CHUNK, s_out,
+                    &pairs);
+    CHECK_EQ(st, (int32_t)DEN_AAC_DONE);
+    CHECK_EQ(s_decoder.m4a.have_smpb, 0u);
+    CHECK_EQ(s_decoder.priming, 0u);
+    CHECK_EQ(s_decoder.m4a.total_samples, 28672u);
+    CHECK_EQ(pairs, 28672u);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -1363,6 +1514,8 @@ int main(int argc, char **argv)
         { "adts resync holds a split sync", test_adts_resync },
         { "adts resync is chunk-bounded and resumable",
           test_adts_resync_chunk },
+        { "adts false sync contradicting the stream is skipped",
+          test_adts_false_sync_contradicting_stream },
         { "not an AAC stream", test_not_a_stream },
         { "nothing to do and NULL arguments", test_nothing_and_null },
         { "init is fresh", test_init_is_fresh },
@@ -1371,6 +1524,8 @@ int main(int argc, char **argv)
           test_malformed_bitstream_bounds },
         { "edit list trims when iTunSMPB is absent", test_elst_fallback },
         { "edit list seek stays sample exact", test_elst_seek },
+        { "malformed iTunSMPB records are refused whole",
+          test_smpb_malformed_records_refused },
     };
 
     if (argc > 1)

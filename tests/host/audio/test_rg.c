@@ -806,6 +806,74 @@ static int case_wav_data_ends_at_window_boundary(void)
     return 0;
 }
 
+/* --- the v2.3 extended-header size wrap ------------------------------------ */
+/* The prefix scanner computed the v2.3 extended-header skip as be32 + 4 in
+ * 32 bits, so a size of 0xFFFFFFFC..0xFFFFFFFF wrapped to 0..3 and the frame
+ * walk started inside the extended header itself — missing the real tags or
+ * accepting fabricated ones. The skip is now computed in 64 bits, as the
+ * stream scanner already did, and an extended header that does not fit the
+ * tag refuses the walk. */
+static int case_id3v2_3_extended_header_wrap(void)
+{
+    uint8_t buf[128];
+    den_audio_rg rg;
+    uint32_t pos;
+
+    /* a crafted tag: extended-header flag set, size field 0xFFFFFFFC.
+     * The correct skip is 0x100000000, far past the tag — refuse the walk.
+     * The wrapped skip was 0, starting the walk at offset 10 inside the
+     * size field, where a planted frame could be believed. */
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, "ID3\x03\x00\x00", 6u);
+    buf[5] = 0x40u;                   /* extended header present */
+    buf[10] = 0xffu;
+    buf[11] = 0xffu;                  /* size 0xFFFFFFFC */
+    buf[12] = 0xffu;
+    buf[13] = 0xfcu;
+    /* what the wrapped walk read as a frame at 10: id FF FF FF FC, size
+     * at 14..17 = 2, advancing it to 22 — where a TXXX is planted */
+    buf[17] = 2u;
+    pos = 22u;
+    {
+        const char body[] = "\x00REPLAYGAIN_TRACK_GAIN\0-7.45 dB";
+        uint32_t blen = (uint32_t)(sizeof(body) - 1u);
+        memcpy(buf + pos, "TXXX", 4u);
+        buf[pos + 7u] = (uint8_t)blen;
+        memcpy(buf + pos + 10u, body, blen);
+        pos += 10u + blen;
+    }
+    rg_put_syncsafe(buf + 6u, pos - 10u);
+
+    den_audio_rg_scan_header(buf, pos, &rg);
+    /* the oversized extended header refuses the walk: no tag is found,
+     * and nothing planted inside it is believed */
+    CHECK(rg.has_track == 0u);
+    CHECK(rg.has_album == 0u);
+
+    /* control: a well-formed v2.3 extended header (size 6, skip 10) still
+     * walks to the frames behind it */
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, "ID3\x03\x00\x00", 6u);
+    buf[5] = 0x40u;
+    buf[13] = 6u;                     /* size 6 → skip 10 → frames at 20 */
+    pos = 20u;
+    {
+        const char body[] = "\x00REPLAYGAIN_TRACK_GAIN\0-7.45 dB";
+        uint32_t blen = (uint32_t)(sizeof(body) - 1u);
+        memcpy(buf + pos, "TXXX", 4u);
+        buf[pos + 7u] = (uint8_t)blen;
+        memcpy(buf + pos + 10u, body, blen);
+        pos += 10u + blen;
+    }
+    rg_put_syncsafe(buf + 6u, pos - 10u);
+
+    den_audio_rg_scan_header(buf, pos, &rg);
+    CHECK(rg.has_track == 1u);
+    CHECK_EQ(rg.track_db_x100, -745);
+
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "db_table_accuracy", case_db_table_accuracy },
     { "parse_db_strings",  case_parse_db_strings  },
@@ -816,6 +884,8 @@ static const struct den_test_case cases[] = {
       case_id3v2_4_syncsafe_beyond_64k },
     { "id3v2_3_syncsafe_tag_boundary",
       case_id3v2_3_syncsafe_tag_boundary },
+    { "id3v2_3_extended_header_wrap",
+      case_id3v2_3_extended_header_wrap },
     { "stream_scan_respects_max_bytes",
       case_stream_scan_respects_max_bytes },
     { "wav_tag_after_data", case_wav_tag_after_data },

@@ -8246,11 +8246,22 @@ static int32_t den_aac_adts_resync(den_aac *a, const uint8_t *bytes,
                 if (den_aac_adts_header(bytes + i, limit - i, &header, &frame,
                                         &sf, &ch) == DEN_AAC_OK)
                 {
-                    *consumed = i;
-                    return DEN_AAC_OK;
+                    /* Once the stream is established, a candidate whose
+                     * rate or channels contradict it is a false sync, not
+                     * a frame boundary: keep scanning for one that
+                     * agrees, so the scan never lands on a header the
+                     * parse above would have to refuse. */
+                    if ((den_aac_impl_of(a)->core_ready == 0u) ||
+                        ((get_sample_rate((uint8_t)sf) == a->sample_rate) &&
+                         ((uint16_t)ch == a->channels)))
+                    {
+                        *consumed = i;
+                        return DEN_AAC_OK;
+                    }
                 }
             }
-            /* a refused candidate is not a frame boundary; keep scanning */
+            /* a refused or contradicting candidate is not a frame
+             * boundary; keep scanning */
         }
         i += 1u;
     }
@@ -8331,13 +8342,20 @@ static int32_t den_aac_adts(den_aac *a, const uint8_t *bytes, uint32_t len,
                 return st;
             }
         }
-        else if (get_sample_rate((uint8_t)sf_index) != a->sample_rate)
+        else if ((get_sample_rate((uint8_t)sf_index) != a->sample_rate) ||
+                 ((uint16_t)channels != a->channels))
         {
-            return DEN_AAC_BAD_RATE;
-        }
-        else if ((uint16_t)channels != a->channels)
-        {
-            return DEN_AAC_BAD_CHANNELS;
+            /* A valid header that contradicts the established stream is a
+             * false sync, not a new stream: the first frame declared the
+             * rate and channels, and what contradicts them is damage.
+             * §11.14 skips it by resync, counted once like any other lost
+             * region, instead of refusing the track outright. */
+            if (im->adts_lost == 0u)
+            {
+                im->adts_lost = 1u;
+                a->bad_frames += 1u;
+            }
+            return den_aac_adts_resync(a, bytes, len, consumed);
         }
         im->adts_header_len = header_len;
         im->adts_frame_len = frame_len;

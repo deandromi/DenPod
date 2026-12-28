@@ -362,6 +362,7 @@ void den_m4a_smpb(den_m4a *m, const uint8_t *text, uint32_t len)
     for (i = 0u; (i < len) && (field < 4u); i++)
     {
         uint8_t c = text[i];
+        uint32_t digit;
 
         if ((c == (uint8_t)' ') || (c == 0u))
         {
@@ -370,28 +371,36 @@ void den_m4a_smpb(den_m4a *m, const uint8_t *text, uint32_t len)
                 field += 1u;
                 digits = 0u;
             }
+            continue;
         }
-        else if ((c >= (uint8_t)'0') && (c <= (uint8_t)'9'))
+        if ((c >= (uint8_t)'0') && (c <= (uint8_t)'9'))
         {
-            fields[field] = (fields[field] << 4) | (uint32_t)(c - (uint8_t)'0');
-            digits += 1u;
+            digit = (uint32_t)(c - (uint8_t)'0');
         }
         else if ((c >= (uint8_t)'A') && (c <= (uint8_t)'F'))
         {
-            fields[field] = (fields[field] << 4) |
-                            ((uint32_t)(c - (uint8_t)'A') + 10u);
-            digits += 1u;
+            digit = (uint32_t)(c - (uint8_t)'A') + 10u;
         }
         else if ((c >= (uint8_t)'a') && (c <= (uint8_t)'f'))
         {
-            fields[field] = (fields[field] << 4) |
-                            ((uint32_t)(c - (uint8_t)'a') + 10u);
-            digits += 1u;
+            digit = (uint32_t)(c - (uint8_t)'a') + 10u;
         }
         else
         {
             break;
         }
+        /* Eight significant hex digits fill a 32-bit field; a further
+         * digit would shift nonzero bits out of the top and wrap modulo
+         * 2^32, handing the layers below a value the tag never wrote.
+         * Leading zeros are fine — encoders pad the valid count out to
+         * sixteen digits — so the guard reads the accumulated value, not
+         * the digit count. A field that would wrap refuses the record. */
+        if (fields[field] > 0x0fffffffu)
+        {
+            return;
+        }
+        fields[field] = (fields[field] << 4) | digit;
+        digits += 1u;
     }
     if (field < 3u)
     {

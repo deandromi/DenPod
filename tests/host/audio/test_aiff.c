@@ -878,6 +878,128 @@ static int test_init_is_fresh(void)
     return 0;
 }
 
+/* --- the SSND offset skip and seek ---------------------------------------- */
+/* data_started names an accepted SSND header, but with a nonzero offset the
+ * sample bytes do not begin until the offset skip finishes and data_offset
+ * is assigned there. A seek mid-skip must refuse rather than hand back
+ * offset zero plus the sample offset — the header region — and force the
+ * walk into S_DATA on bytes that are not PCM. */
+static int test_seek_waits_for_the_offset_skip(void)
+{
+    uint8_t file[128];
+    uint32_t frames = 8u;    /* stereo frames */
+    uint32_t offset = 16u;  /* SSND offset bytes */
+    uint32_t data_bytes = frames * 4u;
+    uint32_t ssnd = 8u + offset + data_bytes;
+    uint32_t i;
+    uint64_t off = 0u;
+    uint32_t consumed = 0u;
+    int16_t expect[16];
+    den_aiff *a = &s_decoder;
+
+    /* layout: FORM 0..11, COMM 12..37, SSND header 38..53, offset bytes
+     * 54..69, sample data 70..101 */
+    memset(file, 0, sizeof(file));
+    memcpy(file, "FORM", 4);
+    put_be32(file + 4, 94u); /* 102-byte file minus the 8 size/type bytes */
+    memcpy(file + 8, "AIFF", 4);
+    memcpy(file + 12, "COMM", 4);
+    put_be32(file + 16, 18u);
+    put_be16(file + 20, 2u);      /* channels */
+    put_be32(file + 22, frames); /* numSampleFrames */
+    put_be16(file + 26, 16u);     /* bits */
+    put_rate(file + 28, 44100u);
+    memcpy(file + 38, "SSND", 4);
+    put_be32(file + 42, ssnd);
+    put_be32(file + 46, offset);
+    put_be32(file + 50, 0u);      /* block size */
+    for (i = 0u; i < offset; i++)
+    {
+        file[54u + i] = 0xa5u;
+    }
+    for (i = 0u; i < frames * 2u; i++)
+    {
+        int16_t v = (int16_t)(1000 + (int)i);
+        file[70u + 2u * i] = (uint8_t)((uint16_t)v >> 8);
+        file[70u + 2u * i + 1u] = (uint8_t)((uint16_t)v & 0xffu);
+        expect[i] = v;
+    }
+
+    den_aiff_init(a);
+    /* walk to the SSND header, then its offset/block word */
+    CHECK_EQ(den_aiff_feed(a, file, 46u, &consumed), (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 12u);
+    CHECK_EQ(den_aiff_feed(a, file + 12u, 34u, &consumed),
+             (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 8u);
+    CHECK_EQ(den_aiff_feed(a, file + 20u, 26u, &consumed),
+             (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 18u);
+    CHECK_EQ(den_aiff_feed(a, file + 38u, 8u, &consumed),
+             (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 8u);
+    CHECK_EQ(den_aiff_feed(a, file + 46u, 8u, &consumed),
+             (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 8u);
+
+    /* the SSND header is accepted — data_started is set — but the offset
+     * skip has not run, so data_offset is still zero */
+    CHECK_EQ(a->data_started, 1u);
+    CHECK_EQ(a->data_offset, 0u);
+    CHECK_EQ(den_aiff_seek(a, 2u, &off), (int32_t)DEN_AIFF_BAD);
+    CHECK_EQ(off, 0u);
+
+    /* halfway through the skip the answer is the same */
+    CHECK_EQ(den_aiff_feed(a, file + 54u, 8u, &consumed),
+             (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 8u);
+    CHECK_EQ(den_aiff_seek(a, 2u, &off), (int32_t)DEN_AIFF_BAD);
+
+    /* the skip completes: data_offset is the first sample byte, and the
+     * seek now lands inside the sample data */
+    CHECK_EQ(den_aiff_feed(a, file + 62u, 8u, &consumed),
+             (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(consumed, 8u);
+    CHECK_EQ(a->data_offset, 70u);
+    CHECK_EQ(den_aiff_seek(a, 2u, &off), (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(off, 78u); /* 70 + sample 2's 8 bytes (stereo) */
+    CHECK_EQ(a->data_left, 24u);
+
+    /* the bridge re-feeds from the returned offset; the samples must be
+     * the source's from the seek target on */
+    {
+        uint32_t w = 78u;
+        uint32_t got = 0u;
+
+        while (w < 102u)
+        {
+            uint32_t c = 0u;
+            int32_t st = den_aiff_feed(a, file + w, 102u - w, &c);
+
+            CHECK_EQ(st, (int32_t)DEN_AIFF_OK);
+            CHECK(c > 0u);
+            w += c;
+            while (a->has_frame != 0u)
+            {
+                uint32_t p = 0u;
+                CHECK(den_aiff_pull(a, s_out + 2u * got, PULL_CHUNK, &p) == 1);
+                got += p;
+            }
+        }
+        CHECK_EQ(got, 6u);
+        for (i = 0u; i < 6u; i++)
+        {
+            CHECK_EQ(s_out[2u * i], (int32_t)expect[4u + 2u * i]);
+            CHECK_EQ(s_out[2u * i + 1u], (int32_t)expect[4u + 2u * i + 1u]);
+        }
+    }
+
+    /* and the target still clamps to the stream's own sample count */
+    CHECK_EQ(den_aiff_seek(a, 100u, &off), (int32_t)DEN_AIFF_OK);
+    CHECK_EQ(off, 102u);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -889,6 +1011,8 @@ int main(int argc, char **argv)
         { "the 80-bit rate is an integer", test_extended_rate_table },
         { "not an AIFF stream", test_not_an_aiff },
         { "nothing to do and NULL arguments", test_nothing_and_null },
+        { "seek waits for the SSND offset skip",
+          test_seek_waits_for_the_offset_skip },
         { "init is fresh", test_init_is_fresh },
     };
 

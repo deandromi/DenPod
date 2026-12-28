@@ -446,6 +446,17 @@ static int32_t den_alac_decode_frame(den_alac *a, const uint8_t *frame,
     {
         return -1;
     }
+    /* The frame's own channel count must agree with the cookie's. pull
+     * lays the output out by the cookie, so a frame that disagrees would
+     * be heard wrong rather than refused: a mono cookie with a stereo
+     * frame discards the real right channel, and a stereo cookie with a
+     * mono frame plays dual mono. The cookie declares the stream, so the
+     * disagreeing frame is the damaged one (§11.14's skip). */
+    if ((a->have_cookie != 0u) &&
+        ((uint32_t)channels != ((uint32_t)a->channels - 1u)))
+    {
+        return -11;
+    }
     if (uncompressed_bytes != 0)
     {
         /* The 16-bit scope has no uncompressed low bytes; a file that uses
@@ -812,6 +823,19 @@ int32_t den_alac_feed(den_alac *a, const uint8_t *bytes, uint32_t len,
 
     status = den_m4a_feed(&a->m4a, bytes, len, consumed);
 
+    /* The container names the codec from the sample entry, before the
+     * first packet exists. A non-ALAC .m4a is refused here: keeping the
+     * check under have_cookie let an AAC file through, because AAC carries
+     * an AudioSpecificConfig rather than a cookie — every packet then
+     * failed the frame decoder against a zero frame length, counted as a
+     * bad frame, and the container's end mapped to DONE, so the wrong
+     * format looked like a clean finish. */
+    if ((a->m4a.codec != DEN_M4A_CODEC_NONE) &&
+        (a->m4a.codec != DEN_M4A_CODEC_ALAC))
+    {
+        return DEN_ALAC_BAD_LAYOUT;
+    }
+
     if (a->m4a.have_cookie != 0u)
     {
         if (a->have_cookie == 0u)
@@ -822,10 +846,6 @@ int32_t den_alac_feed(den_alac *a, const uint8_t *bytes, uint32_t len,
             {
                 return cookie;
             }
-        }
-        if (a->m4a.codec != DEN_M4A_CODEC_ALAC)
-        {
-            return DEN_ALAC_BAD_LAYOUT;
         }
     }
 

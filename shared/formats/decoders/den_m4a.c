@@ -1165,9 +1165,22 @@ int32_t den_m4a_feed(den_m4a *m, const uint8_t *bytes, uint32_t len,
                 m->elst_priming = (uint32_t)m->trak_elst_media;
                 m->elst_valid = (uint32_t)m->trak_elst_seg;
             }
+            /* iTunSMPB is honoured only when its whole window fits the
+             * sample table: priming plus valid no larger than stts,
+             * compared in 64 bits so an oversized hex field cannot wrap
+             * past the check (the edit-list fallback above makes the same
+             * containment demand). A record that fails is dropped here,
+             * once, so the container's total, the AAC stage, the feed
+             * termination and the seek all see the same answer and fall
+             * back together instead of disagreeing about the window. */
+            if ((m->have_smpb != 0u) &&
+                (((uint64_t)m->smpb_priming + (uint64_t)m->smpb_valid) >
+                 (uint64_t)m->stts_total))
+            {
+                m->have_smpb = 0u;
+            }
             m->total_samples = m->stts_total;
-            if ((m->have_smpb != 0u) && (m->smpb_valid != 0u) &&
-                (m->smpb_valid <= m->stts_total))
+            if ((m->have_smpb != 0u) && (m->smpb_valid != 0u))
             {
                 m->total_samples = m->smpb_valid;
             }

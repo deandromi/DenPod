@@ -445,17 +445,22 @@ static void rg_scan_id3v2(const uint8_t *buf, uint32_t len, den_audio_rg *out)
 
     if ((flags & 0x40u) != 0u)
     {
-        uint32_t ext;
+        uint64_t ext;
         if ((pos + 4u) > end)
         {
             return;
         }
-        ext = (ver == 4u) ? rg_syncsafe(buf + pos) : (rg_be32(buf + pos) + 4u);
-        if (ext > (end - pos))
+        /* 64 bits, as the stream scanner does: a v2.3 extended-header
+         * size of 0xFFFFFFFC..0xFFFFFFFF wraps a 32-bit +4 to 0..3 and
+         * would walk the frames from inside the extended header itself,
+         * missing or fabricating ReplayGain tags. */
+        ext = (ver == 4u) ? (uint64_t)rg_syncsafe(buf + pos)
+                          : ((uint64_t)rg_be32(buf + pos) + 4u);
+        if (ext > (uint64_t)(end - pos))
         {
             return;
         }
-        pos += ext;
+        pos += (uint32_t)ext;
     }
 
     while ((pos + 10u) <= end)

@@ -561,7 +561,13 @@ int32_t den_aiff_seek(den_aiff *a, uint32_t target_sample,
 {
     uint64_t byte_off;
 
-    if ((a == 0) || (out_file_offset == 0) || (a->data_started == 0u))
+    /* data_started names an accepted SSND header, but with a nonzero
+     * offset the sample bytes do not begin until the offset skip
+     * finishes, and data_offset is only assigned there. Seeking mid-skip
+     * would hand back offset zero plus the sample offset — the header
+     * region — and force the walk into S_DATA on bytes that are not PCM. */
+    if ((a == 0) || (out_file_offset == 0) || (a->data_started == 0u) ||
+        (a->state == (uint8_t)DEN_AIFF_S_OFFSET))
     {
         return DEN_AIFF_BAD;
     }
