@@ -408,6 +408,55 @@ static int test_a_state_window_must_fit_the_drive(void)
     return 0;
 }
 
+static void test_state_window_must_not_share_music_sectors(void)
+{
+    static const den_offset_t refused[][4] = {
+        { 512u, 512u, 512u, 512u },
+        { 0u, 513u, 512u, 512u },
+        { 1024u, 512u, 512u, 513u },
+        { 0u, 511u, 511u, 512u }, /* byte-adjacent, same ATA sector */
+        { 513u, 1u, 512u, 1u },
+        { 0u, 512u, 0u, DEN_STATE_PARTITION_BYTES },
+        { 0u, 512u, 512u, UINT64_MAX },
+        { UINT64_MAX, 512u, 512u, 512u },
+        { 0u, 512u, 512u, 0u },
+        { 0u, 0u, 512u, 512u },
+    };
+    struct den_disk_state window;
+
+    state_drive();
+    if (state_disk == NULL)
+        return;
+    CHECK_EQ(den_disk_open_state_protected(&window, &ata, &ident, 0u, 512u,
+                                           512u, 512u, NULL, NULL), 0);
+    CHECK(window.media.write != NULL);
+    if (window.media.write == NULL) {
+        state_drive_free();
+        return;
+    }
+
+    /* An aligned boundary is safe even for a one-byte read-modify-write.
+     * A log that copied the old callbacks must lose write access on refusal. */
+    struct den_state_media previous = window.media;
+    state_disk[512] = 0x5au;
+    CHECK_EQ(previous.write(previous.context, 511u, "x", 1u), 1);
+    CHECK_EQ(state_disk[511], 'x');
+    CHECK_EQ(state_disk[512], 0x5au);
+    uint32_t accesses = fake.accesses;
+
+    for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+        CHECK_EQ(den_disk_open_state_protected(
+                     &window, &ata, &ident, refused[i][0], refused[i][1],
+                     refused[i][2], refused[i][3], NULL, NULL), -1);
+        CHECK(window.media.write == NULL);
+        CHECK_EQ(previous.write(previous.context, 0u, "x", 1u), -1);
+        CHECK_EQ(previous.flush(previous.context), -1);
+    }
+    CHECK_EQ(fake.accesses, accesses);
+    CHECK_EQ(state_disk[512], 0x5au);
+    state_drive_free();
+}
+
 int main(int argc, char **argv)
 {
     /* The suite's Makefile passes the directory; the root aggregate runs every
@@ -431,6 +480,7 @@ int main(int argc, char **argv)
     test_compaction_through_the_state_window();
     test_a_failed_state_write_is_io();
     test_a_state_window_must_fit_the_drive();
+    test_state_window_must_not_share_music_sectors();
 
     free(image_bytes);
     return test_finish("hfsplus/disk");

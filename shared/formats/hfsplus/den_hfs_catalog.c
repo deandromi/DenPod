@@ -148,12 +148,7 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
     int rc = parse_key(key, key_length, &parsed);
     if (rc != DEN_HFS_OK)
         return rc;
-    /*
-     * kind u16, flags u16, valence u32, CNID u32: the id is read at +8, so a
-     * shorter record has no id to read. This was 10, which let the decoder read
-     * two bytes past the record it was given.
-     */
-    if (data_length < 12u)
+    if (data_length < 2u)
         return DEN_HFS_ERR_FORMAT;
 
     *entry = (struct den_hfs_entry){ 0 };
@@ -165,24 +160,38 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
     if (entry->kind < DEN_HFS_RECORD_FOLDER ||
         entry->kind > DEN_HFS_RECORD_FILE_THREAD)
         return DEN_HFS_ERR_FORMAT;
-    entry->flags = be16(data + 2);
     entry->parent = parsed.parent;
+
+    if (entry->kind >= DEN_HFS_RECORD_FOLDER_THREAD) {
+        /* The thread's key names the CNID. Its body contains a reserved
+         * word, the containing folder's CNID and a counted UTF-16 name. */
+        if (data_length < 10u)
+            return DEN_HFS_ERR_FORMAT;
+        size_t units = be16(data + 8);
+        if (units > 255u || units * 2u > data_length - 10u)
+            return DEN_HFS_ERR_FORMAT;
+        entry->id = parsed.parent;
+        entry->thread_parent = be32(data + 4);
+        entry->is_directory =
+            (uint8_t)(entry->kind == DEN_HFS_RECORD_FOLDER_THREAD);
+        return DEN_HFS_OK;
+    }
+
+    if (data_length < 12u)
+        return DEN_HFS_ERR_FORMAT;
+    entry->flags = be16(data + 2);
     entry->id = be32(data + 8);
     if (data_length >= 20u) {
         entry->create_date = be32(data + 12);
         entry->content_modify_date = be32(data + 16);
     }
 
-    if (entry->kind == DEN_HFS_RECORD_FOLDER ||
-        entry->kind == DEN_HFS_RECORD_FILE) {
-        /* A name the escaping path had to rewrite is marked in one pass, so
-         * a caller can say so without decoding the full buffer twice. */
-        rc = den_hfs_utf16be_to_utf8_check(parsed.name, parsed.units,
-                                           entry->name, sizeof(entry->name),
-                                           &entry->name_escaped);
-        if (rc != DEN_HFS_OK)
-            return rc;
-    }
+    /* A name the escaping path had to rewrite is marked in one pass. */
+    rc = den_hfs_utf16be_to_utf8_check(parsed.name, parsed.units,
+                                      entry->name, sizeof(entry->name),
+                                      &entry->name_escaped);
+    if (rc != DEN_HFS_OK)
+        return rc;
 
     if (entry->kind == DEN_HFS_RECORD_FOLDER) {
         entry->is_directory = 1;
@@ -192,27 +201,15 @@ int den_hfs_catalog_entry(const struct den_hfs_volume *volume,
         return DEN_HFS_OK;
     }
 
-    if (entry->kind == DEN_HFS_RECORD_FILE) {
-        if (data_length < FILE_RECORD_RESOURCE_FORK + 80u)
-            return DEN_HFS_ERR_FORMAT;
-        entry->mode = be16(data + 42);
-        rc = den_hfs_fork_decode(volume, data + FILE_RECORD_DATA_FORK,
-                                 &entry->data);
-        if (rc != DEN_HFS_OK)
-            return rc;
-        return den_hfs_fork_decode(volume, data + FILE_RECORD_RESOURCE_FORK,
-                                   &entry->resource);
-    }
-
-    /* A thread record carries the parent of its CNID at data + 4, which is the
-     * one thing a CNID needs and the catalog cannot otherwise answer. */
-    if (entry->kind == DEN_HFS_RECORD_FOLDER_THREAD ||
-        entry->kind == DEN_HFS_RECORD_FILE_THREAD) {
-        entry->thread_parent = be32(data + 4);
-        entry->is_directory =
-            (uint8_t)(entry->kind == DEN_HFS_RECORD_FOLDER_THREAD);
-    }
-    return DEN_HFS_OK;
+    if (data_length < FILE_RECORD_RESOURCE_FORK + 80u)
+        return DEN_HFS_ERR_FORMAT;
+    entry->mode = be16(data + 42);
+    rc = den_hfs_fork_decode(volume, data + FILE_RECORD_DATA_FORK,
+                             &entry->data);
+    if (rc != DEN_HFS_OK)
+        return rc;
+    return den_hfs_fork_decode(volume, data + FILE_RECORD_RESOURCE_FORK,
+                               &entry->resource);
 }
 
 static int build_key(uint8_t *key, size_t capacity, uint32_t parent,

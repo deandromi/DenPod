@@ -149,26 +149,37 @@ int main(int argc, char **argv)
         CHECK_EQ(saw_thread, 0);
     }
 
-    /* A record shorter than its own CNID is refused before the id is read.
-     * The boundary is 12 bytes (kind, flags, valence, id); the old check said
-     * 10 and read the id from two bytes past the record it was given. */
+    /* A thread's CNID is in the key. Its parent and name are in the body. */
     {
-        uint8_t key[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-        uint8_t data[12];
+        const uint8_t key[6] = { 0x01u, 0x23u, 0x45u, 0x67u, 0u, 0u };
+        uint8_t data[12] = { 0u, DEN_HFS_RECORD_FOLDER_THREAD, 0u, 0u,
+                            0x89u, 0xabu, 0xcdu, 0xefu, 0u, 1u, 0u, 'M' };
         struct den_hfs_entry direct;
 
-        key[3] = (uint8_t)DEN_HFS_ROOT_PARENT;
-        memset(data, 0, sizeof(data));
-        data[1] = (uint8_t)DEN_HFS_RECORD_FOLDER_THREAD;
-
-        int direct_rc = den_hfs_catalog_entry(&filesystem.volume, key,
-                                              sizeof(key), data, 10u, &direct);
-        CHECK_EQ(direct_rc, DEN_HFS_ERR_FORMAT);
-        direct_rc = den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
-                                          data, 12u, &direct);
-        CHECK_EQ(direct_rc, DEN_HFS_OK);
+        CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                       data, sizeof(data), &direct), DEN_HFS_OK);
         CHECK_EQ(direct.kind, DEN_HFS_RECORD_FOLDER_THREAD);
-        CHECK_EQ(direct.thread_parent, 0);
+        CHECK_EQ(direct.id, 0x01234567u);
+        CHECK_EQ(direct.parent, 0x01234567u);
+        CHECK_EQ(direct.thread_parent, 0x89abcdefu);
+        CHECK_EQ(direct.is_directory, 1u);
+
+        data[1] = DEN_HFS_RECORD_FILE_THREAD;
+        CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                       data, sizeof(data), &direct), DEN_HFS_OK);
+        CHECK_EQ(direct.id, 0x01234567u);
+        CHECK_EQ(direct.thread_parent, 0x89abcdefu);
+        CHECK_EQ(direct.is_directory, 0u);
+        CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                      data, 11u, &direct), DEN_HFS_ERR_FORMAT);
+        data[9] = 0u;
+        CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                       data, 10u, &direct), DEN_HFS_OK);
+        CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                      data, 9u, &direct), DEN_HFS_ERR_FORMAT);
+        data[1] = DEN_HFS_RECORD_FOLDER;
+        CHECK_EQ(den_hfs_catalog_entry(&filesystem.volume, key, sizeof(key),
+                                      data, 10u, &direct), DEN_HFS_ERR_FORMAT);
     }
 
     /* A record kind outside the catalog's four (folder, file, and the two

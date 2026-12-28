@@ -19,6 +19,15 @@ static void den_disk_copy(uint8_t *to, const uint8_t *from, uint32_t length)
         to[i] = from[i];
 }
 
+static int den_disk_window_fits(const struct den_ata_ident *ident,
+                                den_offset_t base, den_offset_t length)
+{
+    if (ident == NULL || ident->sectors > DEN_BLOCK_LBA48_LIMIT)
+        return 0;
+    den_offset_t drive_length = den_block_offset(ident->sectors);
+    return base <= drive_length && length <= drive_length - base;
+}
+
 static int den_disk_in_window(const struct den_disk *disk, uint64_t offset,
                               size_t length)
 {
@@ -87,13 +96,7 @@ int den_disk_init(struct den_disk *disk, const struct den_ata *ata,
                   den_offset_t length, void (*yield)(void *context),
                   void *yield_context)
 {
-    if (disk == NULL || ata == NULL || ident == NULL)
-        return -1;
-    if (ident->sectors > DEN_BLOCK_LBA48_LIMIT)
-        return -1;
-    if (base > den_block_offset(ident->sectors))
-        return -1;
-    if (length > den_block_offset(ident->sectors) - base)
+    if (disk == NULL || ata == NULL || !den_disk_window_fits(ident, base, length))
         return -1;
 
     disk->ata = ata;
@@ -237,6 +240,33 @@ int den_disk_open_state(struct den_disk_state *state, const struct den_ata *ata,
     state->media.write = den_disk_state_write;
     state->media.flush = den_disk_state_flush;
     return 0;
+}
+
+int den_disk_open_state_protected(
+    struct den_disk_state *state, const struct den_ata *ata,
+    const struct den_ata_ident *ident, den_offset_t base, den_offset_t length,
+    den_offset_t music_base, den_offset_t music_length,
+    void (*yield)(void *context), void *yield_context)
+{
+    if (state == NULL)
+        return -1;
+    *state = (struct den_disk_state){ 0 };
+    if (length == 0u || music_length == 0u ||
+        !den_disk_window_fits(ident, base, length) ||
+        !den_disk_window_fits(ident, music_base, music_length))
+        return -1;
+
+    /* The endpoints fit the drive. Compare inclusive sector spans because
+     * even a one-byte state update writes the entire containing sector. */
+    den_lba_t state_first = base >> DEN_BLOCK_SECTOR_LOG2;
+    den_lba_t state_last = (base + length - 1u) >> DEN_BLOCK_SECTOR_LOG2;
+    den_lba_t music_first = music_base >> DEN_BLOCK_SECTOR_LOG2;
+    den_lba_t music_last =
+        (music_base + music_length - 1u) >> DEN_BLOCK_SECTOR_LOG2;
+    if (state_first <= music_last && music_first <= state_last)
+        return -1;
+    return den_disk_open_state(state, ata, ident, base, length, yield,
+                               yield_context);
 }
 
 static int32_t den_disk_state_read(void *context, uint64_t offset,

@@ -153,6 +153,8 @@ static int load_page(struct den_index_cache *cache, struct den_index *index,
     uint64_t remaining = index->length - offset;
     size_t length = remaining < DEN_INDEX_PAGE_BYTES ? (size_t)remaining
                                                      : DEN_INDEX_PAGE_BYTES;
+    /* A failed backing read may already have overwritten the victim's bytes. */
+    cache->tags[slot] = DEN_INDEX_TAG_EMPTY;
     int rc = den_index_fetch(index, offset, destination, length);
 
     if (rc != DEN_INDEX_OK)

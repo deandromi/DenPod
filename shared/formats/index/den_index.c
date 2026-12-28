@@ -284,6 +284,7 @@ int den_index_open(struct den_index *index, den_index_read_fn read,
 {
     if (index == NULL || read == NULL)
         return DEN_INDEX_ERR_ARGUMENT;
+    index->directory_cache = NULL;
     if (length < DEN_INDEX_HEADER_BYTES ||
         length > ((uint64_t)DEN_INDEX_TAG_EMPTY << DEN_INDEX_PAGE_SHIFT))
         return DEN_INDEX_ERR_HEADER;
@@ -372,6 +373,12 @@ int den_index_open(struct den_index *index, den_index_read_fn read,
     }
 
     return DEN_INDEX_OK;
+}
+
+void den_index_attach_cache(struct den_index *index,
+                            struct den_index_cache *cache)
+{
+    index->directory_cache = cache;
 }
 
 int den_index_anchor(const struct den_index *index, unsigned int letter,
@@ -489,17 +496,41 @@ int den_index_text_length(struct den_index *index,
     return used == budget ? DEN_INDEX_ERR_BUFFER : DEN_INDEX_ERR_HEADER;
 }
 
-int den_index_text(struct den_index *index, struct den_index_cache *cache,
-                   uint32_t offset, char *buffer, size_t capacity)
+static int read_text(struct den_index *index, struct den_index_cache *cache,
+                     uint32_t offset, char *buffer, size_t capacity,
+                     size_t scan_budget)
 {
     size_t length;
     if (buffer == NULL)
         return DEN_INDEX_ERR_ARGUMENT;
-    int rc = den_index_text_length(index, cache, offset, capacity, &length);
+    int rc = den_index_text_length(index, cache, offset, scan_budget, &length);
     if (rc != DEN_INDEX_OK)
         return rc;
-    return den_index_cache_read(cache, index, index->header.text_offset + offset,
-                                buffer, length + 1u);
+    if (length >= capacity)
+        return DEN_INDEX_ERR_BUFFER;
+
+    uint64_t start = index->header.text_offset + offset;
+    uint64_t last = start + length;
+    /* Consecutive pages that fit in the cache use at most four ways per set.
+     * The length scan has just touched every one of them, so the copy can
+     * complete without a backing read and cannot fail partway through. */
+    if ((last >> DEN_INDEX_PAGE_SHIFT) - (start >> DEN_INDEX_PAGE_SHIFT) >=
+        cache->slots)
+        return DEN_INDEX_ERR_BUFFER;
+    return den_index_cache_read(cache, index, start, buffer, length + 1u);
+}
+
+int den_index_text(struct den_index *index, struct den_index_cache *cache,
+                   uint32_t offset, char *buffer, size_t capacity)
+{
+    return read_text(index, cache, offset, buffer, capacity, capacity);
+}
+
+int den_index_text_complete(struct den_index *index,
+                            struct den_index_cache *cache, uint32_t offset,
+                            char *buffer, size_t capacity)
+{
+    return read_text(index, cache, offset, buffer, capacity, SIZE_MAX);
 }
 
 /*
@@ -603,17 +634,26 @@ int den_index_has_dirs(const struct den_index *index)
 }
 
 /*
- * One directory entry through the file callback. The signatures name the
- * index const — has_dirs and the reads mutate nothing but the counters, and
- * den_index_fetch is the counted read — so the const is cast away here, the
- * one place that knows why it is safe.
+ * Directory reads keep their original const signatures. Only the reader's
+ * counters and the borrowed cache change as a result of a read.
  */
+static int read_directory(const struct den_index *index, uint64_t offset,
+                          void *buffer, size_t length)
+{
+    struct den_index *reader = (struct den_index *)index;
+
+    if (reader->directory_cache != NULL)
+        return den_index_cache_read(reader->directory_cache, reader, offset,
+                                    buffer, length);
+    return den_index_fetch(reader, offset, buffer, length);
+}
+
 static int read_artist_album_entry(const struct den_index *index, uint32_t pos,
                                    struct den_index_artist_album *out)
 {
     uint8_t raw[DEN_INDEX_ARTIST_ALBUM_BYTES];
-    int rc = den_index_fetch(
-        (struct den_index *)index,
+    int rc = read_directory(
+        index,
         index->header.artist_albums_offset +
             (uint64_t)pos * DEN_INDEX_ARTIST_ALBUM_BYTES,
         raw, sizeof(raw));
@@ -637,8 +677,8 @@ int den_index_hash_read(const struct den_index *index, uint32_t first,
         return DEN_INDEX_ERR_RANGE;
     if (count == 0u)
         return DEN_INDEX_OK;
-    int rc = den_index_fetch(
-        (struct den_index *)index,
+    int rc = read_directory(
+        index,
         index->header.hash_index_offset +
             (uint64_t)first * DEN_INDEX_HASH_ENTRY_BYTES,
         raw, (size_t)count * DEN_INDEX_HASH_ENTRY_BYTES);
@@ -727,8 +767,8 @@ int den_index_artist_dir_read(const struct den_index *index,
         return DEN_INDEX_ERR_UNSUPPORTED;
     if (artist_idx >= index->header.artist_count)
         return DEN_INDEX_ERR_RANGE;
-    rc = den_index_fetch(
-        (struct den_index *)index,
+    rc = read_directory(
+        index,
         index->header.artist_dir_offset +
             (uint64_t)artist_idx * DEN_INDEX_ARTIST_DIR_BYTES,
         raw, sizeof(raw));
@@ -753,8 +793,8 @@ int den_index_album_dir_read(const struct den_index *index, uint32_t album_idx,
         return DEN_INDEX_ERR_UNSUPPORTED;
     if (album_idx >= index->header.album_count)
         return DEN_INDEX_ERR_RANGE;
-    rc = den_index_fetch(
-        (struct den_index *)index,
+    rc = read_directory(
+        index,
         index->header.album_dir_offset +
             (uint64_t)album_idx * DEN_INDEX_ALBUM_DIR_BYTES,
         raw, sizeof(raw));

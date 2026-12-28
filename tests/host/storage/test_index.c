@@ -1226,6 +1226,53 @@ static int test_cache_lru_evicts_the_least_recent(void)
     return 0;
 }
 
+static int partial_page_read(void *context, uint64_t offset, void *buffer,
+                             size_t length)
+{
+    unsigned int *fail = context;
+    uint8_t page = (uint8_t)(offset >> DEN_INDEX_PAGE_SHIFT);
+
+    if (*fail != 0u && page == 4u) {
+        memset(buffer, 0xee, length >> 1u);
+        return -1;
+    }
+    memset(buffer, page + 1u, length);
+    return 0;
+}
+
+static int test_failed_page_fill_invalidates_the_victim(void)
+{
+    static uint8_t pages[4u * DEN_INDEX_PAGE_BYTES];
+    uint32_t tags[4];
+    struct den_index_cache cache;
+    unsigned int fail = 1u;
+    struct den_index index = {
+        .read = partial_page_read, .context = &fail,
+        .length = 5ull * DEN_INDEX_PAGE_BYTES
+    };
+    uint8_t byte = 0xffu;
+
+    CHECK(den_index_cache_init(&cache, pages, tags, 4u) == DEN_INDEX_OK);
+    for (uint32_t page = 0u; page < 4u; ++page)
+        CHECK(den_index_cache_read(&cache, &index,
+                                   (uint64_t)page * DEN_INDEX_PAGE_BYTES,
+                                   &byte, 1u) == DEN_INDEX_OK);
+
+    /* A failed load for page 4 overwrites half of page 0's LRU victim. */
+    CHECK(den_index_cache_read(&cache, &index, 4ull * DEN_INDEX_PAGE_BYTES,
+                               &byte, 1u) == DEN_INDEX_ERR_IO);
+    CHECK_U64(byte, 4u);
+    CHECK_U64(cache.misses, 4u);
+    CHECK(den_index_cache_read(&cache, &index, 0u, &byte, 1u) == DEN_INDEX_OK);
+    CHECK_U64(byte, 1u);
+    CHECK_U64(cache.misses, 5u);
+    fail = 0u;
+    CHECK(den_index_cache_read(&cache, &index, 4ull * DEN_INDEX_PAGE_BYTES,
+                               &byte, 1u) == DEN_INDEX_OK);
+    CHECK_U64(byte, 5u);
+    return 0;
+}
+
 int main(void)
 {
     const struct storage_case cases[] = {
@@ -1265,6 +1312,8 @@ int main(void)
           test_cache_four_way_collisions_stay_resident },
         { "cache: LRU evicts the least recent way",
           test_cache_lru_evicts_the_least_recent },
+        { "cache: a failed partial fill invalidates the victim",
+          test_failed_page_fill_invalidates_the_victim },
     };
 
     int result = storage_run("index",

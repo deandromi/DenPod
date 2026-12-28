@@ -193,10 +193,9 @@ struct den_index_counters {
     uint64_t bypass_bytes;
 };
 
-/*
- * The reader. All memory is the caller's: the anchors are decoded into the
- * struct at open, and everything else is read through the cache or the bypass.
- */
+/* The caller-owned page cache of §12.13, defined in den_index_cache.h. */
+struct den_index_cache;
+
 struct den_index {
     den_index_read_fn read;
     void *context;
@@ -204,11 +203,8 @@ struct den_index {
     struct den_index_header header;
     struct den_index_anchor anchors[DEN_INDEX_ANCHOR_COUNT];
     struct den_index_counters counters;
+    struct den_index_cache *directory_cache;
 };
-
-/* The page cache of §12.13, in den_index_cache.h; forward-declared here so the
- * reader can name it without including the other header twice. */
-struct den_index_cache;
 
 /*
  * Open: read the header, check it, and read the anchor table through the bypass
@@ -219,6 +215,12 @@ struct den_index_cache;
  */
 int den_index_open(struct den_index *index, den_index_read_fn read,
                    void *context, uint64_t length);
+
+/* Borrow an initialized cache for v1.1 directory and hash reads. The caller
+ * supplies pages for this file only and keeps the cache alive while attached.
+ * NULL detaches it. A new open starts with no cache attached. */
+void den_index_attach_cache(struct den_index *index,
+                            struct den_index_cache *cache);
 
 /*
  * The bypass of §12.13: exact byte ranges, straight to the callback, no cache.
@@ -260,11 +262,20 @@ int den_index_text_length(struct den_index *index,
 
 /*
  * A string from the text table. `capacity` includes the terminator; a string
- * longer than the buffer is refused rather than truncated, because a truncated
- * path is a different file.
+ * is refused with BUFFER if the terminator does not fit in the output or
+ * if the field spans more pages than the cache has slots. The resident
+ * byte limit is slots * DEN_INDEX_PAGE_BYTES minus the field's offset within
+ * its first page, including the terminator. Every refusal leaves the output
+ * untouched.
  */
 int den_index_text(struct den_index *index, struct den_index_cache *cache,
                    uint32_t offset, char *buffer, size_t capacity);
+
+/* As above, but validate the complete field before classifying a small
+ * output buffer. This preserves format and I/O errors past its capacity. */
+int den_index_text_complete(struct den_index *index,
+                            struct den_index_cache *cache, uint32_t offset,
+                            char *buffer, size_t capacity);
 
 /*
  * The lazy seek table of §11.9. den_index_open never reads the region; the
@@ -281,7 +292,8 @@ int den_index_seek_anchor(struct den_index *index,
 
 /*
  * The v1.1 directories. den_index_open never reads them; each call reads its
- * entry (or, for the finds, O(log n) entries) through the file callback.
+ * entry (or, for the finds, O(log n) entries) through the attached cache,
+ * falling back to counted file reads when no cache is attached.
  * Without DEN_INDEX_HEADER_FLAG_DIRS every reader refuses with
  * DEN_INDEX_ERR_UNSUPPORTED and has_dirs is 0; an index past the directory
  * is DEN_INDEX_ERR_RANGE. A find that misses is DEN_INDEX_ERR_RANGE with
@@ -300,7 +312,7 @@ int den_index_artist_album_at(const struct den_index *index, uint32_t pos,
 int den_index_artist_albums_find(const struct den_index *index,
                                  uint32_t artist_id, uint32_t *out_first,
                                  uint32_t *out_count);
-/* Sequential windows use the same counted direct path as hash probes. */
+/* Sequential windows share the hash probes' cache. */
 #define DEN_INDEX_HASH_BATCH 256u
 int den_index_hash_read(const struct den_index *index, uint32_t first,
                         struct den_index_hash_entry *out, uint32_t count);

@@ -119,8 +119,15 @@ den_refusal den_bootstate_choose(const den_sector_io *io, den_boot_state *state,
         out->avoided = (avoided != DEN_REFUSE_NONE) ? avoided : DEN_REFUSE_NO_IMAGE;
         return DEN_REFUSE_NONE;
     }
-    if ((err != DEN_REFUSE_NONE) && (avoided == DEN_REFUSE_NONE)) {
-        avoided = err;
+    if (err != DEN_REFUSE_NONE) {
+        /* A real error from the second slot outranks a mere NO_IMAGE from
+         * the first: "the attempt could not be recorded" is a different
+         * failure of a different owner than "there is nothing there" (§8.5),
+         * and collapsing it to NO_IMAGE would misclassify a potentially
+         * transient state-write failure as the terminal no-image refusal. */
+        if ((avoided == DEN_REFUSE_NONE) || (avoided == DEN_REFUSE_NO_IMAGE)) {
+            avoided = err;
+        }
     }
 
     /* Neither slot may be tried. If one of them failed for a reason more specific
