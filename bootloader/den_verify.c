@@ -30,7 +30,11 @@ static den_refusal digest_image(const den_sector_io *io, const den_manifest *man
 
         err = io->read((den_sector_io *)io, at, sectors, buffer);
         if (err != DEN_REFUSE_NONE) {
-            return (err == DEN_REFUSE_ARGUMENT) ? DEN_REFUSE_ARGUMENT : DEN_REFUSE_IO;
+            /* Preserve the specific refusal. A timeout is not a generic IO
+             * error: the diagnostic bands and the terminal classification
+             * distinguish them, and collapsing TIMEOUT to IO loses the fact
+             * that the drive was slow rather than wrong. */
+            return err;
         }
         den_sha256_update(&hash, buffer, bytes);
         done += bytes;

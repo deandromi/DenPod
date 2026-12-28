@@ -608,6 +608,83 @@ static int case_attempt_copy_a(void)
     return attempt_sweep(2u, 1u, STATE0_SECTOR, "attempt/copy A");
 }
 
+/* B1 regression: when the first (active) slot is FAILED and the second slot's
+ * consider() returns a real error — here a TRYING slot whose attempts are
+ * exhausted and whose mark_failed write is cut — the specific error must
+ * survive. The old code copied the second error only when avoided was NONE,
+ * so a first-slot FAILED (which sets avoided to NO_IMAGE) collapsed the
+ * second slot's DEN_REFUSE_IO into the terminal NO_IMAGE. */
+static int case_second_slot_error_outranks_no_image(void)
+{
+    den_boot_state state;
+    den_boot_state next;
+    den_boot_state_cache cache;
+    den_boot_choice choice;
+    den_refusal err;
+    den_manifest manifest;
+    uint32_t slot;
+    uint32_t i;
+
+    disk_blank();
+
+    /* Both manifests valid, so the refusal comes from the state layer. */
+    for (slot = 0u; slot < 2u; slot++) {
+        memset(&manifest, 0, sizeof manifest);
+        manifest.format_version = (uint16_t)DEN_RECORD_FORMAT_VERSION;
+        manifest.slot = (uint16_t)slot;
+        manifest.board_id = 0x6u;
+        manifest.load_address = 0x08000000u;
+        manifest.image_length = 1024u;
+        manifest.image_sector = den_slot_image_sector(slot);
+        manifest.key_id = (uint16_t)1u;
+        for (i = 0u; i < 32u; i++) {
+            manifest.image_sha256[i] = (uint8_t)((slot * 32u) + i);
+        }
+        for (i = 0u; i < 64u; i++) {
+            manifest.signature[i] = (uint8_t)(0xA0u + i);
+        }
+        CHECK_EQ(den_manifest_write(&g_disk.io, &manifest), DEN_REFUSE_NONE);
+    }
+
+    /* Write the state: active slot 0 is FAILED; slot 1 is TRYING with all
+     * three attempts spent. */
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&g_disk.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(cache.loaded, 0u);
+
+    memset(&next, 0, sizeof next);
+    next.active_slot = 0u;
+    next.slot_state[0] = (uint16_t)DEN_SLOT_FAILED;
+    next.slot_state[1] = (uint16_t)DEN_SLOT_TRYING;
+    next.attempts[0] = 0u;
+    next.attempts[1] = (uint16_t)DEN_BOOT_ATTEMPTS_MAX;
+    next.last_reason = 0u;
+    CHECK_EQ(den_state_write(&g_disk.io, &next, &state, &cache),
+             DEN_REFUSE_NONE);
+
+    /* Read it back to confirm the setup. */
+    memset(&state, 0, sizeof state);
+    memset(&cache, 0, sizeof cache);
+    CHECK_EQ(den_state_read(&g_disk.io, &state, &cache), DEN_REFUSE_NONE);
+    CHECK_EQ(cache.loaded, 1u);
+    CHECK_EQ(state.active_slot, 0u);
+    CHECK_EQ(state.slot_state[0], (uint16_t)DEN_SLOT_FAILED);
+    CHECK_EQ(state.slot_state[1], (uint16_t)DEN_SLOT_TRYING);
+    CHECK_EQ(state.attempts[1], (uint16_t)DEN_BOOT_ATTEMPTS_MAX);
+
+    /* Cut the mark_failed write for slot 1. consider(slot 0) sees FAILED and
+     * sets avoided=NO_IMAGE; consider(slot 1) sees TRYING with attempts
+     * exhausted, calls mark_failed, and the torn write returns IO. */
+    arm_cut(0u);
+    err = den_bootstate_choose(&g_disk.io, &state, &cache, &choice);
+
+    /* The specific error (IO from the torn write) must survive, not collapse
+     * to the terminal NO_IMAGE. */
+    CHECK_EQ(err, DEN_REFUSE_IO);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     {"cut model", case_cut_model},
     {"promotion sweep, copy B written", case_promote_copy_b},
@@ -616,6 +693,8 @@ static const struct den_test_case cases[] = {
     {"attempt sweep, copy A written", case_attempt_copy_a},
     {"asymmetric copy corruption", case_asymmetric_corruption},
     {"three strikes roll back", case_three_strikes},
+    {"second-slot error outranks NO_IMAGE",
+     case_second_slot_error_outranks_no_image},
 };
 
 int main(void)

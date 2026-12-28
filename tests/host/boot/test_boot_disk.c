@@ -1263,6 +1263,116 @@ static int case_small_order_ed25519_key(void)
     return 0;
 }
 
+/* B4 regression: a digest-phase read that times out must surface as
+ * DEN_REFUSE_TIMEOUT, not be collapsed to DEN_REFUSE_IO. The old digest_image
+ * mapped every non-ARGUMENT read error to IO, losing the distinction the
+ * diagnostic bands and the terminal classification rely on.
+ *
+ * The wrapper below delegates every read to the real disk except the one the
+ * test names, which answers TIMEOUT — the same refusal den_boot_disk returns
+ * when the port's handshake stalls. */
+typedef struct timeout_inject_io
+{
+    den_sector_io io;
+    den_sector_io *inner;
+    uint32_t reads_before_timeout;
+    uint32_t reads_done;
+} timeout_inject_io;
+
+static den_refusal timeout_inject_read(den_sector_io *self, uint64_t sector,
+                                       uint32_t count, uint8_t *into)
+{
+    timeout_inject_io *tio = (timeout_inject_io *)self;
+
+    if (tio->reads_done >= tio->reads_before_timeout)
+    {
+        return DEN_REFUSE_TIMEOUT;
+    }
+    tio->reads_done++;
+    return tio->inner->read(tio->inner, sector, count, into);
+}
+
+static den_refusal timeout_inject_write(den_sector_io *self, uint64_t sector,
+                                        uint32_t count, const uint8_t *from)
+{
+    timeout_inject_io *tio = (timeout_inject_io *)self;
+
+    return tio->inner->write(tio->inner, sector, count, from);
+}
+
+static int case_digest_timeout_is_not_io(void)
+{
+    static fake_ata fake;
+    uint8_t *disk =
+        (uint8_t *)malloc((size_t)LOADER_DISK_SECTORS * FAKE_SECTOR_BYTES);
+    uint8_t image[LOADER_IMAGE_BYTES];
+    uint8_t digest[DEN_SHA256_BYTES];
+    den_boot_disk boot_disk;
+    den_boot_header header;
+    den_manifest manifest;
+    den_verify_context context;
+    den_verified verified;
+    timeout_inject_io tio;
+    uint32_t image_sector = (uint32_t)den_slot_image_sector(0u);
+
+    CHECK(disk != NULL);
+    memset(disk, 0, (size_t)LOADER_DISK_SECTORS * FAKE_SECTOR_BYTES);
+    fake_reset_sized(&fake, disk, 0u, 512u, LOADER_DISK_SECTORS);
+    CHECK_EQ(den_boot_disk_bind(&boot_disk, fake_port(&fake), fake_clock, NULL),
+             DEN_OK);
+
+    /* A partition with a valid header and a complete, signed installation —
+     * the same fixture case_loader_path builds. */
+    memset(&header, 0, sizeof header);
+    header.board_id = LOADER_BOARD;
+    header.image_capacity = DEN_IMAGE_MAX_BYTES;
+    CHECK_EQ(den_header_write(&boot_disk.io, &header), DEN_REFUSE_NONE);
+
+    loader_image(image, LOADER_IMAGE_BYTES);
+    CHECK_EQ(boot_disk.io.write(&boot_disk.io, image_sector,
+                                LOADER_IMAGE_SECTORS, image),
+             DEN_REFUSE_NONE);
+    den_sha256_hash(image, LOADER_IMAGE_BYTES, digest);
+
+    memset(&manifest, 0, sizeof manifest);
+    manifest.slot = 0u;
+    manifest.board_id = LOADER_BOARD;
+    manifest.load_address = LOADER_LOAD;
+    manifest.image_length = LOADER_IMAGE_BYTES;
+    manifest.image_sector = image_sector;
+    manifest.key_id = DEN_BOOT_KEY_ID;
+    memcpy(manifest.image_sha256, digest, DEN_SHA256_BYTES);
+    memcpy(manifest.signature, loader_signature, 64u);
+    CHECK_EQ(den_manifest_write(&boot_disk.io, &manifest), DEN_REFUSE_NONE);
+
+    context.board_id = LOADER_BOARD;
+    context.window.load_min = LOADER_LOAD;
+    context.window.load_max = 0x0FFFFFFFu;
+
+    /* Wrap the disk IO: the header read (1) and the manifest read (1)
+     * succeed; the first digest read answers TIMEOUT. */
+    tio.io.read = timeout_inject_read;
+    tio.io.write = timeout_inject_write;
+    tio.io.sector_bytes = DEN_SECTOR_BYTES;
+    tio.inner = &boot_disk.io;
+    tio.reads_before_timeout = 2u; /* header + manifest, then timeout */
+    tio.reads_done = 0u;
+
+    memset(&verified, 0xA5, sizeof verified);
+    CHECK_EQ(den_verify_slot(&tio.io, &context, 0u, &verified),
+             DEN_REFUSE_TIMEOUT);
+    CHECK_EQ(verified.slot, 0xA5A5A5A5u);   /* a refusal verifies nothing */
+
+    /* Sanity: with no injection the same image verifies, proving the fixture
+     * is valid and the timeout — not a bad manifest — caused the refusal. */
+    memset(&verified, 0, sizeof verified);
+    CHECK_EQ(den_verify_slot(&boot_disk.io, &context, 0u, &verified),
+             DEN_REFUSE_NONE);
+
+    free(disk);
+    return 0;
+}
+
 static const struct den_test_case cases[] =
 {
     { "bind and identify", case_bind },
@@ -1274,7 +1384,8 @@ static const struct den_test_case cases[] =
     { "refusals", case_refusals },
     { "locate records across shrouded offsets", case_locate_records },
     { "verification through the loader path", case_loader_path },
-    { "small-order public key is refused", case_small_order_ed25519_key }
+    { "small-order public key is refused", case_small_order_ed25519_key },
+    { "digest timeout is not collapsed to IO", case_digest_timeout_is_not_io }
 };
 
 int main(void)

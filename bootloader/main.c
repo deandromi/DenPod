@@ -78,6 +78,14 @@ static den_boot_state s_state;
 static den_boot_state_cache s_cache;
 static den_boot_decision s_decision;
 
+/* The state's last_reason as it stood before den_boot_decide ran. The decision
+ * itself writes last_reason (mark_failed, note_refusal), so reading s_state
+ * after the call would see the reason the decision just recorded rather than
+ * the one the previous boot left — and the first terminal NO_IMAGE would be
+ * deduped against itself and never logged. This snapshot is what
+ * den_boot_refuse_should_log compares against. */
+static uint32_t s_pre_decision_last_reason;
+
 /* §12.15's hand-off page in its wire form. den_boot_decision carries the fields
  * as a struct; the firmware is given the 128-byte encoded page, with its
  * "DENPINFO" magic and CRC, because that is the one shape both programs agreed
@@ -405,7 +413,9 @@ static void boot_refuse(uint32_t step, uint32_t detail, uint8_t diag,
             media.total_sectors_512 = 0u;
         }
         else if (den_boot_refuse_should_log(step, detail,
-                                             s_state.last_reason,
+                                             (step == 4u)
+                                                 ? s_pre_decision_last_reason
+                                                 : s_state.last_reason,
                                              s_cache.loaded)
                  != 0u)
         {
@@ -738,6 +748,9 @@ void den_main(void)
     context.window.load_min = DEN_BOARD_DRAM_BASE;
     context.window.load_max = DEN_BOOT_LOAD_MAX;
 
+    /* Snapshot last_reason before the decision can rewrite it, so the
+     * refusal log's dedup compares against what the previous boot left. */
+    s_pre_decision_last_reason = s_state.last_reason;
     refusal = den_boot_decide(&s_disk.io, &context, &s_state, &s_cache,
                               &s_decision);
     if (refusal != DEN_REFUSE_NONE)
